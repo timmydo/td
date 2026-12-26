@@ -67,9 +67,10 @@ pub fn frame(bytes: &[u8]) -> Result<Option<usize>, Error> {
         return Err(Error::Version);
     }
     let length = usize::from(u16::from_be_bytes([high, low]));
+    // TLS 1.2 seals its handshake and its alerts too and does not hide them.
     let most = match kind {
-        Kind::Application => MAX_CONTENT + 256,
-        _ => MAX_CONTENT,
+        Kind::ChangeCipherSpec => MAX_CONTENT,
+        _ => MAX_CONTENT + 256,
     };
     if length > most {
         return Err(Error::Overflow);
@@ -491,10 +492,12 @@ mod tests {
             assert_eq!(frame(&[22, 3, 1, 0, 9][..short]), Ok(None));
         }
         assert_eq!(frame(&[22, 3, 1, 0, 9]), Ok(Some(14)));
-        assert_eq!(frame(&[22, 3, 1, 0x40, 0]), Ok(Some(HEADER + MAX_CONTENT)));
-        assert_eq!(frame(&[22, 3, 1, 0x40, 1]), Err(Error::Overflow));
-        assert_eq!(frame(&[23, 3, 3, 0x41, 0]), Ok(Some(MAX_RECORD)));
-        assert_eq!(frame(&[23, 3, 3, 0x41, 1]), Err(Error::Overflow));
+        assert_eq!(frame(&[20, 3, 3, 0x40, 0]), Ok(Some(HEADER + MAX_CONTENT)));
+        assert_eq!(frame(&[20, 3, 3, 0x40, 1]), Err(Error::Overflow));
+        for kind in 21..24 {
+            assert_eq!(frame(&[kind, 3, 3, 0x41, 0]), Ok(Some(MAX_RECORD)));
+            assert_eq!(frame(&[kind, 3, 3, 0x41, 1]), Err(Error::Overflow));
+        }
         assert_eq!(frame(&[22, 2, 0, 0, 9]), Err(Error::Version));
         // "HTTP/", and heartbeat.
         assert_eq!(frame(b"H"), Err(Error::Unexpected));

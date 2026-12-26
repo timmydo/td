@@ -104,6 +104,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
     pub(crate) fn open<'r>(&mut self, record: &'r mut [u8]) -> Result<&'r [u8], Error> {
         self.written = 0;
         let (outer, header, body) = record::split(record)?;
+        let may_be_sealed = outer == Kind::Application
+            || self.spoken.version == Some(Version::Tls12) && self.opener.is_some();
+        if !may_be_sealed && body.len() > MAX_CONTENT {
+            return Err(Error::Overflow);
+        }
         let (kind, content) = match (outer, &mut self.opener) {
             _ if self.spoken.version == Some(Version::Tls12) => {
                 match self.open_tls12(outer, header, body)? {

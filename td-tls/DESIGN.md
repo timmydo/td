@@ -335,7 +335,10 @@ other is an unexpected message and ends it.
 
 ### Records
 
-- A plaintext record holds at most 2^14 bytes and a ciphertext 256 more.
+- A plaintext record holds at most 2^14 bytes and a ciphertext 256 more,
+  whatever its kind: TLS 1.2 seals its handshake and its alerts without hiding
+  what they are. `frame` cannot tell those from clear ones, so a clear record
+  over 2^14 is refused once it is whole.
 - Once a side has read keys, only protected records are taken, apart from
   the single-byte ChangeCipherSpec that middlebox compatibility allows before
   the peer's Finished. A server also hears an alert in the clear until the

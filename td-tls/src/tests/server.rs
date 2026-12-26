@@ -972,7 +972,7 @@ fn a_header_refused_is_answered() {
     for (header, error, code) in [
         (&b"GET / HTTP/1.1"[..], Error::Unexpected, 10),
         (&[22, 2, 0, 0, 9], Error::Version, 70),
-        (&[22, 3, 1, 0x40, 1], Error::Overflow, 22),
+        (&[22, 3, 1, 0x41, 1], Error::Overflow, 22),
         (&[20, 2, 0, 0, 1], Error::Version, 70),
         (&[20, 3, 3, 0x40, 1], Error::Overflow, 22),
         (CCS, Error::Unexpected, 10),

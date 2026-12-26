@@ -932,6 +932,16 @@ fn other_records_during_the_handshake() {
     assert_eq!(plain(&[23, 3, 3, 0, 1, 0]), Err(Error::Unexpected));
     assert_eq!(plain(&[20, 3, 3, 0, 1, 2]), Err(Error::Unexpected));
     assert_eq!(plain(&[22, 3, 3, 0, 0]), Err(Error::Unexpected));
+    // `frame` lets by what sealing adds, which nothing in the clear may have.
+    for kind in [21, 22] {
+        let long = |length: u16| {
+            let [high, low] = length.to_be_bytes();
+            let head = [kind, 3, 3, high, low];
+            plain(&[&head[..], &vec![0; length.into()]].concat())
+        };
+        assert_ne!(long(1 << 14), Err(Error::Overflow));
+        assert_eq!(long((1 << 14) + 1), Err(Error::Overflow));
+    }
     assert_eq!(sealed(Kind::Application, b"early"), Err(Error::Unexpected));
     assert_eq!(sealed(Kind::Handshake, b""), Err(Error::Unexpected));
     let clear = [22, 3, 3, 0, 6, 8, 0, 0, 2, 0, 0];
@@ -1019,7 +1029,7 @@ fn a_header_refused_is_answered() {
         (&b"H"[..], Error::Unexpected, 10),
         (b"HTTP/1.1", Error::Unexpected, 10),
         (&[22, 2, 0, 0, 9], Error::Version, 70),
-        (&[22, 3, 3, 0x40, 1], Error::Overflow, 22),
+        (&[22, 3, 3, 0x41, 1], Error::Overflow, 22),
         (&[23, 3, 3, 0x41, 1], Error::Overflow, 22),
     ] {
         assert_eq!(record::frame(header), Err(error));

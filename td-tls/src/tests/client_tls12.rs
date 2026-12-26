@@ -1025,6 +1025,17 @@ fn what_an_established_connection_takes_and_refuses() {
     assert_eq!(refused(Kind::Alert, &[1]), Error::Decode);
     assert_eq!(refused(Kind::Alert, &[1, 0]), Error::Closed);
 
+    // The limit is for the content, whatever sealing adds to it.
+    let long = vec![0; 1 << 14];
+    assert_eq!(refused(Kind::Handshake, &long), Error::Unexpected);
+    assert_eq!(refused(Kind::Alert, &long), Error::Decode);
+    let mut played = connected();
+    let mut record = seal(&mut played.sealer, Kind::Handshake, &long);
+    record.push(0);
+    record[4] += 1;
+    let refused_too = deliver(&mut played.connection, &record).unwrap_err();
+    assert_eq!(refused_too, Error::Overflow);
+
     // A warning is one more record that says nothing.
     let mut played = connected();
     for _ in 0..2 {
