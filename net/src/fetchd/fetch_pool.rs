@@ -179,6 +179,8 @@ mod tests {
             public: false,
             deadline: None,
             body: Vec::new(),
+            bulk: false,
+            rest: 0,
         }
     }
     fn acquire(pool: &Pool, request: &Request, now: Instant, builds: &Cell<usize>) -> Lease {

@@ -1,6 +1,6 @@
 //! A td-fetch socket for the native cases: the protocol td-web's client
 //! speaks to td-fetchd (`td-fetch 1`, a head of `method`, `url`, `header`,
-//! `limit`, `redirects`, `public`, `deadline` and `body N` lines, then the
+//! `limit`, `redirects`, `public`, `deadline`, `bulk` and `body N` lines, then the
 //! body; a reply of `status`, `header` and `body N` lines and the bytes),
 //! served from a thread at `RUNTIME/td-fetch/socket` and answered from a
 //! fixed table of URLs, a `404` for any other, each with any headers
@@ -301,7 +301,7 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
             Err(error) => Err(format!("read: {error}")),
         }
     };
-    let mut live = false;
+    let (mut live, mut bulk) = (false, false);
     let mut wire_deadline = false;
     let mut method = String::new();
     let mut cap = 0;
@@ -330,6 +330,7 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
             "redirects" => direct = value == "0",
             "public" => public = true,
             "stream" => live = true,
+            "bulk" => bulk = true,
             "deadline" => {
                 wire_deadline = true;
                 deadline = matches!(value.parse::<u64>(), Ok(1..=30000));
@@ -349,7 +350,11 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
             | "https://example.org/cut.bin"
             | "https://example.org/refused.bin"
     );
-    if download && !(live && get && direct && !wire_deadline && cap == 67108864 && body == 0) {
+    // A save has no bound of its own: it is written as it arrives.
+    if bulk != download {
+        return Err("only a save is bulk".into());
+    }
+    if download && !(live && get && direct && !wire_deadline && cap == u64::MAX && body == 0) {
         return Err("unexpected save request".into());
     }
     if live && !download && !(get && public && direct && deadline && cap == 4194304 && body == 0) {

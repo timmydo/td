@@ -106,12 +106,14 @@ pub trait State: core::fmt::Debug {
 }
 
 /// A file chosen for a file input: its name (no path), the type its
-/// chooser gave it and its bytes.
+/// chooser gave it and its length. Its bytes stay where it was chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChosenFile<'a> {
     pub name: &'a str,
     pub media: &'a str,
-    pub bytes: &'a [u8],
+    pub len: u64,
+    /// Its input and its place there, by which its holder finds its bytes.
+    pub at: (NodeId, usize),
 }
 
 /// The most files of one file input read, shown or sent.
@@ -2473,17 +2475,12 @@ mod tests {
         let mut list = Vec::new();
         let form = node_by_id(tree, form);
         let submitter = submitter.map(|id| node_by_id(tree, id));
-        // A file as `file:` its name, type and bytes; no file as empty.
+        // A file as `file:` its name, type and length; no file as empty.
         let entries = form_entries(tree, form, submitter, state, &mut |name, value| {
             let value = match value {
                 Value::Text(text) => text.collect(),
                 Value::File(None) => String::new(),
-                Value::File(Some(f)) => format!(
-                    "file:{} {} {}",
-                    f.name,
-                    f.media,
-                    String::from_utf8_lossy(f.bytes)
-                ),
+                Value::File(Some(f)) => format!("file:{} {} {}", f.name, f.media, f.len),
             };
             list.push((name.collect(), value));
             Ok::<(), ()>(())
@@ -2642,7 +2639,8 @@ mod tests {
             (node == self.node && index < self.count).then(|| ChosenFile {
                 name: NAMES.get(index).copied().unwrap_or("more"),
                 media: "text/plain",
-                bytes: b"x\ny",
+                len: 3,
+                at: (node, index),
             })
         }
     }
@@ -2664,8 +2662,8 @@ mod tests {
         assert_eq!(
             pairs,
             [
-                ("up", "file:a.txt text/plain x\ny"),
-                ("up", "file:b\nc.png text/plain x\ny"),
+                ("up", "file:a.txt text/plain 3"),
+                ("up", "file:b\nc.png text/plain 3"),
                 ("other", ""),
             ]
         );

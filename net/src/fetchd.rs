@@ -25,7 +25,9 @@
 // the body follows as `chunk N` frames, a line and then N bytes, N at most
 // `MAX_CHUNK`, closed by an `end` line or an `error` line. Its deadlines are
 // an idle one on every read and write against the origin and a total over
-// the exchange, in place of the whole-exchange five minutes.
+// the exchange, in place of the whole-exchange five minutes. A `bulk` line
+// beside it lifts the total and the body bounds for a file of any size, whose
+// request body is passed on and never held.
 //
 // The browser's separate td-websocket 1 request is enabled only by
 // --websockets (websocket.rs). It uses fresh TLS and public addresses.
@@ -82,15 +84,17 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::transport;
+use td_alloc::{Budget, BudgetShared};
 
 pub(crate) use td_fetch_protocol::protocol::PROTOCOL;
 use td_fetch_protocol::protocol::{
-    Method, MAX_DEADLINE, MAX_HEADERS, MAX_LINE, MAX_REDIRECTS, MAX_REQUEST_BODY,
-    MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE,
+    bulk_scope, Method, MAX_DEADLINE, MAX_HEADERS, MAX_LINE, MAX_REDIRECTS, MAX_REQUEST_BODY,
+    MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE, OVER_LIMIT,
 };
 use td_fetch_protocol::reply::MAX_CHUNK;
 
@@ -137,12 +141,20 @@ const STREAM_TOTAL: Duration = Duration::from_secs(30 * 60);
 /// slow to read holds the origin back rather than growing the service.
 const STREAM_QUEUE: usize = 4;
 /// Streamed requests served at once, each two threads here, one relaying
-/// to the client and one handing the request over and reading the reply,
+/// to the client and one handing the request over and reading the reply
+/// (two while a bulk body is on its way),
 /// and an origin process of its own (`td-fetchd origin`); a further one is
 /// refused by name. A stream gives its worker back once it holds one of
 /// these, which is what leaves the workers to counted requests; twice the
-/// workers is room for a few agents' streams at once.
+/// workers is room for a few agents' streams at once. A unit that names
+/// more workers has as many of these: td-web's four pages, four scripts
+/// and four saved files, which can each last hours.
 const STREAM_ORIGINS: usize = 2 * WORKERS;
+/// What the relay's flag shared with its hearing thread is charged to.
+const FLAG: usize = 4096;
+/// A `bulk` exchange's total: none. Its idle bound and its client's
+/// hanging up end it.
+const BULK_TOTAL: Duration = Duration::from_secs(u32::MAX as u64);
 /// The most an origin process may hold, resident and swapped, before it
 /// ends itself: the request body's cap and room for the binary, TLS and
 /// the frames.
@@ -430,12 +442,17 @@ struct Request {
     redirects: Option<u32>,
     /// The reply's body framed as it arrives rather than counted first.
     stream: bool,
+    /// Bounded by its pieces and not by a total, in both directions.
+    bulk: bool,
     /// Public destinations only: the egress relay's address predicate
     /// applied as well, for a URL a model chose.
     public: bool,
     /// Shortens the counted budget or a public GET stream's relay total.
     deadline: Option<Duration>,
     body: Vec<u8>,
+    /// The body's bytes still on the connection: a bulk request's, which
+    /// are passed on as they come.
+    rest: u64,
 }
 
 impl Request {
@@ -496,7 +513,7 @@ fn serve(
         watch_parent(socket, parent)?;
     }
     let active = Arc::new((Mutex::new(0usize), Condvar::new()));
-    let origins = Origins::new(STREAM_ORIGINS);
+    let origins = Origins::new(STREAM_ORIGINS.max(workers));
     let unix_sockets = Arc::new(unix_sockets);
     loop {
         let (stream, _) = match listener.accept() {
@@ -735,7 +752,7 @@ fn handle(
     let outcome = match lead.and_then(|line| http_request(line, &mut reader)) {
         Ok(request) if request.stream => {
             let mut writer = Bounded::new(writer, limits.client);
-            match serve_stream(request, policy, limits, origins, slot, &mut writer) {
+            match serve_stream(request, reader, policy, limits, origins, slot, &mut writer) {
                 // Closing the connection is how a client interrupts a
                 // stream; that is not the service's error.
                 Err(e)
@@ -801,9 +818,10 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
     let mut method = None;
     let mut url = None;
     let mut headers = Vec::new();
-    let mut limit = MAX_RESPONSE_BODY;
+    let mut limit = None;
     let mut redirects = None;
     let mut stream = false;
+    let mut bulk = false;
     let mut public = false;
     let mut deadline = None;
     let mut tls_ca_len = None;
@@ -840,12 +858,12 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
                 headers.push(parse_header(value)?);
             }
             "limit" => {
-                limit = value
+                let asked = value
                     .parse::<u64>()
                     .ok()
                     .filter(|n| *n > 0)
-                    .ok_or_else(|| Fault::Malformed(format!("limit {value:?}")))?
-                    .min(MAX_RESPONSE_BODY);
+                    .ok_or_else(|| Fault::Malformed(format!("limit {value:?}")))?;
+                limit = Some(asked);
             }
             "unix-socket" => {
                 unix_socket = Some(
@@ -883,6 +901,12 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
                 }
                 stream = true;
             }
+            "bulk" => {
+                if line != "bulk" {
+                    return Err(Fault::Malformed("bulk takes no value".into()));
+                }
+                bulk = true;
+            }
             "public" => {
                 if line != "public" {
                     return Err(Fault::Malformed("public takes no value".into()));
@@ -903,7 +927,18 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
     }
     let method = method.ok_or_else(|| Fault::Malformed("no method".into()))?;
     let url = url.ok_or_else(|| Fault::Malformed("no url".into()))?;
-    if body_len > MAX_REQUEST_BODY {
+    if bulk && !bulk_scope(method, stream, redirects, deadline.is_some()) {
+        return Err(Fault::Malformed(
+            "bulk requires a streamed GET or POST with redirects 0 and no deadline".into(),
+        ));
+    }
+    // What the service holds whole is clamped; what passes through is the
+    // client's to bound.
+    let limit = match limit {
+        Some(asked) if bulk => asked,
+        asked => asked.unwrap_or(MAX_RESPONSE_BODY).min(MAX_RESPONSE_BODY),
+    };
+    if body_len > MAX_REQUEST_BODY && !bulk {
         return Err(Fault::Refused(format!(
             "request body over {MAX_REQUEST_BODY} bytes"
         )));
@@ -968,7 +1003,8 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
     } else {
         None
     };
-    let mut body = vec![0u8; body_len as usize];
+    let (held, rest) = if bulk { (0, body_len) } else { (body_len, 0) };
+    let mut body = vec![0u8; held as usize];
     reader
         .read_exact(&mut body)
         .map_err(|e| Fault::Malformed(format!("body short: {e}")))?;
@@ -981,9 +1017,11 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
         limit,
         redirects,
         stream,
+        bulk,
         public,
         deadline,
         body,
+        rest,
     })
 }
 
@@ -1134,7 +1172,8 @@ fn perform_with_pool(
         build_agent(&request, policy, timing, unix_sockets, Some(&pool.h2))
     })?;
     let head_only = request.method == Method::Head;
-    let ((status, mut headers), response) = send_origin(request, lease.agent(), timing)?;
+    let ((status, mut headers), response) =
+        send_origin(request, lease.agent(), timing, &mut io::empty())?;
     let coding = if head_only {
         Coding::Identity
     } else {
@@ -1153,9 +1192,14 @@ fn perform_with_pool(
         .into_body()
         .take(wire_limit.saturating_add(1))
         .read_to_end(&mut body)
-        .map_err(|e| Fault::Transport(format!("read body: {e}")))?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                Fault::Transport("timed out: reading the body".into())
+            }
+            _ => Fault::Transport(format!("read body: {e}")),
+        })?;
     if body.len() as u64 > wire_limit {
-        return Err(Fault::Refused(format!("response over {wire_limit} bytes")));
+        return Err(Fault::Refused(format!("{OVER_LIMIT}{wire_limit} bytes")));
     }
     if coding != Coding::Identity {
         let decoded_limit = usize::try_from(limit)
@@ -1252,10 +1296,15 @@ type Response = transport::Response;
 
 /// Send the request and read the origin's head, under the address policy
 /// and the head bounds; the body is left for the caller to read.
-fn open(request: Request, policy: Policy, timing: Timing) -> Result<(OriginHead, Response), Fault> {
+fn open(
+    request: Request,
+    policy: Policy,
+    timing: Timing,
+    rest: &mut dyn Read,
+) -> Result<(OriginHead, Response), Fault> {
     check_scheme(&request.url)?;
     let agent = build_agent(&request, policy, timing, &[], None)?;
-    send_origin(request, &agent, timing)
+    send_origin(request, &agent, timing, rest)
 }
 fn admit_unix(request: &Request, grants: &[td_fs::SocketPath]) -> Result<(), Fault> {
     if let Some(path) = request.unix_socket {
@@ -1374,6 +1423,7 @@ fn send_origin(
     request: Request,
     owner: &fetch_pool::Agent,
     timing: Timing,
+    from: &mut dyn Read,
 ) -> Result<(OriginHead, Response), Fault> {
     let Request {
         unix_socket: _,
@@ -1384,13 +1434,16 @@ fn send_origin(
         limit: _,
         redirects: asked,
         stream,
+        bulk,
         public: _,
         deadline: _,
         body: request_body,
+        rest,
     } = request;
     let target = td_url::Url::parse_within(&url, MAX_LINE)
         .map_err(|why| origin_fault(&url, transport::Error::Url(why)))?;
     let fields = fields(&headers, stream);
+    let mut from = from.take(rest);
     let response = owner.client.send_following(
         transport::Request {
             method: method.as_str(),
@@ -1401,6 +1454,7 @@ fn send_origin(
                     return Err(Fault::Refused("transcription requires streaming".into()))
                 }
                 Method::Get | Method::Head => None,
+                Method::Post if bulk => Some(transport::Payload::Reader(&mut from, Some(rest))),
                 Method::Post | Method::Put | Method::Patch | Method::Delete | Method::Options => {
                     Some(transport::Payload::Bytes(&request_body))
                 }
@@ -1589,6 +1643,7 @@ impl OriginProcess {
 /// the stream holds its own.
 fn serve_stream(
     request: Request,
+    mut client: BufReader<Bounded>,
     policy: Policy,
     limits: Limits,
     origins: &Arc<Origins>,
@@ -1606,7 +1661,18 @@ fn serve_stream(
     };
     drop(slot);
     let limits = Limits {
-        total: request.budget(limits.total),
+        total: if request.bulk {
+            BULK_TOTAL
+        } else {
+            request.budget(limits.total)
+        },
+        // The last byte of an upload is followed by the origin's work on
+        // it, as a counted POST's is.
+        idle: if request.bulk && request.method == Method::Post {
+            limits.idle.max(limits.origin)
+        } else {
+            limits.idle
+        },
         ..limits
     };
     let ends = Instant::now()
@@ -1629,13 +1695,43 @@ fn serve_stream(
     };
     let (head_tx, head_rx) = std::sync::mpsc::sync_channel::<StreamHead>(1);
     let (body_tx, body_rx) = std::sync::mpsc::sync_channel::<StreamBody>(STREAM_QUEUE);
-    // The request is handed over on this thread too, so a process that will
-    // not take it is the total's to end like any other. The thread ends
-    // when the process's stdout does, which killing it ends.
-    let spawned = std::thread::Builder::new().spawn(move || {
-        hand_over(input, request);
-        hear_origin(&mut BufReader::new(output), &head_tx, &body_tx);
+    let passing = request.rest > 0;
+    let flag = Budget::new(FLAG).and_then(|budget| {
+        let sending = BudgetShared::new(&budget, AtomicBool::new(passing))?;
+        Ok((sending.try_clone()?, sending))
     });
+    let Ok((sending, sent)) = flag else {
+        return write_fault(
+            writer,
+            &Fault::Transport("cannot start the exchange: no memory".into()),
+        );
+    };
+    // A process may answer before it has the whole request, so while a body
+    // is on its way the reply is heard on a thread of its own. A request
+    // held whole is handed over on the hearing thread, and not here, so a
+    // process that will not take it is the total's to end like any other.
+    // Each thread ends when the process does and the client's socket shuts.
+    let hand = move || {
+        let whole = hand_over(input, request, |buffer| {
+            client.get_mut().renew(limits.client);
+            client.read(buffer)
+        });
+        // From here a byte from the client is out of turn. What is left of
+        // a body the process did not take is not.
+        if whole {
+            sent.store(false, Ordering::Release);
+        }
+    };
+    let listen = move || hear_origin(&mut BufReader::new(output), &head_tx, &body_tx);
+    let threads = std::thread::Builder::new;
+    let spawned = if passing {
+        threads().spawn(hand).and_then(|_| threads().spawn(listen))
+    } else {
+        threads().spawn(move || {
+            hand();
+            listen();
+        })
+    };
     if let Err(e) = spawned {
         return write_fault(
             writer,
@@ -1645,6 +1741,7 @@ fn serve_stream(
     let mut watch = Watch {
         client: writer.stream.try_clone().ok(),
         looked: Instant::now(),
+        sending,
     };
     let written = relay(
         &head_rx,
@@ -1683,8 +1780,15 @@ fn spawn_origin(policy: Policy, limits: Limits) -> io::Result<Child> {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
 }
 
-/// The request, written for the origin process to read as a client's.
-fn hand_over(mut input: impl Write, request: Request) {
+/// The request, written for the origin process to read as a client's, and
+/// what is left of its body passed on from `more` a step at a time. One
+/// that ends short closes the process's input short, which ends its
+/// exchange. Whether the process has all of it.
+fn hand_over(
+    mut input: impl Write,
+    request: Request,
+    mut more: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> bool {
     // Whole, so that a field added to a request is handed over or said
     // not to be.
     let Request {
@@ -1696,9 +1800,11 @@ fn hand_over(mut input: impl Write, request: Request) {
         limit,
         redirects,
         stream: _,
+        bulk,
         public,
         deadline: _,
         body,
+        rest,
     } = request;
     let mut head = format!("{PROTOCOL}\nmethod {}\nurl {url}\n", method.as_str());
     for (name, value) in &headers {
@@ -1714,13 +1820,37 @@ fn hand_over(mut input: impl Write, request: Request) {
     if public {
         head.push_str("public\n");
     }
-    head.push_str(&format!("stream\nbody {}\n\n", body.len()));
+    let bulk = if bulk { "bulk\n" } else { "" };
+    let length = rest.saturating_add(body.len() as u64);
+    head.push_str(&format!("stream\n{bulk}body {length}\n\n"));
     // A process that died before taking it says so by its stdout ending,
     // which the relay hears.
-    let _ = input
+    let handed = input
         .write_all(head.as_bytes())
         .and_then(|()| input.write_all(&body))
         .and_then(|()| input.flush());
+    if handed.is_err() || rest == 0 {
+        return handed.is_ok();
+    }
+    let mut left = rest;
+    let mut buffer = [0u8; 16 * 1024];
+    while left > 0 {
+        let most = usize::try_from(left)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
+        let read = match more(buffer.get_mut(..most).unwrap_or_default()) {
+            Ok(0) => return false,
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let step = buffer.get(..read).unwrap_or_default();
+        if input.write_all(step).is_err() {
+            return false;
+        }
+        left = left.saturating_sub(read as u64);
+    }
+    input.flush().is_ok()
 }
 
 /// Why hearing the origin process stopped short of its last line: its
@@ -1843,6 +1973,9 @@ fn read_origin_frame(output: &mut impl BufRead) -> Result<Option<Vec<u8>>, Unhea
 struct Watch {
     client: Option<UnixStream>,
     looked: Instant,
+    /// The client's body is not passed on whole, so what it says is in
+    /// turn, and its going shows by writing alone.
+    sending: BudgetShared<AtomicBool>,
 }
 
 impl Watch {
@@ -1852,8 +1985,21 @@ impl Watch {
             return false;
         }
         self.looked = Instant::now();
-        self.client.as_ref().is_none_or(hung_up)
+        let sending = self.sending.load(Ordering::Acquire);
+        let gone = if sending { left } else { hung_up };
+        self.client.as_ref().is_none_or(gone)
     }
+}
+
+/// Whether a client whose body waits unread has closed its end, or the
+/// half it reads the reply from: a write of nothing says so, and says
+/// nothing to one that is there.
+fn left(client: &UnixStream) -> bool {
+    let mut client = client;
+    matches!(
+        client.write(&[]).map_err(|error| error.kind()),
+        Err(io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+    )
 }
 
 /// A client says nothing after its request, so anything read now is its
@@ -2080,7 +2226,7 @@ fn origin(policy: Policy, parent: u32, idle: Duration, memory: u64) -> i32 {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let written = match read_request(&mut input) {
-        Ok(request) => stream_from_origin(request, policy, idle, &mut output),
+        Ok(request) => stream_from_origin(request, policy, idle, &mut input, &mut output),
         Err(Fault::Closed) => return 1,
         Err(fault) => write_fault(&mut output, &fault),
     };
@@ -2093,13 +2239,14 @@ fn stream_from_origin(
     request: Request,
     policy: Policy,
     idle: Duration,
+    input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> io::Result<()> {
     if request.method == Method::Transcribe {
         return transcription::serve(request, policy, idle, output);
     }
     let limit = request.limit;
-    let ((status, headers), response) = match open(request, policy, Timing::Idle(idle)) {
+    let ((status, headers), response) = match open(request, policy, Timing::Idle(idle), input) {
         Ok(opened) => opened,
         Err(fault) => return write_fault(output, &fault),
     };
@@ -2142,7 +2289,7 @@ fn stream_from_origin(
         };
         total = total.saturating_add(read as u64);
         if total > limit {
-            break bounded_line(&Fault::Refused(format!("response over {limit} bytes")).line());
+            break bounded_line(&Fault::Refused(format!("{OVER_LIMIT}{limit} bytes")).line());
         }
         let Some(chunk) = buffer.get(..read) else {
             break bounded_line(&Fault::Transport("read body: past its buffer".into()).line());
@@ -2317,6 +2464,7 @@ mod tests {
         let mut watch = Watch {
             client: None,
             looked: ends,
+            sending: BudgetShared::new(&Budget::new(FLAG).unwrap(), AtomicBool::default()).unwrap(),
         };
         assert!(!send_frame(
             &mut writer,
@@ -2679,12 +2827,13 @@ mod tests {
             redirects: Some(MAX_REDIRECTS),
             public: false,
             stream: false,
+            bulk: false,
             deadline: Some(Duration::MAX),
         };
         let url = "https://h/";
         let value = "x".repeat(MAX_LINE - "header x: \n".len());
         let headers = [("x", value.as_str()); MAX_HEADERS];
-        scope.validate("GET", url, &[]).unwrap();
+        scope.validate("GET", url, 0).unwrap();
         check_head(url, &headers).unwrap();
         let mut wire = String::new();
         scope
@@ -3731,7 +3880,14 @@ mod tests {
             ))
             .unwrap();
             let mut output = Vec::new();
-            stream_from_origin(request, LENIENT, Duration::from_secs(5), &mut output).unwrap();
+            stream_from_origin(
+                request,
+                LENIENT,
+                Duration::from_secs(5),
+                &mut io::empty(),
+                &mut output,
+            )
+            .unwrap();
             assert_eq!(server.join().unwrap().len(), 1);
             let output = String::from_utf8(output).unwrap();
             assert!(output.contains(&format!("status {status}\n")), "{output}");
@@ -3756,7 +3912,14 @@ mod tests {
         ))
         .unwrap();
         let mut output = Vec::new();
-        stream_from_origin(request, LENIENT, Duration::from_secs(5), &mut output).unwrap();
+        stream_from_origin(
+            request,
+            LENIENT,
+            Duration::from_secs(5),
+            &mut io::empty(),
+            &mut output,
+        )
+        .unwrap();
         let seen = server.join().unwrap();
         assert!(String::from_utf8_lossy(&seen[0])
             .to_ascii_lowercase()
@@ -4285,7 +4448,7 @@ mod tests {
             b"{}",
         );
         let mut handed = Vec::new();
-        hand_over(&mut handed, parse(&bytes).unwrap());
+        hand_over(&mut handed, parse(&bytes).unwrap(), |_| Ok(0));
         let read = parse(&handed).unwrap();
         let first = parse(&bytes).unwrap();
         assert_eq!(
@@ -4316,6 +4479,7 @@ mod tests {
                 b"",
             ))
             .unwrap(),
+            |_| Ok(0),
         );
         assert_eq!(parse(&handed).unwrap().redirects, Some(0));
         assert!(!parse(&handed).unwrap().public);
@@ -4328,6 +4492,7 @@ mod tests {
                 b"",
             ))
             .unwrap(),
+            |_| Ok(0),
         );
         assert!(parse(&handed).unwrap().public);
         // A header written without the space, at the line bound, stays
@@ -4338,9 +4503,27 @@ mod tests {
         );
         let first = parse(&request_bytes(&long, b"")).unwrap();
         let mut handed = Vec::new();
-        hand_over(&mut handed, parse(&request_bytes(&long, b"")).unwrap());
+        hand_over(
+            &mut handed,
+            parse(&request_bytes(&long, b"")).unwrap(),
+            |_| Ok(0),
+        );
         assert_eq!(parse(&handed).unwrap().headers, first.headers);
         assert_eq!(first.headers.get(1), Some(&("y".into(), "z".into())));
+        // A bulk body stays on the connection: what is handed over names
+        // its length and carries what the client sends of it.
+        let head = "method POST\nurl http://h/\nlimit 18446744073709551615\nredirects 0\nstream\nbulk\nbody 5\n";
+        let bulk = parse(&request_bytes(head, b"abcde")).unwrap();
+        assert_eq!((bulk.rest, bulk.body.len(), bulk.limit), (5, 0, u64::MAX));
+        for (sent, whole) in [(&b"abcde"[..], true), (b"abc", false)] {
+            let mut sent = sent;
+            let mut handed = Vec::new();
+            let bulk = parse(&request_bytes(head, b"")).unwrap();
+            hand_over(&mut handed, bulk, |buffer| sent.read(buffer));
+            let again = parse(&handed).unwrap();
+            assert!(again.bulk && again.rest == 5);
+            assert!(handed.ends_with(if whole { b"abcde" } else { b"\nabc" }));
+        }
     }
 
     /// What the relay passes on of its origin process's output, and what it

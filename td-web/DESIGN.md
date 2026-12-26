@@ -152,9 +152,9 @@ devices=dri
 org.td.web.*=own
 
 [Resources]
-memory-high=1484783616
-memory-max=1619001344
-pids-max=48
+memory-high=1488977920
+memory-max=1623195648
+pids-max=52
 cpu-max=100000 100000
 ```
 
@@ -219,7 +219,7 @@ budgets are counted for, beside its window's shared-memory buffers, 9,
 all, §10's window term. A larger output's three buffers, 177 MB at
 5120x2880 and 398 MB at 7680x4320, come out of what the pages leave.
 Mixed rendering adds at most 32 MiB of CPU scratch.
-`memory-high` is 1,416 MiB and `memory-max` 1,544 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
+`memory-high` is 1,420 MiB and `memory-max` 1,548 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
 fetch client, §10's "Measuring and checking"), the costliest page td-layout
@@ -359,15 +359,15 @@ refuses one that would abort on panic, by a profile's `panic` or a
 recipe's `-C panic`), and a render thread found gone is started again.
 `memory-high` throttles before `memory-max` ends the jail. The tasks
 hold the window's thread, td-ui's, the render thread, `MAX_WORKERS`
-fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
-"Subresources"), 15, and the link intake's thread with its passing
-connect thread (§7), 17, and while files are chosen the one chooser
-thread, which connects itself ("Form controls"), 18. When scripting is enabled
+fetches, `MAX_SAVES` saves and `MAX_SUBRESOURCES` subresource fetches
+(§10, "Subresources"), 19, and the link intake's thread with its passing
+connect thread (§7), 21, and while files are chosen the one chooser
+thread, which connects itself ("Form controls"), 22. When scripting is enabled
 there may be four additional socket workers (§10, "Page scripts"),
-22. Allow two threads each for up to four site processes, 30. The
+26. Allow two threads each for up to four site processes, 34. The
 deadline-bound GET connector can have up to four td-fs helper
 threads, including those completing after a caller timeout, for
-34 in all, leaving 14 under 48. Leave this margin since
+38 in all, leaving 14 under 52. Leave this margin since
 td-svc does not restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
@@ -389,7 +389,8 @@ and `accept4` are off the list, and the jail never starts td-web with
 one. The link intake's bus connection (§7) is on it as it stands: an
 `AF_UNIX` `connect` with read and write timeouts, then reads and writes;
 it negotiates no descriptor passing and sends no signal. Saving (§5)
-reads the mount table and creates, writes and syncs an unnamed file
+reads the mount table and how much of the file system is free (`fstatfs`,
+through [td-fs](../unsafe/td-editor.md)) and creates, writes and syncs an unnamed file
 (`openat`, `read`, `write`, `statx`, `fsync`). Web also admits `linkat`
 with AT_FDCWD and AT_SYMLINK_FOLLOW for the final publication via
 [td-fs](../unsafe/td-editor.md). The profile (§6, "The
@@ -517,10 +518,19 @@ by who chose them:
   from so a rebound name carries none of it elsewhere
   (td-js/DESIGN.md, "Fetch", "Navigation and windows").
 
-**Bounds.** A navigation asks the service for up to 64 MiB. Before
-reading the counted body, td-web refuses anything over `MAX_DOCUMENT`
-(16 MiB), including pictures, unless a Content-Disposition header
-names an attachment. Save link streams up to 64 MiB (§5). A
+**Bounds.** A navigation asks the service for up to `MAX_HELD` (64 MiB):
+td-web holds the body whole, since a page's parts are made from it and
+what is not shown can then be saved without a second request. A body
+over `MAX_DOCUMENT` (16 MiB) is charged to the page root before it is
+read, and is not shown, whatever its type and with or without a
+`Content-Disposition`: the page names its size and says that `Ctrl+S`
+saves it (§5). One over `MAX_HELD`, one the open pages leave no room
+for, and one that has not arrived in the service's five minutes is not
+opened: the page in its place says which, and `Ctrl+S` there asks for it
+again and writes it as it arrives, whatever its size. The answer to a
+form's POST cannot be asked for again, so past `MAX_HELD` it is lost,
+and the page says that the form may have reached the site. A save has
+no such bound (§5). A
 picture is shown within td-ui's bounds (8192 pixels an axis, 16 Mi
 pixels): a larger JPEG, or a larger PNG that is not interlaced, is
 decoded at the largest of td-jpeg's scales that fits (td-picture/
@@ -665,11 +675,22 @@ and td-web's own pages cannot be saved with `Ctrl+S`.
 
 Download GETs request identity encoding through the fetch service's
 stream protocol, with no service redirects. The service refuses other
-content codings on that path. Each body is bounded at `MAX_DOWNLOAD`
-(64 MiB). One 30-minute client deadline covers all hops. Downloads and script GETs
+content codings on that path. Neither its size nor its time is bounded
+in all: the service is asked for a `bulk` answer (applications/updates.md),
+td-web holds one 64 KiB frame of it, and each hop's head and each frame
+has seven minutes to come (td-fetch-client's `BULK_WAIT`). What ends a
+save is the disk: `RESERVE` (1 GiB, or a twentieth of a file system
+smaller than 20 GiB) is left free, so that a site cannot fill the disk
+under the person's other programs. The room is looked at before the
+first byte, against the length the server named, and then again before
+what it left is written, 16 MiB (`LOOK`) on at the latest, so that a
+file of no known length stops at the reserve too; a refusal says how
+much the file needs and how much there is. Downloads and script GETs
 share the four connector slots (§3). A save runs
-on its own worker, counted in `MAX_WORKERS` (§8), one active save at
-a time. The worker writes each frame from a reusable 64 KiB buffer
+on its own worker, `MAX_SAVES` (4) at once, counted beside `MAX_WORKERS`
+(§8), so that no download, however long, keeps a page waiting; a fifth
+is refused, naming the list to cancel one in, and so is a file from an
+address that is being saved already. The worker writes each frame from a reusable 64 KiB buffer
 to the unnamed file. It requires the final end marker and checks
 the byte count against a numeric Content-Length when present.
 
@@ -680,10 +701,12 @@ to fit a line of the list of downloads, at least 16 and at most 60
 characters, its site kept (§8, "Addresses cut to fit"), to identify the
 save even after a navigation.
 
-**Downloads.** `Ctrl+J` and the browser menu show the active save and
+**Downloads.** `Ctrl+J` and the browser menu show the active saves and
 the eight most recent results, newest first, as space allows. The panel
 shows downloaded or written bytes, the expected total when known, and
-the file sync and publication phases. Cancel targets this save alone.
+the file sync and publication phases. Each save has its own Cancel row and
+a number from one to four, which it keeps while it runs, on both.
+The status row tells of the newest.
 
 The window stores at most 192 bytes of each result in memory. Clearing
 the list leaves the files alone. Changing privacy mode discards the list
@@ -696,8 +719,11 @@ across collisions. A refused reservation before file creation leaves the
 directory untouched. If the detailed completion message cannot grow after
 a write, the status row still reports the save and any directory sync failure.
 
-Cancel or `Escape` on the page (§8) can stop a save while it fetches,
-writes or syncs. A stopped save leaves the window at once. Its worker
+A Cancel row, or `Escape` on the page (§8) for the newest save, can stop
+a save while it fetches,
+writes or syncs. `Escape` leaves one that has come further than `LONG`
+(64 MiB) alone in each of these and names the list instead. A stopped
+save leaves the window at once. Its worker
 keeps its slot until it exits, checking for cancellation between chunks
 and during socket waits. The file has no name. After the final file
 sync an atomic transition allows either cancellation or publication
@@ -705,7 +731,10 @@ to succeed. Once publication starts it runs to completion. A save
 that has already answered reports its result first.
 
 Closing the window (`Ctrl+Q`, `Ctrl+W` on its last tab, the compositor's
-close) drops a save still fetching, including one streaming to disk.
+close) drops a save still fetching, including one streaming to disk; one
+further than `LONG` is said first, and asking again at once closes: the
+held key's repeats do not, and going on in the page or leaving the window
+takes the asking back. The compositor's close lets a passkey prompt go first.
 It waits for a held body's write, and for any final sync and publication
 already in progress, with no time bound. A network filesystem that
 stalls can hold the close.
@@ -741,7 +770,10 @@ unnamed file with `O_TMPFILE` and mode 0600 through the directory's
 `/proc/self/fd` path. It writes the body and syncs the file before
 publishing it through the open directory. A rename of Downloads
 leaves that destination pinned. The first free name wins among
-`NAME`, `NAME (2)` up to `NAME (100)` (`MAX_COPIES`), the counter before
+`NAME`, `NAME (2)` up to `NAME (100)` (`MAX_COPIES`), then `NAME` with
+the date and time (UTC) in place of the number, itself counted when
+taken, so a finished download is never thrown away for want of a name;
+the counter before
 the extension. An occupied name, including any symlink, stays untouched.
 
 Publication uses `td_fs::publish_unnamed` and the file's live
@@ -1117,7 +1149,7 @@ hop asked `public` if that one was; the person's `Enter` makes no
 cross-site POST same-site, nor lets one reach the local network.
 Each fetch's header is reserved at its most
 from a term of `HEADERS`, one for each of `FETCHES` at once (the
-window's `MAX_WORKERS` navigations and saves and `MAX_SUBRESOURCES`
+window's `MAX_WORKERS` navigations, `MAX_SAVES` saves and `MAX_SUBRESOURCES`
 subresources, each holding its slot while it fetches); a fetch past
 them sends none but still keeps what it is set. The window gives the jar
 and the header term independent reservation allowances. Each follows its
@@ -1618,7 +1650,7 @@ and `Escape` on the page stops waiting for it; laying the page out
 again at a new width, scale or face, or for `F9`, is the render
 thread's too (§10, "Relayout"). A stopped fetch runs on until the
 service answers or times out, so td-web keeps at most `MAX_WORKERS` (4)
-fetches out, stopped ones included, a save among them (§5), and asks
+fetches out, stopped ones included, saves beside them (§5), and asks
 the person to wait past that; a navigation overtaken by another is
 stopped. Before replacing a navigation, the window uses the page root's
 reservation allowance to copy the new worker's URL and fragment. Refusal
@@ -3232,8 +3264,10 @@ is installed rather than let go when a reply arrives, which would give
 the new one all of `PAGES` but leave a blank pane when `Escape` stops
 it. A page's charges are held in it and returned when it drops: charges
 follow ownership. The body a reply td-web does not show keeps for a
-save (§5, "Saving") is shared (`Held`). For attachments over 16 MiB,
-reserve the entire body under the root before allocation and keep
+save (§5, "Saving") is shared (`Held`). For a body over 16 MiB,
+reserve the entire body under the root before allocation (the answer to
+a form with files comes in frames of no named sum: its room, grown 4 MiB
+at a time there, is what is reserved) and keep
 that same charge through background waiting and rendering. Other
 held replies are charged to the page budget. A save or a
 td-pdf-view writer (§5, "Opening a PDF") holds a handle of it, and its
@@ -3293,7 +3327,7 @@ through td-alloc as well. Any refusal follows "Cuts" below.
 | sheets | their text, linked and imported sheets' kept for the page's life, compiled rules and scratch; referenced strings/tokens remain charged until their final owner drops | 40 MiB |
 | pictures | inline pictures' pixels, their fitted copies, the peak of the one decoding and their bookkeeping | 48 MiB |
 | fonts | the page's own fonts (below, "Web fonts"): each decoded font, at most `MAX_FONT_BYTES` (2 MiB), a WOFF's 32 KiB DEFLATE window while it decodes, the set of them (its list of their rules; each rule's descriptors stay charged to the sheets term, as computed styles' shared strings do), each measure's 16 KiB of coverage, the entries and URLs of those wanted | 8 MiB |
-| chosen files | the files the person chose for the page's file inputs, read whole, with their names (`files.rs`), held beside the page in its budget | 24 MiB, `MAX_FILES` |
+| chosen files | the names of the files the person chose for the page's file inputs and their open descriptors (`files.rs`), held beside the page in its budget | 32 a choice, `MAX_CHOSEN` |
 
 The ceilings of page, sheets, pictures and fonts sum to `PAGES`, so a
 page alone is refused only by its own terms and what the root holds
@@ -3305,11 +3339,9 @@ window's measure caches, a few MiB in all and about 20 once that
 scratch is grown, Web Storage on scripted pages (§6), the history's
 POST bodies, at most 1 MiB each for
 101 entries a tab (State), every tab's together held within the
-window's budget they are charged to, the page's chosen files, at most
-24 MiB (the table's row, outside the four terms), a multipart body's
-room while it is written and sent (1 MiB and the page's chosen files'
-bytes, so at most 25 MiB, kept by no history entry once it holds
-files), the tabs' table and each parked tab's history and name, and
+window's budget they are charged to, a form body's
+room while it is written (1 MiB; its files stay on disk), the tabs'
+table and each parked tab's history and name, and
 the pages parked tabs keep, with their chosen files, giving way to the
 tab shown (Window and keys, "Tabs"), which come out of `PAGES`; and,
 only while td-ui's seam reads the window on a host (Window and keys,
@@ -3480,9 +3512,11 @@ relayout does not fit beside it and lets the old layout go first.
   their key maps and shelves, and the coverage scratch they share
   (td-ui's bound; 7.1 MiB measured drawing every glyph of
   the three families at the least and greatest sizes);
-- the navigations' bodies outside the root, 67 MB (`MAX_WORKERS` of `MAX_DOCUMENT`, a
-  save's among them, §5), a page's decoded text standing in its body's
+- the navigations' bodies outside the root, 67 MB (`MAX_WORKERS` of `MAX_DOCUMENT`),
+  a page's decoded text standing in its body's
   place (§3);
+- the saves, 2.5 MiB (`MAX_SAVES` of a 512 KiB stack, a frame, a write
+  buffer and a head, §5);
 - the subresources' bodies, 32 MiB (`MAX_SUBRESOURCES` of
   `MAX_SUBRESOURCE`, below, "Subresources"), a sheet's at most 1 MiB
   and a picture's 4 MiB (`MAX_PICTURE_BODY`), each held by its fetch
@@ -3495,7 +3529,7 @@ relayout does not fit beside it and lets the old layout go first.
   capped at `SCRIPT_SLOTS` including
   late helpers. Allow four 256 KiB stacks and 64 KiB per helper
   for transport setup, 1,280 KiB in all;
-- the cookie jars, 4.4 MB: each its 2 MiB `TERM` and its headers' 96 KiB
+- the cookie jars, 4.5 MB: each its 2 MiB `TERM` and its headers' 128 KiB
   `HEADERS` (§6, "Cookies"), two while the window is private, its own
   kept aside beside the private one (§6, "Private windows"); every
   private jar of the window is made from one pair of those terms, so a
@@ -3519,8 +3553,8 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 2.62 + 4.4 + 16.9 + 6.8 + 67.1 + 335.5 ≈ 692.5 MB,
-over 20 MB below 680 MiB. The jail also allows four site processes
+13.5 + 67.1 + 2.6 + 33.6 + 2.62 + 4.5 + 16.9 + 6.8 + 67.1 + 335.5 ≈ 695.3 MB,
+over 20 MB below 684 MiB. The jail also allows four site processes
 of 160 MiB each, 64 MiB for transport and 32 MiB for mixed text scratch.
 Each of the three GPU slots holds one code page and input and output
 allocations of at most 32 MiB each. The GTT limits describe the driver's
@@ -3538,7 +3572,7 @@ before script heaps and binding transfers approach their limits.
 These are planning terms under the aggregate jail limit. A child's
 512 MiB address-space limit also counts virtual mappings and does
 not guarantee a 160 MiB resident bound. The jail throttles at
-1,416 MiB and ends the workload at 1,544 MiB. A test,
+1,420 MiB and ends the workload at 1,548 MiB. A test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, with the term ceilings summing to `PAGES` and the root's
 limit at `PAGES` and its control blocks, its terms taken from the
@@ -5902,17 +5936,21 @@ portal answers with one `td.portal.Chosen.File` signal a file, each
 carrying that file's read-only descriptor, which td-web takes through
 td-ui's safe receipt, each receive within its frame so a descriptor is
 the frame's that carried it, then the Request's `Response`. Each file is
-read once, whole, into the page's budget (`files.rs`): at most 16 MiB a
-file and 24 MiB the page's files together, so a form's, at most 32
-files a choice; its name its last path element, control characters
+kept as that descriptor (`files.rs`) and read when a form sends it, a
+step at a time, so neither a file nor a form has a size bound here. A
+choice holds at most 32 files, td-portal's `MAX_SELECTIONS`, half of the
+descriptors the session bus queues for one connection
+(applications/bus.md); td-web keeps at most 512 open in all its tabs
+(`MAX_OPEN`), half of what the process may open, and says so past them.
+A file's name is its last path element, control characters
 dropped, at most 255 bytes, and its type known by its extension (a
 short table of common ones), else `application/octet-stream`. A file
-out of order, from another sender, past its bound, a count unlike the
+out of order, from another sender, not a regular one, a count unlike the
 files taken, a refusal or a failure leaves the input as it was and
 says why; a cancel leaves it as it was. Chosen, the files replace what
 the input held; they are held with the page's other changes, dropped
 with the page, its form's reset or a relayout's step down to another
-tree, their names and bytes zeroed as they drop, and never logged. A page let go
+tree, their names zeroed as they drop, and never logged. A page let go
 while its choice is out tells the chooser, which closes the Request
 and its dialog, and `Escape` on the page lets a choice out go so, a
 portal that never answers holding nothing. A choice let go whose
@@ -6085,9 +6123,10 @@ HTTP token characters and nothing more, else
 part of an empty file name typed `application/octet-stream` and no
 bytes, the parts delimited by a
 boundary of
-`td-web-form-` and 16 hex digits of a hash (FNV-1a) of the entries and
-a salt, the next salt tried while the body holds the boundary
-anywhere but its delimiters, eight in all, then the form refused; or
+`td-web-form-` and 16 hex digits of a hash (FNV-1a) of a random number and
+a salt, the next salt tried while the fields hold the boundary
+anywhere but its delimiters, eight in all, then the form refused; a
+file's bytes are not searched, since no page can foretell the number; or
 `text/plain` (HTML's "submit as entity body" names no charset), a
 line `name=value` an entry, nothing escaped. A file sends its name,
 its line breaks CR LF, and a file input of no file an empty value, in
@@ -6095,12 +6134,17 @@ a GET, an urlencoded and a plain body, as HTML's name-value pairs make
 it. The
 body goes with its encoding's type as the fetch service's
 `content-type` header (no `content-length`, which the
-service sets), at most `MAX_FORM_BODY` (1 MiB) and, multipart, the
-bytes of the page's chosen files beside it (so at most 25 MiB, under
-the service's 32 MiB), written into room of
+service sets). Its fields make at most `MAX_FORM_BODY` (1 MiB): they are
+held in memory and in the history, and the refusal says so. They are
+written into room of
 it made once, which is zeroed once the body is copied out at its
-length; a body holding files' bytes is sent from that room, never
-copied. Its first hop is asked as
+length. A multipart body's files go out between them, read from their
+descriptors 64 KiB at a time as a `bulk` request (applications/updates.md),
+each step with seven minutes to pass, while the status row says how much
+of how much is sent and `Escape` stops it. A file whose length or
+modification time is no longer that of the choice is not sent whole: the
+request is broken off, so the site gets no complete form, and the page
+says to choose it again. Its first hop is asked as
 a link the page followed is and its cookies so (§6), its redirects as
 "Network" says. Its answer's history entry keeps the body and its type, in
 the window's
@@ -6444,9 +6488,8 @@ order; each is its own design amendment when it starts:
   home, and only the files the person picks there reach td-web, each
   as a read-only descriptor the portal passes over the bus, for that
   form's submission; a confinement change applications/portals.md
-  states ("Caller authentication"). td-web reads each into the page's
-  budget, at most 16 MiB a file and 24 MiB a form, zeroed, dropped
-  with the page; a POST body holding a file's bytes is not kept in
+  states ("Caller authentication"). td-web reads each as the form is
+  sent and holds none of it; a POST body holding a file's bytes is not kept in
   history, a reload of its answer saying its files must be chosen
   again. Built: the file input, the portal's chooser serving td-web
   with descriptors, td-web's client and its files, and a form's

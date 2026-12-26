@@ -35,8 +35,17 @@ pub const GRANT: &str = "td-ctl grant application web rw Downloads";
 /// The longest name kept, in bytes, before a copy's ` (N)`: well inside
 /// Linux's 255.
 pub const MAX_NAME: usize = 200;
-/// The most names tried: `NAME`, then `NAME (2)` to `NAME (100)`.
+/// The last short number: `NAME`, then `NAME (2)` to `NAME (100)`. After
+/// these a copy is named by the time instead, so finding a free name stays
+/// short however many are kept, and a finished download always gets one.
 pub const MAX_COPIES: u32 = 100;
+/// The least a save leaves free: this, or a twentieth of a smaller file
+/// system. The disk is the whole system's, and a full one stops the
+/// programs that write beside td-web, its own profile among them.
+const RESERVE: u64 = 1 << 30;
+/// The bytes written between two looks at the free space, far below
+/// `RESERVE`, so that several saves at once cannot pass it unseen.
+const LOOK: u64 = 16 << 20;
 /// The longest extension kept apart from the name when it is cut or
 /// numbered, its dot included.
 const MAX_EXTENSION: usize = 16;
@@ -72,10 +81,16 @@ pub enum Refusal {
     /// A name that is no one file's (`.`, `..`, empty or holding `/`),
     /// which `safe` never makes: refused again before it is created.
     Name,
-    /// `NAME` and every numbered copy up to `MAX_COPIES` exist.
+    /// Every name tried exists.
     Taken,
     /// The file could not be created.
     Create(io::Error),
+    /// No room: what the rest of the file takes, when the server said, and
+    /// what is free beside `RESERVE`.
+    Full {
+        needs: Option<u64>,
+        free: u64,
+    },
     /// Closing the unnamed file discards the partial write.
     Write(io::Error),
     Stream(td_fetch_client::PullError),
@@ -109,6 +124,10 @@ impl Refusal {
             Self::Mounts(_) => "not saved: could not read td-web's mounts",
             Self::Directory(_) => "not saved: could not open Downloads",
             Self::Create(_) => "not saved: could not create the file",
+            Self::Full { .. } => "not saved: the disk is full; make room and save it again",
+            Self::Write(why) if out_of_room(why) => {
+                "not saved: the disk is full; make room and save it again"
+            }
             Self::Write(_) => "not saved: the write failed",
             Self::Stream(_) => "not saved: incomplete download",
         }
@@ -146,6 +165,18 @@ impl fmt::Display for Refusal {
                 detail,
             ))) if detail.is_empty() => f.write_str(self.fallback()),
             Self::Stream(why) => write!(f, "not saved: {why}"),
+            Self::Full {
+                needs: Some(needs),
+                free,
+            } => write!(
+                f,
+                "not saved: the file needs {} and the disk has {} free for it; make room and save \
+                 it again",
+                Size(*needs),
+                Size(*free)
+            ),
+            Self::Full { needs: None, .. } => f.write_str(self.fallback()),
+            Self::Write(why) if out_of_room(why) => f.write_str(self.fallback()),
             Self::Write(why) => write!(f, "not saved: {why}"),
         }
     }
@@ -523,16 +554,34 @@ fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-/// The `copy`th name tried for `name`: itself first, then `STEM (N)EXT`.
+/// The `copy`th name tried for `name`: itself first, then `STEM (N)EXT`,
+/// and past `MAX_COPIES` `STEM (DATE TIME)EXT`, `now` in UTC, then the same
+/// with a number.
 fn numbered(
     admission: &impl Reservations,
     candidate: &mut String,
     name: &str,
     copy: u32,
+    now: i64,
 ) -> Result<(), Refusal> {
     candidate.clear();
     if copy <= 1 {
         td_alloc::push_str_in(admission, candidate, name)?;
+    } else if copy > MAX_COPIES {
+        let (stem, extension) = split_extension(name);
+        let at = td_civil::unix_to_civil_utc(now);
+        td_alloc::write_fmt_in(
+            admission,
+            candidate,
+            format_args!(
+                "{stem} ({:04}-{:02}-{:02} {:02}.{:02}.{:02}",
+                at.year, at.month, at.day, at.hour, at.minute, at.second
+            ),
+        )?;
+        if let again @ 2.. = copy - MAX_COPIES {
+            td_alloc::write_fmt_in(admission, candidate, format_args!(", {again}"))?;
+        }
+        td_alloc::write_fmt_in(admission, candidate, format_args!("){extension}"))?;
     } else {
         let (stem, extension) = split_extension(name);
         td_alloc::write_fmt_in(
@@ -542,6 +591,84 @@ fn numbered(
         )?;
     }
     Ok(())
+}
+
+/// Whether a write failed for want of room: the disk's, or an account's
+/// quota of it.
+fn out_of_room(why: &io::Error) -> bool {
+    matches!(
+        why.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// A size as a person reads one: three figures in decimal units.
+pub(crate) struct Size(pub(crate) u64);
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const UNITS: &[(u64, &str)] = &[
+            (1_000_000_000_000, "TB"),
+            (1_000_000_000, "GB"),
+            (1_000_000, "MB"),
+            (1_000, "kB"),
+        ];
+        match UNITS.iter().find(|(unit, _)| self.0 >= *unit) {
+            Some((unit, name)) => {
+                write!(
+                    f,
+                    "{}.{} {name}",
+                    self.0 / unit,
+                    self.0 % unit / (unit / 10)
+                )
+            }
+            None => write!(f, "{} bytes", self.0),
+        }
+    }
+}
+
+/// What `space` leaves a save beside `RESERVE`.
+fn room(space: td_fs::Space) -> u64 {
+    space.free.saturating_sub(RESERVE.min(space.total / 20))
+}
+
+/// Watches the free space of the file system a save writes to, so that it
+/// ends before the disk does.
+pub struct Room<F> {
+    space: F,
+    /// Bytes that may be written before the next look: the room the last
+    /// one found, less what was written since, and never over `LOOK`.
+    clear: u64,
+}
+
+impl<F: Fn() -> io::Result<td_fs::Space>> Room<F> {
+    /// `needs` is the file's length when it is known: one with no room for
+    /// it is refused before its first byte.
+    pub fn new(space: F, needs: Option<u64>) -> Result<Self, Refusal> {
+        let watched = Self { space, clear: 0 };
+        watched.look(needs, needs.unwrap_or(0))?;
+        Ok(watched)
+    }
+
+    /// Before `step` bytes more are written. What was written before them
+    /// is gone from the free space by then.
+    pub fn step(&mut self, step: u64) -> Result<(), Refusal> {
+        if step > self.clear {
+            self.clear = self.look(None, step)?.min(LOOK).max(step);
+        }
+        self.clear -= step;
+        Ok(())
+    }
+
+    /// The room there is, at least `step`. A file system that does not say
+    /// has only its own refusal.
+    fn look(&self, needs: Option<u64>, step: u64) -> Result<u64, Refusal> {
+        match (self.space)().map(room) {
+            Ok(free) if free < step => Err(Refusal::Full { needs, free }),
+            Ok(free) => Ok(free),
+            Err(_) => Ok(u64::MAX),
+        }
+    }
 }
 
 /// A save made: the name it took, and why the directory could not be
@@ -608,8 +735,11 @@ fn store_with_sync(
         return Err(Refusal::Write(io::ErrorKind::Interrupted.into()));
     }
     let mut candidate = String::new();
-    for copy in 1..=MAX_COPIES {
-        numbered(admission, &mut candidate, name, copy)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(0));
+    for copy in 1..=u32::MAX {
+        numbered(admission, &mut candidate, name, copy, now)?;
         match td_fs::publish_unnamed(&file, directory, candidate.as_ref()) {
             Ok(()) => {
                 return Ok(Stored {
@@ -635,7 +765,7 @@ mod tests {
 
     fn copy_name(name: &str, copy: u32) -> String {
         let mut candidate = String::new();
-        numbered(&UNLIMITED, &mut candidate, name, copy).unwrap();
+        numbered(&UNLIMITED, &mut candidate, name, copy, 1_798_293_787).unwrap();
         candidate
     }
 
@@ -811,18 +941,133 @@ mod tests {
         temp.cleanup().unwrap();
     }
 
+    /// A finished download gets a name however many copies are kept: past
+    /// `MAX_COPIES` the time names it, then the time and a number.
     #[test]
-    fn once_every_copy_is_taken_nothing_is_saved() {
+    fn past_the_last_short_number_the_time_names_a_copy() {
+        assert_eq!(copy_name("n.txt", MAX_COPIES), "n (100).txt");
+        assert_eq!(
+            copy_name("n.txt", MAX_COPIES + 1),
+            "n (2026-12-26 14.03.07).txt"
+        );
+        assert_eq!(
+            copy_name("n.txt", MAX_COPIES + 2),
+            "n (2026-12-26 14.03.07, 2).txt"
+        );
         let temp = TempDir::new("td-web-save").unwrap();
-        for copy in 1..=MAX_COPIES {
+        for copy in 1..MAX_COPIES {
             std::fs::write(temp.join(copy_name("n.txt", copy)), b"x").unwrap();
         }
         let dir = directory(&temp);
-        assert!(matches!(
-            store(&td_alloc::Alloc::new(16), &dir, "n.txt", b"mine"),
-            Err(Refusal::Taken)
-        ));
+        let save = || store(&UNLIMITED, &dir, "n.txt", b"mine").unwrap().name;
+        assert_eq!(save(), "n (100).txt");
+        for _ in 0..3 {
+            let name = save();
+            assert!(
+                name.starts_with("n (20") && name.ends_with(").txt"),
+                "{name}"
+            );
+            assert_eq!(std::fs::read(temp.join(&name)).unwrap(), b"mine");
+        }
         temp.cleanup().unwrap();
+    }
+
+    /// A save ends while `RESERVE` is still free, at once when the server
+    /// said its length, and says what is needed and what there is.
+    #[test]
+    fn a_save_leaves_the_reserve_free_and_says_what_it_needs() {
+        let space = |free| {
+            move || {
+                Ok(td_fs::Space {
+                    total: 1 << 40,
+                    free,
+                })
+            }
+        };
+        let fits = RESERVE + 5_000_000_000;
+        assert!(Room::new(space(fits), Some(5_000_000_000)).is_ok());
+        let refused = Room::new(space(fits), Some(5_000_000_001)).err().unwrap();
+        assert_eq!(
+            refused.to_string(),
+            "not saved: the file needs 5.0 GB and the disk has 5.0 GB free for it; make room and \
+             save it again"
+        );
+        // A small file system keeps a twentieth.
+        let small = |free| move || Ok(td_fs::Space { total: 2000, free });
+        assert!(Room::new(small(150), Some(50)).is_ok());
+        assert!(Room::new(small(150), Some(51)).is_err());
+        // Each step's bytes leave the free space as they are written.
+        let disk = |room: u64| std::cell::Cell::new(RESERVE + room);
+        let write = |free: &std::cell::Cell<u64>, needs, steps: u64, step: u64| {
+            let space = || {
+                Ok(td_fs::Space {
+                    total: 1 << 40,
+                    free: free.get(),
+                })
+            };
+            let mut room = Room::new(space, needs)?;
+            for _ in 0..steps {
+                room.step(step)?;
+                free.set(free.get() - step);
+            }
+            Ok(())
+        };
+        // A file that just fits is written to its end, past many looks.
+        const FRAME: u64 = 64 << 10;
+        let frames = 3 * LOOK / FRAME + 5;
+        let free = disk(frames * FRAME);
+        write(&free, Some(frames * FRAME), frames, FRAME).unwrap();
+        assert_eq!(free.get(), RESERVE);
+        // Of no known length: to the last byte of the room and no further,
+        // and on a disk with none not at all.
+        let free = disk(frames * FRAME);
+        write(&free, None, frames, FRAME).unwrap();
+        assert!(write(&free, None, 1, 1).is_err());
+        let free = disk(LOOK + 2 * FRAME - 1);
+        let full = write(&free, None, frames, FRAME).unwrap_err();
+        assert_eq!(free.get(), RESERVE + FRAME - 1);
+        // What others write between is seen at the next look.
+        let free = disk(2 * LOOK);
+        let space = || {
+            Ok(td_fs::Space {
+                total: 1 << 40,
+                free: free.get(),
+            })
+        };
+        let mut room = Room::new(space, None).ok().unwrap();
+        assert!(room.step(LOOK).is_ok());
+        free.set(RESERVE);
+        assert!(room.step(1).is_err());
+        assert!(
+            matches!(full, Refusal::Full { needs: None, .. }),
+            "{full:?}"
+        );
+        assert_eq!(
+            full.to_string(),
+            "not saved: the disk is full; make room and save it again"
+        );
+        // One that cannot be asked is not refused; the write itself tells.
+        assert!(Room::new(|| Err(io::ErrorKind::Unsupported.into()), Some(u64::MAX)).is_ok());
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            assert_eq!(Refusal::Write(kind.into()).to_string(), full.to_string());
+        }
+        let temp = TempDir::new("td-web-save").unwrap();
+        let here = td_fs::space(&directory(&temp)).unwrap();
+        assert!(here.total >= here.free && here.total > 0, "{here:?}");
+        temp.cleanup().unwrap();
+    }
+
+    #[test]
+    fn a_size_is_said_in_three_figures() {
+        for (bytes, said) in [
+            (999, "999 bytes"),
+            (1000, "1.0 kB"),
+            (1_949_999, "1.9 MB"),
+            (4_700_000_000, "4.7 GB"),
+            (u64::MAX, "18446744.0 TB"),
+        ] {
+            assert_eq!(Size(bytes).to_string(), said);
+        }
     }
 
     #[test]

@@ -278,12 +278,14 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
     assert_eq!(
-        hash, 0x2819ecd8d095f21c,
+        hash, 0x9e32f85fbb9291ab,
         "review the complete raw layer before updating its fingerprint"
     );
     for pin in [
         "const SYS_FLISTXATTR: usize = 196;",
         "const SYS_LINKAT: usize = 265;",
+        "const SYS_FSTATFS: usize = 138;",
+        "let mut words = [0u64; 15];",
         "const AT_FDCWD: usize = (-100isize) as usize;",
         "const AT_SYMLINK_FOLLOW: usize = 0x400;",
         "if !meta.is_file() || meta.nlink() != 0",

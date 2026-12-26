@@ -47,53 +47,86 @@ impl Downloads {
     }
 }
 
+/// A save's row, by its number (`Saving::number`).
+const CANCEL: &[&str] = &[
+    "Cancel download 1",
+    "Cancel download 2",
+    "Cancel download 3",
+    "Cancel download 4",
+];
+const _: () = assert!(CANCEL.len() == MAX_SAVES);
+const ROWS: usize = MAX_SAVES + 2;
+
 impl App {
-    fn download_rows(&self) -> [Node<'static, Command>; 3] {
-        let cancel = self.saving.as_ref().is_some_and(|job| {
-            job.visible
-                && matches!(
-                    job.state.phase.load(Ordering::SeqCst),
-                    FETCHING | WRITING | SYNCING
-                )
-        });
-        [
-            row("Cancel download", "", cancel, Command::Cancel),
-            row(
-                "Clear download list",
-                "",
-                self.downloads.entries().next().is_some(),
-                Command::ClearDownloads,
-            ),
-            row("Close", "Esc", true, Command::Dismiss),
-        ]
+    /// The list's commands and how many there are.
+    fn download_rows(&self) -> ([Node<'static, Command>; ROWS], usize) {
+        let mut rows = [(); ROWS].map(|()| row("Close", "Esc", true, Command::Dismiss));
+        let mut count = 0;
+        let mut add = |node| {
+            if let Some(slot) = rows.get_mut(count) {
+                *slot = node;
+                count += 1;
+            }
+        };
+        for job in self.saving.iter().filter(|job| job.visible) {
+            let at = job.number.saturating_sub(1);
+            let label = CANCEL.get(at).copied().unwrap_or("Cancel download");
+            add(row(label, "", job.open(), Command::Cancel(job.id)));
+        }
+        add(row(
+            "Clear download list",
+            "",
+            self.downloads.entries().next().is_some(),
+            Command::ClearDownloads,
+        ));
+        add(row("Close", "Esc", true, Command::Dismiss));
+        (rows, count)
     }
 
     pub(in crate::app) fn open_downloads(&mut self) {
         self.settle_save();
-        self.details_menu(&mut self.download_rows(), Details::Downloads);
+        let (mut rows, count) = self.download_rows();
+        self.details_menu(
+            rows.get_mut(..count).unwrap_or_default(),
+            Details::Downloads,
+        );
     }
 
+    /// The open list's rows as they stand now. They keep their places: a
+    /// save that ended leaves its row, disabled, so that a key pressed
+    /// just then cancels no other.
     pub(in crate::app) fn update_downloads(&mut self) {
-        if !matches!(
-            self.menu.as_ref().and_then(|m| m.details.as_ref()),
-            Some(Details::Downloads)
-        ) {
-            return;
-        }
-        let rows = self.download_rows();
-        let Some(menu) = self.menu.as_mut() else {
+        let Some(menu) = self
+            .menu
+            .as_mut()
+            .filter(|m| matches!(m.details, Some(Details::Downloads)))
+        else {
             return;
         };
-        if rows.iter().enumerate().all(|(i, r)| {
-            menu.panel
-                .model()
-                .node(i)
-                .is_some_and(|n| n.row.enabled == r.row.enabled)
-        }) {
+        let mut rows = [(); ROWS].map(|()| row("Close", "Esc", true, Command::Dismiss));
+        let mut count = 0;
+        let mut changed = false;
+        for (slot, node) in rows
+            .iter_mut()
+            .zip((0..).map_while(|i| menu.panel.model().node(i)))
+        {
+            *slot = *node;
+            slot.row.enabled = match node.item {
+                Item::Action(Command::Cancel(id)) => {
+                    self.saving.iter().any(|job| job.id == id && job.open())
+                }
+                Item::Action(Command::ClearDownloads) => self.downloads.entries().next().is_some(),
+                _ => node.row.enabled,
+            };
+            changed |= slot.row.enabled != node.row.enabled;
+            count += 1;
+        }
+        if !changed {
             return;
         }
         self.redraw = true;
-        if Model::new_in(Kind::Context, (), &rows, &self.window_budget)
+        let rows = rows.get(..count).unwrap_or_default();
+        if Model::new_in(Kind::Context, (), rows, &self.window_budget)
             .and_then(|model| menu.panel.refresh(model))
             .is_err()
         {
@@ -103,23 +136,30 @@ impl App {
     }
 
     pub(super) fn download_details(&self, canvas: &mut dyn Canvas, header: Rect) {
-        let mut buffer = [0u8; 144];
-        let status = match &self.saving {
-            Some(job) if !job.visible => "Finishing an earlier download",
-            Some(job) => job.state.detail(&mut buffer),
-            None if self.downloads.entries().next().is_none() => "No downloads",
-            None => "Recent downloads",
+        let mut buffers = [[0u8; 160]; MAX_SAVES];
+        let shown = || self.saving.iter().filter(|job| job.visible);
+        let hidden = self.saving.is_some() && shown().next().is_none();
+        let status = if hidden {
+            Some("Finishing an earlier download")
+        } else if self.saving.is_some() {
+            None
+        } else if self.downloads.entries().next().is_none() {
+            Some("No downloads")
+        } else {
+            Some("Recent downloads")
         };
-        let source = self
-            .saving
-            .as_ref()
-            .filter(|s| s.visible)
-            .map(|s| s.source.text());
+        let jobs = shown().zip(buffers.iter_mut()).flat_map(|(job, buffer)| {
+            let mut detail = [0u8; 144];
+            let detail = job.state.detail(&mut detail);
+            let line = td_alloc::format_into(buffer, format_args!("{}. {detail}", job.number));
+            [line.unwrap_or("Saving file"), job.source.text()]
+        });
         self.paint_details(
             canvas,
             header,
-            std::iter::once(status)
-                .chain(source)
+            status
+                .into_iter()
+                .chain(jobs)
                 .chain(self.downloads.entries()),
         );
     }

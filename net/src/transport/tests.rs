@@ -454,7 +454,11 @@ fn receiver(length: usize) -> (u16, JoinHandle<(String, Vec<u8>)>) {
 }
 
 fn url(port: u16, path: &str) -> td_url::Url {
-    td_url::Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap()
+    at("http://127.0.0.1", port, path)
+}
+
+fn at(host: &str, port: u16, path: &str) -> td_url::Url {
+    td_url::Url::parse(&format!("{host}:{port}{path}")).unwrap()
 }
 
 /// A body of known length goes from the caller's reader whole, past one
@@ -2110,6 +2114,145 @@ fn an_expecting_bodys_wait_keeps_its_bounds() {
     body_of(response).unwrap();
     assert!(client.pool.as_ref().unwrap().lock().unwrap().is_some());
     worker.join().unwrap();
+}
+
+/// An origin that answers without taking the body is heard though the
+/// request did not ask it first (`expect`): while it holds the connection
+/// and reads no more, and when it has closed it, behind a 100 nobody asked for.
+/// Plain and over TLS.
+#[test]
+fn an_answer_in_place_of_the_body_is_heard() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let pem = |bytes: &[u8]| CertificateDer::from_pem_slice(bytes).unwrap();
+    let config = || {
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+            "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
+        ))
+        .unwrap();
+        let cert = pem(include_bytes!(
+            "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
+        ));
+        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert([cert].into(), key)
+            .unwrap()
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(pem(include_bytes!(
+            "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
+        )))
+        .unwrap();
+    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    // Far past what the sockets' buffers take unread.
+    let large: u64 = 64 << 20;
+    const ANSWER: usize = 300_000;
+    for (tls, holds) in [(false, true), (false, false), (true, true), (true, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = config().into();
+        let (done, held) = std::sync::mpsc::channel::<()>();
+        let (end, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut sealed;
+            let mut stream: &mut dyn ReadWrite = if tls {
+                let connection = rustls::ServerConnection::new(config).unwrap();
+                sealed = rustls::StreamOwned::new(connection, socket);
+                &mut sealed
+            } else {
+                &mut socket
+            };
+            read_head(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 100 Continue\r\n\r\n\
+                 HTTP/1.1 413 Content Too Large\r\nContent-Length: {ANSWER}\r\n\r\n"
+            )
+            .unwrap();
+            io::copy(&mut io::repeat(b'n').take(ANSWER as u64), &mut stream).unwrap();
+            stream.flush().unwrap();
+            if holds {
+                let _ = held.recv_timeout(Duration::from_secs(20));
+            }
+            end.send(()).unwrap();
+        });
+        let host = if tls {
+            "https://localhost"
+        } else {
+            "http://localhost"
+        };
+        let target = at(host, port, "/up");
+        let mut body = io::repeat(7).take(large);
+        let began = Instant::now();
+        let response = client.send(
+            Request {
+                method: "POST",
+                url: &target,
+                fields: &[],
+                body: Some(Payload::Reader(&mut body, Some(large))),
+            },
+            Timing {
+                deadline: None,
+                read: Some(Duration::from_secs(15)),
+                write: Some(Duration::from_secs(15)),
+            },
+        );
+        let response = response.unwrap_or_else(|error| panic!("{tls} {holds}: {error}"));
+        assert_eq!(response.status, 413, "{tls} {holds}");
+        // A connection closed on octets unread may lose the answer's end.
+        if holds {
+            let length = body_of(response).unwrap().len();
+            assert_eq!(length, ANSWER, "{tls} {holds}");
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "{tls} {holds}");
+        drop(done);
+        ended.recv().unwrap();
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// A 2xx before the body's end does not cut the body short: the origin
+/// may be taking it still.
+#[test]
+fn an_early_success_does_not_end_the_body() {
+    let length: usize = 24 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (end, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        std::thread::sleep(3 * SEND_LOOK);
+        let taken = io::copy(&mut stream.take(length as u64), &mut io::sink());
+        end.send(taken.unwrap()).unwrap();
+    });
+    let mut body = io::repeat(7).take(length as u64);
+    let response = plain()
+        .send(
+            Request {
+                method: "POST",
+                url: &url(port, "/up"),
+                fields: &[],
+                body: Some(Payload::Reader(&mut body, Some(length as u64))),
+            },
+            Timing {
+                deadline: soon(),
+                read: None,
+                write: Some(Duration::from_secs(5)),
+            },
+        )
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(body_of(response).unwrap(), b"ok");
+    assert_eq!(ended.recv().unwrap(), length as u64);
 }
 
 /// A request that fails on a kept connection is not sent again: the

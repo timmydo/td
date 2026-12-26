@@ -398,6 +398,9 @@ pub(super) trait Io: Read + Write + Send {
     /// no layer holds octets not yet read.
     fn idle(&mut self) -> bool;
 
+    /// When the socket under this layer last took something.
+    fn wrote(&self) -> Option<Instant>;
+
     /// The TCP socket under this layer, when it is the armed socket of a
     /// TCP connection and nothing more.
     fn into_tcp(self: Box<Self>) -> Option<TcpStream> {
@@ -405,8 +408,8 @@ pub(super) trait Io: Read + Write + Send {
     }
 }
 
-impl Io for Armed {
-    fn into_tcp(self: Box<Self>) -> Option<TcpStream> {
+impl Armed {
+    fn into_tcp(self) -> Option<TcpStream> {
         match self.socket {
             Socket::Tcp(socket) => Some(socket),
             Socket::Unix(_) => None,
@@ -428,12 +431,70 @@ impl Io for Armed {
     }
 }
 
+/// The armed socket, and when it last took something: what a write that
+/// timed out had sent on its way is known only here.
+struct Noted {
+    armed: Armed,
+    wrote: Option<Instant>,
+}
+
+impl Read for Noted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.armed.read(buf)
+    }
+}
+
+impl Write for Noted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let taken = self.armed.write(buf)?;
+        self.wrote = Some(Instant::now());
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.armed.flush()
+    }
+}
+
+impl Io for Noted {
+    fn into_tcp(self: Box<Self>) -> Option<TcpStream> {
+        self.armed.into_tcp()
+    }
+
+    fn idle(&mut self) -> bool {
+        self.armed.idle()
+    }
+
+    fn wrote(&self) -> Option<Instant> {
+        self.wrote
+    }
+}
+
 /// TLS over the layer below it.
 struct Tls(StreamOwned<ClientConnection, Box<dyn Io>>);
 
 impl Read for Tls {
+    /// rustls sends what waits before it reads. A peer that takes no
+    /// more, or has closed, is read past that, or what it said in place of
+    /// taking it would not be heard.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
+        let read = self.0.read(buf);
+        if read.is_ok() || !self.0.conn.wants_write() {
+            return read;
+        }
+        loop {
+            match self.0.conn.reader().read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                said => return said,
+            }
+            if self.0.conn.read_tls(&mut self.0.sock)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.0
+                .conn
+                .process_new_packets()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        }
     }
 }
 
@@ -459,6 +520,10 @@ impl Io for Tls {
                 state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
             });
         quiet && self.0.sock.idle()
+    }
+
+    fn wrote(&self) -> Option<Instant> {
+        self.0.sock.wrote()
     }
 }
 
@@ -505,6 +570,10 @@ fn handshake(
     Ok(stream)
 }
 
+fn unavailable() -> Error {
+    Error::Io(io::Error::other("the connection's bounds are unavailable"))
+}
+
 /// One connection, in layers over one armed socket, whose every raw read
 /// and write is held to its bounds.
 pub(crate) struct Conn {
@@ -516,11 +585,12 @@ impl Conn {
     /// `socket` plain, every raw operation held to `bounds`.
     pub(super) fn plain(socket: Socket, bounds: Bounds) -> Conn {
         let bounds: Shared = Arc::new(Mutex::new(bounds));
+        let armed = Armed {
+            socket,
+            bounds: Arc::clone(&bounds),
+        };
         Conn {
-            io: Box::new(Armed {
-                socket,
-                bounds: Arc::clone(&bounds),
-            }),
+            io: Box::new(Noted { armed, wrote: None }),
             bounds,
         }
     }
@@ -591,6 +661,17 @@ impl Conn {
             Error::Tls("h2 was negotiated over a connection that is not plain TCP".into())
         })?;
         Ok(Negotiated::H2(Box::new(tls), socket))
+    }
+
+    /// What every raw operation is held to now.
+    pub(super) fn bounds(&self) -> Result<Bounds, Error> {
+        let bounds = self.bounds.lock();
+        bounds.map(|bounds| *bounds).map_err(|_| unavailable())
+    }
+
+    /// When the socket last took something.
+    pub(super) fn wrote(&self) -> Option<Instant> {
+        self.io.wrote()
     }
 
     fn set(&self, change: impl FnOnce(&mut Bounds)) -> Result<(), Error> {

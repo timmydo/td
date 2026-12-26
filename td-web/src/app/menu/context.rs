@@ -97,7 +97,7 @@ impl App {
             row(
                 "Save link",
                 "",
-                self.saving.is_none(),
+                !self.saving.full(),
                 Command::Page(PageAction::SaveLink),
             ),
             row(

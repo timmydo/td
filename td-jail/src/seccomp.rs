@@ -857,7 +857,8 @@ const NEWS_ALLOWED: &[u32] = &[
 
 // The web launcher and file publisher also have argument rules.
 const WEB_ALLOWED: &[u32] = &[
-    75, // fdatasync: td-kv
+    75,  // fdatasync: td-kv
+    138, // fstatfs: the free space a save leaves
 ];
 
 // The browser's child launcher. Each argument branch returns before
@@ -1632,7 +1633,7 @@ mod tests {
         );
         assert_eq!(MAIL_ALLOWED, &[55, 75, 84, 91, 93, 263, 319]);
         assert_eq!(NEWS_ALLOWED, &[75]);
-        assert_eq!(WEB_ALLOWED, &[75]);
+        assert_eq!(WEB_ALLOWED, &[75, 138]);
     }
 
     #[test]

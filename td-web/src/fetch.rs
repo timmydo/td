@@ -27,8 +27,17 @@ pub const MAX_REDIRECTS: usize = 5;
 const NAMED: usize = 60;
 /// Ordinary navigation bodies fit in the fetch worker's allowance.
 pub const MAX_DOCUMENT: u64 = 16 << 20;
-/// Explicit saves and navigated attachments can reach the service limit.
-pub const MAX_DOWNLOAD: u64 = 64 << 20;
+/// The most of one answer td-web holds, shown or offered for saving.
+pub const MAX_HELD: u64 = 64 << 20;
+/// How far ahead of an answer of no named length its room grows, past
+/// `MAX_DOCUMENT`.
+const HELD_STEP: usize = 4 << 20;
+/// Why a page is not opened: td-web holds one whole, `MAX_HELD` at most and
+/// only while the pages open leave room. A GET is saved instead, as it
+/// arrives.
+pub const LARGE: &str = "it is too large to open here";
+/// The service ended a page still coming after its five minutes.
+pub const SLOW: &str = "it did not arrive within five minutes";
 /// What a navigation asks for: a page, else text, else a picture td-web
 /// shows, else whatever there is.
 pub const ACCEPT: &str = "text/html, application/xhtml+xml, text/plain;q=0.9, \
@@ -116,6 +125,8 @@ impl Ask {
 #[derive(Clone, Copy, Debug)]
 pub struct Post<'a> {
     pub body: &'a [u8],
+    /// The body itself when it carries files, `body` then only part of it.
+    pub files: Option<&'a crate::submit::Body>,
     pub media: &'a str,
     pub public: bool,
     pub origin: &'a str,
@@ -140,6 +151,7 @@ fn request_origin<'a>(origin: &'a str, tainted: bool, url: &Url) -> &'a str {
 #[derive(Clone, Copy, Debug)]
 pub struct Body<'a> {
     pub bytes: &'a [u8],
+    pub files: Option<&'a crate::submit::Body>,
     pub media: &'a str,
 }
 
@@ -262,7 +274,8 @@ fn preflight_headers(origin: &str, method: FetchMethod) -> [(&str, &str); 5] {
 }
 
 /// A counted navigation can exceed the worker's fixed allowance only
-/// for an attachment charged to the page root before reading its bytes.
+/// for an answer charged to the page root before reading its bytes, which
+/// is kept for a save and not shown.
 pub struct Navigation<'a> {
     budget: &'a td_alloc::Budget,
     pub charge: Option<td_alloc::Charge>,
@@ -276,20 +289,34 @@ impl<'a> Navigation<'a> {
         }
     }
 
-    fn admit(&mut self, reply: &Reply, len: usize) -> Result<(), &'static str> {
+    /// `read` onto `body`, whose room, and not its length, is what is
+    /// charged: a size no one named is grown to within `MAX_DOCUMENT`
+    /// first, then a `HELD_STEP` at a time.
+    fn hold(&mut self, body: &mut Vec<u8>, read: &[u8]) -> Result<(), &'static str> {
+        let len = body.len().saturating_add(read.len());
+        if len > body.capacity() {
+            let small = MAX_DOCUMENT as usize;
+            let room = if len <= small {
+                body.capacity().saturating_mul(2).clamp(len, small)
+            } else {
+                let most = len.max(MAX_HELD as usize);
+                len.saturating_add(HELD_STEP).min(most)
+            };
+            self.admit(room)?;
+            td_alloc::reserve_vec_exact(self.budget, body, room - body.len())
+                .map_err(|_| "no room for the response body")?;
+        }
+        td_alloc::extend_from_slice_in(self.budget, body, read)
+            .map_err(|_| "no room for the response body")
+    }
+
+    fn admit(&mut self, len: usize) -> Result<(), &'static str> {
         self.charge = None;
-        if len as u64 > MAX_DOWNLOAD {
-            return Err("attachment exceeds 64 MiB");
+        if len as u64 > MAX_HELD {
+            return Err(LARGE);
         }
         if len as u64 > MAX_DOCUMENT {
-            if reply.attachment().is_none() {
-                return Err("document exceeds 16 MiB");
-            }
-            self.charge = Some(
-                self.budget
-                    .charge(len)
-                    .map_err(|_| "no room for attachment")?,
-            );
+            self.charge = Some(self.budget.charge(len).map_err(|_| LARGE)?);
         }
         Ok(())
     }
@@ -307,7 +334,7 @@ impl td_fetch_client::ReplySink for Incoming<'_, '_> {
     }
 
     fn body(&mut self, len: usize) -> Option<&mut [u8]> {
-        if let Err(reason) = self.navigation.admit(&self.reply, len) {
+        if let Err(reason) = self.navigation.admit(len) {
             self.refusal = Some(reason);
             return None;
         }
@@ -335,7 +362,7 @@ pub trait Fetcher: Send + Sync {
         navigation: &mut Navigation<'_>,
     ) -> Result<Reply, String> {
         let ask = Ask {
-            limit: MAX_DOWNLOAD,
+            limit: MAX_HELD,
             ..ask
         };
         let reply = match post {
@@ -343,9 +370,42 @@ pub trait Fetcher: Send + Sync {
             None => self.get(url, ask, cookie)?,
         };
         navigation
-            .admit(&reply, reply.body.len())
+            .admit(reply.body.len())
             .map_err(|why| td_alloc::string_in(navigation.budget, why).unwrap_or_default())?;
         Ok(reply)
+    }
+
+    /// A form's body with its files POSTed, read as it is sent, its answer
+    /// held as `document` holds one. Fixtures take it whole.
+    fn upload(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        (origin, form): (&str, &crate::submit::Body),
+        _stopped: &dyn Fn() -> bool,
+        navigation: &mut Navigation<'_>,
+    ) -> Result<Reply, String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut whole = Vec::new();
+        let mut step = [0u8; 4096];
+        let mut reader = form.reader();
+        loop {
+            let read = std::io::Read::read(&mut reader, &mut step).map_err(|why| {
+                td_alloc::format_in(&admission, format_args!("{why}")).unwrap_or_default()
+            })?;
+            let Some(read) = step.get(..read).filter(|read| !read.is_empty()) else {
+                break;
+            };
+            td_alloc::extend_from_slice_in(&admission, &mut whole, read)
+                .map_err(|_| "no memory")?;
+        }
+        let body = Body {
+            bytes: &whole,
+            files: None,
+            media: form.content_type(),
+        };
+        self.document(url, ask, cookie, Some((origin, body)), navigation)
     }
 
     /// A user-initiated download. Only fixtures return counted bodies.
@@ -454,6 +514,24 @@ fn form_headers<'a>(
     ]
 }
 
+/// Whether the service ended an answer for its size or its time, which a
+/// save is not held to.
+fn outgrown(why: &td_fetch_client::Error) -> Option<&'static str> {
+    match why {
+        td_fetch_client::Error::Refused(reason) if td_fetch_client::over_limit(reason) => {
+            Some(LARGE)
+        }
+        // Reading the head, whose line names the address first, or the body.
+        td_fetch_client::Error::Transport(reason)
+            if reason.starts_with("timed out: reading")
+                || reason.contains(": timed out: reading") =>
+        {
+            Some(SLOW)
+        }
+        _ => None,
+    }
+}
+
 static GET_CONNECTORS: td_fs::UnixConnectGroup =
     td_fs::UnixConnectGroup::new(crate::subresource::SCRIPT_SLOTS);
 
@@ -523,7 +601,7 @@ impl Fetcher for Service {
             url,
             headers,
             bytes,
-            MAX_DOWNLOAD,
+            MAX_HELD,
             ask.public,
             &mut incoming,
         )
@@ -534,11 +612,66 @@ impl Fetcher for Service {
                     td_alloc::string_in(budget, "incomplete response from the fetch service").ok()
                 }
                 Some(reason) => td_alloc::string_in(budget, reason).ok(),
+                None if outgrown(&why).is_some() => {
+                    td_alloc::string_in(budget, outgrown(&why).unwrap_or(LARGE)).ok()
+                }
                 None => td_alloc::format_in(budget, format_args!("{why}")).ok(),
             }
             .unwrap_or_default()
         })?;
         Ok(incoming.reply)
+    }
+
+    fn upload(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        (origin, form): (&str, &crate::submit::Body),
+        stopped: &dyn Fn() -> bool,
+        navigation: &mut Navigation<'_>,
+    ) -> Result<Reply, String> {
+        let all = form_headers(ask.accept, origin, form.content_type(), cookie);
+        let headers = match all.split_last() {
+            Some((_, without)) if cookie.is_empty() => without,
+            _ => all.as_slice(),
+        };
+        let budget = navigation.budget;
+        let said = |text: &str| td_alloc::string_in(budget, text).unwrap_or_default();
+        let failed = |why: td_fetch_client::Error| match outgrown(&why) {
+            Some(reason) => said(reason),
+            None => td_alloc::format_in(budget, format_args!("{why}")).unwrap_or_default(),
+        };
+        const STEP: usize = td_fetch_client::Download::FRAME_CAPACITY;
+        let mut step = td_alloc::filled_vec(budget, STEP, 0u8).map_err(|_| said("no memory"))?;
+        let mut body = form.reader();
+        let mut reply = Reply::default();
+        let (status, mut answer) = td_fetch_client::upload_within(
+            url,
+            headers,
+            td_fetch_client::Upload {
+                body: &mut body,
+                len: form.len(),
+                scratch: &mut step,
+            },
+            MAX_HELD,
+            ask.public,
+            &mut reply,
+            stopped,
+            &|path, end| GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end),
+        )
+        .map_err(failed)?;
+        reply.status = status;
+        loop {
+            let read = answer.pull(&mut step, stopped).map_err(|why| match why {
+                td_fetch_client::PullError::Service(why) => failed(why),
+                other => td_alloc::format_in(budget, format_args!("{other}")).unwrap_or_default(),
+            })?;
+            let Some(read) = step.get(..read).filter(|read| !read.is_empty()) else {
+                return Ok(reply);
+            };
+            navigation.hold(&mut reply.body, read).map_err(said)?;
+        }
     }
 
     fn download(
@@ -802,7 +935,6 @@ pub fn download(
     first: Resent,
     stopped: &dyn Fn() -> bool,
 ) -> Result<(Loaded, Option<td_fetch_client::Download>), String> {
-    let deadline = Instant::now() + std::time::Duration::from_secs(30 * 60);
     follow(
         screen,
         fetcher,
@@ -810,7 +942,7 @@ pub fn download(
         url,
         first,
         stopped,
-        Journey::Download(deadline),
+        Journey::Download,
     )
 }
 
@@ -821,7 +953,7 @@ enum Journey<'a, 'b> {
         Option<&'a cache::Access>,
         &'a mut Navigation<'b>,
     ),
-    Download(Instant),
+    Download,
 }
 
 fn follow(
@@ -846,6 +978,7 @@ fn follow(
     let mut tainted = post.is_some_and(|p| p.tainted);
     let mut post = post.map(|p| Body {
         bytes: p.body,
+        files: p.files,
         media: p.media,
     });
     let mut hops = 0;
@@ -881,10 +1014,11 @@ fn follow(
         }
         let ask = Ask::navigation(public);
         let (reply, stream) = match &mut journey {
-            Journey::Download(deadline) => {
+            // Each hop's head, then each frame, has the wait; the whole has none.
+            Journey::Download => {
                 let ask = Ask {
-                    limit: MAX_DOWNLOAD,
-                    deadline: Some(*deadline),
+                    limit: u64::MAX,
+                    deadline: Some(Instant::now() + td_fetch_client::BULK_WAIT),
                     ..ask
                 };
                 let mut reply = Reply::default();
@@ -896,8 +1030,13 @@ fn follow(
                 let reply = match post {
                     Some(body) => {
                         let origin = request_origin(initiator, tainted, &url);
-                        let result =
-                            fetcher.document(&url.text(), ask, cookie, Some((origin, body)), nav);
+                        let text = url.text();
+                        let result = match body.files {
+                            Some(form) => {
+                                fetcher.upload(&text, ask, cookie, (origin, form), stopped, nav)
+                            }
+                            None => fetcher.document(&text, ask, cookie, Some((origin, body)), nav),
+                        };
                         cookies.invalidate_documents();
                         result?
                     }
@@ -1200,7 +1339,11 @@ impl<'a> RequestPolicy<'a> {
                 {
                     return None;
                 }
-                Some(Body { bytes, media })
+                Some(Body {
+                    bytes,
+                    files: None,
+                    media,
+                })
             }
             None => None,
         };
@@ -1532,6 +1675,8 @@ pub mod tests {
     #[derive(Default)]
     pub struct Table {
         pub answers: Vec<(String, Reply)>,
+        /// Replies as long as this in place of their bytes' own length.
+        pub claimed: Vec<(String, u64)>,
         pub asked: Mutex<Vec<(String, Ask)>>,
         /// Each request's URL and the `cookie` header it sent, empty for
         /// none.
@@ -1657,6 +1802,11 @@ pub mod tests {
                     body: body.to_vec(),
                 },
             ));
+            self
+        }
+
+        pub fn claiming(mut self, url: &str, len: u64) -> Self {
+            self.claimed.push((url.into(), len));
             self
         }
 
@@ -1820,8 +1970,9 @@ pub mod tests {
                 .map(|(_, reply)| reply.clone())
                 .ok_or_else(|| format!("no route to {url}"))?;
             // The service refuses a body past the request's limit.
-            if reply.body.len() as u64 > ask.limit {
-                return Err(format!("{url}: the body is past {} bytes", ask.limit));
+            let claimed = self.claimed.iter().find(|(known, _)| known == url);
+            if claimed.map_or(reply.body.len() as u64, |(_, len)| *len) > ask.limit {
+                return Err(LARGE.into());
             }
             Ok(reply)
         }
@@ -1861,10 +2012,12 @@ pub mod tests {
         Url::parse(text).unwrap()
     }
 
+    /// A body past the workers' allowance is charged, marked as a download
+    /// or not; past what is held, or without room, it is refused as large.
     #[test]
-    fn only_attachments_can_reserve_more_than_the_worker_allowance() {
+    fn a_large_body_is_charged_up_to_what_is_held() {
         use td_fetch_client::ReplySink;
-        let max = MAX_DOWNLOAD as usize;
+        let max = MAX_HELD as usize;
         let budget = td_alloc::Budget::new(max + td_alloc::Budget::metadata_bytes()).unwrap();
         let mut nav = Navigation::new(&budget);
         let mut sink = Incoming {
@@ -1873,12 +2026,12 @@ pub mod tests {
             refusal: None,
         };
         sink.header("content-disposition", "inline").unwrap();
-        assert!(sink.body(max).is_none());
-        assert_eq!(sink.reply.body.capacity(), 0);
-        sink.header("content-disposition", "attachment").unwrap();
         assert!(sink.body(max + 1).is_none());
+        assert_eq!(sink.refusal, Some(LARGE));
         let other = budget.charge(1).unwrap();
+        sink.refusal = None;
         assert!(sink.body(max).is_none());
+        assert_eq!(sink.refusal, Some(LARGE));
         assert_eq!(sink.reply.body.capacity(), 0);
         drop(other);
         assert_eq!(sink.body(max).unwrap().len(), max);
@@ -1886,6 +2039,37 @@ pub mod tests {
         drop(sink);
         drop(nav);
         assert_eq!(budget.used(), td_alloc::Budget::metadata_bytes());
+    }
+
+    /// An upload's answer comes in frames of any size, its length unsaid:
+    /// its room never passes the uncharged allowance without a charge, and
+    /// one a little past it needs a little more.
+    #[test]
+    fn an_answer_in_frames_is_charged_for_the_room_it_takes() {
+        let small = MAX_DOCUMENT as usize;
+        for frame in [10_000, 65_536] {
+            let most = small + HELD_STEP + 2 * frame;
+            let budget = td_alloc::Budget::new(most + td_alloc::Budget::metadata_bytes()).unwrap();
+            let mut nav = Navigation::new(&budget);
+            let mut body = Vec::new();
+            let read = vec![b'x'; frame];
+            while body.len() <= small {
+                nav.hold(&mut body, &read).unwrap();
+                let charged = nav.charge.as_ref().map_or(0, td_alloc::Charge::bytes);
+                assert!(
+                    body.capacity() <= small.max(charged),
+                    "{} held, {charged} charged",
+                    body.capacity()
+                );
+            }
+            let refused = loop {
+                if let Err(why) = nav.hold(&mut body, &read) {
+                    break why;
+                }
+            };
+            assert_eq!(refused, LARGE);
+            assert!(body.len() > small && body.capacity() <= most);
+        }
     }
 
     #[test]
@@ -2054,6 +2238,7 @@ pub mod tests {
             &|| table.2.load(Ordering::SeqCst),
             Some(Post {
                 body: b"x",
+                files: None,
                 media: "text/plain",
                 public: false,
                 origin: "https://a.example",
@@ -2111,6 +2296,7 @@ pub mod tests {
                 &going,
                 Some(Post {
                     body: b"q=1",
+                    files: None,
                     media: "application/x-www-form-urlencoded",
                     public: false,
                     origin,
@@ -2140,6 +2326,7 @@ pub mod tests {
         let post = |tainted| {
             Some(Post {
                 body: b"q=1",
+                files: None,
                 media: "application/x-www-form-urlencoded",
                 public: false,
                 origin: "https://a.example",
@@ -2180,6 +2367,7 @@ pub mod tests {
         let post = |body: &'static [u8]| {
             Some(Post {
                 body,
+                files: None,
                 media: "application/x-www-form-urlencoded",
                 public: false,
                 origin: "https://a.example",
@@ -2323,6 +2511,7 @@ pub mod tests {
         // Sent again as it went: a `public` POST's first hop asked so.
         let again = Some(Post {
             body: b"q=6",
+            files: None,
             media: "application/x-www-form-urlencoded",
             public: true,
             origin: "https://a.example",
@@ -3012,6 +3201,7 @@ pub mod tests {
             method: FetchMethod::Put,
             body: Some(Body {
                 bytes: b"x",
+                files: None,
                 media: "text/plain",
             }),
             others: Others::Granting,

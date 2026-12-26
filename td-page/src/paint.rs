@@ -4426,11 +4426,12 @@ mod tests {
     #[derive(Debug)]
     struct Chosen(usize);
     impl crate::controls::State for Chosen {
-        fn file(&self, _: NodeId, index: usize) -> Option<crate::controls::ChosenFile<'_>> {
+        fn file(&self, node: NodeId, index: usize) -> Option<crate::controls::ChosenFile<'_>> {
             (index < self.0).then_some(crate::controls::ChosenFile {
                 name: if index == 0 { "notes.txt" } else { "other.txt" },
                 media: "text/plain",
-                bytes: b"",
+                len: 0,
+                at: (node, index),
             })
         }
     }

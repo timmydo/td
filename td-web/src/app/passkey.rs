@@ -532,7 +532,11 @@ impl App {
         }
         match input {
             Input::Focus(false) => self.window_blurred = true,
-            Input::Close => self.quit = true,
+            // The prompt goes first: it would cover what the asking says.
+            Input::Close => {
+                self.finish_key_prompt(None);
+                return self.ask_quit();
+            }
             Input::Key {
                 chord,
                 repeat: false,
@@ -590,7 +594,7 @@ impl App {
             None,
             &self.current.forms.displayed(tree),
             (url, &self.base()?),
-            (self.renderer.budget(), 0),
+            (self.renderer.budget(), &()),
         )
         .ok()?
         else {

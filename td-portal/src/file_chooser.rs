@@ -959,13 +959,12 @@ fn child<'a>(
 /// for a caller that takes descriptors (td-web's): each path element
 /// resolved from the directory before it, held, without following a
 /// link, none empty or a dot-name (so neither `.` nor `..`); the last a
-/// regular file of at most `most` bytes, opened nonblocking so a planted
+/// regular file, whatever its size, opened nonblocking so a planted
 /// FIFO cannot stall the open. Its last element's name is written into
 /// `name`, its length returned beside the file.
 pub fn chosen_file(
     root: &Path,
     uri: &str,
-    most: u64,
     name: &mut [u8; MAX_CHOSEN_NAME],
 ) -> Result<(File, usize), String> {
     let encoded = uri
@@ -1028,9 +1027,6 @@ pub fn chosen_file(
         .map_err(|_| "a chosen file cannot be inspected")?;
     if !metadata.is_file() {
         return Err("a chosen file is not a regular file".into());
-    }
-    if metadata.len() > most {
-        return Err("a chosen file is past its bound".into());
     }
     let to = name
         .get_mut(..last.len())
@@ -1351,7 +1347,7 @@ mod tests {
     }
 
     #[test]
-    fn chosen_files_open_below_the_root_without_links_dots_or_more_than_their_bound() {
+    fn chosen_files_open_below_the_root_without_links_or_dots_at_any_size() {
         let dir = crate::temp_dir::TempDir::new("td-portal-chosen").unwrap();
         let root = dir.path();
         fs::create_dir(root.join("dir")).unwrap();
@@ -1359,31 +1355,31 @@ mod tests {
         fs::write(root.join("dir").join("a b.txt"), b"abc").unwrap();
         fs::write(root.join(".ssh").join("key"), b"secret").unwrap();
         fs::write(root.join(".hidden"), b"h").unwrap();
-        fs::write(root.join("big"), vec![0u8; 9]).unwrap();
+        fs::File::create(root.join("big"))
+            .and_then(|big| big.set_len(1 << 40))
+            .unwrap();
         symlink(root.join("dir").join("a b.txt"), root.join("link")).unwrap();
         symlink(root.join(".ssh"), root.join("keys")).unwrap();
         let uri = |path: &str| file_uri(&root.join(path)).unwrap();
         let mut name = [0u8; MAX_CHOSEN_NAME];
-        let (file, length) = chosen_file(root, &uri("dir/a b.txt"), 8, &mut name).unwrap();
+        let (file, length) = chosen_file(root, &uri("dir/a b.txt"), &mut name).unwrap();
         assert_eq!(&name[..length], b"a b.txt");
         assert_eq!(file.metadata().unwrap().len(), 3);
+        let (big, _) = chosen_file(root, &uri("big"), &mut name).unwrap();
+        assert_eq!(big.metadata().unwrap().len(), 1 << 40);
         for refused in [
             uri("link"),
             uri("keys/key"),
             uri(".ssh/key"),
             uri(".hidden"),
             uri("dir"),
-            uri("big"),
             uri("missing"),
             format!("{}/../dir/a%20b.txt", uri("dir")),
             "file:///etc/passwd".to_string(),
             format!("{}%2", uri("dir/a")),
             "http://example.org/".to_string(),
         ] {
-            assert!(
-                chosen_file(root, &refused, 8, &mut name).is_err(),
-                "{refused}"
-            );
+            assert!(chosen_file(root, &refused, &mut name).is_err(), "{refused}");
         }
     }
 

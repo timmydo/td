@@ -223,7 +223,9 @@ fn download_progress_counts_only_written_bytes_and_cancels_mid_write() {
         columns: 78,
     };
     let body = vec![42; 143701];
-    let result = state.write(&mut Cancel(&state), &body, None, Some(body.len()));
+    let result = state.write(&mut Cancel(&state), &body, None, Some(body.len()), |_| {
+        Ok(())
+    });
     assert!(
         matches!(result,Err(save::Refusal::Write(why)) if why.kind()==io::ErrorKind::Interrupted)
     );
@@ -246,7 +248,7 @@ fn cancellation_after_the_last_chunk_prevents_publication() {
         &state.admission,
         &directory,
         "whole.bin",
-        |file| state.write(file, b"whole", None, Some(5)),
+        |file| state.write(file, b"whole", None, Some(5), |_| Ok(())),
         || {
             assert_eq!(state.phase.load(Ordering::SeqCst), SYNCING);
             assert!(state.cancel());
@@ -270,14 +272,16 @@ fn a_download_finishing_updates_the_open_menu() {
     key(&mut a, "C-j");
     release.send(()).unwrap();
     save_done(&mut a);
-    assert!(framed_text(&mut a).contains("saved 10 bytes"));
+    let frame = framed_text(&mut a);
+    assert!(frame.contains("saved 10 bytes"));
+    assert!(frame.contains("Cancel download"), "the rows stay: {frame}");
     key(&mut a, "Down");
     key(&mut a, "Return");
     assert!(a.status_text().contains("list cleared"));
     key(&mut a, "C-s");
     wait(&mut a, |_| out(&gate) == 3);
     key(&mut a, "C-S-p");
-    assert!(a.cancel_save());
+    assert!(a.escape_save());
     release.send(()).unwrap();
     idle(&a);
     key(&mut a, "C-j");
@@ -317,7 +321,7 @@ fn saving_a_page_restored_from_history_downloads_the_current_bytes() {
 }
 
 #[test]
-fn a_large_attachment_is_saved_once_but_a_large_page_is_refused() {
+fn a_large_answer_is_held_marked_as_a_download_or_not() {
     let temp = home();
     let bytes = vec![b'a'; fetch::MAX_DOCUMENT as usize + 1];
     let file = "https://example.org/large";
@@ -347,9 +351,306 @@ fn a_large_attachment_is_saved_once_but_a_large_page_is_refused() {
         std::fs::read(temp.join("Downloads/big.html")).unwrap(),
         bytes
     );
+    // A page of more than its parts hold is not shown: it is offered too.
     typed(&mut a, page);
+    assert!(a.current.doc.holds());
+    let frame = framed_text(&mut a);
+    assert!(frame.contains("too large to show"), "{frame}");
+    assert!(frame.contains("Ctrl+S saves it"), "{frame}");
+    key(&mut a, "C-s");
+    assert!(
+        save_done(&mut a).contains("saved 16777217 bytes"),
+        "{}",
+        a.status_text()
+    );
+    assert_eq!(table.urls(), [file, page], "each asked for once");
+    idle(&a);
+}
+
+/// What is past the most td-web holds is not opened: the page in its place
+/// says so, and `Ctrl+S` asks again and writes the answer as it arrives.
+#[test]
+fn what_is_too_large_to_open_is_saved_from_the_page_that_says_so() {
+    let temp = home();
+    let whole = b"as long as it says";
+    let file = "https://example.org/disk.img";
+    let answers = Table::default().reply(
+        file,
+        200,
+        &[("content-type", "application/octet-stream")],
+        whole,
+    );
+    let table = Arc::new(answers.claiming(file, fetch::MAX_HELD + 1));
+    let mut a = app_over(table.clone());
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, file);
     assert!(!a.current.doc.holds());
-    assert!(framed_text(&mut a).contains("document exceeds 16 MiB"));
-    assert_eq!(table.urls(), [file, page]);
+    let frame = framed_text(&mut a);
+    assert!(frame.contains(fetch::LARGE), "{frame}");
+    assert!(frame.contains("Ctrl+S saves it in Downloads"), "{frame}");
+    key(&mut a, "C-s");
+    let said = save_done(&mut a);
+    assert!(said.contains("disk.img"), "{said}");
+    assert_eq!(
+        std::fs::metadata(temp.join("Downloads/disk.img"))
+            .unwrap()
+            .len(),
+        whole.len() as u64
+    );
+    assert_eq!(table.urls(), [file, file]);
+    idle(&a);
+}
+
+/// Four saves run beside one another, each with its row; the fifth is
+/// refused in words, the same file twice is not begun, and one cancelled
+/// leaves the others.
+#[test]
+fn saves_run_beside_each_other_up_to_their_places() {
+    let temp = home();
+    let url = |n: usize| format!("https://example.org/{n}.bin");
+    let urls: Vec<String> = (1..=5).map(url).collect();
+    let table = urls.iter().fold(Table::default(), |table, url| {
+        table.reply(url, 200, &[("content-type", "x/y")], b"bytes")
+    });
+    let held: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let (gate, release) = gate(table, &held);
+    let mut a = app_over(gate.clone());
+    a.home = Some(temp.to_path_buf());
+    let save =
+        |a: &mut App, url: &str| a.save_link(Url::parse(url).unwrap(), crate::app::Chooser::Person);
+    for url in &urls[..4] {
+        save(&mut a, url);
+        assert_eq!(a.status_text(), "saving in Downloads");
+    }
+    save(&mut a, &urls[0]);
+    assert_eq!(a.status_text(), "this file is being saved already");
+    save(&mut a, &urls[4]);
+    assert_eq!(a.status_text(), crate::app::saving::SAVES_FULL);
+    wait(&mut a, |_| out(&gate) == 4);
+    key(&mut a, "C-j");
+    let frame = framed_text(&mut a);
+    for row in ["Cancel download 1", "Cancel download 4"] {
+        assert!(frame.contains(row), "{row} in {frame}");
+    }
+    // The first row is the newest.
+    key(&mut a, "Return");
+    for _ in 0..4 {
+        release.send(()).unwrap();
+    }
+    save_done(&mut a);
+    assert_eq!(downloaded(&temp), ["1.bin", "2.bin", "3.bin"]);
+    // Its place is free once its thread has ended.
+    wait(&mut a, |a| a.savers.load(Ordering::SeqCst) == 0);
+    save(&mut a, &urls[4]);
+    release.send(()).unwrap();
+    assert!(save_done(&mut a).contains("5.bin"));
+}
+
+/// A download that has come far is not lost to a stray `Escape`, nor to a
+/// window closed once.
+#[test]
+fn a_long_download_ends_by_its_row_or_a_second_close() {
+    let temp = home();
+    let notes = "https://example.org/notes.txt";
+    let (gate, release) = gate(downloads_site(), &[notes]);
+    let mut a = app_over(gate.clone());
+    a.home = Some(temp.to_path_buf());
+    a.save_link(Url::parse(notes).unwrap(), crate::app::Chooser::Person);
+    wait(&mut a, |_| out(&gate) == 1);
+    let far = |a: &App, bytes| {
+        let job = a.saving.iter().next().unwrap();
+        job.state.written.store(bytes, Ordering::Release);
+    };
+    // Out of the address row, where Escape is its own.
+    key(&mut a, "Escape");
+    far(&a, crate::app::saving::LONG + 1);
+    key(&mut a, "Escape");
+    assert!(a.saving.is_some());
+    assert!(a.status_text().contains("Ctrl+J"), "{}", a.status_text());
+    key(&mut a, "C-q");
+    assert!(!a.quit);
+    assert!(a.status_text().contains("close again"));
+    // The same key, still down, is no answer; nor is a close after the
+    // person went on, by the pointer too.
+    let press = |a: &mut App, input| {
+        a.input(input, &mut Board::default());
+    };
+    for _ in 0..3 {
+        press(
+            &mut a,
+            Input::Key {
+                chord: "C-q",
+                repeat: true,
+            },
+        );
+    }
+    assert!(!a.quit);
+    press(
+        &mut a,
+        Input::Wheel {
+            rows: 1,
+            columns: 0,
+        },
+    );
+    press(&mut a, Input::Close);
+    assert!(!a.quit);
+    key(&mut a, "C-q");
+    assert!(a.quit);
+    a.quit = false;
+    far(&a, crate::app::saving::LONG);
+    key(&mut a, "Escape");
+    assert!(a.saving.is_none(), "a short one goes at once");
+    release.send(()).unwrap();
+    idle(&a);
+}
+
+/// All a save has written is the disk's only once it has a name: `Escape`
+/// leaves a long one alone until then, whatever it is at.
+#[test]
+fn escape_leaves_a_long_save_alone_in_each_phase() {
+    let temp = home();
+    let notes = "https://example.org/notes.txt";
+    let (gate, release) = gate(downloads_site(), &[notes]);
+    let mut a = app_over(gate.clone());
+    a.home = Some(temp.to_path_buf());
+    let long = crate::app::saving::LONG;
+    for (at, phase) in [FETCHING, WRITING, SYNCING, PUBLISHING]
+        .into_iter()
+        .enumerate()
+    {
+        a.save_link(Url::parse(notes).unwrap(), crate::app::Chooser::Person);
+        wait(&mut a, |_| out(&gate) == at + 1);
+        let set = |a: &App, phase, bytes| {
+            let job = a.saving.iter().next().unwrap();
+            job.state.written.store(bytes, Ordering::Release);
+            job.state.phase.store(phase, Ordering::SeqCst);
+        };
+        set(&a, phase, long + 1);
+        assert!(!a.escape_save(), "{phase}");
+        assert!(a.saving.is_some(), "{phase}");
+        let job = a.saving.iter().next().unwrap();
+        assert_eq!(job.state.phase.load(Ordering::SeqCst), phase);
+        // Closing waits for all but one still fetching.
+        assert_eq!(a.saving.long(), phase == FETCHING, "{phase}");
+        set(&a, phase, long);
+        assert!(!a.saving.long());
+        assert_eq!(a.escape_save(), phase != PUBLISHING, "{phase}");
+        if phase == PUBLISHING {
+            set(&a, FETCHING, long);
+            assert!(a.escape_save());
+        }
+        release.send(()).unwrap();
+        idle(&a);
+    }
+}
+
+/// Leaving the window, or a middle press in it, takes the asking to close
+/// back as any other act there does.
+#[test]
+fn a_close_after_leaving_the_window_asks_again() {
+    let temp = home();
+    let notes = "https://example.org/notes.txt";
+    let (gate, release) = gate(downloads_site(), &[notes]);
+    let mut a = app_over(gate.clone());
+    a.home = Some(temp.to_path_buf());
+    a.save_link(Url::parse(notes).unwrap(), crate::app::Chooser::Person);
+    wait(&mut a, |_| out(&gate) == 1);
+    let job = a.saving.iter().next().unwrap();
+    let far = crate::app::saving::LONG + 1;
+    job.state.written.store(far, Ordering::Release);
+    let press = |a: &mut App, input| {
+        a.input(input, &mut Board::default());
+    };
+    let asked = |a: &App| !a.quit && a.status_text().contains("close again");
+    press(&mut a, Input::Close);
+    assert!(asked(&a), "{}", a.status_text());
+    press(&mut a, Input::Focus(false));
+    assert!(!asked(&a), "said no more: {}", a.status_text());
+    press(&mut a, Input::Focus(true));
+    press(&mut a, Input::Close);
+    assert!(asked(&a), "{}", a.status_text());
+    let page = a.page_rect();
+    a.middle(page.x + 5, page.y + 5);
+    key(&mut a, "C-w");
+    assert!(asked(&a), "{}", a.status_text());
+    press(&mut a, Input::Close);
+    assert!(a.quit);
+    assert!(a.saving.iter().next().unwrap().state.cancel());
+    release.send(()).unwrap();
+    idle(&a);
+}
+
+/// One of two saves ending is shown by the tick that sees it, whatever the
+/// other is doing.
+#[test]
+fn a_save_that_ends_beside_another_is_drawn() {
+    let temp = home();
+    let urls = ["https://example.org/1.bin", "https://example.org/2.bin"];
+    let table = urls.iter().fold(Table::default(), |table, url| {
+        table.reply(url, 200, &[("content-type", "x/y")], b"bytes")
+    });
+    let (gate, release) = gate(table, &urls);
+    let mut a = app_over(gate.clone());
+    a.home = Some(temp.to_path_buf());
+    for url in urls {
+        a.save_link(Url::parse(url).unwrap(), crate::app::Chooser::Person);
+    }
+    wait(&mut a, |_| out(&gate) == 2);
+    release.send(()).unwrap();
+    for _ in 0..600_000 {
+        a.redraw = false;
+        a.poll(0);
+        if a.saving.iter().count() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    assert_eq!(a.saving.iter().count(), 1);
+    assert!(a.redraw, "{}", a.status_text());
+    release.send(()).unwrap();
+    save_done(&mut a);
+    idle(&a);
+}
+
+/// A download has one number while it runs: another that ends under the
+/// open list leaves each row's number that of the line above it.
+#[test]
+fn a_download_keeps_its_number_as_others_end() {
+    let temp = home();
+    let urls = ["https://example.org/1.bin", "https://example.org/2.bin"];
+    let table = urls.iter().fold(Table::default(), |table, url| {
+        table.reply(url, 200, &[("content-type", "x/y")], b"bytes")
+    });
+    let (gate, release) = gate(table, &urls);
+    let mut a = app_over(gate.clone());
+    a.home = Some(temp.to_path_buf());
+    for (n, url) in urls.iter().enumerate() {
+        a.save_link(Url::parse(url).unwrap(), crate::app::Chooser::Person);
+        wait(&mut a, |_| out(&gate) == n + 1);
+    }
+    key(&mut a, "C-j");
+    let frame = framed_text(&mut a);
+    for line in ["1. Fetching", "2. Fetching"] {
+        assert!(frame.contains(line), "{line} in {frame}");
+    }
+    release.send(()).unwrap();
+    wait(&mut a, |a| a.saving.iter().count() == 1);
+    let (left, url) = {
+        let job = a.saving.iter().next().unwrap();
+        (job.number, job.url.text().to_string())
+    };
+    assert!(url.contains(&format!("/{left}.bin")), "{left} is {url}");
+    let frame = framed_text(&mut a);
+    assert!(frame.contains(&format!("{left}. Fetching")), "{frame}");
+    assert!(!frame.contains(&format!("{}. ", 3 - left)), "{frame}");
+    // The next takes the number that is free.
+    key(&mut a, "Escape");
+    let ended = urls[2 - left];
+    a.save_link(Url::parse(ended).unwrap(), crate::app::Chooser::Person);
+    let numbers: Vec<usize> = a.saving.iter().map(|job| job.number).collect();
+    assert_eq!(numbers, [3 - left, left]);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    save_done(&mut a);
     idle(&a);
 }

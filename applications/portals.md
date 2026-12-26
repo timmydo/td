@@ -425,8 +425,8 @@ lists no dot-name at any depth, so a dot-file or anything in a
 dot-directory cannot be picked. On accept, before anything is sent, the
 portal opens every chosen file read-only by the path the dialog
 accepted: each path element from the held directory before it, no link
-followed, no element empty or a dot-name, the last a regular file of at
-most 16 MiB, opened nonblocking (the view is nodev, so no device opens
+followed, no element empty or a dot-name, the last a regular file of any
+size, opened nonblocking (the view is nodev, so no device opens
 through it, and a FIFO cannot stall the open); one that fails refuses
 the whole choice with response 2 and no descriptor. A file the person's
 own processes swap at that path between the pick and the open is the
@@ -449,7 +449,7 @@ lets it call the portal and receive its directed signals, so its bus
 policy gains nothing. td-web asks with no filter and a title of its
 own naming the page's host alone (td-web/DESIGN.md, "Form controls"),
 or, for a bookmarks file to import, td-web's own fixed words (td-web's
-bookmarks, td-web/DESIGN.md §6, "Bookmarks"), one file at most 4 MiB,
+bookmarks, td-web/DESIGN.md §6, "Bookmarks"), one file,
 so no other word a page chose reaches the dialog: that guards against
 pages, not against a td-web no longer running td's code, whose words
 the dialog shows in its quoted caller fields, as it shows any

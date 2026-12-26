@@ -710,9 +710,9 @@ fn mirror(writing: &mut Writing<'_>, note: Note<'_>) -> bool {
 }
 
 /// The most fetches holding a `cookie` header at once: the window's
-/// navigations and saves, `app::MAX_WORKERS` of them, and its
-/// subresources, `subresource::MAX_SUBRESOURCES`.
-pub const FETCHES: usize = 12;
+/// navigations, `app::MAX_WORKERS` of them, its saves, `app::MAX_SAVES`,
+/// and its subresources, `subresource::MAX_SUBRESOURCES`.
+pub const FETCHES: usize = 16;
 /// The term their headers are reserved from: one header's most for each,
 /// past the term's own control block.
 pub const HEADERS: usize = FETCHES * MAX_HEADER + Budget::metadata_bytes();

@@ -14,6 +14,9 @@ license = "MIT"
 [dependencies]
 td-fetch-protocol = { path = "../td-fetch-protocol" }
 
+[dev-dependencies]
+td-fs = { path = "../td-fs" }
+
 [package.metadata.td-gate]
 clippy-all-targets = true
 

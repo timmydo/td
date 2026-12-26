@@ -7,6 +7,7 @@ use std::os::fd::AsRawFd;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("the editor file syscalls require Linux x86-64");
 
+const SYS_FSTATFS: usize = 138;
 const SYS_FLISTXATTR: usize = 196;
 const SYS_LINKAT: usize = 265;
 const AT_FDCWD: usize = (-100isize) as usize;
@@ -122,4 +123,30 @@ fn result(value: isize) -> io::Result<usize> {
 /// Query list size only: no caller pointer, name, value or mutation.
 pub fn has_attributes(file: &File) -> io::Result<bool> {
     result(syscall3(SYS_FLISTXATTR, file.as_raw_fd() as usize, 0, 0)).map(|size| size != 0)
+}
+
+/// A file system's size and what an unprivileged writer has left of it, in
+/// bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Space {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// The file system holding `file`, asked now.
+pub fn space(file: &File) -> io::Result<Space> {
+    // Linux x86-64 struct statfs: fifteen words, its tail padding included.
+    let mut words = [0u64; 15];
+    result(syscall3(
+        SYS_FSTATFS,
+        file.as_raw_fd() as usize,
+        words.as_mut_ptr() as usize,
+        0,
+    ))?;
+    let [_, block, blocks, _, available, _, _, _, _, fragment, ..] = words;
+    let unit = if fragment == 0 { block } else { fragment };
+    Ok(Space {
+        total: blocks.saturating_mul(unit),
+        free: available.saturating_mul(unit),
+    })
 }

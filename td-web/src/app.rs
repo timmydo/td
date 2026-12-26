@@ -91,7 +91,7 @@ const MAX_QUERY: usize = td_page::search::MAX_QUERY;
 const MAX_LABEL: usize = 64;
 /// The most pages each of back and forward keeps.
 pub const MAX_HISTORY: usize = 100;
-/// The most fetch threads at once, navigations and saves together.
+/// The most fetch threads at once beside the saves' (`MAX_SAVES`).
 pub const MAX_WORKERS: usize = 4;
 /// Cells a `Left` or `Right` press, or a wheel's column, scrolls across.
 const ACROSS: i64 = 4;
@@ -100,6 +100,8 @@ const LOADING_WAIT_MS: u64 = 50;
 const CONTROL_PER_TURN: usize = 4;
 /// Links the portal handed td-web opened each turn: as many as may wait.
 const LINKS_PER_TURN: usize = 4;
+/// `App::quit_asked` as the asking leaves it.
+const QUIT_ASKED: u8 = 2;
 /// How often an idle window looks for a link the portal handed td-web: a
 /// quarter second, which a person does not wait on, rather than the
 /// loading pace for the whole life of the shipped program; and while a
@@ -186,6 +188,7 @@ impl Posted {
         let body = self.body.as_ref()?;
         Some(fetch::Post {
             body: body.bytes(),
+            files: body.holds_files().then_some(&**body),
             media: body.content_type(),
             public: self.resent.public,
             origin: body.origin(),
@@ -457,11 +460,11 @@ impl Drop for Importing {
     }
 }
 
-/// A chooser thread alive, counted in the window's `choosers` until it
-/// ends.
-struct LiveChooser(BudgetShared<AtomicUsize>);
+/// A chooser or save thread alive, counted in the window's `choosers` or
+/// `savers` until it ends.
+struct LiveThread(BudgetShared<AtomicUsize>);
 
-impl Drop for LiveChooser {
+impl Drop for LiveThread {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -526,6 +529,10 @@ struct Saving {
     progress: (u8, usize),
     source: menu::downloads::Source,
     visible: bool,
+    id: u32,
+    /// Its number in the list, while it runs: one of `1..=MAX_SAVES`.
+    number: usize,
+    url: Url,
     answer: Receiver<Option<Cow<'static, str>>>,
     state: Arc<SaveState>,
     thread: JoinHandle<()>,
@@ -569,6 +576,16 @@ struct Loading {
     /// The address row names it while the page shown stays: the person
     /// chose it, and has not used that page since.
     named: bool,
+}
+
+impl Loading {
+    /// The form's body while its files are on their way.
+    fn uploading(&self) -> Option<&crate::submit::Body> {
+        self.posted
+            .as_ref()
+            .and_then(|posted| posted.body.as_deref())
+            .filter(|body| body.holds_files() && body.sent() < body.len())
+    }
 }
 
 /// A navigation's stop flag, raised when its `Loading` goes.
@@ -1190,7 +1207,14 @@ pub struct App {
     reading: Option<(Current, String)>,
     loading: Option<Loading>,
     message: Option<Cow<'static, str>>,
-    saving: Option<Saving>,
+    saving: Saves,
+    /// Names each save for its row in the list.
+    save_ids: u32,
+    /// The save threads out, stopped ones still ending included.
+    savers: BudgetShared<AtomicUsize>,
+    /// Asked to close while a long download runs: 2 by this input, 1 by
+    /// the one before.
+    quit_asked: u8,
     downloads: menu::downloads::Downloads,
     home: Option<PathBuf>,
     pointer: Option<(i64, i64)>,
@@ -1344,10 +1368,11 @@ fn arrive(
                 None
             });
             let attachment = loaded.reply.attachment();
+            let large = loaded.reply.body.len() as u64 > fetch::MAX_DOCUMENT;
             let script = sheets
                 .script
                 .take()
-                .filter(|_| attachment.is_none())
+                .filter(|_| attachment.is_none() && !large)
                 .and_then(|permit| permit.admit(&loaded.url, &loaded.reply, renderer.budget()))
                 .map(|mut grant| {
                     // Keep resubmission tied to the original entry, including
@@ -1394,6 +1419,7 @@ fn arrive(
                 want,
                 document::Delivery {
                     attachment: attachment.is_some(),
+                    large,
                     charge: navigation.charge,
                     name,
                 },
@@ -1436,7 +1462,12 @@ fn arrive(
             // A source's tab whose fetch failed is a source's still.
             let want = layout_for(&url);
             let mut buffer = [0; td_page::tree::MAX_OWN_TEXT];
-            let guidance = if post.is_some() {
+            // Asked for again, a form would be sent again.
+            let refetch = (post.is_none() && (why == fetch::LARGE || why == fetch::SLOW))
+                .then(|| sheets.request.share());
+            let guidance = if refetch.is_some() {
+                "Ctrl+S saves it in Downloads as it arrives, whatever its size.\nAlt+Left goes back."
+            } else if post.is_some() {
                 "The form may already have reached the site. Check before sending it again.\nAlt+Left goes back."
             } else {
                 "Check the address with Ctrl+L or try again with F5.\nAlt+Left goes back."
@@ -1449,6 +1480,7 @@ fn arrive(
             .unwrap_or(&why);
             let mut doc = renderer.error(Some(url), message, want);
             doc.source = sheets.source;
+            doc.refetch = refetch;
             Some((doc, fragment))
         }
     }
@@ -1503,7 +1535,8 @@ const MAX_SAVED_URL: usize = 60;
 const MIN_SAVED_URL: usize = 16;
 
 mod saving;
-use saving::saved;
+use saving::{saved, Saves, SAVES_FULL};
+pub(crate) use saving::{MAX_SAVES, SAVE_STACK};
 
 impl App {
     pub fn new(
@@ -1527,6 +1560,8 @@ impl App {
         })?;
         let scratch = Scratch::new_empty();
         let choosers =
+            BudgetShared::new(renderer.budget(), AtomicUsize::new(0)).map_err(|_| String::new())?;
+        let savers =
             BudgetShared::new(renderer.budget(), AtomicUsize::new(0)).map_err(|_| String::new())?;
         let viewers = BudgetShared::new(renderer.budget(), Viewers::default()).map_err(|_| {
             td_alloc::string_in(renderer.budget(), "no memory for the viewer count")
@@ -1624,7 +1659,10 @@ impl App {
             reading: None,
             loading: None,
             message: None,
-            saving: None,
+            saving: Saves::default(),
+            save_ids: 0,
+            savers,
+            quit_asked: 0,
             downloads: menu::downloads::Downloads::default(),
             home: None,
             pointer: None,
@@ -2329,12 +2367,15 @@ impl App {
     /// The tab shown closed, kept to open again where the budget keeps
     /// it, and the next shown; the window with its last tab.
     fn close_tab(&mut self) {
-        self.tab = None;
         if self.tabs.len() <= 1 {
-            self.storage.clear(&self.renderer);
-            self.quit = true;
+            self.ask_quit();
+            if self.quit {
+                self.tab = None;
+                self.storage.clear(&self.renderer);
+            }
             return;
         }
+        self.tab = None;
         self.storage.sweep(&self.renderer);
         let kept = self.park(false);
         if kept.is_none() {
@@ -3998,43 +4039,68 @@ impl App {
             self.message = Some("fonts stopped".into());
             return true;
         }
-        self.cancel_save()
+        self.escape_save()
     }
 
-    fn cancel_save(&mut self) -> bool {
+    /// `Escape`'s part: the newest save stopped, unless it is a long one.
+    fn escape_save(&mut self) -> bool {
+        self.settle_save();
+        let newest = self
+            .saving
+            .iter()
+            .next()
+            .map(|job| (job.id, job.long(), job.visible));
+        match newest {
+            Some((_, true, false)) | None => false,
+            Some((_, true, true)) => {
+                self.message = Some(Cow::Borrowed(
+                    "a long download goes on; Ctrl+J lists it and cancels it",
+                ));
+                false
+            }
+            Some((id, false, _)) => self.cancel_save(id),
+        }
+    }
+
+    fn cancel_save(&mut self, id: u32) -> bool {
         // A save that has answered says what became of it, a failure
         // included, rather than being called stopped.
         self.settle_save();
-        let Some(saving) = &self.saving else {
+        // Its worker keeps its slot until the unnamed file is dropped.
+        let Some(saving) = self.saving.take(|job| job.id == id && job.state.cancel()) else {
             return false;
         };
-        let stopped = saving.state.cancel();
-        if stopped {
-            // Its worker keeps its slot until the unnamed file is dropped.
-            if saving.visible {
-                let notice = "save stopped: no file saved";
-                self.downloads.record(notice);
-                self.message = Some(Cow::Borrowed(notice));
-            }
-            self.saving = None;
+        if saving.visible {
+            let notice = "save stopped: no file saved";
+            self.downloads.record(notice);
+            self.message = Some(Cow::Borrowed(notice));
         }
-        stopped
+        true
+    }
+
+    /// Closes the window, at the second asking in a row when that ends a
+    /// download past `saving::LONG` bytes.
+    fn ask_quit(&mut self) {
+        self.quit = self.quit_asked != 0 || !self.saving.long();
+        if !self.quit {
+            self.quit_asked = QUIT_ASKED;
+            self.message = Some(Cow::Borrowed(saving::CLOSE_AGAIN));
+        }
     }
 
     /// What closing the window waits for: a save writing its file is
     /// waited for, its write and syncs unbounded in time; one still
     /// fetching is dropped and writes nothing.
     fn finish_saving(&mut self) {
-        let Some(saving) = self.saving.take() else {
-            return;
-        };
-        let dropped = saving
-            .state
-            .phase
-            .compare_exchange(FETCHING, STOPPED, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        if !dropped {
-            let _ = saving.thread.join();
+        while let Some(saving) = self.saving.take(|_| true) {
+            let dropped = saving
+                .state
+                .phase
+                .compare_exchange(FETCHING, STOPPED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+            if !dropped {
+                let _ = saving.thread.join();
+            }
         }
     }
 
@@ -4135,20 +4201,16 @@ impl App {
         // The page's, as it would be saved: a form's answer's rules and
         // its status are the page's, not its reader view's.
         self.leave_reader();
-        if self.saving.is_some() {
-            self.message = Some(Cow::Borrowed("a save is under way"));
-            return;
-        }
         let doc = &self.current.doc;
         let Some(url) = &doc.url else {
             self.message = Some(Cow::Borrowed("nothing to save: this page is td-web's own"));
             return;
         };
-        if doc.status == 0 {
+        if doc.status == 0 && doc.refetch.is_none() {
             self.message = Some(Cow::Borrowed("not saved: the page could not be fetched"));
             return;
         }
-        if !save::complete(doc.status) {
+        if doc.refetch.is_none() && !save::complete(doc.status) {
             self.message = Some(status_message(
                 &admission,
                 format_args!("not saved: the server answered {}", doc.status),
@@ -4190,20 +4252,17 @@ impl App {
             }
             None => None,
         };
+        let request = doc.resume.as_ref().or(doc.refetch.as_ref());
         let first = fetch::Resent {
-            forms: doc.resume.as_ref().and_then(|r| r.forms()),
+            forms: request.and_then(|r| r.forms()),
             context: Context::SameSite,
-            public: doc.resume.as_ref().is_some_and(|request| request.public),
+            public: request.is_some_and(|request| request.public),
             tainted: false,
         };
         self.start_save(admission, url, held, first, false);
     }
 
     fn save_link(&mut self, url: Url, by: Chooser) {
-        if self.saving.is_some() {
-            self.message = Some(Cow::Borrowed("a save is under way"));
-            return;
-        }
         let first = fetch::Resent {
             forms: None,
             context: self.context_for(&url, by),
@@ -4227,12 +4286,19 @@ impl App {
         first: fetch::Resent,
         check_link: bool,
     ) {
-        if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
-            self.message = Some(Cow::Borrowed(
-                "earlier pages are still loading; try again shortly",
-            ));
+        self.settle_save();
+        if self.saving.has(&url) {
+            self.message = Some(Cow::Borrowed("this file is being saved already"));
             return;
         }
+        if self.saving.full() || self.savers.load(Ordering::SeqCst) >= MAX_SAVES {
+            self.message = Some(Cow::Borrowed(SAVES_FULL));
+            return;
+        }
+        let Some(from) = copy_url(&admission, &url) else {
+            self.message = Some(Cow::Borrowed("not saved: no memory"));
+            return;
+        };
         let directory = match save::downloads(&admission, self.home.as_deref()) {
             Ok(directory) => directory,
             Err(why) => {
@@ -4244,7 +4310,7 @@ impl App {
             self.message = Some(Cow::Borrowed("not saved: no memory"));
             return;
         };
-        let Ok(cookies) = self.cookies.try_clone() else {
+        let (Ok(cookies), Ok(live)) = (self.cookies.try_clone(), self.savers.try_clone()) else {
             self.message = Some(Cow::Borrowed("not saved: no memory"));
             return;
         };
@@ -4274,12 +4340,13 @@ impl App {
         let told = Arc::clone(&state);
         let (send, answer) = mpsc::channel();
         let fetcher = Arc::clone(&self.fetcher);
-        self.workers.fetch_add(1, Ordering::SeqCst);
-        let worker = Worker(Arc::clone(&self.workers));
+        self.savers.fetch_add(1, Ordering::SeqCst);
+        let live = LiveThread(live);
         let spawned = std::thread::Builder::new()
             .name(worker_name)
+            .stack_size(SAVE_STACK)
             .spawn(move || {
-                let _worker = worker;
+                let _live = live;
                 let (fetcher, cookies, directory, told, send) =
                     (fetcher, cookies, directory, told, send);
                 let screen = match &filters {
@@ -4296,14 +4363,18 @@ impl App {
             });
         match spawned {
             Ok(thread) => {
-                self.saving = Some(Saving {
+                self.save_ids = self.save_ids.wrapping_add(1);
+                self.saving.add(Saving {
                     progress: (begun, usize::MAX),
                     visible: true,
+                    id: self.save_ids,
+                    number: self.saving.number(),
+                    url: from,
                     source,
                     answer,
                     state,
                     thread,
-                })
+                });
             }
             Err(why) => {
                 self.message = Some(status_message(
@@ -4315,25 +4386,29 @@ impl App {
         }
     }
 
-    /// Takes a finished save's answer into the status row.
+    /// Takes the finished saves' answers into the status row and the list.
     fn settle_save(&mut self) {
-        let Some(saving) = &self.saving else {
-            return;
-        };
-        let answered = match saving.answer.try_recv() {
-            Ok(answered) => answered,
-            Err(TryRecvError::Empty) => return,
+        let mut answered = None;
+        while let Some(saving) = self.saving.take(|job| match job.answer.try_recv() {
+            Ok(answer) => {
+                answered = answer;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
-                Some(Cow::Borrowed("not saved: the save ended without an answer"))
+                answered = Some(Cow::Borrowed("not saved: the save ended without an answer"));
+                true
             }
-        };
-        if saving.visible {
-            if let Some(notice) = answered.as_deref() {
-                self.downloads.record(notice);
+        }) {
+            let answered = answered.take();
+            self.redraw = true;
+            if saving.visible {
+                if let Some(notice) = answered.as_deref() {
+                    self.downloads.record(notice);
+                }
+                self.message = answered;
             }
-            self.message = answered;
         }
-        self.saving = None;
     }
 
     // The page.
@@ -5159,10 +5234,9 @@ impl App {
 
     /// Asks the file chooser for file input `node`'s files, on a thread
     /// of its own: one file, or several when it is `multiple`, its
-    /// `accept` not asked (the trusted dialog shows no page's words), the
-    /// files read into the page's budget within what the page's other
-    /// inputs leave of `MAX_FILES`. One
-    /// choice at a time; its answer is taken by `settle_pick`.
+    /// `accept` not asked (the trusted dialog shows no page's words), kept
+    /// as their descriptors until a form sends them. One choice at a time;
+    /// its answer is taken by `settle_pick`.
     fn choose_files(&mut self, node: NodeId) {
         if self.current.picking.is_some() {
             self.message = Some(Cow::Borrowed("a file is being chosen already"));
@@ -5181,7 +5255,6 @@ impl App {
             return;
         };
         let multiple = element.attribute("multiple").is_some();
-        let room = crate::files::MAX_FILES.saturating_sub(self.current.forms.files_beside(node));
         let shared = |gone: BudgetShared<AtomicBool>| {
             let told = gone.try_clone()?;
             Ok::<_, td_alloc::BudgetError>((gone, told))
@@ -5201,11 +5274,7 @@ impl App {
             self.message = Some(Cow::Borrowed(crate::files::Refusal::Memory.says()));
             return;
         };
-        let ask = pick::Ask {
-            multiple,
-            room,
-            site,
-        };
+        let ask = pick::Ask { multiple, site };
         let Ok(live) = self.choosers.try_clone() else {
             self.message = Some(Cow::Borrowed(crate::files::Refusal::Memory.says()));
             return;
@@ -5214,7 +5283,7 @@ impl App {
         let picker = self.picker;
         self.choosers.fetch_add(1, Ordering::SeqCst);
         // Counted until the thread ends, or its closure drops unspawned.
-        let live = LiveChooser(live);
+        let live = LiveThread(live);
         let spawned = std::thread::Builder::new().spawn(move || {
             let _live = live;
             // A page let go drops what was chosen here, zeroed.
@@ -5669,7 +5738,7 @@ impl App {
             submitter,
             &self.current.forms.displayed(&page.tree),
             (url, &base),
-            (self.renderer.budget(), self.current.forms.files_total()),
+            (self.renderer.budget(), &self.current.forms),
         );
         use crate::submit::Submission;
         let made = made.map(|submission| match submission {
@@ -6587,7 +6656,6 @@ impl App {
             let told = gone.try_clone()?;
             let ask = pick::Ask {
                 multiple: false,
-                room: bookmarks::MAX_IMPORT,
                 site: td_alloc::BudgetString::copy(budget, "td-web's bookmarks")?,
             };
             Ok::<_, td_alloc::BudgetError>((
@@ -6605,7 +6673,7 @@ impl App {
         let (send, answer) = mpsc::channel();
         let picker = self.picker;
         self.choosers.fetch_add(1, Ordering::SeqCst);
-        let live = LiveChooser(live);
+        let live = LiveThread(live);
         let spawned = std::thread::Builder::new().spawn(move || {
             let _live = live;
             let _ = send.send(picker.pick(&ask, &budget, &told));
@@ -6653,10 +6721,22 @@ impl App {
         let Some(profile) = self.bookmark_profile() else {
             return;
         };
-        let Some(text) = files
-            .get(0)
-            .and_then(|file| core::str::from_utf8(file.bytes()).ok())
-        else {
+        let bytes = match files.get(0).map(|file| {
+            file.source()
+                .whole(&self.window_budget, bookmarks::MAX_IMPORT)
+        }) {
+            Some(Ok(Some(bytes))) => bytes,
+            Some(Ok(None)) => {
+                self.message = Some(Cow::Borrowed(bookmarks::IMPORT_LARGE));
+                return;
+            }
+            Some(Err(why)) => {
+                self.message = Some(Cow::Borrowed(why.says()));
+                return;
+            }
+            None => return,
+        };
+        let Ok(text) = core::str::from_utf8(&bytes) else {
             self.message = Some(Cow::Borrowed("not imported: the file is not UTF-8 text"));
             return;
         };
@@ -6789,7 +6869,7 @@ impl App {
         }
         fetch::cache::Cache::retire(&mut self.page_cache);
         self.downloads = menu::downloads::Downloads::default();
-        if let Some(job) = &mut self.saving {
+        for job in self.saving.iter_mut() {
             job.visible = false;
         }
         if self.private {
@@ -6893,7 +6973,7 @@ impl App {
             "M-Left" => return self.step(Motion::Back),
             "M-Right" => return self.step(Motion::Forward),
             "C-q" => {
-                self.quit = true;
+                self.ask_quit();
                 return;
             }
             "C-f" => return self.open_find(),
@@ -7270,22 +7350,19 @@ impl App {
             let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
             let url = address::address_text(&loading.url, None, &mut whole, &mut cut);
             let room = columns.saturating_sub("loading ".len() + styles.len());
+            if let Some(body) = loading.uploading() {
+                let (sent, all) = (save::Size(body.sent()), save::Size(body.len()));
+                return td_alloc::format_in(
+                    budget,
+                    format_args!("sending {sent} of {all}; Escape stops"),
+                )
+                .map(Cow::Owned)
+                .map_err(|_| Cow::Borrowed("sending"));
+            }
             let shown = shown::address(url, room);
             return td_alloc::format_in(budget, format_args!("loading {styles}{shown}"))
                 .map(Cow::Owned)
                 .map_err(|_| Cow::Borrowed("loading"));
-        }
-        if let Some(job) = &self.saving {
-            if job.visible
-                && job.state.phase.load(Ordering::SeqCst) == FETCHING
-                && job.state.written.load(Ordering::Acquire) != usize::MAX
-            {
-                let mut buffer = [0; 144];
-                return td_alloc::string_in(budget, job.state.detail(&mut buffer))
-                    .map(Cow::Owned)
-                    .map_err(|_| Cow::Borrowed("saving in Downloads"));
-            }
-            return Ok(Cow::Borrowed("saving in Downloads"));
         }
         let shown = |link: Option<usize>| link.and_then(|link| self.link_shown(link));
         // The hovered link's, else the focused one's: a control has none.
@@ -7306,6 +7383,18 @@ impl App {
             }
             .map(Cow::Owned)
             .map_err(|_| Cow::Borrowed(""));
+        }
+        if let Some(job) = self.saving.iter().next() {
+            if job.visible
+                && job.state.phase.load(Ordering::SeqCst) == FETCHING
+                && job.state.written.load(Ordering::Acquire) != usize::MAX
+            {
+                let mut buffer = [0; 144];
+                return td_alloc::string_in(budget, job.state.detail(&mut buffer))
+                    .map(Cow::Owned)
+                    .map_err(|_| Cow::Borrowed("saving in Downloads"));
+            }
+            return Ok(Cow::Borrowed("saving in Downloads"));
         }
         if self.checkpoint_failed && !self.private && self.suggestions.is_none() {
             return Ok(Cow::Borrowed("could not update saved tabs, will retry"));
@@ -7628,6 +7717,28 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
+        match input {
+            // The key that asked is still down: no answer.
+            Input::Key { repeat: true, .. } if self.quit_asked == QUIT_ASKED => return self.flow(),
+            Input::Key { .. } | Input::Close => self.quit_asked >>= 1,
+            Input::Pointer {
+                phase: PointerPhase::Press,
+                ..
+            }
+            | Input::Wheel { .. }
+            | Input::Paste(_)
+            | Input::PasteImage { .. }
+            | Input::Context { .. } => self.quit_asked = 0,
+            // Back at the window later, the person is asked anew.
+            Input::Focus(false) => {
+                self.quit_asked = 0;
+                if self.message.as_deref() == Some(saving::CLOSE_AGAIN) {
+                    self.message = None;
+                    self.redraw = true;
+                }
+            }
+            _ => {}
+        }
         if self.passkey.is_some() {
             self.key_input(input);
             return self.flow();
@@ -7779,7 +7890,7 @@ impl Handler for App {
                 self.paste(text);
             }
             Input::Context { x, y } => self.page_menu(x, y),
-            Input::Close => self.quit = true,
+            Input::Close => self.ask_quit(),
             Input::Focus(focused) => {
                 self.window_blurred = !focused;
                 if focused {
@@ -7855,8 +7966,7 @@ impl Handler for App {
         }
         if self.saving.is_some() {
             self.settle_save();
-            self.redraw |= self.saving.is_none();
-            if let Some(job) = self.saving.as_mut().filter(|job| job.visible) {
+            for job in self.saving.iter_mut().filter(|job| job.visible) {
                 let current = (
                     job.state.phase.load(Ordering::SeqCst),
                     job.state.written.load(Ordering::Acquire),
@@ -7980,6 +8090,7 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
+        self.quit_asked = 0;
         if self.passkey.is_some() {
             return self.flow();
         }
@@ -8756,7 +8867,7 @@ mod tests {
     fn idle(app: &App) {
         let deadline = std::time::Instant::now() + WAIT;
         while std::time::Instant::now() < deadline {
-            if app.workers.load(Ordering::SeqCst) == 0 {
+            if app.workers.load(Ordering::SeqCst) == 0 && app.savers.load(Ordering::SeqCst) == 0 {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -11848,7 +11959,7 @@ mod tests {
     }
 
     #[test]
-    fn one_save_at_a_time_and_the_status_row_says_so() {
+    fn a_file_being_saved_is_not_begun_again_and_the_status_row_says_so() {
         let temp = home();
         let (release, held) = mpsc::channel();
         let mut app = app_over(Arc::new(Held {
@@ -11864,7 +11975,7 @@ mod tests {
         assert_eq!(app.status_text(), "saving in Downloads");
         assert_eq!(app.wait_ms(0), LOADING_WAIT_MS);
         key(&mut app, "C-s");
-        assert_eq!(app.status_text(), "a save is under way");
+        assert_eq!(app.status_text(), "this file is being saved already");
         release.send(()).unwrap();
         assert_eq!(
             save_done(&mut app),
@@ -11910,7 +12021,7 @@ mod tests {
         // Another save starts at once, beside the stopped one's fetch.
         key(&mut app, "C-s");
         assert!(app.saving.is_some());
-        assert_eq!(app.workers.load(Ordering::SeqCst), 2);
+        assert_eq!(app.savers.load(Ordering::SeqCst), 2);
         release.send(()).unwrap();
         release.send(()).unwrap();
         assert_eq!(
@@ -11973,7 +12084,7 @@ mod tests {
         typed(&mut app, "example.org/report");
         key(&mut app, "C-s");
         let end = std::time::Instant::now() + WAIT;
-        while !app.saving.as_ref().unwrap().thread.is_finished() {
+        while !app.saving.iter().next().unwrap().thread.is_finished() {
             assert!(std::time::Instant::now() < end);
             std::thread::yield_now();
         }
@@ -14543,7 +14654,7 @@ mod tests {
     #[derive(Default)]
     struct Chooser {
         answers: Mutex<Vec<Answer>>,
-        asked: Mutex<Vec<(bool, String, usize)>>,
+        asked: Mutex<Vec<(bool, String)>>,
         saw_gone: AtomicBool,
     }
 
@@ -14563,15 +14674,14 @@ mod tests {
             self.asked
                 .lock()
                 .unwrap()
-                .push((ask.multiple, ask.site.to_string(), ask.room));
+                .push((ask.multiple, ask.site.to_string()));
             match self.answers.lock().unwrap().remove(0) {
                 Answer::Files(list) => {
                     let mut files = crate::files::Files::new(budget).unwrap();
                     for (name, bytes) in list {
                         files
-                            .add(budget, name, bytes.len(), ask.room)
+                            .add(budget, name, crate::files::tests::holding(&bytes))
                             .unwrap()
-                            .copy_from_slice(&bytes);
                     }
                     Picked::Chosen(files)
                 }
@@ -14836,11 +14946,11 @@ mod tests {
             app.current
                 .forms
                 .file(node, index)
-                .map(|f| (f.name.to_string(), f.media.to_string(), f.bytes.to_vec()))
+                .map(|f| (f.name.to_string(), f.media.to_string(), f.len))
         };
         assert_eq!(
             held(&app, up, 1),
-            Some(("b.png".into(), "image/png".into(), vec![0, 1]))
+            Some(("b.png".into(), "image/png".into(), 2))
         );
         assert_eq!(
             td_page::controls::file_choice(&app.current.forms, up).map(|c| c.count),
@@ -14852,14 +14962,8 @@ mod tests {
         assert_eq!(held(&app, one, 0).map(|f| f.0), Some("c.bin".into()));
         {
             let asked = chooser.asked.lock().unwrap();
-            assert_eq!(
-                asked[0],
-                (true, "example.org".into(), crate::files::MAX_FILES)
-            );
-            assert_eq!(
-                asked[1],
-                (false, "example.org".into(), crate::files::MAX_FILES - 7)
-            );
+            assert_eq!(asked[0], (true, "example.org".into()));
+            assert_eq!(asked[1], (false, "example.org".into()));
         }
         key(&mut app, "Tab");
         key(&mut app, "Return");
@@ -14988,6 +15092,77 @@ mod tests {
         let parked = app.tabs.parked_mut().next().unwrap();
         assert!(parked.kept.as_ref().unwrap().page.picking.is_none());
         assert!(told(chooser));
+    }
+
+    /// Steps an upload on a word from the test: a first part, then the
+    /// rest, then the answer.
+    struct Uploads {
+        table: Arc<Table>,
+        go: Mutex<mpsc::Receiver<()>>,
+        at: AtomicUsize,
+    }
+
+    impl Fetcher for Uploads {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            self.table.get(url, ask, cookie)
+        }
+
+        fn upload(
+            &self,
+            _: &str,
+            ask: Ask,
+            cookie: &str,
+            (_, form): (&str, &crate::submit::Body),
+            _: &dyn Fn() -> bool,
+            _: &mut fetch::Navigation<'_>,
+        ) -> Result<Reply, String> {
+            let mut reader = form.reader();
+            let mut part = vec![0; form.len() as usize / 2];
+            std::io::Read::read_exact(&mut reader, &mut part).unwrap();
+            self.at.store(1, Ordering::SeqCst);
+            let _ = self.go.lock().unwrap().recv();
+            std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+            self.at.store(2, Ordering::SeqCst);
+            let _ = self.go.lock().unwrap().recv();
+            self.table.get("https://example.org/p", ask, cookie)
+        }
+    }
+
+    /// The status row follows a form's files as they go, small ones too,
+    /// and says once they are sent that the answer is what it waits for.
+    #[test]
+    fn the_status_row_follows_an_upload_to_its_end() {
+        let form = "<title>F</title><form method=post enctype=multipart/form-data action=/p>\
+                    <input type=file name=up id=up><input type=submit id=go></form>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", form)
+                .page("https://example.org/p", "text/html", "<title>P</title>"),
+        );
+        let (go, steps) = mpsc::channel();
+        let uploads = Arc::new(Uploads {
+            table,
+            go: Mutex::new(steps),
+            at: AtomicUsize::new(0),
+        });
+        let mut app = app_over(uploads.clone());
+        app.picker = Chooser::answering(vec![Answer::Files(vec![("a", vec![b'x'; 4000])])]);
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "space");
+        picked(&mut app);
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        for (step, says) in [(1, "sending 2."), (2, "loading ")] {
+            app.redraw = false;
+            wait(&mut app, |_| uploads.at.load(Ordering::SeqCst) == step);
+            app.poll(0);
+            assert!(app.redraw, "step {step}");
+            assert!(app.status_text().starts_with(says), "{}", app.status_text());
+            go.send(()).unwrap();
+        }
+        settle(&mut app);
+        assert_eq!(app.title(), "P - td-web");
     }
 
     /// A tab left while its form's chosen files are sent keeps no body

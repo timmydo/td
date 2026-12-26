@@ -360,24 +360,6 @@ impl Forms {
         }
     }
 
-    /// The bytes the page's chosen files hold but file input `node`'s:
-    /// what a new choice for it leaves of `MAX_FILES`.
-    pub fn files_beside(&self, node: NodeId) -> usize {
-        self.files.as_ref().map_or(0, |list| {
-            list.iter()
-                .filter(|(at, _)| *at != node)
-                .fold(0usize, |sum, (_, files)| sum.saturating_add(files.total()))
-        })
-    }
-
-    /// The bytes all the page's chosen files hold.
-    pub fn files_total(&self) -> usize {
-        self.files.as_ref().map_or(0, |list| {
-            list.iter()
-                .fold(0usize, |sum, (_, files)| sum.saturating_add(files.total()))
-        })
-    }
-
     /// Forgets every change: the tree they were of is let go.
     pub fn clear(&mut self) {
         self.changed = None;
@@ -501,6 +483,14 @@ impl State for Displayed<'_> {
     }
 }
 
+impl crate::submit::Sources for Forms {
+    fn source(&self, (node, index): (NodeId, usize)) -> Option<&crate::files::Source> {
+        let list = self.files.as_ref()?;
+        let at = list.binary_search_by_key(&node, |(at, _)| *at).ok()?;
+        Some(list.get(at)?.1.get(index)?.source())
+    }
+}
+
 impl State for Forms {
     fn checked(&self, tree: &Tree, node: NodeId) -> Option<bool> {
         let document = tree.document();
@@ -542,7 +532,8 @@ impl State for Forms {
         Some(ChosenFile {
             name: file.name(),
             media: file.media(),
-            bytes: file.bytes(),
+            len: file.source().len(),
+            at: (node, index),
         })
     }
 
@@ -868,7 +859,7 @@ mod tests {
         for input in ["fu", "gu"] {
             let mut files = Files::new(&budget).unwrap();
             files
-                .add(&budget, "a.txt", 1, crate::files::MAX_FILES)
+                .add(&budget, "a.txt", crate::files::tests::holding(b"x"))
                 .unwrap();
             forms.choose_files(&budget, id(input), files).unwrap();
         }

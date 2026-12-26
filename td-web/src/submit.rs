@@ -7,14 +7,17 @@
 //! `text/plain` (HTML's "submit as entity body"), written into buffers of
 //! the budget given, the window's: a POST's body outlives its page.
 
+use crate::files::Source;
+use std::sync::atomic::{AtomicU64, Ordering};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
 use td_page::controls::{self, Entries, State, Value};
 use td_page::tree::Tree;
 use td_url::{Reference, Url, MAX_URL};
 
-/// The most bytes a form's POST body holds: a form's fields, not an
-/// upload (the fetch service takes 32 MiB, mail's attachments).
+/// The most bytes a form's fields make in a POST body, held in memory
+/// and in the history: some two hundred pages of text. Its files are
+/// neither held nor counted.
 pub const MAX_FORM_BODY: usize = 1 << 20;
 
 /// How a POST's entries are written: its submitter's `formenctype`,
@@ -28,8 +31,8 @@ pub enum Enctype {
 }
 
 /// A multipart body's boundary: `td-web-form-` and 16 hex digits of a
-/// hash of the entries and a salt, tried again with the next salt while
-/// the body holds it anywhere but its delimiters, `BOUNDARY_TRIES`
+/// hash of a random number and a salt, tried again with the next salt while
+/// the fields hold it anywhere but its delimiters, `BOUNDARY_TRIES`
 /// times.
 const BOUNDARY_PREFIX: &str = "td-web-form-";
 const BOUNDARY: usize = BOUNDARY_PREFIX.len() + 16;
@@ -38,23 +41,38 @@ const MULTIPART: &str = "multipart/form-data; boundary=";
 /// The longest content type a body is sent as: a multipart one.
 const MAX_MEDIA: usize = MULTIPART.len() + BOUNDARY;
 
-/// A form's POST body, at most `MAX_FORM_BODY` bytes and the bytes of
-/// the files it carries, the content type it is sent as, and the origin
-/// of the document whose form wrote it, its `origin` header. Its bytes,
-/// a password's or a chosen file's perhaps, are zeroed when it is
-/// dropped, best effort.
-#[derive(PartialEq, Eq)]
+/// A form's POST body: at most `MAX_FORM_BODY` bytes written here, and the
+/// files it carries between them, read from their descriptors as they are
+/// sent; the content type it is sent as, and the origin of the document
+/// whose form wrote it, its `origin` header. Its bytes, a password's
+/// perhaps, are zeroed when it is dropped, best effort.
 pub struct Body {
     bytes: BudgetVec<u8>,
+    /// Each file and where it goes, before the byte of `bytes` so
+    /// numbered, in order.
+    files: BudgetVec<(usize, Source)>,
+    len: u64,
+    /// How much of it the hop under way has handed on.
+    sent: AtomicU64,
     media: [u8; MAX_MEDIA],
     media_len: usize,
-    files: bool,
     origin: BudgetString,
 }
 
 impl Body {
+    /// What is written here: the body whole, unless it `holds_files`.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The bytes it is sent as, its files' with them.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// How many of its bytes are handed on.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     /// The serialized origin of the document that sent it.
@@ -65,7 +83,7 @@ impl Body {
     /// Whether it carries chosen files' bytes, which history does not
     /// keep (DESIGN.md, "Form controls").
     pub fn holds_files(&self) -> bool {
-        self.files
+        !self.files.is_empty()
     }
 
     /// Its `content-type`.
@@ -73,14 +91,94 @@ impl Body {
         let media = self.media.get(..self.media_len).unwrap_or_default();
         core::str::from_utf8(media).unwrap_or(FORM)
     }
+
+    /// The body from its first byte, for one hop.
+    pub fn reader(&self) -> Reader<'_> {
+        self.sent.store(0, Ordering::Relaxed);
+        Reader {
+            body: self,
+            text: 0,
+            file: 0,
+            at: 0,
+        }
+    }
+}
+
+/// Reads a body in the steps asked for, a file's bytes from its file.
+pub struct Reader<'a> {
+    body: &'a Body,
+    /// The next byte of `bytes`, the next file, and the next byte there.
+    text: usize,
+    file: usize,
+    at: u64,
+}
+
+impl std::io::Read for Reader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let read = loop {
+            let next = self.body.files.get(self.file);
+            let end = next.map_or(self.body.bytes.len(), |(before, _)| *before);
+            let text = self.body.bytes.get(self.text..end).unwrap_or_default();
+            if !text.is_empty() {
+                let step = text.len().min(out.len());
+                if let (Some(out), Some(text)) = (out.get_mut(..step), text.get(..step)) {
+                    out.copy_from_slice(text);
+                }
+                self.text += step;
+                break step;
+            }
+            let Some((_, source)) = next else {
+                break 0;
+            };
+            let step = source
+                .read_at(out, self.at)
+                .map_err(std::io::Error::other)?;
+            if step > 0 {
+                self.at += step as u64;
+                break step;
+            }
+            self.file += 1;
+            self.at = 0;
+        };
+        self.body.sent.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
+/// Where a chosen file's bytes are, by its input and its place there
+/// (`ChosenFile::at`).
+pub trait Sources {
+    fn source(&self, at: (NodeId, usize)) -> Option<&Source>;
+}
+
+/// For a form that sends none.
+impl Sources for () {
+    fn source(&self, _: (NodeId, usize)) -> Option<&Source> {
+        None
+    }
+}
+
+/// A body with files equals none: each is sent once.
+impl PartialEq for Body {
+    fn eq(&self, other: &Self) -> bool {
+        self.files.is_empty()
+            && other.files.is_empty()
+            && self.bytes == other.bytes
+            && self.content_type() == other.content_type()
+            && self.origin == other.origin
+    }
 }
 
 impl core::fmt::Debug for Body {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "Body({} bytes, {})",
-            self.bytes.len(),
+            "Body({} bytes, {} files, {})",
+            self.len,
+            self.files.len(),
             self.content_type()
         )
     }
@@ -118,8 +216,12 @@ pub enum Refusal {
     TooLong,
     /// Its entries make a body past `MAX_FORM_BODY`.
     TooLarge,
+    /// Its files together have no length a request could name.
+    Length,
     /// Its entries hold every multipart boundary tried.
     Boundary,
+    /// One of its files is gone from its input or cannot be opened again.
+    Files,
     /// No memory for the URL or the body.
     Memory,
 }
@@ -129,10 +231,23 @@ impl Refusal {
         match self {
             Refusal::Action => "the form is not sent: its action is not an http or https address",
             Refusal::TooLong => "the form is not sent: its data makes an address past 2 KiB",
-            Refusal::TooLarge => "the form is not sent: its data is past 1 MiB",
+            Refusal::TooLarge => "the form is not sent: the text in its fields is past 1 MiB",
+            Refusal::Length => {
+                "the form is not sent: its files together are larger than a request can be"
+            }
             Refusal::Boundary => "the form is not sent: its data holds every boundary tried",
+            Refusal::Files => {
+                "the form is not sent: too many files are open; close a tab with chosen files"
+            }
             Refusal::Memory => "the form is not sent: no memory",
         }
+    }
+}
+
+/// What a multipart body is written into is full.
+impl From<BudgetError> for Refusal {
+    fn from(_: BudgetError) -> Self {
+        Refusal::TooLarge
     }
 }
 
@@ -145,16 +260,15 @@ fn attribute<'a>(tree: &'a Tree, node: NodeId, name: &str) -> Option<&'a str> {
 /// document's URL, and `base`, its base: the submitter's `formmethod`,
 /// `formaction` and `formenctype` before the form's `method`, `action`
 /// and `enctype`, an empty or absent action the document's URL. A GET's
-/// entries are urlencoded whatever the encoding. `files` is the bytes of
-/// the files `state` holds, room a multipart body makes beside
-/// `MAX_FORM_BODY`.
+/// entries are urlencoded whatever the encoding. `sources` holds the
+/// files `state` names.
 pub fn submission(
     tree: &Tree,
     form: NodeId,
     submitter: Option<NodeId>,
     state: &dyn State,
     (page, base): (&Url, &Url),
-    (budget, files): (&Budget, usize),
+    (budget, sources): (&Budget, &dyn Sources),
 ) -> Result<Submission, Refusal> {
     let from = |name: &str, form_name: &str| {
         submitter
@@ -186,7 +300,7 @@ pub fn submission(
             submitter,
             state,
         };
-        let (body, sent) = body(&written, enctype, budget, files, page.origin())?;
+        let (body, sent) = body(&written, enctype, budget, sources, page.origin())?;
         let body = BudgetShared::new(budget, body).map_err(|_| Refusal::Memory)?;
         let url = match resolved {
             Some(url) => url,
@@ -225,6 +339,7 @@ impl Form<'_> {
 /// when dropped: what it held is copied out at its length first.
 struct Out {
     bytes: BudgetVec<u8>,
+    files: BudgetVec<(usize, Source)>,
 }
 
 impl Out {
@@ -239,6 +354,7 @@ impl Out {
     fn empty(&mut self) {
         self.bytes.fill(0);
         self.bytes.clear();
+        self.files.clear();
     }
 }
 
@@ -250,23 +366,18 @@ impl Drop for Out {
 }
 
 /// Form `form`'s POST body in `enctype`, with its entries' facts: room
-/// for `MAX_FORM_BODY` and, in a multipart body, `files` more, the bytes
-/// of the files its state holds.
+/// for `MAX_FORM_BODY` and, in a multipart body, the files `sources` holds.
 fn body(
     form: &Form<'_>,
     enctype: Enctype,
     budget: &Budget,
-    files: usize,
+    sources: &dyn Sources,
     origin: &str,
 ) -> Result<(Body, Entries), Refusal> {
-    let files = if enctype == Enctype::Multipart {
-        files
-    } else {
-        0
-    };
     let mut out = Out {
-        bytes: td_alloc::BudgetVec::with_capacity(budget, MAX_FORM_BODY.saturating_add(files))
+        bytes: td_alloc::BudgetVec::with_capacity(budget, MAX_FORM_BODY)
             .map_err(|_| Refusal::Memory)?,
+        files: BudgetVec::new(budget).map_err(|_| Refusal::Memory)?,
     };
     let mut media = [0u8; MAX_MEDIA];
     let mut media_len = 0;
@@ -287,46 +398,38 @@ fn body(
             plain(&mut out, form).map_err(|_| Refusal::TooLarge)?
         }
         Enctype::Multipart => {
-            let (entries, boundary) = multipart(&mut out, form)?;
+            let (entries, boundary) = multipart(&mut out, form, sources)?;
             name(MULTIPART);
             name(core::str::from_utf8(&boundary).unwrap_or(""));
             entries
         }
     };
-    // Whether a file's bytes are among the parts: a page's files may be
-    // another form's.
-    let mut holds = false;
-    if files > 0 {
-        let _ = form.entries(&mut |_, value| {
-            if let Value::File(Some(file)) = value {
-                holds |= !file.bytes.is_empty();
-            }
-            Ok::<(), core::convert::Infallible>(())
-        });
-    }
-    // A body holding files' bytes is sent from where it was written and
-    // never kept, so never copied; another is kept at its length, the room
-    // let go: history holds it.
-    let bytes = if holds {
-        let empty = td_alloc::BudgetVec::new(budget).map_err(|_| Refusal::Memory)?;
-        core::mem::replace(&mut out.bytes, empty)
-    } else {
-        let mut kept = td_alloc::BudgetVec::with_capacity(budget, out.bytes.len())
-            .map_err(|_| Refusal::Memory)?;
-        kept.try_extend_from_slice(&out.bytes)
-            .map_err(|_| Refusal::Memory)?;
-        kept
-    };
+    // Kept at its length, the room let go: history holds it.
+    let mut bytes =
+        td_alloc::BudgetVec::with_capacity(budget, out.bytes.len()).map_err(|_| Refusal::Memory)?;
+    bytes
+        .try_extend_from_slice(&out.bytes)
+        .map_err(|_| Refusal::Memory)?;
+    let none = BudgetVec::new(budget).map_err(|_| Refusal::Memory)?;
+    let files = core::mem::replace(&mut out.files, none);
     drop(out);
+    let len = files
+        .iter()
+        .try_fold(bytes.len() as u64, |sum, (_, file)| {
+            sum.checked_add(file.len())
+        })
+        .ok_or(Refusal::Length)?;
     let mut sender =
         td_alloc::BudgetString::with_capacity(budget, origin.len()).map_err(|_| Refusal::Memory)?;
     sender.try_push_str(origin).map_err(|_| Refusal::Memory)?;
     Ok((
         Body {
             bytes,
+            files,
+            len,
+            sent: AtomicU64::new(0),
             media,
             media_len,
-            files: holds,
             origin: sender,
         },
         entries,
@@ -466,8 +569,9 @@ fn part_type(media: &str) -> &str {
 fn write_multipart(
     out: &mut Out,
     form: &Form<'_>,
+    sources: &dyn Sources,
     boundary: &[u8],
-) -> Result<(Entries, usize), BudgetError> {
+) -> Result<(Entries, usize), Refusal> {
     let mut parts = 0usize;
     let entries = form.entries(&mut |name, value| {
         parts += 1;
@@ -487,10 +591,18 @@ fn write_multipart(
                 out.put(b"\"\r\nContent-Type: ")?;
                 out.put(part_type(file.map_or("", |f| f.media)).as_bytes())?;
                 out.put(b"\r\n\r\n")?;
-                out.put(file.map_or(&[], |f| f.bytes))?;
+                if let Some(file) = file.filter(|f| f.len > 0) {
+                    let source = sources.source(file.at).ok_or(Refusal::Files)?;
+                    let source = source.try_clone().map_err(|_| Refusal::Files)?;
+                    let at = out.bytes.len();
+                    out.files
+                        .try_push((at, source))
+                        .map_err(|_| Refusal::Memory)?;
+                }
             }
         }
-        out.put(b"\r\n")
+        out.put(b"\r\n")?;
+        Ok::<(), Refusal>(())
     })?;
     out.put(b"--")?;
     out.put(boundary)?;
@@ -506,46 +618,27 @@ fn fnv(hash: u64, bytes: &[u8]) -> u64 {
 }
 const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// A hash of the form's entries, every name and value and each file's
-/// name, type and bytes, for its boundary.
-fn entries_hash(form: &Form<'_>) -> u64 {
-    let mut hash = FNV_BASIS;
-    let scalars = |hash: &mut u64, scalars: &mut dyn Iterator<Item = char>| {
-        let mut utf8 = [0u8; 4];
-        for c in scalars {
-            *hash = fnv(*hash, c.encode_utf8(&mut utf8).as_bytes());
-        }
-    };
-    let _ = form.entries(&mut |name, value| {
-        scalars(&mut hash, name);
-        hash = fnv(hash, &[0xff]);
-        match value {
-            Value::Text(text) => scalars(&mut hash, text),
-            Value::File(file) => {
-                hash = fnv(hash, &[0xfe]);
-                if let Some(file) = file {
-                    for piece in [file.name.as_bytes(), file.media.as_bytes(), file.bytes] {
-                        hash = fnv(fnv(hash, piece), &[0xfe]);
-                    }
-                }
-            }
-        }
-        hash = fnv(hash, &[0xff]);
-        Ok::<(), core::convert::Infallible>(())
-    });
-    hash
+/// A number no page and no file foretells, of which this form's
+/// boundaries are made: a chosen file is not searched for them.
+fn seed() -> u64 {
+    use std::hash::BuildHasher as _;
+    std::hash::RandomState::new().hash_one(BOUNDARY_PREFIX)
 }
 
 /// The form's entries as a `multipart/form-data` body into `out`, and
-/// the boundary it is delimited by: one its parts do not hold, found by
+/// the boundary it is delimited by: one its fields do not hold, found by
 /// counting the boundary's every occurrence in the body written with it
 /// (a boundary holds no line break, so one in a part or a head is never
 /// one of a delimiter's).
-fn multipart(out: &mut Out, form: &Form<'_>) -> Result<(Entries, [u8; BOUNDARY]), Refusal> {
-    multipart_from(out, form, entries_hash(form))
+fn multipart(
+    out: &mut Out,
+    form: &Form<'_>,
+    sources: &dyn Sources,
+) -> Result<(Entries, [u8; BOUNDARY]), Refusal> {
+    multipart_from(out, form, sources, seed())
 }
 
-/// The boundary `salt` makes of `seed`, a hash of the entries.
+/// The boundary `salt` makes of `seed`.
 fn boundary(seed: u64, salt: u8) -> [u8; BOUNDARY] {
     let mut boundary = [0u8; BOUNDARY];
     let hash = fnv(fnv(FNV_BASIS, &seed.to_le_bytes()), &[salt]);
@@ -568,13 +661,13 @@ fn boundary(seed: u64, salt: u8) -> [u8; BOUNDARY] {
 fn multipart_from(
     out: &mut Out,
     form: &Form<'_>,
+    sources: &dyn Sources,
     seed: u64,
 ) -> Result<(Entries, [u8; BOUNDARY]), Refusal> {
     for salt in 0..BOUNDARY_TRIES {
         let boundary = boundary(seed, salt);
         out.empty();
-        let (entries, delimiters) =
-            write_multipart(out, form, &boundary).map_err(|_| Refusal::TooLarge)?;
+        let (entries, delimiters) = write_multipart(out, form, sources, &boundary)?;
         let held = out
             .bytes
             .windows(BOUNDARY)
@@ -665,7 +758,7 @@ mod tests {
     /// A multipart body's boundary is one no part holds: a value holding
     /// the first one tried is delimited by the next, which the body holds
     /// only as its delimiters; a form holding every one tried is refused;
-    /// the boundary follows the entries.
+    /// no two forms have one boundary.
     #[test]
     fn a_multipart_boundary_is_one_no_part_holds() {
         let budget = Budget::new(1 << 22).unwrap();
@@ -683,8 +776,9 @@ mod tests {
             };
             let mut out = Out {
                 bytes: BudgetVec::with_capacity(&budget, MAX_FORM_BODY).unwrap(),
+                files: BudgetVec::new(&budget).unwrap(),
             };
-            multipart_from(&mut out, &form, 7).map(|(_, used)| {
+            multipart_from(&mut out, &form, &(), 7).map(|(_, used)| {
                 (
                     String::from_utf8(used.to_vec()).unwrap(),
                     out.bytes.to_vec(),
@@ -705,7 +799,7 @@ mod tests {
             .map(|salt| String::from_utf8(boundary(7, salt).to_vec()).unwrap())
             .collect();
         assert_eq!(write(&every).err(), Some(Refusal::Boundary));
-        // The entries' hash: a value changes it, the same entries do not.
+        // Another each time, so that a page cannot name it beforehand.
         let media = |value: &str| {
             let html = format!(
                 "<form id=f method=post enctype=multipart/form-data>\
@@ -716,8 +810,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        assert_ne!(media("one"), media("two"));
-        assert_eq!(media("one"), media("one"));
+        assert_ne!(media("one"), media("one"));
     }
 
     /// A body past `MAX_FORM_BODY` is refused in every encoding.
@@ -748,24 +841,43 @@ mod tests {
         sent_with(html, submitter, &[])
     }
 
+    /// A file a test chooses: its name, type and bytes.
+    type Chosen<'a> = (&'a str, &'a str, &'a [u8]);
+
     /// Files a caller holds for the file input whose id is `up`.
-    #[derive(Debug)]
     struct Held<'a> {
         node: NodeId,
-        files: &'a [ChosenFile<'a>],
+        files: &'a [Chosen<'a>],
+        sources: Vec<Source>,
+    }
+    impl core::fmt::Debug for Held<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("Held")
+        }
     }
     impl State for Held<'_> {
         fn file(&self, node: NodeId, index: usize) -> Option<ChosenFile<'_>> {
-            self.files.get(index).copied().filter(|_| node == self.node)
+            let (name, media, bytes) = *self.files.get(index).filter(|_| node == self.node)?;
+            Some(ChosenFile {
+                name,
+                media,
+                len: bytes.len() as u64,
+                at: (node, index),
+            })
+        }
+    }
+    impl Sources for Held<'_> {
+        fn source(&self, (_, index): (NodeId, usize)) -> Option<&Source> {
+            self.sources.get(index)
         }
     }
 
     /// Form `f` of `html` submitted by `submitter`, the input `up`
-    /// holding `files`, their bytes the room a multipart body is given.
+    /// holding `files`.
     fn sent_with(
         html: &str,
         submitter: Option<&str>,
-        files: &[ChosenFile<'_>],
+        files: &[Chosen<'_>],
     ) -> Result<Submission, Refusal> {
         let budget = Budget::new(1 << 23).unwrap();
         let tree = tree(html, &budget);
@@ -777,34 +889,52 @@ mod tests {
             .nodes()
             .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some("up"))
             .map_or(tree.document().root(), |(node, _)| node);
-        let held = files.iter().map(|f| f.bytes.len()).sum();
+        let held = Held {
+            node,
+            files,
+            sources: files
+                .iter()
+                .map(|(_, _, bytes)| Source::new(crate::files::tests::holding(bytes)).unwrap())
+                .collect(),
+        };
         submission(
             &tree,
             by_id(&tree, "f"),
             submitter,
-            &Held { node, files },
+            &held,
             (&page, &base),
-            (&budget, held),
+            (&budget, &held),
         )
     }
 
-    const REPORT: ChosenFile<'static> = ChosenFile {
-        name: "r\"e\nport.txt",
-        media: "text/plain",
-        bytes: b"one\r\ntwo",
-    };
-    const RAW: ChosenFile<'static> = ChosenFile {
-        name: "raw\r.bin",
-        media: "text/plain\r\nx-injected: 1",
-        bytes: &[0, 0xff, b'\n'],
-    };
+    const REPORT: Chosen<'static> = ("r\"e\nport.txt", "text/plain", b"one\r\ntwo");
+    const RAW: Chosen<'static> = (
+        "raw\r.bin",
+        "text/plain\r\nx-injected: 1",
+        &[0, 0xff, b'\n'],
+    );
+
+    /// A body as it is sent, read in steps of `step` bytes.
+    fn whole(body: &Body, step: usize) -> Vec<u8> {
+        use std::io::Read as _;
+        let (mut all, mut piece) = (Vec::new(), vec![0; step]);
+        let mut reader = body.reader();
+        loop {
+            match reader.read(&mut piece).unwrap() {
+                0 => break,
+                read => all.extend_from_slice(&piece[..read]),
+            }
+        }
+        assert_eq!((all.len() as u64, body.sent()), (body.len(), body.len()));
+        all
+    }
 
     /// A file input's files in each encoding: in multipart each its part,
     /// its name's LF, CR and `"` escaped, its type when a clean type and
     /// subtype else `application/octet-stream`, its bytes as chosen; the
-    /// body marked as holding files, past `MAX_FORM_BODY` by its files'
-    /// room alone; in text/plain, urlencoded and a GET each file its name,
-    /// its line breaks CR LF; and a file's bytes change the boundary.
+    /// body marked as holding files, which no size of theirs refuses, the
+    /// same however its reader steps; in text/plain and urlencoded each file its name,
+    /// its line breaks CR LF.
     #[test]
     fn a_file_inputs_files_go_in_each_encoding() {
         let form = |enctype: &str| {
@@ -813,22 +943,21 @@ mod tests {
                  <input type=file name=up id=up multiple><input name=t value=v></form>"
             )
         };
-        let post =
-            |html: &str, files: &[ChosenFile<'_>]| match sent_with(html, None, files).unwrap() {
-                Submission::Post(_, body, _) => {
-                    let media = body.content_type().to_string();
-                    let boundary = media
-                        .strip_prefix(MULTIPART)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| "\u{0}".into());
-                    (
-                        String::from_utf8_lossy(body.bytes()).replace(&boundary, "B"),
-                        body.holds_files(),
-                        media,
-                    )
-                }
-                other => panic!("{other:?}"),
-            };
+        let post = |html: &str, files: &[Chosen<'_>]| match sent_with(html, None, files).unwrap() {
+            Submission::Post(_, body, _) => {
+                let media = body.content_type().to_string();
+                let boundary = media
+                    .strip_prefix(MULTIPART)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "\u{0}".into());
+                (
+                    String::from_utf8_lossy(&whole(&body, 7)).replace(&boundary, "B"),
+                    body.holds_files(),
+                    media,
+                )
+            }
+            other => panic!("{other:?}"),
+        };
         let (body, holds, _) = post(&form("multipart/form-data"), &[REPORT, RAW]);
         assert_eq!(
             body,
@@ -846,19 +975,16 @@ mod tests {
         assert!(!holds, "names only");
         let (body, _, _) = post(&form(""), &[REPORT]);
         assert_eq!(body, "up=r%22e%0D%0Aport.txt&t=v");
-        // Past `MAX_FORM_BODY` by the files' bytes, and only multipart.
-        let big = vec![b'x'; MAX_FORM_BODY];
-        let file = ChosenFile {
-            bytes: &big,
-            ..REPORT
+        // Files past any body held whole.
+        let big = vec![b'x'; MAX_FORM_BODY + 1];
+        let file = ("big", "text/plain", big.as_slice());
+        let made = sent_with(&form("multipart/form-data"), None, &[file, file]).unwrap();
+        let Submission::Post(_, body, _) = made else {
+            panic!("a post");
         };
-        assert!(sent_with(&form("multipart/form-data"), None, &[file]).is_ok());
-        let media = |file| post(&form("multipart/form-data"), &[file]).2;
-        let other = ChosenFile {
-            bytes: b"one\r\nthree",
-            ..REPORT
-        };
-        assert_ne!(media(REPORT), media(other));
+        assert!(body.len() > 2 * big.len() as u64);
+        assert!(body.bytes().len() < 1024, "none of the files' bytes held");
+        assert_eq!(whole(&body, 65536), whole(&body, 1 << 20));
     }
 
     fn get(html: &str, submitter: Option<&str>) -> (String, Option<String>) {

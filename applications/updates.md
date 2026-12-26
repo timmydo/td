@@ -572,8 +572,10 @@ td-inflate for content decoding. So:
    unspecified, link-local, broadcast or multicast address, the
    v4-mapped and v4-compatible v6 forms and all of 0.0.0.0/8 included,
    since td's own loopback listeners are inside the shared stack and
-   the grant must not reach them; a request body over 32 MiB; a
-   response over the client's limit or 64 MiB; a response header over
+   the grant must not reach them; a request body over 32 MiB that is not
+   `bulk` (below); a
+   response over the client's limit or, not `bulk`, 64 MiB; a response
+   header over
    the line bound; and `redirects` over five, whatever the method. A
    `POST` asking for one to five is malformed: a redirected body is a
    different request. Script methods `HEAD`, `PUT`, `DELETE`, `PATCH` and
@@ -823,6 +825,31 @@ td-inflate for content decoding. So:
    client module waits for a streamed head as long as the total and a
    minute more, and for each later frame seven minutes.
 
+   A streamed request may also carry a `bulk` line, with no value, for a
+   file whose size nobody can name beforehand: a `GET`, or a `POST` with
+   its `body N`, asking for no redirects and naming no deadline; any other
+   shape is malformed. What bounds a bulk exchange is each of its steps
+   and not their sum: the thirty minutes and the 64 MiB do not hold, the
+   client's `limit` does as it is named, and a request body has whatever
+   length it was announced with. No part of the service holds such a body:
+   the service passes it on in pieces of at most 64 KiB, each read from the
+   client within the client budget and written to the origin's process
+   before the next, and the process writes it to the origin as it comes,
+   so its memory bound counts nothing for it. The origin's idle deadline
+   stays, five minutes instead of two while an uploaded body is answered,
+   as does the memory bound. A client that goes away, or that ends its
+   body early, ends the exchange with the body incomplete, so the origin
+   sees a request broken off and not a shorter one. The body is passed on
+   and the reply heard on threads of their own, so an origin that answers
+   without taking the body, a 413 say, is relayed: over HTTP/1.1 its
+   answer is looked for each quarter second in which it takes nothing,
+   and when it has closed; a 2xx that comes before the body's end waits
+   until the body is through or can go no further. The client module
+   looks for a reply the same way and leaves the rest of its body unsent.
+   While a body waits unread the relay cannot read the client's close, so
+   it writes nothing to it, a write of no bytes, which fails once the
+   client is gone.
+
    The process dies with the service. Its pipes close when the service
    does, which ends it at its next read of the request or write of a
    frame; a read the origin keeps going would hold it, and td-net
@@ -834,12 +861,14 @@ td-inflate for content decoding. So:
 
    A streamed request holds a worker only while its request is read, and
    a refused one while its one-line refusal is written: once it holds
-   one of eight places for streams, its worker's place goes back, so
-   open streams do not delay counted requests, and a ninth streamed
+   one of the places for streams, eight or as many as the service has
+   workers, its worker's place goes back, so
+   open streams do not delay counted requests, and one more streamed
    request is refused by name until one ends. A place is given back
    after its process has been killed and reaped. Each stream costs a
    process, about 3 MiB resident with two threads before it connects,
-   and its exchange's TLS state, beside two threads in the service: one
+   and its exchange's TLS state, beside two threads in the service (three
+   while a bulk body is on its way): one
    relays to the client, and one hands the request over, holding its
    body until the process has it, then reads the process's reply. At
    most six of a stream's frames are in the service at once: four
@@ -851,7 +880,8 @@ td-inflate for content decoding. So:
    subresource fetches, each able to hold what any counted request may
    below, a compressed body up to the response cap included; only a
    decoded or identity body is held to td-web's own limit, 16 MiB for a
-   navigation, 1 MiB for a sheet and 4 MiB for a picture. The service
+   navigation shown (64 MiB for one kept to be saved), 1 MiB for a sheet
+   and 4 MiB for a picture. The service
    runs outside td-web's jail with no memory cap of its own, so a
    hostile page's eight subresources can each hold the three 64 MiB
    buffers below while decoding, 1.5 GiB at most, and a compromised
@@ -870,14 +900,20 @@ td-inflate for content decoding. So:
    1.9 MiB at most, let go after a pass that grew it past 128 KiB), and
    per request on it at most 64 KiB of its body ahead of the windows
    and 256 KiB of its
-   response not yet read, with two threads. The service also holds eight
-   streams' request bodies
-   of up to 32 MiB with their frames; the eight processes hold up to
+   response not yet read, with two threads. The service also holds its
+   streams' request bodies, but a bulk one's,
+   of up to 32 MiB with their frames; their processes hold up to
    their bound each, and what one look lets past it. The client module
    carries `get_stream` and `post_stream`, whose `Stream` hands over a
    frame at a time and holds each frame to 64 KiB, a bound a recipe test
    holds to the service's, and their sum to the limit; neither
-   application calls them, and td-agent's model client
+   application calls them. `StreamRequest::Download` and `upload_within`
+   are the bulk forms, td-web's saves and its forms with files: the first
+   hands over frames, the second reads its body from the caller's reader
+   into the caller's buffer, and both wait seven minutes for each step
+   (`BULK_WAIT`) and look every tenth of a second whether the caller gave
+   up.
+   td-agent's model client
    (`td-agent/DESIGN.md` §5) is the first that does, streaming each
    turn through `post_stream`.
 

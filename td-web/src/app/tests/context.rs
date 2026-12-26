@@ -104,7 +104,7 @@ fn save_link_downloads_without_navigating_or_relaxing_network_reach() {
         .unwrap()
         .iter()
         .skip(1)
-        .all(|(_, ask)| ask.limit == fetch::MAX_DOWNLOAD && ask.deadline.is_some()));
+        .all(|(_, ask)| ask.limit == u64::MAX && ask.deadline.is_some()));
 }
 
 #[test]

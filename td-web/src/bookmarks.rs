@@ -17,6 +17,8 @@ pub const MAX_TITLE: usize = 256;
 const ELLIPSIS: &str = "…";
 /// The most bytes of a bookmarks file imported.
 pub const MAX_IMPORT: usize = 4 << 20;
+/// Said of a file past it.
+pub const IMPORT_LARGE: &str = "not imported: the file is past 4 MiB";
 /// The most folders within folders an import follows.
 const MAX_DEPTH: usize = 16;
 /// The farthest a character reference's `;` is from its `&`, as in

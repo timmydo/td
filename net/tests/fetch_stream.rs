@@ -939,3 +939,280 @@ fn an_origin_process_ends_with_the_service() {
     assert!(when.duration_since(killed) < Duration::from_secs(2));
     let _ = origin.join();
 }
+
+/// A bulk download has no total, of time or of bytes: it goes on past the
+/// stream total and the held response cap, and the same request without
+/// the line is held to both.
+#[test]
+fn a_bulk_download_ends_with_its_bytes_and_not_at_a_total() {
+    const HELD: usize = 64 << 20;
+    let service = Service::start("bulk-get", &["--stream-total-ms", "400"]);
+    for bulk in [true, false] {
+        let Some((port, origin)) = scripted_origin(move |conn| {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", HELD + 9);
+            let _ = conn.write_all(head.as_bytes());
+            let _ = conn.write_all(b"first");
+            std::thread::sleep(Duration::from_millis(800));
+            let step = vec![b'x'; 1 << 20];
+            for _ in 0..HELD >> 20 {
+                if conn.write_all(&step).is_err() {
+                    return;
+                }
+            }
+            let _ = conn.write_all(b"last");
+        }) else {
+            return;
+        };
+        let line = if bulk { "bulk\n" } else { "" };
+        let mut reader = open_stream(
+            &service.socket,
+            &format!(
+                "method GET\nurl http://127.0.0.1:{port}/iso\nlimit {}\nredirects 0\nstream\n{line}",
+                u64::MAX
+            ),
+            b"",
+        );
+        assert_eq!(last_line(&mut reader).as_deref(), Some("stream"));
+        let mut read = 0usize;
+        let last = loop {
+            match read_frame(&mut reader) {
+                Ok(bytes) => read += bytes.len(),
+                Err(last) => break last,
+            }
+        };
+        if bulk {
+            assert_eq!((read, last.as_str()), (HELD + 9, "end"));
+        } else {
+            assert_eq!(read, 5);
+            assert!(
+                last.starts_with("error transport: the stream ran past"),
+                "{last}"
+            );
+        }
+        drop(reader);
+        origin.join().unwrap();
+    }
+}
+
+/// A bulk body reaches the origin whole while no process holds it: it is
+/// larger than an origin process may be. Without the line the service
+/// refuses its length before reading it.
+#[test]
+fn a_bulk_upload_passes_through_a_memory_bound_smaller_than_it() {
+    const LENGTH: usize = 80 << 20;
+    let service = Service::start("bulk-post", &["--stream-memory-mib", "32"]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = std::thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&conn);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut head).unwrap() > 0);
+        }
+        let read = std::io::copy(
+            &mut reader.by_ref().take(LENGTH as u64),
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        let _ = (&conn).write_all(response("201 Created", "", "kept").as_bytes());
+        (head.to_ascii_lowercase(), read)
+    });
+    let head = |line: &str| {
+        format!(
+            "method POST\nurl http://127.0.0.1:{port}/in\nredirects 0\nstream\n{line}body {LENGTH}\n"
+        )
+    };
+    let (lines, _) = ask(&service.socket, &head(""));
+    assert_eq!(
+        lines,
+        [PROTOCOL, "error refused: request body over 33554432 bytes"]
+    );
+    let mut reader = open_stream(&service.socket, &head("bulk\n"), b"");
+    let step = vec![b'x'; 1 << 20];
+    for _ in 0..LENGTH >> 20 {
+        reader.get_mut().write_all(&step).unwrap();
+    }
+    let lines = read_head(&mut reader);
+    assert_eq!(lines.get(1).map(String::as_str), Some("status 201"));
+    assert_eq!(read_rest(&mut reader), (b"kept".to_vec(), "end".into()));
+    let (head, read) = origin.join().unwrap();
+    assert!(
+        head.contains(&format!("content-length: {LENGTH}")),
+        "{head}"
+    );
+    assert_eq!(read, LENGTH as u64);
+}
+
+/// A client that goes before its body is through ends the exchange, and
+/// the origin sees its connection close short rather than a whole body.
+#[test]
+fn a_client_that_leaves_an_upload_closes_the_origin_connection() {
+    let service = Service::start("bulk-left", &[]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        closed_under(&mut conn).is_some()
+    });
+    let mut reader = open_stream(
+        &service.socket,
+        &format!("method POST\nurl http://127.0.0.1:{port}/in\nredirects 0\nstream\nbulk\nbody 1000000\n"),
+        b"",
+    );
+    reader.get_mut().write_all(&[b'x'; 100_000]).unwrap();
+    drop(reader);
+    assert!(
+        origin.join().unwrap(),
+        "the origin's connection stayed open"
+    );
+}
+
+/// An origin that answers at once, takes nothing of the body and holds the
+/// connection until `held` ends.
+fn answers_early(
+    answer: Vec<u8>,
+) -> (
+    u16,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (hold, held) = std::sync::mpsc::channel();
+    let origin = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8];
+        while !head.ends_with(b"\r\n\r\n") {
+            conn.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        conn.write_all(&answer).unwrap();
+        let _ = held.recv_timeout(Duration::from_secs(60));
+    });
+    (port, hold, origin)
+}
+
+/// An origin that answers without taking the body, asked first (`expect`)
+/// or not, is heard to the end of an answer larger than the pipes and
+/// buffers between, and the place is free afterwards.
+#[test]
+fn an_early_answer_to_a_bulk_upload_is_relayed_whole() {
+    const ANSWER: usize = 1 << 20;
+    const LENGTH: u64 = 1 << 30;
+    let service = Service::start("bulk-early", &["--workers", "1"]);
+    let answer = response("413 Content Too Large", "", &"n".repeat(ANSWER));
+    // Past the eight places, should one stay taken.
+    for round in 0..10 {
+        let expect = if round % 2 == 0 {
+            "header expect: 100-continue\n"
+        } else {
+            ""
+        };
+        let (port, hold, origin) = answers_early(answer.clone().into_bytes());
+        let mut reader = open_stream(
+            &service.socket,
+            &format!("method POST\nurl http://127.0.0.1:{port}/in\n{expect}redirects 0\nstream\nbulk\nbody {LENGTH}\n"),
+            b"",
+        );
+        let mut sender = reader.get_ref().try_clone().unwrap();
+        let sending = std::thread::spawn(move || {
+            let step = vec![b'x'; 1 << 20];
+            let mut sent = 0u64;
+            while sent < LENGTH && sender.write_all(&step).is_ok() {
+                sent += step.len() as u64;
+            }
+            sent
+        });
+        let lines = read_head(&mut reader);
+        assert_eq!(
+            lines.get(1).map(String::as_str),
+            Some("status 413"),
+            "{round}"
+        );
+        // Not to the close, which the unread body may make a reset.
+        let mut read = 0;
+        let last = loop {
+            match read_frame(&mut reader) {
+                Ok(bytes) => read += bytes.len(),
+                Err(last) => break last,
+            }
+        };
+        assert_eq!((read, last.as_str()), (ANSWER, "end"), "{round}");
+        assert!(sending.join().unwrap() < LENGTH, "{round}");
+        drop(hold);
+        origin.join().unwrap();
+    }
+}
+
+/// A client that leaves while its body waits, nobody taking it, gives its
+/// place back at once and not at the idle bound.
+#[test]
+fn a_client_that_leaves_a_stuck_upload_gives_its_place_back() {
+    let service = Service::start("bulk-stuck", &["--workers", "1"]);
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let (port, hold, origin) = answers_early(Vec::new());
+        let mut reader = open_stream(
+            &service.socket,
+            &format!(
+                "method POST\nurl http://127.0.0.1:{port}/in\nredirects 0\nstream\nbulk\nbody {}\n",
+                1u64 << 30
+            ),
+            b"",
+        );
+        // Until every buffer on the way is full.
+        let client = reader.get_mut();
+        client
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let step = vec![b'x'; 1 << 20];
+        while client.write_all(&step).is_ok() {}
+        held.push((reader, hold, origin));
+    }
+    let refused = |lines: &[String]| {
+        lines
+            .iter()
+            .any(|line| line.contains("places for streamed exchanges are taken"))
+    };
+    let (lines, _) = ask(&service.socket, &stream_get(9, "/"));
+    assert!(refused(&lines), "{lines:?}");
+    let origins: Vec<_> = held
+        .into_iter()
+        .map(|(reader, hold, origin)| {
+            drop(reader);
+            (hold, origin)
+        })
+        .collect();
+    until("a place", || {
+        !refused(&ask(&service.socket, &stream_get(9, "/")).0)
+    });
+    for (hold, origin) in origins {
+        drop(hold);
+        origin.join().unwrap();
+    }
+}
+
+#[test]
+fn a_bulk_line_takes_one_shape() {
+    let service = Service::start("bulk-shape", &[]);
+    let odd =
+        "error malformed: bulk requires a streamed GET or POST with redirects 0 and no deadline";
+    for (rest, line) in [
+        ("redirects 0\nbulk\n", odd),
+        ("stream\nbulk\n", odd),
+        ("redirects 1\nstream\nbulk\n", odd),
+        ("redirects 0\nstream\nbulk\npublic\ndeadline 9\n", odd),
+        (
+            "redirects 0\nstream\nbulk 1\n",
+            "error malformed: bulk takes no value",
+        ),
+    ] {
+        let (lines, _) = ask(
+            &service.socket,
+            &format!("method GET\nurl https://127.0.0.1:1/\n{rest}"),
+        );
+        assert_eq!(lines, [PROTOCOL, line], "{rest:?}");
+    }
+}

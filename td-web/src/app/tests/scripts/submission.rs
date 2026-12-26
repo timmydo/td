@@ -150,6 +150,52 @@ b.addEventListener("click", async () => {
     }
 }
 
+/// The compositor's close lets a waiting passkey prompt go and asks as it
+/// does without one.
+#[test]
+fn a_close_at_a_passkey_prompt_asks_about_a_long_download() {
+    let challenge = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let html = format!(
+        r#"<form method=post action="/" id=passkey data-challenge="{challenge}" data-handle="">
+        <input type=hidden name=passkey><button type=button id=b>Go</button></form><script>
+        document.getElementById("b").addEventListener("click", async () => {{
+          const challenge = Uint8Array.from(atob("{challenge}"), c => c.charCodeAt(0));
+          try {{
+            await navigator.credentials.get({{publicKey:{{challenge,rpId:location.hostname,
+              userVerification:"required",timeout:120000}}}});
+          }} catch {{}}
+        }});</script>"#
+    );
+    let policy = "base-uri 'none'; form-action 'self'";
+    let headers = [
+        ("content-type", "text/html"),
+        ("content-security-policy", policy),
+    ];
+    let (mut app, _) = visit(true, 200, &headers, &html);
+    click_button(&mut app);
+    assert!(app.passkey.is_some(), "{}", page_text(&app));
+    let temp = home();
+    let notes = "https://example.org/notes.txt";
+    let (gate, release) = gate(downloads_site(), &[notes]);
+    app.fetcher = gate.clone();
+    app.home = Some(temp.to_path_buf());
+    app.save_link(Url::parse(notes).unwrap(), crate::app::Chooser::Person);
+    wait(&mut app, |_| out(&gate) == 1);
+    let job = app.saving.iter().next().unwrap();
+    let far = crate::app::saving::LONG + 1;
+    job.state.written.store(far, Ordering::Release);
+    app.input(Input::Close, &mut Board::default());
+    assert!(!app.quit);
+    assert!(app.passkey.is_none());
+    let said = app.status_text().into_owned();
+    assert!(said.contains("close again"), "{said}");
+    app.input(Input::Close, &mut Board::default());
+    assert!(app.quit);
+    assert!(app.saving.iter().next().unwrap().state.cancel());
+    release.send(()).unwrap();
+    idle(&app);
+}
+
 fn click_button(app: &mut App) {
     app.click_at(on_control(app, by_id(app, "b")), 5000);
     wait(app, |app| app.current.task.is_none());

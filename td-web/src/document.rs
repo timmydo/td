@@ -96,11 +96,14 @@ pub struct Document {
     /// GET context and redirect restrictions. Failed local POSTs keep
     /// the latter for retries but are never saved for session restore.
     pub resume: Option<crate::fetch::Resent>,
+    /// A GET whose answer was too large or too slow to open: `Ctrl+S` asks
+    /// for it again and writes it as it arrives.
+    pub refetch: Option<crate::fetch::Resent>,
     pub body: Body,
     /// A reply td-web does not show, kept as it arrived for a save or for
     /// td-pdf-view
     /// (DESIGN.md §5, "Saving"), shared: each takes a handle, and the body
-    /// goes when the last lets go. At most `MAX_DOWNLOAD` beside a page of
+    /// goes when the last lets go. At most `fetch::MAX_HELD` beside a page of
     /// a few lines.
     held: Option<Held>,
     /// Whether the kept reply is a PDF (td-ui's `viewer::is_pdf`), which
@@ -159,6 +162,7 @@ impl Document {
             disposition: None,
             posted: None,
             resume: None,
+            refetch: None,
             body,
             held: None,
             pdf: false,
@@ -317,7 +321,7 @@ impl Document {
             .map(|media| media.trim().to_ascii_lowercase())
             .unwrap_or_default();
         let kind = match media.as_str() {
-            _ if delivery.attachment => Kind::Other,
+            _ if delivery.attachment || delivery.large => Kind::Other,
             "text/html" | "application/xhtml+xml" => Kind::Html,
             "" | "application/octet-stream" => sniff(&body),
             _ if media.starts_with("text/") => Kind::Text,
@@ -335,7 +339,11 @@ impl Document {
         };
         let size = body.len();
         // A picture or a reply td-web does not show has no source it reads.
-        if source && !delivery.attachment && !matches!(kind, Kind::Html | Kind::Text) {
+        if source
+            && !delivery.attachment
+            && !delivery.large
+            && !matches!(kind, Kind::Html | Kind::Text)
+        {
             return Some(Ok(Self::own(
                 Some(url),
                 status,
@@ -490,6 +498,8 @@ impl Document {
                 };
                 let summary = if delivery.attachment {
                     "This is an attachment"
+                } else if delivery.large {
+                    "This is too large to show:"
                 } else {
                     "This is"
                 };
@@ -592,6 +602,8 @@ impl ContentType {
 #[derive(Default)]
 pub struct Delivery {
     pub attachment: bool,
+    /// Past what a page is made of: kept for a save, as an attachment is.
+    pub large: bool,
     pub charge: Option<td_alloc::Charge>,
     pub name: Option<String>,
 }
@@ -1446,6 +1458,7 @@ impl Renderer {
             want,
             Delivery {
                 attachment: false,
+                large: false,
                 charge: None,
                 name,
             },
@@ -1875,6 +1888,7 @@ pub(crate) mod tests {
             &root,
             &mut Delivery {
                 attachment: false,
+                large: false,
                 charge: None,
                 name: name.map(str::to_owned),
             },

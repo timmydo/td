@@ -193,8 +193,6 @@ const FIREFOX_GUEST_DOWNLOADS: &str = "/home/td/Downloads";
 /// preparation"). td-web chooses there, and its paths never leave the
 /// portal: the files go as descriptors.
 const WEB_HOST_HOME: &str = "/var/td-portal-files/1000/home";
-/// The largest file handed to td-web, its own bound for a file.
-const MAX_WEB_FILE: u64 = 16 << 20;
 /// Where each chosen file's descriptor goes before the Request's
 /// `Response`: a signal on the Request's path, `(u index, s name, h file)`.
 const CHOSEN_INTERFACE: &str = "td.portal.Chosen";
@@ -3220,8 +3218,8 @@ fn file_chooser_completion_record(path: &str, response: u32) -> String {
 
 /// td-web's answer to its Request at `path`. Every chosen file is opened
 /// read-only below `root`, the home view (`file_chooser::chosen_file`), so
-/// one that cannot be (gone, a link, a dot-name, not regular, past
-/// `MAX_WEB_FILE`) answers 2 with no descriptor sent. Then each file goes
+/// one that cannot be (gone, a link, a dot-name, not regular)
+/// answers 2 with no descriptor sent. Then each file goes
 /// as its own `File` signal carrying its one descriptor, in the order
 /// chosen, and the `Response` follows, 0 with `td.files` their count; a
 /// cancel answers 1. The paths stay in the portal, and nothing logs a
@@ -3290,7 +3288,7 @@ fn open_chosen(
     }
     for (slot, uri) in opened.iter_mut().zip(uris) {
         let mut name = [0u8; file_chooser::MAX_CHOSEN_NAME];
-        let (file, length) = file_chooser::chosen_file(root, uri, MAX_WEB_FILE, &mut name)?;
+        let (file, length) = file_chooser::chosen_file(root, uri, &mut name)?;
         *slot = Some((file, name, length));
     }
     Ok(())

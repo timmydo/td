@@ -1,7 +1,116 @@
 //! A download never has a visible name until both the network and file
 //! are complete. The worker and the UI race only at publication.
 use super::*;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
+
+/// The saves out at once. Each holds a thread and one of the fetch
+/// service's stream places, for as long as its file takes; they are
+/// counted beside `MAX_WORKERS`, so that none keeps a page waiting.
+pub(crate) const MAX_SAVES: usize = 4;
+/// A save's thread holds a frame and a head on it, and decodes nothing.
+pub(crate) const SAVE_STACK: usize = 512 << 10;
+/// Every place is taken.
+pub(super) const SAVES_FULL: &str =
+    "not saved: four downloads are under way; wait for one, or cancel one with Ctrl+J";
+/// A save past this many bytes is ended by its row in the list alone: a
+/// stray `Escape`, or a window closed without a second thought, does not
+/// throw hours away.
+pub(super) const LONG: usize = 64 << 20;
+/// Said at the first asking to close, until something else is done.
+pub(super) const CLOSE_AGAIN: &str =
+    "a download is under way and would be lost; close again to close anyway";
+
+/// The window's saves, the newest first.
+#[derive(Default)]
+pub(super) struct Saves([Option<Saving>; MAX_SAVES]);
+
+impl Saves {
+    pub(super) fn is_some(&self) -> bool {
+        self.iter().next().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Saving> {
+        self.0.iter().flatten()
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Saving> {
+        self.0.iter_mut().flatten()
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.0.iter().all(Option::is_some)
+    }
+
+    /// Whether a file from `url` is being saved already.
+    pub(super) fn has(&self, url: &Url) -> bool {
+        self.iter().any(|job| job.visible && job.url == *url)
+    }
+
+    /// Whether closing the window would lose more than `LONG` bytes: of one
+    /// still fetching, since it waits for the others.
+    pub(super) fn long(&self) -> bool {
+        self.iter().any(|job| job.fetching() && job.long())
+    }
+
+    /// The least number none has, for one to `add`.
+    pub(super) fn number(&self) -> usize {
+        (1..=MAX_SAVES)
+            .find(|n| self.iter().all(|job| job.number != *n))
+            .unwrap_or(MAX_SAVES)
+    }
+
+    /// `job` as the newest, for a caller that found this not `full`.
+    pub(super) fn add(&mut self, job: Saving) {
+        let Some(at) = self.0.iter().position(Option::is_none) else {
+            return;
+        };
+        if let Some(moved) = self.0.get_mut(..=at) {
+            moved.rotate_right(1);
+        }
+        if let Some(first) = self.0.first_mut() {
+            *first = Some(job);
+        }
+    }
+
+    /// The first `done` says so of, taken out; the others keep their order.
+    pub(super) fn take(&mut self, done: impl FnMut(&Saving) -> bool) -> Option<Saving> {
+        let mut done = done;
+        let at = self
+            .0
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(&mut done))?;
+        let taken = self.0.get_mut(at).and_then(Option::take);
+        if let Some(rest) = self.0.get_mut(at..) {
+            rest.rotate_left(1);
+        }
+        taken
+    }
+}
+
+impl Saving {
+    fn fetching(&self) -> bool {
+        self.state.phase.load(Ordering::SeqCst) == FETCHING
+    }
+
+    /// Whether cancelling it would lose more than `LONG` bytes.
+    pub(super) fn long(&self) -> bool {
+        let written = self.state.written.load(Ordering::Acquire);
+        self.open() && written != usize::MAX && written > LONG
+    }
+
+    /// Whether it can still be cancelled.
+    pub(super) fn open(&self) -> bool {
+        matches!(
+            self.state.phase.load(Ordering::SeqCst),
+            FETCHING | WRITING | SYNCING
+        )
+    }
+}
 
 impl SaveState {
     pub(super) fn cancel(&self) -> bool {
@@ -58,20 +167,22 @@ impl SaveState {
         body: &[u8],
         stream: Option<td_fetch_client::Download>,
         length: Option<usize>,
+        mut room: impl FnMut(u64) -> Result<(), save::Refusal>,
     ) -> Result<(), save::Refusal> {
         self.total
             .store(length.unwrap_or(usize::MAX), Ordering::Release);
         self.progress(0);
         let mut written = 0;
-        let mut piece = |part: &[u8]| -> io::Result<()> {
+        let mut piece = |part: &[u8]| -> Result<(), save::Refusal> {
             if self.stopped() {
-                return Err(ErrorKind::Interrupted.into());
+                return Err(save::Refusal::Write(ErrorKind::Interrupted.into()));
             }
             written += part.len();
             if length.is_some_and(|n| written > n) {
-                return Err(ErrorKind::InvalidData.into());
+                return Err(save::Refusal::Write(ErrorKind::InvalidData.into()));
             }
-            file.write_all(part)?;
+            room(part.len() as u64)?;
+            file.write_all(part).map_err(save::Refusal::Write)?;
             self.progress(written);
             Ok(())
         };
@@ -87,11 +198,11 @@ impl SaveState {
                 let part = scratch
                     .get(..count)
                     .ok_or_else(|| save::Refusal::Write(ErrorKind::InvalidData.into()))?;
-                piece(part).map_err(save::Refusal::Write)?;
+                piece(part)?;
             }
         } else {
             for part in body.chunks(td_fetch_client::Download::FRAME_CAPACITY) {
-                piece(part).map_err(save::Refusal::Write)?;
+                piece(part)?;
             }
         }
         if length.is_some_and(|n| written != n) {
@@ -129,7 +240,8 @@ pub(super) fn saved(
             None,
             Some(body.len()),
         ),
-        // GET only. A POST answer is eligible only while held.
+        // GET only. A POST answer is eligible only while held: asking for
+        // it again would send the form again.
         Payload::Get(first, screen) => {
             match fetch::download(screen, fetcher, cookies, url, first.share(), &|| {
                 state.stopped()
@@ -173,9 +285,11 @@ pub(super) fn saved(
     if state.stopped() {
         return None;
     }
-    if length.is_some_and(|n| n as u64 > fetch::MAX_DOWNLOAD) {
-        return Some(Cow::Borrowed("not saved: download exceeds 64 MiB"));
-    }
+    let space = || td_fs::space(directory);
+    let mut room = match save::Room::new(space, length.map(|n| n as u64)) {
+        Ok(room) => room,
+        Err(why) => return Some(why.message(admission)),
+    };
     let Ok(name) = name else {
         return Some(Cow::Borrowed("not saved: no memory"));
     };
@@ -183,7 +297,7 @@ pub(super) fn saved(
         admission,
         directory,
         &name,
-        |file| state.write(file, body, stream, length),
+        |file| state.write(file, body, stream, length, |step| room.step(step)),
         || state.publish(),
     );
     let written = state.written.load(Ordering::Acquire);

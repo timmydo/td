@@ -5,8 +5,8 @@
 //! authentication"). td-web reads no file of the human's itself: the
 //! portal opens the files the person picked in its trusted dialog and
 //! hands each over as a read-only descriptor, one a message, which this
-//! side takes through td-ui's safe receipt (`td_ui::rights`) and reads
-//! once into the page's budget (`files.rs`). Nothing here logs a file's
+//! side takes through td-ui's safe receipt (`td_ui::rights`) and keeps
+//! for the form that sends it (`files.rs`). Nothing here logs a file's
 //! name.
 
 use crate::bus_client;
@@ -23,15 +23,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use td_alloc::{Budget, BudgetString};
 
-/// What a file input asks of a chooser: one file or several, and the
-/// bytes the choice may hold together, what the page's other file inputs
-/// leave of `MAX_FILES`. Its `accept` is not asked: td-portal filters by
+/// What a file input asks of a chooser: one file or several. Its `accept`
+/// is not asked: td-portal filters by
 /// no kind but all files, and the trusted dialog shows no words a page
 /// wrote.
 #[derive(Debug)]
 pub struct Ask {
     pub multiple: bool,
-    pub room: usize,
     /// The host of the page that asks, which the dialog's title names.
     pub site: BudgetString,
 }
@@ -46,8 +44,8 @@ pub enum Picked {
     Refused(&'static str),
 }
 
-/// A file chooser: asks the person for files as `ask` says, the files
-/// read into `budget`, and answers once they chose, cancelled or it
+/// A file chooser: asks the person for files as `ask` says, their names
+/// kept in `budget`, and answers once they chose, cancelled or it
 /// failed, or once `gone` says the page that asked was let go, its
 /// dialog then closed.
 pub trait Picker: Send + Sync {
@@ -164,7 +162,7 @@ trait Link {
 }
 
 /// Asks the portal, as `unique` on `bus`, for files as `ask` says, and
-/// takes its answer: the files read into `budget` as their descriptors
+/// takes its answer: the files kept as their descriptors
 /// come, then its `Response`. A frame from another sender, for another
 /// path or of another kind is passed by; one the portal sends wrong
 /// fails the choice.
@@ -224,7 +222,7 @@ fn converse(
                         [Value::Uint32(index), Value::Str(name), Value::UnixFd(0)],
                         Some(file),
                     ) if usize::try_from(*index).ok() == Some(files.len()) => {
-                        take(&mut files, budget, name, file, ask.room)?;
+                        take(&mut files, budget, name, file)?;
                     }
                     (Some(REQUEST), Some("Response"), [Value::Uint32(code), results], _) => {
                         return answered(*code, results, files);
@@ -274,29 +272,11 @@ fn answered(code: u32, results: &Value<'_>, files: Files) -> Result<Picked, Erro
     }
 }
 
-/// One chosen file read once into `files`: a regular file, its length
-/// read whole and nothing after, within the choice's `room`.
-fn take(
-    files: &mut Files,
-    budget: &Budget,
-    name: &str,
-    mut file: File,
-    room: usize,
-) -> Result<(), Error> {
-    let metadata = file.metadata().map_err(|_| FAILED)?;
-    if !metadata.is_file() {
-        return Err(FAILED);
-    }
-    let size = usize::try_from(metadata.len()).map_err(|_| FAILED)?;
-    let bytes = files
-        .add(budget, name, size, room)
-        .map_err(|refusal| refusal.says())?;
-    file.read_exact(bytes).map_err(|_| FAILED)?;
-    let mut more = [0u8; 1];
-    if file.read(&mut more).map_err(|_| FAILED)? != 0 {
-        return Err(FAILED);
-    }
-    Ok(())
+/// One chosen file into `files`, to be read when a form sends it.
+fn take(files: &mut Files, budget: &Budget, name: &str, file: File) -> Result<(), Error> {
+    files
+        .add(budget, name, file)
+        .map_err(|refusal| refusal.says())
 }
 
 /// The OpenFile call: modal, one file or several, td's `td.descriptors`,
@@ -724,11 +704,10 @@ mod tests {
         }
     }
 
-    fn ask(multiple: bool, room: usize) -> Ask {
+    fn ask(multiple: bool) -> Ask {
         let budget = Budget::new(1 << 16).unwrap();
         Ask {
             multiple,
-            room,
             site: BudgetString::copy(&budget, "example.org").unwrap(),
         }
     }
@@ -738,7 +717,7 @@ mod tests {
     /// files are read whole into the budget in order, then its Response
     /// 0 with their count gives them.
     #[test]
-    fn the_portals_files_are_read_in_order_and_its_response_gives_them() {
+    fn the_portals_files_are_taken_in_order_and_its_response_gives_them() {
         let dir = TempDir::new("td-web-pick").unwrap();
         let budget = Budget::new(1 << 20).unwrap();
         let gone = AtomicBool::new(false);
@@ -747,19 +726,22 @@ mod tests {
             &dir,
             &[("a.txt", b"hello"), ("b.png", &[0, 1, 2])],
         );
-        let picked = converse(&mut fake, UNIQUE, &ask(true, 1 << 20), &budget, &gone);
+        let picked = converse(&mut fake, UNIQUE, &ask(true), &budget, &gone);
         let Ok(Picked::Chosen(files)) = picked else {
             panic!("chosen");
         };
-        let got: Vec<(&str, &str, &[u8])> = (0..files.len())
+        let got: Vec<(&str, &str, Vec<u8>)> = (0..files.len())
             .map(|at| files.get(at).unwrap())
-            .map(|f| (f.name(), f.media(), f.bytes()))
+            .map(|f| {
+                let bytes = f.source().whole(&budget, 5).unwrap().unwrap();
+                (f.name(), f.media(), bytes.to_vec())
+            })
             .collect();
         assert_eq!(
             got,
             [
-                ("a.txt", "text/plain", &b"hello"[..]),
-                ("b.png", "image/png", &[0, 1, 2][..])
+                ("a.txt", "text/plain", b"hello".to_vec()),
+                ("b.png", "image/png", vec![0, 1, 2])
             ]
         );
         // The dialog's words: the title alone, td's and the host's, and the
@@ -787,12 +769,12 @@ mod tests {
             ["handle_token", "modal", "multiple", "td.descriptors"]
         );
         let mut cancel = Fake::new(Script::Cancel, &dir, &[]);
-        let picked = converse(&mut cancel, UNIQUE, &ask(false, 1), &budget, &gone);
+        let picked = converse(&mut cancel, UNIQUE, &ask(false), &budget, &gone);
         assert!(matches!(picked, Ok(Picked::Cancelled)));
     }
 
     /// A refusal, a count unlike the files taken, a file out of order or
-    /// from another sender, and a file past the choice's room each fail
+    /// from another sender each fail
     /// the choice; the person's page let go closes the Request.
     #[test]
     fn a_choice_the_portal_hands_over_wrong_fails() {
@@ -800,24 +782,19 @@ mod tests {
         let budget = Budget::new(1 << 20).unwrap();
         let gone = AtomicBool::new(false);
         let one: &[(&'static str, &[u8])] = &[("a.txt", b"hello")];
-        for (script, room, why) in [
-            (Script::Refuse, 1 << 20, REFUSED),
-            (Script::Files { count: 2 }, 1 << 20, FAILED),
-            (Script::WrongIndex, 1 << 20, FAILED),
-            (Script::Stranger, 1 << 20, FAILED),
-            (
-                Script::Files { count: 1 },
-                4,
-                crate::files::Refusal::TooLarge.says(),
-            ),
+        for (script, why) in [
+            (Script::Refuse, REFUSED),
+            (Script::Files { count: 2 }, FAILED),
+            (Script::WrongIndex, FAILED),
+            (Script::Stranger, FAILED),
         ] {
             let mut fake = Fake::new(script, &dir, one);
-            let picked = converse(&mut fake, UNIQUE, &ask(false, room), &budget, &gone);
+            let picked = converse(&mut fake, UNIQUE, &ask(false), &budget, &gone);
             assert!(matches!(picked, Err(e) if e == why), "{why}");
         }
         let gone = AtomicBool::new(true);
         let mut fake = Fake::new(Script::Silent, &dir, one);
-        let picked = converse(&mut fake, UNIQUE, &ask(false, 1 << 20), &budget, &gone);
+        let picked = converse(&mut fake, UNIQUE, &ask(false), &budget, &gone);
         assert!(matches!(picked, Ok(Picked::Cancelled)));
         let (close, _) = message::decode(fake.sent.last().unwrap(), 0).unwrap();
         assert_eq!(close.fields.member, Some("Close"));
@@ -830,7 +807,7 @@ mod tests {
     fn the_request_path_and_title_are_written_as_the_portal_reads_them() {
         assert_eq!(Element(":1.234").to_string(), "1_234");
         let mut buffer = [0u8; 256];
-        let mut ask = ask(true, 1);
+        let mut ask = ask(true);
         assert_eq!(title(&ask, &mut buffer), "td-web: files for example.org");
         ask.multiple = false;
         let budget = Budget::new(1 << 12).unwrap();
@@ -858,11 +835,11 @@ mod tests {
         let gone = AtomicBool::new(false);
         let mut fake = Fake::new(Script::Files { count: 1 }, &dir, &[("a.txt", b"x")]);
         fake.handle_suffix = "_other";
-        let picked = converse(&mut fake, UNIQUE, &ask(false, 1 << 20), &budget, &gone);
+        let picked = converse(&mut fake, UNIQUE, &ask(false), &budget, &gone);
         assert!(matches!(picked, Err(e) if e == UNDECODED));
         let mut fake = Fake::new(Script::Files { count: 1 }, &dir, &[("a.txt", b"x")]);
         fake.signal_suffix = "_other";
-        let picked = converse(&mut fake, UNIQUE, &ask(false, 1 << 20), &budget, &gone);
+        let picked = converse(&mut fake, UNIQUE, &ask(false), &budget, &gone);
         assert!(matches!(picked, Err(e) if e == BUS_FAILED));
     }
 

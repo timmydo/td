@@ -11,14 +11,26 @@ pub const MAX_LINE: usize = 8 * 1024;
 pub const MAX_TLS_CA: usize = 64 * 1024;
 /// Header lines a request may carry, and a reply.
 pub const MAX_HEADERS: usize = 64;
-/// The most a client may send as a body: a mail with attachments, not an
-/// upload service.
+/// The most a client may send as a body the service holds whole: a mail
+/// with attachments. A `bulk` request's body passes through in pieces and
+/// has no such bound.
 pub const MAX_REQUEST_BODY: u64 = 32 * 1024 * 1024;
 /// The most the service reads back for a client that asked for no less; a
-/// feed, a mailbox page or an attachment, not an archive.
+/// feed, a mailbox page or an attachment. A `bulk` reply is the client's
+/// to bound, the service holding a few frames of it.
 pub const MAX_RESPONSE_BODY: u64 = 64 * 1024 * 1024;
 /// Allow JSON overhead even when each transcription delta is one letter.
 pub const MAX_TRANSCRIPTION_RESPONSE: u64 = 1024 * 1024;
+/// How the service says a reply passed the request's `limit`, in an `error
+/// refused` line that ends in the limit and ` bytes`.
+pub const OVER_LIMIT: &str = "response over ";
+/// Whether a refusal's reason is `OVER_LIMIT`'s.
+pub fn over_limit(reason: &str) -> bool {
+    reason
+        .strip_prefix(OVER_LIMIT)
+        .and_then(|rest| rest.strip_suffix(" bytes"))
+        .is_some_and(|limit| !limit.is_empty() && limit.bytes().all(|b| b.is_ascii_digit()))
+}
 /// Redirects followed for GET, at most; a client may ask for as many or
 /// fewer with `redirects N`, to follow them itself, and more is refused
 /// whatever the method. POST follows none: a redirected body is a
@@ -75,26 +87,38 @@ pub struct Scope<'a> {
     pub redirects: Option<u32>,
     pub public: bool,
     pub stream: bool,
+    /// The exchange is bounded by its pieces and not by a total: a body of
+    /// any length either way, held nowhere whole, and no end while bytes
+    /// keep coming. A person's own download or upload.
+    pub bulk: bool,
     pub deadline: Option<Duration>,
 }
+/// Whether a request may carry `bulk`: one hop, streamed, on the service's
+/// clocks.
+pub fn bulk_scope(method: Method, stream: bool, redirects: Option<u32>, timed: bool) -> bool {
+    matches!(method, Method::Get | Method::Post) && stream && redirects == Some(0) && !timed
+}
+
 pub fn script_https(url: &str) -> bool {
     url.get(.."https://".len())
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
 }
 
 impl Scope<'_> {
-    pub fn validate(&self, method: &str, url: &str, body: &[u8]) -> Result<(), &'static str> {
+    /// `body_len` is the length the head will name.
+    pub fn validate(&self, method: &str, url: &str, body_len: u64) -> Result<(), &'static str> {
         let Self {
             unix_socket,
             tls_ca,
             redirects,
             public,
             stream,
+            bulk,
             deadline,
         } = *self;
         let method = Method::parse(method).ok_or("invalid method or request scope")?;
         let valid = match method {
-            Method::Get => body.is_empty(),
+            Method::Get => body_len == 0,
             Method::Post => redirects.unwrap_or(0) == 0,
             Method::Transcribe => stream,
             Method::Head | Method::Put | Method::Delete | Method::Patch | Method::Options => {
@@ -103,7 +127,7 @@ impl Scope<'_> {
                     && deadline.is_some_and(|t| !t.is_zero())
                     && redirects == Some(0)
                     && script_https(url)
-                    && (method != Method::Head || body.is_empty())
+                    && (method != Method::Head || body_len == 0)
             }
         };
         if !valid {
@@ -113,7 +137,10 @@ impl Scope<'_> {
         if redirects.is_some_and(|n| n > MAX_REDIRECTS) {
             return Err("too many redirects");
         }
-        if body.len() as u64 > MAX_REQUEST_BODY {
+        if bulk && !bulk_scope(method, stream, redirects, deadline.is_some()) {
+            return Err("invalid bulk request scope");
+        }
+        if body_len > MAX_REQUEST_BODY && !bulk {
             return Err("request body past the bound");
         }
         if let Some(path) = unix_socket {
@@ -175,7 +202,7 @@ pub struct Request<'a> {
     pub url: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
     pub limit: u64,
-    pub body_len: usize,
+    pub body_len: u64,
 }
 
 impl Scope<'_> {
@@ -200,6 +227,9 @@ impl Scope<'_> {
         }
         if self.stream {
             out.write_str("stream\n")?;
+        }
+        if self.bulk {
+            out.write_str("bulk\n")?;
         }
         if self.public {
             out.write_str("public\n")?;
@@ -231,6 +261,7 @@ mod tests {
             redirects: Some(0),
             public: false,
             stream: false,
+            bulk: false,
             deadline: Some(Duration::from_nanos(1)),
         };
         let req = || Request {
@@ -266,17 +297,65 @@ mod tests {
             redirects: Some(0),
             public: true,
             stream: false,
+            bulk: false,
             deadline: Some(Duration::from_secs(1)),
         };
-        assert!(s.validate("PATCH", "HTTPS://a/", b"x").is_ok());
-        assert!(s.validate("HEAD", "https://a/", b"x").is_err());
+        assert!(s.validate("PATCH", "HTTPS://a/", 1).is_ok());
+        assert!(s.validate("HEAD", "https://a/", 1).is_err());
         s.unix_socket = Some("/sock");
-        assert!(s.validate("GET", "http://localhost/", b"").is_err());
+        assert!(s.validate("GET", "http://localhost/", 0).is_err());
         s.public = false;
-        assert!(s.validate("GET", "http://localhost/", b"").is_ok());
+        assert!(s.validate("GET", "http://localhost/", 0).is_ok());
         s.tls_ca = Some(b"ca");
-        assert!(s.validate("GET", "http://localhost/", b"").is_err());
+        assert!(s.validate("GET", "http://localhost/", 0).is_err());
     }
+    /// A bulk request names a body past the held bound; any other shape of
+    /// it, and the same body without the line, is refused.
+    #[test]
+    fn a_bulk_body_has_no_total_and_one_shape() {
+        let scope = |bulk, stream, redirects, deadline| Scope {
+            unix_socket: None,
+            tls_ca: None,
+            redirects,
+            public: true,
+            stream,
+            bulk,
+            deadline,
+        };
+        let url = "https://a/";
+        let bulk = scope(true, true, Some(0), None);
+        assert!(bulk.validate("GET", url, 0).is_ok());
+        assert!(bulk.validate("POST", url, u64::MAX).is_ok());
+        assert!(bulk.validate("PUT", url, 1).is_err());
+        let counted = scope(false, true, Some(0), None);
+        assert!(counted.validate("POST", url, MAX_REQUEST_BODY).is_ok());
+        assert!(counted.validate("POST", url, MAX_REQUEST_BODY + 1).is_err());
+        for (stream, redirects, deadline) in [
+            (false, Some(0), None),
+            (true, None, None),
+            (true, Some(1), None),
+            (true, Some(0), Some(Duration::from_secs(1))),
+        ] {
+            let odd = scope(true, stream, redirects, deadline);
+            assert_eq!(
+                odd.validate("GET", url, 0),
+                Err("invalid bulk request scope")
+            );
+        }
+        let mut text = String::new();
+        let request = Request {
+            method: "POST",
+            url,
+            headers: &[],
+            limit: 9,
+            body_len: 1 << 40,
+        };
+        assert!(bulk.write_head(request, &mut text).is_ok());
+        assert!(
+            text.ends_with("limit 9\nredirects 0\nstream\nbulk\npublic\nbody 1099511627776\n\n")
+        );
+    }
+
     #[test]
     fn wire_limits_include_the_entire_line() {
         let url = "x".repeat(MAX_LINE - "url \n".len());

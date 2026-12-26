@@ -30,8 +30,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub use protocol::{over_limit, MAX_REQUEST_BODY, MAX_TLS_CA};
 use protocol::{script_https, MAX_LINE, MAX_RESPONSE_BODY as DEFAULT_LIMIT, PROTOCOL};
-pub use protocol::{MAX_REQUEST_BODY, MAX_TLS_CA};
 use reply::MAX_CHUNK;
 const SOCKET_DIRECTORY: &str = "td-fetch";
 const SOCKET_FILE: &str = "socket";
@@ -41,6 +41,10 @@ const SOCKET_FILE: &str = "socket";
 /// whose origin keeps it alive without a frame, which the service would
 /// end only at its total.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(420);
+/// The longest a bulk exchange waits for one step of it: one write of the
+/// body, the reply's head, one frame. The whole has no bound. The service
+/// ends a silent origin first, and says so.
+pub const BULK_WAIT: Duration = REPLY_TIMEOUT;
 /// The wait for a streamed reply's head: the service's thirty-minute total
 /// for a stream, and a minute for the service itself.
 const STREAM_HEAD_TIMEOUT: Duration = Duration::from_secs(31 * 60);
@@ -258,6 +262,7 @@ pub fn get_public_within(
             redirects: Some(0),
             connect: None,
             stream: false,
+            bulk: false,
             public: true,
             deadline,
         },
@@ -313,6 +318,7 @@ pub fn post_public_within(
             redirects: Some(0),
             connect: None,
             stream: false,
+            bulk: false,
             public: true,
             deadline,
         },
@@ -351,6 +357,7 @@ pub fn navigation_into(
             redirects: Some(0),
             connect: None,
             stream: false,
+            bulk: false,
             public,
             deadline: None,
         },
@@ -382,6 +389,7 @@ pub fn request_public_within(
             redirects: Some(0),
             connect: None,
             stream: false,
+            bulk: false,
             public: true,
             deadline: Some(deadline),
         },
@@ -417,6 +425,8 @@ pub struct Download {
     reader: BufReader<UnixStream>,
     frames: Frames,
     deadline: Instant,
+    /// Each pull waits `BULK_WAIT`, not to one deadline.
+    bulk: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -426,6 +436,14 @@ struct Watch<'a> {
 }
 
 impl Watch<'_> {
+    /// The same stop, with `BULK_WAIT` from now: a bulk exchange's next step.
+    fn step(self) -> Self {
+        Watch {
+            deadline: Instant::now() + BULK_WAIT,
+            ..self
+        }
+    }
+
     fn remaining(&self) -> std::io::Result<Duration> {
         if (self.stop)() {
             return Err(std::io::ErrorKind::ConnectionAborted.into());
@@ -441,24 +459,30 @@ impl Watch<'_> {
     }
 
     fn write(&self, socket: &mut UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
-        use std::io::ErrorKind;
         while !bytes.is_empty() {
-            socket.set_write_timeout(Some(self.tick()?))?;
-            match socket.write(bytes) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(n) => bytes = bytes.get(n..).ok_or(ErrorKind::InvalidData)?,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => return Err(e),
-            }
+            let n = self.write_some(socket, bytes)?;
+            bytes = bytes.get(n..).unwrap_or_default();
         }
         self.remaining().map(|_| ())
+    }
+
+    /// One write within a tick; 0 when the socket took nothing in it.
+    fn write_some(&self, socket: &mut UnixStream, bytes: &[u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        socket.set_write_timeout(Some(self.tick()?))?;
+        match socket.write(bytes) {
+            Ok(0) => Err(ErrorKind::WriteZero.into()),
+            Ok(n) => Ok(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -499,6 +523,9 @@ impl Download {
         scratch: &mut [u8],
         stop: &dyn Fn() -> bool,
     ) -> Result<usize, PullError> {
+        if self.bulk {
+            self.deadline = Instant::now() + BULK_WAIT;
+        }
         let mut checked = Checked {
             reader: &mut self.reader,
             watch: Watch {
@@ -548,6 +575,9 @@ impl Download {
         storage: &mut impl ReplySink,
         stop: &dyn Fn() -> bool,
     ) -> Result<u16, Error> {
+        if self.bulk {
+            self.deadline = Instant::now() + BULK_WAIT;
+        }
         let mut checked = Checked {
             reader: &mut self.reader,
             watch: Watch {
@@ -565,7 +595,8 @@ impl Download {
 }
 
 /// A script GET requires public HTTPS and forwards the remaining time
-/// to the service. Downloads have the service's normal stream deadline.
+/// to the service. A download is a bulk request: bounded by `limit` and the
+/// wait for each frame, with no time for the whole.
 #[derive(Clone, Copy)]
 pub enum StreamRequest {
     Script { limit: u64 },
@@ -573,7 +604,8 @@ pub enum StreamRequest {
 }
 
 /// One GET, with redirects disabled. Only the response
-/// head goes into caller staging. Pull the body using the same deadline.
+/// head goes into caller staging. A script's body is pulled under the same
+/// deadline, a download's under `BULK_WAIT` for each frame.
 /// The caller connects the broker socket by the absolute deadline supplied
 /// to the connector. A late socket is closed without a write.
 pub fn stream_within(
@@ -583,43 +615,120 @@ pub fn stream_within(
     deadline: Instant,
     storage: &mut impl ReplySink,
     stop: &dyn Fn() -> bool,
-    connect: &dyn Fn(&std::path::Path, Instant) -> std::io::Result<UnixStream>,
+    connect: Dial<'_>,
 ) -> Result<(u16, Download), Error> {
     let wait = deadline.saturating_duration_since(Instant::now());
+    let bulk = matches!(request, StreamRequest::Download { .. });
     let (limit, public, wire_deadline) = match request {
         StreamRequest::Script { limit } if script_https(url) => (limit, true, Some(wait)),
         StreamRequest::Script { .. } => return Err(Error::Malformed(String::new())),
         StreamRequest::Download { limit, public } => (limit, public, None),
     };
-    if wait.is_zero() || stop() {
-        return Err(Error::Malformed(String::new()));
-    }
     let watch = Watch { stop, deadline };
-    let open = |path: PathBuf| {
-        let end = deadline.min(Instant::now() + Duration::from_millis(250));
-        let socket = connect(&path, end)?;
-        if Instant::now() >= end {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        Ok(socket)
+    let open = |path: PathBuf| dial(&path, deadline, connect);
+    let shape = Shape {
+        watch: Some(watch),
+        unix_socket: None,
+        tls_ca: None,
+        redirects: Some(0),
+        connect: Some(&open),
+        stream: true,
+        bulk,
+        public,
+        deadline: wire_deadline,
     };
-    let (reader, written) = send(
+    streamed(
         "GET",
         url,
         headers,
-        &[],
+        Payload::Held(&[]),
         limit,
-        Shape {
-            watch: Some(watch),
-            unix_socket: None,
-            tls_ca: None,
-            redirects: Some(0),
-            connect: Some(&open),
-            stream: true,
-            public,
-            deadline: wire_deadline,
-        },
-    )?;
+        shape,
+        storage,
+    )
+}
+
+/// A body read as it is sent, `len` bytes in steps of `scratch`. Nothing
+/// of it is held but the step. A body that ends short or fails to read
+/// ends the exchange, the origin seeing its connection close.
+pub struct Upload<'a> {
+    pub body: &'a mut dyn Read,
+    pub len: u64,
+    pub scratch: &'a mut [u8],
+}
+
+/// One bulk POST with redirects disabled, its reply streamed as a
+/// download's is. Each step of it, and its reply's head once the body is
+/// gone, may take `BULK_WAIT`; a failure to read `upload` is an `Io` error
+/// whose text is the reader's own.
+#[allow(clippy::too_many_arguments)]
+pub fn upload_within(
+    url: &str,
+    headers: &[(&str, &str)],
+    upload: Upload<'_>,
+    limit: u64,
+    public: bool,
+    storage: &mut impl ReplySink,
+    stop: &dyn Fn() -> bool,
+    connect: Dial<'_>,
+) -> Result<(u16, Download), Error> {
+    let deadline = Instant::now() + BULK_WAIT;
+    let open = |path: PathBuf| dial(&path, deadline, connect);
+    let shape = Shape {
+        watch: Some(Watch { stop, deadline }),
+        unix_socket: None,
+        tls_ca: None,
+        redirects: Some(0),
+        connect: Some(&open),
+        stream: true,
+        bulk: true,
+        public,
+        deadline: None,
+    };
+    streamed(
+        "POST",
+        url,
+        headers,
+        Payload::Read(upload),
+        limit,
+        shape,
+        storage,
+    )
+}
+
+/// Connects the broker socket by the instant given.
+pub type Dial<'a> = &'a dyn Fn(&std::path::Path, Instant) -> std::io::Result<UnixStream>;
+
+fn dial(
+    path: &std::path::Path,
+    deadline: Instant,
+    connect: Dial<'_>,
+) -> std::io::Result<UnixStream> {
+    let end = deadline.min(Instant::now() + Duration::from_millis(250));
+    let socket = connect(path, end)?;
+    if Instant::now() >= end {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(socket)
+}
+
+fn streamed(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Payload<'_>,
+    limit: u64,
+    shape: Shape<'_>,
+    storage: &mut impl ReplySink,
+) -> Result<(u16, Download), Error> {
+    let bulk = shape.bulk;
+    let Some(Watch { deadline, stop }) = shape.watch else {
+        return Err(Error::Malformed(String::new()));
+    };
+    if deadline <= Instant::now() || stop() {
+        return Err(Error::Malformed(String::new()));
+    }
+    let (reader, written) = send_payload(method, url, headers, body, limit, shape)?;
     if written.as_ref().is_err_and(|e| {
         matches!(
             e.kind(),
@@ -632,6 +741,7 @@ pub fn stream_within(
         reader,
         frames: Frames::new(limit),
         deadline,
+        bulk,
     };
     let status = settle(download.head(storage, stop), written)?;
     Ok((status, download))
@@ -720,6 +830,7 @@ pub fn request_with_ca(
             redirects: Some(0),
             connect: None,
             stream: false,
+            bulk: false,
             public: false,
             deadline: None,
             tls_ca,
@@ -752,6 +863,7 @@ pub fn request_with_unix_socket(
             redirects: Some(0),
             connect: None,
             stream: false,
+            bulk: false,
             public: false,
             deadline: None,
         },
@@ -781,6 +893,7 @@ fn request(
             redirects,
             connect: None,
             stream: false,
+            bulk: false,
             public: false,
             deadline: None,
         },
@@ -811,6 +924,7 @@ fn stream(
             redirects,
             connect,
             stream: true,
+            bulk: false,
             public: false,
             deadline: None,
         },
@@ -860,6 +974,7 @@ struct Shape<'a> {
     unix_socket: Option<&'a str>,
     redirects: Option<u32>,
     stream: bool,
+    bulk: bool,
     public: bool,
     /// The exchange's budget with the origin, when less than the
     /// service's.
@@ -910,8 +1025,85 @@ impl std::fmt::Write for HeadWriter<'_> {
     }
 }
 
-/// Connect and write the request whole: the reader for the reply, and how
-/// the write went, which matters only if the reply says nothing.
+/// A request's body: held, or read as it is written.
+enum Payload<'a> {
+    Held(&'a [u8]),
+    Read(Upload<'a>),
+}
+
+impl Payload<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Payload::Held(bytes) => bytes.len() as u64,
+            Payload::Read(upload) => upload.len,
+        }
+    }
+}
+
+fn spoken(e: std::io::Error) -> Error {
+    Error::Io(e.to_string())
+}
+
+/// Why an upload stopped: its own reading, which is the outcome, or the
+/// socket, whose reply may say more.
+enum Broken {
+    Body(std::io::Error),
+    Socket(std::io::Error),
+}
+
+/// The body as `upload` reads it. A service that answers without taking
+/// all of it is heard while it takes nothing: the reply's first bytes,
+/// or its end, end the sending.
+fn write_upload(
+    reader: &mut BufReader<UnixStream>,
+    watch: Watch<'_>,
+    upload: Upload<'_>,
+) -> Result<(), Broken> {
+    let Upload { body, len, scratch } = upload;
+    let mut left = len;
+    while left > 0 {
+        let most = usize::try_from(left)
+            .unwrap_or(usize::MAX)
+            .min(scratch.len());
+        let room = scratch.get_mut(..most).unwrap_or_default();
+        let read = match body.read(room) {
+            Ok(0) => return Err(Broken::Body(std::io::ErrorKind::UnexpectedEof.into())),
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Broken::Body(e)),
+        };
+        let mut step = scratch.get(..read).unwrap_or_default();
+        let watch = watch.step();
+        while !step.is_empty() {
+            let n = watch
+                .write_some(reader.get_mut(), step)
+                .map_err(Broken::Socket)?;
+            if n == 0 && answered(reader).map_err(Broken::Socket)? {
+                return Ok(());
+            }
+            step = step.get(n..).unwrap_or_default();
+        }
+        left = left.saturating_sub(read as u64);
+    }
+    Ok(())
+}
+
+/// Whether the reply has begun, or ended, without waiting for it.
+fn answered(reader: &mut BufReader<UnixStream>) -> std::io::Result<bool> {
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(1)))?;
+    match reader.fill_buf() {
+        Ok(_) => Ok(true),
+        Err(e) => match e.kind() {
+            std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted => Ok(false),
+            _ => Err(e),
+        },
+    }
+}
+
 fn send(
     method: &str,
     url: &str,
@@ -920,11 +1112,25 @@ fn send(
     limit: u64,
     shape: Shape,
 ) -> Result<(BufReader<UnixStream>, std::io::Result<()>), Error> {
+    send_payload(method, url, headers, Payload::Held(body), limit, shape)
+}
+
+/// Connect and write the request whole: the reader for the reply, and how
+/// the write went, which matters only if the reply says nothing.
+fn send_payload(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Payload<'_>,
+    limit: u64,
+    shape: Shape,
+) -> Result<(BufReader<UnixStream>, std::io::Result<()>), Error> {
     let Shape {
         watch,
         connect,
         redirects,
         stream,
+        bulk,
         public,
         tls_ca,
         unix_socket,
@@ -936,10 +1142,11 @@ fn send(
         redirects,
         public,
         stream,
+        bulk,
         deadline,
     };
     scope
-        .validate(method, url, body)
+        .validate(method, url, body.len())
         .map_err(|s| Error::Malformed(s.into()))?;
     check_head(url, headers)?;
     let path = socket_path()
@@ -963,7 +1170,7 @@ fn send(
     socket
         .set_read_timeout(Some(timeout))
         .and_then(|()| socket.set_write_timeout(Some(timeout)))
-        .map_err(|e| Error::Io(e.to_string()))?;
+        .map_err(spoken)?;
     // A local watch only shortens an existing wire deadline.
     scope.deadline = scope.deadline.and(deadline);
     let request = protocol::Request {
@@ -980,25 +1187,37 @@ fn send(
         used: 0,
         failure: None,
     };
-    let written = match scope.write_head(request, &mut writer) {
+    let head = match scope.write_head(request, &mut writer) {
         Ok(()) => writer.flush(),
         Err(_) => Err(writer
             .failure
             .unwrap_or_else(|| std::io::ErrorKind::InvalidData.into())),
-    }
-    .and_then(|()| {
-        if let Some(watch) = watch {
-            watch
-                .write(&mut socket, tls_ca.unwrap_or_default())
-                .and_then(|()| watch.write(&mut socket, body))
-        } else {
-            socket
-                .write_all(tls_ca.unwrap_or_default())
-                .and_then(|()| socket.write_all(body))
-                .and_then(|()| socket.flush())
-        }
+    };
+    let ca = tls_ca.unwrap_or_default();
+    let written = head.and_then(|()| match watch {
+        Some(watch) => watch.write(&mut socket, ca),
+        None => socket.write_all(ca),
     });
-    Ok((BufReader::new(socket), written))
+    let mut reader = BufReader::new(socket);
+    let written = match (written, body) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Payload::Held(body)) => match watch {
+            Some(watch) => watch.write(reader.get_mut(), body),
+            None => {
+                let socket = reader.get_mut();
+                socket.write_all(body).and_then(|()| socket.flush())
+            }
+        },
+        (Ok(()), Payload::Read(upload)) => {
+            let watch = watch.ok_or_else(|| Error::Malformed(String::new()))?;
+            match write_upload(&mut reader, watch, upload) {
+                Ok(()) => Ok(()),
+                Err(Broken::Body(e)) => return Err(spoken(e)),
+                Err(Broken::Socket(e)) => Err(e),
+            }
+        }
+    };
+    Ok((reader, written))
 }
 
 fn settle<T>(reply: Result<T, Error>, written: std::io::Result<()>) -> Result<T, Error> {
@@ -1258,6 +1477,22 @@ mod tests {
         ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// `XDG_RUNTIME_DIR`, unset again however the test ends.
+    struct Runtime;
+
+    impl Runtime {
+        fn at(dir: &std::path::Path) -> Runtime {
+            std::env::set_var("XDG_RUNTIME_DIR", dir);
+            Runtime
+        }
+    }
+
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            std::env::remove_var("XDG_RUNTIME_DIR");
+        }
+    }
+
     fn reply(bytes: &[u8]) -> Result<Response, Error> {
         read_reply(&mut BufReader::new(bytes), DEFAULT_LIMIT)
     }
@@ -1410,6 +1645,7 @@ mod tests {
             reader: BufReader::new(client),
             frames: Frames::new(5),
             deadline: Instant::now() + Duration::from_secs(2),
+            bulk: false,
         };
         server
             .write_all(b"chunk 1\nachunk 2\nbcchunk 2\nd")
@@ -1423,6 +1659,180 @@ mod tests {
         assert_eq!(d.pull_available(&mut scratch, &|| false).unwrap(), 0);
     }
 
+    /// One request's head and how many body bytes followed, held nowhere.
+    fn drained(stream: &UnixStream, answer: &[u8]) -> (String, u64) {
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\n\n") {
+            assert!(reader.read_line(&mut head).unwrap() > 0);
+        }
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("body "))
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap();
+        let read = std::io::copy(&mut reader.take(length), &mut std::io::sink()).unwrap();
+        let _ = (&*stream).write_all(answer);
+        (head, read)
+    }
+
+    /// An upload past what the service holds whole goes out in steps of the
+    /// caller's scratch, named by its length. Its own reading's failure is
+    /// its outcome, and a service that refuses it early is heard.
+    #[test]
+    fn an_upload_is_read_as_it_is_sent_past_the_held_bound() {
+        let connect = |stream: UnixStream| {
+            let once = std::cell::Cell::new(Some(stream));
+            move |_: &std::path::Path, _: Instant| {
+                once.take()
+                    .ok_or_else(|| std::io::ErrorKind::ConnectionRefused.into())
+            }
+        };
+        let _env = env_lock();
+        let dir = td_fs::TempDir::new("td-fetch-upload").unwrap();
+        std::fs::create_dir_all(dir.join(SOCKET_DIRECTORY)).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(dir.join(SOCKET_DIRECTORY).join(SOCKET_FILE))
+                .unwrap();
+        let _runtime = Runtime::at(&dir);
+        let mut scratch = [0; 4096];
+        let stuck = Instant::now() + Duration::from_secs(20);
+        let len = MAX_REQUEST_BODY + 1;
+        let (client, server) = UnixStream::pair().unwrap();
+        let service = std::thread::spawn(move || {
+            drained(
+                &server,
+                b"td-fetch 1\nstatus 201\nheader x: y\nstream\n\nchunk 2\nokend\n",
+            )
+        });
+        let mut body = std::io::repeat(b'x').take(len);
+        let mut head = Staging::default();
+        let (status, mut reply) = upload_within(
+            "https://h/in",
+            &[("content-type", "text/plain")],
+            Upload {
+                body: &mut body,
+                len,
+                scratch: &mut scratch,
+            },
+            9,
+            true,
+            &mut head,
+            &|| false,
+            &connect(client),
+        )
+        .unwrap();
+        assert_eq!(status, 201);
+        let mut out = [0; 8];
+        assert_eq!(reply.pull(&mut out, &|| false).unwrap(), 2);
+        assert_eq!(reply.pull(&mut out, &|| false).unwrap(), 0);
+        let (asked, read) = service.join().unwrap();
+        assert_eq!(
+            asked,
+            format!("{PROTOCOL}\nmethod POST\nurl https://h/in\nheader content-type: text/plain\nlimit 9\nredirects 0\nstream\nbulk\npublic\nbody {len}\n\n")
+        );
+        assert_eq!(read, len);
+
+        // The file ended before the length it was sent under.
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut body = &b"ab"[..];
+        let error = upload_within(
+            "https://h/in",
+            &[],
+            Upload {
+                body: &mut body,
+                len: 3,
+                scratch: &mut scratch,
+            },
+            9,
+            true,
+            &mut Staging::default(),
+            &|| false,
+            &connect(client),
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(error, Error::Io(_)), "{error}");
+
+        // An answer from a service that takes no more of the body and holds
+        // the socket is heard, not waited past.
+        let (client, server) = UnixStream::pair().unwrap();
+        (&server)
+            .write_all(b"td-fetch 1\nstatus 413\nstream\n\nchunk 2\nnoend\n")
+            .unwrap();
+        let mut body = std::io::repeat(b'x').take(len);
+        let (status, mut reply) = upload_within(
+            "https://h/in",
+            &[],
+            Upload {
+                body: &mut body,
+                len,
+                scratch: &mut scratch,
+            },
+            9,
+            true,
+            &mut Staging::default(),
+            &|| Instant::now() >= stuck,
+            &connect(client),
+        )
+        .unwrap();
+        assert_eq!(status, 413);
+        assert_eq!(reply.pull(&mut out, &|| false).unwrap(), 2);
+        drop((server, reply));
+
+        // A refusal written before the body is through is the outcome.
+        let (client, server) = UnixStream::pair().unwrap();
+        (&server)
+            .write_all(b"td-fetch 1\nerror refused: no places\n\n")
+            .unwrap();
+        server.shutdown(std::net::Shutdown::Both).unwrap();
+        let mut body = std::io::repeat(b'x').take(len);
+        let error = upload_within(
+            "https://h/in",
+            &[],
+            Upload {
+                body: &mut body,
+                len,
+                scratch: &mut scratch,
+            },
+            9,
+            true,
+            &mut Staging::default(),
+            &|| false,
+            &connect(client),
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Refused(ref m) if m == "no places"),
+            "{error}"
+        );
+    }
+
+    /// A download outlives the deadline of its head: each frame has a wait
+    /// of its own. A script's does not.
+    #[test]
+    fn a_download_is_bounded_by_its_frames_and_a_script_by_its_deadline() {
+        for bulk in [true, false] {
+            let (mut server, client) = UnixStream::pair().unwrap();
+            let mut download = Download {
+                reader: BufReader::new(client),
+                frames: Frames::new(u64::MAX),
+                deadline: Instant::now(),
+                bulk,
+            };
+            server.write_all(b"chunk 2\nabend\n").unwrap();
+            let mut scratch = [0; 4];
+            let pulled = download.pull(&mut scratch, &|| false);
+            if bulk {
+                assert_eq!(pulled.unwrap(), 2);
+                assert_eq!(download.pull(&mut scratch, &|| false).unwrap(), 0);
+            } else {
+                assert!(pulled.is_err());
+            }
+        }
+    }
+
     #[test]
     fn live_download_reads_on_demand_and_cancels_a_silent_origin() {
         let (mut server, client) = UnixStream::pair().unwrap();
@@ -1430,6 +1840,7 @@ mod tests {
             reader: BufReader::new(client),
             frames: Frames::new(3),
             deadline: Instant::now() + Duration::from_secs(2),
+            bulk: false,
         };
         server
             .write_all(b"td-fetch 1\nstatus 200\nheader x: y\nstream\n\n")
@@ -1465,6 +1876,7 @@ mod tests {
             reader: BufReader::new(client),
             frames: Frames::new(2),
             deadline: Instant::now() + Duration::from_millis(30),
+            bulk: false,
         };
         server.write_all(b"chunk 2\na").unwrap();
         let worker = std::thread::spawn(move || {
@@ -1483,6 +1895,7 @@ mod tests {
             reader: BufReader::new(client),
             frames: Frames::new(2),
             deadline: Instant::now() + Duration::from_secs(2),
+            bulk: false,
         };
         server.write_all(b"chunk 2\na").unwrap();
         drop(server);
@@ -1505,6 +1918,7 @@ mod tests {
                 reader: BufReader::new(client),
                 frames: Frames::new(3),
                 deadline: Instant::now() + Duration::from_secs(2),
+                bulk: false,
             };
             write!(server, "td-fetch 1\nstatus 200\n{head}\n\n{body}").unwrap();
             let got = d.head(&mut Staging::default(), &|| false);

@@ -80,6 +80,11 @@ const IDLE: Duration = Duration::from_secs(15);
 /// back for the origin's 100 or final answer; an origin that sends
 /// neither (HTTP/1.0 sends no 100) gets the body after.
 const AWAIT_CONTINUE: Duration = Duration::from_secs(1);
+/// How long a write of a body waits before the look for an answer that
+/// came in its place.
+const SEND_LOOK: Duration = Duration::from_millis(250);
+/// One look's wait for octets that are there already or not yet.
+const GLANCE: Duration = Duration::from_millis(1);
 
 /// Why an exchange failed.
 #[derive(Debug)]
@@ -640,14 +645,22 @@ impl Client {
                 return Ok(respond(conn, head, heads.input, None));
             }
         }
-        match body {
-            Some(Payload::Reader(reader, Some(length))) => send_body(&mut conn, reader, length)?,
-            Some(Payload::Reader(reader, None)) => send_chunked(&mut conn, reader)?,
+        let answer = match body {
+            Some(Payload::Reader(reader, Some(length))) => {
+                send_body(&mut conn, reader, length, asked, &mut heads)?
+            }
+            Some(Payload::Reader(reader, None)) => {
+                send_chunked(&mut conn, reader)?;
+                None
+            }
             Some(Payload::Bytes(mut bytes)) => {
                 let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                send_body(&mut conn, &mut bytes, length)?;
+                send_body(&mut conn, &mut bytes, length, asked, &mut heads)?
             }
-            None => {}
+            None => None,
+        };
+        if let Some(head) = answer {
+            return Ok(respond(conn, head, heads.input, None));
         }
         conn.flush().map_err(sending)?;
         let back = self.pool.as_ref().map(|slot| Back {
@@ -950,10 +963,26 @@ pub(crate) fn authority(url: &td_url::Url) -> &str {
 
 /// Exactly `length` octets of `reader` to `conn`, a bounded buffer at a
 /// time; a reader that ends sooner fails the exchange, since the head
-/// promised them.
-fn send_body(conn: &mut Conn, reader: &mut dyn Read, length: u64) -> Result<(), Error> {
+/// promised them. An origin may answer without taking the body, a 413
+/// say: an answer that comes while it takes nothing, or has closed, is
+/// returned and the rest of the body is not sent (`Sending`).
+fn send_body(
+    conn: &mut Conn,
+    reader: &mut dyn Read,
+    length: u64,
+    asked: Asked,
+    heads: &mut Heads,
+) -> Result<Option<Final>, Error> {
     let mut buf = [0u8; SEND_SIZE];
     let mut left = length;
+    let bounds = conn.bounds()?;
+    let mut sending = Sending {
+        conn,
+        asked,
+        heads,
+        bounds,
+        answer: None,
+    };
     while left > 0 {
         let want = usize::try_from(left).unwrap_or(SEND_SIZE).min(SEND_SIZE);
         let room = buf.get_mut(..want).unwrap_or_default();
@@ -967,12 +996,113 @@ fn send_body(conn: &mut Conn, reader: &mut dyn Read, length: u64) -> Result<(), 
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(Error::Request(format!("reading the request body: {error}"))),
         };
-        let read = room.get(..n).ok_or_else(overread)?;
-        conn.write_all(read)
-            .map_err(|error| io_error(error, "sending the request body"))?;
+        if !sending.piece(room.get(..n).ok_or_else(overread)?)? {
+            return Ok(sending.answer);
+        }
         left = left.saturating_sub(n as u64);
     }
-    Ok(())
+    sending.conn.set_bounds(bounds)?;
+    Ok(sending.answer)
+}
+
+/// A body on its way, and the origin's answer when it comes first.
+struct Sending<'a> {
+    conn: &'a mut Conn,
+    asked: Asked,
+    heads: &'a mut Heads,
+    /// The exchange's own bounds, put back when the body is through.
+    bounds: conn::Bounds,
+    answer: Option<Final>,
+}
+
+impl Sending<'_> {
+    /// All of `bytes` to the connection; `false` once the origin's answer
+    /// ends the body.
+    fn piece(&mut self, mut bytes: &[u8]) -> Result<bool, Error> {
+        while !bytes.is_empty() {
+            let Some(n) = self.step(|conn| conn.write(bytes))? else {
+                return Ok(false);
+            };
+            if n == 0 {
+                return Err(Error::Io(io::ErrorKind::WriteZero.into()));
+            }
+            bytes = bytes.get(n..).ok_or_else(overread)?;
+            // TLS may have taken what its socket has not.
+            if self.step(|conn| conn.flush().map(|()| 0))?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One write, held to the exchange's bounds and tried again each
+    /// `SEND_LOOK` of them, with a look for the answer between.
+    fn step(
+        &mut self,
+        mut write: impl FnMut(&mut Conn) -> io::Result<usize>,
+    ) -> Result<Option<usize>, Error> {
+        let began = Instant::now();
+        let longest = self.bounds.write;
+        loop {
+            self.conn.set_bounds(conn::Bounds {
+                write: Some(longest.map_or(SEND_LOOK, |write| write.min(SEND_LOOK))),
+                ..self.bounds
+            })?;
+            let error = match write(self.conn) {
+                Ok(n) => return Ok(Some(n)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => error,
+            };
+            let stalled = matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            );
+            let since = self.conn.wrote().map_or(began, |wrote| wrote.max(began));
+            let ended = !stalled
+                || longest.is_some_and(|write| since.elapsed() >= write)
+                || Deadline(self.bounds.until).left().is_err();
+            if self.answered(ended)? {
+                return Ok(None);
+            }
+            if ended {
+                return Err(io_error(error, "sending the request body"));
+            }
+        }
+    }
+
+    /// Whether the origin has answered in place of taking the rest. A 2xx
+    /// before the body's end may come from an origin still taking it, so
+    /// that waits until the body can go no further (`ended`).
+    fn answered(&mut self, ended: bool) -> Result<bool, Error> {
+        if self.answer.is_none() {
+            let look = Instant::now()
+                .checked_add(SEND_LOOK)
+                .map(|at| Deadline(self.bounds.until).or_sooner(at));
+            let mut glance = self.bounds;
+            glance.until = look.or(glance.until);
+            glance.read = Some(GLANCE);
+            glance.write = Some(GLANCE);
+            self.conn.set_bounds(glance)?;
+            // Past interim heads: a refusal may stand behind one.
+            match final_head(self.conn, self.asked, self.heads) {
+                Ok(head) => self.answer = Some(head),
+                Err(Error::Timeout(_)) => {}
+                // The write's own failure says more.
+                Err(_) if ended => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let over = |head: &Final| ended || head.status >= 300;
+        let over = self.answer.as_ref().is_some_and(over);
+        if over {
+            // Whatever TLS still holds of the body is not waited for.
+            self.conn.set_bounds(conn::Bounds {
+                write: Some(GLANCE),
+                ..self.bounds
+            })?;
+        }
+        Ok(over)
+    }
 }
 
 /// A reader that said it read more than it was given room for.

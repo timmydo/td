@@ -42,7 +42,7 @@ enum Command {
     Close,
     Provider,
     Downloads,
-    Cancel,
+    Cancel(u32),
     ClearDownloads,
     Site,
     Scripts,
@@ -534,8 +534,8 @@ impl App {
             Command::Close => self.close_tab(),
             Command::Provider => self.cycle_search(),
             Command::Downloads => self.open_downloads(),
-            Command::Cancel => {
-                if !self.cancel_save() && self.saving.is_some() {
+            Command::Cancel(id) => {
+                if !self.cancel_save(id) && self.saving.iter().any(|job| job.id == id) {
                     self.message = Some(Cow::Borrowed("file publication already started"));
                 }
             }
