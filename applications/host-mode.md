@@ -333,8 +333,9 @@ direct use. The native desktop viewer installs in `~/.local/bin`. Run
 session (REMOTE-DESKTOP.md). The SSH client `td-ssh` and key tool
 `td-ssh-keygen` install directly in `~/.local/bin` for terminal use.
 The [video player](../td-video/DESIGN.md) installs directly there too.
-Run `td-video FILE` to play a local YUV4MPEG2 or Motion JPEG AVI file
-with optional PCM sound on AVI.
+Run `td-video FILE` for VP8 WebM or IVF, Matroska with VP8 or Motion
+JPEG, Motion JPEG AVI or YUV4MPEG2. AVI and Matroska can include
+16-bit PCM sound.
 
 Run through one of the launcher links, td-net is `td-net launch` of the program of
 that name beside the binary the link resolves to, refusing one that is

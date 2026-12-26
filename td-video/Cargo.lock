@@ -136,10 +136,19 @@ dependencies = [
  "td-pulse",
  "td-test-compositor",
  "td-ui",
+ "td-webp",
 ]
 
 [[package]]
 name = "td-vt"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
+name = "td-webp"
 version = "0.1.0"
 dependencies = [
  "td-alloc",

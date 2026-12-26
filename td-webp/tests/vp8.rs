@@ -151,3 +151,47 @@ fn mutated_interframes_stay_bounded() {
         }
     }
 }
+
+#[test]
+fn planar_display_lifetime_padding_and_reference_updates() {
+    let mut planar = Vp8Decoder::default();
+    let mut rgb = Vp8Decoder::default();
+    assert!(planar.yuv_row(0).is_none());
+    for packet in packets().chain([&include_bytes!("fixtures/single-lossy.webp")[20..]]) {
+        let image = rgb.decode(&UNLIMITED, packet).unwrap();
+        assert_eq!(planar.advance(&UNLIMITED, packet), Ok(image.is_some()));
+        let Some(image) = image else {
+            assert!(planar.yuv_row(0).is_none());
+            continue;
+        };
+        for row in 0..image.height {
+            let (y, u, v) = planar.yuv_row(row).unwrap();
+            assert_eq!(
+                (y.len(), u.len(), v.len()),
+                (
+                    image.width,
+                    image.width.div_ceil(2),
+                    image.width.div_ceil(2)
+                )
+            );
+            for (x, &level) in y.iter().enumerate() {
+                let l = 298 * (i32::from(level) - 16) + 128;
+                let (u, v) = (i32::from(u[x / 2]) - 128, i32::from(v[x / 2]) - 128);
+                let at = 4 * (row * image.width + x);
+                let byte = |value: i32| (value >> 8).clamp(0, 255) as u8;
+                assert_eq!(
+                    &image.data[at..at + 4],
+                    &[
+                        byte(l + 409 * v),
+                        byte(l - 100 * u - 208 * v),
+                        byte(l + 516 * u),
+                        255
+                    ]
+                );
+            }
+        }
+        assert!(planar.yuv_row(image.height).is_none());
+    }
+    assert!(planar.advance(&UNLIMITED, &[]).is_err());
+    assert!(planar.yuv_row(0).is_none());
+}

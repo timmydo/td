@@ -31,14 +31,23 @@ key frame. Container parsing, frame timing and playback are the caller's
 responsibility. A displayed packet returns `Some(Rgba8)` with opaque
 alpha and the same color conversion as lossy WebP. An invisible packet
 returns `None` while still updating the stream. A new key frame resets
-stream state and can change dimensions. A failed packet leaves state
-unchanged, allowing retry. Resume at a key frame after a lost packet.
+stream state and can change dimensions. A failed packet preserves
+prediction state for retry. Resume at a key frame after a lost packet.
+
+For direct output, `advance(admission, bytes)` performs the same packet
+decode without allocating an RGBA image. It returns whether a picture
+is displayed. When true, `yuv_row(row)` borrows the unpadded luma row
+and two corresponding half-width chroma rows in Y, Cb, Cr order.
+Chroma rounds up at odd edges. Out-of-range rows, invisible pictures
+and any subsequent decode attempt invalidate access to that row or
+picture. An unreferenced display slot is released before reconstruction
+of the next packet.
 
 The decoder retains last, golden and alternate reference pictures as
 indices into a four-slot pool. A new picture and its state become
 visible only after successful reconstruction and output admission.
-Reference updates can share a picture. Unreferenced pictures are
-released immediately. The stream carries segmentation, filter deltas
+Reference updates can share a picture. Slots needed by neither
+prediction nor display are released immediately. The stream carries segmentation, filter deltas
 and entropy probabilities between frames according to refresh flags.
 Inter prediction includes intra-coded blocks, neighboring and explicit
 vectors, all four split partitions, border extension, chroma vector

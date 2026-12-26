@@ -105,3 +105,21 @@ mod native_compositor {
         }
     }
 }
+
+#[test]
+fn decode_stream_has_exactly_two_opaque_frames_without_a_display() {
+    let dir = td_fs::TempDir::new("td-video-raw").unwrap();
+    let path = dir.join("clip");
+    std::fs::write(&path, CLIP).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_td-video"))
+        .arg("--decode-bgra")
+        .arg(path)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        result.stdout,
+        [[0, 0, 0, 255].repeat(4), vec![255; 16]].concat()
+    );
+}

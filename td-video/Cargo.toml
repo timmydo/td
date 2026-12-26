@@ -2,7 +2,7 @@
 name = "td-video"
 version = "0.1.0"
 edition = "2021"
-description = "A local Wayland player for YUV4MPEG2 video"
+description = "A local Wayland video player"
 license = "MIT"
 
 [workspace]
@@ -26,6 +26,7 @@ td-pulse = { path = "../td-pulse" }
 td-jpeg = { path = "../td-jpeg" }
 td-gpu-linux = { path = "../td-gpu-linux" }
 td-ui = { path = "../td-ui" }
+td-webp = { path = "../td-webp" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }

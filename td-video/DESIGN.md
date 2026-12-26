@@ -7,6 +7,7 @@ user and is outside the td image. Open only trusted local files.
 
 ```text
 cargo build --release --frozen --manifest-path td-video/Cargo.toml
+td-video/target/release/td-video clip.webm
 td-video/target/release/td-video clip.avi
 td-video/target/release/td-video clip.y4m
 td-video/target/release/td-video --preview 0 clip.y4m > first.ppm
@@ -26,7 +27,8 @@ Space or k to pause, resume or replay. Click or drag the timeline to
 seek. Dragging suspends playback until release. Left and Right move five
 seconds. Home goes to the start and End pauses on the last frame. Comma
 and period pause and step backward and forward by frame. F1 lists the
-keys. Press m to mute or unmute a soundtrack. Escape, q or Ctrl+q closes the player. The preview writes the same
+keys. Press m to mute or unmute a soundtrack. Escape, q or Ctrl+q
+closes the player. The preview writes the same
 view paused at the requested zero-based frame as an 800 by 600 binary
 PPM with the embedded bitmap face. Use `--font-license` for notices.
 
@@ -34,8 +36,34 @@ PPM with the embedded bitmap face. Use `--font-license` for notices.
 
 One seekable regular file, up to 4096 pixels per axis, 1 through 240
 frames per second at a constant rational rate with a denominator up to
-1,000,000. The opener identifies the file by content. Neither reader
-validates frames playback never requests.
+1,000,000. The opener identifies the file by content. Frames are
+validated on decode. MP4, H.264, HEVC, VP9, AV1 and compressed audio
+(including Opus and Vorbis) are unsupported. WebM plays silently.
+
+- WebM takes VP8. Matroska takes VP8 or self-contained baseline Motion
+  JPEG pictures. The first supported video track must be declared
+  before its clusters. A segment can have unknown size. Clusters have
+  finite sizes and a timestamp before the blocks. SimpleBlock and
+  BlockGroup carry one unlaced video packet per block. No compression
+  of block headers, encryption or track time scaling. At most two
+  million element reads. The first eligible Matroska PCM track can
+  play if it starts with the video and consists of contiguous unlaced
+  signed 16-bit little-endian samples with the same channel and rate
+  bounds as AVI. Gaps over 1.05 ms disable sound.
+- IVF takes VP80 with a 32-byte version zero header. The index follows
+  packet lengths to EOF. The header supplies the timestamp unit.
+- These indexed formats admit up to 500,000 video packets of at most
+  16 MiB each. The player uses the track's default duration or the
+  mean visible interval, falling back to one second for a single
+  frame. Visible timestamps must increase and agree with the cadence
+  within two milliseconds or one timestamp tick, whichever is longer.
+  The index keeps packet spans and reference flags in the shared
+  budget. The player assumes square pixels and fixed dimensions.
+- [td-webp](../td-webp/DESIGN.md) decodes VP8 on the CPU. The worker
+  updates references even on invisible packets or skipped displays.
+  It keeps the last displayed planes for redraw, converts only the
+  requested frame and restarts at a keyframe on backward seeks.
+  Seeking across more than 512 dependent packets in one request fails.
 
 - YUV4MPEG2 uses a header of at most 1024 bytes including the newline,
   explicit dimensions and frame rate, square or unspecified pixel
@@ -49,7 +77,8 @@ validates frames playback never requests.
   compression, an explicit stream length up to 500,000 frames and a
   flat movi list. Opening walks up to one million chunks and records
   00dc and 00db payload offsets and sizes. Chunk payloads and word
-  padding must fit their enclosing list. The file's index is ignored. A video chunk holds a
+  padding must fit their enclosing list. The file's index is ignored.
+  A video chunk holds a
   complete self-contained baseline JPEG of the declared dimensions up
   to 16 MiB compressed. [td-jpeg](../td-jpeg/DESIGN.md) supplies the
   decoder and chooses a reduced transform when it covers the display.
@@ -96,7 +125,7 @@ Without sound the td-ui window uses monotonic milliseconds. A
 millisecond advances the clock by the rate numerator and a frame spans
 1000 times the denominator, so fractional rates keep their timing.
 Playback begins counting after the first decode. Late playback requests
-the current frame and skips intervening frames. The worker owns the
+the current frame and skips intervening displays. The worker owns the
 file, reads one frame at a time and recycles its raw buffer and the old
 display buffer. A seek or resize supersedes an outstanding result for a
 different target. A failed decode stops playback and shows the reason.
@@ -117,7 +146,13 @@ output objects of at most 32 MiB each. Preview remains CPU-only.
 
 The worker converts to opaque BGRA at the fitted display size with
 nearest-neighbour sampling. Two display buffers are each bounded by the
-toolkit's 32 MiB surface limit. The AVI index budget excludes these,
-the raw frame, JPEG decoder scratch and UI storage. The native
+toolkit's 32 MiB surface limit. The index budget excludes these,
+the raw frame, decoder scratch, reference pictures and UI storage. The native
 compositor test observes playback, a step back and resumed playback
 in captured pixels, then checks that the process closes.
+
+`td-video --decode-bgra FILE` writes every visible frame at native
+size as tightly packed opaque BGRA to standard output, within the
+same 32 MiB surface limit. It runs unpaced without sound, GPU or a
+window. See the [host benchmark](BENCHMARK.md) for the independent
+FFmpeg comparison and synthetic input commands.

@@ -5,7 +5,7 @@ use td_ui::picture::Fitted;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-const HEADER: &str = "Expected Motion JPEG AVI or YUV4MPEG2 (header up to 1024 bytes)";
+const HEADER: &str = "Expected VP8 WebM/IVF, VP8 or MJPEG MKV, MJPEG AVI or YUV4MPEG2";
 const SIZE: &str = "Expected a video size within 4096 by 4096";
 const RATE: &str = "Expected a frame rate between 1 and 240 fps";
 const FRAMES: &str = "Expected whole frames with plain FRAME headers";
@@ -42,9 +42,11 @@ pub struct Movie {
     pub info: Info,
     pub audio: Option<crate::audio::Pcm>,
     source: Source,
+    stream: VideoState,
 }
 
 enum Source {
+    Indexed(crate::container::Index),
     Avi(Avi),
     Y4m(Planar),
 }
@@ -68,11 +70,27 @@ impl Movie {
         let mut buf = [0; 1024];
         let bytes = buf.get_mut(..end.min(1024) as usize).ok_or(HEADER)?;
         file.read_exact(bytes).map_err(|_| HEADER)?;
+        let ivf = bytes.starts_with(b"DKIF");
+        if ivf || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            let (info, index, audio) = if ivf {
+                let (info, index) = crate::container::ivf(file, end, budget)?;
+                (info, index, None)
+            } else {
+                crate::container::matroska(file, end, budget)?
+            };
+            return Ok(Self {
+                info,
+                stream: VideoState::default(),
+                audio,
+                source: Source::Indexed(index),
+            });
+        }
         if bytes.starts_with(b"RIFF") {
             let (info, avi, audio) = Avi::open(file, end, budget)?;
             return Ok(Self {
                 info,
                 audio,
+                stream: VideoState::default(),
                 source: Source::Avi(avi),
             });
         }
@@ -142,6 +160,7 @@ impl Movie {
         Ok(Self {
             info: Info { frames, ..info }.checked()?,
             audio: None,
+            stream: VideoState::default(),
             source: Source::Y4m(Planar {
                 start,
                 stride,
@@ -152,7 +171,7 @@ impl Movie {
     }
 
     pub fn render(
-        &self,
+        &mut self,
         file: &mut (impl Read + Seek),
         target: Target,
         raw: &mut Vec<u8>,
@@ -162,14 +181,7 @@ impl Movie {
         if target.frame >= self.info.frames {
             return Err("Frame past the end of the video");
         }
-        let (offset, size) = match &self.source {
-            Source::Y4m(yuv) => (yuv.start + target.frame * yuv.stride as u64, yuv.stride),
-            Source::Avi(avi) => avi.span(target.frame)?,
-        };
-        td_alloc::resize_in(admission, raw, size, 0).map_err(|_| STORAGE)?;
-        file.seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read_exact(raw))
-            .map_err(|_| "Cannot read video frame")?;
+
         let Target { width, height, .. } = target;
         if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 8 << 20 {
             return Err("Invalid playback surface");
@@ -179,8 +191,39 @@ impl Movie {
         out.width = width;
         out.height = height;
         match &self.source {
-            Source::Avi(_) => {
+            Source::Indexed(index) if index.vp8 => {
+                self.stream
+                    .picture(index, target.frame, self.info, file, raw, admission)?;
+                planar(out, self.info, 2, false, |row| {
+                    self.stream.decoder.yuv_row(row)
+                })
+            }
+            Source::Avi(_) | Source::Indexed(_) => {
+                let (offset, size) = match &self.source {
+                    Source::Avi(avi) => avi.span(target.frame)?,
+                    Source::Indexed(index) => {
+                        let p = index
+                            .packets
+                            .get(index.locate(target.frame)?)
+                            .ok_or(FRAMES)?;
+                        (p.offset, p.bytes)
+                    }
+                    _ => return Err(FRAMES),
+                };
+                read_frame(file, offset, size, raw, admission)?;
                 let rgb = crate::avi::decode(self.info, target, raw, admission)?;
+                if (rgb.width, rgb.height) == (width, height) {
+                    for (pixel, &[r, g, b]) in out
+                        .bgra
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(rgb.data.as_chunks::<3>().0)
+                    {
+                        *pixel = [b, g, r, 255];
+                    }
+                    return Ok(());
+                }
                 scale(out, rgb.width, rgb.height, |x, y| {
                     let pos = 3 * (y * rgb.width + x);
                     let [r, g, b] = *rgb.data.get(pos..)?.first_chunk::<3>()?;
@@ -188,23 +231,146 @@ impl Movie {
                 })
             }
             Source::Y4m(yuv) => {
+                read_frame(
+                    file,
+                    yuv.start + target.frame * yuv.stride as u64,
+                    yuv.stride,
+                    raw,
+                    admission,
+                )?;
                 let planes = raw.strip_prefix(MARKER).ok_or(FRAMES)?;
                 let Info { width, height, .. } = self.info;
                 let (y, uv) = planes.split_at_checked(width * height).ok_or(FRAMES)?;
                 let (u, v) = uv.split_at_checked(uv.len() / 2).ok_or(FRAMES)?;
                 let (dx, dy) = yuv.chroma;
                 let stride = width.div_ceil(dx);
-                scale(out, width, height, |sx, sy| {
-                    let c = (sy / dy) * stride + sx / dx;
-                    Some(bgra(
-                        *y.get(sy * width + sx)?,
-                        *u.get(c)?,
-                        *v.get(c)?,
-                        yuv.full,
+                planar(out, self.info, dx, yuv.full, |row| {
+                    let c = (row / dy) * stride;
+                    Some((
+                        y.get(row * width..row * width + width)?,
+                        u.get(c..c + stride)?,
+                        v.get(c..c + stride)?,
                     ))
                 })
             }
         }
+    }
+}
+
+fn planar<'a>(
+    out: &mut Fitted,
+    info: Info,
+    dx: usize,
+    full: bool,
+    row_at: impl Fn(usize) -> Option<(&'a [u8], &'a [u8], &'a [u8])>,
+) -> Result<()> {
+    let Info { width, height, .. } = info;
+    let native = (out.width, out.height) == (width, height) && dx == 2 && width.is_multiple_of(2);
+    for (row, dest) in out.bgra.chunks_exact_mut(4 * out.width).enumerate() {
+        let sy = if native {
+            row
+        } else {
+            (2 * row + 1) * height / (2 * out.height)
+        };
+        let (luma, cb, cr) = row_at(sy).ok_or(FRAMES)?;
+        if native {
+            // Two neighbouring pixels share chroma. At 1:1 there
+            // is no need to map each pixel to source coordinates.
+            for ((pair, &[a, b]), (&u, &v)) in dest
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(luma.as_chunks::<2>().0)
+                .zip(cb.iter().zip(cr))
+            {
+                let (p, q) = pair.split_at_mut(4);
+                p.copy_from_slice(&bgra(a, u, v, full));
+                q.copy_from_slice(&bgra(b, u, v, full));
+            }
+        } else {
+            for (x, pixel) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let sx = (2 * x + 1) * width / (2 * out.width);
+                *pixel = bgra(
+                    *luma.get(sx).ok_or(FRAMES)?,
+                    *cb.get(sx / dx).ok_or(FRAMES)?,
+                    *cr.get(sx / dx).ok_or(FRAMES)?,
+                    full,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_frame(
+    file: &mut (impl Read + Seek),
+    offset: u64,
+    size: usize,
+    raw: &mut Vec<u8>,
+    admission: &impl td_alloc::Reservations,
+) -> Result<()> {
+    td_alloc::resize_in(admission, raw, size, 0).map_err(|_| STORAGE)?;
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(raw))
+        .map_err(|_| "Cannot read video frame")
+}
+
+#[derive(Default)]
+struct VideoState {
+    decoder: td_webp::Vp8Decoder,
+    next: usize,
+}
+
+impl VideoState {
+    fn picture(
+        &mut self,
+        index: &crate::container::Index,
+        frame: u64,
+        info: Info,
+        file: &mut (impl Read + Seek),
+        raw: &mut Vec<u8>,
+        admission: &impl td_alloc::Reservations,
+    ) -> Result<()> {
+        const BAD: &str = "Cannot decode VP8 frame";
+        let goal = index.locate(frame)?;
+        if self.next != goal + 1 || self.decoder.yuv_row(0).is_none() {
+            // A late display may skip pictures, but the decoder needs the
+            // reference updates, including invisible packets.
+            let start = if self.next <= goal { self.next } else { 0 };
+            let mut from = goal;
+            while from > start && !index.packets.get(from).ok_or(BAD)?.key {
+                if goal - from >= 512 {
+                    return Err("VP8 seek exceeds 512 dependent frames");
+                }
+                from -= 1;
+            }
+            if from != self.next {
+                *self = Self::default();
+                self.next = from;
+            }
+            for p in index.packets.get(from..=goal).ok_or(BAD)? {
+                read_frame(file, p.offset, p.bytes, raw, admission)?;
+                let tag = *raw.first().ok_or(BAD)?;
+                if (tag & 1 == 0) != p.key || (tag & 16 != 0) != p.show {
+                    return Err(BAD);
+                }
+                if p.key {
+                    let h = td_webp::vp8_header(raw).map_err(|_| BAD)?;
+                    if (h.width, h.height) != (info.width, info.height) {
+                        return Err("VP8 dimensions changed");
+                    }
+                }
+                let visible = self.decoder.advance(admission, raw).map_err(|e| match e {
+                    td_webp::Error::Allocation => STORAGE,
+                    _ => BAD,
+                })?;
+                if visible != p.show {
+                    return Err(BAD);
+                }
+                self.next += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -258,7 +424,7 @@ mod tests {
         data.extend([0, 255, 76, 128, 85, 128, 255]);
         let budget = Budget::new(4096).unwrap();
         let mut file = Cursor::new(data);
-        let movie = Movie::open(&mut file, &budget).unwrap();
+        let mut movie = Movie::open(&mut file, &budget).unwrap();
         let target = Target {
             frame: 0,
             width: 3,
@@ -394,7 +560,7 @@ mod tests {
     fn avi_index_skips_padding_and_audio_and_ignores_untrusted_idx1() {
         let budget = Budget::new(4096).unwrap();
         let mut file = Cursor::new(avi());
-        let movie = Movie::open(&mut file, &budget).unwrap();
+        let mut movie = Movie::open(&mut file, &budget).unwrap();
         assert_eq!(movie.info.frames, 2);
         assert_eq!(movie.info.numerator, 30);
         let mut out = crate::player::empty();

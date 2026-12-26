@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod audio;
 mod avi;
+mod container;
 mod media;
 mod player;
 
@@ -17,10 +18,13 @@ use td_ui::raster::{Raster, Surface};
 use td_ui::window::{Clipboard, Flow, Handler, Input};
 
 const USAGE: &str = "td-video FILE
-  Play a local YUV4MPEG2 file or Motion JPEG AVI with optional PCM sound.
+  Play local VP8 (WebM, MKV or IVF), Motion JPEG (AVI or MKV) or YUV4MPEG2.
+  AVI and MKV support 16-bit PCM sound. Press m to mute or unmute.
   Click the picture or press Space to pause or resume.
   Drag the timeline, use the arrows to seek or , and . to step.
   F1 lists the keys. Press q to close.
+td-video --decode-bgra FILE
+  Write every video frame at source size as tightly packed BGRA to stdout.
 td-video --preview FRAME FILE
   Write the paused player at a zero-based frame as a binary PPM.
 td-video --font-license
@@ -50,7 +54,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(&self, mut file: File, movie: Movie, budget: &Budget) {
+    fn run(&self, mut file: File, mut movie: Movie, budget: &Budget) {
         let mut raw = Vec::new();
         while let Ok(slot) = self.slot.lock() {
             let Ok(mut slot) = self
@@ -193,7 +197,9 @@ fn run() -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or(USAGE)?;
     let write = |_| Error::Message("Cannot write output");
+    let dump = first == "--decode-bgra";
     let (preview, path) = match first.to_str() {
+        Some("--decode-bgra") => (None, args.next().ok_or(USAGE)?),
         Some("-h" | "--help") => {
             return writeln!(std::io::stdout().lock(), "{USAGE}").map_err(write)
         }
@@ -231,6 +237,32 @@ fn run() -> Result<(), Error> {
         return Err("Expected a regular video file".into());
     }
     let mut movie = Movie::open(&mut file, &budget)?;
+    if dump {
+        let mut raw = Vec::new();
+        let mut picture = player::empty();
+        let mut sink = std::io::stdout().lock();
+        let media::Info {
+            width,
+            height,
+            frames,
+            ..
+        } = movie.info;
+        for frame in 0..frames {
+            movie.render(
+                &mut file,
+                Target {
+                    frame,
+                    width,
+                    height,
+                },
+                &mut raw,
+                &mut picture,
+                &budget,
+            )?;
+            sink.write_all(&picture.bgra).map_err(write)?;
+        }
+        return sink.flush().map_err(write);
+    }
     let surface = Surface::new(800, 600, Default::default()).map_err(|_| "Invalid window size")?;
     let mut player = Player::new(surface, movie.info);
     if let Some(frame) = preview {

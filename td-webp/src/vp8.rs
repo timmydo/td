@@ -1053,6 +1053,7 @@ pub fn vp8_header(data: &[u8]) -> Result<Header, Error> {
 pub struct Vp8Decoder {
     header: Option<Header>,
     pictures: [Option<Picture>; 4],
+    display: Option<usize>,
     refs: [usize; 3],
     map: Vec<u8>,
     state: State,
@@ -1073,6 +1074,49 @@ impl Vp8Decoder {
         admission: &impl td_alloc::Reservations,
         data: &[u8],
     ) -> Result<Option<Rgba8>, Error> {
+        self.packet(admission, data, false)
+    }
+
+    /// Decode without allocating or converting a display image. A true
+    /// result makes the current picture available through yuv_row.
+    pub fn advance(
+        &mut self,
+        admission: &impl td_alloc::Reservations,
+        data: &[u8],
+    ) -> Result<bool, Error> {
+        self.packet(admission, data, true)?;
+        Ok(self.display.is_some())
+    }
+
+    /// Unpadded Y, Cb and Cr slices for a luma row of the displayed
+    /// 4:2:0 picture, valid until the next decode or advance attempt.
+    pub fn yuv_row(&self, row: usize) -> Option<(&[u8], &[u8], &[u8])> {
+        let header = self.header?;
+        if row >= header.height {
+            return None;
+        }
+        let (y, u, v) = self.pictures.get(self.display?)?.as_ref()?;
+        let cw = header.width.div_ceil(2);
+        Some((
+            crate::take(&y.data, row * y.width, header.width).ok()?,
+            crate::take(&u.data, row / 2 * u.width, cw).ok()?,
+            crate::take(&v.data, row / 2 * v.width, cw).ok()?,
+        ))
+    }
+
+    fn packet(
+        &mut self,
+        admission: &impl td_alloc::Reservations,
+        data: &[u8],
+        planar: bool,
+    ) -> Result<Option<Rgba8>, Error> {
+        // A displayed frame need not be a prediction reference. Release
+        // that slot before reconstruction to keep the four-picture bound.
+        if let Some(slot) = self.display.take() {
+            if !self.refs.contains(&slot) {
+                put(&mut self.pictures, slot, None)?;
+            }
+        }
         if data.len() > crate::MAX_INPUT_BYTES {
             return Err(Error::Limit);
         }
@@ -1090,7 +1134,7 @@ impl Vp8Decoder {
             mut params,
             map,
         } = reconstruct_packet(admission, data, header, self)?;
-        let image = if tag & 16 != 0 {
+        let image = if !planar && tag & 16 != 0 {
             Some(rgba(admission, &picture, header)?)
         } else {
             None
@@ -1113,8 +1157,9 @@ impl Vp8Decoder {
         }
         self.header = Some(header);
         self.refs = refs;
+        self.display = (planar && tag & 16 != 0).then_some(slot);
         for (i, frame) in self.pictures.iter_mut().enumerate() {
-            if !self.refs.contains(&i) {
+            if self.display != Some(i) && !self.refs.contains(&i) {
                 *frame = None;
             }
         }
