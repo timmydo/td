@@ -7,7 +7,7 @@ use crate::{
     spf::{Dns, DnsError, Query, Record},
     spf_dns::Resolver,
 };
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 use td_crypto::SystemEntropy;
 
 /// Where the mail of a domain goes.
@@ -21,8 +21,8 @@ pub enum Mx {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Records {
-    /// Whether the name of the server has an address.
-    pub address: bool,
+    /// The addresses of the server's name.
+    pub addresses: Vec<IpAddr>,
     pub domains: Vec<Mx>,
 }
 
@@ -52,7 +52,12 @@ pub fn records(
         Err(DnsError::Temporary | DnsError::Unavailable) => Err(Error::Dns),
         Err(DnsError::Permanent) => Err(Error::Invalid),
     };
-    let address = !ask(host, Query::A)?.is_empty();
+    let mut addresses = Vec::new();
+    for record in ask(host, Query::A)? {
+        if let Record::Address(address) = record {
+            td_alloc::push_in(&admission, &mut addresses, address).map_err(|_| Error::Capacity)?;
+        }
+    }
     let mut found = Vec::new();
     for domain in domains {
         let servers = ask(domain, Query::Mx)?;
@@ -67,7 +72,7 @@ pub fn records(
         });
     }
     Ok(Records {
-        address,
+        addresses,
         domains: found,
     })
 }

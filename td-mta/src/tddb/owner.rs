@@ -57,6 +57,9 @@ pub enum Failure {
     /// It may have been changed; the store does not say.
     Unknown,
     Store(Error),
+    /// The store is still empty, and may not be set up while the machine's
+    /// clock is wrong.
+    Clock,
 }
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
@@ -93,6 +96,14 @@ pub struct Device {
     pub revoked: Option<i64>,
 }
 
+/// What an account and its first folders will be called in the store.
+pub struct NewAccount {
+    pub account: AccountId,
+    inbox: [u8; 16],
+    archive: [u8; 16],
+    trash: [u8; 16],
+}
+
 pub struct Owner<'a> {
     pub(super) store: Store<'a>,
     /// None after it was lost, until the next use.
@@ -104,8 +115,9 @@ pub struct Owner<'a> {
 
 impl<'a> Owner<'a> {
     /// Open the store for changes that end by `end`. A store that is still
-    /// empty is set up first.
-    pub fn open(store: Store<'a>, end: Instant) -> Result<Self, Failure> {
+    /// empty is set up first, if the machine's `clock` can be used: the
+    /// store remembers the latest time it has seen.
+    pub fn open(store: Store<'a>, end: Instant, clock: bool) -> Result<Self, Failure> {
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
         let mut db = store.connect(Role::Owner, end, &mut entropy)?;
         let known = epoch(&mut db)?;
@@ -118,6 +130,7 @@ impl<'a> Owner<'a> {
         };
         owner.epoch = match known {
             Some(epoch) => epoch,
+            None if !clock => return Err(Failure::Clock),
             None => {
                 let new = owner.random()?;
                 match owner.change(&[("store_install", &[Arg::Value(Value::Bytes(&new))])]) {
@@ -246,16 +259,31 @@ impl<'a> Owner<'a> {
         Ok(name)
     }
 
-    /// Create an account with its Inbox and the folders that td-mail moves
-    /// messages to. No mail reaches it before a configuration names it.
-    pub fn create_account(&mut self) -> Result<AccountId, Failure> {
-        let (account, inbox) = (self.random()?, self.random()?);
-        let (archive, trash) = (self.random()?, self.random()?);
-        let (epoch, first) = (self.epoch, INITIAL_INBOX);
+    /// Name an account that is still to be made.
+    pub fn new_account(&mut self) -> Result<NewAccount, Error> {
+        Ok(NewAccount {
+            account: AccountId::from_bytes(self.random()?),
+            inbox: self.random()?,
+            archive: self.random()?,
+            trash: self.random()?,
+        })
+    }
+
+    /// Select `text`, which names the account `new`, and make that account
+    /// with its Inbox and the folders that td-mail moves messages to: both,
+    /// or nothing.
+    pub fn create_account(
+        &mut self,
+        old: &Selected,
+        text: &[u8],
+        machine: &Machine,
+        new: &NewAccount,
+    ) -> Result<(), Failure> {
+        let (account, epoch, first) = (new.account, self.epoch, INITIAL_INBOX);
         // The Inbox is the first change, and each folder the one after.
         let folder = |ordinal, id, name| {
             [
-                Value::Bytes(&account),
+                Value::Bytes(account.as_bytes()),
                 Value::Uint(1),
                 Value::Uint(ordinal),
                 Value::Bytes(id),
@@ -263,29 +291,37 @@ impl<'a> Owner<'a> {
             ]
             .map(Arg::Value)
         };
-        self.change(&[
-            (
-                "account_create",
-                &[
-                    Value::Bytes(&account),
-                    Value::Bytes(&inbox),
-                    Value::Text(first.name),
-                    Value::Null,
-                    first.role.map_or(Value::Null, Value::Text),
-                    Value::Uint(u64::from(first.sort_order)),
-                    Value::Bool(first.subscribed),
-                    Value::Bytes(epoch.as_bytes()),
-                ]
-                .map(Arg::Value),
-            ),
-            ("mailbox_create", &folder(2, &archive, "Archive")),
-            ("mailbox_create", &folder(3, &trash, "Trash")),
-        ])?;
-        Ok(AccountId::from_bytes(account))
+        let account = [
+            Value::Bytes(account.as_bytes()),
+            Value::Bytes(&new.inbox),
+            Value::Text(first.name),
+            Value::Null,
+            first.role.map_or(Value::Null, Value::Text),
+            Value::Uint(u64::from(first.sort_order)),
+            Value::Bool(first.subscribed),
+            Value::Bytes(epoch.as_bytes()),
+        ]
+        .map(Arg::Value);
+        let (archive, trash) = (
+            folder(2, &new.archive, "Archive"),
+            folder(3, &new.trash, "Trash"),
+        );
+        let calls: [(_, &[_]); 3] = [
+            ("account_create", &account),
+            ("mailbox_create", &archive),
+            ("mailbox_create", &trash),
+        ];
+        self.publish(old, text, machine, Some(new.account), &calls)
     }
 
-    /// Load `text` as the services will, with the secrets it names.
-    fn check(&mut self, text: &[u8], machine: &Machine) -> Result<ResolvedProfile, Failure> {
+    /// Load `text` as the services will, with the secrets it names. The
+    /// account `new` is made together with it.
+    fn check(
+        &mut self,
+        text: &[u8],
+        machine: &Machine,
+        new: Option<AccountId>,
+    ) -> Result<ResolvedProfile, Failure> {
         let budget = self.store.budget;
         let refused = |why: std::fmt::Arguments<'_>| {
             Failure::Text(format_in(budget, why).unwrap_or_default())
@@ -331,7 +367,8 @@ impl<'a> Owner<'a> {
             Error::Invalid => refused(format_args!("td-mail cannot be shown one of its names")),
             error => error.into(),
         })?;
-        for person in people.iter().filter(|_| has.account) {
+        let known = |id| !has.account || Some(id) == new;
+        for person in people.iter().filter(|person| !known(person.id)) {
             let args = [Arg::Value(Value::Bytes(person.id.as_bytes()))];
             if self
                 .read(|db| singleton(db, "account_state", &args, |_| Ok(())))?
@@ -353,7 +390,21 @@ impl<'a> Owner<'a> {
         text: &[u8],
         machine: &Machine,
     ) -> Result<(), Failure> {
-        let configuration = self.check(text, machine)?;
+        self.publish(old, text, machine, None, &[])
+    }
+
+    /// Select a configuration together with the changes that it needs, of
+    /// which one makes the account `new`.
+    fn publish(
+        &mut self,
+        old: &Selected,
+        text: &[u8],
+        machine: &Machine,
+        new: Option<AccountId>,
+        first: &[(&'static str, &[Arg<'_>])],
+    ) -> Result<(), Failure> {
+        let budget = self.store.budget;
+        let configuration = self.check(text, machine, new)?;
         let outbound = configuration.candidate().outbound();
         let relay = outbound.map_err(|_| Error::Corrupt)?;
         let relay = relay.relay().map_err(|_| Error::Corrupt)?;
@@ -417,7 +468,8 @@ impl<'a> Owner<'a> {
             Arg::Value(Value::Text("td_mta_relay")),
             Arg::Array(secrets),
         ];
-        let mut calls: [(_, &[_]); 6] = [
+        let mut calls = Vec::new();
+        let selection: [(&'static str, &[_]); 6] = [
             ("selection_publish", &publish),
             ("bindings_clear", &clear),
             ("certificate_bindings_add", &web),
@@ -425,14 +477,13 @@ impl<'a> Owner<'a> {
             ("material_bindings_add", &sends),
             ("materials_prune", &[]),
         ];
-        // A call takes no empty list.
-        let count = if used == 0 {
-            calls.swap(4, 5);
-            5
-        } else {
-            6
-        };
-        self.change(calls.get(..count).unwrap_or_default())
+        for call in first.iter().chain(&selection) {
+            // A call takes no empty list.
+            if used > 0 || call.0 != "material_bindings_add" {
+                td_alloc::push_in(budget, &mut calls, *call).map_err(|_| Error::Capacity)?;
+            }
+        }
+        self.change(&calls)
     }
 
     /// Let a new device sign in to `account`. Its password is not stored.

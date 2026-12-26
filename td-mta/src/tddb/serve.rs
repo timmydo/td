@@ -30,11 +30,12 @@ use crate::{
     tls_admission::HandshakePool,
 };
 use std::{
+    io::Write,
     net::TcpListener,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     thread,
     time::{Duration, Instant},
@@ -50,6 +51,8 @@ const VISIT: Duration = Duration::from_secs(10);
 const WAIT: Duration = Duration::from_secs(5);
 /// How often each process looks for something newer in the store.
 pub const LOOK: Duration = Duration::from_secs(30);
+/// How often to say what a service does, if that is what it did before.
+const SIGN: Duration = Duration::from_secs(60);
 /// How long an entry of the log may take.
 const LOG: Duration = Duration::from_secs(2);
 
@@ -62,6 +65,24 @@ pub enum Said {
     Terms,
     Certified,
     CertificateFailed(acme::Error),
+}
+
+impl Said {
+    /// Its name in the unit's log and in the store.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Waiting(Unready::Clock) => "waiting-for-time",
+            Self::Waiting(Unready::Setup) => "waiting-for-setup",
+            Self::Waiting(Unready::Certificate) => "waiting-for-certificate",
+            Self::Waiting(Unready::Configuration) => "configuration-refused",
+            Self::Waiting(Unready::Store(Error::Schema)) => "schema-changed",
+            Self::Waiting(Unready::Store(_)) => "waiting-for-store",
+            Self::Terms => "waiting-for-terms",
+            Self::Certified => "certified",
+            Self::CertificateFailed(_) => "certificate-failed",
+        }
+    }
 }
 
 pub struct Process<'a> {
@@ -92,6 +113,30 @@ impl Drop for Ending<'_> {
     }
 }
 
+/// Where people come in, and what they are told while nobody can serve them.
+struct Door<'c> {
+    listener: &'c TcpListener,
+    answer: &'c [u8],
+}
+impl Door<'_> {
+    /// Send away whoever comes within `time`.
+    fn refuse(&self, stop: &Control, time: Duration) {
+        let began = Instant::now();
+        if self.listener.set_nonblocking(true).is_err() {
+            return stop.pause(time);
+        }
+        while !stop.stop_requested() && began.elapsed() < time {
+            match self.listener.accept() {
+                Ok((mut socket, _)) => {
+                    // An empty send buffer takes it at once.
+                    let _ = socket.write_all(self.answer);
+                }
+                Err(_) => stop.pause(Duration::from_millis(100)),
+            }
+        }
+    }
+}
+
 /// Lets the log end when everything else has.
 struct Last<'c>(&'c AtomicBool);
 impl Drop for Last<'_> {
@@ -101,9 +146,35 @@ impl Drop for Last<'_> {
 }
 
 impl Process<'_> {
+    /// Keep in the store which of its states the service called `name` is
+    /// in, until it is over. The operator's `status` misses one that does
+    /// not.
+    pub fn sign(&self, role: Role, name: &str, state: &Mutex<&'static str>, over: &AtomicBool) {
+        let mut signed = "";
+        let mut next = Instant::now();
+        while !over.load(Ordering::Acquire) {
+            let state = state.lock().map_or("panicked", |state| *state);
+            // A clock that is wrong writes nothing into the store.
+            if (state != signed || Instant::now() >= next) && network_time::usable(self.time) {
+                let end = Instant::now() + VISIT;
+                let done = self.store.sign(role, name, state, end).is_ok();
+                signed = if done { state } else { "" };
+                next = Instant::now() + SIGN;
+                if !done {
+                    thread::park_timeout(WAIT);
+                }
+            }
+            thread::park_timeout(Duration::from_millis(250));
+        }
+    }
+
     /// Receive messages from other servers.
     pub fn receive(&self, listener: &TcpListener) -> Result<(), Error> {
-        self.each(Role::Receive, "receive", |under| {
+        let door = Some(Door {
+            listener,
+            answer: b"421 4.3.2 Not ready yet, try again later\r\n",
+        });
+        self.each(Role::Receive, "receive", door, |under| {
             let resolved = under.configuration.resolved();
             let policies = under.configuration.policies();
             let candidate = resolved.candidate();
@@ -174,7 +245,11 @@ impl Process<'_> {
     pub fn web(&self, listener: &TcpListener, scratch: &str) -> Result<(), Error> {
         let root = PrivateRoot::open(scratch).map_err(|_| Error::Invalid)?;
         let mut root = root.try_lock().map_err(|_| Error::Busy)?;
-        self.each(Role::Frontend, "web", |under| {
+        let door = Some(Door {
+            listener,
+            answer: b"",
+        });
+        self.each(Role::Frontend, "web", door, |under| {
             self.pages(listener, &mut root, under)
         })
     }
@@ -280,7 +355,7 @@ impl Process<'_> {
         let mut boot = [0; 16];
         SystemEntropy::try_new()?.fill(&mut boot)?;
         let unrecorded = Unrecorded::default();
-        self.each(Role::Relay, "relay", |under| {
+        self.each(Role::Relay, "relay", None, |under| {
             let configuration = under.configuration;
             let handshakes = HandshakePool::new(1)?;
             let mut host = Host::new(
@@ -316,7 +391,7 @@ impl Process<'_> {
     /// Fill the search index.
     pub fn upkeep(&self) -> Result<(), Error> {
         let prepare = |until| selected(self.store, Role::Owner, self.machine, until);
-        self.waiting(prepare, |service| {
+        self.waiting(prepare, None, |service| {
             (self.say)(Said::Ready);
             service.upkeep(self.look, self.stop)
         })
@@ -326,6 +401,9 @@ impl Process<'_> {
     /// authority. `executable` is this program, which looks up addresses in
     /// a process of its own.
     pub fn certify(&self, listener: TcpListener, executable: &Path) -> Result<(), Error> {
+        let mut boot = [0; 16];
+        SystemEntropy::try_new()?.fill(&mut boot)?;
+        let boot = BootId::from_bytes(boot);
         let trust = TrustStore::public_roots().map_err(|_| Error::Crypto)?;
         let mut names = Vec::new();
         for name in &self.machine.acme.names {
@@ -361,6 +439,10 @@ impl Process<'_> {
                 machine: self.machine,
                 challenge: &current,
             };
+            // The log is lost with the store, which the next step waits for.
+            let note = |kind| {
+                let _ = work.note(boot, kind);
+            };
             let (mut said, mut silent) = (None, true);
             while !self.stop.stop_requested() && !answering.stopped() {
                 if !network_time::usable(self.time) {
@@ -392,10 +474,22 @@ impl Process<'_> {
                         (stands, WAIT)
                     }
                     Ok(Step::Wait) => (said, WAIT),
+                    Ok(Step::Rest) => (Some(Said::Ready), WAIT),
                     Ok(Step::Progress) => (None, Duration::ZERO),
-                    Ok(Step::Certified) => (Some(Said::Certified), WAIT),
-                    Ok(Step::Failed(error)) | Err(error) => {
+                    Ok(Step::Certified(expires_utc_ms)) => {
+                        note(Event::CertificateRenewed { expires_utc_ms });
+                        (Some(Said::Certified), WAIT)
+                    }
+                    Ok(Step::Failed(error)) => {
+                        note(Event::CertificateRenewalFailed { error });
                         (Some(Said::CertificateFailed(error)), WAIT)
+                    }
+                    Err(error) => {
+                        let new = Said::CertificateFailed(error);
+                        if said != Some(new) {
+                            note(Event::CertificateRenewalFailed { error });
+                        }
+                        (Some(new), WAIT)
                     }
                 };
                 if let Some(new) = new.filter(|new| said != Some(*new)) {
@@ -428,6 +522,7 @@ impl Process<'_> {
     fn waiting<P>(
         &self,
         prepare: impl Fn(Instant) -> Result<P, Unready>,
+        door: Option<Door<'_>>,
         mut work: impl FnMut(P) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut said = None;
@@ -450,7 +545,10 @@ impl Process<'_> {
                         (self.say)(Said::Waiting(unready));
                         said = Some(unready);
                     }
-                    self.stop.pause(WAIT);
+                    match &door {
+                        Some(door) => door.refuse(self.stop, WAIT),
+                        None => self.stop.pause(WAIT),
+                    }
                 }
             }
         }
@@ -461,10 +559,11 @@ impl Process<'_> {
         &self,
         role: Role,
         name: &str,
+        door: Option<Door<'_>>,
         mut work: impl FnMut(&Under<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let prepare = |until| Configuration::load(self.store, role, self.machine, until);
-        self.waiting(prepare, |configuration| {
+        self.waiting(prepare, door, |configuration| {
             let severity = configuration.resolved().candidate().minimum_severity();
             let clock = Arc::new(RuntimeClock::new());
             let service = configuration.service(self.store);

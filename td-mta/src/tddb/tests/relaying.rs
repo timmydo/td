@@ -561,7 +561,7 @@ fn a_restored_store_sends_nothing_that_waited() {
             let sent = host.taken().len();
             site.run.clone_from(&run);
 
-            let mut owner = Owner::open(site.service().store, soon()).unwrap();
+            let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
             let undecided = Released {
                 devices: 3,
                 undecided: 2,
@@ -578,6 +578,20 @@ fn a_restored_store_sends_nothing_that_waited() {
             assert!(first.relay(site.service_at(old)).step(&mut host).is_err());
             assert_eq!(states(&site, &id), [7, 7], "{step}");
         });
+    }
+}
+
+#[test]
+fn a_restored_store_gives_up_on_each_message_that_waited() {
+    let mut site = Site::new();
+    let ids: Vec<_> = (0..12).map(|_| message(&site)).collect();
+    let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
+    assert_eq!(owner.release().unwrap().undecided, 24);
+    let epoch = *owner.epoch.as_bytes();
+    drop(owner);
+    site.epoch = epoch;
+    for id in ids {
+        assert_eq!(states(&site, &id), [7, 7]);
     }
 }
 
@@ -799,7 +813,7 @@ fn a_smart_host_that_fails_is_left_alone_for_a_while() {
     // A refused password waits for another configuration, not for time.
     drain(&relay, &mut Closed(Failure::Auth));
     let queue = || {
-        let mut owner = Owner::open(site.service().store, soon()).unwrap();
+        let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
         let Queue { oldest_ms, held } = owner.queue().unwrap();
         (oldest_ms.is_some_and(|age| age >= 4500), held)
     };
@@ -928,7 +942,7 @@ fn a_smart_host_with_a_wrong_certificate_is_tried_again_when_something_waits() {
     let process = Process::new(1);
     let id = message(&site);
     let held = || {
-        let mut owner = Owner::open(site.service().store, soon()).unwrap();
+        let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
         owner.queue().unwrap().held
     };
     let mut relay = process.relay(site.service());

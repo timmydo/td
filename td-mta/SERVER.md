@@ -252,7 +252,10 @@ The three listening units start as root in a fixed launcher that binds its
 one port and passes the listener to the service account through
 `td-login exec-service-as`, as the forge's HTTPS gateway does. Service
 processes hold no privilege and cannot bind another port. `mta-receive` and
-`mta-web` wait for the first certificate instead of failing.
+`mta-web` wait for the first certificate instead of failing. Until they can
+work, `mta-receive` turns everybody away with a temporary error, so that no
+sender waits for an answer that does not come, and `mta-web` closes each
+connection at once.
 
 `/run/td-mta` belongs to `td-mta`. Each role's socket in it admits the one
 group of its account. A role's runtime directory is private to it.
@@ -335,8 +338,9 @@ six hours, or when the authority says. The other services use a new certificate
 within 30 seconds.
 
 The server accepts no mail and serves no client before it has a certificate. A
-failed renewal keeps the current certificate and shows in `status`. After
-expiry the server refuses mail temporarily.
+failed renewal keeps the current certificate, notes the reason in the
+application log, and shows in `status`. After expiry the server refuses mail
+temporarily.
 
 ### Operator commands
 
@@ -360,13 +364,13 @@ use them.
 | `backup` | a verified copy of the store, on standard output |
 | `restore` | take the store from a backup on standard input |
 
-`smart-host-set` reads the password from the first line of its standard input.
-Certificates after it are who vouches for the smart host, if no public
-authority does. The store forgets the password before it, which then only
-older backups still have. An account has one address, and a domain is received
-for as soon as an account has an address in it. Further addresses of an
-account, and changing or closing one, come with the first account that needs
-them.
+`smart-host-set` reads the password from the first line of its standard input,
+which it reads to its end. Certificates after the password are who vouches for
+the smart host, if no public authority does. The store forgets the password
+before it, which then only older backups still have. An account has one
+address, and a domain is received for as soon as an account has an address in
+it. Further addresses of an account, and changing or closing one, come with the
+first account that needs them.
 
 ### Backup and restore
 
@@ -396,8 +400,11 @@ it, up to one day.
 `restore` puts a backup on a new server. It refuses one that has an account
 already, so it never replaces mail. It opens the copy where no service can
 reach it, changes there what a copy from the past must not keep, and only then
-puts it in the place of the empty store. After a failure the server is as empty
-as before, and the command can be repeated. What it changes:
+looks once more for an account and puts it in the place of the empty store. No
+command can make an account in that moment. After a failure the server is as
+empty as before, and the command can be repeated. One error is different,
+`restart`: the backup is in its place, but the store server still has the empty
+store open and ends with the machine's next restart. What it changes:
 
 - **A message that still waited in the backup is never sent again.** The old
   server may have sent it after the backup was made, and nothing in the backup
@@ -414,24 +421,33 @@ receives as soon as the restore is done.
 
 ### Monitoring
 
-`status` reports the certificate's remaining days, how long the oldest message
-has waited to be sent, whether the smart host was refused, whether the time
-service has heard the time from the network, how full the store is and when
-the last backup was given out. `attention` names what needs a person, and the
-command fails if it names anything. The machine that pulls the backups runs it
-on a schedule and raises the alert. The server sends no mail about itself: a
-mail server that is down cannot report that it is.
+`status` reports what each service said last, the certificate's remaining
+days, how long the oldest message has waited to be sent, whether the smart host
+was refused, whether the time service has heard the time from the network, how
+full the store and its disk are and when the last backup was given out.
+`attention` names what needs a person, and the command fails if it names
+anything. The machine that pulls the backups runs it on a schedule and raises
+the alert. The server sends no mail about itself: a mail server that is down
+cannot report that it is.
+Each service writes its state into the store once a minute and whenever it
+changes: `ready`, `ending`, or what it waits for, as in the line it prints.
+`status` calls one `silent` that has written nothing for five minutes. It also
+connects to ports 25 and 443 itself, and calls the service there `unreachable`
+if it does not answer although it says that it is ready.
 
 | `attention` | What to do |
 | --- | --- |
 | `no-smart-host`, `no-account`, `terms-not-accepted` | the setup is not finished |
-| `no-certificate`, `certificate-renewal` | see `logs`; port 80 must be reachable from anywhere |
+| `no-certificate` | `logs` has the reason; port 80 must be reachable from anywhere |
+| `certificate-renewal` | the certificate ends within two weeks: as before |
 | `unsent-mail` | a message waits for more than four hours: `logs` says why |
 | `route-repair` | `smart-host-set` with the right password, or `route-repair` |
 | `no-network-time` | mail comes and goes, but nothing is given up or removed; see the time service |
 | `machine-clock` | nothing works before the clock is right: `td-time status` says why the time service left it as it is |
 | `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
-| `store-nearly-full` | four fifths of the store are used |
+| `services` | a service is silent, unreachable, or cannot reach the store: `services` says which one, and its file in `/var/log/svc` why |
+| `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |
+| `store-nearly-full` | four fifths of the store are used, or the disk has less room than a backup needs |
 | `backup` | the last backup is older than a day and a half, or there is none |
 
 ## Moving an account in

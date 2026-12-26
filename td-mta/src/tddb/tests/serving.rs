@@ -57,7 +57,7 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
     let line = format!("{HOST} {LINE}");
     let machine = Machine::new(&budget, &line, "nameserver 192.0.2.53\n", listening).unwrap();
 
-    let mut owner = Owner::open(store, soon()).unwrap();
+    let mut owner = Owner::open(store, soon(), true).unwrap();
     let password = owner.password(b"secret").unwrap();
     let [authority, ..] = issued("smart-host.test");
     let authority = owner.authority(&authority).unwrap();
@@ -69,7 +69,8 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
         authority: Some(&authority),
     };
     let old = owner.selected().unwrap();
-    let account = owner.create_account().unwrap();
+    let new = owner.new_account().unwrap();
+    let account = new.account;
     let created = Edit::Create {
         account,
         identity: IDENTITY,
@@ -80,7 +81,7 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
     let text = edits::smart_host(&old.text, &host).unwrap();
     let text = edits::domain(&text, "example.test").unwrap();
     let text = edits::edit(&text, &created).unwrap();
-    owner.select(&old, &text, &machine).unwrap();
+    owner.create_account(&old, &text, &machine, &new).unwrap();
     owner.accept_terms(&machine).unwrap();
     let challenge = RwLock::new(Current {
         names: machine.acme.names.clone(),

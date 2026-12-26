@@ -6,6 +6,10 @@ use std::{
     net::TcpListener,
     os::fd::AsFd,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -13,8 +17,9 @@ use td_mta::{
     machine::{Listening, Machine},
     network_time, ports,
     smtp_receiving::Control,
-    tddb::{self, MailSchema, Process, Said, Store, Unready},
+    tddb::{self, MailSchema, Process, Said, Store},
 };
+use td_mta_schema::write as store;
 
 /// What a process may use for its connections to the store, on top of the
 /// buffers that its configuration plans.
@@ -39,6 +44,17 @@ impl Role {
         ("upkeep", Self::Upkeep),
         ("acme", Self::Acme),
     ];
+
+    /// Its role in the store.
+    fn of(self) -> store::Role {
+        match self {
+            Self::Receive => store::Role::Receive,
+            Self::Web => store::Role::Frontend,
+            Self::Relay => store::Role::Relay,
+            Self::Upkeep => store::Role::Owner,
+            Self::Acme => store::Role::Acme,
+        }
+    }
 }
 
 pub(super) struct Options {
@@ -132,6 +148,8 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
     let machine = present()?;
     super::signal_sys::block().map_err(|_| failure("signals", "io"))?;
     let stop = Control::default();
+    let state = Mutex::new("starting");
+    let over = AtomicBool::new(false);
     let process = Process {
         store: Store {
             schema: &schema,
@@ -142,7 +160,12 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
         look: tddb::LOOK,
         time: &options.time,
         stop: &stop,
-        say: &|said| say(options.name, said),
+        say: &|said| {
+            if let Ok(mut state) = state.lock() {
+                *state = said.state();
+            }
+            say(options.name, said);
+        },
     };
     let work = || -> Result<(), ports::Error> {
         match (options.role, listener, options.scratch.as_deref()) {
@@ -158,6 +181,7 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
         }
     };
     thread::scope(|scope| {
+        let signs = scope.spawn(|| process.sign(options.role.of(), options.name, &state, &over));
         let work = scope.spawn(work);
         let mut looked = Instant::now();
         while !work.is_finished() {
@@ -176,6 +200,8 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
             }
             thread::sleep(Duration::from_millis(100));
         }
+        over.store(true, Ordering::Release);
+        signs.thread().unpark();
         match work.join() {
             Ok(result) => result.map_err(|error| adapter(options.name, error)),
             Err(_) => Err(failure(options.name, "panicked")),
@@ -185,29 +211,18 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
 
 /// One line for the unit's log, which must not stop the work if it is lost.
 fn say(name: &str, said: Said) {
+    let state = said.state();
     let mut out = io::stdout().lock();
     let _ = match said {
-        Said::Ready => line(&mut out, name, "ready"),
-        Said::Waiting(Unready::Clock) => line(&mut out, name, "waiting-for-time"),
-        Said::Waiting(Unready::Setup) => line(&mut out, name, "waiting-for-setup"),
-        Said::Waiting(Unready::Certificate) => line(&mut out, name, "waiting-for-certificate"),
-        Said::Waiting(Unready::Configuration) => line(&mut out, name, "configuration-refused"),
-        Said::Waiting(Unready::Store(_)) => line(&mut out, name, "waiting-for-store"),
-        Said::Terms => line(&mut out, name, "waiting-for-terms"),
-        Said::Certified => line(&mut out, name, "certified"),
         Said::CertificateFailed(error) => writeln!(
             out,
-            "{{\"schema\":1,\"service\":\"{name}\",\"state\":\"certificate-failed\",\
+            "{{\"schema\":1,\"service\":\"{name}\",\"state\":\"{state}\",\
              \"error\":\"{error:?}\"}}"
-        )
-        .and_then(|()| out.flush()),
-    };
-}
-
-fn line(out: &mut impl Write, name: &str, state: &str) -> io::Result<()> {
-    writeln!(
-        out,
-        "{{\"schema\":1,\"service\":\"{name}\",\"state\":\"{state}\"}}"
-    )?;
-    out.flush()
+        ),
+        _ => writeln!(
+            out,
+            "{{\"schema\":1,\"service\":\"{name}\",\"state\":\"{state}\"}}"
+        ),
+    }
+    .and_then(|()| out.flush());
 }

@@ -13,8 +13,10 @@ use crate::{
         http::Exchange,
         order::{self, Persistence, State},
     },
-    ids::StoreEpoch,
+    ids::{BootId, StoreEpoch},
     machine::Machine,
+    network_time,
+    observability::{Context, Event, Kind},
     ports::Error,
 };
 use std::{
@@ -55,9 +57,12 @@ pub enum Step {
     Terms,
     /// There is nothing to do before a later time.
     Wait,
+    /// Nor is there anything missing: the certificate is good.
+    Rest,
     /// The next step can follow at once.
     Progress,
-    Certified,
+    /// There is a new certificate, which expires then.
+    Certified(i64),
     /// The next attempt is noted in the store.
     Failed(acme::Error),
 }
@@ -190,6 +195,28 @@ impl<'a> Issuance<'a> {
         Ok(held)
     }
 
+    /// Say in the log what became of an attempt. Nothing depends on it.
+    pub(super) fn note(&self, boot: BootId, kind: Kind) -> Result<(), Error> {
+        let end = Instant::now() + VISIT;
+        let mut entropy = SystemEntropy::try_new()?;
+        let mut db = self.store.connect(Role::Acme, end, &mut entropy)?;
+        let Some(epoch) = epoch(&mut db)? else {
+            return Ok(());
+        };
+        drop(db);
+        let context = Context {
+            boot,
+            utc_ms: Some(network_time::machine()),
+            config_generation: 0,
+            connection: None,
+            request: None,
+            transaction: None,
+            submission: None,
+        };
+        let event = Event { context, kind };
+        self.store.log(Role::Acme, epoch, "acme", &[event], end)
+    }
+
     /// Take one step towards a certificate, or a new one, if one is due.
     pub fn step(&self, exchange: &mut impl Exchange) -> Result<Step, acme::Error> {
         let result = self.advance(exchange);
@@ -208,29 +235,31 @@ impl<'a> Issuance<'a> {
         self.answer(self.answers(&found.known.state)?);
         let now = found.now;
         if now < found.known.state.next_ms {
-            return Ok(Step::Wait);
+            let good = found.known.generation > 0 && found.known.state.failures == 0;
+            return Ok(if good { Step::Rest } else { Step::Wait });
         }
         let mut held = self.claim(&found)?;
         let mut state = found.known.state;
         let settings = &self.machine.acme;
         let Err(error) = order::advance(settings, &mut state, exchange, &mut held, now) else {
             return Ok(match held.certified {
-                true => Step::Certified,
+                true => Step::Certified(state.expires_ms),
                 false if state.next_ms <= now => Step::Progress,
                 false => Step::Wait,
             });
         };
         // Why it failed is told even if that cannot be noted.
-        self.note(found.known.generation, error).map_err(|_| error)
+        self.failed(found.known.generation, error)
+            .map_err(|_| error)
     }
 
     /// Note that the attempt to follow certificate `last` ended in `error`.
-    fn note(&self, last: u64, error: acme::Error) -> Result<Step, acme::Error> {
+    fn failed(&self, last: u64, error: acme::Error) -> Result<Step, acme::Error> {
         // The store may have taken what it did not answer. What it holds
         // counts, never what this process meant to write.
         let again = self.look()?.ok_or(acme::Error::Conflict)?;
         if again.known.generation > last {
-            return Ok(Step::Certified);
+            return Ok(Step::Certified(again.known.state.expires_ms));
         }
         let mut held = self.claim(&again)?;
         let mut state = again.known.state;

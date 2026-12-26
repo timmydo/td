@@ -4756,7 +4756,7 @@ command materials_prune() for owner {
 -- read()'s `SELECT suppressed,evicted,.. FROM td_mta.application_log_state
 -- WHERE singleton`, and write()'s state, read in the snapshot that
 -- decides each record's id and slot.
-query log_state() for frontend, receive, relay, owner {
+query log_state() for frontend, receive, relay, acme, owner {
     select next_id, window_ms, used, suppressed, evicted
     from application_log_state where singleton = true
 }
@@ -4786,7 +4786,7 @@ query log_page(before u64) for owner {
 -- it began (`now.saturating_sub(window) >= 60_000`), its count then 0.
 -- An empty batch runs this alone, as PostgreSQL's empty append swept.
 command log_sweep()
-        for frontend, receive, relay, owner {
+        for frontend, receive, relay, acme, owner {
     let st = select case when now() > window_ms then now() else window_ms end
             as at,
             case when now() >= window_ms + 60000 then now()
@@ -4819,7 +4819,7 @@ command log_sweep()
 -- so td-mta's Written takes `stored` as the calls that returned true
 -- and `suppressed` as the rest.
 command log_record(id u64, slot u16, profile text(64), event text(1024))
-        for frontend, receive, relay, owner {
+        for frontend, receive, relay, acme, owner {
     let st = select case when now() > window_ms then now() else window_ms end
             as at,
             case when now() >= window_ms + 60000 then now()
@@ -4859,6 +4859,20 @@ command log_record(id u64, slot u16, profile text(64), event text(1024))
             where singleton = true;
     }
     return st.used < 600;
+}
+
+-- ---- the services' signs of life ---------------------------------------------
+
+-- What a service says of itself, at least once a minute while it can reach
+-- the store.
+command service_seen(name text(16), state text(32))
+        for frontend, receive, relay, acme, owner {
+    insert services (name, state, seen_at) values ($name, $state, now())
+        on conflict update set state = $state, seen_at = now();
+}
+
+query services() for owner {
+    select name, state, seen_at from services order by key limit 5
 }
 
 -- ---- maintenance (postgres_maintenance, runtime_barrier) ---------------------

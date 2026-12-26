@@ -3,8 +3,10 @@
 use super::{adapter, json_text, Failure};
 use std::{
     ffi::OsString,
+    fs::File,
     io::{self, Read, Write},
-    path::PathBuf,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -45,6 +47,8 @@ pub(super) struct Options {
     store: PathBuf,
     database: PathBuf,
     database_config: PathBuf,
+    smtp: SocketAddr,
+    https: SocketAddr,
     words: Vec<String>,
 }
 
@@ -59,8 +63,15 @@ impl Options {
             store: "/var/home/td-mta/mail.store".into(),
             database: "/bin/td-db-server".into(),
             database_config: "/etc/td-mta/database".into(),
+            smtp: (Ipv4Addr::LOCALHOST, 25).into(),
+            https: (Ipv4Addr::LOCALHOST, 443).into(),
             words: Vec::new(),
         }
+    }
+
+    /// The directory of the store, which whoever changes the store locks.
+    fn place(&self) -> io::Result<File> {
+        File::open(self.store.parent().unwrap_or(Path::new("/")))
     }
 
     /// The command in `request`, if a key with this role may run it. Its
@@ -92,6 +103,14 @@ pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options>
         let place = match word.as_str() {
             _ if !options.words.is_empty() => {
                 options.words.push(word);
+                continue;
+            }
+            "--smtp" | "--https" => {
+                let place = match word.as_str() {
+                    "--smtp" => &mut options.smtp,
+                    _ => &mut options.https,
+                };
+                *place = args.next()?.ok()?.parse().ok()?;
                 continue;
             }
             "--run" => &mut options.run,
@@ -176,6 +195,11 @@ struct Refusal {
     help: String,
 }
 impl Refusal {
+    fn clock() -> Self {
+        let help = "the machine does not know the time yet, which takes ten minutes at most \
+                    after a start: try again";
+        Self::new("machine", "clock", help)
+    }
     fn new(stage: &'static str, code: &'static str, help: impl Into<String>) -> Self {
         Self {
             stage,
@@ -213,6 +237,7 @@ impl From<tddb::Failure> for Refusal {
                 "unknown",
                 "the change may have been made: look before you repeat it",
             ),
+            tddb::Failure::Clock => Self::clock(),
             tddb::Failure::Store(error) => error.into(),
         }
     }
@@ -254,9 +279,7 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
     }
     let looks = LOOKS.iter().any(|name| words.first() == Some(name));
     if !looks && !network_time::usable(&options.time) {
-        let help = "the machine does not know the time yet, which takes ten minutes at most \
-                    after a start: try again";
-        return Err(Refusal::new("machine", "clock", help));
+        return Err(Refusal::clock());
     }
     let budget = td_alloc::Budget::new(BUDGET).map_err(|_| ports::Error::Capacity)?;
     let schema = MailSchema::load(&budget)?;
@@ -318,11 +341,23 @@ struct Context<'a> {
 
 impl<'a> Context<'a> {
     fn owner(&self) -> Result<Owner<'a>, Refusal> {
-        Ok(Owner::open(self.store, Instant::now() + TIME)?)
+        let clock = network_time::usable(&self.options.time);
+        Ok(Owner::open(self.store, Instant::now() + TIME, clock)?)
+    }
+
+    /// The store for a command that changes it, which no restore replaces
+    /// while the lock is held.
+    fn changing(&self) -> Result<(File, Owner<'a>), Refusal> {
+        let place = self.options.place()?;
+        place.try_lock_shared().map_err(|_| {
+            Refusal::new("store", "busy", "a restore is taking its place: try again")
+        })?;
+        Ok((place, self.owner()?))
     }
 
     fn accept_terms(&self) -> Result<Answer, Refusal> {
-        self.owner()?.accept_terms(&self.machine)?;
+        let (_lock, mut owner) = self.changing()?;
+        owner.accept_terms(&self.machine)?;
         Ok(format!(
             ",\"authority\":\"{}\"",
             json_text(&self.machine.acme.directory)
@@ -347,7 +382,7 @@ impl<'a> Context<'a> {
         let certificates = certificates.trim_ascii();
         let certificates = (!certificates.is_empty()).then_some(certificates);
 
-        let mut owner = self.owner()?;
+        let (_lock, mut owner) = self.changing()?;
         // Named before anything is stored, so a refusal leaves nothing.
         let trial = SmartHost {
             host,
@@ -381,7 +416,7 @@ impl<'a> Context<'a> {
         let (_, domain) = address
             .rsplit_once('@')
             .ok_or_else(|| Refusal::new("arguments", "address", "it has no @"))?;
-        let mut owner = self.owner()?;
+        let (_lock, mut owner) = self.changing()?;
         let old = owner.selected()?;
         if edits::owner(&old.text, address)?.is_some() {
             return Err(Refusal::new(
@@ -390,7 +425,8 @@ impl<'a> Context<'a> {
                 "the address has an account: device-create makes another password",
             ));
         }
-        let account = owner.create_account()?;
+        let new = owner.new_account()?;
+        let account = new.account;
         let text = edits::domain(&old.text, domain)?;
         let text = edits::edit(
             &text,
@@ -402,7 +438,7 @@ impl<'a> Context<'a> {
                 username: address,
             },
         )?;
-        owner.select(&old, &text, &self.machine)?;
+        owner.create_account(&old, &text, &self.machine, &new)?;
         self.device(&mut owner, account, address, "td-mail")
     }
 
@@ -434,7 +470,7 @@ impl<'a> Context<'a> {
     }
 
     fn create_device(&self, address: &str, label: &str) -> Result<Answer, Refusal> {
-        let mut owner = self.owner()?;
+        let (_lock, mut owner) = self.changing()?;
         let account = self.known(&mut owner, address)?;
         self.device(&mut owner, account, address, label)
     }
@@ -487,7 +523,7 @@ impl<'a> Context<'a> {
     fn revoke_device(&self, address: &str, id: &str) -> Result<Answer, Refusal> {
         let id = DeviceId::parse(id)
             .map_err(|_| Refusal::new("arguments", "device", "device-list shows the names"))?;
-        let mut owner = self.owner()?;
+        let (_lock, mut owner) = self.changing()?;
         let account = self.known(&mut owner, address)?;
         let revoked = owner.revoke_device(account, id)?;
         Ok(format!(",\"revoked\":{revoked}").into())
@@ -495,7 +531,7 @@ impl<'a> Context<'a> {
 
     fn repair(&self) -> Result<Answer, Refusal> {
         // The relay opens a closed route under any newer configuration.
-        let mut owner = self.owner()?;
+        let (_lock, mut owner) = self.changing()?;
         let held = owner.queue()?.held;
         let old = owner.selected()?;
         owner.select(&old, &old.text, &self.machine)?;

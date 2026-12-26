@@ -1,5 +1,5 @@
 //! Giving out a backup of the store, and taking one back in.
-use super::{Answer, Context, Options, Refusal, TIME};
+use super::{Answer, Context, Options, Refusal};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -13,6 +13,8 @@ use td_mta::{
     tddb::{Owner, Store},
 };
 
+/// How long giving up on what waited in a backup may take.
+const RELEASE: Duration = Duration::from_secs(15 * 60);
 /// How long a store server may take to start.
 const START: Duration = Duration::from_secs(60);
 /// The longest public key with its comment.
@@ -72,8 +74,15 @@ fn succeed(command: &mut Command, what: &'static str) -> Result<(), Refusal> {
     }
 }
 
-/// The bytes the store uses, and the most it may.
-pub(super) fn space(options: &Options) -> Result<[u64; 2], Refusal> {
+/// The store's room, in bytes.
+pub(super) struct Space {
+    pub used: u64,
+    pub most: u64,
+    /// What the disk has left.
+    pub free: u64,
+}
+
+pub(super) fn space(options: &Options) -> Result<Space, Refusal> {
     let mut ask = database(options, "stats");
     let output = ask
         .arg("--run")
@@ -86,7 +95,11 @@ pub(super) fn space(options: &Options) -> Result<[u64; 2], Refusal> {
             .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
             .ok_or_else(|| Refusal::new("database", "stats", "the store does not answer"))
     };
-    Ok([value("used_bytes ")?, value("size_max_bytes ")?])
+    Ok(Space {
+        used: value("used_bytes ")?,
+        most: value("size_max_bytes ")?,
+        free: value("disk_free_bytes ")?,
+    })
 }
 
 fn mark(options: &Options) -> PathBuf {
@@ -195,17 +208,15 @@ impl Context<'_> {
         let line = key_line(&text)
             .ok_or_else(|| Refusal::new("input", "key", "give one ssh-ed25519 public key"))?;
         // Without the data disk the key would go to the system's.
-        self.owner()?;
+        let (_lock, _) = self.changing()?;
         let keys = self.options.store.with_file_name(".ssh");
         td_fs::private_dir(&keys)?;
         td_fs::replace(&keys.join("authorized_keys"), line.as_bytes(), 0o600)?;
         Ok(String::new().into())
     }
 
-    /// Take the store from a backup on standard input, if this server has
-    /// no account yet.
-    pub(super) fn restore(&self) -> Result<Answer, Refusal> {
-        let options = self.options;
+    /// Refuse a server that has mail to lose.
+    fn vacant(&self) -> Result<(), Refusal> {
         let present = self.owner()?.selected()?;
         if edits::has(&present.text)?.account {
             return Err(Refusal::new(
@@ -214,6 +225,14 @@ impl Context<'_> {
                 "this server has accounts: restore on a new one",
             ));
         }
+        Ok(())
+    }
+
+    /// Take the store from a backup on standard input, if this server has
+    /// no account yet.
+    pub(super) fn restore(&self) -> Result<Answer, Refusal> {
+        let options = self.options;
+        self.vacant()?;
         let stage = Stage::new(options)?;
         let (copy, store) = (stage.file("backup"), stage.file("store"));
         let mut file = File::create_new(&copy)?;
@@ -231,19 +250,32 @@ impl Context<'_> {
             run: &server.run,
             ..self.store
         };
-        let mut owner = Owner::open(restored, Instant::now() + TIME)?;
+        let mut owner = Owner::open(restored, Instant::now() + RELEASE, true)?;
         let released = owner.release()?;
         drop(owner);
         server.stop(options)?;
 
+        // An account may have been made while the backup came in, and none
+        // is from here on.
+        let place = options.place()?;
+        place.lock()?;
+        self.vacant()?;
+        fs::rename(&store, &options.store)?;
         // The server in use keeps the empty store open until it ends. Its
         // supervisor starts it again, on the restored one.
-        fs::rename(&store, &options.store)?;
-        if let Some(parent) = options.store.parent() {
-            File::open(parent)?.sync_all()?;
-        }
         let mut stop = database(options, "stop");
-        succeed(stop.arg("--run").arg(&options.run), "stop")?;
+        place
+            .sync_all()
+            .map_err(Refusal::from)
+            .and_then(|()| succeed(stop.arg("--run").arg(&options.run), "stop"))
+            .map_err(|_| {
+                Refusal::new(
+                    "restore",
+                    "restart",
+                    "the backup is in its place, but the server still has the empty store open: \
+                     restart the machine, and do not repeat the restore",
+                )
+            })?;
         Ok(format!(
             ",\"devices_revoked\":{},\"undecided_recipients\":{}",
             released.devices, released.undecided

@@ -13,7 +13,7 @@ use std::{
 };
 use td_mta::{
     ports,
-    tddb::{MailSchema, Owner, Store},
+    tddb::{MailSchema, Store},
 };
 
 const OWN: &str = "/bin/td-mta";
@@ -35,7 +35,14 @@ pub(super) fn unit(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitC
         ("database", None) => database(Path::new(STORE)),
         ("database-ready", None) => Ok(match ready() {
             Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
+            Err(error) => {
+                super::configuration_failure(
+                    &mut io::stdout(),
+                    "database-ready",
+                    super::adapter("store", error),
+                )?;
+                ExitCode::FAILURE
+            }
         }),
         ("receive", None) => listen(25, "td-mta-in", what),
         ("web", None) => listen(443, "td-mta-web", what),
@@ -77,8 +84,7 @@ fn database(store: &Path) -> io::Result<ExitCode> {
 }
 
 /// Whether the store takes a connection from this program, which it does
-/// only under the schema that the program knows. The first one sets up an
-/// empty store.
+/// only under the schema that the program knows.
 fn ready() -> Result<(), ports::Error> {
     let budget = td_alloc::Budget::new(READY).map_err(|_| ports::Error::Capacity)?;
     let store = Store {
@@ -86,8 +92,7 @@ fn ready() -> Result<(), ports::Error> {
         run: Path::new(RUN),
         budget: &budget,
     };
-    let opened = Owner::open(store, Instant::now() + Duration::from_secs(10));
-    opened.map(drop).map_err(|_| ports::Error::Busy)
+    store.answers(Instant::now() + Duration::from_secs(10))
 }
 
 /// Take the one port as root, and give it to a process of `user` as its

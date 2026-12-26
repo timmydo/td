@@ -239,7 +239,7 @@ mod tests {
             (Refusal::TooLarge, Error::Capacity),
             (Refusal::Corrupt { blob: None }, Error::Corrupt),
             (Refusal::Fatal, Error::Busy),
-            (Refusal::SchemaChanged, Error::Busy),
+            (Refusal::SchemaChanged, Error::Schema),
             (Refusal::Barrier, Error::Busy),
         ] {
             assert_eq!(client_error(E::Refused(refused)), expected, "{refused:?}");

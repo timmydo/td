@@ -75,7 +75,7 @@ and `severity`.
 | `relay_outcome` | `outcome` | info for accepted, otherwise warning | inspect_submission for permanent_failure/unknown |
 | `authentication_failed` | none | warning | none |
 | `certificate_renewed` | signed `expires_utc_ms` | info | none |
-| `certificate_renewal_failed` | none | warning | inspect_certificate |
+| `certificate_renewal_failed` | fixed `error` class | warning | inspect_certificate |
 | `log_suppressed` | unsigned `count`, boolean `saturated` | warning | inspect_logging |
 | `delivery_notice_deferred` | fixed `error` class | warning | inspect_relay |
 | `relay_connection_failed` | fixed `stage` and `error` class | warning | inspect_relay |

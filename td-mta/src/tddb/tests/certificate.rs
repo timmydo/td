@@ -12,7 +12,9 @@ use crate::{
         http::{Exchange, Response},
         order::State,
     },
+    ids::BootId,
     machine::Machine,
+    observability::Kind,
     tls_test::{certificate, certificate_fixture::certificate_names, pem},
 };
 use std::sync::RwLock;
@@ -63,7 +65,7 @@ impl<'a> Authority<'a> {
         let until = Instant::now() + Duration::from_secs(300);
         loop {
             match work.step(self).unwrap() {
-                Step::Certified => break,
+                Step::Certified(_) => break,
                 Step::Progress => {}
                 Step::Wait => std::thread::sleep(Duration::from_millis(200)),
                 step => panic!("{step:?}"),
@@ -221,7 +223,7 @@ fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
         run: &run,
         budget: &budget,
     };
-    let mut owner = Owner::open(store, soon()).unwrap();
+    let mut owner = Owner::open(store, soon(), true).unwrap();
     let mut certify = |name: &str, relay: &Relay| {
         let machine = machine(&budget, name);
         owner.accept_terms(&machine).unwrap();
@@ -273,7 +275,7 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     let mut authority = Authority::new(&work);
     // The empty store, and then the one that nobody agreed in.
     assert_eq!(work.step(&mut authority), Ok(Step::Terms));
-    let mut owner = Owner::open(store, soon()).unwrap();
+    let mut owner = Owner::open(store, soon(), true).unwrap();
     assert_eq!(work.step(&mut authority), Ok(Step::Terms));
     assert_eq!(owner.certificate(&machine), Ok(None));
 
@@ -289,7 +291,7 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     let now = RuntimeClock::new().sample().unwrap().utc_ms;
     assert!(now < known.next_ms && known.next_ms < known.expires_ms);
     assert_eq!(authority.orders, 1);
-    assert_eq!(work.step(&mut authority), Ok(Step::Wait));
+    assert_eq!(work.step(&mut authority), Ok(Step::Rest));
 
     // An authority that refuses is asked again when it says, not before.
     let other = super::settings::machine(&budget, "mail.example.test");
@@ -305,6 +307,16 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
         matches!(refused, Step::Failed(acme::Error::RetryAt(_))),
         "{refused:?}"
     );
+    let Step::Failed(error) = refused else {
+        panic!("{refused:?}");
+    };
+    let boot = BootId::from_bytes([7; 16]);
+    work.note(boot, Kind::CertificateRenewalFailed { error })
+        .unwrap();
+    let told = owner.logged(10).unwrap();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].service, "acme");
+    assert!(told[0].event.contains("\"error\":\"rate_limited\""));
     let known = owner.certificate(&other).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (0, 1));
     assert!(known.next_ms > now + 3_500_000);

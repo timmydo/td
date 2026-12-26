@@ -578,6 +578,17 @@ table application_logs {
     check (len(event) >= 1),
 }
 
+-- What each service last said of itself, and when. One that is silent for
+-- long is not at work.
+table services {
+    name text(16),
+    state text(32),
+    seen_at time,
+    primary key (name),
+    check (name in ('acme', 'receive', 'relay', 'upkeep', 'web')),
+    check (len(state) >= 1),
+}
+
 -- The chain, up to 64 KiB, is a blob: inline beside the 32 KiB state it
 -- would pass the 64 KiB row. An empty PostgreSQL chain is null.
 table acme_profiles {

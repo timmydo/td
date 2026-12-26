@@ -5,7 +5,10 @@ use super::{
     settings::{issued, machine, soon},
     *,
 };
-use crate::ids::DeviceId;
+use crate::{
+    account_configuration::{self as edits, Edit},
+    ids::DeviceId,
+};
 
 #[derive(Debug, Eq, PartialEq)]
 enum Told {
@@ -74,7 +77,7 @@ fn what_became_of_a_change_is_told_whatever_happens_after_it() {
     // The operator's commands.
     let [authority, ..] = issued(HOST);
     let devices: Vec<DeviceId> = {
-        let mut owner = Owner::open(at(&site, run).store, soon()).unwrap();
+        let mut owner = Owner::open(at(&site, run).store, soon(), true).unwrap();
         let new = LAST.map(|_| owner.create_device(BOB, "tablet").unwrap());
         new.iter().map(|new| new.device_id()).collect()
     };
@@ -85,8 +88,20 @@ fn what_became_of_a_change_is_told_whatever_happens_after_it() {
         ("authority", 0, {
             Box::new(|owner| owner.authority(&authority).map(drop))
         }),
-        ("account", 0, {
-            Box::new(|owner| owner.create_account().map(drop))
+        ("account", 1, {
+            Box::new(|owner| {
+                let (old, new) = (owner.selected()?, owner.new_account()?);
+                let created = Edit::Create {
+                    account: new.account,
+                    identity: IDENTITY,
+                    address: "carol@example.test",
+                    name: "",
+                    username: "carol@example.test",
+                };
+                let text = edits::domain(b"version = 1\n", "example.test").unwrap();
+                let text = edits::edit(&text, &created).unwrap();
+                owner.create_account(&old, &text, machine, &new)
+            })
         }),
         ("device", 0, {
             Box::new(|owner| owner.create_device(ALICE, "tablet").map(drop))
@@ -112,7 +127,8 @@ fn what_became_of_a_change_is_told_whatever_happens_after_it() {
     let mut wrong = Vec::new();
     for (name, before, work) in &works {
         wrong.extend(each(name, run, (Role::Owner, *before), |run, end| {
-            told(Owner::open(at(&site, run).store, end).and_then(|mut owner| work(&mut owner)))
+            let owner = Owner::open(at(&site, run).store, end, true);
+            told(owner.and_then(|mut owner| work(&mut owner)))
         }));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -133,7 +149,8 @@ fn a_store_that_goes_away_after_it_was_set_up_is_set_up() {
             run: &relay.run(),
             budget: &budget,
         };
-        let told = match Owner::open(store, Instant::now() + Duration::from_secs(enough)) {
+        let end = Instant::now() + Duration::from_secs(enough);
+        let told = match Owner::open(store, end, true) {
             Ok(_) => Told::Made,
             Err(Unchanged::Unknown) => Told::Unknown,
             Err(error) => Told::Not(format!("{error:?}")),
@@ -178,7 +195,7 @@ fn an_owner_goes_on_after_its_connection_was_lost() {
     let site = Site::new();
     let relay = Relay::with(&site.run, Role::Owner, |_| None);
     let run = relay.run();
-    let mut owner = Owner::open(at(&site, &run).store, soon()).unwrap();
+    let mut owner = Owner::open(at(&site, &run).store, soon(), true).unwrap();
     relay.broken.store(1, Ordering::SeqCst);
     owner.password(b"secret").unwrap_err();
     owner.password(b"secret").unwrap();

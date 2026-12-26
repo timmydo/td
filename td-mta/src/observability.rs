@@ -191,11 +191,27 @@ fn connect_error(error: Option<crate::ports::Error>) -> &'static str {
         Some(Error::Conflict) => "conflict",
         Some(Error::HistoryLost) => "history_lost",
         Some(Error::WriterStopped) => "writer_stopped",
+        Some(Error::Schema) => "schema_changed",
         Some(Error::Entropy) => "entropy",
         Some(Error::Crypto) => "crypto",
         Some(Error::Tls) => "tls",
         Some(Error::Dns) => "dns",
         Some(Error::Io { .. }) => "io",
+    }
+}
+fn acme_error(error: crate::acme::Error) -> &'static str {
+    use crate::acme::Error;
+    match error {
+        Error::Invalid => "invalid",
+        Error::Capacity => "capacity",
+        Error::Crypto => "crypto",
+        Error::Protocol => "protocol",
+        Error::Transport => "transport",
+        Error::Deadline => "deadline",
+        Error::Database => "store",
+        Error::Conflict => "conflict",
+        Error::Refused => "refused",
+        Error::RetryAt(_) => "rate_limited",
     }
 }
 /// Only the stable event classes cross the storage adapter boundary.
@@ -316,7 +332,9 @@ pub enum Kind {
     CertificateRenewed {
         expires_utc_ms: i64,
     },
-    CertificateRenewalFailed,
+    CertificateRenewalFailed {
+        error: crate::acme::Error,
+    },
     LogSuppressed {
         count: u64,
         saturated: bool,
@@ -351,7 +369,7 @@ impl Kind {
             Self::RelayOutcome { .. } => "relay_outcome",
             Self::AuthenticationFailed => "authentication_failed",
             Self::CertificateRenewed { .. } => "certificate_renewed",
-            Self::CertificateRenewalFailed => "certificate_renewal_failed",
+            Self::CertificateRenewalFailed { .. } => "certificate_renewal_failed",
             Self::LogSuppressed { .. } => "log_suppressed",
             Self::LogWriteFailed { .. } => "log_write_failed",
         }
@@ -367,7 +385,7 @@ impl Kind {
             | Self::AdmissionRefused { .. }
             | Self::TlsFailed { .. }
             | Self::AuthenticationFailed
-            | Self::CertificateRenewalFailed
+            | Self::CertificateRenewalFailed { .. }
             | Self::LogSuppressed { .. }
             | Self::RelayOutcome {
                 outcome: Delivery::Retry | Delivery::PermanentFailure | Delivery::Unknown,
@@ -405,7 +423,7 @@ impl Kind {
             Self::RelayOutcome {
                 outcome: Delivery::PermanentFailure | Delivery::Unknown,
             } => Some("inspect_submission"),
-            Self::CertificateRenewalFailed => Some("inspect_certificate"),
+            Self::CertificateRenewalFailed { .. } => Some("inspect_certificate"),
             Self::LogSuppressed { .. } | Self::LogWriteFailed { .. } => Some("inspect_logging"),
             Self::RelayPollDeferred
             | Self::Performance { .. }
@@ -515,6 +533,9 @@ impl fmt::Display for EventJson<'_> {
             Kind::CertificateRenewed { expires_utc_ms } => {
                 write!(f, ",\"expires_utc_ms\":{expires_utc_ms}")?
             }
+            Kind::CertificateRenewalFailed { error } => {
+                write!(f, ",\"error\":\"{}\"", acme_error(error))?
+            }
             Kind::LogSuppressed { count, saturated } => {
                 write!(f, ",\"count\":{count},\"saturated\":{saturated}")?
             }
@@ -530,8 +551,7 @@ impl fmt::Display for EventJson<'_> {
             | Kind::ConnectionClosed
             | Kind::MetadataCommitted
             | Kind::WalCheckpointed
-            | Kind::AuthenticationFailed
-            | Kind::CertificateRenewalFailed => {}
+            | Kind::AuthenticationFailed => {}
         }
         f.write_str("},\"recommended_actions\":[")?;
         if let Some(action) = e.kind.action() {
@@ -780,7 +800,9 @@ mod tests {
             Kind::CertificateRenewed {
                 expires_utc_ms: i64::MIN,
             },
-            Kind::CertificateRenewalFailed,
+            Kind::CertificateRenewalFailed {
+                error: crate::acme::Error::RetryAt(i64::MIN),
+            },
             Kind::LogSuppressed {
                 count: u64::MAX,
                 saturated: true,
@@ -1105,7 +1127,7 @@ mod tests {
             } => ("relay_outcome", "warning", "[\"inspect_submission\"]"),
             Kind::AuthenticationFailed => ("authentication_failed", "warning", "[]"),
             Kind::CertificateRenewed { .. } => ("certificate_renewed", "info", "[]"),
-            Kind::CertificateRenewalFailed => (
+            Kind::CertificateRenewalFailed { .. } => (
                 "certificate_renewal_failed",
                 "warning",
                 "[\"inspect_certificate\"]",

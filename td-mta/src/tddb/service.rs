@@ -77,6 +77,15 @@ impl<'a> Store<'a> {
     }
 }
 
+impl Store<'_> {
+    /// Whether it takes this program's connections and answers. It need not
+    /// be set up.
+    pub fn answers(&self, end: Instant) -> Result<(), Error> {
+        let mut entropy = SystemEntropy::try_new()?;
+        epoch(&mut self.connect(Role::Owner, end, &mut entropy)?).map(drop)
+    }
+}
+
 /// Read in one snapshot of the store with `epoch`.
 pub(super) fn at_epoch<T: Transport, V>(
     db: &mut Writer<'_, T>,
@@ -209,9 +218,8 @@ pub(super) fn client_error(error: client::Error) -> Error {
             // Denied to every client of this role, not to a device.
             Refusal::Denied | Refusal::Corrupt { .. } => Error::Corrupt,
             // The operator or a restart ends these.
-            Refusal::Busy | Refusal::Fatal | Refusal::SchemaChanged | Refusal::Barrier => {
-                Error::Busy
-            }
+            Refusal::Busy | Refusal::Fatal | Refusal::Barrier => Error::Busy,
+            Refusal::SchemaChanged => Error::Schema,
         },
         E::Aborted(reason) => aborted(reason),
         E::Closed => Error::Busy,

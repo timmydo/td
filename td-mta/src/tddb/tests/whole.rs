@@ -308,13 +308,16 @@ impl Place {
         hear(&self.file("time"), ahead);
     }
 
-    /// What an operator command says, and whether all was well.
-    fn operator(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
+    /// Begin an operator command.
+    fn begin(&self, command: &str) -> Child {
         let mut operator = Command::new(&self.program);
         operator.arg("operator").arg("--run").arg(self.server.run());
         operator.arg("--mail").arg(self.file("mail"));
         operator.arg("--resolvers").arg(self.file("resolv.conf"));
         operator.arg("--time").arg(self.file("time"));
+        for (flag, role) in [("--smtp", "receive"), ("--https", "web")] {
+            operator.arg(flag).arg(self.address(role).to_string());
+        }
         operator
             .arg("--store")
             .arg(self.server.file("mail.store"))
@@ -324,7 +327,12 @@ impl Place {
             .arg(std::env::var_os("TD_MTA_TEST_DB_SERVER").unwrap());
         operator.args(command.split(' '));
         operator.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut child = operator.spawn().unwrap();
+        operator.spawn().unwrap()
+    }
+
+    /// What an operator command says, and whether all was well.
+    fn operator(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
+        let mut child = self.begin(command);
         let mut stdin = child.stdin.take().unwrap();
         // A command that is refused reads nothing.
         let _ = stdin.write_all(input);
@@ -687,7 +695,12 @@ pub(super) fn hand_in(at: SocketAddr, to: &str, subject: &str) {
 }
 
 /// What `status` finds wrong.
-fn attention(place: &Place) -> Vec<String> {
+fn attention(place: &Place, acme: Option<Store<'_>>) -> Vec<String> {
+    // The authority of this test is no service, so its sign is given here.
+    if let Some(store) = acme {
+        let end = Instant::now() + Duration::from_secs(10);
+        store.sign(Role::Acme, "acme", "ready", end).unwrap();
+    }
     let (well, line) = place.told("status", b"");
     let found = line["attention"].as_array().unwrap();
     assert_eq!(well, found.is_empty(), "{line}");
@@ -726,6 +739,8 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in &services {
             service.says("waiting-for-time");
         }
+        let (well, line) = place.told("status", b"");
+        assert_eq!((well, &line["error"]), (false, &json!("clock")));
         let (well, line) = place.told("accept-terms", b"");
         assert_eq!((well, &line["error"]), (false, &json!("clock")));
         place.hear(0);
@@ -745,8 +760,16 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         assert!(refused.starts_with("HTTP/1.1 404 "), "{refused}");
         // The authority in this process takes its place.
         acme.end();
+        // Who comes meanwhile is sent away at once.
+        for (role, answer) in [("receive", "421 "), ("web", "")] {
+            let mut heard = String::new();
+            let mut socket = TcpStream::connect(place.address(role)).unwrap();
+            socket.read_to_string(&mut heard).unwrap();
+            assert_eq!(heard.is_empty(), answer.is_empty(), "{heard}");
+            assert!(heard.starts_with(answer), "{heard}");
+        }
         let missing = ["no-smart-host", "no-account", "terms-not-accepted"];
-        assert_eq!(attention(&place)[..3], missing);
+        assert_eq!(attention(&place, Some(store))[..3], missing);
 
         // The operator sets the server up. A smart host whose certificate
         // nobody vouches for is not taken.
@@ -754,7 +777,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         let set = format!("smart-host-set {SMART_HOST} {port} example");
         let (well, line) = place.told(&set, b"secret\n");
         assert_eq!((well, &line["error"]), (false, &json!("certificate")));
-        assert_eq!(attention(&place)[0], missing[0]);
+        assert_eq!(attention(&place, Some(store))[0], missing[0]);
         let secrets = [b"secret\n", &authority[..]].concat();
         place.done(&set, &secrets);
         let made = PEOPLE.map(|address| {
@@ -788,7 +811,12 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         authority.certify(&issuance);
         receive.says("ready");
         web.says("ready");
-        assert_eq!(attention(&place), ["backup"]);
+        let well = |name: &str| {
+            let line = place.told("status", b"").1;
+            line["services"][name] == json!("ready")
+        };
+        assert!(SERVICES.iter().all(|name| well(name)));
+        assert_eq!(attention(&place, Some(store)), ["backup"]);
 
         let over = &world.over;
         let (socket, fetch) = place.fetch(&authority.root);
@@ -819,6 +847,10 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in [receive, web, upkeep] {
             service.end();
         }
+        // The ports are still bound, but nobody answers there.
+        assert_eq!(attention(&place, Some(store)), ["services"]);
+        let line = place.told("status", b"").1;
+        assert_eq!(line["services"]["receive"], json!("unreachable"));
         assert!(world.taken(0).is_empty());
         place.server.stop();
         let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));
@@ -831,7 +863,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in &services {
             service.says("ready");
         }
-        acme.says("certified");
+        acme.says("ready");
         acme.end();
 
         let mut taken = world.taken(2);
@@ -855,7 +887,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             let working = Duration::from_millis(super::super::api::EXECUTION_MS).as_secs();
             assert!(reader.patience() > working + 30);
         }
-        assert_eq!(attention(&place), [""; 0]);
+        assert_eq!(attention(&place, Some(store)), [""; 0]);
         let sent = place.told("status", b"").1;
         assert!(sent.get("oldest_unsent_minutes").is_none(), "{sent}");
         let events = place.done("logs 5", b"");
@@ -914,4 +946,39 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             service.end();
         }
     });
+}
+
+#[test]
+fn a_restore_leaves_a_server_alone_that_got_an_account_meanwhile() {
+    let place = Place::new((Ipv4Addr::LOCALHOST, 53).into());
+    place.hear(0);
+    let (well, backup) = {
+        place.done("accept-terms", b"");
+        place.operator("backup", b"")
+    };
+    assert!(well);
+    // No service ever gave a sign.
+    let found = |name: &str| attention(&place, None).iter().any(|own| own == name);
+    assert!(found("services") && !found("backup"));
+    let line = place.told("status", b"").1;
+    assert_eq!(line["services"]["relay"], json!("silent"));
+    // A backup from tomorrow is none.
+    let mark = std::fs::File::open(place.server.file("mail.backed-up")).unwrap();
+    let day = Duration::from_secs(24 * 60 * 60);
+    mark.set_modified(std::time::SystemTime::now() + day)
+        .unwrap();
+    assert!(found("backup"));
+
+    let mut restore = place.begin("restore");
+    let mut input = restore.stdin.take().unwrap();
+    let (first, second) = backup.split_at(backup.len() / 2);
+    input.write_all(first).unwrap();
+    place.done(&format!("account-create {}", PEOPLE[0]), b"");
+    input.write_all(second).unwrap();
+    drop(input);
+    let output = restore.wait_with_output().unwrap();
+    let line = String::from_utf8(output.stdout).unwrap();
+    assert!(line.contains("\"error\":\"in-use\""), "{line}");
+    let known = place.done("account-list", b"");
+    assert_eq!(known["accounts"].as_array().unwrap().len(), 1);
 }

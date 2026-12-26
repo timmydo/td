@@ -250,7 +250,7 @@ fn bucket(kind: Kind) -> usize {
         } => 22,
         Kind::AuthenticationFailed => 12,
         Kind::CertificateRenewed { .. } => 13,
-        Kind::CertificateRenewalFailed => 14,
+        Kind::CertificateRenewalFailed { .. } => 14,
         Kind::LogSuppressed { .. } => 15,
         Kind::LogWriteFailed { .. } => 16,
         Kind::RelayConnectionFailed { .. } => 17,
@@ -562,7 +562,10 @@ mod tests {
         producer.emit(Kind::AuthenticationFailed, None, None);
         assert_eq!(producer.status().dropped, 1);
         drop(writer);
-        producer.emit(Kind::CertificateRenewalFailed, None, None);
+        let failed = Kind::CertificateRenewalFailed {
+            error: crate::acme::Error::Refused,
+        };
+        producer.emit(failed, None, None);
         assert_eq!(producer.status().dropped, 2);
         producer.dropped.store(u64::MAX - 1, Ordering::Relaxed);
         add(&producer.dropped, 7);

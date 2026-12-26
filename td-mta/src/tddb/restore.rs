@@ -5,7 +5,7 @@
 //! may have been sent since. Nobody else may be connected to it yet.
 use super::{
     owner::{Failure, Owner},
-    service::{client_error, id, uint},
+    service::{capacity, client_error, id, uint},
 };
 use crate::ports::Error;
 use td_db_client::wire::Arg;
@@ -14,6 +14,8 @@ use td_mta_schema::snapshot;
 
 /// How old a snapshot may get before the store ends it.
 const SNAPSHOT_MS: u32 = 60_000;
+/// The recipients one call gives up on.
+const TOGETHER: usize = 256;
 
 /// What a restored store lost when it was opened.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -43,17 +45,23 @@ impl Owner<'_> {
         self.change(&[("maintenance_enter", &[Arg::Value(old)])])?;
         for account in &accounts {
             let account = Value::Bytes(account.as_bytes());
-            while let Some((submission, first, count)) = self.undecided(account)? {
-                let now = self.db()?.now().map_err(client_error)?;
-                let args = [
-                    old,
-                    account,
-                    Value::Bytes(&submission),
-                    Value::Uint(first),
-                    Value::Time(now),
-                ];
-                self.change(&[("recovery_quarantine", &args.map(Arg::Value))])?;
-                released.undecided += count;
+            loop {
+                let undecided = self.undecided(account)?;
+                if undecided.is_empty() {
+                    break;
+                }
+                for Waiting { id, first, count } in &undecided {
+                    let now = self.db()?.now().map_err(client_error)?;
+                    let args = [
+                        old,
+                        account,
+                        Value::Bytes(id),
+                        Value::Uint(*first),
+                        Value::Time(now),
+                    ];
+                    self.change(&[("recovery_quarantine", &args.map(Arg::Value))])?;
+                    released.undecided += count;
+                }
             }
             self.change(&[("recovery_account", &[old, account].map(Arg::Value))])?;
         }
@@ -64,28 +72,47 @@ impl Owner<'_> {
         Ok(released)
     }
 
-    /// The first message of `account` that waits, with its first recipient
-    /// that does and how many of them one call gives up on.
-    fn undecided(&mut self, account: Value<'_>) -> Result<Option<([u8; 16], u64, usize)>, Error> {
-        let mut found: Option<([u8; 16], u64, usize)> = None;
+    /// Messages of `account` that wait, or parts of them, in the order in
+    /// which to give up on them. There may be more once that is done.
+    fn undecided(&mut self, account: Value<'_>) -> Result<Vec<Waiting>, Error> {
+        let budget = self.store.budget;
+        let mut found = Vec::<Waiting>::new();
         // The store is closed, so the reads of a service are refused.
         self.db()?.begin(SNAPSHOT_MS).map_err(client_error)?;
         let args = [account, Value::Bytes(&[0; 16]), Value::Uint(0)].map(Arg::Value);
-        // The others are found when these wait no longer.
         let read = snapshot::page(self.db()?, "recovery_pending", &args, |row| {
-            let submission = id(row, 0)?;
+            let id = id(row, 0)?;
             if row.get(2) != Some(Value::Null) || uint(row, 3)? != 0 {
                 return Err(snapshot::Error::Integrity);
             }
-            match &mut found {
-                None => found = Some((submission, uint(row, 1)?, 1)),
-                Some((first, _, count)) if *first == submission && *count < 256 => *count += 1,
-                Some(_) => {}
+            match found.last_mut() {
+                Some(last) if last.id == id && last.count < TOGETHER => last.count += 1,
+                _ => {
+                    let first = uint(row, 1)?;
+                    let next = Waiting {
+                        id,
+                        first,
+                        count: 1,
+                    };
+                    td_alloc::push_in(budget, &mut found, next).map_err(capacity)?;
+                }
             }
             Ok(())
         });
-        let _ = read.map_err(super::service::read_error)?;
+        let extent = read.map_err(super::service::read_error)?;
         self.db()?.end().map_err(client_error)?;
+        // The list may end before the last message does.
+        if extent == snapshot::Extent::Cut && found.len() > 1 {
+            found.pop();
+        }
         Ok(found)
     }
+}
+
+/// Recipients of one message, as many as one call gives up on.
+struct Waiting {
+    id: [u8; 16],
+    /// The ordinal of the first of them.
+    first: u64,
+    count: usize,
 }

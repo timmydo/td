@@ -29,6 +29,7 @@ mod service;
 mod settings;
 mod sign_in;
 mod signin;
+mod signs;
 mod socket;
 mod update;
 mod upkeep;
@@ -37,7 +38,7 @@ pub use api::Api;
 pub use certificate::{Certificate, Issuance, Step};
 pub use health::{Logged, Queue};
 pub use index::Pass;
-pub use owner::{Device, Failure, Owner, Selected};
+pub use owner::{Device, Failure, NewAccount, Owner, Selected};
 pub use receive::{Backend, Limits};
 pub use records::{records, Mx, Records};
 pub use relay::{Failed, Host, Patience, Relay, Turn, Unrecorded};
@@ -48,6 +49,7 @@ pub use service::{Quotas, Selection, Service, Store};
 pub use settings::{Configuration, Unready};
 pub use sign_in::Refused;
 pub use signin::SignIn;
+pub use signs::Sign;
 pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
 
 /// The schema every connection names in its hello, with the digest of the

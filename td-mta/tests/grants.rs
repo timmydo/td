@@ -8,7 +8,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 /// What every service with a configuration names.
-const SHARED: &[&str] = &["service", "settings", "log"];
+const SHARED: &[&str] = &["service", "settings", "log", "signs"];
 /// (role, the files under `src/tddb/` that run as it, whether it is
 /// `SHARED`'s too).
 const SERVICES: &[(&str, &[&str], bool)] = &[
@@ -26,7 +26,7 @@ const SERVICES: &[(&str, &[&str], bool)] = &[
         ],
         true,
     ),
-    ("acme", &["certificate", "service"], false),
+    ("acme", &["certificate", "service", "log", "signs"], false),
     (
         "frontend",
         &[

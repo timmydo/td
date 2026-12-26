@@ -88,7 +88,7 @@ fn a_contact_address_with_quotes_is_part_of_a_configuration() {
     };
     let line = r#"mx.example.test "a@\"b"@example.test https://ca.example.test/directory"#;
     let machine = Machine::new(&budget, line, RESOLVERS, Listening::default()).unwrap();
-    let mut owner = Owner::open(store, soon()).unwrap();
+    let mut owner = Owner::open(store, soon(), true).unwrap();
     let old = owner.selected().unwrap();
     owner.select(&old, &old.text, &machine).unwrap();
 }
@@ -130,7 +130,7 @@ fn what_no_service_could_load_is_not_selected() {
         budget: &budget,
     };
     let machine = machine(&budget, "mx.example.test");
-    let mut owner = Owner::open(store, soon()).unwrap();
+    let mut owner = Owner::open(store, soon(), true).unwrap();
 
     let [authority, chain, _] = issued("smart-host.test");
     let leaf = &chain[..chain.len() - authority.len()];
@@ -164,10 +164,11 @@ fn what_no_service_could_load_is_not_selected() {
         };
         edits::edit(&text, &created).unwrap()
     };
-    let account = owner.create_account().unwrap();
+    let new = owner.new_account().unwrap();
+    let account = new.account;
     let old = owner.selected().unwrap();
     let good = text(&password, Some(&authority), "Alice", account);
-    owner.select(&old, &good, &machine).unwrap();
+    owner.create_account(&old, &good, &machine, &new).unwrap();
     certify(store, &machine, Some(0), None);
     let load = |role| Configuration::load(store, role, &machine, soon());
     assert_eq!(SERVICES.map(|role| load(role).err()), [None; 3]);
@@ -252,8 +253,8 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
     let setup = [Some(Unready::Setup); 3];
     assert_eq!(unready(), setup);
 
-    let mut owner = Owner::open(store, soon()).unwrap();
-    let mut second = Owner::open(store, soon()).unwrap();
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    let mut second = Owner::open(store, soon(), true).unwrap();
     assert_eq!(owner.epoch, second.epoch);
     assert_eq!(unready(), setup);
     let old = owner.selected().unwrap();
@@ -277,7 +278,8 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
     let faster = second.select(&old, &text, &machine);
     assert!(matches!(faster, Err(Unchanged::Superseded)), "{faster:?}");
 
-    let account = owner.create_account().unwrap();
+    let new = owner.new_account().unwrap();
+    let account = new.account;
     let old = owner.selected().unwrap();
     assert_eq!(old.text[..], text);
     let created = Edit::Create {
@@ -289,10 +291,17 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
     };
     let text = edits::edit(&old.text, &created).unwrap();
     // No domain has that address.
-    let refused = owner.select(&old, &text, &machine);
+    let refused = owner.create_account(&old, &text, &machine, &new);
     assert!(matches!(refused, Err(Unchanged::Text(_))), "{refused:?}");
     let text = edits::domain(&text, "example.test").unwrap();
-    owner.select(&old, &text, &machine).unwrap();
+    // Another command is faster.
+    second.select(&old, &old.text, &machine).unwrap();
+    let refused = owner.create_account(&old, &text, &machine, &new);
+    assert!(matches!(refused, Err(Unchanged::Superseded)), "{refused:?}");
+    assert_eq!(owner.accounts(), Ok(Vec::new()));
+    let old = owner.selected().unwrap();
+    owner.create_account(&old, &text, &machine, &new).unwrap();
+    assert_eq!(owner.accounts(), Ok(vec![account]));
 
     let none = Some(Unready::Certificate);
     assert_eq!(unready(), [none, none, None]);
@@ -302,7 +311,7 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
     let relay = load(Role::Relay).unwrap();
     assert_eq!(relay.resolved().relay_password(), Ok("secret"));
     let service = relay.service(store);
-    assert_eq!(service.selection.generation, 2);
+    assert_eq!(service.selection.generation, 3);
     let web = load(Role::Frontend).unwrap();
     assert!(web.resolved().relay_password().is_err());
 

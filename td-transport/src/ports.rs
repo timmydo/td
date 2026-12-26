@@ -14,6 +14,8 @@ pub enum Error {
     Conflict,
     HistoryLost,
     WriterStopped,
+    /// The store is of another schema than this program.
+    Schema,
     Entropy,
     Crypto,
     Tls,

@@ -95,7 +95,7 @@ impl MailSchema {
         let (writer, ready) =
             Writer::hello(db, role, self.digest(), "td-mta", seed).map_err(ConnectError::Hello)?;
         if ready.schema_version != self.schema().version() {
-            return Err(Local(Error::Corrupt));
+            return Err(Local(Error::Schema));
         }
         Ok((writer, ready))
     }
@@ -342,7 +342,7 @@ mod tests {
         let (socket, mut peer) = pair(STEP, STEP);
         reply(&mut peer, ready(mail.schema().version() + 1));
         let refused = mail.hello(Role::Receive, &budget, [7; 16], || Ok(socket));
-        assert!(matches!(refused, Err(ConnectError::Local(Error::Corrupt))));
+        assert!(matches!(refused, Err(ConnectError::Local(Error::Schema))));
     }
 
     #[test]

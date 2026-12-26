@@ -42,6 +42,7 @@ fn adapter(stage: &'static str, error: ports::Error) -> Failure {
         ports::Error::Conflict => "conflict",
         ports::Error::HistoryLost => "history-lost",
         ports::Error::WriterStopped => "writer-stopped",
+        ports::Error::Schema => "schema-changed",
         ports::Error::Entropy => "entropy",
         ports::Error::Crypto => "crypto",
         ports::Error::Tls => "tls",
