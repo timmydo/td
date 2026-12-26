@@ -16,9 +16,12 @@ const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 const EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
+/// The issuer's and the subject's, `[1]` and `[2]`.
+const UNIQUE_IDS: &[u8] = &[0x81, 0x82];
 
 const SERVER_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 1];
 const CLIENT_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 2];
+const ANY_USAGE: &[u8] = &[0x55, 0x1d, 0x25, 0];
 
 const DIGITAL_SIGNATURE: u16 = 0x8000;
 const KEY_CERT_SIGN: u16 = 0x0400;
@@ -37,6 +40,8 @@ pub enum Purpose {
 pub(crate) struct ExtendedUsage {
     server: bool,
     client: bool,
+    /// `anyExtendedKeyUsage`, which counts for a named anchor alone.
+    any: bool,
 }
 
 impl ExtendedUsage {
@@ -192,16 +197,11 @@ impl<'a> Certificate<'a> {
             self.authority = true;
         }
         if let Some(length) = contents.optional(der::INTEGER)? {
-            // RFC 5280 4.2.1.9: only a CA's, and never negative.
-            let length = der::integer(length)?;
-            if !self.authority || length.first().is_none_or(|first| first & 0x80 != 0) {
+            // RFC 5280 4.2.1.9: only a CA's.
+            if !self.authority {
                 return Err(Error::Encoding);
             }
-            // No path here comes near 255 certificates, so more means that.
-            self.path_length = Some(match length {
-                [length] => *length,
-                _ => u8::MAX,
-            });
+            self.path_length = Some(path_length(length)?);
         }
         contents.end()
     }
@@ -274,6 +274,102 @@ impl<'a> Certificate<'a> {
     }
 }
 
+/// What is read of a certificate a person named as an authority: its name, its
+/// key and its limits.
+pub(crate) struct Named<'a> {
+    pub(crate) subject: &'a [u8],
+    pub(crate) key: &'a [u8],
+    pub(crate) constraints: Option<Constraints<'a>>,
+    pub(crate) path_length: Option<u8>,
+    pub(crate) extended_usage: Option<ExtendedUsage>,
+    /// Whether basicConstraints was read, which may set no length.
+    constrained: bool,
+}
+
+impl<'a> Named<'a> {
+    /// Of any version, and with nothing said of what is not kept. A limit that
+    /// cannot be read refuses it: it would be no limit.
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut document = Reader::new(der::whole(bytes, der::SEQUENCE)?);
+        let mut body = Reader::new(document.take(der::SEQUENCE)?);
+        document.take(der::SEQUENCE)?;
+        document.take(der::BIT_STRING)?;
+        document.end()?;
+        body.optional(EXPLICIT_0)?;
+        body.take(der::INTEGER)?;
+        // The signature's algorithm, the issuer and the dates.
+        for _ in 0..3 {
+            body.take(der::SEQUENCE)?;
+        }
+        let mut named = Self {
+            subject: body.take(der::SEQUENCE)?,
+            key: body.take(der::SEQUENCE)?,
+            constraints: None,
+            path_length: None,
+            extended_usage: None,
+            constrained: false,
+        };
+        for identifier in UNIQUE_IDS {
+            body.optional(*identifier)?;
+        }
+        if let Some(extensions) = body.optional(EXPLICIT_3)? {
+            let mut extensions = Reader::new(der::whole(extensions, der::SEQUENCE)?);
+            while !extensions.is_empty() {
+                named.extension(extensions.take(der::SEQUENCE)?)?;
+            }
+        }
+        body.end()?;
+        // Said of any end, it limits none.
+        named.extended_usage = named.extended_usage.filter(|usage| !usage.any);
+        Ok(named)
+    }
+
+    fn extension(&mut self, bytes: &'a [u8]) -> Result<(), Error> {
+        let mut extension = Reader::new(bytes);
+        let id = extension.take(der::OID)?;
+        extension.optional(der::BOOLEAN)?;
+        let value = extension.take(der::OCTET_STRING)?;
+        extension.end()?;
+        let again = match id {
+            BASIC_CONSTRAINTS => {
+                let mut contents = Reader::new(der::whole(value, der::SEQUENCE)?);
+                contents.optional(der::BOOLEAN)?;
+                let length = contents.optional(der::INTEGER)?;
+                contents.end()?;
+                self.path_length = length.map(path_length).transpose()?;
+                core::mem::replace(&mut self.constrained, true)
+            }
+            EXTENDED_KEY_USAGE => {
+                let usage = extended_usage(value)?;
+                let again = self.extended_usage.is_some();
+                self.extended_usage = Some(usage);
+                again
+            }
+            NAME_CONSTRAINTS => {
+                let names = Constraints::parse(der::whole(value, der::SEQUENCE)?)?;
+                let again = self.constraints.is_some();
+                self.constraints = Some(names);
+                again
+            }
+            _ => false,
+        };
+        if again {
+            return Err(Error::Encoding);
+        }
+        Ok(())
+    }
+}
+
+/// A `pathLenConstraint`, never negative. No path here comes near 255
+/// certificates, so more means that.
+fn path_length(value: &[u8]) -> Result<u8, Error> {
+    match der::integer(value)? {
+        [first, ..] if first & 0x80 != 0 => Err(Error::Encoding),
+        [length] => Ok(*length),
+        _ => Ok(u8::MAX),
+    }
+}
+
 /// A SubjectPublicKeyInfo's algorithm identifier and key bits.
 pub(crate) fn split_key(key: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let mut key = Reader::new(key);
@@ -300,7 +396,7 @@ fn key_usage(value: &[u8]) -> Result<u16, Error> {
     Ok(u16::from_be_bytes([first, second]))
 }
 
-/// `anyExtendedKeyUsage` alone allows neither end: nothing here relies on it.
+/// `anyExtendedKeyUsage` alone allows neither end in a peer's certificate.
 fn extended_usage(value: &[u8]) -> Result<ExtendedUsage, Error> {
     let mut purposes = Reader::new(der::whole(value, der::SEQUENCE)?);
     let mut usage = ExtendedUsage::default();
@@ -308,6 +404,7 @@ fn extended_usage(value: &[u8]) -> Result<ExtendedUsage, Error> {
         match der::oid(purposes.take(der::OID)?)? {
             SERVER_AUTH => usage.server = true,
             CLIENT_AUTH => usage.client = true,
+            ANY_USAGE => usage.any = true,
             _ => {}
         }
         if purposes.is_empty() {

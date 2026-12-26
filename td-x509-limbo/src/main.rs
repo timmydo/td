@@ -211,7 +211,8 @@ fn judge(case: Value<'_>) -> Option<Verdict> {
 }
 
 fn verify(presented: &[Vec<u8>], trusted: &[Vec<u8>], name: Option<&str>, now: u64) -> Verdict {
-    // As a program loads its roots: one td refuses is not trusted.
+    // As the table of public roots takes one: what a person names is held to
+    // less, which td-x509's own tests hold.
     let (mut anchors, mut refused) = (Vec::new(), None);
     for root in trusted {
         match Anchor::from_certificate(root) {

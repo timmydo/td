@@ -188,12 +188,27 @@ to an anchor. On it:
 - signatures verify from the anchor down, so no key is used before
   something above it has vouched for it.
 
+The rule on a leaf's key usage is RFC 8446 4.4.2.2's, and TLS 1.2 here signs
+its key exchange as well, so nothing else a leaf's key could be for is of use.
+Many validators let one by.
+
 An anchor is a name, a key and optional limits: name constraints, a path
-length and extended key usage, as its own certificate states them. One whose
-usage names neither servers nor clients is refused, and one whose key td takes
-no signature from. That certificate's dates and signature mean nothing: being
-in the caller's list is what trusts it.
-A program lends a list of anchors, or, for roots of its own, their
+length and extended key usage, as its own certificate states them. That
+certificate's dates and signature mean nothing: being in the caller's list is
+what trusts it. It is read in one of two ways:
+
+- `Anchor::from_certificate` holds it to what a CA on a path is held to, and
+  to be for servers or clients. The table of public roots is made so.
+- `Anchor::from_named` takes what a person or their configuration names as an
+  authority, since that says all the rest would: of any version, without the
+  CA bit or the key usage of one, with extensions unknown here though critical,
+  with no name. A server that signed its own certificate is so its own
+  authority, unless that calls itself a CA, which no server may be. The limits
+  hold, `anyExtendedKeyUsage` being none, and one that cannot be read refuses
+  it.
+
+Neither takes one whose key td takes no signature from: it is `Unsupported`.
+A program lends a list of anchors, or, for named ones it keeps, their
 certificates end to end, `Anchors::Certificates`, since nothing can keep an
 anchor beside the bytes it borrows. Those are read again at each step of a
 search, so the bounds below hold that work too. A program asks `check` when

@@ -33,6 +33,11 @@ fn certificates() -> Vec<Vec<u8>> {
 fn hold(bytes: &[u8]) -> bool {
     let name = ServerName::parse("host.example").unwrap();
     let anchor = Anchor::from_certificate(bytes);
+    let named = Anchor::from_named(bytes);
+    if let Ok(anchor) = &anchor {
+        let said = |of: &Anchor<'_>| (of.key().to_vec(), of.path_length());
+        assert_eq!(named.as_ref().map(said), Ok(said(anchor)));
+    }
     let Ok(certificate) = Certificate::parse(bytes) else {
         assert!(anchor.is_err());
         return false;

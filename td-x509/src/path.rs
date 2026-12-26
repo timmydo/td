@@ -1,7 +1,7 @@
 //! Path building and validation (RFC 5280 6.1, without policies or
 //! revocation) from a leaf, through certificates its sender presented in any
 //! order, to a trust anchor the caller already holds.
-use super::certificate::{split_key, Certificate, ExtendedUsage, Purpose};
+use super::certificate::{split_key, Certificate, ExtendedUsage, Named, Purpose};
 use super::constraints::{Constraints, Work};
 use super::roots::ROOTS;
 use super::{Error, PublicKey, Reader, ServerName};
@@ -32,10 +32,13 @@ pub struct Anchor<'a> {
 }
 
 impl<'a> Anchor<'a> {
-    /// From a CA's own certificate, for a list the caller was handed. One for
-    /// neither servers nor clients is refused, as is one whose key td takes no
-    /// signature from; one for either alone anchors only those.
-    pub fn from_certificate(der: &'a [u8]) -> Result<Self, Error> {
+    /// From a certificate that a person or their configuration names as an
+    /// authority. That is what trusts it, so it may be of any version, call
+    /// itself no CA, or hold what is unknown here: a server's own can be named
+    /// for that server. Its limits hold, and one whose usage names neither end
+    /// anchors no path. One whose key td takes no signature from is
+    /// `Unsupported`.
+    pub fn from_named(der: &'a [u8]) -> Result<Self, Error> {
         let anchor = Self::read(der)?;
         anchor.public_key()?.check()?;
         Ok(anchor)
@@ -44,8 +47,26 @@ impl<'a> Anchor<'a> {
     /// The same but for that check of its key, too dear for every step of a
     /// search. There a bad key verifies nothing.
     fn read(der: &'a [u8]) -> Result<Self, Error> {
+        let named = Named::parse(der)?;
+        let anchor = Self {
+            subject: named.subject,
+            key: named.key,
+            constraints: named.constraints,
+            path_length: named.path_length,
+            extended_usage: named.extended_usage,
+            distrust_after: None,
+        };
+        anchor.public_key()?;
+        Ok(anchor)
+    }
+
+    /// From a CA's own certificate, held to all a CA's on a path is but its
+    /// dates: for a list others are to trust. One for neither servers nor
+    /// clients is refused, as is one whose key td takes no signature from; one
+    /// for either alone anchors only those.
+    pub fn from_certificate(der: &'a [u8]) -> Result<Self, Error> {
         let certificate = Certificate::parse(der)?;
-        certificate.public_key()?;
+        certificate.public_key()?.check()?;
         certificate
             .check_authority_usage(Purpose::Server)
             .or_else(|_| certificate.check_authority_usage(Purpose::Client))?;
@@ -147,10 +168,10 @@ impl<'a> Anchor<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum Anchors<'a> {
     Listed(&'a [Anchor<'a>]),
-    /// Their own certificates in DER, end to end, for a program that keeps
-    /// them: an `Anchor` borrows, so none can be kept beside its certificate.
-    /// They are read again at each step of a search. One that
-    /// `Anchor::from_certificate` refuses anchors no path, and what is no DER
+    /// Those a person named, their certificates in DER, end to end, for a
+    /// program that keeps them: an `Anchor` borrows, so none can be kept beside
+    /// its certificate. They are read again at each step of a search. One that
+    /// `Anchor::from_named` refuses anchors no path, and what is no DER
     /// ends the list; `check` tells of both.
     Certificates(&'a [u8]),
 }
@@ -164,7 +185,7 @@ impl<'a> Anchors<'a> {
         };
         let mut der = Reader::new(der);
         while !der.is_empty() {
-            Anchor::from_certificate(der.any()?.encoded)?;
+            Anchor::from_named(der.any()?.encoded)?;
         }
         Ok(())
     }

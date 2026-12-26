@@ -1,7 +1,7 @@
 //! Cold local identity admission, separate from remote trust and authorization.
 use super::certificate_error;
 use super::engine::Identity;
-use super::x509::{self, Algorithm, Anchors, Chain, DnsName, ServerName};
+use super::x509::{self, Algorithm, Anchor, Anchors, Chain, DnsName, ServerName};
 use crate::{
     certificate::Certificate,
     certificate_algorithms::{canonical_key, P256_KEY},
@@ -303,8 +303,9 @@ fn admission(
         let rest = (0..above).filter_map(|index| certificate(chain, ends, index));
         let name = names.first().ok_or(TlsError::Invalid)?;
         let name = ServerName::parse(name).map_err(|_| TlsError::Invalid)?;
+        let root = Anchor::from_certificate(root).map_err(certificate_error)?;
         Chain::parse(rest)
-            .and_then(|chain| chain.verify_server(Anchors::Certificates(root), &name, now))
+            .and_then(|chain| chain.verify_server(Anchors::Listed(&[root]), &name, now))
             .map_err(certificate_error)?;
     }
     let start = parsed.iter().map(|each| each.own.not_before).max();

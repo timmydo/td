@@ -60,7 +60,12 @@ fn kept_anchors() {
     assert_eq!(judge(&[&other, &root]), (Ok(()), Ok(())));
     assert_eq!(judge(&[&other]), (Ok(()), Err(Error::Untrusted)));
     assert_eq!(judge(&[]), (Ok(()), Err(Error::Untrusted)));
-    assert_eq!(judge(&[&leaf, &root]), (Err(Error::Usage), Ok(())));
+    let weak = Cert {
+        public: Some(rsa(128)),
+        ..cases::root()
+    };
+    let refused = Err(Error::Unsupported);
+    assert_eq!(judge(&[&weak.der(), &root]), (refused, Ok(())));
     assert_eq!(judge(&[&root, &[0x30, 9]]), (Err(Error::Encoding), Ok(())));
     let lost = (Err(Error::Encoding), Err(Error::Untrusted));
     assert_eq!(judge(&[&[0x30, 0x80], &root]), lost);
@@ -303,6 +308,138 @@ fn an_anchor_is_a_ca() {
     assert_eq!(refused(nameless), Error::Encoding);
 }
 
+/// One a person names is what they say, whatever it says of itself.
+#[test]
+fn a_named_anchor_is_taken_at_its_name_and_key() {
+    let root = cases::root;
+    let bare = |extensions| Cert {
+        extensions,
+        ..root()
+    };
+    let first = Cert {
+        version: vec![],
+        ..bare(vec![])
+    };
+    let second = Cert {
+        version: tlv(0xa0, &[b"\x02\x01\x01"]),
+        body_tail: b"\x81\x02\x00\x07\x82\x02\x00\x07".to_vec(),
+        ..bare(vec![])
+    };
+    let odd = Cert {
+        serial: tlv(2, &[&[0x80; 24]]),
+        not_after: (0x17, "never"),
+        outer_algorithm: b"\x05\x00".to_vec(),
+        ..root()
+    };
+    let explicit = extension(0x13, true, &tlv(0x30, &[b"\x01\x01\x00\x02\x01\x00"]));
+    let untold = extension(0x63, true, b"?");
+    let forms = [
+        ("version 1", first),
+        ("version 2 with unique identifiers", second),
+        ("version 3 that says nothing", bare(vec![])),
+        (
+            "not for certificates",
+            bare(vec![authority(None), key_usage(&[1, 2])]),
+        ),
+        ("an unknown critical extension", root().with(untold)),
+        ("no CA", bare(vec![explicit])),
+        ("a serial, dates and algorithms out of form", odd),
+        ("any use", root().with(extended_usage(&[4, 0]))),
+    ];
+    for (about, form) in forms {
+        let form = form.der();
+        assert!(Anchor::from_certificate(&form).is_err(), "{about}");
+        assert_eq!(under_named(&form, Cert::leaf("root", 9)), Ok(()), "{about}");
+        let other = under_named(&form, Cert::leaf("root", 8));
+        assert_eq!(other, Err(Error::Signature), "{about}");
+    }
+}
+
+/// Its limits still hold, and one that cannot be read refuses it.
+#[test]
+fn a_named_anchor_keeps_its_limits() {
+    let limits = [
+        (extended_usage(&[2]), Error::Usage),
+        (extended_usage(&[4]), Error::Usage),
+        (constraints(&[dns("other.example")], &[]), Error::Constraint),
+    ];
+    for (limit, error) in limits {
+        let root = Cert {
+            extensions: vec![limit],
+            ..cases::root()
+        };
+        let judged = under_named(&root.der(), Cert::leaf("root", 9));
+        assert_eq!(judged, Err(error));
+    }
+    let last = Cert {
+        extensions: vec![authority(Some(0))],
+        ..cases::root()
+    };
+    let chain = [
+        Cert::leaf("middle", 8).der(),
+        Cert::authority("middle", 8, "root", 9).der(),
+    ];
+    let judged = Chain::parse(chain.iter().map(Vec::as_slice)).unwrap();
+    let name = ServerName::parse("host.example").unwrap();
+    let judged = judged.verify_server(Anchors::Certificates(&last.der()), &name, NOW);
+    assert_eq!(judged.map(|_| ()), Err(Error::Usage));
+
+    let names = constraints(&[dns("host.example")], &[]);
+    let refused = [
+        vec![extension(0x1e, true, b"\x30\x00")],
+        vec![extension(0x25, false, b"\x30\x00")],
+        vec![extension(0x13, true, b"\x30\x06\x01\x01\xff\x02\x01\xff")],
+        vec![names.clone(), names],
+        vec![extended_usage(&[1]), extended_usage(&[1])],
+        vec![authority(Some(0)), authority(Some(0))],
+        // Also where one or both set no length.
+        vec![authority(None), authority(Some(0))],
+        vec![authority(Some(0)), authority(None)],
+        vec![authority(None), authority(None)],
+    ];
+    for extensions in refused {
+        let root = Cert {
+            extensions,
+            ..cases::root()
+        };
+        let der = root.der();
+        let read = Anchor::from_named(&der).map(|_| ());
+        assert_eq!(read, Err(Error::Encoding));
+    }
+}
+
+/// A server that signed its own certificate is its own authority once named,
+/// also without a name of its own; one that says it is a CA is still no server.
+#[test]
+fn a_named_server_certificate_is_its_own_anchor() {
+    let own = Cert {
+        issuer: name("leaf"),
+        signer: 1,
+        ..Cert::leaf("", 1)
+    };
+    let nameless = Cert {
+        issuer: vec![],
+        subject: vec![],
+        ..own.clone()
+    };
+    for own in [own.clone(), nameless] {
+        assert_eq!(under_named(&own.der(), own), Ok(()));
+    }
+    let authority = own.with(authority(None));
+    assert_eq!(under_named(&authority.der(), authority), Err(Error::Usage));
+}
+
+fn under_named(root: &[u8], leaf: Cert) -> Result<(), Error> {
+    let leaf = leaf.der();
+    let chain = Chain::parse([&leaf[..]])?;
+    let name = ServerName::parse("host.example")?;
+    let judge = |anchors| chain.verify_server(anchors, &name, NOW).map(|_| ());
+    let anchors = [Anchor::from_named(root)?];
+    let judged = judge(Anchors::Listed(&anchors));
+    assert_eq!(judge(Anchors::Certificates(root)), judged);
+    judged
+}
+
 /// Nor is one whose key verifies nothing: a point off its curve, an Ed25519
 /// key of small order, and an RSA modulus of 1024 bits.
 #[test]
@@ -324,6 +461,7 @@ fn an_anchor_has_a_key_of_use() {
         let der = cert.der();
         let refused = |judged: Result<(), Error>| assert_eq!(judged, Err(Error::Unsupported));
         refused(Anchor::from_certificate(&der).map(|_| ()));
+        refused(Anchor::from_named(&der).map(|_| ()));
         refused(Anchors::Certificates(&der).check());
         refused(Anchor::from_parts(&cert.subject, &public, None, None).map(|_| ()));
     }
