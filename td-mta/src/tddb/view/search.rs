@@ -229,7 +229,7 @@ impl View<'_, '_> {
         list.sort_unstable();
         if !query.ascending {
             // Emails of one time stay in the order of their ids.
-            list.sort_by(|(one, _), (other, _)| other.cmp(one));
+            list.sort_unstable_by_key(|(time, id)| (std::cmp::Reverse(*time), *id));
         }
         Ok(Some(list))
     }

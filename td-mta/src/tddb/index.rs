@@ -20,7 +20,7 @@ use td_db_client::wire::{AbortReason, Arg, CallIn};
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
-    snapshot::{self, rows},
+    snapshot::{self, first},
     write::{Failure as Refused, Role, Writer},
 };
 
@@ -155,17 +155,14 @@ fn lacking(
         Value::Uint(u64::from(SearchFields::VERSION)),
     ]
     .map(Arg::Value);
-    let mut first = None;
-    rows(db, "search_prepare_blobs", &args, |row| {
-        if first.is_some() {
-            return Ok(());
-        }
+    // Each text asks again, so nothing behind it is read here.
+    first(db, "search_prepare_blobs", &args, |row| {
         let (Some(Value::Bytes(sum)), Some(Value::Time(created_at)), Some(Value::Blob(body))) =
             (row.get(5), row.get(6), row.get(8))
         else {
             return Err(snapshot::Error::Integrity);
         };
-        first = Some(Lacking {
+        Ok(Lacking {
             account: id(row, 0)?,
             blob: id(row, 1)?,
             row: BlobRow {
@@ -174,8 +171,6 @@ fn lacking(
                 created_at,
             },
             body: *body,
-        });
-        Ok(())
-    })?;
-    Ok(first)
+        })
+    })
 }

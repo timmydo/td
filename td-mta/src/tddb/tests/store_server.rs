@@ -21,7 +21,7 @@ fn program() -> Command {
 }
 
 impl Store {
-    pub fn create() -> Self {
+    pub fn create(schema: &str) -> Self {
         let store = Self {
             dir: TempDir::new("mail-store").unwrap(),
             server: None,
@@ -30,7 +30,7 @@ impl Store {
             .mode(0o700)
             .create(store.run())
             .unwrap();
-        fs::write(store.file("mail.tdb"), td_mta_schema::SCHEMA).unwrap();
+        fs::write(store.file("mail.tdb"), schema).unwrap();
         let group = fs::metadata("/proc/self").unwrap().gid();
         let roles = [Role::Frontend, Role::Receive, Role::Relay, Role::Owner];
         let config: String = roles

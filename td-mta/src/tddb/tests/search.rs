@@ -49,6 +49,34 @@ fn each_text_is_added_to_the_index_once() {
 }
 
 #[test]
+fn the_index_does_not_read_on_behind_the_next_text() {
+    // The store looks at four texts for one answer, not at 4,096.
+    let (one, other) = ("limit 17 scan 4096", "limit 17 scan 4");
+    assert!(td_mta_schema::SCHEMA.contains(one));
+    let mut site = Site::with(td_mta_schema::SCHEMA.replace(one, other).leak());
+    let relay = Relay::with(&site.run, Role::Owner, |_| None);
+    let asked = |site: &Site| {
+        let mut entropy = SystemEntropy::try_new().unwrap();
+        let job = Instant::now() + Duration::from_secs(300);
+        let before = relay.pages.load(Ordering::SeqCst);
+        let mut pass = Pass::default();
+        let found = site.service().index_next(&mut pass, job, &mut entropy);
+        assert_eq!(found, Ok(true));
+        relay.pages.load(Ordering::SeqCst) - before
+    };
+    let pages = [4, 36].map(|mail| {
+        // The relay leads to the owner's socket only.
+        site.run = site.store.run();
+        for _ in 0..mail {
+            deliver(site.service(), TO, MESSAGE);
+        }
+        site.run = relay.run();
+        asked(&site)
+    });
+    assert_eq!(pages[0], pages[1]);
+}
+
+#[test]
 fn text_is_found_in_what_messages_say() {
     let site = Site::new();
     let lunch = "From: carol@sender.test\r\nSubject: Lunch\r\n\r\nAt the harbour, twelve.\r\n";

@@ -80,19 +80,46 @@ pub fn rows<T: Transport>(
     args: &[Arg<'_>],
     mut take: impl FnMut(Row<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    pages(db, name, args, |row| take(row).map(|()| true))
+}
+
+/// The first row of a query. The pages behind it are not asked for.
+pub fn first<T: Transport, V>(
+    db: &mut Writer<'_, T>,
+    name: &str,
+    args: &[Arg<'_>],
+    decode: impl FnOnce(Row<'_>) -> Result<V, Error>,
+) -> Result<Option<V>, Error> {
+    let (mut decode, mut first) = (Some(decode), None);
+    pages(db, name, args, |row| {
+        if let Some(decode) = decode.take() {
+            first = Some(decode(row)?);
+        }
+        Ok(false)
+    })?;
+    Ok(first)
+}
+
+/// Give `take` the rows of a query, page after page, until it says of a row
+/// that no page behind its own is wanted.
+fn pages<T: Transport>(
+    db: &mut Writer<'_, T>,
+    name: &str,
+    args: &[Arg<'_>],
+    mut take: impl FnMut(Row<'_>) -> Result<bool, Error>,
+) -> Result<(), Error> {
     let statement = db.statement(name).ok_or(Error::Integrity)?;
     let mut next = Continuation::new();
     loop {
-        let mut status = Ok(());
+        let mut status = Ok(true);
         let page = db
             .query(statement, args, &mut next, &mut |row| {
-                if status.is_ok() {
-                    status = take(row);
+                if let Ok(more) = status {
+                    status = take(row).map(|wanted| more && wanted);
                 }
             })
             .map_err(Error::Client)?;
-        status?;
-        if !page.partial {
+        if !status? || !page.partial {
             return Ok(());
         }
     }

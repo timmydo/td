@@ -33,6 +33,8 @@ pub struct Relay {
     dir: TempDir,
     /// How many transactions still lose their connection.
     pub cuts: Arc<AtomicUsize>,
+    /// How many pages the store was asked for.
+    pub pages: Arc<AtomicUsize>,
 }
 
 impl Relay {
@@ -57,6 +59,7 @@ impl Relay {
         let relay = Self {
             dir: TempDir::new("store-relay").unwrap(),
             cuts: Arc::default(),
+            pages: Arc::default(),
         };
         let name = Path::new(role.name());
         let own = relay.run().join(name);
@@ -66,12 +69,14 @@ impl Relay {
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
         let store = run.join(name).join("socket");
         let fate: Arc<(AtomicUsize, Box<Fate>)> = Arc::new((AtomicUsize::new(0), Box::new(fate)));
+        let pages = relay.pages.clone();
         // Ends with the test's process.
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let (client, fate) = (client.unwrap(), fate.clone());
+                let pages = pages.clone();
                 let store = UnixStream::connect(&store).unwrap();
-                std::thread::spawn(move || serve(client, store, &fate));
+                std::thread::spawn(move || serve(client, store, &fate, &pages));
             }
         });
         relay
@@ -82,7 +87,12 @@ impl Relay {
     }
 }
 
-fn serve(client: UnixStream, store: UnixStream, (count, fate): &(AtomicUsize, Box<Fate>)) {
+fn serve(
+    client: UnixStream,
+    store: UnixStream,
+    (count, fate): &(AtomicUsize, Box<Fate>),
+    pages: &AtomicUsize,
+) {
     let lost = Arc::new(AtomicBool::new(false));
     let (from, to) = (store.try_clone().unwrap(), client.try_clone().unwrap());
     let answers = {
@@ -99,6 +109,9 @@ fn serve(client: UnixStream, store: UnixStream, (count, fate): &(AtomicUsize, Bo
     };
     let (mut from, mut to) = (client, store);
     while let Ok((kind, frame)) = frame(&mut from) {
+        if kind == Kind::Query {
+            pages.fetch_add(1, Ordering::SeqCst);
+        }
         let cut = match kind {
             Kind::Txn => fate(count.fetch_add(1, Ordering::SeqCst)),
             _ => None,

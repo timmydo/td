@@ -106,10 +106,14 @@ struct Site {
 
 impl Site {
     fn new() -> Self {
+        Self::with(td_mta_schema::SCHEMA)
+    }
+
+    fn with(schema: &'static str) -> Self {
         use Value::{Blob, Bool, Bytes, Null, Text, Time, Uint};
         let budget = budget();
-        let mail = MailSchema::load(&budget).unwrap();
-        let mut store = Store::create();
+        let mail = MailSchema::parse(schema, &budget).unwrap();
+        let mut store = Store::create(schema);
         store.start();
         let mut entropy = SystemEntropy::try_new().unwrap();
         let (device, password) = device_credentials::generate(ALICE, &mut entropy).unwrap();
@@ -521,7 +525,7 @@ fn the_schema_and_its_digest_cover_the_same_bytes() {
 fn only_the_owner_installs_the_store_and_a_restart_keeps_it() {
     let budget = budget();
     let mail = MailSchema::load(&budget).unwrap();
-    let mut store = Store::create();
+    let mut store = Store::create(td_mta_schema::SCHEMA);
     store.start();
     let install = |role| {
         let mut db = connect(&mail, &store.run(), role, &budget);

@@ -32,7 +32,11 @@ pub struct MailSchema {
 
 impl MailSchema {
     pub fn load(budget: &Budget) -> Result<Self, Error> {
-        let schema = Schema::parse(SCHEMA.as_bytes(), budget).map_err(|e| match e.kind {
+        Self::parse(SCHEMA, budget)
+    }
+
+    fn parse(source: &'static str, budget: &Budget) -> Result<Self, Error> {
+        let schema = Schema::parse(source.as_bytes(), budget).map_err(|e| match e.kind {
             ErrorKind::Alloc => Error::Capacity,
             _ => Error::Corrupt,
         })?;
