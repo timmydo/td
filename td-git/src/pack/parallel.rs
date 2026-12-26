@@ -39,7 +39,7 @@ impl<'a> Tip<'a> {
         hash: H,
         workers: &impl Workers,
     ) -> Result<Verified<'a, H>, Error> {
-        let section = self.section(pack, &hash)?;
+        let section = self.section(pack, Most::of(self.allowance), &hash)?;
         let (_, objects, _) =
             self.resolve_complete(admission, section, pack.len(), &hash, workers)?;
         Ok(Verified {
@@ -58,7 +58,9 @@ impl<'a> Tip<'a> {
         hash: impl Fn(Format, &[u8]) -> Id + Sync,
         workers: &impl Workers,
     ) -> Result<SnapshotIndex, Error> {
-        let section = self.section(pack, &hash)?.private();
+        let section = self
+            .section(pack, Most::of(self.allowance), &hash)?
+            .private();
         let (tip, objects, limits) =
             self.resolve_complete(admission, section, pack.len(), &hash, workers)?;
         Self::collect_index(admission, tip, limits, objects)
@@ -73,8 +75,9 @@ impl<'a> Tip<'a> {
         workers: &impl Workers,
     ) -> Result<(Id, Vec<Object>, Limits), Error> {
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        let budget = Budget::of(self.allowance);
         let mut limits = Limits::default();
-        let mut graph = graph::Graph::default();
+        let mut graph = graph::Graph::new(0, budget.links);
         let (mut resolver, entries) = Resolver::prepare(
             admission,
             self.format,
@@ -82,7 +85,7 @@ impl<'a> Tip<'a> {
             hash,
             Some(&mut graph),
             None,
-            Budget::of(self.allowance),
+            budget,
         )?;
         let blobs_done = resolver.blobs(&entries, workers, workers.parallelism(size))?;
         let objects = resolver.finish(&entries, None, blobs_done)?;
@@ -465,11 +468,11 @@ mod tests {
             Some(Error::Worker)
         );
 
-        let mut graph = graph::Graph::default();
+        let mut graph = graph::Graph::new(0, graph::MAX_LINKS);
         let (mut resolver, entries) = Resolver::prepare(
             &a,
             TIP.format,
-            TIP.section(&input, &digest).unwrap(),
+            TIP.section(&input, Most::sent(), &digest).unwrap(),
             digest,
             Some(&mut graph),
             None,

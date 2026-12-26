@@ -918,6 +918,8 @@ struct Retry {
     consent: [u8; 32],
     ticket: [u8; 32],
     failed: u32,
+    /// Those that were not for lack of room.
+    own: u32,
     until: Instant,
 }
 
@@ -941,21 +943,47 @@ impl Retries {
         ticket: &[u8; 32],
         now: Instant,
     ) -> u32 {
+        self.count(admission, (consent, ticket), now, true).0
+    }
+
+    /// Count a failure to land. Whether a group no longer stands on it.
+    fn landing(
+        &mut self,
+        admission: &impl Reservations,
+        consent: &[u8; 32],
+        ticket: &[u8; 32],
+        now: Instant,
+        failure: &Failure,
+    ) -> bool {
+        let own = !short(failure);
+        self.count(admission, (consent, ticket), now, own).1 >= Self::GROUP && own
+    }
+
+    fn count(
+        &mut self,
+        admission: &impl Reservations,
+        (consent, ticket): (&[u8; 32], &[u8; 32]),
+        now: Instant,
+        own: bool,
+    ) -> (u32, u32) {
         // Only a branch's current candidate counts.
         self.0
             .retain(|r| r.consent != *consent || r.ticket == *ticket);
         let last = self.0.iter().find(|r| r.consent == *consent);
-        let failed = last.map_or(0, |r| r.failed).saturating_add(1);
+        let (failed, before) = last.map_or((0, 0), |r| (r.failed, r.own));
+        let failed = failed.saturating_add(1);
+        let own = before.saturating_add(u32::from(own));
         self.0.retain(|r| r.consent != *consent);
         let retry = Retry {
             consent: *consent,
             ticket: *ticket,
             failed,
+            own,
             until: now + Self::WAIT.saturating_mul(failed).min(Self::LONGEST),
         };
         // Without memory to count it, the next pass tries again.
         let _ = td_alloc::push_in(admission, &mut self.0, retry);
-        failed
+        (failed, own)
     }
 }
 
@@ -1134,10 +1162,22 @@ fn report(topic: &str, step: &str, failure: &Failure) {
     let _ = crate::report(failure, &mut err);
 }
 
-/// Whether a failure is this one candidate's own: not the connection's,
-/// which the caller's loop handles, and not its displacement by a push, a
-/// decision or a landing meanwhile.
-fn own(failure: &Failure) -> bool {
+/// Whether a failure is the forge's lack of room, memory or disk. The same
+/// candidate lands once there is some, so its group stays.
+fn short(failure: &Failure) -> bool {
+    use io::ErrorKind::{OutOfMemory, QuotaExceeded, StorageFull};
+    match failure {
+        Failure::Pack(Error::Allocation | Error::Worker)
+        | Failure::Refs(refs::Error::Allocation) => true,
+        Failure::Io(e) => matches!(e.kind(), OutOfMemory | QuotaExceeded | StorageFull),
+        e => e.is_full(),
+    }
+}
+
+/// Whether a landing is tried again after a wait: not after a failure of
+/// the connection, which the caller's loop handles, nor after the
+/// candidate's displacement by a push, a decision or a landing meanwhile.
+fn waits(failure: &Failure) -> bool {
     !matches!(
         failure,
         Failure::Unreached(_)
@@ -1270,10 +1310,11 @@ fn one(
         return Ok(false);
     }
     match attempt(admission, path, consent, &ready, out) {
-        Err(e) if own(&e) => {
+        Err(e) if waits(&e) => {
             report(&consent.topic, "landing", &e);
-            let failed = retries.failed(admission, &consent.id, &ticket, Instant::now());
-            if let (Some(_), Retries::GROUP..) = (ready.vouched, failed) {
+            let now = Instant::now();
+            let failed = retries.landing(admission, &consent.id, &ticket, now, &e);
+            if ready.vouched.is_some() && failed {
                 group::close(path, &ready.proof.key, true)?;
             }
             Ok(false)
@@ -1481,7 +1522,9 @@ pub(super) fn run(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::repository::Room;
     use td_alloc::Alloc;
+    use td_git::pack::Bound;
 
     #[test]
     fn a_failure_of_the_connection_or_a_push_is_not_the_candidate_s() {
@@ -1490,10 +1533,43 @@ mod tests {
             Failure::MergeCommit,
             invalid().into(),
         ] {
-            assert!(own(&failure));
+            assert!(waits(&failure));
         }
-        assert!(!own(&refs::Error::Stale.into()));
-        assert!(!own(&Failure::Unreached(io::ErrorKind::NotFound.into())));
+        assert!(!waits(&refs::Error::Stale.into()));
+        assert!(!waits(&Failure::Unreached(io::ErrorKind::NotFound.into())));
+    }
+
+    #[test]
+    fn a_group_stays_while_the_forge_has_no_room() {
+        let all = Alloc::UNLIMITED;
+        let (a, t) = ([1; 32], [2; 32]);
+        let now = Instant::now();
+        let mut r = Retries::default();
+        let full = Failure::Full(Room {
+            bytes: 2,
+            objects: 0,
+            links: 0,
+            allowed: 1,
+        });
+        for failure in [
+            full,
+            Error::Exceeds(Bound::Snapshot).into(),
+            Error::Allocation.into(),
+            io::Error::from(io::ErrorKind::StorageFull).into(),
+        ] {
+            // It is tried again, each time after longer, and does not end.
+            assert!(waits(&failure));
+            for _ in 0..9 {
+                assert!(!r.landing(&all, &a, &t, now, &failure));
+            }
+        }
+        assert!(r.waits(&a, &t, now + Duration::from_secs(299)));
+        // Only failures that tell of the group count for its end.
+        let missing = Failure::Pack(Error::Missing);
+        assert!(!r.landing(&all, &a, &t, now, &missing));
+        assert!(!r.landing(&all, &a, &t, now, &missing));
+        assert!(!r.landing(&all, &a, &t, now, &Error::Allocation.into()));
+        assert!(r.landing(&all, &a, &t, now, &missing));
     }
 
     #[test]

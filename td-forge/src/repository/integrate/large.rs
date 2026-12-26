@@ -11,9 +11,10 @@ const NAME: &str = "too-large-";
 /// stands is then found again.
 const KEPT: Duration = Duration::from_secs(30 * 86_400);
 
-/// Whether what a bundle holds, and not this machine, stopped it.
+/// Whether what a bundle holds, and not this machine or a full forge,
+/// stopped it.
 pub(super) fn is(failure: &Failure) -> bool {
-    matches!(failure, Failure::Pack(Error::Limit | Error::Exceeds(_)))
+    !failure.is_full() && matches!(failure, Failure::Pack(Error::Limit | Error::Exceeds(_)))
 }
 
 pub(super) fn noted(root: &File, ticket: &[u8; 32]) -> Result<bool, Failure> {
@@ -51,6 +52,13 @@ pub(super) fn note(path: &Path, ticket: &[u8; 32]) -> Result<(), Failure> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_forge_makes_no_candidate_too_large() {
+        use td_git::pack::Bound;
+        assert!(is(&Error::Limit.into()) && is(&Error::Exceeds(Bound::Pack).into()));
+        assert!(!is(&Error::Exceeds(Bound::Snapshot).into()));
+    }
 
     #[test]
     fn a_note_names_one_candidate_and_old_ones_go() {

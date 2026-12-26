@@ -23,6 +23,7 @@ pub(super) mod ssh;
 pub(super) mod triage;
 use db::{connect, Db};
 pub(crate) use db::{schema_version, SCHEMA};
+pub(crate) use objects::room::Room;
 use objects::{Objects, Pack};
 pub(super) use receive::receive;
 
@@ -988,7 +989,7 @@ pub(super) fn fsck(
 ) -> Result<(), Failure> {
     let (objects, format, head) = timed("select", || selected(admission, path, name, None))?;
     let tip = checked_tip(format, name, expected, &head)?;
-    let pack = objects.load_snapshot(admission, &head, td_git::pack::MAX_PACK)?;
+    let pack = objects.load_snapshot(admission, &head, td_git::pack::MAX_SNAPSHOT)?;
     tip.time_bounded()
         .verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
     Ok(())

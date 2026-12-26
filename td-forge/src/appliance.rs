@@ -313,7 +313,7 @@ fn import() -> io::Result<()> {
         format_args!("{}/main.bundle", dir.path().display()),
     )
     .map_err(|_| invalid())?;
-    let limit = td_git::pack::MAX_PACK as u64 + 513;
+    let limit = td_git::pack::MAX_SNAPSHOT as u64 + 513;
     if io::copy(
         &mut io::stdin().lock().take(limit),
         &mut std::fs::File::create_new(file)?,
@@ -371,6 +371,7 @@ const FORWARDED: &[&str] = &[
     "approve",
     "override-checks",
     "set-main",
+    "main-size",
     "repack-main",
     "land",
     "landing-log",

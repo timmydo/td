@@ -84,14 +84,17 @@ duplicate IDs and requires the advertised tip to identify a commit.
 The resulting in-memory index lists object
 IDs, types, pack offsets, sizes and delta depths in ID order.
 
-The verifier admits packs up to 256 MiB with at most 500,000 entries.
-The pack cap is also what a full transfer buffers, what a reader
-holds of a snapshot whose verified index is not cached, what
-`repack-main` builds in memory and what thin completion may hold, so
-raising it needs each of those to stream, not the transfer alone.
-These are limits of one snapshot's shape, together with the graph's
-link limit below, and they bound the memory of verifying it: the entry,
-object and ID tables and the graph. Work limits instead apply to one
+Limits hold for one operation, not for what a repository has become.
+A pack a sender supplies, an exported candidate and a thin completion
+hold at most 256 MiB in at most 500,000 entries, which bounds what one
+push may add and what it holds in memory. A stored snapshot, or a
+bundle the operator chose, may hold up to 2 GiB less one byte, and its
+bytes bound its entries. A larger pack has offsets that Git's index
+keeps in a table of 8-byte offsets, which td-git neither writes nor
+reads.
+Below that the forge keeps main within what its machine can verify
+([How large main may grow](#how-large-main-may-grow)).
+Work limits apply to one
 operation, charged for the bytes it decodes. Inflated entries,
 including delta programs, may total 512 MiB in one operation, across
 at most 1,048,576 DEFLATE blocks. All object bodies the operation
@@ -104,8 +107,8 @@ its turn comes, so only the active chain of bodies and one delta
 program stay resident. An entry reached twice, which takes a duplicate
 ID, fails before it is inflated again.
 The per-operation totals bound CPU time, not memory, and the entry,
-object and chain limits bound every operation however large its
-history is. These are data limits.
+object and chain limits bound every operation on a sender's objects
+however large the history is. These are data limits.
 Allow additional memory for allocator capacity, indexes and hash scratch.
 
 Operations are the bounded kind by default. A push's verification is
@@ -122,10 +125,12 @@ that keeps growing. The forge time-bounds an index rebuild on a cache
 miss, a reader's verification on a cache miss, fsck, a mirror's full
 send, a landed bundle, repack-main, `install`, `import` and
 `verify-bundle`. The SSH exchange's ten-minute limit bounds those it
-runs. The operator's supervision bounds the rest. A reader that
+runs, except an index rebuild, which runs to its end: ending it would
+have every later reader start it again. The operator's supervision
+bounds the rest. A reader that
 misses the cache publishes the index it rebuilds ("Inspecting
 submitted files"), so each snapshot pays once.
-The shape and per-entry limits still hold.
+The per-entry limits still hold.
 
 `Tip::verify_with` and `Tip::snapshot_index_with` accept a caller's
 scheduler. Both verify the same closure. Only the former generates
@@ -157,7 +162,8 @@ cycles, missing objects, mismatched types and unreachable objects.
 For graphs of 4,096 nodes or more a 16-bit prefix table narrows the
 binary search within the sorted ID array. Always match the complete
 ID and expected type, including when IDs share a prefix.
-The graph may have at most 8,388,608 local links. A shared subtree or
+One operation on a sender's objects may record at most 8,388,608 local
+links. An index counts its snapshot's links in 32 bits. A shared subtree or
 merge ancestor needs just one visit. A delta base does not become
 reachable merely because the pack compressor chose it.
 
@@ -217,7 +223,8 @@ object. On open td-git checks the index checksum and pack binding,
 fanout, ID order and offset bounds, then builds an in-memory offset
 order for this pack. Search the original ID table directly. Use one
 64-bit sort key per object for its pack offset and index row. The
-pack limit keeps every offset within 31 bits.
+snapshot limit keeps every offset within the 31 bits of the index's
+4-byte table.
 Lookup reads only the named entry and its bases, checking each entry's
 CRC before inflation, then checking zlib streams, delta bounds and each
 canonical ID before returning any bytes. It does not check unrelated
@@ -456,8 +463,8 @@ The ordered raw pack digests identify the snapshot. Derive the combined
 entry count from the pinned files. Send a standalone root unchanged.
 For a full transfer of a series, check every file against its SHA-256
 while assembling its compressed entries between a version 2 pack
-header and a fresh Git trailer. Buffer this pack (up to 256 MiB)
-before sending any pack bytes.
+header and a fresh Git trailer. Buffer this pack, as large as the
+snapshot, before sending any pack bytes.
 
 After 64 increments the next advance resets the series with a
 checkpoint. Keep the original standalone pack and group 65 advances
@@ -472,12 +479,13 @@ so delta references and offsets still resolve. A replacement through
 
 Encode the manifest as `tdcp`, NUL, byte 1, the number of groups as
 a big-endian u16, the seed SHA-256 and one raw segment SHA-256 per
-set bit from high to low. Require a positive count below 8,192, the
+set bit from high to low. Require a positive count, the
 exact length and a matching manifest digest before opening any named
 file. All members are raw packs. Never recurse into another manifest.
-With 500,000 entries, one or more per advance, 13 levels suffice.
-Pin at most 78 raw files including the seed and 64 later increments.
-The manifest itself is at most 456 bytes.
+The count allows 65,535 groups, over four million advances, and a
+repack starts it again.
+Pin at most 81 raw files including the seed and 64 later increments.
+The manifest itself is at most 552 bytes.
 
 Historical events keep their original packs. In one linear history
 the seed is stored once. Each subsequent entry can occur once as an
@@ -522,7 +530,9 @@ changed since the rebuild began: a read of an earlier revision, or one
 an advance overtook, never replaces the current index. One rebuild
 runs at a time per repository: a miss takes an exclusive lock on the
 pack directory, then looks again, so concurrent misses of one
-snapshot verify it once. The review handler cannot wait, since its
+snapshot verify it once. A push or a landing whose base has no index
+takes the same lock, so that however many come at once, one of them
+holds a whole snapshot. The review handler cannot wait, since its
 gateway allows 30 seconds for a response head, and a complete
 verification of a long history on a small machine takes longer. On a
 miss it takes the lock without waiting and looks again; holding it,
@@ -871,6 +881,48 @@ of all preceding bytes. Derive
 the exact length from the verified pack header and hash format.
 Change the version when verification rules invalidate prior results.
 
+### How large main may grow
+
+An index that is missing, damaged or of an earlier version is rebuilt
+from the whole snapshot in memory, as `fsck` and `repack-main` read it.
+If main outgrew the memory for that, the next update that changes the
+index format would leave no branch readable. So the forge refuses to
+grow a snapshot whose complete verification would take more than half
+of the machine's memory, or 1 GiB if that is more. The machine's memory
+is MemTotal, lowered to any finite cgroup `memory.max` above the
+process. The other half is for the database, the other services, and
+requests that hold a snapshot at the same time.
+
+The estimate is the snapshot's pack bytes, 300 bytes for each object and
+64 for each link, from its verified index, and 320 MiB, the most the
+verifier's workers keep of bodies. Measured rebuilds take less. A push
+or a landing is judged after its pack is verified and before anything is
+stored. A landing that gives main the packs as pushed is judged too, as
+the machine may have been made smaller since the push. A refusal
+(`Failure::Full`) names the pack size, the memory needed and allowed,
+and what the operator can do. The pusher reads it on stderr beside
+`repository full` as the branch's status, and it has a line in
+`push-refusals.log`. The review page answers a landing with 507 and what
+to do. What would pass the 2 GiB a snapshot may hold is refused with the
+same statuses, and no candidate is noted as too large for it: that too says
+nothing of the branch. An automatic landing stays approved and is tried
+again, and a [group](#a-group) that passed stays open for it.
+
+Reading, `fsck`, `repack-main`, exports and restores are never refused
+for this: a forge moved to a smaller machine still serves what it has.
+An unlanded result a stacked PR goes on is not judged either, as main
+grows only when it lands.
+
+`main-size REPO` prints main's `pack_bytes`, `objects` and `links`,
+`memory_needed_bytes`, `memory_allowed_bytes` and `full_percent`. The
+last is the share taken of the nearer limit: the memory, or the 2 GiB
+a snapshot may hold. The [monitor](../td-infra/MONITOR.md) alerts
+at 75.
+
+A full transfer over SSH, or of more than one stored pack, also holds
+the snapshot in memory until the client has read it, one copy per
+client. The limit does not count those.
+
 ### Local branch pushes
 
 `td-forge receive-pack REF REPO` accepts creation or fast-forward of one
@@ -915,9 +967,9 @@ may be a thin pack, whose reference deltas name them. No other branch
 supplies bases. Check the incoming
 header and trailer before reading the stored pack. Enforce both
 counts and entry boundaries separately.
-Offset deltas must point inside their own input. Apply one snapshot's
-entry, pack and link limits across both sets of entries; the work
-limits are the advance's own. Verification refuses duplicate IDs,
+Offset deltas must point inside their own input. The entry, pack, link
+and work limits are the advance's own; the result must also stay within
+the snapshot limit. Verification refuses duplicate IDs,
 whether twice in the pack or once there and once in the old snapshot:
 a stored increment repeats nothing its base holds.
 
@@ -993,8 +1045,8 @@ slash, and nothing after it. PROJECT and NAME use builder name syntax.
 No shell evaluation or client filesystem paths. Each exchange is
 pinned at admission to one database snapshot of main and every branch.
 Revocation prevents new sessions and pending writes.
-Bound the exchange to ten minutes and enforce storage, process, memory
-and connection limits at the host.
+Bound the exchange to ten minutes, a running index rebuild excepted, and
+enforce storage, process, memory and connection limits at the host.
 
 The forge is the one remote a trusted agent uses, named `origin`, with
 plain Git: `git fetch` reads main and every branch, and `git push origin
@@ -1083,9 +1135,9 @@ its base snapshot is bounded by it. A dry run, disconnect before submission or s
 publishes nothing. The same inbox and decision rules apply.
 
 A refused pack names the verification cap it crossed (td-git's
-`Bound`: pack size, object count, object size, inflated data, DEFLATE
-blocks, chain size, chain depth, reconstructed data, links or
-completion memory) on the pusher's stderr. Only the client's own
+`Bound`: pack size, snapshot size, object count, object size, inflated
+data, DEFLATE blocks, chain size, chain depth, reconstructed data, links
+or completion memory) on the pusher's stderr. Only the client's own
 chains can reach the depth or chain size cap, so its message adds the
 remedy, `git -c pack.depth=50 push`. A line naming the cap, with the
 time, branch and agent, how the pack failed as an increment of the
@@ -1426,8 +1478,8 @@ minutes on one main. The commands do not ask again and do not wait.
 A candidate whose check cannot be handed out for a reason of its own, as
 where a pack is missing, keeps nobody back: the endpoint says so on stderr,
 takes the next one, and tries it again after 15 seconds and then after
-longer, up to five minutes. A bundle over the limit leaves the empty file
-`too-large-TICKET` in the repository's directory, and is not made again.
+longer, up to five minutes. A bundle over a push's limits leaves the empty
+file `too-large-TICKET` in the repository's directory, and is not made again.
 Such files go after 30 days, when another is written. Where branches cannot
 be checked together for such a reason, each is checked by itself.
 `run-check` reports the reason if it finds no other check to hand out.
@@ -2782,10 +2834,11 @@ standing approval, and a candidate the owner approved is theirs to land.
 One pass lands at most one candidate; since main then moved, the loop
 prepares again before the next.
 
-A landing that fails for a reason of its own, such as a missing object or
-short memory, is logged and tried again after 15 seconds, then after 15
-more for each failure in a row, up to 5 minutes, for as long as the
-candidate is current. A database that cannot be reached, or that refuses,
+A landing that fails, as for a missing object, short memory or a forge
+[without room](#how-large-main-may-grow), is logged and tried again after
+15 seconds, then after 15 more for each failure in a row, up to 5
+minutes, for as long as the candidate is current. A database that cannot
+be reached, or that refuses,
 says nothing of the candidate: the pass ends and the loop repeats it.
 
 A branch or split policy reuses a full pass after main moved. That is the
@@ -2957,11 +3010,13 @@ branch lands by hand, and ends its check once the last one has. So a
 restart between two landings loses nothing.
 
 If the check fails, two attempts of it were lost, or a landing on its pass
-failed three times in a row, the pass closes the
+failed three times, the pass closes the
 group, and each of its branches that has not landed is checked by itself,
 one on another PR once it is on main, until it is pushed again: the good
 ones land, and the bad one waits for a fix or a retry. It keeps back those on
-top of it and nobody else.
+top of it and nobody else. Landings that failed for lack of room, memory or
+disk do not count: they say nothing of the branches, whose checks passed.
+The group and the line behind it then wait until there is some.
 
 `automatic_landings` names the group a landing rests on.
 
@@ -3475,7 +3530,10 @@ pack digests and adopt its metadata. Require the same submitted
 series at commit and copy the increment rows to a fresh series as
 for a fork. The original receive verified the closure and preparation
 proved ancestry. Only the new packs need a fresh digest check, as
-for an incremental fetch. A copied branch index remains a cache.
+for an incremental fetch. The landing reads the size of what main gets
+from the branch's verified index ("How large main may grow"), so one that
+is missing or of another snapshot is rebuilt first. Main's slot gets a copy
+of the snapshot's own index, never of another's. It remains a cache.
 
 Otherwise reconstruct the pinned candidate privately and verify its
 pack against the current main snapshot with the native receiver.
@@ -3570,14 +3628,13 @@ owner". A set ID is not a landing ticket: `landed-bundle` and
 A promoted branch keeps the packs its client sent, and packs a forge
 wrote before its landings were delta-encoded and compressed stay as
 written, so main's snapshot can hold far more pack bytes than its
-history needs, toward the 256 MiB pack limit that its full transfer
-and every advance check. The operator consolidates it with
+history needs, toward [what the machine can
+verify](#how-large-main-may-grow). The operator consolidates it with
 `repack-main REPO`, or `ssh operator repack-main` on the appliance.
 Only the operator reaches it. Run it once after deploying a forge
 that writes landings smaller than the snapshot's, as delta landings
-and then compressed entries were, and again when `push-refusals.log`
-shows a push refused over the pack size limit against a stored
-snapshot near 256 MiB. Only what follows main's seed is rewritten
+and then compressed entries were, and again when `main-size` reports
+75%. Only what follows main's seed is rewritten
 (below). It is a command, not a step of every landing:
 a landing's cost stays bounded by what it adds, and the rewrite,
 which reads all of main, runs only when the operator chooses.
@@ -3586,8 +3643,8 @@ Compressed landings cost main about 30% more than Git's own packing
 of the same commits, whose deltas may reach any earlier object, and
 about half what stored blocks cost; on td's own history a commit
 costs 23 KB on average (median 6.5 KB). Main therefore grows toward
-the cap at about the rate Git's history does, and the cap, not
-compression, is what a growing main eventually meets.
+its limit at about the rate Git's history does, and the machine's
+memory, not compression, is what a growing main eventually meets.
 
 The command rewrites main's snapshot as one standalone pack of the
 same closure and points main at it without moving its tip. It prints
@@ -3609,8 +3666,10 @@ adds over its first parent's, as a delta of the same path where that
 is small and the chain stays short, else whole, copying a whole
 stored entry shorter than its object as stored and compressing any
 other afresh. Objects main no longer reaches outside the seed are
-dropped. The pack is built in memory under the 256 MiB pack
-limit. Main is read through one reader whose read budget, and the
+dropped. The pack is built in memory, smaller than the packs it
+replaces: a repack that comes to their size ends there, and nothing is
+stored. A missing index is rebuilt before the pack is begun, so the two
+are never held at once. Main is read through one reader whose read budget, and the
 tree-entry walk, restart for each commit, as one request's would: a
 commit whose reads cross a verification cap refuses the repack with
 that cap's name, and a tree nested more than 64 levels deep refuses
@@ -3642,8 +3701,8 @@ Each run adds the new pack's size to disk, less than the packs it
 replaces. Repacking changes how objects are stored, not main's
 closure. No work limit counts main's whole history: a full
 verification of the repacked snapshot takes time proportional to it,
-as any full verification of main does. Its pack size, entry and link
-limits still apply.
+as any full verification of main does. The snapshot limit still
+applies.
 
 ### Export a completed landing
 
@@ -5112,8 +5171,8 @@ headers and trailers. Damage to an omitted file can go undetected
 until a full fetch or scrub.
 
 Stream a single remaining increment unchanged. For several increments,
-assemble their compressed entries in order in memory within the pack
-limit and write a new count and Git trailer. Each offset delta still
+assemble their compressed entries in order in memory and write a new
+count and Git trailer. Each offset delta still
 points within its original increment. Every external reference base
 is covered by the acknowledged boundary. Never search another branch.
 Stateful v0 offers no shallow, partial or sideband transfer. The

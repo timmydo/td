@@ -381,6 +381,28 @@ could not hold a growth; free space there first. `waiting` with
 neither failures nor a target is the minute a restart waits after an
 interrupted growth.
 
+### Watch main's room
+
+The forge keeps main small enough to verify whole in half of its
+machine's memory ([How large main may
+grow](DESIGN.md#how-large-main-may-grow)). Past that every push and
+landing that adds to it is refused with `the repository is full` and the
+sizes. Nothing is lost, and reading goes on. See how far it is:
+
+```sh
+ssh operator main-size
+```
+
+`full_percent` is what counts; the [monitor](../td-infra/MONITOR.md)
+alerts at 75. Then:
+
+1. Run [`repack-main`](#repack-main), which can shrink main's packs.
+2. If that leaves it near 75, give the machine more memory: stop the VM,
+   change its machine type and start it. The limit follows the memory.
+3. No amount of memory takes main past 2 GiB of packs, where Git's
+   index needs a table that the forge does not have. If `pack_bytes`
+   nears that, the forge needs that table first.
+
 ## Deploy and replace a cloud VM
 
 1. Build a new persistent disk with the profile above. Use
@@ -1879,7 +1901,7 @@ publisher once the mirror is no longer refused.
 
 ### Repack main
 
-Main's stored packs count against the 256 MiB pack limit. Landings
+Main's stored packs count against [main's room](#watch-mains-room). Landings
 written before delta storage or compressed entries, and promoted
 branches pushed with weak compression, can leave far more bytes than
 main's history needs. `repack-main` rewrites what follows main's
@@ -1894,8 +1916,8 @@ ssh operator ref-log
 It prints the bytes main's packs held and the new pack's size, and
 `ref-log` shows a main entry whose old and new tips are equal. Run it
 once after deploying a forge with delta landings or compressed
-entries, and again when `push-refusals.log` shows a push refused over
-the pack size limit. A main already in one pack is refused with
+entries, and again when `main-size` reports 75%. A main already in one
+pack is refused with
 `main is already one pack`, and a repack that would not shrink main
 with `a repack would not shrink main's packs`; neither stores
 anything. Main's first pack, which after a repack is that repack's
@@ -1909,9 +1931,8 @@ while the repack runs, the repack fails stale and changes nothing;
 run it again. A landing that starts during the repack may fail stale
 the same way; run `land` again. Approved candidates stay valid, since
 main's tip does not move. Clients holding an older main fetch main
-whole once afterwards. Repacking does not shrink main's closure; no
-work limit counts it whole, but its pack size, entry and link
-limits apply ([Repack main](DESIGN.md#repack-main)).
+whole once afterwards. Repacking does not shrink main's closure
+([Repack main](DESIGN.md#repack-main)).
 
 ### Review in a browser
 

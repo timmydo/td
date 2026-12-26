@@ -287,6 +287,10 @@ pub(super) fn run(
         && pair.submission.parts.starts_with(&pair.target.parts)
         && pair.submission.bases.get(start) == Some(&pair.target.id)
     {
+        // Its push was judged, but the machine may have less memory now.
+        pair.objects
+            .room(admission, &pair.submission, pair.tip)?
+            .admit()?;
         let bytes = timed("promote", || {
             pair.objects
                 .promote(admission, &pair.submission, pair.tip, start)
@@ -500,6 +504,6 @@ pub(super) fn materialize<'a>(
         return Err(Failure::CandidateMismatch);
     }
     let tip = td_git::Tip::from_ref(format, expected, MAIN).ok_or_else(invalid)?;
-    let bytes = objects.load_snapshot(admission, &head, pack::MAX_PACK)?;
+    let bytes = objects.load_snapshot(admission, &head, pack::MAX_SNAPSHOT)?;
     Ok((tip, bytes))
 }

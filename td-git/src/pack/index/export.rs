@@ -505,8 +505,16 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
     /// snapshot), every other object of the snapshot, written as a
     /// landing writes them, then the count and trailer. The result is a
     /// standalone pack of the same closure, which the caller verifies.
+    /// False once it would pass `limit` bytes; `out` never holds more.
     /// Each commit gets one read budget, as one request would.
-    pub fn repack(&mut self, end: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn repack(&mut self, end: usize, out: &mut Vec<u8>, limit: usize) -> Result<bool, Error> {
+        match self.repack_within(end, out, limit) {
+            Err(Error::Exceeds(Bound::Snapshot)) => Ok(false),
+            done => done.map(|()| true),
+        }
+    }
+
+    fn repack_within(&mut self, end: usize, out: &mut Vec<u8>, limit: usize) -> Result<(), Error> {
         if end < 12 || out.len() != end {
             return Err(Error::Framing);
         }
@@ -514,7 +522,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         let admission = self.admission;
         let format = self.format;
         let hash = self.hash;
-        let writer = Writer::resume(admission, out, 0, MAX_PACK)?;
+        let writer = Writer::snapshot(admission, out, limit)?;
         let mut export = Export::new(admission, writer);
         let mut objects = Repack { reader: self, end };
         for (id, parent) in commits {
@@ -552,9 +560,6 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
             }
             if !seen.add(self.admission, id)?.1 {
                 continue;
-            }
-            if seen.len() > MAX_ENTRIES {
-                return Err(Error::Exceeds(Bound::Entries));
             }
             self.work = Work::new();
             let body = self.lookup(id, Kind::Commit)?;

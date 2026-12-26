@@ -58,7 +58,7 @@ pub(super) fn log<'a>(
         .stderr(Stdio::null())
         .spawn()?;
     let out = child.stdout.take().ok_or_else(invalid);
-    let len = out.and_then(|out| Ok(kvm::read_text(out, buf)?.len()));
+    let len = out.and_then(|out| Ok(crate::memory::read_text(out, buf)?.len()));
     let len = if child.wait()?.success() { len? } else { 0 };
     std::str::from_utf8(buf.get(..len).ok_or_else(invalid)?).map_err(|_| invalid())
 }
@@ -89,7 +89,9 @@ fn since(dir: &Path, now: u64) -> Option<u64> {
     let (file, _) =
         td_fs::open_real_file(child_path(dir, SINCE, &mut stamp).ok()?, "disk age").ok()?;
     let mut text = [0; 32];
-    let text = kvm::read_text(file, &mut text).ok()?.strip_suffix('\n')?;
+    let text = crate::memory::read_text(file, &mut text)
+        .ok()?
+        .strip_suffix('\n')?;
     let since = text.parse::<u64>().ok()?;
     // A clock set back says nothing of the age.
     let age = now.checked_sub(since)?;

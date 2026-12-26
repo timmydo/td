@@ -1002,6 +1002,31 @@ fn one_click_lands_only_the_displayed_checks_once() {
     }
 }
 
+// Only a debug build takes the allowed memory from the environment.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires host Git"]
+fn the_page_says_that_a_full_forge_lands_nothing() {
+    let (f, base) = start("sha1", "branch");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    p.pass(&f, &pin, 0);
+    let html = get(&mut request(&f, &format!("pr={}", p.ticket)), 200);
+    let body = form(&html, "approve-land");
+    let before = f.run(&["show-ref", "repo"]);
+    let said = response(
+        send(submit(&f, &body).env("TD_FORGE_TEST_MEMORY", "1"), &body),
+        507,
+    );
+    assert!(said.contains("The repository is full, and nothing is lost."));
+    assert!(said.contains("repack-main"), "{said}");
+    assert_eq!(f.run(&["show-ref", "repo"]), before);
+    // Nothing was decided, so the same button works once there is room.
+    see_other(send(&mut submit(&f, &body), &body));
+    assert!(p.status(&f).starts_with("landed "));
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn land_existing_cli_approval_from_the_browser() {

@@ -9,6 +9,9 @@ const OUTPUT: &str = "monitor output failed";
 /// The database alerts once three quarters of its grid at the maximum
 /// size, `size_max_bytes` less the prefix, is no longer headroom.
 const DB_FULL_PERCENT: u64 = 75;
+/// Main alerts once its verification takes three quarters of the memory
+/// the forge allows it, while pushes and landings still work.
+const MAIN_FULL_PERCENT: u64 = 75;
 const UNITS: &[&str] = &[
     "sshd",
     "td-admin",
@@ -181,18 +184,38 @@ struct Database<'a> {
     grow_state: &'a str,
 }
 
+struct Main {
+    full_percent: u64,
+    bytes: u64,
+    needed: u64,
+    allowed: u64,
+}
+
+// The value of the one line of `text` that `name` starts.
+fn named<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let mut values = text
+        .strip_suffix('\n')?
+        .split('\n')
+        .filter_map(|row| row.strip_prefix(name)?.strip_prefix(' '));
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+// `main-size`: each line read once, by name.
+fn main_size(text: &str) -> Option<Main> {
+    let number = |name: &str| decimal(named(text, name)?);
+    Some(Main {
+        full_percent: number("full_percent")?,
+        bytes: number("pack_bytes")?,
+        needed: number("memory_needed_bytes")?,
+        allowed: number("memory_allowed_bytes")?,
+    })
+}
+
 // `db-stats`: each line read once, by name.
 fn database(text: &str) -> Option<Database<'_>> {
-    let rows = text.strip_suffix('\n')?;
-    let value = |name: &str| {
-        let mut values = rows
-            .split('\n')
-            .filter_map(|row| row.strip_prefix(name)?.strip_prefix(' '));
-        let value = values.next()?;
-        values.next().is_none().then_some(value)
-    };
-    let number = |name: &str| decimal(value(name)?);
-    let grow_state = value("grow_state")?;
+    let number = |name: &str| decimal(named(text, name)?);
+    let grow_state = named(text, "grow_state")?;
     if !matches!(
         grow_state,
         "off" | "idle" | "filling" | "waiting" | "at-max"
@@ -261,6 +284,7 @@ fn sample(
     let mut after = [0; 16385];
     let mut activity = [0; 8193];
     let mut stats = [0; 2049];
+    let mut size = [0; 1025];
     let services = read(
         config.observer,
         None,
@@ -298,9 +322,13 @@ fn sample(
     })();
     let database =
         read(config.operator, Some("td-git"), &["db-stats"], &mut stats).and_then(database);
-    report(config, services, space, mirrors, builders, database, out)
+    let main = read(config.operator, Some("td-git"), &["main-size"], &mut size).and_then(main_size);
+    report(
+        config, services, space, mirrors, builders, database, main, out,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report(
     config: &Monitor<'_>,
     services: Option<&str>,
@@ -308,6 +336,7 @@ fn report(
     mirrors: Option<(Mirror<'_>, Mirror<'_>)>,
     builders: Option<Slots>,
     database: Option<Database<'_>>,
+    main: Option<Main>,
     out: &mut impl Write,
 ) -> Result<()> {
     let mut healthy = true;
@@ -362,6 +391,14 @@ fn report(
         healthy = false;
         out.write_all(b"null").map_err(|_| OUTPUT)?;
     }
+    out.write_all(br#","main":"#).map_err(|_| OUTPUT)?;
+    if let Some(m) = main {
+        healthy &= m.full_percent < MAIN_FULL_PERCENT;
+        write!(out,r#"{{"full_percent":{},"max_full_percent":{MAIN_FULL_PERCENT},"pack_bytes":{},"memory_needed_bytes":{},"memory_allowed_bytes":{}}}"#,m.full_percent,m.bytes,m.needed,m.allowed).map_err(|_|OUTPUT)?;
+    } else {
+        healthy = false;
+        out.write_all(b"null").map_err(|_| OUTPUT)?;
+    }
     writeln!(out, r#","healthy":{healthy}}}"#).map_err(|_| OUTPUT)?;
     out.flush().map_err(|_| OUTPUT)?;
     if healthy {
@@ -410,6 +447,8 @@ mod tests {
     const DB_STATS: &str = "size_bytes 67108864\nsize_max_bytes 8589934592\n\
         usable_bytes 46522368\nspace_refusals 0\ngrow_state idle\n\
         log_used 0\nheadroom_bytes 8569348096\nfull_percent 1\n";
+    const MAIN_SIZE: &str = "pack_bytes 146800640\nobjects 108000\nlinks 2000000\n\
+        memory_needed_bytes 367001600\nmemory_allowed_bytes 4294967296\nfull_percent 9\n";
 
     fn fixture(replace: &str, value: &str) -> (bool, Json) {
         let config = Monitor {
@@ -437,6 +476,7 @@ mod tests {
                 "builders" => POLICY,
                 "builder-status" => ACTIVITY,
                 "db-stats" => DB_STATS,
+                "main-size" => MAIN_SIZE,
                 _ => panic!("unexpected command"),
             };
             let observer = command.starts_with("/bin/");
@@ -468,7 +508,8 @@ mod tests {
                 "builders",
                 "builder-status",
                 "builders",
-                "db-stats"
+                "db-stats",
+                "main-size"
             ]
         );
         let row = parse(std::str::from_utf8(&out).unwrap()).unwrap();
@@ -533,6 +574,35 @@ mod tests {
             let (ok, row) = fixture("db-stats", &bad);
             assert!(!ok, "{bad}");
             assert_eq!(row["database"], json!(null));
+        }
+    }
+
+    #[test]
+    fn a_main_three_quarters_full_alerts() {
+        let (ok, row) = fixture("", "");
+        assert!(ok);
+        assert_eq!(
+            row["main"],
+            json!({"full_percent":9,"max_full_percent":75,"pack_bytes":146800640,
+                "memory_needed_bytes":367001600,"memory_allowed_bytes":4294967296u64})
+        );
+        let filled = |percent: &str| MAIN_SIZE.replace("full_percent 9", percent);
+        assert!(fixture("main-size", &filled("full_percent 74")).0);
+        // Past its limit, as on a machine that lost memory.
+        for full in [75, 100, 140] {
+            let (ok, row) = fixture("main-size", &filled(&format!("full_percent {full}")));
+            assert!(!ok);
+            assert_eq!(row["main"]["full_percent"], json!(full));
+        }
+        for bad in [
+            filled("full_percent x"),
+            filled("full_percent 1\nfull_percent 2"),
+            MAIN_SIZE.replace("pack_bytes 146800640\n", ""),
+            MAIN_SIZE.trim_end().to_owned(),
+        ] {
+            let (ok, row) = fixture("main-size", &bad);
+            assert!(!ok, "{bad}");
+            assert_eq!(row["main"], json!(null));
         }
     }
 

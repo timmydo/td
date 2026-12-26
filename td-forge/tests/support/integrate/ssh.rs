@@ -1065,3 +1065,34 @@ fn a_main_tip_set_after_another_ref_seeds_from_the_state_before() {
     git_ssh(&f, &["push", origin, "HEAD"], true);
     f.run(&["fsck", "repo", TOPIC, &f.git(&["rev-parse", "HEAD"])]);
 }
+
+// Only a debug build takes the allowed memory from the environment.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires host Git"]
+fn an_agent_whose_push_does_not_fit_is_told_and_the_log_says_so() {
+    let (f, _) = fixture("sha1");
+    f.git(&["checkout", "-q", "-b", "work/topic"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    let push = ["push", "host:td.git", "HEAD"];
+    let r = channel(f.scratch.path(), f.db.run(), &f.scratch.join("repo"))
+        .args(push)
+        .env("TD_FORGE_TEST_MEMORY", "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8(r.stderr).unwrap();
+    assert!(!r.status.success());
+    for part in ["(repository full)", "the repository is full", "repack-main"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!f.run(&["show-ref", "repo"]).contains(TOPIC));
+    let log = fs::read_to_string(f.scratch.join("repo/push-refusals.log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    for part in [TOPIC, "alpha", "the repository is full"] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    // The same push goes in once there is room.
+    git_ssh(&f, &push, true);
+    assert!(f.run(&["show-ref", "repo"]).contains(&tip));
+}

@@ -12,9 +12,9 @@ pub(super) struct Record {
     pub(super) offset: usize,
 }
 
-/// What a snapshot carries from one advance to the next: the links of
-/// its whole graph, which a complete verification holds at once. Work
-/// (inflation, reconstruction) is charged per operation instead.
+/// What a snapshot carries from one advance to the next: the count of
+/// its whole graph's links, which a complete verification holds at once.
+/// Work (inflation, reconstruction) is charged per operation instead.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Limits {
     pub links: usize,
@@ -80,10 +80,6 @@ impl<'a> View<'a> {
             return Err(Error::Index);
         }
         let links = u32::from_be_bytes(bytes(&mut input)?) as usize;
-        if links > graph::MAX_LINKS {
-            return Err(Error::Index);
-        }
-
         let records = take(&mut input, count * (format.width() + 5))?;
         let (order, rest) = input.as_chunks::<4>();
         if order.len() != count || !rest.is_empty() {
@@ -100,6 +96,10 @@ impl<'a> View<'a> {
             return Err(Error::Index);
         }
         Ok(view)
+    }
+
+    pub fn graph(&self) -> (usize, usize) {
+        (self.order.len(), self.limits.links)
     }
 
     fn record(&self, i: usize) -> Result<Record, Error> {
@@ -156,7 +156,18 @@ impl<'a> View<'a> {
 }
 
 impl SnapshotIndex {
-    pub const MAX_SIZE: usize = HEADER + 32 + MAX_ENTRIES * 41 + CHECKSUM;
+    /// The largest encoding for a snapshot of `count` objects.
+    pub fn most(count: usize) -> usize {
+        count
+            .saturating_mul(41)
+            .saturating_add(HEADER + 32 + CHECKSUM)
+    }
+
+    /// How much the snapshot's complete verification holds beside its
+    /// pack, in objects and links.
+    pub fn graph(&self) -> (usize, usize) {
+        (self.records.len(), self.limits.links)
+    }
 
     pub(super) fn find(&self, id: Id) -> Option<&Record> {
         let i = self.records.binary_search_by_key(&id, |r| r.id).ok()?;

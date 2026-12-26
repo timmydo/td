@@ -16,7 +16,13 @@ pub use index::{
 use snapshot::Limits;
 pub use snapshot::{CachedIndex, SnapshotIndex};
 
+/// The most one operation carries and holds: a pushed pack, an export, a
+/// completion, or the packed bytes one request reads.
 pub const MAX_PACK: usize = 256 << 20;
+/// The most a whole snapshot holds: past it a pack has offsets that need
+/// the large table of Git's index, which this neither writes nor reads. The
+/// caller keeps a growing one within what its machine can verify.
+pub const MAX_SNAPSHOT: usize = i32::MAX as usize;
 const MAX_ENTRIES: usize = 500_000;
 const MAX_OBJECT: usize = 64 << 20;
 const MAX_INFLATED: usize = 512 << 20;
@@ -43,12 +49,20 @@ pub(crate) enum Allowance {
 // histories.
 #[derive(Clone, Copy)]
 struct Caps {
+    pack: usize,
+    entries: usize,
+    links: usize,
+    snapshot: usize,
     inflated: usize,
     blocks: usize,
     reconstructed: u64,
 }
 
 const CAPS: Caps = Caps {
+    pack: MAX_PACK,
+    entries: MAX_ENTRIES,
+    links: graph::MAX_LINKS,
+    snapshot: MAX_SNAPSHOT,
     inflated: MAX_INFLATED,
     blocks: MAX_BLOCKS,
     reconstructed: MAX_RECONSTRUCTED,
@@ -64,12 +78,51 @@ fn caps() -> Caps {
     tests::LOWERED.with(core::cell::Cell::get)
 }
 
-/// One operation's own work: the entries it inflates and the bodies it
-/// reconstructs. Nothing carries from one operation to the next.
+/// The most one pack's header may announce.
+#[derive(Clone, Copy)]
+struct Most {
+    bytes: usize,
+    entries: usize,
+    over: Bound,
+}
+
+impl Most {
+    /// A pack a sender supplied: what one push may add.
+    fn sent() -> Self {
+        let caps = caps();
+        Self {
+            bytes: caps.pack,
+            entries: caps.entries,
+            over: Bound::Pack,
+        }
+    }
+
+    /// A whole snapshot, which grew by such packs or which the operator
+    /// chose. Its bytes bound its entries.
+    fn stored() -> Self {
+        Self {
+            bytes: caps().snapshot,
+            entries: usize::MAX,
+            over: Bound::Snapshot,
+        }
+    }
+
+    fn of(allowance: Allowance) -> Self {
+        match allowance {
+            Allowance::Bounded => Self::sent(),
+            Allowance::Timed => Self::stored(),
+        }
+    }
+}
+
+/// One operation's own work: the entries it inflates, the bodies it
+/// reconstructs and the links it records. Nothing carries from one
+/// operation to the next.
 #[derive(Clone, Copy)]
 struct Budget {
     inflation: Inflation,
     reconstructed: u64,
+    links: usize,
 }
 
 impl Budget {
@@ -81,6 +134,7 @@ impl Budget {
                 blocks: caps.blocks,
             },
             reconstructed: caps.reconstructed,
+            links: caps.links,
         }
     }
 
@@ -93,6 +147,7 @@ impl Budget {
                     blocks: usize::MAX,
                 },
                 reconstructed: u64::MAX,
+                links: usize::MAX,
             },
         }
     }
@@ -180,9 +235,11 @@ pub(crate) struct Shape {
 /// A verification cap a pack, snapshot or completion crossed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bound {
-    /// MAX_PACK bytes in one pack, or a base and increment together.
+    /// MAX_PACK bytes in one pack a sender supplied or an operation wrote.
     Pack,
-    /// MAX_ENTRIES entries in one snapshot.
+    /// MAX_SNAPSHOT bytes in one snapshot, a base and increment together.
+    Snapshot,
+    /// MAX_ENTRIES entries in one pack a sender supplied.
     Entries,
     /// MAX_OBJECT bytes in one object or delta.
     Object,
@@ -196,7 +253,7 @@ pub enum Bound {
     Depth,
     /// MAX_RECONSTRUCTED bytes of objects in one operation.
     Reconstructed,
-    /// Typed links recorded or walked.
+    /// Typed links one operation records or walks.
     Links,
     /// Objects a thin push holds in memory, MAX_PACK bytes in all.
     Memory,
@@ -206,6 +263,7 @@ impl core::fmt::Display for Bound {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Pack => write!(f, "pack size ({} MiB)", MAX_PACK >> 20),
+            Self::Snapshot => write!(f, "snapshot size ({MAX_SNAPSHOT} bytes)"),
             Self::Entries => write!(f, "object count ({MAX_ENTRIES})"),
             Self::Object => write!(f, "object size ({} MiB)", MAX_OBJECT >> 20),
             Self::Inflated => write!(f, "inflated entry data ({} MiB)", MAX_INFLATED >> 20),
@@ -329,8 +387,12 @@ fn inflate(
     if method != 0x78 || flags & 32 != 0 || !u16::from_be_bytes(header).is_multiple_of(31) {
         return Err(Error::Zlib);
     }
+    // The rest of the snapshot follows the entry. The inflater refuses a
+    // longer input than this, which holds any one entry.
+    const WINDOW: usize = td_inflate::MAX_GZIP_INPUT_BYTES as usize;
+    let entry = input.get(..input.len().min(WINDOW)).unwrap_or_default();
     let (data, used, blocks) =
-        td_inflate::decompress_raw_prefix_bounded(admission, input, len, remaining.blocks)
+        td_inflate::decompress_raw_prefix_bounded(admission, entry, len, remaining.blocks)
             .map_err(|e| match e {
                 td_inflate::RawError::Allocation => Error::Allocation,
                 td_inflate::RawError::BlockLimit(_) => Error::Exceeds(Bound::Blocks),
@@ -464,15 +526,12 @@ impl Increment<'_> {
         let size = body
             .len()
             .checked_add(self.tip.format.width())
-            .ok_or(Error::Exceeds(Bound::Pack))?;
+            .ok_or(Error::Exceeds(Bound::Snapshot))?;
         if size > self.base_limit() {
-            return Err(Error::Exceeds(Bound::Pack));
+            return Err(Error::Exceeds(Bound::Snapshot));
         }
         let (prefix, data) = body.split_first_chunk::<12>().ok_or(Error::Framing)?;
-        let count = self.tip.entry_count(prefix, size)?;
-        if count + self.extra.count > MAX_ENTRIES {
-            return Err(Error::Exceeds(Bound::Entries));
-        }
+        let count = self.tip.entry_count(prefix, size, Most::stored())?;
         Ok(Section {
             data,
             count,
@@ -534,7 +593,7 @@ impl Increment<'_> {
         mut snapshot: Vec<u8>,
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<u8>, Error> {
-        let count = (self.base_section(&snapshot)?.count + self.extra.count) as u32;
+        let count = joined(self.base_section(&snapshot)?.count, self.extra.count)?;
         // Moving all entries together preserves OFS_DELTA distances.
         td_alloc::reserve_vec_exact(
             admission,
@@ -555,7 +614,7 @@ impl Increment<'_> {
     }
 
     pub fn base_limit(&self) -> usize {
-        MAX_PACK - self.extra.data.len()
+        caps().snapshot.saturating_sub(self.extra.data.len())
     }
 
     /// Reuse only verifier output bound to the advertised closure.
@@ -574,12 +633,9 @@ impl Increment<'_> {
         if old.as_bytes().len() != self.tip.format.width() {
             return Err(Error::Tip);
         }
-        let count = self.tip.entry_count(prefix, size)?;
+        let count = self.tip.entry_count(prefix, size, Most::stored())?;
         if size > self.base_limit() {
-            return Err(Error::Exceeds(Bound::Pack));
-        }
-        if count + self.extra.count > MAX_ENTRIES {
-            return Err(Error::Exceeds(Bound::Entries));
+            return Err(Error::Exceeds(Bound::Snapshot));
         }
         let end = size - self.tip.format.width();
         let mut index = match SnapshotIndex::decode(
@@ -604,6 +660,13 @@ impl Increment<'_> {
         )?;
         Ok(Some(index))
     }
+}
+
+// The entry count of a base and what extends it.
+fn joined(base: usize, extra: usize) -> Result<u32, Error> {
+    base.checked_add(extra)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::Exceeds(Bound::Snapshot))
 }
 
 fn entries(
@@ -902,15 +965,15 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
 }
 
 impl Tip<'_> {
-    fn entry_count(self, prefix: &[u8; 12], size: usize) -> Result<usize, Error> {
-        if size > MAX_PACK {
-            return Err(Error::Exceeds(Bound::Pack));
+    fn entry_count(self, prefix: &[u8; 12], size: usize, most: Most) -> Result<usize, Error> {
+        if size > most.bytes {
+            return Err(Error::Exceeds(most.over));
         }
         if !self.accepts_pack(prefix, size as u64) {
             return Err(Error::Framing);
         }
         let count = u32::from_be_bytes(*prefix.last_chunk().ok_or(Error::Framing)?) as usize;
-        if count > MAX_ENTRIES {
+        if count > most.entries {
             return Err(Error::Exceeds(Bound::Entries));
         }
         // Entry header, zlib header, shortest DEFLATE stream and Adler-32.
@@ -927,7 +990,7 @@ impl Tip<'_> {
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<Object>, Error> {
-        let section = self.section(pack, &hash)?;
+        let section = self.section(pack, Most::of(self.allowance), &hash)?;
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
         let budget = Budget::of(self.allowance);
         let (objects, _) = self.verify_section(admission, section, tip, &hash, None, budget)?;
@@ -941,7 +1004,7 @@ impl Tip<'_> {
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<SnapshotIndex, Error> {
-        let section = self.section(pack, &hash)?;
+        let section = self.section(pack, Most::of(self.allowance), &hash)?;
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
         self.build_index(admission, section, tip, &hash)
     }
@@ -975,7 +1038,7 @@ impl Tip<'_> {
         Ok(index)
     }
 
-    // The graph's links carry from the base; the work budget does not.
+    // The count of links carries from the base; the work budget does not.
     fn verify_section(
         self,
         admission: &impl Reservations,
@@ -986,7 +1049,7 @@ impl Tip<'_> {
         budget: Budget,
     ) -> Result<(Vec<Object>, Limits), Error> {
         let prior = base.map_or(0, |(index, _)| index.limits.links);
-        let mut graph = graph::Graph::with_prior_links(prior);
+        let mut graph = graph::Graph::new(prior, budget.links);
         let objects = self.resolve(admission, section, hash, Some(&mut graph), base, budget)?;
         let limits = Limits {
             links: graph.link_count(),
@@ -1003,7 +1066,7 @@ impl Tip<'_> {
     ) -> Result<Increment<'a>, Error> {
         Ok(Increment {
             tip: *self,
-            extra: self.section(incoming, &hash)?,
+            extra: self.section(incoming, Most::sent(), &hash)?,
         })
     }
 
@@ -1047,8 +1110,8 @@ impl Tip<'_> {
         if old.as_bytes().len() != self.format.width() {
             return Err(Error::Tip.into());
         }
-        let extra = self.section(incoming, &hash)?;
-        let (snapshot, cache) = load(MAX_PACK - extra.data.len())?;
+        let extra = self.section(incoming, Most::sent(), &hash)?;
+        let (snapshot, cache) = load(caps().snapshot.saturating_sub(extra.data.len()))?;
         Ok(self.merge_sections(admission, old, snapshot, extra, hash, cache)?)
     }
 
@@ -1061,14 +1124,10 @@ impl Tip<'_> {
         hash: impl Fn(Format, &[u8]) -> Id,
         cache: Option<CachedIndex>,
     ) -> Result<(Vec<u8>, SnapshotIndex), Error> {
-        if snapshot.len() > MAX_PACK - extra.data.len() {
-            return Err(Error::Exceeds(Bound::Pack));
+        if snapshot.len() > caps().snapshot.saturating_sub(extra.data.len()) {
+            return Err(Error::Exceeds(Bound::Snapshot));
         }
-        let base = self.frame(&snapshot)?;
-        let count = base.count + extra.count;
-        if count > MAX_ENTRIES {
-            return Err(Error::Exceeds(Bound::Entries));
-        }
+        let base = self.frame(&snapshot, Most::stored())?;
         let mut index = self.verified_index(admission, old, base, &snapshot, cache, &hash)?;
         snapshot.truncate(12 + base.data.len());
         let update = Increment { tip: self, extra };
@@ -1115,7 +1174,7 @@ impl Tip<'_> {
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<Object>, Error> {
-        let section = self.section(pack, &hash)?;
+        let section = self.section(pack, Most::of(self.allowance), &hash)?;
         let objects = self.resolve(
             admission,
             section,
@@ -1134,16 +1193,17 @@ impl Tip<'_> {
     fn section<'a>(
         self,
         pack: &'a [u8],
+        most: Most,
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Section<'a>, Error> {
-        let section = self.frame(pack)?;
+        let section = self.frame(pack, most)?;
         self.check_trailer(pack, hash)?;
         Ok(section)
     }
 
-    fn frame(self, pack: &[u8]) -> Result<Section<'_>, Error> {
+    fn frame(self, pack: &[u8], most: Most) -> Result<Section<'_>, Error> {
         let prefix = pack.first_chunk::<12>().ok_or(Error::Framing)?;
-        let count = self.entry_count(prefix, pack.len())?;
+        let count = self.entry_count(prefix, pack.len(), most)?;
         Ok(Section {
             data: pack
                 .get(12..pack.len() - self.format.width())
@@ -1368,6 +1428,10 @@ mod tests {
     #[test]
     fn bounds_name_their_caps() {
         assert_eq!(Bound::Pack.to_string(), "pack size (256 MiB)");
+        assert_eq!(
+            Bound::Snapshot.to_string(),
+            "snapshot size (2147483647 bytes)"
+        );
         assert_eq!(Bound::Depth.to_string(), "delta chain depth (64)");
         assert_eq!(Bound::Chain.to_string(), "delta chain size (256 MiB)");
         for bound in [
@@ -1430,7 +1494,7 @@ mod tests {
         let thin = incoming(&reference, &parent);
         let extend = |a: &Alloc, old, pack: &[u8]| {
             TIP.extend_snapshot(a, old, pack, digest, |limit| {
-                assert_eq!(limit, MAX_PACK - (pack.len() - 32));
+                assert_eq!(limit, MAX_SNAPSHOT - (pack.len() - 32));
                 Ok::<_, Error>((snapshot.clone(), None))
             })
             .map(|(pack, _)| pack)
@@ -1618,7 +1682,7 @@ mod tests {
                 old,
                 prefix,
                 update.base_limit() + 1,
-                Error::Exceeds(Bound::Pack),
+                Error::Exceeds(Bound::Snapshot),
             ),
         ] {
             assert_eq!(check(id, header, size, &cached_base).err(), Some(error));
@@ -1628,10 +1692,11 @@ mod tests {
             .last_chunk_mut::<4>()
             .unwrap()
             .copy_from_slice(&(MAX_ENTRIES as u32).to_be_bytes());
-        assert_eq!(
-            check(old, &too_many, update.base_limit(), &cached_base).err(),
-            Some(Error::Exceeds(Bound::Entries))
-        );
+        // More than one push may add is a miss, as for any other pack.
+        assert!(matches!(
+            check(old, &too_many, update.base_limit(), &cached_base),
+            Ok(None)
+        ));
         assert!(check(Id::Sha1([3; 20]), prefix, base.len(), &cached_base)
             .unwrap()
             .is_none());
@@ -1933,11 +1998,12 @@ mod tests {
         let initial = index.limits;
         for i in 0..4 {
             index.limits = initial;
-            // Work caps are the advance's own; only links carry.
+            // The caps are the advance's own; only the count of links
+            // carries, in 32 bits.
             let (_lower, bound) = match i {
                 0 => (Lower::caps(|c| c.reconstructed = 0), Bound::Reconstructed),
                 1 => {
-                    index.limits.links = graph::MAX_LINKS;
+                    index.limits.links = u32::MAX as usize;
                     (Lower::caps(|_| {}), Bound::Links)
                 }
                 2 => (Lower::caps(|c| c.blocks = 0), Bound::Blocks),
@@ -2283,6 +2349,25 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_is_read_from_a_pack_longer_than_the_inflater_takes() {
+        // The zeros after the entry are never touched, so take no memory.
+        let mut long = vec![0; td_inflate::MAX_GZIP_INPUT_BYTES as usize + 64];
+        let entry = stream(b"a");
+        long.get_mut(..entry.len()).unwrap().copy_from_slice(&entry);
+        let mut rest = long.as_slice();
+        let admission = Alloc::UNLIMITED;
+        let mut most = Inflation {
+            bytes: 1,
+            blocks: 1,
+        };
+        assert_eq!(
+            inflate(&admission, &mut rest, 1, &mut most),
+            Ok(b"a".to_vec())
+        );
+        assert_eq!(rest.len(), long.len() - entry.len());
+    }
+
+    #[test]
     fn corrupt_entries_even_with_matching_pack_trailer() {
         let admission = Alloc::UNLIMITED;
         let error = |data: &[u8]| TIP.verify_pack(&admission, data, hash).unwrap_err();
@@ -2343,7 +2428,7 @@ mod tests {
         };
         let scan = |copies| {
             let data = fanout(copies);
-            let section = TIP.frame(&data).unwrap();
+            let section = TIP.frame(&data, Most::sent()).unwrap();
             least(&|a| {
                 let mut inflation = Budget::bounded().inflation;
                 entries(a, TIP.format, section, 12, &mut inflation, false).is_ok()
@@ -2369,7 +2454,7 @@ mod tests {
         // allocation per delta result. Inflating an entry again on its
         // visit costs what the scan paid for it: the output and the
         // inflater's state.
-        let section = TIP.frame(&data).unwrap();
+        let section = TIP.frame(&data, Most::sent()).unwrap();
         let input_cost = (0..32)
             .find(|&n| {
                 entries(

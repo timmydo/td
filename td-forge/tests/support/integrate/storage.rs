@@ -438,3 +438,149 @@ fn a_client_holding_any_commit_of_main_fetches_only_what_it_lacks() {
         assert_eq!(fetch_into(&f, &a, true), lacks);
     }
 }
+
+/// A push whose base lost its index holds all of the base in memory, so
+/// several at once take turns with it and with a read's rebuild.
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_without_an_index_takes_its_turn_to_rebuild() {
+    let (f, _) = start("sha1", "branch");
+    rebuild_rounds(&f, 1);
+    let main = fetch_main(&f);
+    f.run(&["fork-ref", "repo", MAIN, &main, TOPIC]);
+    f.git(&["checkout", "-q", "-B", "next", &main]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "next"]);
+    review::drop_indexes(&f);
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {TOPIC}"#);
+    let r = std::process::Command::new("git")
+        .current_dir(f.scratch.path())
+        .args(["push", &receive, "./repo", &format!("HEAD:{TOPIC}")])
+        .env("TD_FORGE_TEST", SERVER)
+        .env("TD_FORGE_RUN", f.db.run())
+        .env("TD_FORGE_TIMINGS", "1")
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{r:?}");
+    let said = String::from_utf8(r.stderr).unwrap();
+    let at = |stage: &str| said.find(&format!("stage {stage} "));
+    let (turn, read) = (at("await-rebuild"), at("authenticate-base"));
+    assert!(turn.is_some() && turn < read, "{said}");
+}
+
+/// A lost index is rebuilt from all of main in memory, which the pack being
+/// written must not be held beside.
+#[test]
+#[ignore = "requires host Git"]
+fn a_repack_reads_its_seed_once_the_index_is_there() {
+    let (f, _) = start("sha1", "branch");
+    rebuild_rounds(&f, 1);
+    review::drop_indexes(&f);
+    let r = f
+        .command(&["repack-main", "repo"])
+        .env("TD_FORGE_TIMINGS", "1")
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{r:?}");
+    let said = String::from_utf8(r.stderr).unwrap();
+    let at = |stage: &str| said.find(&format!("stage {stage} ")).unwrap();
+    assert!(at("verify-snapshot") < at("read-seed"), "{said}");
+    assert!(at("encode-index") < at("read-seed"), "{said}");
+}
+
+// Only a debug build takes the allowed memory from the environment.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires host Git"]
+fn a_full_forge_refuses_growth_with_its_sizes_and_keeps_reading() {
+    const MEMORY: &str = "TD_FORGE_TEST_MEMORY";
+    let (f, _) = start("sha1", "branch");
+    rebuild_rounds(&f, 1);
+    let size = |memory: &str| {
+        let out = f
+            .command(&["main-size", "repo"])
+            .env(MEMORY, memory)
+            .output();
+        let out = String::from_utf8(out.unwrap().stdout).unwrap();
+        let mut found = std::collections::BTreeMap::new();
+        for line in out.lines() {
+            let (name, n) = line.split_once(' ').unwrap();
+            found.insert(name.to_owned(), n.parse::<u64>().unwrap());
+        }
+        assert_eq!(found.len(), 6);
+        move |name: &str| *found.get(name).unwrap()
+    };
+    let tip = |branch: &str| {
+        let refs = f.run(&["show-ref", "repo"]);
+        let mut tips = refs.lines().filter_map(|l| l.split_once(' '));
+        tips.find(|(_, name)| *name == branch).unwrap().0.to_owned()
+    };
+    let now = size("100000000000");
+    let needed = now("memory_needed_bytes");
+    assert!(needed > now("pack_bytes") && now("links") > 0 && now("objects") > 0);
+    assert_eq!(now("full_percent"), 1);
+    let needed = needed.to_string();
+    assert_eq!(size(&needed)("full_percent"), 100);
+
+    // An edit that is rebuilt on another landing, so main itself grows.
+    let main = fetch_main(&f);
+    for branch in [TOPIC, OTHER] {
+        f.run(&["fork-ref", "repo", MAIN, &main, branch]);
+        f.git(&["checkout", "-q", "-B", "next", &main]);
+        let name = branch.rsplit('/').next().unwrap();
+        fs::write(f.scratch.join(name), "more\n").unwrap();
+        f.git(&["add", name]);
+        f.git(&["commit", "-q", "-m", name]);
+        let (url, dest) = ("./repo", format!("HEAD:{branch}"));
+        let receive = |memory: &str| {
+            format!(r#"--receive-pack={MEMORY}={memory} "$TD_FORGE_TEST" receive-pack {branch}"#)
+        };
+        // Its branch cannot grow while the forge is full.
+        let args = ["push", &receive(&needed), url, &dest];
+        let r = std::process::Command::new("git")
+            .current_dir(f.scratch.path())
+            .args(args)
+            .env("TD_FORGE_TEST", SERVER)
+            .env("TD_FORGE_RUN", f.db.run())
+            .output()
+            .unwrap();
+        let said = String::from_utf8(r.stderr).unwrap();
+        assert!(!r.status.success());
+        for part in ["(repository full)", "of memory to verify", "repack-main"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(tip(branch), main);
+        push_to(&f, branch);
+    }
+    // A landing is refused too, whether main takes the pushed packs as they
+    // are, on a machine made smaller since, or is given new ones.
+    let refused = |plan: &Plan| {
+        let before = main_tip(&f);
+        let needed = size("100000000000")("memory_needed_bytes").to_string();
+        let r = f
+            .command(&plan.land())
+            .env(MEMORY, &needed)
+            .output()
+            .unwrap();
+        assert!(!r.status.success());
+        let said = String::from_utf8(r.stderr).unwrap();
+        assert!(said.contains("the repository is full"), "{said}");
+        assert_eq!(main_tip(&f), before);
+        before
+    };
+    let plan = approve_branch(&f, OTHER, &tip(OTHER));
+    refused(&plan);
+    f.run(&plan.land());
+    let plan = approve_branch(&f, TOPIC, &tip(TOPIC));
+    let before = refused(&plan);
+    // Reading and repacking what is stored need no room for more.
+    for args in [
+        &["fsck", "repo", MAIN, &before][..],
+        &["cat-path", "repo", MAIN, &before, "large"],
+        &["repack-main", "repo"],
+    ] {
+        let r = f.command(args).env(MEMORY, "1").output().unwrap();
+        assert!(r.status.success(), "{args:?} {r:?}");
+    }
+    f.run(&plan.land());
+    assert_ne!(main_tip(&f), before);
+}

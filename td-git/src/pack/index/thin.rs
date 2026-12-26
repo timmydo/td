@@ -195,7 +195,7 @@ impl Tip<'_> {
             self.check_trailer(incoming, hash)?;
             Vec::new()
         } else {
-            let section = self.section(incoming, hash)?.private();
+            let section = self.section(incoming, Most::sent(), hash)?.private();
             entries(
                 admission,
                 self.format,

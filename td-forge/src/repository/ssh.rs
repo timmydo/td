@@ -378,11 +378,14 @@ fn task_request(original: &str, project: &str) -> Result<Option<TaskRead>, Failu
 
 /// The command a key's session asks for, which then has 600 seconds: one
 /// process handles one exchange, and no database snapshot survives
-/// discovery.
+/// discovery. A rebuild of an index it started runs to its end first.
 fn asked() -> Result<String, Failure> {
     let original = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Failure::Usage)?;
     std::thread::Builder::new().spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(600));
+        while objects::rebuilding() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         std::process::exit(1)
     })?;
     Ok(original)

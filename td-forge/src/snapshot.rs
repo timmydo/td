@@ -141,7 +141,7 @@ fn snapshot<'a>(dir: &File, buf: &'a mut [u8; 512]) -> Result<Snapshot<'a>, Fail
     let tip = Tip::from_bundle(header).ok_or_else(invalid)?;
     let width = tip.format().width();
     let (pack, size) = open(dir, PACK)?;
-    if size > pack::MAX_PACK as u64 || size <= (12 + width) as u64 {
+    if size > pack::MAX_SNAPSHOT as u64 || size <= (12 + width) as u64 {
         return Err(invalid().into());
     }
     let mut trailer = [0; 32];

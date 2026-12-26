@@ -28,7 +28,7 @@ consume only its status output.
 Without `--apply` the command prints a plan and opens no connection.
 With it, each command uses a separate noninteractive SSH process with
 strict host key checking, no forwarding, bounded output and a 25-second
-deadline after spawn. Allow at least 175 seconds for a full sample.
+deadline after spawn. Allow at least 200 seconds for a full sample.
 There is no automatic retry or remediation. The probes are independent.
 A single line of JSON has `type` equal to `monitor` and contains the
 two aliases, thresholds and observations.
@@ -71,6 +71,17 @@ two aliases, thresholds and observations.
   reach the cap its headroom counts on. `size_max_bytes` and
   `space_refusals` are reported beside them. The refusals count since
   the database started and do not alert.
+- `main` reads the operator's `main-size`
+  ([main's room](../td-forge/OPERATOR.md#watch-mains-room)).
+  `full_percent` is the larger of two shares: of the memory the forge
+  allows a complete verification of main, `memory_allowed_bytes`, what
+  one takes now, `memory_needed_bytes`; and of the 2 GiB of packs that
+  main may hold on any machine, `pack_bytes`. It alerts at
+  `max_full_percent`, 75. At 100
+  every push and landing is refused, so act on the alert: `repack-main`,
+  then a machine with more memory if the memory is what runs out. For
+  the 2 GiB only a new version of the forge helps. A forge without the
+  command reads null; update the forge before the monitor.
 
 On a failed or malformed probe, the corresponding field is null or
 a service state is unknown. No raw remote diagnostics are included.

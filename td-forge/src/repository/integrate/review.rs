@@ -438,6 +438,12 @@ fn dispatch(
             "The checks passed before this was merged with main's changes. Use Land when ready, or rebase the branch.",
             requested,
         ),
+        Err(e) if e.is_full() => history::problem(
+            out,
+            "507 Insufficient Storage",
+            "The repository is full, and nothing is lost. The operator can make room with repack-main or more memory.",
+            requested,
+        ),
         Err(Failure::ChecksPass) => history::problem(
             out,
             "409 Conflict",

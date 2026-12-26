@@ -78,7 +78,7 @@ impl Tip<'_> {
         hash: H,
     ) -> Result<Option<Reader<'a, A, H>>, Error> {
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
-        let count = self.entry_count(prefix, size)?;
+        let count = self.entry_count(prefix, size, Most::stored())?;
         let Ok(view) = snapshot::View::open(
             tip,
             count,
@@ -103,7 +103,7 @@ impl Tip<'_> {
         hash: H,
     ) -> Result<Reader<'a, A, H>, Error> {
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
-        let section = self.frame(pack)?;
+        let section = self.frame(pack, Most::of(self.allowance))?;
         let verified = self.verified_index(admission, tip, section, pack, cache, &hash)?;
         let mut records = with_capacity_in(admission, section.count)?;
         for r in verified.records {
@@ -172,6 +172,14 @@ impl Tip<'_> {
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
+    /// The objects and links of the snapshot, if its verifier counted them.
+    pub fn graph(&self) -> Option<(usize, usize)> {
+        match &self.source {
+            Source::Pinned(_, view) => Some(view.graph()),
+            _ => None,
+        }
+    }
+
     fn lookup(&mut self, id: Id, expected: Kind) -> Result<Vec<u8>, Error> {
         let (kind, body) = self.object(id)?;
         if kind != expected {
@@ -398,7 +406,8 @@ fn length(format: Format, count: usize) -> usize {
 
 impl Tip<'_> {
     pub fn index_length(self, prefix: &[u8; 12], pack_len: usize) -> Result<usize, Error> {
-        Ok(length(self.format, self.entry_count(prefix, pack_len)?))
+        let count = self.entry_count(prefix, pack_len, Most::stored())?;
+        Ok(length(self.format, count))
     }
 
     /// Verify the complete branch snapshot before emitting its v2 index.
@@ -497,7 +506,8 @@ enum Rows {
     V2(Vec<u8>),
 }
 
-// Both fields fit in 32 bits under MAX_PACK and MAX_ENTRIES. Sorting
+// Both fields fit in 32 bits under MAX_SNAPSHOT, and the first in the 31
+// of the small table of Git's index. Sorting
 // the high word first orders extents without touching the ID table.
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 struct Position(u64);
@@ -516,15 +526,14 @@ fn positions(
     entries: impl ExactSizeIterator<Item = usize>,
 ) -> Result<Vec<Position>, Error> {
     const {
-        assert!(MAX_PACK <= u32::MAX as usize);
-        assert!(MAX_ENTRIES <= u32::MAX as usize);
+        assert!(MAX_SNAPSHOT <= i32::MAX as usize);
     }
-    if entries.len() > MAX_ENTRIES {
+    if entries.len() > MAX_SNAPSHOT {
         return Err(Error::Index);
     }
     let mut offsets = with_capacity_in(admission, entries.len())?;
     for (i, offset) in entries.enumerate() {
-        if offset >= MAX_PACK {
+        if offset >= MAX_SNAPSHOT {
             return Err(Error::Index);
         }
         push_in(
@@ -580,7 +589,7 @@ impl Index {
         let mut index = encoded.as_slice();
         let format = tip.format;
         let width = format.width();
-        let count = tip.entry_count(prefix, pack_len)?;
+        let count = tip.entry_count(prefix, pack_len, Most::stored())?;
         if trailer.len() != width {
             return Err(Error::Framing);
         }
@@ -906,7 +915,7 @@ mod tests {
         );
         *table.first_mut().unwrap() = 2;
         assert!(matches!(
-            positions(&Alloc::new(0), 0..MAX_ENTRIES + 1),
+            positions(&Alloc::new(0), 0..MAX_SNAPSHOT + 1),
             Err(Error::Index)
         ));
         assert!(matches!(

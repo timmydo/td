@@ -27,7 +27,7 @@ fn free(dir: &Path) -> io::Result<u64> {
         .stdout
         .take()
         .ok_or_else(invalid)
-        .and_then(|out| Ok(kvm::read_text(out, &mut buf)?.len()));
+        .and_then(|out| Ok(crate::memory::read_text(out, &mut buf)?.len()));
     if !child.wait()?.success() {
         return Err(io::Error::other("cannot tell the free disk space"));
     }

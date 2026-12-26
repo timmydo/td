@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use td_git::pack::{self, Workers};
 
 /// The repository file a refused push is described in.
@@ -15,7 +15,10 @@ const REFUSALS: &str = "push-refusals.log";
 // Past this size the log starts over, keeping one previous file.
 const MAX_LOG: u64 = 1 << 20;
 
+use room::Room;
+
 mod checkpoint;
+pub(crate) mod room;
 mod segments;
 
 fn verify_root(
@@ -101,6 +104,30 @@ fn slot<'a>(base: &'a Head, name: &'a str, snapshot: &Snapshot) -> Slot<'a> {
 // snapshots whose last such rebuild failed.
 static DEFERRED: AtomicBool = AtomicBool::new(false);
 static FAILED: std::sync::Mutex<[Option<[u8; 32]>; 8]> = std::sync::Mutex::new([None; 8]);
+
+// How many index rebuilds this process runs.
+static REBUILDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether this process is rebuilding an index. Ending it then would
+/// lose the work, and every later reader would start it again.
+pub(crate) fn rebuilding() -> bool {
+    REBUILDING.load(Ordering::Relaxed) > 0
+}
+
+struct Rebuilding;
+
+impl Rebuilding {
+    fn start() -> Self {
+        REBUILDING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Rebuilding {
+    fn drop(&mut self) {
+        REBUILDING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Make every later read that misses the index cache start its rebuild
 /// on another thread and fail with `Indexing` until it is published.
@@ -300,7 +327,7 @@ impl Snapshot {
             let size = usize::try_from(file.limit())
                 .ok()
                 .and_then(|n| n.checked_add(self.prefix.len() + self.width))
-                .filter(|&n| n <= pack::MAX_PACK)
+                .filter(|&n| n <= pack::MAX_SNAPSHOT)
                 .ok_or_else(invalid)?;
             Objects::verify(file.get_mut(), digest, size, None, &mut io::sink())?;
         }
@@ -393,7 +420,7 @@ impl Snapshot {
         for file in files.iter_mut() {
             len = len
                 .checked_add(file.limit() as usize)
-                .filter(|&n| n <= pack::MAX_PACK - width)
+                .filter(|&n| n <= pack::MAX_SNAPSHOT - width)
                 .ok_or_else(invalid)?;
             let mut prefix = [0; 12];
             file.get_mut().rewind()?;
@@ -502,7 +529,8 @@ impl Objects {
     ) -> Result<pack::CachedIndex, Failure> {
         let digest = snapshot.binding;
         let (mut file, meta) = self.open_cache(slot(base, name, snapshot))?;
-        if meta.len() > pack::SnapshotIndex::MAX_SIZE as u64 {
+        let count = u32::from_be_bytes(*snapshot.prefix.last_chunk().ok_or_else(invalid)?);
+        if meta.len() > pack::SnapshotIndex::most(count as usize) as u64 {
             return Err(invalid().into());
         }
         let mut bytes =
@@ -614,8 +642,8 @@ impl Objects {
         );
         let (file, meta) = td_fs::open_real_file(path, "pack")?;
         let size = meta.len();
-        if size > pack::MAX_PACK as u64 {
-            return Err(pack::Error::Exceeds(pack::Bound::Pack).into());
+        if size > pack::MAX_SNAPSHOT as u64 {
+            return Err(pack::Error::Exceeds(pack::Bound::Snapshot).into());
         }
         Ok((file, size))
     }
@@ -671,7 +699,7 @@ impl Objects {
         let width = head.id.as_bytes().len();
         let mut size = 12 + width;
         if size > limit {
-            return Err(pack::Error::Exceeds(pack::Bound::Pack).into());
+            return Err(pack::Error::Exceeds(pack::Bound::Snapshot).into());
         }
         let (first, length) = self.open_pack(&head.digest)?;
         let root = self.root_layout(&head.digest, &first, length)?;
@@ -695,7 +723,7 @@ impl Objects {
             size = size
                 .checked_add(n)
                 .filter(|&size| size <= limit)
-                .ok_or(pack::Error::Exceeds(pack::Bound::Pack))?;
+                .ok_or(pack::Error::Exceeds(pack::Bound::Snapshot))?;
             file.read_exact_at(&mut prefix, 0)?;
             let mut buf = [0; 32];
             let trailer = buf.get_mut(..width).ok_or_else(invalid)?;
@@ -834,7 +862,7 @@ impl Objects {
     ) -> Result<(Id, Pack), Failure> {
         let count = crate::workers::Threads.parallelism(bytes.len());
         if count > 1
-            && bytes.len() <= pack::MAX_PACK
+            && bytes.len() <= pack::MAX_SNAPSHOT
             && bytes
                 .first_chunk()
                 .is_some_and(|prefix| tip.accepts_pack(prefix, bytes.len() as u64))
@@ -917,7 +945,9 @@ impl Objects {
         tip: td_git::Tip<'_>,
         inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let (snapshot, size) = timed("pin-inspect", || self.pin(admission, head, pack::MAX_PACK))?;
+        let (snapshot, size) = timed("pin-inspect", || {
+            self.pin(admission, head, pack::MAX_SNAPSHOT)
+        })?;
         let hash: fn(Format, &[u8]) -> Id = hash;
         let prefix = snapshot.prefix;
         let read = |offset, dst: &mut [u8]| snapshot.read_at(offset, dst);
@@ -949,6 +979,20 @@ impl Objects {
         })?
         .ok_or_else(invalid)?;
         inspect(&mut reader)
+    }
+
+    /// What a branch's snapshot takes of this machine.
+    pub(super) fn room(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+    ) -> Result<Room, Failure> {
+        let (_, bytes) = self.pin(admission, head, pack::MAX_SNAPSHOT)?;
+        self.inspect(admission, head, tip, |reader| {
+            let graph = reader.graph().ok_or_else(invalid)?;
+            Ok(Room::of(bytes, graph))
+        })
     }
 
     /// The repository's rebuild lock, once no other rebuild holds it. A
@@ -1081,8 +1125,10 @@ impl Objects {
         head: &Head,
         tip: td_git::Tip<'_>,
     ) -> Result<(pack::CachedIndex, io::Result<()>), Failure> {
-        let (mut snapshot, size) =
-            timed("pin-rebuild", || self.pin(admission, head, pack::MAX_PACK))?;
+        let _running = Rebuilding::start();
+        let (mut snapshot, size) = timed("pin-rebuild", || {
+            self.pin(admission, head, pack::MAX_SNAPSHOT)
+        })?;
         let slot = slot(head, tip.reference(), &snapshot);
         let before = self.slot_state(slot);
         let bytes = timed("verify-and-assemble", || {
@@ -1158,6 +1204,7 @@ impl Objects {
             tip,
             incoming,
             base.parts.len() == MAX_INCREMENTS,
+            Room::admit,
         )
     }
 
@@ -1172,13 +1219,16 @@ impl Objects {
         tip: td_git::Tip<'_>,
         incoming: &[u8],
     ) -> Result<(Id, Pack), Failure> {
-        let installed = self.stack_on(admission, base, base_ref, tip, incoming, false)?;
+        // Main grows only when this lands, and is judged then.
+        let any = |_| Ok(());
+        let installed = self.stack_on(admission, base, base_ref, tip, incoming, false, any)?;
         if let Some(index) = installed.index {
             let _ = self.save_index(Slot::Unlanded(tip.reference()), &index);
         }
         Ok(installed.branch)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stack_on(
         &self,
         admission: &(impl Reservations + Sync),
@@ -1187,6 +1237,7 @@ impl Objects {
         tip: td_git::Tip<'_>,
         incoming: &[u8],
         checkpoint: bool,
+        admit: impl FnOnce(Room) -> Result<(), Failure>,
     ) -> Result<Installed, Failure> {
         // A rebuild verifies the stored base again; the incoming pack is
         // an advance, charged its own bounded budget regardless.
@@ -1195,31 +1246,42 @@ impl Objects {
         let (mut snapshot, size) = timed("pin-base", || {
             self.pin(admission, base, update.base_limit())
         })?;
-        let cache = self.cache(admission, base, base_ref, &snapshot)?;
-        let fast = match cache {
-            Some(cache) => timed("extend-indexed", || {
-                update.extend_index(
-                    admission,
-                    base.id,
-                    (&snapshot.prefix, size as usize),
-                    &cache,
-                    &|at, dst| snapshot.read_at(at, dst),
-                    hash,
-                )
-            })?,
-            None => None,
-        };
-        let index = match fast {
-            Some(index) => index,
-            None => {
-                let body = timed("authenticate-base", || {
-                    Self::authenticated_body(admission, base, &mut snapshot, size)
-                })?;
-                timed("rebuild-index", || {
-                    update.rebuild_index(admission, base.id, &body, hash)
-                })?
+        let mut lock = None;
+        let index = loop {
+            let fast = match self.cache(admission, base, base_ref, &snapshot)? {
+                Some(cache) => timed("extend-indexed", || {
+                    update.extend_index(
+                        admission,
+                        base.id,
+                        (&snapshot.prefix, size as usize),
+                        &cache,
+                        &|at, dst| snapshot.read_at(at, dst),
+                        hash,
+                    )
+                })?,
+                None => None,
+            };
+            if let Some(index) = fast {
+                break index;
             }
+            // This holds all of the base, so it waits its turn as a read's
+            // rebuild does, which may have published the index meanwhile.
+            if lock.is_none() {
+                lock = Some(self.rebuild_lock()?);
+                continue;
+            }
+            let body = timed("authenticate-base", || {
+                Self::authenticated_body(admission, base, &mut snapshot, size)
+            })?;
+            break timed("rebuild-index", || {
+                update.rebuild_index(admission, base.id, &body, hash)
+            })?;
         };
+        drop(lock);
+        admit(Room::of(
+            size.saturating_add(incoming.len() as u64),
+            index.graph(),
+        ))?;
         if checkpoint {
             let (branch, binding) = timed("store-checkpoint", || {
                 self.checkpoint(admission, base, &mut snapshot, tip, incoming)
@@ -1325,7 +1387,7 @@ impl Objects {
         tip: td_git::Tip<'_>,
         start: usize,
     ) -> Result<Option<Vec<u8>>, Failure> {
-        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_SNAPSHOT)?;
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
@@ -1340,7 +1402,7 @@ impl Objects {
         head: &Head,
         tip: td_git::Tip<'_>,
     ) -> Result<Option<Vec<u8>>, Failure> {
-        let (snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        let (snapshot, size) = self.pin(admission, head, pack::MAX_SNAPSHOT)?;
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
@@ -1366,39 +1428,49 @@ impl Objects {
         }
         let replaced = self.stored_size(head)?;
         let seed = root.packs().first().ok_or_else(invalid)?;
-        let (mut file, size) = self.open_pack(seed)?;
-        let mut out =
-            td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
-        Self::verify(
-            &mut file,
-            seed,
-            size as usize,
-            None,
-            &mut out.as_mut_slice(),
-        )?;
-        drop(file);
-        // The seed's entries lead the assembled snapshot at the same
-        // offsets, so its bytes without the trailer start the new pack.
-        let end = out
-            .len()
-            .checked_sub(head.id.as_bytes().len())
-            .ok_or_else(invalid)?;
-        out.truncate(end);
-        // Versions 2 and 3 share the entry format; td-git writes 2, as
-        // an assembled snapshot's header is.
-        out.get_mut(4..8)
-            .ok_or_else(invalid)?
-            .copy_from_slice(&2u32.to_be_bytes());
-        self.inspect(admission, head, tip, |reader| {
-            timed("repack", || reader.repack(end, &mut out))?;
-            Ok(())
+        // A result as large as what it replaces is not stored, so it may
+        // hold less than that.
+        let most = usize::try_from(replaced.saturating_sub(1)).map_err(|_| invalid())?;
+        // A missing index is rebuilt from the whole snapshot in memory, so
+        // the new pack begins only once that is done.
+        let packed = self.inspect(admission, head, tip, |reader| {
+            let mut out = timed("read-seed", || self.read_seed(admission, seed, most))?;
+            // The seed's entries lead the assembled snapshot at the same
+            // offsets, so its bytes without the trailer start the new pack.
+            let end = out
+                .len()
+                .checked_sub(head.id.as_bytes().len())
+                .ok_or_else(invalid)?;
+            out.truncate(end);
+            // Versions 2 and 3 share the entry format; td-git writes 2, as
+            // an assembled snapshot's header is.
+            out.get_mut(4..8)
+                .ok_or_else(invalid)?
+                .copy_from_slice(&2u32.to_be_bytes());
+            let smaller = timed("repack", || reader.repack(end, &mut out, most))?;
+            Ok(smaller.then_some(out))
         })?;
-        // A repack that would not shrink main is not stored.
-        if out.len() as u64 >= replaced {
-            return Err(Failure::NoGain);
-        }
+        let out = packed.ok_or(Failure::NoGain)?;
         let (_, pack) = self.install_pack(admission, tip.time_bounded(), &out)?;
         Ok(Some((pack, replaced)))
+    }
+
+    /// A pack's verified bytes, with room for `most` reserved at once:
+    /// growing step by step would hold twice the pack.
+    fn read_seed(
+        &self,
+        admission: &impl Reservations,
+        seed: &[u8; 32],
+        most: usize,
+    ) -> Result<Vec<u8>, Failure> {
+        let (mut file, size) = self.open_pack(seed)?;
+        let size = size as usize;
+        let mut out = Vec::new();
+        td_alloc::reserve_vec_exact(admission, &mut out, most.max(size))
+            .map_err(pack::Error::from)?;
+        td_alloc::resize_in(admission, &mut out, size, 0).map_err(pack::Error::from)?;
+        Self::verify(&mut file, seed, size, None, &mut out.as_mut_slice())?;
+        Ok(out)
     }
 
     fn bound_index(
@@ -1423,7 +1495,7 @@ impl Objects {
         tip: td_git::Tip<'a>,
         base: Id,
     ) -> Result<Option<Suffix<'a>>, Failure> {
-        let (snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        let (snapshot, size) = self.pin(admission, head, pack::MAX_SNAPSHOT)?;
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
@@ -1541,8 +1613,9 @@ impl Objects {
         let mut buf = [0; 64];
         let id = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
         let tip = td_git::Tip::from_ref(format, id, name).ok_or_else(invalid)?;
-        let (mut snapshot, size) =
-            timed("pin-upload", || self.pin(admission, head, pack::MAX_PACK))?;
+        let (mut snapshot, size) = timed("pin-upload", || {
+            self.pin(admission, head, pack::MAX_SNAPSHOT)
+        })?;
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
@@ -1574,7 +1647,7 @@ impl Objects {
             // The tip itself is held: an empty pack.
             Some(Main::Held) => {
                 let mut empty = Vec::new();
-                pack::Writer::new(admission, &mut empty, pack::MAX_PACK)?.finish(format, &hash)?;
+                pack::Writer::new(admission, &mut empty, 64)?.finish(format, &hash)?;
                 empty
             }
             Some(Main::Whole) => {
@@ -1614,8 +1687,9 @@ impl Objects {
         let mut buf = [0; 64];
         let id = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
         let tip = td_git::Tip::from_ref(format, id, integrate::MAIN).ok_or_else(invalid)?;
-        let (mut snapshot, size) =
-            timed("pin-upload", || self.pin(admission, head, pack::MAX_PACK))?;
+        let (mut snapshot, size) = timed("pin-upload", || {
+            self.pin(admission, head, pack::MAX_SNAPSHOT)
+        })?;
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
@@ -1670,7 +1744,7 @@ impl Objects {
                 whole
             }
         };
-        let mut writer = pack::Writer::resume(admission, &mut body, 0, pack::MAX_PACK)?;
+        let mut writer = pack::Writer::snapshot(admission, &mut body, pack::MAX_SNAPSHOT)?;
         let mut seen = pack::IdSet::default();
         let branches = refs
             .iter()
@@ -1785,6 +1859,17 @@ mod tests {
     use super::*;
     use td_alloc::Alloc;
     use td_fs::TempDir;
+
+    #[test]
+    fn a_session_sees_its_running_rebuilds() {
+        assert!(!rebuilding());
+        let first = Rebuilding::start();
+        let second = Rebuilding::start();
+        drop(first);
+        assert!(rebuilding());
+        drop(second);
+        assert!(!rebuilding());
+    }
 
     #[test]
     fn only_a_link_collision_allows_reuse() {
@@ -1926,7 +2011,7 @@ mod tests {
         for i in [2, usize::MAX] {
             assert!(make(3).send_since(&a, tip, i, &[], &mut out).is_err());
         }
-        assert!(make(pack::MAX_PACK as u64 - 12)
+        assert!(make(pack::MAX_SNAPSHOT as u64 - 12)
             .send_since(&a, tip, 1, &[], &mut out)
             .is_err());
         assert!(out.is_empty());
@@ -1974,7 +2059,7 @@ mod tests {
         let a = Alloc::UNLIMITED;
         assert!(matches!(
             objects.load_snapshot(&Alloc::new(0), &head, 31),
-            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)))
+            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Snapshot)))
         ));
         assert!(matches!(
             objects.pin(&Alloc::new(0), &head, size),
@@ -1982,7 +2067,7 @@ mod tests {
         ));
         assert!(matches!(
             objects.pin(&a, &head, size - 1),
-            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)))
+            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Snapshot)))
         ));
         let binding = objects.pin(&a, &head, size).ok().unwrap().0.binding;
         let tip = td_git::Tip::from_ref(
@@ -2018,7 +2103,7 @@ mod tests {
         ));
         assert!(matches!(
             objects.load_snapshot(&Alloc::new(1), &head, size - 1),
-            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)))
+            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Snapshot)))
         ));
         let standalone = Head {
             integrated: None,

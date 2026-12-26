@@ -3,6 +3,7 @@ use super::*;
 use crate::object::{tree, Commit, Link, Tag};
 use core::ops::Range;
 
+/// The most links one operation on a sender's objects records or walks.
 pub(super) const MAX_LINKS: usize = 1 << 23;
 
 struct Node {
@@ -56,19 +57,24 @@ impl Fanout {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Graph {
     prior_links: usize,
+    // How many more this operation may record.
+    most: usize,
     nodes: Vec<Node>,
     links: Vec<Link>,
     prefixes: Vec<usize>,
 }
 
 impl Graph {
-    pub(super) fn with_prior_links(prior_links: usize) -> Self {
+    // An index stores the count of the whole graph in 32 bits.
+    pub(super) fn new(prior_links: usize, most: usize) -> Self {
         Self {
             prior_links,
-            ..Self::default()
+            most: most.min((u32::MAX as usize).saturating_sub(prior_links)),
+            nodes: Vec::new(),
+            links: Vec::new(),
+            prefixes: Vec::new(),
         }
     }
 
@@ -82,7 +88,7 @@ impl Graph {
     ) -> Result<(), Error> {
         let start = self.links.len();
         let mut add = |link| {
-            if self.prior_links + self.links.len() >= MAX_LINKS {
+            if self.links.len() >= self.most {
                 return Err(Error::Exceeds(Bound::Links));
             }
             push_in(admission, &mut self.links, link).map_err(Error::from)
@@ -225,7 +231,7 @@ mod tests {
         let tree = make(65535, 2);
         let commit = format!("tree {tree}\nauthor T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n");
         let build = |extra: Id| {
-            let mut graph = Graph::default();
+            let mut graph = Graph::new(0, MAX_LINKS);
             let mut body = Vec::new();
             for n in 0..4094 {
                 let id = make((4093 - n) * 2, 1);
@@ -256,7 +262,7 @@ mod tests {
     }
 
     fn check(a: &Alloc, root: &[u8], extra: &[(Kind, u8, &[u8])]) -> Result<(), Error> {
-        let mut graph = Graph::default();
+        let mut graph = Graph::new(0, MAX_LINKS);
         let commit = format!(
             "tree {}\nauthor T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n",
             "02".repeat(20)
@@ -273,7 +279,7 @@ mod tests {
     fn merge_shares_an_ancestor_but_cannot_be_its_own_ancestor() {
         let a = Alloc::UNLIMITED;
         for cycle in [false, true] {
-            let mut graph = Graph::default();
+            let mut graph = Graph::new(0, MAX_LINKS);
             graph
                 .record(&a, Format::Sha1, id(2), Kind::Tree, b"")
                 .unwrap();

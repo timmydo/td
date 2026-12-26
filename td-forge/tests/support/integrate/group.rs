@@ -210,6 +210,31 @@ fn one_check_lands_every_branch_of_the_group_in_order() {
     }
 }
 
+// Only a debug build takes the allowed memory from the environment.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_that_passed_waits_for_room_and_then_lands() {
+    let line = Line::new("branch", FILES);
+    line.check("pass");
+    let main = main_id(&line.f);
+    for _ in 0..4 {
+        let r = line
+            .f
+            .command(LAND)
+            .env("TD_FORGE_TEST_MEMORY", "1")
+            .output()
+            .unwrap();
+        assert!(r.status.success() && r.stdout.is_empty(), "{r:?}");
+        let said = String::from_utf8(r.stderr).unwrap();
+        assert!(said.contains("the repository is full"), "{said}");
+    }
+    assert_eq!(main_id(&line.f), main);
+    // No branch needs a check of its own.
+    assert!(line.check("pass").is_empty());
+    assert_eq!(line.land(), NAMES);
+}
+
 /// Land a branch by hand without checks.
 fn by_hand(f: &Fixture, p: &Plan) {
     f.run(&["override-checks", "repo", &p.ticket, &p.tip, "why"]);

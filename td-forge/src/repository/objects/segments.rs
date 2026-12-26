@@ -2,9 +2,9 @@
 //! sized groups as in binary addition, preserving physical entry order.
 use super::*;
 
-// Even one object per push exhausts the 500,000 entry limit before
-// 2^13 groups of 65. Each set bit names one thin segment.
-const LEVELS: usize = 13;
+// The bits of the manifest's count of groups. Each set bit names one thin
+// segment. A repack starts the count again.
+const LEVELS: usize = u16::BITS as usize;
 const MAGIC: &[u8; 6] = b"tdcp\0\x01";
 const LIMIT: usize = 8 + (LEVELS + 1) * 32;
 
@@ -36,7 +36,7 @@ impl Root {
         let mut word = [0; 2];
         input.read_exact(&mut word)?;
         let rounds = u16::from_be_bytes(word);
-        if rounds == 0 || rounds >= 1 << LEVELS {
+        if rounds == 0 {
             return Err(invalid());
         }
         let mut root = Self {
@@ -51,10 +51,7 @@ impl Root {
     }
 
     fn advance<'a>(&self, digest: &[u8; 32], buf: &'a mut [u8; LIMIT]) -> io::Result<&'a [u8]> {
-        let rounds = self.rounds + 1;
-        if rounds >= 1 << LEVELS {
-            return Err(invalid());
-        }
+        let rounds = self.rounds.checked_add(1).ok_or_else(invalid)?;
         let mut out = &mut buf[..];
         out.write_all(MAGIC)?;
         out.write_all(&rounds.to_be_bytes())?;
@@ -111,7 +108,7 @@ impl Objects {
         for file in files {
             size = size
                 .checked_add(file.limit() as usize)
-                .filter(|&n| n <= pack::MAX_PACK)
+                .filter(|&n| n <= pack::MAX_SNAPSHOT)
                 .ok_or_else(invalid)?;
             count = count
                 .checked_add(checkpoint::entries(file.get_ref())?)
@@ -157,7 +154,7 @@ mod tests {
     fn manifest_has_one_digest_per_set_bit_and_no_trailing_bytes() {
         let mut root = Root::single([0; 32]);
         let mut buf = [0; LIMIT];
-        for round in 1u16..1 << LEVELS {
+        for round in 1..=u16::MAX {
             let next = Sha256::digest(&round.to_be_bytes());
             let bytes = root.advance(&next, &mut buf).unwrap();
             let layout = Root::decode(bytes).unwrap();
@@ -171,7 +168,7 @@ mod tests {
         assert!(root.advance(&[1; 32], &mut buf).is_err());
         assert!(Root::decode(&buf).is_ok());
         assert!(Root::decode(buf.get(..LIMIT - 1).unwrap()).is_err());
-        for bad in [0u16, 1, 1 << LEVELS] {
+        for bad in [0u16, 1] {
             buf.get_mut(6..8)
                 .unwrap()
                 .copy_from_slice(&bad.to_be_bytes());
@@ -223,7 +220,7 @@ mod tests {
         for round in 1u8..=4 {
             head.parts = vec![save(round); MAX_INCREMENTS];
             head.bases = vec![head.id; MAX_INCREMENTS];
-            let (mut pinned, _) = objects.pin(&a, &head, pack::MAX_PACK).ok().unwrap();
+            let (mut pinned, _) = objects.pin(&a, &head, pack::MAX_SNAPSHOT).ok().unwrap();
             let incoming = pack(&[round + 10]);
             if round == 4 {
                 let digest = pinned.root.packs().last().unwrap();
@@ -245,7 +242,7 @@ mod tests {
             head.digest = manifest.digest;
             head.parts.clear();
             head.bases.clear();
-            let (mut pinned, _) = objects.pin(&a, &head, pack::MAX_PACK).ok().unwrap();
+            let (mut pinned, _) = objects.pin(&a, &head, pack::MAX_SNAPSHOT).ok().unwrap();
             assert_eq!(pinned.binding, binding);
             assert_eq!(pinned.root.packs().first(), Some(&seed));
             let (newest, size) = manifest.segment.unwrap();
@@ -263,7 +260,7 @@ mod tests {
                 .unwrap();
             assert_eq!(suffix, pack(&entries));
             let full = objects
-                .load_snapshot(&a, &head, pack::MAX_PACK)
+                .load_snapshot(&a, &head, pack::MAX_SNAPSHOT)
                 .ok()
                 .unwrap();
             assert_eq!(full, pack(&expected));
@@ -273,7 +270,7 @@ mod tests {
         *raw.last_mut().unwrap() ^= 1;
         fs::write(path, raw).unwrap();
         assert!(matches!(
-            objects.pin(&a, &head, pack::MAX_PACK),
+            objects.pin(&a, &head, pack::MAX_SNAPSHOT),
             Err(Failure::Pack(pack::Error::Checksum))
         ));
     }

@@ -71,6 +71,70 @@ fn bodies(pack: &[u8], tip: Id) -> u64 {
     rows.iter().map(|row| row.size as u64).sum()
 }
 
+#[test]
+fn a_repack_holds_no_more_than_its_limit() {
+    let a = Alloc::UNLIMITED;
+    let mut history = History::seed(&a);
+    let end = history.pack.len() - 20;
+    for n in 1..=10 {
+        let (tip, incoming) = history.push(&a, n, 1, true);
+        history.advance(&a, tip, &incoming).unwrap();
+    }
+    let hex = history.tip.to_string();
+    let tip = Tip::from_ref(Format::Sha1, &hex, MAIN).unwrap();
+    let cache = history.cache(&a);
+    let read = |at: usize, dst: &mut [u8]| {
+        dst.copy_from_slice(history.pack.get(at..at + dst.len()).ok_or(Error::Read)?);
+        Ok(())
+    };
+    let prefix = history.pack.first_chunk().unwrap();
+    let repack = |limit: usize| {
+        let mut out = Vec::with_capacity(limit);
+        out.extend_from_slice(history.pack.get(..end).unwrap());
+        let done = tip
+            .indexed_reader(&a, prefix, history.pack.len(), &cache, &read, hash)
+            .unwrap()
+            .unwrap()
+            .repack(end, &mut out, limit);
+        (done.unwrap(), out)
+    };
+    let (done, whole) = repack(2 * history.pack.len());
+    assert!(done);
+    assert_eq!(repack(whole.len()), (true, whole.clone()));
+    for limit in [end, whole.len() - 1] {
+        let (done, out) = repack(limit);
+        assert!(!done && out.capacity() <= limit, "{limit}");
+    }
+}
+
+#[test]
+fn a_snapshots_writer_is_bound_by_its_bytes_alone() {
+    let a = Alloc::UNLIMITED;
+    let mut pack = b"PACK\0\0\0\x02".to_vec();
+    pack.extend(500_001u32.to_be_bytes());
+    assert_eq!(
+        Writer::resume(&a, &mut pack.clone(), 0, 4096).err(),
+        Some(Error::Exceeds(Bound::Entries))
+    );
+    let mut out = pack.clone();
+    let mut writer = Writer::snapshot(&a, &mut out, 4096).unwrap();
+    writer.object(Kind::Blob, b"one more").unwrap();
+    assert_eq!(writer.count(), 500_002);
+    let mut seed = 1u64;
+    let noise = [0u8; 8192].map(|_| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 56) as u8
+    });
+    assert_eq!(
+        writer.object(Kind::Blob, &noise),
+        Err(Error::Exceeds(Bound::Snapshot))
+    );
+    assert_eq!(
+        Writer::snapshot(&a, &mut pack, 11).err(),
+        Some(Error::Exceeds(Bound::Snapshot))
+    );
+}
+
 // A branch advanced the way the forge advances main: each push a thin
 // pack of one commit whose files are REF deltas of the seed's file,
 // verified against the cached index of the snapshot it extends.
@@ -297,4 +361,80 @@ fn a_small_push_buys_no_more_than_one_advance_of_work() {
     let (tip, one) = history.push(&a, 1, 1, false);
     history.advance(&a, tip, &one).unwrap();
     assert_eq!(history.index.limits.links, 2 + 3);
+}
+
+#[test]
+fn a_snapshot_outgrows_what_one_push_may_add() {
+    let a = Alloc::UNLIMITED;
+    let mut history = History::seed(&a);
+    let (_, one) = history.push(&a, 1, 1, false);
+    // One commit of one file is three objects and three links.
+    let cap = one.len() + 16;
+    let _lower = Lower::caps(|caps| {
+        caps.pack = cap;
+        caps.entries = 3;
+        caps.links = 3;
+    });
+    for n in 1..=9 {
+        let (tip, incoming) = history.push(&a, n, 1, false);
+        assert!(incoming.len() <= cap);
+        history.extend(&a, tip, &incoming, n % 4 != 0).unwrap();
+    }
+    assert!(history.pack.len() > 4 * cap);
+    assert_eq!(history.index.graph(), (3 + 9 * 3, 2 + 9 * 3));
+
+    // Two files at once are past each cap of one push.
+    let (tip, two) = history.push(&a, 10, 2, false);
+    let refused = |history: &mut History, change: fn(&mut Caps)| {
+        let _raised = Lower::caps(change);
+        history.advance(&a, tip, &two).err()
+    };
+    assert_eq!(
+        refused(&mut history, |_| {}),
+        Some(Error::Exceeds(Bound::Pack))
+    );
+    assert_eq!(
+        refused(&mut history, |caps| caps.pack = MAX_PACK),
+        Some(Error::Exceeds(Bound::Entries))
+    );
+    assert_eq!(
+        refused(&mut history, |caps| (caps.pack, caps.entries) =
+            (MAX_PACK, 4)),
+        Some(Error::Exceeds(Bound::Links))
+    );
+    // A sender gets no more for a whole history than for an addition.
+    let hex = history.tip();
+    let tip = Tip::from_ref(Format::Sha1, &hex, MAIN).unwrap();
+    assert_eq!(
+        tip.verify_snapshot(&a, &history.pack, hash).err(),
+        Some(Error::Exceeds(Bound::Pack))
+    );
+    assert!(tip
+        .time_bounded()
+        .verify_snapshot(&a, &history.pack, hash)
+        .is_ok());
+}
+
+#[test]
+fn a_snapshot_grows_to_its_own_limit_and_no_further() {
+    let a = Alloc::UNLIMITED;
+    let mut history = History::seed(&a);
+    let (tip, incoming) = history.push(&a, 1, 1, false);
+    let full = history.pack.len() + incoming.len() - 32;
+    for cached in [true, false] {
+        let _lower = Lower::caps(|caps| caps.snapshot = full - 1);
+        assert_eq!(
+            history.extend(&a, tip, &incoming, cached),
+            Err(Error::Exceeds(Bound::Snapshot))
+        );
+    }
+    let _lower = Lower::caps(|caps| caps.snapshot = full);
+    history.advance(&a, tip, &incoming).unwrap();
+    assert_eq!(history.pack.len(), full);
+    // Reading what is stored needs no room for more.
+    let hex = history.tip();
+    let tip = Tip::from_ref(Format::Sha1, &hex, MAIN)
+        .unwrap()
+        .time_bounded();
+    assert!(tip.reader(&a, &history.pack, None, hash).is_ok());
 }

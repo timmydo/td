@@ -23,6 +23,7 @@ mod review;
 pub(crate) mod reviewer;
 mod schedule;
 mod set_main;
+mod size;
 mod stack;
 mod standing;
 
@@ -215,6 +216,9 @@ pub(crate) fn run(
     }
     if command == "set-main" {
         return set_main::run(admission, path, args);
+    }
+    if command == "main-size" {
+        return size::run(admission, path, args, out);
     }
     if command == "repack-main" {
         return repack::run(admission, path, args, out);

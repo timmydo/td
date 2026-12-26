@@ -165,6 +165,10 @@ impl Offer<'_> {
         });
         let new = match installed {
             Ok(pack) => pack,
+            Err(e) if e.is_full() => {
+                let _ = report(&mut out, name, "ok", Some("repository full"));
+                return Err(e);
+            }
             Err(e) => {
                 let _ = report(&mut out, name, "pack rejected", Some("unpacker error"));
                 return Err(e);
@@ -306,6 +310,7 @@ enum Refusal {
 impl From<Rejection> for Refusal {
     fn from(e: Rejection) -> Self {
         match e {
+            Rejection::Unpack(e) if e.is_full() => Self::Ng("repository full", e),
             Rejection::Unpack(e) => Self::Unpack(e),
             Rejection::Unrelated => Self::Ng("history meets no tip of main", Failure::StaleTip),
         }
@@ -364,7 +369,8 @@ impl AgentPush<'_> {
                     });
                     let named = orders.iter().find(|order| order.new.is_some());
                     if let (Failure::Pack(error), Some(order)) = (&e, named) {
-                        self.refused(&order.name, None, *error, &Trace::default());
+                        let why = Verdict(Some(*error));
+                        self.refused(&order.name, None, &why, &Trace::default());
                     }
                     return Err(e);
                 }
@@ -518,8 +524,14 @@ impl AgentPush<'_> {
         };
         let mut trace = Trace::default();
         let placed = self.place(admission, target, name, new, bytes, &mut trace);
-        if let Err(Rejection::Unpack(Failure::Pack(e))) = &placed {
-            self.refused(name, Some(bytes.len()), *e, &trace);
+        match &placed {
+            Err(Rejection::Unpack(Failure::Pack(e))) => {
+                self.refused(name, Some(bytes.len()), &Verdict(Some(*e)), &trace);
+            }
+            Err(Rejection::Unpack(Failure::Full(room))) => {
+                self.refused(name, Some(bytes.len()), room, &trace);
+            }
+            _ => {}
         }
         let (base, installed) = placed?;
         let (head, base_ref, seed) = match &base {
@@ -695,7 +707,13 @@ impl AgentPush<'_> {
     // Describe a refused pack to the pusher and in the repository's
     // refusal log, from stack storage: the refusal may be a failed
     // reservation.
-    fn refused(&self, name: &str, pushed: Option<usize>, error: pack::Error, trace: &Trace) {
+    fn refused(
+        &self,
+        name: &str,
+        pushed: Option<usize>,
+        why: &impl std::fmt::Display,
+        trace: &Trace,
+    ) {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -703,8 +721,7 @@ impl AgentPush<'_> {
         let line = format_into(
             &mut buf,
             format_args!(
-                "td-forge: {secs} push to {name} by {actor} refused: {}; first attempt {}; pushed {} bytes, completed {} bytes, base {} bytes\n",
-                Verdict(Some(error)),
+                "td-forge: {secs} push to {name} by {actor} refused: {why}; first attempt {}; pushed {} bytes, completed {} bytes, base {} bytes\n",
                 Verdict(trace.first),
                 Bytes(pushed.map(|n| n as u64)),
                 Bytes(trace.completed.map(|n| n as u64)),

@@ -102,6 +102,8 @@ pub struct Writer<'a, A> {
     bytes: &'a mut Vec<u8>,
     start: usize,
     limit: usize,
+    entries: u32,
+    over: Bound,
     count: u32,
     // The encoder's tables, admitted with the first entry it writes.
     scratch: Vec<u32>,
@@ -125,16 +127,7 @@ impl<'a, A: Reservations> Writer<'a, A> {
     pub fn new(admission: &'a A, bytes: &'a mut Vec<u8>, limit: usize) -> Result<Self, Error> {
         let start = bytes.len();
         extend_from_slice_in(admission, bytes, b"PACK\0\0\0\x02\0\0\0\0")?;
-        Ok(Self {
-            admission,
-            bytes,
-            start,
-            limit: start
-                .checked_add(limit)
-                .ok_or(Error::Exceeds(Bound::Pack))?,
-            count: 0,
-            scratch: Vec::new(),
-        })
+        Self::resume(admission, bytes, start, limit)
     }
 
     /// Continue the trailerless pack at `start` in `bytes`. The caller
@@ -146,6 +139,30 @@ impl<'a, A: Reservations> Writer<'a, A> {
         start: usize,
         limit: usize,
     ) -> Result<Self, Error> {
+        Self::within(
+            admission,
+            bytes,
+            start,
+            limit,
+            MAX_ENTRIES as u32,
+            Bound::Pack,
+        )
+    }
+
+    /// Continue the trailerless pack that `bytes` is, which is to hold a
+    /// whole snapshot: at most `limit` bytes, which bound its entries.
+    pub fn snapshot(admission: &'a A, bytes: &'a mut Vec<u8>, limit: usize) -> Result<Self, Error> {
+        Self::within(admission, bytes, 0, limit, u32::MAX, Bound::Snapshot)
+    }
+
+    fn within(
+        admission: &'a A,
+        bytes: &'a mut Vec<u8>,
+        start: usize,
+        limit: usize,
+        entries: u32,
+        over: Bound,
+    ) -> Result<Self, Error> {
         let header = bytes
             .get(start..)
             .and_then(|b| b.first_chunk::<12>())
@@ -155,20 +172,20 @@ impl<'a, A: Reservations> Writer<'a, A> {
         if magic != b"PACK\0\0\0\x02" {
             return Err(Error::Framing);
         }
-        let limit = start
-            .checked_add(limit)
-            .ok_or(Error::Exceeds(Bound::Pack))?;
-        if count as usize > MAX_ENTRIES {
+        let limit = start.checked_add(limit).ok_or(Error::Exceeds(over))?;
+        if count > entries {
             return Err(Error::Exceeds(Bound::Entries));
         }
         if bytes.len() > limit {
-            return Err(Error::Exceeds(Bound::Pack));
+            return Err(Error::Exceeds(over));
         }
         Ok(Self {
             admission,
             bytes,
             start,
             limit,
+            entries,
+            over,
             count,
             scratch: Vec::new(),
         })
@@ -184,9 +201,9 @@ impl<'a, A: Reservations> Writer<'a, A> {
             .bytes
             .len()
             .checked_add(part.len())
-            .ok_or(Error::Exceeds(Bound::Pack))?;
+            .ok_or(Error::Exceeds(self.over))?;
         if size > limit {
-            return Err(Error::Exceeds(Bound::Pack));
+            return Err(Error::Exceeds(self.over));
         }
         if size > self.bytes.capacity() {
             let capacity = (self.bytes.capacity() * 2).max(size).min(limit);
@@ -202,7 +219,7 @@ impl<'a, A: Reservations> Writer<'a, A> {
         if len > MAX_OBJECT {
             return Err(Error::Exceeds(Bound::Object));
         }
-        if self.count as usize >= MAX_ENTRIES {
+        if self.count >= self.entries {
             return Err(Error::Exceeds(Bound::Entries));
         }
         let mut value = (tag << 4) | (len as u8 & 15);

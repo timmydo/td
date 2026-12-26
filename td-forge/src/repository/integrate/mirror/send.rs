@@ -42,7 +42,7 @@ impl Source {
         }
         let pack = self
             .objects
-            .load_snapshot(admission, &self.head, pack::MAX_PACK)?;
+            .load_snapshot(admission, &self.head, pack::MAX_SNAPSHOT)?;
         tip.time_bounded()
             .verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
         out.write_all(header).map_err(transport_error)?;

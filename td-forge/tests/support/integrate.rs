@@ -896,14 +896,18 @@ fn inherit_full_snapshot_but_keep_independent_series() {
                 .collect();
             f.scratch.join("repo").join(format!("verified-ref-{hex}"))
         };
-        let main_index = fs::read(slot(MAIN)).ok();
+        // The landing rebuilds the branch's own to measure what main gets.
+        let own = fs::read(slot(TOPIC)).unwrap();
         if format == "sha256" {
-            fs::write(slot(TOPIC), bytes).unwrap();
+            assert_ne!(own, bytes);
+            fs::write(slot(TOPIC), &bytes).unwrap();
         }
         f.run(&q.land());
-        if format == "sha256" {
-            assert_eq!(fs::read(slot(MAIN)).ok(), main_index);
-        }
+        assert_eq!(fs::read(slot(MAIN)).unwrap(), own);
+        // It is what a complete verification of main gives.
+        fs::remove_file(slot(MAIN)).unwrap();
+        f.run(&["main-size", "repo"]);
+        assert_eq!(fs::read(slot(MAIN)).unwrap(), own);
         assert_eq!(files(), before);
         f.run(&["fsck", "repo", MAIN, &next]);
         let inherited = q.export(&f);
