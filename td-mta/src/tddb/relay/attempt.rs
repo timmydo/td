@@ -22,7 +22,7 @@ use crate::{
     tddb::{
         change::{Calls, Id},
         service::{capacity, id, sequence_within, uint, DESTINATION},
-        view::{digest, read_body, successor},
+        view::{digest, read_body, successor, time},
         RoleSocket,
     },
     tls_io::TlsWireStorage,
@@ -38,6 +38,9 @@ use td_mta_schema::{
 };
 
 const PAUSE: Duration = Duration::from_millis(500);
+/// How long a process that is to end still waits for the answer to a message
+/// it sent. Its service is killed a little later (stop-timeout).
+const ENDING: Duration = Duration::from_secs(60);
 /// The states of a recipient nobody tried yet, and of one to be tried again.
 const FRESH: &[Value<'static>] = &[Value::Uint(1)];
 const AGAIN: &[Value<'static>] = &[Value::Uint(3), Value::Uint(7)];
@@ -162,9 +165,8 @@ impl Worker<'_, '_> {
                 },
                 halt => Err(halt.into()),
             };
-            if again.is_err_and(|error| !matches!(error, Error::Busy | Error::Deadline))
-                || Instant::now() >= end
-            {
+            let passes = |error| matches!(error, Error::Busy | Error::Deadline | Error::Capacity);
+            if again.is_err_and(|error| !passes(error)) || Instant::now() >= end {
                 return Err(halt.into());
             }
             std::thread::sleep(PAUSE);
@@ -228,10 +230,16 @@ impl Worker<'_, '_> {
         }
         self.reach(&taken.attempt, replies, Reached::Body)?;
         wire.send(&bytes, encoding, &mut || self.hold())?;
+        self.hold()?;
         self.reach(&taken.attempt, replies, Reached::Possible)?;
         // From here on the answer counts, whoever has the route by then.
+        let stop = self.relay.stop;
+        let mut told = None;
         let answer = wire.finish(&mut || {
-            let _ = self.hold();
+            let _ = self.keep();
+            if stop() && told.get_or_insert_with(Instant::now).elapsed() >= ENDING {
+                return Err(Error::Deadline);
+            }
             Ok(())
         });
         let broken = match answer {
@@ -437,26 +445,25 @@ pub(super) fn first_due(
 ) -> Result<Option<Due>, snapshot::Error> {
     let states = if again { AGAIN } else { FRESH };
     let mut first: Option<Due> = None;
-    let mut after = Some([0; 16]);
-    while let Some(from) = after.take() {
+    // None of them expires before `at`.
+    let mut after = Some((at, [0; 16]));
+    while let Some((lower, from)) = after.take() {
         let args = [
             Arg::Value(Value::Bytes(relay.account.as_bytes())),
             Arg::Value(Value::Text(relay.route)),
             Arg::Value(Value::Bytes(&DESTINATION)),
             Arg::Value(Value::Time(at)),
             Arg::Array(states),
+            Arg::Value(Value::Time(lower)),
             Arg::Value(Value::Bytes(&from)),
         ];
-        let mut last = from;
+        let mut last = (lower, from);
         let extent = snapshot::page(db, "submission_due", &args, |row| {
-            let Some(Value::Time(at)) = row.get(1) else {
-                return Err(snapshot::Error::Integrity);
-            };
-            last = id(row, 0)?;
-            // They come in the order of their ids.
-            if first.is_none_or(|first| at < first.at) {
+            let (submission, at) = (id(row, 0)?, time(row, 1)?);
+            last = (time(row, 2)?, submission);
+            if first.is_none_or(|first| (at, submission) < (first.at, first.submission)) {
                 first = Some(Due {
-                    submission: last,
+                    submission,
                     at,
                     again,
                 });
@@ -464,7 +471,7 @@ pub(super) fn first_due(
             Ok(())
         })?;
         if extent == Extent::Cut {
-            after = successor(last);
+            after = successor(last.1).map(|from| (last.0, from));
         }
     }
     Ok(first)

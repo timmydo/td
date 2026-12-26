@@ -21,7 +21,7 @@ use td_db_types::Value;
 enum Work {
     /// Settle an attempt that nobody works on any more.
     Settle(Attempt),
-    /// Open a route that was closed until the configuration changed.
+    /// Open a route that was closed for an operator.
     Repair(State),
     Send(Due),
     Expire(Id),
@@ -93,7 +93,9 @@ impl Worker<'_, '_> {
                 if let Some(state) = closed {
                     return Ok(Some((Work::Repair(state), now.at)));
                 }
-                let open = health.is_none_or(|health| health.admit(now.at).is_ok());
+                let probed = health.filter(|health| health.probe(now.at, relay.patience.probe));
+                let open =
+                    probed.is_some() || health.is_none_or(|health| health.admit(now.at).is_ok());
                 let mut due = None;
                 if open {
                     for again in [false, true] {
@@ -101,7 +103,7 @@ impl Worker<'_, '_> {
                         due = due.into_iter().chain(found).min_by_key(|due: &Due| due.at);
                     }
                 }
-                let mut work = due.map(Work::Send);
+                let mut work = due.map(|due| probed.map_or(Work::Send(due), Work::Repair));
                 if work.is_none() && relay.may_age(now.at) {
                     work = expire::first(db, relay, now.at)?.map(Work::Expire);
                 }
@@ -124,8 +126,8 @@ impl Worker<'_, '_> {
         Ok(Turn::Done)
     }
 
-    /// Use the route again: a newer configuration may have what the smart
-    /// host refused before.
+    /// Use the route again: a newer configuration may have what the smart host
+    /// refused before, or the smart host a certificate that is right.
     fn repair(&mut self, state: State) -> Result<Turn, Error> {
         let relay = self.relay;
         let lease = self.lease.ok_or(Halt::Lost)?;

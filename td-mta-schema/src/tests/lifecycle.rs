@@ -1889,7 +1889,7 @@ fn expiry_candidates_are_postgres_s() {
             }
             ok(m.txn(e, OWNER, &calls));
         }
-        // 8,550 completed submissions due before them all, past the
+        // 8,550 submissions of another route due before them all, past the
         // scan of 16,384 their index entries and rows take: the first page
         // is cut and resumed by token.
         for chunk in 0..9u16 {
@@ -1904,8 +1904,8 @@ fn expiry_candidates_are_postgres_s() {
                         a(id(1)),
                         t(0),
                         t(NOW - 5_000),
-                        t(NOW - 1),
-                        s(ROUTE),
+                        null(),
+                        s("other"),
                         a(dest(DEST)),
                         nids(lo..lo + 950, 0x4F),
                     ],
@@ -1999,6 +1999,59 @@ fn active_of(m: &mut Mta<'_>, e: &Eng<'_>, n: u8) -> bool {
         .find(|r| r[0] == id(n))
         .unwrap()[1]
         .b()
+}
+
+/// A body that two queued messages have counts in the queue until the
+/// second leaves it, whether the first was canceled or reported.
+#[test]
+fn a_shared_body_leaves_the_queue_with_the_last_message() {
+    for reported in [false, true] {
+        with_world(48, |m, db, e, _| {
+            seed_owner(m, e, NOW - 10);
+            let other = SUB + 1;
+            let (completed, notice, state) = if reported {
+                (Some(NOW - 5), 1, 5)
+            } else {
+                (None, 0, 1)
+            };
+            ok(m.txn(
+                e,
+                OWNER,
+                &[
+                    submission(id(SUB), 1, LATE, completed, notice),
+                    recipient(id(SUB), 0, state, false, None, 0, None, None, notice),
+                    submission(id(other), 1, LATE, None, 0),
+                    recipient(id(other), 0, 1, false, None, 0, None, None, 0),
+                    ("s5_charge", vec![acct(), a(id(SUB))]),
+                    ("s5_charge", vec![acct(), a(id(other))]),
+                ],
+            ));
+            let first = if reported {
+                let caps = [1_004, 11];
+                let call = notice_call(11, SUB, 0x61, 0x62, INBOX, 0x63, 4, "<n@x>", caps);
+                vec![relay_begin(10, NOW - 3), call]
+            } else {
+                cancel_txn(10, id(SUB), true, &[0])
+            };
+            let second = cancel_txn(11, id(other), true, &[0]);
+            // s5_charge counts three messages, and seven bytes besides.
+            for (calls, n, left, kept) in [(first, SUB, 2, true), (second, other, 1, false)] {
+                ok(if reported && kept {
+                    txn_up(m, e, db, OWNER, &calls)
+                } else {
+                    m.txn(e, OWNER, &calls)
+                });
+                let row = m.query(e, OWNER, "d5_charge", &[acct(), a(id(n))]);
+                let length = row[0][2].u();
+                let bytes = if kept { length + 7 } else { 7 };
+                assert_eq!(
+                    row,
+                    [vec![V::U(left), V::U(bytes), V::U(length), V::B(false)]],
+                    "{reported} {n}"
+                );
+            }
+        });
+    }
 }
 
 #[test]

@@ -48,6 +48,17 @@ impl State {
                 (crate::queue_clock::RetryFloor::LOWEST_MS..=3_600_000).contains(&delay)
             })
     }
+    /// Whether a route that waits for an operator may be tried all the same.
+    /// The smart host may have mended its certificate, and gets no password
+    /// before it did. A refused password is not said twice.
+    pub(crate) fn probe(&self, timestamp: i64, pause: std::time::Duration) -> bool {
+        let pause = i64::try_from(pause.as_millis()).unwrap_or(i64::MAX);
+        self.repair_generation.is_some()
+            && self.reason == Failure::Tls.code()
+            && self
+                .failed_at
+                .is_some_and(|failed| timestamp >= failed.saturating_add(pause))
+    }
     pub(crate) fn admit(&self, timestamp: i64) -> Result<(), Block> {
         if self.failed_at.is_some_and(|failed| timestamp < failed) {
             return Err(Block::Clock);

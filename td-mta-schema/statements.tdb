@@ -1325,30 +1325,33 @@ command receive_signature(accounts [bytes(16); 16], email bytes(16),
 -- route with a due recipient, and its earliest due time: the first row
 -- recipients_due holds for it at or before `now`, nulls passed, in a
 -- state of `states`, which is min(). The submission's own tests and the
--- due recipient's existence are exists residuals, so the limit counts
--- only rows PostgreSQL's groups hold. Pages run in submission id order
--- from `after` inclusive (all zeros first; a page of 256 continues
--- from the successor of its last id); td-mta reads
+-- due recipient's existence are residuals, so the limit counts
+-- only rows PostgreSQL's groups hold. submissions_expiry holds only what
+-- is under way, not what was sent in the last thirty days, so a relay
+-- with nothing to do walks no more than the queue. Pages run in
+-- (expires_at, id) order from (`lower`, `after`) inclusive: `now` and all
+-- zeros first, and a page of 256 continues from the last row's time and
+-- the successor of its id. td-mta reads
 -- them whole in one snapshot, sorts by (due, id), and applies the
 -- (due, id) cursor and its 65, as PostgreSQL's outer query does. `now`
--- is the observed store clock the scan admits by. The Expiry kind
--- orders submissions by expires_at, which no index here serves: 4d's.
+-- is the observed store clock the scan admits by.
 query submission_due(account bytes(16), route text(64), destination bytes(32),
-                     now time, states [u8; 2], after bytes(16))
+                     now time, states [u8; 2], lower time, after bytes(16))
         for frontend, relay, owner {
-    select r.submission_id, p.next_attempt_at as due
-    from submission_routes as r using submission_routes_destination
+    select s.id, p.next_attempt_at as due, s.expires_at
+    from submissions as s using submissions_expiry
         join recipients as p using recipients_due limit 1 scan 64
-            on p.account = r.account and p.submission_id = r.submission_id
+            on p.account = s.account and p.submission_id = s.id
                 and p.next_attempt_at <= $now and p.state in $states
-    where r.account = $account and r.route_name = $route
-        and r.destination = $destination and r.submission_id >= $after
-        and exists(select id from submissions as s
-            where s.account = r.account and s.id = r.submission_id
-                and s.completed_at is null and s.send_at <= $now
-                and s.expires_at > $now)
+    where s.account = $account and s.expires_at >= $lower
+        and (s.expires_at > $lower or s.id >= $after)
+        and s.completed_at is null and s.send_at <= $now
+        and s.expires_at > $now
+        and exists(select submission_id from submission_routes as r
+            where r.account = $account and r.submission_id = s.id
+                and r.route_name = $route and r.destination = $destination)
         and exists(select ordinal from recipients as q using recipients_due
-            where q.account = r.account and q.submission_id = r.submission_id
+            where q.account = s.account and q.submission_id = s.id
                 and q.next_attempt_at <= $now and q.state in $states
             scan 64)
     order by key limit 256 scan 256
@@ -2203,7 +2206,8 @@ command material_add(id bytes(16), kind u8, length u32, checksum bytes(32),
 -- postgres_usage_audit::audit's aggregate over the account's blobs:
 -- `coalesce(sum(b.length),0)`, `count(*)` and the lengths summed
 -- `FILTER (WHERE EXISTS (.. td_mta.leases ..))` and `FILTER (WHERE
--- EXISTS (.. td_mta.submissions s .. s.transmitted_blob_id=b.id))`, as
+-- EXISTS (.. td_mta.submissions s .. s.transmitted_blob_id=b.id))`, of
+-- those that count in the queue (PostgreSQL counts all that it keeps), as
 -- a row a blob that td-mta sums, in the snapshot that read
 -- account_state and account_usage. Pages run in id order from `after`
 -- inclusive (all zeros first): a cut page continues by token, and a
@@ -2213,8 +2217,9 @@ query usage_blobs(account bytes(16), after bytes(16))
     select b.id, b.length,
         exists(select blob_id from leases as l
             where l.account = b.account and l.blob_id = b.id) as leased,
-        exists(select id from submissions as s using submissions_blob
-            where s.account = b.account and s.transmitted_blob_id = b.id)
+        exists(select id from submissions as s using submissions_queued
+            where s.account = b.account and s.transmitted_blob_id = b.id
+                and s.charged)
             as queued
     from blobs as b
     where b.account = $account and b.id >= $after
@@ -2222,13 +2227,13 @@ query usage_blobs(account bytes(16), after bytes(16))
 }
 
 -- Its `(SELECT count(*) FROM td_mta.submissions s WHERE s.account=$1)`:
--- the account's submission ids, which td-mta counts, paged as
+-- the ids of those that count in the queue, which td-mta counts, paged as
 -- usage_blobs.
 query usage_submissions(account bytes(16), after bytes(16))
         for frontend, relay, owner {
     select id from submissions
-    where account = $account and id >= $after
-    order by key limit 4096
+    where account = $account and id >= $after and charged
+    order by key limit 4096 scan 4096
 }
 
 -- postgres_account_audit::inspect's `SELECT EXISTS (SELECT 1 FROM
@@ -3206,6 +3211,30 @@ command attempt_settle(account bytes(16), next u64, submission bytes(16),
                 where r.account = $account and r.submission_id = $submission
                     and r.attempt_id = $attempt and r.state = 2
                 scan 1001)));
+    -- What is no longer under way, and whose sender is owed no report,
+    -- leaves the limits of the queue. It stays until its retention ends.
+    let over = select transmitted_blob_id as blob from submissions as s
+        where s.account = $account and s.id = $submission and s.charged
+            and s.completed_at is not null and s.notification != 1;
+    for t in over {
+        -- A body that another message in the queue has too still counts.
+        let length = select length from blobs
+            where account = $account and id = t.blob;
+        let others = select count(*) from submissions using submissions_queued
+            where account = $account and transmitted_blob_id = t.blob
+                and id != $submission and charged
+            limit 1 scan 4;
+        require one account_usage
+            where account = $account and queue_submissions >= 1
+                and queue_bytes >= case when others = 0 then length else 0 end
+            else integrity;
+        update account_usage set queue_submissions = queue_submissions - 1,
+                queue_bytes = queue_bytes
+                    - case when others = 0 then length else 0 end
+            where account = $account;
+        update submissions set charged = false
+            where account = $account and id = $submission;
+    }
     update submissions set changed = $next
         where account = $account and id = $submission;
     insert changes (account, sequence, operation, kind, action, object)
@@ -4341,6 +4370,29 @@ command submission_cancel(account bytes(16), next u64, submission bytes(16),
     update submissions set changed = $next,
             completed_at = coalesce(completed_at, now())
         where account = $account and id = $submission;
+    -- It leaves the limits of the queue as in attempt_settle.
+    let over = select transmitted_blob_id as blob from submissions as s
+        where s.account = $account and s.id = $submission and s.charged
+            and s.completed_at is not null and s.notification != 1;
+    for t in over {
+        -- A body that another message in the queue has too still counts.
+        let length = select length from blobs
+            where account = $account and id = t.blob;
+        let others = select count(*) from submissions using submissions_queued
+            where account = $account and transmitted_blob_id = t.blob
+                and id != $submission and charged
+            limit 1 scan 4;
+        require one account_usage
+            where account = $account and queue_submissions >= 1
+                and queue_bytes >= case when others = 0 then length else 0 end
+            else integrity;
+        update account_usage set queue_submissions = queue_submissions - 1,
+                queue_bytes = queue_bytes
+                    - case when others = 0 then length else 0 end
+            where account = $account;
+        update submissions set charged = false
+            where account = $account and id = $submission;
+    }
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 0, 5, 2, $submission);
 }
@@ -4540,17 +4592,23 @@ command submission_retire(account bytes(16), next u64, submission bytes(16),
         where account = $account and submission_id = $submission limit 1000;
     let blob = select transmitted_blob_id from submissions
         where account = $account and id = $submission;
+    let held = select charged from submissions
+        where account = $account and id = $submission;
     delete from submissions where account = $account and id = $submission;
-    require one account_usage
-        where account = $account and queue_submissions >= 1
-        else integrity;
-    update account_usage set queue_submissions = queue_submissions - 1
-        where account = $account;
+    let counted = select id from accounts where id = $account and held;
+    for c in counted {
+        require one account_usage
+            where account = $account and queue_submissions >= 1
+            else integrity;
+        update account_usage set queue_submissions = queue_submissions - 1
+            where account = $account;
+    }
     let alone = select length from blobs
-        where account = $account and id = blob
+        where account = $account and id = blob and held
             and not exists(select id from submissions as s
-                using submissions_blob
-                where s.account = $account and s.transmitted_blob_id = blob);
+                using submissions_queued
+                where s.account = $account and s.transmitted_blob_id = blob
+                    and s.charged);
     for g in alone {
         require one account_usage
             where account = $account and queue_bytes >= g.length
@@ -4569,11 +4627,13 @@ command submission_retire(account bytes(16), next u64, submission bytes(16),
 -- completed_at IS NOT NULL ORDER BY random() LIMIT 1`: td-db has no
 -- random order (gap 24), so td-mta draws one of a page's rows. In id
 -- order from `after` inclusive; an account holds at most 10,000
--- submissions, so a scan of 10,001 is whole, and a page cut by its reads
+-- submissions whose delivery is not complete, which submissions_notice's
+-- are, so a scan of 10,001 is whole, and a page cut by its reads
 -- continues by token.
 query notice_candidates(account bytes(16), after bytes(16))
         for frontend, relay, owner {
     select id, email_id, recipient_count, completed_at from submissions
+        using submissions_notice
     where account = $account and id >= $after and notification = 1
         and completed_at is not null
     order by key limit 64 scan 10001
@@ -4691,6 +4751,29 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
     update submissions set notification = 2, notification_email_id = $email,
             changed = $next
         where account = $account and id = $submission;
+    -- It leaves the limits of the queue as in attempt_settle.
+    let over = select transmitted_blob_id as blob from submissions as s
+        where s.account = $account and s.id = $submission and s.charged
+            and s.completed_at is not null and s.notification != 1;
+    for t in over {
+        -- A body that another message in the queue has too still counts.
+        let length = select length from blobs
+            where account = $account and id = t.blob;
+        let others = select count(*) from submissions using submissions_queued
+            where account = $account and transmitted_blob_id = t.blob
+                and id != $submission and charged
+            limit 1 scan 4;
+        require one account_usage
+            where account = $account and queue_submissions >= 1
+                and queue_bytes >= case when others = 0 then length else 0 end
+            else integrity;
+        update account_usage set queue_submissions = queue_submissions - 1,
+                queue_bytes = queue_bytes
+                    - case when others = 0 then length else 0 end
+            where account = $account;
+        update submissions set charged = false
+            where account = $account and id = $submission;
+    }
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 3, 5, 2, $submission);
 }

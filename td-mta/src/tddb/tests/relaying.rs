@@ -21,7 +21,10 @@ use crate::{
     tls_io::TLS_WIRE_BYTES,
     tls_policy::tests::smart_host::{polite, Heard, SmartHost, Taken},
 };
-use std::sync::{atomic::AtomicUsize, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize},
+    Mutex,
+};
 
 const TO: [&str; 2] = ["carol@sender.test", "dave@sender.test"];
 /// The shortest time between two attempts.
@@ -134,6 +137,7 @@ impl Process {
             boot: self.boot,
             clock: self.clock.clone(),
             network: &|| None,
+            stop: &|| false,
             retry: RetryFloor::from_seconds(FLOOR.as_secs()).unwrap(),
             patience: Patience::default(),
         }
@@ -746,6 +750,96 @@ fn a_password_refused_before_is_not_held_against_a_new_configuration() {
 }
 
 #[test]
+fn a_relay_told_to_end_begins_no_uncertain_step_and_waits_for_an_answer() {
+    for (at, now, sent) in [("body", [3, 3], 0), ("message", [4, 4], 1)] {
+        let site = Site::new();
+        let process = Process::new(1);
+        let id = message(&site);
+        let ending = AtomicBool::new(false);
+        let answer = |heard: Heard<'_>| {
+            match heard {
+                Heard::Body if at == "body" => ending.store(true, Ordering::SeqCst),
+                Heard::Message(_) => ending.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+            polite(heard)
+        };
+        let stop = || ending.load(Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let mut host = SmartHost::new(scope, &answer);
+            let mut relay = process.relay(site.service());
+            relay.stop = &stop;
+            assert_eq!(relay.step(&mut host), Ok(Turn::Done), "{at}");
+            assert_eq!(states(&site, &id), now, "{at}");
+            assert_eq!(host.taken().len(), sent, "{at}");
+            // The next process sends what was broken off, and nothing twice.
+            let relay = process.relay(site.service());
+            until(
+                &site,
+                &relay,
+                &mut SmartHost::new(scope, &polite),
+                &id,
+                |states| states == [4, 4],
+            );
+            assert_eq!(host.taken().len(), sent, "{at}");
+        });
+    }
+}
+
+#[test]
+fn an_answer_waits_until_a_full_store_has_room() {
+    let consume = "    delete from attempt_final_reservations\n        \
+        where account = $account and attempt_id = $attempt\n            \
+        and $ordinals is not null;";
+    let full = "    require none submission_attempts where account = $account\n            \
+        and attempt_id = $attempt and prepared_at > now() - 3000 else capacity;\n";
+    let site = Site::with(altered(consume, &format!("{full}{consume}")));
+    let process = Process::new(1);
+    let id = message(&site);
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        let relay = process.relay(site.service());
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        assert_eq!(states(&site, &id), [4, 4]);
+        assert_eq!(host.taken().len(), 1);
+    });
+}
+
+#[test]
+fn a_smart_host_with_a_wrong_certificate_is_tried_again_when_something_waits() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let id = message(&site);
+    let held = || {
+        let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+        let route = [
+            Value::Bytes(ALICE.as_bytes()),
+            Value::Text("smarthost"),
+            Value::Bytes(&crate::tddb::service::DESTINATION),
+        ];
+        let state = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+            let args = route.map(Arg::Value);
+            td_mta_schema::snapshot::singleton(db, "route_health_state", &args, |row| {
+                Ok(row.get(5) != Some(Value::Null))
+            })
+        });
+        state.unwrap().unwrap()
+    };
+    let mut relay = process.relay(site.service());
+    drain(&relay, &mut Closed(Failure::Tls));
+    assert_eq!((states(&site, &id), held()), (vec![3, 3], true));
+    std::thread::sleep(2 * FLOOR);
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        drain(&relay, &mut host);
+        assert_eq!((host.taken().len(), held()), (0, true));
+        relay.patience.probe = FLOOR;
+        until(&site, &relay, &mut host, &id, |states| states == [4, 4]);
+        assert_eq!((host.taken().len(), held()), (1, false));
+    });
+}
+
+#[test]
 fn another_configuration_lets_the_message_being_sent_finish() {
     let site = Site::new();
     let process = Process::new(1);
@@ -871,7 +965,7 @@ fn what_was_sent_long_ago_is_forgotten() {
         drain(&relay, &mut host);
         assert_eq!(states(&site, &id), [4, 4]);
     });
-    assert_eq!(queue(&site)[0], 1);
+    assert_eq!(queue(&site), [0, 0]);
     let [bytes, messages, ..] = holdings(&site);
     // The attempt, and then the message.
     assert_eq!(relay.retain(), Ok(Turn::Done));

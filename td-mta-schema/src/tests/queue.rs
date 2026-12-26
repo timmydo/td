@@ -23,14 +23,25 @@ command s5_submission(account bytes(16), id bytes(16), count u32,
     insert submissions (account, id, email_id, thread_id, identity_id,
             transmitted_blob_id, reverse_path, send_at, expires_at,
             recipient_count, completed_at, notification,
-            notification_email_id, changed)
+            notification_email_id, charged, changed)
         values ($account, $id, $id, $id, $id, x'01010101010101010101010101010101',
             'me@example.org', 0, $expires, $count, $completed, $notification,
-            case when $notification = 2 then $id else null end, 5);
+            case when $notification = 2 then $id else null end, false, 5);
     insert submission_routes (account, submission_id, submitting_profile,
             route_name, destination)
         values ($account, $id, 'default', 'smtp',
             x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0');
+}
+command s5_charge(account bytes(16), submission bytes(16)) for owner {
+    update submissions set charged = true
+        where account = $account and id = $submission;
+    let length = select length from blobs
+        where account = $account and id = x'01010101010101010101010101010101';
+    insert account_usage (account, body_bytes, blob_count, upload_bytes,
+            queue_bytes, queue_submissions)
+        values ($account, length + 7, 1, 0, length + 7, 3)
+        on conflict update set body_bytes = length + 7,
+            queue_bytes = length + 7, queue_submissions = 3;
 }
 command s5_recipient(account bytes(16), submission bytes(16), ordinal u32,
                      state u8, uncertain bool, attempt bytes(16)?, phase u8,
@@ -197,6 +208,14 @@ query d5_recipients(account bytes(16), submission bytes(16)) for owner {
 query d5_submission(account bytes(16), id bytes(16)) for owner {
     select completed_at, notification, changed from submissions
     where account = $account and id = $id
+}
+query d5_charge(account bytes(16), id bytes(16)) for owner {
+    select u.queue_submissions, u.queue_bytes, b.length, s.charged
+    from submissions as s
+        join account_usage as u on u.account = s.account
+        join blobs as b on b.account = s.account
+            and b.id = s.transmitted_blob_id
+    where s.account = $account and s.id = $id
 }
 query d5_reservations(account bytes(16)) for owner {
     select attempt_id, ordinals from attempt_final_reservations
@@ -684,11 +703,12 @@ fn a_phase_publication_writes_what_postgres_writes() {
 
 #[test]
 fn completion_and_notification_are_postgres_s() {
-    // (states of the other recipients, completes, notification after)
-    // for the last in-flight recipient accepted (state 4). PostgreSQL's
-    // pending is `state IN (1,2,3) OR (state=7 AND next_attempt_at IS NOT
-    // NULL)`, its notification `CASE WHEN notification=0 AND (a state 5
-    // or 7) THEN 1 ELSE notification END`.
+    // (states of the other recipients, completes, notification after) for
+    // the last in-flight recipient accepted (state 4). Pending is a state
+    // of 1 to 3, and 7 with a time for the next attempt; a report is due
+    // once a recipient failed (5) or is undecided (7). A message leaves the
+    // queue's limits when it is over and no report is due, and its body
+    // too unless another message there has it.
     let cases: &[(&[Other], u64, bool, u64)] = &[
         (&[(4, false, None)], 0, true, 0),
         (&[(1, false, Some(NOW))], 0, false, 0),
@@ -699,7 +719,8 @@ fn completion_and_notification_are_postgres_s() {
         (&[(6, false, None)], 0, true, 0),
         (&[(5, false, None)], 2, true, 2),
     ];
-    for (others, notification, completes, after) in cases {
+    let cases = cases.iter().flat_map(|case| [(case, false), (case, true)]);
+    for ((others, notification, completes, after), shared) in cases {
         with_world(48, |m, _, e, _| {
             seed_owner(m, e);
             let count = others.len() as u64 + 1;
@@ -718,21 +739,30 @@ fn completion_and_notification_are_postgres_s() {
                     ],
                 )],
             ));
-            let mut seeds = vec![(
-                "s5_recipient",
-                vec![
-                    acct(),
-                    a(id(SUB)),
-                    u(0),
-                    u(2),
-                    a(V::B(false)),
-                    a(id(ATT)),
-                    u(3),
-                    null(),
-                    s(OK250),
-                    u(0),
-                ],
-            )];
+            if shared {
+                let other = vec![acct(), a(id(SUB + 1)), u(1), t(LATE), null(), u(0)];
+                let charge = vec![acct(), a(id(SUB + 1))];
+                let other = [("s5_submission", other), ("s5_charge", charge)];
+                ok(m.txn(e, OWNER, &other));
+            }
+            let mut seeds = vec![
+                ("s5_charge", vec![acct(), a(id(SUB))]),
+                (
+                    "s5_recipient",
+                    vec![
+                        acct(),
+                        a(id(SUB)),
+                        u(0),
+                        u(2),
+                        a(V::B(false)),
+                        a(id(ATT)),
+                        u(3),
+                        null(),
+                        s(OK250),
+                        u(0),
+                    ],
+                ),
+            ];
             for (i, (state, uncertain, next)) in others.iter().enumerate() {
                 seeds.push((
                     "s5_recipient",
@@ -776,6 +806,17 @@ fn completion_and_notification_are_postgres_s() {
                 sub,
                 [vec![want_done, V::U(*after), V::U(11)]],
                 "{others:?} {notification}"
+            );
+            let charge = m.query(e, OWNER, "d5_charge", &[acct(), a(id(SUB))]);
+            // It leaves the queue once it is over and no report is owed.
+            let over = *completes && *after != 1;
+            let length = charge[0][2].u();
+            let bytes = if over && !shared { 7 } else { length + 7 };
+            let left = (if over { 2 } else { 3 }, bytes);
+            assert_eq!(
+                charge,
+                [vec![V::U(left.0), V::U(left.1), V::U(length), V::B(!over)]],
+                "{others:?} {shared}"
             );
             // The attempt has no recipient in flight left.
             assert_eq!(dump(m, e, "d5_attempts"), [vec![id(ATT), V::B(false)]]);

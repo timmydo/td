@@ -87,6 +87,7 @@ impl Scratch<'_> {
 pub(crate) struct SocketFailure<B: TlsWireStorage, F> {
     pub(crate) stage: Stage,
     pub(crate) error: Error<F>,
+    /// The smart host does not take this user name and password.
     pub(crate) auth_rejected: bool,
     /// The peer and the reason, if TLS did not come about with it.
     pub(crate) refused: Option<TlsRefused>,
@@ -503,7 +504,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                 return Err(SocketFailure {
                     stage: Stage::Auth,
                     error: Error::Protocol(failure.error),
-                    auth_rejected: failure.peer_rejection() == Some(535),
+                    auth_rejected: matches!(failure.peer_rejection(), Some(530 | 534 | 535 | 538)),
                     refused: None,
                     buffers: failure.into_buffers(),
                 })

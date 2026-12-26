@@ -1956,7 +1956,7 @@ fn tdb_due(
     after: Option<(i64, V)>,
 ) -> (Vec<(i64, V)>, usize) {
     let mut all = vec![];
-    let mut from = vec![0u8; 16];
+    let mut from = (now, vec![0u8; 16]);
     let mut cut = 0;
     loop {
         let args = vec![
@@ -1965,7 +1965,8 @@ fn tdb_due(
             a(dest(0xD0)),
             t(now),
             states(st),
-            a(V::By(from.clone())),
+            t(from.0),
+            a(V::By(from.1.clone())),
         ];
         let mut rows = vec![];
         let mut cont: Option<Vec<u8>> = None;
@@ -1981,7 +1982,9 @@ fn tdb_due(
             cont = Some(next);
         }
         let n = rows.len();
-        let next = rows.last().and_then(|l| successor(l[0].by()));
+        let next = rows
+            .last()
+            .and_then(|l| Some((l[2].t(), successor(l[0].by())?)));
         all.extend(rows.into_iter().map(|r| (r[1].t(), r[0].clone())));
         match next {
             Some(f) if n == 256 => from = f,

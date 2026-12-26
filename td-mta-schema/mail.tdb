@@ -211,20 +211,29 @@ table submissions {
     completed_at time?,
     notification u8,
     notification_email_id bytes(16)?,
+    -- It counts in the queue of account_usage until it is completed and its
+    -- sender is owed no report.
+    charged bool default true,
     changed u64,
     primary key (account, id),
     foreign key (account) references accounts,
     foreign key (account, transmitted_blob_id) references blobs,
     index submissions_blob (account, transmitted_blob_id),
+    -- The bodies that the queue's limits count.
+    index submissions_queued (account, transmitted_blob_id) where charged,
     -- EmailSubmission/query's pages of one identity, ORDER BY send_at
     -- ASC and DESC, ties by id ascending in both (the primary key
     -- suffix).
     index submissions_sent_asc (account, identity_id, send_at),
     index submissions_sent_order (account, identity_id, send_at desc),
-    -- The queue's expiry scan in (expires_at, id) order and retention's
-    -- in (completed_at, id) order, ties by the primary key suffix.
-    index submissions_expiry (account, expires_at),
+    -- The queue's due and expiry scans in (expires_at, id) order, retention's in
+    -- (completed_at, id) order, ties by the primary key suffix, and the
+    -- reports to write. Only the first and the last are held to the
+    -- queue's cap: what is over no longer counts.
+    index submissions_expiry (account, expires_at)
+        where completed_at is null,
     index submissions_completed (account, completed_at),
+    index submissions_notice (account, id) where notification = 1,
     check (expires_at >= send_at),
     check (recipient_count >= 1 and recipient_count <= 1000),
     check (notification <= 2),

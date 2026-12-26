@@ -305,9 +305,12 @@ next_attempt_at <= now and now < expires_at, so that equality can never send,
 even after a backward clock change. Clock-guarded expiry later makes the
 terminal transition. The marker is not a retry that bypasses minimum delay.
 
-Route backoff uses the same bounds, shared across recipients; bad credentials
-or certificate verification require a successful explicit configuration/
-certificate reload before dispatch resumes. Reconstruct a conservative
+Route backoff uses the same bounds, shared across recipients. Bad credentials (a
+530, 534, 535 or 538 to AUTH) require another configuration or an explicit
+repair before dispatch resumes. So does a failed certificate verification, but
+as long as something is due the route is also opened once an hour for one
+attempt, since no password is sent before the certificate is verified.
+Reconstruct a conservative
 route delay from retained attempt/retry rows during the bounded startup
 scan; configuration repair releases the pause but not the minimum interval.
 After restart or a wall-clock discontinuity, require F monotonic
@@ -374,12 +377,13 @@ update, including cancellation and failure-notice updates. Retain completed
 submission records and their blobs for at least 30 days after completion by
 default, whatever their recipients' outcomes; the relay then retires them,
 with their attempts and receipts (POSTGRES.md, [Retention of settled
-submissions](POSTGRES.md#retention-of-settled-submissions)). At the default
-limits, even promptly delivered mail can use an account's 1,000 submission
-slots or 256 MiB of distinct transmitted blobs within a rolling 30-day
-period. The first exhausted limit blocks new submissions until retirement
-releases capacity. Pending submissions and completed records awaiting
-cleanup also count. Retired delivery attempts and their receipts of any
+submissions](POSTGRES.md#retention-of-settled-submissions)). A submission
+counts against its account's 1,000 submission slots and 256 MiB of distinct
+transmitted blobs until it is completed and no failure notice is owed for
+it; while it is only retained it counts for neither. (The PostgreSQL store
+counts it until it is retired.) The first exhausted limit blocks new
+submissions until one of them is completed.
+Retired delivery attempts and their receipts of any
 submission are reclaimed sooner, at a later attempt publication
 (POSTGRES.md, [Reclamation of retired
 attempts](POSTGRES.md#reclamation-of-retired-attempts)); each recipient

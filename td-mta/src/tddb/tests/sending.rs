@@ -369,6 +369,8 @@ fn a_message_is_taken_back_for_all_its_recipients() {
     assert_eq!(done["oldState"], sent["newState"]);
     assert_ne!(done["newState"], done["oldState"]);
     assert_eq!(states(&site, id), [6; 600]);
+    // It waits no more, so it leaves room in the queue.
+    assert_eq!(queue(&site), [0, 0]);
     // To do it again changes nothing.
     let again = cancel(site.service(), &site.password, id);
     assert_eq!(again["updated"], json!({id: null}));

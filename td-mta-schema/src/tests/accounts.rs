@@ -104,6 +104,9 @@ command s3_submissions(account bytes(16), blob bytes(16)?,
                 0, 1, 1, 0, 4);
     }
 }
+command s3_over(account bytes(16), id bytes(16)) for owner {
+    update submissions set charged = false where account = $account and id = $id;
+}
 command s3_mailboxes(account bytes(16), role text(64)?, ids [bytes(16); 256])
         for owner {
     for x in $ids {
@@ -1758,6 +1761,22 @@ fn usage_world(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) -> (Vec<Blob>, us
             vec![a(id(1)), a(ids[11].clone()), arr(&more[1..])],
         )],
     ));
+    // What is over counts neither in the queue nor its body, unless another
+    // message that has the body is under way.
+    for (n, blob) in [ids[1].clone(), ids[0].clone()].into_iter().enumerate() {
+        let over = nid(0xF2, n as u16);
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                (
+                    "s3_submissions",
+                    vec![a(id(1)), a(blob), arr(std::slice::from_ref(&over))],
+                ),
+                ("s3_over", vec![a(id(1)), a(over)]),
+            ],
+        ));
+    }
     let submissions = queued.len() + more.len();
     drop(queued);
     (blobs, submissions)

@@ -48,6 +48,8 @@ use td_mta_schema::{
 const JOB: Duration = Duration::from_secs(30);
 /// How long to try to record what the smart host answered.
 const ANSWER: Duration = Duration::from_secs(300);
+/// How long a smart host with a wrong certificate is left alone.
+const PROBE: Duration = Duration::from_secs(3600);
 /// How long to wait for the store's clock to come up to what it said.
 const CLOCK: Duration = Duration::from_millis(100);
 /// The store ends a lease that is this old.
@@ -57,11 +59,13 @@ const RENEW: Duration = Duration::from_secs(10);
 /// How long the connection to the store may be kept.
 const CONNECTION: Duration = Duration::from_secs(6 * 3600);
 
-/// How long a relay tries something that the store does not take at once.
+/// How long a relay goes on, or waits, before it does something else.
 #[derive(Clone, Copy, Debug)]
 pub struct Patience {
     /// One change.
     pub change: Duration,
+    /// Until a smart host whose certificate was wrong is tried again.
+    pub probe: Duration,
     /// To record what the smart host answered. Nobody else knows that.
     pub answer: Duration,
     /// How long the store lets a lease last, and how often it is renewed
@@ -73,6 +77,7 @@ impl Default for Patience {
     fn default() -> Self {
         Self {
             change: JOB,
+            probe: PROBE,
             answer: ANSWER,
             lease: LEASE,
             renew: RENEW,
@@ -91,6 +96,8 @@ pub struct Relay<'a> {
     pub clock: Arc<RuntimeClock>,
     /// The time by the network, if it is known.
     pub network: &'a (dyn Fn() -> Option<i64> + Sync),
+    /// Whether this process is told to end.
+    pub stop: &'a (dyn Fn() -> bool + Sync),
     pub retry: RetryFloor,
     pub patience: Patience,
 }
@@ -354,9 +361,19 @@ impl<'r, 's> Worker<'r, 's> {
         Ok(())
     }
 
-    /// Called often while the smart host is at work: renew the lease when it
-    /// is time to. An error says that another relay may have the route.
+    /// Called often until the smart host may have the message. An error says
+    /// to leave it at that: the process is to end, or another relay may have
+    /// the route.
     fn hold(&mut self) -> Result<(), Error> {
+        if (self.relay.stop)() {
+            return Err(Error::Conflict);
+        }
+        self.keep()
+    }
+
+    /// Renew the lease when it is time to. An error says that another relay
+    /// may have the route.
+    fn keep(&mut self) -> Result<(), Error> {
         if self.asked.elapsed() < self.relay.patience.renew {
             return Ok(());
         }

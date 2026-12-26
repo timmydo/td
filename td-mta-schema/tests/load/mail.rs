@@ -1468,6 +1468,7 @@ pub fn relay(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<bool, Fail>
                 by(&destination()),
                 t(now),
                 A::Arr(vec![V::U(1), V::U(3)]),
+                t(now),
                 by(&[0; 16]),
             ],
         )?;

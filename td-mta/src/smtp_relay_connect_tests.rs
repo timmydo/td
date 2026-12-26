@@ -371,9 +371,21 @@ fn a_real_tls_or_identity_failure_still_holds_the_route() {
         let expected = (Some(Failure::Tls), logged);
         assert_eq!((route, refused), expected, "{at:?}");
     }
-    let refused = Act::Reply(b"535 5.7.8 wrong\r\n");
-    assert_eq!(
-        reason(scripted(&material, mode, At::Auth, refused)),
-        (Stage::Auth, Some(Failure::Auth), None)
-    );
+    let replies = [
+        b"530 5.7.0 no\r\n".as_slice(),
+        b"534 5.7.9 no\r\n",
+        b"535 5.7.8 wrong\r\n",
+        b"538 5.7.11 no\r\n",
+    ];
+    for refused in replies {
+        let refused = Act::Reply(refused);
+        assert_eq!(
+            reason(scripted(&material, mode, At::Auth, refused)),
+            (Stage::Auth, Some(Failure::Auth), None)
+        );
+    }
+    let later = Act::Reply(b"454 4.7.0 later\r\n");
+    let (stage, route, _) = reason(scripted(&material, mode, At::Auth, later));
+    assert_eq!(stage, Stage::Auth);
+    assert_ne!(route, Some(Failure::Auth));
 }

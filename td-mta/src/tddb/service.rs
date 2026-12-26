@@ -47,7 +47,8 @@ pub struct Quotas {
     pub blob_count: u64,
     /// Of the body bytes, those of uploads no message uses yet.
     pub upload_bytes: u64,
-    /// What it handed in to be sent, until the store forgets that.
+    /// What it handed in to be sent, until the smart host has taken it for
+    /// everybody, or the store forgets it.
     pub queue_bytes: u64,
     pub queue_submissions: u64,
 }
