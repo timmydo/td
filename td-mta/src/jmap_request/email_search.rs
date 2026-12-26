@@ -22,7 +22,7 @@ pub(super) fn charge(work: &mut Meter, clock: &dyn Clock, records: u64) -> Resul
 
 /// Charge the whole reading of a body before any of it is read.
 pub(super) fn charge_body(work: &mut Meter, clock: &dyn Clock, length: u64) -> Result<(), Error> {
-    if length > crate::storage::body::MAX_BODY_BYTES {
+    if length > crate::storage::MAX_BODY_BYTES {
         return Err(Error::StorageCapacity);
     }
     let turns = length.div_ceil(4096);

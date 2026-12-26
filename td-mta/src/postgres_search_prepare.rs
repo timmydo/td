@@ -4,7 +4,7 @@ use crate::{
     ids::{AccountId, BlobId, StoreEpoch},
     postgres_body,
     postgres_probe::{self, Request},
-    postgres_schema, postgres_search,
+    postgres_schema, search_index,
 };
 use std::{
     sync::{
@@ -14,7 +14,7 @@ use std::{
     time::Instant,
 };
 
-pub const VERSION: u32 = postgres_search::VERSION as u32;
+pub const VERSION: u32 = search_index::VERSION as u32;
 pub const MAXIMUM: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +84,7 @@ pub fn run(
             let Some(end) = through else { return Ok((None, None)); };
             let after_account = options.after.map(|key| *key.account.as_bytes());
             let after_blob = options.after.map(|key| *key.blob.as_bytes());
-            let rows = client.query("SELECT a.sequence,a.floor,b.length,b.digest,b.created_at,b.chunk_count,b.changed,(SELECT count(*) FROM td_mta.blob_chunks c WHERE c.account=b.account AND c.blob_id=b.id),b.account,b.id FROM td_mta.blobs b JOIN td_mta.accounts a ON a.id=b.account WHERE ($1::bytea IS NULL OR (b.account,b.id)>($1,$2)) AND (b.account,b.id)<=($3,$4) AND EXISTS(SELECT 1 FROM td_mta.emails e WHERE e.account=b.account AND e.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM td_mta.blob_search s WHERE s.account=b.account AND s.blob_id=b.id AND s.version=$5 AND s.body_length=b.length AND s.body_digest=b.digest AND s.candidate_text IS NOT NULL) ORDER BY b.account,b.id LIMIT $6", &[&after_account.as_ref().map(|v| v.as_slice()), &after_blob.as_ref().map(|v| v.as_slice()), &end.account.as_bytes().as_slice(), &end.blob.as_bytes().as_slice(), &postgres_search::VERSION, &((options.maximum+1) as i64)]).map_err(|_| Error::Database)?;
+            let rows = client.query("SELECT a.sequence,a.floor,b.length,b.digest,b.created_at,b.chunk_count,b.changed,(SELECT count(*) FROM td_mta.blob_chunks c WHERE c.account=b.account AND c.blob_id=b.id),b.account,b.id FROM td_mta.blobs b JOIN td_mta.accounts a ON a.id=b.account WHERE ($1::bytea IS NULL OR (b.account,b.id)>($1,$2)) AND (b.account,b.id)<=($3,$4) AND EXISTS(SELECT 1 FROM td_mta.emails e WHERE e.account=b.account AND e.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM td_mta.blob_search s WHERE s.account=b.account AND s.blob_id=b.id AND s.version=$5 AND s.body_length=b.length AND s.body_digest=b.digest AND s.candidate_text IS NOT NULL) ORDER BY b.account,b.id LIMIT $6", &[&after_account.as_ref().map(|v| v.as_slice()), &after_blob.as_ref().map(|v| v.as_slice()), &end.account.as_bytes().as_slice(), &end.blob.as_bytes().as_slice(), &search_index::VERSION, &((options.maximum+1) as i64)]).map_err(|_| Error::Database)?;
             Ok((Some(rows), through))
         }).map_err(Error::Connection)??;
         let mut report = Report {
@@ -116,20 +116,20 @@ pub fn run(
                 break;
             }
             let value = postgres_body::with_interpreted_pin(worker, metadata, deadline, |body| {
-                postgres_search::prepare(body, deadline)
+                search_index::prepare(body, deadline)
             })
             .map_err(Error::Body)?;
             report.verified_bytes += metadata.body.length;
             let size = value
                 .as_ref()
                 .map_or(0, |v| v.fields.len() + v.candidate_text.len());
-            if encoded_bytes + size > 2 * postgres_search::MAX_BYTES {
+            if encoded_bytes + size > 2 * search_index::MAX_BYTES {
                 report.done = false;
                 break;
             }
             encoded_bytes += size;
             let written = worker
-                .run(move |client| postgres_search::store(client, metadata, value))
+                .run(move |client| search_index::store(client, metadata, value))
                 .map_err(Error::Connection)?
                 .map_err(|_| Error::Database)?;
             if written {

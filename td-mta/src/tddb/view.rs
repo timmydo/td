@@ -12,10 +12,7 @@ use crate::{
     mailbox_response::MailboxCounts,
     ports::{BlobReader, Error, ThreadEmail, ThreadEmails, ViewIdentity},
     sender_authentication::{stored, trace_name, Results},
-    storage::{
-        mailboxes::{self, Mailbox, MAX_MAILBOXES},
-        read::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
-    },
+    storage::{self, EmailPage, EmailQuery, EmailScope, Mailbox, MAX_EMAIL_PAGE, MAX_MAILBOXES},
     store_fs::{PinnedBlob, VerifiedSource},
     sync::{QueryState, QueryType},
 };
@@ -447,7 +444,7 @@ impl View<'_, '_> {
         })?;
         list.iter()
             .try_for_each(|mailbox| mailbox.check(identity))
-            .and_then(|()| mailboxes::hierarchy(&list))
+            .and_then(|()| storage::hierarchy(&list))
             .map_err(|_| snapshot::Error::Integrity)?;
         Ok(list)
     }

@@ -11,7 +11,7 @@ use std::{ffi::OsStr, path::Path};
 
 /// As many folders as there may be beside the Inbox, and the messages moved to each but the
 /// first, which gets a tenth of all.
-const FOLDERS: usize = crate::storage::mailboxes::MAX_MAILBOXES - 1;
+const FOLDERS: usize = crate::storage::MAX_MAILBOXES - 1;
 const EACH: usize = 10;
 
 fn time<V>(what: &str, run: impl FnOnce() -> V) -> V {

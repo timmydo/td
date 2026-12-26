@@ -840,9 +840,9 @@ impl Snapshot<'_> {
         work: &mut crate::admission::work::Meter,
         clock: &dyn ports::Clock,
     ) -> Result<Option<crate::jmap_request::dispatch::SearchFields>, Error> {
-        use crate::postgres_search;
+        use crate::search_index;
         self.check()?;
-        if !postgres_search::compatible(limits) {
+        if !search_index::compatible(limits) {
             return Ok(None);
         }
         let account = self.identity.account;
@@ -896,7 +896,7 @@ impl Snapshot<'_> {
         }
         drop(rows);
         if encoded.len() != size
-            || postgres_search::digest(
+            || search_index::digest(
                 &metadata.body.digest,
                 metadata.body.length,
                 &encoded,
@@ -1325,7 +1325,7 @@ impl Snapshot<'_> {
             };
             let parameters: [&dyn crate::postgres_probe::Encode; 8] = [
                 &account, &mailbox, &limit, &position, &query.after, &query.before,
-                &pattern, &crate::postgres_search::VERSION];
+                &pattern, &crate::search_index::VERSION];
             let parameters = parameters.get(..if pattern.is_some() { 8 } else { 6 }).ok_or(Error::Invalid)?;
             let rows=client.query(sql,parameters).map_err(|_|Error::Database)?;
             page.ids.try_reserve_exact(query.limit).map_err(|_|Error::Capacity)?;

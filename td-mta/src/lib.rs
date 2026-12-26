@@ -1,5 +1,7 @@
 //! Service foundations and direct SMTP receiving; no automatic listener activation.
 #![forbid(unsafe_code)]
+// The PostgreSQL store has no caller left; it goes with the next commit.
+#![allow(dead_code, unused_imports)]
 
 pub use td_transport::{clock, resolver, tls_io, transport, unix_transport};
 pub(crate) use td_transport::{network_wake, readiness_sys};
@@ -164,15 +166,6 @@ pub mod postgres_dispatch;
 pub mod postgres_failure_notice;
 mod postgres_final_capacity;
 mod postgres_header_cache;
-pub mod postgres_http_api;
-pub mod postgres_http_auth;
-pub mod postgres_http_cancellations;
-pub mod postgres_http_drafts;
-pub mod postgres_http_mailboxes;
-pub mod postgres_http_submissions;
-pub mod postgres_http_updates;
-mod postgres_http_upload_receive;
-pub mod postgres_http_uploads;
 pub mod postgres_input;
 pub mod postgres_mailboxes;
 pub mod postgres_maintenance;
@@ -198,7 +191,6 @@ pub mod postgres_route_success;
 pub mod postgres_runtime_access;
 pub mod postgres_runtime_profile;
 pub mod postgres_schema;
-mod postgres_search;
 pub mod postgres_search_prepare;
 pub mod postgres_selection;
 mod postgres_sequence;
@@ -219,6 +211,7 @@ pub mod route;
 mod route_health;
 mod route_lease;
 pub mod row_references;
+mod search_index;
 pub mod sender_authentication;
 mod smtp_admission;
 mod smtp_ingress;

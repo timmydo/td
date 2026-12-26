@@ -1,7 +1,7 @@
 //! Passive search descriptors share the metadata window and its snapshot.
 use super::{Error, Snapshot};
 use crate::postgres_probe::Client;
-use crate::{ids::BlobId, postgres_body, postgres_search};
+use crate::{ids::BlobId, postgres_body, search_index};
 
 #[derive(Clone, Copy)]
 pub(super) struct Descriptor {
@@ -35,7 +35,7 @@ impl Window {
             ids.push(blob.as_bytes().as_slice());
             entries.push((*blob, None));
         }
-        let rows = client.query("SELECT blob_id,body_length,body_digest,octet_length(fields),fields_digest FROM td_mta.blob_search WHERE account=$1 AND blob_id=ANY($2) AND version=$3 ORDER BY blob_id LIMIT 16", &[&account.as_bytes().as_slice(), &ids, &postgres_search::VERSION]).map_err(|_| Error::Database)?;
+        let rows = client.query("SELECT blob_id,body_length,body_digest,octet_length(fields),fields_digest FROM td_mta.blob_search WHERE account=$1 AND blob_id=ANY($2) AND version=$3 ORDER BY blob_id LIMIT 16", &[&account.as_bytes().as_slice(), &ids, &search_index::VERSION]).map_err(|_| Error::Database)?;
         let mut previous = None;
         for row in &rows {
             let bytes: &[u8] = row.try_get(0).map_err(|_| Error::Integrity)?;
@@ -66,7 +66,7 @@ impl Window {
 
 fn descriptor(length: i64, body_digest: &[u8], size: i32, expected: &[u8]) -> Option<Descriptor> {
     let size = usize::try_from(size).ok()?;
-    if size > postgres_search::MAX_BYTES {
+    if size > search_index::MAX_BYTES {
         return None;
     }
     Some(Descriptor {

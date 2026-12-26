@@ -10,7 +10,7 @@ use crate::{
     mailbox_mutation::{ResultEntry, MAX_CREATES},
     mailbox_name,
     ports::{Clock, Error},
-    storage::mailboxes::MAX_MAILBOXES,
+    storage::MAX_MAILBOXES,
     store_fs::{
         MailboxCreateCompletion, MailboxCreateRequest, MailboxDeleteCompletion,
         MailboxDeleteRequest, MailboxDeleteResult, MailboxResults, UploadError,

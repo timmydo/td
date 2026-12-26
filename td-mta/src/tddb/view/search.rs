@@ -9,10 +9,8 @@ use crate::{
     ids::{EmailId, MailboxId},
     jmap_request::dispatch::{Error as SearchError, SearchFields},
     ports::{Clock, Error, Tick, ViewIdentity},
-    storage::{
-        read::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
-        search,
-    },
+    search_index,
+    storage::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
     sync::{QueryState, QueryType},
 };
 use td_alloc::{BudgetVec, Buffer};
@@ -420,7 +418,7 @@ impl View<'_, '_> {
                 .try_extend_from_slice(part.get(..count).unwrap_or_default())
                 .map_err(|_| Error::Capacity)?;
         }
-        let found = search::digest(&text.digest, text.length, &fields, self.end)?;
+        let found = search_index::digest(&text.digest, text.length, &fields, self.end)?;
         if found != text.expected {
             return Ok(None);
         }

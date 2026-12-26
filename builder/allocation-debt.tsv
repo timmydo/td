@@ -2532,7 +2532,7 @@ td-mta/src/jmap_request/children_tests.rs	unchecked-growth-or-clone	5
 td-mta/src/jmap_request/creation_ids.rs	direct-reservation	1
 td-mta/src/jmap_request/creation_ids.rs	unchecked-growth-or-clone	3
 td-mta/src/jmap_request/dispatch.rs	direct-reservation	1
-td-mta/src/jmap_request/dispatch.rs	unchecked-growth-or-clone	15
+td-mta/src/jmap_request/dispatch.rs	unchecked-growth-or-clone	11
 td-mta/src/jmap_request/email_create.rs	unchecked-growth-or-clone	1
 td-mta/src/jmap_request/email_destroy.rs	unchecked-growth-or-clone	5
 td-mta/src/jmap_request/email_get.rs	unchecked-growth-or-clone	11
@@ -2553,7 +2553,7 @@ td-mta/src/jmap_request/object_changes.rs	unchecked-growth-or-clone	17
 td-mta/src/jmap_request/pointer.rs	unchecked-growth-or-clone	4
 td-mta/src/jmap_request/push.rs	unchecked-growth-or-clone	23
 td-mta/src/jmap_request/resolution.rs	unchecked-growth-or-clone	5
-td-mta/src/jmap_request/submission_cancel.rs	unchecked-growth-or-clone	3
+td-mta/src/jmap_request/submission_cancel.rs	unchecked-growth-or-clone	2
 td-mta/src/jmap_request/submission_get.rs	unchecked-growth-or-clone	14
 td-mta/src/jmap_request/submission_query.rs	allocating-conversion	3
 td-mta/src/jmap_request/submission_query.rs	unchecked-growth-or-clone	15
@@ -2737,12 +2737,6 @@ td-mta/src/postgres_final_capacity.rs	direct-reservation	2
 td-mta/src/postgres_final_capacity.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_header_cache.rs	direct-reservation	3
 td-mta/src/postgres_header_cache.rs	unchecked-growth-or-clone	7
-td-mta/src/postgres_http_api.rs	heap-owner	1
-td-mta/src/postgres_http_api.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_http_drafts.rs	direct-reservation	3
-td-mta/src/postgres_http_drafts.rs	unchecked-growth-or-clone	3
-td-mta/src/postgres_http_mailboxes.rs	direct-reservation	1
-td-mta/src/postgres_http_mailboxes.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_imports.rs	allocating-constructor	1
 td-mta/src/postgres_imports.rs	allocating-conversion	1
 td-mta/src/postgres_imports.rs	unchecked-growth-or-clone	6
@@ -2846,8 +2840,6 @@ td-mta/src/postgres_schema.rs	heap-owner	1
 td-mta/src/postgres_schema.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_schema_acl.rs	direct-reservation	1
 td-mta/src/postgres_schema_acl.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_search.rs	direct-reservation	1
-td-mta/src/postgres_search.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_search_prepare.rs	heap-owner	1
 td-mta/src/postgres_search_prepare.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_selection.rs	heap-owner	1
@@ -2881,6 +2873,8 @@ td-mta/src/receiving_headers.rs	unchecked-growth-or-clone	5
 td-mta/src/root_headers_tests.rs	allocating-conversion	6
 td-mta/src/root_headers_tests.rs	allocation-macro	15
 td-mta/src/root_headers_tests.rs	unchecked-growth-or-clone	17
+td-mta/src/search_index.rs	direct-reservation	1
+td-mta/src/search_index.rs	unchecked-growth-or-clone	2
 td-mta/src/serve.rs	allocating-conversion	2
 td-mta/src/smart_host_tests.rs	allocating-conversion	6
 td-mta/src/smart_host_tests.rs	allocation-macro	1

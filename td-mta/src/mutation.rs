@@ -4,7 +4,7 @@
 use crate::{
     config::profile::Roles,
     ids::{AccountId, DeviceId, StoreEpoch},
-    storage::selection::Selection,
+    postgres_selection::Selection,
 };
 use td_crypto::Digest;
 pub(crate) struct Context<'a> {

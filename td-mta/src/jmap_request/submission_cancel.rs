@@ -1,32 +1,52 @@
 //! One whole-submission cancellation with response capacity before effects.
 use super::{submission_set::states, Error, SubmissionAccess, Worker};
 use crate::{
-    admission::work::Meter, bounded::TextBuffer, format::Sequence, ports,
-    storage::http_cancellations as canceling, storage::submission_cancel as changes,
-    submission_request, sync::DataState, wire,
+    admission::work::Meter,
+    bounded::TextBuffer,
+    format::Sequence,
+    ids::{AccountId, DeviceId, StoreEpoch, SubmissionId},
+    ports::{self, Deadline},
+    submission_request,
+    sync::DataState,
+    wire,
 };
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::ops::Range;
 use td_json::arena::Value;
+
+/// The message to take back, and at which state of the account.
+pub struct CancelRequest {
+    pub account: AccountId,
+    pub device: DeviceId,
+    pub submission: SubmissionId,
+    pub expected: Option<(StoreEpoch, u64)>,
+    pub deadline: Deadline,
+}
+
+/// Why a message was not taken back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelError {
+    /// `Conflict` if the account changed.
+    Store(ports::Error),
+    /// It may have been: the answer to the commit is lost.
+    Indeterminate,
+    Missing,
+    /// Somebody may have received it.
+    CannotUnsend,
+}
+impl From<ports::Error> for CancelError {
+    fn from(error: ports::Error) -> Self {
+        Self::Store(error)
+    }
+}
 
 /// What a canceled submission reports to the client, for all its recipients.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SubmissionCanceled {
-    pub submission: crate::ids::SubmissionId,
+    pub submission: SubmissionId,
     pub recipients: u32,
     pub changed: u32,
     pub old_sequence: u64,
     pub new_sequence: u64,
-}
-impl From<changes::Outcome> for SubmissionCanceled {
-    fn from(done: changes::Outcome) -> Self {
-        Self {
-            submission: done.submission,
-            recipients: done.recipients,
-            changed: done.changed,
-            old_sequence: done.old_sequence,
-            new_sequence: done.new_sequence,
-        }
-    }
 }
 
 /// Trusted adapter to the store. A cancellation whose outcome is unknown must
@@ -34,38 +54,16 @@ impl From<changes::Outcome> for SubmissionCanceled {
 pub trait SubmissionCanceler {
     fn cancel(
         &self,
-        input: canceling::Input,
+        input: CancelRequest,
         meter: &mut Meter,
-    ) -> Result<SubmissionCanceled, canceling::Error>;
-}
-/// Bind the authenticated fixed worker to a trusted relay owner. The local
-/// abort callback is idempotent and obeys the cancellation publisher contract.
-pub struct RouteCancellation<'a> {
-    pub worker: &'a canceling::Cancellations<'a>,
-    pub claim: &'a crate::storage::route_owners::Claim,
-    pub generation: u64,
-    pub close: Arc<dyn Fn(Instant) -> Result<(), changes::Error> + Send + Sync>,
-}
-impl SubmissionCanceler for RouteCancellation<'_> {
-    fn cancel(
-        &self,
-        input: canceling::Input,
-        meter: &mut Meter,
-    ) -> Result<SubmissionCanceled, canceling::Error> {
-        let close = self.close.clone();
-        self.worker
-            .cancel(input, self.claim, self.generation, meter, move |until| {
-                close(until)
-            })
-            .map(SubmissionCanceled::from)
-    }
+    ) -> Result<SubmissionCanceled, CancelError>;
 }
 impl Worker<'_, '_, '_, '_, '_> {
     pub(super) fn submission_cancel(
         &mut self,
         access: SubmissionAccess<'_>,
         update: Value<'_>,
-        expected: Option<(crate::ids::StoreEpoch, u64)>,
+        expected: Option<(StoreEpoch, u64)>,
         maximum: usize,
     ) -> Result<Range<u64>, Error> {
         let canceler = access.canceler.ok_or(Error::InvalidArguments)?;
@@ -130,7 +128,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                 .retention
                 .with_mutation_meter(self.execution, |meter| {
                     Ok(canceler.cancel(
-                        canceling::Input {
+                        CancelRequest {
                             account: self.account,
                             device: access.device,
                             submission,
@@ -199,32 +197,16 @@ impl Worker<'_, '_, '_, '_, '_> {
             .map_err(Error::Storage)
     }
 }
-fn classify(error: canceling::Error, conditional: bool) -> Result<&'static str, Error> {
-    use crate::storage::probe::Error as Connection;
+fn classify(error: CancelError, conditional: bool) -> Result<&'static str, Error> {
     match error {
-        canceling::Error::Publication(changes::Error::Indeterminate) => {
-            Err(Error::ServerPartialFail)
-        }
-        canceling::Error::Publication(changes::Error::StateMismatch)
-        | canceling::Error::Admission(ports::Error::Conflict)
-            if conditional =>
-        {
-            Err(Error::StateMismatch)
-        }
-        canceling::Error::Publication(changes::Error::Missing) => Ok("notFound"),
-        canceling::Error::Publication(
-            changes::Error::CannotUnsend | changes::Error::Capacity | changes::Error::Fence,
-        ) => Ok("cannotUnsend"),
-        canceling::Error::Publication(changes::Error::Unauthenticated | changes::Error::Policy)
-        | canceling::Error::Admission(ports::Error::Forbidden) => Ok("forbidden"),
-        canceling::Error::Publication(
-            changes::Error::Deadline | changes::Error::Connection(Connection::Deadline),
-        )
-        | canceling::Error::Admission(ports::Error::Deadline) => Err(Error::ExecutionDeadline),
-        canceling::Error::Admission(ports::Error::Capacity) => Err(Error::StorageCapacity),
-        canceling::Error::Publication(changes::Error::Integrity) => {
-            Err(Error::Storage(ports::Error::Corrupt))
-        }
-        _ => Err(Error::StorageBusy),
+        CancelError::Missing => Ok("notFound"),
+        CancelError::CannotUnsend => Ok("cannotUnsend"),
+        CancelError::Store(ports::Error::Forbidden) => Ok("forbidden"),
+        CancelError::Indeterminate => Err(Error::ServerPartialFail),
+        CancelError::Store(ports::Error::Conflict) if conditional => Err(Error::StateMismatch),
+        CancelError::Store(ports::Error::Deadline) => Err(Error::ExecutionDeadline),
+        CancelError::Store(ports::Error::Capacity) => Err(Error::StorageCapacity),
+        CancelError::Store(ports::Error::Corrupt) => Err(Error::Storage(ports::Error::Corrupt)),
+        CancelError::Store(_) => Err(Error::StorageBusy),
     }
 }

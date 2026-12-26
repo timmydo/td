@@ -5,7 +5,7 @@ use crate::{
     email_mutation::UpdateResult,
     ids::{AccountId, BlobId, EmailId, IdentityId, StoreEpoch, SubmissionId, ThreadId},
     jmap_request::{
-        dispatch::{self, SubmissionCanceled},
+        dispatch::{self, CancelError, CancelRequest, SubmissionCanceled},
         response, CORE, MAIL, SUBMISSION,
     },
     limits::Limits,
@@ -80,9 +80,9 @@ impl SubmissionCreator for Service {
     }
     fn create(
         &self,
-        input: sending::Input,
+        input: SendRequest,
         meter: &mut Meter,
-    ) -> Result<SubmissionCreated, sending::Error> {
+    ) -> Result<SubmissionCreated, SendError> {
         assert_eq!(input.account, ACCOUNT);
         assert_eq!(input.device, DEVICE);
         assert_eq!(input.email, EMAIL);
@@ -90,76 +90,27 @@ impl SubmissionCreator for Service {
         assert_eq!(input.deadline, deadline(90));
         assert_eq!(meter.deadline(), deadline(100).into());
         self.creates.fetch_add(1, Ordering::Relaxed);
+        let refuse = |error: ports::Error| Err(SendError::Store(error));
+        let envelope = |error: Envelope| Err(SendError::Envelope(error));
         match self.create_mode {
-            1 => return Err(sending::Error::Publication(submissions::Error::Quota)),
-            2 => {
-                return Err(sending::Error::Publication(
-                    submissions::Error::Indeterminate,
-                ))
-            }
+            1 => return refuse(ports::Error::Quota),
+            2 => return Err(SendError::Indeterminate),
             3 => self.clock.0.store(95, Ordering::Relaxed),
-            4 => {
-                return Err(sending::Error::Input(
-                    crate::storage::submission_input::Error::State,
-                ))
-            }
-            5 => {
-                return Err(sending::Error::Input(
-                    crate::storage::submission_input::Error::Envelope(
-                        crate::submission_envelope::Error::NoRecipients,
-                    ),
-                ))
-            }
-            6 => {
-                return Err(sending::Error::Input(
-                    crate::storage::submission_input::Error::Envelope(
-                        crate::submission_envelope::Error::TooManyRecipients,
-                    ),
-                ))
-            }
-            7 => {
-                return Err(sending::Error::Input(
-                    crate::storage::submission_input::Error::Identity,
-                ))
-            }
-            8 => {
-                return Err(sending::Error::Input(
-                    crate::storage::submission_input::Error::Envelope(
-                        crate::submission_envelope::Error::ForbiddenFrom,
-                    ),
-                ))
-            }
-            9 => return Err(sending::Error::Admission(ports::Error::Busy)),
-            10 => {
-                return Err(sending::Error::Publication(submissions::Error::Work(
-                    ports::Error::Deadline,
-                )))
-            }
-            11 => return Err(sending::Error::Admission(ports::Error::Capacity)),
-            12 => {
-                return Err(sending::Error::Input(
-                    crate::storage::submission_input::Error::Read(
-                        crate::storage::read::Error::Connection(
-                            crate::storage::probe::Error::Transport,
-                        ),
-                    ),
-                ))
-            }
-            13 | 14 => {
-                return Err(sending::Error::Input(
-                    crate::storage::submission_input::Error::Read(
-                        crate::storage::read::Error::Body(crate::storage::body::Error::Read(
-                            if self.create_mode == 13 {
-                                ports::Error::Deadline
-                            } else {
-                                ports::Error::Io {
-                                    kind: std::io::ErrorKind::ConnectionAborted,
-                                    os_code: None,
-                                }
-                            },
-                        )),
-                    ),
-                ))
+            4 => return refuse(ports::Error::Conflict),
+            5 => return envelope(Envelope::NoRecipients),
+            6 => return envelope(Envelope::TooManyRecipients),
+            7 => return Err(SendError::Identity),
+            8 => return envelope(Envelope::ForbiddenFrom),
+            9 => return refuse(ports::Error::Busy),
+            10 => return refuse(ports::Error::Deadline),
+            11 => return refuse(ports::Error::Capacity),
+            12 => return Err(SendError::Missing),
+            13 => return envelope(Envelope::Policy(ports::Error::Deadline)),
+            14 => {
+                return refuse(ports::Error::Io {
+                    kind: std::io::ErrorKind::ConnectionAborted,
+                    os_code: None,
+                })
             }
             _ => (),
         }
@@ -571,6 +522,7 @@ fn creation_policy_errors_preserve_the_specific_refusal() {
         (6, "tooManyRecipients"),
         (7, "invalidProperties"),
         (8, "forbiddenFrom"),
+        (12, "invalidProperties"),
     ] {
         let service = Service::new(mode, 0);
         let result = run(input(true), &service).unwrap();
@@ -581,6 +533,9 @@ fn creation_policy_errors_preserve_the_specific_refusal() {
         }
         if mode == 7 {
             assert_eq!(error["properties"][0].as_str(), Some("identityId"));
+        }
+        if mode == 12 {
+            assert_eq!(error["properties"][0].as_str(), Some("emailId"));
         }
         assert_eq!(service.files.load(Ordering::Relaxed), 0);
     }
@@ -616,7 +571,6 @@ fn transient_failures_and_deterministic_work_have_method_errors() {
         (9, "serverUnavailable", "storageBusy"),
         (10, "serverUnavailable", "executionDeadline"),
         (11, "serverFail", "storageWorkLimit"),
-        (12, "serverUnavailable", "storageBusy"),
         (13, "serverUnavailable", "executionDeadline"),
         (14, "serverUnavailable", "storageBusy"),
     ] {
@@ -794,12 +748,9 @@ fn send_batch_rejects_update_and_destroy_first_calls_before_effects() {
 impl crate::jmap_request::dispatch::SubmissionCanceler for Service {
     fn cancel(
         &self,
-        input: crate::storage::http_cancellations::Input,
+        input: CancelRequest,
         meter: &mut Meter,
-    ) -> Result<SubmissionCanceled, crate::storage::http_cancellations::Error> {
-        use crate::{
-            storage::http_cancellations::Error as Http, storage::submission_cancel as cancel,
-        };
+    ) -> Result<SubmissionCanceled, CancelError> {
         assert_eq!(input.account, ACCOUNT);
         assert_eq!(input.device, DEVICE);
         assert_eq!(input.submission, SUBMITTED);
@@ -807,24 +758,19 @@ impl crate::jmap_request::dispatch::SubmissionCanceler for Service {
         assert_eq!(meter.deadline(), deadline(100).into());
         self.cancels.fetch_add(1, Ordering::Relaxed);
         let error = match self.cancel_mode {
-            1 => Some(cancel::Error::CannotUnsend),
-            2 => Some(cancel::Error::Indeterminate),
-            4 => Some(cancel::Error::StateMismatch),
-            5 => Some(cancel::Error::Missing),
-            6 => Some(cancel::Error::Unauthenticated),
-            7 => Some(cancel::Error::Capacity),
-            8 => Some(cancel::Error::Deadline),
-            12 => Some(cancel::Error::Fence),
+            1 => Some(CancelError::CannotUnsend),
+            2 => Some(CancelError::Indeterminate),
+            4 => Some(CancelError::Store(ports::Error::Conflict)),
+            5 => Some(CancelError::Missing),
+            6 => Some(CancelError::Store(ports::Error::Forbidden)),
+            7 => Some(CancelError::Store(ports::Error::Corrupt)),
+            8 => Some(CancelError::Store(ports::Error::Deadline)),
+            9 => Some(CancelError::Store(ports::Error::Capacity)),
+            13 => Some(CancelError::Store(ports::Error::Busy)),
             _ => None,
         };
         if let Some(error) = error {
-            return Err(Http::Publication(error));
-        }
-        if self.cancel_mode == 9 {
-            return Err(Http::Admission(ports::Error::Capacity));
-        }
-        if self.cancel_mode == 13 {
-            return Err(Http::Admission(ports::Error::Busy));
+            return Err(error);
         }
         if self.cancel_mode == 3 {
             self.clock.0.store(95, Ordering::Relaxed);
@@ -887,11 +833,9 @@ fn cancellation_dispatch_distinguishes_refusal_from_uncertainty_and_limits() {
         (2, "serverPartialFail", true),
         (5, "notFound", false),
         (6, "forbidden", false),
-        (7, "cannotUnsend", false),
         (8, "serverUnavailable", true),
         (9, "serverFail", true),
         (10, "serverPartialFail", true),
-        (12, "cannotUnsend", false),
         (13, "serverUnavailable", true),
     ] {
         let mut service = Service::new(0, 0);
@@ -914,6 +858,16 @@ fn cancellation_dispatch_distinguishes_refusal_from_uncertainty_and_limits() {
         }
         assert_eq!(service.cancels.load(Ordering::Relaxed), 1);
     }
+}
+#[test]
+fn cancellation_of_corrupt_state_fails_the_request() {
+    let mut service = Service::new(0, 0);
+    service.cancel_mode = 7;
+    let request = cancellation_input(td_json::json!({"undoStatus":"canceled"}));
+    assert!(matches!(
+        run(request, &service),
+        Err(Error::Storage(ports::Error::Corrupt))
+    ));
 }
 #[test]
 fn cancellation_dispatch_rejects_unsupported_patches_before_publication() {

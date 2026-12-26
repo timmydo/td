@@ -175,7 +175,7 @@ pub fn run_with_options(
                         None
                     };
                     let search_fields = if search {
-                        crate::postgres_search::prepare(body, deadline)?
+                        crate::search_index::prepare(body, deadline)?
                     } else {
                         None
                     };
@@ -196,7 +196,7 @@ pub fn run_with_options(
             let search_size = search_fields
                 .as_ref()
                 .map_or(0, |value| value.fields.len() + value.candidate_text.len());
-            if search_bytes + search_size > 2 * crate::postgres_search::MAX_BYTES {
+            if search_bytes + search_size > 2 * crate::search_index::MAX_BYTES {
                 report.done = false;
                 break;
             }
@@ -220,9 +220,7 @@ pub fn run_with_options(
             }
             if search {
                 let written = worker
-                    .run(move |client| {
-                        crate::postgres_search::store(client, metadata, search_fields)
-                    })
+                    .run(move |client| crate::search_index::store(client, metadata, search_fields))
                     .map_err(Error::Connection)?
                     .map_err(|_| Error::Database)?;
                 if written {

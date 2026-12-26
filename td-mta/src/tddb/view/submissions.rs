@@ -6,7 +6,7 @@ use super::{
 use crate::{
     ids::{EmailId, IdentityId, SubmissionId, ThreadId},
     ports::Error,
-    storage::read::{SubmissionMetadata, SubmissionPage, SubmissionQuery, MAX_SUBMISSION_PAGE},
+    storage::{SubmissionMetadata, SubmissionPage, SubmissionQuery, MAX_SUBMISSION_PAGE},
     sync::{QueryState, QueryType},
 };
 use td_db_client::wire::Arg;

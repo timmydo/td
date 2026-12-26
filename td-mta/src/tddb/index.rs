@@ -6,12 +6,8 @@ use super::{
     RoleSocket,
 };
 use crate::{
-    format::row::BlobRow,
-    ids::BlobId,
-    jmap_request::dispatch::SearchFields,
-    ports::Error,
-    storage::{body::MAX_BODY_BYTES, search},
-    store_fs::PinnedBlob,
+    format::row::BlobRow, ids::BlobId, jmap_request::dispatch::SearchFields, ports::Error,
+    search_index, storage::MAX_BODY_BYTES, store_fs::PinnedBlob,
 };
 use std::time::Instant;
 use td_alloc::Buffer;
@@ -79,7 +75,7 @@ impl Service<'_> {
             };
             let blob = BlobId::from_bytes(next.blob);
             let mut pin = PinnedBlob::from_verified(&mut body, blob, next.row)?;
-            search::prepare_start(&mut pin, self.schema.reading, job)?
+            search_index::prepare_start(&mut pin, self.schema.reading, job)?
         };
         drop(bytes);
         let mut db = self.connect(Role::Owner, job, entropy)?;
@@ -96,7 +92,7 @@ impl Service<'_> {
         &self,
         db: &mut Writer<'_, RoleSocket>,
         text: &Lacking,
-        prepared: &search::Prepared,
+        prepared: &search_index::Prepared,
         job: Instant,
     ) -> Result<bool, Error> {
         let fields = Content::of(&prepared.fields)?;

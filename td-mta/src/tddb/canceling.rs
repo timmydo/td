@@ -7,9 +7,8 @@ use super::{
 use crate::{
     admission::work::Meter,
     format::{row::MAX_RECIPIENTS, Sequence},
-    jmap_request::dispatch::{SubmissionCanceled, SubmissionCanceler},
+    jmap_request::dispatch::{CancelError, CancelRequest, SubmissionCanceled, SubmissionCanceler},
     ports::{CommitFailure, Error},
-    storage::{http_cancellations as canceling, submission_cancel as refusals},
 };
 use td_db_client::wire::Arg;
 use td_db_types::Value;
@@ -55,32 +54,22 @@ impl Plan for Cancellation {
     }
 }
 
-fn refused(error: Error) -> canceling::Error {
-    match error {
-        Error::Conflict => canceling::Error::Publication(refusals::Error::StateMismatch),
-        error => canceling::Error::Admission(error),
-    }
-}
-
 impl SubmissionCanceler for Changes<'_> {
     fn cancel(
         &self,
-        input: canceling::Input,
+        input: CancelRequest,
         _: &mut Meter,
-    ) -> Result<SubmissionCanceled, canceling::Error> {
+    ) -> Result<SubmissionCanceled, CancelError> {
         self.allow(input.account, input.device)?;
         let expected = input
             .expected
             .map(|(epoch, sequence)| (epoch, Sequence::from_u64(sequence)));
-        let done = self
-            .apply(expected, None, |db, last| {
-                self.cancellation(db, last, *input.submission.as_bytes())
-            })
-            .map_err(refused)?;
-        let refuse = |error| Err(canceling::Error::Publication(error));
+        let done = self.apply(expected, None, |db, last| {
+            self.cancellation(db, last, *input.submission.as_bytes())
+        })?;
         let canceled = match done.plan.verdict {
-            Verdict::Missing => return refuse(refusals::Error::Missing),
-            Verdict::Sent => return refuse(refusals::Error::CannotUnsend),
+            Verdict::Missing => return Err(CancelError::Missing),
+            Verdict::Sent => return Err(CancelError::CannotUnsend),
             Verdict::Cancel(canceled) => canceled,
         };
         match done.outcome {
@@ -91,8 +80,8 @@ impl SubmissionCanceler for Changes<'_> {
                 old_sequence: done.before.number(),
                 new_sequence: next.number(),
             }),
-            Err(CommitFailure::Indeterminate(_)) => refuse(refusals::Error::Indeterminate),
-            Err(CommitFailure::Rejected(error)) => Err(refused(error)),
+            Err(CommitFailure::Indeterminate(_)) => Err(CancelError::Indeterminate),
+            Err(CommitFailure::Rejected(error)) => Err(error.into()),
         }
     }
 }

@@ -8,31 +8,6 @@ use crate::{
 };
 use std::ops::Range;
 use td_json::scan;
-enum View<'v> {
-    Postgres(&'v mut dyn super::MailRead),
-}
-impl View<'_> {
-    fn identity(&self) -> crate::ports::ViewIdentity {
-        match self {
-            Self::Postgres(view) => view.identity(),
-        }
-    }
-    fn check(&mut self) -> Result<(), Error> {
-        match self {
-            Self::Postgres(view) => view.check(),
-        }
-    }
-    fn thread_emails(
-        &mut self,
-        thread: ThreadId,
-        after: Option<crate::ports::ThreadEmail>,
-        maximum: usize,
-    ) -> Result<Option<crate::ports::ThreadEmails>, Error> {
-        match self {
-            Self::Postgres(view) => view.thread_emails(thread, after, maximum),
-        }
-    }
-}
 impl Worker<'_, '_, '_, '_, '_> {
     pub(super) fn thread_get(
         &mut self,
@@ -77,10 +52,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         }
         let mut read = self.read.take();
         let result = (|| {
-            let mut view = View::Postgres(super::reborrow_read(
-                &mut **read.as_mut().ok_or(Error::State)?,
-            ));
-
+            let view = super::reborrow_read(&mut **read.as_mut().ok_or(Error::State)?);
             let identity = view.identity();
             let mut state_bytes = [0; DataState::WIRE_BYTES];
             let state = DataState {

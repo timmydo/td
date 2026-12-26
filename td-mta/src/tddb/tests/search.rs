@@ -5,7 +5,7 @@ use super::{
     relaying::{select, Stop},
     *,
 };
-use crate::{ids::SubmissionId, smtp_receiving::Control, storage::read::SubmissionQuery};
+use crate::{ids::SubmissionId, smtp_receiving::Control, storage::SubmissionQuery};
 use td_mta_schema::snapshot;
 
 /// Fill the index, and say what the pass did.

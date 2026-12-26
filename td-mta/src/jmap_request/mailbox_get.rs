@@ -59,14 +59,14 @@ impl Worker<'_, '_, '_, '_, '_> {
         self.check()?;
         if let Some(view) = self.read.take() {
             let result =
-                self.postgres_mailboxes(view, &account, &mut requested, all, maximum, projection);
+                self.mailbox_rows(view, &account, &mut requested, all, maximum, projection);
             self.read = Some(view);
             return result;
         }
         Err(Error::Storage(crate::ports::Error::Invalid))
     }
 
-    fn postgres_mailboxes(
+    fn mailbox_rows(
         &mut self,
         view: &mut dyn super::MailRead,
         account: &super::push::Name,

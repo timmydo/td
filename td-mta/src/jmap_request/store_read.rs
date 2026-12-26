@@ -10,7 +10,10 @@ use crate::{
     ids::{EmailId, MailboxId, SubmissionId, ThreadId},
     jmap_request::Mutation,
     ports,
-    storage::{body::MAX_BODY_BYTES, mailboxes::Mailbox, read},
+    storage::{
+        EmailPage, EmailQuery, Mailbox, SubmissionMetadata, SubmissionPage, SubmissionQuery,
+        MAX_BODY_BYTES,
+    },
     store_fs::PinnedBlob,
     sync::{DataState, DataType},
     tddb::{change::Changes, view::View},
@@ -89,23 +92,23 @@ pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
 }
 
 impl Source for View<'_, '_> {
-    type Error = read::Error;
-    fn check_snapshot(&mut self) -> Result<(), read::Error> {
-        Ok(View::check(self)?)
+    type Error = ports::Error;
+    fn check_snapshot(&mut self) -> Result<(), ports::Error> {
+        View::check(self)
     }
     fn email_metadata(
         &mut self,
         email: EmailId,
         _scratch: &mut [u8],
-    ) -> Result<Option<EmailMetadata>, read::Error> {
-        Ok(self.email(email)?)
+    ) -> Result<Option<EmailMetadata>, ports::Error> {
+        self.email(email)
     }
     fn email_mailboxes(
         &mut self,
         email: EmailId,
         after: Option<MailboxId>,
         maximum: usize,
-    ) -> Result<EmailValues<MailboxId>, read::Error> {
+    ) -> Result<EmailValues<MailboxId>, ports::Error> {
         let (values, has_more) = View::email_mailboxes(self, email, after, maximum)?;
         Ok(EmailValues {
             identity: View::identity(self),
@@ -119,7 +122,7 @@ impl Source for View<'_, '_> {
         email: EmailId,
         after: Option<&str>,
         maximum: usize,
-    ) -> Result<EmailValues<String>, read::Error> {
+    ) -> Result<EmailValues<String>, ports::Error> {
         let (values, has_more) = View::email_keywords(self, email, after, maximum)?;
         Ok(EmailValues {
             identity: View::identity(self),
@@ -132,8 +135,8 @@ impl Source for View<'_, '_> {
         &mut self,
         admission: &dyn td_alloc::Reservations,
         email: EmailId,
-    ) -> Result<Option<crate::sender_authentication::Results>, read::Error> {
-        Ok(self.authentication(admission, email)?)
+    ) -> Result<Option<crate::sender_authentication::Results>, ports::Error> {
+        self.authentication(admission, email)
     }
 }
 
@@ -162,7 +165,7 @@ impl MailRead for View<'_, '_> {
         if !self.prefetched(id) {
             return Ok(false);
         }
-        if crate::storage::search::compatible(limits) {
+        if crate::search_index::compatible(limits) {
             if self.search_incomplete(id).map_err(storage)? {
                 return Err(Error::MessageInterpretation);
             }
@@ -209,23 +212,20 @@ impl MailRead for View<'_, '_> {
     fn mailboxes(&mut self) -> Result<Vec<Mailbox>, Error> {
         View::mailboxes(self).map_err(storage)
     }
-    fn query(&mut self, query: read::EmailQuery) -> Result<read::EmailPage, Error> {
+    fn query(&mut self, query: EmailQuery) -> Result<EmailPage, Error> {
         View::query(self, query).map_err(storage)
     }
     fn search_candidates(
         &mut self,
-        query: read::EmailQuery,
+        query: EmailQuery,
         term: Option<&str>,
-    ) -> Result<read::EmailPage, Error> {
+    ) -> Result<EmailPage, Error> {
         View::search_candidates(self, query, term).map_err(storage)
     }
-    fn query_submissions(
-        &mut self,
-        query: read::SubmissionQuery,
-    ) -> Result<read::SubmissionPage, Error> {
+    fn query_submissions(&mut self, query: SubmissionQuery) -> Result<SubmissionPage, Error> {
         View::query_submissions(self, query).map_err(storage)
     }
-    fn submission(&mut self, id: SubmissionId) -> Result<Option<read::SubmissionMetadata>, Error> {
+    fn submission(&mut self, id: SubmissionId) -> Result<Option<SubmissionMetadata>, Error> {
         View::submission(self, id).map_err(storage)
     }
     fn changes(

@@ -4,60 +4,72 @@ use crate::{
     admission::work::Meter,
     bounded::TextBuffer,
     format::Sequence,
-    ids::DeviceId,
-    ports::{self, Clock},
-    storage::http_submissions as sending,
-    storage::http_updates as filing,
-    storage::submissions,
+    ids::{AccountId, DeviceId, EmailId, IdentityId, StoreEpoch, SubmissionId},
+    ports::{self, Clock, Deadline},
     store_fs::{CommitError, EmailUpdateCompletion, EmailUpdateResult, FilingRequest, UploadError},
-    submission_request,
+    submission_envelope::Error as Envelope,
+    submission_freeze, submission_request,
     sync::{DataState, DataType},
     wire,
 };
 use std::ops::Range;
 
+/// The message to send, as whom, and at which state of the account.
+pub struct SendRequest {
+    pub account: AccountId,
+    pub device: DeviceId,
+    pub email: EmailId,
+    pub identity: IdentityId,
+    pub expected: Option<(StoreEpoch, u64)>,
+    pub deadline: Deadline,
+}
+
+/// Why a message was not taken to be sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SendError {
+    /// `Conflict` if the account changed.
+    Store(ports::Error),
+    /// It may have been taken: the answer to the commit is lost.
+    Indeterminate,
+    /// There is no such message, or no longer.
+    Missing,
+    /// The account has no such identity.
+    Identity,
+    Envelope(Envelope),
+}
+impl From<ports::Error> for SendError {
+    fn from(error: ports::Error) -> Self {
+        Self::Store(error)
+    }
+}
+impl From<submission_freeze::Error> for SendError {
+    fn from(error: submission_freeze::Error) -> Self {
+        use submission_freeze::Error as Freeze;
+        match error {
+            Freeze::Work(error) | Freeze::Envelope(Envelope::Policy(error)) => Self::Store(error),
+            Freeze::Envelope(error) => Self::Envelope(error),
+            Freeze::Headers => Self::Envelope(Envelope::Headers),
+            Freeze::Capacity => Self::Store(ports::Error::Capacity),
+        }
+    }
+}
+
 /// What a created submission reports to the client: only what a store can still
 /// tell after the answer to its commit was lost.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SubmissionCreated {
-    pub submission: crate::ids::SubmissionId,
-    pub email: crate::ids::EmailId,
+    pub submission: SubmissionId,
+    pub email: EmailId,
     pub old_sequence: u64,
     pub new_sequence: u64,
-}
-
-impl From<submissions::Outcome> for SubmissionCreated {
-    fn from(done: submissions::Outcome) -> Self {
-        Self {
-            submission: done.submission,
-            email: done.email,
-            old_sequence: done.old_sequence,
-            new_sequence: done.new_sequence,
-        }
-    }
 }
 
 /// Trusted fixed-worker adapter. Publication and preparation spend the supplied
 /// original meter; an indeterminate result must retain its operation fence.
 pub trait SubmissionCreator {
     fn recipient_maximum(&self) -> usize;
-    fn create(
-        &self,
-        input: sending::Input,
-        meter: &mut Meter,
-    ) -> Result<SubmissionCreated, sending::Error>;
-}
-impl SubmissionCreator for sending::Submissions<'_> {
-    fn recipient_maximum(&self) -> usize {
-        self.binding.recipient_maximum()
-    }
-    fn create(
-        &self,
-        input: sending::Input,
-        meter: &mut Meter,
-    ) -> Result<SubmissionCreated, sending::Error> {
-        sending::Submissions::create(self, input, meter).map(SubmissionCreated::from)
-    }
+    fn create(&self, input: SendRequest, meter: &mut Meter)
+        -> Result<SubmissionCreated, SendError>;
 }
 pub trait SubmissionFiler {
     fn file(
@@ -65,15 +77,6 @@ pub trait SubmissionFiler {
         input: FilingRequest,
         meter: &mut Meter,
     ) -> Result<EmailUpdateCompletion, UploadError>;
-}
-impl SubmissionFiler for filing::Updates<'_> {
-    fn file(
-        &self,
-        input: FilingRequest,
-        meter: &mut Meter,
-    ) -> Result<EmailUpdateCompletion, UploadError> {
-        filing::Updates::file(self, input, meter)
-    }
 }
 #[derive(Clone, Copy)]
 pub struct SubmissionAccess<'a> {
@@ -261,7 +264,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             .retention
             .with_mutation_meter(self.execution, |meter| {
                 Ok(access.creator.create(
-                    sending::Input {
+                    SendRequest {
                         account: self.account,
                         device: access.device,
                         email,
@@ -274,14 +277,10 @@ impl Worker<'_, '_, '_, '_, '_> {
             })
             .map_err(|error| super::email_set::failure(error, expected.is_some()))?;
         let result = match result {
-            Err(sending::Error::Publication(submissions::Error::Indeterminate)) => {
-                return Err(Error::ServerPartialFail)
+            Err(SendError::Indeterminate) => return Err(Error::ServerPartialFail),
+            Err(SendError::Store(ports::Error::Conflict)) if expected.is_some() => {
+                return Err(Error::StateMismatch)
             }
-            Err(
-                sending::Error::Publication(submissions::Error::State)
-                | sending::Error::Input(crate::storage::submission_input::Error::State)
-                | sending::Error::Admission(ports::Error::Conflict),
-            ) if expected.is_some() => return Err(Error::StateMismatch),
             Err(error) => {
                 if let Some(method) = creation_method_error(error) {
                     return Err(method);
@@ -388,82 +387,39 @@ impl Worker<'_, '_, '_, '_, '_> {
         }
     }
 }
-fn creation_method_error(error: sending::Error) -> Option<Error> {
-    use crate::{
-        storage::probe::Error as Connection, storage::read::Error as Read,
-        storage::submission_input::Error as Input, submission_envelope::Error as Envelope,
+fn creation_method_error(error: SendError) -> Option<Error> {
+    let (SendError::Store(error) | SendError::Envelope(Envelope::Policy(error))) = error else {
+        return None;
     };
-    let port = match error {
-        sending::Error::Admission(error)
-        | sending::Error::Input(Input::Work(error) | Input::Envelope(Envelope::Policy(error)))
-        | sending::Error::Publication(submissions::Error::Work(error)) => Some(error),
-        sending::Error::Input(Input::Read(
-            Read::Output(error) | Read::Body(crate::storage::body::Error::Read(error)),
-        )) => Some(error),
-        _ => None,
-    };
-    if let Some(error) = port {
-        return match error {
-            ports::Error::Deadline => Some(Error::ExecutionDeadline),
-            ports::Error::Capacity => Some(Error::StorageCapacity),
-            ports::Error::Busy
-            | ports::Error::Dns
-            | ports::Error::Tls
-            | ports::Error::Io { .. } => Some(Error::StorageBusy),
-            _ => None,
-        };
-    }
     match error {
-        sending::Error::Input(Input::Read(
-            Read::Body(crate::storage::body::Error::Connection(Connection::Deadline))
-            | Read::Connection(Connection::Deadline),
-        ))
-        | sending::Error::Publication(submissions::Error::Connection(Connection::Deadline)) => {
-            Some(Error::ExecutionDeadline)
+        ports::Error::Deadline => Some(Error::ExecutionDeadline),
+        ports::Error::Capacity => Some(Error::StorageCapacity),
+        ports::Error::Busy | ports::Error::Dns | ports::Error::Tls | ports::Error::Io { .. } => {
+            Some(Error::StorageBusy)
         }
-        sending::Error::Input(Input::Read(
-            Read::Busy
-            | Read::Body(crate::storage::body::Error::Connection(
-                Connection::Transport | Connection::Database,
-            ))
-            | Read::Connection(Connection::Transport | Connection::Database),
-        ))
-        | sending::Error::Publication(submissions::Error::Connection(
-            Connection::Transport | Connection::Database,
-        )) => Some(Error::StorageBusy),
-        sending::Error::Input(
-            Input::Capacity
-            | Input::Read(Read::Capacity | Read::Body(crate::storage::body::Error::Capacity)),
-        )
-        | sending::Error::Publication(submissions::Error::Capacity) => Some(Error::StorageCapacity),
         _ => None,
     }
 }
 fn write_creation_error(
     output: &mut TextBuffer<'_>,
-    error: sending::Error,
+    error: SendError,
     maximum: usize,
 ) -> Result<(), Error> {
-    use crate::{
-        storage::submission_input::Error as Input,
-        submission_envelope::{Error as Envelope, Field},
-    };
+    use crate::submission_envelope::Field;
     let (kind, properties) = match error {
-        sending::Error::Publication(submissions::Error::Quota) => ("overQuota", None),
-        sending::Error::Input(Input::Identity) => ("invalidProperties", Some("identityId")),
-        sending::Error::Input(Input::Read(crate::storage::read::Error::Body(
-            crate::storage::body::Error::Missing,
-        ))) => ("invalidProperties", Some("emailId")),
-        sending::Error::Input(Input::Envelope(Envelope::NoRecipients)) => ("noRecipients", None),
-        sending::Error::Input(Input::Envelope(Envelope::ForbiddenFrom)) => ("forbiddenFrom", None),
-        sending::Error::Input(Input::Envelope(Envelope::TooManyRecipients)) => {
+        SendError::Store(ports::Error::Quota) => ("overQuota", None),
+        SendError::Identity => ("invalidProperties", Some("identityId")),
+        SendError::Missing => ("invalidProperties", Some("emailId")),
+        SendError::Envelope(Envelope::NoRecipients) => ("noRecipients", None),
+        SendError::Envelope(Envelope::ForbiddenFrom) => ("forbiddenFrom", None),
+        SendError::Envelope(Envelope::TooManyRecipients) => {
             return output
                 .format(format_args!(
                     "{{\"type\":\"tooManyRecipients\",\"maxRecipients\":{maximum}}}"
                 ))
                 .map_err(|_| Error::ServerPartialFail);
         }
-        sending::Error::Input(Input::Envelope(Envelope::InvalidEmail(field))) => (
+        SendError::Envelope(Envelope::InvalidEmail(field)) => (
             "invalidEmail",
             Some(match field {
                 Field::From => "from",
@@ -473,9 +429,7 @@ fn write_creation_error(
                 Field::Bcc => "bcc",
             }),
         ),
-        sending::Error::Input(Input::Headers | Input::Envelope(Envelope::Headers)) => {
-            ("invalidEmail", None)
-        }
+        SendError::Envelope(Envelope::Headers) => ("invalidEmail", None),
         _ => ("serverFail", None),
     };
     output

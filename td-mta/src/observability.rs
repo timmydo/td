@@ -164,8 +164,8 @@ impl RelayStep {
         }
     }
 }
-fn connect_stage(stage: crate::storage::relay_connect::Stage) -> &'static str {
-    use crate::storage::relay_connect::Stage;
+fn connect_stage(stage: crate::smtp_relay_connect::Stage) -> &'static str {
+    use crate::smtp_relay_connect::Stage;
     match stage {
         Stage::Admission => "admission",
         Stage::Resolve => "resolve",
@@ -289,7 +289,7 @@ pub enum Kind {
         error: NoticeError,
     },
     RelayConnectionFailed {
-        stage: crate::storage::relay_connect::Stage,
+        stage: crate::smtp_relay_connect::Stage,
         error: Option<crate::ports::Error>,
     },
     RelayStepFailed {
@@ -828,11 +828,11 @@ mod tests {
                 stage: RelayStep::LeaseRenewal,
             },
             Kind::RelayConnectionFailed {
-                stage: crate::storage::relay_connect::Stage::Auth,
+                stage: crate::smtp_relay_connect::Stage::Auth,
                 error: Some(crate::ports::Error::Invalid),
             },
             Kind::RelayConnectionFailed {
-                stage: crate::storage::relay_connect::Stage::Admission,
+                stage: crate::smtp_relay_connect::Stage::Admission,
                 error: None,
             },
             Kind::RelayStepFailed {

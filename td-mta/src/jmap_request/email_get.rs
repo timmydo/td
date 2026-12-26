@@ -140,7 +140,6 @@ fn validate_name<'a>(
     Ok(property)
 }
 pub(super) use body::search_verified;
-pub(crate) use body::write_with_evidence;
 pub use body::{collect_search_start, collect_verified_search};
 pub use body::{write_verified, Output};
 pub(super) struct BodyProjection<'a> {
@@ -150,53 +149,6 @@ pub(super) struct BodyProjection<'a> {
     pub options: Options,
     pub clock: &'a dyn Clock,
     pub work: &'a mut Meter,
-}
-enum View<'v> {
-    Postgres(&'v mut dyn super::MailRead),
-}
-impl View<'_> {
-    fn identity(&self) -> crate::ports::ViewIdentity {
-        match self {
-            Self::Postgres(view) => view.identity(),
-        }
-    }
-    fn check_snapshot(&mut self) -> Result<(), Error> {
-        match self {
-            Self::Postgres(view) => view.check(),
-        }
-    }
-    fn metadata(
-        &mut self,
-        id: EmailId,
-        row: &mut [u8],
-    ) -> Result<Option<crate::email_response::EmailMetadata>, Error> {
-        match self {
-            Self::Postgres(view) => view
-                .email_metadata(id, row)
-                .map_err(super::postgres_read_error),
-        }
-    }
-    fn members(
-        &mut self,
-        admission: &dyn td_alloc::Reservations,
-        id: EmailId,
-        selected: Stored,
-        row: &mut [u8],
-        sink: impl FnMut(&[u8]) -> Result<(), crate::ports::Error>,
-    ) -> Result<bool, Error> {
-        match self {
-            Self::Postgres(view) => crate::email_response::write_members(
-                admission,
-                &mut **view,
-                id,
-                selected,
-                row,
-                sink,
-                false,
-            )
-            .map_err(super::postgres_read_error),
-        }
-    }
 }
 impl Worker<'_, '_, '_, '_, '_> {
     pub(super) fn email_get(
@@ -255,38 +207,32 @@ impl Worker<'_, '_, '_, '_, '_> {
         let started = std::time::Instant::now();
         let mut read = self.read.take();
         let result = (|| {
-            let mut view = View::Postgres(super::reborrow_read(
-                &mut **read.as_mut().ok_or(Error::State)?,
-            ));
+            let view = super::reborrow_read(&mut **read.as_mut().ok_or(Error::State)?);
             let mut row =
                 td_alloc::Buffer::filled(self.budget, crate::format::MAX_VALUE_BYTES, 0u8)
                     .map_err(|_| Error::ResponseCapacity)?;
             if all {
-                match &mut view {
-                    View::Postgres(view) => {
-                        let page = view.query(crate::storage::read::EmailQuery {
-                            scope: crate::storage::read::EmailScope::All,
-                            after: None,
-                            before: None,
-                            ascending: true,
-                            position: 0,
-                            limit: limits.objects_per_method,
-                            calculate_total: false,
-                        })?;
-                        if page.has_more || page.ids.len() > limits.objects_per_method {
-                            return Err(Error::RequestTooLarge);
-                        }
-                        for id in page.ids {
-                            self.check()?;
-                            requested
-                                .try_push(Requested {
-                                    name: None,
-                                    id: Some(id),
-                                    found: false,
-                                })
-                                .map_err(|_| Error::ResponseCapacity)?;
-                        }
-                    }
+                let page = view.query(crate::storage::EmailQuery {
+                    scope: crate::storage::EmailScope::All,
+                    after: None,
+                    before: None,
+                    ascending: true,
+                    position: 0,
+                    limit: limits.objects_per_method,
+                    calculate_total: false,
+                })?;
+                if page.has_more || page.ids.len() > limits.objects_per_method {
+                    return Err(Error::RequestTooLarge);
+                }
+                for id in page.ids {
+                    self.check()?;
+                    requested
+                        .try_push(Requested {
+                            name: None,
+                            id: Some(id),
+                            found: false,
+                        })
+                        .map_err(|_| Error::ResponseCapacity)?;
                 }
             }
             let identity = view.identity();
@@ -306,27 +252,21 @@ impl Worker<'_, '_, '_, '_, '_> {
             self.append(state.as_bytes())?;
             self.append(br#"","list":["#)?;
             let mut first = true;
-            let mut ids = td_alloc::BudgetVec::with_capacity(
-                self.budget,
-                crate::storage::body::MAX_METADATA_IDS,
-            )
-            .map_err(|_| Error::ResponseCapacity)?;
-            for window in requested.chunks_mut(crate::storage::body::MAX_METADATA_IDS) {
+            let mut ids =
+                td_alloc::BudgetVec::with_capacity(self.budget, crate::storage::MAX_METADATA_IDS)
+                    .map_err(|_| Error::ResponseCapacity)?;
+            for window in requested.chunks_mut(crate::storage::MAX_METADATA_IDS) {
                 ids.clear();
                 for id in window.iter().filter_map(|item| item.id) {
                     ids.try_push(id).map_err(|_| Error::ResponseCapacity)?;
                 }
-                match &mut view {
-                    View::Postgres(view) => {
-                        view.prefetch_metadata(self.budget, &ids, selected.stored)?
-                    }
-                }
+                view.prefetch_metadata(self.budget, &ids, selected.stored)?;
                 for item in window {
                     self.check()?;
                     let Some(id) = item.id else {
                         continue;
                     };
-                    let Some(metadata) = view.metadata(id, &mut row)? else {
+                    let Some(metadata) = view.email_metadata(id, &mut row).map_err(storage)? else {
                         continue;
                     };
                     if !first {
@@ -334,12 +274,21 @@ impl Worker<'_, '_, '_, '_, '_> {
                     }
                     first = false;
                     let mut sink_error = None;
-                    let found = view.members(self.budget, id, selected.stored, &mut row, |bytes| {
-                        self.append(bytes).map_err(|e| {
-                            sink_error = Some(e);
-                            crate::ports::Error::Invalid
-                        })
-                    });
+                    let found = crate::email_response::write_members(
+                        self.budget,
+                        &mut *view,
+                        id,
+                        selected.stored,
+                        &mut row,
+                        |bytes| {
+                            self.append(bytes).map_err(|e| {
+                                sink_error = Some(e);
+                                crate::ports::Error::Invalid
+                            })
+                        },
+                        false,
+                    )
+                    .map_err(storage);
                     if let Some(error) = sink_error {
                         return Err(error);
                     }
@@ -347,20 +296,18 @@ impl Worker<'_, '_, '_, '_, '_> {
                         return Err(Error::State);
                     }
                     if selected.body() || !selected.headers.is_empty() {
-                        let result = match &mut view {
-                            View::Postgres(view) => view.email_body(
-                                id,
-                                BodyProjection {
-                                    metadata,
-                                    limits,
-                                    selection: &selected,
-                                    options,
-                                    clock: clock.as_ref(),
-                                    work: &mut work,
-                                },
-                                self,
-                            ),
-                        };
+                        let result = view.email_body(
+                            id,
+                            BodyProjection {
+                                metadata,
+                                limits,
+                                selection: &selected,
+                                options,
+                                clock: clock.as_ref(),
+                                work: &mut work,
+                            },
+                            self,
+                        );
                         self.check()?;
                         if let Some(stop) = work.stopped() {
                             return Err(match stop {
@@ -377,7 +324,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             self.append(br#"],"notFound":["#)?;
             self.get_not_found(&requested)?;
             self.append(b"]}")?;
-            view.check_snapshot()?;
+            view.check()?;
             self.check()?;
             let end = self.retention.publish().map_err(Error::Storage)?;
             Ok(start..end)

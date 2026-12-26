@@ -199,11 +199,11 @@ impl Worker<'_, '_, '_, '_, '_> {
     fn search_page(
         &mut self,
         view: &mut dyn super::MailRead,
-        query: crate::storage::read::EmailQuery,
+        query: crate::storage::EmailQuery,
         search: &mut super::email_search::Search,
         limits: &crate::limits::Limits,
-    ) -> Result<(crate::storage::read::EmailPage, u64), Error> {
-        use crate::storage::read::EmailPage;
+    ) -> Result<(crate::storage::EmailPage, u64), Error> {
+        use crate::storage::EmailPage;
         let mut timer = crate::performance::Timer::start(crate::performance::Phase::JmapSearch);
         if search.matched() {
             let result = view.query(query);
@@ -227,7 +227,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             .ids
             .try_reserve_exact(query.limit)
             .map_err(|_| Error::StorageCapacity)?;
-        let term = if crate::storage::search::compatible(limits) {
+        let term = if crate::search_index::compatible(limits) {
             search.candidate_term()?
         } else {
             None
@@ -238,7 +238,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             self.check()?;
             super::email_search::charge(&mut work, clock.as_ref(), batch as u64)?;
             let page = view.search_candidates(
-                crate::storage::read::EmailQuery {
+                crate::storage::EmailQuery {
                     position: offset,
                     limit: batch,
                     calculate_total: false,
@@ -252,7 +252,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             offset = offset
                 .checked_add(page.ids.len() as u64)
                 .ok_or(Error::StorageCapacity)?;
-            'candidates: for window in page.ids.chunks(crate::storage::body::MAX_METADATA_IDS) {
+            'candidates: for window in page.ids.chunks(crate::storage::MAX_METADATA_IDS) {
                 view.search_room()?;
                 view.prefetch_metadata(
                     self.budget,
@@ -304,20 +304,20 @@ impl Worker<'_, '_, '_, '_, '_> {
     ) -> Result<Range<u64>, Error> {
         let arguments = self.email_query_arguments(range, page)?;
         if let Some(view) = self.read.take() {
-            let result = self.postgres_email_query(view, arguments, limits);
+            let result = self.query_page(view, arguments, limits);
             self.read = Some(view);
             return result;
         }
         Err(Error::Storage(crate::ports::Error::Invalid))
     }
 
-    fn postgres_email_query(
+    fn query_page(
         &mut self,
         view: &mut dyn super::MailRead,
         arguments: Arguments,
         limits: &crate::limits::Limits,
     ) -> Result<Range<u64>, Error> {
-        use crate::storage::read::{EmailQuery, EmailScope};
+        use crate::storage::{EmailQuery, EmailScope};
         self.check()?;
         let query = EmailQuery {
             scope: match arguments.mailbox {

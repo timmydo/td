@@ -14,12 +14,10 @@ use crate::{
     format::{row::MAX_RECIPIENTS, Sequence},
     identity_catalog::Catalog,
     ids::{BlobId, EmailId, IdentityId, MailboxId, SubmissionId},
-    jmap_request::dispatch::{SubmissionCreated, SubmissionCreator, SubmissionFiler},
-    ports::{Clock, CommitFailure, Error},
-    storage::{
-        body, http_submissions as handing, read::Error as ReadError,
-        submission_input::Error as InputError, submissions,
+    jmap_request::dispatch::{
+        SendError, SendRequest, SubmissionCreated, SubmissionCreator, SubmissionFiler,
     },
+    ports::{Clock, CommitFailure, Error},
     store_fs::{EmailResults, EmailUpdateCompletion, FilingRequest, UploadError},
     submission_freeze::{self, Output},
 };
@@ -44,23 +42,6 @@ pub struct Sending<'a> {
     pub profile: &'a str,
     /// The route to the smart host.
     pub route: &'a str,
-}
-
-fn refused(error: Error) -> handing::Error {
-    match error {
-        Error::Quota => handing::Error::Publication(submissions::Error::Quota),
-        Error::Conflict => handing::Error::Publication(submissions::Error::State),
-        error => handing::Error::Admission(error),
-    }
-}
-
-fn unfit(error: InputError) -> handing::Error {
-    handing::Error::Input(error)
-}
-
-/// The answer if there is no such message, or no longer.
-fn missing() -> handing::Error {
-    unfit(InputError::Read(ReadError::Body(body::Error::Missing)))
 }
 
 /// A message as stored.
@@ -127,15 +108,15 @@ impl SubmissionCreator for Changes<'_> {
 
     fn create(
         &self,
-        input: handing::Input,
+        input: SendRequest,
         meter: &mut Meter,
-    ) -> Result<SubmissionCreated, handing::Error> {
+    ) -> Result<SubmissionCreated, SendError> {
         self.allow(input.account, input.device)?;
         let sending = self.sending.ok_or(Error::Forbidden)?;
         let mut identities = sending.identities.iter();
         let (_, from) = identities
             .find(|(identity, _)| *identity == input.identity)
-            .ok_or(unfit(InputError::Identity))?;
+            .ok_or(SendError::Identity)?;
         let message = self.freeze(input.email, from, meter)?;
         let content = Content::of(&message.bytes)?;
         self.charge(
@@ -148,28 +129,26 @@ impl SubmissionCreator for Changes<'_> {
         let expected = input
             .expected
             .map(|(epoch, sequence)| (epoch, Sequence::from_u64(sequence)));
-        let done = self
-            .apply(expected, Some(content), |db, last| {
-                Ok(Submit {
-                    source: self.source(db, last, input.email)?,
-                    content,
-                    message: &message,
-                    sending,
-                    submission,
-                    blob,
-                    email: input.email,
-                    identity: input.identity,
-                    caps: [
-                        quotas.body_bytes,
-                        quotas.blob_count,
-                        quotas.queue_bytes,
-                        quotas.queue_submissions,
-                    ],
-                })
+        let done = self.apply(expected, Some(content), |db, last| {
+            Ok(Submit {
+                source: self.source(db, last, input.email)?,
+                content,
+                message: &message,
+                sending,
+                submission,
+                blob,
+                email: input.email,
+                identity: input.identity,
+                caps: [
+                    quotas.body_bytes,
+                    quotas.blob_count,
+                    quotas.queue_bytes,
+                    quotas.queue_submissions,
+                ],
             })
-            .map_err(refused)?;
+        })?;
         if done.plan.source.is_none() {
-            return Err(missing());
+            return Err(SendError::Missing);
         }
         match done.outcome {
             Ok(next) => Ok(SubmissionCreated {
@@ -178,10 +157,8 @@ impl SubmissionCreator for Changes<'_> {
                 old_sequence: done.before.number(),
                 new_sequence: next.number(),
             }),
-            Err(CommitFailure::Indeterminate(_)) => Err(handing::Error::Publication(
-                submissions::Error::Indeterminate,
-            )),
-            Err(CommitFailure::Rejected(error)) => Err(refused(error)),
+            Err(CommitFailure::Indeterminate(_)) => Err(SendError::Indeterminate),
+            Err(CommitFailure::Rejected(error)) => Err(error.into()),
         }
     }
 }
@@ -218,24 +195,19 @@ impl Changes<'_> {
     }
 
     /// The copy of `email` that is sent as `from`, and to whom.
-    fn freeze(
-        &self,
-        email: EmailId,
-        from: &str,
-        meter: &mut Meter,
-    ) -> Result<Output, handing::Error> {
+    fn freeze(&self, email: EmailId, from: &str, meter: &mut Meter) -> Result<Output, SendError> {
         let budget = self.service.budget;
         let maximum = blobs::MAX_BYTES.min(self.limits.message_bytes as u64);
         let bytes = self.read(|db, last| {
             let Some(source) = self.source(db, last, email)? else {
-                return Ok(Err(missing()));
+                return Ok(Err(SendError::Missing));
             };
             let reader = (self.account, self.device);
             let found: Found =
                 blobs::find(db, reader, last, source.blob)?.ok_or(snapshot::Error::Integrity)?;
             let length = found.row.length;
             if length > maximum {
-                return Ok(Err(unfit(InputError::Capacity)));
+                return Ok(Err(Error::Capacity.into()));
             }
             if let Err(error) = self.charge(meter, length, 0) {
                 return Ok(Err(error.into()));
@@ -252,7 +224,7 @@ impl Changes<'_> {
             maximum: usize::try_from(maximum).map_err(|_| Error::Capacity)?,
         };
         submission_freeze::freeze(budget, &mut body, from, limits, self.clock, meter)
-            .map_err(|error| unfit(error.into()))
+            .map_err(SendError::from)
     }
 }
 

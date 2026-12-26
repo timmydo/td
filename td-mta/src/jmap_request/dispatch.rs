@@ -5,10 +5,12 @@ use std::{cmp::Ordering, ops::Range};
 use td_json::{arena, arena_emit::BorrowedEmitter};
 #[path = "submission_set.rs"]
 mod submission_set;
-pub use submission_set::{SubmissionAccess, SubmissionCreated, SubmissionCreator, SubmissionFiler};
+pub use submission_set::{
+    SendError, SendRequest, SubmissionAccess, SubmissionCreated, SubmissionCreator, SubmissionFiler,
+};
 #[path = "submission_cancel.rs"]
 mod submission_cancel;
-pub use submission_cancel::{RouteCancellation, SubmissionCanceled, SubmissionCanceler};
+pub use submission_cancel::{CancelError, CancelRequest, SubmissionCanceled, SubmissionCanceler};
 #[path = "email_set.rs"]
 mod email_set;
 pub use email_set::EmailMutator;
@@ -279,43 +281,6 @@ pub fn run_single_email_set<'state, 'c, 's, 'sr, 'a>(
         },
     )
 }
-/// Prepared PostgreSQL read dispatch. The caller owns the freshly authenticated
-/// runtime snapshot and its original deadline for this batch. `clock` must be
-/// the response owner's clock; its execution instant tightens SQL as well as
-/// response work. Core, Mailbox/get, Email/get and Email/query are connected here;
-/// production activation is a separate cutover.
-pub fn run_with_postgres_read<'state, 'c, 's, 'sr, 'a>(
-    plan: response::Plan<'state>,
-    retention: ResponseRetention<'c, 's, 'sr, 'a>,
-    execution: ports::Deadline,
-    snapshot: &mut crate::storage::read::Snapshot<'_>,
-    clock: &crate::clock::RuntimeClock,
-) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
-    snapshot
-        .constrain_deadline(
-            clock
-                .deadline_instant(execution)
-                .map_err(mailbox_get::storage)?,
-        )
-        .map_err(postgres_read_error)?;
-    let account = snapshot.identity().account;
-    let identities = snapshot.identity_catalog();
-    let complete = run_inner(
-        plan,
-        retention,
-        execution,
-        account,
-        Profile {
-            read: Some(snapshot),
-            identities: identities.as_deref(),
-            email_updates: true,
-            ..Profile::default()
-        },
-    )?;
-    snapshot.check().map_err(postgres_read_error)?;
-    Ok(complete)
-}
-
 fn reborrow_read<'short, 'long: 'short>(
     view: &'short mut (dyn MailRead + 'long),
 ) -> &'short mut (dyn MailRead + 'short) {
@@ -323,7 +288,7 @@ fn reborrow_read<'short, 'long: 'short>(
 }
 
 // One authenticated snapshot supplies every passive method in a read batch.
-trait MailRead: crate::email_response::Source<Error = crate::storage::read::Error> {
+trait MailRead: crate::email_response::Source<Error = ports::Error> {
     fn prefetch_metadata(
         &mut self,
         admission: &dyn td_alloc::Reservations,
@@ -347,24 +312,24 @@ trait MailRead: crate::email_response::Source<Error = crate::storage::read::Erro
     /// too long for one state of the store.
     fn moved(&mut self) -> bool;
     fn check(&mut self) -> Result<(), Error>;
-    fn mailboxes(&mut self) -> Result<Vec<crate::storage::mailboxes::Mailbox>, Error>;
+    fn mailboxes(&mut self) -> Result<Vec<crate::storage::Mailbox>, Error>;
     fn query(
         &mut self,
-        query: crate::storage::read::EmailQuery,
-    ) -> Result<crate::storage::read::EmailPage, Error>;
+        query: crate::storage::EmailQuery,
+    ) -> Result<crate::storage::EmailPage, Error>;
     fn search_candidates(
         &mut self,
-        query: crate::storage::read::EmailQuery,
+        query: crate::storage::EmailQuery,
         term: Option<&str>,
-    ) -> Result<crate::storage::read::EmailPage, Error>;
+    ) -> Result<crate::storage::EmailPage, Error>;
     fn query_submissions(
         &mut self,
-        query: crate::storage::read::SubmissionQuery,
-    ) -> Result<crate::storage::read::SubmissionPage, Error>;
+        query: crate::storage::SubmissionQuery,
+    ) -> Result<crate::storage::SubmissionPage, Error>;
     fn submission(
         &mut self,
         id: crate::ids::SubmissionId,
-    ) -> Result<Option<crate::storage::read::SubmissionMetadata>, Error>;
+    ) -> Result<Option<crate::storage::SubmissionMetadata>, Error>;
     fn changes(
         &mut self,
         kind: crate::sync::DataType,
@@ -384,289 +349,6 @@ trait MailRead: crate::email_response::Source<Error = crate::storage::read::Erro
         projection: email_get::BodyProjection<'_>,
         output: &mut dyn EmailOutput,
     ) -> Result<(), Error>;
-}
-impl MailRead for crate::storage::read::Snapshot<'_> {
-    // PostgreSQL shows one state for as long as it is read.
-    fn search_room(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-    fn moved(&mut self) -> bool {
-        false
-    }
-    fn prefetch_metadata(
-        &mut self,
-        admission: &dyn td_alloc::Reservations,
-        ids: &[crate::ids::EmailId],
-        selected: crate::email_response::Stored,
-    ) -> Result<(), Error> {
-        self.prefetch_metadata(ids).map_err(postgres_read_error)?;
-        self.prefetch_values(
-            ids,
-            selected.selects_mailboxes(),
-            selected.selects_keywords(),
-        )
-        .map_err(postgres_read_error)?;
-        if selected.selects_authentication() {
-            self.prefetch_authentication(admission, ids)
-                .map_err(postgres_read_error)?;
-        }
-        Ok(())
-    }
-    fn search_email(
-        &mut self,
-        id: crate::ids::EmailId,
-        limits: &crate::limits::Limits,
-        search: &mut email_search::Search,
-        clock: &dyn ports::Clock,
-        work: &mut crate::admission::work::Meter,
-    ) -> Result<bool, Error> {
-        let metadata = self
-            .email(id)
-            .map_err(postgres_read_error)?
-            .ok_or(Error::State)?;
-        let fields_timer =
-            crate::performance::Timer::start(crate::performance::Phase::SearchFields);
-        let fields = self
-            .search_fields(metadata, limits, work, clock)
-            .map_err(postgres_read_error)?;
-        fields_timer.finish(if fields.is_some() {
-            crate::performance::Outcome::Success
-        } else {
-            crate::performance::Outcome::Unavailable
-        });
-        if let Some(fields) = fields {
-            let result = fields.matches_search(search, work, clock)?;
-            self.check().map_err(postgres_read_error)?;
-            return Ok(result);
-        }
-        email_search::charge_body(work, clock, metadata.body.length)?;
-        let mut result = Err(Error::State);
-        self.with_interpreted_body(id, |_, pin| {
-            result = email_get::search_verified(pin, limits, search, clock, work);
-            Ok(())
-        })
-        .map_err(postgres_read_error)?;
-        // A search of this store leaves out no message for its cost.
-        result.map_err(|error| match error {
-            Error::MessageCost => Error::StorageCapacity,
-            error => error,
-        })
-    }
-    fn identity(&self) -> ports::ViewIdentity {
-        self.identity()
-    }
-    fn check(&mut self) -> Result<(), Error> {
-        self.check().map_err(postgres_read_error)
-    }
-    fn mailboxes(&mut self) -> Result<Vec<crate::storage::mailboxes::Mailbox>, Error> {
-        self.mailbox_listing().map_err(postgres_read_error)
-    }
-    fn query(
-        &mut self,
-        query: crate::storage::read::EmailQuery,
-    ) -> Result<crate::storage::read::EmailPage, Error> {
-        self.query_emails(query).map_err(postgres_read_error)
-    }
-    fn search_candidates(
-        &mut self,
-        query: crate::storage::read::EmailQuery,
-        term: Option<&str>,
-    ) -> Result<crate::storage::read::EmailPage, Error> {
-        self.search_candidates(query, term)
-            .map_err(postgres_read_error)
-    }
-    fn query_submissions(
-        &mut self,
-        query: crate::storage::read::SubmissionQuery,
-    ) -> Result<crate::storage::read::SubmissionPage, Error> {
-        self.query_submissions(query).map_err(postgres_read_error)
-    }
-    fn submission(
-        &mut self,
-        id: crate::ids::SubmissionId,
-    ) -> Result<Option<crate::storage::read::SubmissionMetadata>, Error> {
-        self.submission(id).map_err(postgres_read_error)
-    }
-    fn changes(
-        &mut self,
-        kind: crate::sync::DataType,
-        since: crate::sync::DataState,
-        maximum: usize,
-        before_poll: &mut dyn FnMut() -> Result<(), ports::Error>,
-    ) -> Result<crate::jmap_changes::Page, Error> {
-        self.changes(kind, since, maximum, before_poll)
-            .map_err(postgres_read_error)
-    }
-    fn thread_emails(
-        &mut self,
-        thread: crate::ids::ThreadId,
-        after: Option<ports::ThreadEmail>,
-        maximum: usize,
-    ) -> Result<Option<ports::ThreadEmails>, Error> {
-        self.thread_emails(thread, after, maximum)
-            .map_err(postgres_read_error)
-    }
-    fn email_body(
-        &mut self,
-        email: crate::ids::EmailId,
-        mut projection: email_get::BodyProjection<'_>,
-        output: &mut dyn EmailOutput,
-    ) -> Result<(), Error> {
-        let metadata = self
-            .email(email)
-            .map_err(postgres_read_error)?
-            .ok_or(Error::State)?;
-        let expected = crate::email_response::EmailMetadata {
-            identity: metadata.identity,
-            email: metadata.email,
-            blob: metadata.blob,
-            thread: metadata.thread,
-            size: metadata.body.length,
-            received_at: metadata.received_at,
-        };
-        if expected != projection.metadata {
-            return Err(Error::State);
-        }
-        let mut cache = self.header_cache.take();
-        let result = (|| {
-            if projection.selection.headers_only()
-                && projection
-                    .selection
-                    .header_names()
-                    .all(|name| crate::storage::summaries::field_index(name).is_some())
-            {
-                if let Some(fields) = self
-                    .summary(metadata, projection.limits.header_bytes)
-                    .map_err(postgres_read_error)?
-                {
-                    for name in projection.selection.header_names() {
-                        let index =
-                            crate::storage::summaries::field_index(name).ok_or(Error::State)?;
-                        let bytes = fields.get(index).ok_or(Error::State)?;
-                        for piece in [b",\"".as_slice(), name, b"\":".as_slice(), bytes.as_slice()]
-                        {
-                            for chunk in piece.chunks(4096) {
-                                self.check().map_err(postgres_read_error)?;
-                                output.admit()?;
-                                projection
-                                    .work
-                                    .charge(
-                                        projection.clock.monotonic().map_err(Error::Storage)?,
-                                        crate::admission::work::Charge {
-                                            records: 1,
-                                            output_bytes: chunk.len() as u64,
-                                            ..Default::default()
-                                        },
-                                    )
-                                    .map_err(projection_stop)?;
-                                output.append(chunk)?;
-                            }
-                        }
-                    }
-                    self.check().map_err(postgres_read_error)?;
-                    output.check()?;
-                    crate::performance::record(
-                        crate::performance::Phase::SummaryReuse,
-                        std::time::Duration::ZERO,
-                        crate::performance::Outcome::Success,
-                    );
-                    return Ok(());
-                }
-            }
-            if projection.selection.headers_only() && cache.is_some() {
-                output.admit()?;
-                projection
-                    .work
-                    .charge(
-                        projection.clock.monotonic().map_err(Error::Storage)?,
-                        crate::admission::work::Charge {
-                            records: 256,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(projection_stop)?;
-                if let Some(bytes) = cache
-                    .as_deref()
-                    .and_then(|cache| cache.get(metadata, projection.selection.header_names()))
-                {
-                    for chunk in bytes.chunks(4096) {
-                        self.check().map_err(postgres_read_error)?;
-                        output.admit()?;
-                        projection
-                            .work
-                            .charge(
-                                projection.clock.monotonic().map_err(Error::Storage)?,
-                                crate::admission::work::Charge {
-                                    records: 1,
-                                    output_bytes: chunk.len() as u64,
-                                    ..Default::default()
-                                },
-                            )
-                            .map_err(projection_stop)?;
-                        output.append(chunk)?;
-                    }
-                    self.check().map_err(postgres_read_error)?;
-                    output.check()?;
-                    crate::performance::record(
-                        crate::performance::Phase::HeaderReuse,
-                        std::time::Duration::ZERO,
-                        crate::performance::Outcome::Success,
-                    );
-                    return Ok(());
-                }
-            }
-            if metadata.body.length > crate::storage::body::MAX_BODY_BYTES {
-                return Err(Error::StorageCapacity);
-            }
-            admit_body(metadata.body.length, &mut projection, output)?;
-            let mut capture = if projection.selection.headers_only() {
-                cache
-                    .as_deref_mut()
-                    .and_then(|cache| cache.begin(metadata, projection.selection.header_names()))
-            } else {
-                None
-            };
-            let evidence = if projection.selection.body() {
-                self.mime_evidence(metadata, projection.limits)
-                    .map_err(postgres_read_error)?
-            } else {
-                None
-            };
-            let mut result = Err(Error::State);
-            self.with_projected_body(
-                email,
-                evidence.as_ref().map(|e| &e.chunks),
-                |verified, pin| {
-                    if verified != metadata {
-                        return Err(ports::Error::Corrupt);
-                    }
-                    let mut tee = HeaderCapture {
-                        output,
-                        cache: cache.as_deref_mut(),
-                        capture: &mut capture,
-                    };
-                    result = email_get::write_with_evidence(
-                        &mut tee,
-                        pin,
-                        projection.limits,
-                        (projection.selection, projection.options),
-                        projection.clock,
-                        projection.work,
-                        evidence.as_ref(),
-                    );
-                    Ok(())
-                },
-            )
-            .map_err(postgres_read_error)?;
-            result?;
-            if let Some(cache) = cache.as_deref_mut() {
-                cache.stage(capture);
-            }
-            Ok(())
-        })();
-        self.header_cache = cache;
-        result
-    }
 }
 /// Charge the work of reading a body of `length` bytes.
 fn admit_body(
@@ -696,49 +378,6 @@ fn projection_stop(stop: crate::admission::work::Stop) -> Error {
         _ => Error::StorageCapacity,
     }
 }
-struct HeaderCapture<'a, 'b> {
-    output: &'a mut dyn EmailOutput,
-    cache: Option<&'a mut crate::storage::header_cache::Cache>,
-    capture: &'b mut Option<crate::storage::header_cache::Capture>,
-}
-impl EmailOutput for HeaderCapture<'_, '_> {
-    fn check(&mut self) -> Result<(), Error> {
-        self.output.check()
-    }
-    fn admit(&mut self) -> Result<(), Error> {
-        self.output.admit()
-    }
-    fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.output.append(bytes)?;
-        if let Some(cache) = self.cache.as_deref_mut() {
-            cache.append(self.capture, bytes);
-        }
-        Ok(())
-    }
-}
-fn postgres_read_error(error: crate::storage::read::Error) -> Error {
-    use crate::storage::read::Error as Read;
-    match error {
-        Read::Connection(crate::storage::probe::Error::Deadline)
-        | Read::Mailboxes(crate::storage::mailboxes::Error::Connection(
-            crate::storage::probe::Error::Deadline,
-        ))
-        | Read::Body(crate::storage::body::Error::Connection(
-            crate::storage::probe::Error::Deadline,
-        ))
-        | Read::Body(crate::storage::body::Error::Read(ports::Error::Deadline)) => {
-            Error::ExecutionDeadline
-        }
-        Read::Busy => Error::StorageBusy,
-        Read::Capacity
-        | Read::Mailboxes(crate::storage::mailboxes::Error::Capacity)
-        | Read::Body(crate::storage::body::Error::Capacity) => Error::StorageCapacity,
-        Read::Output(error) => mailbox_get::storage(error),
-        Read::Changes(error) => object_changes::changes(error),
-        _ => Error::Storage(ports::Error::Invalid),
-    }
-}
-
 fn run_inner<'state, 'c, 's, 'sr, 'a>(
     plan: response::Plan<'state>,
     mut retention: ResponseRetention<'c, 's, 'sr, 'a>,
@@ -1484,35 +1123,6 @@ pub(super) mod tests {
     }
     fn batch(calls: &str) -> String {
         format!(r#"{{"using":["urn:ietf:params:jmap:core"],"methodCalls":{calls}}}"#)
-    }
-    #[test]
-    fn postgres_deadline_classification_preserves_nested_mailbox_expiry() {
-        assert_eq!(
-            postgres_read_error(crate::storage::read::Error::Mailboxes(
-                crate::storage::mailboxes::Error::Connection(
-                    crate::storage::probe::Error::Deadline
-                ),
-            )),
-            Error::ExecutionDeadline,
-        );
-    }
-    #[test]
-    fn postgres_body_deadline_and_capacity_keep_their_classification() {
-        for error in [
-            crate::storage::body::Error::Connection(crate::storage::probe::Error::Deadline),
-            crate::storage::body::Error::Read(ports::Error::Deadline),
-        ] {
-            assert_eq!(
-                postgres_read_error(crate::storage::read::Error::Body(error)),
-                Error::ExecutionDeadline
-            );
-        }
-        assert_eq!(
-            postgres_read_error(crate::storage::read::Error::Body(
-                crate::storage::body::Error::Capacity
-            )),
-            Error::StorageCapacity
-        );
     }
     #[test]
     fn core_dispatch_retains_responses_without_a_mail_database() {

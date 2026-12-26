@@ -1,5 +1,5 @@
 //! The mail store on td-db: its schema and the connections to it.
-use crate::{admission::work::Charge, ports::Error, storage::search};
+use crate::{admission::work::Charge, ports::Error, search_index};
 use td_alloc::Budget;
 use td_crypto::{Crypto, Digest, Provider};
 use td_db_client::schema::{ErrorKind, Schema};
@@ -81,7 +81,7 @@ impl MailSchema {
             schema,
             digest: hash.finish()?,
             handles: 1024,
-            reading: search::MESSAGE,
+            reading: search_index::MESSAGE,
         })
     }
 

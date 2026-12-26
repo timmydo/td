@@ -38,7 +38,7 @@ use crate::{
     smtp_session::{Pending, Session, Settings},
     smtp_storage::{Begin, Failure as Refusal, Job, Storage},
     spf,
-    storage::read::{EmailQuery, EmailScope},
+    storage::{EmailQuery, EmailScope},
     store_fs::{tests::Fixture, RequestSpool, ResponseCoordinator},
     tls_policy::tests::https_tests::base64,
     wire,

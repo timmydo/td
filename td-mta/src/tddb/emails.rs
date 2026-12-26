@@ -4,7 +4,7 @@ use super::{
     service::{capacity, id, sequence_within},
     RoleSocket,
 };
-use crate::{ids::AccountId, storage::mailboxes::MAX_MAILBOXES};
+use crate::{ids::AccountId, storage::MAX_MAILBOXES};
 use td_alloc::{Budget, BudgetVec};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
