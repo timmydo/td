@@ -324,12 +324,30 @@ fn capture_group(
 }
 
 fn operation(args: &[&str]) -> Result<()> {
+    operate(
+        fixed("/bin/td-admin").args(args),
+        "admin operation failed; see service log",
+    )
+}
+
+/// `operation`, its output in the job's log, which `td-admin logs` shows.
+fn logged_operation(args: &[&str], log: &File) -> Result<()> {
+    operate(
+        fixed("/bin/td-admin")
+            .args(args)
+            .stdout(Stdio::from(io(log.try_clone(), "retain operation log")?))
+            .stderr(Stdio::from(io(log.try_clone(), "retain operation log")?)),
+        "admin operation failed; see td-admin logs",
+    )
+}
+
+fn operate(command: &mut Command, refusal: &str) -> Result<()> {
     drain_group(OPERATION_GROUP)?;
-    let mut child = spawn_contained(fixed("/bin/td-admin").args(args), OPERATION_GROUP)?;
+    let mut child = spawn_contained(command, OPERATION_GROUP)?;
     if wait_helper(&mut child, OPERATION_GROUP, None)?.success() {
         Ok(())
     } else {
-        Err("admin operation failed; see service log".into())
+        Err(refusal.into())
     }
 }
 
@@ -619,7 +637,14 @@ fn download_update(shared: &Shared, reboot: bool, log: &File) -> Result<()> {
         OPERATION_GROUP,
     )?;
     let (revision, deployment) = release_receipt(&receipt)?;
-    install(shared, reboot, revision, deployment, Path::new(DOWNLOAD))
+    install(
+        shared,
+        reboot,
+        revision,
+        deployment,
+        Path::new(DOWNLOAD),
+        log,
+    )
 }
 
 fn learn_release(log: &File) -> Result<()> {
@@ -705,7 +730,7 @@ fn update_source(shared: &Shared, reboot: bool, log: &File) -> Result<()> {
         crate::protocol::MAX_MANIFEST_BYTES,
     )?;
     let deployment = crate::sha256::hex_digest(manifest.as_bytes());
-    install(shared, reboot, &revision, &deployment, &source)
+    install(shared, reboot, &revision, &deployment, &source, log)
 }
 
 fn install(
@@ -714,6 +739,7 @@ fn install(
     revision: &str,
     deployment: &str,
     source: &Path,
+    log: &File,
 ) -> Result<()> {
     {
         let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
@@ -724,11 +750,14 @@ fn install(
     }
     let detail = format!("commit {revision}\ndeployment {deployment}\nreboot {reboot}");
     record(shared, "installing", &detail)?;
-    operation(&[
-        "install-child",
-        source.to_str().ok_or("deployment path is not UTF-8")?,
-        deployment,
-    ])?;
+    logged_operation(
+        &[
+            "install-child",
+            source.to_str().ok_or("deployment path is not UTF-8")?,
+            deployment,
+        ],
+        log,
+    )?;
     record(shared, "installed", &detail)?;
     if reboot {
         record(shared, "reboot requested", &detail)?;

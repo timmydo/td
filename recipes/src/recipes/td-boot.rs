@@ -28,6 +28,7 @@ const CAP_RS: &str = include_str!("../../../td-boot/src/cap.rs");
 const UNLOCK_RS: &str = include_str!("../../../td-boot/src/unlock.rs");
 const MEASUREMENT_RS: &str = include_str!("../../../td-boot/src/measurement.rs");
 const MIRROR_RS: &str = include_str!("../../../td-boot/src/mirror.rs");
+const RETIRE_RS: &str = include_str!("../../../td-boot/src/retire.rs");
 const FIDO_RS: &str = include_str!("../../../td-boot/src/fido.rs");
 const SELECTOR_RELEASE_RS: &str = include_str!("../../../td-boot/src/selector_release.rs");
 const SELECTOR_UPDATE_RS: &str = include_str!("../../../td-boot/src/selector_update.rs");
@@ -354,6 +355,11 @@ pub fn recipe() -> Recipe {
         Step::WriteFile {
             path: "{src}/td-boot/src/menu.rs".into(),
             content: MENU_RS.into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/td-boot/src/retire.rs".into(),
+            content: RETIRE_RS.into(),
             exec: false,
         },
         Step::WriteFile {

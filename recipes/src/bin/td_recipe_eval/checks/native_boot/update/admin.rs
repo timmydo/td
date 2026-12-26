@@ -322,6 +322,10 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
             super::native::Link::Isolated,
             |_| Ok(()),
         )?;
+        let cmdline = guest.scalar("cat /proc/cmdline", |line| super::kernel_id(line).is_some())?;
+        let initial = super::kernel_id(&cmdline)
+            .ok_or("the first boot named no deployment")?
+            .to_owned();
         guest.command("mkdir -p /var/home/tester/.td-admin-oracle && chmod 700 /var/home/tester/.td-admin-oracle && cp /run/td-volume/td/admin-fixture/client /var/home/tester/.td-admin-oracle/client && chmod 700 /var/home/tester/.td-admin-oracle/client")?;
         local::run(&mut guest, work)?;
         let lines = guest.command(&format!("{CLIENT} exercise"))?;
@@ -377,7 +381,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
             .failed_boot(&second, remaining)?;
         }
         let mut evidence = super::RollbackEvidence::default();
-        let guest = super::native::Desktop::boot(
+        let mut guest = super::native::Desktop::boot(
             runner.admission,
             vmm,
             &options,
@@ -387,8 +391,9 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
             |line| evidence.observe(line, &second, &first, true),
         )?;
         evidence.finish(true)?;
+        local::retired(&mut guest, &initial, [first.as_str(), second.as_str()])?;
         guest.stop()?;
-        println!("PASS: native-admin-update: local H approval, status-only primary account and U, guest SSH update, expiry, interrupted HTTP/cache resume, root rotation/rollback refusal, default reboot, health and automatic rollback");
+        println!("PASS: native-admin-update: local H approval, status-only primary account and U, guest SSH update, expiry, interrupted HTTP/cache resume, root rotation/rollback refusal, default reboot, health, automatic rollback and removal of the oldest deployment");
         Ok(())
     })();
     let logs = runner.scratch_dir().join("admin-update");

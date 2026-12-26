@@ -9,7 +9,9 @@ source under root-private `/var/lib/td-update`, requires `td-boot
 validate-source` to report exactly the approved ID, and calls `td-boot
 on-volume install`, which resolves the
 running kernel's UUID handoff inside the single writer, as specified in
-`td-install/DESIGN.md`. Restart remains explicit.
+`td-install/DESIGN.md`. It first removes staging an interrupted helper left,
+and the installation removes deployments nothing can boot any more; each is
+a line in the authority's service log. Restart remains explicit.
 
 ## Remote administration
 

@@ -367,6 +367,13 @@ digests, and invokes td-boot's serialized on-volume publication. It checks
 the result against the exact manifest digest. It does not run an installer
 from the newly built source or accept a path from the SSH requester.
 
+The mechanism removes the deployments nothing can boot any more
+(`td-install/DESIGN.md` "Retiring old deployments"). The installation's
+output goes to the job's log, so `td-admin logs` shows a line for each,
+`td-boot: removed old deployment ID (N MiB)`, one for each left in place
+with the reason, and why an installation failed. `td-admin status` is
+unchanged: a cleanup that fails does not fail the job.
+
 ## Job lifetime
 
 Root persists a monotonically increasing job ID, status and logs under
@@ -407,7 +414,9 @@ publication and reboot on a disposable desktop VM. The ordinary primary
 account hosts an untrusted loopback repository using a target-built fixture;
 only its ephemeral, separately provisioned admin SSH key grants update
 authority. Expiry, truncated HTTP/resumption, root rotation/rollback refusal and
-failed-boot rollback are required assertions. It also runs the public mode's
+failed-boot rollback are required assertions. After the second update the
+volume must hold only its deployment and the one before, and the job's log
+must name the first as removed. It also runs the public mode's
 own SSH line once, from the guest's shell. Before that exercise, while
 nothing serves its release, the primary account's own path runs. The
 oracle checks that the status socket and its directory are root:1000 and

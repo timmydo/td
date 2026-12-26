@@ -71,6 +71,25 @@ fn admin(guest: &mut Guest, words: &str) -> Result<(u8, Vec<String>)> {
     Err(format!("td-admin {words} gave no status"))
 }
 
+/// The second update left only what the machine can boot, and its job's log
+/// says what went.
+pub(super) fn retired(guest: &mut Guest, initial: &str, kept: [&str; 2]) -> Result<()> {
+    let mut names = guest.command("ls /run/td-volume/td/deployments")?;
+    names.retain(|line| super::super::canonical_id(line.trim_end()));
+    let mut kept = kept;
+    kept.sort_unstable();
+    if !names.iter().map(|name| name.trim_end()).eq(kept) {
+        return Err(format!("deployments after two updates: {names:?}"));
+    }
+    let removed = format!("td-boot: removed old deployment {initial} (");
+    let (status, lines) = admin(guest, "logs")?;
+    if status != 0 || !lines.iter().any(|line| line.contains(&removed)) {
+        return Err(format!("td-admin logs names no removal: {lines:?}"));
+    }
+    println!("TD-ADMIN-RETIRED");
+    Ok(())
+}
+
 /// The latest job's ID and phase, from its status's first line; none
 /// before the service's first job.
 fn latest(lines: &[String]) -> Option<(u64, &str)> {

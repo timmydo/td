@@ -350,7 +350,9 @@ It verifies the complete source before a writable mount and takes the
 normal transaction locks. It uses the one bundle writer,
 replacing a same-ID destination through the existing installation temporary
 namespace, then selects the verified replacement in both slots and clears its
-attempt budget. Ordinary install retains its existing predecessor checks.
+attempt budget. Deployments that were neither selection go before the copy
+("Retiring old deployments"); the ones just replaced go with the next
+update. Ordinary install retains its existing predecessor checks.
 Only the live installer binds this mechanism to physical consent and
 refreshes the selector; the command alone is not a complete reinstall
 interface.
@@ -391,10 +393,47 @@ interface. This device selection is the current stock VM profile, not a
 hardware installer discovery policy.
 
 Ordinary completion or refusal removes the helper's private staging.
-Process death can retain a root-private `.update-*` orphan but cannot
-publish an unverified deployment; the boot transaction owns crash recovery
+Process death can leave a root-private `.update-*` copy but cannot
+publish an unverified deployment. The next operation holds the state
+directory's lock and removes each such copy before it makes its own: a
+directory of root's at mode 0700 on the same filesystem, holding only the
+four staged file names as regular files. Anything else stays and is
+reported. The boot transaction owns crash recovery
 once installation begins. There is no implicit reboot in this mechanism.
 
+### Retiring old deployments
+
+`td-boot install`, `update` and `reinstall` remove the deployments no boot
+can choose, inside the transaction that publishes a new one: before the
+copy, so that the new deployment can use their space, and again once an
+install or update has switched. They keep what `current` and `previous`
+name, the deployment the running kernel's `td.deployment` handoff names,
+each one a loop device's file lies in, and the one being installed. A
+machine that has just updated so holds at most `current`, `previous` and,
+until the restart, what it runs. `publish`, which prepares a volume no
+system runs from, and `rollback` remove nothing.
+
+What is kept is known before anything goes: when a selector, the handoff,
+a loop device, the attempt directory or the deployments directory cannot
+be read or is malformed, nothing is removed. A name alone removes nothing
+either. The directory must be root's, on the volume itself, hold exactly
+the four files of a deployment as regular files (and the `manifest.sig`
+older publications wrote), and its manifest must hash to its name. Any
+other entry stays and is named. Removal is of those files and then their
+directory: it walks nothing below it and follows no link.
+
+Each deployment first loses its attempt count, then takes a name in the
+installer's `.install-*` namespace, synced, and only then its files.
+Power lost before the rename leaves a whole deployment, and after it a
+temporary directory; the next transaction removes either. One removal
+that fails keeps no other from going, is reported, and does not fail the
+installation. Each removal is one line on standard error, `td-boot:
+removed old deployment ID (N MiB)`; standard output stays the published
+ID alone.
+
+The td-boot that installs is the running deployment's. A disk too full to
+hold the download or build that precedes an installation is outside this
+rule.
 
 ## 4. Disk layout
 
@@ -1135,7 +1174,8 @@ share td-boot's `MIN_VOLUME_BYTES` reserves for Btrfs metadata and `@var`;
 a disk short of that is refused as insufficient space. That is what
 installing writes. Retaining further deployments through updates is
 `MIN_VOLUME_BYTES`'s floor, which the layout enforces, and beyond it an
-update that does not fit fails while staging without changing what boots
+update that does not fit once old deployments are gone ("Retiring old
+deployments") fails while staging without changing what boots
 (td-boot/src/protocol.rs). The stock deployment is about 3 GB, so a
 three-copy rule would refuse the stock 6 GiB install target.
 

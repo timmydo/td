@@ -975,6 +975,8 @@ The guest contacts its fixture release server and restricted SSH service
 on loopback. Six boots cover request approval, rejection of expired
 metadata, interrupted transfer and resume, root rotation and refusal of
 root rollback, reboot, boot failure and recovery to the previous system.
+After the second update only its deployment and the previous one are left,
+and the job's log names the first as removed.
 
 The operator command
 [`native-admin-update TD-VMM --public …`](../td-update/ADMIN.md#installed-machine-oracle)

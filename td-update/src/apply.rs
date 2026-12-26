@@ -27,7 +27,7 @@ pub(crate) fn run(expected: &str) -> Result<()> {
         std::io::stdin().as_fd().try_clone_to_owned(),
         "retain approved source directory",
     )?);
-    let _state = private_state(Path::new(STATE))?;
+    let _state = claim_state(Path::new(STATE))?;
     apply(&source, expected, Path::new(STATE), 1000, &mut execute)
 }
 
@@ -43,7 +43,7 @@ pub(crate) fn admin(source: &Path, expected: &str, owner: u32) -> Result<()> {
             .open(source),
         "pin admin deployment",
     )?;
-    let _state = private_state(Path::new(STATE))?;
+    let _state = claim_state(Path::new(STATE))?;
     apply(&source, expected, Path::new(STATE), owner, &mut execute)
 }
 
@@ -114,6 +114,69 @@ fn validate_private_state(directory: &File, owner: u32) -> Result<()> {
         return Err("update staging must be an owned 0700 directory".into());
     }
     Ok(())
+}
+
+/// The state directory, held for one operation at a time: what an earlier
+/// one left when it was killed or lost power is nobody's now, and goes
+/// before this one needs its space.
+fn claim_state(path: &Path) -> Result<File> {
+    let state = private_state(path)?;
+    io(state.lock(), "wait for the update staging")?;
+    if let Err(error) = reclaim(path, 0) {
+        eprintln!("td-update: interrupted update copies left in place: {error}");
+    }
+    Ok(state)
+}
+
+/// Removes each private copy an interrupted operation left in `state`:
+/// `owner`'s mode-0700 directory under a name `Staging::create` gives,
+/// holding only files it writes. Anything else stays, and is reported.
+fn reclaim(state: &Path, owner: u32) -> Result<()> {
+    let volume = io(fs::symlink_metadata(state), "inspect update staging")?.dev();
+    for entry in io(fs::read_dir(state), "list update staging")? {
+        let entry = io(entry, "list update staging")?;
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".update-"))
+            .is_some_and(|nonce| crate::protocol::valid_digest(nonce.as_bytes()));
+        if !ours {
+            continue;
+        }
+        match remove_copy(&entry.path(), volume, owner) {
+            Ok(()) => eprintln!("td-update: removed an interrupted update's private copy"),
+            Err(error) => eprintln!("td-update: left {} in place: {error}", name.display()),
+        }
+    }
+    Ok(())
+}
+
+fn remove_copy(path: &Path, volume: u64, owner: u32) -> Result<()> {
+    let metadata = io(fs::symlink_metadata(path), "inspect interrupted copy")?;
+    if !metadata.is_dir()
+        || metadata.uid() != owner
+        || metadata.dev() != volume
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err("not a private update copy".into());
+    }
+    // Checked whole before any of it goes. These are files in one
+    // directory, so nothing below is walked and no link is followed.
+    for remove in [false, true] {
+        for entry in io(fs::read_dir(path), "list interrupted copy")? {
+            let entry = io(entry, "list interrupted copy")?;
+            let name = entry.file_name();
+            let known = name == "manifest" || PAYLOADS.iter().any(|(payload, _)| name == *payload);
+            let metadata = io(entry.metadata(), "inspect interrupted copy")?;
+            if !known || !metadata.is_file() {
+                return Err("it holds what no update writes".into());
+            }
+            if remove {
+                io(fs::remove_file(entry.path()), "remove interrupted copy")?;
+            }
+        }
+    }
+    io(fs::remove_dir(path), "remove interrupted copy")
 }
 
 struct CreatedDirectory(PathBuf);
@@ -355,6 +418,54 @@ mod tests {
         }
     }
 
+    /// A leftover at each point a kill or a power cut can leave one, and
+    /// what only looks like one.
+    #[test]
+    fn interrupted_private_copies_are_reclaimed_and_nothing_else_is() {
+        let fixture = Fixture::new();
+        let state = fixture.root.join("state");
+        let names = ["manifest", "bzImage", "initramfs.cpio", "root.erofs"];
+        let copy = |digit: char, files: &[&str]| {
+            let path = state.join(format!(".update-{}", digit.to_string().repeat(64)));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            for name in files {
+                fs::write(path.join(name), b"partial").unwrap();
+            }
+            path
+        };
+        for (digit, count) in ('0'..='4').zip(0..) {
+            copy(digit, &names[..count]);
+        }
+        // Its own cleanup cut short.
+        copy('5', &names[2..]);
+        reclaim(&state, fixture.owner).unwrap();
+        fixture.empty();
+
+        let outside = fixture.root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("root.erofs"), b"keep").unwrap();
+        let link = state.join(format!(".update-{}", "6".repeat(64)));
+        symlink(&outside, &link).unwrap();
+        let linked = copy('7', &["manifest"]);
+        symlink(outside.join("root.erofs"), linked.join("root.erofs")).unwrap();
+        let other = copy('8', &["manifest", "notes"]);
+        let nested = copy('9', &[]);
+        fs::create_dir(nested.join("bzImage")).unwrap();
+        let open = copy('a', &names);
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        let named = state.join(".update-notes");
+        fs::create_dir(&named).unwrap();
+        reclaim(&state, fixture.owner).unwrap();
+        for path in [&link, &linked, &other, &nested, &open, &named] {
+            assert!(fs::symlink_metadata(path).is_ok(), "{}", path.display());
+        }
+        assert_eq!(fs::read_dir(&linked).unwrap().count(), 2);
+        assert_eq!(fs::read(outside.join("root.erofs")).unwrap(), b"keep");
+        // Another account's directory is not this operation's.
+        let mine = copy('b', &names);
+        reclaim(&state, fixture.owner + 1).unwrap();
+        assert!(mine.exists());
+    }
     #[test]
     fn staging_state_refuses_exposure() {
         let fixture = Fixture::new();

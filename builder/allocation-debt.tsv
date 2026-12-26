@@ -522,10 +522,10 @@ recipes/src/bin/td_recipe_eval/checks/native_boot/test_iso.rs	unchecked-growth-o
 recipes/src/bin/td_recipe_eval/checks/native_boot/update.rs	allocating-conversion	40
 recipes/src/bin/td_recipe_eval/checks/native_boot/update.rs	allocation-macro	78
 recipes/src/bin/td_recipe_eval/checks/native_boot/update.rs	unchecked-growth-or-clone	4
-recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin.rs	allocating-conversion	72
+recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin.rs	allocating-conversion	73
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin.rs	allocation-macro	6
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/local.rs	allocating-conversion	1
-recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/local.rs	allocation-macro	23
+recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/local.rs	allocation-macro	26
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	allocating-conversion	35
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	allocation-macro	15
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	unchecked-growth-or-clone	3
@@ -1255,6 +1255,9 @@ td-boot/src/menu.rs	allocation-macro	5
 td-boot/src/menu.rs	unchecked-growth-or-clone	3
 td-boot/src/mirror.rs	allocation-macro	1
 td-boot/src/mirror.rs	unchecked-growth-or-clone	2
+td-boot/src/retire.rs	allocating-conversion	12
+td-boot/src/retire.rs	allocation-macro	5
+td-boot/src/retire.rs	unchecked-growth-or-clone	5
 td-boot/src/selector_appendix.rs	allocating-conversion	1
 td-boot/src/selector_appendix.rs	allocation-macro	2
 td-boot/src/selector_appendix.rs	heap-owner	3

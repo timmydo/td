@@ -52,6 +52,8 @@ mod measurement;
 #[path = "mirror.rs"]
 mod mirror;
 mod protocol;
+#[path = "retire.rs"]
+mod retire;
 // The archive preparing a selector appends, shared with td-install by its
 // path; the staged-update commit rebuilds it to check `INITRD.NEW`.
 #[path = "selector_appendix.rs"]
@@ -978,7 +980,10 @@ fn temporary_owner_pid(name: &[u8], prefix: &[u8], has_digest: bool) -> Option<u
     Some(pid)
 }
 
+/// Removes what interrupted installations and cleanups left. One that will
+/// not go keeps none of the others, and is the error.
 fn reap_install_temporaries(deployments: &Path) -> io::Result<()> {
+    let mut outcome = Ok(());
     let mut changed = false;
     for entry in fs::read_dir(deployments)? {
         let entry = entry?;
@@ -987,18 +992,20 @@ fn reap_install_temporaries(deployments: &Path) -> io::Result<()> {
             continue;
         }
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
+        let removed = fs::symlink_metadata(&path).and_then(|metadata| {
+            if metadata.file_type().is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+        });
+        outcome = outcome.and(removed);
         changed = true;
     }
     if changed {
         sync_directory(deployments)?;
     }
-    Ok(())
+    outcome
 }
 
 fn reap_selector_temporaries(boot: &Path) -> io::Result<()> {
@@ -1330,10 +1337,18 @@ fn activate_install(root: &Path, previous: &str, current: &str) -> io::Result<()
 }
 
 fn install_deployment(root: &Path, source: &Path) -> io::Result<String> {
-    install_deployment_mode(root, source, false)
+    install_deployment_mode(root, source, false, None)
 }
 
-fn install_deployment_mode(root: &Path, source: &Path, reset: bool) -> io::Result<String> {
+/// Publishes and activates `source`. With `in_use`, the deployments the
+/// running system needs, those nothing can choose any more are removed:
+/// ahead of the copy, which may need their space, and after a switch.
+fn install_deployment_mode(
+    root: &Path,
+    source: &Path,
+    reset: bool,
+    in_use: Option<&dyn Fn() -> io::Result<Vec<String>>>,
+) -> io::Result<String> {
     require_absolute(root, "volume root")?;
     require_absolute(source, "deployment source")?;
     require_real_directory(root, "volume root")?;
@@ -1343,7 +1358,12 @@ fn install_deployment_mode(root: &Path, source: &Path, reset: bool) -> io::Resul
         &root.join(protocol::DEPLOYMENTS_DIR),
         "deployments directory",
     )?;
-    reap_install_temporaries(&root.join(protocol::DEPLOYMENTS_DIR))?;
+    if let Err(error) = reap_install_temporaries(&root.join(protocol::DEPLOYMENTS_DIR)) {
+        let _ = diagnostic(
+            &mut mirror::stderr(),
+            format_args!("td-boot: interrupted installation left in place: {error}"),
+        );
+    }
     reap_selector_temporaries(&root.join(protocol::BOOT_DIR))?;
 
     let bundle = open_bundle(source, Names::Source)?;
@@ -1361,6 +1381,14 @@ fn install_deployment_mode(root: &Path, source: &Path, reset: bool) -> io::Resul
             }
         }
     };
+    let retire = || {
+        if let Some(in_use) = in_use {
+            retire::retire(root, &candidate, in_use, &mut mirror::stderr());
+        }
+    };
+    if reset || selection.is_some() {
+        retire();
+    }
     // A recovery must replace even a damaged copy with this same manifest ID.
     // Keep removal in the publisher's existing temporary-directory namespace;
     // a crash is reclaimed on the next transaction, never by walking @var.
@@ -1416,6 +1444,7 @@ fn install_deployment_mode(root: &Path, source: &Path, reset: bool) -> io::Resul
                     ));
                 }
                 replace_selector(root, "previous", &installed)?;
+                retire();
             }
         }
         return Ok(installed);
@@ -1440,6 +1469,7 @@ fn install_deployment_mode(root: &Path, source: &Path, reset: bool) -> io::Resul
         None => candidate.clone(),
     };
     activate_install(root, &known_good, &installed)?;
+    retire();
     Ok(installed)
 }
 
@@ -2859,7 +2889,9 @@ fn before_kexec(commit: &mut Option<&mut dyn FnMut(&Path)>, mountpoint: &Path) {
 /// Mount the volume and publish `source` into it, printing its id.
 fn publish_onto_volume(device: &Path, mountpoint: &Path, source: &Path) -> io::Result<()> {
     require_absolute(source, "deployment source")?;
-    let id = run_on_writable_volume(device, mountpoint, |root| install_deployment(root, source))?;
+    let id = run_on_writable_volume(device, mountpoint, |root| {
+        install_deployment_mode(root, source, false, Some(&retire::in_use))
+    })?;
     writeln!(io::stdout(), "{id}")
 }
 
@@ -4161,7 +4193,7 @@ fn dispatch(mode: Mode) -> io::Result<()> {
             // replaces both boot selections; it never formats or resets @var.
             let _ = open_bundle(&source, Names::Source)?;
             let id = run_on_writable_volume(&device, &mountpoint, |root| {
-                install_deployment_mode(root, &source, true)
+                install_deployment_mode(root, &source, true, Some(&retire::in_use))
             })?;
             writeln!(io::stdout(), "{id}")
         }
@@ -4779,6 +4811,386 @@ mod tests {
         assert!(failed.writes.is_empty());
     }
 
+    /// The names under `td/deployments`, sorted.
+    fn published(fixture: &Fixture) -> Vec<String> {
+        let mut names = fs::read_dir(fixture.root.join(protocol::DEPLOYMENTS_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn sorted(ids: &[&String]) -> Vec<String> {
+        let mut ids = ids.iter().map(|id| (*id).clone()).collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
+    /// An installation by the system that booted `running`.
+    fn update(fixture: &Fixture, source: &Path, running: &str) -> io::Result<String> {
+        install_deployment_mode(
+            &fixture.root,
+            source,
+            false,
+            Some(&|| Ok(vec![running.to_owned()])),
+        )
+    }
+
+    /// A deployment beside the ones the selectors name.
+    fn unnamed(fixture: &Fixture, tag: &str) -> String {
+        let (source, id) = fixture.source_bundle(&format!("source-{tag}"), tag);
+        publish_bundle(&fixture.root, open_bundle(&source, Names::Source).unwrap()).unwrap();
+        id
+    }
+
+    #[test]
+    fn updates_leave_the_current_previous_and_running_deployments() {
+        let fixture = Fixture::new();
+        let first = fixture.valid_deployment();
+        fixture.selector("current", &first);
+        fixture.selector("previous", &first);
+        let (b, second) = fixture.source_bundle("b", "second");
+        let (c, third) = fixture.source_bundle("c", "third");
+        let (d, fourth) = fixture.source_bundle("d", "fourth");
+
+        // Each booted and healthy before the next.
+        update(&fixture, &b, &first).unwrap();
+        mark_attempt_successful(&fixture.root, &second).unwrap();
+        assert_eq!(published(&fixture), sorted(&[&first, &second]));
+        update(&fixture, &c, &second).unwrap();
+        assert_eq!(published(&fixture), sorted(&[&second, &third]));
+
+        // Two in a row without a restart: `second` still runs and is the
+        // fallback, and `third`, never booted, goes.
+        update(&fixture, &d, &second).unwrap();
+        assert_eq!(published(&fixture), sorted(&[&second, &fourth]));
+        assert_eq!(read_selector(&fixture.root, "current").unwrap(), fourth);
+        assert_eq!(read_selector(&fixture.root, "previous").unwrap(), second);
+        assert!(!fixture
+            .root
+            .join(protocol::ATTEMPTS_DIR)
+            .join(&third)
+            .exists());
+
+        // Its boots fail: the machine falls back by itself.
+        write_attempt_state(&fixture.root, &fourth, 0).unwrap();
+        let fallen = select_boot_deployment(&fixture.root).unwrap();
+        assert_eq!(
+            (fallen.slot, fallen.deployment_id),
+            ("previous", second.clone())
+        );
+        replace_selector(&fixture.root, "current", &fourth).unwrap();
+
+        // The rollback it kept is intact, and what the rollback displaced
+        // stays while it runs.
+        mark_attempt_successful(&fixture.root, &fourth).unwrap();
+        rollback_deployment(&fixture.root, &fourth, &second).unwrap();
+        assert_eq!(
+            select_boot_deployment(&fixture.root).unwrap().deployment_id,
+            second
+        );
+        update(&fixture, &c, &fourth).unwrap();
+        assert_eq!(published(&fixture), sorted(&[&second, &third, &fourth]));
+        assert_eq!(verify_slot(&fixture.root, "previous").unwrap().id, second);
+        // After the restart it goes.
+        mark_attempt_successful(&fixture.root, &third).unwrap();
+        update(&fixture, &b, &third).unwrap();
+        assert_eq!(published(&fixture), sorted(&[&second, &third]));
+    }
+
+    /// A disk filled by old deployments: they go before the new one is
+    /// copied, so also when that copy then fails.
+    #[test]
+    fn old_deployments_go_before_the_new_one_needs_their_space() {
+        let fixture = Fixture::new();
+        let current = fixture.valid_deployment();
+        fixture.selector("current", &current);
+        fixture.selector("previous", &current);
+        let old = unnamed(&fixture, "old");
+        let (source, candidate) = fixture.source_bundle("candidate", "next");
+        // The copy cannot be published here.
+        let blocked = fixture
+            .root
+            .join(protocol::DEPLOYMENTS_DIR)
+            .join(&candidate);
+        fs::write(&blocked, b"").unwrap();
+        assert!(update(&fixture, &source, &current).is_err());
+        assert!(!published(&fixture).contains(&old));
+        assert_eq!(verify_slot(&fixture.root, "current").unwrap().id, current);
+        fs::remove_file(&blocked).unwrap();
+        update(&fixture, &source, &current).unwrap();
+        assert_eq!(published(&fixture), sorted(&[&current, &candidate]));
+    }
+
+    #[test]
+    fn nothing_is_removed_while_what_to_keep_is_unknown() {
+        type Damage = fn(&Fixture);
+        let damages: &[Damage] = &[
+            |fixture| fs::remove_file(fixture.root.join("td/boot/previous")).unwrap(),
+            |fixture| {
+                fs::remove_file(fixture.root.join("td/boot/previous")).unwrap();
+                fs::write(fixture.root.join("td/boot/previous"), b"x").unwrap();
+            },
+            |fixture| {
+                fs::remove_file(fixture.root.join("td/boot/current")).unwrap();
+                symlink("../deployments/short", fixture.root.join("td/boot/current")).unwrap();
+            },
+            |fixture| {
+                let attempts = fixture.root.join(protocol::ATTEMPTS_DIR);
+                fs::write(attempts, b"not a directory").unwrap();
+            },
+        ];
+        for (index, damage) in damages.iter().enumerate() {
+            let fixture = Fixture::new();
+            let current = fixture.valid_deployment();
+            fixture.selector("current", &current);
+            fixture.selector("previous", &current);
+            let old = unnamed(&fixture, "old");
+            damage(&fixture);
+            let mut out = Vec::new();
+            let running = || Ok(vec![current.clone()]);
+            retire::retire(&fixture.root, &current, &running, &mut out);
+            assert_eq!(published(&fixture), sorted(&[&current, &old]), "{index}");
+            let said = String::from_utf8(out).unwrap();
+            assert!(said.contains("left in place"), "{index}: {said}");
+        }
+        // Nor while what runs is unknown.
+        let fixture = Fixture::new();
+        let current = fixture.valid_deployment();
+        fixture.selector("current", &current);
+        fixture.selector("previous", &current);
+        let old = unnamed(&fixture, "old");
+        let unknown = || Err(invalid("missing td.deployment handoff"));
+        retire::retire(&fixture.root, &current, &unknown, &mut Vec::new());
+        assert_eq!(published(&fixture), sorted(&[&current, &old]));
+    }
+
+    /// Only what td published under its own hash goes: no link is followed
+    /// and nothing unknown is touched.
+    #[test]
+    fn only_deployments_td_published_are_removed() {
+        let fixture = Fixture::new();
+        let current = fixture.valid_deployment();
+        fixture.selector("current", &current);
+        fixture.selector("previous", &current);
+        let deployments = fixture.root.join(protocol::DEPLOYMENTS_DIR);
+        let outside = fixture.root.join("outside");
+        let kept_outside = unnamed(&fixture, "outside");
+        fs::rename(deployments.join(&kept_outside), &outside).unwrap();
+
+        let linked = kept_outside;
+        symlink(&outside, deployments.join(&linked)).unwrap();
+        // Another name than its manifest's hash.
+        let misnamed = "a".repeat(64);
+        let moved = unnamed(&fixture, "misnamed");
+        fs::rename(deployments.join(&moved), deployments.join(&misnamed)).unwrap();
+        let extra = unnamed(&fixture, "extra");
+        fs::write(deployments.join(&extra).join("notes"), b"mine").unwrap();
+        let link_inside = unnamed(&fixture, "link-inside");
+        let payload = deployments.join(&link_inside).join("root.erofs");
+        fs::remove_file(&payload).unwrap();
+        symlink(outside.join("root.erofs"), &payload).unwrap();
+        let empty = "b".repeat(64);
+        fs::create_dir(deployments.join(&empty)).unwrap();
+        fs::create_dir(deployments.join("notes")).unwrap();
+        // A signed-era deployment is td's.
+        let signed = unnamed(&fixture, "signed");
+        fs::write(deployments.join(&signed).join("manifest.sig"), b"aa\n").unwrap();
+        let old = unnamed(&fixture, "old");
+
+        let mut out = Vec::new();
+        let running = || Ok(vec![current.clone()]);
+        retire::retire(&fixture.root, &current, &running, &mut out);
+        let mut left = sorted(&[&current, &linked, &misnamed, &extra, &link_inside, &empty]);
+        left.push("notes".into());
+        assert_eq!(published(&fixture), left);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(deployments.join(&extra)).unwrap().count(), 5);
+        let said = String::from_utf8(out).unwrap();
+        for id in [&signed, &old] {
+            assert!(
+                said.contains(&format!("td-boot: removed old deployment {id} (1 MiB)\n")),
+                "{said}"
+            );
+        }
+        assert_eq!(said.matches("left ").count(), 5, "{said}");
+    }
+
+    /// Power lost ahead of every change of a cleanup: the machine still
+    /// boots what it booted, and the next update finishes the work.
+    #[test]
+    fn a_cleanup_cut_anywhere_boots_and_is_finished_by_the_next_update() {
+        for cut in 0usize.. {
+            let fixture = Fixture::new();
+            let previous = fixture.valid_deployment();
+            let current = unnamed(&fixture, "current");
+            fixture.selector("current", &current);
+            fixture.selector("previous", &previous);
+            for tag in ["old", "older"] {
+                let old = unnamed(&fixture, tag);
+                write_attempt_state(&fixture.root, &old, 0).unwrap();
+            }
+            let running = || Ok(vec![current.clone()]);
+            let (mut left, mut ended) = (cut, true);
+            retire::retire_with(
+                &fixture.root,
+                &current,
+                &running,
+                &mut Vec::new(),
+                &mut || {
+                    ended = left > 0;
+                    left = left.saturating_sub(1);
+                    ended
+                        .then_some(())
+                        .ok_or_else(|| io::Error::other("power lost"))
+                },
+            )
+            .unwrap();
+            for (slot, id) in [("current", &current), ("previous", &previous)] {
+                assert_eq!(&verify_slot(&fixture.root, slot).unwrap().id, id, "{cut}");
+            }
+            assert_eq!(
+                select_boot_deployment(&fixture.root).unwrap().deployment_id,
+                current
+            );
+            // What remains under a deployment's name is a whole one.
+            for name in published(&fixture) {
+                if valid_digest(name.as_bytes()) {
+                    verify_deployment(&fixture.root, &name).unwrap();
+                }
+            }
+            let (source, candidate) = fixture.source_bundle("candidate", "next");
+            update(&fixture, &source, &current).unwrap();
+            assert_eq!(
+                published(&fixture),
+                sorted(&[&current, &candidate]),
+                "{cut}"
+            );
+            let attempts = fs::read_dir(fixture.root.join(protocol::ATTEMPTS_DIR))
+                .unwrap()
+                .count();
+            assert_eq!(attempts, 1, "{cut}");
+            if ended {
+                assert_eq!(cut, 16, "every change was cut once");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn one_removal_that_fails_keeps_no_other_from_going() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let current = fixture.valid_deployment();
+        fixture.selector("current", &current);
+        fixture.selector("previous", &current);
+        let deployments = fixture.root.join(protocol::DEPLOYMENTS_DIR);
+        let old = (0..8)
+            .map(|index| unnamed(&fixture, &format!("old-{index}")))
+            .collect::<Vec<_>>();
+        // The one a cleanup meets first.
+        let stuck = fs::read_dir(&deployments)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .find(|name| old.contains(name))
+            .unwrap();
+        let stuck = &stuck;
+        write_attempt_state(&fixture.root, stuck, 1).unwrap();
+        let attempt = fixture.root.join(protocol::ATTEMPTS_DIR).join(stuck);
+        fs::remove_file(&attempt).unwrap();
+        fs::create_dir(&attempt).unwrap();
+        let running = || Ok(vec![current.clone()]);
+        let mut out = Vec::new();
+        retire::retire(&fixture.root, &current, &running, &mut out);
+        assert_eq!(published(&fixture), sorted(&[&current, stuck]));
+        let said = String::from_utf8(out).unwrap();
+        assert!(
+            said.contains(&format!("td-boot: old deployment {stuck} not removed")),
+            "{said}"
+        );
+
+        // Likewise what interrupted transactions left.
+        let leftover =
+            |index: usize| deployments.join(format!(".install-{}-1-{index}", "d".repeat(64)));
+        for index in 0..8 {
+            fs::create_dir(leftover(index)).unwrap();
+            fs::write(leftover(index).join("root.erofs"), b"x").unwrap();
+        }
+        // The first one met will not give up its file.
+        let listed = fs::read_dir(&deployments)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.as_bytes().starts_with(b".install-"))
+            })
+            .unwrap();
+        fs::set_permissions(&listed, fs::Permissions::from_mode(0o500)).unwrap();
+        let outcome = reap_install_temporaries(&deployments);
+        // Root removes it all the same.
+        assert_eq!(outcome.is_err(), listed.exists());
+        for index in 0..8 {
+            assert!(leftover(index) == listed || !leftover(index).exists());
+        }
+        if listed.exists() {
+            fs::set_permissions(&listed, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    /// The deployment a cut cleanup was removing can be the next installed.
+    #[test]
+    fn a_deployment_half_removed_can_be_installed_again() {
+        let fixture = Fixture::new();
+        let current = fixture.valid_deployment();
+        fixture.selector("current", &current);
+        fixture.selector("previous", &current);
+        let old = unnamed(&fixture, "again");
+        let running = || Ok(vec![current.clone()]);
+        let mut left = 4;
+        retire::retire_with(
+            &fixture.root,
+            &current,
+            &running,
+            &mut Vec::new(),
+            &mut || {
+                left -= 1;
+                (left > 0)
+                    .then_some(())
+                    .ok_or_else(|| io::Error::other("power lost"))
+            },
+        )
+        .unwrap();
+        assert!(!published(&fixture).contains(&old));
+        let source = fixture.root.join("source-again");
+        assert_eq!(update(&fixture, &source, &current).unwrap(), old);
+        assert_eq!(verify_slot(&fixture.root, "current").unwrap().id, old);
+        assert_eq!(published(&fixture), sorted(&[&current, &old]));
+    }
+
+    #[test]
+    fn a_reinstallation_makes_room_for_its_copy() {
+        let fixture = Fixture::new();
+        let current = fixture.valid_deployment();
+        fixture.selector("current", &current);
+        fixture.selector("previous", &current);
+        let old = unnamed(&fixture, "old");
+        let (source, candidate) = fixture.source_bundle("candidate", "next");
+        // `publish` has no running system to ask.
+        install_deployment(&fixture.root, &source).unwrap();
+        assert!(published(&fixture).contains(&old));
+        // The live system that reinstalls runs from its medium.
+        let live = "c".repeat(64);
+        install_deployment_mode(
+            &fixture.root,
+            &source,
+            true,
+            Some(&|| Ok(vec![live.clone()])),
+        )
+        .unwrap();
+        assert_eq!(published(&fixture), sorted(&[&current, &candidate]));
+    }
+
     #[test]
     fn diagnostic_failures_stop_before_later_selection_evidence() {
         let uuid = volume::Uuid::parse("00112233-4455-6677-8899-aabbccddeeff").unwrap();
@@ -4890,7 +5302,7 @@ mod tests {
         fs::write(attempts.join(&id), b"damaged attempt state").unwrap();
         for _ in 0..2 {
             assert_eq!(
-                install_deployment_mode(&fixture.root, &source, true).unwrap(),
+                install_deployment_mode(&fixture.root, &source, true, None).unwrap(),
                 id
             );
             assert_eq!(verify_slot(&fixture.root, "current").unwrap().id, id);
