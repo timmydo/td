@@ -25,6 +25,8 @@ pub(crate) enum Mode {
     Manual,
     Validate,
     Slot(u8),
+    /// The small slot, which `health` leaves out.
+    Light(u8),
 }
 
 fn marker(slot: u8, buf: &mut [u8; 32]) -> io::Result<&Path> {
@@ -54,8 +56,19 @@ fn enabled() -> io::Result<bool> {
 }
 
 impl Mode {
+    pub(super) fn slot(self) -> Option<u8> {
+        match self {
+            Self::Slot(slot) | Self::Light(slot) => Some(slot),
+            Self::Manual | Self::Validate => None,
+        }
+    }
+
+    pub(super) fn light(self) -> bool {
+        matches!(self, Self::Light(_))
+    }
+
     pub(super) fn started(self) -> io::Result<()> {
-        if let Self::Slot(slot) = self {
+        if let Some(slot) = self.slot() {
             self.event(Event::Offer);
             if let Err(error) = td_fs::replace(marker(slot, &mut [0; 32])?, b"unknown", 0o600) {
                 // Without a durable fence, withdraw the entire enrollment.
@@ -67,11 +80,11 @@ impl Mode {
     }
 
     pub(super) fn enabled(self) -> io::Result<bool> {
-        Ok(!matches!(self, Self::Slot(_)) || enabled()?)
+        Ok(self.slot().is_none() || enabled()?)
     }
 
     pub(super) fn assigned(self, id: Id) -> io::Result<()> {
-        if let Self::Slot(slot) = self {
+        if let Some(slot) = self.slot() {
             self.event(Event::Contact);
             let mut buf = [0; 64];
             let id = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
@@ -81,7 +94,7 @@ impl Mode {
     }
 
     pub(super) fn confirmed(self, failed: bool) -> io::Result<()> {
-        if let Self::Slot(slot) = self {
+        if let Some(slot) = self.slot() {
             remove(marker(slot, &mut [0; 32])?)?;
             self.event(Event::Confirmed(failed));
         }
@@ -90,7 +103,7 @@ impl Mode {
 
     /// The forge settled the slot's job without this worker's verdict.
     pub(super) fn settled(self) -> io::Result<()> {
-        if let Self::Slot(slot) = self {
+        if let Some(slot) = self.slot() {
             remove(marker(slot, &mut [0; 32])?)?;
             self.event(Event::Settled);
         }
@@ -101,7 +114,7 @@ impl Mode {
     /// header never arrived marks `unknown`, which only the operator can
     /// reconcile.
     pub(super) fn marked(self) -> Result<Option<[u8; 32]>, Failure> {
-        let Self::Slot(slot) = self else {
+        let Some(slot) = self.slot() else {
             return Ok(None);
         };
         match pending(slot)? {
@@ -114,7 +127,7 @@ impl Mode {
 
     /// Stops any guest the marked job left; the marker stays.
     pub(super) fn reclaim(self, id: Id) -> io::Result<()> {
-        if let Self::Slot(slot) = self {
+        if let Some(slot) = self.slot() {
             let mut buf = [0; 64];
             let id = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
             guests::reclaim(slot, id.as_bytes(), true)?;
@@ -215,6 +228,28 @@ fn guest_line(out: &mut impl Write) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The profile of the small slot beside those of `data`: the same but for
+/// the least guest. `None` where this host has no memory for one more, by
+/// what the others' guests are set to, or no slot is left.
+fn small(data: &[u8], out: &mut [u8; MAX]) -> Result<Option<usize>, Failure> {
+    let (slots, _) = parse(data)?;
+    let text = std::str::from_utf8(data).map_err(|_| invalid())?;
+    let Some((prefix, kit, memory, transport)) = split_guest(text) else {
+        return Ok(None);
+    };
+    let size = ready::guest_size(Path::new(kit), slots, memory)?;
+    if slots == LIMIT || !ready::room_beside(slots, size)? {
+        return Ok(None);
+    }
+    let mut tail = &mut out[..];
+    write!(
+        tail,
+        "{prefix}\n--kvm\n{kit}\n--vm-memory-mib\n{}\n--connect\n{transport}",
+        ready::MEMORY_FLOOR_MIB
+    )?;
+    Ok(Some(MAX - tail.len()))
+}
+
 fn work(data: &[u8], mode: Mode) -> Result<(), Failure> {
     let admission = td_alloc::Alloc::UNLIMITED;
     let mut buf = [0; MAX];
@@ -299,10 +334,31 @@ fn supervise() -> Result<(), Failure> {
     let profile = bytes.as_slice();
     // An unavailable diagnostics socket must never withdraw capacity.
     let _health = health::start(count).ok();
+    // Without it the others go on as ever.
+    let mut buf = [0; MAX];
+    let least = match small(profile, &mut buf) {
+        Ok(Some(n)) => buf.get(..n),
+        Ok(None) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "td-forge: no small slot beside the others: it needs a guest and {} MiB more memory",
+                ready::MEMORY_FLOOR_MIB
+            );
+            None
+        }
+        Err(e) => {
+            let mut err = io::stderr().lock();
+            let _ = write!(err, "td-forge: no small slot beside the others: ");
+            let _ = crate::report(&e, &mut err);
+            None
+        }
+    };
     thread::scope(|scope| -> io::Result<()> {
-        for slot in 1..=count {
+        let others = (1..=count).map(|slot| (Mode::Slot(slot), profile));
+        let least = least.map(|profile| (Mode::Light(count + 1), profile));
+        for (mode, profile) in others.chain(least) {
+            let slot = mode.slot().ok_or_else(invalid)?;
             thread::Builder::new().spawn_scoped(scope, move || {
-                let mode = Mode::Slot(slot);
                 let result = match pending(slot) {
                     Ok(None) => guests::vacant(slot)
                         .map_err(Failure::from)
@@ -734,6 +790,20 @@ mod tests {
         for bad in ["8191", "16385", "8G"] {
             let profile = explicit.replace("\n8192\n", &format!("\n{bad}\n"));
             assert!(sized(profile.as_bytes(), &mut out).is_err(), "{bad}");
+        }
+        // One more guest of the least size, where the host has the memory.
+        let mut least = [0; MAX];
+        match small(explicit.as_bytes(), &mut least).ok().unwrap() {
+            Some(n) => assert_eq!(least.get(..n).unwrap(), explicit.as_bytes()),
+            None => {
+                let size = ready::guest_size(Path::new(kit), 1, Some("8192"));
+                let room = ready::room_beside(1, size.ok().unwrap());
+                assert!(!room.ok().unwrap());
+            }
+        }
+        for none in [&plain, &explicit.replacen("1\n", "16\n", 1)] {
+            let made = small(none.as_bytes(), &mut least);
+            assert!(!matches!(made, Ok(Some(_))));
         }
     }
 

@@ -17,6 +17,8 @@ pub(super) const LIVE: &[u8] = b"td-forge check 2\n";
 const RECONCILE: &[u8] = b"td-forge check 5\n";
 // A ready worker saying that its machine has no room for a check.
 const FULL: &[u8] = b"td-forge check 6\n";
+// A ready worker with a small slot for the checks that end in seconds.
+const LIGHT: &[u8] = b"td-forge check 8\n";
 // Seconds between looks for room, and heartbeats between them in an idle slot.
 const ROOM_WAIT: u64 = 30;
 const ROOM_BEATS: u32 = 60;
@@ -45,6 +47,8 @@ fn hello(input: &mut impl Read) -> io::Result<()> {
 /// What a ready connection asks for.
 pub(super) enum Request {
     Work,
+    /// Only the checks that end in seconds.
+    Light,
     /// The forge's standing for a job the worker's slot still marks.
     Reconcile([u8; 32]),
     /// Nothing: the machine has too little disk space, in GiB.
@@ -59,10 +63,12 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     let requested = receive::<{ MAGIC.len() }>(&mut input)?;
     let reconcile = protocol == READY && requested == RECONCILE;
     let full = protocol == READY && requested == FULL;
+    let light = protocol == READY && requested == LIGHT;
     // Existing workers can still return a single report during a server-first rollout.
     if requested != protocol
         && !reconcile
         && !full
+        && !light
         && !(protocol == READY && requested == *b"td-forge check 3\n")
     {
         return Err(invalid().into());
@@ -81,7 +87,7 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
         crate::require_eof(input)?;
         return Ok(Request::Reconcile(job));
     }
-    Ok(Request::Work)
+    Ok(if light { Request::Light } else { Request::Work })
 }
 
 /// How a job, or a review a reviewer took, stands on the forge.
@@ -168,8 +174,8 @@ fn ask(suite: &[u8; 32], transport: &[OsString], job: Id, answer: Stdio) -> Resu
 
 /// Tells the forge that this machine has too little room for a check. A
 /// forge from before the request refuses it, and nothing depends on it.
-fn tell_full(suite: &[u8; 32], transport: &[OsString], free: u64) {
-    let sizes = [ready::gib(free), ready::NEEDED_GIB].map(u16::to_be_bytes);
+fn tell_full(suite: &[u8; 32], transport: &[OsString], free: u64, needed: u64) {
+    let sizes = [free, needed].map(|bytes| ready::gib(bytes).to_be_bytes());
     let [free, needed] = &sizes;
     let told = request(suite, transport, FULL, &[free, needed], Stdio::null())
         .and_then(|mut child| Ok(child.wait()?));
@@ -550,6 +556,7 @@ fn exchange(
     mut output: impl Write + Send,
 ) -> Result<Option<Delivered>, Failure> {
     output.write_all(match runner {
+        Runner::Ready(_) if connection.mode.light() => LIGHT,
         Runner::Ready(_) => READY,
         Runner::Program(_) if connection.live => LIVE,
         _ => MAGIC,
@@ -853,6 +860,8 @@ pub(crate) fn worker(
             return Ok(());
         }
     }
+    // A forge from before the small slot refuses it each time.
+    let longest = if control.light() { 900 } else { 60 };
     let mut connection = Connection {
         mode: control,
         live: live || ready,
@@ -897,6 +906,10 @@ pub(crate) fn worker(
             continue;
         }
         // A check that then fills the disk has no verdict.
+        let needed = match &runner {
+            Runner::Ready(config) => config.needed(),
+            Runner::Program(_) => 0,
+        };
         let room = match &runner {
             Runner::Ready(config) if daemon => config.short(),
             _ => Ok(None),
@@ -912,11 +925,12 @@ pub(crate) fn worker(
                     io::stderr().lock(),
                     "td-forge: no room for a check: {} GiB free, {} needed; looking again in {ROOM_WAIT}s",
                     ready::gib(free.unwrap_or(0)),
-                    ready::NEEDED_GIB
+                    ready::gib(needed)
                 ),
             };
-            if let Ok(Some(free)) = room {
-                tell_full(&suite, &transport, free);
+            // The others tell the forge of the machine.
+            if let Some(free) = room.ok().flatten().filter(|_| !control.light()) {
+                tell_full(&suite, &transport, free, needed);
             }
             for _ in 0..ROOM_WAIT {
                 if !control.enabled()? {
@@ -952,7 +966,7 @@ pub(crate) fn worker(
                         }
                         std::thread::sleep(std::time::Duration::from_secs(1));
                     }
-                    connection.backoff = (backoff * 2).min(60);
+                    connection.backoff = (backoff * 2).min(longest);
                     continue;
                 }
                 // A transport that broke after the job was named leaves the

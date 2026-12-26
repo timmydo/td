@@ -1193,6 +1193,16 @@ supervision with a quota on its scratch disk. Scratch must be private,
 outside all input trees and support copy-on-write clones. The worker
 tests this with `cp --reflink=always` before taking work.
 
+A worker with room for one more 8 GiB guest beside those of its slots, and
+2 GiB for the host, also offers
+[a small slot](DESIGN.md#the-small-slot): result checks and documents-only
+pushes then never wait behind a full check. The default sizes leave that
+room on a host of 40 GiB or more. On a smaller one lower
+`--vm-memory-mib` until 10 GiB remain, if short checks matter more than
+fast full ones. The worker looks once, when it starts, and its log says if
+there is no small slot. The server's limit for the builder does not count
+it.
+
 The first job builds a read-only root image under `SCRATCH/guest-image`.
 Every job boots a writable clone and gets a separate sparse 64 GiB
 input disk plus a 512 KiB reply area. Only the used blocks take space.

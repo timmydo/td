@@ -1421,6 +1421,9 @@ Such files go after 30 days, when another is written. Where branches cannot
 be checked together for such a reason, each is checked by itself.
 `run-check` reports the reason if it finds no other check to hand out.
 
+[The small slot](#the-small-slot) of a builder takes the checks that end in
+seconds, in the same order, whatever full check stands before them.
+
 ### Lost jobs
 
 Only the endpoint that offered a job (`serve-builder`, `serve-ready`
@@ -1836,6 +1839,10 @@ has no verdict. The worker breaks the assignment's transport, the forge
 takes the job for lost and gives it out again, and the slot reconciles
 ("Desktop worker"). A pass stands.
 
+[The small slot](#the-small-slot) needs 8 GiB free, as its checks build
+nothing. It removes nothing, which is left to the others, tells the forge
+nothing of the room, and neither starts from a kept disk nor keeps one.
+
 ### Guest size
 
 Each guest gets every CPU the worker may run on, as Rust's
@@ -1861,6 +1868,14 @@ the default share when it is enabled and whenever its worker starts.
 A standalone `work-ready` or `ready-runner` without the option takes
 the share of a single slot. `worker status` prints the size. Settings'
 response leaves it out.
+
+A managed worker starts [the small slot](#the-small-slot) if one more guest
+of 8 GiB fits on the host beside every slot's guest of the profile's size,
+with 2 GiB left. The default share leaves that on a host of 40 GiB or more;
+on a smaller one a lower `--vm-memory-mib` makes the room. The worker reads
+the profile and the host's memory each time it starts, so a host that grew
+needs no more than a restart. Without the room its log says so. A profile
+with 16 slots, or without guests, has no small slot.
 
 The worker reads the limits from the kit's own monitor with
 `td-vmm --limits`, currently 64 vCPUs and 64 GiB, and assumes 8 vCPUs
@@ -1943,6 +1958,9 @@ Never delete the old inputs, reports or scratch, or enable a worker.
 
 Hold an exclusive directory lock across all active slots. Offer one
 outbound ready daemon per configured slot (1–16), including on battery.
+The small slot is one more, with the number after theirs. Its marker, guest
+note and recovery are like theirs, but the diagnostics below count only the
+configured slots.
 Disabling removes the active copy. Exit idle sessions at the next heartbeat
 and finish assignments already in flight. Require transport timeouts
 for stalled connections. Wait for the lock to clear before re-enrolling.
@@ -2334,6 +2352,38 @@ active work alone. `builder-status REPO` shows NAME IDLE BUSY, including
 idle connections above the limit. Counts reflect live sessions.
 `job-builder REPO JOB` shows NAME VERSION TURN for a pool assignment,
 or nothing for an unknown or standalone job.
+
+#### The small slot
+
+A full check takes a builder's slot for an hour or more. So that a check of
+seconds never waits for it, a ready worker offers one slot more where its
+machine has the memory ("Guest size"). It sends `td-forge check 8` and LF
+instead of `td-forge check 4`; all that follows is the same. It is given
+only:
+
+- result checks;
+- the full check of a push that changes documents only, of which `ready`
+  checks no more than the records and the documents' own limits. Those are
+  documents at the root, in `applications/`, `unsafe/` and the crates but
+  td-profiler, as `repository/integrate/documents.rs` says. A test of
+  td-builder's holds them to what `affected-checks` selects.
+
+The forge looks at a push's paths when its check is due and remembers the
+answer while the connection lasts. A push whose paths it cannot read is left
+to a full slot. The small slot neither prepares candidates nor puts
+together [a group](#a-group), and leaves a documents-only branch of
+[the line](#the-line) alone while a check or landing of the line is under
+way, as a full slot does.
+
+Its endpoint takes the last of the name's 16 slots and holds a lock on that
+slot's empty `.small` file as well. It counts as neither idle nor busy: the
+builder's limit, `builder-status` and the choice among builders leave it
+out. It takes work while its builder's limit is above zero. A second one of
+the same name is refused. Its jobs are assigned, recovered and shown like
+all others.
+
+A forge from before this request refuses it. The worker then tries again
+after ever longer pauses, up to 15 minutes, and its other slots go on.
 
 ### Outbound check workers
 

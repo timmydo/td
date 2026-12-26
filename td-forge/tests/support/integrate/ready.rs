@@ -30,6 +30,14 @@ pub(super) fn inputs(f: &Fixture) -> (TempDir, [String; 6]) {
     )
 }
 
+/// A push that a small slot leaves to the others.
+fn code(f: &Fixture) -> String {
+    fs::write(f.scratch.path().join("notes.rs"), "// Notes\n").unwrap();
+    f.git(&["add", "notes.rs"]);
+    f.git(&["commit", "-m", "notes\n\nChecks: none"]);
+    f.push()
+}
+
 fn docs(f: &Fixture, pass: bool) -> String {
     fs::write(f.scratch.path().join("notes.md"), "Notes\n").unwrap();
     f.git(&["add", "notes.md"]);
@@ -1037,6 +1045,19 @@ fn agents_list_unprepared_and_running_checks() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_small_slot_takes_a_result_check() {
+    let (f, _) = start("sha1", "split");
+    let (_guard, paths) = inputs(&f);
+    let tip = docs(&f, true);
+    work(&f, &paths, "test", &[]);
+    let plan = schedule::latest(&f, &format!("3:{tip}"));
+    assert!(plan.status(&f).starts_with("await-record "));
+    let mut small = standing::order::Peer::new(&f, "test", 8);
+    assert!(small.job(30).unwrap().contains(" record "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn record_on_another_machine_after_main_moves() {
     let (mut f, base) = start("sha1", "split");
     let (_guard, mut paths) = inputs(&f);
@@ -1875,6 +1896,50 @@ fn enroll_guest(kit: Option<&std::ffi::OsStr>) -> (Fixture, TempDir) {
     (f, guard)
 }
 
+/// The guests never start here, so a stand-in for the kit does.
+#[test]
+#[ignore = "requires host Git, a private KVM test root and memory for two guests"]
+fn a_managed_worker_offers_a_small_slot_beside_its_own() {
+    if File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+    {
+        return;
+    }
+    let kit = TempDir::new("forge-kit").unwrap();
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\nexit 1\\n' > \"$1\" && chmod 700 \"$1\"",
+            "sh",
+        ])
+        .arg(kit.join("td-vmm"))
+        .status()
+        .unwrap();
+    assert!(written.success());
+    fs::write(kit.join("bzImage"), b"kernel").unwrap();
+    for dir in ["bin", "lib", "td", "td/store"] {
+        fs::create_dir(kit.join(dir)).unwrap();
+    }
+    let (f, _guard) = enroll_guest(Some(kit.path().as_os_str()));
+    let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+    let small = || {
+        let files = fs::read_dir(f.scratch.join("repo")).unwrap();
+        files.map(|e| e.unwrap().path()).find(|p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            name.starts_with("builder-") && name.ends_with("-15.small")
+        })
+    };
+    wait_for(|| small().is_some_and(|p| File::open(p).unwrap().try_lock().is_err()));
+    wait_for(|| f.run(&["builder-status", "repo"]) == "laptop 1 0\n");
+    wait_for(|| health(&f).starts_with("idle "));
+    assert!(managed(&f, "disable").status().unwrap().success());
+    expect_off(worker);
+    assert!(File::open(small().unwrap()).unwrap().try_lock().is_ok());
+}
+
 #[test]
 #[ignore = "requires TD_FORGE_KVM, host Git and a private KVM test root"]
 fn managed_guest_crash_reclaims_only_after_fencing() {
@@ -1888,7 +1953,7 @@ fn managed_guest_crash_reclaims_only_after_fencing() {
         lock.lock().unwrap();
         let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
         wait_for(|| health(&f).starts_with("idle "));
-        let tip = docs(&f, true);
+        let tip = code(&f);
         let root = guard.join("jobs".repeat(32));
         let attempt = || {
             fs::read_dir(&root)

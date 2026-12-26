@@ -9,7 +9,7 @@ mod line;
 #[path = "opinion.rs"]
 mod opinion;
 #[path = "order.rs"]
-mod order;
+pub(super) mod order;
 #[path = "stack.rs"]
 mod stack;
 

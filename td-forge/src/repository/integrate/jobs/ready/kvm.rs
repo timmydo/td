@@ -52,7 +52,7 @@ const TRUNCATED: &[u8] = b"\ntd-forge: guest sandbox output truncated\n";
 const PORT: &str = "build.sock";
 /// Full checks qualified in this much guest memory. A host that cannot
 /// give every slot as much is refused.
-const MEMORY_FLOOR_MIB: u32 = 8192;
+pub(in crate::repository::integrate::jobs) const MEMORY_FLOOR_MIB: u32 = 8192;
 /// By default the host keeps a quarter of its memory, at least this.
 const HOST_RESERVE_MIB: u64 = 4096;
 /// An explicit size must still leave the host this much.
@@ -225,6 +225,20 @@ fn share(total_mib: u64, slots: u8, limits: Limits) -> Option<u32> {
 fn fits(total_mib: u64, slots: u8, limits: Limits, mib: u32) -> bool {
     (MEMORY_FLOOR_MIB..=limits.memory_mib).contains(&mib)
         && u64::from(mib) * u64::from(slots.max(1)) + HOST_MINIMUM_MIB <= total_mib
+}
+
+/// Whether a guest of the least size fits beside `slots` of `mib` each.
+fn beside(total_mib: u64, slots: u8, mib: u32) -> bool {
+    let taken = u64::from(mib) * u64::from(slots);
+    taken + u64::from(MEMORY_FLOOR_MIB) + HOST_MINIMUM_MIB <= total_mib
+}
+
+/// The same on this host.
+pub(in crate::repository::integrate::jobs) fn room_beside(
+    slots: u8,
+    size: Size,
+) -> Result<bool, Failure> {
+    Ok(beside(host_memory_mib()?, slots, size.memory_mib))
 }
 
 /// One of `slots` guests on this host, from a valid kit: `explicit` MiB
@@ -847,8 +861,8 @@ fn boot(
     pins.run(admission, job, relay)?;
     stage(config, tool, job, dir, path)?;
     let scratch = Path::new(&config.scratch);
-    // A result check builds nothing.
-    let start = if job.prior.is_none() && data_disk(kit)? {
+    // Neither a result check nor one of documents builds anything.
+    let start = if job.prior.is_none() && !config.light && data_disk(kit)? {
         let mut buf = [0; 4096];
         let repository = child_path(dir, pins::REPOSITORY, &mut buf)?;
         let mirror = config.mirror().ok();
@@ -1383,6 +1397,18 @@ mod tests {
             assert_eq!(limits(kit.path()).ok(), expected, "{index}: {body}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_small_guest_fits_beside_what_the_others_are_set_to() {
+        // Beside one of 16 GiB: 8 for it and 2 for the host.
+        assert!(beside(26 << 10, 1, 16384));
+        assert!(!beside((26 << 10) - 1, 1, 16384));
+        assert!(!beside(31744, 1, 23552));
+        // The same host with a smaller guest, or a larger host.
+        assert!(beside(31744, 1, 21504));
+        assert!(beside(63488, 2, 23552));
+        assert!(!beside(63488, 2, 28672));
     }
 
     #[test]

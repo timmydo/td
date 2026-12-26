@@ -418,3 +418,114 @@ fn a_long_check_is_still_found_after_many_short_ones() {
     assert!(p.status(&f).starts_with("canceled "));
     fs::write(f.scratch.path().join("held/release"), "").unwrap();
 }
+
+/// A ready worker's connection, by hand.
+pub(in super::super) struct Peer {
+    child: std::process::Child,
+    tx: Option<std::process::ChildStdin>,
+    rx: std::process::ChildStdout,
+}
+
+impl Peer {
+    pub(in super::super) fn new(f: &Fixture, name: &str, request: u8) -> Self {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = f
+            .command(&[
+                "serve-ready",
+                "repo",
+                name,
+                "Scheduler <s@example.test>",
+                SUITE,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut tx = child.stdin.take().unwrap();
+        writeln!(tx, "td-forge check {request}").unwrap();
+        tx.write_all(&[0xaa; 32]).unwrap();
+        let rx = child.stdout.take().unwrap();
+        Self {
+            child,
+            tx: Some(tx),
+            rx,
+        }
+    }
+
+    /// The job this is given within `beats` heartbeats.
+    pub(in super::super) fn job(&mut self, beats: usize) -> Option<String> {
+        use std::io::{Read, Write};
+        for _ in 0..beats {
+            let mut frame = [0; 19];
+            self.rx.read_exact(&mut frame).unwrap();
+            let len = u16::from_be_bytes(*frame.last_chunk().unwrap());
+            if len > 0 {
+                let mut size = [0; 8];
+                self.rx.read_exact(&mut size).unwrap();
+                let mut line = vec![0; len.into()];
+                self.rx.read_exact(&mut line).unwrap();
+                return Some(String::from_utf8(line).unwrap());
+            }
+            self.tx.as_mut().unwrap().write_all(b"+").unwrap();
+        }
+        None
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.tx.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_small_slot_takes_documents_beside_a_full_check() {
+    let (f, base) = pushed_all("candidate", &[]);
+    let (first, second, docs) = (A, B, C);
+    f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
+    push_on(&f, &base, first, "c/a.rs", "new\n");
+    push_on(&f, &base, second, "c/b.rs", "new\n");
+    push_on(&f, &base, docs, "unsafe/c.md", "new\n");
+    f.run(PREPARE);
+    // The builder's one slot is taken by the oldest.
+    let mut full = Peer::new(&f, "z", 4);
+    assert!(full.job(30).unwrap().contains(first));
+    status(&f, "z 0 1\n");
+    // The small one goes past the second, and is no slot of the builder's.
+    let mut small = Peer::new(&f, "z", 8);
+    let job = small.job(30).unwrap();
+    assert!(job.contains(docs), "{job}");
+    status(&f, "z 0 1\n");
+    let id = job.split(' ').next().unwrap();
+    assert!(f.run(&["job-builder", "repo", id]).starts_with("z 1 "));
+    // There is one of them, and a lost one's check is given out again.
+    let mut other = Peer::new(&f, "z", 8);
+    assert!(!other.child.wait().unwrap().success());
+    drop(small);
+    let mut small = Peer::new(&f, "z", 8);
+    let again = small.job(60).unwrap();
+    assert!(again.contains(docs) && !again.starts_with(id), "{again}");
+    drop(full);
+    // A drained builder's small slot is as idle as its others.
+    drop(small);
+    f.run(&["set-builder", "repo", "z", "1", "2", "0"]);
+    assert_eq!(Peer::new(&f, "z", 8).job(4), None);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_small_slot_leaves_code_to_the_others() {
+    let (f, _) = pushed_all("candidate", &[A]);
+    f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
+    let mut small = Peer::new(&f, "z", 8);
+    assert_eq!(small.job(4), None);
+    // It is not what the builder offers, so it keeps no other from it.
+    status(&f, "z 0 0\n");
+    let mut full = Peer::new(&f, "z", 4);
+    assert!(full.job(30).unwrap().contains(A));
+    assert_eq!(small.job(4), None);
+}

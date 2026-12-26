@@ -13,6 +13,7 @@ mod progress;
 pub(super) use kvm::limit as monitor_limit;
 pub(super) use kvm::size as guest_size;
 pub(crate) use kvm::{guest, init};
+pub(super) use kvm::{room_beside, MEMORY_FLOOR_MIB};
 #[cfg(test)]
 pub(in crate::repository::integrate) use log::LOG_PAGE_BYTES;
 pub(in crate::repository::integrate) use log::{
@@ -21,7 +22,7 @@ pub(in crate::repository::integrate) use log::{
 mod record;
 mod sandbox;
 mod space;
-pub(super) use space::{gib, NEEDED_GIB};
+pub(super) use space::gib;
 mod tool;
 mod transfer;
 pub(in crate::repository::integrate) use record::Record;
@@ -40,6 +41,8 @@ pub(super) struct Config {
     cache: Option<OsString>,
     kvm: Option<(OsString, kvm::Size)>,
     guest_slot: Option<u8>,
+    /// Of the small slot, which keeps no disk and builds nothing.
+    light: bool,
     reports: File,
     suite: [u8; 32],
 }
@@ -286,10 +289,8 @@ impl Config {
             tools,
             scratch: scratch.into_os_string(),
             cache,
-            guest_slot: match mode {
-                managed::Mode::Slot(n) if kvm.is_some() => Some(n),
-                _ => None,
-            },
+            guest_slot: mode.slot().filter(|_| kvm.is_some()),
+            light: mode.light(),
             kvm,
             reports: directory(Path::new(&reports))?,
             suite,

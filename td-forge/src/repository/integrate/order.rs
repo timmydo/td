@@ -386,7 +386,7 @@ impl Plan {
     }
 
     /// Whether it is a check of the line that others of the line hold up.
-    fn waits(&self, step: &Step) -> bool {
+    pub(super) fn waits(&self, step: &Step) -> bool {
         self.under_way && step.lined && step.kind != Kind::Record
     }
 

@@ -187,7 +187,7 @@ enum Dispatch<'a> {
 
 /// Whether a check that could not be handed out is no fault of the push or
 /// this machine's copy of it, so that no other can be either.
-fn fatal(failure: &Failure) -> bool {
+pub(super) fn fatal(failure: &Failure) -> bool {
     matches!(
         failure,
         Failure::Unreached(_) | Failure::Database(_) | Failure::Uncertain(_)
@@ -200,10 +200,19 @@ fn skipped(topic: &str, failure: &Failure) {
     let _ = crate::report(failure, &mut err);
 }
 
+/// What an endpoint remembers from one look for work to the next.
+#[derive(Default)]
+struct Seen {
+    retries: standing::Retries,
+    documents: light::Documents,
+    /// The refs that `schedule::prepare` last placed the stacks for.
+    stacks: Option<u64>,
+}
+
 /// What the line's branches are checked for at once, by the ID no ticket has.
 const GROUP: &[u8; 32] = &[0; 32];
 
-/// Hand out the next check, or with `All` each one. `retries` keeps those
+/// Hand out the next check, or with `All` each one. `Seen` keeps those
 /// that could not be from holding up the others (DESIGN.md, "The order of
 /// checks").
 fn claim(
@@ -212,7 +221,9 @@ fn claim(
     suite: &[u8; 32],
     retry: Option<&Retry>,
     dispatch: Dispatch<'_>,
-    retries: &mut standing::Retries,
+    Seen {
+        retries, documents, ..
+    }: &mut Seen,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let order::Look {
@@ -229,6 +240,7 @@ fn claim(
     }
     // `claim-check` prints a job whose commits the operator then fetches by
     // ticket, which does not give a group's.
+    let light = matches!(dispatch, Dispatch::Pool(slot, _) if slot.light());
     let grouping = matches!(
         dispatch,
         Dispatch::Pool(..) | Dispatch::Offer | Dispatch::One(_)
@@ -240,11 +252,21 @@ fn claim(
     let mut unable = None;
     for step in &plan.steps {
         let due = step.kind != Kind::Record;
+        if light && due {
+            let item = queue.items.get(step.item);
+            let ticket = item.and_then(|i| Some(i.prepared.as_ref()?.ticket));
+            let Some(ticket) = ticket.filter(|_| !plan.waits(step)) else {
+                continue;
+            };
+            if !documents.only(admission, path, &ticket)? {
+                continue;
+            }
+        }
         // Only once the line's turn has come.
         let now = retry.is_some() || (allowed && due && step.lined);
         if let Some(marks) = marks.take_if(|_| now) {
             if retry.is_none() {
-                let grouping = grouping && !retries.waits(GROUP, GROUP, Instant::now());
+                let grouping = grouping && !light && !retries.waits(GROUP, GROUP, Instant::now());
                 let next = match group::next(admission, path, &queue, &marks, grouping) {
                     Err(e) if !fatal(&e) && !stale(&e) => {
                         retries.failed(admission, GROUP, GROUP, Instant::now());
@@ -572,15 +594,14 @@ fn watch(
     let suite = checks::digest(arg(&suite)?)?;
     let interval = interval(arg(&mode)?)?;
     let argv = program(admission, args)?;
-    let mut seen = None;
-    let mut retries = standing::Retries::default();
+    let mut seen = Seen::default();
     loop {
         schedule::prepare(
             admission,
             path,
             identity,
             schedule::Mode::Automatic(&suite),
-            &mut seen,
+            &mut seen.stacks,
             &mut out,
         )?;
         for dispatch in [
@@ -588,15 +609,7 @@ fn watch(
             Dispatch::AllRecords(&argv),
             Dispatch::AllExact(&argv),
         ] {
-            claim(
-                admission,
-                path,
-                &suite,
-                None,
-                dispatch,
-                &mut retries,
-                &mut out,
-            )?;
+            claim(admission, path, &suite, None, dispatch, &mut seen, &mut out)?;
         }
         let Some(interval) = interval else {
             return Ok(());
@@ -651,7 +664,7 @@ pub(super) fn run(
             return Err(Failure::Usage);
         }
         match request {
-            pull::Request::Work => {}
+            pull::Request::Work | pull::Request::Light => {}
             pull::Request::Reconcile(job) => {
                 return pull::standing(path, arg(&first)?, &job, out);
             }
@@ -659,21 +672,27 @@ pub(super) fn run(
                 return pool::full(path, arg(&first)?, &suite, free, needed);
             }
         }
-        let slot = pool::Slot::open(path, arg(&first)?, &suite, retry.is_some())?;
-        let mut retries = standing::Retries::default();
+        let light = matches!(request, pull::Request::Light);
+        let kind = match (light, retry.is_some()) {
+            (true, _) => pool::Kind::Light,
+            (_, true) => pool::Kind::Retry,
+            _ => pool::Kind::Full,
+        };
+        let slot = pool::Slot::open(path, arg(&first)?, &suite, kind)?;
+        let mut seen = Seen::default();
         let mut out = out;
-        let mut seen = None;
         loop {
             if slot.selected(path)? {
                 // Free lost jobs' checks before claiming: they may be retried.
                 pool::sweep(path);
-                if retry.is_none() {
+                // A small slot leaves it to `prepare-live` and the others.
+                if retry.is_none() && !light {
                     schedule::prepare(
                         admission,
                         path,
                         identity,
                         schedule::Mode::Automatic(&suite),
-                        &mut seen,
+                        &mut seen.stacks,
                         io::sink(),
                     )?;
                 }
@@ -683,7 +702,7 @@ pub(super) fn run(
                     &suite,
                     retry.as_ref(),
                     Dispatch::Pool(&slot, ready),
-                    &mut retries,
+                    &mut seen,
                     &mut out,
                 )?;
                 if slot.busy() {
@@ -718,7 +737,7 @@ pub(super) fn run(
             &suite,
             None,
             Dispatch::Offer,
-            &mut standing::Retries::default(),
+            &mut Seen::default(),
             out,
         );
     }
@@ -749,16 +768,8 @@ pub(super) fn run(
             }
             Dispatch::Print
         };
-        let retries = &mut standing::Retries::default();
-        return claim(
-            admission,
-            path,
-            &suite,
-            retry.as_ref(),
-            dispatch,
-            retries,
-            out,
-        );
+        let seen = &mut Seen::default();
+        return claim(admission, path, &suite, retry.as_ref(), dispatch, seen, out);
     }
     match (command, args.next(), args.next(), args.next()) {
         ("complete-check", Some(verdict), Some(proof), None) => finish(

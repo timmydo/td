@@ -47,6 +47,9 @@ mod native_tests;
 #[cfg(test)]
 mod engine_set;
 mod erofs;
+#[cfg(test)]
+#[path = "../../td-forge/src/repository/integrate/documents.rs"]
+mod forge_documents;
 mod forge_manifest;
 mod gate_bodies;
 mod gate_inputs;

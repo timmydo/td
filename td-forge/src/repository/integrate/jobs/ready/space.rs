@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 
 /// What a check needs free before it starts.
 pub(super) const NEEDED: u64 = 32 << 30;
+/// The same of a check that builds nothing.
+const LIGHT: u64 = 8 << 30;
 /// With less than this left, a check that failed may have failed for it.
 const SPENT: u64 = 2 << 30;
 
@@ -83,8 +85,8 @@ fn gone_or_noted(result: io::Result<bool>) -> bool {
 }
 
 /// A machine that cannot tell its free space takes no check either.
-fn lacking(left: io::Result<u64>) -> bool {
-    !left.is_ok_and(|left| left >= NEEDED)
+fn lacking(left: io::Result<u64>, needed: u64) -> bool {
+    !left.is_ok_and(|left| left >= needed)
 }
 
 /// `result` of a check that ended with `left` bytes free. Without room, an
@@ -114,13 +116,27 @@ pub(super) fn settle(scratch: &Path, result: Result<Vec<u8>, Failure>) -> Result
 }
 
 impl Config {
+    /// What a check of this slot needs free before it starts.
+    pub(in crate::repository::integrate::jobs) fn needed(&self) -> u64 {
+        if self.light {
+            LIGHT
+        } else {
+            NEEDED
+        }
+    }
+
     /// The bytes free if they are too few for a check, after removing what
-    /// this machine can make again. A host sandbox has no such bound.
+    /// this machine can make again, which the small slot leaves to the
+    /// others. A host sandbox has no such bound.
     pub(in crate::repository::integrate::jobs) fn short(&self) -> io::Result<Option<u64>> {
         let Some((kit, _)) = &self.kvm else {
             return Ok(None);
         };
         let scratch = Path::new(&self.scratch);
+        if self.light {
+            let left = free(scratch)?;
+            return Ok((left < LIGHT).then_some(left));
+        }
         let left = make(
             || free(scratch),
             || {
@@ -138,7 +154,7 @@ impl Config {
 
     /// Whether an idle slot should stop asking for work.
     pub(in crate::repository::integrate::jobs) fn is_short(&self) -> bool {
-        self.kvm.is_some() && lacking(free(Path::new(&self.scratch)))
+        self.kvm.is_some() && lacking(free(Path::new(&self.scratch)), self.needed())
     }
 }
 
@@ -146,8 +162,6 @@ impl Config {
 pub(in crate::repository::integrate::jobs) fn gib(bytes: u64) -> u16 {
     u16::try_from(bytes >> 30).unwrap_or(u16::MAX)
 }
-
-pub(in crate::repository::integrate::jobs) const NEEDED_GIB: u16 = (NEEDED >> 30) as u16;
 
 #[cfg(test)]
 mod tests {
@@ -204,8 +218,8 @@ mod tests {
 
     #[test]
     fn an_idle_slot_that_cannot_look_stops_asking_for_work() {
-        assert!(lacking(Err(invalid())) && lacking(Ok(NEEDED - 1)));
-        assert!(!lacking(Ok(NEEDED)));
+        assert!(lacking(Err(invalid()), NEEDED) && lacking(Ok(NEEDED - 1), NEEDED));
+        assert!(!lacking(Ok(NEEDED), NEEDED) && !lacking(Ok(NEEDED - 1), LIGHT));
     }
 
     #[test]

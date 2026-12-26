@@ -9494,6 +9494,79 @@ fn targets_outcome(sel: &Selection, code: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    /// A `.md` path for each place a rule of this file may name: every
+    /// alternative of its patterns, and every prefix.
+    fn documents_the_rules_may_name() -> Vec<String> {
+        let source = include_str!("affected.rs");
+        let rules = source.split("\nmod tests {").next().unwrap();
+        // A string goes on after a backslash at the line's end.
+        let rules = rules.replace("\\\n", "");
+        let mut paths = Vec::new();
+        for text in rules.lines().flat_map(|line| line.split('"')) {
+            for one in text.split('|') {
+                let path = match one.strip_suffix('*') {
+                    Some(start) if !start.ends_with('.') => format!("{start}new.md"),
+                    _ if one.ends_with('/') => format!("{one}new.md"),
+                    _ => one.to_owned(),
+                };
+                let path = path.replace('*', "new");
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-".contains(&b);
+                if path.ends_with(".md") && path.bytes().all(plain) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
+    /// The forge gives a push of such paths alone to a small slot, which
+    /// must never start a build (td-forge/DESIGN.md, "The small slot").
+    #[test]
+    fn the_forge_calls_unchecked_what_selects_nothing() {
+        let root = repo_root();
+        let out = Command::new("git")
+            .args(["ls-files", "-z"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let roster = discover_gate_crates(&root);
+        let mut paths = documents_the_rules_may_name();
+        for known in [
+            "builder/src/new.md",
+            "engine/src/new.md",
+            "engine/tests/new.md",
+            "net/new.md",
+            "recipes/new.md",
+            "seed/patches/new.md",
+            "seed/stage0/new.md",
+            "td-profiler/DESIGN.md",
+            "td-ui/new.md",
+        ] {
+            assert!(paths.iter().any(|p| p == known), "{known} is not tried");
+        }
+        // A new document beside each file there is, and those there are.
+        for path in text.split('\0').filter(|p| !p.is_empty()) {
+            let beside = Path::new(path).with_file_name("new.md");
+            paths.push(beside.to_str().unwrap().to_owned());
+            if path.ends_with(".md") || path.ends_with(".gitignore") {
+                paths.push(path.to_owned());
+            }
+        }
+        paths.extend(["new.rs", "AGENTS.md.rs"].map(str::to_owned));
+        paths.sort();
+        paths.dedup();
+        let mut seen = [0; 2];
+        for path in &paths {
+            let selection = select_paths(&root, &roster, [path.as_str()].into_iter());
+            let nothing = selection.preflights.is_empty() && selection.targets.is_empty();
+            let unchecked = crate::forge_documents::unchecked(path.as_bytes());
+            assert!(nothing || !unchecked, "{path} selects checks");
+            *seen.get_mut(usize::from(unchecked)).unwrap() += 1;
+        }
+        assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+    }
+
     #[test]
     fn forge_mode_takes_no_preflight_pass_from_the_journal() {
         crate::forge_manifest::in_both_modes(

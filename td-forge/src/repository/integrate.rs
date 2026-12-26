@@ -1,11 +1,13 @@
 //! Local protected main and operator integration policy.
 use super::*;
 mod builders;
+mod documents;
 mod jobs;
 pub(crate) use jobs::{managed, ready, worker};
 mod group;
 mod land;
 mod large;
+mod light;
 mod mirror;
 pub(super) use mirror::check_name;
 pub(super) mod opinion;

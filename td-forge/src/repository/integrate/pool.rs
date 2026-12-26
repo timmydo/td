@@ -9,6 +9,10 @@ use std::time::{Duration, SystemTime};
 use td_db_client::wire::Ready;
 
 const SLOTS: u64 = 16;
+/// The last slot, if its connection is a small one's, which holds the lock
+/// of the marker SMALL as well. It is none of the builder's capacity.
+const LAST: u64 = SLOTS - 1;
+const SMALL: &str = ".small";
 pub(super) const FRESH: Duration = Duration::from_secs(15);
 
 pub(super) fn eligible(retry: bool, prepared: u64, prerequisite: Option<u64>) -> u64 {
@@ -146,6 +150,16 @@ pub(super) fn short_of_room(
     Ok(())
 }
 
+fn small(root: &File, ordinal: u64, index: u64) -> io::Result<bool> {
+    if index != LAST {
+        return Ok(false);
+    }
+    let Some(file) = marker(root, ordinal, index, SMALL, false)? else {
+        return Ok(false);
+    };
+    Ok(!acquired(file.try_lock())?)
+}
+
 #[derive(Default)]
 pub(super) struct Activity {
     pub idle: u64,
@@ -160,7 +174,7 @@ impl Activity {
             let Some(file) = marker(root, ordinal, index, "", false)? else {
                 continue;
             };
-            if acquired(file.try_lock())? {
+            if acquired(file.try_lock())? || small(root, ordinal, index)? {
                 continue;
             }
             if acquired(file.try_lock_shared())? {
@@ -311,12 +325,24 @@ pub(super) fn lose(db: &mut Db<'_>, job: &[u8; 32]) -> Result<(), Failure> {
     }
 }
 
+/// What a connection takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Full,
+    /// The operator's retry, on this builder.
+    Retry,
+    /// Only the checks that end in seconds.
+    Light,
+}
+
 pub(super) struct Slot<'a> {
     name: &'a str,
     suite: &'a [u8; 32],
     ready: Ready,
     index: u64,
-    specific: bool,
+    kind: Kind,
+    // Its lock says that the slot is a small one.
+    _small: Option<File>,
     marker: File,
     preparing: File,
     busy: Cell<bool>,
@@ -334,7 +360,7 @@ impl<'a> Slot<'a> {
         path: &Path,
         name: &'a str,
         suite: &'a [u8; 32],
-        specific: bool,
+        kind: Kind,
     ) -> Result<Self, Failure> {
         builders::locked(path, |db, root| {
             check_suite(db, suite)?;
@@ -346,18 +372,28 @@ impl<'a> Slot<'a> {
                 Ok(())
             })?;
             let ordinal = ordinal.ok_or(refs::Error::Stale)?;
-            for index in 0..SLOTS {
+            let first = if kind == Kind::Light { LAST } else { 0 };
+            for index in first..SLOTS {
                 let presence = marker(root, ordinal, index, "", true)?.ok_or_else(invalid)?;
                 if acquired(presence.try_lock())? {
                     let preparing =
                         marker(root, ordinal, index, ".preparing", true)?.ok_or_else(invalid)?;
                     presence.set_modified(SystemTime::now())?;
+                    let small = if kind == Kind::Light {
+                        let file = marker(root, ordinal, index, SMALL, true)?;
+                        let file = file.ok_or_else(invalid)?;
+                        file.try_lock().map_err(io::Error::from)?;
+                        Some(file)
+                    } else {
+                        None
+                    };
                     return Ok(Self {
                         name,
                         suite,
                         ready: db.ready,
                         index,
-                        specific,
+                        kind,
+                        _small: small,
                         marker: presence,
                         preparing,
                         busy: Cell::new(false),
@@ -371,6 +407,10 @@ impl<'a> Slot<'a> {
     /// The slot's presence marker: its shared lock is the busy slot.
     pub fn marker(&self) -> &File {
         &self.marker
+    }
+
+    pub fn light(&self) -> bool {
+        self.kind == Kind::Light
     }
 
     pub fn busy(&self) -> bool {
@@ -391,9 +431,12 @@ impl<'a> Slot<'a> {
         visit(db, root, |r, status| {
             let turn = number(&r, 5)?;
             highest = highest.max(turn);
-            if self.specific {
-                // Only this operator-pinned connection may take the retry.
-                if text(&r, 0)? == self.name && status.busy < number(&r, 4)? {
+            if self.kind != Kind::Full {
+                // Only this connection may take the operator's retry, and a
+                // small slot is beside the others while the builder has any.
+                let capacity = number(&r, 4)?;
+                let free = status.busy < capacity || (self.light() && capacity > 0);
+                if text(&r, 0)? == self.name && free {
                     version = Some(number(&r, 2)?);
                 }
                 return Ok(());
