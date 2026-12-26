@@ -1021,10 +1021,10 @@ mod tests {
     /// one a "bytes remain" answer would get wrong.
     #[test]
     fn poll_answers_about_a_real_descriptor() {
-        use std::io::Write as _;
+        use std::io::{Read as _, Write as _};
         use std::os::fd::AsRawFd as _;
 
-        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
         let fd = reader.as_raw_fd();
         // Nothing written yet: a read would wait. A zero timeout is the whole
         // question, so this also pins that the wrapper does not block on it.
@@ -1042,6 +1042,9 @@ mod tests {
             "poll waited {:?} for a descriptor that was already ready",
             start.elapsed()
         );
+        // The byte would answer for the end of the pipe.
+        reader.read_exact(&mut [0]).unwrap();
+        assert_eq!(poll_readable(fd, 0), Ok(false));
         // EOF is READY, not "no data": the writer is gone, so a read returns 0
         // at once. This is the arm that makes `read -t` terminate at all. A
         // program another test starts holds a copy of the writer until its exec,
