@@ -529,10 +529,13 @@ fn take_back(
         };
         // Whatever else ends this leaves the mark: only root knows that
         // it took nothing.
-        if let Err(e) = service.delete(admission, slot, reply)? {
+        let ended = service
+            .delete(admission, slot, reply)
+            .map_err(|why| undecided(admission, n, mark.is_some(), why))?;
+        if let Err(e) = ended {
             match mark {
                 Some(mark) if e.untouched => fs::remove_file(mark)?,
-                Some(_) => return Err(e.why),
+                Some(_) => return Err(undecided(admission, n, true, e.why)),
                 None => {}
             }
             refusal = Some((n, e.why));
@@ -564,6 +567,27 @@ fn take_back(
         ),
     )
     .map_or(why, io::Error::other))
+}
+
+/// The end of an attempt that leaves open whether agent-`n` lost files.
+/// Only where it `marked` a conversation does the next begin elsewhere.
+fn undecided(
+    admission: &impl td_alloc::Reservations,
+    n: u16,
+    marked: bool,
+    why: io::Error,
+) -> io::Error {
+    let advice = if marked {
+        ". Try again: the next attempt begins with another workspace if there is one"
+    } else {
+        ""
+    };
+    td_alloc::format_in(
+        admission,
+        format_args!("root did not say that it emptied workspace agent-{n}: {why}{advice}"),
+    )
+    .map(|message| io::Error::new(why.kind(), message))
+    .unwrap_or(why)
 }
 
 fn acquire(
@@ -1440,6 +1464,7 @@ mod tests {
                 Ok(name) => return Err(io::Error::other(format!("{way}: {name}"))),
                 Err(e) => {
                     assert!(!e.to_string().contains("in use"), "{way}: {e}");
+                    assert!(e.to_string().contains("Try again: "), "{way}: {e}");
                     Doubt
                 }
             };
@@ -1458,6 +1483,41 @@ mod tests {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// The advice to try again stands only where the next attempt begins
+    /// with another workspace: not for one marked before, one that holds
+    /// nothing or a deleted conversation's.
+    #[test]
+    fn another_try_is_advised_only_where_it_begins_elsewhere() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-slots-advice")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        let broken = Says::Fails(io::ErrorKind::ConnectionReset);
+        *service.ends.borrow_mut() = [1, 3, 4].map(|n| (n, broken)).into();
+        let next = conversation(&state, COUNT + 1)?;
+        let ended = |n: u16, advised: bool| {
+            let failed = acquire(&UNLIMITED, &pool, &next, &service)
+                .unwrap_err()
+                .to_string();
+            assert!(failed.contains(&format!("agent-{n}: ")), "{n}: {failed}");
+            assert_eq!(failed.contains("Try again"), advised, "{n}: {failed}");
+        };
+        let old = |n| used(&pool, &conversation_path(&state, n), n, IDLE * 9);
+        old(1)?;
+        ended(1, true);
+        ended(1, false);
+        old(2)?;
+        let other = conversation(&state, COUNT + 2)?;
+        assert_eq!(acquire(&UNLIMITED, &pool, &other, &service)?, "agent-2");
+        old(3)?;
+        service.held.borrow_mut().retain(|name| name != "agent-3");
+        ended(3, false);
+        assert!(!word(&state, 3));
+        fs::remove_dir_all(conversation_path(&state, 4))?;
+        ended(4, false);
         Ok(())
     }
 

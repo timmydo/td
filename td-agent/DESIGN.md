@@ -5396,8 +5396,10 @@ answer, a wait that ran out. A mark too many says of files still there
 that they may be gone; a missing one would hide a loss. Such an end also
 ends the attempt, with its reason, so that one attempt costs at most one
 conversation its files; the next attempt begins with conversations that
-have no mark. A mark that already stood stays. The
-conversation itself, its log and the human's granted directories stay.
+have no mark. Where this attempt wrote a mark, the error also advises to
+try again; where it wrote none, the next would meet the same workspace,
+and the error gives the reason alone. A mark that already stood stays.
+The conversation itself, its log and the human's granted directories stay.
 When it is next opened, the mark becomes a notification the person and
 the model both see: the workspace's own files may be gone, and a new
 one is made. A log too full to take a message opens without it. With no
