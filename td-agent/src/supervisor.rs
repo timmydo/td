@@ -224,6 +224,14 @@ impl Supervisor {
             .is_some_and(|r| !r.failed)
     }
 
+    /// Even a failed or retiring child can have pending work or hold a lock.
+    pub(crate) fn protects(&self, id: &Id) -> bool {
+        self.open_id() == Some(id)
+            || self.at(id).is_some()
+            || self.retiring.iter().any(|(of, _, _)| of == id)
+            || self.held_for(|of| of == id)
+    }
+
     /// Whether conversation `id`'s process holds delivery `delivery`,
     /// handed to it and not yet acknowledged.
     pub fn holds(&self, id: &Id, delivery: &str) -> bool {
@@ -1079,6 +1087,30 @@ mod background_tests {
         // A replayed end after a restart reset the count stays at none.
         assert_eq!(background(0, &end), 0);
         assert_eq!(background(3, &Kind::Pause { paused: true }), 3);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn parked_inputs_and_open_rows_are_kept_during_retention() {
+        let mut supervisor = Supervisor::new(
+            "td-agent".into(),
+            "/nonexistent".into(),
+            Down::Pause { paused: false },
+        );
+        let id = Id::parse("00000000000000000000000000000000").unwrap();
+        assert!(!supervisor.protects(&id));
+        supervisor.open = Some(id.clone());
+        assert!(supervisor.protects(&id));
+        supervisor.open = None;
+        supervisor.park(
+            id.clone(),
+            vec![Pending {
+                delivery: "x".into(),
+                text: "queued".into(),
+                pictures: Vec::new(),
+            }],
+        );
+        assert!(supervisor.protects(&id));
     }
 
     /// The human's rules as children are sent them: none known until

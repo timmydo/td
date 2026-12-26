@@ -41,6 +41,14 @@ conversations, over ssh, which needs td-agent there; --remote-program PATH\n\
 finds it off a non-login PATH. It runs td-agent attach there, which joins\n\
 standard input and output to HOST's td-agent serve.\n\
 \n\
+Closed conversations are archived after 14 inactive days. Choose\n\
+Conversation > Show archived, then Unarchive on a row to keep it.\n\
+After 30 days of inactivity, cleanup permanently deletes eligible\n\
+archives. There is a 7-day grace period after archiving and again\n\
+when retention first runs. Open, running or paused conversations,\n\
+scheduled work, pending messages and desktop tasks are protected.\n\
+Cleanup also keeps histories with repository workspaces or scratch files.\n\
+\n\
 Keys: Return in the composer sends it (S-Return is a newline, and\n\
 C-Return sends from outside a dialog); C-r asks a failed turn again;\n\
 C-n starts a conversation from a workspace template\n\

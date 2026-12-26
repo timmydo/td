@@ -561,6 +561,7 @@ fn select_history<'a>(
         return Err(unavailable);
     }
     let prior = history(&store::read_log(state, &row.id).map_err(|_| unavailable)?);
+    store::retention::touch(&state.conversation(&row.id)).map_err(|_| unavailable)?;
     let notice = td_alloc::format_in(
         &admission,
         format_args!(

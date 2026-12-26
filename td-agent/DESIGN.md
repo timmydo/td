@@ -13,6 +13,24 @@ loop. This document is the normative contract for the program and the
 starting point for successive agents; the root `AGENTS.md` and
 `DEVELOPMENT.md` still govern changes and submission.
 
+## Keeping conversations
+
+Closed conversations move to **Conversation → Show archived** after
+14 days of inactivity. To keep one, show the archived rows and choose
+**Unarchive** on its row. Unarchiving, opening a conversation yourself,
+resuming a desktop conversation and new log activity restart the clock.
+Automatic startup selection does not count as a visit.
+
+After 30 days of inactivity in total, cleanup can permanently delete
+an archived conversation. You have at least seven days from archiving
+and at least seven days from the first run with retention enabled to
+recover old conversations. Open, running and paused conversations,
+pending messages, schedules and managed desktop tasks are protected.
+Automatic archiving leaves workspaces intact. If a repository workspace
+remains or scratch contains files, cleanup keeps the conversation.
+Use the row's Delete action to review removal yourself. See §7 for the
+full eligibility rules.
+
 ## Status
 
 Everything below is built, but for what §18 lists and what a section
@@ -2089,7 +2107,7 @@ a conversation reads its own log, and every read of another's and every
 message to another is a crossing, decided as "Peers" says.
 No conversation messages itself. A send to an id the store does not
 hold is refused by name, and one to an archived conversation is refused
-saying so (§7, "Archiving"). `conversations`
+saying so (§7, "Manual archiving"). `conversations`
 lists at most 200, the most recently active first, with how many more
 there are.
 
@@ -3937,7 +3955,8 @@ A workspace is what a conversation's tools work in, a policy, and one
 conversation: a private empty directory, a directory of the human's, or
 a directory of sparse git worktrees. It is made when the human creates
 its conversation, from a template, and lives until that conversation is
-archived or deleted (Archiving and deleting, below). Creating one is the
+manually archived or deleted (Manual archiving and deleting, below).
+Creating one is the
 human's act; no model creates a workspace, and nothing a model says
 chooses a template. A conversation made before templates may have no
 workspace, and then has no file, shell or git tools.
@@ -4557,7 +4576,7 @@ the remote-tracking refs and the notifications are
 "Remote-tracking refs" and "Notifications"). Deleting the conversation removes its
 repository workspace ("Removal on deletion"),
 and archiving it does too
-("Removal on archiving").
+("Removal on manual archiving").
 
 **Empty and directory workspaces.** The Empty template makes a scratch
 workspace under the jail directory, for a general-assistant conversation
@@ -4596,7 +4615,7 @@ holding the instances' `home/`, a scratch workspace's `scratch/`, and
 `specs/`, which its process clears whenever it starts. A directory
 workspace is the human's and is never removed. Deleting the conversation
 renames its jail directory out of the way and removes it on a thread of
-its own, with the walk Archiving and deleting describes; the window's
+its own, with the walk Manual archiving and deleting describes; the window's
 start does the same for one left without its conversation or cut short.
 The walk goes through directory descriptors opened without following a
 link, so a process still running in the tree cannot turn it out of the
@@ -4609,7 +4628,45 @@ log, to the home directory rather than a `~/Downloads` that a workspace
 reaches. The model's tools in a workspace are §12's
 ("The tools"), each change and command decided by the human (§11).
 
-**Archiving and deleting.** The human archives or deletes a conversation
+**Automatic retention.** The broker checks closed rows at startup
+before choosing a conversation to open, then hourly while running.
+It handles the oldest rows first, stops after eight deletions per
+pass and returns in one minute if it reached that limit. No new
+service, wakeup while stopped or model action is involved. A day is
+86,400 seconds. The clock uses the latest of creation time and the
+modification times of the log and the optional `last-open` marker.
+The broker writes this empty file for an explicit open, desktop
+history resume or unarchive. Neither the transcript nor the list's
+ordering changes on a visit. The broker also defers archive until
+the last metadata change is 14 days old.
+
+At 14 days, automatic archive sets only the archive mark and hides
+the row. No worker is stopped, no output is cleared, and no workspace
+is surveyed or removed. At 30 days in total an already archived row
+can be deleted, using the same locked rename, tombstone recovery,
+account release and rule cleanup as manual deletion. Deletion waits
+at least seven days after the most recent change to archived `meta`
+and after the state root's first `retention-start` marker. These two
+minimums protect late archives and existing histories on upgrade.
+A retained repository workspace or nonempty scratch directory
+prevents automatic deletion. A person's external folder and the
+separate `reviews/` records stay untouched. Automatic deletion only
+posts a message if cleanup encountered a problem.
+
+Skip active, paused, failed or closing rows, processes still owned
+by the supervisor, pending messages or pictures, pushes, schedule
+authors and targets, and managed desktop tasks. Hold off for a
+diagnostics export or startup log scan, and skip desktop rows during
+desktop work. A failed task index read skips the pass. Reported
+outbox or schedule load errors disable retention for that session.
+Under the conversation's writer lock, acquired without waiting,
+recheck the identity, archive and pause marks, timestamps, log
+boundary and on-disk queues. Keep that lock through the archive
+write or deletion. Missing required timestamps, linked records,
+a torn log tail or an unreadable scratch directory preclude the
+affected action.
+
+**Manual archiving and deleting.** The human archives or deletes a conversation
 from its row in the list (§4); no model can. Archiving keeps the
 conversation's log and hides it from the list until unarchived; it
 stops the conversation's processes, its background ones included
@@ -4687,7 +4744,7 @@ conversation's jail directory, with the instances' home, goes with the
 conversation as before; the store stays. Archiving a conversation being
 deleted is refused.
 
-**Removal on archiving.** Archiving a
+**Removal on manual archiving.** Archiving a
 repository workspace's conversation removes its workspace as deleting
 it does (above): the same survey, the list saying `archiving` while it
 runs and the conversation neither opening nor taking a message, and,
@@ -4719,8 +4776,8 @@ deletion. The instances' home in the conversation's jail directory
 stays with an archived conversation and goes with its deletion, as
 before.
 
-**Archiving.** `meta` holds `archived`, absent and false in one written
-before. Only the window writes it, under the conversation's lock, once
+**Manual archiving.** `meta` holds `archived`, absent and false in one written
+before. For manual archive the broker writes it under the lock once
 the conversation's processes, open, in the background or retiring, are
 killed and waited for and its cards withdrawn, as a deletion's are,
 unless its `meta` cannot be read, as while it is still being made, which
@@ -4742,8 +4799,8 @@ process takes the human's messages parked with it; with nothing waiting,
 nothing starts until the human opens it. A conversation's own process
 keeps the mark as it found it when it rewrites `meta`. A scratch
 workspace stays with it; a repository workspace goes with it ("Removal
-on archiving"), and a schedule of its fires nothing while it is archived
-(§3).
+on manual archiving"), and a schedule of its fires nothing while it is
+archived (§3).
 
 ## 8. The workspace jail
 
@@ -6314,9 +6371,10 @@ flag lets injected text lower its own bar.
 | `host_shell` (only when configured) | human | human |
 | in an unconfined workspace: a command, or a file tool reaching outside its roots (§8) | human | classifier |
 
-Creating a conversation and its workspace from a template, and archiving
-or deleting one, are the human's own acts (§7), never a model's, so the
-table has no row for them; admitting a template's remote and confirming
+Creating a conversation and its workspace from a template, and manual
+archiving and deletion, are the human's own acts (§7). Automatic
+retention is the broker's. Neither is available to the model, so the
+table has no row for them. Admitting a template's remote and confirming
 what removing a workspace would lose are the human's cards there. A
 crossing between conversations takes the classifier in `auto` mode and
 may have an "always" answer (§3).
@@ -7181,7 +7239,7 @@ until the process ends, the person interrupts, the broker ends, or
 `timeout_ms` (at most ten minutes) passes, and says how it stands with
 the last 15 KiB of its output, a foreground call's shown tail.
 `process_list` says each process's bytes written. Archiving the
-conversation removes `processes/` under its lock once the archive is
+conversation manually removes `processes/` under its lock once the archive is
 stored (`StateDir::set_archived`), and deleting it removes the rest with
 it.
 
@@ -8975,6 +9033,13 @@ closing window waking nothing; and a panicking thread. The window's own
 archiving, its processes ended, its refusal for a conversation whose
 `meta` is not yet written, its lock failure and a read-back after a
 failed sync: the window session has no test seam of its own.
+
+Retention tests use private temporary stores and controlled times.
+They cover the two cutoffs and both grace periods, freshness under
+lock, pending input, retained workspaces and separate review records.
+A broker launched in a fixture home exercises startup selection,
+archive, cleanup and unarchive with paused, locked, task-managed
+and scheduled rows alongside the eligible histories.
 
 The live check is by hand. Run td-agent as `./install-apps` installs it
 from a checkout, with the key written as one line to

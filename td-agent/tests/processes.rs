@@ -1090,6 +1090,110 @@ fn ask(peer: &td_agent::peer::Peer, request: &Request) {
 }
 
 #[test]
+fn startup_archives_only_idle_rows_before_restoring_the_window() {
+    let scratch = Scratch::new("retain");
+    let state = scratch.state();
+    let old = td_agent::store::now() - 45 * 86_400;
+    let age = |file: &Path| {
+        std::fs::File::open(file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(old))
+            .unwrap();
+    };
+    let stale = |role, paused, archived| {
+        let id = Id::random().unwrap();
+        let (mut log, _) = Conversation::open(&state, &id, Some(role), Duration::ZERO).unwrap();
+        if paused {
+            log.append(Kind::Pause { paused }).unwrap();
+            log.set_paused(true).unwrap();
+        }
+        drop(log);
+        if archived {
+            state
+                .set_archived(&id, true, false, Duration::ZERO)
+                .unwrap();
+        }
+        let dir = state.conversation(&id);
+        let meta = dir.join("meta");
+        let td_json::Json::Obj(mut fields) =
+            td_json::parse_slice(&std::fs::read(&meta).unwrap()).unwrap()
+        else {
+            panic!("expected an object")
+        };
+        fields
+            .iter_mut()
+            .find(|(key, _)| key == "created")
+            .unwrap()
+            .1 = td_json::Json::from(old);
+        std::fs::write(&meta, td_json::Json::Obj(fields).to_string()).unwrap();
+        age(&meta);
+        age(&dir.join("log"));
+        id
+    };
+    let idle = stale(Role::Conversation, false, false);
+    let expired = stale(Role::Conversation, false, true);
+    let paused = stale(Role::Conversation, true, false);
+    let held = stale(Role::Conversation, false, false);
+    let _writer = Conversation::open(&state, &held, None, Duration::ZERO).unwrap();
+    let task = stale(Role::Desktop, false, false);
+    std::fs::write(
+        state.root().join("desktop-tasks"),
+        format!("{task} paused 0 Test task\n"),
+    )
+    .unwrap();
+    let scheduled = stale(Role::Conversation, false, false);
+    let (mut schedules, _) = td_agent::schedule::Schedules::load(&state, td_civil::Zone::utc());
+    schedules
+        .add(
+            "0 9 * * *",
+            scheduled.clone(),
+            "remind".into(),
+            false,
+            None,
+            td_agent::store::now(),
+        )
+        .unwrap();
+    let startup = state.root().join("retention-start");
+    std::fs::write(&startup, []).unwrap();
+    age(&startup);
+    let recent = Id::random().unwrap();
+    Conversation::open(&state, &recent, Some(Role::Desktop), Duration::ZERO).unwrap();
+    let (_child, window) = attach(&scratch);
+    let told = told_until(&window, |view| matches!(view, View::Opened(_)));
+    let Some(View::Opened(book)) = told.first() else {
+        panic!("expected broker state")
+    };
+    assert_eq!(book.active(), Some(&recent));
+    assert!(!state.conversation(&recent).join("last-open").exists());
+    assert!(!book.rows().iter().any(|row| row.id == expired));
+    assert!(!state.conversation(&expired).exists());
+    assert!(book.rows().iter().any(|row| row.id == idle && row.archived));
+    assert!(state.archived(&idle).unwrap());
+    for id in [&paused, &held, &task, &scheduled] {
+        assert!(!state.archived(id).unwrap(), "{id}");
+    }
+    SHOWN.with(|shown| *shown.borrow_mut() = Some(recent));
+    ask(
+        &window,
+        &Request::Archive {
+            id: idle.clone(),
+            archived: false,
+        },
+    );
+    let startup = told_until(
+        &window,
+        |view| matches!(view, View::SetArchived(id, false) if id == &idle),
+    );
+    assert!(startup
+        .iter()
+        .any(|v| matches!(v, View::Note(text) if text.starts_with("Archived conversations"))));
+    assert!(!startup
+        .iter()
+        .any(|v| matches!(v, View::Note(text) if text.starts_with("the conversation is deleted"))));
+    assert!(state.conversation(&idle).join("last-open").is_file());
+}
+
+#[test]
 fn desktop_history_reopens_in_a_window_and_rejects_an_oversized_question() {
     let scratch = Scratch::new("desktop-log");
     let state = scratch.state();

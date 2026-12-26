@@ -76,7 +76,7 @@ pub struct Row {
     pub workspace: Option<Workspace>,
     /// Its tools run outside any jail (DESIGN.md §8): the list marks it.
     pub unconfined: bool,
-    /// The human archived it: the list hides it unless archived ones
+    /// Archived manually or automatically. The list hides it unless archived ones
     /// show, and it opens only once unarchived.
     pub archived: bool,
     pub desktop: bool,

@@ -313,6 +313,7 @@ pub struct Session {
     /// read again (DESIGN.md §4).
     model_key: Option<String>,
     post: Post,
+    retention_start: Option<u64>,
     /// Where the key dialog stores the key; none without a configuration
     /// directory.
     key_path: Option<PathBuf>,
@@ -430,6 +431,10 @@ impl Session {
                 // heard, and that window has cleared what it showed.
                 Request::Open(id) => {
                     if !self.view.take_refused_open() {
+                        if let Err(e) = store::retention::touch_on_open(&self.state.conversation(&id)) {
+                            self.retention_start = None;
+                            logged!("td-agent: deferring retention after a failed touch of {id}: {e}");
+                        }
                         self.open(id, None);
                     } else {
                         self.view.note("that conversation has closed, so it did not open");
@@ -2252,6 +2257,70 @@ impl Session {
         }
     }
 
+    // Process the oldest first. Limit expensive tombstones per turn
+    // through the broker and come back soon for a backlog.
+    fn retention(&mut self, now: u64, desktop_busy: bool) -> Duration {
+        use store::retention::{Change, ARCHIVE};
+        let hour = Duration::from_secs(3600);
+        let Some(enabled) = self.retention_start else {
+            return hour;
+        };
+        let Ok(managed) = crate::tasks::managed(&self.state) else {
+            return hour;
+        };
+        let mut deleted = 0;
+        let mut notified = false;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        for index in (0..self.view.rows().len()).rev() {
+            let Some(row) = self.view.rows().get(index) else {
+                continue;
+            };
+            let id = &row.id;
+            if now.saturating_sub(row.activity) < ARCHIVE
+                || row.state != RowState::Closed
+                || row.paused
+                || (row.desktop && desktop_busy)
+                || self.view.active() == Some(id)
+                || self.supervisor.protects(id)
+                || self.removals.iter().any(|r| &r.id == id)
+                || self.pushes.iter().any(|(of, _)| of == id)
+                || self.post.outbox().count(id) != 0
+                || self
+                    .schedules
+                    .list()
+                    .iter()
+                    .any(|s| &s.to == id || s.author.as_ref() == Some(id))
+                || managed(id)
+            {
+                continue;
+            }
+            let Ok(Some(id)) = Id::parse_in(&admission, id.as_str()) else {
+                continue;
+            };
+            match self.state.retain_idle(&id, row.archived, now, enabled) {
+                Some(Change::Archived) => {
+                    self.view.set_archived(&id, true);
+                    if !notified {
+                        self.view.note("Archived conversations inactive for 14 days. Use Conversation → Show archived and Unarchive to keep one before cleanup after 30 days of inactivity.");
+                        notified = true;
+                    }
+                    logged!("td-agent: archived inactive conversation {id}");
+                }
+                Some(Change::Deleted { rules, problem }) => {
+                    self.ledger.forget(&id);
+                    self.deleted(&id, rules.as_deref(), problem, true);
+                    logged!("td-agent: deleted expired conversation {id}");
+                    deleted += 1;
+                    if deleted == 8 {
+                        return Duration::from_secs(60);
+                    }
+                }
+                None => {}
+            }
+        }
+        hour
+    }
+
     /// Deletes conversation `id` for good (DESIGN.md §4): its process
     /// ends, what was queued for it goes, then its directory; the window
     /// opens the most recently active one left in its place when it was
@@ -2311,7 +2380,29 @@ impl Session {
                 return false;
             }
         };
-        let mut said = String::from("the conversation is deleted");
+        self.deleted(id, ruled.as_deref(), unremoved, false);
+        if was_open {
+            if let Some(next) = self.view.most_recent() {
+                self.view.set_active(next.clone());
+                self.open(next, None);
+            }
+        }
+        true
+    }
+
+    fn deleted(
+        &mut self,
+        id: &Id,
+        ruled: Option<&str>,
+        unremoved: Option<String>,
+        automatic: bool,
+    ) {
+        let message = if automatic {
+            "Automatic cleanup deleted an expired archive"
+        } else {
+            "the conversation is deleted"
+        };
+        let mut said = String::from(message);
         if let Some(problem) = unremoved {
             logged!("td-agent: deleting {id}: {problem}");
             said.push_str(&format!(
@@ -2322,7 +2413,7 @@ impl Session {
             logged!("td-agent: the outbox: {e}");
             said.push_str(&format!("; the outbox: {e}"));
         }
-        match forget_rules(&self.state, ruled.as_deref(), id) {
+        match forget_rules(&self.state, ruled, id) {
             Ok(false) => {}
             Ok(true) => self.repolicy(),
             Err(e) => {
@@ -2331,14 +2422,9 @@ impl Session {
             }
         }
         self.view.remove_row(id);
-        self.view.note(said);
-        if was_open {
-            if let Some(next) = self.view.most_recent() {
-                self.view.set_active(next.clone());
-                self.open(next, None);
-            }
+        if !automatic || said.len() > message.len() {
+            self.view.note(said);
         }
-        true
     }
 
     /// Starts deleting conversation `id`, or archiving it when `archive`,
@@ -2926,7 +3012,14 @@ fn of_the_shown(request: &Request) -> bool {
 impl Session {
     /// Serves until no window is attached and nothing is under way, or something
     /// dials `stop`.
-    fn run(&mut self, doors: &[Door], stop: &Door, screen: &Door, tasks: &Door) {
+    fn run(
+        &mut self,
+        doors: &[Door],
+        stop: &Door,
+        screen: &Door,
+        tasks: &Door,
+        mut next_retention: Instant,
+    ) {
         let (hellos, said) = mpsc::channel();
         let mut window: Option<Attached> = None;
         // Connections still saying hello.
@@ -3159,6 +3252,14 @@ impl Session {
                     }
                 },
             );
+            if Instant::now() >= next_retention
+                && self.export.is_none()
+                && self.tasks.is_none()
+                && !self.view.given_back_waits()
+            {
+                next_retention = Instant::now()
+                    + self.retention(store::now_ms(), desktop_active || busy || voice.is_some());
+            }
             if desktop_active
                 || wake
                 || busy
@@ -3389,9 +3490,6 @@ pub fn run(
     if let Some(problem) = problems.last() {
         view.note(format!("the store: {problem}"));
     }
-    // The most recently active first, whose sub-agents are read first.
-    let mut ids: Vec<(u64, Id)> = rows.iter().map(|r| (r.activity, r.id.clone())).collect();
-    ids.sort_by(|a, b| b.cmp(a));
     view.set_rows(rows);
     let mut remotes = config.remotes.clone();
     match state.load_admitted().and_then(|urls| {
@@ -3573,6 +3671,7 @@ pub fn run(
     let ledger = Ledger::load(Some(state.root()), client.limits.day, store::now());
     let (schedules, problem) =
         crate::schedule::Schedules::load(&state, crate::schedule::local_zone());
+    let schedules_ok = problem.is_none();
     if let Some(problem) = problem {
         logged!("td-agent: the schedules: {problem}");
         view.note(format!("the schedules: {problem}"));
@@ -3588,7 +3687,11 @@ pub fn run(
     // the git worker's own files in the state directory.
     let data = workspace::data_dir();
     let git_dir = state.root().join("git");
+    let retention_start = (schedules_ok && problems.is_empty())
+        .then(|| store::retention::start(&state))
+        .flatten();
     let mut session = Session {
+        retention_start,
         view,
         supervisor,
         state,
@@ -3642,6 +3745,15 @@ pub fn run(
         held: Vec::new(),
         prompt_troubles: Vec::new(),
     };
+    let next_retention = Instant::now() + session.retention(store::now_ms(), false);
+    // The most recently active first, whose sub-agents are read first.
+    let mut ids: Vec<(u64, Id)> = session
+        .view
+        .rows()
+        .iter()
+        .map(|r| (r.activity, r.id.clone()))
+        .collect();
+    ids.sort_by(|a, b| b.cmp(a));
     session.read_tasks(ids.into_iter().map(|(_, id)| id).collect());
     // Before any conversation starts.
     session.repolicy();
@@ -3672,7 +3784,7 @@ pub fn run(
         session.view.set_active(id.clone());
         session.open(id, None);
     }
-    session.run(&doors, &stop, &screen, &tasks);
+    session.run(&doors, &stop, &screen, &tasks, next_retention);
     tasks.close();
     screen.close();
     for door in doors {

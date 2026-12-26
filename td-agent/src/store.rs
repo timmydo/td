@@ -25,6 +25,8 @@ use crate::workspace::Workspace;
 use td_fs::HeldLock;
 use td_json::Json;
 
+pub(crate) mod retention;
+
 /// `O_NOFOLLOW` on x86-64, as td-ui's control socket spells it.
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const O_NOFOLLOW: i32 = 0o400000;
@@ -316,9 +318,19 @@ impl StateDir {
             Ok(_) => {}
         }
         let lock = lock_conversation(&dir, Duration::from_secs(2))?;
+        self.delete_locked(id, dir, lock, &admission)
+    }
+
+    fn delete_locked(
+        &self,
+        id: &Id,
+        dir: PathBuf,
+        lock: HeldLock,
+        admission: &td_alloc::Alloc,
+    ) -> Result<Option<String>, String> {
         let gone = self.conversations().join(format!("{DELETING}{id}"));
         std::fs::rename(&dir, &gone).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if let Err(why) = crate::workspace_slot::delete_in(&admission, self, id) {
+        if let Err(why) = crate::workspace_slot::delete_in(admission, self, id) {
             // The tombstone and reservation remain together until root
             // has ended and emptied the account. Startup retries it.
             return Ok(Some(why));
@@ -337,7 +349,7 @@ impl StateDir {
         // tree takes time; what is left the next start sweeps. A
         // directory workspace is the human's and lies elsewhere.
         let jail = crate::workspace::jail_dir(self, id);
-        let moved = match Self::doom(&admission, &jail, id) {
+        let moved = match Self::doom(admission, &jail, id) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{}: {e}", jail.display())),
             Ok(doomed) => {
@@ -553,6 +565,9 @@ impl StateDir {
         let dir = self.conversation(id);
         let lock = lock_conversation(&dir, wait)?;
         let written = read_meta(&dir).and_then(|mut meta| {
+            if !archived {
+                retention::touch(&dir)?;
+            }
             meta.archived = archived;
             meta.removed |= removed;
             write_meta(&dir, &mut meta)
@@ -1041,7 +1056,7 @@ pub struct Meta {
     /// an Empty or a Directory… workspace is. Absent and false in a meta
     /// written before.
     pub unconfined: bool,
-    /// The human archived it (DESIGN.md §7): the window starts no
+    /// Archived by the person or by retention (DESIGN.md §7). The window starts no
     /// process for it and routes no message to it until unarchived. Only
     /// the window writes it; absent and false in a meta written before.
     pub archived: bool,
