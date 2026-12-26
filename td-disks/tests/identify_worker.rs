@@ -156,7 +156,7 @@ fn a_descendant_holding_the_reply_costs_only_the_request() {
     let error = serve
         .identify_confined(device(dir.path(), "fat", &fat32(b"MY CAMERA  ")))
         .unwrap_err();
-    assert!(error.contains("did not finish"), "{error}");
+    assert!(error.contains("did not answer in time"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(4), "held past it");
 }
 
@@ -179,7 +179,7 @@ fn a_worker_that_closes_its_reply_and_lingers_is_not_believed() {
     let error = serve
         .identify_confined(device(dir.path(), "fat", &fat32(b"MY CAMERA  ")))
         .unwrap_err();
-    assert!(error.contains("did not finish"), "{error}");
+    assert!(error.contains("did not answer in time"), "{error}");
 }
 
 /// A worker past its deadline dies, so a stalled one holds no disk open.
@@ -203,7 +203,7 @@ fn a_worker_past_its_deadline_is_killed() {
     let error = serve
         .identify_confined(device(dir.path(), "fat", &fat32(b"MY CAMERA  ")))
         .unwrap_err();
-    assert!(error.contains("did not finish"), "{error}");
+    assert!(error.contains("did not answer in time"), "{error}");
     let pid = fs::read_to_string(&recorded).unwrap();
     let proc = PathBuf::from(format!("/proc/{}", pid.trim()));
     let started = Instant::now();

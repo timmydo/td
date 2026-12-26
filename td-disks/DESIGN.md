@@ -202,7 +202,7 @@ to the privilege it already has:
   until `media` restarts. It has no process or memory limit either.
   td-disks forbids `unsafe`, so a namespace or seccomp filter for the
   worker is a separate design. The mount's options, source and target
-  stay root's. Those reads get fifteen seconds and `/bin/mount` or
+  stay root's. Those reads get thirty seconds and `/bin/mount` or
   `/bin/umount` sixty, then the request fails and a killed child is
   reaped on another thread, so a stalled device holds the daemon only
   that long, once it has opened; the open itself has no deadline. Every
@@ -219,7 +219,9 @@ to the privilege it already has:
   asks the compositor's control socket `lock-state`
   (`td-compositor/DESIGN.md` §15), which admits only the human peer.
   On `unlocked` it asks `media-serve` to mount each new candidate once;
-  one root did not answer is asked again next time. On `locked` it
+  one root did not answer is asked again next time, and one whose
+  device did not answer in time is asked four times in all, so a disk
+  slow to spin up still mounts. On `locked` it
   passes the new candidates over, logging each, until they leave and
   return: a stick inserted at the lock screen, or present at a boot
   that starts locked, does not mount when the session unlocks either.

@@ -10,7 +10,7 @@
 //! holding only the device root opened.
 
 use crate::probe;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -35,8 +35,14 @@ const MAX_ENTRIES: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A whole request, however it trickles in.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
-/// The identify worker's reads of a device that may stall.
-const IDENTIFY_DEADLINE: Duration = Duration::from_secs(15);
+/// The identify worker's reads of a device that may stall. A stopped disk
+/// takes 5 to 20 seconds to spin up; other media wait meanwhile, so a slower
+/// one is asked again rather than waited for longer.
+const IDENTIFY_DEADLINE: Duration = Duration::from_secs(30);
+/// How often the watcher asks for a medium that did not answer in time.
+const IDENTIFY_TRIES: usize = 4;
+/// How `serve` ends the reply about one.
+const UNANSWERED: &str = "did not answer in time";
 /// The identify worker's whole reply: a word and a mapped label.
 const MAX_IDENTITY: u64 = 256;
 /// What the identify worker runs as. No account names it and nothing else
@@ -47,8 +53,14 @@ const IDENTIFY_UID: u32 = 65532;
 pub const IDENTIFY_VERB: &str = "media-identify";
 /// `/bin/mount` and `/bin/umount`, journal replay included.
 const CHILD_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a client waits for a reply. Every step of `serve` has its own
+/// deadline and a daemon that ends closes the stream, so this only has to
+/// outlast an eject of several partitions behind another request.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 /// How often root opens each USB disk so a card reader notices a card.
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(2);
+/// How `run` ends the error of a child past `CHILD_DEADLINE`.
+const TIMED_OUT: &str = "timed out";
 const TICK: Duration = Duration::from_millis(250);
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const ISO_SECTOR: u64 = 2048;
@@ -294,7 +306,7 @@ impl Serve {
                 }
                 Ok(None) => {
                     abandon(child);
-                    return Err(format!("{} timed out", program.display()));
+                    return Err(format!("{} {TIMED_OUT}", program.display()));
                 }
                 Err(e) => return Err(format!("{}: {e}", program.display())),
             }
@@ -374,7 +386,7 @@ impl Serve {
             }
             if started.elapsed() >= self.identify_deadline {
                 abandon(child);
-                return Err(format!("{IDENTIFY_VERB} did not finish"));
+                return Err(format!("the device {UNANSWERED}"));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -543,7 +555,7 @@ impl Serve {
         let target = self.root.join(leaf);
         let at = target.display().to_string();
         self.run(&self.umount, &[&at])
-            .map_err(|e| format!("{leaf} is in use: {e}"))?;
+            .map_err(|e| not_unmounted(leaf, &e))?;
         let _ = fs::remove_dir(&target);
         Ok(at)
     }
@@ -780,7 +792,7 @@ pub fn ask(socket: &Path, request: &str) -> Result<String, String> {
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(90)))
+        .set_read_timeout(Some(REPLY_TIMEOUT))
         .map_err(|e| e.to_string())?;
     stream
         .write_all(format!("{request}\n").as_bytes())
@@ -810,12 +822,48 @@ pub fn lock_state(control: &Path) -> Lock {
     lock_reply(&reply)
 }
 
+/// Why a medium stayed: a program holds it, or the kernel is still writing
+/// to it after its name has gone.
+fn not_unmounted(leaf: &str, error: &str) -> String {
+    let (state, reason) = if error.ends_with(TIMED_OUT) {
+        ("still being written: leave it in until its light stops", "")
+    } else {
+        ("in use: ", error)
+    };
+    format!("{leaf} is {state}{reason}")
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Next {
+    Decided,
+    Again,
+    LeftAlone,
+}
+
+/// What a mount's reply decides, counting the times its device was silent.
+fn after_reply(silent: &mut usize, reply: &str) -> Next {
+    if !reply.trim_end().ends_with(UNANSWERED) {
+        *silent = 0;
+        return Next::Decided;
+    }
+    *silent = silent.saturating_add(1);
+    if *silent < IDENTIFY_TRIES {
+        Next::Again
+    } else {
+        *silent = 0;
+        Next::LeftAlone
+    }
+}
+
 /// The session's watcher: while unlocked, ask root to mount each new
-/// candidate once; forget what leaves, so its return mounts again.
+/// candidate, again while its device is slow to answer; forget what leaves,
+/// so its return mounts again.
 pub fn watch(sys: &Path, control: &Path, socket: &Path) -> Result<(), String> {
     let mut asked: BTreeSet<String> = BTreeSet::new();
+    let mut tries: BTreeMap<String, usize> = BTreeMap::new();
     loop {
         let present: BTreeSet<String> = candidates(sys).into_iter().collect();
+        tries.retain(|name, _| present.contains(name));
         let fresh = present.difference(&asked).next().is_some();
         let lock = if fresh {
             lock_state(control)
@@ -833,6 +881,20 @@ pub fn watch(sys: &Path, control: &Path, socket: &Path) -> Result<(), String> {
             match ask(socket, &format!("mount {name}")) {
                 Ok(reply) => {
                     let _ = write!(io::stdout(), "td-disks: {name}: {reply}");
+                    let mut silent = tries.remove(&name).unwrap_or(0);
+                    match after_reply(&mut silent, &reply) {
+                        Next::Decided => {}
+                        Next::Again => {
+                            asked.remove(&name);
+                            tries.entry(name).or_insert(silent);
+                        }
+                        Next::LeftAlone => {
+                            let _ = writeln!(
+                                io::stdout(),
+                                "td-disks: {name} is left alone after {IDENTIFY_TRIES} tries; replug it or run td-disks media mount {name}"
+                            );
+                        }
+                    }
                 }
                 // Root did not answer: undecided, so the next tick asks again.
                 Err(error) => {
@@ -849,6 +911,27 @@ pub fn watch(sys: &Path, control: &Path, socket: &Path) -> Result<(), String> {
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_device_is_asked_again_and_then_left_alone() {
+        let silent = format!("error sdb1: the device {UNANSWERED}\n");
+        let mut tries = 0;
+        for _ in 1..IDENTIFY_TRIES {
+            assert_eq!(after_reply(&mut tries, &silent), Next::Again);
+        }
+        assert_eq!(after_reply(&mut tries, &silent), Next::LeftAlone);
+        let refused = "error sdb1 holds no filesystem td mounts\n";
+        assert_eq!(after_reply(&mut tries, refused), Next::Decided);
+        assert_eq!(after_reply(&mut tries, &silent), Next::Again);
+    }
+
+    #[test]
+    fn a_medium_still_being_written_is_not_called_in_use() {
+        let late = not_unmounted("CAMERA", &format!("/bin/umount {TIMED_OUT}"));
+        assert!(late.contains("leave it in"), "{late}");
+        let busy = not_unmounted("CAMERA", "target is busy");
+        assert_eq!(busy, "CAMERA is in use: target is busy");
+    }
 
     #[test]
     fn the_owners_group_must_be_its_own() {
