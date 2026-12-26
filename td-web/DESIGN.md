@@ -213,10 +213,12 @@ document made for one stopped while it was made is dropped there
 before the next reply is taken. Measured on a development host,
 release build: td-web started under a headless td-compositor with the
 pinned faces and the blank page holds 23 MB resident at 1920x1200, 34
-MB at 2880x1800 and 47 MB at 3840x2160, the largest output td
-supports, beside its window's shared-memory buffers, 9, 20 or 32 MB
-each, of which td-ui keeps up to three: 50, 95 or 144 MB in all, §10's
-window term. Mixed rendering adds at most 32 MiB of CPU scratch.
+MB at 2880x1800 and 47 MB at 3840x2160, the largest output the jail's
+budgets are counted for, beside its window's shared-memory buffers, 9,
+20 or 32 MB each, of which td-ui keeps up to three: 50, 95 or 144 MB in
+all, §10's window term. A larger output's three buffers, 177 MB at
+5120x2880 and 398 MB at 7680x4320, come out of what the pages leave.
+Mixed rendering adds at most 32 MiB of CPU scratch.
 `memory-high` is 1,416 MiB and `memory-max` 1,544 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
@@ -3372,7 +3374,7 @@ relayout does not fit beside it and lets the old layout go first.
 
 **The jail.** What td-alloc does not hold is a fixed term:
 
-- the window, 145 MB at 3840x2160, the largest output td supports:
+- the window, 145 MB at 3840x2160, the largest output counted for:
   §3's measured 144 MB (47 MB resident and td-ui's three 32 MB
   buffers) rounded up, as its test takes it;
 - `ATLAS`, td-ui's pages for prose at sizes other than its own, 13.5

@@ -4592,7 +4592,7 @@ mod tests {
             default_size((48, 106)).unwrap(),
             Size {
                 width: 3840,
-                height: 2120
+                height: 2544
             }
         );
         assert!(default_size((0, 16)).is_err());

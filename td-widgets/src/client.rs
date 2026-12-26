@@ -1905,14 +1905,14 @@ mod tests {
         for (width, height, error) in [
             (0, 1, "frame axis"),
             (1, usize::MAX, "frame axis"),
-            (8192, 1025, "frame size"),
+            (8192, 4097, "frame size"),
         ] {
             assert_eq!(
                 frame_slot(width, height, &[()], |_| Some((width, height))),
                 Err(error)
             );
         }
-        assert!(frame_slot(8192, 1024, &[()], |_| None).is_ok());
+        assert!(frame_slot(8192, 4096, &[()], |_| None).is_ok());
     }
 
     #[test]

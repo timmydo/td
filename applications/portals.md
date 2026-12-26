@@ -241,8 +241,8 @@ model refuses (a child changed since it was listed) fails the request, the
 widget untouched. The physical key bindings, the
 multiple-file toggle and its accept, and every result stay the portal's. It
 renders the compositor-configured viewport into one XRGB
-`wl_shm` buffer at a time, bounded to 32 MiB so the supported 3840x2160
-output's 2880x1582 modal viewport fits, with the cached pinned PSF2 face. A
+`wl_shm` buffer at a time, bounded to 128 MiB so that any screen's modal
+viewport fits, with the cached pinned PSF2 face. A
 nonempty viewport smaller than the finder's minimum (176 by 168) is rendered
 on a surface padded to it and clipped back, so the request keeps a one-row
 list instead of failing.

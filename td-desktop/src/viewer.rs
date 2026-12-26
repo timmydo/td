@@ -969,7 +969,11 @@ mod tests {
             Some(((1001, 749), 150))
         );
         assert_eq!(super::raster((640, 480), 2, 1), Some(((1280, 960), 2)));
-        let ((w, h), scale) = super::raster((3840, 2160), 240, 120).unwrap();
+        assert_eq!(
+            super::raster((3840, 2160), 240, 120),
+            Some(((7680, 4320), 240))
+        );
+        let ((w, h), scale) = super::raster((3840, 2400), 240, 120).unwrap();
         assert!(w * h * 4 <= td_ui::raster::MAX_FRAME_BYTES);
         assert!(scale < 240);
     }

@@ -365,6 +365,13 @@ fn surface_scale_stride_font_and_size_errors_precede_all_writes() {
         Err(Error::Limit)
     );
     assert!(Surface::new(4096, 2048, Scale::new(4).unwrap()).is_ok());
+    for (width, height) in [(5120, 2880), (7680, 4320), (8192, 4096)] {
+        assert!(Surface::new(width, height, Scale::default()).is_ok());
+    }
+    assert_eq!(
+        Surface::new(8192, 4097, Scale::default()),
+        Err(Error::Limit)
+    );
     let font = font::pinned().unwrap();
     let surface = surface(4, 4, 1);
     assert_eq!((surface.width, surface.height), (4, 4));

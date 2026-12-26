@@ -9,7 +9,10 @@ use td_std::{collections::VecDeque, string::String, vec::Vec};
 /// The largest row or column count a grid may have.
 pub const MAX_DIMENSION: usize = 16_384;
 const MAX_SCREEN_CELLS: usize = 1_048_576;
-const MAX_SCREEN_BYTES: usize = 16 * 1024 * 1024;
+/// Room for every cell of the largest grid, which only a grid that large
+/// takes: an 8K screen in a five by ten pixel font has 663,552.
+const MAX_SCREEN_BYTES: usize = 32 * 1024 * 1024;
+const _: () = assert!(MAX_SCREEN_CELLS * core::mem::size_of::<Cell>() <= MAX_SCREEN_BYTES);
 const MAX_HISTORY_CELLS: usize = 1_048_576;
 const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HISTORY_LINES: usize = 16_384;

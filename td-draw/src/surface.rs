@@ -3,7 +3,9 @@ use td_font::prose::{GeometryError as Error, Scale};
 use td_std::vec::Vec;
 
 pub const MAX_AXIS: usize = 8192;
-pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// A window over a whole 8K screen, 7680 by 4320, is 127 MiB. A frame is
+/// allocated by the window's own size, so a small one costs nothing more.
+pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 /// The surface a composition is laid out for and a raster paints: pixel
 /// axes and one integer scale. `new` holds the axes to the ceilings below;

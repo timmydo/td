@@ -479,7 +479,7 @@ Version 1 resource ceilings are part of the API:
 | Clipboard | 1 MiB per transfer; reject an oversized paste atomically. |
 | Dictionary | 16 MiB input, 250,000 distinct entries, 64 ASCII letters/apostrophes per entry; reject an oversized or malformed load. |
 | Spelling results | 10,000 stored ranges across the window, including a running scan; finish scanning and count additional unknown words, reporting when marks are capped. |
-| Frames | 8,192 pixels per axis, 32 MiB per XRGB buffer, three live buffers; defer redraw/resize until a buffer can be retired. |
+| Frames | 8,192 pixels per axis, 128 MiB per XRGB buffer, three live buffers; defer redraw/resize until a buffer can be retired. |
 | Wayland input | 1 MiB keymap, 128 KiB buffered wire bytes, eight pending descriptors; byte/descriptor overflow closes the display connection, an over-limit map disables input. |
 | Control | Eight admitted connections, eight queued query/edit jobs, 1 MiB request/response frame, 256 KiB raw text per response page or insertion, five-second whole-request deadline. |
 | Control commands (version 1 target) | Sixteen queued typed command descriptors; refuse additional commands. The current subset admits only eight jobs under CONTROL.md's transport contract. |
@@ -1197,11 +1197,11 @@ glyph whose bytes lie across a range's edge, or in none, is drawn in
 `INK`. The editor's own window passes none; td-review colours a diff's
 lines with them.
 
-`Geometry` admits nonzero axes through 8192 and at most 32 MiB of tight
+`Geometry` admits nonzero axes through 8192 and at most 128 MiB of tight
 four-byte pixels; those ceilings are td-ui's `raster::Surface`, which
 `Geometry::new` constructs and `Geometry::surface` reports. td-ui's `Raster`
 additionally validates the supplied byte stride: it must be a multiple of
-four, at least width times four, with stride times height at most 32 MiB and
+four, at least width times four, with stride times height at most 128 MiB and
 within the borrowed buffer. Validation happens before writes. Pixels are B,
 G, R, 0xff bytes; row padding and any trailing allocation bytes are
 untouched.
@@ -2266,7 +2266,7 @@ which the client is handed with each event for the keyboard's repeat timing.
 
 The controller receives complete acknowledged configure sizes: zero axes
 retain the previous configured axis even while a frame is outstanding.
-Dimensions must fit `Geometry`'s 8192-axis/32 MiB limits. Configure
+Dimensions must fit `Geometry`'s 8192-axis/128 MiB limits. Configure
 batches are coalesced before painting; a complete repaint is painted into
 the client's reused raster and submitted through `Client::present` behind
 at most one frame callback, under the client's three-buffer rule. The

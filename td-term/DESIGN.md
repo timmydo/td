@@ -202,8 +202,8 @@ Resource ceilings are part of the model contract:
   and at most 1024 OSC 8 links, each with a URI of at most 2 KiB and an
   `id=` of at most 256 bytes; and
 - a grid of at most `vt::MAX_DIMENSION` (16,384) rows or columns and 1,048,576
-  cells in 16 MiB, on a surface within td-ui's raster ceilings (8192 pixels an
-  axis, 32 MiB a frame), each checked before anything is allocated for it.
+  cells in 32 MiB, on a surface within td-ui's raster ceilings (8192 pixels an
+  axis, 128 MiB a frame), each checked before anything is allocated for it.
 
 The model's `new_in` admits the primary history and both grids under
 a caller reservation policy. The terminal cannot be cloned, so history
@@ -1258,7 +1258,7 @@ When the compositor declines to choose a size, the terminal falls back to a
 grid rather than to a rectangle: 80 columns by 24 rows, multiplied out by the
 cell the grid is laid on, since that is what a terminfo entry and anything
 drawing a box assume when they cannot ask. A cell so large that the grid
-would pass the raster's ceilings (8192 pixels an axis, 32 MiB a frame)
+would pass the raster's ceilings (8192 pixels an axis, 128 MiB a frame)
 falls back to as many columns, then rows, as fit within them, at least
 one of each. Each axis declines independently: a zero
 axis in a configure keeps the size the surface already has on that axis.
@@ -1539,7 +1539,7 @@ compositor's terminal-authority probe therefore recognises td-term by its
 app id, which the child cannot change, not by its title.
 Every
 configure is bounded before anything is allocated for it -- a surface with no
-area, an axis past 8192 pixels, or a frame over 32 MiB closes the terminal --
+area, an axis past 8192 pixels, or a frame over 128 MiB closes the terminal --
 then acknowledged. A configure whose size needs no new frame is applied with
 a bare `wl_surface.commit`, since an `ack_configure` takes effect on the
 surface commit that follows it; a chosen tile equal to the fallback is

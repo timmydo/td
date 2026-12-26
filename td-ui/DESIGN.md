@@ -1707,7 +1707,7 @@ and the packed RGB body from the original XRGB storage.
   callback. The no_std `Presentation` tracks submission eligibility,
   callback retirement and whether a first frame has made live retries
   possible. `present` refuses a zero axis, an axis past the raster's 8192
-  ceiling or a frame over 32 MiB before any request. The client reserves
+  ceiling or a frame over 128 MiB (an 8K screen's) before any request. The client reserves
   three buffer slots at startup in the no_std `Frames` pool. The pool
   validates window geometry, then checks readiness before touching the
   raster or backing files. It owns the repaint history and sequences

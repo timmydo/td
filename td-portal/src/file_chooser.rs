@@ -28,7 +28,9 @@ pub const MAX_SELECTIONS: usize = 32;
 pub const MAX_DIRECTORY_DEPTH: usize = 64;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_RESULT_URI_BYTES: usize = 512 * 1024;
-pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Any screen the compositor drives, up to 8K; the one frame is by the
+/// viewport's own size.
+pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_RENDERED_TITLE_BYTES: usize = 320;
 pub const MAX_ACCEPT_LABEL_BYTES: usize = 64;
 // A display name fills the room the finder's row has, less the folder's
@@ -1885,7 +1887,9 @@ mod tests {
         }
         assert_eq!(chooser.apply(Action::Next).unwrap(), Outcome::Pending);
         assert!(chooser.set_viewport(0, 432).is_err());
-        assert!(chooser.render_sized(4096, 2161).is_err());
+        let largest = chooser.render_sized(7680, 4320).unwrap();
+        assert_eq!(largest.len(), 7680 * 4320 * 4);
+        assert!(chooser.render_sized(8192, 4097).is_err());
     }
 
     #[test]
