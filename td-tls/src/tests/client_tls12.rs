@@ -2,7 +2,7 @@
 #![allow(clippy::panic)]
 use super::super::client::{room_to_read, ClientHandshake, MAX_FLIGHT};
 use super::super::codec::Writer;
-use super::super::connection::Connection;
+use super::super::connection::{Connection, Received};
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
 use super::super::message::{self as said, Alpn, Protocol, MAX_MESSAGE, MAX_REQUEST};
@@ -1052,7 +1052,7 @@ fn what_an_established_connection_takes_and_refuses() {
     };
     // Whatever it is: another handshake, a ticket, TLS 1.3's KeyUpdate.
     for (kind, body) in [
-        (0, vec![]),
+        (0, vec![0]),
         (1, vec![0; 40]),
         (4, vec![0; 6]),
         (24, vec![0]),
@@ -1061,6 +1061,7 @@ fn what_an_established_connection_takes_and_refuses() {
         assert_eq!(error, Error::Unexpected);
     }
     assert_eq!(refused(Kind::Handshake, &[]), Error::Unexpected);
+    assert_eq!(refused(Kind::Handshake, &[0; 3]), Error::Unexpected);
     assert_eq!(refused(Kind::Alert, &[2, 80]), Error::Alert(80));
     assert_eq!(refused(Kind::Alert, &[2, 100]), Error::Alert(100));
     assert_eq!(refused(Kind::Alert, &[1]), Error::Decode);
@@ -1109,6 +1110,39 @@ fn what_an_established_connection_takes_and_refuses() {
         deliver(&mut connected().connection, &change),
         Err(Error::Unexpected)
     );
+}
+
+/// It is told no, once, and may go on; after this side's close it is told
+/// nothing.
+#[test]
+fn a_server_that_asks_for_another_handshake_is_refused_it_once() {
+    let ask = |played: &mut Played, out: &mut [u8]| {
+        let mut record = seal(&mut played.sealer, Kind::Handshake, &[0; 4]);
+        let received = played.connection.receive(&mut record, out);
+        match received.map_err(|failure| failure.error)? {
+            Received::Answer(length) => Ok(length),
+            Received::Nothing => Ok(0),
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut played = connected();
+    let mut out = [0; Connection::ROOM];
+    let length = ask(&mut played, &mut out).unwrap();
+    let answer = open(&mut played.opener, &out[..length]);
+    assert_eq!(answer, (Kind::Alert, vec![1, 100]));
+    talk(&mut played);
+    assert_eq!(ask(&mut played, &mut out), Err(Error::Unexpected));
+
+    let mut played = connected();
+    let length = played.connection.close(&mut [0; 99]).unwrap();
+    assert!(length > 0);
+    assert_eq!(ask(&mut played, &mut out), Ok(0));
+
+    // A key with one record left keeps it for the close.
+    let mut played = connected();
+    played.connection.wear(1);
+    assert_eq!(ask(&mut played, &mut out), Ok(0));
+    assert!(played.connection.close(&mut [0; 99]).is_ok());
 }
 
 /// TLS 1.2 has no half of a connection: the answer to a close is another.

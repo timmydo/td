@@ -8,6 +8,9 @@ use super::suite::Version;
 use super::Error;
 
 const USER_CANCELED: u8 = 90;
+const NO_RENEGOTIATION: u8 = 100;
+/// The whole of a HelloRequest (RFC 5246 7.4.1.1).
+const HELLO_REQUEST: &[u8] = &[0; HEADER];
 /// How many records in a row may carry no data.
 pub(crate) const MAX_QUIET: u8 = 32;
 /// The longest ticket a server can write (RFC 8446 4.6.1): two integers, then
@@ -82,6 +85,8 @@ pub(crate) fn alert(content: &[u8], version: Option<Version>) -> Result<Alert, E
 #[derive(Debug, PartialEq, Eq)]
 pub enum Received<'r> {
     Data(&'r [u8]),
+    /// Something this side answers: send so many bytes of the output.
+    Answer(usize),
     /// Something for the connection alone.
     Nothing,
     /// The peer will send no more. In TLS 1.3 this side still may. In TLS 1.2
@@ -100,6 +105,8 @@ pub struct Connection {
     ticket: Skip,
     /// The peer asked for a KeyUpdate that it has not been sent.
     owed: bool,
+    /// The server asked for another handshake, which it may once.
+    asked: bool,
     quiet: u8,
     /// The peer's close_notify has come.
     closed: bool,
@@ -134,6 +141,7 @@ impl Connection {
             served,
             ticket: Skip::default(),
             owed: false,
+            asked: false,
             quiet: 0,
             closed: false,
             reading: true,
@@ -157,8 +165,8 @@ impl Connection {
         self.sealer.is_spent() && !self.sealer.has_next()
     }
 
-    /// Open one whole record where it lies. `out` takes the alert of a failure,
-    /// after which nothing is received or sent.
+    /// Open one whole record where it lies. `out`, of `ROOM`, takes an answer,
+    /// or the alert of a failure, after which nothing is received or sent.
     pub fn receive<'r>(
         &mut self,
         record: &'r mut [u8],
@@ -170,7 +178,7 @@ impl Connection {
                 written: 0,
             });
         }
-        self.open(record).map_err(|error| {
+        self.open(record, out).map_err(|error| {
             let sealer = self.writing.then_some(&mut self.sealer);
             (self.reading, self.writing) = (false, false);
             match sealer {
@@ -180,7 +188,7 @@ impl Connection {
         })
     }
 
-    fn open<'r>(&mut self, record: &'r mut [u8]) -> Result<Received<'r>, Error> {
+    fn open<'r>(&mut self, record: &'r mut [u8], out: &mut [u8]) -> Result<Received<'r>, Error> {
         let (outer, header, body) = record::split(record)?;
         let (kind, content) = self.opener.open(outer, &header, body)?;
         if kind != Kind::Handshake && self.ticket.have != 0 {
@@ -192,8 +200,18 @@ impl Connection {
                 return Ok(Received::Data(content));
             }
             Kind::Application => {}
-            // All that could follow a TLS 1.2 handshake is another.
-            Kind::Handshake if self.version == Version::Tls12 => return Err(Error::Unexpected),
+            // All that could follow a TLS 1.2 handshake is another. A server
+            // may go on without one, but wait to be told.
+            Kind::Handshake if self.version == Version::Tls12 => {
+                if !self.served || self.asked || content != HELLO_REQUEST {
+                    return Err(Error::Unexpected);
+                }
+                self.asked = true;
+                if self.writing && !self.is_worn() {
+                    let refusal = [WARNING, NO_RENEGOTIATION];
+                    return Ok(Received::Answer(self.seal(Kind::Alert, &refusal, out)?));
+                }
+            }
             Kind::Handshake => self.handshake(content)?,
             Kind::Alert => {
                 if alert(content, Some(self.version))? == Alert::Close {

@@ -1108,7 +1108,16 @@ impl Rows {
                 let (mut td, mut openssl) = stands(pair)?;
                 talk(&mut td, &mut openssl, 'n', 300)?;
                 openssl.say("r\n")?;
-                td_refuses((Ok(td), openssl), Error::Unexpected, 10)
+                // Told no, a server may go on: OpenSSL gives up.
+                match td.end() {
+                    Err(End::Tls(Error::Alert(40))) => {}
+                    end => return Err(format!("{end:?}\n{}", tail(&openssl.output()))),
+                }
+                let output = openssl.finish()?;
+                if !output.contains("no renegotiation") {
+                    return Err(tail(&output).into());
+                }
+                Ok(": td answers no_renegotiation, OpenSSL ends".into())
             },
             |pair| {
                 let (mut td, mut openssl) = stands(pair)?;

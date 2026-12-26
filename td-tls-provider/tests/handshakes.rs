@@ -205,7 +205,7 @@ fn read(connection: &mut Connection, mut said: Vec<u8>) -> Vec<u8> {
     while let Some(mut record) = next(&mut said) {
         match connection.receive(&mut record, &mut [0; 64]).unwrap() {
             Received::Data(bytes) => data.extend_from_slice(bytes),
-            Received::Nothing => {}
+            Received::Answer(_) | Received::Nothing => {}
             Received::Closed => assert!(said.is_empty()),
         }
     }

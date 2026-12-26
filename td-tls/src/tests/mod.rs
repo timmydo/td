@@ -258,7 +258,7 @@ fn deliver(connection: &mut Connection, record: &[u8]) -> Result<Option<Vec<u8>>
     let mut record = record.to_vec();
     match connection.receive(&mut record, &mut [0; 64]) {
         Ok(Received::Data(data)) => Ok(Some(data.to_vec())),
-        Ok(Received::Nothing) => Ok(None),
+        Ok(Received::Answer(_) | Received::Nothing) => Ok(None),
         Ok(Received::Closed) => Err(Error::Closed),
         Err(failure) => Err(failure.error),
     }

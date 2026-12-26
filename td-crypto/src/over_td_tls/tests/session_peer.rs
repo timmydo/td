@@ -163,6 +163,62 @@ fn a_key_update_is_answered_with_the_next_data() {
 }
 
 #[test]
+fn another_handshake_is_refused_once_and_the_session_goes_on() {
+    let (mut client, mut server) = open(Suite::TLS12);
+    // Behind what is not yet sent.
+    assert!(client.write(b"pending"));
+    server.ask_again();
+    assert!(client.give(&records(&mut server).concat(), false).unwrap());
+    for record in records(&mut client) {
+        server.give(&record);
+    }
+    assert_eq!(server.refusals, 1);
+    let mut bytes = [0; 7];
+    assert_eq!(server.read(&mut bytes), Some(7));
+    assert_eq!(&bytes, b"pending");
+    server.write(b"go on");
+    assert!(client.give(&records(&mut server).concat(), false).unwrap());
+    let mut bytes = [0; 5];
+    assert_eq!(client.read(&mut bytes), Some(5));
+    assert_eq!(&bytes, b"go on");
+    server.ask_again();
+    let again = client.give(&records(&mut server).concat(), false);
+    assert_eq!(again, Err(TlsError::Protocol));
+    assert_failed(&mut client, TlsError::Protocol);
+    // One that has said its last word says no more.
+    let (mut client, mut server) = open(Suite::TLS12);
+    client.close().unwrap();
+    assert_eq!(records(&mut client).len(), 1);
+    server.ask_again();
+    assert!(client.give(&records(&mut server).concat(), false).unwrap());
+    assert_eq!(client.status().ciphertext_pending, 0);
+}
+
+/// The refusal may be what wears the key out, and then the close follows it.
+#[test]
+fn a_refusal_that_wears_the_key_out_closes() {
+    let (mut client, mut server) = open(Suite::TLS12);
+    server.ask_again();
+    let asked = records(&mut server).concat();
+    let answered = client.run(|live, _| {
+        live.input.clear();
+        live.input.extend_from_slice(&asked);
+        match live.state.take() {
+            Some(State::Open(connection)) => live.open_step(connection, |_| true),
+            _ => panic!("no open connection"),
+        }
+    });
+    assert_eq!(answered, Ok(()));
+    let status = client.status();
+    assert!(status.write_closed && !status.write_ready && !status.read_closed);
+    let [refusal, close] = records(&mut client).try_into().unwrap();
+    server.give(&refusal);
+    assert_eq!(server.refusals, 1);
+    server.give(&close);
+    assert_eq!(server.read(&mut [0; 9]), None);
+}
+
+#[test]
 fn tls12_answers_a_close_at_once_or_fails() {
     let (mut client, mut server) = open(Suite::TLS12);
     server.close();

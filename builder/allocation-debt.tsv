@@ -3884,7 +3884,7 @@ td-tls-peers/src/process.rs	allocation-macro	10
 td-tls-peers/src/process.rs	heap-owner	1
 td-tls-peers/src/process.rs	unchecked-growth-or-clone	2
 td-tls-peers/src/rows.rs	allocating-conversion	9
-td-tls-peers/src/rows.rs	allocation-macro	77
+td-tls-peers/src/rows.rs	allocation-macro	78
 td-tls-peers/src/rows.rs	heap-owner	3
 td-tls-peers/src/rows.rs	unchecked-growth-or-clone	63
 td-tls-peers/src/shim.rs	allocating-conversion	4

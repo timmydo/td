@@ -444,8 +444,12 @@ td does not know is ignored, as in a server's CertificateRequest.
 ### After the handshake
 
 KeyUpdate is taken and, if asked for, answered before the next application
-data, however many times it was asked. TLS 1.2 has none, and any handshake
-message after its handshake ends the connection, a HelloRequest too. One
+data, however many times it was asked. TLS 1.2 has none. There a server may
+ask for another handshake once, in a record that holds a HelloRequest and
+nothing else: the client answers `no_renegotiation` at once, `Received::Answer`,
+as the server may wait for that and then go on, and is silent if it has closed
+its side. A second one, and any other handshake message after the handshake,
+ends the connection; so does a client's hello. A HelloRequest
 during the handshake ends that, where RFC 5246 7.4.1.1 has the client ignore
 it: a server asks so for a handshake that is already under way. Its
 warnings are let by. A key that has sealed all it may there seals only the
@@ -694,8 +698,9 @@ Its limits: td wrote both readings of the RFCs, and its key exchange, AEAD and
 hashes are td-primitives'. What nobody here wrote is in OpenSSL's rows of
 `td-tls-test` and in BoringSSL's suite, which do not go through the facade.
 
-Neither facade sends an alert but `close_notify`: a session that fails is
-dropped with what td-tls sealed for it, and the peer sees a closed socket. So
+Neither facade sends an alert but `close_notify` and the refusal of a
+HelloRequest: a session that fails is dropped with what td-tls sealed for
+it, and the peer sees a closed socket. So
 the alerts of "Shape" reach a peer only from a program on td-tls itself, and
 why a peer of td-mta's was refused is in td's own log alone.
 

@@ -271,6 +271,7 @@ impl Td {
         let mut alert = [0; 2 + Connection::ROOM];
         match self.connection.receive(&mut record, &mut alert) {
             Ok(Received::Data(data)) => self.data.extend_from_slice(data),
+            Ok(Received::Answer(length)) => self.records.send(alert.get_mut(..length))?,
             Ok(Received::Nothing) => {}
             Ok(Received::Closed) => return Ok(false),
             Err(failure) => return Err(self.records.fail(failure, &mut alert)),

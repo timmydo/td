@@ -413,6 +413,8 @@ pub(crate) struct Peer {
     done: bool,
     closed: bool,
     pub(crate) updates: usize,
+    /// How many times another handshake was refused to it.
+    pub(crate) refusals: usize,
 }
 
 impl Peer {
@@ -506,6 +508,7 @@ impl Peer {
             done: false,
             closed: false,
             updates: 0,
+            refusals: 0,
         }
     }
 
@@ -545,6 +548,11 @@ impl Peer {
     pub(crate) fn renew(&mut self) {
         self.send(HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 1]);
         self.writer = self.writer.as_ref().map(Keys::renewed);
+    }
+
+    /// A HelloRequest, which a client of TLS 1.2 refuses with a warning.
+    pub(crate) fn ask_again(&mut self) {
+        self.send(HANDSHAKE, &[0; 4]);
     }
 
     fn send(&mut self, kind: u8, content: &[u8]) {
@@ -588,6 +596,7 @@ impl Peer {
                 assert!(self.done);
                 self.plain.extend(content);
             }
+            ALERT if content == [1, 100] => self.refusals += 1,
             ALERT => {
                 assert_eq!(content[1], 0, "alert {content:?}");
                 self.closed = true;

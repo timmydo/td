@@ -341,14 +341,11 @@ impl Live {
         }
         self.input.clear();
         self.plaintext = 0..0;
-        self.input
-            .try_reserve_exact(wire.len())
-            .map_err(|_| TlsError::Capacity)?;
-        self.input.extend_from_slice(wire);
+        append(&mut self.input, wire)?;
         match self.state.take().ok_or(TlsError::Crypto)? {
             State::Client(handshake) => self.client_step(handshake, now)?,
             State::Server(handshake) => self.server_step(handshake, now)?,
-            State::Open(connection) => self.open_step(connection)?,
+            State::Open(connection) => self.open_step(connection, Connection::is_worn)?,
         }
         Ok(consumed)
     }
@@ -465,17 +462,26 @@ impl Live {
         Ok(HandshakeInfo { version, peer })
     }
 
-    fn open_step(&mut self, mut connection: Connection) -> Result<(), TlsError> {
+    fn open_step(
+        &mut self,
+        mut connection: Connection,
+        worn: fn(&Connection) -> bool,
+    ) -> Result<(), TlsError> {
         let start = self.input.as_ptr() as usize;
-        // No alert is sent for an error, so none is made.
-        let received = connection.receive(&mut self.input, &mut []);
-        let mut closed = false;
+        let mut answer = [0; Connection::ROOM];
+        let received = connection.receive(&mut self.input, &mut answer);
+        let (mut closed, mut answered) = (false, false);
         match received.map_err(failure)? {
             Received::Data(data) => {
                 let at = (data.as_ptr() as usize)
                     .checked_sub(start)
                     .ok_or(TlsError::Crypto)?;
                 self.plaintext = at..at + data.len();
+            }
+            Received::Answer(length) => {
+                let answer = answer.get(..length).ok_or(TlsError::Crypto)?;
+                append(&mut self.output, answer)?;
+                answered = true;
             }
             Received::Nothing => {}
             Received::Closed => closed = true,
@@ -486,6 +492,9 @@ impl Live {
         if answers && !self.status.write_closed {
             self.close_write()?;
         }
+        if answered {
+            self.close_worn(worn)?;
+        }
         Ok(())
     }
 
@@ -494,10 +503,14 @@ impl Live {
         self.seal(2, |connection, out| connection.close(out))
     }
 
-    /// A key `worn` by the data has one record left, which is the close's: the
-    /// peer is told, and the next write fails as any after a close.
     fn queue(&mut self, data: &[u8], worn: fn(&Connection) -> bool) -> Result<(), TlsError> {
         self.seal(data.len(), |connection, out| connection.send(data, out))?;
+        self.close_worn(worn)
+    }
+
+    /// A key `worn` by what was sealed has one record left, which is the
+    /// close's: the peer is told, and the next write fails as any after a close.
+    fn close_worn(&mut self, worn: fn(&Connection) -> bool) -> Result<(), TlsError> {
         match &self.state {
             Some(State::Open(connection)) if worn(connection) => self.close_write(),
             _ => Ok(()),
@@ -561,6 +574,13 @@ fn copy(from: &[u8], to: &mut [u8]) -> usize {
         *slot = *byte;
     }
     count
+}
+
+fn append(to: &mut Vec<u8>, bytes: &[u8]) -> Result<(), TlsError> {
+    to.try_reserve_exact(bytes.len())
+        .map_err(|_| TlsError::Capacity)?;
+    to.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn zeroed(length: usize) -> Result<Vec<u8>, TlsError> {

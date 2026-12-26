@@ -108,6 +108,10 @@
 
     "CertificateVerificationFail-*": "BoringSSL's interface: its caller judges the certificate and picks the alert",
     "Shutdown-Shim-ApplicationData-*": "BoringSSL's interface: data that comes after this side closed is an error there, and td's caller's to take or leave",
+    "Renegotiate-Client-Forbidden-1": "BoringSSL's choice: it ends the connection at a HelloRequest, where td says no and goes on (RFC 5246 7.2.2)",
+    "Renegotiate-Client-NoIgnore": "BoringSSL's choice: it ends the connection at a HelloRequest, where td says no and goes on (RFC 5246 7.2.2)",
+    "Shutdown-Shim-HelloRequest-Reject-TLS-*ync": "BoringSSL's choice: it reports a HelloRequest that comes after this side closed, and td passes over it",
+    "Shutdown-Shim-HelloRequest-Reject-TLS-*-PackHandshake": "BoringSSL's choice: it reports a HelloRequest that comes after this side closed, and td passes over it",
     "UnsolicitedServerNameAck-*": "BoringSSL's interface: td always names the server, so the answer is asked for",
 
     "CheckRecordVersion-TLS13": "BoringSSL's choice: RFC 8446 5.1 has a record's version ignored",
@@ -121,7 +125,7 @@
     "DuplicateExtension*": "Another alert, as right: illegal_parameter for an extension that comes twice, or unsupported_extension",
     "EncryptedExtensionsWithKeyShare-TLS13": "Another alert, as right: illegal_parameter for an extension of another message",
     "GarbageCertificate-*": "Another alert, as right: bad_certificate for one that cannot be read",
-    "Renegotiate-*-Forbidden*": "Another alert, as right: unexpected_message, and the connection ends",
+    "Renegotiate-Server-Forbidden": "Another alert, as right: unexpected_message, and the connection ends",
     "SendWarningAlerts-TLS13": "Another alert, as right: none in answer to an alert",
     "SkipEarlyData-SecondClientHelloEarlyData-TLS13": "Another alert, as right: illegal_parameter for early data after a retry",
     "TLS13-HRR-InvalidCompressionMethod": "Another alert, as right: illegal_parameter",
