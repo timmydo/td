@@ -217,8 +217,9 @@ fn online_export_and_restore() {
     };
     let first = apply(&[], true);
     assert_eq!(first, apply(&["--every", "86400"], true));
-    let second = apply(&["--keep", "2"], true);
-    let third = apply(&["--keep", "2"], true);
+    let two = ["--prune", "--daily", "2", "--weekly", "0"];
+    let second = apply(&two, true);
+    let third = apply(&two, true);
     assert!(!std::path::Path::new(&first).exists());
     for name in [&second, &third] {
         invoke(command, &["backup", "verify", &db, name], true);
@@ -349,10 +350,10 @@ fn online_export_and_restore() {
         assert!(expected.contains("refs/heads/topic"));
         // A damaged latest copy cannot authorize reuse or retention.
         fs::write(&reused, "wrong").unwrap();
-        assert!(pull(store, &["--keep", "2"], false).is_empty());
+        assert!(pull(store, &two, false).is_empty());
         assert_eq!(fs::read_dir(&offsite).unwrap().count(), 2);
         fs::copy(&prior, &reused).unwrap();
-        let mixed = pull(store, &["--keep", "2"], true);
+        let mixed = pull(store, &two, true);
         let mixed = td_json::parse(mixed.trim()).unwrap();
         assert_eq!(mixed["pruned"].as_u64(), Some(1));
         assert_eq!(mixed["object_bytes_reused"].as_u64(), Some(size));
@@ -360,12 +361,12 @@ fn online_export_and_restore() {
         backup = format!("{}/{}", offsite.display(), mixed["copy"].as_str().unwrap());
         assert!(!prior.exists());
         fs::remove_file(&source_pack).unwrap();
-        assert!(pull(store, &["--keep", "2"], false).is_empty());
+        assert!(pull(store, &two, false).is_empty());
         assert_eq!(fs::read_dir(&offsite).unwrap().count(), 2);
     } else {
         fs::remove_file(&source_pack).unwrap();
     }
-    apply(&["--keep", "2"], false);
+    apply(&two, false);
     assert_eq!(fs::read_dir(vault).unwrap().count(), 2);
     invoke(&db, &["stop", "--run", run], true);
     assert!(server.0.wait().unwrap().success());

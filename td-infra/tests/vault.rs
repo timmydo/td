@@ -251,6 +251,44 @@ fn a_copy_dated_ahead_of_the_clock_stops_the_run_and_deletes_nothing() {
     assert_eq!(vault.names(), [later]);
 }
 
+fn copies_go_only_when_asked_and_only_above_the_counts() {
+    let vault = Vault::new();
+    let day = 86_400_000;
+    let dir = vault.dir.join("vault");
+    let today = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let today = u64::try_from(today.as_millis()).unwrap() / day;
+    // One copy on each of twenty days, the last of them yesterday.
+    for n in 1..=20 {
+        vault.commit(n);
+        let (_, copy) = vault.done(&[]);
+        let digest = copy.rsplit('-').next().unwrap();
+        let ms = (today - 21 + n) * day;
+        let dated = format!("td-forge-{STORE}-{ms}-{digest}");
+        fs::rename(dir.join(copy), dir.join(dated)).unwrap();
+    }
+    assert_eq!(vault.names().len(), 20);
+    vault.commit(21);
+    let before = vault.names();
+    vault.done(&["--prune", "--daily", "9", "--weekly", "12"]);
+    let after = vault.names();
+    assert_eq!((after.len(), &after[..20]), (21, &before[..]));
+    vault.commit(22);
+    vault.done(&["--prune"]);
+    let left = vault.names();
+    assert_eq!(left.len(), 15);
+    // Both of today's copies and the five days before are the seven daily.
+    assert_eq!(left[8..14], after[15..]);
+    // A copy with a file nobody expects is not deleted.
+    let notes = dir.join(&left[0]).join("notes");
+    fs::write(&notes, "keep").unwrap();
+    vault.commit(23);
+    vault.refused(
+        &["--prune", "--daily", "2", "--weekly", "0"],
+        "retention incomplete",
+    );
+    assert!(notes.exists());
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args();
     let program = args.next().unwrap();
@@ -283,6 +321,10 @@ fn main() -> ExitCode {
         (
             "a_copy_dated_ahead_of_the_clock_stops_the_run_and_deletes_nothing",
             a_copy_dated_ahead_of_the_clock_stops_the_run_and_deletes_nothing,
+        ),
+        (
+            "copies_go_only_when_asked_and_only_above_the_counts",
+            copies_go_only_when_asked_and_only_above_the_counts,
         ),
     ];
     let mut failed = false;

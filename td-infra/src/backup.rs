@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use td_alloc::{format_into, push_in, Alloc};
 
 pub(super) const USAGE: &str = "\
-td-infra backup --apply DB RUN OBJECTS VAULT [--every SECONDS] [--keep COUNT]
-td-infra backup --apply DB ssh:ALIAS STORE VAULT [--every SECONDS] [--keep COUNT]
+td-infra backup --apply DB RUN OBJECTS VAULT [--every SECONDS] [--prune [--daily COUNT] [--weekly COUNT]]
+td-infra backup --apply DB ssh:ALIAS STORE VAULT [--every SECONDS] [--prune [--daily COUNT] [--weekly COUNT]]
 td-infra backup verify DB COPY
 td-infra backup restore --apply DB COPY NEW SIZE";
 
@@ -556,20 +556,102 @@ impl<'a> Vault<'a> {
     }
 }
 
-fn policy(options: &[&str]) -> Result<(u64, usize)> {
+/// How many copies a vault keeps: the newest of each of the latest `daily`
+/// days that have one, then the newest of each of the latest `weekly` weeks
+/// that have another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Retention {
+    daily: usize,
+    weekly: usize,
+}
+
+impl Retention {
+    const DEFAULT: Self = Self {
+        daily: 7,
+        weekly: 8,
+    };
+
+    fn total(self) -> usize {
+        self.daily.saturating_add(self.weekly)
+    }
+
+    /// Which of `items`, oldest first, to delete. Only their number decides
+    /// how many: a clock that was wrong can shift which day or week a copy
+    /// counts for, never bring the vault under `total` copies or remove one
+    /// of the newest two.
+    fn surplus(self, items: &[CopyId], out: &mut Vec<CopyId>) -> Result<()> {
+        const DAY: u64 = 86_400_000;
+        let mut left = items.len().saturating_sub(self.total());
+        if left == 0 {
+            return Ok(());
+        }
+        let admission = Alloc::UNLIMITED;
+        let mut chosen = Vec::new();
+        let (mut days, mut weeks) = (self.daily, self.weekly);
+        let mut last = None;
+        for (i, item) in items.iter().rev().enumerate() {
+            let day = item.ms / DAY;
+            let keep = days > 0 && (i < 2 || last != Some(day));
+            days -= usize::from(keep);
+            last = Some(day);
+            push_in(&admission, &mut chosen, keep).map_err(|_| "inventory storage refused")?;
+        }
+        last = None;
+        for (item, keep) in items.iter().rev().zip(&mut chosen) {
+            // Weeks start on Monday, and 1970 began on a Thursday.
+            let week = (item.ms / DAY + 3) / 7;
+            if last == Some(week) {
+                continue;
+            }
+            last = Some(week);
+            if !*keep && weeks > 0 {
+                *keep = true;
+                weeks -= 1;
+            }
+        }
+        for (item, keep) in items.iter().zip(chosen.iter().rev()) {
+            if left > 0 && !keep {
+                push_in(&admission, out, *item).map_err(|_| "inventory storage refused")?;
+                left -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn policy(options: &[&str]) -> Result<(u64, Option<Retention>)> {
     let (every, rest) = match options {
         ["--every", seconds, rest @ ..] => (positive(seconds)?.checked_mul(1000).ok_or(BAD)?, rest),
         _ => (0, options),
     };
-    let keep = match rest {
-        [] => MAX,
-        ["--keep", value] => usize::try_from(positive(value)?)
-            .ok()
-            .filter(|n| (2..MAX).contains(n))
-            .ok_or(BAD)?,
-        _ => return Err(BAD),
+    let ["--prune", rest @ ..] = rest else {
+        return if rest.is_empty() {
+            Ok((every, None))
+        } else {
+            Err(BAD)
+        };
     };
-    Ok((every, keep))
+    let mut keep = Retention::DEFAULT;
+    let count = |value: &str| match value {
+        "0" => Ok(0),
+        _ => usize::try_from(positive(value)?).map_err(|_| BAD),
+    };
+    let rest = match rest {
+        ["--daily", value, rest @ ..] => {
+            keep.daily = count(value)?;
+            rest
+        }
+        _ => rest,
+    };
+    match rest {
+        [] => {}
+        ["--weekly", value] => keep.weekly = count(value)?,
+        _ => return Err(BAD),
+    }
+    if keep.daily < 2 || keep.total() >= MAX {
+        return Err(BAD);
+    }
+    Ok((every, Some(keep)))
 }
 
 pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
@@ -621,13 +703,18 @@ pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             }
             vault.clear()?;
             let (copy, transfer) = vault.publish(source, now, previous)?;
-            let prune = items.len().saturating_add(1).saturating_sub(keep);
-            for item in items.into_iter().take(prune) {
+            let mut surplus = Vec::new();
+            if let Some(keep) = keep {
+                let admission = Alloc::UNLIMITED;
+                push_in(&admission, &mut items, copy).map_err(|_| "inventory storage refused")?;
+                keep.surplus(&items, &mut surplus)?;
+            }
+            for &item in &surplus {
                 vault
                     .retire(item)
                     .map_err(|_| "copy verified but retention incomplete, inspect vault")?;
             }
-            copy.emit(store, "published", prune, transfer, out)
+            copy.emit(store, "published", surplus.len(), transfer, out)
         }
         _ => Err(BAD),
     }
@@ -639,12 +726,31 @@ mod tests {
     use super::*;
     #[test]
     fn unambiguous_policy_and_copy_names() {
-        assert_eq!(policy(&[]), Ok((0, MAX)));
-        assert_eq!(policy(&["--every", "120", "--keep", "2"]), Ok((120000, 2)));
+        let kept = |daily, weekly| Some(Retention { daily, weekly });
+        assert_eq!(policy(&[]), Ok((0, None)));
+        for (args, expected) in [
+            (&["--every", "120"][..], (120000, None)),
+            (&["--prune"], (0, kept(7, 8))),
+            (&["--every", "120", "--prune"], (120000, kept(7, 8))),
+            (&["--prune", "--daily", "2"], (0, kept(2, 8))),
+            (&["--prune", "--weekly", "0"], (0, kept(7, 0))),
+            (
+                &["--prune", "--daily", "95", "--weekly", "4000"],
+                (0, kept(95, 4000)),
+            ),
+        ] {
+            assert_eq!(policy(args), Ok(expected), "{args:?}");
+        }
         for args in [
-            &["--keep", "1"][..],
-            &["--keep", "0"],
-            &["--keep", "4097"],
+            &["--keep", "7"][..],
+            &["--daily", "7"],
+            &["--prune", "--daily"],
+            &["--prune", "--daily", "1"],
+            &["--prune", "--daily", "+7"],
+            &["--prune", "--daily", "96", "--weekly", "4000"],
+            &["--prune", "--daily", "65537"],
+            &["--prune", "--weekly", "4", "--daily", "7"],
+            &["--prune", "--every", "60"],
             &["--every", "0"],
             &["--every", "18446744073709551615"],
             &["--every", "10", "--every", "2"],
@@ -720,5 +826,117 @@ mod tests {
         fs::remove_file(extra).unwrap();
         fs::write(dir.join("notes"), "keep").unwrap();
         assert!(check().is_err());
+    }
+
+    const DAY: u64 = 86_400_000;
+    // Monday, 4 January 2027.
+    const MONDAY: u64 = 20_822 * DAY;
+
+    /// One copy after the other, pruned after each: what is left, and the
+    /// most that one run deleted.
+    fn vault(keep: Retention, stamps: impl Iterator<Item = u64>) -> (Vec<u64>, usize) {
+        let mut items = Vec::new();
+        let mut most = 0;
+        for ms in stamps {
+            items.push(CopyId {
+                ms,
+                digest: [b'0'; 64],
+            });
+            let newest: Vec<_> = items.iter().rev().take(2).map(|c| c.ms).collect();
+            let before = items.len();
+            let mut gone = Vec::new();
+            keep.surplus(&items, &mut gone).unwrap();
+            items.retain(|c| gone.iter().all(|g| g.ms != c.ms));
+            assert_eq!(items.len(), before - gone.len());
+            assert_eq!(items.len(), before.min(keep.total()));
+            assert!(newest.iter().all(|ms| items.iter().any(|c| c.ms == *ms)));
+            most = most.max(gone.len());
+        }
+        (items.iter().map(|c| c.ms).collect(), most)
+    }
+
+    #[test]
+    fn a_daily_copy_leaves_seven_days_and_eight_weeks() {
+        // Taken at four in the morning for 200 days, the last a Thursday.
+        let four = 4 * 3_600_000;
+        let (left, most) = vault(
+            Retention::DEFAULT,
+            (0..200).map(|day| MONDAY + day * DAY + four),
+        );
+        let days: Vec<_> = left.iter().map(|ms| (ms - MONDAY) / DAY).collect();
+        // Sundays, then the last seven days, whose Sunday is one of them.
+        assert_eq!(
+            days,
+            [139, 146, 153, 160, 167, 174, 181, 188, 193, 194, 195, 196, 197, 198, 199]
+        );
+        assert_eq!(most, 1);
+    }
+
+    #[test]
+    fn copies_of_one_day_share_its_place() {
+        let hourly = (0..24 * 30).map(|hour| MONDAY + hour * 3_600_000);
+        let (left, _) = vault(
+            Retention {
+                daily: 3,
+                weekly: 2,
+            },
+            hourly,
+        );
+        let hours: Vec<_> = left.iter().map(|ms| (ms - MONDAY) / 3_600_000).collect();
+        // The newest two, the day before, and the last hour of two Sundays.
+        assert_eq!(hours, [20 * 24 + 23, 27 * 24 + 23, 28 * 24 + 23, 718, 719]);
+    }
+
+    #[test]
+    fn no_clock_brings_a_vault_under_its_number_of_copies() {
+        // `vault` holds each run to the number, the newest two and the count.
+        let year = 365 * DAY;
+        let jumps: &[&[u64]] = &[
+            // The clock stands still, or creeps.
+            &[1],
+            // It jumps a year ahead once, on every run, or now and then.
+            &[DAY, DAY, DAY, DAY, DAY, DAY, DAY, DAY, year],
+            &[year],
+            &[1, DAY, 7 * DAY, 3_600_000, 40 * year, 2],
+        ];
+        for steps in jumps {
+            for keep in [
+                Retention::DEFAULT,
+                Retention {
+                    daily: 2,
+                    weekly: 0,
+                },
+                Retention {
+                    daily: 2,
+                    weekly: 5,
+                },
+            ] {
+                let mut now = MONDAY;
+                let stamps = (0..60).map(|i| {
+                    now += steps[i % steps.len()];
+                    now
+                });
+                let (left, most) = vault(keep, stamps);
+                assert_eq!((left.len(), most), (keep.total(), 1), "{steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lower_counts_delete_the_oldest_unneeded_copies() {
+        let items: Vec<_> = (0..30)
+            .map(|day| CopyId {
+                ms: MONDAY + day * DAY,
+                digest: [b'0'; 64],
+            })
+            .collect();
+        let keep = Retention {
+            daily: 2,
+            weekly: 1,
+        };
+        let mut gone = Vec::new();
+        keep.surplus(&items, &mut gone).unwrap();
+        let gone: Vec<_> = gone.iter().map(|c| (c.ms - MONDAY) / DAY).collect();
+        assert_eq!(gone, (0..27).collect::<Vec<_>>());
     }
 }

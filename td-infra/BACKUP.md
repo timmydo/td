@@ -25,7 +25,7 @@ tree, run directory and build environments.
 
 ```text
 td-infra backup --apply DB RUN OBJECTS VAULT
-td-infra backup --apply DB RUN OBJECTS VAULT --every 86400 --keep 7
+td-infra backup --apply DB RUN OBJECTS VAULT --every 86400 --prune
 td-infra backup verify DB COPY
 ```
 
@@ -86,7 +86,7 @@ after a server change. Never refresh the pin automatically.
 
 ```text
 ssh -T forge-export backup-store
-td-infra backup --apply DB ssh:forge-export STORE VAULT --every 86400 --keep 7
+td-infra backup --apply DB ssh:forge-export STORE VAULT --every 86400 --prune
 ```
 
 Schedule the second command hourly on the vault machine. It applies
@@ -135,7 +135,23 @@ the vault and verifies again. A SHA-256 checks corruption. It cannot
 authenticate a backup controlled by a different writer. Treat contents
 as sensitive and use separate access controls for off-machine copies.
 
-Only `--keep COUNT` authorizes deletion. Use 2 to 4095. Pruning starts
+Only `--prune` authorizes deletion. It keeps 7 daily and 8 weekly copies
+unless `--daily COUNT` and `--weekly COUNT`, in that order after it, say
+otherwise: at least 2 daily, 0 or more weekly, 4095 in all. The daily
+copies are the newest of each of the latest days that have one, the
+weekly copies the newest of each of the latest weeks, from Monday, that
+have none among the daily ones. Days and weeks are UTC, taken from the
+copies' names. The newest two copies always count as daily ones.
+
+The two counts together say how many copies the vault holds. While it
+holds no more, nothing is deleted. Above that the oldest copies that are
+neither daily nor weekly go first, so a scheduled run that adds one copy
+deletes one. No date is compared with the clock: a clock that was wrong
+can move a copy to another day or week, but cannot make a run delete more
+copies. A clock that keeps running ahead makes backups due too early and
+so shortens the time the copies reach back.
+
+Pruning starts
 after the new copy and the previous copy have both passed verification.
 It rechecks each older managed pair before retiring it. Reserve names
 beginning with `td-forge-` for the CLI. A vault can hold at most 4096

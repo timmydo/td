@@ -239,11 +239,11 @@ fn operation(p: &Profile<'_>, op: &str, rest: &[&str], out: &mut impl Write) -> 
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let mut words = [const { None }; 10];
+    let mut words = [const { None }; 13];
     for word in &mut words {
         *word = args.next();
     }
-    let mut argv = [""; 10];
+    let mut argv = [""; 13];
     let mut len = 0;
     for (dst, word) in argv.iter_mut().zip(words.iter().flatten()) {
         let Some(value) = word.to_str() else {
