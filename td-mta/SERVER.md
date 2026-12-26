@@ -206,9 +206,9 @@ PROFILE is a directory of public inputs, never secrets:
 | `mail` | one line: host name, ACME contact address, ACME directory URL |
 
 Updates are the server's ordinary ones, `td-admin update-from-source` and a
-reboot. The database unit's readiness probe moves the store to the packaged
-schema before anything else starts. A schema step does not run backward, so a
-bad update is repaired by the next one.
+reboot. The services start only on a store with the schema they were built
+for. There is one version of it so far, so nothing changes a store's schema
+yet.
 
 ### The machine
 
@@ -357,6 +357,7 @@ use them.
 | `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |
 | `dns` | the records the domains need, and whether DNS has them |
 | `status`, `logs [COUNT]` | health and the application log |
+| `backup-key-set` | let the public key on standard input pull backups, in place of the one before |
 | `backup` | a verified copy of the store, on standard output |
 | `restore` | take the store from a backup on standard input |
 

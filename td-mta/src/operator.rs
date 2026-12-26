@@ -48,19 +48,44 @@ pub(super) struct Options {
     words: Vec<String>,
 }
 
+impl Options {
+    /// The files of the server's image.
+    fn image() -> Self {
+        Self {
+            run: "/run/td-mta".into(),
+            mail: "/var/lib/td/mail".into(),
+            resolvers: "/etc/resolv.conf".into(),
+            time: network_time::STATUS.into(),
+            store: "/var/home/td-mta/mail.store".into(),
+            database: "/bin/td-db-server".into(),
+            database_config: "/etc/td-mta/database".into(),
+            words: Vec::new(),
+        }
+    }
+
+    /// The command in `request`, if a key with this role may run it. Its
+    /// words are never options.
+    pub(super) fn requested(role: &str, request: &str) -> Option<Self> {
+        let allowed = match role {
+            "operator" => true,
+            "backup" => matches!(request, "backup" | "status"),
+            _ => false,
+        };
+        let words: Vec<String> = request
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect();
+        allowed.then(|| Self {
+            words,
+            ..Self::image()
+        })
+    }
+}
+
 /// The machine's files come from options, which only a test and the image
 /// give. The command is what is left.
 pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options> {
-    let mut options = Options {
-        run: "/run/td-mta".into(),
-        mail: "/var/lib/td/mail".into(),
-        resolvers: "/etc/resolv.conf".into(),
-        time: network_time::STATUS.into(),
-        store: "/var/home/td-mta/mail.store".into(),
-        database: "/bin/td-db-server".into(),
-        database_config: "/etc/td-mta/database".into(),
-        words: Vec::new(),
-    };
+    let mut options = Options::image();
     let mut args = args.map(OsString::into_string);
     while let Some(word) = args.next() {
         let word = word.ok()?;
@@ -213,7 +238,7 @@ impl From<io::Error> for Refusal {
 const USAGE: &str = "accept-terms | smart-host-set HOST PORT USER < PASSWORD [AND CERTIFICATES] | \
 account-create ADDRESS [NAME] | account-list | device-create ADDRESS LABEL | \
 device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
-backup | restore < BACKUP";
+backup-key-set < PUBLIC-KEY | backup | restore < BACKUP";
 
 fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
     let mut words = [""; 4];
@@ -270,6 +295,7 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
             context.backup()?;
             return Ok(None);
         }
+        (["backup-key-set", "", ..], _) => context.backup_key()?,
         (["restore", "", ..], _) => context.restore()?,
         _ => return Err(Refusal::new("arguments", "invalid-arguments", USAGE)),
     };
@@ -506,4 +532,62 @@ impl<'a> Context<'a> {
 /// A time as people read it.
 fn date(ms: i64) -> String {
     td_civil::format_rfc3339_utc(ms.div_euclid(1000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_runs_the_commands_of_its_role_and_never_gives_options() {
+        let words = |role, request| Options::requested(role, request).map(|options| options.words);
+        let some = |words: &[&str]| Some(words.iter().map(|word| word.to_string()).collect());
+        assert_eq!(words("backup", "backup"), some(&["backup"]));
+        assert_eq!(words("backup", "status"), some(&["status"]));
+        for request in [
+            "",
+            "restore",
+            "backup now",
+            "backup ",
+            "status;restore",
+            "--run /tmp backup",
+        ] {
+            assert_eq!(words("backup", request), None, "{request}");
+        }
+        for role in ["", "owner", "operator backup", "status"] {
+            assert_eq!(words(role, "status"), None, "{role}");
+        }
+        assert_eq!(
+            words("operator", "account-create a@b.test  Ann  B"),
+            some(&["account-create", "a@b.test", "Ann", "B"])
+        );
+        let given = Options::requested("operator", "--run /tmp/x status");
+        assert_eq!(
+            given.map(|options| (options.run, options.words.first().cloned())),
+            Some((PathBuf::from("/run/td-mta"), Some("--run".to_string())))
+        );
+    }
+
+    #[test]
+    fn only_one_whole_ed25519_key_may_pull_backups() {
+        const KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+        let line = format!("restrict,command=\"backup\" ssh-ed25519 {KEY}\n");
+        for text in [
+            format!("ssh-ed25519 {KEY}"),
+            format!("ssh-ed25519  {KEY} me@there\r\n"),
+        ] {
+            assert_eq!(backup::key_line(&text), Some(line.clone()), "{text}");
+        }
+        for text in [
+            String::new(),
+            KEY.to_owned(),
+            format!("ssh-rsa {KEY}"),
+            format!("ssh-ed25519 {KEY}AAAA"),
+            format!("ssh-ed25519 {}", KEY.replace("C3", "C4")),
+            format!("ssh-ed25519 {KEY}\nssh-ed25519 {KEY}\n"),
+            format!("command=\"sh\" ssh-ed25519 {KEY}"),
+        ] {
+            assert_eq!(backup::key_line(&text), None, "{text}");
+        }
+    }
 }

@@ -2,7 +2,7 @@
 
 What the person who runs the server does, and what each step proves.
 [SERVER.md](SERVER.md) says how the server works. `operator` below is an SSH
-host entry for the server with the operator's key.
+host entry for the server with the user `td-mta` and the operator's key.
 
 ## Set a server up
 
@@ -66,8 +66,16 @@ ssh operator status
 
 ## Pull a backup every day
 
-On the machine that keeps the backups, with the key that has the `backup`
-role:
+Make an Ed25519 key without a passphrase on the machine that will keep the
+backups, and give its public part to the server. It replaces the one before,
+and can run `backup` and `status` and nothing else:
+
+```text
+ssh operator backup-key-set < mail-backup.pub
+```
+
+`mail-backup` below is an SSH host entry with that key and the user `td-mta`,
+like `operator`. On the machine that keeps the backups:
 
 ```text
 set -e

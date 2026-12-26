@@ -1,0 +1,117 @@
+//! What the server's image runs (SERVER.md, "The image"): the units, and the
+//! commands of an SSH key as the login shell of `td-mta`.
+use super::operator::{self, Options};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Write},
+    net::{Ipv4Addr, TcpListener},
+    os::{fd::OwnedFd, unix::process::CommandExt},
+    path::Path,
+    process::{Command, ExitCode, Stdio},
+    time::{Duration, Instant},
+};
+use td_mta::{
+    ports,
+    tddb::{MailSchema, Owner, Store},
+};
+
+const OWN: &str = "/bin/td-mta";
+const DATABASE: &str = "/bin/td-db-server";
+const LOGIN: &str = "/bin/td-login";
+const RUN: &str = "/run/td-mta";
+const STORE: &str = "/var/home/td-mta/mail.store";
+const SETTINGS: &str = "/etc/td-mta/database";
+/// The size of an empty store. It grows by itself.
+const SIZE: &str = "256M";
+/// What the readiness probe may use of the memory.
+const READY: usize = 64 << 20;
+
+/// Run `td-mta appliance WHAT`.
+pub(super) fn unit(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
+    let what = args.next();
+    let what = what.as_deref().and_then(OsStr::to_str).unwrap_or_default();
+    match (what, args.next()) {
+        ("database", None) => database(Path::new(STORE)),
+        ("database-ready", None) => Ok(match ready() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        }),
+        ("receive", None) => listen(25, "td-mta-in", what),
+        ("web", None) => listen(443, "td-mta-web", what),
+        ("acme", None) => listen(80, "td-mta-acme", what),
+        _ => Ok(ExitCode::from(2)),
+    }
+}
+
+/// Make the store on the first start, and serve it.
+fn database(store: &Path) -> io::Result<ExitCode> {
+    if !store.try_exists()? {
+        // One that was cut short is no store.
+        let new = store.with_extension("new");
+        match fs::remove_file(&new) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        // The store server reads the schema from a path: here its input.
+        let mut create = Command::new(DATABASE);
+        create.args(["create", "--size", SIZE, "--schema", "/proc/self/fd/0"]);
+        create.arg("--store").arg(&new).stdin(Stdio::piped());
+        let mut create = create.spawn()?;
+        let sent = match create.stdin.take() {
+            Some(mut input) => input.write_all(td_mta_schema::SCHEMA.as_bytes()),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        if !create.wait()?.success() {
+            return Ok(ExitCode::FAILURE);
+        }
+        sent?;
+        fs::rename(&new, store)?;
+        if let Some(parent) = store.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    let mut serve = Command::new(DATABASE);
+    serve.args(["serve", "--run", RUN, "--config", SETTINGS]);
+    Err(serve.arg("--store").arg(store).exec())
+}
+
+/// Whether the store takes a connection from this program, which it does
+/// only under the schema that the program knows. The first one sets up an
+/// empty store.
+fn ready() -> Result<(), ports::Error> {
+    let budget = td_alloc::Budget::new(READY).map_err(|_| ports::Error::Capacity)?;
+    let store = Store {
+        schema: &MailSchema::load(&budget)?,
+        run: Path::new(RUN),
+        budget: &budget,
+    };
+    let opened = Owner::open(store, Instant::now() + Duration::from_secs(10));
+    opened.map(drop).map_err(|_| ports::Error::Busy)
+}
+
+/// Take the one port as root, and give it to a process of `user` as its
+/// standard input.
+fn listen(port: u16, user: &str, role: &str) -> io::Result<ExitCode> {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+    let mut serve = Command::new(LOGIN);
+    serve.args(["exec-service-as", user, "--", OWN, "serve", role]);
+    if role == "web" {
+        // Not by /home, a symlink, which the service refuses.
+        serve.args(["--scratch", "/var/home/td-mta-web"]);
+    }
+    Err(serve.stdin(OwnedFd::from(listener)).exec())
+}
+
+/// Run the request that came over SSH, as the key's role allows. The key's
+/// forced command names the role. Without one there is no request in the
+/// environment, so what a client sends never chooses its role.
+pub(super) fn session(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
+    let role = args.next();
+    let role = role.as_deref().and_then(OsStr::to_str).unwrap_or_default();
+    let request = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
+    match Options::requested(role, &request) {
+        Some(options) if args.next().is_none() => operator::run(&options),
+        _ => Ok(ExitCode::from(2)),
+    }
+}

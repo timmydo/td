@@ -6,6 +6,7 @@ use std::{
     process::ExitCode,
 };
 use td_mta::ports;
+mod appliance;
 mod operator;
 mod postgres;
 mod serve;
@@ -85,6 +86,12 @@ fn run() -> io::Result<ExitCode> {
     }
     if first.as_deref() == Some(OsStr::new("postgres")) {
         return postgres::run(args);
+    }
+    if first.as_deref() == Some(OsStr::new("-c")) {
+        return appliance::session(args);
+    }
+    if first.as_deref() == Some(OsStr::new("appliance")) {
+        return appliance::unit(args);
     }
     if first.as_deref() == Some(OsStr::new("operator")) {
         return match operator::arguments(args) {

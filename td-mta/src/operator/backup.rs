@@ -2,7 +2,7 @@
 use super::{Answer, Context, Options, Refusal, TIME};
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -15,6 +15,8 @@ use td_mta::{
 
 /// How long a store server may take to start.
 const START: Duration = Duration::from_secs(60);
+/// The longest public key with its comment.
+const MAX_KEY: u64 = 1024;
 
 /// A directory beside the store, of one command at a time. What an
 /// interrupted one left is removed.
@@ -98,6 +100,23 @@ pub(super) fn last(options: &Options) -> Option<i64> {
     i64::try_from(at.as_millis()).ok()
 }
 
+/// The line that lets the key in `text` pull backups, and nothing else.
+pub(super) fn key_line(text: &str) -> Option<String> {
+    /// How the wire form of every Ed25519 key begins.
+    const WIRE: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
+    let mut lines = text.lines();
+    let (line, None) = (lines.next()?, lines.next()) else {
+        return None;
+    };
+    let mut words = line.split_ascii_whitespace();
+    let (Some("ssh-ed25519"), Some(key)) = (words.next(), words.next()) else {
+        return None;
+    };
+    let bytes = td_encoding::from_base64(key)?;
+    let whole = bytes.len() == WIRE.len() + 32 && bytes.starts_with(WIRE);
+    whole.then(|| format!("restrict,command=\"backup\" ssh-ed25519 {key}\n"))
+}
+
 /// The server of the restored store, which nobody else can reach.
 struct Private {
     child: Child,
@@ -166,6 +185,21 @@ impl Context<'_> {
         out.flush()?;
         fs::write(mark(options), b"")?;
         Ok(())
+    }
+
+    /// Let the public key on standard input pull backups, and only that
+    /// one.
+    pub(super) fn backup_key(&self) -> Result<Answer, Refusal> {
+        let mut text = String::new();
+        io::stdin().lock().take(MAX_KEY).read_to_string(&mut text)?;
+        let line = key_line(&text)
+            .ok_or_else(|| Refusal::new("input", "key", "give one ssh-ed25519 public key"))?;
+        // Without the data disk the key would go to the system's.
+        self.owner()?;
+        let keys = self.options.store.with_file_name(".ssh");
+        td_fs::private_dir(&keys)?;
+        td_fs::replace(&keys.join("authorized_keys"), line.as_bytes(), 0o600)?;
+        Ok(String::new().into())
     }
 
     /// Take the store from a backup on standard input, if this server has
