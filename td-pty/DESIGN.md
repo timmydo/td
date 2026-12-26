@@ -27,7 +27,8 @@ teardown path). The raw surface is `unsafe/td-pty.md`'s.
   and `spawn_waiter` (named `pty-output`, `pty-input` and `pty-child`,
   each reporting its own ending on the caller's channel as `Output` or
   `Waited` and running the caller's `notify` after each send), `Input`,
-  the bounded queue the loop fills and the writer drains (`new`, `push`,
+  the bounded queue the loop fills and the writer drains (`new`,
+  `holding` for a ceiling other than `MAX_INPUT_BYTES`, `push`,
   `push_paste`, `cut_paste`, `close`), over `InputQueue`, which admits a
   sequence whole or drops it whole and marks the drop for the caller's
   bell, `write_input`, the

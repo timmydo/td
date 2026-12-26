@@ -529,16 +529,19 @@ fn attachment_controls_still_work_with_a_slow_or_half_written_frame() {
 }
 
 #[test]
-fn seventeenth_named_terminal_is_refused_before_spawning_a_shell() {
+fn a_session_past_the_last_is_refused_before_spawning_a_shell() {
     let home = Home::new();
     assert_eq!(home.control(&["list"]), "");
     let mut listeners = Vec::new();
-    for n in 0..16 {
+    for n in 0..255 {
         let path = home.0.join(format!(".td-mux/t{n}"));
         listeners.push(UnixListener::bind(&path).unwrap());
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
+    let last = home.client(&["new", "last", "--here"]);
+    last.await_output(td_mux_core::ENTER);
     let mut client = home.client(&["new", "demo", "--here"]);
+    client.await_output("256 sessions are open, the most there can be: end one");
     assert!(!client.wait().success());
     assert!(!home.0.join(".td-mux/demo").exists());
     drop(listeners);

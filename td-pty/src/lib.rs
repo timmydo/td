@@ -401,9 +401,15 @@ struct Pending {
 
 impl Input {
     pub fn new() -> Arc<Input> {
+        Input::holding(queue::MAX_INPUT_BYTES)
+    }
+
+    /// `new` with a ceiling of the caller's, for one that is sent pastes as
+    /// it is sent keys.
+    pub fn holding(bytes: usize) -> Arc<Input> {
         Arc::new(Input {
             pending: Mutex::new(Pending {
-                queue: InputQueue::new(),
+                queue: InputQueue::holding(bytes),
                 writing: 0,
                 closed: false,
                 failed: None,

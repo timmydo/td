@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use td_alloc::Reservations;
-use td_mux_core::{Grid, BLANK, MAX_CELLS};
+use td_mux_core::{Grid, BLANK};
 use td_pty::{ChildCommand, Input, Output, Pty};
 use td_vt::vt::{Cell, Terminal};
 
@@ -101,7 +101,7 @@ impl Session {
         let (rows, cols) = size.dimensions();
         let model =
             Terminal::new_in(admission, rows, cols).map_err(|_| "terminal storage refused")?;
-        let shadow = td_alloc::filled_vec(admission, MAX_CELLS, BLANK)?;
+        let shadow = td_alloc::filled_vec(admission, size.cells(), BLANK)?;
         let pty = Pty::open()?;
         Pty::resize(&pty, rows, cols)?;
         let cmd = command(admission, target)?;
@@ -122,7 +122,7 @@ impl Session {
             Path::new(home)
         };
         let shell = Shell(td_pty::spawn(&cmd, &environment, directory, pty.peer()?)?);
-        let input = Input::new();
+        let input = Input::holding(MAX_WAITING);
         let (sender, output) = mpsc::sync_channel(td_pty::MAX_OUTPUT_CHUNKS);
         let _reader = td_pty::spawn_reader(
             pty.master().try_clone()?,
@@ -145,9 +145,11 @@ impl Session {
     fn set_grid(&mut self, admission: &impl Reservations, size: Grid) -> Result<()> {
         let (rows, cols) = size.dimensions();
         if (rows, cols) != (self.model.rows(), self.model.columns()) {
+            let shadow = td_alloc::filled_vec(admission, size.cells(), BLANK)?;
             self.model
                 .resize_in(admission, rows, cols)
                 .map_err(|_| "terminal resize refused")?;
+            self.shadow = shadow;
             Pty::resize(&self.pty, rows, cols)?;
         }
         Ok(())
@@ -168,17 +170,30 @@ impl Session {
     }
 }
 
+/// What may wait for a program that is not reading: the largest paste of a
+/// td window, 1 MiB, and as much again typed or pasted behind it. The room
+/// is taken as it fills and given up once it is read.
+const MAX_WAITING: usize = 2 * 1024 * 1024;
+
 // Even with a new truecolor rendition per cell the encoder needs <96 bytes
 // per scalar including its UTF-8. Reserve the rest for row and mode changes.
-const MAX_FRAME: usize = MAX_CELLS * 96 + 16384;
+fn frame_bytes(model: &Terminal) -> usize {
+    model
+        .columns()
+        .saturating_mul(96)
+        .saturating_add(256)
+        .saturating_mul(model.rows())
+        .saturating_add(16384)
+}
 
 struct Sink<'a, A> {
     admission: &'a A,
     out: &'a mut String,
+    most: usize,
 }
 impl<A: Reservations> fmt::Write for Sink<'_, A> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if s.len() > MAX_FRAME.saturating_sub(self.out.len()) {
+        if s.len() > self.most.saturating_sub(self.out.len()) {
             return Err(fmt::Error);
         }
         td_alloc::push_str_in(self.admission, self.out, s).map_err(|_| fmt::Error)
@@ -212,6 +227,7 @@ impl Frame {
         let mut sink = Sink {
             admission,
             out: &mut self.text,
+            most: frame_bytes(model),
         };
         td_mux_core::draw(&mut sink, model, shadow, full, back)
             .map_err(|_| "redraw buffer refused")?;
@@ -629,6 +645,29 @@ mod tests {
         let win = task.pty.window().unwrap();
         assert_eq!((win.rows, win.columns), (32, 108));
         assert_eq!((task.model.rows(), task.model.columns()), grid.dimensions());
+        // Each larger than any grid before it, and drawn to its last cell.
+        let upright = Grid::new(320, 420);
+        task.set_grid(&admission, upright).unwrap();
+        assert_eq!(task.shadow.len(), upright.cells());
+        task.feed(b"\x1b[320;418Hend");
+        let mut frame = Frame::new();
+        frame
+            .paint(&admission, &task.model, &mut task.shadow, true, 0)
+            .unwrap();
+        assert!(frame.text().contains("end"));
+    }
+
+    /// A program that reads nothing, `sleep` say, takes the largest paste
+    /// without the viewer being cut off.
+    #[test]
+    fn the_largest_paste_waits_for_a_program_that_does_not_read() {
+        let input = Input::holding(MAX_WAITING);
+        let chunk = [b'x'; 4096];
+        // Two of 1 MiB, and nothing past them.
+        for _ in 0..512 {
+            assert!(input.push(&chunk).unwrap());
+        }
+        assert!(!input.push(b"x").unwrap());
     }
 }
 

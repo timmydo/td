@@ -16,7 +16,11 @@ use td_fs::{
     check_private_socket, check_private_socket_parent, private_dir, unix_connect_until, SocketPath,
 };
 
-const LIMIT: usize = 16;
+/// Sessions under one home. Each is a process of its own, some 2 MiB and what
+/// its terminal has kept, up to 33 MiB more; `list` holds a socket for each at
+/// once, a quarter of a process's 1024 descriptors.
+const LIMIT: usize = 256;
+const FULL: &str = "256 sessions are open, the most there can be: end one (td-mux list names them)";
 const CONNECT: Duration = Duration::from_millis(150);
 pub struct Directory {
     pub home: PathBuf,
@@ -127,7 +131,7 @@ impl Directory {
             // Ask immediately, before any unresponsive sibling can delay us.
             let stream = stream
                 .and_then(|mut socket| wire::post(&mut socket, b'L', None).ok().map(|()| socket));
-            *slots.next().ok_or("task limit reached")? = Some((path, stream));
+            *slots.next().ok_or(FULL)? = Some((path, stream));
             Ok(())
         })?;
         drop(lock);
@@ -158,7 +162,7 @@ impl Directory {
             Ok(())
         })?;
         if count >= LIMIT {
-            return Err("task limit reached".into());
+            return Err(FULL.into());
         }
         let listener = UnixListener::bind(path.as_path())?;
         let meta = fs::symlink_metadata(path.as_path())?;

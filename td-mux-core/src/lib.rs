@@ -17,9 +17,13 @@ pub fn task(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
-pub const MAX_ROWS: u16 = 160;
-pub const MAX_COLUMNS: u16 = 400;
-pub const MAX_CELLS: usize = MAX_ROWS as usize * MAX_COLUMNS as usize;
+/// The largest grid, which costs nothing until a window has it: storage is
+/// by the grid a session is at. An 8K screen in a five by ten pixel font has
+/// 768 rows upright and 1536 columns across. Cells are the terminal model's
+/// bound, 28 bytes each in two screens and what the viewer last saw.
+pub const MAX_ROWS: u16 = 1024;
+pub const MAX_COLUMNS: u16 = 2048;
+pub const MAX_CELLS: usize = 1_048_576;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grid {
@@ -29,13 +33,16 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(rows: u16, columns: u16) -> Self {
+        let rows = if rows == 0 { 24 } else { rows.min(MAX_ROWS) };
+        let columns = if columns == 0 {
+            80
+        } else {
+            columns.min(MAX_COLUMNS)
+        };
+        let most = MAX_CELLS.checked_div(usize::from(rows)).unwrap_or(1);
         Self {
-            rows: if rows == 0 { 24 } else { rows.min(MAX_ROWS) },
-            columns: if columns == 0 {
-                80
-            } else {
-                columns.min(MAX_COLUMNS)
-            },
+            rows,
+            columns: columns.min(u16::try_from(most).unwrap_or(MAX_COLUMNS)),
         }
     }
 
@@ -55,6 +62,10 @@ impl Grid {
 
     pub fn dimensions(self) -> (usize, usize) {
         (usize::from(self.rows), usize::from(self.columns))
+    }
+
+    pub fn cells(self) -> usize {
+        usize::from(self.rows).saturating_mul(usize::from(self.columns))
     }
 }
 
@@ -135,6 +146,18 @@ mod tests {
         let grid = Grid::new(0, u16::MAX);
         assert_eq!(grid.dimensions(), (24, MAX_COLUMNS as usize));
         assert_eq!(Grid::decode(grid.encode()), Some(grid));
+        // A window's own size, up to the model's cells.
+        for (rows, columns) in [(320, 360), (180, 640), (768, 864), (512, 2048)] {
+            let grid = Grid::new(rows, columns);
+            assert_eq!((grid.rows, grid.columns), (rows, columns));
+        }
+        let most = Grid::new(u16::MAX, u16::MAX);
+        assert_eq!((most.rows, most.columns), (1024, 1024));
+        assert_eq!(most.cells(), MAX_CELLS);
+        let (rows, columns) = most.dimensions();
+        assert!(td_vt::vt::Terminal::new(rows, columns).is_ok());
+        assert_eq!(Grid::decode(most.encode()), Some(most));
+        assert!(Grid::decode([4, 0, 4, 1]).is_none());
         assert!(Grid::decode([255; 4]).is_none());
         assert!(Grid::decode([0; 4]).is_none());
     }

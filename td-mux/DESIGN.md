@@ -131,8 +131,9 @@ other tools interactively.
 ## Ownership and transport
 
 A task name starts with an ASCII letter or digit and contains at most 32
-ASCII letters, digits, dots, dashes or underscores. Up to 16 sessions
-can run under a home. The canonical absolute UTF-8 home must belong to
+ASCII letters, digits, dots, dashes or underscores. Up to 256 sessions
+can run under a home, and starting one more says so. The canonical
+absolute UTF-8 home must belong to
 the caller. Require the home and all its ancestors to belong to the
 caller or root with no group or other write permission, even with the
 sticky bit set. The socket path `$HOME/.td-mux/TASK` must fit Linux's
@@ -157,7 +158,8 @@ detach and an attach. The one-byte reply precedes any display
 updates. A launch refusal instead returns `!` and a 96-byte space-padded
 ASCII diagnostic. A keyboard or display control event has an opcode and big-endian
 u16 byte count, capped at 4096. Incomplete events stay private to one
-attachment. The bounded td-pty input queue accepts a complete payload or
+attachment. The td-pty input queue, here of 2 MiB so that the largest paste
+of a td window waits in it whole, accepts a complete payload or
 leaves it pending. Three seconds of continuous keyboard backpressure
 release that attachment. Terminal replies share that queue and can ring
 the bell on refusal. A full output channel backpressures the child.
@@ -166,8 +168,9 @@ The owner continuously drains output into the bounded
 [td-vt terminal model](../td-vt/src/vt.rs), including when detached.
 The server and redraw encoder depend on this model directly. Neither
 requires the graphical toolkit, font data or renderer.
-Grid sizes default to 24 by 80 for missing dimensions and cap at 160 rows
-and 400 columns. Resize applies only to the inner PTY. Reattachment draws
+Grid sizes default to 24 by 80 for missing dimensions and are the viewer's
+up to 1,024 rows, 2,048 columns and the model's 1,048,576 cells; the
+storage is by the grid in use. Resize applies only to the inner PTY. Reattachment draws
 the current screen from cells, then only changed rows, at most one pending
 frame per task. The model answers terminal queries. Only generated
 cursor, mode and style operations, the bell and printable characters reach
@@ -175,7 +178,7 @@ the viewer. Clipboard writes, hyperlink targets, window titles and raw
 escape streams stay out of the redraw. The model's single-scalar cells
 can differ from a viewer's treatment of wide or combining characters.
 A row that goes on at the next is drawn so that the viewer's terminal
-wraps it there and copies the rows as one line. Not so on a grid of 400
+wraps it there and copies the rows as one line. Not so on a grid of 2,048
 columns, whose viewer may be wider, nor at a character that a viewer may
 not give one cell.
 The viewer drains the display independently of keyboard reads and resize
