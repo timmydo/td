@@ -1,0 +1,30 @@
+[package]
+name = "td-video"
+version = "0.1.0"
+edition = "2021"
+description = "A local Wayland player for YUV4MPEG2 video"
+license = "MIT"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+native-compositor-tests = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-jpeg = { path = "../td-jpeg" }
+td-ui = { path = "../td-ui" }
+
+[dev-dependencies]
+td-fs = { path = "../td-fs" }
+td-test-compositor = { path = "../td-test-compositor" }

@@ -9976,6 +9976,7 @@ mod tests {
                 "td-setup",
                 "td-taskmgr",
                 "td-term",
+                "td-video",
                 "td-vm",
                 "td-vm-guest",
                 "td-vmm-viewer",
@@ -13957,6 +13958,7 @@ mod tests {
                 "td-taskmgr",
                 "td-term",
                 "td-ui",
+                "td-video",
                 "td-vmm-viewer",
                 "td-vt",
                 "td-web",
@@ -13965,7 +13967,7 @@ mod tests {
         );
         // td-agent's, td-photo's, td-mail's, td-pass's, td-pinentry's and
         // td-web's native cases make their commands three, as do those for
-        // td-setup and td-vmm-viewer.
+        // td-setup, td-video and td-vmm-viewer.
         // td-dua, td-mux, td-mux-core, td-news, td-review, td-settings, td-software and td-term, toolkit
         // consumers with no native case, add two each.
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
@@ -13991,7 +13993,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 87 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 90 + binary_suites.len() + declared, "{comp:?}");
         // The `td-vm/` others spell is a path in a home directory or a ref.
         assert_eq!(names(&vm), ["td-vm", "td-vm-guest"]);
         // td-infra mounts td-busd's bus client, codec and portal request.
@@ -14033,6 +14035,7 @@ mod tests {
                 "td-term",
                 "td-ui",
                 "td-update",
+                "td-video",
                 "td-vm",
                 "td-vm-guest",
                 "td-vmm-viewer",
