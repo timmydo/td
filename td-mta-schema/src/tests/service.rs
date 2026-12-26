@@ -920,6 +920,40 @@ fn nid(n: u16, tag: u8) -> V {
 }
 
 #[test]
+fn a_secret_goes_with_its_last_binding() {
+    with_world(48, |m, db, e, _| {
+        let secrets = 0x91..=0x95u8;
+        for n in secrets.clone() {
+            let add = ("s7_material", vec![a(id(n)), a(blob_of(b"pass"))]);
+            ok(txn_with(m, e, db, OWNER, &[b"pass"], &[add]));
+        }
+        let left = |m: &mut Mta<'_>, e: &mut Eng<'_>| {
+            let known = secrets.clone();
+            known
+                .filter(|n| m.query(e, OWNER, "material", &[a(id(*n))]).len() == 1)
+                .collect::<Vec<_>>()
+        };
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                clear_call(1, VERSION),
+                materials_call(VERSION, "td_mta_frontend", ids(&[0x92])),
+                materials_call(VERSION, "td_mta_relay", ids(&[0x92, 0x94])),
+                ("materials_prune", vec![]),
+            ],
+        ));
+        assert_eq!(left(m, e), [0x92, 0x94]);
+        ok(m.txn(
+            e,
+            OWNER,
+            &[clear_call(1, VERSION), ("materials_prune", vec![])],
+        ));
+        assert_eq!(left(m, e), [0u8; 0]);
+    });
+}
+
+#[test]
 fn bindings_are_replaced_as_publish_bindings_replaces_them() {
     with_world(48, |m, db, e, _| {
         // At the bounds: 179 materials and 16 certificates a login.

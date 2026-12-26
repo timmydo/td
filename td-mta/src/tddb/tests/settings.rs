@@ -223,8 +223,9 @@ fn what_no_service_could_load_is_not_selected() {
         assert_eq!(SERVICES.map(|role| load(role).err()), [None; 3], "{case}");
     }
 
-    // Each kind of host that is accepted can be used, too.
-    for authority in [None, Some(authority.as_str())] {
+    // Each kind of host that is accepted can be used, too. A secret goes
+    // with the last text that names it, so the authority comes first.
+    for authority in [Some(authority.as_str()), None] {
         let known = owner.selected().unwrap();
         let text = text(&password, authority, "Alice", account);
         owner.select(&known, &text, &machine).unwrap();
@@ -304,6 +305,33 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
     assert_eq!(service.selection.generation, 2);
     let web = load(Role::Frontend).unwrap();
     assert!(web.resolved().relay_password().is_err());
+
+    // The store forgets a password that was replaced.
+    let known = |name: &str| {
+        let id = crate::ids::MaterialVersion::parse(
+            name.strip_prefix(super::super::settings::SECRET).unwrap(),
+        )
+        .unwrap();
+        let args = [Arg::Value(Value::Bytes(id.as_bytes()))];
+        let mut db = connect(&mail, &run, Role::Owner, &budget);
+        db.begin(5000).unwrap();
+        let found = td_mta_schema::snapshot::singleton(&mut db, "material", &args, |_| Ok(()));
+        found.unwrap().is_some()
+    };
+    let changed = owner.password(b"changed").unwrap();
+    let old = owner.selected().unwrap();
+    let host = SmartHost {
+        password: &changed,
+        ..host
+    };
+    let text = edits::smart_host(&old.text, &host).unwrap();
+    assert!(known(&password));
+    owner.select(&old, &text, &machine).unwrap();
+    let kept = [&password, &changed, &authority].map(|name| known(name));
+    assert_eq!(kept, [false, true, true]);
+    let relay = load(Role::Relay).unwrap();
+    assert_eq!(relay.resolved().relay_password(), Ok("changed"));
+    let web = load(Role::Frontend).unwrap();
 
     // Each service notices what concerns it.
     let superseded =

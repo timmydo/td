@@ -362,9 +362,11 @@ use them.
 
 `smart-host-set` reads the password from the first line of its standard input.
 Certificates after it are who vouches for the smart host, if no public
-authority does. An account has one address, and a domain is received for as
-soon as an account has an address in it. Further addresses of an account, and
-changing or closing one, come with the first account that needs them.
+authority does. The store forgets the password before it, which then only
+older backups still have. An account has one address, and a domain is received
+for as soon as an account has an address in it. Further addresses of an
+account, and changing or closing one, come with the first account that needs
+them.
 
 ### Backup and restore
 

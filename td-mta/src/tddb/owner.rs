@@ -417,15 +417,21 @@ impl<'a> Owner<'a> {
             Arg::Value(Value::Text("td_mta_relay")),
             Arg::Array(secrets),
         ];
-        let calls: [(_, &[_]); 5] = [
+        let mut calls: [(_, &[_]); 6] = [
             ("selection_publish", &publish),
             ("bindings_clear", &clear),
             ("certificate_bindings_add", &web),
             ("certificate_bindings_add", &receive),
             ("material_bindings_add", &sends),
+            ("materials_prune", &[]),
         ];
         // A call takes no empty list.
-        let count = if used == 0 { 4 } else { 5 };
+        let count = if used == 0 {
+            calls.swap(4, 5);
+            5
+        } else {
+            6
+        };
         self.change(calls.get(..count).unwrap_or_default())
     }
 

@@ -4721,6 +4721,25 @@ command certificate_bindings_add(version bytes(16), login text(64),
     }
 }
 
+-- After the bindings are replaced: a secret that no service may read any
+-- more goes, so that no backup carries a password that was changed. One
+-- stored for a configuration that another command is about to select goes
+-- too; that selection is refused then, since its expected generation is
+-- over.
+command materials_prune() for owner {
+    delete from config_materials
+        where not exists(select material_id from material_bindings as b
+                where b.login = 'td_mta_frontend'
+                    and b.material_id = config_materials.id)
+            and not exists(select material_id from material_bindings as b
+                where b.login = 'td_mta_receive'
+                    and b.material_id = config_materials.id)
+            and not exists(select material_id from material_bindings as b
+                where b.login = 'td_mta_relay'
+                    and b.material_id = config_materials.id)
+        limit 64 scan 1024;
+}
+
 -- ---- the application log (postgres_logs) -------------------------------------
 --
 -- Every service login but acme may write the log, and the owner reads it, so

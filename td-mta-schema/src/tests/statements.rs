@@ -3126,6 +3126,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("bindings_clear", "owner"),
     ("material_bindings_add", "owner"),
     ("certificate_bindings_add", "owner"),
+    ("materials_prune", "owner"),
     ("log_state", "frontend receive relay owner"),
     ("log_page", "owner"),
     ("log_sweep", "frontend receive relay owner"),
