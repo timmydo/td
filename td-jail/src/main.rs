@@ -44,6 +44,8 @@ mod host_path;
     path = "../../engine/src/ipc_namespace.rs"
 )]
 mod ipc_namespace;
+mod key_feed;
+mod liveness;
 #[allow(dead_code)]
 #[cfg_attr(test, allow(clippy::unwrap_used))]
 #[cfg_attr(
@@ -306,6 +308,8 @@ mod confinement {
     const CGROUP: &str = include_str!("cgroup.rs");
     const FIREFOX: &str = include_str!("firefox.rs");
     const FLATHUB: &str = include_str!("flathub.rs");
+    const KEY_FEED: &str = include_str!("key_feed.rs");
+    const LIVENESS: &str = include_str!("liveness.rs");
     const MAIN: &str = include_str!("main.rs");
     const PERMISSIONS: &str = include_str!("../../engine/src/permissions.rs");
     const PRIMARY_ACCOUNT: &str = include_str!("../../td-authd/src/primary_account.rs");
@@ -323,6 +327,8 @@ mod confinement {
             ("cgroup.rs", CGROUP),
             ("firefox.rs", FIREFOX),
             ("flathub.rs", FLATHUB),
+            ("key_feed.rs", KEY_FEED),
+            ("liveness.rs", LIVENESS),
             ("main.rs", MAIN),
             ("seccomp.rs", SECCOMP),
             ("sys.rs", SYS),
@@ -333,8 +339,13 @@ mod confinement {
             let shipped: String = strip_comments(source.split("mod tests").next().unwrap())
                 .split_whitespace()
                 .collect();
-            // The helper, and transition.rs passing the descriptor on.
-            let handles = usize::from(name == "main.rs" || name == "transition.rs");
+            // The helper; transition.rs passing the descriptor on, and stage
+            // 2's one byte to stage 1.
+            let handles = match name {
+                "main.rs" => 1,
+                "transition.rs" => 2,
+                _ => 0,
+            };
             assert_eq!(shipped.matches("stderr()").count(), handles, "{name}");
             assert!(!shipped.contains("eprint"), "{name}");
         }
@@ -383,11 +394,9 @@ mod confinement {
         let readback = compact_body(&transition, "fn require_mount_plan(");
         assert!(readback.contains("letgl=render.is_some_and(|v|v.slot.is_some());"));
         assert!(readback.contains("SysfsStep::Verify(&mountinfo)"));
+        assert!(readback.contains("iflive_keys{require_names(\"/sys/class\",&[\"hidraw\"])?;require_names(\"/sys/class/hidraw\",&[])?;"));
         assert!(readback
-            .contains("view.require_shared_devices(Path::new(\"/sys/devices\"),&key_leaves)?"));
-        assert!(readback.contains(
-            "require_device_mount_counts(&mountinfo,render.is_some(),gl,key_names.len())?"
-        ));
+            .contains("require_device_mount_counts(&mountinfo,render.is_some(),gl,live_keys)?"));
         let start = compact_body(&transition, "fn launch_application(");
         let before = |body: &str, steps: &[&str]| {
             let mut rest = body;
@@ -439,7 +448,7 @@ mod confinement {
                 "crate::bus::register(",
                 "sys::unshare_namespaces(",
                 "prepare_mount_plan(",
-                "&security_keys,render.as_ref(),",
+                "Some(&application),live_keys,render.as_ref(),",
                 "stage2_launch_arguments(",
                 "render:render.as_ref().map(|bind|&bind.view)",
             ],
@@ -1265,7 +1274,7 @@ mod confinement {
         assert!(TRANSITION.contains("read_exact(&mut readiness)"));
         assert!(TRANSITION.contains("close_inherited_descriptors(cleanup_descriptor.as_slice())?;"));
         assert!(TRANSITION.contains(
-            "let preserved: Vec<u32> = cleanup_descriptor\n            .into_iter()\n            .chain(generation_descriptors)\n            .chain(\n                security_keys\n                    .iter()\n                    .flat_map(|key| [key.node.as_raw_fd() as u32, key.sysfs.as_raw_fd() as u32]),\n            )\n            .collect();\n        close_inherited_descriptors(&preserved)?;"
+            "let preserved: Vec<u32> = cleanup_descriptor\n            .into_iter()\n            .chain(generation_descriptors)\n            .collect();\n        close_inherited_descriptors(&preserved)?;"
         ));
         assert!(managed.contains("None if self.instance.is_none() => Ok(None)"));
         assert!(MAIN.contains("run_cgroup_cleanup_bootstrap(&membership)"));
@@ -1419,6 +1428,131 @@ mod confinement {
         assert_eq!(TRANSITION.matches("sys::start_new_session()?").count(), 3);
     }
 
+    /// Stage 1 leaves the host's files behind once nothing before stage 2's
+    /// token needs them, and changes the jail's keys only after stage 2 has
+    /// checked a plan without any.
+    #[test]
+    fn keys_reach_only_a_browser_whose_empty_plan_was_checked() {
+        let compact = |source: &str| -> String {
+            strip_comments(source.split("mod tests").next().unwrap())
+                .split_whitespace()
+                .collect()
+        };
+        let transition = compact(TRANSITION);
+        let body = |name: &str| {
+            let rest = transition.split_once(&format!("fn{name}(")).unwrap().1;
+            rest.split_once("}fn").unwrap().0.to_string()
+        };
+        let in_order = |body: &str, needles: &[&str]| {
+            let mut from = 0;
+            for needle in needles {
+                from += body[from..]
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{needle} is absent or out of order"));
+            }
+        };
+        in_order(
+            &body("launch_application"),
+            &[
+                "letlive_keys=receives_keys(&application);",
+                "sys::unshare_namespaces(",
+                "command.spawn()?",
+                "application_cgroup.attach(child.id())",
+                "crate::bus::complete(",
+                "iflive_keys{letentered=application_cgroup.hold_report()",
+                "crate::key_feed::enter(",
+                "child.kill()",
+                "proof_writer.write_all(&token)",
+                "read_with_keys(admission,&mutstage2_error,feed.as_mut())",
+                "child.wait()?",
+                "application_cgroup.finish()",
+            ],
+        );
+        in_order(
+            &transition[transition.find("pubfnrun_stage2(").unwrap()..],
+            &[
+                "iflive_keys{crate::key_feed::receive(",
+                "enter_mount_plan()?;",
+                "require_mount_plan(",
+                "write_all(&[crate::key_feed::PLAN_CHECKED])?;",
+                "clear_and_require_empty_capabilities()?;",
+                "start_stage1_liveness_watcher()?;",
+            ],
+        );
+        assert_eq!(transition.matches("key_feed::enter(").count(), 1);
+        assert_eq!(transition.matches("open:open_granted,").count(), 1);
+        assert_eq!(transition.matches("--security-key").count(), 0);
+
+        // Its calls: bind what it holds, and never exec, fork or a thread.
+        let feed = compact(KEY_FEED);
+        for forbidden in ["unsafe", "Command", "thread", "setns", "/proc"] {
+            assert!(!feed.contains(forbidden), "key_feed.rs: {forbidden}");
+        }
+        let calls: std::collections::BTreeSet<&str> = feed
+            .split("sys::")
+            .skip(1)
+            .filter_map(|rest| {
+                let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_')?;
+                let name = &rest[..end];
+                (rest[end..].starts_with('(')).then_some(name)
+            })
+            .collect();
+        assert_eq!(
+            calls.into_iter().collect::<Vec<_>>(),
+            [
+                "ambient_capability",
+                "capabilities",
+                "mount",
+                "pivot_root",
+                "set_capabilities",
+                "umount_detach",
+                "unshare_mounts",
+            ]
+        );
+        assert_eq!(compact(SYS).matches("unshare_mounts(").count(), 1);
+        assert_eq!(LIVENESS.matches("std::process::exit(125)").count(), 1);
+        assert!(!LIVENESS.contains("unsafe"));
+    }
+
+    /// Sharing a mount, receiving from one and a second mount namespace are
+    /// key_feed.rs's alone (unsafe/td-jail.md): each is defined once in
+    /// sys.rs, used once there, and named by no other module of td-jail.
+    #[test]
+    fn only_the_key_feed_shares_mounts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let shipped_main = MAIN.split_once("mod confinement {").unwrap().0;
+        let mut sources: Vec<(String, String)> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .chain(
+                shipped_main
+                    .split("path = \"")
+                    .skip(1)
+                    .map(|rest| rest.split_once('"').unwrap().0.to_string()),
+            )
+            .map(|name| {
+                let source = std::fs::read_to_string(root.join(&name)).unwrap();
+                (name, source)
+            })
+            .collect();
+        let main = sources.iter_mut().find(|(name, _)| name == "main.rs");
+        main.unwrap().1 = shipped_main.to_string();
+        // Every `mod` line has its file here.
+        let modules = shipped_main
+            .lines()
+            .filter(|line| line.starts_with("mod "))
+            .count();
+        assert_eq!(sources.len(), modules + 1);
+
+        for (name, source) in &sources {
+            let source = strip_comments(source);
+            let expected = usize::from(matches!(name.as_str(), "key_feed.rs" | "sys.rs"));
+            for word in ["MS_SHARED", "MS_SLAVE", "unshare_mounts"] {
+                assert_eq!(source.matches(word).count(), expected, "{name}: {word}");
+            }
+        }
+    }
+
     /// The terminal grant's order: acquired and read back before any
     /// registration, namespace or cgroup exists; cloned for stage 2 only
     /// after the descriptor sweep; proved again by stage 2 before it mounts
@@ -1561,11 +1695,13 @@ mod confinement {
             "pub const MS_BIND: usize = 0x1000;",
             "pub const MS_REC: usize = 0x4000;",
             "pub const MS_PRIVATE: usize = 0x4_0000;",
+            "pub const MS_SLAVE: usize = 0x8_0000;",
+            "pub const MS_SHARED: usize = 0x10_0000;",
             "pub const MNT_DETACH: usize = 0x2;",
         ] {
             assert!(SYS.contains(flag), "missing mount flag pin: {flag}");
         }
-        assert_eq!(SYS.matches("pub const MS_").count(), 8);
+        assert_eq!(SYS.matches("pub const MS_").count(), 10);
         assert!(SYS.contains("const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;"));
         assert!(SYS.contains("const PR_SET_PDEATHSIG: usize = 1;"));
         assert!(SYS.contains("const PR_GET_DUMPABLE: usize = 3;"));
@@ -1597,6 +1733,7 @@ mod confinement {
         assert!(SYS.contains("check(syscall5(SYS_UNSHARE, flags, 0, 0, 0, 0))"));
         assert!(SYS.contains("const CLONE_NEWIPC: usize = 0x0800_0000;"));
         assert!(SYS.contains("check(syscall5(SYS_UNSHARE, CLONE_NEWIPC, 0, 0, 0, 0))"));
+        assert!(SYS.contains("check(syscall5(SYS_UNSHARE, CLONE_NEWNS, 0, 0, 0, 0))"));
         let mount = TRANSITION.split_once("fn enter_mount_plan()").unwrap().1;
         let (before_ipc, after_ipc) = mount
             .split_once(

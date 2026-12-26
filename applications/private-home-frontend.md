@@ -37,20 +37,22 @@ shell command, vault directory, or direct connection to the vault service.
 
 ## Using a website passkey in Firefox
 
-Connect one USB security key before opening td-web. Firefox also
-supports several keys at launch. When a website asks
-to create or use a passkey, choose the browser's security key option and
-follow its PIN and touch prompts. Completely quit and reopen the browser to
-admit a key plugged in after launch. A hardware passkey stays on its key. To replace a site credential
+Plug in a USB security key before the website asks to create or use a
+passkey, choose the browser's security key option and follow its PIN and
+touch prompts. A key can be plugged in, removed and plugged in again while
+the browser runs; if the website had already asked, ask again. td-web
+needs exactly one key plugged in; Firefox supports several. A hardware
+passkey stays on its key. To replace a site credential
 previously stored in td-pass, sign in with another method and register
 a new passkey on a hardware key.
 
-For both installed browsers, Firefox and td-web, td-jail binds every attached
+For both installed browsers, Firefox and td-web, td-jail shows every attached
 physical USB FIDO hidraw interface that presents the unnumbered 64-byte
-CTAP HID report profile. There is no vendor filter or single-key
-selection. The jail exposes each device and its read-only hidraw sysfs
-leaf for discovery. Keyboard, OTP, smart card and other HID interfaces
-are outside this grant. See WORKLOADS.md, "Browser hardware security keys".
+CTAP HID report profile, within about a second. There is no vendor filter
+or single-key selection. The jail exposes each device and its read-only
+hidraw sysfs leaf for discovery. Keyboard, OTP, smart card and other HID
+interfaces are outside this grant, also when one gets the number an
+unplugged key had. See WORKLOADS.md, "Browser hardware security keys".
 
 Each browser can send raw commands to the keys and receives any PIN entered
 in its own UI. A key's firmware enforces its PIN, touch and credential

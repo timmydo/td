@@ -104,6 +104,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// `ESRCH`. Named because `std` gives it no `ErrorKind`, so the only way to
 /// recognise it is the raw number.
 const ESRCH: i32 = 3;
+/// What a file of a removed leaf answers when it was opened before.
+const ENODEV: i32 = 19;
 const CLEANUP_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -158,6 +160,8 @@ pub(crate) struct Instance {
     directory: PathBuf,
     membership: String,
     remove_on_drop: bool,
+    /// Held when stage 1 leaves the host's root before the report is due.
+    report: Option<ReportFiles>,
 }
 
 impl Instance {
@@ -181,6 +185,7 @@ impl Instance {
             directory,
             membership: membership_for_instance(instance, uid)?,
             remove_on_drop: true,
+            report: None,
         };
         if let Err(error) = configure(&cgroup.directory, limits) {
             let cleanup = cgroup.remove();
@@ -214,6 +219,13 @@ impl Instance {
         })
     }
 
+    /// Opens the report's files now, for a caller that will not see the
+    /// cgroup filesystem when the report is due.
+    pub(crate) fn hold_report(&mut self) -> io::Result<()> {
+        self.report = Some(ReportFiles::open(&self.directory)?);
+        Ok(())
+    }
+
     pub(crate) fn report_and_release(mut self) -> io::Result<Option<Report>> {
         // A short-lived application can exit and be reaped, and its leaf
         // removed by the independent cleanup, before this read runs. The
@@ -222,9 +234,13 @@ impl Instance {
         // not itself a failure -- `None`, the same answer the rest of this
         // module gives a leaf that vanished mid-read. A live probe reads the
         // leaf directly and still requires it; this is the post-exit path.
-        let report = match report(&self.directory) {
+        let report = match self
+            .report
+            .as_ref()
+            .map_or_else(|| report(&self.directory), ReportFiles::read)
+        {
             Ok(report) => Some(report),
-            Err(error) if reads_as_gone(&error) => None,
+            Err(error) if leaf_is_gone(&error) => None,
             Err(error) => {
                 self.remove_on_drop = false;
                 return Err(io::Error::new(
@@ -794,6 +810,10 @@ fn reads_as_gone(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
 }
 
+fn leaf_is_gone(error: &io::Error) -> bool {
+    reads_as_gone(error) || error.raw_os_error() == Some(ENODEV)
+}
+
 /// Read one, or `None` if it is already gone.
 ///
 /// Two files, so the process can exit between them; that is a `None`, not an
@@ -1006,14 +1026,38 @@ fn wait_until_empty(directory: &Path) -> io::Result<()> {
     }
 }
 
+/// The files of a leaf that a report reads. Once open they answer for that
+/// leaf from any root, and do not keep it from being removed.
+struct ReportFiles {
+    events: fs::File,
+    peak: fs::File,
+    cpu: fs::File,
+}
+
+impl ReportFiles {
+    fn open(directory: &Path) -> io::Result<Self> {
+        let open = |name: &str| fs::File::open(directory.join(name));
+        Ok(Self {
+            events: open("memory.events")?,
+            peak: open("memory.peak")?,
+            cpu: open("cpu.stat")?,
+        })
+    }
+
+    fn read(&self) -> io::Result<Report> {
+        Ok(Report {
+            events: parse_memory_events(read_open(&self.events, &"memory.events")?.trim())?,
+            peak: read_open(&self.peak, &"memory.peak")?
+                .trim()
+                .parse()
+                .map_err(|error| io::Error::other(format!("invalid memory.peak: {error}")))?,
+            cpu: parse_cpu_stat(read_open(&self.cpu, &"cpu.stat")?.trim())?,
+        })
+    }
+}
+
 fn report(directory: &Path) -> io::Result<Report> {
-    Ok(Report {
-        events: parse_memory_events(&read_control(&directory.join("memory.events"))?)?,
-        peak: read_control(&directory.join("memory.peak"))?
-            .parse()
-            .map_err(|error| io::Error::other(format!("invalid memory.peak: {error}")))?,
-        cpu: parse_cpu_stat(&read_control(&directory.join("cpu.stat"))?)?,
-    })
+    ReportFiles::open(directory)?.read()
 }
 
 fn parse_cpu_stat(text: &str) -> io::Result<CpuStat> {
@@ -1164,18 +1208,19 @@ fn read_control(path: &Path) -> io::Result<String> {
 }
 
 fn read_bounded(path: &Path) -> io::Result<String> {
+    read_open(&fs::File::open(path)?, &path.display())
+}
+
+fn read_open(file: &fs::File, name: &dyn std::fmt::Display) -> io::Result<String> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_CONTROL_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_CONTROL_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_CONTROL_BYTES {
         return Err(io::Error::other(format!(
-            "{} exceeds {MAX_CONTROL_BYTES} bytes",
-            path.display()
+            "{name} exceeds {MAX_CONTROL_BYTES} bytes"
         )));
     }
     String::from_utf8(bytes)
-        .map_err(|error| io::Error::other(format!("{} is not UTF-8: {error}", path.display())))
+        .map_err(|error| io::Error::other(format!("{name} is not UTF-8: {error}")))
 }
 
 fn require_words(text: &str, required: &[&str], name: &str) -> io::Result<()> {
@@ -1271,6 +1316,7 @@ mod tests {
             directory: present.clone(),
             membership: "/td-user-1000/present".to_string(),
             remove_on_drop: false,
+            report: None,
         };
         assert!(live.report_and_release().unwrap().is_some());
         // A leaf the cleanup already removed: gone, not a hard error.
@@ -1278,9 +1324,43 @@ mod tests {
             directory: base.join("gone"),
             membership: "/td-user-1000/gone".to_string(),
             remove_on_drop: false,
+            report: None,
         };
         assert!(gone.report_and_release().unwrap().is_none());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The browsers' stage 1 has left the host's root by then, so that the
+    /// path names nothing. An application killed for memory still says so.
+    #[test]
+    fn a_held_report_is_read_when_the_path_is_gone() {
+        let owned = td_fs::TempDir::new("cgroup-report").unwrap();
+        let leaf = owned.path().join("leaf");
+        fs::create_dir(&leaf).unwrap();
+        let events = |oom_kill: u64| {
+            format!("low 0\nhigh 0\nmax 0\noom 0\noom_kill {oom_kill}\noom_group_kill 0\n")
+        };
+        fs::write(leaf.join("memory.events"), events(0)).unwrap();
+        fs::write(leaf.join("memory.peak"), "4096\n").unwrap();
+        fs::write(
+            leaf.join("cpu.stat"),
+            "nr_periods 0\nnr_throttled 0\nthrottled_usec 0\n",
+        )
+        .unwrap();
+        let mut instance = Instance {
+            directory: leaf.clone(),
+            membership: "/td-user-1000/leaf".to_string(),
+            remove_on_drop: false,
+            report: None,
+        };
+        instance.hold_report().unwrap();
+        // The kill comes later, and the report must tell of it.
+        fs::write(leaf.join("memory.events"), events(3)).unwrap();
+        fs::rename(&leaf, owned.path().join("elsewhere")).unwrap();
+        let report = instance.report_and_release().unwrap().unwrap();
+        assert_eq!(report.events.oom_kill, 3);
+        assert_eq!(report.peak, 4096);
+        assert!(leaf_is_gone(&io::Error::from_raw_os_error(ENODEV)));
     }
 
     #[test]

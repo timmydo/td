@@ -477,7 +477,7 @@ holds the key may elevate*, consistent with physical access being out of
 scope. The compositor's input path
 covers evdev, while security keys accept commands over hidraw. Both installed browsers have
 direct USB FIDO access. This permits concurrent opens and commands on keys
-visible at launch, including keys used for td authentication. System
+plugged in while one runs, including keys used for td authentication. System
 credential workers serialize with one another through a root-private advisory lock.
 Use a separate key for td authentication and connect it only when needed
 if browser access to that key is undesirable ("Using a website passkey

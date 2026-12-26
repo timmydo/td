@@ -25,6 +25,11 @@ td-std = { path = "../td-std" }
 name = "td-jail"
 path = "src/main.rs"
 
+# It enters user namespaces, which a harness's threads would prevent.
+[[test]]
+name = "key_feed"
+harness = false
+
 [features]
 target-recipe = []
 

@@ -184,8 +184,8 @@ impl Device {
         Ok(found)
     }
 
-    /// Stage 1 pins the USB descriptor and the node across unplug.
-    /// Stage 2 checks the complete private /dev and sysfs view.
+    /// Stage 1 of the jail admits each key by its report descriptor and takes
+    /// it out of /dev at unplug, so this names the keys there are now.
     pub fn sole_browser() -> Result<Self, String> {
         Admission::Browser.require()?;
         let mut found = None;
@@ -196,7 +196,7 @@ impl Device {
                 Err(_) => return Err("browser key metadata".into()),
             };
             if found.is_some() {
-                return Err("connect just one key before browser launch".into());
+                return Err("connect just one key".into());
             }
             found = Some(Self::inspect(index, &meta, Admission::Browser)?);
         }

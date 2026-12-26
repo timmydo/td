@@ -5,7 +5,9 @@ use crate::{
     },
     cgroup,
     device::device_numbers,
-    firefox, seccomp, sys,
+    firefox,
+    liveness::start_stage1_liveness_watcher,
+    seccomp, sys,
     workload_accounts::{builder_join_mount, BUILDER_JOIN, KVM_DEVICE, KVM_RDEV},
     workspace::{self, WorkspacePlan},
 };
@@ -13,9 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -65,6 +67,7 @@ const STAGE2_WORKTREES_ARG: &str = "--worktrees";
 const STAGE2_REPOSITORIES_ARG: &str = "--repositories";
 const STAGE2_CHAIN_ARG: &str = "--git-chain";
 const STAGE2_SHARED_ARG: &str = "--shared";
+const STAGE2_LIVE_KEYS_ARG: &str = "--live-keys";
 const NO_CGROUP_MEMBERSHIP: &str = "none";
 /// Stage 2's spelling for "this launch carries no zone". A tzdb zone name
 /// starts every component with a capital, so no zone can be spelled this.
@@ -429,7 +432,8 @@ pub enum Mode {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Stage2Launch {
     render: Option<RenderView>,
-    security_keys: Vec<u8>,
+    /// Stage 1 mounts security keys while the application runs.
+    live_keys: bool,
     entry: String,
     resolv_conf: bool,
     machine_id: String,
@@ -578,7 +582,7 @@ struct EtcBinding<'a> {
 #[derive(Clone, Copy)]
 struct Stage2MountBinding<'a> {
     render: Option<&'a RenderView>,
-    security_keys: &'a [SecurityKey],
+    live_keys: bool,
     filesystems: &'a [FilesystemGrant],
     resolv_conf: bool,
     machine_id: &'a str,
@@ -1121,7 +1125,6 @@ where
         } else {
             None
         };
-        let mut security_keys = Vec::new();
         let mut delimiter = args.next();
         if delimiter.as_deref() == Some(OsStr::new("--web-render-node")) {
             if entry != "/app/bin/td-web"
@@ -1140,7 +1143,8 @@ where
             render = Some(RenderView::native(device)?);
             delimiter = args.next();
         }
-        while delimiter.as_deref() == Some(OsStr::new("--security-key")) {
+        let live_keys = delimiter.as_deref() == Some(OsStr::new(STAGE2_LIVE_KEYS_ARG));
+        if live_keys {
             let web = entry == "/app/bin/td-web"
                 && application_filter == authority::ApplicationFilter::Web
                 && loader_library_path.is_none()
@@ -1151,21 +1155,6 @@ where
             if !(web || firefox) || cgroup_membership == NO_CGROUP_MEMBERSHIP {
                 return Err(usage_error());
             }
-            let index = args
-                .next()
-                .and_then(|arg| {
-                    let word = arg.to_str()?;
-                    if !word.bytes().all(|b| b.is_ascii_digit())
-                        || (word.len() > 1 && word.starts_with('0'))
-                    {
-                        return None;
-                    }
-                    word.parse::<u8>().ok()
-                })
-                .filter(|index| security_keys.last().is_none_or(|last| last < index))
-                .ok_or_else(usage_error)?;
-            crate::allocation::push_in(admission, &mut security_keys, index)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
             delimiter = args.next();
         }
         if delimiter.as_deref() != Some(STAGE2_ARGUMENTS_ARG.as_ref()) {
@@ -1173,7 +1162,7 @@ where
         }
         return Ok(Stage2Action::Launch(Box::new(Stage2Launch {
             render,
-            security_keys,
+            live_keys,
             entry,
             resolv_conf,
             machine_id,
@@ -1342,11 +1331,10 @@ fn stage2_launch_arguments(
         environment,
         arguments,
     } = invocation;
-    // Up to 47 fixed words including both optional paths and DRM.
-    let capacity = 47usize
+    // Up to 48 fixed words including both optional paths, DRM and keys.
+    let capacity = 48usize
         .saturating_add(environment.len().saturating_mul(2))
         .saturating_add(mounts.filesystems.len().saturating_mul(2))
-        .saturating_add(mounts.security_keys.len().saturating_mul(2))
         .saturating_add(arguments.len());
     let mut out = LaunchWords::new(admission, capacity)?;
     out.header(token, identity_map)?;
@@ -1422,9 +1410,8 @@ fn stage2_launch_arguments(
             out.word(&view.device)?;
         }
     }
-    for key in mounts.security_keys {
-        out.word("--security-key")?;
-        out.number(key.index)?;
+    if mounts.live_keys {
+        out.word(STAGE2_LIVE_KEYS_ARG)?;
     }
     out.word(STAGE2_ARGUMENTS_ARG)?;
     for argument in arguments {
@@ -2769,7 +2756,12 @@ const DRM_ATTRIBUTES: &[&str] = &["dev", "uevent"];
 
 // Every planned leaf must already have passed require_mount exactly once.
 // No other mount, including one on a parent directory, may remain.
-fn require_device_mount_counts(info: &str, render: bool, gl: bool, keys: usize) -> io::Result<()> {
+fn require_device_mount_counts(
+    info: &str,
+    render: bool,
+    gl: bool,
+    live_keys: bool,
+) -> io::Result<()> {
     let mut sys = 0usize;
     let mut dri = 0usize;
     for line in info.lines() {
@@ -2789,7 +2781,7 @@ fn require_device_mount_counts(info: &str, render: bool, gl: bool, keys: usize) 
     } else {
         0
     };
-    if sys != keys.saturating_add(attributes) || dri != usize::from(render) {
+    if sys != usize::from(live_keys).saturating_add(attributes) || dri != usize::from(render) {
         return Err(io::Error::other("unexpected sysfs or DRM mount"));
     }
     Ok(())
@@ -2834,26 +2826,6 @@ impl RenderView {
         )
     }
 
-    fn require_shared_devices(&self, devices: &Path, keys: &[PathBuf]) -> io::Result<()> {
-        let metadata = fs::symlink_metadata(devices)?;
-        if !metadata.is_dir() || metadata.mode() & 0o7777 != 0o755 {
-            return Err(io::Error::other("invalid shared devices directory"));
-        }
-        for entry in fs::read_dir(devices)? {
-            let name = entry?.file_name();
-            if name == self.slot.as_deref().ok_or_else(usage_error)? {
-                continue;
-            }
-            if !keys.iter().any(|key| {
-                key.strip_prefix("/sys/devices")
-                    .is_ok_and(|rest| rest.starts_with(Path::new(&name)))
-            }) {
-                return Err(io::Error::other("unplanned sysfs device"));
-            }
-        }
-        Ok(())
-    }
-
     fn parse(device: String, slot: String) -> io::Result<Self> {
         if !crate::render_node::pci_slot(&slot) {
             return Err(usage_error());
@@ -2880,8 +2852,9 @@ impl RenderView {
     }
 
     // Only the PCI leaf is reconstructed. Its host ancestors may also
-    // contain unrelated hardware, including the security-key view.
-    fn sysfs(&self, prefix: &str, keys: bool, step: SysfsStep<'_>) -> io::Result<()> {
+    // contain unrelated hardware. With `live_keys` the shared directories
+    // exist already (`key_feed::prepare_sysfs`).
+    fn sysfs(&self, prefix: &str, live_keys: bool, step: SysfsStep<'_>) -> io::Result<()> {
         let slot = self.slot.as_deref().ok_or_else(usage_error)?;
         let leaf = self.leaf()?;
         let mut number = [0; 20];
@@ -2898,24 +2871,22 @@ impl RenderView {
             match step {
                 SysfsStep::Mount(_) if !shared => create_dir(path, 0o755),
                 SysfsStep::Mount(_) => fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
-                SysfsStep::Verify(_) if name != "/sys/devices" || !keys => {
-                    require_drm_dir(path, children)
-                }
+                SysfsStep::Verify(_) => require_drm_dir(path, children),
                 _ => Ok(()),
             }
         };
-        let sys: &[&str] = if keys {
+        let sys: &[&str] = if live_keys {
             &["bus", "class", "dev", "devices"]
         } else {
             &["bus", "dev", "devices"]
         };
-        directory("/sys", sys, keys)?;
-        directory("/sys/bus", &["pci"], keys)?;
+        directory("/sys", sys, live_keys)?;
+        directory("/sys/bus", &["pci"], live_keys)?;
         directory("/sys/bus/pci", &["devices"], false)?;
         directory("/sys/bus/pci/devices", &[slot], false)?;
         directory("/sys/dev", &["char"], false)?;
         directory("/sys/dev/char", &[number], false)?;
-        directory("/sys/devices", &[slot], keys)?;
+        directory("/sys/devices", &[slot], live_keys)?;
         directory(
             pci,
             &[
@@ -3008,111 +2979,27 @@ impl RenderView {
     }
 }
 
-// Stage 1 holds the actual hidraw files for the lifetime of the instance.
-struct SecurityKey {
-    index: u8,
-    node: fs::File,
-    sysfs: fs::File,
-    syspath: PathBuf,
-}
-
-impl SecurityKey {
-    fn acquire(
-        admission: &impl crate::allocation::Reservations,
-        plan: &LaunchPlan,
-    ) -> io::Result<Vec<Self>> {
-        if plan.host_mode
-            || plan.outside_uid != plan.outside_gid
-            || !crate::workload_accounts::browser_keys(&plan.name, plan.outside_uid)
-            || !matches!(
-                (
-                    plan.name.as_str(),
-                    plan.entry.as_str(),
-                    plan.application_filter
-                ),
-                (
-                    "firefox",
-                    "/app/bin/firefox",
-                    authority::ApplicationFilter::Standard
-                ) | ("web", "/app/bin/td-web", authority::ApplicationFilter::Web)
-            )
-        {
-            return Ok(Vec::new());
-        }
-        Self::available(admission, Self::open)
-    }
-
-    fn available(
-        admission: &impl crate::allocation::Reservations,
-        mut open: impl FnMut(u8) -> io::Result<Option<Self>>,
-    ) -> io::Result<Vec<Self>> {
-        let mut keys = Vec::new();
-        for index in 0..=u8::MAX {
-            if let Some(key) = open(index)? {
-                crate::allocation::push_in(admission, &mut keys, key)
-                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
-            }
-        }
-        Ok(keys)
-    }
-
-    fn open(index: u8) -> io::Result<Option<Self>> {
-        let Some((node, sysfs, syspath)) =
-            crate::security_key::open(index, crate::security_key::root_owned)?
-        else {
-            return Ok(None);
-        };
-        let meta = node.metadata()?;
-        if meta.gid() != crate::hid_descriptor::BROWSER_KEY_GROUP || meta.mode() & 0o7777 != 0o660 {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            index,
-            node,
-            sysfs,
-            syspath,
-        }))
-    }
-
-    fn mount(&self, admission: &impl crate::allocation::Reservations) -> io::Result<()> {
-        let name = crate::text_in(admission, format_args!("hidraw{}", self.index))?;
-        let node = crate::text_in(admission, format_args!("{NEW_ROOT}/dev/{name}"))?;
-        fs::File::create_new(&node)?;
-        // Bind through this namespace's devtmpfs and sysfs mounts. A proc
-        // descriptor link may still refer to the original mount namespace.
-        mount_bind_read_only(
-            &crate::text_in(admission, format_args!("/dev/{name}"))?,
-            &node,
-        )?;
-        Self::require_pinned_bind(&self.node, &node)?;
-        let syspath = self
-            .syspath
-            .to_str()
-            .ok_or_else(|| io::Error::other("invalid HID sysfs path"))?;
-        let leaf = crate::text_in(admission, format_args!("{NEW_ROOT}{syspath}"))?;
-        fs::create_dir_all(&leaf)?;
-        let class = crate::text_in(admission, format_args!("{NEW_ROOT}/sys/class/hidraw"))?;
-        fs::create_dir_all(&class)?;
-        fs::create_dir_all(crate::text_in(
-            admission,
-            format_args!("{NEW_ROOT}/sys/bus"),
-        )?)?;
-        symlink(
-            syspath,
-            crate::text_in(admission, format_args!("{class}/{name}"))?,
-        )?;
-        mount_private_bind(&self.syspath, &leaf, true)?;
-        Self::require_pinned_bind(&self.sysfs, &leaf)
-    }
-
-    fn require_pinned_bind(pinned: &fs::File, target: &str) -> io::Result<()> {
-        let expected = pinned.metadata()?;
-        let actual = fs::symlink_metadata(target)?;
-        if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
-            return Err(io::Error::other("security key bind changed identity"));
-        }
-        Ok(())
-    }
+/// Whether this is one of the two installed browsers, which see each USB
+/// security key while it is plugged in.
+fn receives_keys(plan: &LaunchPlan) -> bool {
+    const _: () = assert!(
+        crate::workload_accounts::BROWSER_KEY_GID == crate::hid_descriptor::BROWSER_KEY_GROUP
+    );
+    !plan.host_mode
+        && plan.outside_uid == plan.outside_gid
+        && crate::workload_accounts::browser_keys(&plan.name, plan.outside_uid)
+        && matches!(
+            (
+                plan.name.as_str(),
+                plan.entry.as_str(),
+                plan.application_filter
+            ),
+            (
+                "firefox",
+                "/app/bin/firefox",
+                authority::ApplicationFilter::Standard
+            ) | ("web", "/app/bin/td-web", authority::ApplicationFilter::Web)
+        )
 }
 
 fn prepare_mount_plan(
@@ -3120,7 +3007,7 @@ fn prepare_mount_plan(
     identity: Identity,
     executable: &Path,
     application: Option<&LaunchPlan>,
-    security_keys: &[SecurityKey],
+    live_keys: bool,
     render: Option<&RenderBind>,
 ) -> io::Result<()> {
     let root = cstring("/")?;
@@ -3176,18 +3063,15 @@ fn prepare_mount_plan(
         render: render.map(|bind| &bind.view),
     };
     let dev = prepare_base_mounts(identity, devices, false, ScratchMounts::Ephemeral)?;
-    for key in security_keys {
-        key.mount(admission)?;
+    if live_keys {
+        crate::key_feed::prepare_sysfs(admission, NEW_ROOT)?;
     }
     if let Some(bind) = render {
         bind.check_node(NEW_ROOT)?;
     }
     if let Some(bind) = render.filter(|b| b.view.slot.is_some()) {
-        bind.view.sysfs(
-            NEW_ROOT,
-            !security_keys.is_empty(),
-            SysfsStep::Mount(bind.node.pci()),
-        )?;
+        bind.view
+            .sysfs(NEW_ROOT, live_keys, SysfsStep::Mount(bind.node.pci()))?;
     }
     if let Some(application) = application {
         if let Some(probe) = &application.firefox_seccomp_probe {
@@ -3310,7 +3194,7 @@ fn prepare_mount_plan(
         if let Some(bind) = render.filter(|b| b.view.slot.is_some()) {
             bind.view.sysfs(
                 NEW_ROOT,
-                !security_keys.is_empty(),
+                live_keys,
                 SysfsStep::Sources(bind.node.pci(), &mountinfo),
             )?;
         }
@@ -3368,6 +3252,9 @@ fn prepare_mount_plan(
     }
     if application.is_none() {
         mount_reaper_probe(executable)?;
+    }
+    if live_keys {
+        return crate::key_feed::share(admission, NEW_ROOT);
     }
     remount_read_only(&dev, sys::MS_NOSUID | sys::MS_NOEXEC)
 }
@@ -3839,7 +3726,6 @@ fn device_nodes(devices: Devices<'_>) -> impl Iterator<Item = (&str, u64, u64)> 
 fn require_devices(
     admission: &impl crate::allocation::Reservations,
     devices: Devices<'_>,
-    key_names: &[String],
     kvm: bool,
 ) -> io::Result<()> {
     const BASE: &[&str] = &[
@@ -3848,11 +3734,7 @@ fn require_devices(
     ];
     let Devices { terminal, render } = devices;
     let extra = usize::from(terminal) + usize::from(kvm) + usize::from(render.is_some());
-    let count = key_names
-        .len()
-        .checked_add(BASE.len() + extra)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
-    let mut names = crate::allocation::with_capacity_in(admission, count)
+    let mut names = crate::allocation::with_capacity_in(admission, BASE.len() + extra)
         .map_err(|_| io::ErrorKind::OutOfMemory)?;
     crate::allocation::extend_from_slice_in(admission, &mut names, BASE)
         .map_err(|_| io::ErrorKind::OutOfMemory)?;
@@ -3861,7 +3743,6 @@ fn require_devices(
         .into_iter()
         .chain(kvm.then_some("kvm"))
         .chain(render.map(|_| "dri"))
-        .chain(key_names.iter().map(String::as_str))
     {
         crate::allocation::push_in(admission, &mut names, name)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
@@ -4529,7 +4410,8 @@ fn require_runtime_etc_binds(mountinfo: &str, runtime_etc: &[RuntimeEtcEntry]) -
 
 struct Stage2MountExpectation<'a> {
     render: Option<&'a RenderView>,
-    security_keys: &'a [u8],
+    /// Keys come and go in /dev and /sys, which hold none yet.
+    live_keys: bool,
     filesystems: Option<&'a [Stage2Filesystem]>,
     etc: EtcBinding<'a>,
     runtime_aliases: bool,
@@ -4545,7 +4427,6 @@ struct Stage2MountExpectation<'a> {
 /// PID 1, and the writable scratch trees; returns the mountinfo it read.
 fn require_base_plan(
     admission: &impl crate::allocation::Reservations,
-    key_names: &[String],
     kvm: bool,
     token: &[u8; TOKEN_LEN],
     devices: Devices<'_>,
@@ -4557,7 +4438,7 @@ fn require_base_plan(
     require_mode("/dev/shm", 0o1777)?;
     require_mode("/tmp", 0o1777)?;
     require_mode("/var/tmp", 0o1777)?;
-    require_devices(admission, devices, key_names, kvm)?;
+    require_devices(admission, devices, kvm)?;
 
     let numeric = read_dir_names("/proc")?
         .into_iter()
@@ -4663,6 +4544,34 @@ fn require_base_plan(
     Ok(mountinfo)
 }
 
+/// The browsers' /dev and /sys take mounts from stage 1's namespace, and no
+/// mount of the jail shares with another.
+fn require_received_mounts(mountinfo: &str) -> io::Result<()> {
+    let mut received = 0;
+    for line in mountinfo.lines() {
+        let (left, _) = line
+            .split_once(" - ")
+            .ok_or_else(|| io::Error::other("mountinfo row has no separator"))?;
+        let mut fields = left.split_ascii_whitespace();
+        let tree = matches!(fields.nth(4), Some("/dev" | "/sys"));
+        let mut from_stage1 = false;
+        for tag in fields.skip(1) {
+            if tag.starts_with("shared:") {
+                return Err(io::Error::other("a jail mount shares with another"));
+            }
+            from_stage1 |= tag.starts_with("master:");
+        }
+        if from_stage1 && !tree {
+            return Err(io::Error::other("a jail mount receives from stage 1"));
+        }
+        received += usize::from(from_stage1);
+    }
+    if received != 2 {
+        return Err(io::Error::other("the jail would receive no security key"));
+    }
+    Ok(())
+}
+
 fn require_mount_plan(
     expected: Stage2MountExpectation<'_>,
     token: &[u8; TOKEN_LEN],
@@ -4671,7 +4580,7 @@ fn require_mount_plan(
     let admission = crate::allocation::Alloc::UNLIMITED;
     let Stage2MountExpectation {
         render,
-        security_keys,
+        live_keys,
         filesystems,
         etc,
         runtime_aliases,
@@ -4695,9 +4604,7 @@ fn require_mount_plan(
         firefox_seccomp_probe,
         filesystems.unwrap_or_default(),
     )? {
-        if (!security_keys.is_empty() || render.is_some_and(|v| v.slot.is_some()))
-            && path == Path::new("/")
-        {
+        if (live_keys || render.is_some_and(|v| v.slot.is_some())) && path == Path::new("/") {
             expected.insert(crate::text_in(&admission, format_args!("sys"))?);
         }
         let path_text = path
@@ -4710,16 +4617,8 @@ fn require_mount_plan(
             )));
         }
     }
-    let mut key_names = Vec::new();
-    let mut class_names = Vec::new();
-    for index in security_keys {
-        let name = crate::text_in(&admission, format_args!("hidraw{index}"))?;
-        crate::allocation::push_in(&admission, &mut key_names, name)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-    }
     let mountinfo = require_base_plan(
         &admission,
-        &key_names,
         false,
         token,
         Devices { terminal, render },
@@ -4728,58 +4627,25 @@ fn require_mount_plan(
     )?;
     let gl = render.is_some_and(|v| v.slot.is_some());
     if let Some(view) = render.filter(|_| gl) {
-        view.sysfs("", !key_names.is_empty(), SysfsStep::Verify(&mountinfo))?;
-    } else if !key_names.is_empty() {
+        view.sysfs("", live_keys, SysfsStep::Verify(&mountinfo))?;
+    } else if live_keys {
         require_names("/sys", &["bus", "class", "devices"])?;
         require_names("/sys/bus", &[])?;
+        require_names("/sys/devices", &[])?;
     }
-    if !key_names.is_empty() {
+    if live_keys {
         require_names("/sys/class", &["hidraw"])?;
-        for name in &key_names {
-            crate::allocation::push_in(&admission, &mut class_names, name.as_str())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        }
-        require_names("/sys/class/hidraw", &class_names)?;
-    }
-    let mut key_leaves = Vec::new();
-    for (index, name) in security_keys.iter().zip(&key_names) {
-        let path = crate::text_in(&admission, format_args!("/dev/{name}"))?;
-        let meta = fs::symlink_metadata(&path)?;
-        if !meta.file_type().is_char_device() || device_numbers(meta.rdev()).1 != u64::from(*index)
-        {
-            return Err(io::Error::other("security key device mismatch"));
-        }
+        require_names("/sys/class/hidraw", &[])?;
         require_mount(
             &mountinfo,
-            &path,
-            Some("devtmpfs"),
-            &["ro", "nosuid", "noexec"],
-            &["rw", "nodev"],
-        )?;
-        let leaf = fs::read_link(crate::text_in(
-            &admission,
-            format_args!("/sys/class/hidraw/{name}"),
-        )?)?;
-        if !crate::security_key::physical_leaf(&leaf, name) {
-            return Err(io::Error::other("invalid security key sysfs leaf"));
-        }
-        require_mount(
-            &mountinfo,
-            leaf.to_str()
-                .ok_or_else(|| io::Error::other("invalid HID sysfs path"))?,
-            Some("sysfs"),
+            "/sys",
+            Some("tmpfs"),
             &["ro", "nosuid", "nodev", "noexec"],
             &["rw"],
         )?;
-        if gl {
-            crate::allocation::push_in(&admission, &mut key_leaves, leaf)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        }
+        require_received_mounts(&mountinfo)?;
     }
-    if let Some(view) = render.filter(|_| gl && !key_leaves.is_empty()) {
-        view.require_shared_devices(Path::new("/sys/devices"), &key_leaves)?;
-    }
-    require_device_mount_counts(&mountinfo, render.is_some(), gl, key_names.len())?;
+    require_device_mount_counts(&mountinfo, render.is_some(), gl, live_keys)?;
 
     if application {
         let filesystems = filesystems.unwrap_or_default();
@@ -5403,7 +5269,7 @@ fn start_probe_instance(
         require_descriptor_closed(descriptor)?;
     }
     let admission = crate::allocation::Alloc::UNLIMITED;
-    prepare_mount_plan(&admission, identity, &executable, None, &[], None)?;
+    prepare_mount_plan(&admission, identity, &executable, None, false, None)?;
     prepare_capability_bridge()?;
 
     let (proof_reader, mut proof_writer) = io::pipe()?;
@@ -6532,6 +6398,10 @@ pub fn run_stage2(
         Some(expected_outside_identity.gid),
     )?;
     require_stage2_capabilities()?;
+    let live_keys = matches!(&action, Stage2Action::Launch(launch) if launch.live_keys);
+    if live_keys {
+        crate::key_feed::receive(&crate::allocation::Alloc::UNLIMITED, NEW_ROOT)?;
+    }
     enter_mount_plan()?;
     let mount_probe_token = random_token()?;
     if let Stage2Action::Workspace(plan) = action {
@@ -6592,10 +6462,7 @@ pub fn run_stage2(
                 Stage2Action::Launch(launch) => launch.render.as_ref(),
                 _ => None,
             },
-            security_keys: match &action {
-                Stage2Action::Launch(launch) => &launch.security_keys,
-                _ => &[],
-            },
+            live_keys,
             filesystems,
             etc,
             runtime_aliases,
@@ -6608,6 +6475,9 @@ pub fn run_stage2(
         &mount_probe_token,
         identity,
     )?;
+    if live_keys {
+        io::stderr().write_all(&[crate::key_feed::PLAN_CHECKED])?;
+    }
     clear_and_require_empty_capabilities()?;
     let native_render = matches!(&action, Stage2Action::Launch(launch)
         if launch.render.as_ref().is_some_and(|view| view.slot.is_none()));
@@ -6640,7 +6510,7 @@ pub fn run_stage2(
             // avoid making.
             let Stage2Launch {
                 render: _,
-                security_keys: _,
+                live_keys: _,
                 entry,
                 resolv_conf: _,
                 machine_id: _,
@@ -6863,27 +6733,6 @@ fn acquire_fresh_terminal() -> io::Result<()> {
         ));
     }
     require_terminal_numbers("launcher stdin", stdin.device, after.terminal)
-}
-
-fn start_stage1_liveness_watcher() -> io::Result<()> {
-    let watcher = std::thread::Builder::new()
-        .name("td-jail-stage1-liveness".to_string())
-        .spawn(|| {
-            wait_for_stage1_end(&mut io::stdin());
-            std::process::exit(125);
-        })?;
-    drop(watcher);
-    Ok(())
-}
-
-fn wait_for_stage1_end(reader: &mut impl Read) {
-    let mut unexpected = [0_u8; 1];
-    loop {
-        match reader.read(&mut unexpected) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            _ => return,
-        }
-    }
 }
 
 /// One attempt in the caller's directory, then one without it.
@@ -7257,6 +7106,12 @@ impl ManagedCgroup {
             .attach(pid)
     }
 
+    fn hold_report(&mut self) -> io::Result<()> {
+        self.instance
+            .as_mut()
+            .map_or(Ok(()), cgroup::Instance::hold_report)
+    }
+
     fn finish(mut self) -> io::Result<Option<cgroup::Report>> {
         if self.instance.is_none() && self.cleanup.is_none() {
             return Ok(None);
@@ -7389,7 +7244,7 @@ pub fn launch_application(
         };
         crate::bus::require_accepting_endpoint(socket, FETCH_CONNECT_TIMEOUT, what)?;
     }
-    let security_keys = SecurityKey::acquire(admission, &application)?;
+    let live_keys = receives_keys(&application);
     let render = if application.web_render {
         RenderBind::acquire(admission).ok().map(|mut bind| {
             bind.view.slot = None;
@@ -7433,7 +7288,7 @@ pub fn launch_application(
     let working_directory = caller_working_directory(&application.filesystems);
 
     let instance = instance_name(&application.name)?;
-    let application_cgroup = if application.enforce_cgroup {
+    let mut application_cgroup = if application.enforce_cgroup {
         ManagedCgroup::create(
             &executable,
             &instance,
@@ -7523,11 +7378,6 @@ pub fn launch_application(
         let preserved: Vec<u32> = cleanup_descriptor
             .into_iter()
             .chain(generation_descriptors)
-            .chain(
-                security_keys
-                    .iter()
-                    .flat_map(|key| [key.node.as_raw_fd() as u32, key.sysfs.as_raw_fd() as u32]),
-            )
             .collect();
         close_inherited_descriptors(&preserved)?;
         prepare_mount_plan(
@@ -7535,13 +7385,13 @@ pub fn launch_application(
             inside_identity,
             &executable,
             Some(&application),
-            &security_keys,
+            live_keys,
             render.as_ref(),
         )?;
         prepare_capability_bridge()?;
 
         let (proof_reader, mut proof_writer) = io::pipe()?;
-        let (mut stage2_error, stage2_error_writer) = io::pipe()?;
+        let (mut stage2_error, stage2_error_writer) = UnixStream::pair()?;
         let stage2_arguments = stage2_launch_arguments(
             admission,
             &token,
@@ -7556,7 +7406,7 @@ pub fn launch_application(
             },
             Stage2MountBinding {
                 render: render.as_ref().map(|bind| &bind.view),
-                security_keys: &security_keys,
+                live_keys,
                 filesystems: &application.filesystems,
                 resolv_conf: application.resolv_conf.is_some(),
                 machine_id: &application.state.machine_id,
@@ -7589,7 +7439,7 @@ pub fn launch_application(
             .env_clear()
             .stdin(Stdio::from(proof_reader))
             .stdout(stage2_output)
-            .stderr(Stdio::from(stage2_error_writer));
+            .stderr(Stdio::from(OwnedFd::from(stage2_error_writer)));
         let mut child = command.spawn()?;
         drop(command);
 
@@ -7665,6 +7515,25 @@ pub fn launch_application(
             )));
         }
 
+        // Only now: every step above needs the host's files, and every one
+        // below only the keys and the open files of the cgroup's report.
+        let mut feed = None;
+        if live_keys {
+            let entered = application_cgroup
+                .hold_report()
+                .and_then(|()| crate::key_feed::enter(admission, &crate::key_feed::HOST, NEW_ROOT));
+            if let Err(error) = entered {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(crate::error_in(
+                    admission,
+                    error.kind(),
+                    format_args!("enter stage 1's security key view: {error}"),
+                ));
+            }
+            feed = Some(crate::key_feed::Feed::new());
+        }
+
         if let Err(error) = proof_writer.write_all(&token) {
             let _ = child.kill();
             let status = child.wait();
@@ -7682,7 +7551,7 @@ pub fn launch_application(
                 "write launch-stage proof: {error}; stage 2 {status}{diagnostic}"
             )));
         }
-        let response = match read_launch_diagnostic(&mut stage2_error) {
+        let response = match read_with_keys(admission, &mut stage2_error, feed.as_mut()) {
             Ok(response) => response,
             Err(error) => {
                 let _ = child.kill();
@@ -7726,6 +7595,41 @@ pub fn launch_application(
             "{launch}; application cgroup cleanup: {cgroup}"
         ))),
     }
+}
+
+/// Reads stage 2's diagnostic to its end, which is stage 2's end. With a
+/// `feed`, security keys come and go meanwhile, from the byte by which
+/// stage 2 says it has checked its mount plan.
+fn read_with_keys(
+    admission: &impl crate::allocation::Reservations,
+    stage2_error: &mut UnixStream,
+    feed: Option<&mut crate::key_feed::Feed<crate::key_feed::SecurityKey>>,
+) -> io::Result<String> {
+    use crate::key_feed::{open_granted, IdleReader, Mounted, PERIOD, PLAN_CHECKED};
+    let Some(feed) = feed else {
+        return read_launch_diagnostic(stage2_error);
+    };
+    let mut first = [0_u8; 1];
+    let read = loop {
+        match stage2_error.read(&mut first) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            other => break other?,
+        }
+    };
+    if read == 0 || first != [PLAN_CHECKED] {
+        let seen = first.get(..read).unwrap_or_default();
+        return read_launch_diagnostic(&mut seen.chain(stage2_error));
+    }
+    let mut keys = Mounted {
+        admission,
+        open: open_granted,
+    };
+    feed.tick(admission, &mut keys);
+    stage2_error.set_read_timeout(Some(PERIOD))?;
+    read_launch_diagnostic(&mut IdleReader {
+        stream: stage2_error,
+        idle: || feed.tick(admission, &mut keys),
+    })
 }
 
 fn read_launch_diagnostic(reader: &mut impl Read) -> io::Result<String> {
@@ -8928,7 +8832,6 @@ fn require_workspace_mount_plan(
     }
     let mountinfo = require_base_plan(
         admission,
-        &[],
         plan.kvm,
         token,
         Devices {
@@ -9699,52 +9602,27 @@ mod tests {
     }
 
     #[test]
-    fn acquired_security_keys_release_their_descriptors_on_refusal() -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        for attempts in 0..=2 {
-            let mut peers = Vec::new();
-            let keys = (|| {
-                SecurityKey::available(&crate::allocation::Alloc::new(attempts), |index| {
-                    if !(17..22).contains(&index) {
-                        return Ok(None);
-                    }
-                    let (owned, peer) = std::os::unix::net::UnixStream::pair()?;
-                    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
-                    peers.push(peer);
-                    let node = fs::File::from(std::os::fd::OwnedFd::from(owned));
-                    Ok(Some(SecurityKey {
-                        index,
-                        sysfs: node.try_clone()?,
-                        node,
-                        syspath: PathBuf::new(),
-                    }))
-                })
-            })();
-            if attempts < 2 {
-                assert_eq!(keys.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
-            } else {
-                let keys = keys?;
-                assert_eq!(keys[0].index, 17);
-                assert_ne!(keys[0].node.as_raw_fd(), keys[0].sysfs.as_raw_fd());
-            }
-            assert_eq!(peers.len(), if attempts == 0 { 1 } else { 5 });
-            for mut peer in peers {
-                assert_eq!(std::io::Read::read(&mut peer, &mut [0; 1])?, 0);
-            }
+    fn the_jail_receives_keys_and_shares_nothing() {
+        let row = |path: &str, tags: &str| {
+            format!("30 29 0:5 / {path} ro,nosuid{tags} - tmpfs tmpfs rw\n")
+        };
+        let root = row("/", "");
+        let dev = row("/dev", " master:7");
+        let sys = row("/sys", " master:8 propagate_from:2");
+        let info = |rows: &[&str]| require_received_mounts(&rows.concat());
+        info(&[&root, &dev, &sys]).unwrap();
+        for wrong in [
+            &[&root, &dev][..],
+            &[&root, &dev, &row("/sys", "")],
+            &[&root, &dev, &row("/sys/x", " master:8")],
+            &[&root, &dev, &sys, &row("/dev/pts", " master:9")],
+            &[&row("/", " master:6"), &dev, &sys],
+            &[&root, &dev, &row("/sys", " shared:3 master:8")],
+            &[&row("/", " shared:1"), &dev, &sys],
+        ] {
+            let rows: Vec<&str> = wrong.iter().map(|row| row.as_str()).collect();
+            assert!(info(&rows).is_err(), "{wrong:?}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn security_key_bind_refuses_a_replacement_at_the_same_name() {
-        let dir = td_fs::TempDir::new("security-key-bind").unwrap();
-        let target = dir.path().join("hidraw0");
-        let pinned = fs::File::create_new(&target).unwrap();
-        let name = target.to_str().unwrap();
-        SecurityKey::require_pinned_bind(&pinned, name).unwrap();
-        fs::remove_file(&target).unwrap();
-        fs::File::create_new(&target).unwrap();
-        assert!(SecurityKey::require_pinned_bind(&pinned, name).is_err());
     }
 
     #[test]
@@ -10559,13 +10437,13 @@ mod tests {
             sources(&pre.replace(&format!("{base}/vendor "), &format!("{base}/device "))).is_err()
         );
         let post = format!("12 1 0:3 /dri/renderD128 /dev/dri/renderD128 ro,nosuid,noexec - devtmpfs devtmpfs rw\n{}", info.replace(prefix,""));
-        require_device_mount_counts(&post, true, true, 0)?;
+        require_device_mount_counts(&post, true, true, false)?;
         let native_info = "1 2 3 4 /dev/dri/renderD128";
-        require_device_mount_counts(native_info, true, false, 0)?;
-        assert!(require_device_mount_counts(&post, true, false, 0).is_err());
-        assert!(require_device_mount_counts(native_info, true, true, 0).is_err());
-        require_device_mount_counts("", false, false, 0)?;
-        assert!(require_device_mount_counts(&post, false, false, 0).is_err());
+        require_device_mount_counts(native_info, true, false, false)?;
+        assert!(require_device_mount_counts(&post, true, false, false).is_err());
+        assert!(require_device_mount_counts(native_info, true, true, false).is_err());
+        require_device_mount_counts("", false, false, false)?;
+        assert!(require_device_mount_counts(&post, false, false, false).is_err());
         for parent in [
             "/sys",
             "/sys/devices",
@@ -10576,20 +10454,24 @@ mod tests {
             "/dev/dri/card0",
         ] {
             let extra = format!("{post}13 1 0:5 / {parent} rw - tmpfs tmpfs rw\n");
-            assert!(require_device_mount_counts(&extra, true, true, 0).is_err());
-            assert!(
-                require_device_mount_counts(extra.lines().last().unwrap(), false, false, 0)
-                    .is_err()
-            );
+            assert!(require_device_mount_counts(&extra, true, true, false).is_err());
+            assert!(require_device_mount_counts(
+                extra.lines().last().unwrap(),
+                false,
+                false,
+                false
+            )
+            .is_err());
         }
-        let with_key = format!(
-            "{post}13 1 0:2 /devices/usb/hidraw2 /sys/devices/usb/hidraw2 ro - sysfs sysfs rw\n"
-        );
-        let native_keys=format!("{native_info}\n13 1 0:2 /devices/usb/hidraw2 /sys/devices/usb/hidraw2 ro - sysfs sysfs rw\n");
-        require_device_mount_counts(&native_keys, true, false, 1)?;
-        assert!(require_device_mount_counts(&native_keys, true, true, 1).is_err());
-        require_device_mount_counts(&with_key, true, true, 1)?;
-        assert!(require_device_mount_counts(&with_key, true, true, 0).is_err());
+        // The browsers' /sys is a mount of its own, and holds no key yet.
+        let tree = "13 1 0:5 / /sys ro - tmpfs tmpfs rw\n";
+        let key = "14 13 0:2 /devices/usb/hidraw2 /sys/devices/usb/hidraw2 ro - sysfs sysfs rw\n";
+        require_device_mount_counts(tree, false, false, true)?;
+        assert!(require_device_mount_counts("", false, false, true).is_err());
+        let live = format!("{post}{tree}");
+        require_device_mount_counts(&live, true, true, true)?;
+        assert!(require_device_mount_counts(&live, true, true, false).is_err());
+        assert!(require_device_mount_counts(&format!("{live}{key}"), true, true, true).is_err());
         for bad in [
             info.replace(" ro,", " rw,"),
             info.replace("nodev,", ""),
@@ -10624,17 +10506,9 @@ mod tests {
         create_dir(&format!("{prefix}/sys/class"), 0o755)?;
         assert!(verify(&info).is_err());
         view.sysfs(prefix, true, SysfsStep::Verify(&info))?;
-        let devices = dir.join("sys/devices");
-        fs::create_dir(devices.join("pci0000:00"))?;
-        let keys = [PathBuf::from(
-            "/sys/devices/pci0000:00/usb/0003:a/hidraw/hidraw2",
-        )];
-        view.require_shared_devices(&devices, &keys)?;
-        fs::set_permissions(&devices, fs::Permissions::from_mode(0o700))?;
-        assert!(view.require_shared_devices(&devices, &keys).is_err());
-        fs::set_permissions(&devices, fs::Permissions::from_mode(0o755))?;
-        fs::create_dir(devices.join("0000:c4:00.0"))?;
-        assert!(view.require_shared_devices(&devices, &keys).is_err());
+        fs::create_dir(dir.join("sys/devices/pci0000:00"))?;
+        assert!(view.sysfs(prefix, true, SysfsStep::Verify(&info)).is_err());
+        fs::remove_dir(dir.join("sys/devices/pci0000:00"))?;
         let link = format!("{prefix}/sys/dev/char/226:128");
         fs::remove_file(&link)?;
         symlink("/sys/devices/0000:c4:00.0/drm/renderD128", link)?;
@@ -11262,7 +11136,7 @@ mod tests {
                 ..
             } if *launch == Stage2Launch {
                 render: None,
-                security_keys: Vec::new(),
+                live_keys: false,
                 entry: "/app/bin/app".into(),
                 resolv_conf: true,
                 machine_id: machine_id.into(),
@@ -11591,7 +11465,7 @@ mod tests {
             .cloned()
             .collect();
         let emit_in = |admission: &crate::allocation::Alloc,
-                       keys: &[SecurityKey],
+                       live_keys: bool,
                        render: Option<&RenderView>,
                        entry: &str,
                        firefox_seccomp_probe,
@@ -11612,7 +11486,7 @@ mod tests {
                 },
                 Stage2MountBinding {
                     render,
-                    security_keys: keys,
+                    live_keys,
                     filesystems: &filesystems,
                     resolv_conf: false,
                     machine_id,
@@ -11633,7 +11507,7 @@ mod tests {
             )
         };
         let emit = |probe, filter| {
-            emit_in(&MOUNT_ADMISSION, &[], None, "/app/bin/app", probe, filter)
+            emit_in(&MOUNT_ADMISSION, false, None, "/app/bin/app", probe, filter)
                 .unwrap()
                 .iter()
                 .map(OsStr::to_os_string)
@@ -11643,7 +11517,7 @@ mod tests {
         let native = RenderView::native("dri/renderD128".into()).unwrap();
         let parse_native = |entry, filter| {
             let words =
-                emit_in(&MOUNT_ADMISSION, &[], Some(&native), entry, false, filter).unwrap();
+                emit_in(&MOUNT_ADMISSION, false, Some(&native), entry, false, filter).unwrap();
             parse_mode(words.iter().map(OsStr::to_os_string))
         };
         assert!(
@@ -11658,7 +11532,7 @@ mod tests {
         let view = RenderView::parse("dri/renderD128".into(), "0000:c3:00.0".into()).unwrap();
         let mut driver_words = emit_in(
             &MOUNT_ADMISSION,
-            &[],
+            false,
             Some(&view),
             "/app/bin/firefox",
             false,
@@ -11726,19 +11600,13 @@ mod tests {
             *word = to.into();
             assert!(parse_mode(wrong.into_iter()).is_err());
         }
-        let key = SecurityKey {
-            index: 17,
-            node: fs::File::open("/dev/null").unwrap(),
-            sysfs: fs::File::open("/dev/null").unwrap(),
-            syspath: "/sys/devices/test".into(),
-        };
         let mut accepted = false;
         for limit in 0..128 {
             let result = (|| {
                 let admission = crate::allocation::Alloc::new(limit);
                 let words = emit_in(
                     &admission,
-                    std::slice::from_ref(&key),
+                    true,
                     None,
                     "/app/bin/firefox",
                     false,
@@ -11752,7 +11620,7 @@ mod tests {
                     ..
                 }) => {
                     assert!(limit > 0);
-                    assert_eq!(launch.security_keys, [17]);
+                    assert!(launch.live_keys);
                     accepted = true;
                     break;
                 }
@@ -11788,19 +11656,11 @@ mod tests {
             ),
         ] {
             let admission = crate::allocation::Alloc::new(128);
-            let words = emit_in(
-                &admission,
-                std::slice::from_ref(&key),
-                render,
-                entry,
-                false,
-                filter,
-            )
-            .unwrap();
+            let words = emit_in(&admission, true, render, entry, false, filter).unwrap();
             let result = super::parse_mode(&admission, words.iter().map(OsStr::to_os_string));
             if ok {
                 assert!(
-                    matches!(result,Ok(Mode::Stage2{action:Stage2Action::Launch(launch),..}) if launch.security_keys==[17] && launch.render.as_ref()==render)
+                    matches!(result,Ok(Mode::Stage2{action:Stage2Action::Launch(launch),..}) if launch.live_keys && launch.render.as_ref()==render)
                 );
             } else {
                 assert!(result.is_err());
@@ -11822,7 +11682,7 @@ mod tests {
             ));
         }
         let emitted = emit(true, authority::ApplicationFilter::Standard);
-        let with_keys = |limit: usize, entry: &str, indices: &[&str]| {
+        let with_keys = |entry: &str, words: &[&str]| {
             let mut wire = emitted.clone();
             let app = wire.iter().position(|arg| arg == "/app/bin/app").unwrap();
             wire[app] = entry.into();
@@ -11830,41 +11690,23 @@ mod tests {
                 .iter()
                 .position(|arg| arg == STAGE2_ARGUMENTS_ARG)
                 .unwrap();
-            wire.splice(
-                delimiter..delimiter,
-                indices
-                    .iter()
-                    .flat_map(|index| [OsString::from("--security-key"), (*index).into()]),
-            );
-            {
-                super::parse_mode(&crate::allocation::Alloc::new(limit), wire.into_iter())
-            }
+            wire.splice(delimiter..delimiter, words.iter().map(OsString::from));
+            parse_mode(wire.into_iter())
         };
-        assert!(
-            matches!(with_keys(usize::MAX, "/app/bin/firefox", &["0", "17", "255"]), Ok(Mode::Stage2 {
-            action: Stage2Action::Launch(launch), ..
-        }) if launch.security_keys == [0, 17, 255])
-        );
-        for limit in 0..4 {
-            assert_eq!(
-                with_keys(limit, "/app/bin/firefox", &["0", "17", "255"])
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::OutOfMemory
+        for (words, expected) in [(&[][..], false), (&["--live-keys"], true)] {
+            assert!(
+                matches!(with_keys("/app/bin/firefox", words), Ok(Mode::Stage2 {
+                    action: Stage2Action::Launch(launch), ..
+                }) if launch.live_keys == expected)
             );
         }
-        assert!(with_keys(4, "/app/bin/firefox", &["0", "17", "255"]).is_ok());
-        assert!(with_keys(usize::MAX, "/app/bin/app", &["0"]).is_err());
+        assert!(with_keys("/app/bin/app", &["--live-keys"]).is_err());
         for invalid in [
-            &["01"][..],
-            &["+1"],
-            &["-1"],
-            &["256"],
-            &["../1"],
-            &["3", "3"],
-            &["5", "3"],
+            &["--live-keys", "--live-keys"][..],
+            &["--live-keys", "3"],
+            &["--security-key", "3"],
         ] {
-            assert!(with_keys(usize::MAX, "/app/bin/firefox", invalid).is_err());
+            assert!(with_keys("/app/bin/firefox", invalid).is_err());
         }
         // The sentinel is the value EVERY launch emits until a writer for
         // `/etc/timezone` exists, so it needs a POSITIVE assertion: every
@@ -11934,7 +11776,7 @@ mod tests {
             },
             Stage2MountBinding {
                 render: None,
-                security_keys: &[],
+                live_keys: false,
                 filesystems: &filesystems,
                 resolv_conf: false,
                 machine_id,
@@ -12085,7 +11927,7 @@ mod tests {
             },
             Stage2MountBinding {
                 render: None,
-                security_keys: &[],
+                live_keys: false,
                 filesystems: &filesystems,
                 resolv_conf: false,
                 machine_id,
@@ -12118,7 +11960,7 @@ mod tests {
                 outside_identity,
                 action: Stage2Action::Launch(Box::new(Stage2Launch {
                     render: None,
-                    security_keys: Vec::new(),
+                    live_keys: false,
                     entry: "/app/bin/app".into(),
                     resolv_conf: false,
                     machine_id: machine_id.into(),
@@ -12614,7 +12456,7 @@ mod tests {
         }
 
         let mut reader = InterruptedThenEof { reads: 0 };
-        wait_for_stage1_end(&mut reader);
+        crate::liveness::wait_for_stage1_end(&mut reader);
         assert_eq!(reader.reads, 2);
     }
 

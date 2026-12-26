@@ -6273,7 +6273,7 @@ single scheme fixes the colours of replaced controls only.
 The installed browser supports the forge's single discoverable ES256
 credential flow (td-js-web/DESIGN.md, td-fido/DESIGN.md). Plug in
 one external USB key with a configured PIN and scoped permissions
-before launching the browser. Restart it to change keys. To register,
+before using it. Keys may be changed while the browser runs. To register,
 approve the proposal separately through the forge operator command.
 SSH pairing remains available.
 

@@ -556,7 +556,7 @@ render node in its `/dev` and stays in the software profile.
   canonical render name and PCI slot with the driver profile.
 - **`/sys`.** The application path binds no host `/sys`
   (`applications/jail.md`). The DRM discovery view is built the way the
-  security-key view is: a data table of read-only binds and symlinks,
+  jail's other synthetic trees are: a data table of read-only binds and symlinks,
   each read back. It reproduces the paths libdrm, Mesa's loader and
   Firefox's broker resolve.
   - `/sys/dev/char/226:<minor>` is a symlink to the render minor's own

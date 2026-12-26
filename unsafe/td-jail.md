@@ -22,7 +22,10 @@ for an isolated one. There is no caller-provided flags word. After stage
 2 mounts fresh procfs, a second wrapper accepts no arguments and issues
 only `unshare(CLONE_NEWIPC)` (0x08000000). Both the jail and the builder
 use the fresh-procfs checks in the builder section before executing a
-workload. The ioctl wrapper accepts no caller-provided request,
+workload. A third accepts no arguments either and issues only
+`unshare(CLONE_NEWNS)` (0x00020000): stage 1 of a browser launch enters it
+to hand security keys to the running jail (`applications/jail.md`,
+"Security keys while a browser runs"). The ioctl wrapper accepts no caller-provided request,
 descriptor or interface. Two requests serve loopback:
 `SIOCGIFFLAGS`=0x8913 and `SIOCSIFFLAGS`=0x8914 over a pinned 40-byte
 `ifreq` naming `lo`, preserving the kernel-returned flags while adding
@@ -146,6 +149,19 @@ lookalike. Interruption in the single create/unlink syscall window can leave the
 empty `.td-jail-write-probe-*` name behind in a writable application-state or
 granted host directory. A same-uid process can also rename that name during the
 window, but it already has direct authority over each writable probe target.
+
+The installed browsers' plan differs in two mounts, for the same purpose.
+Their `/dev` and `/sys` are made `MS_SHARED` (0x100000) instead of
+remounted read-only by stage 1; stage 2 makes its tree `MS_SLAVE` (0x80000)
+with `MS_REC`, remounts its own two mounts read-only, and refuses a mount
+that is shared, either of the two without a master, and any other mount
+with one. `td-jail/src/key_feed.rs` alone uses the two flags, builds the
+lasting root of stage 1 and issues its later mounts, whose paths are a
+hidraw number and that device's own sysfs path.
+It keeps `CAP_SYS_ADMIN` effective and permitted and nothing inheritable
+or ambient, reads that back, and starts no program or thread. From the old
+root stage 1 keeps three files of the application's cgroup open for
+reading, for the report below.
 
 `capset(2)` and `capget(2)` use capability ABI v3 and a compiled
 two-word structure. `prctl(2)` has exactly EIGHT operations:

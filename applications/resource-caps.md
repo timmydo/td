@@ -192,6 +192,8 @@ deferring them. The shape:
 - Read `memory.events`, `memory.peak`, and the bandwidth rows from `cpu.stat`
   back for diagnostics: an app killed for memory or throttled for CPU should
   say so rather than looking like an unexplained failure or slowdown.
+  A browser's stage 1 opens the three files before it leaves the host's root
+  (`applications/jail.md`, "Security keys while a browser runs").
 - On the desktop, td-svc's early OOM killer (`td-svc/DESIGN.md` §12) may
   end an instance whole through its leaf's `cgroup.kill` when the machine,
   not the app, runs short. `memory.events` does not record that kill; the

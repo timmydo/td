@@ -212,7 +212,7 @@ on a load-bearing bind is fatal, never degraded:
         cases, so it is the only form used.
         The implemented application path binds none of this. Its
         /sys holds only data-table views, each read back: the
-        security-key view, and under Firefox's effective `devices=dri` the
+        browsers' security keys, and under Firefox's effective `devices=dri` the
         DRM discovery view (`applications/hardware-rendering.md`,
         "The render-node grant"). The latter builds a synthetic
         /sys/devices/<slot>/drm/renderDN tree. Only the seven PCI and
@@ -223,8 +223,8 @@ on a load-bearing bind is fatal, never degraded:
         After checking each required mount exactly once it counts
         mounts under /sys and /dev/dri, including those directories
         themselves, to refuse any additional mount.
-        When there are security keys, their physical paths can also
-        contribute children of /sys/devices.
+        The two browsers' /sys is a tmpfs of its own, which holds no key
+        when stage 2 checks it ("Security keys while a browser runs").
 10  /dev   tmpfs 0755, nosuid/noexec, containing ONLY bind-mounted host
         nodes:
         null zero full random urandom, plus tty (5,0) under `devices=tty`
@@ -310,6 +310,56 @@ survivor.
 process that can chdir out through a descriptor, and it keeps the old
 root alive in the mount table. The `MNT_DETACH` is what actually removes
 the host filesystem from the app's world.
+
+**Security keys while a browser runs.** The installed Firefox and td-web
+see each FIDO key while it is plugged in; no other launch has any part of
+this. Stage 1 makes the jail's `/dev` and `/sys`, two tmpfs mounts, shared
+(`MS_SHARED`) as the last step of the mount plan. After stage 2 is spawned,
+in the application's cgroup and registered with the bus, and before it gets
+its token, stage 1 enters a second mount namespace and pivots into a root
+of its own. That root holds the host's `/dev`, `/sys/devices` and
+`/sys/dev/char`, each read-only, the jail's two mounts, an empty staging
+directory, and nothing else of the host. It detaches the old root, keeps
+`CAP_SYS_ADMIN` in the jail's user namespace alone, and reads the root and
+the capability back. The old root becomes private before it is detached: a
+detach in a shared tree would take the jail's `/dev/pts` with it.
+
+Stage 1 keeps three open files of the host besides: `memory.events`,
+`memory.peak` and `cpu.stat` of the application's own cgroup, opened for
+reading, close-on-exec, before it leaves the old root. It reads them once
+stage 2 has ended, so a browser killed for memory still says so
+(`applications/resource-caps.md`). They give no way to a directory or to
+another cgroup, and do not keep the cgroup from being removed.
+
+Stage 2 makes its whole tree a slave (`MS_SLAVE`), so mounts reach it from
+stage 1 and none go back, and remounts its own two mounts read-only; the
+tmpfs itself stays writable to stage 1. It then checks the plan, which
+holds no key yet, that no mount is shared and that only these two have a
+master, and writes one byte to stage 1. The browser starts afterwards.
+
+From that byte on, every half second, stage 1 first takes out each key
+whose node or sysfs leaf is gone and then looks at the 256 hidraw numbers.
+A device is shown only if root gave it to the browsers and it is a physical
+USB device with the FIDO report profile. In the user namespace root's and
+the group's ids read as unmapped, so stage 1 requires mode 0660 with both
+unmapped and that its own open for reading and writing succeeds. It checks
+the opened node, the leaf and the device number against each other. The
+node and the leaf are bound to the staging directory, made read-only there,
+since a later change would not reach the jail, compared with the open files
+and bound into the jail's tree. The `/sys/class/hidraw` link comes last and
+goes first.
+
+Stage 1 holds each shown node open, so the kernel cannot give its number to
+another device. It lets go only when the node is no longer mounted in the
+jail; if it cannot unmount one, it keeps the node and tries again. The
+unmount succeeds while the browser has the key open.
+
+Stage 1 stays single-threaded: the loop runs while it waits for stage 2's
+diagnostic. The browser cannot reach stage 1, which is outside its PID
+namespace. If stage 1 ends, no key can be taken out any more, so stage 2,
+which watches the proof pipe, ends with it, and the PID namespace with
+stage 2. `td-jail/tests/key_feed.rs` proves all of this over real mount
+namespaces, with files in place of the devices.
 
 **Descriptors and the terminal — two escapes.**
 
@@ -955,10 +1005,10 @@ if eligible. Stage 2 accepts `--web-render-node dri/renderDN` only for
 the web filter with this entry, application cgroup, no terminal, no
 runtime aliases and no loader path. It verifies the exact mount and no
 graphics sysfs or GL tree. Independently, the installed web and Firefox
-launches may carry ordered `--security-key` indices. Stage 1 pins the
-physical USB FIDO interfaces. Stage 2 checks the exact device set and
-read-only sysfs leaves. The web grant requires the native entry and
-web filter and works with software rendering too. Only for rendering add DRM VERSION, GEM_CLOSE, PRIME_HANDLE_TO_FD
+launches carry `--live-keys`, which makes stage 2 receive security keys
+("Security keys while a browser runs"). The word requires one of the two
+entries, its filter and an application cgroup; the web launch works with
+software rendering too. Only for rendering add DRM VERSION, GEM_CLOSE, PRIME_HANDLE_TO_FD
 and AMDGPU GEM_CREATE, GEM_MMAP, CTX, CS, INFO, GEM_VA and WAIT_CS to
 the ioctl allowlist. No PRIME import or KMS request is included. A site
 worker starts with its channel alone and installs the computation-only

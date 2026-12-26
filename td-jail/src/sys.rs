@@ -41,6 +41,8 @@ pub const MS_REMOUNT: usize = 0x20;
 pub const MS_BIND: usize = 0x1000;
 pub const MS_REC: usize = 0x4000;
 pub const MS_PRIVATE: usize = 0x4_0000;
+pub const MS_SLAVE: usize = 0x8_0000;
+pub const MS_SHARED: usize = 0x10_0000;
 pub const MNT_DETACH: usize = 0x2;
 
 pub const CAP_SETPCAP: u32 = 8;
@@ -278,6 +280,11 @@ pub fn unshare_namespaces(isolate_network: bool) -> io::Result<()> {
 
 pub(crate) fn unshare_ipc() -> io::Result<()> {
     check(syscall5(SYS_UNSHARE, CLONE_NEWIPC, 0, 0, 0, 0))
+}
+
+/// Stage 1's second mount namespace, for the browsers' keys only.
+pub(crate) fn unshare_mounts() -> io::Result<()> {
+    check(syscall5(SYS_UNSHARE, CLONE_NEWNS, 0, 0, 0, 0))
 }
 
 fn loopback_request() -> IfreqFlags {
