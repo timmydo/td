@@ -71,19 +71,30 @@ to the luma grid, not interpolated; and the JFIF constants (1.402,
 Adding the half before a saturating cast to `u8` implements this rule
 with core arithmetic.
 
+A canonical Huffman table uses 1024 short entries and one entry for
+each 16-bit prefix covered by a longer code. A prefix beyond that
+interval is invalid. When a baseline magnitude fits in the prefix
+alongside its code, a single lookup gives both the signed value and
+the total bit count. Progressive scans consume only the code and read
+their additional bits separately. Refills may deliver six bytes at
+once after checking for FF. Stuffing and markers follow the byte path.
+
 The inverse transform accumulates independent output positions together
 while preserving the order of every sum. In baseline scans an EOB just
 after DC gives a constant block. It still reaches the coefficient sink.
 Its sample uses both floating-point multiplications by the literal DC
 weight, since collapsing them to a division by eight would move some
-half-steps.
+half-steps. At full scale a block confined to its first coefficient
+row or column repeats one transformed row or column. The DC weight
+still applies in the original pass.
 
 The renderer takes row slices from the padded planes. It rounds the JFIF
 chroma offsets with integer arithmetic in thousandths for red and blue
 and millionths for green. At a green half-step it replays the floating-
 point subtractions in order, since their rounding can depend on luma.
-With horizontal chroma subsampling each pair shares the offsets. A run
-of eight pixels needs only one conversion when the samples of each
+With horizontal chroma subsampling each pair shares the offsets, as do
+eight adjacent samples with the same chroma. A run of eight pixels
+needs only one conversion when the samples of each
 component are constant over that run. The work uses stack storage and
 the same admitted planes and output as the general conversion.
 

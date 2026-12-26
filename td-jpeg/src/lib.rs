@@ -725,10 +725,53 @@ fn parse_scan(
 
 // ---------------------------------------------------------------- entropy
 
-/// A canonical Huffman table as one 16-bit lookup: `length << 8 | symbol`,
-/// zero for a bit pattern no code begins.
+// Short codes occupy a compact prefix table. Longer canonical codes
+// cover a single contiguous interval of 16-bit prefixes after them.
+const SHORT: u32 = 10;
+const PREFIXES: usize = 1 << SHORT;
+
+// Low 13 bits hold the symbol and Huffman length for any scan.
+// If a baseline magnitude also fits, bits 13..18 hold the total
+// length and the upper bits the sign-extended coefficient.
+#[derive(Clone, Copy, Default)]
+struct Entry(u32);
+
+impl Entry {
+    fn new(symbol: u8, len: u32, width: u32, prefix: u32) -> Self {
+        let size = symbol & 15;
+        let total = len + u32::from(size);
+        let raw = len << 8 | u32::from(symbol);
+        if total > width || size > 11 {
+            return Self(raw);
+        }
+        let magnitude = (prefix >> (width - total)) & ((1 << size) - 1);
+        let value = extend(magnitude, size);
+        Self(raw | total << 13 | (value as u32) << 18)
+    }
+
+    fn len(self) -> u32 {
+        self.0 >> 8 & 31
+    }
+
+    fn symbol(self) -> u8 {
+        self.0 as u8
+    }
+
+    fn coefficient(self, bits: &mut Bits<'_>) -> i32 {
+        let n = self.0 >> 13 & 31;
+        if n != 0 {
+            bits.consume(n);
+            return (self.0 as i32) >> 18;
+        }
+        let size = self.symbol() & 15;
+        bits.consume(self.len());
+        extend(bits.get(u32::from(size)), size)
+    }
+}
+
 struct Lut {
-    entries: Vec<u16>,
+    entries: Vec<Entry>,
+    long_start: usize,
 }
 
 impl Lut {
@@ -737,46 +780,66 @@ impl Lut {
         counts: &[u8; 16],
         symbols: &[u8],
     ) -> Result<Self, Error> {
-        let mut entries = filled(admission, 1 << 16, 0u16)?;
+        let mut long_start = 0;
+        let mut end = 0;
+        for (i, &count) in counts.iter().enumerate() {
+            end += usize::from(count) << (15 - i);
+            if end >= 1 << 16 {
+                // T.81 C.2 reserves the all-ones word of every length.
+                return Err(Error::Table);
+            }
+            if i < SHORT as usize {
+                long_start = end;
+            }
+        }
+        let mut entries = filled(admission, PREFIXES + end - long_start, Entry::default())?;
         let mut code: u32 = 0;
-        let mut next = 0usize;
-        for (i, count) in counts.iter().enumerate() {
+        let mut symbols = symbols.iter();
+        for (i, &count) in counts.iter().enumerate() {
             let len = i as u32 + 1;
-            for _ in 0..*count {
-                let symbol = *symbols.get(next).ok_or(Error::Table)?;
-                next += 1;
-                if code >= 1 << len {
-                    return Err(Error::Table);
-                }
-                let start = (code << (16 - len)) as usize;
-                let end = ((code + 1) << (16 - len)) as usize;
-                for entry in entries.get_mut(start..end).ok_or(Error::Table)? {
-                    *entry = (len as u16) << 8 | u16::from(symbol);
+            let width = if len <= SHORT { SHORT } else { 16 };
+            for _ in 0..count {
+                let symbol = *symbols.next().ok_or(Error::Table)?;
+                let prefix = code << (width - len);
+                let start = if len <= SHORT {
+                    prefix as usize
+                } else {
+                    PREFIXES + prefix as usize - long_start
+                };
+                let end = start + (1 << (width - len));
+                for (entry, bits) in entries
+                    .get_mut(start..end)
+                    .ok_or(Error::Table)?
+                    .iter_mut()
+                    .zip(prefix..)
+                {
+                    *entry = Entry::new(symbol, len, width, bits);
                 }
                 code += 1;
             }
-            // T.81 C.2 reserves the all-ones word of every length, which is
-            // what lets padding be told from a symbol; the code after the
-            // last of this length must therefore still fit the length.
-            if *count > 0 && code >= 1 << len {
-                return Err(Error::Table);
-            }
             code <<= 1;
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            long_start,
+        })
+    }
+
+    #[inline]
+    fn lookup(&self, bits: &mut Bits<'_>) -> Result<Entry, Error> {
+        let prefix = usize::from(bits.peek16());
+        let index = if prefix < self.long_start {
+            prefix >> (16 - SHORT)
+        } else {
+            PREFIXES + prefix - self.long_start
+        };
+        self.entries.get(index).copied().ok_or(Error::Huffman)
     }
 
     fn decode(&self, bits: &mut Bits<'_>) -> Result<u8, Error> {
-        let entry = self
-            .entries
-            .get(usize::from(bits.peek16()))
-            .copied()
-            .unwrap_or(0);
-        if entry == 0 {
-            return Err(Error::Huffman);
-        }
-        bits.consume(u32::from(entry >> 8));
-        Ok((entry & 0xFF) as u8)
+        let entry = self.lookup(bits)?;
+        bits.consume(entry.len());
+        Ok(entry.symbol())
     }
 }
 
@@ -837,6 +900,27 @@ impl<'a> Bits<'a> {
     }
 
     fn refill(&mut self) {
+        if !self.stopped && self.count < 16 {
+            if let Some(bytes) = self
+                .data
+                .get(self.pos..)
+                .and_then(|rest| rest.first_chunk::<8>())
+            {
+                let word = u64::from_be_bytes(*bytes);
+                // Subtract one per inverted byte. A high bit raised in a
+                // formerly zero byte signals FF, requiring unstuffing
+                // or a marker check. Append six bytes to leave room
+                // for up to 15 bits from the previous word.
+                let inv = !word;
+                if inv.wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080 == 0 {
+                    self.acc |= word >> 16 << (16 - self.count);
+                    self.count += 48;
+                    self.pos += 6;
+                    self.delivered += 48;
+                    return;
+                }
+            }
+        }
         while self.count <= 56 {
             let b = self.next_byte();
             self.acc |= u64::from(b) << (56 - self.count);
@@ -966,13 +1050,14 @@ fn decode_block(
     block: &mut [i32; 64],
 ) -> Result<bool, Error> {
     block.fill(0);
-    let t = dc.decode(bits)?;
+    let entry = dc.lookup(bits)?;
+    let t = entry.symbol();
     // Baseline categories: DC 0..=11, AC 1..=10, so a coefficient times a
     // 16-bit quantiser fits i32.
     if t > 11 {
         return Err(Error::Huffman);
     }
-    let diff = extend(bits.get(u32::from(t)), t);
+    let diff = entry.coefficient(bits);
     // A quantised DC of 8-bit samples has 11 bits; a predictor past 16 is
     // a corrupt stream, and the bound keeps the product in i32.
     *pred = pred
@@ -982,9 +1067,11 @@ fn decode_block(
     block[0] = pred.saturating_mul(i32::from(quant[0]));
     let mut k = 1usize;
     while k < 64 {
-        let rs = ac.decode(bits)?;
+        let entry = ac.lookup(bits)?;
+        let rs = entry.symbol();
         let (run, size) = (usize::from(rs >> 4), rs & 15);
         if size == 0 {
+            bits.consume(entry.len());
             // Only EOB (0x00) and ZRL (0xF0) have no magnitude; ZRL is
             // sixteen zeros that must fit the block.
             match run {
@@ -1004,7 +1091,7 @@ fn decode_block(
         if k > 63 {
             return Err(Error::Run);
         }
-        let value = extend(bits.get(u32::from(size)), size);
+        let value = entry.coefficient(bits);
         let natural = usize::from(*ZIGZAG.get(k).ok_or(Error::Run)?);
         let q = i32::from(*quant.get(k).ok_or(Error::Run)?);
         if let Some(slot) = block.get_mut(natural) {
@@ -1176,7 +1263,41 @@ fn dc_sample(dc: i32) -> u8 {
     sample_byte(weight * row + 128.0)
 }
 
+// A pure horizontal or vertical edge needs one row or column.
+// Keep the two DC multiplications in their original order.
+fn axis_block(coef: &[i32; 64], out: &mut [u8]) -> bool {
+    let (rows, _) = coef.as_chunks::<8>();
+    let [[weight]] = T1;
+    if let [first, others @ ..] = rows {
+        if others.iter().all(|row| *row == [0; 8]) {
+            let line = T8.map(|tx| {
+                let mut sum = 0.0;
+                for (w, &c) in tx.iter().zip(first) {
+                    sum += w * f64::from(c);
+                }
+                sample_byte(weight * sum + 128.0)
+            });
+            out.as_chunks_mut::<8>().0.fill(line);
+            return true;
+        }
+    }
+    if rows.iter().all(|[_, ac @ ..]| *ac == [0; 7]) {
+        for (row, ty) in out.as_chunks_mut::<8>().0.iter_mut().zip(T8) {
+            let mut sum = 0.0;
+            for (w, [dc, ..]) in ty.iter().zip(rows) {
+                sum += w * (weight * f64::from(*dc));
+            }
+            row.fill(sample_byte(sum + 128.0));
+        }
+        return true;
+    }
+    false
+}
+
 fn idct(coef: &[i32; 64], scale: Scale, out: &mut [u8]) {
+    if scale == Scale::Full && axis_block(coef, out) {
+        return;
+    }
     match scale {
         Scale::Full => transform(coef, &T8, out),
         Scale::Half => transform(coef, &T4, out),
@@ -1393,8 +1514,13 @@ fn colour_strip(dst: &mut [[u8; 3]; 8], src: &[u8; 8], b: &[u8; 4], r: &[u8; 4])
     let &[y, ..] = src;
     let &[blue, ..] = b;
     let &[red, ..] = r;
-    if *src == [y; 8] && *b == [blue; 4] && *r == [red; 4] {
-        dst.fill(chroma(blue, red)(y));
+    if *b == [blue; 4] && *r == [red; 4] {
+        let convert = chroma(blue, red);
+        if *src == [y; 8] {
+            dst.fill(convert(y));
+        } else {
+            *dst = src.map(convert);
+        }
     } else {
         let pairs = dst.as_chunks_mut::<2>().0;
         let samples = src.as_chunks::<2>().0;
@@ -2049,6 +2175,91 @@ fn forward(basis: &[[f32; 8]; 8], samples: &[[f32; 8]; 8], table: &[u16; 64], ou
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    #[test]
+    fn every_prefix_matches_canonical_decoding_and_sign_extension() {
+        for (counts, symbols) in [
+            (&AC_LUMA_BITS, &AC_LUMA_VALUES[..]),
+            (&AC_CHROMA_BITS, &AC_CHROMA_VALUES[..]),
+            (&DC_LUMA_BITS, &DC_VALUES[..]),
+            (&DC_CHROMA_BITS, &DC_VALUES[..]),
+        ] {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let lut = Lut::build(&admission, counts, symbols).unwrap();
+            let mut symbols = symbols.iter();
+            let mut code = 0;
+            for (i, &count) in counts.iter().enumerate() {
+                let len = i as u32 + 1;
+                for _ in 0..count {
+                    let symbol = *symbols.next().unwrap();
+                    let size = symbol & 15;
+                    for prefix in (code << (16 - len))..((code + 1) << (16 - len)) {
+                        let word: u32 = prefix << 16 | 0xa55a;
+                        let mut bits = Bits::new(&[], 0);
+                        bits.acc = u64::from(word) << 32;
+                        bits.count = 32;
+                        let entry = lut.lookup(&mut bits).unwrap();
+                        assert_eq!((entry.len(), entry.symbol()), (len, symbol));
+                        let n = len + u32::from(size);
+                        let magnitude = (word >> (32 - n)) & ((1 << size) - 1);
+                        assert_eq!(entry.coefficient(&mut bits), extend(magnitude, size));
+                        assert_eq!(bits.consumed, u64::from(n));
+                    }
+                    code += 1;
+                }
+                code <<= 1;
+            }
+            for prefix in (code >> 1)..=65535 {
+                let mut bits = Bits::new(&[], 0);
+                bits.acc = u64::from(prefix) << 48;
+                bits.count = 16;
+                assert_eq!(lut.decode(&mut bits), Err(Error::Huffman));
+            }
+        }
+    }
+
+    #[test]
+    fn refill_preserves_stuffing_markers_and_alignment() {
+        for pos in 0..24 {
+            let mut data = vec![0xfe; pos];
+            data.extend_from_slice(&[0xff, 0, 0x42, 0xff, 0xd0, 0x33, 0xff, 0xd9]);
+            data.extend_from_slice(&[0x11; 16]);
+            for offset in 1..8 {
+                let mut bits = Bits::new(&data, 0);
+                for &byte in &data[..pos] {
+                    assert_eq!(
+                        bits.get(offset) << (8 - offset) | bits.get(8 - offset),
+                        u32::from(byte)
+                    );
+                }
+                assert_eq!(bits.peek16(), 0xff42);
+                bits.consume(16);
+                bits.restart(0).unwrap();
+                assert_eq!(bits.get(8), 0x33);
+                bits.finish().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn axis_shortcuts_match_full_transform() {
+        for stride in [1, 8] {
+            let mut block = [0; 64];
+            for (k, c) in [0, -81, 27, 110, -255, 15, 42, -12].iter().enumerate() {
+                block[k * stride] = *c;
+            }
+            for dc in (-1050..=1050).step_by(5).chain([i32::MIN, i32::MAX]) {
+                block[0] = dc;
+                let mut general = [0; 64];
+                let mut axis = [0; 64];
+                transform(&block, &T8, &mut general);
+                assert!(axis_block(&block, &mut axis));
+                assert_eq!(general, axis);
+            }
+            block[63] = 1;
+            assert!(!axis_block(&block, &mut [0; 64]));
+        }
+    }
 
     #[test]
     fn dc_shortcut_matches_both_transform_passes_at_every_scale() {
