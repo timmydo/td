@@ -35,9 +35,9 @@ use td_mta_schema::{
 
 /// The most bytes one stored body has.
 pub(super) const MAX_BYTES: u64 = 32 * MIB as u64;
-/// How long storing an upload or reading a download may take.
+/// How long the store may take to keep an upload or to give a download.
 const STORE_MS: u64 = 60_000;
-const DOWNLOAD_MS: u64 = 30_000;
+const READ_MS: u64 = 30_000;
 /// The most expired uploads one new upload removes, and one call for them.
 const EXPIRED: usize = 64;
 const EXPIRED_CALL: usize = 16;
@@ -279,11 +279,13 @@ impl Api<'_, '_, '_> {
         }
         let device = self.device(request.device, request.credentials)?;
         let started: Tick = sender.last;
-        let until = Deadline::after(started, DOWNLOAD_MS)?.min(request.deadline);
-        sender.deadline = until;
+        // The store has less time than the client, who may be slow.
+        let until = Deadline::after(started, READ_MS)?.min(request.deadline);
         let end = self.clock.deadline_instant(until)?;
         let blob = (target.blob(), self.clock.sample()?.utc_ms);
         let (row, bytes) = self.service.download(self.account, &device, blob, end)?;
+        let until = request.deadline;
+        let end = self.clock.deadline_instant(until)?;
         let mut source = Body { bytes: &bytes, end };
         let mut pin = PinnedBlob::from_verified(&mut source, target.blob(), row)?;
         let work = self.admission.work();
