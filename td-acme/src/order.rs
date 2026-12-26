@@ -277,12 +277,7 @@ fn post(
     loop {
         let body = super::jws(&key, url, &nonce, account, payload)?;
         let response = exchange.exchange("POST", url, &body)?;
-        let stale = std::mem::take(&mut again)
-            && response.status == 400
-            && json(&response).is_ok_and(|problem| {
-                problem.get("type").and_then(Json::as_str)
-                    == Some("urn:ietf:params:acme:error:badNonce")
-            });
+        let stale = std::mem::take(&mut again) && problem(&response, "badNonce");
         if !stale {
             return Ok(response);
         }
@@ -318,6 +313,23 @@ fn give_up(state: &mut State, store: &mut impl Persistence, now: i64) -> Result<
     state.retire_order(now)?;
     store.save(state, None)?;
     Err(Error::Refused)
+}
+/// Whether the authority answered with this problem (RFC 8555, section 6.7).
+fn problem(response: &Response, name: &str) -> bool {
+    response.status >= 400
+        && json(response).is_ok_and(|problem| {
+            problem
+                .get("type")
+                .and_then(Json::as_str)
+                .and_then(|kind| kind.strip_prefix("urn:ietf:params:acme:error:"))
+                == Some(name)
+        })
+}
+/// The authority no longer knows the account, nor then its orders. The next
+/// attempt registers anew.
+fn forgotten(state: &mut State, store: &mut impl Persistence, now: i64) -> Result<(), Error> {
+    state.account.clear();
+    give_up(state, store, now)
 }
 /// The authority no longer knows the resource.
 fn gone(response: &Response) -> bool {
@@ -425,6 +437,9 @@ pub fn advance(
             state.order_started_ms = 0;
             store.save(state, None)?;
         }
+        if problem(&response, "accountDoesNotExist") {
+            return forgotten(state, store, now);
+        }
         rate_limit(&response)?;
         if response.status != 201 {
             return Err(Error::Protocol);
@@ -447,6 +462,9 @@ pub fn advance(
         &[],
         false,
     )?;
+    if problem(&response, "accountDoesNotExist") {
+        return forgotten(state, store, now);
+    }
     if gone(&response) {
         return give_up(state, store, now);
     }
@@ -624,6 +642,75 @@ mod tests {
         assert_eq!(retry(&response, 1_445_412_000_000)?, 1_445_412_480_000);
         response.retry_after = Some("99999999999999999999999999".into());
         assert!(retry(&response, 0).is_err());
+        Ok(())
+    }
+
+    const HERE: &str = "https://ca.example.test";
+
+    /// An authority that no longer knows the account `/account/1`.
+    struct Forgetful(Vec<String>);
+    impl Exchange for Forgetful {
+        fn exchange(&mut self, _: &str, url: &str, _: &[u8]) -> Result<Response, Error> {
+            let path = url.strip_prefix(HERE).ok_or(Error::Invalid)?;
+            let mut response = Response {
+                status: 200,
+                nonce: Some("nonce".into()),
+                location: None,
+                retry_after: None,
+                content_type: None,
+                body: b"{}".to_vec(),
+            };
+            match path {
+                "/directory" => {
+                    let urls = ["newNonce", "newAccount", "newOrder"];
+                    let urls = urls.map(|name| format!("\"{name}\":\"{HERE}/{name}\""));
+                    response.body = format!("{{{}}}", urls.join(",")).into_bytes();
+                    return Ok(response);
+                }
+                "/newNonce" => return Ok(response),
+                "/newAccount" => response.location = Some(format!("{HERE}/account/2")),
+                _ => {
+                    response.status = 400;
+                    let kind = "urn:ietf:params:acme:error:accountDoesNotExist";
+                    response.body = format!("{{\"type\":\"{kind}\"}}").into_bytes();
+                }
+            }
+            self.0.push(path.to_owned());
+            Ok(response)
+        }
+    }
+    impl Persistence for () {
+        fn save(&mut self, _: &State, _: Option<(&[u8], &[u8])>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_account_the_authority_forgot_is_registered_anew() -> Result<(), Error> {
+        let settings = Settings {
+            directory: format!("{HERE}/directory"),
+            contact: "owner@example.test".into(),
+            names: vec!["mx.example.test".into()],
+        };
+        for order in [String::new(), format!("{HERE}/order")] {
+            let asked = if order.is_empty() {
+                "/newOrder"
+            } else {
+                "/order"
+            };
+            let mut state = State::initial()?;
+            state.account = format!("{HERE}/account/1");
+            state.order = order;
+            let mut authority = Forgetful(Vec::new());
+            let mut turn =
+                |state: &mut State| advance(&settings, state, &mut authority, &mut (), 1);
+            assert!(matches!(turn(&mut state), Err(Error::Refused)));
+            assert_eq!([&state.account, &state.order], ["", ""]);
+            assert_eq!(state.order_started_ms, 0);
+            turn(&mut state)?;
+            assert_eq!(state.account, format!("{HERE}/account/2"));
+            assert_eq!(authority.0, [asked, "/newAccount"]);
+        }
         Ok(())
     }
 }
