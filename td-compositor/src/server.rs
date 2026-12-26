@@ -1,6 +1,6 @@
 use crate::buffer::{
-    BufferCeiling, BufferCharge, Contents, DamageRect, DamageRegion, DmabufBuffer, ShmSnapshot,
-    Surface, SHM_BYTES_PER_PIXEL,
+    BufferCharge, Contents, DamageRect, DamageRegion, DmabufBuffer, ShmSnapshot, Unshown,
+    SHM_BYTES_PER_PIXEL,
 };
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::commit::{
@@ -10,12 +10,12 @@ use crate::commit::{
 use crate::configure::{Configure, ConfigureTracker, ToplevelState, ViewStatus};
 use crate::keyboard::{KeyboardEvent, KeyboardSnapshot, XKB_KEYMAP};
 use crate::layout::ViewLayout;
-use crate::limits::{ClientDescriptors, PoolCharge, MAX_CLIENT_DESCRIPTORS};
+use crate::limits::{ClientDescriptors, PoolCharge, MAX_CLIENT_DESCRIPTORS, MAX_PICTURE_BYTES};
 use crate::output::OutputDimensions;
 use crate::pointer::{PointerEvent, PointerSnapshot, RoutedPointerFrame};
 use crate::positioner::{Anchor, Gravity, Positioner, Rect as PositionerRect};
 use crate::runtime::{
-    ApplicationCursorEvidence, ApplicationEvidence, ChoiceAnswer, ChoiceRequest, ClientMail,
+    AppIds, ApplicationCursorEvidence, ApplicationEvidence, ChoiceAnswer, ChoiceRequest,
     DataSourceIdentity, ForeignImportIdentity, KeyboardDelivery, KeyboardSubscriptionStop,
     PopupRegistration, PopupRegistrations, PortalChoiceIdentity, PortalDialogNotice,
     PortalManagerIdentity, Runtime, SelectionSource, SelectionUpdate, SubscriptionStop,
@@ -28,9 +28,8 @@ use crate::scene::{
 };
 use crate::seat_queue::SeatReceiver;
 use crate::session::SocketPolicy;
-use crate::{socket, sys, wire, MAX_UI_DIMENSION, MAX_UI_FRAME_BYTES};
+use crate::{socket, sys, wire, MAX_UI_DIMENSION};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -349,7 +348,7 @@ impl Buffer {
     /// outright. A dmabuf has its own path, `BufferCharge::dmabuf`, rather than
     /// borrowing this one's arithmetic, which is the point of charging by
     /// kind.
-    fn declared_charge(&self) -> Result<BufferCharge, String> {
+    pub(crate) fn declared_charge(&self) -> Result<BufferCharge, String> {
         let bytes = self
             .width
             .checked_mul(self.height)
@@ -610,15 +609,11 @@ struct SurfaceState {
     /// The region the last commit applied, which the scene holds too; kept
     /// here for the region quota.
     opaque_region: Option<SharedInputRegion>,
-    /// The last role-less commit decided attached a buffer: what
-    /// `inactive_contents` will hold once the client's queue applies it,
-    /// for the xdg role's buffer check.
+    /// The last role-less commit decided attached a buffer, applied yet or
+    /// not: for the xdg role's buffer check.
     roleless_buffer: bool,
     frame_callbacks: Vec<u32>,
     role: Option<SurfaceRole>,
-    /// Current pixels before a role exists, or while a permanent subsurface
-    /// role has no live object. Charged to the scene but never tiled.
-    inactive_contents: Option<Arc<Surface>>,
     /// The wl_compositor version the surface was created through.
     version: u32,
     /// `damage` and `damage_buffer` since the last commit, in buffer
@@ -2419,281 +2414,27 @@ fn supervise_seat_worker(
     result
 }
 
-/// Output-sized frames of td's own memory one client's surfaces may hold
-/// beside the `MAX_UI_FRAME_BYTES` allowance for menus and shadows. A GPU
-/// surface holds two, its snapshot and its copy destination, and a copy one,
-/// so a window of a copied toplevel under GPU content holds three: two such
-/// windows, and one more output-sized GPU surface.
-const CLIENT_OUTPUT_FRAMES: usize = 8;
-
-/// The most any output lets one client's surfaces hold in td's own memory.
-const MAX_CLIENT_SURFACE_BYTES: usize = (1 + CLIENT_OUTPUT_FRAMES) * MAX_UI_FRAME_BYTES;
-
-fn client_surface_limit(output: OutputDimensions) -> usize {
-    let frame_bytes = output
-        .width
-        .saturating_mul(output.height)
-        .saturating_mul(SHM_BYTES_PER_PIXEL)
-        .min(MAX_UI_FRAME_BYTES);
-    MAX_UI_FRAME_BYTES.saturating_add(frame_bytes.saturating_mul(CLIENT_OUTPUT_FRAMES))
-}
-
-/// Surfaces `ChargedSurfaces` names one by one, largest first.
-const LOGGED_SURFACES: usize = 12;
-
-/// What a client's surfaces hold when a commit is refused for it: the
-/// refused one, then the largest held, each by role, size, kind and bytes.
-struct ChargedSurfaces<'a> {
-    client: &'a Client,
-    runtime: &'a Runtime,
-    refused: u32,
-    size: Option<(usize, usize)>,
-    charge: BufferCharge,
-}
-
-impl ChargedSurfaces<'_> {
-    fn surface(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-        id: u32,
-        size: Option<(usize, usize)>,
-        charge: BufferCharge,
-    ) -> fmt::Result {
-        write!(f, " {id}=")?;
-        let objects = &self.client.objects;
-        let role = match objects.get(&id) {
-            Some(Object::Surface(state)) => state.role,
-            _ => None,
-        };
-        match role {
-            None => f.write_str("roleless")?,
-            Some(SurfaceRole::Cursor) => f.write_str("cursor")?,
-            Some(SurfaceRole::XdgRetired) => f.write_str("former-xdg")?,
-            Some(SurfaceRole::SubsurfaceRetired) => f.write_str("former-subsurface")?,
-            Some(SurfaceRole::Subsurface(object)) => match objects.get(&object) {
-                Some(Object::Subsurface {
-                    parent: Some(parent),
-                    ..
-                }) => write!(f, "subsurface-of-{parent}")?,
-                _ => f.write_str("subsurface")?,
-            },
-            Some(SurfaceRole::Xdg(xdg)) => match objects.get(&xdg) {
-                Some(Object::XdgSurface {
-                    role_object: Some(RoleObject::Toplevel(_)),
-                    ..
-                }) => f.write_str("window")?,
-                Some(Object::XdgSurface {
-                    role_object: Some(RoleObject::Popup(_)),
-                    ..
-                }) => f.write_str("popup")?,
-                _ => f.write_str("xdg")?,
-            },
-        }
-        match size {
-            Some((width, height)) => write!(f, ",{width}x{height}")?,
-            None => f.write_str(",unshown")?,
-        }
-        let kind = if charge.copies() > 0 { "shm" } else { "gpu" };
-        write!(f, ",{kind},{}", charge.host_bytes())
-    }
-
-    /// The size of what `id` shows, or keeps while it has no role.
-    fn held_size(&self, id: u32) -> Option<(usize, usize)> {
-        let key = SurfaceKey {
-            client: self.client.id,
-            object: id,
-        };
-        self.runtime.shown_size(key).or_else(|| {
-            let Some(Object::Surface(state)) = self.client.objects.get(&id) else {
-                return None;
-            };
-            let kept = state.inactive_contents.as_ref()?;
-            Some((kept.width(), kept.height()))
-        })
-    }
-}
-
-impl fmt::Display for ChargedSurfaces<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let charges = self.client.mapped_charges.iter();
-        let (largest, others, other_bytes) = largest_first::<_, LOGGED_SURFACES>(
-            charges.map(|(&id, &charge)| (charge.host_bytes(), (id, charge))),
-        );
-        let apps = AppIds(self.runtime, self.client.id);
-        write!(
-            f,
-            "Wayland client {} surfaces: apps{apps}; refused",
-            self.client.id
-        )?;
-        self.surface(f, self.refused, self.size, self.charge)?;
-        f.write_str("; held")?;
-        for (_, (id, charge)) in largest.into_iter().flatten() {
-            self.surface(f, id, self.held_size(id), charge)?;
-        }
-        write!(f, "; {others} more, {other_bytes} bytes")
-    }
-}
-
-/// The `N` largest of `entries` in order, then the number and the bytes of
-/// the rest.
-fn largest_first<T: Copy, const N: usize>(
-    entries: impl Iterator<Item = (usize, T)>,
-) -> ([Option<(usize, T)>; N], usize, usize) {
-    let mut largest = [None; N];
-    let (mut others, mut other_bytes) = (0usize, 0usize);
-    for entry in entries {
-        let mut entry = Some(entry);
-        for slot in &mut largest {
-            if slot.is_none_or(|(held, _)| entry.is_some_and(|(bytes, _)| bytes > held)) {
-                std::mem::swap(slot, &mut entry);
-            }
-        }
-        if let Some((bytes, _)) = entry {
-            others = others.saturating_add(1);
-            other_bytes = other_bytes.saturating_add(bytes);
-        }
-    }
-    (largest, others, other_bytes)
-}
-
-/// The first four app ids of a client's windows, quoted.
-struct AppIds<'a>(&'a Runtime, u64);
-
-impl fmt::Display for AppIds<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut named = false;
-        for app_id in self.0.client_app_ids(self.1).take(4) {
-            write!(f, " {app_id:?}")?;
-            named = true;
-        }
-        if !named {
-            f.write_str(" none")?;
-        }
-        Ok(())
-    }
-}
-
-/// Buffers `HeldDmabufs` names one by one, largest first.
-const LOGGED_DMABUFS: usize = 8;
-
-/// What a client's leases hold when a GPU buffer is refused: the refused
-/// buffer and the surface it was for, then the leases' number, their sum
-/// and the largest, each a wl_buffer id and its device bytes.
-struct HeldDmabufs<'a> {
-    runtime: &'a Runtime,
-    client: u64,
-    surface: u32,
-    size: Option<(usize, usize)>,
-    buffer: u32,
-    charge: BufferCharge,
-}
-
-impl fmt::Display for HeldDmabufs<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let apps = AppIds(self.runtime, self.client);
-        write!(
-            f,
-            "Wayland client {} GPU buffers: apps{apps}; refused {}={} on surface {}",
-            self.client,
-            self.buffer,
-            self.charge.device_bytes(),
-            self.surface
-        )?;
-        match self.size {
-            Some((width, height)) => write!(f, ",{width}x{height}")?,
-            None => f.write_str(",unshown")?,
-        }
-        let (mut buffers, mut held) = (0usize, 0usize);
-        for (_, bytes) in self.runtime.held_dmabufs(self.client) {
-            buffers = buffers.saturating_add(1);
-            held = held.saturating_add(bytes);
-        }
-        write!(f, "; holds {buffers} buffers, {held} bytes; largest")?;
-        let leases = self.runtime.held_dmabufs(self.client);
-        let (largest, _, _) =
-            largest_first::<_, LOGGED_DMABUFS>(leases.map(|(buffer, bytes)| (bytes, buffer)));
-        for (bytes, buffer) in largest.into_iter().flatten() {
-            write!(f, " {buffer}={bytes}")?;
-        }
-        Ok(())
-    }
-}
-
-/// Output-sized dmabufs one client may make td hold at once. The lease rule
-/// (applications/hardware-rendering.md, "Accepting GPU buffers") holds a
-/// dmabuf while it is a surface's current buffer, while its commit awaits
-/// its fence or is queued behind that one, and after it is replaced until
-/// the flip that replaced it completes: eight, so two output-sized surfaces
-/// that redraw together fit with one buffer in each of those states.
-const CLIENT_OUTPUT_DMABUFS: usize = 8;
-
-/// The device memory one client may make td hold: its swap chains at the
-/// output's size beside the same allowance the copied limit leaves for
-/// smaller surfaces, which also absorbs a driver's pitch, height and page
-/// padding, since a dmabuf is charged its whole allocation.
-fn client_device_limit(output: OutputDimensions) -> usize {
-    let frame_bytes = output
-        .width
-        .saturating_mul(output.height)
-        .saturating_mul(SHM_BYTES_PER_PIXEL)
-        .min(MAX_UI_FRAME_BYTES);
-    MAX_UI_FRAME_BYTES.saturating_add(frame_bytes.saturating_mul(CLIENT_OUTPUT_DMABUFS))
-}
-
-/// What one client's surfaces may hold, per kind, at this output's size.
-/// The per-client buffer ceiling, written here as the one literal that
-/// names it, so a new kind stops this compiling until its limit is stated.
-fn client_surface_ceiling(output: OutputDimensions) -> BufferCeiling {
-    BufferCeiling {
-        host_bytes: client_surface_limit(output),
-        device_bytes: client_device_limit(output),
-    }
-}
-
-/// This client's buffer total after replacing one surface's charge, refused
-/// if it would exceed `ceiling`.
-///
-/// The ceiling names its limit PER KIND rather than passing a number, so a
-/// kind whose bytes are a card's cannot be admitted or refused by a bound on
-/// this process's address space.
+/// This client's buffer total after replacing one surface's charge: what
+/// the readiness evidence reports and "was mapped" is read off. What td
+/// holds is bounded where it is held (`Ledger::has_room`).
 fn client_surface_total(
     current: BufferCharge,
     prior: BufferCharge,
     proposed: BufferCharge,
-    ceiling: BufferCeiling,
 ) -> Result<BufferCharge, String> {
-    let retained = current
+    current
         .checked_sub(prior)
-        .ok_or_else(|| "client surface charge accounting underflow".to_string())?;
-    let next = retained
+        .ok_or_else(|| "client surface charge accounting underflow".to_string())?
         .checked_add(proposed)
-        .ok_or_else(|| "client surface charge accounting overflow".to_string())?;
-    if !next.fits(ceiling) {
-        let (needed, kind, limit) = next.exceeded(ceiling);
-        return Err(format!(
-            "client surfaces need {needed}{kind} bytes, exceeding {limit}"
-        ));
-    }
-    Ok(next)
+        .ok_or_else(|| "client surface charge accounting overflow".to_string())
 }
 
-fn require_surface_dimensions(
-    width: usize,
-    height: usize,
-    output_width: usize,
-    output_height: usize,
-) -> Result<(), String> {
-    let maximum_width = output_width.saturating_mul(MAX_SURFACE_OUTPUT_MULTIPLIER);
-    let maximum_height = output_height.saturating_mul(MAX_SURFACE_OUTPUT_MULTIPLIER);
-    if width > maximum_width || height > maximum_height {
-        return Err(format!(
-            "committed surface {}x{} exceeds the {}x scale-1 output bound {}x{}",
-            width, height, MAX_SURFACE_OUTPUT_MULTIPLIER, maximum_width, maximum_height
-        ));
-    }
-    Ok(())
+/// Whether td shows a surface of this size: at most twice the output on a
+/// side. A larger one is a plain window and its buffer is not read.
+fn shows_surface_size(width: usize, height: usize, output: OutputDimensions) -> bool {
+    let most = |side: usize| side.saturating_mul(MAX_SURFACE_OUTPUT_MULTIPLIER);
+    width <= most(output.width) && height <= most(output.height)
 }
-
 /// Where one damage rectangle's bytes lie in a pool and in the packed
 /// snapshot: `reads` reads of `bytes` each, stepping by a stride. A
 /// rectangle whose rows are contiguous in both — full width, with the
@@ -2772,6 +2513,7 @@ impl ReadSpan {
 /// that named no damage is read whole.
 pub(crate) fn copy_buffer(
     buffer: &Buffer,
+    object: u32,
     damage: &DamageRegion,
     runtime: &mut Runtime,
     key: SurfaceKey,
@@ -2801,10 +2543,12 @@ pub(crate) fn copy_buffer(
         read?;
         return Ok(Contents::Refilled(region));
     }
-    copy_new(buffer).map(Contents::Copied)
+    runtime
+        .shm_surface(key, object, buffer)
+        .map(Contents::Copied)
 }
 
-pub(crate) fn copy_new(buffer: &Buffer) -> Result<Surface, String> {
+pub(crate) fn copy_new(buffer: &Buffer) -> Result<ShmSnapshot, String> {
     let total = buffer
         .width
         .checked_mul(SHM_BYTES_PER_PIXEL)
@@ -2817,12 +2561,7 @@ pub(crate) fn copy_new(buffer: &Buffer) -> Result<Surface, String> {
     // one-pixel one — which is exactly why the constructor re-checks the
     // packing this read just produced rather than this site being
     // trusted to have got it right.
-    Ok(Surface::shm(ShmSnapshot::new(
-        buffer.width,
-        buffer.height,
-        pixels,
-        buffer.format,
-    )?))
+    ShmSnapshot::new(buffer.width, buffer.height, pixels, buffer.format)
 }
 
 /// `region`'s pixels of the buffer, into the same places in `pixels`,
@@ -2968,24 +2707,6 @@ impl Client {
             mapped_total: BufferCharge::none(),
             resources,
         })
-    }
-
-    /// Log what the client's surfaces hold beside the commit refused for it.
-    fn log_charges(
-        &self,
-        runtime: &Runtime,
-        refused: u32,
-        size: Option<(usize, usize)>,
-        charge: BufferCharge,
-    ) {
-        let surfaces = ChargedSurfaces {
-            client: self,
-            runtime,
-            refused,
-            size,
-            charge,
-        };
-        eprintln!("td-compositor: {surfaces}");
     }
 
     fn clear_surface_charge(&mut self, surface: u32) {
@@ -5416,17 +5137,6 @@ impl Client {
                 "client exceeded the {MAX_CACHED_SUBSURFACE_COMMITS} cached subsurface-commit limit"
             ));
         }
-        if let Some((width, height)) = state
-            .pending_buffer
-            .as_ref()
-            .and_then(PendingBuffer::dimensions)
-        {
-            let runtime = self
-                .runtime
-                .lock()
-                .map_err(|_| "runtime lock poisoned".to_string())?;
-            require_surface_dimensions(width, height, runtime.width(), runtime.height())?;
-        }
         let mut replacement = state.pending_buffer.take();
         // The fences the buffer carries as the child commits it, which its
         // parent's commit waits on when it applies the cache.
@@ -5607,32 +5317,15 @@ impl Client {
         surface: u32,
         runtime: &mut Runtime,
     ) -> Result<(), String> {
-        let (content, input_region) = match self.objects.get_mut(&surface) {
-            Some(Object::Surface(state)) => {
-                (state.inactive_contents.take(), state.input_region.clone())
-            }
+        let input_region = match self.objects.get(&surface) {
+            Some(Object::Surface(state)) => state.input_region.clone(),
             _ => return Err(format!("missing subsurface wl_surface {surface}")),
-        };
-        let Some(content) = content else {
-            return Ok(());
-        };
-        let content = match Arc::try_unwrap(content) {
-            Ok(content) => content,
-            Err(content) => {
-                if let Some(Object::Surface(state)) = self.objects.get_mut(&surface) {
-                    state.inactive_contents = Some(content);
-                }
-                return Err(format!(
-                    "wl_surface {surface} retained a shared inactive surface image"
-                ));
-            }
         };
         runtime.restore_inactive_subsurface(
             SurfaceKey {
                 client: self.id,
                 object: surface,
             },
-            content,
             input_region,
         )
     }
@@ -5792,36 +5485,20 @@ impl Client {
             if let Some(stack) = parent.and_then(|parent| self.subsurface_stacks.get_mut(&parent)) {
                 stack.retain(|entry| *entry != Some(surface));
             }
-            let retained = {
-                let key = SurfaceKey {
+            let retained = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime lock poisoned".to_string())?
+                .retire_subsurface(SurfaceKey {
                     client: self.id,
                     object: surface,
-                };
-                let mut runtime = self
-                    .runtime
-                    .lock()
-                    .map_err(|_| "runtime lock poisoned".to_string())?;
-                // The role that put it in the scene is gone: a commit
-                // decided for that role applies nothing.
-                runtime.retire_surface(key);
-                runtime.take_subsurface(key)?
-            };
-            if retained.is_none() {
+                })?;
+            if !retained {
                 self.clear_surface_charge(surface);
             }
             if let Some(Object::Surface(state)) = self.objects.get_mut(&surface) {
                 state.role = Some(SurfaceRole::SubsurfaceRetired);
-                state.inactive_contents = retained.map(Arc::new);
             } else {
-                if retained.is_some() {
-                    self.runtime
-                        .lock()
-                        .map_err(|_| "runtime lock poisoned".to_string())?
-                        .detach_inactive_surface(SurfaceKey {
-                            client: self.id,
-                            object: surface,
-                        });
-                }
                 self.clear_surface_charge(surface);
                 return Err(format!("missing subsurface wl_surface {surface}"));
             }
@@ -5977,10 +5654,8 @@ impl Client {
         let mut runtime = shared
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?;
-        // Under this hold, so a copy the runtime applied is the one restored
-        // and a role-less commit still queued lands on the subsurface.
-        let mail = runtime.take_client_mail(self.id);
-        self.apply_runtime_mail(mail);
+        // Under one hold, so a role-less commit still queued lands on the
+        // subsurface.
         runtime.give_subsurface_role(SurfaceKey {
             client: self.id,
             object: surface,
@@ -6133,9 +5808,8 @@ impl Client {
         self.finish_surface_transaction(operation.map(|_| ()), settle)
     }
 
-    /// What commits the runtime applied left for this thread, taken before
-    /// each request: menus a take-down cascaded over have their charge
-    /// refunded, and a role-less surface keeps its copy. Asked only while
+    /// Mail of commits the runtime applied, taken before each request: menus
+    /// a take-down cascaded over have their charge refunded. Asked only while
     /// the runtime says some is waiting.
     fn take_runtime_mail(&mut self) -> Result<(), String> {
         if !self.resources.mail_waiting.load(Ordering::Acquire) {
@@ -6150,17 +5824,9 @@ impl Client {
         Ok(())
     }
 
-    /// Mail taken from the runtime, in the order its commits applied.
-    fn apply_runtime_mail(&mut self, mail: Vec<ClientMail>) {
-        for item in mail {
-            match item {
-                ClientMail::Refund(surface) => self.clear_surface_charge(surface),
-                ClientMail::Inactive(surface, contents) => {
-                    if let Some(Object::Surface(state)) = self.objects.get_mut(&surface) {
-                        state.inactive_contents = contents.map(Arc::new);
-                    }
-                }
-            }
+    fn apply_runtime_mail(&mut self, refunded: Vec<u32>) {
+        for surface in refunded {
+            self.clear_surface_charge(surface);
         }
     }
 
@@ -6171,12 +5837,6 @@ impl Client {
             CommitEffect::GiveBack { object, serial } => self.give_back_buffer(object, serial),
             CommitEffect::Dropped(dropped) => self.release_dropped(dropped),
             CommitEffect::Dismiss(surface) => self.dismiss_popup(surface),
-            CommitEffect::Inactive { surface, contents } => {
-                if let Some(Object::Surface(state)) = self.objects.get_mut(&surface) {
-                    state.inactive_contents = contents.map(Arc::new);
-                }
-                Ok(())
-            }
             CommitEffect::Callbacks(callbacks) => {
                 self.committed_callbacks.append(callbacks);
                 Ok(())
@@ -6204,12 +5864,6 @@ impl Client {
                 client: self.id,
                 object: surface,
             });
-            // Inside the transaction, so a lease its copy held is collected
-            // by this settle rather than the next.
-            drop(state.inactive_contents.take());
-            if let Some(Object::Surface(current)) = self.objects.get_mut(&surface) {
-                drop(current.inactive_contents.take());
-            }
             self.release_frame_callbacks(&mut state.frame_callbacks)?;
             if let Some(SurfaceRole::Subsurface(object)) = state.role {
                 self.retire_subsurface_surface_with_runtime(surface, object, &mut runtime)?;
@@ -6489,15 +6143,12 @@ impl Client {
                 }
             }
         }
-        if !cursor && !(is_popup && popup.is_none()) {
-            if let Some((width, height)) =
-                pending_buffer.as_ref().and_then(PendingBuffer::dimensions)
-            {
-                require_surface_dimensions(width, height, runtime.width(), runtime.height())?;
-            }
-        }
-        let ceiling = client_surface_ceiling(runtime.dimensions());
-        let size = pending_buffer.as_ref().and_then(PendingBuffer::dimensions);
+        let oversized = pending_buffer
+            .as_ref()
+            .and_then(PendingBuffer::dimensions)
+            .is_some_and(|(width, height)| {
+                !shows_surface_size(width, height, runtime.dimensions())
+            });
         let action = match pending_buffer {
             None => {
                 if let (Some(placement), true) = (popup, input_region_changed || geometry.is_some())
@@ -6592,6 +6243,8 @@ impl Client {
                     object,
                     buffer,
                     description: description.map(|(_, text)| text),
+                    unshown: None,
+                    kept: false,
                 };
                 if cursor {
                     SurfaceAction::CursorBuffer { attached, offset }
@@ -6619,59 +6272,47 @@ impl Client {
                         attached: Some(attached),
                     }
                 } else {
-                    // The client's charge is taken here, before the copy
-                    // that would spend it: a popup's or subsurface's BYTES
-                    // are the client's like a tile's, since the ceiling is
-                    // about what one connection can make td hold rather than
-                    // about windows.
-                    // A copy costs td's own bytes, taken from the geometry
-                    // the client declared; a dmabuf costs the snapshot CPU
-                    // composition holds of it here, and its device memory
-                    // to the lease that holds it, once however many
-                    // surfaces show it.
-                    let charge = match &mut attached.buffer {
-                        AttachedBuffer::Shm(buffer) => buffer.declared_charge()?,
-                        AttachedBuffer::Dmabuf {
-                            serial,
-                            buffer,
-                            lease,
-                            fence,
-                        } => {
-                            let held = runtime.lease_dmabuf(
-                                self.id,
-                                object,
-                                *serial,
-                                buffer.charge(),
-                                ceiling,
-                            );
-                            *lease = Some(held.inspect_err(|_| {
-                                let buffers = HeldDmabufs {
-                                    runtime,
-                                    client: self.id,
-                                    surface: id,
-                                    size,
-                                    buffer: object,
-                                    charge: buffer.charge(),
-                                };
-                                eprintln!("td-compositor: {buffers}");
-                            })?);
+                    // Never refused: a buffer there is no room for, or one
+                    // too large, leaves a plain window (DESIGN.md, "Picture
+                    // budgets"). The lease is taken here, before the commit
+                    // may wait on a fence; a copy's room when it applies.
+                    if oversized {
+                        attached.unshown = Some(Unshown::Oversized);
+                    } else if let AttachedBuffer::Dmabuf {
+                        serial,
+                        buffer,
+                        lease,
+                        fence,
+                    } = &mut attached.buffer
+                    {
+                        *lease = runtime.lease_dmabuf(
+                            target.key,
+                            object,
+                            *serial,
+                            buffer.charge(),
+                            !inactive_contents,
+                        );
+                        if lease.is_none() {
+                            attached.unshown = Some(Unshown::GpuBuffers);
+                        } else if fence.is_none() {
                             // The fences it carries as it is committed; a
                             // synchronized child's were taken at its own
                             // commit. A role-less surface's waits too: a new
                             // wl_subsurface shows what it applied.
-                            if fence.is_none() {
-                                *fence = self.export_fence(buffer)?;
-                            }
-                            buffer.composition_charge()
+                            *fence = self.export_fence(buffer)?;
                         }
+                    }
+                    let charge = match &attached.buffer {
+                        _ if attached.unshown.is_some() => BufferCharge::none(),
+                        AttachedBuffer::Shm(buffer) => buffer.declared_charge()?,
+                        AttachedBuffer::Dmabuf { buffer, .. } => buffer.composition_charge(),
                     };
                     let prior = self
                         .mapped_charges
                         .get(&id)
                         .copied()
                         .unwrap_or_else(BufferCharge::none);
-                    let next = client_surface_total(self.mapped_total, prior, charge, ceiling)
-                        .inspect_err(|_| self.log_charges(runtime, id, size, charge))?;
+                    let next = client_surface_total(self.mapped_total, prior, charge)?;
                     self.resources.observe_copied(next);
                     self.mapped_charges.insert(id, charge);
                     self.mapped_total = next;
@@ -6727,7 +6368,6 @@ impl Client {
         if let Some(Object::Surface(current)) = self.objects.get_mut(&id) {
             current.input_region = input_region;
             current.opaque_region = state.opaque_region;
-            current.inactive_contents = state.inactive_contents;
             match &action {
                 SurfaceAction::InactiveBuffer { .. } => current.roleless_buffer = true,
                 SurfaceAction::InactiveDetach => current.roleless_buffer = false,
@@ -7358,17 +6998,12 @@ impl Client {
                         }
                     }
                     // A delayed first cursor request may follow its buffer.
-                    let retained = state.inactive_contents.take();
                     self.objects.insert(surface, Object::Surface(state));
-                    if let Some(retained) = retained {
-                        let image = Arc::try_unwrap(retained).map_err(|_| {
-                            format!("wl_surface {surface} retained a shared inactive cursor image")
-                        })?;
-                        let key = SurfaceKey {
-                            client: self.id,
-                            object: surface,
-                        };
-                        runtime.detach_inactive_surface(key);
+                    let key = SurfaceKey {
+                        client: self.id,
+                        object: surface,
+                    };
+                    if let Some(image) = runtime.take_roleless(key) {
                         self.clear_surface_charge(surface);
                         runtime.commit_cursor(key, image, (0, 0))?;
                     }
@@ -7675,8 +7310,7 @@ impl Client {
                     if state.role.is_some() {
                         return Err(format!("wl_surface {surface} already has a role"));
                     }
-                    if state.inactive_contents.is_some()
-                        || state.roleless_buffer
+                    if state.roleless_buffer
                         || state
                             .pending_buffer
                             .as_ref()
@@ -9051,7 +8685,7 @@ fn parse_application_evidence(
         || resources.deferred_events > MAX_DEFERRED_EVENTS
         || resources.deferred_bytes > MAX_DEFERRED_EVENT_BYTES
         || resources.copied_shm_bytes == 0
-        || resources.copied_shm_bytes > MAX_CLIENT_SURFACE_BYTES
+        || resources.copied_shm_bytes > MAX_PICTURE_BYTES
         || resources.copied_buffers == 0
         || resources.copied_buffers > MAX_OBJECTS
     {
@@ -9605,26 +9239,6 @@ pub fn probe_application(
 #[cfg(test)]
 mod tests {
     impl Client {
-        /// Decide and apply one surface's own commit under a lock the test
-        /// already holds, without the subsurface parent half.
-        fn commit_surface_with_runtime(
-            &mut self,
-            id: u32,
-            mut state: SurfaceState,
-            runtime: &mut Runtime,
-        ) -> Result<(), String> {
-            let commit = PendingCommit {
-                buffer: state.pending_buffer.take(),
-                input_region: state.pending_input_region.take(),
-                opaque_region: state.pending_opaque_region.take(),
-                frame_callbacks: std::mem::take(&mut state.frame_callbacks),
-                damage: std::mem::take(&mut state.pending_damage),
-            };
-            let mut steps = Vec::new();
-            self.build_surface_commit(id, state, commit, runtime, &mut steps)?;
-            self.apply_test_steps(steps, runtime)
-        }
-
         /// Decide and apply a synchronized child's cached commit alone.
         fn apply_cached_subsurface_with_runtime(
             &mut self,
@@ -9745,9 +9359,11 @@ mod tests {
 
     use super::*;
     use crate::bar::BAR_HEIGHT;
+    use crate::buffer::Surface;
     use crate::framebuffer::Framebuffer;
     use crate::keyboard::{KeyInput, KeyState, ModifierState, RoutedKeyboardEvent, MOD_LOGO};
     use crate::layout::{Command, Direction, Layout};
+    use crate::ledger::LeaseToken;
     use crate::pointer::{PointerButtonInput, PointerButtonState, PointerScroll, PointerTarget};
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -10057,7 +9673,7 @@ mod tests {
                 ..evidence.resources
             },
             ClientResourceSnapshot {
-                copied_shm_bytes: MAX_CLIENT_SURFACE_BYTES + 1,
+                copied_shm_bytes: MAX_PICTURE_BYTES + 1,
                 ..evidence.resources
             },
             ClientResourceSnapshot {
@@ -15619,6 +15235,15 @@ mod tests {
         client.dispatch(request(6, opcode, body).unwrap(), &mut VecDeque::new())
     }
 
+    /// Whether the surface has contents and no role to show them in.
+    fn keeps(client: &Client, surface: u32) -> bool {
+        let runtime = client.runtime.lock().unwrap();
+        runtime.roleless_for_test().contains_key(&SurfaceKey {
+            client: client.id,
+            object: surface,
+        })
+    }
+
     fn commit_surface_request(client: &mut Client, surface: u32) {
         client
             .dispatch(
@@ -16975,47 +16600,6 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
-    /// The client's device ceiling bounds what its leases hold, and a
-    /// departed client's leases go with it, owing nothing.
-    #[test]
-    fn leases_are_bounded_by_the_device_ceiling_and_end_with_the_client() {
-        let output = OutputDimensions {
-            width: 80,
-            height: crate::scene::least_output_height(8),
-        };
-        let limit = client_device_limit(output);
-        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
-            dmabuf_fixture("dmabuf-ceiling", limit);
-        attach_surface(&mut client, 6, 60).unwrap();
-        commit_surface_request(&mut client, 6);
-        assert_eq!(runtime.lock().unwrap().leased_bytes(88), limit);
-        client
-            .insert(
-                61,
-                Object::Dmabuf(DmabufObject::new(DmabufBuffer::for_test(1, 1, 4))),
-            )
-            .unwrap();
-        get_subsurface(&mut client, 31, 7, 5).unwrap();
-        client
-            .dispatch(
-                request(31, 5, wire::Builder::new()).unwrap(),
-                &mut VecDeque::new(),
-            )
-            .unwrap();
-        attach_surface(&mut client, 7, 61).unwrap();
-        let error = client
-            .dispatch(
-                request(7, 6, wire::Builder::new()).unwrap(),
-                &mut VecDeque::new(),
-            )
-            .unwrap_err();
-        assert!(error.contains("device bytes"), "{error}");
-        runtime.lock().unwrap().unregister_client_resources(88);
-        assert_eq!(runtime.lock().unwrap().leased_bytes(88), 0);
-        fs::remove_file(pool_path).unwrap();
-        fs::remove_file(framebuffer_path).unwrap();
-    }
-
     /// A role-less surface's copy of a dmabuf holds its lease, and
     /// destroying the surface ends it in the destroying transaction: given
     /// back with no later commit or paint.
@@ -17517,15 +17101,9 @@ mod tests {
         assert_eq!(locked.leased_bytes(88), 0);
         assert!(locked.take_read_whole(child));
         drop(locked);
-        // The role-less parent's copy arrives before its next request.
+        // The role-less parent keeps its copy.
         frame(&mut client, 7, 70);
-        assert!(matches!(
-            client.objects.get(&5),
-            Some(Object::Surface(SurfaceState {
-                inactive_contents: Some(_),
-                ..
-            }))
-        ));
+        assert!(keeps(&client, 5));
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }
@@ -17784,14 +17362,10 @@ mod tests {
         );
         assert_eq!(copy_turn(&runtime, &mut copier), Turn::Idle);
         assert_eq!(copier.copies, 1);
-        // The snapshot and the memfd are td's memory: the client's
-        // per-surface charge and the scene's ledger count both, beside the
-        // lease's device bytes.
-        assert_eq!(client.mapped_charges.get(&6).unwrap().host_bytes(), 32);
-        assert_eq!(
-            runtime.lock().unwrap().scene_surface_charge().host_bytes(),
-            8 * 8 * 4 + 32
-        );
+        // The snapshot is a picture, which the client's per-surface charge and
+        // the scene's ledger count; the memfd is counted beside the pictures.
+        assert_eq!(client.mapped_charges.get(&6).unwrap().host_bytes(), 16);
+        assert_eq!(runtime.lock().unwrap().ledger().pictures(88).1, 16);
         drop(runtime);
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
@@ -18111,7 +17685,7 @@ mod tests {
             }
             while copy_turn(&runtime, &mut copier) == Turn::Copied {}
             assert_eq!(runtime.lock().unwrap().copy_destinations(88), 2);
-            assert_eq!(client.mapped_charges.get(&6).unwrap().host_bytes(), 32);
+            assert_eq!(client.mapped_charges.get(&6).unwrap().host_bytes(), 16);
             for surface in [6, 7] {
                 attach_surface(&mut client, surface, 40).unwrap();
                 commit_surface_request(&mut client, surface);
@@ -18362,36 +17936,6 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
-    /// The snapshot counts against the client's own ceiling: a dmabuf whose
-    /// snapshot would carry the client past it is refused as a copy that
-    /// size would be, in td's own bytes.
-    #[test]
-    fn a_dmabufs_snapshot_counts_against_the_client_ceiling() {
-        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
-            dmabuf_fixture("copy-ceiling", 4096);
-        insert_pixel_dmabuf(&mut client, 61, 2, 2, &pixels(1, 4));
-        let output = runtime.lock().unwrap().dimensions();
-        let limit = client_surface_ceiling(output).host_bytes;
-        client.mapped_total = BufferCharge::shm(limit - 8);
-        attach_surface(&mut client, 6, 61).unwrap();
-        let refused = client
-            .dispatch(
-                request(6, 6, wire::Builder::new()).unwrap(),
-                &mut VecDeque::new(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            refused,
-            format!(
-                "client surfaces need {} bytes, exceeding {limit}",
-                limit + 24
-            )
-        );
-        drop(runtime);
-        fs::remove_file(pool_path).unwrap();
-        fs::remove_file(framebuffer_path).unwrap();
-    }
-
     /// The worker thread copies what the runtime queues and ends with its
     /// client.
     #[test]
@@ -18543,7 +18087,7 @@ mod tests {
     }
 
     /// The mark ends with the role: after the wl_subsurface is destroyed, a
-    /// role-less commit is a copy the client keeps again, not the scene's.
+    /// role-less commit is a copy the surface keeps again, not the scene's.
     #[test]
     fn a_destroyed_subsurface_takes_role_less_commits_back() {
         let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
@@ -18562,13 +18106,7 @@ mod tests {
         attach_surface(&mut client, 7, 41).unwrap();
         commit_surface_request(&mut client, 7);
         assert_eq!(runtime.lock().unwrap().surface_size(key), None);
-        assert!(matches!(
-            client.objects.get(&7),
-            Some(Object::Surface(SurfaceState {
-                inactive_contents: Some(_),
-                ..
-            }))
-        ));
+        assert!(keeps(&client, 7));
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }
@@ -19075,24 +18613,99 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
-    /// A program whose window fills the desktop: a copied toplevel under two
-    /// GPU subsurfaces, each held as a snapshot and a copy destination, and a
-    /// menu's worth beside them. At 1920x1200 it holds the 46,091,520 bytes a
-    /// ThinkPad logged when a start was refused at 32 MiB and one output.
-    #[test]
-    fn a_window_filling_the_desktop_fits_its_client_at_every_output() {
-        for (width, height, held) in [
-            (1920, 1200, 46_091_520),
-            (2880, 1800, 102_721_920),
-            (3840, 2160, 163_979_520),
-        ] {
-            let dir = crate::temp_dir::TempDir::new("td-wayland-full-window").unwrap();
+    /// Programs on one output, whose windows fill it.
+    struct Desk {
+        dir: crate::temp_dir::TempDir,
+        runtime: Arc<Mutex<Runtime>>,
+        output: (usize, usize),
+        /// Bytes of one picture the size of a window.
+        tile: usize,
+    }
+
+    /// One of them: window 5, and under it GPU subsurfaces 6 and 7 and a
+    /// menu's worth of shm, 8.
+    struct Program {
+        client: Client,
+        peer: UnixStream,
+        id: u64,
+    }
+
+    impl Desk {
+        fn sized(output: (usize, usize), budget: usize) -> Desk {
+            let (width, height) = output;
+            let dir = crate::temp_dir::TempDir::new("td-wayland-desk").unwrap();
             let framebuffer =
                 Framebuffer::test_file(&dir.path().join("fb"), width, height, width * 4).unwrap();
-            let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+            Desk::on(Runtime::new(framebuffer), dir, output, budget)
+        }
+
+        /// One whose frames are on glass only once `land` says so.
+        fn queueing(pictures: usize) -> Desk {
+            let (width, height) = Desk::SMALL;
+            let dir = crate::temp_dir::TempDir::new("td-wayland-desk").unwrap();
+            let (chain, _log) = crate::drm::testing::chain(width, height);
+            Desk::on(
+                Runtime::new(chain),
+                dir,
+                Desk::SMALL,
+                Desk::budget(pictures),
+            )
+        }
+
+        /// The frame in flight, if there is one, is on glass.
+        fn land(&self) -> bool {
+            let mut runtime = self.runtime.lock().unwrap();
+            let Some(frame) = runtime.flying() else {
+                return false;
+            };
+            let shown = crate::output::OutputEvent::Presented(frame);
+            runtime.output_event(shown).unwrap();
+            true
+        }
+
+        fn on(
+            mut runtime: Runtime,
+            dir: crate::temp_dir::TempDir,
+            output: (usize, usize),
+            budget: usize,
+        ) -> Desk {
+            runtime.set_limits(&crate::limits::Limits {
+                open_files: 1024,
+                picture_bytes: budget,
+            });
+            Desk {
+                dir,
+                runtime: Arc::new(Mutex::new(runtime)),
+                output,
+                tile: Desk::tile_of(output),
+            }
+        }
+
+        const SMALL: (usize, usize) = (320, 200);
+
+        fn budget(pictures: usize) -> usize {
+            (pictures * Desk::tile_of(Desk::SMALL) * 8).div_ceil(7)
+        }
+
+        /// A small output, and to share a budget of `pictures` window-sized
+        /// ones: the rule knows no sizes but their share of it.
+        fn holding(pictures: usize) -> Desk {
+            Desk::sized(Desk::SMALL, Desk::budget(pictures))
+        }
+
+        /// The tile inside the bar, the borders and the title.
+        fn tile_of((width, height): (usize, usize)) -> usize {
+            (width - 4) * (height - 48) * 4
+        }
+
+        /// A program with its window configured, its buffers made and
+        /// nothing committed: 40 fills the window, 41 is the menu's, 42 is
+        /// one row short of the window, 60 to 65 are GPU ones that fill it.
+        fn open(&self, id: u64) -> Program {
             let (server, mut peer) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
+            let mut client =
+                Client::new(id, server, Arc::clone(&self.runtime), test_keymap()).unwrap();
             install_foreign_toplevel(&mut client, 5, 9, 10, 50);
             client.insert(20, Object::Subcompositor).unwrap();
             for (surface, role) in [(6, 30), (7, 31), (8, 32)] {
@@ -19107,31 +18720,35 @@ mod tests {
                     )
                     .unwrap();
             }
-            // The tile inside the bar, the borders and the title.
-            let (tile_width, tile_height) = (width - 4, height - 48);
-            let size = tile_width * tile_height * 4;
-            let file = File::create(dir.path().join("pool")).unwrap();
-            file.set_len(size as u64).unwrap();
+            let (width, height) = (self.output.0 - 4, self.output.1 - 48);
+            let path = self.dir.path().join("pool");
+            File::create(&path)
+                .unwrap()
+                .set_len(self.tile as u64)
+                .unwrap();
             let pool = Pool {
-                file: Arc::new(File::open(dir.path().join("pool")).unwrap()),
-                charge: PoolCharge::for_test(size),
-                size,
+                file: Arc::new(File::open(&path).unwrap()),
+                charge: Arc::new(client.descriptors.admit_pool(self.tile).unwrap()),
+                size: self.tile,
             };
-            for (id, width, height) in [(40, tile_width, tile_height), (41, 520, 936)] {
+            let menu = (width / 4, height / 4);
+            for (id, (width, height)) in
+                [(40, (width, height)), (41, menu), (42, (width, height - 1))]
+            {
                 client
                     .create_buffer(
                         pool.clone(),
                         id,
                         0,
-                        i32::try_from(width).unwrap(),
+                        width as i32,
                         height as i32,
-                        i32::try_from(width * 4).unwrap(),
+                        (width * 4) as i32,
                         SHM_XRGB8888,
                     )
                     .unwrap();
             }
-            for id in [60, 61] {
-                let content = DmabufBuffer::for_test(tile_width, tile_height, size);
+            for id in 60..66 {
+                let content = DmabufBuffer::for_test(width, height, self.tile);
                 client
                     .insert(id, Object::Dmabuf(DmabufObject::new(content)))
                     .unwrap();
@@ -19143,239 +18760,1534 @@ mod tests {
             client
                 .dispatch(request(9, 4, ack).unwrap(), &mut VecDeque::new())
                 .unwrap();
-            for (surface, buffer) in [(5, 40), (8, 41), (6, 60), (7, 61)] {
-                attach_surface(&mut client, surface, buffer).unwrap();
-                client
+            Program { client, peer, id }
+        }
+
+        fn workspace(&self, number: u8) {
+            self.runtime
+                .lock()
+                .unwrap()
+                .command(crate::layout::Command::SwitchWorkspace(number))
+                .unwrap();
+        }
+
+        fn unshown(&self, program: &Program, surface: u32) -> Option<Unshown> {
+            self.runtime
+                .lock()
+                .unwrap()
+                .unshown_for_test(program.key(surface))
+        }
+
+        /// The next copy of the client's, made at once.
+        fn copy(&self, client: u64) {
+            use crate::copier::{CopyPath, CopyTake};
+            let mut runtime = self.runtime.lock().unwrap();
+            let CopyTake::Job(job) = runtime.take_copy_job(client) else {
+                panic!("no copy to make");
+            };
+            runtime.finish_copy(client, job, Ok(CopyPath::Cpu));
+        }
+
+        /// What all pictures hold, checked against the budget.
+        fn held(&self) -> usize {
+            let runtime = self.runtime.lock().unwrap();
+            let held = runtime.ledger().pictures(0).1;
+            assert!(held <= runtime.ledger().budget(), "{held}");
+            held
+        }
+    }
+
+    impl Program {
+        fn key(&self, object: u32) -> SurfaceKey {
+            SurfaceKey {
+                client: self.id,
+                object,
+            }
+        }
+
+        fn show(&mut self, surface: u32, buffer: u32) {
+            attach_surface(&mut self.client, surface, buffer).unwrap();
+            commit_surface_request(&mut self.client, surface);
+        }
+
+        /// The whole window, as a browser draws it with or without the GPU.
+        fn fill(&mut self, gpu: bool) {
+            self.show(5, 40);
+            self.show(8, 41);
+            if gpu {
+                self.show(6, 60);
+                self.show(7, 61);
+            }
+        }
+
+        /// Buffers given back since the last call, those of leases first.
+        fn released(&mut self, desk: &Desk) -> Vec<u32> {
+            let mut runtime = desk.runtime.lock().unwrap();
+            let leased = runtime.take_lease_releases(self.id);
+            drop(runtime);
+            let at_once = drain_messages(&mut self.peer)
+                .into_iter()
+                .filter(|message| message.opcode == WL_BUFFER_RELEASE)
+                .map(|message| message.object)
+                .filter(|object| (40..80).contains(object));
+            leased
+                .into_iter()
+                .map(|(object, _)| object)
+                .chain(at_once)
+                .collect()
+        }
+    }
+
+    /// The window a ThinkPad logged a start refused for, at 32 MiB and one
+    /// output: a copied toplevel under two GPU surfaces, 46,091,520 bytes at
+    /// 1920x1200. On the smallest budget of a 4 GB machine it is shown at
+    /// every output's size, and so is one beside it.
+    #[test]
+    fn full_windows_are_shown_at_every_output_on_a_small_machine() {
+        for output in [(1920, 1200), (2880, 1800), (3840, 2160)] {
+            let desk = Desk::sized(output, 499_200_000);
+            for gpu in [true, false] {
+                let mut program = desk.open(1 + u64::from(gpu));
+                program.fill(gpu);
+                for surface in [5, 6, 7, 8] {
+                    if gpu || matches!(surface, 5 | 8) {
+                        assert_eq!(desk.unshown(&program, surface), None, "{output:?} {gpu}");
+                    }
+                }
+            }
+            desk.held();
+        }
+    }
+
+    /// A window that comes when the budget is taken is plain, its buffer
+    /// not given back; it gets its picture and gives the buffer back when
+    /// another program goes, and no program ends meanwhile.
+    #[test]
+    fn a_window_waits_for_room_and_gets_it_when_a_program_goes() {
+        let desk = Desk::holding(4);
+        let mut first = desk.open(1);
+        first.fill(false);
+        desk.workspace(2);
+        let mut second = desk.open(2);
+        second.fill(false);
+        desk.workspace(3);
+        let mut late = desk.open(3);
+        late.show(5, 40);
+        assert_eq!(desk.unshown(&late, 5), Some(Unshown::Pictures));
+        assert!(late.released(&desk).is_empty(), "given back unread");
+        // Its next frame takes the first one's place, which goes back.
+        late.show(5, 42);
+        assert_eq!(late.released(&desk), [40]);
+        assert_eq!(desk.unshown(&late, 5), Some(Unshown::Pictures));
+
+        let mut runtime = desk.runtime.lock().unwrap();
+        runtime.remove_client(1).unwrap();
+        drop(runtime);
+        assert_eq!(desk.unshown(&late, 5), None);
+        assert_eq!(late.released(&desk), [42]);
+        desk.held();
+    }
+
+    /// What a program holds stays its own: when another has taken the rest,
+    /// it still redraws at the same size and smaller, on both paths, and a
+    /// window that grows past the room and back is shown again.
+    #[test]
+    fn a_redraw_keeps_its_room_and_a_resize_at_the_limit_recovers() {
+        let desk = Desk::holding(8);
+        let mut program = desk.open(1);
+        program.show(5, 42);
+        program.show(6, 60);
+        // Two hoards of role-less surfaces take the rest, each what it may.
+        let mut hoards = [desk.open(2), desk.open(3)];
+        for hoard in &mut hoards {
+            for id in 100..142 {
+                hoard
+                    .client
+                    .insert(id, Object::Surface(SurfaceState::default()))
+                    .unwrap();
+                hoard.show(id, if id < 110 { 40 } else { 41 });
+            }
+        }
+        for (surface, buffer) in [(5, 42), (6, 61), (6, 62), (6, 63), (6, 64)] {
+            program.show(surface, buffer);
+            assert_eq!(desk.unshown(&program, surface), None, "{buffer}");
+        }
+        // One row more does not fit.
+        program.show(5, 40);
+        assert_eq!(desk.unshown(&program, 5), Some(Unshown::Pictures));
+        // What it had is still its own, though others ask for it.
+        for hoard in &mut hoards {
+            hoard.show(141, 41);
+            hoard.show(141, 42);
+        }
+        program.show(5, 42);
+        assert_eq!(desk.unshown(&program, 5), None);
+        program.show(5, 40);
+        program.show(5, 41);
+        assert_eq!(desk.unshown(&program, 5), None);
+        desk.held();
+        // With the pictures its connection keeps.
+        let [gone, _stays] = hoards;
+        drop(gone);
+        let mut runtime = desk.runtime.lock().unwrap();
+        runtime.remove_client(2).unwrap();
+        drop(runtime);
+        program.show(5, 40);
+        assert_eq!(desk.unshown(&program, 5), None);
+    }
+
+    /// The memory copies are written to is beside the pictures: kept while
+    /// the budget has room, else one copy at a time past it, in the order
+    /// the programs asked, so every picture that has its room is redrawn.
+    #[test]
+    fn copies_past_the_budget_are_made_one_at_a_time_in_order() {
+        use crate::copier::{CopyJob, CopyPath, CopyTake};
+        let desk = Desk::holding(4);
+        let mut programs = [desk.open(1), desk.open(2), desk.open(3)];
+        for program in &mut programs {
+            program.show(6, 60);
+            assert_eq!(desk.unshown(program, 6), None);
+        }
+        let take = |client: u64| -> Option<CopyJob> {
+            match desk.runtime.lock().unwrap().take_copy_job(client) {
+                CopyTake::Job(job) => Some(job),
+                CopyTake::Idle => None,
+                CopyTake::Gone => panic!("client {client} is gone"),
+            }
+        };
+        let finish = |job: CopyJob| {
+            let client = job.key.client;
+            desk.runtime
+                .lock()
+                .unwrap()
+                .finish_copy(client, job, Ok(CopyPath::Cpu));
+        };
+        let held = || {
+            let (kept, copying) = desk.runtime.lock().unwrap().destination_bytes_for_test();
+            (kept / desk.tile, copying / desk.tile)
+        };
+        let first = take(1).unwrap();
+        let second = take(2).unwrap();
+        assert_eq!((first.reserved, second.reserved), (false, true));
+        assert!(take(3).is_none(), "two copies past the budget");
+        assert_eq!(held(), (0, 2));
+        finish(first);
+        // The next of the first program is behind the third's.
+        programs[0].show(6, 61);
+        assert!(take(3).is_none() && take(1).is_none());
+        finish(second);
+        assert!(take(1).is_none(), "served before the one that asked first");
+        let third = take(3).unwrap();
+        let again = take(1).unwrap();
+        assert_eq!((third.reserved, again.reserved), (false, true));
+        finish(third);
+        finish(again);
+        // One is kept: as many as the budget holds beside the pictures.
+        assert_eq!(held(), (1, 0));
+        let runtime = desk.runtime.lock().unwrap();
+        for program in &programs {
+            let shown = runtime.surface_bytes(program.key(6));
+            assert_eq!(shown.map(<[u8]>::len), Some(desk.tile));
+        }
+        drop(runtime);
+        desk.held();
+    }
+
+    /// The line for an unshown window names its client's own app ids,
+    /// quoted, and at most four.
+    #[test]
+    fn a_log_line_names_four_of_the_clients_app_ids() {
+        let desk = Desk::holding(1);
+        let mut runtime = desk.runtime.lock().unwrap();
+        for (client, object, app_id) in [
+            (1, 1, "other"),
+            (2, 1, "one"),
+            (2, 2, "two\n\"x\""),
+            (2, 3, "three"),
+            (2, 4, "four"),
+            (2, 5, "five"),
+            (3, 1, "another"),
+        ] {
+            let key = SurfaceKey { client, object };
+            runtime.set_application_id(key, app_id).unwrap();
+        }
+        let named = |client| AppIds(&runtime, client).to_string();
+        assert_eq!(named(2), r#" "one" "two\n\"x\"" "three" "four""#);
+        assert_eq!(named(4), " none");
+    }
+
+    /// Some programs on a small desk that do anything at random, against the
+    /// rules of the picture budgets: every step is checked by counting again
+    /// what is held, from the holders.
+    struct Model {
+        desk: Desk,
+        actors: Vec<Actor>,
+        jobs: Vec<crate::copier::CopyJob>,
+        workers: Workers,
+        seed: u64,
+        opened: u64,
+        /// When each buffer nothing holds goes back: by its program and
+        /// serial.
+        dues: BTreeMap<(u64, u64), u64>,
+        /// The steps done, for the message of a failure.
+        steps: Vec<String>,
+    }
+
+    /// The wakes of each program's copy worker, and whether it is awake.
+    type Workers = Arc<Mutex<BTreeMap<u64, (std::sync::mpsc::Receiver<()>, bool)>>>;
+
+    struct Actor {
+        program: Program,
+        fences: Vec<std::io::PipeWriter>,
+    }
+
+    impl Model {
+        /// Buffers beside those of `Desk::open`: a quarter of a window.
+        const QUARTER: u32 = 70;
+        /// Surfaces with no role, and one that may become the cursor.
+        const BARE: &[u32] = &[100, 102, 103];
+        const POINTER: u32 = 101;
+        const SHOWN: &[u32] = &[5, 6, 7, 8];
+
+        fn new(seed: u64) -> Model {
+            let mut model = Model {
+                desk: if seed % 2 == 0 {
+                    Desk::holding(6 + (seed % 5) as usize)
+                } else {
+                    Desk::queueing(6 + (seed % 5) as usize)
+                },
+                dues: BTreeMap::new(),
+                actors: Vec::new(),
+                jobs: Vec::new(),
+                workers: Arc::default(),
+                seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+                opened: 0,
+                steps: Vec::new(),
+            };
+            let workers = Arc::clone(&model.workers);
+            let start = move |client, wakes| {
+                workers.lock().unwrap().insert(client, (wakes, true));
+                Ok(())
+            };
+            let runtime = Arc::clone(&model.desk.runtime);
+            runtime.lock().unwrap().set_copy_workers(Box::new(start));
+            for _ in 0..2 + seed % 3 {
+                model.join();
+            }
+            model
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            self.seed ^= self.seed << 13;
+            self.seed ^= self.seed >> 7;
+            self.seed ^= self.seed << 17;
+            (self.seed >> 11) as usize % bound
+        }
+
+        fn one_of(&mut self, from: &[u32]) -> u32 {
+            from[self.below(from.len())]
+        }
+
+        fn join(&mut self) {
+            self.opened += 1;
+            let mut program = self.desk.open(self.opened);
+            let (width, height) = ((self.desk.output.0 - 4) / 2, (self.desk.output.1 - 48) / 2);
+            for id in Self::QUARTER..Self::QUARTER + 2 {
+                let content = DmabufBuffer::for_test(width, height, width * height * 4);
+                program
+                    .client
+                    .insert(id, Object::Dmabuf(DmabufObject::new(content)))
+                    .unwrap();
+            }
+            for id in Self::BARE.iter().copied().chain([Self::POINTER]) {
+                program
+                    .client
+                    .insert(id, Object::Surface(SurfaceState::default()))
+                    .unwrap();
+            }
+            program
+                .client
+                .insert(90, Object::Pointer { version: 7 })
+                .unwrap();
+            program.peer.set_nonblocking(true).unwrap();
+            self.desk
+                .runtime
+                .lock()
+                .unwrap()
+                .export_foreign_toplevel(program.key(5), format!("window {}", program.id))
+                .unwrap();
+            self.actors.push(Actor {
+                program,
+                fences: Vec::new(),
+            });
+        }
+
+        fn leave(&mut self, index: usize) {
+            let actor = self.actors.remove(index);
+            let id = actor.program.id;
+            drop(actor);
+            self.desk.runtime.lock().unwrap().remove_client(id).unwrap();
+        }
+
+        /// Point at a window of the program and set its cursor, or none.
+        fn point(&mut self, index: usize, surface: u32) {
+            let program = &mut self.actors[index].program;
+            let mut runtime = self.desk.runtime.lock().unwrap();
+            let Some(rect) = runtime
+                .layout_snapshot()
+                .get(&program.key(5))
+                .filter(|view| view.visible)
+                .map(|view| view.rect)
+            else {
+                return;
+            };
+            let (x, y) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
+            for (x, y) in [(-10_000, -10_000), (x as i32, y as i32)] {
+                runtime
+                    .pointer_frame(1, x, y, &[], PointerScroll::default())
+                    .unwrap();
+            }
+            let Some(focus) = runtime
+                .pointer_snapshot()
+                .focus
+                .filter(|focus| focus.surface.client == program.id)
+            else {
+                return;
+            };
+            drop(runtime);
+            *program.client.pointer_authority.lock().unwrap() = Some(PointerEnterAuthority {
+                serial: 7,
+                surface: focus.surface.object,
+                after_revision: 0,
+            });
+            let mut body = wire::Builder::new();
+            for value in [7, surface, 1, 1] {
+                body.u32(value);
+            }
+            program
+                .client
+                .dispatch(request(90, 0, body).unwrap(), &mut VecDeque::new())
+                .unwrap();
+        }
+
+        fn dialog(&mut self, child: usize, parent: usize, show: bool) {
+            let child = self.actors[child].program.key(5);
+            let manager = PortalManagerIdentity {
+                client: child.client,
+                object: 21,
+                generation: 1,
+            };
+            let handle = format!("window {}", self.actors[parent].program.id);
+            let mut runtime = self.desk.runtime.lock().unwrap();
+            if show {
+                match runtime.set_portal_parent(child, &handle, manager, 1) {
+                    Ok(_) | Err(ToplevelParentError::InvalidParent) => {}
+                    Err(ToplevelParentError::Failed(error)) => panic!("{error}"),
+                }
+            } else {
+                runtime.dismiss_portal_dialog(child, manager).unwrap();
+            }
+        }
+
+        /// The program's copy worker takes one, if it is awake: like the
+        /// real one it does one at a time and sleeps, once there is none,
+        /// until it is woken.
+        fn take_copy(&mut self, index: usize) -> bool {
+            let id = self.actors[index].program.id;
+            let mut workers = self.workers.lock().unwrap();
+            let Some((wakes, awake)) = workers.get_mut(&id) else {
+                return false;
+            };
+            while wakes.try_recv().is_ok() {
+                *awake = true;
+            }
+            if !*awake || self.jobs.iter().any(|job| job.key.client == id) {
+                return false;
+            }
+            let take = self.desk.runtime.lock().unwrap().take_copy_job(id);
+            match take {
+                crate::copier::CopyTake::Job(job) => {
+                    self.jobs.push(job);
+                    true
+                }
+                crate::copier::CopyTake::Idle | crate::copier::CopyTake::Gone => {
+                    *awake = false;
+                    false
+                }
+            }
+        }
+
+        fn end_copy(
+            &mut self,
+            index: usize,
+            how: Result<crate::copier::CopyPath, crate::copier::CopyFailure>,
+        ) {
+            let job = self.jobs.swap_remove(index);
+            self.desk
+                .runtime
+                .lock()
+                .unwrap()
+                .finish_copy(job.key.client, job, how);
+        }
+
+        /// What the threads of a session do by themselves.
+        fn threads(&mut self) {
+            for actor in &mut self.actors {
+                let mut runtime = self.desk.runtime.lock().unwrap();
+                runtime.take_lease_releases(actor.program.id);
+                drop(runtime);
+                let mut read = [0; 4096];
+                while actor
+                    .program
+                    .peer
+                    .read(&mut read)
+                    .is_ok_and(|read| read > 0)
+                {}
+            }
+        }
+
+        fn step(&mut self) {
+            use crate::copier::{CopyFailure, CopyPath};
+            if self.actors.is_empty() {
+                self.steps.push("join".to_string());
+                return self.join();
+            }
+            let index = self.below(self.actors.len());
+            let other = self.below(self.actors.len());
+            let id = self.actors[index].program.id;
+            let what = self.below(47);
+            let said = match what {
+                // Whatever the buffer is doing, on this surface or another.
+                0..=15 => {
+                    let surface = self.one_of(&[5, 5, 6, 6, 7, 8, 100, 101, 102, 103]);
+                    let buffer = if surface == Self::POINTER {
+                        41
+                    } else {
+                        self.one_of(&[40, 41, 42, 60, 61, 62, 63, 64, 65, 60, 61, 70, 71])
+                    };
+                    let fence = buffer >= 60 && self.below(6) == 0;
+                    let outside = self.below(4) == 0;
+                    let actor = &mut self.actors[index];
+                    if fence {
+                        actor.fences.push(test_fence(&mut actor.program.client));
+                    }
+                    let client = &mut actor.program.client;
+                    attach_surface(client, surface, buffer).unwrap();
+                    if outside {
+                        let mut body = wire::Builder::new();
+                        for value in [100_000, 0, 1, 1] {
+                            body.i32(value);
+                        }
+                        client
+                            .dispatch(request(surface, 2, body).unwrap(), &mut VecDeque::new())
+                            .unwrap();
+                    }
+                    commit_surface_request(client, surface);
+                    // One that was cached or refused did not take it.
+                    actor.program.client.test_fences.clear();
+                    format!("{id} shows {buffer} on {surface}, fence {fence}, outside {outside}")
+                }
+                16 => {
+                    let surface = self.one_of(&[6, 7, 8, 100, 102]);
+                    self.actors[index].program.show(surface, 0);
+                    format!("{id} detaches {surface}")
+                }
+                17 | 18 => {
+                    commit_surface_request(&mut self.actors[index].program.client, 5);
+                    format!("{id} commits its window")
+                }
+                19 | 20 => {
+                    let role = self.one_of(&[30, 31, 32]);
+                    let opcode = 4 + (what - 19) as u16;
+                    self.actors[index]
+                        .program
+                        .client
+                        .dispatch(
+                            request(role, opcode, wire::Builder::new()).unwrap(),
+                            &mut VecDeque::new(),
+                        )
+                        .unwrap();
+                    format!("{id} sets role {role} to {opcode}")
+                }
+                21..=23 => {
+                    let number = 1 + self.below(3) as u8;
+                    self.desk.workspace(number);
+                    format!("workspace {number}")
+                }
+                24..=27 => format!("{id} takes a copy: {}", self.take_copy(index)),
+                28..=31 if !self.jobs.is_empty() => {
+                    let job = self.below(self.jobs.len());
+                    let how = match self.below(12) {
+                        0 => Err(CopyFailure::Ended),
+                        1 => Err(CopyFailure::Spawn(std::io::ErrorKind::OutOfMemory)),
+                        2 => Err(CopyFailure::Unretired),
+                        _ => Ok(CopyPath::Cpu),
+                    };
+                    let said = format!("copy of {:?} ends {how:?}", self.jobs[job].key);
+                    self.end_copy(job, how);
+                    said
+                }
+                32 | 33 => {
+                    let surface = self.one_of(&[0, 101, 101]);
+                    self.point(index, surface);
+                    format!("{id} points with {surface}")
+                }
+                34 | 35 => {
+                    let show = self.below(3) > 0;
+                    self.dialog(index, other, show);
+                    let of = self.actors[other].program.id;
+                    format!("{id} is a dialog of {of}: {show}")
+                }
+                36 | 37 if !self.actors[index].fences.is_empty() => {
+                    let fence = self.below(self.actors[index].fences.len());
+                    let mut signalled = self.actors[index].fences.swap_remove(fence);
+                    let _ = signalled.write_all(b"x");
+                    let mut runtime = self.desk.runtime.lock().unwrap();
+                    runtime.poll_fences(Instant::now());
+                    format!("{id}: fence {fence} signals")
+                }
+                38 => {
+                    let surface = self.one_of(Self::BARE);
+                    let client = &mut self.actors[index].program.client;
+                    client
+                        .dispatch(
+                            request(surface, 0, wire::Builder::new()).unwrap(),
+                            &mut VecDeque::new(),
+                        )
+                        .unwrap();
+                    client
+                        .insert(surface, Object::Surface(SurfaceState::default()))
+                        .unwrap();
+                    format!("{id} destroys {surface}")
+                }
+                40 | 41 => {
+                    let actor = &mut self.actors[index];
+                    actor.fences.push(test_fence(&mut actor.program.client));
+                    actor.program.show(Self::BARE[0], 60);
+                    actor.program.client.test_fences.clear();
+                    for surface in Self::BARE {
+                        actor.program.show(*surface, 40);
+                    }
+                    format!("{id} redraws what has no role behind a fence")
+                }
+                42..=46 if self.desk.land() => "a frame lands".to_string(),
+                39 if self.below(3) == 0 => {
+                    self.leave(index);
+                    if self.actors.len() < 4 {
+                        self.join();
+                    }
+                    format!("{id} leaves")
+                }
+                _ => return,
+            };
+            self.steps.push(said);
+            self.threads();
+            self.releases(matches!(what, 40 | 41));
+            // Its connection ends, as its configure worker would.
+            for index in (0..self.actors.len()).rev() {
+                let id = self.actors[index].program.id;
+                let ends = self.desk.runtime.lock().unwrap().take_disconnect(id);
+                if ends {
+                    self.steps.push(format!("{id} is disconnected"));
+                    self.leave(index);
+                }
+            }
+        }
+
+        /// A buffer nothing holds goes back when it was to, whatever is asked
+        /// meanwhile; one that `held` it again in between, later.
+        fn releases(&mut self, held: bool) {
+            let runtime = self.desk.runtime.lock().unwrap();
+            let mut dues = BTreeMap::new();
+            for actor in &self.actors {
+                let id = actor.program.id;
+                for (serial, due) in runtime.ledger().dues(id) {
+                    let before = self.dues.get(&(id, serial));
+                    assert!(
+                        held || before.is_none_or(|before| due <= *before),
+                        "a release of {id} was put off"
+                    );
+                    dues.insert((id, serial), due);
+                }
+            }
+            drop(runtime);
+            self.dues = dues;
+        }
+
+        /// The rules that hold after any step.
+        fn check(&self) {
+            let runtime = self.desk.runtime.lock().unwrap();
+            let ledger = runtime.ledger();
+            let (budget, tile) = (ledger.budget(), self.desk.tile);
+            let scene = runtime.scene_for_test();
+
+            // What is counted is what is held, and all of it is.
+            let mut all = 0;
+            for actor in &self.actors {
+                let id = actor.program.id;
+                let mut own = 0;
+                let mut tokens = BTreeSet::new();
+                let shown = scene
+                    .surfaces_for_test()
+                    .filter(|(key, _)| key.client == id)
+                    .map(|(_, surface)| surface);
+                let bare = runtime.roleless_for_test().iter();
+                let bare = bare.filter(|(key, _)| key.client == id);
+                let bare = bare.map(|(key, surface)| {
+                    assert!(scene.surface(*key).is_none(), "{key:?} has two pictures");
+                    let until_copied = |lease: &LeaseToken| lease.until_copied();
+                    assert!(
+                        !surface.lease().is_some_and(until_copied),
+                        "{key:?} has a buffer nobody copies held until copied"
+                    );
+                    surface
+                });
+                for surface in bare.chain(shown) {
+                    own += surface.room();
+                    tokens.extend(surface.token());
+                    assert!(
+                        surface.room() > 0 || !surface.has_snapshot(),
+                        "{id} has a picture charged with nothing"
+                    );
+                }
+                assert_eq!(ledger.pictures(id).0, own, "pictures of {id}");
+                all += own;
+                let jobs = self.jobs.iter().filter(|job| job.key.client == id);
+                tokens.extend(jobs.filter_map(|job| job.lease.as_ref().map(Arc::as_ptr)));
+                let leased: BTreeSet<_> = ledger.leased(id).collect();
+                assert!(tokens.is_subset(&leased), "a buffer of {id} not leased");
+                if runtime.held_commits(id) == 0 {
+                    assert_eq!(tokens, leased, "a lease of {id} nobody holds");
+                }
+                let glass = !runtime.paint_pending() && runtime.flying().is_none();
+                if runtime.held_commits(id) == 0 && glass {
+                    let (held, leases) = (tokens.len(), ledger.leases(id));
+                    assert_eq!(leases, held, "a lease of {id} that ended unnoticed");
+                }
+
+                // Its share, and what its redraws may have beside.
+                let buffers = ledger.buffers(id).0;
+                assert!(own <= budget - budget / 4 && buffers <= budget - budget / 4);
+                let redraws = ledger.leased_bytes(id) - buffers;
+                assert!(redraws <= tile.max(budget / 4), "{id} redraws {redraws}");
+            }
+            assert_eq!(ledger.pictures(0).1, all, "all pictures");
+            let copying: usize = self.jobs.iter().map(|job| job.writing.bytes()).sum();
+            assert_eq!(ledger.copying(), copying);
+            assert!(ledger.buffers(0).1 <= budget);
+            let reserved = self.jobs.iter().filter(|job| job.reserved).count();
+            assert!(reserved <= 1, "{reserved} copies in reserve");
+            let kept = runtime.destination_bytes_for_test().0;
+            assert!(
+                runtime.destinations_alive() <= copying + kept,
+                "one uncounted"
+            );
+            assert!(all + copying + kept <= budget + reserved * tile);
+            assert!(!runtime.keeps_past_budget(), "copies kept past the budget");
+
+            // The next paint, already owed, would serve those that wait.
+            if runtime.paint_pending() {
+                return;
+            }
+            let layout = runtime.layout_snapshot();
+            // Apart from the scene's own answer: the window's place, which
+            // every one of its surfaces covers from its corner.
+            let seen = |key: SurfaceKey| {
+                layout
+                    .get(&SurfaceKey { object: 5, ..key })
+                    .is_some_and(|view| view.visible)
+            };
+            for (key, surface) in scene.surfaces_for_test() {
+                if surface.unshown() != Some(Unshown::Pictures)
+                    || !Self::SHOWN.contains(&key.object)
+                    || !seen(key)
+                {
+                    continue;
+                }
+                assert!(
+                    !ledger.has_room(key, surface.picture_bytes()),
+                    "{key:?} is plain on the screen with room for it"
+                );
+            }
+        }
+
+        /// Everything under way ends well: then no window that has its room
+        /// is without its picture, and no paint is held back.
+        fn rest(&mut self) {
+            self.steps.push("rest".to_string());
+            self.dues.clear();
+            for actor in &mut self.actors {
+                for mut fence in actor.fences.drain(..) {
+                    // Nobody reads one whose buffer was refused.
+                    let _ = fence.write_all(b"x");
+                }
+            }
+            self.desk
+                .runtime
+                .lock()
+                .unwrap()
+                .poll_fences(Instant::now());
+            self.threads();
+            loop {
+                while let Some(last) = self.jobs.len().checked_sub(1) {
+                    self.end_copy(last, Ok(crate::copier::CopyPath::Cpu));
+                }
+                let mut any = false;
+                for index in 0..self.actors.len() {
+                    any |= self.take_copy(index);
+                }
+                if !any {
+                    let mut runtime = self.desk.runtime.lock().unwrap();
+                    let owed = runtime.paint_pending() || runtime.flying().is_some();
+                    runtime.output_watchdog(Instant::now()).unwrap();
+                    drop(runtime);
+                    self.desk.land();
+                    if !owed && !(0..self.actors.len()).any(|index| self.take_copy(index)) {
+                        break;
+                    }
+                }
+                self.check();
+            }
+            self.threads();
+            self.check();
+            let runtime = self.desk.runtime.lock().unwrap();
+            assert!(!runtime.paint_pending());
+            let layout = runtime.layout_snapshot();
+            for surface in runtime
+                .scene_for_test()
+                .surfaces_for_test()
+                .map(|(_, one)| one)
+            {
+                let until_copied = surface.lease().is_some_and(LeaseToken::until_copied);
+                assert!(
+                    !until_copied || surface.waits_since().is_some(),
+                    "a buffer held until copied, and never copied"
+                );
+            }
+            for actor in &self.actors {
+                let key = actor.program.key(5);
+                if !layout.get(&key).is_some_and(|view| view.visible) {
+                    continue;
+                }
+                for (of, surface) in runtime.scene_for_test().surfaces_for_test() {
+                    let one = of.client == key.client && Self::SHOWN.contains(&of.object);
+                    assert!(
+                        !one || !surface.is_dmabuf()
+                            || surface.waits_since().is_some()
+                            || surface.room() == 0
+                            || surface.has_snapshot(),
+                        "{of:?} still waits for its copy"
+                    );
+                }
+            }
+        }
+
+        fn run(&mut self, steps: usize) {
+            for _ in 0..steps {
+                self.step();
+                self.check();
+                if self.below(60) == 0 {
+                    self.rest();
+                }
+            }
+            self.rest();
+            while !self.actors.is_empty() {
+                // With a copy of its under way.
+                self.take_copy(0);
+                self.leave(0);
+                self.threads();
+                self.check();
+            }
+            while !self.jobs.is_empty() {
+                self.end_copy(0, Ok(crate::copier::CopyPath::Cpu));
+            }
+            let runtime = self.desk.runtime.lock().unwrap();
+            let ledger = runtime.ledger();
+            assert_eq!(
+                (ledger.pictures(0).1, ledger.buffers(0).1, ledger.in_use()),
+                (0, 0, 0)
+            );
+            assert_eq!(runtime.destination_bytes_for_test(), (0, 0));
+        }
+    }
+
+    /// Two to four programs at random, one seed after the other; a failure
+    /// names its seed and the steps before it.
+    #[test]
+    fn the_budgets_hold_whatever_programs_do() {
+        // More of them for a long run: TD_MODEL_SEEDS=first,runs.
+        let (first, runs) = std::env::var("TD_MODEL_SEEDS").map_or((0, 60), |seeds| {
+            let (first, runs) = seeds.split_once(',').unwrap();
+            (first.parse().unwrap(), runs.parse().unwrap())
+        });
+        for seed in first..first + runs {
+            let mut model = Model::new(seed);
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.run(300)));
+            if let Err(cause) = ran {
+                for step in model.steps.iter().rev().take(25).rev() {
+                    eprintln!("  {step}");
+                }
+                eprintln!("seed {seed}, after {} steps", model.steps.len());
+                std::panic::resume_unwind(cause);
+            }
+        }
+    }
+
+    /// Programs that leave no room for another GPU buffer on a desk of eight.
+    fn gpu_hogs(desk: &Desk) -> [Program; 3] {
+        let mut hogs = [desk.open(1), desk.open(2), desk.open(3)];
+        for (hog, tiles) in hogs.iter_mut().zip([4, 2, 1]) {
+            let content = DmabufBuffer::for_test(8, 8, tiles * desk.tile);
+            hog.client
+                .insert(70, Object::Dmabuf(DmabufObject::new(content)))
+                .unwrap();
+            hog.show(6, 70);
+            assert_eq!(desk.unshown(hog, 6), None);
+        }
+        hogs
+    }
+
+    /// A window whose GPU buffer has no room is held until it is copied, and
+    /// goes back then: a still window is shown, and so is its next frame,
+    /// also one that differs only outside the buffer.
+    #[test]
+    fn a_still_window_is_shown_without_room_for_its_gpu_buffer() {
+        let desk = Desk::holding(8);
+        let _hogs = gpu_hogs(&desk);
+        let mut program = desk.open(4);
+        for (buffer, outside) in [(60, false), (61, false), (62, true)] {
+            attach_surface(&mut program.client, 6, buffer).unwrap();
+            if outside {
+                damage_surface(&mut program.client, 2, [100_000, 0, 1, 1]).unwrap();
+            }
+            commit_surface_request(&mut program.client, 6);
+            assert_eq!(desk.unshown(&program, 6), None);
+            assert!(program.released(&desk).is_empty(), "back before its copy");
+            assert_eq!(desk.runtime.lock().unwrap().ledger().buffers(4).0, 0);
+            desk.copy(4);
+            let runtime = desk.runtime.lock().unwrap();
+            let shown = runtime.surface_bytes(program.key(6));
+            assert_eq!(shown.map(<[u8]>::len), Some(desk.tile));
+            assert_eq!(runtime.leased_bytes(4), 0);
+            drop(runtime);
+            assert_eq!(program.released(&desk), [buffer]);
+        }
+    }
+
+    /// A surface with no role is copied by nobody, so no buffer is held for
+    /// it until then, though a window of the program has it held.
+    #[test]
+    fn nothing_is_held_until_copied_for_a_surface_with_no_role() {
+        let desk = Desk::holding(8);
+        let _hogs = gpu_hogs(&desk);
+        let mut program = desk.open(4);
+        program
+            .client
+            .insert(100, Object::Surface(SurfaceState::default()))
+            .unwrap();
+        program.show(100, 60);
+        assert_eq!(program.released(&desk), [60]);
+        program.show(6, 61);
+        program.show(100, 61);
+        assert!(program.released(&desk).is_empty(), "back before its copy");
+        desk.copy(4);
+        assert_eq!(program.released(&desk), [61]);
+    }
+
+    /// Nor once it has none: it keeps the picture it has, if any.
+    #[test]
+    fn a_buffer_held_until_copied_goes_back_with_the_surfaces_role() {
+        for copied in [false, true] {
+            let desk = Desk::holding(8);
+            let _hogs = gpu_hogs(&desk);
+            let mut program = desk.open(4);
+            if copied {
+                program.show(6, 60);
+                desk.copy(4);
+                assert_eq!(program.released(&desk), [60]);
+            }
+            program.show(6, 61);
+            assert!(program.released(&desk).is_empty(), "back before its copy");
+            program
+                .client
+                .dispatch(
+                    request(30, 0, wire::Builder::new()).unwrap(),
+                    &mut VecDeque::new(),
+                )
+                .unwrap();
+            assert_eq!(program.released(&desk), [61]);
+            get_subsurface(&mut program.client, 33, 6, 5).unwrap();
+            let runtime = desk.runtime.lock().unwrap();
+            let shown = runtime.surface_bytes(program.key(6));
+            assert_eq!(shown.map(<[u8]>::len), copied.then_some(desk.tile));
+        }
+    }
+
+    /// Nor is it held on when td itself could not make the copy: that is
+    /// asked again, though the window has pixels and draws no more.
+    #[test]
+    fn a_buffer_held_until_copied_outlives_no_failure_of_tds() {
+        use crate::copier::{CopyFailure, CopyTake};
+        let desk = Desk::holding(8);
+        let _hogs = gpu_hogs(&desk);
+        let mut program = desk.open(4);
+        program.show(6, 60);
+        desk.copy(4);
+        program.show(6, 61);
+        assert_eq!(program.released(&desk), [60]);
+        let mut runtime = desk.runtime.lock().unwrap();
+        let CopyTake::Job(job) = runtime.take_copy_job(4) else {
+            panic!("no copy to make");
+        };
+        let failure = CopyFailure::Spawn(std::io::ErrorKind::OutOfMemory);
+        runtime.finish_copy(4, job, Err(failure));
+        runtime.output_watchdog(Instant::now()).unwrap();
+        drop(runtime);
+        desk.copy(4);
+        assert_eq!(program.released(&desk), [61]);
+    }
+
+    /// One with no role keeps its room as a window does: over growth without
+    /// room, and beside a buffer td takes nothing of.
+    #[test]
+    fn a_surface_with_no_role_keeps_its_room() {
+        let desk = Desk::holding(8);
+        let _hogs = gpu_hogs(&desk);
+        let mut program = desk.open(4);
+        for id in 100..106 {
+            program
+                .client
+                .insert(id, Object::Surface(SurfaceState::default()))
+                .unwrap();
+            program.show(id, if id < 102 { 41 } else { 40 });
+        }
+        let held = desk.held();
+        for refused in [40, 60, 40] {
+            program.show(100, refused);
+            assert_eq!(desk.held(), held);
+            let runtime = desk.runtime.lock().unwrap();
+            let kept = &runtime.roleless_for_test()[&program.key(100)];
+            assert!(kept.unshown().is_some() && kept.room() > 0);
+        }
+        program.show(100, 41);
+        assert_eq!(desk.held(), held);
+        let runtime = desk.runtime.lock().unwrap();
+        let shown = &runtime.roleless_for_test()[&program.key(100)];
+        assert_eq!(shown.unshown(), None);
+    }
+
+    /// Commits behind a fence apply while their program says nothing: each
+    /// surface with no role still has one picture, and what the older ones
+    /// held goes back without a request of the program's.
+    #[test]
+    fn a_silent_program_holds_one_picture_a_surface() {
+        let desk = Desk::holding(8);
+        let mut program = desk.open(1);
+        for id in 100..104 {
+            program
+                .client
+                .insert(id, Object::Surface(SurfaceState::default()))
+                .unwrap();
+            program.show(id, if id == 100 { 60 } else { 40 });
+        }
+        assert_eq!(desk.held(), 4 * desk.tile);
+        program.released(&desk);
+        let mut fence = test_fence(&mut program.client);
+        program.show(100, 61);
+        for id in 100..104 {
+            program.show(id, 40);
+        }
+        assert_eq!(desk.runtime.lock().unwrap().held_commits(1), 2);
+        signal(&mut fence);
+        desk.runtime.lock().unwrap().poll_fences(Instant::now());
+        assert_eq!(desk.runtime.lock().unwrap().held_commits(1), 0);
+        assert_eq!(desk.held(), 4 * desk.tile);
+        let mut released = program.released(&desk);
+        released.sort_unstable();
+        released.dedup();
+        assert_eq!(released, [40, 60, 61]);
+    }
+
+    /// Also when the commit that lets the last holder go sets the cursor and
+    /// draws nothing: there is no later paint to wait for.
+    #[test]
+    fn a_buffer_let_go_beside_a_cursor_commit_waits_for_no_paint() {
+        let mut model = Model::new(0);
+        model.actors[0].program.show(5, 40);
+        model.actors[0].program.show(100, 60);
+        model.point(0, Model::POINTER);
+        model.point(0, 0);
+        let program = &mut model.actors[0].program;
+        program.released(&model.desk);
+        let mut fence = test_fence(&mut program.client);
+        program.show(102, 61);
+        program.show(100, 40);
+        program.show(Model::POINTER, 41);
+        signal(&mut fence);
+        let mut runtime = model.desk.runtime.lock().unwrap();
+        runtime.poll_fences(Instant::now());
+        assert_eq!(runtime.held_commits(program.id), 0);
+        drop(runtime);
+        assert!(program.released(&model.desk).contains(&60));
+    }
+
+    /// The room of a copy whose program has gone is given to a window that
+    /// waits, also when the copy ends without its retirement known.
+    #[test]
+    fn a_departed_programs_copy_leaves_its_room_however_it_ends() {
+        use crate::copier::{CopyFailure, CopyPath, CopyTake};
+        for how in [Ok(CopyPath::Cpu), Err(CopyFailure::Unretired)] {
+            let desk = Desk::holding(4);
+            let mut gone = desk.open(1);
+            gone.show(6, 60);
+            let CopyTake::Job(job) = desk.runtime.lock().unwrap().take_copy_job(1) else {
+                panic!("no copy to make");
+            };
+            drop(gone);
+            desk.runtime.lock().unwrap().remove_client(1).unwrap();
+            let mut program = desk.open(2);
+            program.show(5, 40);
+            program.show(6, 60);
+            assert_eq!(desk.unshown(&program, 6), Some(Unshown::Pictures));
+            desk.runtime.lock().unwrap().finish_copy(1, job, how);
+            assert_eq!(desk.unshown(&program, 6), None);
+        }
+    }
+
+    /// A menu of a program that has its share is shown while there is room.
+    #[test]
+    fn a_menu_of_a_program_at_its_share_is_shown() {
+        let desk = Desk::holding(8);
+        let mut program = desk.open(1);
+        for id in 100..106 {
+            program
+                .client
+                .insert(id, Object::Surface(SurfaceState::default()))
+                .unwrap();
+            program.show(id, 40);
+        }
+        program.show(5, 40);
+        assert_eq!(desk.unshown(&program, 5), Some(Unshown::Pictures));
+        program.show(8, 41);
+        assert_eq!(desk.unshown(&program, 8), None);
+        desk.held();
+    }
+
+    /// A buffer that one surface waits to read is given back once that is
+    /// done, and once, though another surface has read it.
+    #[test]
+    fn a_buffer_still_to_be_read_is_not_given_back() {
+        let desk = Desk::holding(4);
+        let mut program = desk.open(1);
+        program.show(5, 40);
+        let mut other = desk.open(2);
+        other.show(5, 40);
+        assert_eq!(program.released(&desk), [40]);
+        program.show(7, 40);
+        assert_eq!(desk.unshown(&program, 7), Some(Unshown::Pictures));
+        program.show(5, 40);
+        assert_eq!(desk.unshown(&program, 5), None);
+        assert!(program.released(&desk).is_empty());
+        drop(other);
+        desk.runtime.lock().unwrap().remove_client(2).unwrap();
+        assert_eq!(desk.unshown(&program, 7), None);
+        assert_eq!(program.released(&desk), [40]);
+    }
+
+    /// A remote view is larger than the screen: what only it shows is served
+    /// like what is on the screen.
+    #[test]
+    fn a_window_beyond_the_screen_in_a_remote_view_is_served() {
+        let desk = Desk::holding(3);
+        let mut first = desk.open(1);
+        first.show(5, 41);
+        let mut second = desk.open(2);
+        second.show(5, 41);
+        let mut runtime = desk.runtime.lock().unwrap();
+        let sizes = [(640, 400), desk.output]
+            .map(|(width, height)| crate::output::OutputDimensions { width, height });
+        let view = crate::desktop_viewport::Viewport::new(
+            &crate::allocation::Alloc::UNLIMITED,
+            sizes[0],
+            sizes[1],
+        );
+        runtime
+            .install_desktop_viewport(Some(view.unwrap()), 1)
+            .unwrap();
+        // In the window that the second one is alone.
+        let at = desk.output.0 + 80;
+        drop(runtime);
+        let mut place = wire::Builder::new();
+        place.u32(at as u32);
+        place.u32(100);
+        let place = request(30, 1, place).unwrap();
+        second.client.dispatch(place, &mut VecDeque::new()).unwrap();
+        commit_surface_request(&mut second.client, 5);
+        first.show(6, 60);
+        second.show(6, 60);
+        assert_eq!(desk.unshown(&second, 6), Some(Unshown::Pictures));
+        drop(first);
+        // The first goes without a paint that a layout change would bring.
+        let mut runtime = desk.runtime.lock().unwrap();
+        runtime.remove_client(1).unwrap();
+        drop(runtime);
+        assert_eq!(desk.unshown(&second, 6), None);
+    }
+
+    /// A paint walks what it draws once for the surfaces that wait, however
+    /// many they are.
+    #[test]
+    fn a_paints_work_does_not_grow_with_the_waiting_surfaces() {
+        let walks = |waiting: u32| {
+            let desk = Desk::holding(2);
+            let mut hog = desk.open(1);
+            hog.show(5, 40);
+            let mut program = desk.open(2);
+            program.show(5, 41);
+            for id in 0..waiting {
+                let (surface, role) = (100 + id, 300 + id);
+                program
+                    .client
+                    .insert(surface, Object::Surface(SurfaceState::default()))
+                    .unwrap();
+                get_subsurface(&mut program.client, role, surface, 5).unwrap();
+                program
+                    .client
                     .dispatch(
-                        request(surface, 6, wire::Builder::new()).unwrap(),
+                        request(role, 5, wire::Builder::new()).unwrap(),
                         &mut VecDeque::new(),
                     )
                     .unwrap();
+                program.show(surface, 40);
+                assert_eq!(desk.unshown(&program, surface), Some(Unshown::Pictures));
             }
-            assert_eq!(client.mapped_total.host_bytes(), held, "{width}x{height}");
-            // Every surface is named, largest first, for the refusal's line.
-            let locked = runtime.lock().unwrap();
-            let logged = ChargedSurfaces {
-                client: &client,
-                runtime: &locked,
-                refused: 7,
-                size: Some((1, 1)),
-                charge: BufferCharge::shm(4),
-            }
-            .to_string();
-            let (w, h) = (tile_width, tile_height);
-            assert_eq!(
-                logged,
-                format!(
-                    "Wayland client 88 surfaces: apps none; refused 7=subsurface-of-5,1x1,shm,4; \
-                     held 6=subsurface-of-5,{w}x{h},gpu,{gpu} 7=subsurface-of-5,{w}x{h},gpu,{gpu} \
-                     5=window,{w}x{h},shm,{size} 8=subsurface-of-5,520x936,shm,1946880; \
-                     0 more, 0 bytes",
-                    gpu = size * 2
-                )
-            );
-        }
-    }
-
-    /// The largest dmabuf a driver would allocate for the tile: its rows
-    /// padded to 256 bytes.
-    fn tile_dmabuf(width: usize, height: usize) -> usize {
-        ((width - 4) * 4).next_multiple_of(256) * (height - 48)
-    }
-
-    /// Programs at their limits leave the shared total room for others: two
-    /// beside a full window (a copy under GPU content, three frames) up to
-    /// 2880x1800, and one beside two such windows at 3840x2160.
-    #[test]
-    fn programs_at_their_limit_leave_the_scene_room_for_others() {
-        for (width, height, greedy, windows) in [
-            (1280, 800, 2, 1),
-            (1920, 1200, 2, 1),
-            (2880, 1800, 2, 1),
-            (3840, 2160, 1, 2),
-        ] {
-            let output = OutputDimensions { width, height };
-            let limit = client_surface_limit(output);
-            let mut scene = crate::scene::Scene::new();
-            let holders = std::iter::repeat_n(limit, greedy)
-                .chain(std::iter::repeat_n(3 * width * height * 4, windows));
-            for (client, bytes) in (1u64..).zip(holders) {
-                let key = SurfaceKey { client, object: 1 };
-                scene
-                    .replace_inactive_surface(key, BufferCharge::shm(bytes))
-                    .unwrap();
-            }
-            assert!(limit <= MAX_CLIENT_SURFACE_BYTES, "{width}x{height}");
-        }
-    }
-
-    /// Two GPU surfaces of the tile's size redraw at once: each holds the
-    /// buffer shown, one awaiting its fence, one queued behind that and one
-    /// replaced but still on glass.
-    #[test]
-    fn two_redrawing_gpu_surfaces_fit_the_device_ceiling_at_every_output() {
-        for (width, height) in [(1920, 1200), (2880, 1800), (3840, 2160)] {
-            let (chain, _log) = crate::drm::testing::chain(120, 80);
-            let mut runtime = Runtime::new(chain);
-            let output = OutputDimensions { width, height };
-            let ceiling = client_surface_ceiling(output);
-            let charge = BufferCharge::dmabuf(tile_dmabuf(width, height));
-            let mut held = Vec::new();
-            for serial in 0..8 {
-                held.push(
-                    runtime
-                        .lease_dmabuf(1, 60, serial, charge, ceiling)
-                        .unwrap(),
-                );
-            }
-            let rest = ceiling.device_bytes - 8 * charge.device_bytes();
-            let refused = runtime
-                .lease_dmabuf(1, 60, 9, BufferCharge::dmabuf(rest + 1), ceiling)
-                .err()
-                .unwrap();
-            assert!(refused.contains("device bytes, exceeding"), "{refused}");
-        }
-    }
-
-    /// A client on an in-memory output, for lines the log prints.
-    fn logged_client() -> (Client, UnixStream, Arc<Mutex<Runtime>>) {
-        let (chain, _log) = crate::drm::testing::chain(120, 80);
-        let runtime = Arc::new(Mutex::new(Runtime::new(chain)));
-        let (server, peer) = UnixStream::pair().unwrap();
-        let client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
-        (client, peer, runtime)
-    }
-
-    /// The breakdown names twelve surfaces and counts the rest.
-    #[test]
-    fn a_refusals_breakdown_is_bounded() {
-        let (mut client, _peer, runtime) = logged_client();
-        for id in 0..20u32 {
-            client
-                .mapped_charges
-                .insert(100 + id, BufferCharge::shm(id as usize + 1));
-        }
-        let logged = ChargedSurfaces {
-            client: &client,
-            runtime: &runtime.lock().unwrap(),
-            refused: 5,
-            size: None,
-            charge: BufferCharge::composition(8),
-        }
-        .to_string();
-        assert!(
-            logged.contains("held 119=roleless,unshown,shm,20 118="),
-            "{logged}"
-        );
-        assert!(
-            logged.contains(" 108=roleless,unshown,shm,9; 8 more, 36 bytes"),
-            "{logged}"
-        );
-        assert!(!logged.contains(" 107="), "{logged}");
-    }
-
-    /// A refused GPU buffer's line gives device bytes, what the client's
-    /// leases hold and no other client's, and the eight largest.
-    #[test]
-    fn a_refused_gpu_buffers_line_gives_what_the_leases_hold() {
-        let (client, _peer, runtime) = logged_client();
-        let mut runtime = runtime.lock().unwrap();
-        let ceiling = client_surface_ceiling(OutputDimensions {
-            width: 1920,
-            height: 1200,
-        });
-        let line = |runtime: &Runtime, charge| {
-            HeldDmabufs {
-                runtime,
-                client: client.id,
-                surface: 6,
-                size: Some((64, 64)),
-                buffer: 90,
-                charge,
-            }
-            .to_string()
+            // The children take their places with their parent.
+            commit_surface_request(&mut program.client, 5);
+            let mut runtime = desk.runtime.lock().unwrap();
+            let mut listed = Vec::new();
+            let (width, height) = desk.output;
+            let scene = runtime.scene_for_test();
+            scene.waiting_on_screen(width, height, &mut listed);
+            assert_eq!(listed.len(), waiting as usize);
+            scene.take_walks();
+            runtime.repaint();
+            runtime.scene_for_test().take_walks()
         };
-        let large = BufferCharge::dmabuf(256 << 20);
-        assert_eq!(
-            line(&runtime, large),
-            "Wayland client 88 GPU buffers: apps none; refused 90=268435456 on surface 6,64x64; \
-             holds 0 buffers, 0 bytes; largest"
-        );
-        let mut held = Vec::new();
-        for (holder, object) in (0..10).map(|index| (88, 60 + index)).chain([(89, 70)]) {
-            let bytes = 4096 * (object as usize - 59);
-            held.push(
-                runtime
-                    .lease_dmabuf(
-                        holder,
-                        object,
-                        u64::from(object),
-                        BufferCharge::dmabuf(bytes),
-                        ceiling,
-                    )
-                    .unwrap(),
-            );
+        let few = walks(1);
+        assert!(few > 0);
+        assert_eq!(walks(100), few);
+    }
+
+    /// A buffer that two surfaces show is held once, and one that stands in
+    /// for another on the first is not free room on the second: a chain of
+    /// both stays within the share and the redraw allowance.
+    #[test]
+    fn sharing_buffers_does_not_stretch_a_programs_share() {
+        let desk = Desk::holding(8);
+        let mut hog = desk.open(1);
+        for step in 0..40u32 {
+            let content = DmabufBuffer::for_test(8, 8, desk.tile);
+            hog.client
+                .insert(200 + step, Object::Dmabuf(DmabufObject::new(content)))
+                .unwrap();
+            hog.client
+                .insert(100 + step, Object::Surface(SurfaceState::default()))
+                .unwrap();
+            if step > 0 {
+                hog.show(100 + step, 199 + step);
+            }
+            hog.show(100 + step, 200 + step);
         }
-        let refused = runtime
-            .lease_dmabuf(88, 90, 90, large, ceiling)
-            .err()
+        let runtime = desk.runtime.lock().unwrap();
+        let budget = runtime.ledger().budget();
+        let rooms = runtime.ledger().buffers(1).0;
+        assert!(rooms <= budget / 2);
+        assert!(runtime.leased_bytes(1) <= rooms + budget / 4);
+        drop(runtime);
+        let mut late = desk.open(2);
+        late.show(6, 60);
+        assert_eq!(desk.unshown(&late, 6), None);
+    }
+
+    /// Three buffers redraw a surface beside the one it shows, while copies
+    /// or fences hold them all.
+    #[test]
+    fn the_shown_buffer_is_none_of_its_own_redraws() {
+        use crate::ledger::Ledger;
+        let mut ledger = Ledger::new(1600);
+        let first = ledger.lease(1, (1, 1), 100, None, false).unwrap();
+        let held: Vec<_> = (2..5)
+            .map(|id| ledger.lease(1, (id, u64::from(id)), 100, Some(&first), false))
+            .collect();
+        assert!(held.iter().all(Option::is_some));
+        assert_eq!(ledger.buffers(1), (100, 100));
+        assert_eq!(ledger.leased_bytes(1), 400);
+        // The next asks for room of its own, as one of a larger size does.
+        let more = ledger.lease(1, (5, 5), 100, Some(&first), false).unwrap();
+        assert_eq!(ledger.buffers(1), (200, 200));
+        let large = ledger.lease(1, (6, 6), 101, Some(&more), false).unwrap();
+        assert_eq!(ledger.buffers(1), (301, 301));
+        drop((first, held, more, large));
+        ledger.end_leases(0, 0, |_, _, _| {});
+        assert_eq!(ledger.buffers(1), (0, 0));
+    }
+
+    /// A buffer that is not shown at all is not waited for either.
+    #[test]
+    fn a_refused_buffer_is_not_waited_for() {
+        let desk = Desk::holding(8);
+        let mut program = desk.open(1);
+        program.show(5, 41);
+        let huge = DmabufBuffer::for_test(641, 8, 64 * 1024);
+        program
+            .client
+            .insert(70, Object::Dmabuf(DmabufObject::new(huge)))
             .unwrap();
-        assert!(refused.contains("device bytes, exceeding"), "{refused}");
-        assert_eq!(runtime.leased_bytes(88), 225_280);
-        assert_eq!(
-            line(&runtime, large),
-            "Wayland client 88 GPU buffers: apps none; refused 90=268435456 on surface 6,64x64; \
-             holds 10 buffers, 225280 bytes; largest 69=40960 68=36864 67=32768 66=28672 \
-             65=24576 64=20480 63=16384 62=12288"
-        );
+        program
+            .client
+            .dispatch(
+                request(30, 4, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        let _unsignalled = test_fence(&mut program.client);
+        program.show(6, 70);
+        commit_surface_request(&mut program.client, 5);
+        assert_eq!(desk.runtime.lock().unwrap().held_commits(1), 0);
+        assert_eq!(desk.unshown(&program, 6), Some(Unshown::Oversized));
     }
 
-    /// Both lines name the client's own app ids, quoted, and at most four.
+    /// A cursor's image is no picture of the budget: a surface that waited
+    /// for room before it became the cursor is read then, and its buffer
+    /// goes back.
     #[test]
-    fn a_refusal_names_four_of_the_clients_app_ids() {
-        let (client, _peer, runtime) = logged_client();
-        let mut runtime = runtime.lock().unwrap();
-        for (holder, object, app_id) in [
-            (87, 1, "other"),
-            (88, 1, "one"),
-            (88, 2, "two\n\"x\""),
-            (88, 3, "three"),
-            (88, 4, "four"),
-            (88, 5, "five"),
-            (89, 1, "another"),
-        ] {
-            let key = SurfaceKey {
-                client: holder,
-                object,
+    fn a_surface_that_waited_for_room_is_shown_as_the_cursor() {
+        let mut model = Model::new(0);
+        while model.actors.len() > 1 {
+            model.leave(1);
+        }
+        let desk = &model.desk;
+        model.actors[0].program.show(5, 40);
+        let mut hogs = [desk.open(90), desk.open(91), desk.open(92)];
+        for hog in &mut hogs {
+            for id in 100..160 {
+                hog.client
+                    .insert(id, Object::Surface(SurfaceState::default()))
+                    .unwrap();
+                hog.show(id, if id < 110 { 40 } else { 41 });
+            }
+        }
+        let program = &mut model.actors[0].program;
+        program.released(&model.desk);
+        program.show(Model::POINTER, 41);
+        program.show(100, 42);
+        assert!(program.released(&model.desk).is_empty(), "there was room");
+        model.point(0, Model::POINTER);
+        let runtime = model.desk.runtime.lock().unwrap();
+        assert_eq!(runtime.cursor_image(), Some((1, 1, 79, 38)));
+        drop(runtime);
+        assert_eq!(model.actors[0].program.released(&model.desk), [41]);
+    }
+
+    /// The reserve is free again however its copy ended, and a program that
+    /// goes leaves the line: the next is woken for it.
+    #[test]
+    fn the_reserve_goes_to_the_next_in_line_however_a_copy_ends() {
+        use crate::copier::{CopyFailure, CopyTake};
+        for leaves in [false, true] {
+            let desk = Desk::holding(5);
+            let workers: Workers = Arc::default();
+            let started = Arc::clone(&workers);
+            let start = move |client, wakes| {
+                started.lock().unwrap().insert(client, (wakes, true));
+                Ok(())
             };
-            runtime.set_application_id(key, app_id).unwrap();
+            let runtime = Arc::clone(&desk.runtime);
+            let mut runtime = runtime.lock().unwrap();
+            runtime.set_copy_workers(Box::new(start));
+            drop(runtime);
+            let mut programs = [desk.open(1), desk.open(2), desk.open(3), desk.open(4)];
+            for program in &mut programs {
+                program.show(6, 60);
+            }
+            let take = |client| desk.runtime.lock().unwrap().take_copy_job(client);
+            let (CopyTake::Job(_kept), CopyTake::Job(reserved)) = (take(1), take(2)) else {
+                panic!("no copies to make");
+            };
+            assert!(reserved.reserved);
+            let woken = |client| {
+                let workers = workers.lock().unwrap();
+                workers[&client].0.try_iter().count() > 0
+            };
+            let mut next = 3;
+            assert!(matches!(take(3), CopyTake::Idle));
+            if leaves {
+                // Behind the third, which is disconnected as it waits.
+                assert!(matches!(take(4), CopyTake::Idle));
+                desk.runtime.lock().unwrap().disconnect_client(3);
+                next = 4;
+            }
+            woken(next);
+            let how = if leaves {
+                CopyFailure::Ended
+            } else {
+                CopyFailure::Unretired
+            };
+            desk.runtime
+                .lock()
+                .unwrap()
+                .finish_copy(2, reserved, Err(how));
+            assert!(woken(next), "{next} is not told");
+            assert!(matches!(take(next), CopyTake::Job(_)));
         }
-        let apps = r#": apps "one" "two\n\"x\"" "three" "four"; refused "#;
-        let charge = BufferCharge::dmabuf(4096);
-        let surfaces = ChargedSurfaces {
-            client: &client,
-            runtime: &runtime,
-            refused: 5,
-            size: None,
-            charge,
+    }
+
+    /// The portal's dialog is on the screen like a window: its picture is
+    /// not taken for another's, and when it waits it is served.
+    #[test]
+    fn a_portal_dialog_has_the_rights_of_a_window_on_the_screen() {
+        for first in [true, false] {
+            let desk = Desk::holding(3);
+            let mut window = desk.open(1);
+            let mut dialog = desk.open(2);
+            dialog.show(5, 41);
+            let manager = PortalManagerIdentity {
+                client: 2,
+                object: 21,
+                generation: 1,
+            };
+            let shown = desk.runtime.lock().unwrap().set_portal_parent(
+                dialog.key(5),
+                "no window",
+                manager,
+                1,
+            );
+            assert!(shown.is_ok());
+            window.show(5, 41);
+            // There is room for one of the two.
+            if first {
+                dialog.show(6, 60);
+                window.show(6, 60);
+                assert_eq!(desk.unshown(&dialog, 6), None);
+                assert_eq!(desk.unshown(&window, 6), Some(Unshown::Pictures));
+            } else {
+                window.show(6, 60);
+                dialog.show(6, 60);
+                assert_eq!(desk.unshown(&dialog, 6), Some(Unshown::Pictures));
+                desk.runtime.lock().unwrap().remove_client(1).unwrap();
+                assert_eq!(desk.unshown(&dialog, 6), None);
+            }
+            desk.held();
         }
-        .to_string();
-        assert!(surfaces.contains(apps), "{surfaces}");
-        let buffers = HeldDmabufs {
-            runtime: &runtime,
-            client: client.id,
-            surface: 5,
-            size: None,
-            buffer: 90,
-            charge,
+    }
+
+    /// Four hostile programs hold all they are given, on both paths and in
+    /// both budgets; td stays in its budget and a later window is shown.
+    #[test]
+    fn hoarding_programs_leave_a_later_window_its_room() {
+        let desk = Desk::holding(256);
+        let mut hoards = Vec::new();
+        for id in 1..=4 {
+            let mut hoard = desk.open(id);
+            for surface in 100..300 {
+                hoard
+                    .client
+                    .insert(surface, Object::Surface(SurfaceState::default()))
+                    .unwrap();
+                hoard.show(surface, 40);
+            }
+            hoards.push(hoard);
         }
-        .to_string();
-        assert!(buffers.contains(apps), "{buffers}");
-        assert!(buffers.contains(" on surface 5,unshown; "), "{buffers}");
+        let mut late = desk.open(9);
+        late.fill(true);
+        for surface in [5, 6, 7, 8] {
+            assert_eq!(desk.unshown(&late, surface), None, "{surface}");
+        }
+        desk.held();
+    }
+
+    /// The budget of GPU buffers: a large buffer with no room goes back at once
+    /// and leaves the plain window, or the last picture of its size; the
+    /// same surface redraws on what it holds, three buffers deep, and a
+    /// departed client's leases go with it.
+    #[test]
+    fn a_gpu_buffer_without_room_goes_back_and_a_redraw_has_room() {
+        let desk = Desk::holding(8);
+        let mut program = desk.open(1);
+        let hog = DmabufBuffer::for_test(8, 8, 4 * desk.tile);
+        program
+            .client
+            .insert(70, Object::Dmabuf(DmabufObject::new(hog)))
+            .unwrap();
+        program.show(7, 70);
+        let held = 4 * desk.tile;
+        let leased = || desk.runtime.lock().unwrap().leased_bytes(1);
+        assert_eq!(leased(), held);
+        // Past what may be held until it is copied, too.
+        let large = DmabufBuffer::for_test(8, 8, 3 * desk.tile);
+        program
+            .client
+            .insert(72, Object::Dmabuf(DmabufObject::new(large)))
+            .unwrap();
+        program.show(6, 72);
+        assert_eq!(desk.unshown(&program, 6), Some(Unshown::GpuBuffers));
+        assert_eq!(program.released(&desk), [72]);
+        assert_eq!(leased(), held);
+        // The hog redraws with another buffer of its size.
+        let again = DmabufBuffer::for_test(8, 8, 4 * desk.tile);
+        program
+            .client
+            .insert(71, Object::Dmabuf(DmabufObject::new(again)))
+            .unwrap();
+        program.show(7, 71);
+        assert_eq!(desk.unshown(&program, 7), None);
+        desk.runtime.lock().unwrap().unregister_client_resources(1);
+        assert_eq!(leased(), 0);
+    }
+
+    /// A buffer more than twice the output on a side is never read: the
+    /// window is plain, the buffer goes back and the client lives, whether
+    /// it commits it on the window or on a synchronized subsurface.
+    #[test]
+    fn a_surface_past_twice_the_output_is_plain_and_its_buffer_given_back() {
+        let desk = Desk::holding(16);
+        let mut program = desk.open(1);
+        program.show(5, 40);
+        let huge = DmabufBuffer::for_test(641, 8, 64 * 1024);
+        program
+            .client
+            .insert(70, Object::Dmabuf(DmabufObject::new(huge)))
+            .unwrap();
+        let held = desk.held();
+        // Synchronized: cached at its commit, applied with its parent's.
+        program
+            .client
+            .dispatch(
+                request(30, 4, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        for (surface, buffer) in [(7, 70), (6, 70)] {
+            program.show(surface, buffer);
+        }
+        commit_surface_request(&mut program.client, 5);
+        for surface in [6, 7] {
+            assert_eq!(desk.unshown(&program, surface), Some(Unshown::Oversized));
+        }
+        assert_eq!(desk.held(), held);
+        assert_eq!(desk.runtime.lock().unwrap().leased_bytes(1), 0);
+        // One pixel less is shown.
+        let most = DmabufBuffer::for_test(640, 8, 64 * 1024);
+        program
+            .client
+            .insert(71, Object::Dmabuf(DmabufObject::new(most)))
+            .unwrap();
+        program.show(7, 71);
+        assert_eq!(desk.unshown(&program, 7), None);
     }
 
     #[test]
-    fn resizing_a_large_toplevel_keeps_its_subsurface_within_the_client_budget() {
+    fn resizing_a_large_toplevel_keeps_its_subsurface() {
         let dir = crate::temp_dir::TempDir::new("td-wayland-surface-budget").unwrap();
         let framebuffer =
             Framebuffer::test_file(&dir.path().join("fb"), 3840, 2160, 3840 * 4).unwrap();
@@ -19436,34 +20348,20 @@ mod tests {
     }
 
     #[test]
-    fn unroled_content_enforces_client_and_dimension_bounds_before_copying() {
-        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+    fn unroled_content_past_twice_the_output_is_never_read() {
+        let (mut client, mut peer, _runtime, framebuffer_path, pool_path) =
             subsurface_fixture("unroled-bounds");
         fs::write(&pool_path, []).unwrap(); // Any attempted copy would fail.
-        let byte_limit = client_surface_limit(runtime.lock().unwrap().dimensions());
-        client.mapped_total = BufferCharge::shm(byte_limit);
-        attach_surface(&mut client, 6, 40).unwrap();
-        let error = client
-            .dispatch(
-                request(6, 6, wire::Builder::new()).unwrap(),
-                &mut VecDeque::new(),
-            )
-            .unwrap_err();
-        assert!(error.contains("client surfaces need"), "{error}");
-        client.mapped_total = BufferCharge::none();
         let Some(Object::Buffer(buffer)) = client.objects.get_mut(&40) else {
             panic!("missing fixture buffer");
         };
         buffer.width = 80 * MAX_SURFACE_OUTPUT_MULTIPLIER + 1;
         attach_surface(&mut client, 6, 40).unwrap();
-        let error = client
-            .dispatch(
-                request(6, 6, wire::Builder::new()).unwrap(),
-                &mut VecDeque::new(),
-            )
-            .unwrap_err();
-        assert!(error.contains("scale-1 output bound"), "{error}");
+        commit_surface_request(&mut client, 6);
         assert_eq!(client.mapped_total.host_bytes(), 0);
+        assert!(drain_messages(&mut peer)
+            .iter()
+            .any(|message| message.object == 40 && message.opcode == WL_BUFFER_RELEASE));
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }
@@ -19508,10 +20406,10 @@ mod tests {
             client.objects.get(&6),
             Some(Object::Surface(SurfaceState {
                 role: Some(SurfaceRole::SubsurfaceRetired),
-                inactive_contents: Some(_),
                 ..
             }))
         ));
+        assert!(keeps(&client, 6));
 
         attach_surface(&mut client, 6, 41).unwrap();
         client
@@ -19532,10 +20430,10 @@ mod tests {
             client.objects.get(&6),
             Some(Object::Surface(SurfaceState {
                 role: Some(SurfaceRole::Subsurface(31)),
-                inactive_contents: None,
                 ..
             }))
         ));
+        assert!(!keeps(&client, 6));
         assert!(!fs::read(&framebuffer_path)
             .unwrap()
             .as_chunks::<4>()
@@ -19586,10 +20484,10 @@ mod tests {
             client.objects.get(&6),
             Some(Object::Surface(SurfaceState {
                 role: Some(SurfaceRole::Subsurface(32)),
-                inactive_contents: None,
                 ..
             }))
         ));
+        assert!(!keeps(&client, 6));
 
         client
             .dispatch(
@@ -21221,86 +22119,6 @@ mod tests {
     }
 
     #[test]
-    fn noncursor_commits_are_bounded_by_twice_the_scale_one_output_before_copy() {
-        let stem = format!(
-            "td-wayland-output-bound-{}-{}",
-            std::process::id(),
-            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let framebuffer_path = std::env::temp_dir().join(format!("{stem}.fb"));
-        let pool_path = std::env::temp_dir().join(format!("{stem}.pool"));
-        fs::write(&pool_path, [0u8; 4]).unwrap();
-        let framebuffer = Framebuffer::test_file(&framebuffer_path, 80, 60, 320).unwrap();
-        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        let (server, _peer) = UnixStream::pair().unwrap();
-        let mut client = Client::new(1, server, Arc::clone(&runtime), test_keymap()).unwrap();
-        let buffer = Buffer {
-            serial: 1,
-            file: Arc::new(File::open(&pool_path).unwrap()),
-            _pool_charge: PoolCharge::for_test(161usize.saturating_mul(4)),
-            offset: 0,
-            width: 161,
-            height: 1,
-            stride: 161usize.saturating_mul(4),
-            format: SHM_XRGB8888,
-        };
-        let state = SurfaceState {
-            pending_buffer: Some(PendingBuffer::Buffer {
-                object: 7,
-                buffer: buffer.clone(),
-                offset: (0, 0),
-            }),
-            role: Some(SurfaceRole::Subsurface(30)),
-            ..SurfaceState::default()
-        };
-        let shared = Arc::clone(&runtime);
-        let mut runtime = shared.lock().unwrap();
-        let error = client
-            .commit_surface_with_runtime(5, state, &mut runtime)
-            .unwrap_err();
-        assert!(error.contains("161x1"), "{error}");
-        assert!(error.contains("bound 160x120"), "{error}");
-        drop(runtime);
-        client
-            .insert(
-                30,
-                Object::Subsurface {
-                    surface: Some(5),
-                    parent: Some(4),
-                    position: (0, 0),
-                    pending_position: None,
-                    synchronized: true,
-                    cached: CachedSurfaceCommit::default(),
-                },
-            )
-            .unwrap();
-        let cached = SurfaceState {
-            pending_buffer: Some(PendingBuffer::Buffer {
-                object: 7,
-                buffer,
-                offset: (0, 0),
-            }),
-            role: Some(SurfaceRole::Subsurface(30)),
-            ..SurfaceState::default()
-        };
-        let error = client.cache_subsurface_commit(5, cached).unwrap_err();
-        assert!(error.contains("scale-1 output bound 160x120"), "{error}");
-        assert!(matches!(
-            client.objects.get(&30),
-            Some(Object::Subsurface {
-                cached: CachedSurfaceCommit {
-                    committed: false,
-                    ..
-                },
-                ..
-            })
-        ));
-
-        fs::remove_file(pool_path).unwrap();
-        fs::remove_file(framebuffer_path).unwrap();
-    }
-
-    #[test]
     fn callback_and_compound_event_queues_stop_at_their_exact_bounds() {
         let framebuffer_path = std::env::temp_dir().join(format!(
             "td-wayland-event-bounds-{}-{}",
@@ -22166,9 +22984,9 @@ mod tests {
             .unwrap();
         let release = receive_messages(&mut peer, 1);
         assert_eq!((release[0].object, release[0].opcode), (14, 0));
+        assert!(keeps(&client, 5));
         assert!(
-            matches!(client.objects.get(&5), Some(Object::Surface(state))
-            if state.role.is_none() && state.inactive_contents.is_some())
+            matches!(client.objects.get(&5), Some(Object::Surface(state)) if state.role.is_none())
         );
         assert_eq!(client.mapped_total.host_bytes(), 4);
         assert_eq!(
@@ -22370,16 +23188,6 @@ mod tests {
         };
         assert_eq!(runtime.lock().unwrap().surface_size(oversized_key), None);
         assert_eq!(runtime.lock().unwrap().cursor_image(), None);
-        let error = runtime
-            .lock()
-            .unwrap()
-            .restore_inactive_subsurface(
-                oversized_key,
-                Surface::from_shm_pixels(1, 1, vec![1; 4], SHM_XRGB8888).unwrap(),
-                None,
-            )
-            .unwrap_err();
-        assert!(error.contains("no inactive charge reservation"), "{error}");
         let mut restore = wire::Builder::new();
         restore.u32(serial);
         restore.u32(5);
@@ -26721,125 +27529,8 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
-    /// A client's dmabufs are bounded by device memory, beside and apart from
-    /// its copies: eight buffers of the output's size, two swap chains of four,
-    /// plus the allowance for smaller surfaces the copied limit leaves.
     #[test]
-    fn a_clients_dmabufs_are_bounded_by_device_memory_apart_from_its_copies() {
-        let hd = client_surface_ceiling(OutputDimensions {
-            width: 1920,
-            height: 1080,
-        });
-        let uhd = client_surface_ceiling(OutputDimensions {
-            width: 3840,
-            height: 2160,
-        });
-        let huge = client_surface_ceiling(OutputDimensions {
-            width: 16_384,
-            height: 16_384,
-        });
-        assert_eq!(hd.device_bytes, MAX_UI_FRAME_BYTES + 8 * 1920 * 1080 * 4);
-        assert_eq!(uhd.device_bytes, MAX_UI_FRAME_BYTES + 8 * 3840 * 2160 * 4);
-        assert_eq!(
-            huge.device_bytes,
-            9 * MAX_UI_FRAME_BYTES,
-            "a frame is capped"
-        );
-        // Copies to the host limit and dmabufs to the device limit at once.
-        let copies = BufferCharge::shm(hd.host_bytes);
-        let full = client_surface_total(
-            copies,
-            BufferCharge::none(),
-            BufferCharge::dmabuf(hd.device_bytes),
-            hd,
-        )
-        .unwrap();
-        assert_eq!(full.host_bytes(), hd.host_bytes);
-        assert_eq!(full.device_bytes(), hd.device_bytes);
-        let error = client_surface_total(full, BufferCharge::none(), BufferCharge::dmabuf(1), hd)
-            .unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "client surfaces need {} device bytes, exceeding {}",
-                hd.device_bytes + 1,
-                hd.device_bytes
-            )
-        );
-        // The ledger arithmetic: what a caller hands back as `prior` is
-        // returned before the proposal is added, whatever the two kinds are.
-        let one = BufferCharge::dmabuf(8_192);
-        assert_eq!(
-            client_surface_total(one, one, BufferCharge::dmabuf(4_096), hd).unwrap(),
-            BufferCharge::dmabuf(4_096)
-        );
-        assert_eq!(
-            client_surface_total(one, one, BufferCharge::shm(4_096), hd).unwrap(),
-            BufferCharge::shm(4_096)
-        );
-        // Over both limits, the refusal names td's own bytes.
-        let both = BufferCharge::shm(hd.host_bytes + 1)
-            .checked_add(BufferCharge::dmabuf(hd.device_bytes + 1))
-            .unwrap();
-        let error =
-            client_surface_total(BufferCharge::none(), BufferCharge::none(), both, hd).unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "client surfaces need {} bytes, exceeding {}",
-                hd.host_bytes + 1,
-                hd.host_bytes
-            )
-        );
-    }
-
-    #[test]
-    fn client_memory_and_connection_limits_fail_closed() {
-        let hd_limit = client_surface_limit(OutputDimensions {
-            width: 1920,
-            height: 1080,
-        });
-        let uhd_limit = client_surface_limit(OutputDimensions {
-            width: 3840,
-            height: 2160,
-        });
-        assert_eq!(hd_limit, 99_909_632);
-        assert_eq!(uhd_limit, 298_975_232);
-        let hd = client_surface_ceiling(OutputDimensions {
-            width: 1920,
-            height: 1080,
-        });
-        let uhd = client_surface_ceiling(OutputDimensions {
-            width: 3840,
-            height: 2160,
-        });
-        assert_eq!(hd.host_bytes, hd_limit);
-        assert_eq!(uhd.host_bytes, uhd_limit);
-        assert_eq!(
-            client_surface_total(
-                BufferCharge::shm(uhd_limit),
-                BufferCharge::shm(4096),
-                BufferCharge::shm(4096),
-                uhd,
-            )
-            .unwrap(),
-            BufferCharge::shm(uhd_limit)
-        );
-        let error = client_surface_total(
-            BufferCharge::shm(uhd_limit),
-            BufferCharge::none(),
-            BufferCharge::shm(1),
-            uhd,
-        )
-        .unwrap_err();
-        // A refusal over td's own bytes names them without a qualifier.
-        assert_eq!(
-            error,
-            format!(
-                "client surfaces need {} bytes, exceeding {uhd_limit}",
-                uhd_limit + 1
-            )
-        );
+    fn connection_limits_fail_closed_and_a_replaced_buffer_counts_once() {
         // Replacing a surface's buffer leaves ONE holding, not two. The four
         // commit paths all subtract the prior charge before adding the new
         // one, and a holding double-counted there would never be given back.
@@ -26848,7 +27539,6 @@ mod tests {
                 BufferCharge::shm(4_096),
                 BufferCharge::shm(4_096),
                 BufferCharge::shm(8_192),
-                hd,
             )
             .unwrap(),
             BufferCharge::shm(8_192)

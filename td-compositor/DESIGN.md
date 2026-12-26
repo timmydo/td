@@ -2364,13 +2364,13 @@ child of another surface. The role KIND remains permanent: destroying the
 `wl_subsurface` immediately unmaps it and forgets its position and z-order,
 but only a new `wl_subsurface` may make that wl_surface play a role again. A
 commit while the role object is absent remains legal and replaces the current
-buffer and input state without mapping it. That copied current buffer stays
-inside both the same per-client surface charge and an explicit reservation
-against the scene-wide byte ceiling. A new `wl_subsurface` moves, rather than
-copies, it back into the active scene, where it remains invisible until the
-new association is applied by its parent's commit. A destroyed child
-wl_surface leaves its role object inert; a destroyed parent unmaps every
-direct child and breaks the parent edge before that object id can be reused.
+buffer and input state without mapping it. That copied current buffer keeps
+its room in the picture budget ("Picture budgets"). A new `wl_subsurface`
+moves, rather than copies, it back into the active scene, where it remains
+invisible until the new association is applied by its parent's commit. A
+destroyed child wl_surface leaves its role object inert; a destroyed parent
+unmaps every direct child and breaks the parent edge before that object id can
+be reused.
 
 Association, signed position, and the bottom-to-top stack are pending state of
 the PARENT. A new child is pending above the parent and every sibling;
@@ -2417,7 +2417,7 @@ active stack. Children below the parent draw first, children above it draw
 last, nested children keep that order recursively, and the topmost accepting
 input region receives pointer coordinates in its own surface-local space. The
 layout, title band, focus, popup ancestry, and window-management identity stay
-with the compound root. Per-client copied-surface byte and object ceilings cover
+with the compound root. The picture budgets and the object ceiling cover
 mapped and hidden children. Each synchronized surface retains at most one
 pending buffer and input-region state; no more than 128 synchronized surfaces
 may hold an unapplied commit, and no more than 256 frame callbacks may be
@@ -2653,9 +2653,9 @@ premultiplied-alpha rule.
 
 **A commit is a transaction.** The client's dispatch thread DECIDES a
 `wl_surface.commit` and `commit.rs` APPLIES it. Deciding is every check
-the commit can fail — the retired role, the configure gate, the dimension
-bound — and the client's buffer charge, taken against its ceiling before
-anything is copied, together with the client-side state the commit moves:
+the commit can fail — the retired role, the configure gate — and whether td
+will show the buffer at all: its dimensions, and a dmabuf's lease; together
+with the client-side state the commit moves:
 the configure tracker a null attach resets, the pending geometry it
 spends, the popup configure it sends, the frame callbacks it reserves for
 delete_id. What it does to the scene is recorded as `CommitStep`s, in
@@ -2666,21 +2666,14 @@ of it applies. `commit::apply` takes the runtime and not the client. It
 reads the buffer (`copy_buffer`, below), changes the scene, and hands back
 what the client is owed as `CommitEffect`s, in the order the application
 produced them: a buffer to give back, the menus a take-down cascaded over,
-the surface's own popup dismissed, a role-less surface's copy, frame
-callbacks. On the dispatch thread those are taken in the same call, so the
+the surface's own popup dismissed, frame callbacks. On the dispatch thread
+those are taken in the same call, so the
 wire order is the application order:
 `a_compound_commit_gives_back_and_answers_in_application_order` pins it
 for a parent, child and grandchild. What can still fail while applying is
-a read of the client's pool, a scene ceiling or an effect the client
+a read of the client's pool or an effect the client
 cannot take (a send, a configure tracker at its ceiling), and each ends
 the client.
-
-Deciding whole first has one consequence a ceiling can see. A null attach
-on a window refunds the menus its take-down cascades over when it
-APPLIES, since only the scene knows how far a cascade reaches, so a
-synchronized child's cached buffer decided in the same transaction is
-charged against a total that still counts those menus. A client at its
-ceiling can be refused there.
 
 **A commit can wait, and then the runtime applies it.** A decided
 transaction goes to `Runtime::submit_commit`. A dmabuf step's fence is the
@@ -2713,8 +2706,12 @@ committing faster than its fences. The client's dispatch thread goes
 back to reading; it is never the thread that applies a held commit,
 because a client that sends nothing never reaches it.
 
-A role-less surface's copy follows the order its commits apply in. A new
-`wl_subsurface` moves the copy its applied commits left into the scene,
+A role-less surface's contents follow the order its commits apply in. The
+runtime holds them, beside the scene and drawn by nothing
+(`Runtime::set_roleless`): they change when a commit applies, whether or not
+its client sends anything more, so no surface has two pictures, and what the
+older one held goes back with that commit. A new
+`wl_subsurface` moves what its applied commits left into the scene,
 and marks the surface (`Runtime::give_subsurface_role`, cleared when the
 surface is retired or destroyed): a role-less commit of it still waiting
 in the client's queue was the client's latest contents for it, so when
@@ -2753,7 +2750,7 @@ client's configure worker (the lease release queue, and the paced
 callbacks due with the paint that shows the commit), menus a take-down
 cascaded over to the seat thread, recorded and told as a press's
 dismissal is, and the dispatch thread's own state — those menus' charges
-refunded, a role-less surface's copy — as mail it takes before its next
+refunded — as mail it takes before its next
 request (`Runtime::take_client_mail`). A headless observer's commit number
 advances when a held commit applies, not when it is submitted. A held
 step whose surface moved since it was decided applies as a stale one, and
@@ -2767,14 +2764,14 @@ callbacks apply, the buffer goes back through its lease, and the next
 buffer committed there is read whole, since its damage was drawn against
 the frame that never applied. Nothing the dispatch thread decided is
 rolled back — so the client's per-surface copy charge stays what the
-dmabuf commit set it to, none, while the surface keeps a previous copy;
-the scene's own ceiling still bounds that copy. The queued commit's
+dmabuf commit set it to while the surface keeps a previous copy, whose room
+the scene's ledger still counts. The queued commit's
 bound runs while it waits behind the awaited one. The client is counted;
 `MAX_FENCE_EXPIRIES` (3) in a row — any dmabuf commit that applies on a
 shown surface, at once or after waiting, ends the run —
 and the runtime asks the client's configure worker to shut its socket, as
 other budget violations end a client. A held commit that fails to apply (a
-pool shrunk under its copy, a scene ceiling) ends the client the same way.
+pool shrunk under its copy) ends the client the same way.
 A departed client's held commits and mail go with its registration. Frame
 callbacks inside held commits count against the client's 256 pending.
 
@@ -2948,17 +2945,11 @@ builds a one-pixel one — and that is the point of moving the checks into the
 constructor: they hold at every construction site rather than at a privileged
 one.
 
-**What buffers cost, per kind.** Nothing counts a surface's bytes any more.
-`Surface::charge` answers a `BufferCharge`, every BUFFER ledger holds one, and
-every buffer ceiling is fed one: the scene's surface total and its
-inactive-surface reservations, the per-client cursor allowance, the
-per-client buffer ceiling `client_surface_total` enforces. What a ceiling
-BOUNDS is still a byte count named per resource — `BufferCeiling` carries
-`host_bytes` and `device_bytes` — so `MAX_SCENE_BYTES` and its neighbours
-keep their names, and prose naming the LIMIT stays right to call them byte
-ceilings. Prose about the MEASURED side drops the word, because that side is
-a charge: `fits` takes one, which is what stops a kind being admitted by a
-limit that never named it. Both readings appear below and neither is stale.
+**What buffers cost, per kind.** Nothing counts a surface's bytes.
+`Surface::charge` answers a `BufferCharge`, which every BUFFER ledger but the
+picture budgets' (`ledger.rs`, one kind to a counter) holds: the per-client
+cursor allowance, and the client's own ledger, `mapped_charges`, which feeds
+the evidence and bounds nothing.
 The application-readiness evidence is fed FROM a charge rather than
 denominated in one: `observe_copied` takes a `BufferCharge` and splits it
 into two independent high-waters, because the largest total a client ever
@@ -2971,16 +2962,13 @@ over things that are not buffers stay in bytes and should: the `wl_shm`
 pools' declared total in the evidence, the deferred-event byte ledger,
 the fbdev device's own size at open, and a demo client sizing its own
 buffer all count one resource with no kind.
-`Surface::resident_bytes` is deleted rather than kept beside the charge: a
-number that meant "bytes" is the thing being replaced, not a caller to
-preserve.
 
 A charge carries TWO quantities per kind, which is
 `applications/hardware-rendering.md`'s fourth row read literally — per
 buffer type and per outstanding lifetime: `shm_bytes` and `shm_held` for
 copies, `dmabuf_bytes` and `dmabuf_held` for dmabufs, and beside them
-`composition_bytes`, what CPU composition of a dmabuf holds in td's
-memory — its snapshot and its copy destination — which is no holding of
+`composition_bytes`, what CPU composition of a dmabuf keeps in td's
+memory — its snapshot — which is no holding of
 its own. `host_bytes` is how much of td's own address space is held,
 copies and composition together, which a dmabuf's allocation adds
 nothing to; `device_bytes` is how much client device memory td holds, each
@@ -2989,51 +2977,19 @@ many copies are held (tests also ask `held`, the count across both kinds).
 A count is not derivable from the bytes: a thousand one-pixel cursors and
 one window can weigh the same and are not the same problem.
 
-Ceilings do not compare a total. Each names its limit PER RESOURCE, as a
-`BufferCeiling` struct literal, and `BufferCharge::fits` destructures both
-sides without `..`, so a new kind breaks `fits` and a new resource breaks
-every ceiling site until its author says what that ceiling allows of it.
-The four sites state their device limits:
-
-- the scene's surface total and its inactive-surface reservations, which
-  share one ledger, bound td's own bytes — copies and the snapshots and
-  memfds of dmabufs — and only count device bytes: a per-surface total
-  would count a dmabuf shown on two surfaces twice.
-  Device memory across every client is bounded where each held buffer is
-  charged once, by the runtime's leases (`Runtime::lease_dmabuf`), at
-  `MAX_SCENE_DEVICE_BYTES` (512 MiB) whatever the output's size: at least
-  what the scene may copy, since a held dmabuf keeps a client's allocation
-  alive rather than growing td's own memory, and more than one client's worth
-  of the per-client limit at UHD. On the target APUs device memory is
-  ordinary RAM ("Device
-  memory" in `applications/hardware-rendering.md`);
-- the per-client cursor allowance allows none. A cursor is drawn from
-  linear bytes when it is committed, and a dmabuf has none until a copy
-  lands, so a dmabuf cursor is declined as an oversized one is, given back
-  at once from a commit, and td's cross stands;
-- the per-client buffer ceiling, `client_surface_ceiling`, allows eight
-  output-sized buffers (`CLIENT_OUTPUT_DMABUFS`, each capped at
-  `MAX_UI_FRAME_BYTES`) beside the `MAX_UI_FRAME_BYTES` allowance for
-  smaller surfaces the copied limit leaves, which also absorbs a driver's
-  pitch, height and page padding. Eight is two output-sized surfaces that
-  redraw together, each with one buffer in each state the
-  lease rule holds a dmabuf in: current, awaiting its fence, queued behind
-  that, and replaced but awaiting the flip that replaced it. Its host half
-  is checked against the client's per-surface copies and compositions, its
-  device half against the client's leases.
-
-A refusal names the resource that ran out (`BufferCharge::exceeded`): td's
-own bytes without a qualifier, and first when both ran out; a dmabuf's as
-`device bytes`.
-
-That is the decision no accessor can make on a ceiling's behalf. A dmabuf's
-allocation occupies no compositor memory and some quantity of device
-memory: a ceiling
-that summed the two would add different things, and one that kept counting
-only compositor bytes would be unbounded in the resource that actually ran
-out. A single `host_bytes()` total compared against a number would have
-compiled through both, and quietly bounded a card's memory in CPU bytes at
-every ceiling at once.
+Host and device bytes are never added: a dmabuf's allocation occupies no
+compositor memory and some quantity of device memory, which on the target
+APUs is ordinary RAM ("Device memory" in
+`applications/hardware-rendering.md`). So each has a budget of its own
+("Picture budgets", below), the second charged by the leases, each held buffer
+once: a per-surface total would count a dmabuf shown on two surfaces twice.
+The one ceiling left is the
+per-client cursor allowance, a `BufferCeiling` naming its limit per resource,
+which `BufferCharge::fits` compares without `..`, so a new kind or a new
+resource breaks the site until its author says what it allows. It allows no
+device bytes: a cursor is drawn from linear bytes when it is committed, and a
+dmabuf has none until a copy lands, so a dmabuf cursor is declined as an
+oversized one is, given back at once from a commit, and td's cross stands.
 
 One path to a charge per kind, used from both sides of a copy.
 `BufferCharge::shm` is what `server.rs`'s `Buffer::declared_charge` returns
@@ -3043,25 +2999,127 @@ constructor is what `Surface::charge` returns for the copy that resulted.
 That single-sources the HOLDING. The byte counts agree for a separate reason
 worth knowing: `ShmSnapshot::new` refuses a buffer whose length is not
 exactly the geometry the reservation was computed from, so the copy cannot
-weigh anything else. The ledgers count what each surface holds now, and
-every replacement subtracts the surface's prior charge before adding the
-new one, so redrawing a surface at its current size is not a second
+weigh anything else. The ledgers count what is held now, and what a redraw
+replaces is not counted beside it, so redrawing a surface at its current size
+is not a second
 holding.
 
 A dmabuf's charge has one path too, `BufferCharge::dmabuf`, from the size
 the importer measured, which `DmabufBuffer::charge` answers, and one
 ledger: the lease that holds it, not the surface that shows it. Its CPU
-composition has one, `BufferCharge::composition` of twice the packed
-image, `2 * width * 4 * height` — the snapshot and the memfd the copy
-helper copies into, each the packed image — which
+composition has one, `BufferCharge::composition` of the packed
+image, `width * 4 * height`, the snapshot, which
 `DmabufBuffer::composition_charge` answers: the client's per-surface
-charge takes it when the commit is decided, and the scene's ledger takes
-it with the device bytes in `Surface::charge`. It is charged whether or
+charge takes it when the commit is decided, and the picture budget when its
+room is given. It is charged whether or
 not a copy has landed, so a landing never grows a ledger, and a dmabuf
-whose composition would carry the client or the scene past its host
-limit is refused as a copy that size is. The memfd goes as soon as the
-surface stops showing a dmabuf (below), so the charge and the memory
-leave together.
+whose composition has no room waits for it. The memory a copy is written to
+on its way to the snapshot is counted apart ("Copy destinations", below).
+
+**Picture budgets.** No ordinary client is disconnected for what its windows
+cost: a client that asks for more than there is keeps running, and a window
+td has no room for is shown plain.
+
+There are two budgets, each the same number of bytes and each for all clients
+together: td's own memory for pictures (`host_bytes`: copies, and the
+composition of dmabufs) and client GPU buffers td keeps alive
+(`device_bytes`). Each is an eighth of the machine's memory
+(`limits::PICTURE_SHARE` of `MemTotal`), at least 128 MiB and at most 2 GiB,
+read once at start and logged. Beside them td holds the output's own frames,
+at most 64 MiB of td GPU images and 64 MiB of helper output:
+
+| Machine | Each budget | Both |
+| --- | --- | --- |
+| check guest, 2048 MiB | about 245 MiB | about 490 MiB |
+| 4 GB | about 480 MiB | about 960 MiB |
+| 16 GB and more | 2 GiB | 4 GiB |
+
+- **One place counts** (`ledger.rs`), and answers for both budgets whether
+  something fits. A picture carries its room with it (`Room`), in the scene or
+  beside it while the surface has no role, and the bytes are counted until it
+  drops; no picture is made and no copy lands without one. While one replaces
+  another both are there and counted, for as long as the runtime's lock is
+  held for that commit. A copy
+  being written carries its own. A client GPU buffer is one lease, whoever
+  shows it ("A dmabuf is leased", below).
+- **The sharing rule** (`Ledger::fits`) is the same for both. Each of the 32
+  clients there may be has a floor of its own, 1/256 of the budget: about
+  1.9 MiB on a 4 GB machine, 8 MiB, near a full window at 1920x1080, from
+  16 GB. The other seven eighths are shared: beyond its floor a client may add
+  to what it holds while it leaves free at least as much as it then holds. One
+  client alone has half of that; when n clients have taken all they may, the
+  next still has its 1 in 2^(n+1) of it, and always its floor. Something
+  small, at most 1/64 of the budget, a menu or a dialog, may pass the
+  client's half while a quarter of the shared part stays free. No client can
+  take the whole, and none is refused for its size alone.
+- **What is held stays held.** The rule is asked only for growth. A surface
+  redrawn at the size it has, or smaller, always has its room, whatever others
+  took since. One that grows without room keeps the room it had, so it is
+  shown again as soon as it is back at that size.
+- **Redraws.** A GPU redraw needs a second buffer while the first is still on
+  the glass. One no larger than the buffer its surface shows stands in that
+  one's room, `MAX_REDRAWS` (3) at most: one awaiting its fence, one queued
+  behind it, and one replaced. It is not counted for others, so no client's
+  redraws refuse another anything. All of a client's together, with those
+  held only until copied (below), are at most a quarter of the budget
+  (120 MiB on a 4 GB machine), or one; past that a redraw asks for room. A
+  buffer that a second surface shows stays in the room it has. What clients
+  hold beside their rooms is memory they allocated themselves, which td keeps
+  from being freed, never td's own.
+- **Copy destinations.** The memfd or GPU image a dmabuf's copy is written to
+  is no part of its picture. Between copies one is kept for each surface, a
+  cache, while the budget has room beside the pictures and the copies in
+  flight, at most `MAX_KEPT_DESTINATIONS` (64) in all; to make room, for a
+  copy or before a new picture is made (`Runtime::picture_room`), td lets go of
+  that client's idle ones first, then of the others'. When none is left to let
+  go, one copy at a time is made past the budget, the reserve, in the order the
+  clients asked for it, so a picture that has its room can always be redrawn.
+  The reserve is at most one surface of twice the output on each side, 37 MB at
+  1920x1200 and 133 MB at 3840x2160. While it is busy
+  another client's copy waits for it, at most the copy bound (1 s), and it is
+  free again however its copy ended. A copy td itself failed to make is asked
+  again at the watchdog's pace, since a still window never commits, if it is
+  the surface's first or its buffer is held only until copied.
+- **No picture room** (`Unshown::Pictures`). The surface holds the client's
+  buffer unread, leased, and waits. A dmabuf waits as itself, a copied buffer
+  as a plain window that holds it (`WaitingShm`). A newer commit takes the
+  same place in the order and gives the older buffer back. Every paint first
+  gives the surfaces on the output that wait what room there is
+  (`Runtime::give_room`): the focused window and its menus first, then in the
+  order they began to wait, a surface that does not fit letting a smaller one
+  behind it try. On the output is what a paint draws, the portal's dialog and
+  a remote view's whole desktop included, and one walk of it finds them all
+  (`Scene::waiting_on_screen`). Room that goes back without a paint asks for
+  one if a waiting surface fits (`Runtime::serve_waiting`). A surface that is
+  not on the output waits until it is. Nothing is given under a lock or
+  attention screen. Hidden windows keep their pictures. A cursor's image is
+  no picture, so a surface that becomes the cursor is read then and waits no
+  more.
+- **No GPU room.** A buffer for a surface in the scene is still leased, only
+  until it is copied, within the client's quarter: once its surface shows the
+  copy the buffer goes back (`Surface::let_go_copied`). So a window its
+  program never draws again is shown all the same. Past the quarter, or for a
+  surface with no role, which nobody copies, the buffer goes straight back
+  (`Unshown::GpuBuffers`), or with the lease another surface has it under,
+  and the client is never left without one. A subsurface that loses its role
+  before the copy lets the buffer go too. The
+  surface then keeps the picture it has if that is of the buffer's size, and
+  reads the next buffer whole; else it is plain, until its next frame.
+- **Too large** (`Unshown::Oversized`): more than twice the output on a side.
+  The buffer is not read, no fence of it is waited for, and it goes straight
+  back; the surface is plain.
+
+A plain window is td's own fill in the window's place, with its title band
+saying why before its title; the client still gets its input, configures and
+frame callbacks. A popup or a subsurface has no band and is only plain. Each
+surface is named in the log once per cause, with its client's app ids, its
+size, and what that client and all clients hold of the budget, in at most
+`MAX_UNSHOWN_LINES` (32) lines a client. One that has no
+role yet shows nothing, so a buffer refused for it is not logged.
+
+What can still end a client is a protocol error, a hostile fence or copy
+(below), a pool it shrank under a read, and a bound no window reaches:
+objects, queued events, and descriptors.
 
 **Descriptors.** Each shm pool, params plane and dmabuf keeps one descriptor
 of the client's open in td for as long as anything refers to it
@@ -3157,20 +3215,21 @@ passes.
   far beyond any client's life.
 - **Bounds.** Params and feedback objects and dmabuf buffers count under
   the client's 512 objects, and each params object or buffer holds one
-  descriptor of the client's count ("Descriptors"). What an attached dmabuf
-  costs is its lease's (below).
+  descriptor of the client's count ("Descriptors"). What an attached
+  dmabuf costs is its lease's (below).
 
 **A dmabuf is leased.** This is `applications/hardware-rendering.md`'s
 leases row. A commit step that will place a client's dmabuf on a tile,
 popup or subsurface takes a lease on it while the commit is decided
 (`Runtime::lease_dmabuf`): one per client buffer, keyed by the buffer's
 serial, charged its device bytes once however many surfaces show it, and
-refused past `MAX_CLIENT_LEASES` (64) buffers a client, past the client's
-device ceiling and past `MAX_SCENE_DEVICE_BYTES` across every client. The
+held only until it is copied, or not taken, when the GPU buffer budget has no
+room for it ("Picture budgets").
+The
 lease hands out a `LeaseToken`, and every holder keeps a clone: the step
 until it applies, then the surface that shows the buffer
 (`SurfaceBuffer::Dmabuf` holds it beside the buffer), including a
-role-less surface's copy the client keeps. Nothing else holds one — a
+role-less surface's, which the runtime holds. Nothing else holds one — a
 pending attach or a synchronized child's cache is the client's state, not
 td's holding, and is given back like a copy's buffer when a commit
 replaces or discards it — and a copy in flight (below), which holds a
@@ -3185,11 +3244,11 @@ and no copy of it is in flight — the lease records the paint that first
 renders the scene without it (`current_epoch`); once that paint is on
 glass no frame in flight still shows the buffer, the lease's charge is
 returned and the buffer goes to the client's configure worker to give
-back. The runtime looks for both after every compound commit, every
+back. The runtime looks for both after every compound commit, every other
 cursor commit, every paint that lands and every copy that finishes, and
-a destroyed role-less surface lets go of its copy inside its own
-transaction, so a buffer whose last holder went is noticed by the settle
-that let it go. A buffer committed again before its lease ended is held
+nothing outside the runtime holds a surface's contents, so a buffer whose
+last holder went is noticed by the settle that let it go. A buffer
+committed again before its lease ended is held
 again on the same lease and nothing is given back for the holding that
 ended; one committed again after its lease ended but before the worker
 took the release has that release withdrawn. A release the worker has
@@ -3205,11 +3264,12 @@ lock across the lookup and the send, as `dismiss_from_seat` does for a
 popup. `a_lease_ends_when_the_paint_without_its_buffer_is_on_glass` pins the
 two steps on a queued backend, and the withdrawn release.
 
-A dmabuf a client also commits where td declines it — to a cursor, an
-orphaned popup, or a synchronized child's cache that a later commit
-replaces — is given back at once there, even while a lease holds it for
-another surface. The protocol leaves release undefined for a buffer
-attached to several surfaces; td answers each attachment on its own.
+A buffer, of either kind, that a commit is done with while a lease holds it for
+another surface goes back with that lease and once, not at the commit
+(`commit::give_back`): a surface that waits for room has yet to read it. One
+replaced in a synchronized child's cache, which no lease ever held, is given
+back at once there. The protocol leaves release undefined for a buffer
+attached to several surfaces.
 
 **Private dmabuf snapshots.** The compositor never maps a client's
 dmabuf. The copy helper (`td-dmabuf-copy/DESIGN.md`) writes into a
@@ -3224,7 +3284,8 @@ consume only a completed private snapshot (`copier.rs`).
   joins the pending one, its damage unioned with it, and the worker copies
   whatever dmabuf the surface shows when it takes the job, so the newest
   buffer is the one copied. Damage wholly outside the buffer queues
-  nothing.
+  nothing, unless the buffer is held only until it is copied: it is then
+  copied whole if nothing else is pending.
 - **What a copy reads.** Its damage, clipped to the buffer, against the
   snapshot the surface already holds. It reads the whole buffer when the
   commit named no damage or damage as large as the buffer, when an
@@ -3357,7 +3418,8 @@ consume only a completed private snapshot (`copier.rs`).
 - **The memfd.** One per surface, `width * 4 * height` bytes, sealed
   against shrinking, growing and further seals, not against writing,
   and never executable (`sys::sealed_memfd`), kept while the surface
-  shows a dmabuf of an unchanged geometry and replaced when the geometry
+  shows a dmabuf of an unchanged geometry and the picture budget has room for
+  it, and replaced when the geometry
   changes. It goes, with any pending copy, as soon as the surface stops
   showing a dmabuf — a copy committed, a detach, an unmap, the role gone
   (`Runtime::prune_copies`, after every compound commit, cursor commit,
@@ -3370,20 +3432,19 @@ consume only a completed private snapshot (`copier.rs`).
 - **The lease.** A job holds a clone of its buffer's lease token until it
   finishes, so a replaced dmabuf is given back only once the copy reading
   it is done; the leases are looked at after every copy that finishes.
-- **Cost.** The snapshot and the memfd are td's memory, charged as above.
+- **Cost.** The snapshot is charged as above, the memfd as "Copy destinations".
 - **Measurement.** Memfd landings read their rectangles under the runtime
   lock. Direct landings count only the bytes restored outside the crop
   as readback. See `applications/hardware-rendering.md`'s "Measurement".
 
-**Holdings are counted, not capped.** `fits` discards `shm_held` and
+**Holdings are counted, not capped.** No budget reads `shm_held` or
 `dmabuf_held`, deliberately. Every copy is released at commit, so a client's
 copies track its live surfaces and `MAX_OBJECTS` already bounds those. The
 lease rule holds a dmabuf for as long as a placement may read it, and what
 bounds those outstanding lifetimes is their device memory: a count of
-buffers as the ceiling would admit a client's few huge ones and refuse its
-many small ones, which is the wrong way round for memory.
-`MAX_CLIENT_LEASES` is a count, but of table entries, not a ceiling: it
-bounds what td stores for a client whose dmabufs are each a page.
+buffers would admit a client's few huge ones and refuse its
+many small ones, which is the wrong way round for memory. The one count is of
+descriptors ("Descriptors", above).
 
 **One place decides that a buffer's lifetime is over.** `give_back_buffer`
 sends every `wl_buffer.release` the dispatch thread decides — a commit
@@ -3525,11 +3586,11 @@ its parent", and each was a defect before it was a rule.
 
 A popup dies with its own unmap, with its parent, and with its client, and its
 SUBMENUS die with it in each case: pixels included, since a chain nothing can
-reach would otherwise hold the scene's byte ceiling, and one left behind comes
+reach would otherwise hold picture memory, and one left behind comes
 back the moment anything remaps its parent. Its charge is given back to the
 CLIENT's accounting too, on the destroy as well as the null attach — a menu
 that returned its pixels to the scene and not to the ledger would have an
-application that opens and dismisses menus disconnected for buffers td is not
+application that opens and dismisses menus reported with buffers td is not
 holding. A destroyed popup also leaves a FRESH configure tracker behind, as a
 destroyed toplevel does: one left initialised says the first configure has been
 sent, so the next role on that xdg_surface would never get one and a client
@@ -3595,7 +3656,7 @@ window or on a menu each left a client charged for descendants td no longer
 held; an orphan's own submenu was the same shape seen from the orphan. Nothing
 accumulated, because a repaint REPLACES a surface's charge rather than adding
 to it, but the charge stood for as long as the client abandoned the surface,
-and what it cost was that client's own ceiling.
+and what it cost was that client's own evidence.
 
 Of the three take-downs that refund, the one at `wl_surface.destroy` looks
 unreachable and is not. `get_popup` refuses a parent xdg_surface with no role
@@ -3796,11 +3857,6 @@ while it holds the runtime lock, and every other client's input, commits and
 repaints behind that — one quiet client stopping the compositor. Review built
 that interleaving out of td's first two fixes taken together. The registrations are a leaf: nothing
 is acquired while they are held.
-
-One consequence is recorded rather than fixed: the client's ceiling is not
-refunded until it DESTROYS the popup, because `mapped_charges` is the dispatch
-thread's own. A client that never destroys keeps its own quota spent, which is
-its ceiling and nobody else's.
 
 The check is a WALK rather than a look at the parent. The rule reads one level
 but is inductive: a popup is only a grabbing parent while the thing IT hangs
@@ -4403,7 +4459,7 @@ charge is two quantities and a pair taken together would report neither.
 order, no trailing data, the minimum and maximum sentinel-pixel counts, at
 least one object/pool/shm byte/copied byte/copied buffer, and each resource's
 absolute ceiling before it reproduces the line. For copied pixels that is
-288 MiB. Commit admission applies the output-specific budget. Matching surface
+2 GiB, the most a picture budget is. Matching surface
 keys remain after the one-shot publication so launcher activation can reuse
 the service-owned window; role, surface and client teardown remove them and their
 telemetry registration. `probe-application SOCKET ID RGB-A RGB-B` connects and
@@ -5447,13 +5503,13 @@ arranged by nothing, focuses nothing and is drawn over everything.
 A buffer committed before any role is assigned is retained but undisplayed.
 This matters when the first cursor response arrives after pointer focus has
 left: the ignored `set_cursor` consumes no role, but its following buffer
-commit must not disconnect the client. Such contents share the inactive
-surface storage and the ordinary per-client/scene byte and output-relative
-dimension ceilings with retired subsurfaces. Input regions commit normally;
+commit must not disconnect the client. Such contents are held as a retired
+subsurface's are, under the picture budgets and the output-relative size
+bound ("Picture budgets"). Input regions commit normally;
 callbacks receive done/delete-id at this commit, not at later role
 assignment. Buffer releases follow copying, and no tile or hit target is
 created. Replacement, null attach, surface destruction and disconnect
-refund the same reservations. Stale cursor serials and focus checks are
+give back what they hold. Stale cursor serials and focus checks are
 unchanged.
 
 A later valid cursor-role assignment transfers the retained image into the
@@ -5621,8 +5677,8 @@ Resource ceilings are part of the protocol boundary: at most 32 clients run
 at once, each has at most 512 objects, 256 shm pools, params planes and
 dmabufs ("Descriptors"), 64 queued descriptors, one pending layout
 wakeup, 256 pending seat deliveries, 128 unapplied synchronized-subsurface
-commits, and 256 pending frame callbacks. The retained surface-pixel budget
-is set from the active output as described below.
+commits, and 256 pending frame callbacks. Retained surface pixels are bounded
+for all clients together, as described below.
 The pool-resource identity stays charged through live buffer objects, pending
 attaches and synchronized caches after its pool object is destroyed; its
 declared size, kept for the evidence, rises monotonically with a resize across
@@ -5651,22 +5707,12 @@ Each XDG surface has at most 32 current-generation configures. During remap it
 may additionally retain the previous generation's bounded set while the one
 new initial serial is pending, for at most 33 serials total; the tracker
 enforces the retained-generation bound itself. Output pixels and the bundled
-demo's generated buffer each have a 32 MiB ceiling. Each Wayland connection
-gets a retained-surface budget of 32 MiB plus eight tightly packed output
-frames (`CLIENT_OUTPUT_FRAMES`) at four bytes per pixel, up to 288 MiB. A
-copied surface of the output's size costs one frame and a GPU one two, its
-snapshot and its copy destination, so a window of a copied toplevel under GPU
-content costs three: the frames hold two such windows and one more GPU
-surface, and the 32 MiB menus and the shadow pixels beyond the window
-geometry. A commit this budget refuses is logged with a second line that
-names the client's app ids, at most four, the refused surface and the twelve
-largest held, each by role, size, kind and bytes of td's memory. One refused
-for its GPU buffer, by the client's or the scene's device ceiling or the
-lease count, is logged with a line of its own: the app ids, the refused
-buffer with its device bytes and its surface, and what the client's leases
-hold, their number, their device bytes and the eight largest. Cursor-role
-pixels are outside that total and carry their own PER-CLIENT ceiling of
-1 MiB, which is four cursors at the maximum
+demo's generated buffer each have a 32 MiB ceiling. What clients' pictures
+and GPU buffers may make td hold is bounded for all of them together
+("Picture budgets", above), and so are the descriptors behind them. Cursor-role
+pixels
+are outside those budgets and carry a PER-CLIENT ceiling of 1 MiB, which
+is four cursors at the maximum
 dimension below or an ordinary animated set hundreds of frames deep. Per
 client rather than one shared ledger, for the reason the tile path is: a
 single first-come total lets one client that pointed with a few full-size
@@ -5678,14 +5724,14 @@ same-sized comparison frame; it fails rather than publishing if that bounded
 allocation cannot be made, and reuses it across later attempts. Framebuffer and
 client buffer dimensions share a 16,384-pixel ceiling. The separate output
 area limit is 8,388,608 pixels at four bytes per pixel. It admits a tight
-3840x2160 output and rejects a 4096x2160 output. A non-cursor client buffer is
-refused before copying when either committed dimension exceeds twice the
-current scale-1 output. Exact output dimensions
+3840x2160 output and rejects a 4096x2160 output. A non-cursor client buffer
+that is more than twice the current scale-1 output on a side is not read: its
+surface is a plain window ("Picture budgets") and the buffer goes back. Exact
+output dimensions
 are too tight: XDG window geometry may crop client-side shadows and decoration
 extents outside the window, and the pinned Firefox startup frame is 1256x824
-on a 1280x800 output. The independent copied-pixel budget bounds the total
-area retained for the connection. A synchronized child is checked both when its
-commit enters the cache and when the parent applies it. A CURSOR is bounded
+on a 1280x800 output. A synchronized child is checked when its parent applies
+its commit. A CURSOR is bounded
 separately and far more tightly, at 256 pixels on a side: themes stop
 there, so nothing an operator would see is refused, and what it bounds is a
 client naming a surface of output size as its cursor — which the protocol
@@ -5705,15 +5751,7 @@ or the bound would limit what td holds while every connected client could
 still make it materialise an image of full output size at once. Its buffer is
 released either way, because a client left waiting on a buffer it is entitled
 to reuse stops drawing altogether — a worse failure than the cursor it asked
-for not appearing. The complete
-scene retains at most 512 MiB of td's own memory (`MAX_SCENE_BYTES`),
-whatever the output's size. It is one total for every client because
-windows on other workspaces and behind tabs keep their pixels, each a whole
-output: sixteen copied windows of the largest output fit, or eight GPU ones,
-which cost a snapshot and a copy destination each. Past it, the client whose
-commit does not fit is disconnected. No one connection reaches it, and up to
-2880x1800 two at their own budgets above leave room for a third's window; at
-3840x2160 two such, or several large programs together, can. Rendering
+for not appearing. Rendering
 clips rows and columns to the output before visiting pixels. These are
 availability bounds on what clients make td hold, not isolation between
 mutually distrusting users.

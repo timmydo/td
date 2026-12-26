@@ -7108,7 +7108,7 @@ mod tests {
             .unwrap()
             .commit(
                 dmabuf,
-                crate::buffer::Surface::dmabuf_showing(buffer, None, Some(pixels)),
+                crate::buffer::Surface::dmabuf_of(buffer, None, Some(pixels)),
             )
             .unwrap();
         let answered = report(&runtime);

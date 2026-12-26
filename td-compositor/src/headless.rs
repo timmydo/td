@@ -311,6 +311,7 @@ pub(crate) fn run(args: &[String], mut input: impl Read + Send + 'static) -> Res
         let framebuffer =
             Framebuffer::headless(directory.output_file()?, options.width, options.height)?;
         let mut runtime = Runtime::headless(framebuffer, identity);
+        runtime.set_limits(&crate::limits::Limits::read(Path::new("/proc")));
         if options.clipboard_control {
             runtime.enable_clipboard_control()?;
         }

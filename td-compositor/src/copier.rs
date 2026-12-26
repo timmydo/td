@@ -13,10 +13,9 @@
 //! asked for, bounded by `COPY_BOUND`, and killed, reaped and spawned again
 //! after a copy it did not finish.
 
-use crate::buffer::{
-    DamageRect, DamageRegion, DmabufBuffer, LeaseToken, Surface, SHM_BYTES_PER_PIXEL,
-};
+use crate::buffer::{DamageRect, DamageRegion, DmabufBuffer, Surface, SHM_BYTES_PER_PIXEL};
 use crate::copy_wire::{CopyRect, Refusal, Request, MAX_RECTS, REPLY_GPU, REPLY_OK, REQUEST_BYTES};
+use crate::ledger::{LeaseToken, Room};
 use crate::runtime::Runtime;
 use crate::scene::SurfaceKey;
 use crate::sys;
@@ -125,6 +124,10 @@ pub(crate) struct CopyJob {
     pub(crate) buffer: Arc<DmabufBuffer>,
     pub(crate) lease: Option<Arc<LeaseToken>>,
     pub(crate) destination: Arc<File>,
+    /// The memory its rows are written to.
+    pub(crate) writing: Room,
+    /// Its destination is past the budget (`Runtime::destination_room`).
+    pub(crate) reserved: bool,
     pub(crate) target: Option<DirectTarget>,
     pub(crate) region: DamageRegion,
     pub(crate) whole: bool,
@@ -301,6 +304,14 @@ pub(crate) struct Destination {
     pub(crate) file: Arc<File>,
     pub(crate) width: usize,
     pub(crate) height: usize,
+}
+
+impl Destination {
+    pub(crate) fn bytes(&self) -> usize {
+        self.width
+            .saturating_mul(self.height)
+            .saturating_mul(SHM_BYTES_PER_PIXEL)
+    }
 }
 
 /// What a worker's turn found. It lives on the stack for one turn, so the
@@ -794,6 +805,8 @@ mod tests {
             buffer: Arc::new(buffer),
             lease: None,
             destination: Arc::new(destination(2, 2).unwrap()),
+            writing: Room::for_test(0),
+            reserved: false,
             target: None,
             region,
             whole: true,
@@ -988,9 +1001,11 @@ mod tests {
                 (1600usize * 900 * 4).next_multiple_of(4096),
             )),
             destination: Arc::new(destination(1600, 900).unwrap()),
+            writing: Room::for_test(0),
+            reserved: false,
             target: None,
             region: DamageRegion::whole(1600, 900),
-            lease: Some(Arc::new(LeaseToken)),
+            lease: Some(Arc::new(LeaseToken::default())),
             whole: true,
             gpu_allowed: true,
             ticket: 1,

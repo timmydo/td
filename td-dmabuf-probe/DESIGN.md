@@ -45,15 +45,17 @@ reads its `dev_t` with `stat`.
 
 ## What it proves
 
-Each proof is one line on standard output, its first word a marker the
-check requires in this order: `TD-DMABUF-NODES`, `-DEVICE`, `-IMPORT`,
-`-COMPOSITED`, `-FENCE`, `-RELEASE`, `-HOSTILE-MEMFD`, `-HOSTILE-STRIDE`,
-`-HOSTILE-FOREIGN`, `-HOSTILE-OVERSIZED`, `-HOSTILE-BOUNDS`,
-`-HOSTILE-FORMAT`, `-HOSTILE-IMMED`, `-HOSTILE-CEILING`,
-`-HOSTILE-UNSIGNALLED`, `-HOSTILE-REWRITE`, `-HOSTILE-FLOOD`,
-`-WITNESS`, then `TD-DMABUF-OK`. Any failure prints `TD-DMABUF-FAIL` and
-why instead. `TD-DMABUF-END` is always last; the check stops the guest
-on it.
+Each proof is one line on standard output, written at once with a newline
+before it and after it (`say.rs`): other programs write to the same console,
+and a mark behind a line one of them has not ended would not be found. Its
+first word is a marker the check requires in this order:
+`TD-DMABUF-NODES`, `-DEVICE`, `-IMPORT`, `-COMPOSITED`, `-FENCE`,
+`-RELEASE`, `-HOSTILE-MEMFD`, `-HOSTILE-STRIDE`, `-HOSTILE-FOREIGN`,
+`-HOSTILE-OVERSIZED`, `-HOSTILE-BOUNDS`, `-HOSTILE-FORMAT`,
+`-HOSTILE-IMMED`, `-HOSTILE-BUDGET`, `-HOSTILE-UNSIGNALLED`,
+`-HOSTILE-REWRITE`, `-HOSTILE-FLOOD`, `-WITNESS`, then `TD-DMABUF-OK`. Any
+failure prints `TD-DMABUF-FAIL` and why instead. `TD-DMABUF-END` is always
+last; the check stops the guest on it.
 
 Buffers are 64 by 64 XRGB8888 vgem dumb buffers, exported through PRIME
 and filled with one colour each through a mapping of the exporter's
@@ -78,9 +80,13 @@ copy's middle pixel. The probe reads state; it never looks at the screen.
   smaller than its declared rows (`out_of_bounds`), NV12 and an invalid
   modifier (`invalid_format`), and a memfd and the too-wide plane through
   `create_immed` (`invalid_wl_buffer`).
-- The device ceiling: a commit of a 256 MiB vgem buffer, never written so
-  it costs the guest nothing, ends the client, past any client's device
-  ceiling at outputs up to 2880x1800.
+- The GPU buffer budget, on one connection: sixteen 32 MiB vgem buffers,
+  never written so they cost the guest nothing, each committed to a
+  role-less surface, of which the compositor holds some and gives the rest
+  straight back; then a 256 MiB one on the window, which comes back and
+  leaves the window with no picture. The client lives, a small buffer it
+  commits next is shown, and a client that starts while the hoard stands
+  has its buffer shown.
 - A fence that never signals: each of two commits expires between 2.5 and
   7 s after it (the bound is 3 s), the window keeps its colour, the run
   counts, the buffer is given back; the third ends the client, no sooner
@@ -103,19 +109,21 @@ copy's middle pixel. The probe reads state; it never looks at the screen.
   the control socket's answers.
 
 The check also requires the compositor's own log lines: naming vgem's
-render node (the same `226:N` the probe read), and ending the ceiling,
-fence and copy clients in that order, with three distinct client IDs.
-The two services' output can reach the console in either order. Each
-end must fall after the preceding case's probe line and before the
+render node (the same `226:N` the probe read); saying that the hoarding
+client's surface has no GPU buffer memory, with what that client and all
+clients hold, at most half the budget and the budget; and ending the fence
+and copy clients. The three come in that order, with three distinct client
+IDs. The two services' output can reach the console in either order. Each
+line must fall after the preceding case's probe line and before the
 following case's line, on either side of its own case's line.
 
 ## Code
 
 `wire.rs` is the Wayland wire format, `conn.rs` one connection (pings
 answered, configures acknowledged and releases counted while it waits),
-`report.rs` the control report's grammar, `sysfs.rs` vgem's discovery
-and `sys.rs` the unsafe surface. Nothing allocates per event; requests
-and events live in fixed buffers.
+`report.rs` the control report's grammar, `say.rs` the marks, `sysfs.rs`
+vgem's discovery and `sys.rs` the unsafe surface. Nothing allocates per
+event; requests and events live in fixed buffers.
 
 ## Testing
 

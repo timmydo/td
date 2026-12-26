@@ -41,6 +41,7 @@ fn only_sys_holds_unsafe_code() {
             "fail.rs",
             "main.rs",
             "report.rs",
+            "say.rs",
             "sys.rs",
             "sysfs.rs",
             "wire.rs"

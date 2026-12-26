@@ -12,12 +12,14 @@
 mod conn;
 mod fail;
 mod report;
+mod say;
 mod sys;
 mod sysfs;
 mod wire;
 
 use conn::{Conn, Outcome};
 use fail::{Fail, Res};
+use say::say;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -77,10 +79,13 @@ const OUT_OF_BOUNDS: u32 = 6;
 const INVALID_WL_BUFFER: u32 = 7;
 /// One pixel past the compositor's largest surface side (16384).
 const OVERSIZED: u32 = 16_385;
-/// A square vgem buffer's side whose 32-bit pixels, 256 MiB, pass any
-/// client's device ceiling at outputs up to 2880x1800 (32 MiB beside eight
-/// output-sized buffers).
-const CEILING_SIDE: u32 = 8192;
+/// A square vgem buffer's side whose 32-bit pixels, 256 MiB, pass what one
+/// client may hold of any GPU buffer budget under 512 MiB; the check's guest
+/// has 256 MiB.
+const HUGE_SIDE: u32 = 8192;
+/// The hoard: buffers of 32 MiB each, 512 MiB in all, twice that budget.
+const HOARD: usize = 16;
+const HOARD_SIDES: (u32, u32) = (4096, 2048);
 
 /// The compositor's fence bound and how far either side of it an expiry
 /// may land; the copy bound's three failures likewise.
@@ -104,16 +109,16 @@ const CALLBACK_DONE: u16 = 0;
 fn main() -> ExitCode {
     let code = match run() {
         Ok(()) => {
-            println!("TD-DMABUF-OK");
+            say!("TD-DMABUF-OK");
             ExitCode::SUCCESS
         }
         Err(fail) => {
-            println!("TD-DMABUF-FAIL {fail}");
+            say!("TD-DMABUF-FAIL {fail}");
             ExitCode::FAILURE
         }
     };
     // Last, pass or fail: the check stops the guest on it.
-    println!("TD-DMABUF-END");
+    say!("TD-DMABUF-END");
     code
 }
 
@@ -178,7 +183,7 @@ fn run() -> Res<()> {
             Ok(_) => return Err(Fail::new("the human's identity opened a vgem node")),
         }
     }
-    println!(
+    say!(
         "TD-DMABUF-NODES card={} render={} owner=0:0 mode=0600 human-open=refused",
         vgem.card.as_str(),
         vgem.render.as_str()
@@ -212,7 +217,7 @@ fn run() -> Res<()> {
         } else {
             hostile_imports(&probe, &mut main, &ids)
                 .and_then(|()| hostile_fatal(&probe))
-                .and_then(|()| ceiling(&probe))
+                .and_then(|()| budget(&probe))
                 .and_then(|()| unsignalled(&probe))
                 .and_then(|()| rewrite(&probe))
                 .and_then(|()| flood(&probe))
@@ -234,7 +239,7 @@ fn run() -> Res<()> {
             gap.max(slowest),
         ));
     }
-    println!(
+    say!(
         "TD-DMABUF-WITNESS frames={frames} max-gap-ms={gap} ctl-answers={answers} ctl-max-ms={slowest}"
     );
     // The first connection outlived every hostile one and still shows B.
@@ -336,7 +341,7 @@ fn device(conn: &mut Conn, ids: &Ids, render: u64, name: &str) -> Res<()> {
         ));
     }
     let (major, minor) = device::device_numbers(main_device);
-    println!("TD-DMABUF-DEVICE main_device={major}:{minor} vgem={name}");
+    say!("TD-DMABUF-DEVICE main_device={major}:{minor} vgem={name}");
     Ok(())
 }
 
@@ -582,7 +587,7 @@ fn report(probe: &Probe<'_>, app_id: &str) -> Res<Option<report::Window>> {
     probe.slowest_answer_ms.fetch_max(took, Ordering::Relaxed);
     if !output.status.success() {
         let said = std::str::from_utf8(&output.stderr).unwrap_or("(not UTF-8)");
-        println!("td-dmabuf-probe: td-ctl dmabuf said: {}", said.trim_end());
+        say!("td-dmabuf-probe: td-ctl dmabuf said: {}", said.trim_end());
         return Err(Fail::new("td-ctl dmabuf was refused"));
     }
     let text = std::str::from_utf8(&output.stdout)
@@ -632,11 +637,11 @@ fn composite(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids, window: Window) -> R
     if first < SERVER_IDS {
         return Err(Fail::with("created named a client id", u64::from(first)));
     }
-    println!("TD-DMABUF-IMPORT buffer={first:#x} created=yes");
+    say!("TD-DMABUF-IMPORT buffer={first:#x} created=yes");
     let callback = show(conn, window, first)?;
     expect_got(conn.done(callback, secs(10)?)?)?;
     await_window(probe, conn, app, |w| w.dmabuf && w.pixel == Some(PIXEL_A))?;
-    println!("TD-DMABUF-COMPOSITED pixel={:06x}", PIXEL_A);
+    say!("TD-DMABUF-COMPOSITED pixel={:06x}", PIXEL_A);
 
     let b = bo(probe.card, SIZE, SIZE, PIXEL_B)?;
     let second = imported(import(conn, ids, &Plane::of(&b), true)?)?;
@@ -659,16 +664,17 @@ fn composite(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids, window: Window) -> R
     await_window(probe, conn, app, |w| {
         w.held == 0 && w.pixel == Some(PIXEL_B)
     })?;
-    println!(
+    say!(
         "TD-DMABUF-FENCE held=1 pixel-held={:06x} signalled pixel={:06x}",
-        PIXEL_A, PIXEL_B
+        PIXEL_A,
+        PIXEL_B
     );
 
     released(conn, first, secs(10)?)?;
     if conn.releases(second) != 0 {
         return Err(Fail::new("the shown buffer was released"));
     }
-    println!("TD-DMABUF-RELEASE buffer={first:#x} shown={second:#x} kept=yes");
+    say!("TD-DMABUF-RELEASE buffer={first:#x} shown={second:#x} kept=yes");
     Ok((a, b))
 }
 
@@ -681,14 +687,14 @@ fn hostile_imports(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids) -> Res<()> {
     if import(conn, ids, &plane(&memfd), false)? != Import::Failed {
         return Err(Fail::new("a memfd offered as a dmabuf was not refused"));
     }
-    println!("TD-DMABUF-HOSTILE-MEMFD create=failed");
+    say!("TD-DMABUF-HOSTILE-MEMFD create=failed");
     let narrow = bo(probe.card, SIZE, SIZE, PIXEL_UNSHOWN)?;
     let mut stride = Plane::of(&narrow);
     stride.stride = ROW - 4;
     if import(conn, ids, &stride, false)? != Import::Failed {
         return Err(Fail::new("a stride narrower than a row was not refused"));
     }
-    println!("TD-DMABUF-HOSTILE-STRIDE stride={} create=failed", ROW - 4);
+    say!("TD-DMABUF-HOSTILE-STRIDE stride={} create=failed", ROW - 4);
     let (reader, _writer) = std::io::pipe().map_err(|e| Fail::io("make a pipe", &e))?;
     let null = File::open("/dev/null").map_err(|e| Fail::io("open /dev/null", &e))?;
     if import(conn, ids, &plane(&reader), false)? != Import::Failed
@@ -698,7 +704,7 @@ fn hostile_imports(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids) -> Res<()> {
             "a pipe or /dev/null offered as a dmabuf was not refused",
         ));
     }
-    println!("TD-DMABUF-HOSTILE-FOREIGN pipe=failed null=failed");
+    say!("TD-DMABUF-HOSTILE-FOREIGN pipe=failed null=failed");
     if import(conn, ids, &oversized(&narrow), false)? != Import::Failed {
         return Err(Fail::new("dimensions past the limit were not refused"));
     }
@@ -708,7 +714,7 @@ fn hostile_imports(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids) -> Res<()> {
     if shown.pixel != Some(PIXEL_B) {
         return Err(Fail::new("a refused import changed what the window shows"));
     }
-    println!("TD-DMABUF-HOSTILE-OVERSIZED width={OVERSIZED} create=failed alive=yes ctl=answered");
+    say!("TD-DMABUF-HOSTILE-OVERSIZED width={OVERSIZED} create=failed alive=yes ctl=answered");
     Ok(())
 }
 
@@ -735,7 +741,7 @@ fn hostile_fatal(probe: &Probe<'_>) -> Res<()> {
     let mut bounds = Plane::of(&small);
     bounds.stride = ROW;
     fatal(probe, &bounds, false, OUT_OF_BOUNDS)?;
-    println!(
+    say!(
         "TD-DMABUF-HOSTILE-BOUNDS declared={SIZE}x{SIZE} buffer=16x16 error=out_of_bounds closed=yes"
     );
     let any = bo(probe.card, SIZE, SIZE, PIXEL_UNSHOWN)?;
@@ -745,13 +751,11 @@ fn hostile_fatal(probe: &Probe<'_>) -> Res<()> {
     let mut modifier = Plane::of(&any);
     modifier.modifier = MOD_INVALID;
     fatal(probe, &modifier, false, INVALID_FORMAT)?;
-    println!("TD-DMABUF-HOSTILE-FORMAT nv12=invalid_format modifier=invalid_format closed=yes");
+    say!("TD-DMABUF-HOSTILE-FORMAT nv12=invalid_format modifier=invalid_format closed=yes");
     let memfd = sys::memfd(u64::from(ROW * SIZE)).map_err(|e| Fail::io("make a memfd", &e))?;
     fatal(probe, &plane(&memfd), true, INVALID_WL_BUFFER)?;
     fatal(probe, &oversized(&any), true, INVALID_WL_BUFFER)?;
-    println!(
-        "TD-DMABUF-HOSTILE-IMMED memfd=invalid_wl_buffer oversized=invalid_wl_buffer closed=yes"
-    );
+    say!("TD-DMABUF-HOSTILE-IMMED memfd=invalid_wl_buffer oversized=invalid_wl_buffer closed=yes");
     Ok(())
 }
 
@@ -782,20 +786,59 @@ fn ended(conn: &mut Conn) -> Res<()> {
     }
 }
 
-/// The device ceiling: a client whose dmabufs would hold more device
-/// memory than its ceiling allows is ended at the commit that would hold
-/// them. One vgem buffer far past it, never written, so it costs the
-/// guest no memory, imports (its 64-pixel image fits it) and is refused
-/// when committed.
-fn ceiling(probe: &Probe<'_>) -> Res<()> {
+/// The GPU buffer budget. A client keeps showing 32 MiB buffers, each on a
+/// role-less surface of its own and never written, so they cost the guest
+/// nothing: the compositor holds what one client may and gives the rest
+/// straight back. A 256 MiB buffer on its window, under the hoard, comes
+/// back too and leaves the window without a picture. The client lives, a
+/// buffer there is room for is then shown, and a client that starts while
+/// the hoard stands draws.
+fn budget(probe: &Probe<'_>) -> Res<()> {
+    let app = "td-dmabuf-probe-budget";
     let mut conn = Conn::open(probe.wayland, secs(10)?)?;
     let ids = Ids::bind(&mut conn)?;
-    let window = toplevel(&mut conn, &ids, "td-dmabuf-probe-ceiling")?;
-    let (huge, bytes) = unfilled(probe.card, CEILING_SIDE, CEILING_SIDE)?;
+    let window = toplevel(&mut conn, &ids, app)?;
+    let mut refused = 0usize;
+    for _ in 0..HOARD {
+        let surface = conn.new_id();
+        conn.send(Request::new(ids.compositor, COMPOSITOR_CREATE_SURFACE).uint(surface))?;
+        let (width, height) = HOARD_SIDES;
+        let (large, _) = unfilled(probe.card, width, height)?;
+        let buffer = imported(import(&mut conn, &ids, &Plane::of(&large), true)?)?;
+        show(&mut conn, Window { surface }, buffer)?;
+        expect_got(conn.sync(secs(5)?)?)?;
+        if conn.releases(buffer) > 0 {
+            refused += 1;
+        }
+    }
+    if refused == 0 || refused == HOARD {
+        return Err(Fail::with(
+            "the compositor held all or none of a hoard of buffers",
+            refused as u64,
+        ));
+    }
+    let (huge, bytes) = unfilled(probe.card, HUGE_SIDE, HUGE_SIDE)?;
     let buffer = imported(import(&mut conn, &ids, &Plane::of(&huge), true)?)?;
     show(&mut conn, window, buffer)?;
-    ended(&mut conn)?;
-    println!("TD-DMABUF-HOSTILE-CEILING bytes={bytes} committed=refused closed=yes");
+    released(&mut conn, buffer, secs(5)?)?;
+    await_window(probe, &mut conn, app, |w| !w.dmabuf && w.pixel.is_none())?;
+    let small = bo(probe.card, SIZE, SIZE, PIXEL_U)?;
+    let buffer = imported(import(&mut conn, &ids, &Plane::of(&small), true)?)?;
+    show(&mut conn, window, buffer)?;
+    await_window(probe, &mut conn, app, |w| w.pixel == Some(PIXEL_U))?;
+    let late = "td-dmabuf-probe-late";
+    let mut other = Conn::open(probe.wayland, secs(10)?)?;
+    let other_ids = Ids::bind(&mut other)?;
+    let other_window = toplevel(&mut other, &other_ids, late)?;
+    let drawn = bo(probe.card, SIZE, SIZE, PIXEL_P)?;
+    let buffer = imported(import(&mut other, &other_ids, &Plane::of(&drawn), true)?)?;
+    show(&mut other, other_window, buffer)?;
+    await_window(probe, &mut other, late, |w| w.pixel == Some(PIXEL_P))?;
+    expect_got(conn.sync(secs(5)?)?)?;
+    say!(
+        "TD-DMABUF-HOSTILE-BUDGET hoard={HOARD} given-back={refused} huge={bytes} \
+         window=plain redrawn=yes late-client=drew alive=yes"
+    );
     Ok(())
 }
 
@@ -846,7 +889,7 @@ fn unsignalled(probe: &Probe<'_>) -> Res<()> {
                     ended as u64,
                 ));
             }
-            println!(
+            say!(
                 "TD-DMABUF-HOSTILE-UNSIGNALLED bound-ms={FENCE_BOUND_MS} expiry-ms={},{} pixel={:06x} expiries=1,2 disconnected-ms={ended}",
                 expired[0], expired[1], PIXEL_U
             );
@@ -926,7 +969,7 @@ fn rewrite(probe: &Probe<'_>) -> Res<()> {
             ended as u64,
         ));
     }
-    println!("TD-DMABUF-HOSTILE-REWRITE copy-bound-ms=1000 failures=3 disconnected-ms={ended}");
+    say!("TD-DMABUF-HOSTILE-REWRITE copy-bound-ms=1000 failures=3 disconnected-ms={ended}");
     Ok(())
 }
 
@@ -1036,7 +1079,7 @@ fn flood(probe: &Probe<'_>) -> Res<()> {
     let params = objects.new_id();
     objects.send(Request::new(ids.dmabuf, DMABUF_CREATE_PARAMS).uint(params))?;
     ended(&mut objects)?;
-    println!(
+    say!(
         "TD-DMABUF-HOSTILE-FLOOD commits={FLOOD_COMMITS} held-max={most} frames-answered={FLOOD_COMMITS} objects-held={MAX_OBJECTS} ended-at={}",
         MAX_OBJECTS + 1
     );

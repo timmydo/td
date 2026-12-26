@@ -3512,22 +3512,23 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
 /// What td-compositor logs at start in the dmabuf test mode, before the
 /// render node's `226:MINOR`.
 const COMPOSITOR_NAMES_VGEM: &str = "td-compositor: zwp_linux_dmabuf_v1 names vgem render node ";
-/// What td-compositor logs when it ends a client for each bound the hostile
-/// clients reach: three expired fences and three failed copies in a row,
-/// each the line's end (a run continued across destroyed surfaces says
-/// more), and a commit past the client's device ceiling.
+/// What td-compositor logs for each bound the hostile clients reach: ending
+/// a client for three expired fences or three failed copies in a row, each
+/// the line's end (a run continued across destroyed surfaces says more), and
+/// for a surface refused GPU buffer memory, before what is held of it.
 const COMPOSITOR_FENCE_RUN: &str = "let 3 fences in a row pass their bound";
 const COMPOSITOR_COPY_RUN: &str = "failed 3 copies in a row";
-const COMPOSITOR_DEVICE_CEILING: &str = " device bytes, exceeding ";
+const COMPOSITOR_GPU_BUDGET: &str = " has no GPU buffer memory: it holds ";
 const COMPOSITOR_CLIENT: &str = " client ";
 
 /// The dmabuf check's console: every line td-dmabuf-probe prints, in its
 /// order, `TD-DMABUF-OK` among them and `TD-DMABUF-FAIL` not; the
 /// compositor naming vgem's render node, the same node the probe read as
-/// `main_device`; and the compositor ending each client the probe ended
-/// for a bound. The two services' logs reach the console independently.
-/// Each end can appear on either side of its probe line, between that
-/// line's neighbours. The three ends must name distinct clients in order.
+/// `main_device`; the compositor refusing one GPU buffer memory while what
+/// it holds stays in its budget, and ending the two the probe ended for a
+/// bound. The two services' logs reach the console independently. Each line
+/// can appear on either side of its probe line, between that line's
+/// neighbours. The three must name distinct clients in order.
 fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
     let lines = || console.lines().map(str::trim);
     if let Some(failed) =
@@ -3587,18 +3588,18 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
             .unwrap_or(rest.len());
         rest.get(..digits).filter(|id| !id.is_empty())
     }
-    let (ceiling_at, ceiling) = logged(
+    let (budget_at, budget) = logged(
         "TD-DMABUF-HOSTILE-IMMED",
         "TD-DMABUF-HOSTILE-UNSIGNALLED",
         &|line| {
             line.contains("td-compositor: ")
                 && client(line).is_some()
-                && line.contains(COMPOSITOR_DEVICE_CEILING)
+                && line.contains(COMPOSITOR_GPU_BUDGET)
         },
     )
-    .ok_or("td-compositor did not log the device ceiling it ended a client for")?;
+    .ok_or("td-compositor did not log refusing the hoard GPU buffer memory")?;
     let (fences_at, fences) = logged(
-        "TD-DMABUF-HOSTILE-CEILING",
+        "TD-DMABUF-HOSTILE-BUDGET",
         "TD-DMABUF-HOSTILE-REWRITE",
         &|line| {
             line.contains("td-compositor: ")
@@ -3617,13 +3618,25 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
         },
     )
     .ok_or("td-compositor did not log ending the client whose copies stall")?;
-    if ceiling_at >= fences_at || fences_at >= copies_at {
-        return Err("td-compositor logged the three client ends out of order".into());
+    if budget_at >= fences_at || fences_at >= copies_at {
+        return Err("td-compositor logged the three bounds out of order".into());
     }
-    let ids = [client(ceiling), client(fences), client(copies)];
+    // Every refusal states what is held: one client's half at most, and all
+    // of them the budget.
+    let within = |held: &str| {
+        let (own, rest) = held.split_once(" bytes, all clients ")?;
+        let (all, budget) = rest.split_once(" of ")?;
+        let figure = |text: &str| text.parse::<u64>().ok();
+        let (own, all, budget) = (figure(own)?, figure(all)?, figure(budget)?);
+        (own <= budget / 2 && all <= budget).then_some(())
+    };
+    for (_, held) in lines().filter_map(|line| line.split_once(COMPOSITOR_GPU_BUDGET)) {
+        within(held).ok_or("td-compositor went past its GPU buffer budget")?;
+    }
+    let ids = [client(budget), client(fences), client(copies)];
     if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
         return Err(format!(
-            "td-compositor ended one client for two bounds: {ceiling} / {fences} / {copies}"
+            "td-compositor named one client for two bounds: {budget} / {fences} / {copies}"
         ));
     }
     Ok(td_recipe::shared::DMABUF_PROBE_MARKERS.len())
@@ -3676,7 +3689,7 @@ pub(crate) fn run_dmabuf(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             || line.contains(COMPOSITOR_NAMES_VGEM)
             || line.contains(COMPOSITOR_FENCE_RUN)
             || line.contains(COMPOSITOR_COPY_RUN)
-            || line.contains(COMPOSITOR_DEVICE_CEILING)
+            || line.contains(COMPOSITOR_GPU_BUDGET)
     }) {
         println!("   [native-boot-dmabuf] guest: {}", line.trim());
     }
@@ -13533,8 +13546,8 @@ mod tests {
     }
 
     /// The console the dmabuf check passes: each probe line in order, the
-    /// compositor naming the node the probe read, and its three ends in
-    /// order beside their probe lines.
+    /// compositor naming the node the probe read, and its three
+    /// bounds in order beside their probe lines.
     #[test]
     fn the_dmabuf_console_needs_every_proof_in_order() {
         let mut good = String::from(
@@ -13542,9 +13555,10 @@ mod tests {
         );
         for marker in td_recipe::shared::DMABUF_PROBE_MARKERS {
             match *marker {
-                "TD-DMABUF-HOSTILE-CEILING" => good.push_str(
-                    "wayland: td-compositor: Wayland client 8: client surfaces need \
-                     268435456 device bytes, exceeding 66322432\n",
+                "TD-DMABUF-HOSTILE-BUDGET" => good.push_str(
+                    "wayland: td-compositor: client 8 \"td-dmabuf-probe-budget\" surface 14 64x64 \
+                     has no GPU buffer memory: it holds 100663296 bytes, all clients 100712448 \
+                     of 256000000\n",
                 ),
                 "TD-DMABUF-HOSTILE-UNSIGNALLED" => good.push_str(
                     "wayland: td-compositor: client 9 let 3 fences in a row pass their bound\n",
@@ -13563,6 +13577,12 @@ mod tests {
         good.push_str("TD-DMABUF-END\n");
         let read = validate_dmabuf_console(&good).unwrap();
         assert_eq!(read, td_recipe::shared::DMABUF_PROBE_MARKERS.len());
+        // Another program's line left unfinished hides the mark behind it,
+        // unless that begins with a newline, as the probe's do.
+        let hidden = good.replace("TD-DMABUF-OK", "td-authd: half a lineTD-DMABUF-OK");
+        assert!(validate_dmabuf_console(&hidden).is_err());
+        let begun = good.replace("TD-DMABUF-OK", "td-authd: half a line\nTD-DMABUF-OK");
+        assert!(validate_dmabuf_console(&begun).is_ok());
         // A failure line, wherever it is.
         assert!(validate_dmabuf_console(&format!("{good}TD-DMABUF-FAIL no vgem\n")).is_err());
         // A line missing, or two out of order.
@@ -13583,7 +13603,7 @@ mod tests {
         for end in [
             COMPOSITOR_FENCE_RUN,
             COMPOSITOR_COPY_RUN,
-            COMPOSITOR_DEVICE_CEILING,
+            COMPOSITOR_GPU_BUDGET,
         ] {
             assert!(
                 validate_dmabuf_console(&good.replace(end, "")).is_err(),
@@ -13596,17 +13616,28 @@ mod tests {
             "failed 3 copies in a row across destroyed surfaces\n",
         );
         assert!(validate_dmabuf_console(&across).is_err());
+        // More held than the budget, more than a client's half, or unsaid.
+        for (from, to) in [
+            ("all clients 100712448 of", "all clients 256000001 of"),
+            ("it holds 100663296", "it holds 128000001"),
+            (" of 256000000", ""),
+        ] {
+            assert!(
+                validate_dmabuf_console(&good.replace(from, to)).is_err(),
+                "{to}"
+            );
+        }
         // One client named for two bounds.
         let same = good.replace("client 10 failed", "client 9 failed");
         assert!(validate_dmabuf_console(&same).is_err());
-        let same = good.replace("Wayland client 8:", "Wayland client 9:");
+        let same = good.replace("client 8 ", "client 9 ");
         assert!(validate_dmabuf_console(&same).is_err());
         // Each log may trail its own probe line, but must stay between
         // the neighbouring probe lines.
         for (end, previous, own, next) in [
             (COMPOSITOR_COPY_RUN, "UNSIGNALLED", "REWRITE", "FLOOD"),
-            (COMPOSITOR_FENCE_RUN, "CEILING", "UNSIGNALLED", "REWRITE"),
-            (COMPOSITOR_DEVICE_CEILING, "IMMED", "CEILING", "UNSIGNALLED"),
+            (COMPOSITOR_FENCE_RUN, "BUDGET", "UNSIGNALLED", "REWRITE"),
+            (COMPOSITOR_GPU_BUDGET, "IMMED", "BUDGET", "UNSIGNALLED"),
         ] {
             let log = good.lines().find(|line| line.contains(end)).unwrap();
             let without = good.replace(&format!("{log}\n"), "");

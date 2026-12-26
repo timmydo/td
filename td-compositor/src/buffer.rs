@@ -28,6 +28,7 @@ use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
+use crate::ledger::{LeaseToken, Room};
 use crate::limits::HeldDescriptor;
 use crate::output::{Fourcc, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
 
@@ -203,17 +204,54 @@ pub enum DmabufRefusal {
 /// No derives, for `ShmSnapshot`'s reasons; `Clone` would also duplicate
 /// descriptors behind a `.`.
 pub struct DmabufBuffer {
-    width: usize,
-    height: usize,
-    fourcc: Fourcc,
+    image: DmabufImage,
     // Read by the placements that consume a tiled dmabuf: a plane and
     // `td-gpu` (applications/hardware-rendering.md).
     #[allow(dead_code)]
     modifier: u64,
     planes: [Option<DmabufPlane>; MAX_DMABUF_PLANES],
+}
+
+/// What a dmabuf is without its memory: its size and what holding it costs.
+#[derive(Clone, Copy)]
+pub struct DmabufImage {
+    width: usize,
+    height: usize,
+    fourcc: Fourcc,
     device_bytes: usize,
     /// The packed `width * 4 * height` copy CPU composition holds.
     packed_bytes: usize,
+}
+
+impl DmabufImage {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// What holding this dmabuf costs: its whole allocation, in device
+    /// memory.
+    pub fn charge(&self) -> BufferCharge {
+        BufferCharge::dmabuf(self.device_bytes)
+    }
+
+    /// What CPU composition keeps for this buffer in td's own memory: its
+    /// packed snapshot, `width * 4 * height` bytes. The memory a copy is
+    /// written to on the way is counted apart (`Runtime::destination_room`).
+    pub fn composition_charge(&self) -> BufferCharge {
+        BufferCharge::composition(self.packed_bytes)
+    }
+}
+
+impl Deref for DmabufBuffer {
+    type Target = DmabufImage;
+
+    fn deref(&self) -> &DmabufImage {
+        &self.image
+    }
 }
 
 impl DmabufBuffer {
@@ -255,15 +293,17 @@ impl DmabufBuffer {
         }
         let packed_bytes = row.checked_mul(height).ok_or(DmabufRefusal::PlaneBounds)?;
         Ok(DmabufBuffer {
-            width,
-            height,
-            fourcc,
+            image: DmabufImage {
+                width,
+                height,
+                fourcc,
+                // The dmabuf's size, not the image's: what the client made td
+                // hold is the whole allocation.
+                device_bytes: size,
+                packed_bytes,
+            },
             modifier,
             planes,
-            // The dmabuf's size, not the image's: what the client made td
-            // hold is the whole allocation.
-            device_bytes: size,
-            packed_bytes,
         })
     }
 }
@@ -283,7 +323,7 @@ impl DmabufBuffer {
 /// and one window can cost the same bytes and are not the same problem.
 ///
 /// A dmabuf td composites on the CPU also holds td's own memory: its
-/// snapshot and the memfd the copy helper copies into, `composition_bytes`,
+/// snapshot, `composition_bytes`, which are
 /// host bytes that are neither a copied buffer of their own nor the
 /// dmabuf's device memory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -321,8 +361,8 @@ impl BufferCharge {
         }
     }
 
-    /// What CPU composition of a dmabuf holds in td's memory, its snapshot
-    /// and its copy destination: host bytes, and no holding of its own,
+    /// What CPU composition of a dmabuf keeps in td's memory, its
+    /// snapshot: host bytes, and no holding of its own,
     /// since the dmabuf it copies is the holding.
     pub fn composition(bytes: usize) -> BufferCharge {
         BufferCharge {
@@ -372,17 +412,6 @@ impl BufferCharge {
             composition_bytes: _,
         } = self;
         shm_held
-    }
-
-    /// What a refusal under `ceiling` names: the bytes needed, the resource
-    /// (`""` for td's own bytes, `" device"` for a dmabuf's), and its limit.
-    /// td's own bytes come first, so a charge over both limits names them.
-    pub fn exceeded(self, ceiling: BufferCeiling) -> (usize, &'static str, usize) {
-        if self.host_bytes() > ceiling.host_bytes {
-            (self.host_bytes(), "", ceiling.host_bytes)
-        } else {
-            (self.device_bytes(), " device", ceiling.device_bytes)
-        }
     }
 
     /// How many buffers this charge is holding, across every kind. The
@@ -521,27 +550,76 @@ pub struct BufferCeiling {
 pub enum SurfaceBuffer {
     /// Client bytes copied out of a `wl_shm` pool. td owns the copy, so the
     /// client's buffer is released at commit and its lifetime ends there.
-    Shm(ShmSnapshot),
+    Shm(ShmSnapshot, Option<Room>),
     /// A client's GPU buffer, which td holds rather than copies, with the
     /// lease that holds it and the snapshot the copy helper's copies fill.
     /// Nothing constructs one over the wire before `zwp_linux_dmabuf_v1` is
     /// advertised.
     Dmabuf(HeldDmabuf),
+    /// No pixels: the window is drawn plain at its size.
+    Plain(PlainWindow),
 }
 
-/// What holds a client's dmabuf for td. Every surface that shows the
-/// buffer, and every commit step that will, keeps a clone; the runtime's
-/// lease on the buffer ends once the last one is gone and the paint that
-/// stopped showing it is on glass (`Runtime::lease_dmabuf`).
-pub struct LeaseToken;
+/// Why a surface shows the plain window instead of what its client drew.
+/// Never the client's end: DESIGN.md, "Picture budgets".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unshown {
+    /// The picture budget has no room for it, until some is given back.
+    Pictures,
+    /// The budget for held GPU buffers had none when it was committed.
+    GpuBuffers,
+    /// A side is past the largest td shows.
+    Oversized,
+}
+
+impl Unshown {
+    /// What the title band says before the window's own name.
+    pub(crate) fn note(self) -> &'static str {
+        match self {
+            Unshown::Pictures | Unshown::GpuBuffers => "[not enough memory to show] ",
+            Unshown::Oversized => "[too large to show] ",
+        }
+    }
+}
+
+/// A committed image td has no pixels of. The room of the picture
+/// it replaced stays its own, to go back to at that size.
+pub struct PlainWindow {
+    width: usize,
+    height: usize,
+    why: Unshown,
+    waiting: Option<WaitingShm>,
+    kept: Option<Room>,
+}
+
+/// The shm buffer a plain window reads once there is room, not given back
+/// before that, and its place among the surfaces that wait.
+pub(crate) struct WaitingShm {
+    pub(crate) buffer: crate::server::Buffer,
+    /// Gives the buffer back once dropped, as a dmabuf's does.
+    pub(crate) _lease: Arc<LeaseToken>,
+    pub(crate) since: u64,
+}
+
+/// Whether a dmabuf surface may have a picture. Its room is what a picture
+/// is kept in, so one that waits can be given none.
+pub(crate) enum Place {
+    /// Among the surfaces that wait for room, since then, with the room of
+    /// the picture it replaced.
+    Waits(u64, Option<Room>),
+    Has(Room),
+}
 
 /// A dmabuf as a surface holds it: the buffer, shared with every other
 /// holder of the same client buffer, the lease token, when the runtime
 /// leased it, and the last copied pixels — packed `width * 4` rows of the
 /// buffer's geometry — once a copy has landed (`Runtime::finish_copy`).
 pub struct HeldDmabuf {
-    buffer: Arc<DmabufBuffer>,
+    image: DmabufImage,
+    /// None once it was given back, copied (`Surface::let_go_copied`).
+    buffer: Option<Arc<DmabufBuffer>>,
     lease: Option<Arc<LeaseToken>>,
+    place: Place,
     snapshot: Option<Vec<u8>>,
     gpu: Option<crate::drm::Snapshot>,
     version: Option<u64>,
@@ -549,10 +627,10 @@ pub struct HeldDmabuf {
 }
 
 impl Deref for HeldDmabuf {
-    type Target = DmabufBuffer;
+    type Target = DmabufImage;
 
-    fn deref(&self) -> &DmabufBuffer {
-        &self.buffer
+    fn deref(&self) -> &DmabufImage {
+        &self.image
     }
 }
 
@@ -618,44 +696,49 @@ impl Surface {
     /// The copied-pixel surface.
     pub fn shm(snapshot: ShmSnapshot) -> Surface {
         Surface {
-            buffer: SurfaceBuffer::Shm(snapshot),
+            buffer: SurfaceBuffer::Shm(snapshot, None),
             opaque_cover: false,
             description: None,
+        }
+    }
+
+    /// The same, its pixels in `room`.
+    pub(crate) fn shm_in(room: Room, snapshot: ShmSnapshot) -> Surface {
+        Surface {
+            buffer: SurfaceBuffer::Shm(snapshot, Some(room)),
+            opaque_cover: false,
+            description: None,
+        }
+    }
+
+    /// A copy as a cursor's image, which is no picture: the scene bounds it
+    /// (`Scene::commit_cursor`).
+    pub(crate) fn leave_room(&mut self) {
+        if let SurfaceBuffer::Shm(_, room) = &mut self.buffer {
+            *room = None;
         }
     }
 
     /// A surface holding a client's dmabuf, and the lease's token for as
-    /// long as the surface lives. No copy has landed yet, so the renderer
-    /// draws its placeholder until one does.
-    pub fn dmabuf(buffer: Arc<DmabufBuffer>, lease: Option<Arc<LeaseToken>>) -> Surface {
-        Surface {
-            buffer: SurfaceBuffer::Dmabuf(HeldDmabuf {
-                buffer,
-                lease,
-                snapshot: None,
-                gpu: None,
-                version: None,
-                patch: None,
-            }),
-            opaque_cover: false,
-            description: None,
-        }
-    }
-
-    /// The same, showing `snapshot` until its own first copy lands: the
-    /// last copied pixels of a surface it replaced at the same geometry
-    /// (applications/hardware-rendering.md, "Unreadable clients"). A
-    /// snapshot of any other length is dropped rather than drawn sheared.
-    pub(crate) fn dmabuf_showing(
+    /// long as the surface lives. With room it shows `snapshot` until its
+    /// own first copy lands: the last copied pixels of a surface it replaced
+    /// at the same geometry (applications/hardware-rendering.md, "Unreadable
+    /// clients"). A snapshot of any other length is dropped rather than
+    /// drawn sheared; with none the renderer draws its placeholder.
+    pub(crate) fn dmabuf(
         buffer: Arc<DmabufBuffer>,
         lease: Option<Arc<LeaseToken>>,
+        place: Place,
         snapshot: Option<Vec<u8>>,
     ) -> Surface {
-        let snapshot = snapshot.filter(|pixels| pixels.len() == buffer.packed_bytes);
+        let snapshot = snapshot
+            .filter(|pixels| matches!(place, Place::Has(_)) && pixels.len() == buffer.packed_bytes);
         Surface {
             buffer: SurfaceBuffer::Dmabuf(HeldDmabuf {
-                buffer,
+                image: buffer.image,
+                buffer: Some(buffer),
                 lease,
+                place,
                 version: snapshot.as_ref().and_then(|_| next_version()),
                 gpu: None,
                 patch: None,
@@ -666,15 +749,186 @@ impl Surface {
         }
     }
 
+    /// A plain window of this size. Both sides are at least one, as every
+    /// buffer's are.
+    pub(crate) fn plain(
+        width: usize,
+        height: usize,
+        why: Unshown,
+        waiting: Option<WaitingShm>,
+    ) -> Surface {
+        Surface {
+            buffer: SurfaceBuffer::Plain(PlainWindow {
+                width,
+                height,
+                why,
+                waiting,
+                kept: None,
+            }),
+            opaque_cover: false,
+            description: None,
+        }
+    }
+
+    /// The surface's place among those waiting for room, if it waits.
+    pub(crate) fn waits_since(&self) -> Option<u64> {
+        match &self.buffer {
+            SurfaceBuffer::Shm(..) => None,
+            SurfaceBuffer::Dmabuf(held) => match &held.place {
+                Place::Waits(since, _) => Some(*since),
+                Place::Has(_) => None,
+            },
+            SurfaceBuffer::Plain(plain) => plain.waiting.as_ref().map(|waiting| waiting.since),
+        }
+    }
+
+    /// Why the surface shows the plain window, if that is lasting: a dmabuf
+    /// whose first copy is on its way is not.
+    pub(crate) fn unshown(&self) -> Option<Unshown> {
+        match &self.buffer {
+            SurfaceBuffer::Shm(..) => None,
+            SurfaceBuffer::Dmabuf(_) => self.waits_since().map(|_| Unshown::Pictures),
+            SurfaceBuffer::Plain(plain) => Some(plain.why),
+        }
+    }
+
+    /// The room its picture has.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> usize {
+        match &self.buffer {
+            SurfaceBuffer::Shm(_, room) => room.as_ref().map_or(0, Room::bytes),
+            SurfaceBuffer::Dmabuf(held) => match &held.place {
+                Place::Waits(_, kept) => kept.as_ref().map_or(0, Room::bytes),
+                Place::Has(room) => room.bytes(),
+            },
+            SurfaceBuffer::Plain(plain) => plain.kept.as_ref().map_or(0, Room::bytes),
+        }
+    }
+
+    /// What showing the surface holds of td's own memory.
+    pub(crate) fn picture_bytes(&self) -> usize {
+        match &self.buffer {
+            SurfaceBuffer::Shm(shm, _) => shm.pixels.len(),
+            SurfaceBuffer::Dmabuf(held) => held.composition_charge().host_bytes(),
+            SurfaceBuffer::Plain(plain) => plain
+                .width
+                .saturating_mul(plain.height)
+                .saturating_mul(SHM_BYTES_PER_PIXEL),
+        }
+    }
+
+    /// The shm buffer a plain window waits with, to be read now: it waits
+    /// no longer, whatever the read says.
+    pub(crate) fn take_waiting(&mut self) -> Option<WaitingShm> {
+        match &mut self.buffer {
+            SurfaceBuffer::Plain(plain) => plain.waiting.take(),
+            SurfaceBuffer::Shm(..) | SurfaceBuffer::Dmabuf(_) => None,
+        }
+    }
+
+    /// Whether the client's shm buffer stays with this surface.
+    pub(crate) fn keeps_buffer(&self) -> bool {
+        matches!(&self.buffer, SurfaceBuffer::Plain(plain) if plain.waiting.is_some())
+    }
+
+    /// A waiting dmabuf surface was given `room`: its picture may be copied.
+    pub(crate) fn end_wait(&mut self, room: Room) {
+        if let SurfaceBuffer::Dmabuf(held) = &mut self.buffer {
+            held.place = Place::Has(room);
+        }
+    }
+
+    /// The room of the picture this surface shows or kept, for the one that
+    /// replaces it at once.
+    pub(crate) fn take_room(&mut self) -> Option<Room> {
+        match &mut self.buffer {
+            SurfaceBuffer::Shm(_, room) => room.take(),
+            SurfaceBuffer::Dmabuf(held) => {
+                match std::mem::replace(&mut held.place, Place::Waits(0, None)) {
+                    Place::Has(room) => Some(room),
+                    Place::Waits(_, kept) => kept,
+                }
+            }
+            SurfaceBuffer::Plain(plain) => plain.kept.take(),
+        }
+    }
+
+    /// A plain window that keeps the room of the picture it replaces.
+    pub(crate) fn keeping(mut self, room: Option<Room>) -> Surface {
+        if let SurfaceBuffer::Plain(plain) = &mut self.buffer {
+            plain.kept = room;
+        }
+        self
+    }
+
+    /// Whether a copy is due however still the program is: it has room for a
+    /// picture and no pixels yet, or its buffer is held until it is copied.
+    pub(crate) fn waits_for_copy(&self) -> bool {
+        matches!(&self.buffer, SurfaceBuffer::Dmabuf(held)
+            if matches!(held.place, Place::Has(_))
+                && (held.snapshot.is_none() && held.gpu.is_none()
+                    || held.lease.as_ref().is_some_and(|lease| lease.until_copied())))
+    }
+
+    /// A client's buffer held past the budget goes back now that its pixels
+    /// are copied.
+    pub(crate) fn let_go_copied(&mut self) {
+        if let SurfaceBuffer::Dmabuf(held) = &mut self.buffer {
+            if held
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.until_copied())
+            {
+                held.buffer = None;
+                held.lease = None;
+            }
+        }
+    }
+
+    /// As it leaves the scene with its role, though its surface keeps it:
+    /// nobody copies it now, so a buffer held only until then goes back.
+    pub(crate) fn uncopied(mut self) -> Surface {
+        if !self.lease().is_some_and(LeaseToken::until_copied) {
+            return self;
+        }
+        if self.has_snapshot() {
+            self.let_go_copied();
+            return self;
+        }
+        let room = self.take_room();
+        Surface::plain(self.width(), self.height(), Unshown::GpuBuffers, None).keeping(room)
+    }
+
     /// The dmabuf this surface shows and a clone of its lease token, for a
-    /// copy that reads it: `None` for a copy's surface.
+    /// copy that reads it: `None` for a copy's surface, and once it went back.
     pub(crate) fn held_dmabuf(&self) -> Option<(Arc<DmabufBuffer>, Option<Arc<LeaseToken>>)> {
         match &self.buffer {
-            SurfaceBuffer::Shm(_) => None,
+            SurfaceBuffer::Shm(..) | SurfaceBuffer::Plain(_) => None,
             SurfaceBuffer::Dmabuf(held) => Some((
-                Arc::clone(&held.buffer),
+                Arc::clone(held.buffer.as_ref()?),
                 held.lease.as_ref().map(Arc::clone),
             )),
+        }
+    }
+
+    /// The token of the dmabuf this surface shows.
+    pub(crate) fn lease(&self) -> Option<&LeaseToken> {
+        match &self.buffer {
+            SurfaceBuffer::Shm(..) | SurfaceBuffer::Plain(_) => None,
+            SurfaceBuffer::Dmabuf(held) => held.lease.as_deref(),
+        }
+    }
+
+    /// What holds a client's buffer for this surface, shown or waiting.
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> Option<*const LeaseToken> {
+        match &self.buffer {
+            SurfaceBuffer::Shm(..) => None,
+            SurfaceBuffer::Dmabuf(held) => held.lease.as_ref().map(Arc::as_ptr),
+            SurfaceBuffer::Plain(plain) => plain
+                .waiting
+                .as_ref()
+                .map(|waiting| Arc::as_ptr(&waiting._lease)),
         }
     }
 
@@ -686,7 +940,7 @@ impl Surface {
     /// Whether this is a dmabuf surface with a landed copy.
     pub(crate) fn has_snapshot(&self) -> bool {
         match &self.buffer {
-            SurfaceBuffer::Shm(_) => false,
+            SurfaceBuffer::Shm(..) | SurfaceBuffer::Plain(_) => false,
             SurfaceBuffer::Dmabuf(held) => held.snapshot.is_some() || held.gpu.is_some(),
         }
     }
@@ -709,7 +963,7 @@ impl Surface {
         {
             return false;
         }
-        held.buffer = Arc::clone(buffer);
+        held.buffer = Some(Arc::clone(buffer));
         held.lease = lease.map(Arc::clone);
         true
     }
@@ -733,7 +987,8 @@ impl Surface {
                 }
                 held.snapshot.take()
             }
-            SurfaceBuffer::Shm(shm) => {
+            SurfaceBuffer::Plain(_) => None,
+            SurfaceBuffer::Shm(shm, _) => {
                 crate::allocation::copy_vec(&crate::allocation::Alloc::UNLIMITED, &shm.pixels).ok()
             }
         }
@@ -778,7 +1033,13 @@ impl Surface {
             restored = repair_outside(old, image.pixels_mut(), self.width(), repair, *rect)
                 .ok_or("GPU repair outside snapshot")?;
         }
-        let SurfaceBuffer::Dmabuf(held) = &mut self.buffer else {
+        let SurfaceBuffer::Dmabuf(
+            held @ HeldDmabuf {
+                place: Place::Has(_),
+                ..
+            },
+        ) = &mut self.buffer
+        else {
             return Err("snapshot target changed");
         };
         let previous = held.version;
@@ -800,10 +1061,16 @@ impl Surface {
 
     /// Publish only after every read into the replacement has succeeded.
     pub(crate) fn replace_gpu_snapshot(&mut self, pixels: Vec<u8>) -> Result<(), &'static str> {
-        let SurfaceBuffer::Dmabuf(held) = &mut self.buffer else {
+        let SurfaceBuffer::Dmabuf(
+            held @ HeldDmabuf {
+                place: Place::Has(_),
+                ..
+            },
+        ) = &mut self.buffer
+        else {
             return Err("snapshot target changed");
         };
-        if held.gpu.is_none() || pixels.len() != held.buffer.packed_bytes {
+        if held.gpu.is_none() || pixels.len() != held.packed_bytes {
             return Err("snapshot geometry changed");
         }
         held.snapshot = Some(pixels);
@@ -821,14 +1088,17 @@ impl Surface {
     ) -> Option<(&mut Option<Vec<u8>>, usize)> {
         match &mut self.buffer {
             SurfaceBuffer::Dmabuf(held)
-                if held.gpu.is_none() && held.width == width && held.height == height =>
+                if matches!(held.place, Place::Has(_))
+                    && held.gpu.is_none()
+                    && held.width == width
+                    && held.height == height =>
             {
-                let bytes = held.buffer.packed_bytes;
+                let bytes = held.packed_bytes;
                 held.version = next_version();
                 held.patch = None;
                 Some((&mut held.snapshot, bytes))
             }
-            SurfaceBuffer::Shm(_) | SurfaceBuffer::Dmabuf(_) => None,
+            SurfaceBuffer::Shm(..) | SurfaceBuffer::Dmabuf(_) | SurfaceBuffer::Plain(_) => None,
         }
     }
 
@@ -847,14 +1117,16 @@ impl Surface {
 
     pub fn width(&self) -> usize {
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) => shm.width,
+            SurfaceBuffer::Shm(shm, _) => shm.width,
+            SurfaceBuffer::Plain(plain) => plain.width,
             SurfaceBuffer::Dmabuf(dmabuf) => dmabuf.width,
         }
     }
 
     pub fn height(&self) -> usize {
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) => shm.height,
+            SurfaceBuffer::Shm(shm, _) => shm.height,
+            SurfaceBuffer::Plain(plain) => plain.height,
             SurfaceBuffer::Dmabuf(dmabuf) => dmabuf.height,
         }
     }
@@ -868,11 +1140,15 @@ impl Surface {
     /// `ShmSnapshot::new` refuses a buffer whose length is not exactly the
     /// geometry the reservation was computed from. A dmabuf costs its whole
     /// allocation in device memory and, since td composites it on the CPU,
-    /// its snapshot and copy destination in td's own: charged whether or
+    /// its snapshot in td's own: charged whether or
     /// not a copy has landed yet, so a landing never grows a ledger.
     pub fn charge(&self) -> BufferCharge {
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) => BufferCharge::shm(shm.pixels.len()),
+            SurfaceBuffer::Plain(_) => BufferCharge::none(),
+            SurfaceBuffer::Shm(shm, _) => BufferCharge::shm(shm.pixels.len()),
+            SurfaceBuffer::Dmabuf(dmabuf) if matches!(dmabuf.place, Place::Waits(..)) => {
+                BufferCharge::dmabuf(dmabuf.device_bytes)
+            }
             SurfaceBuffer::Dmabuf(dmabuf) => BufferCharge::dmabuf(dmabuf.device_bytes)
                 .saturating_add(dmabuf.composition_charge()),
         }
@@ -884,7 +1160,8 @@ impl Surface {
     /// is really about compositing — see `pixel_is_opaque`.
     pub fn format(&self) -> u32 {
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) => shm.format,
+            SurfaceBuffer::Shm(shm, _) => shm.format,
+            SurfaceBuffer::Plain(_) => SHM_XRGB8888,
             SurfaceBuffer::Dmabuf(dmabuf) => dmabuf.fourcc.value(),
         }
     }
@@ -909,7 +1186,8 @@ impl Surface {
             return true;
         }
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) => {
+            SurfaceBuffer::Plain(_) => true,
+            SurfaceBuffer::Shm(shm, _) => {
                 shm.format == SHM_XRGB8888 || (shm.format == SHM_ARGB8888 && alpha == u8::MAX)
             }
             SurfaceBuffer::Dmabuf(dmabuf) => {
@@ -938,8 +1216,9 @@ impl Surface {
 
     fn format_opacity(&self) -> Opacity {
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) if shm.format == SHM_XRGB8888 => Opacity::Opaque,
-            SurfaceBuffer::Shm(_) => Opacity::Alpha,
+            SurfaceBuffer::Plain(_) => Opacity::Opaque,
+            SurfaceBuffer::Shm(shm, _) if shm.format == SHM_XRGB8888 => Opacity::Opaque,
+            SurfaceBuffer::Shm(..) => Opacity::Alpha,
             SurfaceBuffer::Dmabuf(dmabuf) if dmabuf.fourcc == DRM_FORMAT_XRGB8888 => {
                 Opacity::Opaque
             }
@@ -959,9 +1238,10 @@ impl Surface {
     /// wanted to blit must take the other path rather than assume.
     pub fn linear_bytes(&self) -> Option<&[u8]> {
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) => Some(&shm.pixels),
+            SurfaceBuffer::Shm(shm, _) => Some(&shm.pixels),
+            SurfaceBuffer::Plain(_) => None,
             SurfaceBuffer::Dmabuf(dmabuf) => match &dmabuf.gpu {
-                Some(image) => image.pixels().get(..dmabuf.buffer.packed_bytes),
+                Some(image) => image.pixels().get(..dmabuf.packed_bytes),
                 None => dmabuf.snapshot.as_deref(),
             },
         }
@@ -969,7 +1249,8 @@ impl Surface {
 
     pub(crate) fn snapshot_version(&self) -> Option<u64> {
         match &self.buffer {
-            SurfaceBuffer::Shm(shm) => shm.version,
+            SurfaceBuffer::Shm(shm, _) => shm.version,
+            SurfaceBuffer::Plain(_) => None,
             SurfaceBuffer::Dmabuf(held) => held.version,
         }
     }
@@ -1008,12 +1289,12 @@ impl Surface {
         format: u32,
     ) -> Option<&mut [u8]> {
         match &mut self.buffer {
-            SurfaceBuffer::Shm(shm)
+            SurfaceBuffer::Shm(shm, _)
                 if shm.width == width && shm.height == height && shm.format == format =>
             {
                 Some(shm.pixels_mut())
             }
-            SurfaceBuffer::Shm(_) | SurfaceBuffer::Dmabuf(_) => None,
+            SurfaceBuffer::Shm(..) | SurfaceBuffer::Dmabuf(_) | SurfaceBuffer::Plain(_) => None,
         }
     }
 
@@ -1023,8 +1304,8 @@ impl Surface {
     #[cfg(test)]
     pub fn linear_bytes_mut(&mut self) -> Option<&mut [u8]> {
         match &mut self.buffer {
-            SurfaceBuffer::Shm(shm) => Some(shm.pixels_mut()),
-            SurfaceBuffer::Dmabuf(_) => None,
+            SurfaceBuffer::Shm(shm, _) => Some(shm.pixels_mut()),
+            SurfaceBuffer::Dmabuf(_) | SurfaceBuffer::Plain(_) => None,
         }
     }
 
@@ -1032,21 +1313,23 @@ impl Surface {
     /// over `/dev/null`: the descriptor is held and never read.
     #[cfg(test)]
     pub(crate) fn dmabuf_for_test(width: usize, height: usize, device_bytes: usize) -> Surface {
-        Surface::dmabuf(
-            Arc::new(DmabufBuffer::for_test(width, height, device_bytes)),
-            None,
-        )
+        let buffer = DmabufBuffer::for_test(width, height, device_bytes);
+        Surface::dmabuf_of(Arc::new(buffer), None, None)
+    }
+
+    /// A dmabuf surface whose picture has room outside every budget.
+    #[cfg(test)]
+    pub(crate) fn dmabuf_of(
+        buffer: Arc<DmabufBuffer>,
+        lease: Option<Arc<LeaseToken>>,
+        snapshot: Option<Vec<u8>>,
+    ) -> Surface {
+        let room = Room::for_test(buffer.packed_bytes);
+        Surface::dmabuf(buffer, lease, Place::Has(room), snapshot)
     }
 }
 
 impl DmabufBuffer {
-    /// What CPU composition holds for this buffer in td's own memory: its
-    /// packed snapshot and the memfd the copy helper copies into, each
-    /// `width * 4 * height` bytes.
-    pub fn composition_charge(&self) -> BufferCharge {
-        BufferCharge::composition(self.packed_bytes.saturating_mul(2))
-    }
-
     /// The one plane's descriptor, the byte offset of its first row and
     /// the distance between rows: what a copy of it reads.
     pub(crate) fn linear_plane(&self) -> Option<(&OwnedFd, u32, u32)> {
@@ -1090,24 +1373,10 @@ impl DmabufBuffer {
         .unwrap()
     }
 
-    pub fn width(&self) -> usize {
-        self.width
-    }
-
-    pub fn height(&self) -> usize {
-        self.height
-    }
-
     /// The first plane's descriptor, which carries the buffer's fences:
     /// what a commit exports its sync file from.
     pub fn fence_source(&self) -> Option<&OwnedFd> {
         self.planes.first()?.as_ref().map(|plane| &plane.fd)
-    }
-
-    /// What holding this dmabuf costs: its whole allocation, in device
-    /// memory.
-    pub fn charge(&self) -> BufferCharge {
-        BufferCharge::dmabuf(self.device_bytes)
     }
 }
 
@@ -1452,11 +1721,10 @@ mod tests {
     }
 
     #[test]
-    fn a_dmabuf_costs_device_memory_its_snapshot_and_destination() {
+    fn a_dmabuf_costs_device_memory_and_its_snapshot() {
         // The dmabuf's own size, not the image's: 4x2 at a 32-byte stride in
         // a 4096-byte allocation holds the whole allocation alive. CPU
-        // composition holds the packed image twice, snapshot and destination,
-        // 64 bytes, in td's own memory.
+        // composition holds the packed image, 32 bytes, in td's own memory.
         let buffer = dmabuf(
             4,
             2,
@@ -1466,16 +1734,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(buffer.charge(), BufferCharge::dmabuf(4096));
-        assert_eq!(buffer.composition_charge(), BufferCharge::composition(64));
-        let surface = Surface::dmabuf(Arc::new(buffer), None);
+        assert_eq!(buffer.composition_charge(), BufferCharge::composition(32));
+        let surface = Surface::dmabuf_of(Arc::new(buffer), None, None);
         let charge = surface.charge();
         assert_eq!(
             charge,
             BufferCharge::dmabuf(4096)
-                .checked_add(BufferCharge::composition(64))
+                .checked_add(BufferCharge::composition(32))
                 .unwrap()
         );
-        assert_eq!(charge.host_bytes(), 64);
+        assert_eq!(charge.host_bytes(), 32);
         assert_eq!(charge.device_bytes(), 4096);
         assert_eq!(charge.held(), 1);
         // Each resource is bounded by its own limit and by no other.
@@ -1483,27 +1751,24 @@ mod tests {
             host_bytes,
             device_bytes,
         };
-        assert!(charge.fits(ceiling(64, 4096)));
-        assert!(!charge.fits(ceiling(63, usize::MAX)));
+        assert!(charge.fits(ceiling(32, 4096)));
+        assert!(!charge.fits(ceiling(31, usize::MAX)));
         assert!(!charge.fits(ceiling(usize::MAX, 4095)));
         let copy = Surface::from_shm_pixels(2, 2, vec![0; 16], SHM_XRGB8888)
             .unwrap()
             .charge();
         let both = charge.checked_add(copy).unwrap();
         // A copy and CPU composition are both td's bytes, against one limit.
-        assert_eq!(both.host_bytes(), 80);
+        assert_eq!(both.host_bytes(), 48);
         assert_eq!(both.device_bytes(), 4096);
         assert_eq!(both.held(), 2);
-        assert!(both.fits(ceiling(80, 4096)));
-        assert!(!both.fits(ceiling(79, usize::MAX)));
+        assert!(both.fits(ceiling(48, 4096)));
+        assert!(!both.fits(ceiling(47, usize::MAX)));
         assert!(!both.fits(ceiling(usize::MAX, 4095)));
         // The readiness evidence counts copies, which a dmabuf is not, its
         // snapshot included.
         assert_eq!(both.copies(), 1);
         assert_eq!(charge.copies(), 0);
-        // A refusal names td's own bytes first, then the device's.
-        assert_eq!(both.exceeded(ceiling(79, 0)), (80, "", 79));
-        assert_eq!(both.exceeded(ceiling(80, 4095)), (4096, " device", 4095));
         assert_eq!(both.checked_sub(charge), Some(copy));
         assert_eq!(both.checked_sub(copy), Some(charge));
         assert_eq!(copy.checked_sub(charge), None);
@@ -1527,7 +1792,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        let mut first = Surface::dmabuf(make(2, 2), None);
+        let mut first = Surface::dmabuf_of(make(2, 2), None, None);
         assert!(first.linear_bytes().is_none());
         assert!(!first.has_snapshot());
         assert!(first.snapshot_target(2, 1).is_none());
@@ -1538,9 +1803,9 @@ mod tests {
         assert!(first.take_pixels_for(2, 1).is_none());
         let carried = first.take_pixels_for(2, 2);
         assert!(first.linear_bytes().is_none(), "moved, not copied");
-        let second = Surface::dmabuf_showing(make(2, 2), None, carried);
+        let second = Surface::dmabuf_of(make(2, 2), None, carried);
         assert_eq!(second.linear_bytes(), Some(&[3u8; 16][..]));
-        let sheared = Surface::dmabuf_showing(make(2, 1), None, Some(vec![3; 16]));
+        let sheared = Surface::dmabuf_of(make(2, 1), None, Some(vec![3; 16]));
         assert!(sheared.linear_bytes().is_none());
         // A copy keeps its own bytes and lends a duplicate.
         let mut copy = Surface::from_shm_pixels(2, 2, vec![5; 16], SHM_XRGB8888).unwrap();
@@ -1555,9 +1820,9 @@ mod tests {
         };
         let first = make(2, 2, DRM_FORMAT_XRGB8888, 64);
         let second = make(2, 2, DRM_FORMAT_XRGB8888, 64);
-        let old = Arc::new(LeaseToken);
-        let new = Arc::new(LeaseToken);
-        let mut surface = Surface::dmabuf(Arc::clone(&first), Some(Arc::clone(&old)));
+        let old = Arc::new(LeaseToken::default());
+        let new = Arc::new(LeaseToken::default());
+        let mut surface = Surface::dmabuf_of(Arc::clone(&first), Some(Arc::clone(&old)), None);
         assert!(!surface.replace_dmabuf(&second, Some(&new)));
         *surface.snapshot_target(2, 2).unwrap().0 = Some(vec![3; 16]);
         for other in [
@@ -1582,7 +1847,7 @@ mod tests {
 
     #[test]
     fn a_dmabuf_answers_every_accessor_in_its_own_namespace() {
-        let opaque = Surface::dmabuf(
+        let opaque = Surface::dmabuf_of(
             dmabuf(
                 3,
                 2,
@@ -1593,8 +1858,9 @@ mod tests {
             .unwrap()
             .into(),
             None,
+            None,
         );
-        let mut alpha = Surface::dmabuf(
+        let mut alpha = Surface::dmabuf_of(
             dmabuf(
                 3,
                 2,
@@ -1604,6 +1870,7 @@ mod tests {
             )
             .unwrap()
             .into(),
+            None,
             None,
         );
         assert_eq!((opaque.width(), opaque.height()), (3, 2));

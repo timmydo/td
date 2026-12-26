@@ -494,7 +494,7 @@ fn parse_load_centi(text: &str) -> Option<u64> {
 /// A named `/proc/meminfo` line's kB value. A line without a colon is
 /// SKIPPED rather than ending the search: one malformed line must not hide
 /// every field below it.
-fn meminfo_kb(text: &str, name: &str) -> Option<u64> {
+pub(crate) fn meminfo_kb(text: &str, name: &str) -> Option<u64> {
     for line in text.lines() {
         let Some((key, rest)) = line.split_once(':') else {
             continue;

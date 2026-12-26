@@ -5,7 +5,7 @@ mod desktop_prompt;
 #[cfg_attr(feature = "target-recipe", path = "desktop_tools.rs")]
 mod desktop_tools;
 
-use crate::buffer::{BufferCeiling, BufferCharge, Contents, DamageRegion, LeaseToken, Surface};
+use crate::buffer::{BufferCharge, Contents, DamageRegion, Place, Surface, Unshown};
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::commit::CommitStep;
 use crate::configure::ConfigureTracker;
@@ -19,6 +19,7 @@ use crate::keyboard::{
 };
 use crate::launcher::{LaunchRequest, LauncherAction};
 use crate::layout::{Command, Direction, ViewLayout};
+use crate::ledger::{LeaseToken, Ledger, Room};
 use crate::output::{
     CursorFault, CursorUpdate, Damage, FrameId, OutputBackend, OutputDimensions, OutputEvent,
     ResetState, StagedCursor, Submission,
@@ -29,7 +30,8 @@ use crate::pointer::{
 };
 use crate::scene::{
     BandPress, CursorIdentity, CursorRequest, Fraction, PlaneCursor, PopupConstraint,
-    PopupPlacement, Scene, SharedInputRegion, SurfaceKey, WindowGeometry, MAX_SCENE_DEVICE_BYTES,
+    PopupPlacement, Scene, SharedInputRegion, SurfaceKey, Waiting, WindowGeometry,
+    MAX_CURSOR_DIMENSION,
 };
 use crate::screenshot::{AppPlan, Capture, Destination, Job, ScreenshotAction};
 use std::io::Write;
@@ -45,22 +47,43 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// Client dmabufs td holds at once for one client. Device memory is what
-/// the client's ceiling bounds; this bounds the table, since a dmabuf can be
-/// a single page.
-pub(crate) const MAX_CLIENT_LEASES: usize = 64;
+/// Copy destinations kept between copies, for every client together: each is
+/// a descriptor of the 256 td keeps for itself.
+const MAX_KEPT_DESTINATIONS: usize = 64;
 
-/// One held client dmabuf: applications/hardware-rendering.md's lease.
-/// Held while any surface shows the buffer or any commit step will
-/// (`LeaseToken`), then until the paint that stopped showing it is on
-/// glass, and given back then.
-struct Lease {
-    object: u32,
-    serial: u64,
-    token: std::sync::Weak<LeaseToken>,
-    charge: BufferCharge,
-    /// The first paint without the buffer, once nothing holds it.
-    due: Option<u64>,
+/// Lines in the log about the unshown surfaces of one client.
+const MAX_UNSHOWN_LINES: u8 = 32;
+
+/// The memory of copy destinations, beside the pictures they are copied to
+/// (DESIGN.md, "Picture budgets").
+#[derive(Default)]
+struct Destinations {
+    /// One of them is past the budget.
+    reserve: bool,
+    /// Clients whose next copy needs the reserve, in the order they asked.
+    waiting: VecDeque<u64>,
+}
+
+/// How a new copy destination is held.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DestinationRoom {
+    Budget,
+    Reserve,
+    /// Neither, until a copy in flight ends.
+    None,
+}
+
+/// A client's app ids for a log line, each after a space.
+pub(crate) struct AppIds<'a>(pub(crate) &'a Runtime, pub(crate) u64);
+
+impl std::fmt::Display for AppIds<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut app_ids = self.0.client_app_ids(self.1).take(4).peekable();
+        if app_ids.peek().is_none() {
+            return f.write_str(" none");
+        }
+        app_ids.try_for_each(|app_id| write!(f, " {app_id:?}"))
+    }
 }
 
 /// A client's commit transaction the runtime holds: for a fence one of its
@@ -80,18 +103,7 @@ enum DeferredEffect {
     GiveBack(u32, u64),
     Dismiss(SurfaceKey),
     Refund(u32),
-    Inactive(u32, Option<Surface>),
     Callbacks(Vec<u32>),
-}
-
-/// What a runtime-applied commit leaves for the client's dispatch thread,
-/// which owns the state it changes and takes it before its next request
-/// (`Runtime::take_client_mail`).
-pub(crate) enum ClientMail {
-    /// A menu a take-down cascaded over: its charge refunded.
-    Refund(u32),
-    /// A role-less surface's copy, which the client keeps, or none.
-    Inactive(u32, Option<Surface>),
 }
 
 /// Let go of each sync file in `steps` whose fences have signalled.
@@ -135,28 +147,11 @@ fn defer_effect(
             client,
             object: surface,
         })),
-        CommitEffect::Inactive { surface, contents } => {
-            effects.push(DeferredEffect::Inactive(surface, contents));
-        }
         CommitEffect::Callbacks(callbacks) => {
             effects.push(DeferredEffect::Callbacks(std::mem::take(callbacks)));
         }
     }
     Ok(())
-}
-
-/// `charge` plus what `leases` hold, refused only on overflow.
-fn lease_total<'a>(
-    leases: impl Iterator<Item = &'a Lease>,
-    charge: BufferCharge,
-) -> Result<BufferCharge, String> {
-    let mut total = charge;
-    for lease in leases {
-        total = total
-            .checked_add(lease.charge)
-            .ok_or_else(|| "dmabuf lease accounting overflow".to_string())?;
-    }
-    Ok(total)
 }
 
 pub(crate) const MIN_APPLICATION_CONTENT_PIXELS: usize = 4_096;
@@ -1001,9 +996,6 @@ pub struct Runtime {
     /// table is bounded by the clients' live objects.
     surface_generations: BTreeMap<SurfaceKey, u64>,
     next_surface_generation: u64,
-    /// Each client's held dmabufs (`lease_dmabuf`), at most
-    /// `MAX_CLIENT_LEASES` a client.
-    leases: BTreeMap<u64, Vec<Lease>>,
     /// Buffers whose leases ended, waiting for the client's configure
     /// worker to give them back.
     lease_releases: BTreeMap<u64, VecDeque<(u32, u64)>>,
@@ -1017,8 +1009,12 @@ pub struct Runtime {
     /// they had one: a commit decided while they were role-less applies to
     /// the subsurface's contents (`has_subsurface_role`).
     subsurface_roles: BTreeSet<SurfaceKey>,
-    /// What runtime-applied commits left for each client's dispatch thread.
-    client_mail: BTreeMap<u64, Vec<ClientMail>>,
+    /// The contents of each surface that has no role, or none any more, for
+    /// the role it may be given: drawn by nothing.
+    roleless: BTreeMap<SurfaceKey, Surface>,
+    /// Mail for each client's dispatch thread: the menus a commit the runtime
+    /// applied took down, whose charges it refunds.
+    client_mail: BTreeMap<u64, Vec<u32>>,
     /// Effects of a runtime-applied commit, reused.
     deferred_effects: Vec<DeferredEffect>,
     /// Each client's run of fences that passed their bound.
@@ -1037,6 +1033,17 @@ pub struct Runtime {
     /// a render node; with none, `zwp_linux_dmabuf_v1` is not advertised.
     dmabuf_feedback: Option<Arc<crate::dmabuf::Feedback>>,
     descriptors: Arc<crate::limits::Descriptors>,
+    /// What clients have td hold: pictures, and their GPU buffers.
+    ledger: Ledger,
+    destinations: Destinations,
+    /// The last place taken among surfaces that wait for room.
+    next_wait: u64,
+    /// Storage for the list of those a paint serves.
+    waiting: Vec<Waiting>,
+    /// The causes a live surface was logged as not shown for.
+    unshown_logged: BTreeMap<SurfaceKey, u8>,
+    /// And the lines each client had for it, `MAX_UNSHOWN_LINES` at most.
+    unshown_lines: BTreeMap<u64, u8>,
     dmabuf_test_mode: bool,
     pub(crate) diagnostic_card: Option<crate::drm::Diagnostic>,
     /// Copy destinations to refuse, as an exhausted host would.
@@ -1283,11 +1290,11 @@ impl Runtime {
             client_resources: BTreeMap::new(),
             surface_generations: BTreeMap::new(),
             next_surface_generation: 1,
-            leases: BTreeMap::new(),
             lease_releases: BTreeMap::new(),
             held: Vec::new(),
             read_whole: Vec::new(),
             subsurface_roles: BTreeSet::new(),
+            roleless: BTreeMap::new(),
             client_mail: BTreeMap::new(),
             deferred_effects: Vec::new(),
             fence_expiries: BTreeMap::new(),
@@ -1298,6 +1305,12 @@ impl Runtime {
             next_copy_ticket: 0,
             dmabuf_feedback: None,
             descriptors: crate::limits::Descriptors::within(crate::limits::DEFAULT_OPEN_FILES),
+            ledger: Ledger::new(crate::limits::MAX_PICTURE_BYTES),
+            destinations: Destinations::default(),
+            next_wait: 0,
+            waiting: Vec::new(),
+            unshown_logged: BTreeMap::new(),
+            unshown_lines: BTreeMap::new(),
             dmabuf_test_mode: false,
             diagnostic_card: None,
             #[cfg(test)]
@@ -1428,17 +1441,21 @@ impl Runtime {
         self.surface_generations
             .retain(|key, _| key.client != client);
         // A departed client is owed nothing back.
-        self.leases.remove(&client);
+        self.ledger.forget_client(client);
         self.lease_releases.remove(&client);
         self.held.retain(|held| held.client != client);
         self.client_mail.remove(&client);
+        self.roleless.retain(|key, _| key.client != client);
         self.read_whole.retain(|key| key.client != client);
+        self.unshown_logged.retain(|key, _| key.client != client);
+        self.unshown_lines.remove(&client);
         self.subsurface_roles.retain(|key| key.client != client);
         self.fence_expiries.remove(&client);
         self.disconnects.remove(&client);
         // Its worker's wake goes with it, which ends the worker and with it
         // the helper.
         self.copies.remove(&client);
+        self.leave_reserve_queue(client);
     }
 
     /// Whether `client` is still connected, which a commit transaction
@@ -1497,8 +1514,11 @@ impl Runtime {
     /// so the table holds one entry per live surface; every generation a
     /// step recorded for it is one no later surface on the key is given.
     pub(crate) fn forget_surface(&mut self, key: SurfaceKey) {
+        self.unshown_logged.remove(&key);
         self.scene.forget_opaque_region(key);
+        self.ledger.forget_surface(key);
         self.subsurface_roles.remove(&key);
+        self.roleless.remove(&key);
         self.surface_generations.remove(&key);
         self.read_whole.retain(|owed| *owed != key);
         // A destroyed surface's open run of failed copies stays the
@@ -1522,115 +1542,368 @@ impl Runtime {
         }
     }
 
-    /// Hold a client's dmabuf for a commit that will place it, charging its
-    /// device bytes once per buffer however many surfaces show it. A buffer
-    /// already leased — shown elsewhere, or replaced and waiting for the
-    /// paint that stopped showing it — is held again without a second
-    /// charge, and a lease that was ending stops ending, so nothing is given
-    /// back for it.
-    ///
-    /// Refused past `MAX_CLIENT_LEASES` buffers, past the client's own
-    /// device ceiling, or past `MAX_SCENE_DEVICE_BYTES` across every client.
-    pub(crate) fn lease_dmabuf(
-        &mut self,
-        client: u64,
-        object: u32,
-        serial: u64,
-        charge: BufferCharge,
-        ceiling: BufferCeiling,
-    ) -> Result<Arc<LeaseToken>, String> {
-        let leases = self.leases.entry(client).or_default();
-        if let Some(lease) = leases.iter_mut().find(|lease| lease.serial == serial) {
-            lease.due = None;
-            lease.object = object;
-            if let Some(token) = lease.token.upgrade() {
-                return Ok(token);
-            }
-            let token = Arc::new(LeaseToken);
-            lease.token = Arc::downgrade(&token);
-            return Ok(token);
-        }
-        if leases.len() >= MAX_CLIENT_LEASES {
-            return Err(format!(
-                "client exceeded the {MAX_CLIENT_LEASES} held-dmabuf limit"
-            ));
-        }
-        let client_total = lease_total(leases.iter(), charge)?;
-        let scene_total = lease_total(self.leases.values().flatten(), charge)?;
-        let scene = BufferCeiling {
-            host_bytes: usize::MAX,
-            device_bytes: MAX_SCENE_DEVICE_BYTES,
-        };
-        for (total, ceiling, holder) in [
-            (client_total, ceiling, "client"),
-            (scene_total, scene, "scene"),
-        ] {
-            if !total.fits(ceiling) {
-                let (needed, kind, limit) = total.exceeded(ceiling);
-                return Err(format!(
-                    "{holder} surfaces need {needed}{kind} bytes, exceeding {limit}"
-                ));
-            }
-        }
-        // A lease that ended and whose release the worker has not taken
-        // yet: the buffer is busy again, so that release is not owed.
-        if let Some(releases) = self.lease_releases.get_mut(&client) {
-            releases.retain(|(_, released)| *released != serial);
-        }
-        let token = Arc::new(LeaseToken);
-        self.leases.entry(client).or_default().push(Lease {
-            object,
-            serial,
-            token: Arc::downgrade(&token),
-            charge,
-            due: None,
-        });
-        Ok(token)
-    }
-
-    /// `client`'s leased dmabufs, each its wl_buffer id and device bytes.
-    pub(crate) fn held_dmabufs(&self, client: u64) -> impl Iterator<Item = (u32, usize)> + '_ {
-        let leases = self.leases.get(&client).into_iter().flatten();
-        leases.map(|lease| (lease.object, lease.charge.device_bytes()))
-    }
-
-    /// What `client`'s leases hold, which its device ceiling bounds.
-    #[cfg(test)]
-    pub(crate) fn leased_bytes(&self, client: u64) -> usize {
-        self.leases.get(&client).map_or(0, |leases| {
-            leases.iter().map(|lease| lease.charge.device_bytes()).sum()
+    /// `key`'s place among the surfaces that wait for room: the one it has,
+    /// else the last.
+    fn waits_since(&mut self, key: SurfaceKey) -> u64 {
+        let held = self.roleless.get(&key).or_else(|| self.scene.surface(key));
+        let kept = held.and_then(Surface::waits_since);
+        kept.unwrap_or_else(|| {
+            self.next_wait = self.next_wait.wrapping_add(1);
+            self.next_wait
         })
     }
 
+    /// The room of the picture `key` has, for the plain window that
+    /// replaces it: it has a place to go back to at its old size.
+    fn kept_room(&mut self, key: SurfaceKey) -> Option<Room> {
+        if self.popup_dismissed(key) {
+            return None;
+        }
+        match self.roleless.get_mut(&key) {
+            Some(held) => held.take_room(),
+            None => self.scene.surface_mut(key)?.take_room(),
+        }
+    }
+
+    /// Room for a picture of `key`, which its caller makes at once. What is
+    /// kept only between copies makes way for it here, while the picture it
+    /// replaces is still there and counted.
+    fn picture_room(&mut self, key: SurfaceKey, bytes: usize) -> Option<Room> {
+        let room = self.ledger.picture(key, bytes)?;
+        self.trim_destinations(Some(key.client), 0, 0);
+        #[cfg(test)]
+        self.note_room_given();
+        Some(room)
+    }
+
+    /// A client's shm buffer as a surface of its own: its copy, or with no
+    /// room for one the plain window, which keeps the buffer to read later.
+    pub(crate) fn shm_surface(
+        &mut self,
+        key: SurfaceKey,
+        object: u32,
+        buffer: &crate::server::Buffer,
+    ) -> Result<Surface, String> {
+        let (width, height) = (buffer.width(), buffer.height());
+        let bytes = buffer.declared_charge()?.host_bytes();
+        if let Some(room) = self.picture_room(key, bytes) {
+            return Ok(Surface::shm_in(room, crate::server::copy_new(buffer)?));
+        }
+        let (since, kept) = (self.waits_since(key), self.kept_room(key));
+        let waiting = self
+            .lease_shm(key.client, object, buffer.serial())
+            .map(|lease| crate::buffer::WaitingShm {
+                buffer: crate::server::Buffer::clone(buffer),
+                _lease: lease,
+                since,
+            });
+        Ok(Surface::plain(width, height, Unshown::Pictures, waiting).keeping(kept))
+    }
+
+    /// Room for the picture of `buffer` on `key`, or a place among the
+    /// surfaces that wait for it.
+    fn place(&mut self, key: SurfaceKey, buffer: &crate::buffer::DmabufBuffer) -> Place {
+        let bytes = buffer.composition_charge().host_bytes();
+        match self.picture_room(key, bytes) {
+            Some(room) => Place::Has(room),
+            None => Place::Waits(self.waits_since(key), self.kept_room(key)),
+        }
+    }
+
+    /// A client's dmabuf as a surface outside the scene, waiting if its
+    /// picture has no room.
+    pub(crate) fn dmabuf_surface(
+        &mut self,
+        key: SurfaceKey,
+        buffer: &Arc<crate::buffer::DmabufBuffer>,
+        lease: Option<&Arc<LeaseToken>>,
+    ) -> Surface {
+        let place = self.place(key, buffer);
+        Surface::dmabuf(Arc::clone(buffer), lease.map(Arc::clone), place, None)
+    }
+
+    /// What `key` stores for a buffer td took nothing of, already on its way
+    /// back to the client: for want of GPU buffer room the picture it has at
+    /// that size, else the plain window.
+    pub(crate) fn unshown_contents(
+        &mut self,
+        key: SurfaceKey,
+        (width, height): (usize, usize),
+        why: Unshown,
+    ) -> Contents {
+        self.log_unshown(key, (width, height), why);
+        let keeps = why == Unshown::GpuBuffers
+            && !self.popup_dismissed(key)
+            && self.scene.surface(key).is_some_and(|surface| {
+                surface.width() == width
+                    && surface.height() == height
+                    && surface.linear_bytes().is_some()
+            });
+        if keeps {
+            // Later damage is drawn against the frame td never took.
+            self.owe_read_whole(key);
+            return Contents::Refilled(DamageRegion::default());
+        }
+        Contents::Copied(self.unshown_surface(key, (width, height), why))
+    }
+
+    /// The plain window for a buffer td took nothing of, with the room of the
+    /// picture `key` had.
+    pub(crate) fn unshown_surface(
+        &mut self,
+        key: SurfaceKey,
+        (width, height): (usize, usize),
+        why: Unshown,
+    ) -> Surface {
+        let kept = self.kept_room(key);
+        Surface::plain(width, height, why, None).keeping(kept)
+    }
+
+    /// The next buffer committed to `key` is read whole.
+    fn owe_read_whole(&mut self, key: SurfaceKey) {
+        if self.read_whole.contains(&key) {
+            return;
+        }
+        let _ = crate::allocation::push_in(
+            &crate::allocation::Alloc::UNLIMITED,
+            &mut self.read_whole,
+            key,
+        );
+    }
+
+    /// Say once per surface and cause that a window is not shown.
+    /// A client that makes surface after surface has only so many lines.
+    fn log_unshown(&mut self, key: SurfaceKey, (width, height): (usize, usize), why: Unshown) {
+        let cause = 1u8 << (why as u8);
+        let said = self.unshown_logged.entry(key).or_insert(0);
+        if *said & cause != 0 {
+            return;
+        }
+        *said |= cause;
+        let lines = self.unshown_lines.entry(key.client).or_insert(0);
+        if *lines >= MAX_UNSHOWN_LINES {
+            return;
+        }
+        *lines += 1;
+        let (own, all) = match why {
+            Unshown::GpuBuffers => self.ledger.buffers(key.client),
+            Unshown::Pictures | Unshown::Oversized => self.ledger.pictures(key.client),
+        };
+        let what = match why {
+            Unshown::Pictures => "waits for picture memory",
+            Unshown::GpuBuffers => "has no GPU buffer memory",
+            Unshown::Oversized => "is too large to show",
+        };
+        eprintln!(
+            "td-compositor: client {}{} surface {} {width}x{height} {what}: \
+             it holds {own} bytes, all clients {all} of {}",
+            key.client,
+            AppIds(self, key.client),
+            key.object,
+            self.ledger.budget()
+        );
+    }
+
+    /// Paint if room was given back since the last look and a surface on the
+    /// output waits for it: a copy that ended or a surface without a role
+    /// draws nothing by going. Every paint serves those that wait.
+    pub(crate) fn serve_waiting(&mut self) {
+        if self.display.owes() || !self.ledger.take_freed() {
+            return;
+        }
+        let waiting = self.waiting_on_screen();
+        let fits = waiting.iter().any(|(_, _, key)| {
+            let bytes = self.scene.surface(*key).map_or(0, Surface::picture_bytes);
+            self.ledger.has_room(*key, bytes)
+        });
+        self.waiting = waiting;
+        if fits {
+            self.repaint();
+        }
+    }
+
+    /// The surfaces on the output that wait for room, in the order they are
+    /// served. The list's storage goes back to `waiting`.
+    fn waiting_on_screen(&mut self) -> Vec<Waiting> {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.clear();
+        if !self.scene.private_screen() {
+            let OutputDimensions { width, height } = self.desktop_dimensions();
+            self.scene.waiting_on_screen(width, height, &mut waiting);
+        }
+        waiting
+    }
+
+    /// Give the surfaces on the output that wait what room there is, in
+    /// their order; one that does not fit lets a smaller one behind it try.
+    /// Answers whether any changed what it draws.
+    fn give_room(&mut self) -> bool {
+        let waiting = self.waiting_on_screen();
+        let mut drawn = false;
+        for (_, _, key) in &waiting {
+            drawn |= self.serve(*key);
+        }
+        self.waiting = waiting;
+        drawn
+    }
+
+    /// Give the waiting surface `key` its room if there is any, and its
+    /// picture or the copy of it. Answers whether that changed what it draws.
+    fn serve(&mut self, key: SurfaceKey) -> bool {
+        let Some(surface) = self.scene.surface(key) else {
+            return false;
+        };
+        let size = (surface.width(), surface.height());
+        let Some(room) = self.picture_room(key, surface.picture_bytes()) else {
+            self.log_unshown(key, size, Unshown::Pictures);
+            return false;
+        };
+        let Some(surface) = self.scene.surface_mut(key) else {
+            return false;
+        };
+        let Some(waiting) = surface.take_waiting() else {
+            // Its title band loses its note now, before the copy lands.
+            surface.end_wait(room);
+            self.queue_copy(key, &DamageRegion::default(), true, true);
+            return true;
+        };
+        match crate::server::copy_new(&waiting.buffer) {
+            Ok(picture) => {
+                self.scene.show_picture(key, Surface::shm_in(room, picture));
+                true
+            }
+            // A pool the client shrank, as at a commit.
+            Err(error) => {
+                eprintln!("td-compositor: client {}: {error}", key.client);
+                self.disconnect_client(key.client);
+                false
+            }
+        }
+    }
+
+    /// Hold a client's dmabuf for a commit that will place it on `key`,
+    /// once however many surfaces show it (`Ledger::lease`). A buffer already
+    /// leased — shown elsewhere, or replaced and waiting for the paint that
+    /// stopped showing it — is held again, and a lease that was ending stops
+    /// ending, so nothing is given back for it. With no room in the budget
+    /// one that will be `placed` in the scene is held until it is copied;
+    /// `None` when it cannot be held for that either.
+    pub(crate) fn lease_dmabuf(
+        &mut self,
+        key: SurfaceKey,
+        object: u32,
+        serial: u64,
+        charge: BufferCharge,
+        placed: bool,
+    ) -> Option<Arc<LeaseToken>> {
+        let shown = self.scene.surface(key).and_then(Surface::lease);
+        let bytes = charge.device_bytes();
+        let token = self
+            .ledger
+            .lease(key.client, (object, serial), bytes, shown, placed)?;
+        self.held_again(key.client, serial);
+        Some(token)
+    }
+
+    /// Hold a client's shm buffer unread, and give it back as a dmabuf is.
+    fn lease_shm(&mut self, client: u64, object: u32, serial: u64) -> Option<Arc<LeaseToken>> {
+        let token = self.ledger.lease_shm(client, object, serial)?;
+        self.held_again(client, serial);
+        Some(token)
+    }
+
+    pub(crate) fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The buffer is busy again: a release of it that the worker has not
+    /// taken yet is not owed.
+    fn held_again(&mut self, client: u64, serial: u64) {
+        if let Some(releases) = self.lease_releases.get_mut(&client) {
+            releases.retain(|(_, released)| *released != serial);
+        }
+    }
+
+    /// Bytes of the copy destinations kept, and of those being written.
+    #[cfg(test)]
+    pub(crate) fn destination_bytes_for_test(&self) -> (usize, usize) {
+        (self.kept_destinations().1, self.ledger.copying())
+    }
+
+    /// Every destination a surface has, kept or being written.
+    #[cfg(test)]
+    pub(crate) fn destinations_alive(&self) -> usize {
+        let surfaces = self
+            .copies
+            .values()
+            .flat_map(|copies| copies.surfaces.values());
+        let alive = surfaces.filter_map(|surface| surface.destination.as_ref());
+        alive.map(crate::copier::Destination::bytes).sum()
+    }
+
+    /// Whether copy destinations are kept past the budget now.
+    #[cfg(test)]
+    pub(crate) fn keeps_past_budget(&self) -> bool {
+        let kept = self.kept_destinations().1;
+        let held = self.ledger.shared_in_use().saturating_add(kept);
+        kept > 0 && held > self.ledger.shared()
+    }
+
+    /// Checked as room is given, before the picture is made.
+    #[cfg(test)]
+    fn note_room_given(&self) {
+        assert!(!self.keeps_past_budget(), "kept beside a new picture");
+    }
+
+    /// The frame a queueing backend has yet to show.
+    #[cfg(test)]
+    pub(crate) fn flying(&self) -> Option<crate::output::FrameId> {
+        self.display.in_flight().map(|flight| flight.frame)
+    }
+
+    /// Why `key`, which must be in the scene, is not shown.
+    #[cfg(test)]
+    pub(crate) fn unshown_for_test(&self, key: SurfaceKey) -> Option<Unshown> {
+        self.scene.surface(key).expect("no such surface").unshown()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scene_for_test(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// The contents of the surfaces with no role.
+    #[cfg(test)]
+    pub(crate) fn roleless_for_test(&self) -> &BTreeMap<SurfaceKey, Surface> {
+        &self.roleless
+    }
+
+    /// What `client`'s leases hold.
+    #[cfg(test)]
+    pub(crate) fn leased_bytes(&self, client: u64) -> usize {
+        self.ledger.leased_bytes(client)
+    }
+
     /// Notice every lease nothing holds any more, and end those whose paint
-    /// is on glass: the paint that first rendered the scene without the
-    /// buffer, so no frame in flight still shows it. Their buffers go to
-    /// the client's configure worker to give back.
+    /// is on glass (`Ledger::end_leases`). Their buffers go to the client's
+    /// configure worker to give back. A compound commit looks when it ends,
+    /// knowing then whether it paints.
     fn collect_leases(&mut self) {
+        if self.compound_settle.is_some() {
+            return;
+        }
         self.prune_copies();
         let due = self.current_epoch();
-        let on_glass = self.on_glass;
+        let lease_releases = &mut self.lease_releases;
         let mut ended = false;
-        for (client, leases) in &mut self.leases {
-            let mut released = false;
-            leases.retain_mut(|lease| {
-                if lease.token.strong_count() > 0 {
-                    lease.due = None;
-                    return true;
+        self.ledger
+            .end_leases(due, self.on_glass, |client, object, serial| {
+                let releases = lease_releases.entry(client).or_default();
+                if !releases.contains(&(object, serial)) {
+                    releases.push_back((object, serial));
                 }
-                if *lease.due.get_or_insert(due) > on_glass {
-                    return true;
-                }
-                let releases = self.lease_releases.entry(*client).or_default();
-                if !releases.contains(&(lease.object, lease.serial)) {
-                    releases.push_back((lease.object, lease.serial));
-                }
-                released = true;
-                false
+                ended = true;
             });
-            ended |= released;
-        }
-        self.leases.retain(|_, leases| !leases.is_empty());
         if ended {
             // Coalesced: a full channel means a wake is already owed.
             for client in self.lease_releases.keys() {
@@ -1684,7 +1957,7 @@ impl Runtime {
             (Some(_), Some(queued)) => {
                 let fenced = self.waits_on_fence(steps);
                 if let Some(queued) = self.held.get_mut(queued) {
-                    crate::commit::merge(&mut queued.steps, steps, sink)?;
+                    crate::commit::merge(&mut queued.steps, steps, &self.ledger, sink)?;
                     if fenced {
                         queued.deadline = deadline_after(now);
                     }
@@ -1802,7 +2075,7 @@ impl Runtime {
 
     /// A held commit applied by the runtime: one compound settle, and what
     /// it owes the client routed to its threads. A failure is the client's
-    /// — a pool it shrank under the copy, a scene ceiling — and disconnects
+    /// — a pool it shrank under the copy — and disconnects
     /// it rather than the waiter.
     fn apply_held(&mut self, client: u64, mut steps: Vec<CommitStep>) {
         let mut effects = std::mem::take(&mut self.deferred_effects);
@@ -1850,14 +2123,7 @@ impl Runtime {
             if let CommitStep::Surface(step) = step {
                 step.action = step.action.without_buffer();
             }
-            if self.read_whole.contains(&target.key) {
-                continue;
-            }
-            let _ = crate::allocation::push_in(
-                &crate::allocation::Alloc::UNLIMITED,
-                &mut self.read_whole,
-                target.key,
-            );
+            self.owe_read_whole(target.key);
         }
         let expiries = self.fence_expiries.entry(client).or_insert(0);
         *expiries = expiries.saturating_add(1);
@@ -1896,6 +2162,7 @@ impl Runtime {
     /// connects.
     pub(crate) fn set_limits(&mut self, limits: &crate::limits::Limits) {
         self.descriptors = crate::limits::Descriptors::within(limits.open_files);
+        self.ledger.set_budget(limits.picture_bytes);
     }
 
     pub(crate) fn client_descriptors(&self) -> Arc<crate::limits::ClientDescriptors> {
@@ -1918,7 +2185,8 @@ impl Runtime {
     /// the commit's `damage`. The copy reads the whole buffer when nothing
     /// was carried over, when an expired fence owes a whole read, or when
     /// the commit named no damage or damage as large as the buffer; damage
-    /// wholly outside the buffer copies nothing. With a landed snapshot
+    /// wholly outside the buffer copies nothing, unless the buffer is held
+    /// until it is copied. With a landed snapshot
     /// and unchanged geometry, format and charge, the swap happens in
     /// place and owes no pixel damage until the copy lands.
     pub(crate) fn dmabuf_contents(
@@ -1929,28 +2197,37 @@ impl Runtime {
         damage: &DamageRegion,
     ) -> Contents {
         let (width, height) = (buffer.width(), buffer.height());
-        // A dismissed popup keeps what it showed: nothing is taken from it.
-        let mut previous = (!self.popup_dismissed(key))
-            .then(|| self.scene.surface_mut(key))
-            .flatten();
+        // What a dismissed popup commits is dropped; it keeps what it showed.
+        if self.popup_dismissed(key) {
+            let lease = lease.map(Arc::clone);
+            let place = Place::Waits(self.next_wait, None);
+            return Contents::Copied(Surface::dmabuf(Arc::clone(buffer), lease, place, None));
+        }
         // A copy still in flight for a dmabuf this one replaces lands in
         // this one, since the damage here was drawn against that frame;
         // after anything else it would land stale pixels.
+        let previous = self.scene.surface_mut(key);
         let fresh = !previous.as_ref().is_some_and(|surface| surface.is_dmabuf());
-        let (contents, has_pixels) = if previous
-            .as_mut()
-            .is_some_and(|surface| surface.replace_dmabuf(buffer, lease))
-        {
-            // The copy's landing owes the damage. This commit still owes
-            // its paint epoch, including any other changes in the batch.
-            (Contents::Refilled(DamageRegion::default()), true)
-        } else {
-            let carried = previous.and_then(|surface| surface.take_pixels_for(width, height));
-            let surface =
-                Surface::dmabuf_showing(Arc::clone(buffer), lease.map(Arc::clone), carried);
-            let has_pixels = surface.has_snapshot();
-            (Contents::Copied(surface), has_pixels)
-        };
+        let (contents, has_pixels) =
+            if previous.is_some_and(|surface| surface.replace_dmabuf(buffer, lease)) {
+                // The copy's landing owes the damage. This commit still owes
+                // its paint epoch, including any other changes in the batch.
+                (Contents::Refilled(DamageRegion::default()), true)
+            } else {
+                let place = self.place(key, buffer);
+                let waits = matches!(place, Place::Waits(..));
+                let carried = (!waits)
+                    .then(|| self.scene.surface_mut(key))
+                    .flatten()
+                    .and_then(|surface| surface.take_pixels_for(width, height));
+                let lease = lease.map(Arc::clone);
+                let surface = Surface::dmabuf(Arc::clone(buffer), lease, place, carried);
+                if waits {
+                    return Contents::Copied(surface);
+                }
+                let has_pixels = surface.has_snapshot();
+                (Contents::Copied(surface), has_pixels)
+            };
         let owed = self.take_read_whole(key);
         let clipped = damage.clipped(width, height);
         let area = u64::try_from(width)
@@ -1961,7 +2238,9 @@ impl Runtime {
             .iter()
             .fold(0u64, |sum, rect| sum.saturating_add(rect.area()));
         let whole = owed || !has_pixels || damage.is_empty() || damaged >= area;
-        if whole || !clipped.is_empty() {
+        // A buffer held until it is copied is copied whatever its damage.
+        let until_copied = lease.is_some_and(|lease| lease.until_copied());
+        if whole || until_copied || !clipped.is_empty() {
             self.queue_copy(key, &clipped, whole, fresh);
         }
         contents
@@ -2012,8 +2291,8 @@ impl Runtime {
         }
     }
 
-    /// Let go of the copy state of every surface that no longer shows a
-    /// dmabuf — replaced by a copy, detached, unmapped or out of the scene
+    /// Let go of the copy state of every surface that no longer copies a
+    /// dmabuf — replaced by a copy, waiting for room, detached or out of the scene
     /// with its role: its memfd, which is td's memory the surface no longer
     /// pays for, and its pending copy. Its stream starts over, so a copy
     /// still in flight lands nowhere. The surface's run of failed copies is
@@ -2023,10 +2302,11 @@ impl Runtime {
     fn prune_copies(&mut self) {
         let scene = &self.scene;
         let mut ticket = self.next_copy_ticket;
+        let copied = |shown: &Surface| shown.is_dmabuf() && shown.waits_since().is_none();
         for copies in self.copies.values_mut() {
             for (key, surface) in copies.surfaces.iter_mut() {
                 if (surface.destination.is_some() || surface.pending.is_some())
-                    && !scene.surface(*key).is_some_and(|shown| shown.is_dmabuf())
+                    && !scene.surface(*key).is_some_and(copied)
                 {
                     surface.destination = None;
                     surface.pending = None;
@@ -2037,45 +2317,57 @@ impl Runtime {
             }
         }
         self.next_copy_ticket = ticket;
+        self.trim_destinations(None, 0, 0);
     }
 
-    /// A copy worker's next job for `client`: the next surface after the
-    /// last one served whose copy is pending and none in flight, copying
-    /// the dmabuf it shows now — the newest — into its memfd, a new one
-    /// when its geometry changed. A surface whose memfd td cannot create,
-    /// or whose pending damage turned out empty, gives up its pending copy
-    /// and the next surface is asked in the same turn. Nothing is taken
-    /// while the client's disconnect is pending (until its configure
-    /// worker takes it).
+    /// A copy worker's next job for `client`. Whatever it is told, a client
+    /// keeps its place in the line for the reserve only while its next copy
+    /// waits for that.
     pub(crate) fn take_copy_job(&mut self, client: u64) -> crate::copier::CopyTake {
+        self.next_copy_job(client).unwrap_or_else(|| {
+            // The copy stays pending: the worker is woken for its turn.
+            if !self.destinations.waiting.contains(&client) {
+                // With no memory for its place its next commit asks again.
+                let _ = crate::allocation::push_back(
+                    &crate::allocation::Alloc::UNLIMITED,
+                    &mut self.destinations.waiting,
+                    client,
+                );
+            }
+            crate::copier::CopyTake::Idle
+        })
+    }
+
+    /// The next surface after the last one served whose copy is pending and
+    /// none in flight, copying the dmabuf it shows now — the newest — into
+    /// its memfd, a new one when its geometry changed. Pending with no damage
+    /// inside the buffer, it is copied whole. A surface with no buffer left,
+    /// or whose memfd td cannot create, gives up its pending copy and the
+    /// next surface is asked in the same turn.
+    /// Nothing is taken while the client's disconnect is pending (until its
+    /// configure worker takes it). `None` when the copy waits for the
+    /// reserve; every other answer leaves its line.
+    fn next_copy_job(&mut self, client: u64) -> Option<crate::copier::CopyTake> {
         use crate::copier::{CopyJob, CopyTake, Destination};
         use std::ops::Bound::{Excluded, Included, Unbounded};
-        if !self.client_registered(client) || self.disconnects.contains(&client) {
-            return CopyTake::Gone;
+        let gone = !self.client_registered(client)
+            || self.disconnects.contains(&client)
+            || self
+                .copies
+                .get(&client)
+                .is_none_or(|copies| copies.unretired.is_some());
+        if gone {
+            self.leave_reserve_queue(client);
+            return Some(CopyTake::Gone);
         }
         self.prune_copies();
-        let Some(copies) = self.copies.get_mut(&client) else {
-            return CopyTake::Gone;
-        };
-        if copies.unretired.is_some() {
-            return CopyTake::Gone;
-        }
-        let scene = &self.scene;
-        #[cfg(test)]
-        let refused = &mut self.refused_destinations;
-        #[allow(unused_mut, reason = "mutated only by the test seam")]
-        let mut created = |width: usize, height: usize| {
-            #[cfg(test)]
-            if *refused > 0 {
-                *refused -= 1;
-                // A size that cannot be counted: refused as a host would.
-                return crate::copier::destination(usize::MAX, 2);
-            }
-            crate::copier::destination(width, height)
-        };
+        let gpu_allowed = self
+            .backend
+            .gpu_stats()
+            .is_some_and(|stats| !stats.disabled);
         // Each pass takes the next candidate's pending copy or gives it up,
         // so the walk ends.
-        loop {
+        while let Some(copies) = self.copies.get_mut(&client) {
             let after = copies.last.map_or(Unbounded, Excluded);
             let chosen = copies
                 .surfaces
@@ -2088,75 +2380,207 @@ impl Runtime {
                 )
                 .find(|(_, surface)| surface.pending.is_some() && !surface.in_flight)
                 .map(|(key, _)| *key);
-            let Some(key) = chosen else {
-                return CopyTake::Idle;
+            let Some((key, surface)) =
+                chosen.and_then(|key| Some((key, copies.surfaces.get_mut(&key)?)))
+            else {
+                break;
             };
-            copies.last = Some(key);
-            let shown = scene.surface(key).and_then(|shown| {
+            // Read before any destination is made, which one with nothing to
+            // copy needs none of.
+            let shown = self.scene.surface(key).and_then(|shown| {
                 let (buffer, lease) = shown.held_dmabuf()?;
-                Some((buffer, lease, shown.has_snapshot()))
+                let (width, height) = (buffer.width(), buffer.height());
+                let pending = surface.pending.unwrap_or_default().clipped(width, height);
+                let whole = surface.whole || !shown.has_snapshot() || pending.is_empty();
+                let region = if whole {
+                    DamageRegion::whole(width, height)
+                } else {
+                    pending
+                };
+                Some((buffer, lease, whole, region))
             });
-            let Some(surface) = copies.surfaces.get_mut(&key) else {
-                return CopyTake::Idle;
-            };
-            let pending = surface.pending.take().unwrap_or_default();
-            let Some((buffer, lease, snapshot)) = shown else {
+            let Some((buffer, lease, whole, region)) = shown else {
+                surface.pending = None;
+                copies.last = Some(key);
                 continue;
             };
             let (width, height) = (buffer.width(), buffer.height());
-            let destination = match &surface.destination {
-                Some(kept) if kept.width == width && kept.height == height => {
-                    Arc::clone(&kept.file)
-                }
-                _ => match created(width, height) {
-                    Ok(file) => {
-                        let file = Arc::new(file);
-                        surface.destination = Some(Destination {
-                            spare: None,
-                            file: Arc::clone(&file),
-                            width,
-                            height,
-                        });
-                        file
-                    }
-                    Err(error) => {
-                        // td's failure, not the client's: the surface's
-                        // next commit asks again, whole.
-                        if !surface.td_failing {
-                            eprintln!("td-compositor: client {client} copy destination: {error}");
-                        }
-                        surface.td_failing = true;
-                        surface.whole = true;
-                        continue;
-                    }
-                },
-            };
-            let whole = surface.whole || !snapshot;
-            let region = if whole {
-                DamageRegion::whole(width, height)
-            } else {
-                pending.clipped(width, height)
-            };
-            if region.is_empty() {
-                continue;
+            let bytes = buffer.composition_charge().host_bytes();
+            let kept = surface
+                .destination
+                .as_ref()
+                .is_some_and(|kept| (kept.width, kept.height) == (width, height));
+            let mut reserved = false;
+            let mut created = None;
+            if !kept {
+                reserved = match self.destination_room(client, key, bytes) {
+                    DestinationRoom::Budget => false,
+                    DestinationRoom::Reserve => true,
+                    DestinationRoom::None => return None,
+                };
+                created = Some(self.new_destination(width, height));
             }
+            let Some(copies) = self.copies.get_mut(&client) else {
+                break;
+            };
+            copies.last = Some(key);
+            let Some(surface) = copies.surfaces.get_mut(&key) else {
+                break;
+            };
+            surface.pending = None;
+            match created {
+                None => {}
+                Some(Ok(file)) => {
+                    surface.destination = Some(Destination {
+                        spare: None,
+                        file: Arc::new(file),
+                        width,
+                        height,
+                    });
+                }
+                Some(Err(error)) => {
+                    // td's failure, not the client's: the surface's
+                    // next commit asks again, whole.
+                    if !surface.td_failing {
+                        eprintln!("td-compositor: client {client} copy destination: {error}");
+                    }
+                    surface.td_failing = true;
+                    surface.whole = true;
+                    surface.destination = None;
+                    continue;
+                }
+            }
+            let Some(destination) = surface
+                .destination
+                .as_ref()
+                .map(|kept| Arc::clone(&kept.file))
+            else {
+                continue;
+            };
             surface.whole = false;
             surface.in_flight = true;
-            let job = CopyJob {
+            let ticket = surface.ticket;
+            self.destinations.reserve |= reserved;
+            self.leave_reserve_queue(client);
+            return Some(CopyTake::Job(CopyJob {
                 target: None,
-                gpu_allowed: self
-                    .backend
-                    .gpu_stats()
-                    .is_some_and(|stats| !stats.disabled),
+                gpu_allowed,
                 key,
-                ticket: surface.ticket,
+                ticket,
                 buffer,
                 lease,
                 destination,
+                writing: self.ledger.copy(bytes),
+                reserved,
                 region,
                 whole,
-            };
-            return CopyTake::Job(job);
+            }));
+        }
+        self.leave_reserve_queue(client);
+        Some(CopyTake::Idle)
+    }
+
+    /// A new copy destination, `usize::MAX` wide where a test refuses one as
+    /// an exhausted host would.
+    fn new_destination(&mut self, width: usize, height: usize) -> Result<std::fs::File, String> {
+        #[cfg(test)]
+        if self.refused_destinations > 0 {
+            self.refused_destinations -= 1;
+            return crate::copier::destination(usize::MAX, 2);
+        }
+        crate::copier::destination(width, height)
+    }
+
+    /// The destinations kept between copies: how many, and their bytes.
+    fn kept_destinations(&self) -> (usize, usize) {
+        self.copies
+            .values()
+            .flat_map(|copies| copies.surfaces.values())
+            .filter(|surface| !surface.in_flight)
+            .filter_map(|surface| surface.destination.as_ref())
+            .fold((0usize, 0usize), |(count, bytes), kept| {
+                (count + 1, bytes.saturating_add(kept.bytes()))
+            })
+    }
+
+    /// Let go of kept destinations until `more` bytes fit the budget beside
+    /// the pictures and the copies in flight: those of `client` first, then
+    /// the others' in their order. A surface's next copy makes a new one.
+    fn trim_destinations(&mut self, client: Option<u64>, more: usize, count: usize) -> bool {
+        let held = self.ledger.shared_in_use().saturating_add(more);
+        let budget = self.ledger.shared();
+        let (mut kept, mut bytes) = self.kept_destinations();
+        let over = |kept: usize, bytes: usize| {
+            kept.saturating_add(count) > MAX_KEPT_DESTINATIONS
+                || held.saturating_add(bytes) > budget
+        };
+        let mut own = client;
+        while over(kept, bytes) && kept > 0 {
+            let dropped = self
+                .copies
+                .iter_mut()
+                .filter(|(of, _)| own.is_none_or(|own| own == **of))
+                .flat_map(|(_, copies)| copies.surfaces.values_mut())
+                .filter(|surface| !surface.in_flight)
+                .find_map(|surface| surface.destination.take());
+            match dropped {
+                Some(destination) => {
+                    kept -= 1;
+                    bytes = bytes.saturating_sub(destination.bytes());
+                }
+                None if own.is_some() => own = None,
+                None => break,
+            }
+        }
+        held.saturating_add(bytes) <= budget
+    }
+
+    /// Room for `key`'s next destination. Past the budget one copy at a time
+    /// is made in reserve, in the order the clients asked, so that a picture
+    /// that has its room can always be redrawn.
+    fn destination_room(&mut self, client: u64, key: SurfaceKey, bytes: usize) -> DestinationRoom {
+        let first = self.destinations.waiting.front();
+        if first.is_some_and(|first| *first != client) {
+            return DestinationRoom::None;
+        }
+        // Decided before anything kept is let go.
+        let held = self.ledger.shared_in_use().saturating_add(bytes);
+        if self.destinations.reserve && held > self.ledger.shared() {
+            return DestinationRoom::None;
+        }
+        // One of another geometry is not kept.
+        if let Some(surface) = self
+            .copies
+            .get_mut(&client)
+            .and_then(|copies| copies.surfaces.get_mut(&key))
+        {
+            surface.destination = None;
+        }
+        if self.trim_destinations(Some(client), bytes, 1) {
+            DestinationRoom::Budget
+        } else {
+            DestinationRoom::Reserve
+        }
+    }
+
+    /// `client` does not ask for the reserve, or no longer; the next in line
+    /// is woken if it is free.
+    fn leave_reserve_queue(&mut self, client: u64) {
+        self.destinations
+            .waiting
+            .retain(|waiting| *waiting != client);
+        if !self.destinations.reserve {
+            self.wake_reserve_queue();
+        }
+    }
+
+    fn wake_reserve_queue(&mut self) {
+        while let Some(next) = self.destinations.waiting.front().copied() {
+            if self.copies.contains_key(&next) {
+                self.wake_copy_worker(next);
+                return;
+            }
+            self.destinations.waiting.pop_front();
         }
     }
 
@@ -2213,9 +2637,9 @@ impl Runtime {
     /// not end another live surface's run. A helper td could not start, or
     /// a landing td could not make (the snapshot's allocation, the read
     /// back), is td's: the next copy reads whole but waits for the
-    /// surface's next commit, and nothing is counted. Each run is logged
-    /// once. An unconfirmed GPU read holds the token until disconnect.
-    /// Otherwise the copy's lease token goes and the leases are
+    /// surface's next commit or `retry_copies`, and nothing is counted. Each
+    /// run is logged once. An unconfirmed GPU read holds the token until
+    /// disconnect. Otherwise the copy's lease token goes and the leases are
     /// looked at, since a replaced dmabuf's lease waits for its copy.
     pub(crate) fn finish_copy(
         &mut self,
@@ -2223,17 +2647,10 @@ impl Runtime {
         job: crate::copier::CopyJob,
         copied: Result<crate::copier::CopyPath, crate::copier::CopyFailure>,
     ) {
-        if copied == Err(crate::copier::CopyFailure::Unretired) {
-            if let Some(copies) = self.copies.get_mut(&client) {
-                copies.unretired = job.lease;
-                eprintln!(
-                    "td-compositor: client {client} GPU read retirement unknown, disconnecting"
-                );
-                self.disconnect_client(client);
-            }
-            return;
-        }
+        // First, however the copy went, and before the next in line is told.
         let crate::copier::CopyJob {
+            writing,
+            reserved,
             gpu_allowed: _,
             target,
             key,
@@ -2244,6 +2661,24 @@ impl Runtime {
             region,
             whole,
         } = job;
+        drop(writing);
+        self.destinations.reserve &= !reserved;
+        self.wake_reserve_queue();
+        if copied == Err(crate::copier::CopyFailure::Unretired) {
+            if let Some(copies) = self.copies.get_mut(&client) {
+                copies.unretired = lease;
+                // Its room went with the job.
+                if let Some(surface) = copies.surfaces.get_mut(&key) {
+                    surface.destination = None;
+                }
+                eprintln!(
+                    "td-compositor: client {client} GPU read retirement unknown, disconnecting"
+                );
+                self.disconnect_client(client);
+            }
+            self.serve_waiting();
+            return;
+        }
         let disconnecting = self.disconnects.contains(&client);
         let mut land = None;
         let mut ask = false;
@@ -2309,6 +2744,7 @@ impl Runtime {
             match landed {
                 Ok(true) => {
                     self.td_copy_recovered(key);
+                    self.let_go_copied(key);
                     if let Err(error) = self.copy_landed(key, &region) {
                         eprintln!("td-compositor: client {client} copy repaint: {error}");
                     }
@@ -2319,6 +2755,44 @@ impl Runtime {
         }
         drop((buffer, lease));
         self.collect_leases();
+        self.serve_waiting();
+    }
+
+    /// A buffer held past the budget goes back once its surface shows it.
+    fn let_go_copied(&mut self, key: SurfaceKey) {
+        let pending = self
+            .copies
+            .get(&key.client)
+            .and_then(|copies| copies.surfaces.get(&key))
+            .is_some_and(|surface| surface.pending.is_some());
+        if let Some(surface) = self.scene.surface_mut(key).filter(|_| !pending) {
+            surface.let_go_copied();
+        }
+    }
+
+    /// Ask again for the copies td itself failed to make that are due however
+    /// still the window is: the others wait for its next commit.
+    fn retry_copies(&mut self) {
+        let scene = &self.scene;
+        for copies in self.copies.values_mut() {
+            let mut asked = false;
+            for (key, copy) in &mut copies.surfaces {
+                let due = |shown: &Surface| shown.waits_for_copy();
+                if copy.td_failing
+                    && copy.pending.is_none()
+                    && !copy.in_flight
+                    && scene.surface(*key).is_some_and(due)
+                {
+                    copy.whole = true;
+                    copy.pending = Some(DamageRegion::default());
+                    asked = true;
+                }
+            }
+            if let Some(wake) = copies.wake.as_ref().filter(|_| asked) {
+                // Coalesced, as in `wake_copy_worker`.
+                let _ = wake.try_send(());
+            }
+        }
     }
 
     /// A landed copy shows: its damage repainted, and the application
@@ -2369,12 +2843,6 @@ impl Runtime {
     pub(crate) fn copy_pending(&self, key: SurfaceKey) -> Option<(DamageRegion, bool)> {
         let surface = self.copies.get(&key.client)?.surfaces.get(&key)?;
         Some((surface.pending?, surface.whole))
-    }
-
-    /// What the scene's surfaces are charged.
-    #[cfg(test)]
-    pub(crate) fn scene_surface_charge(&self) -> BufferCharge {
-        self.scene.surface_charge()
     }
 
     /// `key`'s run of failed copies the client's buffer caused.
@@ -2442,6 +2910,7 @@ impl Runtime {
             return Ok(false);
         };
         if !surface.is_dmabuf()
+            || surface.waits_since().is_some()
             || surface.width() != buffer.width()
             || surface.height() != buffer.height()
         {
@@ -2606,10 +3075,7 @@ impl Runtime {
                         self.queue_popup_done(key, popup);
                     }
                 }
-                DeferredEffect::Refund(surface) => self.mail(client, ClientMail::Refund(surface)),
-                DeferredEffect::Inactive(surface, contents) => {
-                    self.mail(client, ClientMail::Inactive(surface, contents));
-                }
+                DeferredEffect::Refund(surface) => self.mail(client, surface),
                 DeferredEffect::Callbacks(callbacks) => {
                     self.hold_frame_callbacks(client, callbacks);
                 }
@@ -2620,9 +3086,11 @@ impl Runtime {
         }
     }
 
-    fn mail(&mut self, client: u64, mail: ClientMail) {
+    fn mail(&mut self, client: u64, refunded: u32) {
         let queued = self.client_mail.entry(client).or_default();
-        if crate::allocation::push_in(&crate::allocation::Alloc::UNLIMITED, queued, mail).is_err() {
+        if crate::allocation::push_in(&crate::allocation::Alloc::UNLIMITED, queued, refunded)
+            .is_err()
+        {
             self.disconnect_client(client);
             return;
         }
@@ -2631,8 +3099,8 @@ impl Runtime {
         }
     }
 
-    /// What runtime-applied commits left for `client`'s dispatch thread.
-    pub(crate) fn take_client_mail(&mut self, client: u64) -> Vec<ClientMail> {
+    /// The mail for `client`'s dispatch thread: surfaces to refund.
+    pub(crate) fn take_client_mail(&mut self, client: u64) -> Vec<u32> {
         if let Some((resources, _, _)) = self.client_resources.get(&client) {
             resources.mail_waiting.store(false, Ordering::Release);
         }
@@ -2657,8 +3125,9 @@ impl Runtime {
 
     /// Ask the client's configure worker to shut its socket, which ends
     /// its dispatch thread and so the connection.
-    fn disconnect_client(&mut self, client: u64) {
+    pub(crate) fn disconnect_client(&mut self, client: u64) {
         self.disconnects.insert(client);
+        self.leave_reserve_queue(client);
         self.wake_layout(client);
     }
 
@@ -3194,6 +3663,13 @@ impl Runtime {
         if self.asking() {
             self.revalidate_prompt();
         }
+        // Before the paint, so a window shown again is drawn by it.
+        let damage = if self.give_room() {
+            self.display.unclip();
+            Damage::Unknown
+        } else {
+            damage
+        };
         let next_output = self.next_output()?;
         let epoch = self.next_epoch()?;
         // The damage is cleared only on success, so a failed paint still owes
@@ -3527,6 +4003,8 @@ impl Runtime {
                 // Another paint may have taken it: the episode is over.
                 self.display.owe_refused(Ok(()));
             }
+            self.retry_copies();
+            self.serve_waiting();
             self.flush_cursor();
             return Ok(());
         };
@@ -4205,15 +4683,33 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn take_subsurface(&mut self, key: SurfaceKey) -> Result<Option<Surface>, String> {
+    /// The `wl_subsurface` of `key` was destroyed: nothing decided for it
+    /// applies any more, and what it showed leaves the scene and stays the
+    /// contents of a surface with no role. Answers whether it has any.
+    pub(crate) fn retire_subsurface(&mut self, key: SurfaceKey) -> Result<bool, String> {
+        self.retire_surface(key);
         if let Some(ready) = self.application_ready.as_mut() {
             ready.surface_content.remove(&key);
         }
-        let surface = self.scene.take_subsurface(key)?;
-        if surface.is_some() {
-            self.settle(false)?;
-        }
-        Ok(surface)
+        let Some(surface) = self.scene.take_subsurface(key) else {
+            return Ok(false);
+        };
+        self.set_roleless(key, Some(surface.uncopied()));
+        self.settle(false)?;
+        Ok(true)
+    }
+
+    /// An applied commit's contents of `key`, which has no role, or none.
+    pub(crate) fn set_roleless(&mut self, key: SurfaceKey, contents: Option<Surface>) {
+        match contents {
+            Some(contents) => self.roleless.insert(key, contents),
+            None => self.roleless.remove(&key),
+        };
+    }
+
+    /// The contents of `key`, for the cursor it becomes.
+    pub(crate) fn take_roleless(&mut self, key: SurfaceKey) -> Option<Surface> {
+        self.roleless.remove(&key)
     }
 
     /// A commit's new opaque region for `key`, before the commit's buffer
@@ -4231,26 +4727,17 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn replace_inactive_surface(
-        &mut self,
-        key: SurfaceKey,
-        charge: BufferCharge,
-    ) -> Result<(), String> {
-        self.scene.replace_inactive_surface(key, charge)
-    }
-
-    pub fn detach_inactive_surface(&mut self, key: SurfaceKey) {
-        self.scene.detach_inactive_surface(key);
-    }
-
+    /// `key` was given a `wl_subsurface`: what it holds goes into the scene.
     pub fn restore_inactive_subsurface(
         &mut self,
         key: SurfaceKey,
-        surface: Surface,
         input_region: Option<SharedInputRegion>,
     ) -> Result<(), String> {
+        let Some(surface) = self.roleless.remove(&key) else {
+            return Ok(());
+        };
         let measured_application_content = self.application_content_pixels(key, Some(&surface));
-        let dmabuf = surface.is_dmabuf();
+        let dmabuf = surface.is_dmabuf() && surface.waits_since().is_none();
         self.scene.restore_inactive_subsurface(key, surface)?;
         // A role-less dmabuf is shown from here, so it is copied whole; a
         // snapshot it kept from an earlier placement shows meanwhile.
@@ -4490,9 +4977,16 @@ impl Runtime {
     pub fn commit_cursor(
         &mut self,
         key: SurfaceKey,
-        image: Surface,
+        mut image: Surface,
         offset: (i32, i32),
     ) -> Result<(), String> {
+        // A cursor's image is bounded apart, so one that waited waits no more.
+        image.leave_room();
+        if let Some(waiting) = image.take_waiting() {
+            if image.width() <= MAX_CURSOR_DIMENSION && image.height() <= MAX_CURSOR_DIMENSION {
+                image = Surface::shm(crate::server::copy_new(&waiting.buffer)?);
+            }
+        }
         let contents = self.scene.commit_cursor(key, image);
         // A cursor declines a dmabuf, so a role-less surface's leased one
         // promoted here may have just lost its last holder.
@@ -4501,6 +4995,7 @@ impl Runtime {
             self.repaint();
             self.publish_application_cursor()?;
         }
+        self.serve_waiting();
         Ok(())
     }
 
@@ -4602,6 +5097,7 @@ impl Runtime {
         // After the paint is requested, so a buffer this transaction stopped
         // showing waits for the paint that renders the scene without it.
         self.collect_leases();
+        self.serve_waiting();
         if compound.focus {
             if let Err(error) = self.refresh_focus() {
                 failures.push(error);
@@ -7762,7 +8258,7 @@ impl Runtime {
             .map_or_else(|| self.backend.dimensions(), |v| v.size)
     }
 
-    fn install_desktop_viewport(
+    pub(crate) fn install_desktop_viewport(
         &mut self,
         viewport: Option<crate::desktop_viewport::Viewport>,
         epoch: u32,
@@ -8467,12 +8963,6 @@ impl Runtime {
                     app_id: window.app_id,
                 }
             })
-    }
-
-    /// The size of what `key` shows in the scene, if it holds a buffer.
-    pub(crate) fn shown_size(&self, key: SurfaceKey) -> Option<(usize, usize)> {
-        let surface = self.scene.surface(key)?;
-        Some((surface.width(), surface.height()))
     }
 
     /// The app ids of `client`'s windows, for a log line that names it.
@@ -15557,18 +16047,17 @@ mod tests {
             client: 1,
             object: 1,
         };
-        let ceiling = BufferCeiling {
-            host_bytes: usize::MAX,
-            device_bytes: usize::MAX,
-        };
         let buffer = Arc::new(crate::buffer::DmabufBuffer::for_test(8, 8, 4096));
         let show = |runtime: &mut Runtime, serial| {
             let token = runtime
-                .lease_dmabuf(1, 60, serial, buffer.charge(), ceiling)
+                .lease_dmabuf(key, 60, serial, buffer.charge(), false)
                 .unwrap();
             runtime.begin_compound_commit().unwrap();
             runtime
-                .commit(key, Surface::dmabuf(Arc::clone(&buffer), Some(token)))
+                .commit(
+                    key,
+                    Surface::dmabuf_of(Arc::clone(&buffer), Some(token), None),
+                )
                 .unwrap();
             runtime.finish_compound_commit().unwrap();
         };
@@ -16066,13 +16555,14 @@ mod tests {
         // A lost second reply must never publish the repaired spare or
         // release the client plane, even after the repair itself retired.
         let before = rt.scene.surface(key).unwrap().snapshot_version();
-        let lease = Arc::new(crate::buffer::LeaseToken);
+        let lease = Arc::new(LeaseToken::default());
         let contents = rt.dmabuf_contents(key, &buffer, Some(&lease), &damage);
         rt.apply_contents(key, Some(contents), None, None).unwrap();
         let crate::copier::CopyTake::Job(job) = rt.take_copy_job(key.client) else {
             panic!("missing client copy");
         };
         rt.finish_copy(key.client, job, Err(crate::copier::CopyFailure::Unretired));
+        assert_eq!(rt.destinations_alive(), 0);
         assert!(rt.take_disconnect(key.client));
         assert!(Arc::ptr_eq(
             rt.copies[&key.client].unretired.as_ref().unwrap(),
@@ -17023,6 +17513,23 @@ mod tests {
         );
         land_frames(&mut runtime);
         assert!(matches!(cursor_calls(&log).last(), Some(Some(_))));
+    }
+
+    /// A client that makes and destroys surface after surface does not fill
+    /// the log.
+    #[test]
+    fn the_lines_about_unshown_surfaces_are_bounded_per_client() {
+        let (mut runtime, _) = plane_runtime();
+        for object in 0..100 {
+            for client in [1, 2] {
+                let key = SurfaceKey { client, object };
+                runtime.log_unshown(key, (8, 8), Unshown::Oversized);
+                runtime.forget_surface(key);
+            }
+        }
+        assert_eq!(runtime.unshown_lines[&1], MAX_UNSHOWN_LINES);
+        runtime.unregister_client_resources(1);
+        assert_eq!(runtime.unshown_lines.len(), 1);
     }
 
     /// Under a viewport the pointer scales with the scene, so the frame
@@ -18105,17 +18612,11 @@ mod tests {
         };
         let first = make(11);
         let second = make(27);
-        let ceiling = BufferCeiling {
-            host_bytes: usize::MAX,
-            device_bytes: usize::MAX,
-        };
         {
             let mut rt = runtime.lock().unwrap();
             rt.register_client_resources(key.client, Arc::new(ClientResourceHighWater::default()))
                 .unwrap();
-            let token = rt
-                .lease_dmabuf(key.client, 60, 7, first.charge(), ceiling)
-                .unwrap();
+            let token = rt.lease_dmabuf(key, 60, 7, first.charge(), false).unwrap();
             let contents = rt.dmabuf_contents(key, &first, Some(&token), &DamageRegion::default());
             rt.apply_contents(key, Some(contents), None, None).unwrap();
         }
@@ -18126,9 +18627,7 @@ mod tests {
             let _ = rt.take_writes();
             let damage = DamageRegion::whole(10, 10);
             rt.begin_compound_commit().unwrap();
-            let token = rt
-                .lease_dmabuf(key.client, 61, 8, second.charge(), ceiling)
-                .unwrap();
+            let token = rt.lease_dmabuf(key, 61, 8, second.charge(), false).unwrap();
             let contents = rt.dmabuf_contents(key, &second, Some(&token), &damage);
             rt.apply_contents(key, Some(contents), None, None).unwrap();
             assert_eq!(rt.display.clip(), Some(DamageRegion::default()));

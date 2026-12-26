@@ -1,6 +1,7 @@
 use crate::bar::{self, BAR_HEIGHT};
 use crate::buffer::{
-    BufferCeiling, BufferCharge, DamageRect, DamageRegion, Opacity, Surface, SHM_BYTES_PER_PIXEL,
+    BufferCeiling, BufferCharge, DamageRect, DamageRegion, Opacity, Surface, Unshown,
+    SHM_BYTES_PER_PIXEL,
 };
 use crate::control::{ControlSnapshot, ControlWindow};
 use crate::help::Help;
@@ -30,17 +31,6 @@ pub(crate) const TITLE_HEIGHT: usize = 20;
 /// The text cell centred down the band.
 const TITLE_TEXT_TOP: usize = (TITLE_HEIGHT - crate::text::CELL_HEIGHT) / 2;
 const TITLE_TEXT_LEFT: usize = 6;
-/// What every client's surfaces together may make td hold in its own
-/// memory, whatever the output's size: sixteen of the largest frames an
-/// output has. Each client is bounded first by its own ceiling.
-pub(crate) const MAX_SCENE_BYTES: usize = 512 * 1024 * 1024;
-/// Client dmabufs td may hold under lease, across every client. Holding one
-/// keeps a client's allocation alive rather than growing td's own memory,
-/// so this is counted beside `MAX_SCENE_BYTES`, not within it. Each
-/// client is bounded first by its own ceiling; this bounds what all of them
-/// together make td keep, each buffer once however many surfaces show it
-/// (`Runtime::lease_dmabuf`).
-pub(crate) const MAX_SCENE_DEVICE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_INPUT_REGION_OPERATIONS: usize = 256;
 /// Pieces of still-undecided area `InputRegion::covers` keeps before it
 /// answers "not covered" rather than keep working.
@@ -60,8 +50,8 @@ pub(crate) const MAX_CURSOR_DIMENSION: usize = 256;
 /// limits one image; nothing limits how many cursor surfaces a client
 /// creates, so a per-surface bound would bound nothing.
 ///
-/// Per client rather than one shared ledger, which the tile path settled the
-/// same way with `client_surface_total`: a single first-come total lets one
+/// Per client rather than one shared ledger:
+/// a single first-come total lets one
 /// client that pointed with 32 full-size cursors once deny every other
 /// client a cursor for as long as it stays connected, and the denial is
 /// silent — the others just show td's cross with nothing saying why. At 1
@@ -130,6 +120,10 @@ struct PlacedSubsurface {
     x: i32,
     y: i32,
 }
+
+/// A surface that waits for room, ordered as it is served: whether it is not
+/// the focused window's, since when it waits, and which it is.
+pub(crate) type Waiting = (bool, u64, SurfaceKey);
 
 #[derive(Clone, Copy)]
 struct SurfaceLayer {
@@ -524,13 +518,6 @@ pub(crate) const BUTTONS: [Presentation; 3] = [
     Presentation::Tabbed,
     Presentation::Split,
 ];
-
-/// Why `next` does not fit the scene's `ceiling`, naming the resource that
-/// ran out (`BufferCharge::exceeded`).
-fn scene_ceiling_refusal(next: BufferCharge, ceiling: BufferCeiling) -> String {
-    let (needed, kind, limit) = next.exceeded(ceiling);
-    format!("scene surfaces need {needed}{kind} bytes, exceeding {limit}")
-}
 
 /// A button's icon: what the container would LOOK like in that presentation,
 /// drawn from the same rectangles the layout would use. A stack is two
@@ -988,6 +975,9 @@ pub struct Scene {
     /// about which dialog was presented last.
     portal_dialogs: BTreeSet<SurfaceKey>,
     portal_dialog_order: Vec<SurfaceKey>,
+    /// Walks over what a paint draws, whose number bounds a paint's work.
+    #[cfg(test)]
+    walks: std::cell::Cell<usize>,
     titles: BTreeMap<SurfaceKey, String>,
     /// The client's `xdg_toplevel.set_app_id`, kept for the same lifetime and
     /// on the same terms as `titles`. Retained at all only because the control
@@ -1008,11 +998,6 @@ pub struct Scene {
     layout: Layout,
     pointer_x: i32,
     pointer_y: i32,
-    surface_charge: BufferCharge,
-    /// Current pre-role or retired-subsurface pixels owned by the server.
-    /// These reservations keep them inside the shared scene ceiling until
-    /// role assignment or disposal, without making them visible surfaces.
-    inactive_surface_charges: BTreeMap<SurfaceKey, BufferCharge>,
     /// What a drag is drawing INSTEAD of `layout`. Not a second source of
     /// truth: it is derived from `layout` on every pointer frame and dropped
     /// by every mutation of it, so nothing here can outlive what it was
@@ -1098,6 +1083,8 @@ impl Scene {
             grabs: BTreeSet::new(),
             portal_dialogs: BTreeSet::new(),
             portal_dialog_order: Vec::new(),
+            #[cfg(test)]
+            walks: std::cell::Cell::new(0),
             titles: BTreeMap::new(),
             app_ids: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -1108,8 +1095,6 @@ impl Scene {
             layout: Layout::new(),
             pointer_x: 0,
             pointer_y: 0,
-            surface_charge: BufferCharge::none(),
-            inactive_surface_charges: BTreeMap::new(),
             hint: None,
             cursor: None,
             cursor_images: BTreeMap::new(),
@@ -1220,6 +1205,7 @@ impl Scene {
         // wrong; a stale frame says nothing.
         let refused = image.width() > MAX_CURSOR_DIMENSION
             || image.height() > MAX_CURSOR_DIMENSION
+            || image.linear_bytes().is_none()
             || !self.cursor_fits(key, image.charge());
         if refused {
             return self.forget_cursor_image(key) && drawn;
@@ -1533,7 +1519,7 @@ impl Scene {
         surface: Surface,
         parent: Option<SurfaceKey>,
     ) -> Result<bool, String> {
-        let is_new = self.store_surface(key, surface)?;
+        let is_new = self.store_surface(key, surface);
         // `or_insert`, not `if is_new`: an unmap DROPS the surface entry, so a
         // window that unmaps and maps again is new to `store_surface` while
         // being the same window to everyone else. Reminting there would change
@@ -1650,7 +1636,7 @@ impl Scene {
         surface: Surface,
         placement: PopupPlacement,
     ) -> Result<(), String> {
-        self.store_surface(key, surface)?;
+        self.store_surface(key, surface);
         self.place_popup(key, placement);
         Ok(())
     }
@@ -1698,17 +1684,11 @@ impl Scene {
         self.surfaces.get_mut(&key)
     }
 
-    /// What the scene's surfaces and inactive reservations are charged.
-    #[cfg(test)]
-    pub(crate) fn surface_charge(&self) -> BufferCharge {
-        self.surface_charge
-    }
-
     /// Store a subsurface frame without introducing a layout leaf. Its parent
     /// edge is applied separately by the parent's commit, so a child may have
     /// pixels before it becomes visible and mapping still remains recursive.
     pub fn commit_subsurface(&mut self, key: SurfaceKey, surface: Surface) -> Result<(), String> {
-        self.store_surface(key, surface)?;
+        self.store_surface(key, surface);
         Ok(())
     }
 
@@ -1754,56 +1734,13 @@ impl Scene {
         }
     }
 
-    pub fn take_subsurface(&mut self, key: SurfaceKey) -> Result<Option<Surface>, String> {
-        if self.inactive_surface_charges.contains_key(&key) {
-            return Err("subsurface already has an inactive charge reservation".to_string());
-        }
+    pub fn take_subsurface(&mut self, key: SurfaceKey) -> Option<Surface> {
         self.remove_subsurface_association(key);
         self.input_regions.remove(&key);
-        let Some(surface) = self.surfaces.remove(&key) else {
-            return Ok(None);
-        };
-        self.inactive_surface_charges.insert(key, surface.charge());
-        Ok(Some(surface))
+        self.surfaces.remove(&key)
     }
 
-    pub fn replace_inactive_surface(
-        &mut self,
-        key: SurfaceKey,
-        charge: BufferCharge,
-    ) -> Result<(), String> {
-        let prior = self
-            .inactive_surface_charges
-            .get(&key)
-            .copied()
-            .unwrap_or_else(BufferCharge::none);
-        let retained = self
-            .surface_charge
-            .checked_sub(prior)
-            .ok_or_else(|| "scene inactive charge accounting underflow".to_string())?;
-        let next = retained
-            .checked_add(charge)
-            .ok_or_else(|| "scene inactive charge accounting overflow".to_string())?;
-        let ceiling = BufferCeiling {
-            host_bytes: MAX_SCENE_BYTES,
-            // Leases bound device memory, once per held buffer: a scene
-            // total would count a buffer shown on two surfaces twice.
-            device_bytes: usize::MAX,
-        };
-        if !next.fits(ceiling) {
-            return Err(scene_ceiling_refusal(next, ceiling));
-        }
-        self.inactive_surface_charges.insert(key, charge);
-        self.surface_charge = next;
-        Ok(())
-    }
-
-    pub fn detach_inactive_surface(&mut self, key: SurfaceKey) {
-        if let Some(charge) = self.inactive_surface_charges.remove(&key) {
-            self.surface_charge = self.surface_charge.saturating_sub(charge);
-        }
-    }
-
+    /// Put back a surface kept outside the scene while it had no role.
     pub fn restore_inactive_subsurface(
         &mut self,
         key: SurfaceKey,
@@ -1812,26 +1749,13 @@ impl Scene {
         if self.surfaces.contains_key(&key) {
             return Err("subsurface is already mapped while restoring inactive pixels".to_string());
         }
-        let Some(reserved) = self.inactive_surface_charges.remove(&key) else {
-            return Err("subsurface has no inactive charge reservation".to_string());
-        };
-        if surface.charge() != reserved {
-            self.inactive_surface_charges.insert(key, reserved);
-            return Err(
-                "subsurface inactive charge reservation does not match its image".to_string(),
-            );
-        }
-        let mut surface = surface;
-        surface.set_opaque_cover(self.opaque_covers(key, &surface));
-        self.surfaces.insert(key, surface);
+        self.store_surface(key, surface);
         Ok(())
     }
 
     pub fn remove_subsurface(&mut self, key: SurfaceKey) -> bool {
         self.remove_subsurface_association(key);
-        let changed = self.discard_pixels(key);
-        self.detach_inactive_surface(key);
-        changed
+        self.discard_pixels(key)
     }
 
     /// The layout-bearing root of an active compound-surface chain. `None`
@@ -2206,36 +2130,90 @@ impl Scene {
         self.popups_stacked()
     }
 
-    /// The pixels alone, charged by kind, without saying what they are FOR.
-    /// Answers whether the surface is one td had not seen before.
-    fn store_surface(&mut self, key: SurfaceKey, surface: Surface) -> Result<bool, String> {
-        let is_new = !self.surfaces.contains_key(&key);
-        let prior = self
-            .surfaces
-            .get(&key)
-            .map(Surface::charge)
-            .unwrap_or_else(BufferCharge::none);
-        let retained = self
-            .surface_charge
-            .checked_sub(prior)
-            .ok_or_else(|| "scene charge accounting underflow".to_string())?;
-        let next = retained
-            .checked_add(surface.charge())
-            .ok_or_else(|| "scene charge accounting overflow".to_string())?;
-        let ceiling = BufferCeiling {
-            host_bytes: MAX_SCENE_BYTES,
-            // Leases bound device memory, once per held buffer: a scene
-            // total would count a buffer shown on two surfaces twice.
-            device_bytes: usize::MAX,
-        };
-        if !next.fits(ceiling) {
-            return Err(scene_ceiling_refusal(next, ceiling));
+    #[cfg(test)]
+    pub(crate) fn surfaces_for_test(&self) -> impl Iterator<Item = (SurfaceKey, &Surface)> {
+        self.surfaces.iter().map(|(key, surface)| (*key, surface))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_walks(&self) -> usize {
+        self.walks.take()
+    }
+
+    /// Bytes of every picture in the scene.
+    #[cfg(test)]
+    pub(crate) fn picture_bytes(&self) -> usize {
+        self.surfaces
+            .values()
+            .map(|surface| surface.charge().host_bytes())
+            .sum()
+    }
+
+    /// The surfaces on the output that wait for room, in the order they are
+    /// served: the focused window's and its menus' first, then the longest
+    /// waiting. On the output is what a paint draws (`visit_drawn`), in one
+    /// walk however many wait.
+    pub(crate) fn waiting_on_screen(
+        &self,
+        width: usize,
+        height: usize,
+        waiting: &mut Vec<Waiting>,
+    ) {
+        let since = |key: &SurfaceKey| self.surfaces.get(key).and_then(Surface::waits_since);
+        if !self.surfaces.keys().any(|key| since(key).is_some()) {
+            return;
         }
-        let mut surface = surface;
-        surface.set_opaque_cover(self.opaque_covers(key, &surface));
-        self.surfaces.insert(key, surface);
-        self.surface_charge = next;
-        Ok(is_new)
+        let focused = self.portal_modal().or_else(|| self.focused());
+        let output = ImageRect::tile(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+        self.visit_drawn(width, height, &mut |layer| {
+            let Some(since) = since(&layer.key) else {
+                return;
+            };
+            if clip_surface_layer(layer, output).is_none() {
+                return;
+            }
+            let window = self
+                .subsurface_root(layer.key)
+                .and_then(|root| self.popup_root(root));
+            let other = window.is_none() || window != focused;
+            // With no memory for the list the next paint tries again.
+            let _ = crate::allocation::push_in(
+                &crate::allocation::Alloc::UNLIMITED,
+                waiting,
+                (other, since, layer.key),
+            );
+        });
+        waiting.sort_unstable();
+    }
+
+    /// Put `picture` where the surface of `key` waited for room.
+    pub(crate) fn show_picture(&mut self, key: SurfaceKey, mut picture: Surface) {
+        if let Some(surface) = self.surfaces.get_mut(&key) {
+            picture.description = surface.description.take();
+        }
+        self.store_surface(key, picture);
+    }
+
+    /// Why the window at `root`, its subsurfaces included, is drawn plain.
+    fn unshown_in(&self, root: SurfaceKey, rect: Rect) -> Option<Unshown> {
+        let mut why = None;
+        self.visit_surface_layers(root, ImageRect::tile(rect), &mut |layer| {
+            why = why.or_else(|| self.surfaces.get(&layer.key)?.unshown());
+        });
+        why
+    }
+
+    /// The pixels alone, without saying what they are FOR. Answers whether
+    /// the surface is one td had not seen before.
+    fn store_surface(&mut self, key: SurfaceKey, mut surface: Surface) -> bool {
+        let covered = self.opaque_covers(key, &surface);
+        surface.set_opaque_cover(covered);
+        self.surfaces.insert(key, surface).is_none()
     }
 
     /// Whether `key`'s opaque region covers `surface`'s buffer. Not
@@ -2503,11 +2481,7 @@ impl Scene {
 
     fn take_pixels(&mut self, key: SurfaceKey) -> Option<Surface> {
         self.input_regions.remove(&key);
-        if let Some(surface) = self.surfaces.remove(&key) {
-            self.surface_charge = self.surface_charge.saturating_sub(surface.charge());
-            return Some(surface);
-        }
-        None
+        self.surfaces.remove(&key)
     }
 
     fn discard_pixels(&mut self, key: SurfaceKey) -> bool {
@@ -2574,21 +2548,7 @@ impl Scene {
 
     pub fn remove_client(&mut self, client: u64) -> bool {
         let layout_changed = self.surfaces.keys().any(|key| key.client == client);
-        let mut removed = self
-            .surfaces
-            .iter()
-            .filter(|(key, _)| key.client == client)
-            .fold(BufferCharge::none(), |total, (_, surface)| {
-                total.saturating_add(surface.charge())
-            });
         self.surfaces.retain(|key, _| key.client != client);
-        self.inactive_surface_charges.retain(|key, charge| {
-            if key.client == client {
-                removed = removed.saturating_add(*charge);
-                return false;
-            }
-            true
-        });
         self.input_regions.retain(|key, _| key.client != client);
         self.opaque_regions.retain(|key, _| key.client != client);
         self.geometries.retain(|key, _| key.client != client);
@@ -2608,7 +2568,6 @@ impl Scene {
         self.titles.retain(|key, _| key.client != client);
         self.app_ids.retain(|key, _| key.client != client);
         self.handles.retain(|key, _| key.client != client);
-        self.surface_charge = self.surface_charge.saturating_sub(removed);
         // Cursor surfaces are not in `surfaces`, so the sweep above misses
         // them: a departing client's retained cursor pixels would be held
         // for the life of the compositor with nothing left to name them.
@@ -3948,28 +3907,33 @@ impl Scene {
                 draw_button(frame, width, height, stride, *slot, wanted, ink);
             }
         }
-        let Some(title) = self.titles.get(&placement.key) else {
+        let note = self
+            .unshown_in(placement.key, placement.rect)
+            .map_or("", Unshown::note);
+        let title = self.titles.get(&placement.key).map_or("", String::as_str);
+        if note.is_empty() && title.is_empty() {
             return;
-        };
+        }
         // The name is clipped to what the buttons leave, not to the band: a
         // title running under them would read as part of an icon.
         let text_clip = match buttons.as_ref().and_then(|(rects, _)| rects.first()) {
             Some(first) => (band.x, band.y, first.x.saturating_sub(band.x), band.height),
             None => rect,
         };
-        self.text.draw(
-            frame,
-            width,
-            height,
-            stride,
-            (
-                band.x.saturating_add(TITLE_TEXT_LEFT),
-                band.y.saturating_add(TITLE_TEXT_TOP),
-            ),
-            title,
-            (TITLE_TEXT, fill),
-            text_clip,
-        );
+        let mut left = band.x.saturating_add(TITLE_TEXT_LEFT);
+        for text in [note, title] {
+            self.text.draw(
+                frame,
+                width,
+                height,
+                stride,
+                (left, band.y.saturating_add(TITLE_TEXT_TOP)),
+                text,
+                (TITLE_TEXT, fill),
+                text_clip,
+            );
+            left = left.saturating_add(crate::text::Text::width(text));
+        }
     }
 
     pub(crate) fn attention_visible(&self) -> bool {
@@ -4893,31 +4857,34 @@ impl Scene {
                 output.add(shown);
             }
         };
+        self.visit_drawn(width, height, &mut add);
+    }
+
+    /// Visit every layer of a client surface a paint draws on an output of
+    /// this size: the tiles, the menus, and the portal's dialog with its own.
+    fn visit_drawn(&self, width: usize, height: usize, visit: &mut dyn FnMut(SurfaceLayer)) {
+        #[cfg(test)]
+        self.walks.set(self.walks.get() + 1);
         let placements = self.tiled_placements(width, height);
         let modal = self.portal_modal();
         for placement in &placements {
-            if modal == Some(placement.key)
-                || !placement.visible
-                || placement.rect.width == 0
-                || placement.rect.height == 0
-            {
-                continue;
+            if placement.visible && placement.rect.width != 0 && placement.rect.height != 0 {
+                self.visit_surface_layers(placement.key, ImageRect::tile(placement.rect), visit);
             }
-            self.visit_surface_layers(placement.key, ImageRect::tile(placement.rect), &mut add);
         }
         for popup in self.popups_stacked() {
+            // A dialog behind the one shown is drawn nowhere.
             if self
                 .popup_root(popup)
-                .is_some_and(|root| self.portal_dialogs.contains(&root))
+                .is_some_and(|root| self.portal_dialogs.contains(&root) && modal != Some(root))
             {
                 continue;
             }
             if let Some(rect) = self.popup_rect(popup, &placements) {
-                self.visit_surface_layers(popup, rect, &mut add);
+                self.visit_surface_layers(popup, rect, visit);
             }
         }
     }
-
     /// Where the pointer is drawn into the frame, if it is.
     fn pointer_area(&self, width: usize, height: usize) -> Option<Rect> {
         if self.pointer_on_plane() {
@@ -6351,40 +6318,6 @@ mod tests {
             snapshot.windows.is_empty(),
             "an unnamed window was reported: {:?}",
             snapshot.windows
-        );
-    }
-
-    #[test]
-    fn a_commit_the_scene_refuses_mints_no_name() {
-        // "The first time a toplevel TAKES pixels", not the first time it
-        // tries to. Minting above `store_surface` rather than after it would
-        // burn a name on a commit the ceiling refused, leaving a handle for a
-        // surface the scene never held and advancing the counter for a window
-        // that never appeared. That also unpicks the bound `key_for_handle`
-        // documents, which counts stored surfaces and not attempted ones.
-        let mut scene = Scene::new();
-        let key = SurfaceKey {
-            client: 1,
-            object: 1,
-        };
-        scene.surface_charge = BufferCharge::shm(MAX_SCENE_BYTES);
-        let refused = scene
-            .commit(key, surface([1, 2, 3, 0], 8, 8))
-            .expect_err("the ceiling passed a surface it cannot hold");
-        assert!(
-            refused.contains("exceeding"),
-            "refused for another reason: {refused}"
-        );
-        assert_eq!(scene.handle(key), None, "a refused commit minted a name");
-
-        // And the counter did not move: the window that DOES take pixels gets
-        // the name the refused one would have taken.
-        scene.surface_charge = BufferCharge::none();
-        scene.commit(key, surface([1, 2, 3, 0], 8, 8)).unwrap();
-        assert_eq!(
-            scene.handle(key),
-            Some(1),
-            "a refused commit spent a name anyway"
         );
     }
 
@@ -8210,72 +8143,78 @@ mod tests {
         assert_eq!(pixel(&frame, stride, 40, 60), CROSS);
     }
 
-    /// The scene bounds td's own memory — copies, and the snapshots of the
-    /// dmabufs it composites on the CPU — and only COUNTS dmabufs' device
-    /// bytes: device memory is bounded by the runtime's leases, once per
-    /// held buffer, which a per-surface total would count twice for a
-    /// buffer on two surfaces.
+    /// A dmabuf surface that waits for room, since then.
+    fn waiting(since: u64) -> Surface {
+        let buffer = std::sync::Arc::new(crate::buffer::DmabufBuffer::for_test(8, 8, 256));
+        Surface::dmabuf(buffer, None, crate::buffer::Place::Waits(since, None), None)
+    }
+
+    /// Surfaces on the output that wait for room are served the focused
+    /// window's first, its menus among them, then in their order; one with
+    /// room waits no more. All are found in one walk.
     #[test]
-    fn the_scene_bounds_copies_and_snapshots_and_counts_dmabufs() {
+    fn waiting_surfaces_are_listed_in_their_order_until_they_have_room() {
         let mut scene = Scene::new();
-        let key = SurfaceKey {
-            client: 1,
-            object: 1,
+        let key = |client, object| SurfaceKey { client, object };
+        scene.commit(key(1, 1), waiting(9)).unwrap();
+        scene.commit(key(2, 1), waiting(5)).unwrap();
+        scene.commit(key(3, 1), waiting(7)).unwrap();
+        let plain = Surface::plain(800, 600, Unshown::Oversized, None);
+        scene.commit(key(4, 1), plain).unwrap();
+        scene.command(Command::Focus(layout::Direction::Left));
+        assert_eq!(scene.focused(), Some(key(3, 1)));
+        scene.commit_subsurface(key(3, 2), waiting(12)).unwrap();
+        scene.associate_subsurface(key(3, 2), key(3, 1), 0, 0);
+        scene.stack_subsurfaces(key(3, 1), vec![None, Some(key(3, 2))]);
+        let served = |scene: &Scene| {
+            scene.take_walks();
+            let mut places = Vec::new();
+            scene.waiting_on_screen(800, 600, &mut places);
+            assert_eq!(scene.take_walks(), 1);
+            places
+                .into_iter()
+                .map(|(_, _, key)| (key.client, key.object))
+                .collect::<Vec<_>>()
         };
-        let other = SurfaceKey {
-            client: 2,
-            object: 1,
+        assert_eq!(served(&scene), [(3, 1), (3, 2), (2, 1), (1, 1)]);
+        let room = crate::ledger::Room::for_test(256);
+        scene.surface_mut(key(3, 1)).unwrap().end_wait(room);
+        assert_eq!(served(&scene), [(3, 2), (2, 1), (1, 1)]);
+        // The portal's dialog goes before the window that has the focus.
+        scene.set_portal_dialog(key(1, 1), None);
+        assert_eq!(served(&scene), [(1, 1), (2, 1), (3, 2)]);
+        // Nothing is walked for when nothing waits.
+        assert!(scene.remove_client(1) && scene.remove_client(2) && scene.remove_client(3));
+        scene.take_walks();
+        scene.waiting_on_screen(800, 600, &mut Vec::new());
+        assert_eq!(scene.take_walks(), 0);
+    }
+
+    /// The band names a window that is not shown, before its own title, and
+    /// a surface with pixels has no note.
+    #[test]
+    fn the_title_band_says_that_a_window_is_not_shown() {
+        let (width, height) = (400, 200);
+        let stride = width * 4;
+        let draw = |surface: Surface| {
+            let mut scene = Scene::new();
+            let key = SurfaceKey {
+                client: 1,
+                object: 1,
+            };
+            scene.commit(key, surface).unwrap();
+            let mut frame = vec![0; stride * height];
+            scene.render(&mut frame, width, height, stride);
+            frame
         };
-        let third = SurfaceKey {
-            client: 3,
-            object: 1,
-        };
-        // A stand-in for copies filling the host ceiling but for two 8x8
-        // dmabufs' snapshots and destinations: committing 512 MiB of real
-        // surfaces would test nothing more.
-        scene.surface_charge = BufferCharge::shm(MAX_SCENE_BYTES - 1024);
-        scene
-            .commit(key, Surface::dmabuf_for_test(8, 8, MAX_SCENE_DEVICE_BYTES))
-            .unwrap();
-        scene
-            .commit(other, Surface::dmabuf_for_test(8, 8, 256))
-            .unwrap();
-        assert_eq!(
-            scene.surface_charge.device_bytes(),
-            MAX_SCENE_DEVICE_BYTES + 256
-        );
-        assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
-        let full = |needed: usize| {
-            format!(
-                "scene surfaces need {} bytes, exceeding {MAX_SCENE_BYTES}",
-                MAX_SCENE_BYTES + needed
-            )
-        };
-        let refused = scene
-            .commit(third, surface([1, 2, 3, 0], 1, 1))
-            .unwrap_err();
-        assert_eq!(refused, full(4));
-        // A dmabuf's snapshot and destination are refused as td's bytes,
-        // as a copy is.
-        let refused = scene
-            .commit(third, Surface::dmabuf_for_test(1, 1, 4096))
-            .unwrap_err();
-        assert_eq!(refused, full(8));
-        // The ledger returns what the scene stops holding as a surface.
-        // The copies above were a stand-in charge; only the dmabufs are held.
-        scene.surface_charge = BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES + 256)
-            .checked_add(BufferCharge::composition(1024))
-            .unwrap();
-        scene.commit(key, surface([1, 2, 3, 0], 8, 8)).unwrap();
-        assert_eq!(
-            (
-                scene.surface_charge.host_bytes(),
-                scene.surface_charge.device_bytes()
-            ),
-            (768, 256)
-        );
-        scene.remove_client(2);
-        assert_eq!(scene.surface_charge, BufferCharge::shm(256));
+        let plain = |why| draw(Surface::plain(8, 8, why, None));
+        let shown = draw(Surface::dmabuf_for_test(8, 8, 256));
+        let waits = draw(waiting(1));
+        // Only the band differs: the client's pixels are plain in each.
+        assert_ne!(waits, shown);
+        assert_eq!(waits, plain(Unshown::Pictures));
+        assert_eq!(waits, plain(Unshown::GpuBuffers));
+        assert_ne!(waits, plain(Unshown::Oversized));
     }
 
     /// A client may hold several cursor surfaces at once — an animated
@@ -8853,7 +8792,7 @@ mod tests {
         scene.commit(key, surface([4, 5, 6, 0], 2, 2)).unwrap();
         assert_eq!(scene.surfaces.len(), 1);
         assert_eq!(scene.layout.placements(100, 100, 0, 0).len(), 1);
-        assert_eq!(scene.surface_charge.host_bytes(), 16);
+        assert_eq!(scene.picture_bytes(), 16);
         assert!(scene.layout.check_invariants().is_ok());
     }
 
@@ -9193,153 +9132,30 @@ mod tests {
         );
     }
 
-    /// Tabs and other workspaces keep whole-output pixels: sixteen windows
-    /// of the largest output fit the one shared total, and no more bytes.
+    /// A subsurface whose role goes takes its picture out of the scene and
+    /// puts it back with the next.
     #[test]
-    fn the_scene_ceiling_holds_sixteen_windows_of_the_largest_output() {
-        let window = |object| SurfaceKey { client: 1, object };
+    fn a_subsurfaces_picture_leaves_the_scene_with_its_role() {
         let mut scene = Scene::new();
-        for object in 0..16 {
-            scene
-                .replace_inactive_surface(window(object), BufferCharge::shm(MAX_SCENE_BYTES / 16))
-                .unwrap();
-        }
-        assert_eq!(MAX_SCENE_BYTES / 16, crate::MAX_UI_FRAME_BYTES);
-        assert!(scene
-            .replace_inactive_surface(window(17), BufferCharge::shm(4))
-            .is_err());
-        assert_eq!(MAX_SCENE_DEVICE_BYTES, 512 * 1024 * 1024);
-    }
-
-    #[test]
-    fn unroled_reservations_share_scene_budget_without_creating_tiles() {
-        let mut scene = Scene::new();
-        let first = SurfaceKey {
-            client: 4,
-            object: 20,
-        };
-        let second = SurfaceKey {
-            client: 5,
-            object: 20,
-        };
-        scene
-            .replace_inactive_surface(first, BufferCharge::shm(MAX_SCENE_BYTES))
-            .unwrap();
-        assert!(!scene.layout.contains(first));
-        assert!(!scene.surfaces.contains_key(&first));
-        assert!(scene
-            .replace_inactive_surface(second, BufferCharge::shm(4))
-            .is_err());
-        assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
-        scene
-            .replace_inactive_surface(first, BufferCharge::shm(4))
-            .unwrap();
-        scene
-            .replace_inactive_surface(second, BufferCharge::shm(4))
-            .unwrap();
-        assert_eq!(scene.surface_charge.host_bytes(), 8);
-        scene.remove(first);
-        assert_eq!(scene.surface_charge.host_bytes(), 4);
-        scene.remove_client(5);
-        assert_eq!(scene.surface_charge.host_bytes(), 0);
-        assert!(scene.inactive_surface_charges.is_empty());
-    }
-
-    #[test]
-    fn inactive_subsurface_pixels_remain_inside_the_scene_byte_ceiling() {
-        let mut scene = Scene::new();
-        let parent = SurfaceKey {
-            client: 4,
-            object: 20,
-        };
-        let child = SurfaceKey {
-            client: 4,
-            object: 21,
-        };
+        let key = |object| SurfaceKey { client: 4, object };
+        let (parent, child) = (key(20), key(21));
         scene.commit(parent, surface([1, 2, 3, 0], 1, 1)).unwrap();
         scene
             .commit_subsurface(child, surface([4, 5, 6, 0], 4, 4))
             .unwrap();
         scene.associate_subsurface(child, parent, 0, 0);
-        let active_bytes = scene.surface_charge.host_bytes();
-        let held = scene.take_subsurface(child).unwrap().unwrap();
-        assert_eq!(scene.surface_charge.host_bytes(), active_bytes);
-        assert_eq!(
-            scene
-                .inactive_surface_charges
-                .get(&child)
-                .copied()
-                .map(BufferCharge::host_bytes),
-            Some(64)
-        );
-        assert!(!scene.surfaces.contains_key(&child));
-        drop(held);
-
-        scene
-            .replace_inactive_surface(child, BufferCharge::shm(16))
-            .unwrap();
-        assert_eq!(
-            scene.surface_charge.host_bytes(),
-            active_bytes.saturating_sub(48)
-        );
-        assert!(scene
-            .replace_inactive_surface(child, BufferCharge::shm(MAX_SCENE_BYTES))
-            .is_err());
-        assert_eq!(
-            scene
-                .inactive_surface_charges
-                .get(&child)
-                .copied()
-                .map(BufferCharge::host_bytes),
-            Some(16)
-        );
-        scene
-            .restore_inactive_subsurface(child, surface([7, 8, 9, 0], 2, 2))
-            .unwrap();
-        assert_eq!(
-            scene.surface_charge.host_bytes(),
-            active_bytes.saturating_sub(48)
-        );
-        assert!(!scene.inactive_surface_charges.contains_key(&child));
-        assert!(scene.surfaces.contains_key(&child));
-
-        let held = scene.take_subsurface(child).unwrap().unwrap();
-        assert!(!scene.remove_subsurface(child));
-        assert_eq!(scene.surface_charge.host_bytes(), 4);
-        drop(held);
-    }
-
-    #[test]
-    fn client_departure_refunds_inactive_subsurface_pixels() {
-        let mut scene = Scene::new();
-        let parent = SurfaceKey {
-            client: 4,
-            object: 20,
-        };
-        let child = SurfaceKey {
-            client: 4,
-            object: 21,
-        };
-        scene.commit(parent, surface([1, 2, 3, 0], 1, 1)).unwrap();
-        scene
-            .commit_subsurface(child, surface([4, 5, 6, 0], 4, 4))
-            .unwrap();
-        scene.associate_subsurface(child, parent, 0, 0);
-        let held = scene.take_subsurface(child).unwrap().unwrap();
-        assert_eq!(scene.surface_charge.host_bytes(), 68);
-        assert_eq!(
-            scene
-                .inactive_surface_charges
-                .get(&child)
-                .copied()
-                .map(BufferCharge::host_bytes),
-            Some(64)
-        );
-
+        assert_eq!(scene.picture_bytes(), 68);
+        let held = scene.take_subsurface(child).unwrap();
+        assert_eq!(scene.picture_bytes(), 4);
+        assert!(scene.take_subsurface(child).is_none());
+        scene.restore_inactive_subsurface(child, held).unwrap();
+        assert_eq!(scene.picture_bytes(), 68);
+        let again = surface([7, 8, 9, 0], 2, 2);
+        assert!(scene.restore_inactive_subsurface(child, again).is_err());
+        assert!(scene.remove_subsurface(child));
+        assert_eq!(scene.picture_bytes(), 4);
         assert!(scene.remove_client(4));
-        assert_eq!(scene.surface_charge.host_bytes(), 0);
-        assert!(!scene.inactive_surface_charges.contains_key(&child));
-        drop(held);
+        assert_eq!(scene.picture_bytes(), 0);
     }
 
     #[test]
@@ -11547,16 +11363,13 @@ mod tests {
             .commit_popup(menu, surface(MENU, 10, 10), place)
             .unwrap();
         assert_eq!(scene.popup_placement(menu), Some(place));
-        let held = scene.surface_charge.host_bytes();
+        let held = scene.picture_bytes();
         assert!(scene.unmap_popup(menu).0);
         assert_eq!(scene.popup_placement(menu), None);
         // Its PIXELS go with it, which nothing on screen would show: a menu
         // that kept them would spend the scene's byte ceiling on every popup a
         // client ever opened.
-        assert_eq!(
-            scene.surface_charge.host_bytes(),
-            held.saturating_sub(10 * 10 * 4)
-        );
+        assert_eq!(scene.picture_bytes(), held.saturating_sub(10 * 10 * 4));
         // Nothing left to draw either: an unmapped popup is a dismissed menu
         // rather than a window that might come back to the same tile.
         scene.render(&mut frame, width, height, stride);
@@ -12270,12 +12083,12 @@ mod tests {
         scene
             .commit_popup(submenu, surface(SUBMENU, 6, 6), placed(menu, 10, 2, 6))
             .unwrap();
-        let held = scene.surface_charge.host_bytes();
+        let held = scene.picture_bytes();
         assert!(scene.unmap_popup(menu).0);
         assert_eq!(scene.popup_placement(menu), None);
         assert_eq!(scene.popup_placement(submenu), None);
         assert_eq!(
-            scene.surface_charge.host_bytes(),
+            scene.picture_bytes(),
             held.saturating_sub(10 * 10 * 4 + 6 * 6 * 4)
         );
 
@@ -12288,11 +12101,11 @@ mod tests {
         scene
             .commit_popup(submenu, surface(SUBMENU, 6, 6), placed(menu, 10, 2, 6))
             .unwrap();
-        let held = scene.surface_charge.host_bytes();
+        let held = scene.picture_bytes();
         scene.unmap(key);
         assert_eq!(scene.popup_placement(submenu), None);
         assert_eq!(
-            scene.surface_charge.host_bytes(),
+            scene.picture_bytes(),
             held.saturating_sub(10 * 10 * 4 + 6 * 6 * 4 + 240 * 100 * 4)
         );
     }

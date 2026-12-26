@@ -23,6 +23,14 @@ const OWN_DESCRIPTORS: usize = 256;
 /// The kernel's default soft limit, assumed when the real one is unreadable.
 pub(crate) const DEFAULT_OPEN_FILES: usize = 1024;
 
+/// Of the machine's memory, the share clients together may make td hold of
+/// their pictures, and again of their GPU buffers (`Ledger::fits`): a
+/// quarter at most, both together.
+const PICTURE_SHARE: usize = 8;
+/// The least and the most either budget is.
+const MIN_PICTURE_BYTES: usize = 128 << 20;
+pub(crate) const MAX_PICTURE_BYTES: usize = 2 << 30;
+
 /// The descriptors every client together may have td hold: each its floor,
 /// and beyond that what they share.
 pub(crate) struct Descriptors {
@@ -195,19 +203,31 @@ fn open_files(limits: &str) -> Option<usize> {
         .ok()
 }
 
+/// Each picture budget on a machine with `total_kb` of memory.
+fn picture_bytes(total_kb: usize) -> usize {
+    (total_kb.saturating_mul(1024) / PICTURE_SHARE).clamp(MIN_PICTURE_BYTES, MAX_PICTURE_BYTES)
+}
+
 /// The machine's limits as `proc_root` states them.
 pub(crate) struct Limits {
     pub(crate) open_files: usize,
+    pub(crate) picture_bytes: usize,
 }
 
 impl Limits {
     pub(crate) fn read(proc_root: &Path) -> Limits {
+        let admission = Alloc::UNLIMITED;
         let mut bytes = Vec::new();
-        let open_files =
-            crate::bar::proc_text(&Alloc::UNLIMITED, proc_root, b"self/limits", &mut bytes)
-                .and_then(open_files)
-                .unwrap_or(DEFAULT_OPEN_FILES);
-        Limits { open_files }
+        let open_files = crate::bar::proc_text(&admission, proc_root, b"self/limits", &mut bytes)
+            .and_then(open_files)
+            .unwrap_or(DEFAULT_OPEN_FILES);
+        let total_kb = crate::bar::proc_text(&admission, proc_root, b"meminfo", &mut bytes)
+            .and_then(|text| crate::bar::meminfo_kb(text, "MemTotal"))
+            .and_then(|kb| usize::try_from(kb).ok());
+        Limits {
+            open_files,
+            picture_bytes: picture_bytes(total_kb.unwrap_or(0)),
+        }
     }
 }
 
@@ -215,7 +235,9 @@ impl fmt::Display for Limits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} open files, {} of them for clients' pools and GPU buffers",
+            "{} bytes for clients' pictures and as many of GPU buffers; {} open files, {} of them \
+             for clients' pools and GPU buffers",
+            self.picture_bytes,
             self.open_files,
             self.open_files.saturating_sub(OWN_DESCRIPTORS)
         )
@@ -260,6 +282,18 @@ mod tests {
             Limits::read(Path::new("/nonexistent")).open_files,
             DEFAULT_OPEN_FILES
         );
+    }
+
+    #[test]
+    fn the_picture_budget_follows_the_machine() {
+        // A 2 GiB check guest, a 4 GB and a 32 GB machine as their kernels
+        // report them.
+        assert_eq!(picture_bytes(2_005_000), 2_005_000 * 128);
+        assert_eq!(picture_bytes(3_900_000), 499_200_000);
+        assert_eq!(picture_bytes(32_000_000), MAX_PICTURE_BYTES);
+        assert_eq!(picture_bytes(0), MIN_PICTURE_BYTES);
+        let here = Limits::read(Path::new("/proc")).picture_bytes;
+        assert!((MIN_PICTURE_BYTES..=MAX_PICTURE_BYTES).contains(&here));
     }
 
     /// Clients that each ask without end leave room: the first is stopped

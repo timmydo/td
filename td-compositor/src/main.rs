@@ -155,6 +155,7 @@ mod keymap;
 mod launcher;
 mod launcher_table;
 mod layout;
+mod ledger;
 mod limits;
 mod open_with;
 mod output;
@@ -1600,6 +1601,7 @@ mod confinement {
         ("launcher.rs", include_str!("launcher.rs")),
         ("launcher_table.rs", include_str!("launcher_table.rs")),
         ("layout.rs", include_str!("layout.rs")),
+        ("ledger.rs", include_str!("ledger.rs")),
         ("limits.rs", include_str!("limits.rs")),
         ("open_with.rs", include_str!("open_with.rs")),
         ("output.rs", include_str!("output.rs")),

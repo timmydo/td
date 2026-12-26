@@ -159,26 +159,21 @@ sounds: adding a variant is a compile error at each accessor, not at
 each caller. The accounting row is the seam that makes a CALLER change.
 
 The accounting row. Nothing counts a surface's bytes.
-`Surface::charge` answers a `BufferCharge`, and the scene's surface
-total, its inactive-subsurface reservations, the per-client cursor
-allowance and the per-client buffer ceiling each hold one and are each
-checked against a ceiling fed one. A charge carries two quantities per
+`Surface::charge` answers a `BufferCharge`, held by the client's own ledger
+and the per-client cursor allowance; the two budgets count one kind of its
+bytes each (`td-compositor/src/ledger.rs`). A charge carries two quantities per
 kind — bytes held and buffers held — per buffer type AND per outstanding
 lifetime, and the second is not derivable from the first. A dmabuf costs
 `device_bytes`, its whole allocation counted once per held buffer, and
 no host bytes. The readiness evidence's resource high-waters are split
 out of a charge rather than denominated in one.
 
-No ceiling compares a total. Each names its limit per resource as a
-`BufferCeiling` literal — `host_bytes` and `device_bytes` — and `fits`
-destructures both sides without `..`, so each of the four sites states
-what it allows of device memory (`td-compositor/DESIGN.md`, "What
-buffers cost, per kind"). A ceiling that summed host and device bytes
-would add different things; one that kept counting only host bytes
-would be unbounded in the resource that ran out, and neither is a
-decision an accessor can make for it. The cap per outstanding lifetime
-is that device limit, which leases charge once per held buffer, not a
-count of holdings: what an outstanding lease costs is memory.
+Host and device bytes are never added: a sum would add different things,
+and a bound on host bytes alone would be unbounded in the resource that
+ran out. Each has a budget for every client together, shared by one rule
+(`td-compositor/DESIGN.md`, "Picture budgets"). The cap per outstanding
+lifetime is the device budget, which leases charge once per held buffer,
+not a count of holdings: what an outstanding lease costs is memory.
 
 The output-backend row: `td-compositor/src/output.rs` holds
 `OutputBackend`, implemented by fbdev's `Framebuffer` and by the KMS
@@ -748,9 +743,10 @@ keeps one reference-counted handle per dmabuf.
   same serial check, since the dispatch thread may be blocked on a
   client that sends nothing.
 - The per-lifetime cap is device memory. `BufferCharge` carries
-  `device_bytes`, each dmabuf's size, and each of the four ceiling sites
-  states its device limit (`td-compositor/DESIGN.md`, "What buffers
-  cost, per kind"). Leases charge each held buffer once, until they end,
+  `device_bytes`, each dmabuf's size, and the leases have a budget of it
+  (`td-compositor/DESIGN.md`, "Picture budgets"). A buffer with no room is
+  held until it is copied, or given back at once and its surface keeps its
+  picture or is plain. Leases charge each held buffer once, until they end,
   however many surfaces show it.
 
 ## Atomic KMS and planes
@@ -1166,7 +1162,7 @@ and the resolved `recipes/src/recipes/linux-x86-64.config` lock.
 
 The premise 6 exception covers Firefox and the packaged td-web browser
 (`applications/resource-caps.md`). Every other application's grant
-waits for a bound. The compositor's `device_bytes` ceilings limit
+waits for a bound. The compositor's `device_bytes` budget limits
 what a client can make td retain. A client can allocate buffers it
 never submits to td.
 
@@ -1233,10 +1229,11 @@ td-vmm exposes a framebuffer. Its tests cannot establish GPU acceleration.
     `create_immed`: `invalid_wl_buffer`, ending the client;
   - a buffer smaller than its declared rows (`out_of_bounds`), a format
     and a modifier never advertised (`invalid_format`);
-  - the device ceiling: a commit of a buffer past the client's device
-    memory ceiling ends the client (a never-written vgem buffer, so the
-    guest spends nothing on it); the lease count and scene ceilings are
-    held by host tests;
+  - the GPU buffer budget: of a hoard of never-written vgem buffers (the
+    guest spends nothing on them) the compositor holds some and gives the
+    rest back, a window whose buffer has no room is plain, its client
+    lives on and shows the next that fits, and a client that starts while
+    the hoard stands is shown; the picture budget is held by host tests;
   - a vgem fence that never signals: each commit expires at the 3 s
     bound with the previous content kept, and the third in a row ends the
     client;
@@ -1252,7 +1249,8 @@ td-vmm exposes a framebuffer. Its tests cannot establish GPU acceleration.
   committing through every hostile variant with each frame callback
   within 2 s, and the control socket answers each ask within 2 s. The
   host requires every probe line in order and the compositor's own log of
-  naming vgem's node and of ending the ceiling, fence and copy clients,
+  naming vgem's node, of refusing the hoard with what it holds inside the
+  budget, and of ending the fence and copy clients,
   each beside its client's lines. Atomic KMS runs on virtio-gpu.
 - **Plane assignment.** Host tests over plane shapes recorded from both
   targets.
@@ -1268,7 +1266,7 @@ Each increment is independently landable and green:
 1. Guard the kernel symbols. Enumerate planes and their properties.
    Migrate to atomic KMS, proven on every driven machine.
 2. Add the `Dmabuf` variant, the fence-waiter thread, pending commits,
-   the leases and the `device_bytes` ceilings, with nothing advertised.
+   the leases and the `device_bytes` budget, with nothing advertised.
 3. Add the copy helper, `wl_surface.set_opaque_region` and
    `zwp_linux_dmabuf_v1` version 4 with linear formats.
    - td-vmm tests this through vgem.

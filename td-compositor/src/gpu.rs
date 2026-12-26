@@ -1,7 +1,9 @@
 //! Per-output compute bookkeeping. No GPU device or KMS access.
 use crate::buffer::DamageRegion;
 #[cfg(test)]
-use crate::buffer::{DamageRect, DmabufBuffer, LeaseToken, Opacity, Surface};
+use crate::buffer::{DamageRect, DmabufBuffer, Opacity, Surface};
+#[cfg(test)]
+use crate::ledger::LeaseToken;
 use crate::output::Damage;
 #[cfg(test)]
 use std::sync::Arc;
@@ -1212,7 +1214,7 @@ mod tests {
     fn private_snapshots_repair_moving_damage_and_compose_without_staging() {
         let _pair = crate::drm::testing::SNAPSHOT_PAIR.lock().unwrap();
         let buffer = Arc::new(DmabufBuffer::for_test(4, 5, 4096));
-        let mut surface = Surface::dmabuf(buffer, None);
+        let mut surface = Surface::dmabuf_of(buffer, None, None);
         let mut front = crate::drm::testing::snapshot(0);
         front.pixels_mut().fill(7);
         assert!(surface
@@ -1307,7 +1309,7 @@ mod tests {
     #[test]
     fn retained_dmabuf_crop_tracks_landed_snapshots_across_buffer_changes() {
         let make = || Arc::new(DmabufBuffer::for_test(4, 5, 4096));
-        let mut surface = Surface::dmabuf_showing(make(), None, Some(vec![44; 80]));
+        let mut surface = Surface::dmabuf_of(make(), None, Some(vec![44; 80]));
         let mut arena = [0; 8192 + 128];
         let mut last = Resident::default();
         let mut check = |surface: &Surface, x, uploaded| {
@@ -1622,9 +1624,10 @@ mod tests {
         }
     }
     fn surface(token: &Arc<LeaseToken>) -> Surface {
-        Surface::dmabuf(
+        Surface::dmabuf_of(
             Arc::new(DmabufBuffer::for_test(4, 4, 4096)),
             Some(Arc::clone(token)),
+            None,
         )
     }
     fn no_flip(_: Slot) -> Result<(Flip, DamageRegion), Failure> {
@@ -1633,9 +1636,9 @@ mod tests {
     #[test]
     fn a_busy_client_uses_private_pixels_and_keeps_a_repair() {
         let mut c = Composition::<1>::new(64, 32);
-        let token = Arc::new(LeaseToken);
+        let token = Arc::new(LeaseToken::default());
         let busy = surface(&token);
-        let other = Arc::new(LeaseToken);
+        let other = Arc::new(LeaseToken::default());
         let live = surface(&other);
         let mut count = 0;
         let job = c
@@ -1682,7 +1685,7 @@ mod tests {
     #[test]
     fn a_late_read_holds_the_descriptor_and_lease_until_retirement() {
         let mut c = Composition::<1>::new(64, 32);
-        let token = Arc::new(LeaseToken);
+        let token = Arc::new(LeaseToken::default());
         let s = surface(&token);
         let buffer = Arc::downgrade(&s.held_dmabuf().unwrap().0);
         let job = c
@@ -1726,7 +1729,7 @@ mod tests {
 
     #[test]
     fn pin_capacity_refusal_and_unknown_acceptance_have_distinct_lifetimes() {
-        let token = Arc::new(LeaseToken);
+        let token = Arc::new(LeaseToken::default());
         let s = surface(&token);
         let mut c = Composition::<1>::new(64, 32);
         let clients = [client(&s), client(&s)];
@@ -1769,8 +1772,8 @@ mod tests {
             [Some(plane), None, None, None],
         )
         .unwrap();
-        let token = Arc::new(LeaseToken);
-        let s = Surface::dmabuf(Arc::new(buffer), Some(Arc::clone(&token)));
+        let token = Arc::new(LeaseToken::default());
+        let s = Surface::dmabuf_of(Arc::new(buffer), Some(Arc::clone(&token)), None);
         let mut c = Composition::<1>::new(64, 32);
         for ready in [false, true] {
             let job = c
@@ -1804,7 +1807,7 @@ mod tests {
     fn staged_sources_and_empty_damage_never_poll_or_pin() {
         let shm = Surface::from_shm_pixels(4, 4, vec![0; 64], crate::buffer::SHM_XRGB8888).unwrap();
         let unleased = Surface::dmabuf_for_test(4, 4, 4096);
-        let token = Arc::new(LeaseToken);
+        let token = Arc::new(LeaseToken::default());
         let unbound = surface(&token);
         let mut c = Composition::<0>::new(64, 32);
         let mut short = client(&shm);
@@ -1853,7 +1856,7 @@ mod tests {
 
     #[test]
     fn reset_during_submit_retains_even_unfenced_reads() {
-        let token = Arc::new(LeaseToken);
+        let token = Arc::new(LeaseToken::default());
         let s = surface(&token);
         let mut c = Composition::<1>::new(64, 32);
         let Err(Action::Recover(r)) = c.checked_submit(
@@ -1882,7 +1885,7 @@ mod tests {
         drop(writer);
         assert!(!crate::fence::ready_for_read(&file));
         let mut c = Composition::<1>::new(64, 32);
-        let token = Arc::new(LeaseToken);
+        let token = Arc::new(LeaseToken::default());
         let s = surface(&token);
         let mut input = client(&s);
         input.stable = None;
@@ -1929,7 +1932,7 @@ mod tests {
             assert!(Output::<1>::new(first, bad).is_none());
         }
         let mut output = Output::<1>::new(first, second).unwrap();
-        let s = surface(&Arc::new(LeaseToken));
+        let s = surface(&Arc::new(LeaseToken::default()));
         let input = client(&s);
         let mut ib = [0; 128];
         let mut steps = [const { Step::Unused }; 2];

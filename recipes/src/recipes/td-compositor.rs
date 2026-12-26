@@ -147,6 +147,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-compositor/src/layout.rs"),
     ),
     (
+        "ledger",
+        include_str!("../../../td-compositor/src/ledger.rs"),
+    ),
+    (
         "limits",
         include_str!("../../../td-compositor/src/limits.rs"),
     ),
