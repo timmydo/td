@@ -43,12 +43,22 @@ fn only_hidden_directories_receive_a_cover() {
 fn a_home_with_too_many_covers_is_refused() {
     let temp = crate::test_temp::TempDir::new("portal-many").unwrap();
     let home = File::open(temp.path()).unwrap();
-    for n in 0..MAX_COVERS {
-        fs::create_dir(temp.path().join(format!(".{n}"))).unwrap();
+    let most = COVER_BYTES / cover_bytes(".0000");
+    assert!(most > 900);
+    assert!(COVER_BYTES / cover_bytes(&"x".repeat(255)) > 256);
+    for n in 0..most {
+        fs::create_dir(temp.path().join(format!(".{n:04}"))).unwrap();
     }
-    assert!(dot_directories(&home, |_| Ok(())).is_ok());
-    fs::create_dir(temp.path().join(".extra")).unwrap();
-    assert!(dot_directories(&home, |_| Ok(())).is_err());
+    let mut covered = 0;
+    let counted = |_: &File| {
+        covered += 1;
+        Ok(())
+    };
+    assert!(dot_directories(&home, counted).is_ok());
+    assert_eq!(covered, most);
+    fs::create_dir(temp.path().join(".more")).unwrap();
+    let refused = dot_directories(&home, |_| Ok(())).unwrap_err();
+    assert!(refused.contains("hidden folders"), "{refused}");
 }
 
 #[test]

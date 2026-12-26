@@ -105,11 +105,13 @@ root's empty directory with the same restrictions. Move the complete
 tree to its destination through held descriptors. No stage of a
 failed preparation becomes visible to the portal.
 
-Read at most 65,536 entries and cover at most 256 directories, leaving
-half of the 1 MiB mount table free before staging. A hidden directory
+The covers may take half of the 1 MiB mount table, each charged 512
+bytes and four for each byte of its name (some 900 hidden directories,
+340 of the longest names), and the other half is left free before
+staging. A hidden directory
 name must be UTF-8 without whitespace the kernel leaves unescaped,
 so the shared mount table reader can resolve each cover. Exceeding
-these limits refuses the home view. As with the account record, boot
+this limit refuses the home view, and the reason says so. As with the account record, boot
 preparation runs before the human session, without concurrent edits.
 The names of the covered directories appear in the host mount table.
 

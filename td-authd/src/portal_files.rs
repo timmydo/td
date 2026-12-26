@@ -316,8 +316,14 @@ pub(crate) fn sync_downloads(table: &crate::workload_grants::Table) -> Result<()
 const HOME: &str = "/var/td-portal-files/1000/home";
 const STAGE: &str = "/var/td-portal-files/1000/.private/stage";
 const RETIRED: &str = "/var/td-portal-files/1000/.private/retired";
-const MAX_ENTRIES: usize = 65_536;
-const MAX_COVERS: usize = 256;
+/// What the covers' rows may take in the mount table. The bound is the
+/// table's: every root program that reads one reads 1 MiB whole, and
+/// `publish_home` leaves the other half. A cover is one row, its name escaped
+/// to four bytes a byte at worst, so some 900 hidden directories fit, and 340
+/// of the longest names there are; a home has some dozens.
+const COVER_BYTES: usize = MAX_MOUNTINFO as usize / 2;
+/// A cover's row without its name, some 300 bytes, rounded up.
+const COVER_ROW: usize = 512;
 
 fn home_error(error: impl std::fmt::Display) -> String {
     let admission = crate::allocation::Alloc::UNLIMITED;
@@ -348,22 +354,23 @@ fn cover_name(name: &str) -> bool {
             .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n'))
 }
 
+fn cover_bytes(name: &str) -> usize {
+    name.len().saturating_mul(4).saturating_add(COVER_ROW)
+}
+
 fn dot_directories(
     directory: &File,
     mut cover: impl FnMut(&File) -> Result<(), String>,
 ) -> Result<(), String> {
     let mount = grant_views::mount_id(directory)?;
-    let mut count = 0;
+    let mut left = COVER_BYTES;
     let mut storage = [0; 32];
     let path = crate::allocation::format_into(
         &mut storage,
         format_args!("/proc/self/fd/{}", directory.as_raw_fd()),
     )
     .map_err(|_| String::new())?;
-    for (i, entry) in fs::read_dir(path).map_err(home_error)?.enumerate() {
-        if i >= MAX_ENTRIES {
-            return Err(home_error("too many home entries"));
-        }
+    for entry in fs::read_dir(path).map_err(home_error)? {
         let entry = entry.map_err(home_error)?;
         let name = entry.file_name();
         if !name.as_encoded_bytes().starts_with(b".")
@@ -375,15 +382,14 @@ fn dot_directories(
             .to_str()
             .filter(|s| cover_name(s))
             .ok_or_else(|| home_error("unsupported hidden directory name"))?;
-        if count >= MAX_COVERS {
-            return Err(home_error("too many hidden directories"));
-        }
+        left = left.checked_sub(cover_bytes(name)).ok_or_else(|| {
+            home_error("the home folder has more hidden folders than the mount table holds: remove or move some, then restart")
+        })?;
         let target = opened(directory, name)?;
         if grant_views::mount_id(&target)? != mount {
             return Err(home_error("unexpected mount below staged home"));
         }
         cover(&target)?;
-        count += 1;
     }
     Ok(())
 }
@@ -410,7 +416,6 @@ fn release_stage(private: &File) -> Result<(), String> {
     let staged = opened(private, "stage")?;
     let parent = grant_views::mount_id(&staged)?;
     let sink = ensure_root_child(private, "retired")?;
-    let mut count = 0;
     for row in crate::mount_identity::mount_rows(&text).map_err(home_error)? {
         if row.parent != parent {
             continue;
@@ -423,13 +428,12 @@ fn release_stage(private: &File) -> Result<(), String> {
             .filter(|name| cover_name(name))
             .ok_or_else(|| home_error("unexpected cover path"))?;
         let cover = opened(&staged, name)?;
-        if count >= MAX_COVERS || grant_views::mount_id(&cover)? != row.id {
+        if grant_views::mount_id(&cover)? != row.id {
             return Err(home_error("unexpected home cover"));
         }
         move_view(&cover, &sink)?;
         drop(cover);
         unmount(RETIRED)?;
-        count += 1;
     }
     drop(staged);
     unmount(STAGE)?;
@@ -460,7 +464,7 @@ fn publish_home(var: &File, session: &File, private: &File) -> Result<(), String
         return Err(home_error("cover source is not empty"));
     }
     // Leave room in the bounded mount table for even escaped names.
-    if mount_table()?.len() > MAX_MOUNTINFO as usize / 2 {
+    if mount_table()?.len() > (MAX_MOUNTINFO as usize).saturating_sub(COVER_BYTES) {
         return Err(home_error("insufficient mount table space"));
     }
     let stage = ensure_root_child(private, "stage")?;
