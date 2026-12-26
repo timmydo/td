@@ -5,7 +5,8 @@ use super::codec::Short;
 use super::connection::Connection;
 use super::exchange::{KeyShare, Shared, MAX_SHARE};
 use super::message::{
-    Protocol, CERTIFICATE, CERTIFICATE_REQUEST, FINISHED, MAX_CERTIFICATES, MAX_MESSAGE, MAX_VERIFY,
+    Protocol, CERTIFICATE, CERTIFICATE_REQUEST, FINISHED, MAX_CERTIFICATES, MAX_MESSAGE,
+    MAX_REQUEST, MAX_VERIFY,
 };
 use super::message_tls12::{
     certificate_request, client_key_exchange, no_certificate, ServerHello, ServerKeyExchange,
@@ -75,8 +76,8 @@ impl State {
     pub(crate) fn limit(&self, kind: u8) -> Result<usize, Error> {
         match (self, kind) {
             (Self::Certificate(_), CERTIFICATE) => Ok(MAX_CERTIFICATES),
-            (Self::ServerKeyExchange(_), SERVER_KEY_EXCHANGE)
-            | (Self::ServerHelloDone { asked: false, .. }, CERTIFICATE_REQUEST) => Ok(MAX_MESSAGE),
+            (Self::ServerKeyExchange(_), SERVER_KEY_EXCHANGE) => Ok(MAX_MESSAGE),
+            (Self::ServerHelloDone { asked: false, .. }, CERTIFICATE_REQUEST) => Ok(MAX_REQUEST),
             (Self::ServerHelloDone { .. }, SERVER_HELLO_DONE) => Ok(0),
             (Self::Finished { .. }, FINISHED) => Ok(MAX_VERIFY),
             _ => Err(Error::Unexpected),

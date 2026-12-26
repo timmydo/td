@@ -36,8 +36,12 @@ const EARLY_DATA: u16 = 42;
 /// tickets and padding (4.1.2), and a hello encrypted for another server.
 const RENEWED: &[u16] = &[KEY_SHARE, EARLY_DATA, 41, 21, 0xfe0d];
 
-/// The longest message but a Certificate: 16 KiB, as no other needs one.
+/// The longest message but a Certificate or its request: 16 KiB, as no other
+/// needs one.
 pub(crate) const MAX_MESSAGE: usize = 1 << 14;
+/// A CertificateRequest names every authority its server takes. What storage
+/// is lent holds it too.
+pub(crate) const MAX_REQUEST: usize = 0xffff;
 /// A CertificateVerify holds one signature, of an RSA key of 8192 bits at most.
 /// A Finished is far shorter, and one of a wrong length is told apart later.
 pub(crate) const MAX_VERIFY: usize = 4 + 1024;

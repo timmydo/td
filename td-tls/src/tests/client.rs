@@ -5,7 +5,7 @@ use super::super::client::{room_to_read, ClientHandshake, MAX_FLIGHT};
 use super::super::connection::{Connection, Failure};
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
-use super::super::message::{Alpn, Protocol, MAX_MESSAGE};
+use super::super::message::{Alpn, Protocol, MAX_MESSAGE, MAX_REQUEST};
 use super::super::peer;
 use super::super::proof::Trust;
 use super::super::record::{self, Kind, Opener, Sealer, MAX_CONTENT};
@@ -645,7 +645,10 @@ fn storage_is_for_every_message() {
     let room = room_to_read(chain().concat().len(), Version::Tls13);
     assert_eq!(judge(room, MAX_MESSAGE), None);
     assert_eq!(judge(room - 1, MAX_MESSAGE), Some(Error::Limit));
-    assert_eq!(judge(room + 1, MAX_MESSAGE + 1), Some(Error::Limit));
+    // A request may have more, if as much is lent.
+    let room = room_to_read(1 << 16, Version::Tls13);
+    assert_eq!(judge(room, MAX_REQUEST), None);
+    assert_eq!(judge(1 << 18, MAX_REQUEST + 1), Some(Error::Limit));
 }
 
 /// In every message that has extensions, the known and the unknown alike; and

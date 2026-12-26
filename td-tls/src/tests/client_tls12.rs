@@ -5,7 +5,7 @@ use super::super::codec::Writer;
 use super::super::connection::Connection;
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
-use super::super::message::{self as said, Alpn, Protocol, MAX_MESSAGE};
+use super::super::message::{self as said, Alpn, Protocol, MAX_MESSAGE, MAX_REQUEST};
 use super::super::peer::Progress;
 use super::super::prf::MasterSecret;
 use super::super::proof::Trust;
@@ -328,10 +328,7 @@ fn the_longest_chain_and_request_are_taken() {
         let script = Script {
             chain: longest(),
             flight: |m| {
-                let name = run(2, &vec![0x30; MAX_MESSAGE - 10]);
-                let body = [run(1, &[64]), run(2, &[4, 3]), run(2, &name)].concat();
-                assert_eq!(body.len(), MAX_MESSAGE);
-                m.insert(3, message(13, &body));
+                m.insert(3, message(13, &long_request(MAX_MESSAGE)));
             },
             packed: |records| {
                 let messages: Vec<u8> = records.iter().flat_map(|r| r[5..].to_vec()).collect();
@@ -346,6 +343,50 @@ fn the_longest_chain_and_request_are_taken() {
     assert_eq!(judge(room), Ok(long));
     let short = room - 2048;
     assert!(matches!(judge(short), Err((Error::Limit, _))));
+}
+
+/// Behind a short chain the same storage holds a request of 64 KiB.
+#[test]
+fn a_long_request_is_taken_behind_a_short_chain() {
+    let ask = |length: usize| {
+        let (handshake, hello) = roomy();
+        let script = Script {
+            flight: if length == MAX_REQUEST {
+                |m| m.insert(3, message(13, &long_request(MAX_REQUEST)))
+            } else {
+                |m| m.insert(3, message(13, &long_request(MAX_REQUEST + 1)))
+            },
+            packed: |records| {
+                let messages: Vec<u8> = records.iter().flat_map(|r| r[5..].to_vec()).collect();
+                let parts = messages.chunks(1 << 14);
+                parts.map(|part| plain(Kind::Handshake, part)).collect()
+            },
+            ..Script::new()
+        };
+        let played = script.play_from(handshake, &hello);
+        played.map(|_| ()).map_err(|(error, _)| error)
+    };
+    assert_eq!(ask(MAX_REQUEST), Ok(()));
+    assert_eq!(ask(MAX_REQUEST + 1), Err(Error::Limit));
+}
+
+fn roomy() -> (Handshake, Vec<u8>) {
+    let mut out = vec![0; MAX_FLIGHT];
+    let name = ServerName::parse("host.example").unwrap();
+    let storage = vec![0; room_to_read(1 << 16, Version::Tls12)];
+    let (entropy, oldest) = (Entropy::fixed(3), Version::Tls12);
+    let started = ClientHandshake::start(&name, oldest, Alpn::None, entropy, storage, &mut out);
+    let (handshake, length) = started.unwrap();
+    out.truncate(length);
+    (handshake, out)
+}
+
+/// A CertificateRequest's body of this length.
+fn long_request(length: usize) -> Vec<u8> {
+    let name = run(2, &vec![0x30; length - 10]);
+    let body = [run(1, &[64]), run(2, &[4, 3]), run(2, &name)].concat();
+    assert_eq!(body.len(), length);
+    body
 }
 
 /// Data one way and the other.

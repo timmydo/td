@@ -10,7 +10,7 @@ use super::exchange::{Group, KeyShare};
 use super::message::{
     self, certificate_request, encrypted_extensions, Alpn, ClientHello, Protocol, ServerHello,
     CERTIFICATE, CERTIFICATE_REQUEST, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED,
-    MAX_CERTIFICATES, MAX_MESSAGE, MAX_VERIFY, SERVER_HELLO,
+    MAX_CERTIFICATES, MAX_MESSAGE, MAX_REQUEST, MAX_VERIFY, SERVER_HELLO,
 };
 use super::peer::{Established, Next, Peer, Progress};
 use super::proof::{Authenticated, Confirmed, Trust};
@@ -135,8 +135,8 @@ impl State {
         match (self, kind) {
             (Self::Tls12(state), _) => state.limit(kind),
             (Self::ServerHello { .. }, SERVER_HELLO)
-            | (Self::EncryptedExtensions(_), ENCRYPTED_EXTENSIONS)
-            | (Self::Certificate { asked: false, .. }, CERTIFICATE_REQUEST) => Ok(MAX_MESSAGE),
+            | (Self::EncryptedExtensions(_), ENCRYPTED_EXTENSIONS) => Ok(MAX_MESSAGE),
+            (Self::Certificate { asked: false, .. }, CERTIFICATE_REQUEST) => Ok(MAX_REQUEST),
             (Self::Certificate { .. }, CERTIFICATE) => Ok(MAX_CERTIFICATES),
             (Self::CertificateVerify { .. }, CERTIFICATE_VERIFY) => Ok(MAX_VERIFY),
             (Self::Finished { .. }, FINISHED) => Ok(MAX_VERIFY),
@@ -146,8 +146,8 @@ impl State {
 }
 
 /// The storage of a client that takes any chain of this many bytes, and starts
-/// with this `oldest`. In TLS 1.2 the longest message may come behind the
-/// chain; where none does, a longer chain fits too.
+/// with this `oldest`. In TLS 1.2 a message of 16 KiB fits behind it; behind a
+/// shorter chain a longer request does, and where none comes, a longer chain.
 pub const fn room_to_read(chain: usize, oldest: Version) -> usize {
     let room = room_for(chain);
     match oldest {

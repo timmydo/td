@@ -483,13 +483,15 @@ length of a record's padding shows in the time taken to strip it, as RFC
 
 Handshake storage bounds a peer's largest message; one that does not fit is
 refused at its header. Messages other than Certificate have limits of their
-own, all below 17 KiB. A server presents at most eight certificates and 64
+own, all below 17 KiB, but for a CertificateRequest, which may have 64 KiB
+where the storage has them. A server presents at most eight certificates and 64
 KiB, `MAX_CHAIN`. `room_for` a chain is that and 2 KiB for all that goes with
 it: what a server's storage and its output need. A client's needs
 `room_to_read`, by the oldest version it starts with. In TLS 1.2 a server may
-ask for a certificate behind its own, which the client still keeps, in as much
-as 16 KiB of names of authorities; so that is added, and a chain with less
-behind it may take the rest. In TLS 1.3 it asks before,
+ask for a certificate behind its own, which the client still keeps; so 16 KiB
+are added for the names of authorities, a longer request fits behind a shorter
+chain, and a chain with less behind it may take the rest. In TLS 1.3 it asks
+before,
 and storage of 16 KiB is enough for a short chain too. A server that
 lends less than its identity's chain needs fails that handshake with
 `internal_error`. A peer may have limits of its own: Rustls takes no
