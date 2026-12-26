@@ -776,8 +776,8 @@ mod deployed_applet_tests {
         assert_eq!(deployed_applet(&penv, "td-feed"), None);
         penv.has_usr = false;
         // Only the multicall stands in for an applet.
-        exec(&bin.join("td-subst"));
-        assert_eq!(deployed_applet(&penv, "td-subst"), None);
+        exec(&bin.join("td-other"));
+        assert_eq!(deployed_applet(&penv, "td-other"), None);
         // Off td, or with a C compiler, net/ builds instead.
         penv.native_td = false;
         assert_eq!(deployed_applet(&penv, "td-feed"), None);

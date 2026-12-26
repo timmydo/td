@@ -21,10 +21,9 @@ What this permits, and it is enough:
 | local download reuse | `td-feed`, a shared host-side cache across worktrees | nobody — it is a dev-host daemon, not a public service |
 | built artifacts | built locally from the recipe graph | nobody |
 
-`td-subst` is the exception that proves it: a signed binary cache exists
-in the tree, and **nothing populates it**. That is not an oversight to
-correct. A binary cache is precisely the piece that
-would demand hosting, and td has done without it by building locally.
+td has no binary cache for packages, neither a server nor a client for one:
+it is precisely the piece that would demand hosting, and td does without it
+by building locally.
 
 Three consequences that are easy to violate by accident:
 

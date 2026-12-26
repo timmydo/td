@@ -10,27 +10,20 @@
    // network tools are not linted in the loop (the cargo-test gate's clippy leg covers only
    // the dependency-free engine crates); the [lints] table still guards new unsafe (forbid)
    // and enforces under a local `cargo clippy`. The allow folds the former per-file headers
-   // of fetch/feed/subst into this one. test_https is new and re-denies these lints at its
+   // of fetch/feed into this one. test_https is new and re-denies these lints at its
    // top; with no clippy leg for this crate, a local `cargo clippy` is what enforces that.
 
-// td-net — td's OWN network tools as ONE multicall (busybox-style) control-plane binary,
-// merging the former fetch/ (td-fetch), feed/ (td-feed), and subst/ (td-subst) crates.
+// td-net — td's OWN network tools as ONE multicall (busybox-style) control-plane binary.
 //
-// Dispatch is by argv[0]'s basename: the td-fetch/td-feed/td-subst applet links each point
-// at this binary, so every existing call site (`td-fetch fetch …`, `td-feed warm …`,
-// `td-subst sign …`) runs UNCHANGED — the applet's own arg parser sees the same argv it
-// always did. Invoked by the umbrella name, the first argument selects the applet
-// (`td-net fetch …`), rebuilt into the argv the applet link would have presented.
-//
-// The three applets keep their own helpers verbatim (this landing is a pure relocation +
-// multicall shell); deduplicating the shared HTTP/sha256/serve helpers is a deliberate
-// follow-up, kept out so the merge stays byte-for-byte auditable against the old crates.
+// Dispatch is by argv[0]'s basename: the td-fetch/td-feed applet links each point at this
+// binary, so a call site (`td-fetch fetch …`, `td-feed warm …`) hands the applet's own arg
+// parser the argv it was given. Invoked by the umbrella name, the first argument selects the
+// applet (`td-net fetch …`), rebuilt into the argv the applet link would have presented.
 //
 // Cargo builds ONLY `td-net`; the applet NAMES are symlinks to it. The check-loop warm
 // (builder/src/check_loop.rs host_net_applet) creates td-fetch/td-feed beside the built
-// binary on demand; an operator who uses td-subst links that name or runs
-// `td-net subst`. Invoking a bare
-// `td-net` with no applet selector is a usage error (exit 2) by design.
+// binary on demand. Invoking a bare `td-net` with no applet selector is a usage error
+// (exit 2) by design.
 mod app;
 mod base64;
 mod client;
@@ -56,7 +49,6 @@ mod utc;
 use td_engine::elf;
 mod rust_toolchain;
 mod sig;
-mod subst;
 mod td_curl;
 mod test_https;
 #[cfg(test)]
@@ -69,7 +61,7 @@ mod transport;
 #[allow(dead_code)]
 #[path = "../../td-fs/src/real_file.rs"]
 mod td_fs;
-// td-fs's durable atomic replace, which the feed and the substituter write
+// td-fs's durable atomic replace, which the feed and td-app write
 // their files through.
 #[path = "../../td-fs/src/replace.rs"]
 mod td_fs_replace;
@@ -107,7 +99,6 @@ fn main() {
         "td-app" => app::run(&args),
         "td-fetch" => fetch::run(&args),
         "td-feed" => feed::run(&args),
-        "td-subst" => subst::run(&args),
         "td-fetchd" => fetchd::run(&args),
         "td-egressd" => egress::run(&args),
         "td-launch" => launch::run(&args),
@@ -129,7 +120,6 @@ fn main() {
                 Some("rust") => "td-rust",
                 Some("fetch") => "td-fetch",
                 Some("feed") => "td-feed",
-                Some("subst") => "td-subst",
                 Some("fetchd") => "td-fetchd",
                 Some("egressd") => "td-egressd",
                 Some("infra") => return infra::run(args.get(2..).unwrap_or_default()),
@@ -139,8 +129,8 @@ fn main() {
                 Some("s3") => "td-s3",
                 _ => {
                     eprintln!(
-                        "usage: td-net <app|rust|fetch|feed|subst|fetchd|egressd|infra|launch|test-https|release|s3> ...\n  \
-                         (or invoke via the td-fetch / td-feed / td-subst / \
+                        "usage: td-net <app|rust|fetch|feed|fetchd|egressd|infra|launch|test-https|release|s3> ...\n  \
+                         (or invoke via the td-fetch / td-feed / \
                          td-fetchd / td-test-https applet links)"
                     );
                     std::process::exit(2);
@@ -159,8 +149,7 @@ fn main() {
                 "td-launch" => launch::run(&argv),
                 "td-test-https" => test_https::run(&argv),
                 "td-release" => release::run(&argv),
-                "td-s3" => s3::run(&argv),
-                _ => subst::run(&argv),
+                _ => s3::run(&argv),
             }
         }
     }

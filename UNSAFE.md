@@ -14,7 +14,7 @@ in `builder/src/sys.rs` and the low-level conversions in
 `sandbox.rs`. Those two files carry `#![allow(unsafe_code)]` so builder
 can stay `libc`-free. Every other
 engine crate (the shared `engine` lib and
-`recipes`/`fetch`/`feed`/`subst`) `forbid`s `unsafe_code`.
+`recipes`), and td-net, `forbid`s `unsafe_code`.
 
 Each target-side exception is a standalone crate OUTSIDE the
 `builder`/`recipes`/`engine` workspace with a scoped `#[allow]` around

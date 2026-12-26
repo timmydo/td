@@ -59,7 +59,7 @@ instructions a runtime check found.
 | `sntrup761` | Streamlined NTRU Prime (round 3), p=761, q=4591, weight 286. Key generation and encapsulation expand independent caller-supplied 32-byte seeds with SHAKE256. Decapsulation implicitly rejects invalid ciphertexts. | td-ssh’s RFC 9941 key exchange |
 | `aes_gcm` | AES-128-GCM and AES-256-GCM (SP 800-38D), 96-bit nonce, 128-bit tag | TLS records, where a server may offer nothing else |
 | `ed448` | Pure Ed448 (RFC 8032 §5.2) with the empty context, a 57-byte caller-supplied seed, and strict public-key and signature decoding | td-ssh composite host and user signatures and SSHSIG |
-| `curve25519` | X25519 (RFC 7748); Ed25519 (RFC 8032), with `ed25519::is_small_order` | TLS key exchange; TLS and certificate signatures; td-subst's signing keys; td-ssh's exchange, host and user keys; DKIM verification with DNS-supplied keys |
+| `curve25519` | X25519 (RFC 7748); Ed25519 (RFC 8032), with `ed25519::is_small_order` | TLS key exchange; TLS and certificate signatures; td-net's signatures on system releases; td-ssh's exchange, host and user keys; DKIM verification with DNS-supplied keys |
 | `ec` | P-256: ECDH, ECDSA signing (RFC 6979 nonces) of a message or, as `sign_digest`, of a SHA-256 digest the caller computed into two fixed integers, verification. P-384: ECDH, ECDSA signing (RFC 6979) and verification | SSH composite signatures, TLS key exchange and signatures; td-test-https's identities; td-vtpm's TPM2_Sign, which signs the digest its caller sends, and its salted sessions' ECDH. A TLS 1.2 server holding a P-384 certificate refuses a client that does not list that group, whichever it then negotiates |
 | `ec` | P-521: ECDSA verification. On all three curves, `uncompressed`: a SEC 1 point in either form, validated and uncompressed | td-crypto's certificate and handshake policy, which admits P-521 signatures and compressed certificate keys and which td-mta/IMPLEMENTATION.md F04 moves onto this crate |
 | `rsa` | RSASSA-PKCS1-v1_5 and RSASSA-PSS verification, 2048 to 8192 bits. PSS salt the length of the hash. DKIM PKCS#1 SHA-256, 1024 to 4096 bits | TLS and certificate signatures; OpenPGP v4 signatures on Flathub commits; DKIM verification |
@@ -76,7 +76,7 @@ algorithms exist for, in place of `ring`:
 ChaCha20-Poly1305 and AES-GCM in TLS 1.3 and with ECDHE in TLS 1.2, over X25519, P-256
 and P-384. td-ssh, the SSH client and server, adds the consumer rows above, and takes
 SHA-2, HMAC, X25519, Ed25519 and `ct` as they stand. Key-file formats belong to their
-consumers: td-subst's Ed25519 PKCS#8, td-tls-provider's P-256 PKCS#8, which td-net's
+consumers: td-net's Ed25519 PKCS#8 for releases, td-tls-provider's P-256 PKCS#8, which td-net's
 td-test-https writes through it, and td-ssh's `openssh-key-v1`.
 
 `random` is the one place the crate reads a file. What td-ssh needs random bytes for

@@ -126,8 +126,8 @@ keeps these invariants:
    signed whole-system images (`net/RELEASES.md`), and a mirror of pinned
    upstream bytes by digest that fetches try before each pin's URL, so a
    throttled or unreachable upstream does not stop a build (`net/MIRROR.md`).
-   `td-feed` is a host cache, and `td-subst` is a consumer for a cache nobody
-   is required to operate. Never pin a td-produced artifact or a td-hosted URL.
+   `td-feed` is a host cache. Never pin a td-produced artifact or a td-hosted
+   URL.
 6. **The recipe graph is the distribution.** Source updates travel in git;
    optional signed image delivery materializes a complete deployment from that
    graph, without changing its target trust roots. System deployments retain

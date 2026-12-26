@@ -1082,7 +1082,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         if p == "net/src/infra/syntax.rs" {
             sel.add_preflight("cargo-test");
         }
-        // The merged td-net (fetch/feed/subst). It holds the host-PREP warm that feeds the
+        // td-net. It holds the host-PREP warm that feeds the
         // recipe-graph consumers (`warm sources`) → the chain targets
         // (former feed coverage); AND, since the old fetch/* rule mapped to the broad
         // behavioral tier, a net-only change keeps that too — without it such a diff
@@ -1248,7 +1248,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // subset of these.
     if p.starts_with("td-fs/") && !p.contains("..") {
         sel.add_preflight("cargo-test");
-        // td-net's own suite: its feed and substituter write through td-fs's
+        // td-net's own suite: its feed writes through td-fs's
         // replace, and the chain targets only compile it.
         sel.add_preflight("net-test");
         // td-fs is staged into td-net's seed, but that identity is re-derived

@@ -1,4 +1,4 @@
-// td-subst's ed25519 + hex primitives: td-primitives signs and verifies narinfos.
+// td-net's hex, and the ed25519 keys and signatures of its releases, over td-primitives.
 // Nothing here generates or names a key — that is the applet's own verb.
 
 use std::fs::OpenOptions;
@@ -16,12 +16,8 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 
 /// Decode lowercase-or-uppercase hex, over BYTES.
 ///
-/// The `&s[i..i + 2]` form this replaces sliced on CHAR boundaries and so
-/// panicked on any multi-byte character — `from_hex("a€")` aborted with `end
-/// byte index 2 is not a char boundary`. That is reachable from an untrusted
-/// peer today: `subst::fetch` hands a fetched narinfo's `Sig:` value here
-/// BEFORE checking the signature, so a hostile binary cache could kill the
-/// fetching builder with two bytes. Nibble decoding is also stricter than
+/// Slicing the text two at a time would panic inside a multi-byte character,
+/// and the text can be a stranger's. Nibble decoding is also stricter than
 /// `from_str_radix`, which accepts a leading `+`.
 pub(crate) fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim().as_bytes();
@@ -51,8 +47,8 @@ fn nibble(b: u8) -> Result<u8, String> {
 /// The readback is this crate's rule wherever nothing observable distinguishes
 /// the wrong outcome (UNSAFE.md, td-init's losetup and termios cases make the same
 /// argument): a corrupted signature looks exactly like a good one until a
-/// machine refuses to boot, or a builder refuses a cache. Checking here rather
-/// than at each call site is what makes it hold for both signing domains.
+/// machine refuses the release. Checking here rather
+/// than at each call site is what makes it hold for every signer.
 pub(crate) fn sign_msg(pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
     let key = from_pkcs8(pkcs8)?;
     let sig = key
@@ -171,9 +167,8 @@ mod tests {
         assert!(from_hex("+f").is_err(), "a signed nibble is not hex");
     }
 
-    /// The `Sig:` value of a fetched narinfo reaches `from_hex` BEFORE the
-    /// signature is checked, so a hostile cache decides these bytes. Slicing
-    /// `&s[i..i + 2]` panicked on every one of them.
+    /// A stranger may choose the text: slicing `&s[i..i + 2]` panicked on every
+    /// one of these.
     #[test]
     fn a_multi_byte_character_is_an_error_and_not_a_panic() {
         // All even-length, so each reaches the decoder the old form panicked in

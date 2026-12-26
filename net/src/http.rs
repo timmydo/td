@@ -197,9 +197,8 @@ fn retry_pause(deadline: Option<Instant>) -> Result<(), String> {
 enum Attempt {
     /// The peer ANSWERED, with a status the caller did not want. Retrying is three
     /// times the wait for the same no — and a `no` is load-bearing here: a 404 is how
-    /// a substitute miss reports itself (subst.rs narinfo), how the feed probes
-    /// whether an entry is already served, and what the cargo-proxy selftest requires
-    /// for a crate it deliberately asks for and must not get.
+    /// the feed probes whether an entry is already served, and what the cargo-proxy
+    /// selftest requires for a crate it deliberately asks for and must not get.
     Answered(String),
     /// Nothing answered, the answer stopped arriving mid-body, or the server said to
     /// come back later. The retryable one.

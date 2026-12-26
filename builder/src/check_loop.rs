@@ -427,7 +427,7 @@ fn newstore_bin(root: &Path, newstore_rel: &str, bin: &str) -> Option<PathBuf> {
 }
 
 /// Build the merged `net` control-plane crate (td-net) with the host cargo, statically,
-/// then return an APPLET-named link to it (td-fetch/td-feed/td-subst) beside the binary —
+/// then return an APPLET-named link to it (td-fetch/td-feed) beside the binary —
 /// so argv[0] basename multicall dispatch selects the applet with the caller's argv
 /// UNCHANGED. One td-net build is shared across the applets. On a td host without a C
 /// compiler it is the deployed multicall's /bin link instead (`deployed_net_applet`).
