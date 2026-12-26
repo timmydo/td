@@ -155,8 +155,8 @@ impl<'a> Store<'a> {
         };
         let mut change = Change::default();
         let mut lines = new.len();
-        self.each(|_, _| {
-            lines += 1;
+        self.each(|old, _| {
+            lines += usize::from(find(&old.key).is_none());
             Ok(())
         })?;
         let mut excess = lines.saturating_sub(LINES);
@@ -419,6 +419,12 @@ mod tests {
         let lent = m.lent()?;
         assert_eq!(lent.lines().count(), LINES + 1);
         assert!(!lent.contains(&key(1)) && lent.contains(&key(2)) && lent.contains(B));
+        // A full list has room for what it knows, passed again or failed.
+        let again = format!("pass {}\nfail {}\npass {C}\n", key(4), key(5));
+        m.keep(TWO, &again)?;
+        let lent = m.lent()?;
+        assert_eq!(lent.lines().count(), LINES);
+        assert!(!lent.contains(&key(2)) && lent.contains(&key(3)));
         Ok(())
     }
 

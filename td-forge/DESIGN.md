@@ -1882,7 +1882,8 @@ says `off`, the worker lends an empty list of passes. A failed one keeps an
 earlier `off`, one that passed ends it. One without a verdict is logged.
 
 Only a disabled worker stops it, before or after it has started. The note
-of before then returns, and the slot ends without asking for work. After
+of before then returns, and the slot ends without asking for work. It returns
+too where main cannot be read once the machine is free. After
 any other end the slot looks at the enrollment and the free room again
 before it asks.
 

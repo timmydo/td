@@ -73,7 +73,10 @@ pub(super) fn turn(
         // Only a disabled worker sets this one.
         let stop = AtomicBool::new(false);
         let begun = AtomicBool::new(false);
-        let done = match config.clean_ready() {
+        let ready = config
+            .clean_ready()
+            .and_then(|()| Ok(config.clean_untold(&lock)?));
+        let done = match ready {
             Err(e) => Some(Err(e)),
             Ok(()) => {
                 ran = true;

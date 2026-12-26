@@ -294,7 +294,8 @@ fn begin(scratch: &Path, commit: &str) -> io::Result<()> {
     )
 }
 
-/// Undoes [`begin`]. The forge is told again what `note` says.
+/// Undoes [`begin`] and [`Config::clean_runs`]: the forge is told again what
+/// `note` says.
 fn undo(scratch: &Path, note: &[u8]) -> io::Result<()> {
     match std::str::from_utf8(note).ok().and_then(Last::parse) {
         Some(last) => write_note(scratch, last.ended, false, last.text),
@@ -363,6 +364,16 @@ impl Config {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Before the forge is told that one runs, in place of what the last one
+    /// found: whatever ends this one, it is told of that again.
+    pub(in crate::repository::integrate::jobs) fn clean_untold(
+        &self,
+        _lock: &td_fs::HeldLock,
+    ) -> io::Result<()> {
+        let scratch = Path::new(&self.scratch);
+        undo(scratch, &read_note(scratch).unwrap_or_default())
     }
 
     /// What the forge is told while one has the machine to itself: main's

@@ -189,6 +189,36 @@ fn a_worker_disabled_before_it_began_takes_no_job() {
     assert!(m.note().is_none() && !m.f.scratch.join("booted").exists());
 }
 
+/// The forge knows again what the last one found, whether the worker is
+/// disabled while others end their jobs or there is no main after that.
+#[test]
+#[ignore = "requires host Git and a private KVM test root"]
+fn one_that_never_began_leaves_the_last_finding_on_the_forge() {
+    for disabled in [true, false] {
+        let Some(m) = Machine::new() else { return };
+        let old = m.advance();
+        let before = format!("1000 told\n{old} fail 1 off\ntd-c#1\n");
+        fs::write(m.scratch.join("clean"), &before).unwrap();
+        fs::write(m.marker(), "unknown").unwrap();
+        let worker = m.start();
+        wait_for(|| m.asked(&format!("{old} run 0 off")) == 1);
+        if disabled {
+            m.disable(worker);
+            assert_eq!(m.asked("work"), 0);
+        } else {
+            m.f.git(&["-C", "trusted", "remote", "set-url", "origin", "/none"]);
+            m.f.git(&["-C", "trusted", "update-ref", "-d", MAIN]);
+            fs::remove_file(m.marker()).unwrap();
+            wait_for(|| m.asked("work") >= 1);
+            m.disable(worker);
+            assert_eq!(m.count("said", SILENT), 1);
+        }
+        assert_eq!(m.asked(&format!("{old} fail 1 off")), 1, "{disabled}");
+        assert_eq!(m.note().unwrap(), before);
+        assert!(!m.f.scratch.join("booted").exists());
+    }
+}
+
 /// Main moves while the others end their jobs. What it checks is the main of
 /// its start, and disabling the worker leaves the note as it was.
 #[test]
