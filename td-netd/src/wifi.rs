@@ -43,10 +43,12 @@ const O_NOFOLLOW: i32 = 0o400000;
 /// How often a frame the supplicant ignored may reach the log.
 const IGNORED_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const SCAN_DEADLINE: Duration = Duration::from_secs(25);
-/// How many networks are kept; joining another drops the least recent.
-pub const MAX_NETWORKS: usize = 16;
+/// How many networks are kept; joining another drops the least recent, and
+/// says so. Years of travel are some dozens. One takes at most 130 bytes in
+/// the file, which every join writes whole, and under 100 in memory.
+pub const MAX_NETWORKS: usize = 256;
 /// The stored file's bound: `MAX_NETWORKS` lines of at most 130 bytes.
-const MAX_CONFIG: u64 = 4096;
+const MAX_CONFIG: u64 = 64 * 1024;
 /// SSIDs one scan probes by name, the wildcard included, until the driver
 /// refuses that many.
 const PROBE_LIMIT: usize = 4;
@@ -1158,6 +1160,12 @@ impl Wifi {
                 let ssid = network.ssid.clone();
                 let networks = joined(&self.networks, network);
                 save(&networks)?;
+                if let Some(oldest) = dropped(&self.networks, &networks) {
+                    eprintln!(
+                        "td-netd: {MAX_NETWORKS} Wi-Fi networks are saved; forgot {}, the longest unused",
+                        show_ssid(oldest)
+                    );
+                }
                 self.networks = networks;
                 self.restart_now();
                 // The reply names the interface whose status lines answer
@@ -1305,6 +1313,12 @@ fn joined(saved: &[Saved], network: Network) -> Vec<Saved> {
     networks.insert(0, Saved::new(network));
     networks.truncate(MAX_NETWORKS);
     networks
+}
+
+/// The network a join left no place for.
+fn dropped<'a>(before: &'a [Saved], after: &[Saved]) -> Option<&'a [u8]> {
+    let last = before.last()?.network.ssid.as_slice();
+    (!after.iter().any(|s| s.network.ssid == last)).then_some(last)
 }
 
 /// The saved list without `ssid`, or empty for every network.
@@ -1814,6 +1828,24 @@ mod tests {
     }
 
     #[test]
+    fn a_travellers_hundred_networks_are_kept() {
+        let mut list: Vec<Saved> = Vec::new();
+        for n in 0..100 {
+            let network = Network {
+                ssid: format!("hotel {n}").into_bytes(),
+                pmk: Some([7; 32]),
+            };
+            list = joined(&list, network);
+        }
+        let file: String = list
+            .iter()
+            .map(|saved| format!("{}\n", encode_network(&saved.network)))
+            .collect();
+        let read = file.get(..file.len().min(MAX_CONFIG as usize)).unwrap();
+        assert_eq!(decode_networks(read).len(), 100);
+    }
+
+    #[test]
     fn joining_forgetting_and_listing() {
         let network = |name: &[u8], pmk| Network {
             ssid: name.to_vec(),
@@ -1823,7 +1855,12 @@ mod tests {
         for n in 0..MAX_NETWORKS {
             list = joined(&list, network(format!("net{n}").as_bytes(), None));
         }
+        assert_eq!(list.len(), MAX_NETWORKS);
+        let again = joined(&list, network(b"net0", None));
+        assert_eq!(dropped(&list, &again), None);
+        let full = list.clone();
         list = joined(&list, network(b"home", Some([0x5a; 32])));
+        assert_eq!(dropped(&full, &list), Some(&b"net0"[..]));
         assert_eq!(list.len(), MAX_NETWORKS);
         assert_eq!(list[0].network.ssid, b"home");
         assert!(!list.iter().any(|s| s.network.ssid == b"net0"));

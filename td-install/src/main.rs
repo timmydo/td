@@ -3758,7 +3758,7 @@ const WIFI_LIVE_DIR: &str = "var/lib/td-netd";
 const WIFI_FILE: &str = "wifi";
 const WIFI_STATE_DIR_RELATIVE: &str = "lib/td-netd";
 /// td-netd's own bound on the file it reads.
-const WIFI_LIMIT: u64 = 4096;
+const WIFI_LIMIT: u64 = 64 * 1024;
 
 /// The Wi-Fi networks the live session joined, as td-netd stored them: a
 /// line per network, an SSID and a PMK in hex or `open`. td-netd parses

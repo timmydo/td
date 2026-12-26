@@ -310,7 +310,7 @@ installed system. After the settings are admitted and before staging, it
 reads td-netd's `var/lib/td-netd/wifi` under the root it serves: a
 missing directory, a missing file or an empty one carries nothing. Only
 a real regular file (td-fs's `open_real_file`, no symlink followed) with
-a single name, of mode 0600 or stricter and at most 4096 bytes, in a
+a single name, of mode 0600 or stricter and at most 64 KiB, in a
 directory that is not a symlink and that no one but its owner writes,
 each owned by td-netd's account or by root, whose bytes are only td-netd's alphabet (lowercase hex, `open`, spaces
 and newlines), is carried. `var` and `var/lib` are resolved as the root

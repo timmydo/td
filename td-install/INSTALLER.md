@@ -2498,10 +2498,11 @@ unplugged. That socket is the owner's alone by its directory (mode 0710,
 the td-netd account's in the owner's private group, made before the
 watcher leaves root; no such group means no socket), the owner being the
 account the `network` unit names with `--wifi-owner`. The watcher keeps up
-to 16 networks in `/var/lib/td-netd/wifi`, readable only by its own
+to 256 networks in `/var/lib/td-netd/wifi`, readable only by its own
 account and root, one line each, in the order `join`
-last named them, so a passphrase is typed once per network; joining a
-seventeenth drops the last. An installation from the live medium copies the
+last named them, so a passphrase is typed once per network; joining one
+more drops the last, and the log names it. An installation from the live
+medium copies the
 live session's file onto the installed `@var` (DESIGN.md "Carried Wi-Fi
 networks"), so a network joined before installing is joined again at the
 installed system's first boot. `list` names them, never their keys,
