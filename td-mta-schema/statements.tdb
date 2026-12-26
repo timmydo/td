@@ -3711,6 +3711,17 @@ query expiry_progress() for relay, owner {
     select published_at from queue_expiry_progress where singleton = true
 }
 
+-- The account's message that has waited longest to be sent, for the
+-- operator's `status`: every submission expires equally long after it was
+-- handed in, so the first to expire is the first that was handed in. An
+-- account holds at most 10,000 submissions that are not done, so the scan
+-- is whole.
+query queue_oldest(account bytes(16)) for owner {
+    select s.send_at from submissions as s using submissions_expiry
+    where s.account = $account and s.completed_at is null
+    order by key limit 1 scan 10001
+}
+
 -- postgres_final_capacity::expiry_subset: `SELECT c.attempt_id,
 -- c.ordinals,a.active FROM td_mta.attempt_final_reservations c JOIN
 -- td_mta.submission_attempts a USING(account,attempt_id) WHERE

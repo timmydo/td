@@ -3098,6 +3098,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("expiry_candidates", "frontend relay owner"),
     ("expiry_candidates_tie", "frontend relay owner"),
     ("expiry_progress", "relay owner"),
+    ("queue_oldest", "owner"),
     ("expiry_subset", "relay owner"),
     ("expiry_recipients", "frontend relay owner"),
     ("expiry_reserved", "frontend relay owner"),

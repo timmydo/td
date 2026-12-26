@@ -3,6 +3,7 @@ use super::{
     blobs::download,
     changes::{ask, emails},
     sending::{both, cancel, drafted, hand_in, queue, states},
+    settings::soon,
     *,
 };
 use crate::{
@@ -19,6 +20,7 @@ use crate::{
         wire::{unlimited, Hold},
         Patience, Relay as Outgoing, Turn, Unrecorded,
     },
+    tddb::{Owner, Queue},
     tls_io::TLS_WIRE_BYTES,
     tls_policy::tests::smart_host::{polite, Heard, SmartHost, Taken},
 };
@@ -753,6 +755,12 @@ fn a_smart_host_that_fails_is_left_alone_for_a_while() {
     std::thread::sleep(Duration::from_millis(4500));
     // A refused password waits for another configuration, not for time.
     drain(&relay, &mut Closed(Failure::Auth));
+    let queue = || {
+        let mut owner = Owner::open(site.service().store, soon()).unwrap();
+        let Queue { oldest_ms, held } = owner.queue().unwrap();
+        (oldest_ms.is_some_and(|age| age >= 4500), held)
+    };
+    assert_eq!(queue(), (true, 1));
     std::thread::sleep(Duration::from_secs(9));
     std::thread::scope(|scope| {
         let mut host = SmartHost::new(scope, &polite);
@@ -760,11 +768,13 @@ fn a_smart_host_that_fails_is_left_alone_for_a_while() {
         assert_eq!(host.taken(), []);
         select(&site);
         assert_eq!(relay.step(&mut host), Err(Error::Forbidden));
+        assert_eq!(queue(), (true, 0));
         let relay = process.relay(site.service());
         for id in &ids {
             until(&site, &relay, &mut host, id, |states| states == [4, 4]);
         }
         assert_eq!(host.taken().len(), 2);
+        assert_eq!(queue(), (false, 0));
     });
 }
 
@@ -875,31 +885,20 @@ fn a_smart_host_with_a_wrong_certificate_is_tried_again_when_something_waits() {
     let process = Process::new(1);
     let id = message(&site);
     let held = || {
-        let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
-        let route = [
-            Value::Bytes(ALICE.as_bytes()),
-            Value::Text("smarthost"),
-            Value::Bytes(&crate::tddb::service::DESTINATION),
-        ];
-        let state = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
-            let args = route.map(Arg::Value);
-            td_mta_schema::snapshot::singleton(db, "route_health_state", &args, |row| {
-                Ok(row.get(5) != Some(Value::Null))
-            })
-        });
-        state.unwrap().unwrap()
+        let mut owner = Owner::open(site.service().store, soon()).unwrap();
+        owner.queue().unwrap().held
     };
     let mut relay = process.relay(site.service());
     drain(&relay, &mut Closed(Failure::Tls));
-    assert_eq!((states(&site, &id), held()), (vec![3, 3], true));
+    assert_eq!((states(&site, &id), held()), (vec![3, 3], 1));
     std::thread::sleep(2 * FLOOR);
     std::thread::scope(|scope| {
         let mut host = SmartHost::new(scope, &polite);
         drain(&relay, &mut host);
-        assert_eq!((host.taken().len(), held()), (0, true));
+        assert_eq!((host.taken().len(), held()), (0, 1));
         relay.patience.probe = FLOOR;
         until(&site, &relay, &mut host, &id, |states| states == [4, 4]);
-        assert_eq!((host.taken().len(), held()), (1, false));
+        assert_eq!((host.taken().len(), held()), (1, 0));
     });
 }
 

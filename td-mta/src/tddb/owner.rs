@@ -94,7 +94,7 @@ pub struct Device {
 }
 
 pub struct Owner<'a> {
-    store: Store<'a>,
+    pub(super) store: Store<'a>,
     /// None after it was lost, until the next use.
     db: Option<Writer<'a, RoleSocket>>,
     entropy: SystemEntropy,
@@ -131,7 +131,7 @@ impl<'a> Owner<'a> {
         Ok(owner)
     }
 
-    fn db(&mut self) -> Result<&mut Writer<'a, RoleSocket>, Error> {
+    pub(super) fn db(&mut self) -> Result<&mut Writer<'a, RoleSocket>, Error> {
         if self.db.is_none() {
             let db = self
                 .store

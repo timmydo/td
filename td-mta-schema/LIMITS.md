@@ -281,6 +281,7 @@ short or partial.
 | `expired_leases` | 16 / 64 | the oldest 64 expired leases | 1 | a later call takes the rest | n/a | `lifecycle::expired_leases_are_the_oldest_64` (64) |
 | `expiry_candidates`, `expiry_candidates_tie` | 16 / 64 / 32 / 2 / 3 / 7 / 65 / 16,384; 16 / 64 / 32 / 16 / 2 / 3 / 7 / 65 / 16,384 | 64 submissions and one more, and the walk | 1 | the page ends | n/a | none |
 | `expiry_subset` | 16 / 16 / 1,025 | the walk over the account's final reservations, one a route, for the first of the submission's | 1 | the page ends | n/a | none |
+| `queue_oldest` | 16 / 10,001 | one row, and the walk over 10,000 queued submissions | 1 | the page is whole | n/a | none |
 | `cancel_recipients` | 16 / 16 / 1,001 | a submission's 1,000 recipients and one more | 1 | the page is whole | n/a | none |
 | `retention_candidates` | 16 / 16 / 129 / 65 / 101 | attempt scan, 64 candidates plus one and the source scan | 1 | resume partial pages by token, then use the extra row's completion time and id even if all 64 were deferred | n/a | `lifecycle::retention_candidates_are_postgres_s` (65) |
 | `submission_attempt_ids` | 16 / 16 / 65 | 64 attempts and a lookahead | 1 | the page ends; at 65 defer just this submission | replan after attempts_reclaim | `lifecycle::retention_passes_a_submission_with_excess_attempt_history` (65), including reclamation |
