@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
@@ -331,20 +331,23 @@ pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
 
 fn read_open(sh: &Shell, fd: u32, mut open: &File, into: &mut [u8]) -> std::io::Result<usize> {
     let who = sh.listening();
-    match terminal_job(sh, fd) {
-        Some(job) => job.read(who, open, into),
-        None => {
-            who.before_read(open.as_raw_fd())?;
-            open.read(into)
-        }
+    if let Some(job) = terminal_job(sh, fd, open.as_raw_fd()) {
+        let byte = job.read(who, open.as_raw_fd())?;
+        return Ok(into
+            .iter_mut()
+            .zip(byte)
+            .map(|(to, byte)| *to = byte)
+            .count());
     }
+    who.before_read(open.as_raw_fd())?;
+    open.read(into)
 }
 
-/// The job this shell is a part of, where `fd` is the terminal: the job has it in
-/// the prompt's place, so a thread of it that reads it has to have it back.
-fn terminal_job(sh: &Shell, fd: u32) -> Option<&'static crate::group::Group> {
+/// The job this shell is a part of, where `fd`, which is `raw`, is the terminal of
+/// the session: only the group in front can read that.
+fn terminal_job(sh: &Shell, fd: u32, raw: RawFd) -> Option<&'static crate::group::Group> {
     let member = sh.group.as_ref()?;
-    sh.fds.is_terminal(fd).then(|| member.group())
+    (sh.fds.is_terminal(fd) && crate::sys::controls(raw)).then(|| member.group())
 }
 
 /// Whether a read on `fd` would return without waiting, blocking up to
@@ -388,9 +391,8 @@ pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> 
         }
     };
     let who = sh.listening();
-    let loan = terminal_job(sh, fd).map(|job| job.borrow_terminal(who));
-    if matches!(loan, Some(Err(_))) {
-        return Ok(true);
+    if let Some(job) = terminal_job(sh, fd, raw) {
+        return Ok(job.readable(who, raw, timeout_ms));
     }
     who.readable_within(raw, timeout_ms)
 }

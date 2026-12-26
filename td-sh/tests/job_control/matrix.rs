@@ -1,0 +1,286 @@
+//! What a key or a signal does to a job, by who runs it, how it came to the
+//! front, what it and the prompt do with the signal, and what it is doing. The
+//! answers are in `matrix.txt`, whose head says how to read them.
+
+use super::{interactive, let_on, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, SUSPEND};
+use std::io::Write as _;
+use std::time::Duration;
+
+const TABLE: &str = include_str!("matrix.txt");
+
+/// Longer than any wait of the shell that only a clock ends.
+const QUIET: Duration = Duration::from_millis(120);
+
+type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
+
+struct Case<'a> {
+    who: &'a str,
+    front: &'a str,
+    prompt: &'a str,
+    job: &'a str,
+    doing: &'a str,
+    event: &'a str,
+}
+
+impl<'a> Case<'a> {
+    fn parse(words: &'a str) -> Option<Self> {
+        let mut words = words.split_whitespace();
+        Some(Self {
+            who: words.next()?,
+            front: words.next()?,
+            prompt: words.next()?,
+            job: words.next()?,
+            doing: words.next()?,
+            event: words.next()?,
+        })
+    }
+
+    /// `int0`, `intc` and `int-` are an ignore, a command and the default.
+    fn trap(word: &str) -> String {
+        for (last, action) in [('0', "''"), ('c', ":"), ('-', "-")] {
+            if let Some(signal) = word.strip_suffix(last) {
+                return format!("trap {action} {}; ", signal.to_uppercase());
+            }
+        }
+        String::new()
+    }
+
+    fn body(&self) -> Outcome<String> {
+        let act = match self.doing {
+            "reads" => "read x < /dev/tty; echo got=$x",
+            "waits" => "read x <&9; echo got=$x",
+            "runs" => "./child ran",
+            other => return Err(other.into()),
+        };
+        let trap = Self::trap(self.job);
+        Ok(format!("{trap}echo REA\"\"DY >&2; {act}; echo end=$?"))
+    }
+
+    fn line(&self) -> Outcome<String> {
+        let body = self.body()?;
+        let job = match self.who {
+            "program" => "./child body".to_owned(),
+            "subshell" => format!("( {body} )"),
+            "list" => format!("{{ {body}; }}"),
+            "first" => format!("{{ {body}; }} | cat"),
+            "last" => format!(": | {{ {body}; }}"),
+            "subst" => format!("echo \"$( {body} )\""),
+            other => return Err(other.into()),
+        };
+        Ok(match self.front {
+            "&fg" => format!("{job} & fg"),
+            "later" | "back" => format!("{job} &"),
+            _ => job,
+        })
+    }
+}
+
+/// A shell in the middle of a case, and what it has said, in the table's words.
+struct Run<'a> {
+    case: &'a Case<'a>,
+    shell: Fixture,
+    hold: std::path::PathBuf,
+    said: Vec<String>,
+    prompts: bool,
+}
+
+impl Run<'_> {
+    /// Wait until nothing more happens, take in what was shown, and answer
+    /// whether the shell prompts.
+    fn settle(&mut self) -> Outcome<bool> {
+        let mut shown = Vec::new();
+        loop {
+            self.shell.at_rest()?;
+            let more = self.shell.transcript.within(QUIET);
+            if more.is_empty() {
+                break;
+            }
+            shown.extend(more);
+        }
+        let last = |mark: &[u8]| shown.windows(mark.len()).rposition(|it| it == mark);
+        let (on, off) = (last(PASTE_MARKS_ON), last(PASTE_MARKS_OFF));
+        if on != off {
+            self.prompts = on > off;
+        }
+        let shown = String::from_utf8_lossy(&shown);
+        for word in shown.split(|it: char| it.is_whitespace() || it.is_control()) {
+            // The driver shows the key where the shell goes on.
+            let word = word.trim_start_matches("^C").trim_start_matches("^Z");
+            let known = ["got=", "end=", "rest=", "ran", "more", "?"];
+            let typed = word.contains(['\'', '$', ';', '"']) || word == "end=";
+            if known.iter().any(|it| word.starts_with(it)) && !typed {
+                self.said.push(word.to_owned());
+            }
+        }
+        if self.prompts && self.shell.front()? != self.shell.session.0.id().to_string() {
+            self.said.push("no-terminal".to_owned());
+        }
+        Ok(self.prompts)
+    }
+
+    /// Paste `lines`: what is typed is drawn again for each key.
+    fn paste(&mut self, lines: &str) -> Outcome<bool> {
+        let master = &mut self.shell.terminal.master();
+        write!(master, "\x1b[200~{lines}\n\x1b[201~")?;
+        self.settle()
+    }
+
+    /// Have the shell run `line` and prompt again.
+    fn prompt(&mut self, line: &str) -> Outcome<()> {
+        if self.paste(line)? {
+            Ok(())
+        } else {
+            Err(format!("`{line}` hangs after {:?}", self.said).into())
+        }
+    }
+
+    /// Let the job have what it waits for. It is to end now.
+    fn go_on(&mut self) -> Outcome<()> {
+        if self.case.doing == "reads" {
+            self.shell.say("typed")?;
+        } else {
+            let_on(&self.hold)?;
+        }
+        if self.settle()? {
+            Ok(())
+        } else {
+            Err(format!("hangs after {:?}", self.said).into())
+        }
+    }
+
+    /// The status, and whether the job is still there.
+    fn state(&mut self) -> Outcome<bool> {
+        self.prompt("echo \"?\"$?")?;
+        let listed = self.shell.directory.path().join("listed");
+        self.prompt("jobs > listed")?;
+        let listed = std::fs::read_to_string(listed)?;
+        for state in ["Stopped", "Running"] {
+            if listed.contains(state) {
+                self.said.push(state.to_owned());
+            }
+        }
+        Ok(listed.contains("Stopped"))
+    }
+
+    fn answer(mut self) -> Outcome<String> {
+        let Case {
+            front,
+            event,
+            doing,
+            ..
+        } = *self.case;
+        let trap = Case::trap(self.case.prompt);
+        self.prompt(&format!("exec 9<> hold; {trap}:"))?;
+        let mut line = self.case.line()?;
+        if matches!(front, "later" | "back") {
+            self.prompt(&line)?;
+            line = "fg".to_owned();
+        }
+        if front == "back" {
+            // One that reads the terminal has stopped by itself.
+            if doing != "reads" {
+                self.go_on()?;
+            }
+        } else {
+            // What follows it on the line, and in the paste.
+            if self.paste(&format!("{line}; echo re''st=$?\necho mo''re"))? {
+                return Err(format!("does not start: {:?}", self.said).into());
+            }
+            match event {
+                "^C" => self.shell.terminal.master().write_all(INTERRUPT)?,
+                "^Z-fg" | "^Z-bg" => self.shell.terminal.master().write_all(SUSPEND)?,
+                "TERM" | "KILL" => {
+                    let group = self.shell.leader()?;
+                    let sent = std::process::Command::new("/bin/sh")
+                        .args(["-c", &format!("kill -{event} -{group}")])
+                        .status()?;
+                    if !sent.success() {
+                        return Err("kill".into());
+                    }
+                }
+                _ => {}
+            }
+            if event == "end" {
+                self.go_on()?;
+            } else if !self.settle()? {
+                self.said.push("on".to_owned());
+                self.go_on()?;
+            }
+        }
+        for resume in [if event == "^Z-bg" { "bg" } else { "fg" }, "fg"] {
+            if !self.state()? {
+                break;
+            }
+            self.said.push(format!("/{resume}"));
+            let prompts = self.paste(&format!("{resume}; echo re''st=$?"))?;
+            if !prompts || resume == "bg" && doing != "reads" {
+                self.go_on()?;
+            }
+        }
+        self.settle()?;
+        let left = self.shell.others()?;
+        if !left.is_empty() {
+            self.said.push(format!("left={left}"));
+        }
+        Ok(self.said.join(" "))
+    }
+}
+
+/// The words of a line, and the answer it expects.
+fn lines() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TABLE
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(" = "))
+        .map(|(case, answer)| {
+            let answer = answer.split_once(" ! ").map_or(answer, |it| it.0);
+            (case.trim(), answer.trim())
+        })
+}
+
+fn answer(words: &str) -> Outcome<String> {
+    let case = Case::parse(words).ok_or("six words name a case")?;
+    let shell = interactive(":")?;
+    std::fs::write(shell.directory.path().join("ran"), "read x <&9; echo ran\n")?;
+    std::fs::write(shell.directory.path().join("body"), case.body()?)?;
+    let run = Run {
+        case: &case,
+        hold: shell.fifo("hold")?,
+        shell,
+        said: Vec::new(),
+        prompts: true,
+    };
+    run.answer()
+}
+
+#[test]
+fn a_key_does_to_each_job_what_the_table_says() {
+    let next = std::sync::Mutex::new(lines());
+    let wrong = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..12 {
+            scope.spawn(|| loop {
+                let line = next.lock().ok().and_then(|mut lines| lines.next());
+                let Some((case, expected)) = line else {
+                    return;
+                };
+                let answer = std::panic::catch_unwind(|| answer(case).map_err(|e| e.to_string()));
+                let answer = match answer {
+                    Ok(Ok(answer)) => answer,
+                    Ok(Err(e)) => e,
+                    Err(_) => "panicked".to_owned(),
+                };
+                if let (true, Ok(mut wrong)) = (answer != expected, wrong.lock()) {
+                    wrong.push(format!("{case}\n  is   {answer}\n  not  {expected}"));
+                }
+            });
+        }
+    });
+    let wrong = wrong.into_inner().unwrap_or_default();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

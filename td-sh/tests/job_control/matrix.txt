@@ -1,0 +1,339 @@
+# What a job does at a key or a signal. Each line is a case and its answer:
+#
+#   who front prompt job doing event = answer
+#
+# who     what is typed, whose BODY sets the job's trap, says READY, does what
+#         it is doing and ends with `echo end=$?`:
+#           program   ./child FILE, a script of BODY
+#           subshell  ( BODY )
+#           list      { BODY; }
+#           first     { BODY; } | cat
+#           last      : | { BODY; }
+#           subst     echo "$( BODY )"
+# front   how it comes to the front: `here` as it is, `&fg` as `… & fg`, `later`
+#         as `… &` and a line with `fg`; `back` is `… &` left in the background
+# prompt  the trap of the prompt, and
+# job     that of the job: none, or a signal with 0 for '', c for a command and
+#         - for the default
+# doing   `reads` a line of the terminal, `waits` in a read of a fifo, or `runs`
+#         a program that does
+# event   Ctrl-C, Ctrl-Z and then `fg` or `bg`, a signal to its group, or the end
+#
+# The job is pasted as `JOB; echo rest=$?` and a line `echo more`. The answer has
+# in order what is shown: got= what it read, `ran` by its program, its end=, the
+# rest= of its line, `more`, and ?STATUS at the next prompt. `on` says that the
+# event neither ended nor stopped the job, which then gets what it waits for.
+# Stopped and Running are what `jobs` says, /fg and /bg what is done about it,
+# `no-terminal` a prompt whose group is not in front, and left= the states of
+# processes that are still there at the end.
+#
+# The answers are those of bash 5.2. Where td-sh means to differ, its own comes
+# first, then a word and what bash says:
+#
+#   paste   a key that ends or stops a job drops the rest of the line and of the
+#           paste, which were written to follow it; bash runs both after Ctrl-Z,
+#           and the paste after Ctrl-C
+#   trap    the command of a trap for a signal is not run, and the signal does
+#           what it would without one
+#   shared  a `$( )` is no process of its own, and where it ignores Ctrl-C the
+#           line it is part of does not get one
+#   whole   a job is one: a stage's or a `$( )`'s trap speaks for all of it
+
+program here none none reads KILL = rest=137 more ?0
+program here none none reads TERM = rest=143 more ?0
+program here none none reads ^C = ?130 ! paste: more ?0
+program here none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+program here none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+program here none none reads end = got=typed end=0 rest=0 more ?0
+program here int- int- reads ^C = ?130 ! paste: more ?0
+program here int- int0 reads ^C = on got=typed end=0 rest=0 more ?0
+program here int- none reads ^C = ?130 ! paste: more ?0
+program here int0 int- reads ^C = on got=typed end=0 rest=0 more ?0
+program here int0 int0 reads ^C = on got=typed end=0 rest=0 more ?0
+program here int0 none reads ^C = on got=typed end=0 rest=0 more ?0
+program here intc none reads ^C = ?130 ! trap: rest=130 more ?0
+program here none int- reads ^C = ?130 ! paste: more ?0
+program here none int0 reads ^C = on got=typed end=0 rest=0 more ?0
+program here none term0 waits TERM = on got=on end=0 rest=0 more ?0
+program here none tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+program here none tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+program here term- none waits TERM = rest=143 more ?0
+program here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+program here term0 term- waits TERM = on got=on end=0 rest=0 more ?0
+program here tstp- none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+program here tstp- tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+program here tstp- tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+program here tstp0 none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+program here tstp0 tstp- reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+program here tstp0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+program here tstpc none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+
+program &fg none none reads KILL = rest=137 more ?0
+program &fg none none reads TERM = rest=143 more ?0
+program &fg none none reads ^C = ?130 ! paste: more ?0
+program &fg none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+program &fg none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+program &fg none none reads end = got=typed end=0 rest=0 more ?0
+
+program back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+program back none none waits end = got=on end=0 ?0
+
+subshell here none none reads KILL = rest=137 more ?0
+subshell here none none reads TERM = rest=143 more ?0
+subshell here none none reads ^C = ?130 ! paste: more ?0
+subshell here none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+subshell here none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell here none none reads end = got=typed end=0 rest=0 more ?0
+subshell here none none runs KILL = rest=137 more ?0
+subshell here none none runs TERM = rest=143 more ?0
+subshell here none none runs ^C = ?130 ! paste: more ?0
+subshell here none none runs ^Z-bg = ?148 Stopped /bg rest=0 ran end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ran end=0 ?0
+subshell here none none runs ^Z-fg = ?148 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg ran end=0 rest=0 ?0
+subshell here none none runs end = ran end=0 rest=0 more ?0
+subshell here none none waits KILL = rest=137 more ?0
+subshell here none none waits TERM = rest=143 more ?0
+subshell here none none waits ^C = ?130 ! paste: more ?0
+subshell here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+subshell here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here none none waits end = got=on end=0 rest=0 more ?0
+subshell here int- int- reads ^C = ?130 ! paste: more ?0
+subshell here int- int- waits ^C = ?130 ! paste: more ?0
+subshell here int- int0 reads ^C = on got=typed end=0 rest=0 more ?0
+subshell here int- int0 waits ^C = on got=on end=0 rest=0 more ?0
+subshell here int- none reads ^C = ?130 ! paste: more ?0
+subshell here int- none waits ^C = ?130 ! paste: more ?0
+subshell here int0 int- reads ^C = rest=130 more ?0
+subshell here int0 int- waits ^C = rest=130 more ?0
+subshell here int0 int0 reads ^C = on got=typed end=0 rest=0 more ?0
+subshell here int0 int0 waits ^C = on got=on end=0 rest=0 more ?0
+subshell here int0 none reads ^C = on got=typed end=0 rest=0 more ?0
+subshell here int0 none waits ^C = on got=on end=0 rest=0 more ?0
+subshell here intc none reads ^C = ?130 ! trap: rest=130 more ?0
+subshell here intc none waits ^C = ?130 ! trap: rest=130 more ?0
+subshell here none int- reads ^C = ?130 ! paste: more ?0
+subshell here none int- waits ^C = ?130 ! paste: more ?0
+subshell here none int0 reads ^C = on got=typed end=0 rest=0 more ?0
+subshell here none int0 waits ^C = on got=on end=0 rest=0 more ?0
+subshell here none term0 waits TERM = on got=on end=0 rest=0 more ?0
+subshell here none tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell here none tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here none tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell here none tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+subshell here term- none waits TERM = rest=143 more ?0
+subshell here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+subshell here term0 term- waits TERM = rest=143 more ?0
+subshell here tstp- none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell here tstp- none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here tstp- tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell here tstp- tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here tstp- tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell here tstp- tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+subshell here tstp0 none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
+subshell here tstp0 tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell here tstp0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here tstp0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell here tstp0 tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+subshell here tstpc none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell here tstpc none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+
+subshell &fg none none reads KILL = rest=137 more ?0
+subshell &fg none none reads TERM = rest=143 more ?0
+subshell &fg none none reads ^C = ?130 ! paste: more ?0
+subshell &fg none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+subshell &fg none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell &fg none none reads end = got=typed end=0 rest=0 more ?0
+subshell &fg int- int- reads ^C = ?130 ! paste: more ?0
+subshell &fg int- int0 reads ^C = on got=typed end=0 rest=0 more ?0
+subshell &fg int- none reads ^C = ?130 ! paste: more ?0
+subshell &fg int0 int- reads ^C = rest=130 more ?0
+subshell &fg int0 int0 reads ^C = on got=typed end=0 rest=0 more ?0
+subshell &fg int0 none reads ^C = on got=typed end=0 rest=0 more ?0
+subshell &fg intc none reads ^C = ?130 ! trap: rest=130 more ?0
+subshell &fg none int- reads ^C = ?130 ! paste: more ?0
+subshell &fg none int0 reads ^C = on got=typed end=0 rest=0 more ?0
+subshell &fg none tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell &fg none tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell &fg tstp- none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell &fg tstp- tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell &fg tstp- tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell &fg tstp0 none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell &fg tstp0 tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell &fg tstp0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell &fg tstpc none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+
+subshell later none none reads KILL = rest=137 more ?0
+subshell later none none reads TERM = rest=143 more ?0
+subshell later none none reads ^C = ?130 ! paste: more ?0
+subshell later none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+subshell later none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell later none none reads end = got=typed end=0 rest=0 more ?0
+
+subshell back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subshell back none none waits end = got=on end=0 ?0
+
+list here none none reads ^C = ?130 ! paste: more ?0
+list here none none reads ^Z-bg = on got=typed end=0 rest=0 more ?0
+list here none none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here none none reads end = got=typed end=0 rest=0 more ?0
+list here none none runs ^C = ?130 ! paste: more ?0
+list here none none runs ^Z-bg = ran ?148 Stopped /bg ran rest=0 ran ?0 ran ! paste: ran end=148 rest=0 more ?0 Stopped /bg ran rest=0 ran ?0 ran
+list here none none runs ^Z-fg = ran ?148 Stopped /fg ran ran rest=0 ?0 ! paste: ran end=148 rest=0 more ?0 Stopped /fg ran ran rest=0 ?0
+list here none none runs end = ran end=0 rest=0 more ?0
+list here none none waits ^C = ?130 ! paste: more ?0
+list here none none waits ^Z-bg = on got=on end=0 rest=0 more ?0
+list here none none waits ^Z-fg = on got=on end=0 rest=0 more ?0
+list here none none waits end = got=on end=0 rest=0 more ?0
+list here int- int- reads ^C = ?130 ! paste: more ?0
+list here int- int0 reads ^C = on got=typed end=0 rest=0 more ?0
+list here int- none reads ^C = ?130 ! paste: more ?0
+list here int0 int- reads ^C = ?130 ! paste: more ?0
+list here int0 int0 reads ^C = on got=typed end=0 rest=0 more ?0
+list here int0 none reads ^C = on got=typed end=0 rest=0 more ?0
+list here intc none reads ^C = ?130 ! trap: on got=typed end=0 rest=0 more ?0
+list here none int- reads ^C = ?130 ! paste: more ?0
+list here none int0 reads ^C = on got=typed end=0 rest=0 more ?0
+list here none tstp- reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here none tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here tstp- none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here tstp- tstp- reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here tstp- tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here tstp0 none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here tstp0 tstp- reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here tstp0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+list here tstpc none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+
+list &fg none none reads KILL = rest=137 more ?0
+list &fg none none reads TERM = rest=143 more ?0
+list &fg none none reads ^C = ?130 ! paste: more ?0
+list &fg none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+list &fg none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+list &fg none none reads end = got=typed end=0 rest=0 more ?0
+list &fg tstp- none runs ^Z-fg = ?148 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg ran end=0 rest=0 ?0
+
+list back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+list back none none waits end = got=on end=0 ?0
+
+first here none none reads KILL = rest=137 more ?0
+first here none none reads TERM = rest=143 more ?0
+first here none none reads ^C = ?130 ! paste: more ?0
+first here none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+first here none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first here none none reads end = got=typed end=0 rest=0 more ?0
+first here int- int- reads ^C = ?130 ! paste: more ?0
+first here int- int0 reads ^C = on ?130 ! paste: on rest=130 more ?0
+first here int- none reads ^C = ?130 ! paste: more ?0
+first here int0 int- reads ^C = rest=0 more ?0
+first here int0 int0 reads ^C = on got=typed end=0 rest=0 more ?0
+first here int0 none reads ^C = on got=typed end=0 rest=0 more ?0
+first here intc none reads ^C = ?130 ! trap: rest=130 more ?0
+first here none int- reads ^C = ?130 ! paste: more ?0
+first here none int0 reads ^C = on ?130 ! paste: on rest=130 more ?0
+first here none term0 waits TERM = on rest=143 more ?0
+first here none tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first here none tstp0 reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! whole: on rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first here term- none waits TERM = rest=143 more ?0
+first here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+first here term0 term- waits TERM = rest=143 more ?0 ! whole: rest=0 more ?0
+first here tstp- none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first here tstp- tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first here tstp- tstp0 reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! whole: on rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first here tstp0 none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+first here tstp0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+first here tstpc none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+
+first &fg none none reads KILL = rest=137 more ?0
+first &fg none none reads TERM = rest=143 more ?0
+first &fg none none reads ^C = ?130 ! paste: more ?0
+first &fg none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+first &fg none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first &fg none none reads end = got=typed end=0 rest=0 more ?0
+
+first back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+first back none none waits end = got=on end=0 ?0
+
+last here none none reads KILL = rest=137 more ?0
+last here none none reads TERM = rest=143 more ?0
+last here none none reads ^C = ?130 ! paste: more ?0
+last here none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=128 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+last here none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last here none none reads end = got=typed end=0 rest=0 more ?0
+last here none none runs KILL = rest=137 more ?0
+last here none none runs TERM = rest=143 more ?0
+last here none none runs ^C = ?130 ! paste: more ?0
+last here none none runs ^Z-bg = ?148 Stopped /bg rest=0 ran end=0 ?0 ! paste: rest=128 more ?0 Stopped /bg rest=0 ran end=0 ?0
+last here none none runs ^Z-fg = ?148 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg ran end=0 rest=0 ?0
+last here none none runs end = ran end=0 rest=0 more ?0
+last here none none waits KILL = rest=137 more ?0
+last here none none waits TERM = rest=143 more ?0
+last here none none waits ^C = ?130 ! paste: more ?0
+last here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=128 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+last here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last here none none waits end = got=on end=0 rest=0 more ?0
+last here int- int- reads ^C = ?130 ! paste: more ?0
+last here int- int0 reads ^C = on got=typed end=0 rest=0 more ?0
+last here int- none reads ^C = ?130 ! paste: more ?0
+last here int0 int- reads ^C = rest=130 more ?0
+last here int0 int0 reads ^C = on got=typed end=0 rest=0 more ?0
+last here int0 none reads ^C = on got=typed end=0 rest=0 more ?0
+last here intc none reads ^C = ?130 ! trap: rest=130 more ?0
+last here none int- reads ^C = ?130 ! paste: more ?0
+last here none int0 reads ^C = on got=typed end=0 rest=0 more ?0
+last here none term0 waits TERM = on got=on end=0 rest=0 more ?0
+last here none tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last here none tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+last here term- none waits TERM = rest=143 more ?0
+last here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+last here term0 term- waits TERM = rest=143 more ?0
+last here tstp- none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last here tstp- tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last here tstp- tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+last here tstp0 none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+last here tstp0 tstp- reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last here tstp0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+last here tstpc none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last here tstp- none runs ^Z-fg = ?148 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg ran end=0 rest=0 ?0
+
+last &fg none none reads KILL = rest=137 more ?0
+last &fg none none reads TERM = rest=143 more ?0
+last &fg none none reads ^C = ?130 ! paste: more ?0
+last &fg none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=128 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+last &fg none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last &fg none none reads end = got=typed end=0 rest=0 more ?0
+
+last back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+last back none none waits end = got=on end=0 ?0
+
+subst here none none reads ^C = ?130 ! paste: more ?0
+subst here none none reads ^Z-bg = on got=typed end=0 rest=0 more ?0
+subst here none none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here none none reads end = got=typed end=0 rest=0 more ?0
+subst here int- int- reads ^C = ?130 ! paste: more ?0
+subst here int- int0 reads ^C = on got=typed end=0 rest=0 more ?0 ! shared: on more ?0
+subst here int- none reads ^C = ?130 ! paste: more ?0
+subst here int0 int- reads ^C = rest=0 more ?0
+subst here int0 int0 reads ^C = on got=typed end=0 rest=0 more ?0
+subst here int0 none reads ^C = on got=typed end=0 rest=0 more ?0
+subst here intc none reads ^C = ?130 ! trap: rest=0 more ?0
+subst here none int- reads ^C = ?130 ! paste: more ?0
+subst here none int0 reads ^C = on got=typed end=0 rest=0 more ?0 ! shared: on more ?0
+subst here none tstp- reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here none tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstp- none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstp- tstp- reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstp- tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstp0 none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstp0 tstp- reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstp0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstpc none reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subst here tstp- none runs ^Z-fg = on ran end=0 rest=0 more ?0
+
+subst &fg none none reads KILL = rest=137 more ?0
+subst &fg none none reads TERM = rest=143 more ?0
+subst &fg none none reads ^C = ?130 ! paste: rest=130 more ?0
+subst &fg none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+subst &fg none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subst &fg none none reads end = got=typed end=0 rest=0 more ?0
+
+subst back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+subst back none none waits end = got=on end=0 ?0

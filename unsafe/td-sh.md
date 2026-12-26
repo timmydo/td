@@ -26,8 +26,8 @@ For a foreground external command, an interactive shell that owns stdin's
 terminal (`TIOCGPGRP`, 0x540f, returns its PID) and retains child exit
 statuses starts a fresh group with `CommandExt::process_group(0)`.
 `TIOCSPGRP` (0x5410) on fd 0 hands the terminal to that child or back to
-the shell. Around this ioctl only, `rt_sigprocmask` blocks SIGTTOU (22)
-on the caller and restores the prior eight-byte mask. The exact-child
+the shell. Around this ioctl `rt_sigprocmask` blocks SIGTTOU (22) on the
+caller and restores the prior eight-byte mask. The exact-child
 `wait4` can request stops (WUNTRACED, 2), stops and resumptions
 (WUNTRACED | WCONTINUED, 10) or poll background changes
 (WUNTRACED | WNOHANG | WCONTINUED, 11). A stopped child stays waitable.
@@ -41,14 +41,20 @@ A prompt's pipeline, subshell or other asynchronous list runs on interpreter
 threads, and has no one process that lives as long as it does. The shell
 starts itself through `/proc/self/exe` with `td-sh-holder` as argv[0] to
 lead the group (`td-sh/src/group.rs`). It inherits a pipe on stdin, a pipe
-on stdout and no environment, reads no other input and runs nothing. It
-records SIGINT and SIGTSTP with the handler below, ignores the signals
-meant for the job's programs, writes one byte for each event, answers a byte
-on stdin after the events before it, and ends at end of file. The job's
-programs join the group with `CommandExt::process_group`. A program that
-joined after a Ctrl-Z was typed is sent the SIGTSTP it missed. The
-terminal goes to the holder's group, and back to the shell's while a thread
-of the job reads it. Where no holder can be started, and in every script,
+on stdout and no environment, and runs nothing. It records SIGINT and
+SIGTSTP with the handler below, ignores the signals meant for the job's
+programs, writes one byte for each event, answers a byte on stdin after the
+events before it, and ends at end of file. One such byte asks it to read one
+from `/dev/tty`, which it opens itself, non-blocking: a thread of the job
+that reads the terminal has it do so, as only the group in front may. It
+ignores SIGTTIN, so the kernel refuses that read once the prompt is in front
+again. Four others have it ignore SIGTERM or SIGHUP, or take the default
+back, as a `trap` of the job's own shell says. `TIOCGPGRP` answers on the
+session's own terminal alone, which tells it from any other that the thread
+may read. The job's programs join the group with
+`CommandExt::process_group`. A program that joined after a Ctrl-Z was typed
+is sent the SIGTSTP it missed. The terminal goes to the holder's group until
+the job stops or ends. Where no holder can be started, and in every script,
 these lists share the shell's group.
 
 An interactive shell that owns its terminal ignores SIGTSTP and SIGTTOU:
@@ -319,7 +325,7 @@ are as written and no other function is `extern "C"`, the whole `asm!`
 block including which register each argument lands in and that
 `options(nomem)` stays absent, that the crate names the unsafe lint only
 at the root denial, three scoped allows and the forbids in the shared
-allocation and hash map modules, that six named modules are the
+allocation and hash map modules, that seven named modules are the
 wrappers' only callers, that no module aliases OR IMPORTS OUT OF the
 syscall module, that `syscall4` has exactly the admitted call sites and
 that each passes the NAMED number rather than a bare literal (the number
@@ -526,8 +532,8 @@ out-of-bounds kernel write from code the compiler reads as
 a length alone is only half the bound — the kernel writes `nfds` structs
 whatever the buffer is, so a bare `2` at the call site reaches past an
 eight-byte one exactly as a short buffer would. And the EVENT is pinned:
-`POLLIN` and `POLLOUT` by value and named twice each and no more, once
-in the one wrapper that asks for it, the three output-only bits by value
+`POLLIN` and `POLLOUT` by value and named in the wrappers that ask for
+them and no more, `POLLIN` in two and `POLLOUT` in one, the three output-only bits by value
 beside them, and `POLLPRI` absent — each of those over the SHIPPED half
 of `sys.rs`, since the crate's own tests name what they assert about, as
 the `ioctl` roster's scan does.

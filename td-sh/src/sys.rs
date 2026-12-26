@@ -3,15 +3,16 @@
 //! The crate denies unsafe code except for the syscall instruction and
 //! adoption of inherited and freshly created descriptors (UNSAFE.md, td-sh).
 //!
-//! Twelve syscalls are reached from six modules:
+//! Twelve syscalls are reached from seven modules:
 //! `builtin.rs`, for `ulimit` queries and the `umask` and `trap` builtins; `process.rs`, for the
 //! guards that hand a subshell back the process state a real fork would have
 //! kept for it, for the one that stops the shell listening to the terminal
 //! while a foreground child runs, AND for the descriptor question `read -t`
 //! asks; `term.rs`, for terminal mode and size; and `fd_exec.rs`, for
 //! transferring explicit numbered descriptors to an external command;
-//! `limits.rs`, for changes to the sole interpreter’s resource limits; and
-//! `interrupt.rs`, for the interrupt count and the waits that watch it.
+//! `limits.rs`, for changes to the sole interpreter’s resource limits;
+//! `interrupt.rs`, for the interrupt count and the waits that watch it; and
+//! `group.rs`, for the process that leads a job's group and the terminal it gets.
 //! None is reachable through safe `std`, which exposes no umask API, no
 //! signal-disposition API, no terminal-mode API and no readiness API at all —
 //! `IsTerminal` answers whether a descriptor is a terminal, never how wide, in
@@ -30,8 +31,8 @@
 //! `trap '' SIG` needs, which POSIX defines as a real kernel disposition rather
 //! than shell bookkeeping: an ignore survives `execve`, so it is the half of
 //! `trap` that has to reach the CHILDREN a shell starts. The third is `record`,
-//! which adds one to a counter for SIGINT and does nothing for any other
-//! signal: an interactive shell has it for SIGINT and SIGQUIT, so that neither
+//! which adds one to a counter for SIGINT, to another for SIGTSTP, and does
+//! nothing for any other signal: an interactive shell has it for SIGINT and SIGQUIT, so that neither
 //! ends the session (`interrupt.rs`). It returns through `restore`, the two
 //! instructions x86-64 asks a program to supply for that. `execve` puts it back
 //! to the default, so no child ever holds it. The action of `trap 'action' SIG`
@@ -549,15 +550,25 @@ fn ioctl(fd: RawFd, request: usize, arg: usize) -> Result<(), String> {
 
 /// The interactive shell's physical stdin remains open across virtual redirections.
 pub(super) fn owns_terminal() -> bool {
-    let mut group = 0i32;
-    ioctl(0, TIOCGPGRP, (&mut group as *mut i32) as usize).is_ok()
-        && u32::try_from(group) == Ok(std::process::id())
+    group_in_front(0).is_some_and(|group| u32::try_from(group) == Ok(std::process::id()))
         // The child must remain waitable until we collect it. An inherited
         // SIGCHLD ignore or SA_NOCLDWAIT would let its PID be recycled.
         && query(17).is_ok_and(|action| {
             let [_, flags, ..] = action;
             decode(&action) == Some(Disposition::Default) && flags & 2 == 0
         })
+}
+
+/// Whether `fd` is the terminal of this process's session.
+pub(super) fn controls(fd: RawFd) -> bool {
+    group_in_front(fd).is_some()
+}
+
+fn group_in_front(fd: RawFd) -> Option<i32> {
+    let mut group = 0i32;
+    ioctl(fd, TIOCGPGRP, (&mut group as *mut i32) as usize)
+        .is_ok()
+        .then_some(group)
 }
 
 /// The signals `block` and `restore_mask` move, bit 0 being signal 1.

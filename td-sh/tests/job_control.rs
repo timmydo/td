@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use td_pty as pty;
 
 /// Ctrl-Z, the line discipline's default VSUSP character.
+#[path = "job_control/matrix.rs"]
+mod matrix;
+
 const SUSPEND: &[u8] = &[0x1a];
 /// Ctrl-C, its default VINTR character.
 const INTERRUPT: &[u8] = &[0x03];
@@ -32,6 +35,19 @@ struct Transcript {
 impl Transcript {
     fn until(&mut self, marker: &[u8]) {
         self.through(marker);
+    }
+
+    /// What has been shown, waiting for some for up to `quiet`.
+    fn within(&mut self, quiet: Duration) -> Vec<u8> {
+        let mut shown = std::mem::take(&mut self.pending);
+        while let Ok(pty::Output::Bytes(bytes)) = self.output.recv_timeout(if shown.is_empty() {
+            quiet
+        } else {
+            Duration::ZERO
+        }) {
+            shown.extend(bytes);
+        }
+        shown
     }
 
     /// The output up to and including `marker`.
@@ -664,7 +680,7 @@ impl Fixture {
                     // After the name: the state, the parent, the group, the session.
                     let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
                     let state = fields.next();
-                    if fields.nth(2) == Some(&session) && !matches!(state, Some("S" | "T")) {
+                    if fields.nth(2) == Some(&session) && !matches!(state, Some("S" | "T" | "Z")) {
                         quiet = 0;
                     }
                 }
@@ -1668,17 +1684,53 @@ impl Fixture {
         let shell = self.session.0.id().to_string();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let stat = std::fs::read_to_string(format!("/proc/{shell}/stat"))?;
-            // After the name: the state, the parent, the group, the session, the
-            // terminal and its foreground group.
-            let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
-            let front = fields.nth(5).ok_or("no group")?;
+            let front = self.front()?;
             if front != shell {
-                return Ok(front.to_owned());
+                return Ok(front);
             }
             assert!(Instant::now() < deadline, "no job in front");
             std::thread::yield_now();
         }
+    }
+
+    /// The group that has the terminal.
+    fn front(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.session.0.id()))?;
+        // After the name: the state, the parent, the group, the session, the
+        // terminal and its foreground group.
+        let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
+        Ok(fields.nth(5).ok_or("no group")?.to_owned())
+    }
+
+    /// The processes of the session but the shell: each one's PID, state and
+    /// group.
+    fn session(&self) -> std::io::Result<Vec<(String, String, String)>> {
+        let shell = self.session.0.id().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = entry?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            let fields = stat.rsplit(") ").next().unwrap_or_default();
+            let mut fields = fields.split(' ').map(str::to_owned);
+            let (state, group) = (fields.next(), fields.nth(1));
+            let pid = entry.file_name().to_string_lossy().into_owned();
+            if fields.next().as_ref() == Some(&shell) && pid != shell {
+                found.push((pid, state.unwrap_or_default(), group.unwrap_or_default()));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The group of the one job there is.
+    fn leader(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let shell = self.session.0.id().to_string();
+        let mut groups = self.session()?.into_iter().map(|it| it.2);
+        Ok(groups.find(|group| *group != shell).ok_or("no job")?)
+    }
+
+    /// The states of the processes that the shell's jobs left.
+    fn others(&self) -> std::io::Result<String> {
+        Ok(self.session()?.into_iter().map(|it| it.1).collect())
     }
 }
 
@@ -1714,6 +1766,79 @@ fn kill_knows_its_signal_beside_any_operand() -> Result<(), Box<dyn std::error::
     while shown.matches("Terminated").count() < 2 {
         assert!(Instant::now() < deadline, "{shown:?}");
         shown.push_str(shell.shown(":")?.trim_start());
+    }
+    Ok(())
+}
+
+/// A shell that was started ignoring SIGINT goes on ignoring it once a job of
+/// its own has had the terminal.
+#[test]
+fn an_inherited_ignore_outlasts_a_job() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive("trap '' INT")?;
+    let ask = "./child -c 'while read l; do case $l in SigIgn*) echo $l;; esac; done < /proc/$PPID/status'";
+    let mask = |shown: &str| {
+        let at = shown.rfind("SigIgn:").map(|at| shown.split_at(at).1);
+        let word = at.and_then(|it| it.split_whitespace().nth(1));
+        word.and_then(|it| u64::from_str_radix(it, 16).ok())
+    };
+    let before = mask(&shell.shown(ask)?).ok_or("no mask")?;
+    assert_ne!(before & 2, 0);
+    for typed in [":", "trap '' INT"] {
+        shell.shown(typed)?;
+        shell.say("( trap - INT; echo REA''DY; read x; echo go''t=$x )")?;
+        shell.transcript.until(b"READY\r\n");
+        shell.at_rest()?;
+        let status = format!("/proc/{}/status", shell.session.0.id());
+        let now = mask(&std::fs::read_to_string(status)?).ok_or("no mask")?;
+        assert_eq!(now & 2, 2, "{typed}");
+        shell.say("typed")?;
+        shell.transcript.until(b"got=typed\r\n");
+        shell.prompt();
+    }
+    Ok(())
+}
+
+/// Two parts of a job read the terminal, a program and the shell's own, and
+/// neither stops the job.
+#[test]
+fn two_readers_of_a_job_share_the_terminal() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    let program = "./child -c 'read x < hold; read a < /dev/tty; echo go\"\"t >&2'";
+    shell.say(&format!("{program} | {{ read b < /dev/tty; echo go''t; }}"))?;
+    shell.at_rest()?;
+    // The program reaches for the terminal while the stage reads it.
+    let_on(&hold)?;
+    shell.at_rest()?;
+    for line in ["one", "two"] {
+        shell.say(line)?;
+        shell.transcript.until(b"got\r\n");
+    }
+    let shown = shell.prompt();
+    assert!(!shown.contains("Stopped"), "{shown:?}");
+    assert!(shell.shown("echo status=$?")?.contains("status=0\r\n"));
+    Ok(())
+}
+
+/// What shares the group of a prompt goes on ignoring Ctrl-Z after `trap -`. The
+/// prompt is a job itself: in the group of a session's leader the kernel stops
+/// nothing.
+#[test]
+fn a_reset_trap_stops_nothing_of_the_prompts_own() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("./child")?;
+    for typed in ["trap - TSTP", "trap '' TSTP; trap - TSTP"] {
+        shell.shown(typed)?;
+        shell.say("echo \"$(./child -c 'echo REA\"\"DY >&2; read x < hold; echo go\"\"t')\"")?;
+        shell.transcript.until(b"READY\r\n");
+        shell.at_rest()?;
+        shell.terminal.master().write_all(SUSPEND)?;
+        shell.at_rest()?;
+        assert!(!shell.others()?.contains('T'), "{typed}");
+        let_on(&hold)?;
+        shell.transcript.until(b"got\r\n");
+        shell.prompt();
     }
     Ok(())
 }

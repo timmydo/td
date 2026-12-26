@@ -1943,8 +1943,12 @@ fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -
     // which is already the case: a pipeline is not covered by the interrupt guard
     // either, for the same reason.
     if sh.concurrent {
+        if let Some(member) = &mut sh.group {
+            member.ignore(signo, want == crate::sys::Disposition::Ignore);
+        }
         return true;
     }
+    let ignored = want == crate::sys::Disposition::Ignore;
     let want = match want {
         crate::sys::Disposition::Default if sh.ignores_stops && STOPS.contains(&signo) => {
             crate::sys::Disposition::Ignore
@@ -1961,9 +1965,11 @@ fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -
     };
     // What the PROCESS now holds, which a spawn inside a pipeline needs and the
     // trap table cannot tell it: a stage that clears this leaves the record
-    // standing, because clearing it in a stage does not reach the kernel.
+    // standing, because clearing it in a stage does not reach the kernel. A stop
+    // that only `ignore_stops` ignores is no trap: a command that shares the
+    // shell's group goes on ignoring it, or it would stop and the shell not.
     sh.sig_installed.retain(|s| *s != signo);
-    if want == crate::sys::Disposition::Ignore {
+    if ignored {
         sh.sig_installed.push(signo);
     }
     // Only a CLONE has anything to undo, and only its first change to a signal

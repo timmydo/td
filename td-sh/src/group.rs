@@ -11,9 +11,9 @@
 //!   each, since the shell's own group no longer gets them.
 //! - A job is STOPPED once every program of it is, or on Ctrl-Z where none is
 //!   running. Its threads wait at their next command until it goes on.
-//! - A thread that reads the terminal itself (`read`) borrows it for the shell's
-//!   group while the job has it, and stops the job where it does not. Ctrl-C
-//!   then reaches the shell, which passes it on, and Ctrl-Z does nothing.
+//! - A thread that reads the terminal itself (`read`) has the holder read it, a
+//!   byte at a time, as the terminal serves the group in front alone. Where that
+//!   is not the job's, the job stops, as a program that reads would.
 //!
 //! What the holder reports takes a moment to arrive, so a thread asks it to answer
 //! once a program has joined the group and again once it has ended: every key that
@@ -21,7 +21,9 @@
 //! for one that nobody has answered.
 //!
 //! The holder ends with the pipe on its stdin, so it cannot outlive the shell. A
-//! signal that ends it was sent to the group, and ends the job.
+//! signal that ends it was sent to the group, and ends the job. TERM and HUP it
+//! ignores as the prompt does, until a `trap` of the job's own shell, or of a
+//! stage of its pipeline, says otherwise (`Ignored`).
 //!
 //! An `&` list that turns out to be one program is that program's job instead,
 //! with no holder (`jobs::Offer`).
@@ -35,7 +37,8 @@ use crate::sys;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -51,8 +54,25 @@ const READY: u8 = b'r';
 const INTERRUPT: u8 = b'i';
 const SUSPEND: u8 = b'z';
 const CHANGE: u8 = b'c';
+/// The answers to a FETCH on the holder's stdin: the byte that follows this one
+/// was read from the terminal, its input has ended, there is nothing to be had, or
+/// the kernel refuses, as it does while the prompt has the terminal.
+const BYTE: u8 = b'b';
+const END: u8 = b'e';
+const NOTHING: u8 = b'n';
+const REFUSED: u8 = b'x';
+
+/// What the holder is asked on its stdin: to say READY, to read a byte, or to
+/// ignore a signal or not.
+const ASK: u8 = b'?';
+const FETCH: u8 = b'<';
+const TERM_OFF: u8 = b'T';
+const TERM_ON: u8 = b't';
+const HUP_OFF: u8 = b'H';
+const HUP_ON: u8 = b'h';
 
 const SIGHUP: i32 = 1;
+const SIGTERM: i32 = 15;
 const SIGINT: u8 = 2;
 const SIGTSTP: u8 = 20;
 const SIGTTIN: i32 = 21;
@@ -74,12 +94,18 @@ fn hold() -> Option<()> {
     sys::signal_set(SIGINT, sys::Disposition::Record).ok()?;
     sys::signal_set(SIGTSTP, sys::Disposition::Record).ok()?;
     let mut report = io::stdout();
-    let mut say = |event| {
-        let sent = report.write_all(&[event]).and_then(|()| report.flush());
+    let mut say = |event: &[u8]| {
+        let sent = report.write_all(event).and_then(|()| report.flush());
         sent.ok()
     };
+    // With flags of its own, not to wait for a byte that something else has read.
+    let terminal = File::options()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open("/dev/tty")
+        .ok()?;
     let mut seen = (sys::interrupts(), sys::suspends());
-    say(READY)?;
+    say(&[READY])?;
     // Not `io::stdin()` itself, whose buffer `poll` knows nothing of.
     let asks = process::stdin_raw().ok()?;
     let mut asks: &File = &asks;
@@ -93,17 +119,42 @@ fn hold() -> Option<()> {
         }
         let now = (sys::interrupts(), sys::suspends());
         if now.0 != seen.0 {
-            say(INTERRUPT)?;
+            say(&[INTERRUPT])?;
         }
         if now.1 != seen.1 {
-            say(SUSPEND)?;
+            say(&[SUSPEND])?;
         }
         seen = now;
-        if is_asked {
-            say(READY)?;
+        let ignore = match asked {
+            _ if !is_asked => continue,
+            [TERM_OFF] => Some((SIGTERM, sys::Disposition::Ignore)),
+            [TERM_ON] => Some((SIGTERM, sys::Disposition::Default)),
+            [HUP_OFF] => Some((SIGHUP, sys::Disposition::Ignore)),
+            [HUP_ON] => Some((SIGHUP, sys::Disposition::Default)),
+            _ => None,
+        };
+        if let Some((signo, disposition)) = ignore {
+            sys::signal_set(u8::try_from(signo).ok()?, disposition).ok()?;
+        } else if asked == [FETCH] {
+            let mut byte = [0];
+            match (&terminal).read(&mut byte) {
+                Ok(0) => say(&[END])?,
+                Ok(_) => say(&[BYTE, byte[0]])?,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => say(&[NOTHING])?,
+                Err(_) => say(&[REFUSED])?,
+            }
+        } else {
+            say(&[READY])?;
         }
     }
 }
+
+const O_NONBLOCK: i32 = 0o4000;
+const EIO: i32 = 5;
+
+/// The depth of the shell of `( … )` and of a pipeline's stage: the job begins in
+/// a clone of the prompt.
+const OWN: u8 = 2;
 
 /// How many such jobs a process can have at once. One more runs as it would in
 /// a script.
@@ -137,6 +188,38 @@ enum Stage {
     Killed(i32),
 }
 
+/// The signals sent to the whole group that the job ignores, as far as its
+/// holder can: a stage of a pipeline speaks for the others.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Ignored {
+    hangup: bool,
+    term: bool,
+    /// Ctrl-Z.
+    stop: bool,
+}
+
+impl Ignored {
+    fn slot(&mut self, signo: u8) -> Option<&mut bool> {
+        match i32::from(signo) {
+            SIGHUP => Some(&mut self.hangup),
+            SIGTERM => Some(&mut self.term),
+            _ if signo == SIGTSTP => Some(&mut self.stop),
+            _ => None,
+        }
+    }
+}
+
+/// A read of the terminal by the holder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Typed {
+    Nothing,
+    /// The holder has been asked.
+    Awaited,
+    Byte(u8),
+    End,
+    Refused,
+}
+
 struct State {
     /// The holder's PID, which is the group's.
     id: u32,
@@ -162,12 +245,9 @@ struct State {
     answered: u32,
     /// The holder ends with it.
     gate: Option<PipeWriter>,
-    /// Threads that borrowed the terminal, and whether the shell's group has it
-    /// for them. A stop ends the loan and leaves them to find out.
-    readers: u32,
-    lent: bool,
-    /// The shell runs `trap '' TSTP`.
-    unstoppable: bool,
+    /// What the holder read from the terminal and no thread has taken yet.
+    typed: Typed,
+    ignored: Ignored,
     /// Wakes the thread that waits for the job.
     wake: Option<PipeWriter>,
 }
@@ -188,9 +268,12 @@ impl State {
             asked: 0,
             answered: 0,
             gate: None,
-            readers: 0,
-            lent: false,
-            unstoppable: false,
+            typed: Typed::Nothing,
+            ignored: Ignored {
+                hangup: false,
+                term: false,
+                stop: false,
+            },
             wake: None,
         }
     }
@@ -218,10 +301,24 @@ impl State {
         }
     }
 
+    fn ignore(&mut self, ignored: Ignored) {
+        let was = std::mem::replace(&mut self.ignored, ignored);
+        if was.term != ignored.term {
+            self.send(if ignored.term { TERM_OFF } else { TERM_ON });
+        }
+        if was.hangup != ignored.hangup {
+            self.send(if ignored.hangup { HUP_OFF } else { HUP_ON });
+        }
+    }
+
+    fn send(&mut self, what: u8) -> bool {
+        let sent = self.gate.as_mut().map(|gate| gate.write_all(&[what]));
+        matches!(sent, Some(Ok(())))
+    }
+
     /// Have the holder answer, which it does after reporting what it has got.
     fn ask(&mut self) -> bool {
-        let sent = self.gate.as_mut().map(|gate| gate.write_all(b"?"));
-        let sent = matches!(sent, Some(Ok(())));
+        let sent = self.send(ASK);
         self.asked = self.asked.wrapping_add(u32::from(sent));
         sent
     }
@@ -239,7 +336,7 @@ impl State {
     }
 
     fn stopping(&self) -> bool {
-        matches!(self.stage, Stage::Stopped(_)) || self.suspended && !self.unstoppable
+        matches!(self.stage, Stage::Stopped(_)) || self.suspended
     }
 
     /// Whether the job's threads may do more.
@@ -247,23 +344,9 @@ impl State {
         matches!(self.stage, Stage::Front | Stage::Behind) && !self.stopping() && self.paused == 0
     }
 
-    /// Whether a thread of the job may read the terminal now.
-    fn lends(&self) -> bool {
-        self.lent && self.stage == Stage::Front && self.runs()
-    }
-
-    /// Have the terminal for the shell's own group.
-    fn lend(&mut self) -> io::Result<()> {
-        if !self.lent {
-            sys::foreground(std::process::id())?;
-            self.lent = true;
-        }
-        Ok(())
-    }
-
     /// Stop it where Ctrl-Z found only the shell's threads to stop.
     fn heed(&mut self) {
-        if self.suspended && self.programs == 0 && !self.unstoppable {
+        if self.suspended && self.programs == 0 {
             self.halt(i32::from(SIGTSTP));
         }
     }
@@ -356,65 +439,88 @@ impl Group {
     /// gets any.
     fn caught_up(&self) -> MutexGuard<'_, State> {
         let mut state = self.state();
-        if state.stage == Stage::Front && state.ask() {
-            let asked = state.asked;
-            while state.stage == Stage::Front && !state.has_answered(asked) {
+        if state.stage == Stage::Front {
+            // Refused by one that a signal has ended, which is seen to soon.
+            let asked = state.ask().then_some(state.asked);
+            let answered = |state: &State| asked.is_some_and(|asked| state.has_answered(asked));
+            while state.stage == Stage::Front && state.gate.is_some() && !answered(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         }
         state
     }
 
-    /// Have the terminal for the shell's own group, so that a thread of the job
-    /// can read it. From the background that stops the job until it is brought
-    /// forward.
-    pub fn borrow_terminal(&'static self, who: Interrupts) -> io::Result<Loan> {
+    /// Wait until the job has the terminal, for a thread that reads it. From the
+    /// background that stops the job until it is brought forward.
+    fn reach_front(&self, who: Interrupts) -> io::Result<MutexGuard<'_, State>> {
         let mut state = self.state();
         state.parked += 1;
         state.heed();
-        let lent = loop {
+        let reached = loop {
             if who.pending() || state.killed().is_some() {
                 break Err(io::ErrorKind::Interrupted.into());
             }
             if state.runs() {
                 if state.stage == Stage::Front {
-                    break state.lend();
+                    break Ok(());
                 }
                 state.halt(SIGTTIN);
             }
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         };
         state.parked = state.parked.saturating_sub(1);
-        lent?;
-        state.readers += 1;
-        Ok(Loan(self))
+        reached.map(|()| state)
     }
 
-    /// Read from `source`, the terminal, for a thread of the job. The last look is
-    /// under the lock: once the job has stopped, what is typed is the prompt's.
-    pub fn read(
-        &'static self,
-        who: Interrupts,
-        source: &File,
-        into: &mut [u8],
-    ) -> io::Result<usize> {
-        let mut source = source;
-        let fd = source.as_raw_fd();
+    /// Whether a thread of the job can read `terminal`, waiting up to `timeout_ms`
+    /// for that. An interrupt answers `true`: `read` returns at once and says so.
+    pub fn readable(&self, who: Interrupts, terminal: RawFd, timeout_ms: i32) -> bool {
+        let mut left = timeout_ms;
         loop {
-            let _loan = self.borrow_terminal(who)?;
-            while self.state().lends() {
-                if who.pending() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                if sys::poll_readable(fd, TICK_MS) == Ok(false) {
-                    continue;
-                }
-                let state = self.state();
-                if state.lends() && sys::poll_readable(fd, 0) != Ok(false) {
-                    return source.read(into);
-                }
+            match self.reach_front(who) {
+                Ok(state) if !matches!(state.typed, Typed::Byte(_) | Typed::End) => {}
+                _ => return true,
+            }
+            // Anyone may ask that of a terminal.
+            if sys::poll_readable(terminal, left.min(TICK_MS)) != Ok(false) {
+                return true;
+            }
+            left = left.saturating_sub(TICK_MS);
+            if left <= 0 {
+                return false;
             }
         }
+    }
+
+    /// The next byte of `terminal`, or `None` at the end of its input.
+    pub fn read(&self, who: Interrupts, terminal: RawFd) -> io::Result<Option<u8>> {
+        let mut refused = false;
+        loop {
+            while !self.readable(who, terminal, TICK_MS) {}
+            let mut state = self.reach_front(who)?;
+            if state.typed == Typed::Nothing && state.send(FETCH) {
+                state.typed = Typed::Awaited;
+            }
+            while state.typed == Typed::Awaited && state.killed().is_none() {
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            // One that came just before a stop is still the job's.
+            match std::mem::replace(&mut state.typed, Typed::Nothing) {
+                Typed::Byte(byte) => return Ok(Some(byte)),
+                Typed::End => return Ok(None),
+                // Once may be the terminal on its way from or to the prompt.
+                Typed::Refused if refused && state.stage == Stage::Front => {
+                    return Err(io::Error::from_raw_os_error(EIO));
+                }
+                Typed::Refused => refused = true,
+                Typed::Nothing | Typed::Awaited => {}
+            }
+        }
+    }
+
+    fn has_read(&self, typed: Typed) {
+        self.state().typed = typed;
+        self.changed.notify_all();
     }
 
     /// Let the job begin, or go on after a stop.
@@ -426,7 +532,6 @@ impl Group {
         state.turn = state.turn.wrapping_add(1);
         state.stopped = 0;
         state.suspended = false;
-        state.lent = false;
         drop(state);
         self.changed.notify_all();
     }
@@ -437,7 +542,6 @@ impl Group {
         if state.stage == Stage::Front {
             state.stage = Stage::Behind;
         }
-        state.lent = false;
         drop(state);
         self.changed.notify_all();
     }
@@ -536,21 +640,14 @@ impl Drop for Program {
     }
 }
 
-/// The terminal, while a thread of a job reads it.
-pub struct Loan(&'static Group);
-
-impl Drop for Loan {
-    fn drop(&mut self) {
-        let mut state = self.0.state();
-        state.readers = state.readers.saturating_sub(1);
-        if state.readers == 0 && std::mem::take(&mut state.lent) && state.stage == Stage::Front {
-            let _ = sys::foreground(state.id);
-        }
-    }
-}
-
 /// A share in a `Group`, which is free again once the last is dropped.
-pub struct Member(&'static Group);
+pub struct Member {
+    group: &'static Group,
+    /// How many shells of the job there are around the one that has it.
+    depth: u8,
+    /// What the job ignored before that one changed it.
+    before: Option<Ignored>,
+}
 
 impl Member {
     fn claim() -> Option<Self> {
@@ -560,25 +657,51 @@ impl Member {
                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
             if free.is_ok() {
                 *group.state() = State::new();
-                return Some(Self(group));
+                return Some(Self {
+                    group,
+                    depth: 0,
+                    before: None,
+                });
             }
         }
         None
     }
 
     pub fn group(&self) -> &'static Group {
-        self.0
+        self.group
     }
 
     pub fn share(&self) -> Self {
-        self.0.held.fetch_add(1, Ordering::SeqCst);
-        Self(self.0)
+        self.group.held.fetch_add(1, Ordering::SeqCst);
+        Self {
+            group: self.group,
+            depth: self.depth.saturating_add(1),
+            before: None,
+        }
+    }
+
+    /// `trap` has the shell ignore `signo`, or no longer. It is the job that does
+    /// where its shell is the job's own or one stage of it, until that ends.
+    pub fn ignore(&mut self, signo: u8, ignore: bool) {
+        if self.depth > OWN {
+            return;
+        }
+        let mut state = self.group.state();
+        let mut ignored = state.ignored;
+        if let Some(slot) = ignored.slot(signo) {
+            *slot = ignore;
+            self.before.get_or_insert(state.ignored);
+            state.ignore(ignored);
+        }
     }
 }
 
 impl Drop for Member {
     fn drop(&mut self) {
-        self.0.held.fetch_sub(1, Ordering::SeqCst);
+        if let Some(before) = self.before {
+            self.group.state().ignore(before);
+        }
+        self.group.held.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -599,11 +722,17 @@ impl Holder {
         }
         let mut command = Command::new(process::SELF_EXE);
         command.arg0(HOLDER).env_clear().current_dir("/");
-        let trap = sh.traps.get(&SIGTSTP);
-        Self::lead(&mut command, trap.is_some_and(String::is_empty))
+        let trapped = |signo: &u8| sh.traps.get(signo).is_some_and(String::is_empty);
+        let mut ignored = Ignored::default();
+        for signo in &[1, 15, SIGTSTP] {
+            if let Some(slot) = ignored.slot(*signo) {
+                *slot = trapped(signo);
+            }
+        }
+        Self::lead(&mut command, ignored)
     }
 
-    fn lead(command: &mut Command, unstoppable: bool) -> Option<Self> {
+    fn lead(command: &mut Command, ignored: Ignored) -> Option<Self> {
         let member = Member::claim()?;
         let (hold, gate) = io::pipe().ok()?;
         let (report, tell) = io::pipe().ok()?;
@@ -619,7 +748,7 @@ impl Holder {
         state.id = child.id();
         state.wake = Some(wake);
         state.gate = Some(gate);
-        state.unstoppable = unstoppable;
+        state.ignored = ignored;
         drop(state);
         let mut holder = Self {
             member,
@@ -660,9 +789,17 @@ impl Holder {
                     group.changed.notify_all();
                 }
                 [INTERRUPT] => group.interrupt(),
+                [BYTE] => {
+                    let mut byte = [0];
+                    self.report.read_exact(&mut byte)?;
+                    group.has_read(Typed::Byte(byte[0]));
+                }
+                [END] => group.has_read(Typed::End),
+                [NOTHING] => group.has_read(Typed::Nothing),
+                [REFUSED] => group.has_read(Typed::Refused),
                 [SUSPEND] if !resuming => {
                     let mut state = group.state();
-                    state.suspended = true;
+                    state.suspended |= !state.ignored.stop;
                     state.heed();
                 }
                 _ => {}
@@ -850,32 +987,27 @@ impl GroupJob {
     fn go(&mut self, to: Stage) -> io::Result<()> {
         let group = self.holder.group();
         group.go(to);
+        self.catch_up(true)
+    }
+
+    /// Have the holder go on, and hear all it has to say before it answers. A
+    /// signal that ends it, sent before this, has done so by then.
+    fn catch_up(&mut self, resuming: bool) -> io::Result<()> {
         sys::continue_job(self.id())?;
+        let group = self.holder.group();
         let mut state = group.state();
         let asked = state.ask().then_some(state.asked);
         drop(state);
         while asked.is_some_and(|asked| !group.state().has_answered(asked))
             && self.holder.child.try_wait()?.is_none()
         {
-            self.holder.hear(TICK_MS, true)?;
+            self.holder.hear(TICK_MS, resuming)?;
         }
         Ok(())
     }
 
-    /// Give the job the terminal and wait until it stops or ends. A shell that
-    /// ignores SIGINT counts it meanwhile, for the job: a key typed while a thread
-    /// of the job has the terminal on loan goes to the shell's group.
+    /// Give the job the terminal and wait until it stops or ends.
     pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<Step> {
-        let count = || process::set_disposition(SIGINT, sys::Disposition::Record);
-        let before = (who == Interrupts::Deaf).then(count);
-        let step = self.in_front(resume, who);
-        if let Some(Ok(Some(before))) = before {
-            let _ = process::set_disposition(SIGINT, before);
-        }
-        step
-    }
-
-    fn in_front(&mut self, resume: bool, who: Interrupts) -> io::Result<Step> {
         let shell_modes = Modes::now()?;
         if let Err(error) = self.hand_over(resume, who) {
             let _ = sys::foreground(std::process::id());
@@ -907,19 +1039,15 @@ impl GroupJob {
             modes.set()?;
         }
         sys::foreground(self.id())?;
-        // An interrupt from before the handover went to the shell's group. A job
-        // brought forward is left as it was for it.
+        // An interrupt from before the handover went to the shell's group, and
+        // ends its line. The job is left as it was.
         if who.pending() {
-            if resume {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            self.holder.group().interrupt();
+            return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())
     }
 
     fn watch(&mut self, resume: bool) -> io::Result<Step> {
-        let mut who = Interrupts::listening();
         if resume {
             self.go(Stage::Front)?;
         } else {
@@ -935,11 +1063,6 @@ impl GroupJob {
                 }
                 Some(step) => return Ok(step),
                 None => {}
-            }
-            // One typed while the terminal was on loan.
-            if who.pending() {
-                who.settle();
-                self.holder.group().interrupt();
             }
         }
     }
@@ -979,6 +1102,7 @@ fn run_in_front(
     }
     match step {
         Ok(step) => finish(sh, step),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(Interrupted.into()),
         Err(e) => Err(refused(sh, &e)),
     }
 }
@@ -1057,7 +1181,7 @@ mod tests {
     fn holder() -> Holder {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf r; read a"]);
-        Holder::lead(&mut command, false).unwrap()
+        Holder::lead(&mut command, Ignored::default()).unwrap()
     }
 
     /// Where the terminal cannot be handed over, as here for want of one, the job
