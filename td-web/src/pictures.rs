@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use crate::blocking::{self, Blocking, Screen, Tally};
 use crate::cookies::{self, Site};
 use crate::document::{Dropped, Lane, Renderer};
-use crate::fetch::{self, Ask, Failure, Loaded};
+use crate::fetch::{self, Ask, Failure, Loaded, RequestPolicy};
 use crate::picture::{self, Format};
 use crate::subresource::{self, fetch_thread, Slot, Slots};
 use td_adblock::Kind;
@@ -1249,7 +1249,7 @@ impl Pictures {
                 .inbox
                 .access
                 .as_ref()
-                .is_some_and(|limit| limit.origin() != url.origin() || limit.stopped())
+                .is_some_and(|limit| limit.stopped() || !limit.admits(&url, false))
             {
                 self.refuse_ask(at, replacing, Why::Skipped);
                 continue;
@@ -2781,12 +2781,13 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 page.as_str(),
                 site.host(),
             );
+            let judge = |url: &Url, redirected| access.is_none_or(|a| a.admits(url, redirected));
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
                     let policy = match icon {
-                        Some(origin) => Some(fetch::RequestPolicy::local(origin, true)),
-                        None => access.map(|a| fetch::RequestPolicy::local(a.origin(), false)),
+                        Some(origin) => Some(RequestPolicy::local(origin, true).judged(&judge)),
+                        None => access.map(|a| RequestPolicy::passive(a.origin(), &judge)),
                     };
                     fetch::subresource_request(
                         &screen, fetcher, &cookies, &site, foreign, url, ask, &gone, policy,

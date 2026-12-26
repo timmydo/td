@@ -14,15 +14,17 @@ use std::time::{Duration, Instant};
 use crate::blocking::{self, Blocking, Screen, Tally};
 use crate::cookies::{self, Site};
 use crate::document::{Document, Dropped, Made, Renderer, Stop, Styling};
-use crate::fetch::{self, Ask, Failure, Loaded};
+use crate::fetch::{self, Ask, Failure, Loaded, RequestPolicy};
 use td_adblock::Kind;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
+use td_js_web::script::{Resource, Resources};
 use td_page::gather::{self, Refused, Sheets};
 use td_page::sheets::SheetBase;
 use td_url::{Reference, Url};
 
 pub mod assets;
 pub mod download;
+mod integrity;
 pub mod request;
 mod scripts;
 pub mod socket;
@@ -310,13 +312,50 @@ pub fn complete(loaded: &Loaded, accepted: &[&str]) -> bool {
     found
 }
 
+/// What a sheet of a page with script is asked and taken under.
+struct Grant {
+    origin: BudgetString,
+    resources: BudgetShared<Resources>,
+    /// Another origin must grant the page's: its link asks for CORS, or
+    /// names a digest, and whether that one fits would tell of the bytes.
+    shared: bool,
+    integrity: Option<BudgetString>,
+}
+
+impl Grant {
+    fn of(styling: &Styling, at: usize, b: &Budget) -> Result<Option<Self>, BudgetError> {
+        let Some(resources) = styling.sheet_policy() else {
+            return Ok(None);
+        };
+        let integrity = styling
+            .sheet_attribute(at, "integrity")
+            .filter(|value| !value.trim_ascii().is_empty());
+        Ok(Some(Self {
+            origin: BudgetString::copy(b, styling.url().origin())?,
+            resources: resources.try_clone()?,
+            shared: integrity.is_some() || styling.sheet_attribute(at, "crossorigin").is_some(),
+            integrity: integrity
+                .map(|value| BudgetString::copy(b, value))
+                .transpose()?,
+        }))
+    }
+
+    fn takes(&self, loaded: &Loaded) -> bool {
+        complete_css(loaded)
+            && self
+                .integrity
+                .as_ref()
+                .is_none_or(|value| integrity::verifies(value, &loaded.reply.body))
+    }
+}
+
 /// What a sheet's fetch thread is given: where it is fetched from, its
 /// page's site, whether another site's sheet imports it, the jar, its
 /// deadline, its navigation's stop flag, and where it answers.
 struct Asked {
     at: usize,
     url: BudgetString,
-    origin: Option<BudgetString>,
+    grant: Option<Grant>,
     site: Site,
     foreign: bool,
     /// The page's URL, the window's blocking and the page's tally the
@@ -350,7 +389,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let Asked {
                 at,
                 url,
-                origin,
+                grant,
                 site,
                 foreign,
                 page,
@@ -375,6 +414,11 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 page.as_str(),
                 site.host(),
             );
+            let judge = |url: &Url, redirected| {
+                grant
+                    .as_ref()
+                    .is_none_or(|g| g.resources.admits(Resource::Style, url, redirected))
+            };
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
@@ -387,27 +431,33 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         url,
                         ask,
                         &gone,
-                        origin.as_ref().map(BudgetString::as_str),
+                        grant.as_ref().map(|g| match g.shared {
+                            true => RequestPolicy::granted(&g.origin, &judge),
+                            false => RequestPolicy::passive(&g.origin, &judge),
+                        }),
                     )
                 }
                 Err(_) => Err(Failure::Fetch),
             };
             drop((url, site, page, blocking, tally, cookies));
-            let accept = if origin.is_some() {
-                complete_css
-            } else {
-                acceptable
+            let taken = |loaded: &Loaded| match &grant {
+                Some(grant) => grant.takes(loaded),
+                None => acceptable(loaded),
             };
             let answer = match fetched {
-                Ok(loaded) if accept(&loaded) => Answer::Came(Arrived {
+                Ok(loaded) if taken(&loaded) => Answer::Came(Arrived {
                     at,
                     loaded,
                     _slot: slot,
                 }),
                 Ok(_)
-                | Err(Failure::Fetch | Failure::Mixed | Failure::Redirect | Failure::Blocked) => {
-                    Answer::Refused(at, Refused::Failed, slot)
-                }
+                | Err(
+                    Failure::Fetch
+                    | Failure::Mixed
+                    | Failure::Redirect
+                    | Failure::Policy
+                    | Failure::Blocked,
+                ) => Answer::Refused(at, Refused::Failed, slot),
                 Err(Failure::Stopped) => return,
             };
             // A page no longer waiting lets the body go with the last of
@@ -479,6 +529,16 @@ pub fn gather(
         // Ask for what is wanted, in order, while slots last and there
         // is time.
         while let Some((at, url)) = styling.wanted().filter(|_| !finish) {
+            if styling.sheet_policy().is_some()
+                && styling
+                    .sheet_attribute(at, "integrity")
+                    .is_some_and(|value| {
+                        !value.trim_ascii().is_empty() && !integrity::readable(value)
+                    })
+            {
+                styling.refused(at, Refused::Skipped);
+                continue;
+            }
             let Some(slot) = slots.take() else {
                 break;
             };
@@ -487,10 +547,7 @@ pub fn gather(
                 Ok::<_, BudgetError>(Asked {
                     at,
                     url: BudgetString::copy(budget, url)?,
-                    origin: styling
-                        .sheet_origin()
-                        .map(|s| BudgetString::copy(budget, s))
-                        .transpose()?,
+                    grant: Grant::of(&styling, at, budget)?,
                     site: Site::of(styling.url(), budget)?,
                     foreign: styling.is_foreign(at),
                     page: blocking::page_text(styling.url(), budget)?,
@@ -605,7 +662,7 @@ mod tests {
             let root = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
             let mailbox = BudgetShared::new(&fixture, mailbox()).unwrap();
             let asked = Asked {
-                origin: None,
+                grant: None,
                 at: 0,
                 url: BudgetString::copy(&root, &url.text()).unwrap(),
                 site: Site::of(&url, &fixture).unwrap(),
@@ -670,7 +727,7 @@ mod tests {
         let mailbox = BudgetShared::new(&budget, mailbox).unwrap();
         let url = Url::parse(at).unwrap();
         let asked = Asked {
-            origin: None,
+            grant: None,
             at: 0,
             url: BudgetString::copy(&budget, at).unwrap(),
             site: Site::of(&url, &budget).unwrap(),

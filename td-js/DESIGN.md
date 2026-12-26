@@ -1966,14 +1966,20 @@ already have, but what this section grants it.
   the person chose in td-portal's chooser for that input.
 - The clipboard is read only from a paste the person made, through that
   paste event's data; a script writes it only under user activation.
-- On a page not reached over `https`, a password field keeps its text
-  from script: its `value` reads empty, a `FormData` of its form leaves
-  it out, a change of its `type` does not reveal it, the key, input,
-  `beforeinput` and composition events of typing into it carry no key
-  or data, and a paste into it carries no `clipboardData`, the text
-  still pasted into the field, so script cannot carry away what
+- A password field keeps its text from every script, the page's own
+  and another site's, on `https` as on any other page: its `value`
+  reads empty, a `FormData` of its form leaves it out, a change of its
+  `type` does not reveal it, the key, input, `beforeinput` and
+  composition events of typing into it carry no key or data, and a
+  paste into it carries no `clipboardData`, the text still pasted into
+  the field. Only a submission of its form sends the text. A script
+  that a supplier's break-in put on the page so reads no password. It
+  can still change where the form is sent, unless the policy's
+  `form-action` forbids it, or draw a field of its own. The
+  cost is the owner's choice: a page that reads the password to send it
+  by script cannot sign in. The guard also keeps from script what
   td-web's prompt before an `http` password submission guards
-  (td-web/DESIGN.md §10, "Form controls"). The guard follows the
+  (td-web/DESIGN.md §10, "Form controls"). It follows the
   person's text, not the field's `type`: text typed or pasted into a
   field while it is a password stays kept from script, and counts as a
   password's for that prompt, whatever its `type` is later changed to,
@@ -1984,12 +1990,9 @@ already have, but what this section grants it.
   left, resolved against the base URL then. It holds for a submission
   a script starts (`submit()`, `requestSubmit()`, a synthetic click)
   as for the person's, and only the person's `Enter`, taken on the
-  window thread ("Events and input"), sends it. On a page reached over
-  `https` a script reads a password as in every browser and may copy
-  it into any field, so with script on, every form submission from
-  such a page to plain `http` asks that prompt, whatever its fields;
-  a script's own requests from it go over `https` alone, mixed content
-  being refused ("Fetch"). What a script sends in a navigation's URL
+  window thread ("Events and input"), sends it. A script's own requests
+  from an `https` page go over `https` alone, mixed content being
+  refused ("Fetch"). What a script sends in a navigation's URL
   it built, or draws as a field of its own making, is outside that
   guard, as it is in every browser.
 - The scripting flag is off for a site the person turned script off
@@ -2236,7 +2239,7 @@ landing that builds its part:
   inline check gives it to `script-src-attr`, so a policy allowing one
   and refusing the other fails open; and a `javascript:` navigation a
   script starts (`location`, a synthetic click) is not yet specified.
-- The http password guard names the reads it hides; constraint
+- The password guard names the reads it hides; constraint
   validation (`pattern`, `minlength`, `checkValidity()`, `validity`,
   `:valid`) and the selection and range APIs on the guarded field are
   to see the empty value too, only a submission reading the text.
@@ -2336,8 +2339,8 @@ does nothing; `toLocale*` answer as en-US whatever the locale, and
 `javascript:` URL typed or pasted into the address row runs nothing;
 wheel and touch listeners are always passive, and `Escape` reaches a
 page only while td-web has nothing of its own to stop; a password
-field's text is kept from script on a page not reached over `https`,
-whatever its `type` becomes; a script request's body past
+field's text is kept from script, whatever its `type` becomes, so a
+page that sends it by script cannot; a script request's body past
 `MAX_FORM_BODY` fails; a cross-origin request carries no cookie
 whatever its `credentials`, and no request a `referer`; a synchronous
 `XMLHttpRequest` is refused, and a script request past `SCRIPT_WAIT`

@@ -3,7 +3,9 @@
 use td_h1::{is_forbidden_control, is_token, trim_ows};
 use td_html::document::{Element, Namespace};
 mod policy;
+mod sources;
 pub use policy::{InlineHash, Policy};
+pub use sources::{Resource, Resources};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

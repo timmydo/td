@@ -1,5 +1,7 @@
 //! A restrictive subset of CSP3 for parser-inserted scripts and the
-//! browser's same-origin HTTPS workers. No URL source can widen a grant.
+//! browser's same-origin HTTPS workers, and the lists of what else a page
+//! loads (`sources`). No URL source can widen a grant.
+use super::sources::Lists;
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_js::Termination;
 
@@ -9,6 +11,7 @@ const MAX_KEYS: usize = 256;
 
 pub struct Policy {
     rules: BudgetVec<Rule>,
+    lists: BudgetVec<Lists>,
     valid: bool,
     bytes_left: usize,
     keys_left: usize,
@@ -16,9 +19,6 @@ pub struct Policy {
     no_base: bool,
     local_forms: bool,
     connect: bool,
-    images: bool,
-    fonts: bool,
-    styles: bool,
     inline_imports: bool,
     hashes: u8,
 }
@@ -103,6 +103,7 @@ impl Policy {
     pub fn new(b: &Budget) -> Result<Self, Termination> {
         Ok(Self {
             rules: BudgetVec::new(b)?,
+            lists: BudgetVec::new(b)?,
             valid: true,
             bytes_left: MAX_BYTES,
             keys_left: MAX_KEYS,
@@ -110,9 +111,6 @@ impl Policy {
             no_base: false,
             local_forms: false,
             connect: true,
-            images: true,
-            fonts: true,
-            styles: true,
             inline_imports: true,
             hashes: 0,
         })
@@ -219,14 +217,18 @@ impl Policy {
             .or(default)
             .is_none_or(|list| has(list, "'unsafe-eval'"));
         self.connect &= connect.or(default).is_none_or(same_origin);
-        self.images &= images.or(default).is_none_or(same_origin);
-        self.fonts &= fonts.or(default).is_none_or(same_origin);
-        if let Some(list) = style_element.or(style).or(default) {
-            self.styles &= same_origin(list);
-            // Do not authorize imports on behalf of an inline element
-            // until the host can verify that element's inline policy.
-            self.inline_imports = false;
-        }
+        let b = self.lists.budget();
+        let copy = |list: Option<&str>| list.map(|list| BudgetString::copy(b, list)).transpose();
+        let style = style_element.or(style).or(default);
+        let lists = Lists {
+            image: copy(images.or(default)).ok()?,
+            style: copy(style).ok()?,
+            font: copy(fonts.or(default)).ok()?,
+        };
+        self.lists.try_push(lists).ok()?;
+        // Do not authorize imports on behalf of an inline element
+        // until the host can verify that element's inline policy.
+        self.inline_imports &= style.is_none();
 
         let b = self.rules.budget();
         let mut rule = Rule {
@@ -321,14 +323,8 @@ impl Policy {
     pub(crate) fn connect(&self) -> bool {
         self.valid && self.connect
     }
-    pub(crate) fn styles(&self) -> bool {
-        self.valid && self.styles
-    }
-    pub(crate) fn images(&self) -> bool {
-        self.valid && self.images
-    }
-    pub(crate) fn fonts(&self) -> bool {
-        self.valid && self.fonts
+    pub(super) fn lists(&self) -> &[Lists] {
+        self.lists.as_slice()
     }
     pub(crate) fn inline_imports(&self) -> bool {
         self.valid && self.inline_imports

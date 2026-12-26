@@ -1,11 +1,14 @@
 //! Additional limits for HTTPS resources on a scripted page. All
 //! revisions of one page share the same counters and cancellation.
 use super::*;
+use td_js_web::script::{Resource, Resources};
 
 pub type Access = BudgetShared<Limit>;
 
 pub struct Limit {
     origin: BudgetString,
+    resources: BudgetShared<Resources>,
+    kind: Resource,
     attempts: AtomicUsize,
     revisions: AtomicUsize,
     stopped: AtomicBool,
@@ -18,7 +21,13 @@ fn spend(left: &AtomicUsize) -> bool {
 }
 
 impl Limit {
-    pub fn new(url: &Url, page: &Budget, attempts: usize, inline: bool) -> Option<Access> {
+    pub fn new(
+        url: &Url,
+        page: &Budget,
+        (resources, kind): (&BudgetShared<Resources>, Resource),
+        attempts: usize,
+        inline: bool,
+    ) -> Option<Access> {
         if !url.https {
             return None;
         }
@@ -26,6 +35,8 @@ impl Limit {
             page,
             Self {
                 origin: BudgetString::copy(page, url.origin()).ok()?,
+                resources: resources.try_clone().ok()?,
+                kind,
                 attempts: AtomicUsize::new(attempts),
                 revisions: AtomicUsize::new(8),
                 stopped: AtomicBool::new(false),
@@ -54,6 +65,12 @@ impl Limit {
         self.origin.as_str()
     }
 
+    /// Whether the page's policies let it ask `url`; `redirected` when
+    /// another answer led there.
+    pub fn admits(&self, url: &Url, redirected: bool) -> bool {
+        url.https && self.resources.admits(self.kind, url, redirected)
+    }
+
     pub fn collected(&self) -> bool {
         spend(&self.revisions)
     }
@@ -72,7 +89,12 @@ mod tests {
     fn only_complete_collections_count_and_they_never_refill() {
         let page = Budget::new(16 << 10).unwrap();
         let url = Url::parse("https://example.org/").unwrap();
-        let limit = Limit::new(&url, &page, 2, false).unwrap();
+        let resources = Resources::of(&page, url.clone(), std::iter::empty()).unwrap();
+        let resources = BudgetShared::new(&page, resources).unwrap();
+        let bound = (&resources, Resource::Image);
+        let limit = Limit::new(&url, &page, bound, 2, false).unwrap();
+        assert!(limit.admits(&Url::parse("https://other.test/").unwrap(), false));
+        assert!(!limit.admits(&Url::parse("http://example.org/").unwrap(), false));
         let first = Limit::revision(&limit).unwrap();
         for _ in 0..12 {
             assert!(Limit::revision(&limit).is_some());
@@ -86,6 +108,13 @@ mod tests {
         limit.stop();
         assert!(first.stopped());
         assert!(Limit::revision(&limit).is_none());
-        assert!(Limit::new(&Url::parse("http://example.org").unwrap(), &page, 2, false).is_none());
+        assert!(Limit::new(
+            &Url::parse("http://example.org").unwrap(),
+            &page,
+            bound,
+            2,
+            false
+        )
+        .is_none());
     }
 }

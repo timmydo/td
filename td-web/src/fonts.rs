@@ -275,7 +275,7 @@ impl Fonts {
             for source in readable {
                 let joined = subresource::join_in_sheet(joined_against.as_deref(), source.url());
                 if let Some(Reference::Fetch { url, .. }) = joined {
-                    if access.as_ref().is_some_and(|a| url.origin() != a.origin()) {
+                    if access.as_ref().is_some_and(|a| !a.admits(&url, false)) {
                         continue;
                     }
                     urls.try_push(BudgetString::copy(&term, &url.text())?)?;
@@ -575,6 +575,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 page.as_str(),
                 site.host(),
             );
+            let judge = |url: &Url, redirected| access.is_none_or(|a| a.admits(url, redirected));
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
@@ -587,7 +588,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         url,
                         ask,
                         &gone,
-                        access.map(|a| a.origin()),
+                        access.map(|a| fetch::RequestPolicy::granted(a.origin(), &judge)),
                     )
                 }
                 Err(_) => Err(Failure::Fetch),

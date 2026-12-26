@@ -21,7 +21,10 @@ use td_html::{
     html5::MAX_TREE_BYTES,
 };
 use td_js::{Binding, BindingError, EngineOptions, Host, Reply, StrView};
-use td_js_web::{Session, StoredSession};
+use td_js_web::{
+    script::{Resource, Resources},
+    Session, StoredSession,
+};
 use td_page::{
     gather::Sheets,
     pipeline,
@@ -241,6 +244,8 @@ pub struct Script {
     pub history: Option<History>,
     pub images: Option<Access>,
     pub fonts: Option<Access>,
+    /// What its sheets may be asked under; none off `https`.
+    pub resources: Option<BudgetShared<Resources>>,
 }
 
 fn inline_hash(source: &[u8], out: &mut td_js_web::script::InlineHash) -> bool {
@@ -323,14 +328,17 @@ pub(super) fn start(
     let mut cookies = cookie::Document::new(url, &budget).ok()?;
     let mut host = Clock::new(epoch, stopped, &grant.activity);
     let page = layout.page;
-    let images = prepared
-        .image_requests()
-        .then(|| Limit::new(url, page, 64, false))
-        .flatten();
-    let fonts = prepared
-        .font_requests()
-        .then(|| Limit::new(url, page, 16, prepared.inline_style_imports()))
-        .flatten();
+    let resources = prepared
+        .resources()
+        .map(BudgetShared::try_clone)
+        .transpose()
+        .ok()?;
+    let limit = |kind, attempts, inline| {
+        let resources = resources.as_ref()?;
+        Limit::new(url, page, (resources, kind), attempts, inline)
+    };
+    let images = limit(Resource::Image, 64, false);
+    let fonts = limit(Resource::Font, 16, prepared.inline_style_imports());
     host.layout = Some(layout);
     host.history = grant.history;
     host.fragment = grant.fragment.as_deref();
@@ -393,6 +401,7 @@ pub(super) fn start(
             history,
             images,
             fonts,
+            resources,
             live: Some(live),
             epoch,
             next,

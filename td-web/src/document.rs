@@ -15,6 +15,7 @@ use crate::worker::{Process, SubmitError, Worker};
 use crate::memory;
 use crate::subresource::Arrivals;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
+use td_js_web::script::Resources;
 use td_page::fonts::Measure;
 use td_page::gather::{Refused, Sheets};
 use td_page::memory::Resident;
@@ -668,7 +669,7 @@ impl Gathered {
             if stopped.load(Ordering::SeqCst) {
                 return None;
             }
-            let allowed = self.url.https && prepared.stylesheet_requests();
+            let allowed = self.url.https && prepared.resources().is_some();
             let inline = prepared.inline_style_imports();
             let layout = script::Layout::startup(&self.budget, self.markup.len(), fonts, self.want);
             let Some((script, tree)) =
@@ -799,9 +800,21 @@ impl Styling {
         }
     }
 
-    /// Every sheet hop on a scripted document stays on this origin.
-    pub fn sheet_origin(&self) -> Option<&str> {
-        matches!(self.gathered.draft, Draft::Tree(_, Some(_))).then(|| self.url().origin())
+    /// What a scripted page's sheets are asked under, each hop. None of
+    /// a page without script.
+    pub fn sheet_policy(&self) -> Option<&BudgetShared<Resources>> {
+        match &self.gathered.draft {
+            Draft::Tree(_, Some(script)) => script.resources.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The attribute `name` of the `link` sheet `at` is.
+    pub fn sheet_attribute(&self, at: usize, name: &str) -> Option<&str> {
+        let Draft::Tree(tree, _) = &self.gathered.draft else {
+            return None;
+        };
+        tree.attribute(self.gathered.sheets()?.link(at)?, name)
     }
 
     /// The first sheet still to be fetched, and its URL's text.

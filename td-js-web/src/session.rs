@@ -2,10 +2,10 @@
 //! first task so DOM changes cannot add code to this queue.
 use super::{
     dom,
-    script::{classify, trim, InlineHash, Kind, Policy},
+    script::{classify, trim, InlineHash, Kind, Policy, Resources},
     workers, Control, KeyEvent, Page, PageHost, Task, WorkerScript,
 };
-use td_alloc::{Budget, BudgetString, BudgetVec};
+use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_html::{
     document::{parse_with_options, Document, Namespace, NodeId, ParseOptions},
     html5::{ParseError, ParseLimits},
@@ -50,9 +50,7 @@ pub struct Prepared {
     document_cookie: bool,
     strings: bool,
     connect: bool,
-    styles: bool,
-    images: bool,
-    fonts: bool,
+    resources: Option<BudgetShared<Resources>>,
     inline_imports: bool,
     workers: Option<workers::Pool>,
     has_policy: bool,
@@ -108,25 +106,16 @@ impl Prepared {
         Ok(self.workers.is_some())
     }
 
-    /// Whether the policy-aware host may request stylesheets on the
-    /// document's HTTPS origin. The host must check every hop.
-    pub fn stylesheet_requests(&self) -> bool {
-        self.connect && self.styles
-    }
-
-    /// Whether the host may load images on the document's HTTPS origin.
-    pub fn image_requests(&self) -> bool {
-        self.connect && self.images
-    }
-
-    /// Same-origin HTTPS font requests from admitted stylesheets.
-    pub fn font_requests(&self) -> bool {
-        self.stylesheet_requests() && self.fonts
+    /// What the policy-aware host may load beside scripts, on any HTTPS
+    /// origin. None without external admission. The host must ask it
+    /// about every hop, and hold each hop to HTTPS and public reach.
+    pub fn resources(&self) -> Option<&BudgetShared<Resources>> {
+        self.resources.as_ref()
     }
 
     /// Whether inline style elements may initiate such requests too.
     pub fn inline_style_imports(&self) -> bool {
-        self.stylesheet_requests() && self.inline_imports
+        self.resources.is_some() && self.inline_imports
     }
 
     pub fn budget(&self) -> &Budget {
@@ -725,15 +714,24 @@ impl Session {
         if digest.is_some() {
             doc.hide_nonces()?;
         }
+        let page = url.filter(|_| digest.is_some() && external);
+        let resources = page
+            .and_then(super::url::canonical_document)
+            .map(|page| {
+                let policies = policies.iter().flatten().copied();
+                Ok::<_, Termination>(BudgetShared::new(
+                    script,
+                    Resources::of(script, page, policies)?,
+                )?)
+            })
+            .transpose()?;
         Ok(Some(Prepared {
             sockets: None,
             workers: None,
             has_policy,
             strings: policies.iter().flatten().all(|p| p.strings()),
             connect: policies.iter().flatten().all(|p| p.connect()),
-            styles: digest.is_some() && external && policies.iter().flatten().all(|p| p.styles()),
-            images: digest.is_some() && external && policies.iter().flatten().all(|p| p.images()),
-            fonts: policies.iter().flatten().all(|p| p.fonts()),
+            resources,
             inline_imports: policies.iter().flatten().all(|p| p.inline_imports()),
             doc,
             limits,

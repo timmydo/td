@@ -1081,7 +1081,9 @@ only while its hops stay on its page's site (its scheme and host): a
 hop to another site, and every hop after it even back on the page's
 site, sends none and keeps none, so another site's sheet or picture
 neither reads nor sets a cookie, nor learns one by redirecting to the
-page's site. A sheet so had from another site is foreign, and so is
+page's site. On a page with script the first hop to another origin
+does as much, whatever its site ("Page scripts"). A sheet so had from
+another site is foreign, and so is
 every sheet it imports, at any depth and through a `data:` sheet:
 those send and keep none either, of the page's site though they are,
 since another site chose them (the importer is a request's initiator,
@@ -2518,17 +2520,23 @@ without a script session keep the element's fallback content.
 
 A scripted HTTPS page may gather stylesheets once. After synchronous
 startup and before any later task, the first snapshot supplies the
-base and the sheet list. Each linked or imported sheet requires both
-connection and style permissions (td-js-web/DESIGN.md, "Policy-aware
-admission"). Imports from inline style elements also require no
-effective style directive. This includes style text set by startup
-scripts. Skip links with integrity attributes and all data URLs.
-Off-origin sheets take no slot. Every hop stays on the HTTPS
-origin and uses public reach, stylesheet
-blocking and the ordinary subresource cookies. Require a 200 response,
+base and the sheet list. Each linked or imported sheet requires the
+page's style permission (td-js-web/DESIGN.md, "Policy-aware
+admission"), judged again at each redirect. Imports from inline style
+elements also require no effective style directive. This includes style
+text set by startup scripts. Skip all data URLs. Every hop is HTTPS
+and uses public reach and stylesheet blocking. Require a 200 response,
 no Content-Range and one explicit text/css type. Use the stylesheet
 count and byte limits below and the original STYLE_WAIT deadline,
 including time already spent on script.
+
+A link with an `integrity` value needs one that
+`subresource::integrity` reads (SHA-256, SHA-384 or SHA-512); without
+one nothing is asked. The body must have a digest of the strongest
+algorithm named. Such a link, and one with `crossorigin`, takes
+another origin's answer only when CORS grants the page's origin:
+whether a digest fits would tell a script of bytes it cannot read.
+"Other sites on a page with script", below, holds for the rest.
 
 An edit reuses the collected sheets only while the base and all
 sheet inputs remain unchanged (`Sheets::same_sources`). A change
@@ -2538,18 +2546,55 @@ an unchanged set across edits. Embedded styles still update. There are
 no further sheet requests.
 
 The first displayed snapshot may load raster img elements including
-srcset and picture candidates, and page fonts. Every request must
-pass the connection and resource checks in td-js-web/DESIGN.md,
-"Policy-aware admission". Fonts declared in inline CSS require no
-effective stylesheet directive. Each hop stays on the HTTPS origin
-under the same public reach, list blocking and cookie rules as sheets.
+srcset and picture candidates, and page fonts. Every hop must be
+HTTPS and pass the page's image or font permission in
+td-js-web/DESIGN.md, "Policy-aware admission", under the same public
+reach and list blocking as sheets. Fonts declared in inline CSS
+require no effective stylesheet directive.
 The usual picture and font waits, slots, byte budgets, decoding and
 settlement rules apply. Require status 200, no Content-Range, and
 one explicit supported raster or font type. Skip data URLs and
-CSS backgrounds. Inline SVG in the connected tree uses the same
-image permission and revision allowance. Paint these drawings
-from their snapshot without external resources. Stop new attempts and redirect hops
-when the script stops.
+CSS backgrounds. Inline SVG in the connected tree is the page's own
+markup and needs no image permission; it uses the revision allowance.
+Paint these drawings from their snapshot without external resources.
+Stop new attempts and redirect hops when the script stops.
+
+**Other sites on a page with script.** Pictures, style sheets and
+fonts come from any HTTPS origin the page's policy allows, as they do
+on a page without script; the page's own scripts are held to the rules
+above. The other site learns the person's address, the time and the
+URL asked, and nothing of the page:
+
+- A request to another origin than the page's, though of its site,
+  and every hop after one, sends and keeps no cookie. None sends a
+  `referer`.
+- A picture or sheet (`RequestPolicy::passive`) sends no `origin`
+  and needs no CORS grant. `cross-origin-resource-policy` is
+  honoured: `same-origin` keeps the answer from the page, `same-site`
+  too off its site. It holds for the answer of each redirect, and two
+  such fields count for none, as Fetch has it.
+- A font (`RequestPolicy::granted`) sends the page's origin, `null`
+  once a redirect has left another origin, and is used only when
+  `access-control-allow-origin` names it or is `*`.
+
+A script reads none of the bytes. An answer that is not of the
+expected type is dropped, so no page, JSON or script passes as a sheet
+or a picture. `drawImage` and `createPattern` take only a canvas;
+there is no `createImageBitmap`, `naturalWidth`, `complete`,
+`currentSrc`, `document.styleSheets` or `sheet`, and no `load` or
+`error` event of an image or a style sheet. Adding any of these must
+first mark other origins' pictures and sheets, taint the canvas and
+hold the rules of a sheet not granted by CORS from script. A script
+does learn sizes and computed styles, as in every browser; since the
+request carried no cookie, they are what the site answers anyone. No
+subresource is cached, so none tells of an earlier visit.
+
+The owner decided these on issue 1075. td-web will in the end run
+other sites' scripts by default, with a switch for each site, after a
+trial with the switch off. Pictures and sheets come first, before any
+such script runs. Passwords stay hidden from all scripts
+(td-js/DESIGN.md, "Pages and frames"). Frames get a design of their
+own afterwards.
 
 Settled images with unchanged inputs and fonts with unchanged sheet
 sources remain available across tasks. A task uses these resources
@@ -4592,11 +4637,10 @@ that sheet's own imports do; a `style` element's fonts are the page's
 own. Unscripted pages can draw another origin's font without CORS.
 Only the glyphs reach the window. This may display a face where
 browsers enforcing CORS draw a fallback. Scripted pages can measure
-glyphs and load fonts only from the document's HTTPS origin under
-the stricter response and request rules in "Page scripts". This
-implements the same-origin part of CSS Fonts 4's CORS mode with
-same-origin credentials (td-js/DESIGN.md, "Fetch"). A different
-origin's source is skipped even if it could grant access.
+glyphs, so they load another origin's font only when CORS grants it,
+under the stricter response and request rules in "Page scripts". This
+implements CSS Fonts 4's CORS mode with same-origin credentials
+(td-js/DESIGN.md, "Fetch").
 Fonts take the slots
 pictures take, within `PICTURE_SLOTS` ("Slots"), and are asked only
 while no navigation is out. A font's thread hands a
@@ -6176,7 +6220,7 @@ fetches as a picture ("Background pictures"), and from an
 sheet index (td-css/DESIGN.md, "Font faces") and td-web fetches as
 "Web fonts" says: with no CORS while no script runs, since no font's
 bytes are readable by a page and only its glyphs are drawn, and in
-same-origin HTTPS requests alone on scripted pages
+CORS mode on scripted pages
 (td-js/DESIGN.md, "Fetch"). td-css skips the
 other properties that would hold one (a cursor, a list-style image);
 a custom property keeps a `url()` among its tokens, and nothing

@@ -369,13 +369,14 @@ the ancestor's cached f32 clip. For viewport observations
 `Laid::outer_edges` instead intersects the original f64 edges along
 that same chain, charging the caller for each visit.
 
-`Sheets::for_script` collects same-origin styles and their imports for
-the caller's own network checks. It omits data URLs and links with
-integrity attributes. The caller decides whether an inline element
+`Sheets::for_script` collects styles and their imports for the
+caller's own network checks. It omits data URLs. `Sheets::link` names
+the link whose attributes say how a sheet is fetched. The caller
+decides whether an inline element
 can import styles. For successive snapshots of this same document
 and the same encoding, `Sheets::same_sources` permits reuse only
 with the same base, ordered sheet identities, link references,
-integrity attributes, inline texts and media queries.
+integrity and crossorigin attributes, inline texts and media queries.
 
 `Tree::from_snapshot_with_controls` also asks the caller for live values
 of connected HTML inputs outside foreign subtrees. It accepts text,

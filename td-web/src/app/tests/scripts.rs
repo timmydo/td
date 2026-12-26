@@ -55,6 +55,7 @@ fn script_builds_an_inline_svg_without_fetching_foreign_content() {
 mod compatibility;
 mod computed;
 mod controls;
+mod foreign;
 mod geometry;
 mod resources;
 mod sheets;
@@ -152,7 +153,13 @@ fn inline_tasks_update_text_and_style_without_requests() {
     let (mut app, table) = visit(
         true,
         200,
-        &[HTML[0], ("content-security-policy", "img-src 'none'")],
+        &[
+            HTML[0],
+            (
+                "content-security-policy",
+                "img-src 'none'; style-src 'none'",
+            ),
+        ],
         r#"
         <link rel=stylesheet href="https://elsewhere.example/theme">
         <style>.hide{display:none} p{background-image:url(/bg)}</style>
@@ -179,7 +186,14 @@ fn inline_tasks_update_text_and_style_without_requests() {
     dispatch(&mut app);
     assert!(page_text(&app).contains("clicked"));
     assert!(!page_text(&app).contains("visible"));
-    assert!(app.current.pictures.is_none() && app.current.fonts.is_none());
+    assert!(fits(&app).is_empty() && app.current.fonts.is_none());
+    // What the page's policy keeps out is said, not left out in silence.
+    let status = app.status_text();
+    assert!(
+        status.contains("the page's picture is not shown"),
+        "{status}"
+    );
+    assert!(status.contains("style sheets was not applied"), "{status}");
     assert_eq!(table.sent().len(), 1);
 }
 

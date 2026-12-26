@@ -77,9 +77,9 @@ fn image_and_font_directives_only_narrow_requests() {
         (
             "img-src 'none'; img-src 'self'; connect-src 'none'",
             false,
-            false,
+            true,
         ),
-        ("img-src 'self'; connect-src 'none'", false, false),
+        ("img-src 'self'; connect-src 'none'", true, true),
         (
             "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'",
             false,
@@ -131,21 +131,25 @@ fn meta_and_header_are_intersected_for_downloaded_faces_and_pictures() {
 }
 
 #[test]
-fn never_ask_for_an_off_origin_hop_or_data_picture() {
+fn never_ask_over_http_or_for_a_data_picture() {
     let html=format!("{ICONS}<img src='/one.png'><img src='https://example.org:8443/two.png'>
         <img src='http://example.org/two.png'><img src='data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='>
         <img src='https://cdn.example.org/ok.png'><script>1</script>");
     let (app, table) = load(
         site()
             .page(HERE, "text/html", &html)
-            .redirect(ONE, "https://example.org:8443/off.png")
-            .redirect(FACE, "https://cdn.example.org/out"),
+            .redirect(ONE, "http://example.org/off.png")
+            .redirect(FACE, "http://cdn.example.org/out"),
     );
     assert!(fits(&app).is_empty());
     assert!(laid(&app).fonts().is_none());
     let mut urls = table.urls();
     urls.sort();
-    assert_eq!(urls, [FACE, ONE, HERE]);
+    let others = [
+        "https://cdn.example.org/ok.png",
+        "https://example.org:8443/two.png",
+    ];
+    assert_eq!(urls, [others[0], FACE, ONE, HERE, others[1]]);
 }
 
 #[test]
@@ -269,7 +273,7 @@ fn a_script_can_reveal_a_skipped_drawing_without_changing_its_subtree() {
 }
 
 #[test]
-fn scripted_drawings_share_the_page_grant_and_revision_limit() {
+fn scripted_drawings_need_no_image_grant_and_share_the_revision_limit() {
     let html = r#"<p>click</p><svg width="36" height="40"><rect id=r width="10" height="10"/></svg>
         <script>let i=0;document.addEventListener("click",()=>document.getElementById("r").setAttribute("width",String(++i)))</script>"#;
     let (blocked, _) = load(site().reply(
@@ -278,7 +282,8 @@ fn scripted_drawings_share_the_page_grant_and_revision_limit() {
         &[HTML[0], ("content-security-policy", "img-src 'none'")],
         html.as_bytes(),
     ));
-    assert!(fits(&blocked).is_empty());
+    // The page's own markup is no request of an image.
+    assert_eq!(fits(&blocked).len(), 1);
     let (mut app, _) = load(site().page(HERE, "text/html", html));
     for _ in 0..8 {
         assert_eq!(fits(&app).len(), 1);

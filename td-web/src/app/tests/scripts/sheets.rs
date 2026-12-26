@@ -101,7 +101,7 @@ fn policy_constrains_links_and_imports_before_fetch() {
             "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'",
             false,
         ),
-        ("style-src 'self'; connect-src 'none'", false),
+        ("style-src 'self'; connect-src 'none'", true),
         ("style-src 'nonce-a'", false),
         ("style-src 'none'; style-src 'self'", false),
     ] {
@@ -130,7 +130,7 @@ fn policy_constrains_links_and_imports_before_fetch() {
 }
 
 #[test]
-fn every_sheet_hop_stays_on_the_origin_and_respects_blocking() {
+fn a_sheet_is_asked_only_as_it_reads_and_respects_blocking() {
     let html = "<link rel=stylesheet href='/theme.css'>
         <link rel=stylesheet href='https://example.org:444/alternate.css'>
         <link rel=stylesheet href='/bad.css' integrity=unsupported>
@@ -153,7 +153,18 @@ fn every_sheet_hop_stays_on_the_origin_and_respects_blocking() {
     app.open(HERE);
     settle(&mut app);
     assert_eq!(page_text(&app).trim(), "shown");
-    assert_eq!(table.urls(), [HERE, THEME, away]);
+    let mut urls = table.urls();
+    urls.sort();
+    let mut asked = [
+        HERE,
+        THEME,
+        away,
+        "https://example.org:444/alternate.css",
+        "https://other.example/lib",
+        "https://other.example/style.css",
+    ];
+    asked.sort_unstable();
+    assert_eq!(urls, asked);
     assert_eq!(app.current.tally.as_ref().unwrap().count(), 1);
 }
 

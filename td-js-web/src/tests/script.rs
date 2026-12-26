@@ -1079,6 +1079,7 @@ fn async_elements_delay_window_load_and_imports_do_not() {
 }
 
 mod policy;
+mod sources;
 
 #[test]
 fn worker_waits_for_an_import_and_uses_the_remaining_attempts() {

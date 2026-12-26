@@ -981,6 +981,8 @@ pub enum Failure {
     /// Its page stopped, or its deadline passed, before a hop: no more
     /// is asked.
     Stopped,
+    /// A hop the page's own policy does not allow, not asked.
+    Policy,
     /// A hop a filter list blocks, not asked.
     Blocked,
 }
@@ -1024,26 +1026,34 @@ pub fn subresource_bound(
     url: Url,
     ask: Ask,
     stopped: &dyn Fn() -> bool,
-    origin: Option<&str>,
+    policy: Option<RequestPolicy<'_>>,
 ) -> Result<Loaded, Failure> {
     subresource_request(
-        screen,
-        fetcher,
-        cookies,
-        site,
-        foreign,
-        url,
-        ask,
-        stopped,
-        origin.map(|o| RequestPolicy::local(o, false)),
+        screen, fetcher, cookies, site, foreign, url, ask, stopped, policy,
     )
     .map(|(reply, _)| reply)
 }
 
+/// What a request bound to an origin does at another one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Others {
+    /// Asks nothing of it.
+    Refused,
+    /// Takes its answer without its leave, for what no script can read: a
+    /// picture, a style sheet. It is told nothing of the page.
+    Taking,
+    /// Names the page's origin and takes an answer only as CORS grants it.
+    Granting,
+}
+
+/// A page's own say on a hop, told whether a redirect led there.
+type Judge<'a> = &'a dyn Fn(&Url, bool) -> bool;
+
 #[derive(Clone, Copy)]
 pub struct RequestPolicy<'a> {
     origin: &'a str,
-    cors: bool,
+    others: Others,
+    admits: Option<Judge<'a>>,
     reject_redirects: bool,
     stream: Option<&'a Cell<Option<td_fetch_client::Download>>>,
     method: FetchMethod,
@@ -1054,7 +1064,8 @@ impl<'a> RequestPolicy<'a> {
     pub fn local(origin: &'a str, reject_redirects: bool) -> Self {
         Self {
             origin,
-            cors: false,
+            others: Others::Refused,
+            admits: None,
             reject_redirects,
             stream: None,
             method: FetchMethod::Get,
@@ -1062,9 +1073,35 @@ impl<'a> RequestPolicy<'a> {
         }
     }
 
+    /// The same request, asked only where `admits` allows.
+    pub fn judged(self, admits: Judge<'a>) -> Self {
+        Self {
+            admits: Some(admits),
+            ..self
+        }
+    }
+
+    /// A picture or style sheet of a page with script, from any origin
+    /// `admits` allows.
+    pub fn passive(origin: &'a str, admits: Judge<'a>) -> Self {
+        Self {
+            others: Others::Taking,
+            ..Self::local(origin, false).judged(admits)
+        }
+    }
+
+    /// As `passive`, but another origin must grant the page's: a font, or
+    /// a sheet whose link asks for CORS or names a digest.
+    pub fn granted(origin: &'a str, admits: Judge<'a>) -> Self {
+        Self {
+            others: Others::Granting,
+            ..Self::passive(origin, admits)
+        }
+    }
+
     pub fn pinned_classic(origin: &'a str) -> Self {
         Self {
-            cors: true,
+            others: Others::Granting,
             ..Self::local(origin, true)
         }
     }
@@ -1094,7 +1131,12 @@ impl<'a> RequestPolicy<'a> {
         };
         Some(Self {
             origin,
-            cors: !request.same_origin_only,
+            others: if request.same_origin_only {
+                Others::Refused
+            } else {
+                Others::Granting
+            },
+            admits: None,
             reject_redirects: request.reject_redirects,
             stream: (request.allow_stream && request.method == FetchMethod::Get).then_some(stream),
             method: request.method,
@@ -1204,6 +1246,22 @@ fn grant_list(reply: &Reply, name: &str, required: bool, matches: impl Fn(&str) 
     found
 }
 
+/// Whether `cross-origin-resource-policy` keeps `reply` from a page of
+/// another origin (Fetch §3.7). A redirect is held to it too (§4.4). A
+/// value that does not read keeps nothing, nor do two fields.
+fn withheld(reply: &Reply, same_origin: bool, same_site: bool) -> bool {
+    let mut fields = reply
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cross-origin-resource-policy"))
+        .map(|(_, value)| value.as_str());
+    match (fields.next(), fields.next()) {
+        (Some("same-origin"), None) => !same_origin,
+        (Some("same-site"), None) => !same_origin && !same_site,
+        _ => false,
+    }
+}
+
 fn grants_origin(reply: &Reply, origin: &str) -> bool {
     let mut fields = reply
         .headers
@@ -1248,11 +1306,17 @@ pub fn subresource_request(
             return Err(Failure::Stopped);
         }
         let cross = crossed || bound.is_some_and(|b| url.origin() != b.origin);
-        if cross && bound.is_none_or(|b| !b.cors) {
+        let granted = cross && bound.is_some_and(|b| b.others == Others::Granting);
+        if cross && bound.is_none_or(|b| b.others == Others::Refused) {
             return Err(Failure::Redirect);
         }
         if site.https() && !url.https {
             return Err(Failure::Mixed);
+        }
+        if let Some(admits) = bound.and_then(|b| b.admits) {
+            if !admits(&url, hops > 0) {
+                return Err(Failure::Policy);
+            }
         }
         if screen.blocks(&url).is_some() {
             return Err(Failure::Blocked);
@@ -1275,9 +1339,9 @@ pub fn subresource_request(
         };
         let target = url.text();
         let mut download = None;
-        let reply = if let Some(b) = bound.filter(|b| cross || b.method != FetchMethod::Get) {
+        let reply = if let Some(b) = bound.filter(|b| granted || b.method != FetchMethod::Get) {
             let mut reply = Reply::default();
-            if cross {
+            if granted {
                 b.preflight(fetcher, &target, ask, origin, stopped, &mut reply)?;
             }
             let result = fetcher.script(
@@ -1311,7 +1375,13 @@ pub fn subresource_request(
         if bound.is_some() && (stopped() || ask.deadline.is_some_and(|end| Instant::now() >= end)) {
             return Err(Failure::Stopped);
         }
-        if cross && !grants_origin(&reply, origin) {
+        if granted && !grants_origin(&reply, origin) {
+            return Err(Failure::Fetch);
+        }
+        if cross
+            && !granted
+            && bound.is_some_and(|b| withheld(&reply, url.origin() == b.origin, site.holds(&url)))
+        {
             return Err(Failure::Fetch);
         }
         if bound.is_some()
@@ -2858,7 +2928,7 @@ pub mod tests {
                 bytes: b"x",
                 media: "text/plain",
             }),
-            cors: true,
+            others: Others::Granting,
             ..RequestPolicy::local(origin, false)
         };
         let stopped = || !table.preflights.lock().unwrap().is_empty();

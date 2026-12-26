@@ -237,7 +237,7 @@ resource event and pending promise jobs, also on failure.
 
 `Session::prepare_with_policy` extends the async entry point. The
 browser passes all enforcing response fields to `script::Policy` and
-confines requests and redirects to the document's HTTPS origin,
+confines script requests and redirects to the document's HTTPS origin,
 apart from anonymous pinned classic script requests below.
 The binding intersects the fields and every HTML meta policy in the
 parsed document before releasing any script reference. Other entry
@@ -288,23 +288,33 @@ page. A script can change the link base even when no base element
 exists at startup. A meta sandbox is ignored. Unsupported syntax can refuse the
 page. Other directives do not supply script permissions.
 
-`Prepared::stylesheet_requests` lets this host gather startup sheets
-on the page's HTTPS origin when every policy permits both a connection
-and stylesheet access on that origin. For stylesheet requests the first
-style-src-elem wins, falling back to style-src then default-src. Self,
-wildcard and the HTTPS scheme can grant this access. An effective
-stylesheet directive also disables imports from inline style elements.
-`Prepared::inline_style_imports` reports that narrower permission.
-These checks apply to requests. Local styling of the document remains
-independent of policy.
+`Prepared::resources` lets this host load startup sheets, pictures and
+fonts (`script::Resources`). It holds each policy's effective lists:
+for sheets the first style-src-elem, falling back to style-src then
+default-src; for pictures img-src and for fonts font-src, each falling
+back to default-src. connect-src has no say in them.
+`Resources::admits` judges one URL, and the host asks it for every
+hop, telling whether a redirect led there. The host also holds each hop to
+HTTPS and public reach. Every policy must allow the URL.
 
-`Prepared::image_requests` and `Prepared::font_requests` require
-the same connection access and agreement by all img-src or font-src
-directives respectively. In each policy the first such directive
-wins, falling back to default-src. Font requests also need stylesheet
-access. For faces from inline style elements the host must additionally
-check `inline_style_imports`. The host restricts every hop to the
-document's HTTPS origin.
+A list is matched as CSP3 has it ("Does url match source list"): the
+wildcard; schemes, `http` standing for `https` too; `'self'`; and
+hosts with an optional scheme, leading `*.` for one label or more,
+port or `:*`, and path. A path ending in a slash names all below it,
+any other itself alone, percent-decoded piece by piece; after a
+redirect paths do not count, so that no answer tells where another
+site redirects. An IP address is no domain: the wildcard alone, a
+scheme and `'self'` match it, but no host source, `https://*` among
+them, except 127.0.0.1 written out. An expression that does not read
+as the grammar has it, its path too, a nonce, a hash and any
+other keyword match nothing, so nothing unread widens a grant. A
+nonce on a link grants no sheet. `Resources::of` a policy that refused
+a field allows nothing.
+
+An effective stylesheet directive also disables imports and faces from
+inline style elements; `Prepared::inline_style_imports` reports that
+narrower permission. These checks apply to requests. Local styling of
+the document remains independent of policy.
 
 The header and meta sets each admit at most 32 policies, 64 KiB of
 ASCII input and 256 nonce, digest or HTTPS origin keys. A refusal is sticky and

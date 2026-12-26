@@ -12,7 +12,7 @@ fn digest(text: &[u8], out: &mut crate::script::InlineHash) -> bool {
     true
 }
 
-fn prepare(html: &str, fields: &[&str]) -> Option<Prepared> {
+pub(super) fn prepare(html: &str, fields: &[&str]) -> Option<Prepared> {
     let b = Budget::new(32 << 20).unwrap();
     let mut policy = Policy::new(&b).unwrap();
     for value in fields {
@@ -33,48 +33,16 @@ fn prepare(html: &str, fields: &[&str]) -> Option<Prepared> {
 }
 
 #[test]
-fn separate_image_and_font_grants_still_require_a_connection() {
+fn inline_styles_import_only_without_an_effective_style_directive() {
     let source = "<script>1</script>";
-    for (policy, images, fonts) in [
-        ("img-src 'none'; img-src *", false, true),
-        ("font-src *; style-src 'none'", true, false),
-        (
-            "connect-src 'none'; img-src https:; font-src 'self'",
-            false,
-            false,
-        ),
-        (
-            "default-src 'none'; script-src 'unsafe-inline'; connect-src *; img-src https:",
-            true,
-            false,
-        ),
-    ] {
-        let page = prepare(source, &[policy]).unwrap();
-        assert_eq!(
-            (page.image_requests(), page.font_requests()),
-            (images, fonts)
-        );
-    }
-}
-
-#[test]
-fn sheet_requests_need_the_style_and_connection_grants() {
-    let source = "<script>1</script>";
-    let page = prepare(source, &[]).unwrap();
-    assert!(page.stylesheet_requests() && page.inline_style_imports());
-    let page = prepare(source, &["style-src 'none'; style-src-elem 'self'"]).unwrap();
-    assert!(page.stylesheet_requests() && !page.inline_style_imports());
+    assert!(prepare(source, &[]).unwrap().inline_style_imports());
     for policy in [
-        "style-src 'none'",
-        "style-src-elem 'none'; style-src 'self'",
-        "connect-src 'none'",
-        "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'",
+        "style-src 'none'; style-src-elem 'self'",
+        "style-src *",
+        "default-src 'self'; script-src 'unsafe-inline'",
     ] {
-        let page = prepare(source, &["style-src 'self'", policy]).unwrap();
-        assert!(
-            !page.stylesheet_requests() && !page.inline_style_imports(),
-            "{policy}"
-        );
+        let page = prepare(source, &["img-src *", policy]).unwrap();
+        assert!(!page.inline_style_imports(), "{policy}");
     }
 }
 

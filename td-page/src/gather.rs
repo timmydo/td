@@ -145,7 +145,8 @@ pub struct Sheets {
     encoding: Encoding,
     /// The page is `https`: an `http` sheet under it is mixed content.
     https: bool,
-    origin: Option<BudgetString>,
+    /// A page with script: no `data:` sheet is taken.
+    network_only: bool,
     /// The sheets linked and imported so far.
     taken: usize,
     tally: Tally,
@@ -174,8 +175,9 @@ impl Sheets {
         Self::collect(tree, url, encoding, page, false, true)
     }
 
-    /// Collect same-origin links and imports only. A scripted host
-    /// checks every URL again before fetching, including redirects.
+    /// Collect links and imports to be fetched only. A scripted host
+    /// checks every URL against its policy before fetching, including
+    /// redirects.
     pub fn for_script(
         tree: &Tree,
         url: &Url,
@@ -192,7 +194,9 @@ impl Sheets {
             && old.sheets() == new.sheets()
             && old.sheets().iter().all(|&id| {
                 old.sheet(id) == new.sheet(id)
-                    && old.attribute(id, "integrity") == new.attribute(id, "integrity")
+                    && ["integrity", "crossorigin"]
+                        .iter()
+                        .all(|name| old.attribute(id, name) == new.attribute(id, name))
             })
     }
 
@@ -210,9 +214,7 @@ impl Sheets {
         let mut sheets = Self {
             entries: td_alloc::BudgetVec::with_capacity(&texts, MAX_ENTRIES)?,
             imports: td_alloc::BudgetVec::with_capacity(&texts, MAX_SHEET_FETCHES)?,
-            origin: network_only
-                .then(|| BudgetString::copy(&texts, url.origin()))
-                .transpose()?,
+            network_only,
             texts,
             page: page.try_clone()?,
             encoding,
@@ -255,10 +257,6 @@ impl Sheets {
                     );
                 }
                 Some(Sheet::Linked { href, .. }) => {
-                    if sheets.origin.is_some() && tree.attribute(id, "integrity").is_some() {
-                        sheets.refuse(Refused::Skipped);
-                        continue;
-                    }
                     sheets.take(Some(id), None, 0, media, href, Some(base), encoding)?;
                 }
                 // Read from the tree, its imports td-css does not apply
@@ -351,9 +349,7 @@ impl Sheets {
             return Ok(());
         }
         self.taken += 1;
-        let data = self
-            .origin
-            .is_none()
+        let data = (!self.network_only)
             .then(|| data_url(href, &self.page))
             .flatten();
         if let Some(data) = data {
@@ -390,14 +386,6 @@ impl Sheets {
                 return Ok(());
             }
         };
-        if self
-            .origin
-            .as_ref()
-            .is_some_and(|origin| url.origin() != origin.as_str())
-        {
-            self.refuse(Refused::Failed);
-            return Ok(());
-        }
         let https = url.https;
         let text = url.text();
         drop(url);
@@ -510,6 +498,12 @@ impl Sheets {
     /// page's, or imported, at any depth, by one that was.
     pub fn is_foreign(&self, at: usize) -> bool {
         self.entries.get(at).is_some_and(|entry| entry.foreign)
+    }
+
+    /// The `link` sheet `at` is, whose attributes say how it is fetched;
+    /// none for an import.
+    pub fn link(&self, at: usize) -> Option<NodeId> {
+        self.entries.get(at)?.node
     }
 
     /// Sheet `at` is being fetched.
@@ -1461,22 +1455,31 @@ mod tests {
     }
 
     #[test]
-    fn a_scripted_tree_never_waits_on_a_foreign_sheet() {
+    fn a_scripted_tree_wants_other_sites_sheets_but_no_data() {
         let b = Budget::new(64 << 20).unwrap();
         let url = Url::parse("https://example.org/").unwrap();
-        let markup = "<link rel=stylesheet href='https://example.org:444/sheet'>
+        let markup = "<link rel=stylesheet href='data:text/css,p%7B%7D'>
+            <link rel=stylesheet href='http://example.org/mixed.css'>
             <style>@import 'https://example.com/sheet';</style>
-            <link rel=stylesheet href='/only.css'>";
+            <link rel=stylesheet href='/only.css' integrity=x>";
         let tree = Tree::parse(markup, Source::Markup, &b).unwrap();
         let mut sheets = Sheets::for_script(&tree, &url, Encoding::Utf8, &b, true).unwrap();
-        assert_eq!(sheets.wanted().unwrap().1, "https://example.org/only.css");
-        reply(
-            &mut sheets,
-            "https://example.org/only.css",
-            "@import 'https://example.com/imported';",
-        );
+        for (at_link, from, text) in [
+            (false, "https://example.com/sheet", "p{}"),
+            (
+                true,
+                "https://example.org/only.css",
+                "@import 'https://example.com/x';",
+            ),
+            (false, "https://example.com/x", "p{}"),
+        ] {
+            let (at, wanted) = sheets.wanted().unwrap();
+            assert_eq!(wanted, from);
+            assert_eq!(sheets.link(at).is_some(), at_link, "{from}");
+            reply(&mut sheets, from, text);
+        }
         assert!(!sheets.unsettled());
-        assert_eq!(sheets.tally().failed, 3);
+        assert_eq!(sheets.tally().failed + sheets.tally().skipped, 2);
     }
 
     #[test]
@@ -1491,6 +1494,7 @@ mod tests {
             "<base href=/><link rel=stylesheet href=b><style>p{}</style>",
             "<base href=/><link rel=stylesheet href=a media=print><style>p{}</style>",
             "<base href=/><link rel=stylesheet href=a integrity=bad><style>p{}</style>",
+            "<base href=/><link rel=stylesheet href=a crossorigin><style>p{}</style>",
             "<base href=/><link rel=stylesheet href=a disabled><style>p{}</style>",
             "<base href=/><link rel=stylesheet href=a><style>q{}</style>",
             "<base href=/><style>p{}</style><link rel=stylesheet href=a>",
