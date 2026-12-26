@@ -270,6 +270,10 @@ fn online_export_and_restore() {
         };
         assert!(pull(&"0".repeat(32), &[], false).is_empty());
         assert_eq!(fs::read_dir(&offsite).unwrap().count(), 0);
+        // What an export cut short leaves on the forge.
+        let left = dir.join("repo/.backup/export-1-0");
+        fs::create_dir_all(left.join("d")).unwrap();
+        fs::write(left.join("d/metadata.export"), "half").unwrap();
         let start = Instant::now();
         let receipt = pull(store, &[], true);
         eprintln!(
@@ -278,6 +282,7 @@ fn online_export_and_restore() {
         );
         let parsed = td_json::parse(receipt.trim()).unwrap();
         assert_eq!(parsed["status"].as_str(), Some("published"));
+        assert!(!left.exists());
         backup = format!("{}/{}", offsite.display(), parsed["copy"].as_str().unwrap());
         invoke(command, &["backup", "verify", &db, &backup], true);
         assert!(pull(store, &["--every", "86400"], true).contains("\"current\""));

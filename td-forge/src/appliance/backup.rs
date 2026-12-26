@@ -1,5 +1,5 @@
 //! One online logical backup for a separately enrolled SSH key.
-use super::{field, invalid, Command, Path, Stdio};
+use super::{field, invalid, Command, Path};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use td_alloc::format_into;
@@ -20,6 +20,30 @@ fn send(path: &str, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+/// Locks the repository's scratch directory, removes what an interrupted
+/// export left there and makes a stage in it. Every helper holds the lock too,
+/// so one that outlives its export is never cleared under its feet.
+fn stage(repo: &str) -> io::Result<(File, td_fs::TempDir)> {
+    let mut path = [0; 4096];
+    let scratch =
+        Path::new(format_into(&mut path, format_args!("{repo}/.backup")).map_err(|_| invalid())?);
+    td_fs::private_dir(scratch)?;
+    let lock = File::open(scratch)?;
+    lock.try_lock()?;
+    for entry in fs::read_dir(scratch)? {
+        let entry = entry?;
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("export-"));
+        if !ours || !entry.file_type()?.is_dir() {
+            return Err(invalid());
+        }
+        td_fs::remove_owned_tree(&entry.path())?;
+    }
+    Ok((lock, td_fs::TempDir::new_in(scratch, "export")?))
+}
+
 pub(crate) fn serve(db: &str, run: &str, repo: &str) -> io::Result<()> {
     let id_only = match std::env::var("SSH_ORIGINAL_COMMAND").as_deref() {
         Ok("backup-store") => true,
@@ -30,32 +54,22 @@ pub(crate) fn serve(db: &str, run: &str, repo: &str) -> io::Result<()> {
         return Err(invalid());
     }
     td_fs::check_private_dir(Path::new(repo))?;
-    let mut path = [0; 4096];
-    let scratch =
-        Path::new(format_into(&mut path, format_args!("{repo}/.backup")).map_err(|_| invalid())?);
-    td_fs::private_dir(scratch)?;
-    let lock = File::open(scratch)?;
-    lock.try_lock()?;
-    // A crash can leave a full backup here. Never accumulate another one.
-    if fs::read_dir(scratch)?.next().is_some() {
-        return Err(invalid());
-    }
-    let stage = td_fs::TempDir::new_in(scratch, "export")?;
+    let (lock, stage) = stage(repo)?;
     let mut input = [0; 4096];
     let input = format_into(
         &mut input,
         format_args!("{}/metadata.export", stage.display()),
     )
     .map_err(|_| invalid())?;
-    let process = || {
+    let process = || -> io::Result<Command> {
         let mut cmd = Command::new(db);
-        cmd.env_clear().stdin(Stdio::null());
-        cmd
+        cmd.env_clear().stdin(lock.try_clone()?);
+        Ok(cmd)
     };
     let mut report = [0; 1024];
     let digest = hex(
         field(
-            process().args(["export", "--run", run, "--out", input]),
+            process()?.args(["export", "--run", run, "--out", input]),
             11,
             &mut report,
         )?,
@@ -64,7 +78,7 @@ pub(crate) fn serve(db: &str, run: &str, repo: &str) -> io::Result<()> {
     let mut metadata = [0; 1024];
     let store = hex(
         field(
-            process().args(["verify-export", "--in", input]),
+            process()?.args(["verify-export", "--in", input]),
             3,
             &mut metadata,
         )?,
@@ -82,7 +96,7 @@ pub(crate) fn serve(db: &str, run: &str, repo: &str) -> io::Result<()> {
     let objects = format_into(&mut objects, format_args!("{}/objects", stage.display()))
         .map_err(|_| invalid())?;
     let count = field(
-        process().args([
+        process()?.args([
             "copy-objects",
             "--in",
             input,
@@ -180,6 +194,39 @@ mod tests {
         requests[BATCH] = 0;
         requests.push(0);
         assert!(transfer(dir, count as u64, &mut requests.as_slice(), &mut io::sink()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_export_does_not_block_the_next() -> io::Result<()> {
+        let repo = td_fs::TempDir::new("backup-leftover")?;
+        let scratch = repo.join(".backup");
+        td_fs::private_dir(&scratch)?;
+        let left = scratch.join("export-7-0");
+        fs::create_dir_all(left.join("d/objects"))?;
+        fs::write(left.join("d/metadata.export"), b"half")?;
+        let (lock, made) = stage(repo.to_str().unwrap())?;
+        assert!(!left.exists());
+        assert_eq!(fs::read_dir(&scratch)?.count(), 1);
+        // A running export is never taken for a leftover.
+        assert!(stage(repo.to_str().unwrap()).is_err());
+        assert!(made.exists());
+        drop((lock, made));
+        assert_eq!(fs::read_dir(&scratch)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_contents_of_the_scratch_directory_stay() -> io::Result<()> {
+        let repo = td_fs::TempDir::new("backup-unknown")?;
+        let scratch = repo.join(".backup");
+        td_fs::private_dir(&scratch)?;
+        fs::write(scratch.join("export-7-0"), b"a file")?;
+        assert!(stage(repo.to_str().unwrap()).is_err());
+        fs::remove_file(scratch.join("export-7-0"))?;
+        fs::create_dir(scratch.join("notes"))?;
+        assert!(stage(repo.to_str().unwrap()).is_err());
+        assert!(scratch.join("notes").exists());
         Ok(())
     }
 }

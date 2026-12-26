@@ -20,6 +20,7 @@ const IO: &str = "cannot access private backup storage";
 const INVALID: &str = "invalid backup or unexpected inventory";
 const FAILED: &str = "td-db-server failed, check backup and source";
 const PUBLICATION: &str = "publication uncertain, inspect vault before retry";
+const AHEAD: &str = "the newest copy is dated later than this clock, see td-infra/BACKUP.md";
 const MAX: usize = 4096;
 const STAGE: &str = ".td-infra-export";
 const RETIRED: &str = ".td-infra-retired";
@@ -81,14 +82,16 @@ fn object_path_fits(vault: &str, name: &str, objects: &str) -> Result<()> {
         .ok_or("published object path too long")
 }
 
-struct Database<'a>(&'a str);
+/// td-db-server, whose every process holds the vault's lock as its input: one
+/// that outlives a killed run still keeps the next run out.
+struct Database<'a>(&'a str, File);
 
 impl Database<'_> {
     fn report<'b>(&self, args: &[&str], buf: &'b mut [u8]) -> Result<&'b str> {
         let mut child = Command::new(self.0)
             .env_clear()
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(self.1.try_clone().map_err(|_| IO)?)
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -300,7 +303,37 @@ struct Vault<'a> {
     dir: td_fs::HeldLock,
 }
 
-impl Vault<'_> {
+impl<'a> Vault<'a> {
+    fn open(db: &'a str, path: &'a str, store: &'a str) -> Result<Self> {
+        let dir = root(path)?;
+        Ok(Self {
+            db: Database(db, dir.try_clone().map_err(|_| IO)?),
+            path,
+            store,
+            dir,
+        })
+    }
+
+    /// Removes what a run that was cut short left behind: a copy never
+    /// published, or one whose deletion had begun. The lock proves that the
+    /// run and its helpers are gone.
+    fn clear(&self) -> Result<()> {
+        for name in [STAGE, RETIRED] {
+            let mut path = [0; 4096];
+            let path = Path::new(join(self.path, name, &mut path)?);
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(INVALID),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(IO),
+            }
+            td_fs::remove_owned_tree(path)
+                .and_then(|()| self.dir.sync_all())
+                .map_err(|_| "cannot clear an interrupted run, inspect vault")?;
+        }
+        Ok(())
+    }
+
     fn verify(&self, name: &str, digest: &[u8; 64]) -> Result<Receipt> {
         let mut path = [0; 4096];
         let dir = join(self.path, name, &mut path)?;
@@ -547,36 +580,21 @@ pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             let start = std::time::Instant::now();
             let (dir, name) = path.rsplit_once('/').ok_or(BAD)?;
             let (store, id) = CopyId::parse(name)?;
-            let vault = Vault {
-                db: Database(db),
-                path: dir,
-                store,
-                dir: root(dir)?,
-            };
+            let vault = Vault::open(db, dir, store)?;
             let receipt = vault.restore(path, id, destination, size)?;
             writeln!(out,r#"{{"type":"restore","copy":"{name}","commit":{},"barrier":true,"elapsed_ms":{}}}"#,receipt.commit,start.elapsed().as_millis()).map_err(|_|"output failed")
         }
         ["verify", db, path] if absolute(db) && absolute(path) => {
             let (dir, name) = path.rsplit_once('/').ok_or(BAD)?;
             let (store, id) = CopyId::parse(name)?;
-            let vault = Vault {
-                db: Database(db),
-                path: dir,
-                store,
-                dir: root(dir)?,
-            };
+            let vault = Vault::open(db, dir, store)?;
             vault.check(id)?;
             id.emit(store, "verified", 0, None, out)
         }
         ["--apply", db, run, objects, path, options @ ..] if absolute(db) && absolute(path) => {
             let (every, keep) = policy(options)?;
             let (store, source) = source(run, objects, path)?;
-            let vault = Vault {
-                db: Database(db),
-                path,
-                store,
-                dir: root(path)?,
-            };
+            let vault = Vault::open(db, path, store)?;
             let mut items = Vec::new();
             inventory(path, store, &mut items)?;
             let now = u64::try_from(
@@ -587,23 +605,21 @@ pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             )
             .map_err(|_| BAD)?;
             let previous = if let Some(&last) = items.last() {
-                let receipt = vault.check(last)?;
-                let elapsed = now
-                    .checked_sub(last.ms)
-                    .ok_or("backup clock moved backwards")?;
+                let elapsed = now.checked_sub(last.ms).ok_or(AHEAD)?;
                 if elapsed < every {
                     return last.emit(store, "current", 0, None, out);
                 }
                 if elapsed == 0 {
                     return Err("backup already exists at this instant");
                 }
-                Some((last, receipt))
+                Some((last, vault.check(last)?))
             } else {
                 None
             };
             if items.len() == MAX {
                 return Err("backup inventory full, archive older copies first");
             }
+            vault.clear()?;
             let (copy, transfer) = vault.publish(source, now, previous)?;
             let prune = items.len().saturating_add(1).saturating_sub(keep);
             for item in items.into_iter().take(prune) {
@@ -668,7 +684,7 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let dir = td_fs::TempDir::new("td-export-entry").unwrap();
         let file = dir.join("metadata.export");
-        let db = Database("/nonexistent/td-db-server");
+        let db = Database("/nonexistent/td-db-server", File::open(&dir).unwrap());
         let check = || db.metadata(file.to_str().unwrap(), "").err();
         let listener = std::os::unix::net::UnixListener::bind(&file).unwrap();
         assert_eq!(check(), Some(INVALID));

@@ -42,3 +42,7 @@ harness = false
 [[test]]
 name = "azure"
 harness = false
+
+[[test]]
+name = "vault"
+harness = false

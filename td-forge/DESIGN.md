@@ -4405,7 +4405,9 @@ Require the server-set SSH_ORIGINAL_COMMAND to be exactly `backup-store`
 to read the export's store ID or `backup` for a negotiated transfer of
 the private pair. Neither request accepts arguments, alters access or
 restores state. Every export requires the private `REPO/.backup`
-directory locked exclusively and empty. Stage the export and only its
+directory locked exclusively, by the sender and each helper it starts.
+Under that lock remove the stage an interrupted export left, and refuse
+any other contents. Stage the export and only its
 verified inventory under that directory. Keep objects immutable and
 prevent collection for the entire copy. Restrict the key to a trusted
 vault account and supervise resource use.

@@ -31,17 +31,24 @@ td-infra backup verify DB COPY
 
 The first command takes a backup now and retains all copies. For an
 opt-in schedule, have an existing timer run the second command every
-hour. Each invocation runs once. It rechecks the newest copy and
-only takes a new backup after at least 86,400 seconds since its start
-time, recorded as Unix milliseconds. The interval and retention
+hour. Each invocation runs once. It reads the start time in the newest
+copy's name, in Unix milliseconds, and only takes a new backup after at
+least 86,400 seconds since then. A run that is not due reads no copy. One
+that is due rechecks the newest copy first. The interval and retention
 options work independently. When both appear, give the interval first.
 Changing retention takes effect on the next publication. A failed
-verification or clock rollback needs investigation.
+verification needs investigation.
+
+A newest copy dated later than this machine's clock stops every run and
+nothing is deleted, since either date may be the wrong one. If the clock
+is behind, set it. If that copy was taken while the clock was ahead, move
+it into another private archive.
 
 Read stdout only on exit zero. It contains one JSON receipt with
 `type` equal to `backup`, a `status`, the `copy` basename and the
 number `pruned`. A new backup reports `published`. A recent backup
-reports `current` without writing. The final command independently
+reports `current` without reading or writing one: its age says that no
+backup is due, not that it is sound. The final command independently
 rechecks a copy and reports `verified`. COPY is the absolute path of
 the directory named by a receipt. Keep that name intact on transfer.
 
@@ -83,7 +90,7 @@ td-infra backup --apply DB ssh:forge-export STORE VAULT --every 86400 --keep 7
 ```
 
 Schedule the second command hourly on the vault machine. It applies
-the local interval and retention policy. A current verified copy skips
+the local interval and retention policy. A recent copy skips
 the connection. A due run uses one noninteractive SSH connection
 with a one-hour deadline. Use matching forge and vault releases with
 [backup protocol 2](../td-forge/DESIGN.md#remote-logical-export).
@@ -111,8 +118,10 @@ consistent but unwanted state. Retain a separately protected archive
 outside automatic pruning.
 
 The sender serializes exports on the private `REPO/.backup` directory.
-After interruption inspect leftovers only with senders stopped. Remove
-verified disposable scratch there before trying again.
+Its lock is held by the sender and by every td-db-server it starts, so
+the next export that gets the lock removes what an interrupted one left.
+It takes only directories named `export-*` for that and refuses to run
+beside anything else.
 
 ## Publication and retention
 
@@ -135,9 +144,12 @@ before reaching that limit if retaining all copies.
 
 After an error inspect the vault before retry. A published copy can
 exist even after a failed sync, receipt or retention pass. Check the
-copy with `backup verify`. Inspect any `.td-infra-export` or
-`.td-infra-retired` left by an interruption when all writers are stopped
-before moving it aside. Keep a separately protected known-good archive.
+copy with `backup verify`. A run cut short by a power cut or a kill can
+leave `.td-infra-export`, a copy never published, or `.td-infra-retired`,
+one whose deletion had begun. The next due run removes both, once the
+newest copy has passed verification. The vault's lock is held by the run
+and by every td-db-server it starts, so it never removes what is still
+being written. Keep a separately protected known-good archive.
 A restore can reuse a store ID. Start a fresh vault after restore.
 
 ## Restore on an isolated machine
