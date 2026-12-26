@@ -12,6 +12,71 @@ owns persistence and validation. Keep service-specific commands and
 formats out of the window. A new setting must document its authority,
 default, effect at next boot and handling of incomplete changes.
 
+Select a tab or use Ctrl+1 through Ctrl+4. Up and Down, Tab and
+Shift+Tab or the wheel move the selection on the first three pages.
+Click a row or press Enter or Space to choose it. F5 reads the current
+settings. The status row shows the result. Leaving Forge blurs the
+section, including its paste and trust review, and stops periodic reads.
+Changing tabs discards an unsent name or time edit. A focus or size
+change cancels any press and pending paste. A request needs a matching
+press and release or a fresh Ctrl+Return on a submitted editing frame.
+A pending paste blocks review until it arrives, fails or is cancelled.
+A paste failure or refused edit leaves the entry unchanged. The window
+shows the problem and lets the user request review of the unchanged
+value once that frame has been submitted. Closing waits for a theme
+write or client launch to finish. The client can continue independently.
+
+## System
+
+This page takes a read-only snapshot on opening. It shows the running
+hostname and kernel from procfs, the OS label in os-release, td-netd's
+current report and the first available BAT0 or BAT1 charge percentage.
+The network summary stops before a lease's netmask. An absent or invalid
+reading is unavailable. Refresh after a network or power change.
+
+Sound, Recorder, Disk Usage and Task Manager open their existing windows
+under the same account. The only programs here are /bin/td-mixer with
+no argument or --recorder, /bin/td-dua and /bin/td-taskmgr. Disk Usage
+starts in Settings' working directory, the account home for a launcher
+start. A missing tool is offline. Each has at most one outstanding
+launch per Settings window. Closing Settings leaves the tools running.
+
+## Appearance
+
+Choose a colour sample or cycle a row to change one desktop program's
+saved palette. Compact layouts offer cycling alone. Settings uses
+[td-ui theme files](../td-ui/DESIGN.md#themes) under the signed-in
+account, defaulting to Sand for a missing file. F12 still changes the
+active program. A saved palette applies the next time that program
+opens, including after a restart. A failed read disables that row.
+A failed write reports the error and reads the choices again. Settings
+does not inspect an application's private home.
+
+## Name and time
+
+Computer name is the saved hostname for the next boot. Time zone
+and automatic mode persist across boots. Automatic sync defaults on
+and uses unauthenticated two-source NTP. UTC at refresh is a snapshot.
+A manual UTC request takes the exact entered instant at consent.
+Automatic sync may adjust it again. The clock service owns the RTC
+write and reports its outcome through [td-time status](../td-time/DESIGN.md).
+
+Settings reads /etc/hostname and bounded output from /bin/td-time
+status. A missing value or unavailable intake disables editing. Select
+a row, edit the value and select **Request review** or Ctrl+Return.
+Automatic sync proposes the opposite of the displayed mode. The only
+requests are /bin/td-authd request-hostname with a single name, and
+/bin/td-authd time with timezone, automatic or set and one literal value.
+A hostname cannot carry the shared dispatcher's space-separated words.
+
+The client validates the request and waits for [secure attention](../td-authd/DESIGN.md#elevation-operations).
+Press Ctrl+Alt+Escape, then H. Check the exact operation and value
+before approving it there. Switching pages or closing Settings does
+not cancel a request already handed to the client. It can still time
+out. An unsuccessful client exit leaves the outcome unconfirmed.
+Settings reads the values again after each attempt and never retries
+a write by itself. Observation and these changes run off the UI thread.
+
 ## Optional services
 
 **Forge Builder** offers this computer for checks. An unconfigured
@@ -118,7 +183,8 @@ The worker rejects a stale selection under the enrollment lock.
 
 ## Verification
 
-The host tests exercise native raster output, controls, stale input,
+The host tests exercise the page controls, palette samples, bounded
+observations, typed requests, native raster output, stale input,
 idle behavior, summary decoding, setup review and the fixed preparation
 arguments with a fixture in place of the worker.
 The desktop recipe includes the program and `td-settings-test` checks

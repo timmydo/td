@@ -10172,9 +10172,9 @@ mod tests {
         // Jail, login, update and the VM helper share the primary-account reader;
         // td-setup spells td-authd's setup intake path, and td-install's
         // storage worker includes its consent codec. The portal names
-        // authd's notebook credential intake path, and taskmgr names its
-        // settings intake for signals across workload accounts. A test of
-        // td-agent reads how authd words that no file of a workspace went.
+        // authd's notebook credential intake path. Settings and taskmgr
+        // name its settings intake for time, hostname and signal requests.
+        // A td-agent test reads the authd workspace status message.
         assert_eq!(
             readers_of("td-authd"),
             [
@@ -10186,6 +10186,7 @@ mod tests {
                 "td-login",
                 "td-portal",
                 "td-secret",
+                "td-settings",
                 "td-setup",
                 "td-taskmgr",
                 "td-update",

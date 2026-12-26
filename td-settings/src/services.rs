@@ -2,11 +2,9 @@
 mod recovery;
 mod setup;
 use crate::worker::{Action, Link, State, Summary};
-use crate::Section;
+use crate::{Handoff, Launch, Section};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
-use td_alloc::{Budget, BudgetShared};
 use td_ui::chrome::{Button, ROW};
 use td_ui::raster::{
     fill, text_run, Draw, GlyphStyle, Rect, Surface, ACCENT, BORDER, CHROME, INK, PAPER, SELECTED,
@@ -32,29 +30,13 @@ enum Event {
 
 type Outcome = Option<(Summary, bool)>;
 
-// Closing the window may detach a running setup but must not race exec.
-struct Launch(BudgetShared<OnceLock<()>>);
-impl Drop for Launch {
-    fn drop(&mut self) {
-        let _ = self.0.set(());
-    }
-}
-
-impl Drop for Services {
-    fn drop(&mut self) {
-        if let Some(start) = self.launch.take() {
-            start.wait();
-        }
-    }
-}
-
 pub(super) struct Services {
     update: fn(Option<Action>) -> Outcome,
     summary: Option<Summary>,
     form: Option<setup::Form>,
     review: Option<recovery::Review>,
     prepare: fn(Command, Launch) -> bool,
-    launch: Option<BudgetShared<OnceLock<()>>>,
+    launch: Option<Handoff>,
     failed_in: Option<State>,
     blurred: bool,
     next: Option<u64>,
@@ -155,10 +137,7 @@ impl Services {
     }
 
     fn begin_command(&mut self, command: Command) {
-        let start = Budget::new(4096)
-            .and_then(|b| BudgetShared::new(&b, OnceLock::new()))
-            .and_then(|gate| Ok((Launch(gate.try_clone()?), gate)));
-        let Ok((launch, gate)) = start else {
+        let Some((launch, gate)) = Handoff::pair() else {
             if let Some(form) = &mut self.form {
                 form.failed();
             } else {
@@ -1537,7 +1516,7 @@ mod tests {
         app.input(key("Return"), &mut Selection);
         frame(&mut app);
         app.input(key("C-Return"), &mut Selection);
-        let gate = app.page.launch.as_ref().unwrap().try_clone().unwrap();
+        let gate = app.page.launch.as_ref().unwrap().0.try_clone().unwrap();
         assert_eq!(app.input(Input::Close, &mut Selection), Flow::Quit);
         drop(app);
         assert!(gate.get().is_some());
