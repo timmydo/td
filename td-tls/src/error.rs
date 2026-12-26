@@ -29,6 +29,11 @@ pub enum Error {
     Version,
     /// No suite, group or signature both sides take.
     Negotiation,
+    /// TLS 1.2 without the extended master secret (RFC 7627).
+    Unbound,
+    /// TLS 1.2 without the word that this is a connection's first handshake
+    /// (RFC 5746), or with another.
+    Renegotiation,
     /// A record that does not open.
     Record,
     /// A handshake signature that does not verify.
@@ -60,7 +65,7 @@ impl Error {
             Self::Unexpected => 10,
             Self::Record => 20,
             Self::Overflow => 22,
-            Self::Negotiation => 40,
+            Self::Negotiation | Self::Unbound | Self::Renegotiation => 40,
             Self::Certificate(X::Unsupported) => 43,
             Self::Certificate(X::Expired | X::NotYetValid) => 45,
             Self::Certificate(X::Untrusted) => 48,
@@ -96,6 +101,8 @@ impl core::fmt::Display for Error {
             Self::Uncertified => "no TLS certificate",
             Self::Version => "no TLS version in common",
             Self::Negotiation => "no TLS algorithms in common",
+            Self::Unbound => "TLS 1.2 without the extended master secret",
+            Self::Renegotiation => "TLS 1.2 without secure renegotiation",
             Self::Record => "TLS record does not authenticate",
             Self::Signature => "bad TLS handshake signature",
             Self::Finished => "bad TLS Finished",

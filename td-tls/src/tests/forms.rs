@@ -200,9 +200,8 @@ fn a_missing_extension() {
     assert_eq!(retry(&[(51, &[0, 23])]), Err(Error::Missing));
     assert_eq!(retry(&[VERSION]), Err(Error::Illegal));
     assert_eq!(request(&[]), Err(Error::Missing));
-    for sound in [(23, &[][..]), (0xff01, &[0])] {
-        assert_eq!(hello_tls12(&[sound]), Err(Error::Negotiation));
-    }
+    assert_eq!(hello_tls12(&[(23, &[])]), Err(Error::Renegotiation));
+    assert_eq!(hello_tls12(&[(0xff01, &[0])]), Err(Error::Unbound));
     assert_eq!(hello_tls13(&[VERSION, (51, &share)]), Ok(()));
     for (kind, tls13, tls12) in [
         (server::GROUPS, Error::Missing, Some(Error::Negotiation)),

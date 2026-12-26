@@ -415,7 +415,9 @@ The first of these that holds, for a field as for a whole message:
 | An extension td knows, in a TLS 1.3 message that RFC 8446 4.2's table does not have it in | `Illegal` | `illegal_parameter` |
 | Any other that was not offered, in its right message or not known | `Extension` | `unsupported_extension` |
 | An extension TLS 1.3 requires, not there | `Missing` | `missing_extension` |
-| One td requires in TLS 1.2, not there, or an earlier handshake's `renegotiation_info` | `Negotiation` | `handshake_failure` |
+| In TLS 1.2, no `extended_master_secret` | `Unbound` | `handshake_failure` |
+| In a TLS 1.2 ServerHello, no `renegotiation_info`; in either hello, an earlier handshake's | `Renegotiation` | `handshake_failure` |
+| In a TLS 1.2 ClientHello, no `supported_groups` or no `signature_algorithms` | `Negotiation` | `handshake_failure` |
 | A choice that was not offered, a share that is no key of its group, or any value the RFC forbids | `Illegal` | `illegal_parameter` |
 | An offer with nothing in it that td takes | `Version`, `Negotiation`, `Host` or `Protocol` | `protocol_version`, `handshake_failure`, `unrecognized_name` or `no_application_protocol` |
 

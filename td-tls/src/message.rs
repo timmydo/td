@@ -428,13 +428,13 @@ impl<'a> Greeting<'a> {
     /// bound to it (RFC 7627), and it is a connection's first (RFC 5746).
     pub(crate) fn is_sound(&self) -> Result<(), Error> {
         if !self.bound {
-            return Err(Error::Negotiation);
+            return Err(Error::Unbound);
         }
         if self
             .renegotiation
             .is_some_and(|earlier| !earlier.is_empty())
         {
-            return Err(Error::Negotiation);
+            return Err(Error::Renegotiation);
         }
         match self.points {
             Some(formats) if !formats.contains(&0) => Err(Error::Illegal),

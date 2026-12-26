@@ -284,11 +284,11 @@ fn what_a_hello_must_have() {
     }
     assert_eq!(refused(&|h| h.compression = vec![1, 0]), None);
     assert_eq!(refused(&|h| h.compression = vec![1]), Some(Error::Illegal));
-    assert_eq!(refused(&|h| h.remove(BOUND)), Some(Error::Negotiation));
+    assert_eq!(refused(&|h| h.remove(BOUND)), Some(Error::Unbound));
     assert_eq!(refused(&|h| h.set(BOUND, vec![0])), Some(Error::Decode));
     // One that renegotiates, and one that does not know what that is.
     let renewed = refused(&|h| h.set(FRESH, run(1, &[1; 12])));
-    assert_eq!(renewed, Some(Error::Negotiation));
+    assert_eq!(renewed, Some(Error::Renegotiation));
     assert_eq!(refused(&|h| h.set(FRESH, vec![])), Some(Error::Decode));
     // TLS 1.3's share is read, though there is no use for it here.
     assert_eq!(refused(&|h| h.set(SHARES, vec![0, 0])), None);

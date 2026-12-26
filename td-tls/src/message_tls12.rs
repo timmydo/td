@@ -90,7 +90,7 @@ impl<'a> ServerHello<'a> {
                 EXTENDED_MASTER_SECRET if value.is_empty() => bound = true,
                 EXTENDED_MASTER_SECRET => return Err(Error::Decode),
                 RENEGOTIATION if message::earlier(value)?.is_empty() => fresh = true,
-                RENEGOTIATION => return Err(Error::Negotiation),
+                RENEGOTIATION => return Err(Error::Renegotiation),
                 POINT_FORMATS => uncompressed(value)?,
                 message::ALPN if alpn != Alpn::None => {
                     protocol = Some(chosen_protocol(value, alpn)?);
@@ -105,8 +105,11 @@ impl<'a> ServerHello<'a> {
             }
             Ok(())
         })?;
-        if !bound || !fresh {
-            return Err(Error::Negotiation);
+        if !bound {
+            return Err(Error::Unbound);
+        }
+        if !fresh {
+            return Err(Error::Renegotiation);
         }
         Ok(Self {
             random,

@@ -510,15 +510,15 @@ fn the_extensions_a_server_must_and_may_send() {
         hello(|s| s.extensions = list.clone())
     };
     assert_eq!(only(&[&fresh, &bound]), Ok(None));
-    assert_eq!(only(&[&fresh]), Err(Error::Negotiation));
-    assert_eq!(only(&[&bound]), Err(Error::Negotiation));
-    assert_eq!(only(&[]), Err(Error::Negotiation));
+    assert_eq!(only(&[&fresh]), Err(Error::Unbound));
+    assert_eq!(only(&[&bound]), Err(Error::Renegotiation));
+    assert_eq!(only(&[]), Err(Error::Unbound));
     assert_eq!(only(&[&bound, &fresh, &fresh]), Err(Error::Illegal));
     let wrong = extension(23, &[0]);
     assert_eq!(only(&[&wrong, &fresh]), Err(Error::Decode));
     // An earlier handshake's Finished, where there was none.
     let wrong = extension(0xff01, &[1, 7]);
-    assert_eq!(only(&[&bound, &wrong]), Err(Error::Negotiation));
+    assert_eq!(only(&[&bound, &wrong]), Err(Error::Renegotiation));
 
     assert_eq!(adding(0, &[]), Ok(None));
     assert_eq!(adding(0, &[0]), Err(Error::Decode));

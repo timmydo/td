@@ -873,8 +873,8 @@ impl Rows {
             "1.2 without the extended master secret",
             good,
             &["-tls1_2", "-no_ems"],
-            |pair| td_refuses(pair, Error::Negotiation, 40),
-            |pair| td_refuses(pair, Error::Negotiation, 40),
+            |pair| td_refuses(pair, Error::Unbound, 40),
+            |pair| td_refuses(pair, Error::Unbound, 40),
         );
         self.both(
             "1.3 with no group in common",
