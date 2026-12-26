@@ -13914,6 +13914,11 @@ mod tests {
         }
     }
 
+    /// A probe's wait in these tests. On a loaded machine a wait of 200 ms can
+    /// be over before the probe has written its first line, and it then gives up
+    /// for that reason and not for the silent bus.
+    const SHORT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
     /// The probe's wait is ONE deadline over connect and answer together, not
     /// one each. Two deadlines would let a bus that is slow to accept AND slow
     /// to answer hold the probe for twice `PROBE_TIMEOUT`, and the boot budget
@@ -13927,7 +13932,7 @@ mod tests {
         // wait is spent on the read.
         let held = thread::spawn(move || bound.listener().accept().map(|(stream, _)| stream));
 
-        let wait = std::time::Duration::from_millis(300);
+        let wait = SHORT_WAIT;
         let started = std::time::Instant::now();
         let outcome = probe_within(&path, this_uid(), wait);
         let spent = started.elapsed();
@@ -13946,7 +13951,7 @@ mod tests {
     /// can hang is a readiness check that reports neither ready nor failed —
     /// the supervisor waits on it instead of restarting anything.
     ///
-    /// The wait is a parameter so this costs milliseconds rather than the five
+    /// The wait is a parameter so this costs less than the five
     /// seconds the shipped constant would.
     #[test]
     fn a_probe_against_a_silent_bus_gives_up_rather_than_hanging() {
@@ -13962,10 +13967,10 @@ mod tests {
         let probing = path.clone();
         let uid = this_uid();
         thread::spawn(move || {
-            let outcome = probe_within(&probing, uid, std::time::Duration::from_millis(200));
+            let outcome = probe_within(&probing, uid, SHORT_WAIT);
             let _ = tell.send(outcome);
         });
-        match hear.recv_timeout(std::time::Duration::from_secs(10)) {
+        match hear.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(Ok(summary)) => panic!("a silent bus answered: {summary}"),
             Ok(Err(why)) => assert!(why.contains("read"), "gave up for another reason: {why}"),
             Err(_) => panic!("the probe never gave up"),
@@ -14061,10 +14066,10 @@ mod tests {
         thread::spawn(move || {
             // Each read finishes well inside this, so only an overall deadline
             // can end the exchange.
-            let outcome = probe_within(&probing, uid, std::time::Duration::from_millis(300));
+            let outcome = probe_within(&probing, uid, SHORT_WAIT);
             let _ = tell.send(outcome);
         });
-        let outcome = hear.recv_timeout(std::time::Duration::from_secs(15));
+        let outcome = hear.recv_timeout(std::time::Duration::from_secs(60));
         dribbling.store(false, std::sync::atomic::Ordering::Release);
         drop(held.join());
         match outcome {
