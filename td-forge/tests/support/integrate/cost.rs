@@ -829,6 +829,69 @@ fn warm_clone_and_review_pages_are_bounded() {
     limits.finish();
 }
 
+/// Land `old` as a file on main, change it to `new` on a branch, and answer
+/// the pages of that change.
+fn large_change(f: &Fixture, old: &str, new: &str) -> String {
+    let base = main_tip(f);
+    let write = |text: &str| {
+        fs::write(f.scratch.join("client/large.txt"), text).unwrap();
+        f.git(&["-C", "client", "add", "large.txt"]);
+        f.git(&["-C", "client", "commit", "-q", "-m", "large"]);
+        push(f);
+        f.git(&["-C", "client", "rev-parse", "HEAD"])
+    };
+    branch(f, "large");
+    let tip = write(old);
+    let base = land(f, "large", &tip, &base);
+    branch(f, "edit");
+    let tip = write(new);
+    format!("pr={}", prepare_pr(f, "edit", &tip, &base, 0).0)
+}
+
+/// Two changed lines of a 2 MiB file: a page reads the file's two sides
+/// and no more, the PR page twice, to count the lines and to show them.
+#[test]
+#[ignore = "requires host Git"]
+fn a_small_change_in_a_large_file_reads_that_file_alone() {
+    let f = forge();
+    let line = |i: usize| format!("{i:06} {}\n", i.wrapping_mul(0x9e37_79b9) % 1_000_003);
+    let old: String = (0..160_000).map(line).collect();
+    assert!(old.len() > 2 << 20);
+    let new = old
+        .replace(&line(70), "first\n")
+        .replace(&line(159_000), "last\n");
+    let pr = large_change(&f, &old, &new);
+    let mut limits = Limits::new("large-file-pages");
+    let size = old.len() as u64;
+    for (name, query, reads) in [
+        ("PR", pr.clone(), 4),
+        ("file", format!("{pr}&step=0&file=2"), 2),
+        (
+            "part",
+            format!("{pr}&step=0&file=2&context=all&from=100000"),
+            2,
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let (html, w) = page(&f, &query, 200);
+        eprintln!("{name}: {:?}, {} bytes", started.elapsed(), html.len());
+        let shown = if name == "part" { 100_001 } else { 159_001 };
+        assert!(html.contains(&line(shown - 1)[..6]), "{html}");
+        let context = 256 << 10;
+        limits.at_most(name, "complete verifications", w.complete, 0);
+        limits.at_most(name, "objects verified", w.verified, 200);
+        limits.at_most(name, "bytes inflated", w.inflated, reads * size + context);
+        limits.at_most(
+            name,
+            "bytes reconstructed",
+            w.reconstructed,
+            reads * size + context,
+        );
+        assert!(html.len() < 400 << 10, "{name}: {}", html.len());
+    }
+    limits.finish();
+}
+
 /// PRs on top of each other: what each sits on is found once per push, and
 /// neither an idle pass nor a page looks for it again.
 #[test]

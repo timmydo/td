@@ -520,11 +520,13 @@ const ANCHOR: usize = 32;
 // Once the page holds this much, its lists of files stop.
 const LIST: usize = 1 << 20;
 
-/// What the candidate holds beyond what the owner approved, file by file.
+/// What the candidate holds beyond what the owner approved, file by file,
+/// or with `&file=FILE` what of one file its view shows.
 pub(super) fn since<A: Reservations>(
     page: &mut Page<'_, A>,
     path: &Path,
     token: &[u8; 32],
+    one: Option<(usize, lines::View)>,
 ) -> Result<(), Failure> {
     let key = Id::Sha256(*token);
     let Some((topic, mark)) = standing::mark_of(page.admission, path, token)? else {
@@ -575,6 +577,15 @@ pub(super) fn since<A: Reservations>(
                 contents,
             } => (deltas, fresh, contents),
         };
+        if let Some((file, view)) = one {
+            let i = file.checked_sub(1).ok_or(Failure::Usage)?;
+            let delta = deltas.get(i).ok_or(Failure::Usage)?;
+            page.markup(format_args!(
+                r#"<p><a href="?since={key}#f{file}">All that changed since you approved</a></p>"#
+            ))?;
+            let mut budget = stat::PageBudget::for_changes();
+            return section(page, delta, contents, &mut budget, key, (file, Some(view)));
+        }
         if deltas.is_empty() {
             page.text("<p>Every file is as you approved it")?;
             page.text(if fresh.is_empty() {
@@ -592,7 +603,7 @@ pub(super) fn since<A: Reservations>(
         let mut budget = stat::PageBudget::for_changes();
         for (i, delta) in deltas.iter().enumerate() {
             let start = page.body.len();
-            let shown = section(page, delta, contents, &mut budget, i + 1);
+            let shown = section(page, delta, contents, &mut budget, key, (i + 1, None));
             let rest = ENDING.saturating_add(listed.saturating_mul(ANCHOR));
             let full = page.body.len().saturating_add(rest) > crate::html::MAX_PAGE;
             match shown {
@@ -606,7 +617,8 @@ pub(super) fn since<A: Reservations>(
                         page.markup(format_args!("<i id=\"f{}\"></i>", file + 1))?;
                     }
                     page.markup(format_args!(
-                        r##"<p class="cut">The changes of the last {left} file{s} in <a href="#files">the list</a> are not shown: a page holds at most 2 MiB. <a href="?pr={key}">The PR</a> compares its files with main.</p>"##
+                        r##"<p class="cut">The changes of the last {left} file{s} in <a href="#files">the list</a> are not shown: a page holds at most 2 MiB. <a href="?since={key}&amp;file={}">Open the first by itself</a>, or see <a href="?pr={key}">the PR</a>, which compares its files with main.</p>"##,
+                        i + 1
                     ))?;
                     break;
                 }
@@ -716,14 +728,22 @@ fn section(
     delta: &standing::Delta<'_>,
     contents: &mut dyn standing::Contents,
     budget: &mut stat::PageBudget,
-    file: usize,
+    key: Id,
+    (file, view): (usize, Option<lines::View>),
 ) -> Result<(), Failure> {
     let (old, new) = (delta.expected, delta.actual);
     page.markup(format_args!(
         "<section class=\"file\" id=\"f{file}\"><h3><a href=\"#f{file}\"><bdi>"
     ))?;
     page.review_text(delta.path, false)?;
-    page.text("</bdi></a></h3><p>")?;
+    page.text("</bdi></a>")?;
+    let link = lines::File::Since { key, file };
+    if view.is_none() {
+        page.markup(format_args!(
+            " <a class=\"view\" href=\"{link}\">View file</a>"
+        ))?;
+    }
+    page.text("</h3><p>")?;
     let change = Change::between(delta.path, old, new);
     change.describe(page, change.status)?;
     page.text("</p>")?;
@@ -740,25 +760,20 @@ fn section(
     } else if old.id == new.id {
         page.text("<p>Same content.</p>")?;
     } else if !budget.open() {
-        page.text(SPENT)?;
+        lines::spent(page, link)?;
     } else if let (Some(before), Some(after)) = (read(old)?, read(new)?) {
         budget.charge(before.len().saturating_add(after.len()));
-        if before.is_empty() && after.is_empty() {
-            page.text("<p>An empty file.</p>")?;
-        } else {
-            lines::hunks_saying(page, &before, &after, budget, file, REPLACED, SPENT)?;
+        match view {
+            Some(view) => {
+                lines::show(page, &before, &after, link, view)?;
+            }
+            None => lines::section(page, &before, &after, budget, link)?,
         }
     } else {
-        page.text("<p>Not compared: a side is too large, or the forge no longer holds it. The PR shows the file against main.</p>")?;
+        page.text("<p>Not compared: the forge no longer holds the text you approved, or it was too large to keep. The PR shows the file against main.</p>")?;
     }
     Ok(page.text("</section>")?)
 }
-
-// This page has no page per file; the PR compares with main instead.
-const SPENT: &str =
-    "<p>Not shown: this page's comparison budget is spent. The PR shows the file against main.</p>";
-const REPLACED: &str =
-    "<p>Too large a change to compare line by line. The PR shows the file against main.</p>";
 
 // What `consents_on` returns at most.
 const RECENT: usize = 8;

@@ -6,6 +6,7 @@ use core::str;
 
 #[path = "../../engine/src/crc32.rs"]
 mod crc32;
+pub mod lines;
 pub mod meter;
 pub mod object;
 pub mod pack;

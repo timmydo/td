@@ -183,6 +183,9 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     assert!(!recent.contains(&first) && recent.contains(&last));
     assert!(recent.contains("Canceled") && recent.contains("Superseded"));
     assert!(recent.contains(&format!("?{history}&amp;through=1#jobs")));
+    // Past the last push there is none more to show.
+    let whole = view(&f, &format!("{history}&through={}", u64::MAX));
+    assert_eq!(whole.matches("?log=").count(), 32);
     let old = view(&f, &format!("{history}&through=1"));
     assert!(old.contains(&format!("?{log}")) && !old.contains(&last));
     assert!(old.contains("Latest attempts") && !old.contains("Earlier attempts"));
@@ -609,7 +612,7 @@ fn file_sections_show_line_stats_and_totals() {
     let (summary, rest) = page.split_once("</section>").unwrap();
     assert!(summary.contains("5 added · 0 modified · 0 deleted · 0 renamed"));
     let (files, changes) = rest.split_once("<h2 id=\"changes\">").unwrap();
-    let combined = "5 files changed, 6 insertions(+) · lines not counted for 1 file</p>";
+    let combined = "5 files changed, 4103 insertions(+)</p>";
     assert!(files.contains(combined), "{files}");
     let row = |n: usize, path: &str, stat: &str| {
         format!(
@@ -625,7 +628,7 @@ fn file_sections_show_line_stats_and_totals() {
         format!(r#"<b class="add">+{added}</b> <b class="del">−{removed}</b>"#)
     };
     for (n, path, stat) in [
-        (1, "big.txt", "added large".to_owned()),
+        (1, "big.txt", format!("added {}", lines(4097, 0))),
         (2, "bin.dat", "added binary".to_owned()),
         (3, "mod", "added submodule".to_owned()),
         (4, "new&lt;name&gt;.txt", format!("added {}", lines(2, 0))),
@@ -645,7 +648,7 @@ fn file_sections_show_line_stats_and_totals() {
     let first = commit(1);
     assert!(first.contains(&row(3, "gone.txt", &format!("added {}", lines(3, 0)))));
     assert!(first.contains(&row(4, "mod", &format!("added {}", lines(1, 0)))));
-    assert!(first.contains("6 files changed, 9 insertions(+) · lines not counted for 1 file</p>"));
+    assert!(first.contains("6 files changed, 4106 insertions(+)</p>"));
     let second = commit(2);
     let file_page = |n: usize| {
         format!(" <a class=\"view\" href=\"?{key}&amp;step=2&amp;file={n}\">View file</a></h3>")
@@ -688,6 +691,71 @@ fn file_sections_show_line_stats_and_totals() {
     let text = get(&mut request(&f, &format!("{key}&step=2&file=6")), 200);
     assert_eq!(text.matches("</i>+").count(), 2);
     assert_eq!(text.matches("</i>-").count(), 1);
+}
+
+/// A small change in a large file and a change larger than a page: all of
+/// both can be read in the browser.
+#[test]
+#[ignore = "requires host Git"]
+fn large_files_and_large_changes_are_read_in_parts() {
+    let (f, base) = start("sha1", "branch");
+    let line = |i: usize| format!("{i:05} {}\n", "words ".repeat(6));
+    let old: String = (1..=18_000).map(line).collect();
+    assert!(old.len() > 700_000);
+    let path = f.scratch.join("large.md");
+    fs::write(&path, &old).unwrap();
+    f.git(&["add", "large.md"]);
+    f.git(&["commit", "-m", "large"]);
+    let new = old.replace(&line(9), "nine\n").replace(&line(17_500), "");
+    fs::write(&path, new).unwrap();
+    let added: String = (0..5000).map(|i| format!("added {i}\n")).collect();
+    fs::write(f.scratch.join("new.txt"), added).unwrap();
+    fs::write(f.scratch.join("pic"), [0; 3000]).unwrap();
+    f.git(&["add", "large.md", "new.txt", "pic"]);
+    let tip = f.submit("edit");
+    let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let key = format!("pr={}", p.ticket);
+    let html = |query: &str| get(&mut request(&f, &format!("{key}{query}")), 200);
+    let page = html("&commit=2");
+    assert!(!page.contains("CLI"), "{page}");
+    assert!(page.contains("3 files changed, 5001 insertions(+), 2 deletions(−)</p>"));
+    for part in [
+        "@@ -6,7 +6,7 @@</a>\n 00006 words",
+        "</del><ins>+nine\n</ins> 00010 words",
+        "@@ -17497,7 +17497,6 @@</a>\n 17497 words",
+        "<p>Binary data, so it has no lines to show: 2.9 KiB.</p>",
+        "\n+added 1999\n</ins></pre>",
+        "&amp;step=2&amp;file=2&amp;from=2000\">Next lines of this file</a> · 3000 more lines</p>",
+    ] {
+        assert!(page.contains(part), "{part}");
+    }
+    assert!(!page.contains("added 2000\n"));
+    let file = html("&step=2&file=1");
+    let gap = "file=1&amp;context=all&amp;from=17297\">17484 unchanged lines</a>";
+    assert!(file.contains(gap), "{file}");
+    assert!(file.contains(&format!("?{key}&amp;step=2&amp;file=2\">Next file</a>")));
+    let whole = html("&step=2&file=1&context=all&from=17297");
+    assert!(whole.contains("17297 </i> 17297 words") && whole.contains("</i>-17500 words"));
+    let last = html("&step=2&file=2&from=4000");
+    assert!(last.contains("</i>+added 4999</span>") && !last.contains("Next lines"));
+    assert!(last.contains("&amp;file=2&amp;from=2000\">Previous lines</a>"));
+    for bad in ["&context=3", "&from=x", "&from=1&context=all", "&from=1.0"] {
+        get(&mut request(&f, &format!("{key}&step=2&file=1{bad}")), 400);
+    }
+    get(&mut request(&f, &format!("{key}&step=2&file=4")), 400);
+    // The largest number an address can hold is past the end, no fault.
+    let most = u64::MAX;
+    let all = html(&format!("&step=2&file=2&context=all&from=0.{most}"));
+    assert!(all.contains("<em>from byte 8:</em>"), "{all}");
+    let past = html(&format!("&step=2&file=2&from={most}.{most}"));
+    assert!(past.contains("<p>Past the last of the 5000 lines shown.</p>"));
+    for bad in [
+        format!("&step={most}&file=1"),
+        format!("&step=2&file={most}"),
+        format!("&commit={most}"),
+    ] {
+        get(&mut request(&f, &format!("{key}{bad}")), 400);
+    }
 }
 
 #[test]

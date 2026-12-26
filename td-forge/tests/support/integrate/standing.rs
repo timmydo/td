@@ -1683,7 +1683,12 @@ fn the_since_page_names_every_difference() {
     }
     let files = part("<h3 id=\"files\">", "<section");
     for (n, name, status, shown) in [
-        (1, "a/bin", "Modified", "Binary content."),
+        (
+            1,
+            "a/bin",
+            "Modified",
+            "Binary data, so it has no lines to show: 4 bytes before, 4 bytes now.",
+        ),
         (2, "a/empty", "Deleted", "An empty file."),
         (3, "a/none", "Added", "An empty file."),
         (
@@ -1705,7 +1710,17 @@ fn the_since_page_names_every_difference() {
             "{section}"
         );
     }
-    assert!(!html.contains("Its file page"), "{html}");
+    let one = view(&f, &format!("since={}&file=5", q.ticket));
+    assert!(
+        one.contains("</i>+b/y.rs 0<") && !one.contains("a/x.rs"),
+        "{one}"
+    );
+    assert!(one.contains(&format!("?since={}#f5\"", q.ticket)), "{one}");
+    let most = format!("&file={}", u64::MAX);
+    for bad in ["&file=6", "&file=0", "&file=1&from=", &most] {
+        let query = format!("since={}{bad}", q.ticket);
+        review::get(&mut review::request(&f, &query), 400);
+    }
 }
 
 #[test]
@@ -1752,10 +1767,10 @@ fn the_since_page_marks_what_does_not_show() {
 #[ignore = "requires host Git"]
 fn a_cut_since_page_still_lists_every_file() {
     let (f, ..) = approved("branch");
-    // Each of these files escapes to about half a megabyte.
+    // Each of these files fills a part of 256 KiB.
     let text = ("&".repeat(99) + "\n").repeat(1000);
     fs::create_dir_all(f.scratch.join("a/docs")).unwrap();
-    for n in 1..=6 {
+    for n in 1..=9 {
         fs::write(f.scratch.join(format!("a/docs/{n}.md")), &text).unwrap();
     }
     f.git(&["add", "a/docs"]);
@@ -1767,7 +1782,7 @@ fn a_cut_since_page_still_lists_every_file() {
         cut.contains("in <a href=\"#files\">the list</a> are not shown"),
         "{cut}"
     );
-    for n in 1..=6 {
+    for n in 1..=9 {
         let row = format!("<a href=\"#f{n}\"><bdi>a/docs/{n}.md</bdi></a> Added<");
         assert!(html.contains(&row), "{row}");
         assert_eq!(html.matches(&format!(" id=\"f{n}\"")).count(), 1);

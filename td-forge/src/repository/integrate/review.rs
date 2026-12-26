@@ -10,7 +10,7 @@ pub(super) mod feedback;
 mod history;
 mod issues;
 mod lines;
-pub(super) use lines::comparable;
+pub(super) use lines::readable;
 mod log;
 mod opinions;
 mod origin;
@@ -243,7 +243,7 @@ impl<W: Write> Stream<W> {
         self.out.write_all(body)?;
         if let Err(failure) = result {
             let why = match failure {
-                Failure::Pack(Error::Limit) => "the review exceeds a repository limit. Use the CLI",
+                Failure::Pack(Error::Limit) => "it needs more than one page may read or hold. The pages of its commits and files hold less",
                 _ => "review unavailable. Reload it before deciding",
             };
             write!(
@@ -362,10 +362,14 @@ fn dispatch(
             capacity::show(&mut page, path, paired)?;
         } else if let Some(view) = log {
             status = view.show(&mut page)?;
-        } else if let Some(id) = query.strip_prefix("since=") {
+        } else if let Some(value) = query.strip_prefix("since=") {
+            let (id, one) = match value.split_once("&file=") {
+                Some((id, file)) => (id, Some(diff::file_view(file)?)),
+                None => (value, None),
+            };
             let token = checks::digest(id)?;
             requested = Target::Ticket(Id::Sha256(token));
-            automatic::since(&mut page, path, &token)?;
+            automatic::since(&mut page, path, &token, one)?;
         } else if let Some(id) = query.strip_prefix("report=") {
             let job = checks::digest(id)?;
             let data = match ready::read_report(admission, path, &job) {
@@ -448,7 +452,7 @@ fn dispatch(
         Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => respond(
             out,
             "422 Unprocessable Content",
-            b"Review exceeds the display limit. Use the CLI.",
+            b"This needs more than one page may read or hold. The pages of a PR's commits and files hold less.",
         ),
         Err(_) if post && matches!(requested, Target::Builders) => respond(
             out,
@@ -1181,7 +1185,7 @@ fn detail<W: Write>(
             } else if count > 0 {
                 notes.text("<p>This grant is no longer active. Drafts cannot be sent.</p>")?;
             }
-            if matches!(view, diff::View::File(_)) {
+            if matches!(view, diff::View::File(..)) {
                 return Ok((context, checks, state, policy, None, None));
             }
 
@@ -1306,8 +1310,8 @@ fn detail<W: Write>(
             offered = Some(pause.paused);
         }
     }
-    let choice = match view {
-        diff::View::File(choice) => choice,
+    let (choice, view) = match view {
+        diff::View::File(choice, view) => (choice, view),
         diff::View::Commit(step) => {
             return diff::commit(page, &ticket, selected, key, step, stream);
         }
@@ -1370,7 +1374,7 @@ fn detail<W: Write>(
             );
         }
     };
-    diff::file(page, &ticket, selected, key, choice, drafts)?;
+    diff::file(page, &ticket, selected, key, choice, view, drafts)?;
     Ok(page.add(&notes.body)?)
 }
 

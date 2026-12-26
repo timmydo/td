@@ -5,8 +5,11 @@ use std::time::{Duration, Instant};
 // Past any page bound, no further file on the page is counted.
 pub(super) const PAGE_FILES: usize = 1024;
 pub(super) const PAGE_BYTES: usize = 32 << 20;
-pub(super) const PAGE_CELLS: usize = 32 << 20;
-pub(super) const PAGE_WORK: usize = 256 << 20;
+/// Steps of td-git's line comparison one file may take, which every page
+/// that shows the file gives it, so that all show the same lines, and those
+/// one page's files take before no other is compared.
+pub(super) const FILE_STEPS: usize = 128 << 20;
+pub(super) const PAGE_STEPS: usize = 128 << 20;
 pub(super) const PAGE_TIME: Duration = Duration::from_secs(2);
 // A full diff shows changes under its own budget of the same bounds,
 // with this long past the clock floor.
@@ -19,11 +22,9 @@ pub(super) const CLOCK_BYTES: usize = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stat {
     Lines { added: usize, removed: usize },
-    Binary,
-    Large,
-    // Within the size limits, but a middle past the comparison bounds,
-    // which a file page shows as one replacement.
-    Replaced,
+    Opaque(lines::Opaque),
+    // Past what the repository reader does for one request.
+    Unread,
     Submodule,
     Uncounted,
 }
@@ -32,8 +33,7 @@ pub(super) enum Stat {
 pub(super) struct PageBudget {
     files: usize,
     bytes: usize,
-    cells: usize,
-    work: usize,
+    steps: usize,
     deadline: Instant,
     closed: bool,
 }
@@ -43,8 +43,7 @@ impl PageBudget {
         Self {
             files: PAGE_FILES,
             bytes: PAGE_BYTES,
-            cells: PAGE_CELLS,
-            work: PAGE_WORK,
+            steps: PAGE_STEPS,
             deadline,
             closed: false,
         }
@@ -69,6 +68,7 @@ impl PageBudget {
         if self.closed
             || self.files == 0
             || self.bytes == 0
+            || self.steps == 0
             || (!floor && Instant::now() >= self.deadline)
         {
             self.closed = true;
@@ -84,15 +84,20 @@ impl PageBudget {
         self.bytes = self.bytes.saturating_sub(bytes);
     }
 
-    /// Reserve comparison work before running it.
-    pub(super) fn compare(&mut self, cells: usize, work: usize) -> bool {
-        if self.closed || cells > self.cells || work > self.work {
+    /// Run one file's comparison, unless the page has spent its steps. The
+    /// file that crosses the bound finishes, as with bytes.
+    pub(super) fn compare<T>(
+        &mut self,
+        run: impl FnOnce(&mut usize) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if self.closed || self.steps == 0 {
             self.closed = true;
-            return false;
+            return Ok(None);
         }
-        self.cells -= cells;
-        self.work -= work;
-        true
+        let mut left = FILE_STEPS;
+        let done = run(&mut left)?;
+        self.steps = self.steps.saturating_sub(FILE_STEPS - left);
+        Ok(Some(done))
     }
 
     pub(super) fn close(&mut self) {
@@ -116,8 +121,8 @@ impl Totals {
                 self.added = self.added.saturating_add(added);
                 self.removed = self.removed.saturating_add(removed);
             }
-            Stat::Large | Stat::Replaced | Stat::Uncounted => self.excluded += 1,
-            Stat::Binary | Stat::Submodule => (),
+            Stat::Unread | Stat::Uncounted => self.excluded += 1,
+            Stat::Opaque(_) | Stat::Submodule => (),
         }
     }
 
@@ -161,8 +166,8 @@ pub(super) fn badge(page: &mut Page<'_, impl Reservations>, status: &str, stat: 
         Stat::Lines { added, removed } => page.markup(format_args!(
             r#"<b class="add">+{added}</b> <b class="del">−{removed}</b>"#
         ))?,
-        Stat::Binary => page.text("binary")?,
-        Stat::Large | Stat::Replaced => page.text("large")?,
+        Stat::Opaque(opaque) => page.text(opaque.name())?,
+        Stat::Unread => page.text("not read")?,
         Stat::Submodule => page.text("submodule")?,
         Stat::Uncounted => page.text("not counted")?,
     }
@@ -183,6 +188,10 @@ mod tests {
         };
         run(&mut page).unwrap();
         String::from_utf8(page.body).unwrap()
+    }
+
+    fn binary() -> Stat {
+        Stat::Opaque(lines::pair(b"\0", b"").unwrap_err())
     }
 
     fn total(stats: &[Stat]) -> String {
@@ -207,11 +216,11 @@ mod tests {
                 "1 file changed, 0 insertions(+), 0 deletions(−)</p>",
             ),
             (
-                &[lines(12, 3), Stat::Binary, lines(0, 1), Stat::Submodule],
+                &[lines(12, 3), binary(), lines(0, 1), Stat::Submodule],
                 "4 files changed, 12 insertions(+), 4 deletions(−)</p>",
             ),
             (
-                &[lines(2, 1), Stat::Large, Stat::Uncounted],
+                &[lines(2, 1), Stat::Unread, Stat::Uncounted],
                 "3 files changed, 2 insertions(+), 1 deletion(−) · lines not counted for 2 files</p>",
             ),
         ] {
@@ -228,10 +237,10 @@ mod tests {
         let badge = |status, stat| html(|page| badge(page, status, stat));
         assert!(badge("Modified", lines).contains(r#"">+12</b> <b class="del">−3</b>"#));
         assert!(!badge("Modified", lines).contains("modified"));
-        assert!(badge("Added", Stat::Binary).ends_with(">added binary</span>"));
+        assert!(badge("Added", binary()).ends_with(">added binary</span>"));
         assert!(badge("Deleted", lines).contains(">deleted <b"));
         assert!(badge("Renamed", lines).contains(">renamed <b"));
-        assert!(badge("Modified", Stat::Large).ends_with(">large</span>"));
+        assert!(badge("Modified", Stat::Unread).ends_with(">not read</span>"));
         assert!(badge("Modified", Stat::Uncounted).ends_with(">not counted</span>"));
         assert!(badge("Added", Stat::Submodule).ends_with(">added submodule</span>"));
     }
@@ -244,21 +253,31 @@ mod tests {
             assert!(files.open());
         }
         assert!(!files.open());
-        assert!(!files.compare(0, 0));
+        assert_eq!(files.compare(|_| Ok(())), Ok(None));
 
         let mut bytes = PageBudget::new(later);
         assert!(bytes.open());
         bytes.charge(PAGE_BYTES + 1);
         assert!(!bytes.open());
 
-        let mut cells = PageBudget::new(later);
-        assert!(cells.compare(PAGE_CELLS - 1, 0));
-        assert!(!cells.compare(2, 0));
-        assert!(!cells.open() && !cells.compare(0, 0));
-
-        let mut work = PageBudget::new(later);
-        assert!(work.compare(0, PAGE_WORK));
-        assert!(!work.compare(0, 1));
+        // The file that crosses the bound finishes; the next is not run.
+        let mut steps = PageBudget::new(later);
+        let take = |budget: &mut PageBudget, n: usize| {
+            budget
+                .compare(|left| {
+                    assert_eq!(*left, FILE_STEPS);
+                    *left -= n;
+                    Ok(n)
+                })
+                .unwrap()
+        };
+        assert_eq!(take(&mut steps, PAGE_STEPS - 1), Some(PAGE_STEPS - 1));
+        assert_eq!(take(&mut steps, FILE_STEPS), Some(FILE_STEPS));
+        // No other is opened, though none asked to be compared yet.
+        let mut next = steps;
+        assert!(!next.open());
+        assert_eq!(take(&mut steps, 0), None);
+        assert!(!steps.open());
 
         // A past deadline stops admission only past the floor of work.
         let mut late = PageBudget::new(Instant::now());

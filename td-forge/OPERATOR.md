@@ -2077,10 +2077,13 @@ a disposable repository first.
    total. **Changes** follows with every file's diff in hunks with
    three lines of context; nothing needs expanding. Tab and Shift+Tab
    step through file and hunk headers, or search the page for `@@`.
-   `binary`, `large` and `not counted` mark a file without a line
-   count, and its section says where to inspect it: **View file**
-   or the CLI. A page stops counting lines at its time and size
-   bounds. An exact rename shows both paths. A page over 2 MiB stops
+   `binary`, `not UTF-8` and `submodule` mark a change without lines,
+   and its section says what it is. `not counted` and `not read` mark a
+   file past what one page reads: open it with **View file**, whose page
+   reads it alone. The page shows any text, however large, in parts:
+   **Next lines** leads through a file, and **Whole file** adds the lines
+   that did not change. An exact rename shows both paths. A page over
+   2 MiB stops
    before the remaining files with a link to the first one's file
    page, whose **Next file** stays within the same diff. A commit's
    page shows its message, diff stat and changes the same way, with
@@ -2090,8 +2093,8 @@ a disposable repository first.
    tested inputs, elapsed time and output. For a reused
    pass, compare the original PR with the new result and inspect
    the new record check. Open **Review details** for the main and
-   result IDs. Use the CLI or worker checkout for binary content and
-   changes over the display limits.
+   result IDs. To look into binary content, fetch the branch and open it
+   on your own machine.
 3. Choose **Approve and land on main** to accept the displayed commits
    and advance main together. For a prefix, later commits stay queued.
    If the PR already has an approval, choose **Land on main**.

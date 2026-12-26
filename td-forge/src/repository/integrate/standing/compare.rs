@@ -10,6 +10,8 @@ pub(super) const NOTHING: &[u8] = b"td-forge approved change unknown\n";
 /// Contents an approval's record keeps. A file past them is not compared
 /// once its repository copy is gone.
 const MAX_KEPT: usize = 8 << 20;
+/// The largest text kept, as large as one that td-git merges by lines.
+const MAX_TEXT: usize = 2 << 20;
 pub(super) const MAX_RECORD: usize = 32 << 20;
 
 /// Raw diff records, in the byte order of their paths.
@@ -329,8 +331,11 @@ pub(super) fn record<'a, I: Iterator<Item = &'a [u8]>>(
         let Some(data) = source.read(change.new.id)? else {
             continue;
         };
-        // Only text the comparison takes is worth keeping.
-        if !review::comparable(&data) || kept.saturating_add(data.len()) > MAX_KEPT {
+        // One file too many or too long leaves the others in the record.
+        if data.len() > MAX_TEXT
+            || kept.saturating_add(data.len()) > MAX_KEPT
+            || review::readable(&data).is_none()
+        {
             continue;
         }
         kept = kept.saturating_add(data.len());

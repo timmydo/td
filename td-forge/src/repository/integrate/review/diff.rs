@@ -17,23 +17,31 @@ pub(super) struct FileChoice {
 pub(super) enum View {
     Pr,
     Commit(usize),
-    File(FileChoice),
+    File(FileChoice, lines::View),
 }
 
 pub(super) fn parse(query: &str) -> Result<([u8; 32], View), Failure> {
     let tail = query.strip_prefix("pr=").ok_or(Failure::Usage)?;
     let number = |s: &str| usize::try_from(revision_number(s)?).map_err(|_| Failure::Usage);
     let (token, view) = if let Some((id, s)) = tail.split_once("&step=") {
-        let (step, file) = s.split_once("&file=").ok_or(Failure::Usage)?;
+        let (step, rest) = s.split_once("&file=").ok_or(Failure::Usage)?;
         let step = usize::try_from(previous_number(step)?).map_err(|_| Failure::Usage)?;
-        let file = number(file)?;
-        (id, View::File(FileChoice { step, file }))
+        let (file, view) = file_view(rest)?;
+        (id, View::File(FileChoice { step, file }, view))
     } else if let Some((id, n)) = tail.split_once("&commit=") {
         (id, View::Commit(number(n)?))
     } else {
         (tail, View::Pr)
     };
     Ok((checks::digest(token)?, view))
+}
+
+/// `FILE` and what of it to show.
+pub(super) fn file_view(value: &str) -> Result<(usize, lines::View), Failure> {
+    let end = value.find('&').unwrap_or(value.len());
+    let (file, view) = value.split_at_checked(end).ok_or(Failure::Usage)?;
+    let file = usize::try_from(revision_number(file)?).map_err(|_| Failure::Usage)?;
+    Ok((file, lines::View::parse(view)?))
 }
 
 impl<A: Reservations> Page<'_, A> {
@@ -63,7 +71,7 @@ impl<A: Reservations> Page<'_, A> {
         Ok(())
     }
 
-    fn mark(&mut self, c: char) -> Render {
+    pub(super) fn mark(&mut self, c: char) -> Render {
         self.markup(format_args!("<em>U+{:04X}</em>", u32::from(c)))
     }
 }
@@ -190,6 +198,7 @@ impl<'a> Change<'a> {
         format: Format,
         topic: &mut Reader<'_, A>,
         onto: &mut Reader<'_, A>,
+        (file, view): (lines::File, lines::View),
     ) -> Result<bool, Failure> {
         page.text("<h2><bdi>")?;
         page.review_text(self.path, false)?;
@@ -218,7 +227,7 @@ impl<'a> Change<'a> {
         }
         let old = self.old.read(format, onto, topic)?;
         let new = self.new.read(format, topic, onto)?;
-        Ok(lines::show(page, &old, &new)? && self.path.len() <= feedback::PATH_LIMIT)
+        Ok(lines::show(page, &old, &new, file, view)? && self.path.len() <= feedback::PATH_LIMIT)
     }
 
     /// Both sides' submodule IDs, when either side is one: they are the
@@ -249,7 +258,7 @@ impl<'a> Change<'a> {
         format: Format,
         source: &mut impl Source,
         budget: &mut stat::PageBudget,
-        file: usize,
+        file: lines::File,
     ) -> Result<(), Failure> {
         let (old, new) = (self.old.blob(format)?, self.new.blob(format)?);
         if self.submodule(page)? {
@@ -260,22 +269,17 @@ impl<'a> Change<'a> {
             return Ok(page.text("<p>No content change.</p>")?);
         }
         if !budget.open() {
-            return Ok(page.text(SPENT)?);
+            return Ok(lines::spent(page, file)?);
         }
-        const LIMITS: &str = "<p>Over the repository reader's limits. Use the CLI.</p>";
         let Some(old) = fetch(source, budget, old, false)? else {
-            return Ok(page.text(LIMITS)?);
+            return Ok(lines::spent(page, file)?);
         };
         let Some(new) = fetch(source, budget, new, true)? else {
-            return Ok(page.text(LIMITS)?);
+            return Ok(lines::spent(page, file)?);
         };
-        Ok(lines::hunks(page, &old, &new, budget, file)?)
+        Ok(lines::section(page, &old, &new, budget, file)?)
     }
 }
-
-/// What a full diff says of a file it no longer compares.
-pub(super) const SPENT: &str =
-    "<p>Not shown: this page's comparison budget is spent. Its file page shows it.</p>";
 
 /// Read a blob a page compares, charged to its budget. A read that
 /// reaches the repository reader's own work limits closes the budget
@@ -421,10 +425,10 @@ impl<S: Source> Counter<S> {
             return Ok(Stat::Uncounted);
         }
         let Some(old) = fetch(&mut self.source, &mut self.budget, old, false)? else {
-            return Ok(Stat::Large);
+            return Ok(Stat::Unread);
         };
         let Some(new) = fetch(&mut self.source, &mut self.budget, new, true)? else {
-            return Ok(Stat::Large);
+            return Ok(Stat::Unread);
         };
         Ok(lines::count(admission, &old, &new, &mut self.budget)?)
     }
@@ -721,29 +725,25 @@ impl Entry<'_> {
         step: usize,
     ) -> Result<(), Failure> {
         self.header(page, key, step)?;
-        let counted = match self.stat {
-            stat::Stat::Binary => Some("<p>Binary content. Inspect the blobs with the CLI.</p>"),
-            stat::Stat::Large => Some(LARGE),
-            stat::Stat::Replaced => Some(REPLACED),
-            _ => None,
+        let file = lines::File::Pr {
+            key,
+            step,
+            file: self.file,
         };
-        match (self.from, counted) {
-            (Some(_), _) => page.text("<p>No content change.</p>")?,
-            (None, Some(note)) => {
-                self.change.submodule(page)?;
-                page.text(note)?
-            }
-            (None, None) => self.change.hunks(page, format, source, budget, self.file)?,
+        if self.from.is_some() {
+            page.text("<p>No content change.</p>")?;
+        } else if let Stat::Opaque(opaque) = self.stat {
+            self.change.submodule(page)?;
+            opaque.show(page)?;
+        } else if self.stat == Stat::Unread {
+            self.change.submodule(page)?;
+            lines::spent(page, file)?;
+        } else {
+            self.change.hunks(page, format, source, budget, file)?;
         }
         Ok(page.text("</section>")?)
     }
 }
-
-/// What a section says of a change past the preview or reader limits.
-pub(super) const LARGE: &str = "<p>Too large to compare here. Use the CLI.</p>";
-/// What a section says of a middle past the comparison's bounds.
-pub(super) const REPLACED: &str =
-    "<p>Large change. Its file page shows the changed region as one replacement.</p>";
 
 /// Git's --stat for one diff: a row per file linking its section, then
 /// the totals, which count every file. Rows stop at the page's share.
@@ -769,7 +769,7 @@ fn diffstat(page: &mut Page<'_, impl Reservations>, listing: &Listing<'_>) -> Re
     if omitted > 0 {
         let s = if omitted == 1 { "" } else { "s" };
         page.markup(format_args!(
-            "<p>{omitted} more file{s} not listed. Use the CLI.</p>"
+            "<p>{omitted} more file{s} not listed. Their changes follow the others' below.</p>"
         ))?;
     }
     if totals.files == 0 {
@@ -817,36 +817,10 @@ fn full<A: Reservations, W: Write>(
     let mut budget = stat::PageBudget::for_changes();
     let mut cut = None;
     for (k, entry) in listing.entries().enumerate() {
-        let mut mark = page.body.len();
-        let before = budget;
-        let mut shown = entry.section(page, format, source, &mut budget, key, step);
-        if matches!(shown, Err(Failure::Pack(Error::Limit))) && mark > 0 {
-            // The unsent part of the page counts against the buffer:
-            // send it and give the section the whole buffer, charging
-            // its comparison once.
+        let mark = page.body.len();
+        if let Err(err) = entry.section(page, format, source, &mut budget, key, step) {
             page.body.truncate(mark);
-            stream.flush(page)?;
-            mark = 0;
-            budget = before;
-            shown = entry.section(page, format, source, &mut budget, key, step);
-        }
-        match shown {
-            Ok(()) => {}
-            // One file's section alone overflows the page buffer.
-            Err(Failure::Pack(Error::Limit)) => {
-                page.body.truncate(mark);
-                let note = entry.header(page, key, step).and_then(|()| {
-                    page.text("<p>Too large to show in a page. Use the CLI.</p></section>")
-                });
-                if let Err(err) = note {
-                    page.body.truncate(mark);
-                    return Err(err.into());
-                }
-            }
-            Err(other) => {
-                page.body.truncate(mark);
-                return Err(other);
-            }
+            return Err(err);
         }
         if stream.sent() + page.body.len() + reserve(k + 1) > MAX_PAGE {
             page.body.truncate(mark);
@@ -1052,7 +1026,7 @@ pub(super) fn anchor<'a>(
         }
         let old = change.old.read(ticket.format, onto, topic)?;
         let new = change.new.read(ticket.format, topic, onto)?;
-        let (before, after) = lines::preview(&old, &new).map_err(|_| Failure::Usage)?;
+        let (before, after) = lines::pair(&old, &new).map_err(|_| Failure::Usage)?;
         let (value, oid) = match side {
             "old" => (before, change.old.id),
             "new" => (after, change.new.id),
@@ -1078,6 +1052,7 @@ pub(super) fn file<A: Reservations>(
     selected: Selected,
     key: Id,
     choice: FileChoice,
+    view: lines::View,
     drafts: Option<u64>,
 ) -> Result<(), Failure> {
     let pair = ticket.pair(selected)?;
@@ -1120,7 +1095,11 @@ pub(super) fn file<A: Reservations>(
                 renamed(page, change, other)?;
                 false
             }
-            None => change.preview(page, ticket.format, topic, onto)?,
+            None => {
+                let FileChoice { step, file } = choice;
+                let file = lines::File::Pr { key, step, file };
+                change.preview(page, ticket.format, topic, onto, (file, view))?
+            }
         };
         if commentable {
             if let Some(count) = drafts {
@@ -1653,12 +1632,54 @@ mod tests {
         )
     }
 
+    fn own_page(file: usize) -> lines::File {
+        let (key, step) = (Id::Sha256([0; 32]), 0);
+        lines::File::Pr { key, step, file }
+    }
+
+    /// What a section says of a file past the page's or reader's bounds.
+    fn left_to(step: usize, file: usize) -> String {
+        format!(
+            "{}<p>Not shown here, since this page has read or compared as much as one page may. <a href=\"?pr={}&amp;step={step}&amp;file={file}\">Open the file by itself</a>.</p></section>",
+            file_page(step, file),
+            "0".repeat(64)
+        )
+    }
+
     fn stat_of(path: &str, stat: &str) -> String {
         format!(r#"<bdi>{path}</bdi></a> <span class="stat">{stat}</span>"#)
     }
 
     fn lines_of(added: u32, removed: u32) -> String {
         format!(r#"<b class="add">+{added}</b> <b class="del">−{removed}</b>"#)
+    }
+
+    /// Not even one that turns out to hold no lines to compare.
+    #[test]
+    fn no_file_is_read_once_the_page_has_spent_its_steps() {
+        let mut raw = Vec::new();
+        record(&mut raw, 'A', "100644", &blob(1), "a");
+        let admission = Alloc::UNLIMITED;
+        let reads = |steps: usize| {
+            let source = Fake {
+                reads: 0,
+                limit: None,
+            };
+            let mut counter = Counter::new(Format::Sha1, source, later());
+            let spend = |left: &mut usize| {
+                *left -= steps;
+                Ok(())
+            };
+            counter.budget.compare(spend).unwrap();
+            let mut input = raw.as_slice();
+            let mut listing = Listing::read(&admission, Format::Sha1, &mut input)
+                .ok()
+                .unwrap();
+            listing.measure(&admission, &mut counter).ok().unwrap();
+            counter.source.reads
+        };
+        assert_eq!(reads(stat::PAGE_STEPS - 1), 1);
+        assert_eq!(reads(stat::PAGE_STEPS), 0);
     }
 
     #[test]
@@ -1756,7 +1777,14 @@ mod tests {
             admission: &admission,
             body: Vec::new(),
         };
-        lines::hunks(&mut page, old.as_bytes(), new.as_bytes(), &mut later(), 7).unwrap();
+        lines::section(
+            &mut page,
+            old.as_bytes(),
+            new.as_bytes(),
+            &mut later(),
+            own_page(7),
+        )
+        .unwrap();
         let html = String::from_utf8(page.body).unwrap();
         let first = "<a class=\"hunk\" id=\"f7-1\" href=\"#f7-1\">@@ -1,6 +1,6 @@</a>\n l0\n l1\n<del>-l2\n</del><ins>+two\n</ins> l3\n l4\n l5\n";
         let second = "<a class=\"hunk\" id=\"f7-2\" href=\"#f7-2\">@@ -13,8 +13,8 @@</a>\n l12\n l13\n l14\n<del>-l15\n</del> l16\n l17\n l18\n l19\n<ins>+tail&lt;&amp;&gt;<em> · No final LF</em>\n</ins></pre>";
@@ -1766,7 +1794,7 @@ mod tests {
             admission: &admission,
             body: Vec::new(),
         };
-        lines::hunks(&mut page, b"a\n", b"", &mut later(), 1).unwrap();
+        lines::section(&mut page, b"a\n", b"", &mut later(), own_page(1)).unwrap();
         let html = String::from_utf8(page.body).unwrap();
         assert!(
             html.contains("@@ -1,1 +0,0 @@</a>\n<del>-a\n</del></pre>"),
@@ -1807,19 +1835,18 @@ mod tests {
         );
         let (html, counted, reads) = page_of(&raw, Some(4), 0);
         assert_eq!((counted, reads), (1, 2));
-        assert!(html.contains(&stat_of("big", "large")));
+        assert!(html.contains(&stat_of("big", "not read")));
         assert!(html.contains(&stat_of("again", "not counted")));
         assert!(html.contains(&stat_of("text", "not counted")));
         assert!(html.contains(&stat_of("mode", &lines_of(0, 0))));
         assert!(html.contains(
             "4 files changed, 0 insertions(+), 0 deletions(−) · lines not counted for 3 files</p>"
         ));
-        let limits = "<p>Over the repository reader's limits. Use the CLI.</p></section>";
-        // Counting found the first large: it is not read again. The
-        // second reaches the reader limit, which spends the budget.
-        assert!(html.contains(&format!("{}{LARGE}</section>", file_page(0, 1))));
-        assert!(html.contains(&format!("{}{limits}", file_page(0, 2))));
-        assert!(html.contains(&format!("{}{SPENT}</section>", file_page(0, 3))));
+        // Counting found the first past the reader's limits: it is not
+        // read again. The second reaches them, which spends the budget.
+        for file in 1..=3 {
+            assert!(html.contains(&left_to(0, file)), "{html}");
+        }
         // A submodule's IDs stay shown though its file side is not read
         // again.
         let mut raw = Vec::new();
@@ -1836,10 +1863,9 @@ mod tests {
             "<p>Submodule <code>none</code> → <code>{}</code></p>",
             blob(9)
         );
-        assert!(
-            html.contains(&format!("{module}{LARGE}</section>")),
-            "{html}"
-        );
+        let left = left_to(0, 1);
+        let (_, note) = left.split_once("</h3>").unwrap();
+        assert!(html.contains(&format!("{module}{note}")), "{html}");
     }
 
     #[test]
@@ -1866,7 +1892,9 @@ mod tests {
             let (html, _, _) = diff_page(&raw, None, 0, (filled, 0)).unwrap();
             let (stat, changes) = html.split_once("deletions(−)</p>").unwrap();
             assert_eq!(stat.matches("<li>").count(), shown);
-            assert!(stat.contains(&format!("<p>{rest}. Use the CLI.</p>")));
+            assert!(stat.contains(&format!(
+                "<p>{rest}. Their changes follow the others' below.</p>"
+            )));
             assert!(stat.ends_with("2 files changed, 0 insertions(+), 0 "));
             // Every file's changes still follow.
             assert_eq!(changes.matches("<section").count(), 2);
@@ -1920,32 +1948,6 @@ mod tests {
         assert_eq!(seen, [true, true, true, false, true]);
     }
 
-    #[test]
-    fn hunks_say_why_they_show_no_lines() {
-        let admission = Alloc::UNLIMITED;
-        let show = |old: &str, new: &str, budget: &mut stat::PageBudget| {
-            let mut page = Page {
-                admission: &admission,
-                body: Vec::new(),
-            };
-            lines::hunks(&mut page, old.as_bytes(), new.as_bytes(), budget, 1).unwrap();
-            String::from_utf8(page.body).unwrap()
-        };
-        let old: String = (0..2000).map(|i| format!("a{i}\n")).collect();
-        let new: String = (0..2000).map(|i| format!("b{i}\n")).collect();
-        assert_eq!(
-            show(&old, &new, &mut later()),
-            "<p>Large change. Its file page shows the changed region as one replacement.</p>"
-        );
-        let mut spent = later();
-        spent.close();
-        assert_eq!(show("a\n", "b\n", &mut spent), SPENT);
-        assert_eq!(
-            show("a\0", "b\0", &mut later()),
-            "<p>Binary content. Inspect the blobs with the CLI.</p>"
-        );
-    }
-
     struct Broken;
 
     impl Write for Broken {
@@ -1993,10 +1995,7 @@ mod tests {
             Ok(match id.as_bytes().first() {
                 // A section of about 63 KiB, which stays buffered.
                 Some(1) => lines(280, &cr(15, "\n")),
-                // A change whose section alone just fits a page.
-                Some(2) => lines(1, &cr(9000, "\n")),
-                Some(3) => lines(4096, &cr(31, "\n")),
-                // A change whose section alone passes a page.
+                // Two sides of one line, each past a part.
                 Some(4) => lines(1, &cr(75_000, "\n")),
                 Some(5) => lines(1, &cr(75_000, "x\n")),
                 _ => Vec::new(),
@@ -2042,27 +2041,9 @@ mod tests {
     }
 
     #[test]
-    fn a_section_past_the_unsent_buffer_is_retried_alone_then_cut() {
+    fn a_section_shows_one_part_and_leaves_the_rest_to_its_page() {
         let mut raw = Vec::new();
         record(&mut raw, 'A', "100644", &blob(1), "small");
-        line(
-            &mut raw,
-            ("100644", "100644"),
-            (&blob(2), &blob(3)),
-            'M',
-            "wide",
-        );
-        let text = crs_page(&raw);
-        assert!(!text.contains("Too large to show in a page"));
-        assert_eq!(text.matches("<section").count(), 1);
-        assert!(text.contains("The changes of 1 more file are not shown"));
-        let link = "file=2\">Open the first on its own page</a>, which links the next.</p>";
-        assert!(text.ends_with(&format!("{link}{ENDING}")));
-    }
-
-    #[test]
-    fn a_section_past_a_whole_page_says_so() {
-        let mut raw = Vec::new();
         line(
             &mut raw,
             ("100644", "100644"),
@@ -2070,10 +2051,15 @@ mod tests {
             'M',
             "huge",
         );
-        record(&mut raw, 'A', "100644", &blob(1), "small");
+        record(&mut raw, 'A', "100644", &blob(1), "after");
         let text = crs_page(&raw);
-        let note = "View file</a></h3><p>Too large to show in a page. Use the CLI.</p></section><section class=\"file\" id=\"f2\">";
-        assert!(text.contains(note));
+        assert_eq!(text.matches("<section").count(), 3);
+        assert!(text.len() < 600_000, "{}", text.len());
+        // The removed line alone is longer than a part.
+        assert!(text.contains("<em> · This line goes on</em>\n</del></pre><p class=\"more\">"));
+        let link = "&amp;step=0&amp;file=2&amp;from=0.";
+        assert!(text.contains(link), "no {link}");
+        assert!(text.contains("\">Next lines of this file</a> · 2 more lines</p></section>"));
         assert!(text.ends_with(&format!("</pre></section>{ENDING}")));
     }
 }

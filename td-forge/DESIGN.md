@@ -2710,10 +2710,11 @@ never lands by itself: no agent reviews one.
 
 The forge keeps what was approved in a retained file: the candidate's
 raw changes against its main, combined and by commit, its commits with
-their authors and messages, and the text of every file they leave, up to
-8 MiB. A rewritten branch no longer holds those contents. It serves only
-the page of what changed since ("Private review CGI"), which decides
-nothing: a record that is missing or damaged costs that page alone. Where
+their authors and messages, and the text of every file they leave of up
+to 2 MiB, together at most 8 MiB. A rewritten branch no longer holds
+those contents. It serves only the page of what changed since ("Private
+review CGI"), which decides nothing: a record that is missing or damaged
+costs that page alone. Where
 the candidate was no longer current when it was approved, or is over the
 limits, the record says that nothing was kept, and so does the page.
 
@@ -4322,7 +4323,9 @@ none, or that only its message or author is another, then every file
 that differs from a clean replay of the approved change onto the PR's
 main, as added, deleted or modified, then each in hunks, from the
 approval's own record where the branch no longer holds the file. The
-lists stay when the page has no room for all hunks. The page is
+lists stay when the page has no room for all hunks. `&file=N` after the
+ticket shows the Nth of those files by itself, with the parts and choices
+of a [file page](#parts-of-a-file). The page is
 information and holds nothing up. Main's own changes are left out, and it
 says that the order of commits, their dates and committers are not
 compared. When main changed the same file, or was replaced, or the
@@ -4407,7 +4410,8 @@ shows. Preserve empty commits. The PR page shows the combined diff,
 which compares main with the final tree. Append `&commit=N` to the PR
 query for commit N's page, its diff against its parent in the replay,
 and `&step=N&file=M` for one file's page, where step zero is the
-combined diff. Commits and files are numbered from one in replay and
+combined diff; what may follow says [what of the file](#parts-of-a-file)
+it shows. Commits and files are numbered from one in replay and
 raw diff order. Resolve IDs solely from the selected diff. Read blobs
 from the two verified closures. Never follow a symlink or fetch a
 submodule.
@@ -4443,12 +4447,12 @@ submodule IDs visible since they constitute the change.
 The diff stat is Git's `--stat`: a row per changed file holding its
 paths and stat and linking its section, then `N files changed, X
 insertions(+), Y deletions(−)`. The total omits a zero count unless
-both are zero and names how many large or uncounted files it left out
-of the line counts. Binary, submodule, large and uncounted files count
-as changed files with no lines. A row takes about 160 bytes plus its
-escaped paths. Once the page holds 1 MiB, the remaining rows give way
-to one line saying how many files it omits, and the total still
-counts them.
+both are zero and says of how many files it left out the lines, those
+that show `not counted` or `not read`. They count as changed files, and
+so do files that are no text and submodules, which have no lines. A row
+takes about 160 bytes plus its escaped paths. Once the page holds 1 MiB,
+the remaining rows give way to one line saying how many files it omits,
+and the total still counts them.
 
 Each file's section opens with a heading of its paths and stat, which
 links the section itself, and a **View file** link to its file page,
@@ -4458,17 +4462,16 @@ no file expands or collapses. Its body is Git's unified diff: hunks
 of changed lines with three lines of context, merging changes at most
 six unchanged lines apart, each under an `@@ -A,B +C,D @@` header
 that links itself. A run of removed or added lines is one element, so
-markup costs little more than the diff's own text. A submodule shows
-both IDs, even when its file side is not compared. A section that
-cannot show its lines says why: a side over the size or line limit,
-a read past the repository reader's limits or content that is not
-UTF-8 is left to the CLI; a middle the comparison would show as one
-replacement, or a spent comparison budget (below), to the file page.
-A file counting found binary or large is not read again, and one
-whose section the page buffer cannot hold beside the unsent part of
-the page is retried alone with the same comparison budget. Nothing
-needs a click to expand. Tab and Shift+Tab move through file and hunk
-headers, and each header's anchor can be shared.
+markup costs little more than the diff's own text. A section holds the
+first [part](#parts-of-a-file) of its file's changes. Where that is not
+all, it ends with a link to the next part on the file's page and says
+how many lines are left. A submodule shows both IDs, even when its file
+side is not compared. A section without lines says why: the content is
+no text; or the page's budget (below) or the repository reader's limits
+are spent, and then it links the file's page, which reads that file
+alone. A file that counting found to be no text or past the reader is
+not read again. Nothing needs a click to expand. Tab and Shift+Tab move
+through file and hunk headers, and each header's anchor can be shared.
 
 The PR and commit pages are sent as they render. Everything before
 the changes, and on the PR page everything after them, is rendered
@@ -4479,7 +4482,6 @@ ending it, in pieces of about 64 KiB. The whole page stays within
 pass it, the page keeps the anchors of the files its diff stat
 listed (both halves of a rename), says how many files' changes it
 left out, links the first one's file page and ends normally. A
-section that alone overflows the page buffer says so instead. A
 failure after the page has started ends it with a notice to reload
 before deciding, after the sections already sent; once a write fails,
 nothing more is sent. A page whose other content alone passes 2 MiB
@@ -4495,46 +4497,88 @@ keep raw diff numbering, show the move with no line rows and accept
 no line comments. Renames with changed content remain a deletion and
 an addition.
 
-Compare lines of UTF-8 without NUL up to 128 KiB and 4,096 lines on
-each side. Show CR, missing final LF and
+Content is text if it is UTF-8 without NUL, however large. Of any other
+the page says whether it is binary or in another encoding, and the size
+of both sides, and its stat is `binary` or `not UTF-8`. No page sends a
+reader to the CLI to read text. Show CR, missing final LF and
 [characters that do not show](#characters-that-do-not-show)
-explicitly. Keep common ends and align the middle by longest common
-subsequence up to 1,048,576 cells and 32 MiB of line comparison work.
-Otherwise a file page shows the entire middle as a replacement and a
-section says the change is large. Use the CLI for oversized views and
-binary data.
+explicitly.
+
+The lines are compared as in [Merging by lines](#merging-by-lines), by
+the same code, after the whole lines that both sides start and end with,
+so the work follows the size of the change and not of the file. A merge
+needs a shortest edit or none; a page needs some edit always. So after
+256 edits from both ends of a range without meeting, split the range at
+the point that covers the most lines, which keeps an edit of up to 512
+lines shortest and bounds a longer one to about 512 steps a line. One
+file may take 134,217,728 steps, as every page that shows it gives it,
+so all show the same lines. That is more than two texts of 2 MiB and
+65,536 lines each take; where a larger or stranger rewrite spends them,
+the lines left in each open range are one replacement, and so is a
+region between the first and the last change of more than 1,048,576 lines
+on a side. Both are still the change, only coarser. A run that only adds
+or only removes moves down as far as it says the same, as Git's do, so
+that a new function starts at its first line.
 
 A file's stat is `+X −Y`, the rows that comparison shows as added and
 removed. Labels `added`, `deleted`, `renamed` and `type changed`
 precede it where they apply. Unchanged content, including a mode-only
 change, is `+0 −0` without reading blobs. Adding, removing or moving
 a submodule shows `submodule`; a type change to or from one counts the
-file side. A side over the size or line limit shows `large`, and
-otherwise content that is not UTF-8 or contains NUL shows `binary`. A
-middle the comparison would show as one replacement also shows
-`large`. Counting reads both blobs whole and keeps one row of the
-comparison table.
+file side. Counting reads both blobs whole.
 
 A page counts its one diff in raw order. It reads blobs for at most
 1,024 files and admits no file once 32 MiB of blob bytes have been
-read. Its comparisons spend at most 33,554,432 cells and 256 MiB of
-compared bytes, and a comparison that does not fit the remainder is
-not run. Once the page has admitted 64 files or read 1 MiB, no file
-is admitted two seconds after counting starts. A small page therefore
-counts every file however loaded the host is, and only larger pages
-depend on load. Once any bound is reached, every later file on the
-page that needs its blobs read shows `not counted`. A blob read that
-reaches the repository reader's own work limits shows `large` and
-ends counting the same way. A file that crosses the byte bound
-finishes, so counting reads at most 32 MiB plus one pair of blobs.
-Showing the sections then spends a second budget of the same bounds,
-with ten seconds in place of two; a file past it says its file page
-shows it.
+read. Once its comparisons have taken 134,217,728 steps, no other file
+is read or compared; the one that crosses the bound finishes. Once the
+page has admitted 64 files or read 1 MiB, no file is admitted two
+seconds after counting starts. A small page therefore counts every file
+however loaded the host is, and only larger pages depend on load. Once
+any bound is reached, every later file on the page that needs its blobs
+read shows `not counted`. A blob read that reaches the repository
+reader's own work limits shows `not read` and ends counting the same
+way. A file that crosses the byte bound finishes, so counting reads at
+most 32 MiB plus one pair of blobs. Showing the sections then spends a
+second budget of the same bounds, with ten seconds in place of two; a
+file past it links its file page.
 
 Blob reads and their delta reconstruction are bounded only by each
 reader's own work budget and the clock. A page can hold a pair of
-blobs of up to 64 MiB each while it counts or compares. Size the
+blobs of up to 64 MiB each while it counts or compares, and beside them
+at most 160 MiB for the comparison: 16 bytes for each line between a
+side's first change and its last, and about 200 for each edit, of which
+the steps allow some 500,000. A file of 2 MiB takes a few MiB. Size the
 front end's memory limit for that.
+
+#### Parts of a file
+
+A file's page shows its changes with line numbers, in hunks as a section
+does. The rows of the whole file, unchanged, removed and added lines
+together, are numbered from zero, whichever of them a view shows. After
+`&file=M` a query may choose the view:
+
+- `&context=20` shows 20 unchanged lines around each change instead of
+  three, and `&context=all` the whole file. The page links all three.
+- `&from=ROW` starts at that row, and `&from=ROW.BYTE` at that byte of its
+  line. "Previous lines" and "Next lines" lead from part to part, and the
+  latter says how many are left. A row past the last shown is answered
+  with that and the way back, and a byte past its line's end is the end.
+
+Between two hunks, above the first and below the last a link says how many
+unchanged lines are left out and shows them in the whole file, starting at
+most 200 lines above the hunk. So every line of any text file can be read
+in the browser, without scripts.
+
+A part ends after 2,000 rows or 256 KiB of HTML, whichever comes first: a
+phone lays that out at once, and a page of many files has room for others
+beside one large one. A row that does not fit the rest of a part starts
+the next one. A line that alone is longer than a part is split at a
+character, says that it goes on, and marks what does not show as the whole
+line would. A part costs the same replay, reads and comparison as the
+first; nothing is kept between requests.
+
+On a narrow page lines wrap and show one number: that of the side a line
+comment names, which is the old one for a removed line and else the new.
 
 #### Characters that do not show
 
@@ -5494,6 +5538,10 @@ previous format's. The scenarios and what each limit allows:
   a little above today's, and the warm read bounds.
 - The issue pages with 1,024 open issues of the longest text: each under
   a pinned count of queries and rows, a search included.
+- The pages of a PR that changes two lines of a file of over 2 MiB:
+  the bytes of both its sides once for a file page or a part of it, and
+  twice for the PR page, which counts lines and then shows them, with
+  256 KiB beside them.
 
 Each limit is a constant beside the comment that says why it holds. A
 change that needs more is a reviewed change: raise the constant in the
