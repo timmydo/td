@@ -56,7 +56,7 @@ pub(crate) fn freeze(
     if header_maximum > crate::limits::MIB
         || header_maximum == 0
         || length > maximum as u64
-        || maximum > 32 * 1024 * 1024
+        || maximum > crate::limits::MAX_MESSAGE_BYTES
     {
         return Err(Error::Capacity);
     }

@@ -254,7 +254,7 @@ The process ledger includes one allowance per HTTPS body worker.
 
 `memory_budget_bytes` is the operator's positive process-planning limit in
 bytes, up to the platform's `usize` range. The provisional default is
-536870912 (512 MiB); it is not a compiled maximum. Choose a budget after
+738197504 (704 MiB); it is not a compiled maximum. Choose a budget after
 measuring peak RSS and cgroup memory under the intended concurrent workload,
 including large SMTP messages and body downloads. The store's server,
 page cache and other services need their own headroom. A larger budget
@@ -262,12 +262,12 @@ alone allocates no memory and changes no connection, queue, message or
 individual allocation limit. Those bounds and checked ledger arithmetic
 remain enforced. A plan exceeding the configured budget is refused.
 
-For example, `memory_budget_bytes=536870912` explicitly selects the default
-512-MiB planning budget. This is not an OS-enforced RSS limit. The current
-default plan is 499186944 bytes (about 476.06 MiB), including the
-4-MiB index cache. The default pools of 32 SMTP sessions and 16 HTTPS
-connections reserve 39458816 bytes (about 37.63 MiB) more than eight of each,
-and eight event-stream slots of their own another 4980736 bytes;
+For example, `memory_budget_bytes=738197504` explicitly selects the default
+704-MiB planning budget. This is not an OS-enforced RSS limit. The current
+default plan is 681901312 bytes (about 650.31 MiB), including the
+4-MiB index cache. The default pools of 32 SMTP sessions and 32 HTTPS
+connections reserve 75110400 bytes (about 71.63 MiB) more than eight of each,
+and thirty-two event-stream slots of their own another 19922944 bytes;
 RESOURCES.md derives them, and a tightly sized explicit budget must allow
 them. A listener's explicit `session_limit` still bounds its own sessions.
 Bounded folder/keyword prefix prefetch adds 128 KiB per read
@@ -283,7 +283,7 @@ stack and evaluation scratch. The two pools reserve 12582912 bytes (12 MiB)
 more than one worker of each; a tightly sized explicit budget must allow
 them.
 DMARC adds 1 KiB per SMTP slot for the retained result and its domains.
-The default remains 512 MiB. `mta-upkeep` needs
+The default remains 704 MiB. `mta-upkeep` needs
 headroom for one complete bounded interpretation and its encoded copy.
 Persistent HTTP responses add a bounded 16-KiB pipelined-tail copy per body
 job (48 KiB for the default three jobs); tight budgets must include it.
@@ -304,11 +304,11 @@ budget must revalidate it against the complete plan after upgrading.
 
 The plan now includes four resident SMTP DATA buffers, one prepared SMTP
 body and two upload buffers, each bounded by `message_bytes`. These add
-224 MiB at the default 32-MiB message ceiling; an explicit old 128-MiB or
-256-MiB budget will refuse the default plan. The ledger includes both SMTP
+350 MiB at the default 50-MiB message ceiling; an explicit budget of less than
+the total will refuse the default plan. The ledger includes both SMTP
 and HTTPS allowances even for a process serving only one role. It neither
 preallocates those buffers nor proves a worst-case RSS bound. Concurrent
-large-message measurements and the provisional 512-MiB recommendation are
+large-message measurements and the provisional 704-MiB recommendation are
 recorded in RESOURCES.md; retain separate operating-system headroom.
 
 Private Unix database dialing adds eight bounded 256-KiB connector stacks
@@ -322,9 +322,10 @@ explicit budget must include the additional 2 MiB when upgrading.
 `body_bytes`, `blob_count`,
 `response_bytes`, `response_total_bytes`, `cache_bytes`, `cold_bytes`.
 These are logical quotas; physical free-space settings are not supported.
-Logical body_bytes is at most 4 GiB and blob_count at most 1000000.
+Logical body_bytes is at most 1 TiB, as much as a store holds, and blob_count
+at most 1000000000. Both default to that: the store's room is what ends.
 Transaction metadata limits remain fixed. message_bytes
-has a 32 MiB hard maximum and may be reduced; it bounds complete encoded
+has a 50 MiB hard maximum and may be reduced; it bounds complete encoded
 messages and upload bytes, not decoded attachment size alone.
 
 ### `[work]`
@@ -1882,8 +1883,8 @@ application/json with fixed or chunked bodies and returns ordered retained
 responses, result references, createdIds and the prepared Session state.
 Malformed requests and advertised limits receive standard JMAP problem details.
 Authenticated GET `/.well-known/jmap` returns Core, Mail and Submission
-capabilities and the sole writable account with its primary-account mappings. The event_streams limit defaults to eight,
-at most 32, and must be nonzero for mailbox-access. Streams have their own
+capabilities and the sole writable account with its primary-account mappings. The event_streams limit defaults to 32,
+its maximum, and must be nonzero for mailbox-access. Streams have their own
 slots beside the `https_connections` that serve ordinary requests, so a
 full set of streams takes no ordinary capacity and ordinary connections at
 their limit leave every stream slot (DESIGN.md section 10). The

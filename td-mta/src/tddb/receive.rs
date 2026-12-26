@@ -13,7 +13,7 @@ use crate::{
     clock::RuntimeClock,
     format::{row::ReceiptRecipients, Sequence},
     ids::{AccountId, BlobId, EmailId, MailboxId, ThreadId},
-    limits::MIB,
+    limits::MAX_MESSAGE_BYTES,
     ports::{Commit, CommitFailure, Deadline, Error},
     quota_notice,
     receiving_data::{self, Content},
@@ -209,7 +209,7 @@ impl<'b> Storage for Backend<'b> {
         Self: 'a;
 
     fn capacity(&self) -> u64 {
-        self.limits.message_bytes.min(32 * MIB) as u64
+        self.limits.message_bytes.min(MAX_MESSAGE_BYTES) as u64
     }
 
     fn stopped(&self) -> bool {

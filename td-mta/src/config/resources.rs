@@ -421,15 +421,15 @@ mod tests {
         assert_eq!(actual.timeouts().execution_seconds(), 600);
         assert_eq!(actual.timeouts().limits().minimum_rate, 32768);
         assert_eq!(actual.resources().limits().jmap_method_bytes, 1_048_576);
-        assert_eq!(actual.resources().total_bytes(), 378_600_704);
+        assert_eq!(actual.resources().total_bytes(), 429_194_496);
     }
     #[test]
     fn operator_memory_budget_accepts_a_larger_bounded_configuration() {
         let mut builder = Builder::default();
         builder.begin(Section::Limits, location(1)).unwrap();
         for (field, value) in [
-            ("memory_budget_bytes", 536870912),
-            ("https_connections", 32),
+            ("memory_budget_bytes", 805306368),
+            ("https_connections", 48),
         ] {
             builder
                 .assign(Section::Limits, field, Value::Integer(value), location(2))
@@ -438,8 +438,8 @@ mod tests {
         let actual = builder
             .finish(admission::ViewMode::OnlineBackground)
             .unwrap();
-        assert_eq!(actual.resources().limits().memory_budget_bytes, 536870912);
-        assert_eq!(actual.resources().limits().https_connections, 32);
+        assert_eq!(actual.resources().limits().memory_budget_bytes, 805306368);
+        assert_eq!(actual.resources().limits().https_connections, 48);
         assert!(
             actual.resources().total_bytes()
                 > limits::Limits::default().plan().unwrap().total_bytes()

@@ -332,6 +332,7 @@ client_cert_sha256 = "{}"
 next_client_cert_sha256 = "{}"
 [limits]
 smtp_sessions = 4
+smtp_per_peer = 4
 [disk]
 [work]
 [network]

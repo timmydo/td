@@ -40,8 +40,8 @@ changing that validator requires an explicit atomic implementation update.
 | Component | Count | Bytes each | Total |
 | --- | ---: | ---: | ---: |
 | SMTP slots | 32 | 377088 | 12066816 |
-| HTTPS slots | 16 | 1703936 | 27262976 |
-| HTTPS event-stream slots | 8 | 98304 | 786432 |
+| HTTPS slots | 32 | 1703936 | 54525952 |
+| HTTPS event-stream slots | 32 | 98304 | 3145728 |
 | JMAP dispatch method heap | 3 | 2097152 | 6291456 |
 | Body/search jobs | 3 | 22298624 | 66895872 |
 | Storage read views | 6 | 1871872 | 11231232 |
@@ -56,7 +56,7 @@ changing that validator requires an explicit atomic implementation update.
 | Fixed worker stacks | 11 | 262144 | 2883584 |
 | Unix connector stacks | 8 | 262144 | 2097152 |
 | Main stack allowance | 1 | 1048576 | 1048576 |
-| TLS session headroom | 57 | 524288 | 29884416 |
+| TLS session headroom | 97 | 524288 | 50855936 |
 | TLS handshake headroom | 2 | 4194304 | 8388608 |
 | Established TLS processing | 3 | 4194304 | 12582912 |
 | Certificate generations | 2 | 8388608 | 16777216 |
@@ -64,13 +64,13 @@ changing that validator requires an explicit atomic implementation update.
 | Cold reload overlap | 1 | 2097152 | 2097152 |
 | Process and allocator allowance | 1 | 8388608 | 8388608 |
 | SMTP fanout metadata | 4 | 2097152 | 8388608 |
-| SMTP resident DATA | 4 | 33554432 | 134217728 |
-| SMTP prepared body | 1 | 33816576 | 33816576 |
-| Upload ingress and retained body | 2 | 33816576 | 67633152 |
-| **Total** | | | **499186944** |
+| SMTP resident DATA | 4 | 52428800 | 209715200 |
+| SMTP prepared body | 1 | 52690944 | 52690944 |
+| Upload ingress and retained body | 2 | 52690944 | 105381888 |
+| **Total** | | | **681901312** |
 
-The total is approximately 476.06 MiB against a 512 MiB configured budget;
-the remaining 37683968 bytes are unassigned headroom, not another cache.
+The total is approximately 650.31 MiB against a 704 MiB configured budget;
+the remaining 56296192 bytes are unassigned headroom, not another cache.
 The default process ledger excludes the memory of the store's server.
 The two default TLS handshakes remain configurable within the process budget.
 The earlier 128 MiB workload RSS goal is exceeded by the concurrent
@@ -103,24 +103,24 @@ workers, certificates and account metadata are fixed reservations; no pool
 changes them.
 
 The default pools spend the unassigned headroom on idle capacity and keep
-at least one 32 MiB message buffer (33554432 bytes) unassigned. The fixed
-reservations plan 429710592 bytes. Thirty-two SMTP sessions add 32 × 901376
-= 28844032 bytes, sixteen HTTPS connections 16 × 2228224 = 35651584 and
-eight event streams 8 × 622592 = 4980736. The plan is 499186944 bytes and
-leaves 37683968 (about 35.94 MiB). The rule would admit up to 17 HTTPS
-connections; the pool stays at 16, since ordinary connections are
-authenticated clients served by at most three body workers. Eight streams
-serve four td-mail processes at two each. Four peer keys at the default two
-sessions each hold 8 of the 32 SMTP slots, and filling the pool takes 16.
+at least one 50 MiB message buffer (52428800 bytes) unassigned. The fixed
+reservations plan 561831168 bytes. Thirty-two SMTP sessions add 32 × 901376
+= 28844032 bytes, thirty-two HTTPS connections 32 × 2228224 = 71303168
+and thirty-two event streams 32 × 622592 = 19922944. The plan is 681901312
+bytes and leaves 56296192 (about 53.69 MiB). The rule would admit one more
+HTTPS connection; the pool stays at 32, since ordinary connections are
+authenticated clients served by at most three body workers. Thirty-two
+streams serve sixteen td-mail processes at two each. A peer key at the
+default six sessions leaves room for a fifth such peer in the 32 slots.
 `Limits::plan` refuses only a plan above the budget.
 
 The compiled maxima are 64 SMTP sessions, 64 ordinary HTTPS connections
 and 32 event streams. With every other default, 64 SMTP sessions plan
-528030976 bytes and 32 streams 514129152, inside the default budget.
-Sixty-four HTTPS connections plan 606141696 bytes: an operator raises
-`memory_budget_bytes` to that or shrinks the request arena (256 KiB of JSON
-and 4096 tokens plan 526449920 bytes). The maxima size the fixed readiness
-array, guard arrays and HTTPS peer table, not a memory allowance.
+710745344 bytes, inside the default budget. Sixty-four HTTPS connections
+plan 753204480 bytes: an operator raises `memory_budget_bytes` to that or
+shrinks the request arena (256 KiB of JSON and 4096 tokens plan 673512704
+bytes). The maxima size the fixed readiness array, guard arrays and HTTPS
+peer table, not a memory allowance.
 
 The generated Unicode arrays have a checked 58720-byte compiled payload.
 Named static slices give each table one runtime allocation identity.
@@ -323,7 +323,7 @@ retained). ADMISSION.md freezes logical byte/file quotas, logical completion
 reserves and maintenance work/deadlines, enforced by M05/M08 before mail can
 be accepted.
 
-The per-upload byte ceiling is `message_bytes`, at most 32 MiB; M13 publishes
+The per-upload byte ceiling is `message_bytes`, at most 50 MiB; M13 publishes
 that value as `maxSizeUpload` and enforces it even for attachment uploads.
 `upload_disk_bytes` is the separate aggregate quota for bodies retained by
 upload leases. A lease counts until `upload_expiry_seconds` passes and the
@@ -1232,10 +1232,10 @@ charset or NFC workspace overlaps traversal state.
 Parent-first clipping re-visits each container body at every enclosing
 container, so total delimiter visits scale with the sum of container body
 lengths (bounded by structural depth times encoded size). Each raw 128-byte
-turn spends two job records: traversal plus scanner. A nearly 32 MiB leaf
-inside 31 containers needs about 16.3 million delimiter records before
+turn spends two job records: traversal plus scanner. A nearly 50 MiB leaf
+inside 31 containers needs about 25.4 million delimiter records before
 metadata/decoding; structural admission alone does not promise completion
-under ADMISSION.md's default two-million-record foreground cap. All visits
+under ADMISSION.md's default four-million-record foreground cap. All visits
 and records spend that same original job allowance. Deterministic work-cap
 refusal is a method failure under ADMISSION.md section 3/response policy,
 never a successful partial tree or fabricated notParsable syntax. Raw
@@ -3269,7 +3269,7 @@ parses the complete bundle. No peer handshake or successful authentication is
 claimed by this configuration-only fixture.
 
 The fixture explicitly declares fifteen SMTP slots, a 512 KiB disposable
-index cache and a 512 MiB planner budget so the fifteen one-slot gateway
+index cache and a 704 MiB planner budget so the fifteen one-slot gateway
 listeners are admitted. It supplies an
 external MX for every domain, with no direct SMTP listener. These settings
 belong to the fixture. Assertions check the decoded profile/listener/gateway
@@ -3861,7 +3861,7 @@ returns an error without a new job or partial successful page.
 Each nonzero page repeats the account-wide scan and matching-row sort. The
 600-row fixture establishes ordering and paging, not large-mailbox performance.
 At defaults the 64 KiB row charge alone bounds a scan below roughly 131000
-account rows; native VM fuel and the two-million-record work grant can refuse
+account rows; native VM fuel and the four-million-record work grant can refuse
 considerably earlier. Review estimated a dense mailbox near 17000 rows could
 exhaust the sorter record grant; that is an unmeasured estimate, not a supported
 mailbox-size promise. An indexed mailbox/date read is follow-up work before
@@ -3918,7 +3918,7 @@ budget even when each scalar is within its own allowed range. The operator may
 raise the positive `memory_budget_bytes` planning limit, up to the platform's
 `usize` range, or rebalance cache, concurrency and object limits. Raising the
 budget does not raise any individual bound or allocate an arena of that size.
-The provisional default is 512 MiB. The capacity-growth fixture also exercises
+The provisional default is 704 MiB. The capacity-growth fixture also exercises
 the 64-connection HTTPS maximum, refused at the default budget until reduced
 JSON bytes and token counts fit it, keeping the default index cache.
 CONFIG.md's resource validation uses this same combined plan; independent
@@ -4150,9 +4150,9 @@ once per bounded turn of at most 64 KiB plus 999 bytes, and again before
 returning; headers retain their existing parser checks. This avoids repeated
 clock reads for every short body line without replenishing the original meter
 or changing publication-before-acknowledgement. A deadline can expire during
-one bounded turn; the next clock check refuses the prepared result. At the 32-MiB message ceiling the
-incoming capacities total at most 128 MiB and filtered payload at most another
-32 MiB. Preparation requests one exact reservation for the received length plus
+one bounded turn; the next clock check refuses the prepared result. At the 50-MiB message ceiling the
+incoming capacities total at most 200 MiB and filtered payload at most another
+50 MiB. Preparation requests one exact reservation for the received length plus
 the bounded trace allowance, including the possible header/body separator.
 Filtered output stays within that reservation without amortized buffer growth;
 allocator overhead and what the store's client allocates remain additional.

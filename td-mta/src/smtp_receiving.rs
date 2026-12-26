@@ -1729,7 +1729,7 @@ mod tests {
         }
         assert_eq!(used, 4 * per_peer);
         assert!(used < sessions);
-        // Every other sender still finds room; filling the pool takes sixteen keys.
+        // Every other sender still finds room; filling the pool takes six keys.
         let mut keys = 4;
         for prefix in 4..=u16::try_from(sessions).unwrap_or(u16::MAX) {
             let address = IpAddr::V6(std::net::Ipv6Addr::new(
@@ -1749,7 +1749,7 @@ mod tests {
         }
         assert_eq!(used, sessions);
         assert_eq!(keys, sessions.div_ceil(per_peer));
-        assert_eq!(keys, 16);
+        assert_eq!(keys, 6);
     }
 
     #[test]

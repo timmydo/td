@@ -844,8 +844,7 @@ fn an_email_with_too_many_keywords_is_refused_and_kept() {
     }
     let email = local(ids[0]);
     let done = set(&site, &site.password, json!({"destroy": [email]}));
-    let limit = json!({"type": "serverFail", "description": "storageWorkLimit"});
-    assert_eq!(done, limit);
+    assert_eq!(done, json!({"type": "requestTooLarge"}));
     assert_eq!(emails(&site), [email]);
 }
 

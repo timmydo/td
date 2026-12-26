@@ -325,7 +325,7 @@ account being moved in: 100 GiB is enough for all three. When the store is
 full, incoming mail is refused with a temporary error and nothing is lost at
 the sender. The store admits 64 connections and caches 64 MiB.
 
-Each service process plans its buffers against its own 512 MiB budget
+Each service process plans its buffers against its own 704 MiB budget
 ([RESOURCES.md](RESOURCES.md)), most of it for messages of the largest size.
 Give the machine 4 GiB. The units' `memory-max` values are set from a
 measured run before the first domain moves.

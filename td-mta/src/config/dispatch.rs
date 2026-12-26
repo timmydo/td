@@ -1475,7 +1475,7 @@ certificate = "public"
         let source = SOURCE
             .replace("[domain \"example.test\"]", "[domain \"example.test\"]\nmx_host = \"upstream.example.test\"\nmx_preference = 20\nmta_sts = \"testing\"\nmta_sts_certificate = \"public\"\nmta_sts_max_age_seconds = 123")
             .replace("kind = \"direct_smtp\"", "kind = \"gateway_smtp\"\ngateway = \"trusted\"")
-            + &format!("[gateway_peer \"trusted\"]\nnetwork = \"192.0.2.0/24\"\n[gateway \"trusted\"]\nca_file = \"/gateway-ca\"\nclient_cert_sha256 = \"{}\"\nnext_client_cert_sha256 = \"{}\"\n[limits]\nsmtp_sessions = 4\n[disk]\n[work]\n[network]\n", "a".repeat(64), "b".repeat(64));
+            + &format!("[gateway_peer \"trusted\"]\nnetwork = \"192.0.2.0/24\"\n[gateway \"trusted\"]\nca_file = \"/gateway-ca\"\nclient_cert_sha256 = \"{}\"\nnext_client_cert_sha256 = \"{}\"\n[limits]\nsmtp_sessions = 4\nsmtp_per_peer = 2\n[disk]\n[work]\n[network]\n", "a".repeat(64), "b".repeat(64));
         let mut storage = Backing::new();
         let parsed = parse(&mut storage, &source).unwrap();
         assert_eq!(parsed.resources.resources().limits().smtp_sessions, 4);

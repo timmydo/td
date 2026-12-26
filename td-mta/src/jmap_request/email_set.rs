@@ -47,6 +47,8 @@ pub(super) fn failure(error: UploadError, conditional: bool) -> Error {
         UploadError::Store(ports::Error::Conflict) => Error::StorageBusy,
         UploadError::Store(ports::Error::Forbidden) => Error::Forbidden,
         UploadError::Store(ports::Error::NotFound) => Error::AccountNotFound,
+        // More than one transaction holds: fewer at once will do (RFC 8620, section 5.3).
+        UploadError::Store(ports::Error::Capacity) => Error::RequestTooLarge,
         UploadError::Store(error) => storage(error),
         UploadError::Ledger(_) => Error::StorageBusy,
         UploadError::Format(_) => Error::State,

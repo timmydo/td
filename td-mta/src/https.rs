@@ -34,7 +34,7 @@ use wait::{Owner, Slot, Wait};
 
 type Wire = Box<[u8; TLS_WIRE_BYTES]>;
 const SCAN: Duration = Duration::from_millis(5);
-const MAX_PER_PEER: usize = 16;
+const MAX_PER_PEER: usize = 32;
 const EVENTS_PREFIX: &str = "/jmap/events?";
 const DRAIN_BYTES: usize = 64 * 1024;
 const DRAIN_SECONDS: u64 = 5;
@@ -2351,17 +2351,17 @@ mod tests {
             (1, 1, 1, 1),
             (2, 2, 1, 2),
             (16, 16, 15, 16),
-            (17, 17, 16, 16),
-            (32, 32, 16, 16),
+            (17, 17, 16, 17),
+            (32, 32, 31, 32),
             // Stream slots never let one peer hold every ordinary admission.
-            (24, 16, 15, 16),
+            (24, 16, 15, 24),
             (8, 5, 4, 8),
             (3, 1, 1, 3),
             (
                 crate::limits::MAX_HTTPS_SLOTS,
                 crate::limits::MAX_HTTPS_CONNECTIONS,
-                16,
-                16,
+                MAX_PER_PEER,
+                MAX_PER_PEER,
             ),
         ] {
             assert_eq!(peer_limit(network, slots, ordinary), network_limit);

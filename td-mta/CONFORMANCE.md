@@ -53,7 +53,7 @@ this is a td-mail compatibility profile, not a claim of full RFC conformance.
 VacationResponse is omitted; td's partial-search and
 sender-authentication extensions are advertised. The Core
 recommended minimum limits are recommendations; publish our actual bounded
-limits, including 32 MiB uploads and 256-object get/set windows.
+limits, including 50 MiB uploads and 256-object get/set windows.
 
 | Surface | Required inventory | Reference | Owner / fixture obligation |
 | --- | --- | --- | --- |
@@ -352,6 +352,6 @@ a media type of at most 127 bytes, and an optional description of at most
 and global are refused. Forwarded message/rfc822 bytes must have SMTP-safe
 CRLF lines (at most 998 content octets, no NUL); they are preserved exactly.
 Ordinary attachment octets use base64. Aggregate decoded input and encoded
-message each obey the selected message-size ceiling, capped at 32 MiB.
+message each obey the selected message-size ceiling, capped at 50 MiB.
 MIME-part locators must first be downloaded/uploaded, as td-mail does; they
 are not local upload IDs. HTML draft composition remains outside this flow.

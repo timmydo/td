@@ -171,3 +171,39 @@ command uploads_age(account bytes(16)) for owner {
     assert_eq!(download(&site, &site.password, &blob).unwrap(), fill);
     assert_eq!(usage(&site), [1 << 20, 1, 1 << 20]);
 }
+
+/// A message with a photo of so many bytes, which is sent as a third more.
+pub(super) fn with_a_photo(bytes: usize) -> String {
+    let line = format!("{}\r\n", "QUJD".repeat(19));
+    let part = line.repeat(bytes / 57 + 1);
+    format!(
+        "Subject: Photos\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nHere they are.\r\n\
+         --b\r\nContent-Type: image/jpeg\r\n\
+         Content-Disposition: attachment; filename=photo.jpg\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{part}--b--\r\n"
+    )
+}
+
+#[test]
+fn a_message_with_a_large_attachment_is_kept_whole() {
+    let mail = with_a_photo(10_000_000);
+    let store = Server::sized(td_mta_schema::SCHEMA, "256M", "max-size 256M\n");
+    let mut site = Site::on(td_mta_schema::SCHEMA, store);
+    site.quotas.body_bytes = 1 << 30;
+    let reply = send(
+        site.service(),
+        &["alice@example.test"],
+        &mail,
+        None,
+        300_000,
+    );
+    assert!(reply.starts_with("250 "), "{reply}");
+    let ids = [local(all(&site, EmailScope::All, true, 1).0[0])];
+    let args = json!({"ids": ids, "properties": ["blobId"]});
+    let shown = super::changes::ask(site.service(), &site.password, "Email/get", args);
+    let blob = shown["list"][0]["blobId"].as_str().unwrap();
+    let whole = download(&site, &site.password, blob).unwrap();
+    assert!(whole.ends_with(&mail.as_bytes()[mail.len() - 13_000_000..]));
+}

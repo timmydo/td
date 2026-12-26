@@ -205,7 +205,7 @@ fn saturating_debt_stays_limited_without_overflow() {
 fn default_policy_admits_list_bursts_and_bounds_one_large_message() {
     let mut rates = PeerRates::new(Policy::DEFAULT);
     let peer = v4(1);
-    for _ in 0..100 {
+    for _ in 0..SMTP_RATE_MESSAGE_BURST {
         assert!(!rates.limited(peer, Tick(0)));
         rates.charge(peer, Charge::accepted(200 * 1024), Tick(0));
     }

@@ -95,7 +95,7 @@ impl Machine {
              terms_accepted = true\n[certificate \"{certificate}\"]\nmode = \"acme\"\n\
              [listener \"http01\"]\nkind = \"http01\"\nbind = \"0.0.0.0:80\"\n\
              [listener \"smtp\"]\nkind = \"direct_smtp\"\nbind = \"{smtp}\"\n\
-             session_limit = 32\nper_peer_limit = 2\n\
+             session_limit = 32\nper_peer_limit = 6\n\
              server_name = \"{host}\"\ncertificate = \"{certificate}\"\n\
              [listener \"https\"]\nkind = \"https\"\nbind = \"{https}\"\n\
              certificate = \"{certificate}\"\n"

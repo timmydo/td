@@ -178,7 +178,7 @@ at most 8 MiB, accumulated source metadata 16 MiB, and a serialized manifest
 silently from a successful snapshot. Message metadata, including the archive
 size ceiling, is validated during enumeration before any bodies are downloaded.
 Incoming SMTP, uploads and newly composed submissions have a ceiling of their
-own, 32 MiB.
+own, 50 MiB.
 
 Requests have a 60-second deadline, bounded DNS and connect attempts, a
 24-hour invocation network deadline and a 200,000-request ceiling. Successive

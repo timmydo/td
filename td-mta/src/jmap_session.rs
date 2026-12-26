@@ -292,7 +292,7 @@ mod tests {
         );
         let value = td_json::parse(std::str::from_utf8(session.bytes()).unwrap()).unwrap();
         let core = &value["capabilities"]["urn:ietf:params:jmap:core"];
-        assert_eq!(core["maxSizeUpload"].as_u64(), Some(32 * 1024 * 1024));
+        assert_eq!(core["maxSizeUpload"].as_u64(), Some(50 * 1024 * 1024));
         assert_eq!(core["maxConcurrentUpload"].as_u64(), Some(1));
         assert_eq!(core["maxSizeRequest"].as_u64(), Some(1024 * 1024));
         assert_eq!(core["maxConcurrentRequests"].as_u64(), Some(2));

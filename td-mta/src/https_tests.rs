@@ -278,7 +278,7 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                 });
                 wait(|| authentication.maintained.load(Ordering::Acquire));
                 // Idle TCP peers consume connection capacity but no handshake permit.
-                let idle: Vec<_> = (0..16).map(|_| TcpStream::connect(address).unwrap()).collect();
+                let idle: Vec<_> = (0..31).map(|_| TcpStream::connect(address).unwrap()).collect();
                 std::thread::sleep(Duration::from_millis(50));
                 assert_eq!(handshakes.available(), 2);
                 let mut excess = TcpStream::connect(address).unwrap();
@@ -455,7 +455,7 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                 assert!(request(&mut silent, head.as_bytes()).starts_with("HTTP/1.1 404 "));
                 assert!(request(&mut trickle, head.as_bytes()).starts_with("HTTP/1.1 404 "));
                 std::thread::sleep(Duration::from_millis(100));
-                let idle: Vec<_> = (0..14).map(|_| TcpStream::connect(address).unwrap()).collect();
+                let idle: Vec<_> = (0..29).map(|_| TcpStream::connect(address).unwrap()).collect();
                 std::thread::sleep(Duration::from_millis(100));
                 let mut refused = TcpStream::connect(address).unwrap();
                 refused.set_nonblocking(true).unwrap();

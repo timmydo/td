@@ -12,8 +12,8 @@ pub const EVENT_STREAM_SLOT_BYTES: usize = 96 * KIB;
 
 pub const KIB: usize = 1024;
 pub const MIB: usize = 1024 * KIB;
-/// Maximum immutable message size.
-pub const MAX_MESSAGE_BYTES: usize = 32 * MIB;
+/// The largest message this server takes, sends or keeps.
+pub const MAX_MESSAGE_BYTES: usize = 50 * MIB;
 /// Caller I/O step size, independent of the stored body layout.
 pub const BODY_CHUNK_BYTES: usize = 64 * KIB;
 /// QUEUE.md's fixed per-attempt ceiling, independent of inbound envelope size.
@@ -47,14 +47,14 @@ const _: () = assert!(SMTP_DATA_PER_PEER > 0 && SMTP_DATA_PER_PEER < SMTP_DATA_J
 /// Remembered accepted-mail rate keys (DESIGN.md section 9).
 pub const SMTP_RATE_PEERS: usize = 256;
 /// Accepted messages per local account a peer may send at once ...
-pub const SMTP_RATE_MESSAGE_BURST: u64 = 100;
-/// ... then one more each interval: 120 per hour.
-pub const SMTP_RATE_MESSAGE_MS: u64 = 30_000;
+pub const SMTP_RATE_MESSAGE_BURST: u64 = 1_000;
+/// ... then one more each interval: 1,200 an hour.
+pub const SMTP_RATE_MESSAGE_MS: u64 = 3_000;
 /// Byte charges round each accepted body up to whole blocks.
 pub const SMTP_RATE_BLOCK: usize = 64 * KIB;
-/// 256 MiB at once, then about 1 GiB per day.
-pub const SMTP_RATE_BLOCK_BURST: u64 = 4096;
-pub const SMTP_RATE_BLOCK_MS: u64 = 5_273;
+/// 2 GiB at once, then about 10 GiB a day.
+pub const SMTP_RATE_BLOCK_BURST: u64 = 32_768;
+pub const SMTP_RATE_BLOCK_MS: u64 = 527;
 const _: () = assert!(
     SMTP_RATE_PEERS > 0
         && SMTP_RATE_MESSAGE_BURST > 0
@@ -159,10 +159,10 @@ macro_rules! limits {
 limits! {
     configurable {
         smtp_sessions: 32, 1, MAX_SMTP_SESSIONS;
-        smtp_per_peer: 2, 1, 32;
-        https_connections: 16, 1, MAX_HTTPS_CONNECTIONS;
+        smtp_per_peer: 6, 1, 32;
+        https_connections: 32, 1, MAX_HTTPS_CONNECTIONS;
         tls_handshakes: 2, 1, 8;
-        event_streams: 8, 0, MAX_EVENT_STREAMS;
+        event_streams: MAX_EVENT_STREAMS, 0, MAX_EVENT_STREAMS;
         body_jobs: 3, 1, 8;
         storage_views: 6, 1, 8;
         message_bytes: MAX_MESSAGE_BYTES, 1, MAX_MESSAGE_BYTES;
@@ -178,14 +178,14 @@ limits! {
         objects_per_method: 256, 1, 1024;
         query_page: 256, 1, 1024;
         index_cache_bytes: 4 * MIB, 1, 32 * MIB;
-        upload_disk_bytes: 128 * MIB, 1, 1024 * MIB;
+        upload_disk_bytes: 1024 * MIB, 1, 16 * 1024 * MIB;
         upload_expiry_seconds: 86400, 1, 604800;
-        queue_disk_bytes: 256 * MIB, 1, 1024 * MIB;
-        queue_submissions: 1000, 1, 10000;
+        queue_disk_bytes: 4 * 1024 * MIB, 1, 64 * 1024 * MIB;
+        queue_submissions: 10000, 1, 10000;
         sort_disk_bytes: 64 * MIB, 1, 256 * MIB;
         log_file_bytes: 8 * MIB, 1, 64 * MIB;
         retained_logs: 4, 1, 16;
-        memory_budget_bytes: 512 * MIB, 1, usize::MAX;
+        memory_budget_bytes: 704 * MIB, 1, usize::MAX;
     }
     fixed {
         outbound_deliveries: 1;
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn default_ledger_pins_documented_budget() -> Result<(), ResourceError> {
         let plan = Limits::default().plan()?;
-        assert_eq!(plan.total_bytes(), 499_186_944);
+        assert_eq!(plan.total_bytes(), 681_901_312);
         const { assert!(crate::format::MAX_VALUE_BYTES + crate::format::MAX_KEY_BYTES + 48 <= 68 * KIB) };
         assert_eq!(
             READ_VIEW_SCRATCH_BYTES,
@@ -520,7 +520,7 @@ mod tests {
                 + 128 * KIB
                 + CHANGE_SLOT_BYTES * crate::format::MAX_TRANSACTION_OPERATIONS
         );
-        assert_eq!(plan.limits().memory_budget_bytes, 512 * MIB);
+        assert_eq!(plan.limits().memory_budget_bytes, 704 * MIB);
         assert!(plan.total_bytes() < plan.limits().memory_budget_bytes);
         assert_eq!(plan.log_disk_bytes(), 40 * MIB);
         Ok(())
@@ -549,7 +549,7 @@ mod tests {
             ..Limits::default()
         }
         .plan()?;
-        assert_eq!(smtp.total_bytes(), 528_030_976);
+        assert_eq!(smtp.total_bytes(), 710_745_344);
         let https = Limits {
             https_connections: MAX_HTTPS_CONNECTIONS,
             ..Limits::default()
@@ -557,8 +557,8 @@ mod tests {
         assert_eq!(
             https.plan(),
             Err(ResourceError::MemoryBudget {
-                required: 606_141_696,
-                available: 512 * MIB,
+                required: 753_204_480,
+                available: 704 * MIB,
             })
         );
         let shrunk = Limits {
@@ -567,13 +567,13 @@ mod tests {
             ..https
         }
         .plan()?;
-        assert_eq!(shrunk.total_bytes(), 526_449_920);
+        assert_eq!(shrunk.total_bytes(), 673_512_704);
         let streams = Limits {
             event_streams: MAX_EVENT_STREAMS,
             ..Limits::default()
         }
         .plan()?;
-        assert_eq!(streams.total_bytes(), 514_129_152);
+        assert_eq!(streams.total_bytes(), 681_901_312);
         Ok(())
     }
 
@@ -581,7 +581,7 @@ mod tests {
     fn tls_budget_keeps_concurrency_and_refuses_an_underfunded_plan() -> Result<(), ResourceError> {
         let defaults = Limits::default();
         assert_eq!(defaults.smtp_sessions, 32);
-        assert_eq!(defaults.https_connections, 16);
+        assert_eq!(defaults.https_connections, 32);
         assert_eq!(defaults.tls_handshakes, 2);
         let required = defaults.plan()?.total_bytes();
         for available in [64 * MIB, required - 1] {
@@ -629,6 +629,7 @@ mod tests {
     fn tls_slot_growth_does_not_multiply_serial_record_work() -> Result<(), ResourceError> {
         let defaults = Limits {
             index_cache_bytes: 512 * KIB,
+            event_streams: 8,
             ..Limits::default()
         };
         let original = defaults.plan()?;
@@ -684,7 +685,7 @@ mod tests {
         let larger_inbound = Limits {
             smtp_recipients: 1000,
             index_cache_bytes: 2 * MIB,
-            memory_budget_bytes: 512 * MIB,
+            memory_budget_bytes: 704 * MIB,
             ..Limits::default()
         }
         .plan()?;
@@ -708,8 +709,8 @@ mod tests {
     fn operator_budget_can_fund_concurrency_without_relaxing_individual_bounds(
     ) -> Result<(), ResourceError> {
         let expanded = Limits {
-            https_connections: 32,
-            memory_budget_bytes: 512 * MIB,
+            https_connections: 48,
+            memory_budget_bytes: 768 * MIB,
             ..Limits::default()
         };
         let plan = expanded.plan()?;
@@ -751,7 +752,7 @@ mod tests {
     fn larger_memory_budget_does_not_enable_parallel_relay_attempts() {
         let limits = Limits {
             outbound_deliveries: 2,
-            memory_budget_bytes: 512 * MIB,
+            memory_budget_bytes: 704 * MIB,
             ..Limits::default()
         };
         assert_eq!(
@@ -900,7 +901,7 @@ mod tests {
             ..Limits::default()
         }
         .plan()?;
-        assert_eq!(original.total_bytes() - smaller.total_bytes(), 7 * 16 * MIB);
+        assert_eq!(original.total_bytes() - smaller.total_bytes(), 7 * 34 * MIB);
         for (name, count, extra) in [
             ("SMTP resident DATA", SMTP_DATA_JOBS, 0),
             ("SMTP prepared body", 1, 256 * KIB),
@@ -939,7 +940,7 @@ mod tests {
             Err(ResourceError::MemoryBudget { .. })
         ));
         let plan = Limits {
-            memory_budget_bytes: 512 * MIB,
+            memory_budget_bytes: 704 * MIB,
             ..limits
         }
         .plan()?;

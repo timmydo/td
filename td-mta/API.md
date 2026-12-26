@@ -996,7 +996,7 @@ Charge one record per scalar inspection, including a revisited lookahead after
 bare CR, and each emitted UTF-8 octet. This standalone filter cannot assume
 an upstream decoder charged scalar work. Composition with the charset reader
 therefore charges two records per ordinary scalar, or three with prescan,
-before other traversal work. The default two-million-record allowance can
+before other traversal work. The default four-million-record allowance can
 limit body interpretation below the message byte limit; a small output cap
 does not bypass complete-tail validation. Raw downloads remain available.
 JSON serialization charges its own wire output. Caller-owned source/scalar
@@ -1107,7 +1107,7 @@ precharged record admits at most 16 internal steps. This private cursor
 credit starts at zero and is never refunded or copied by checkpoints. Thus
 a turn charges at most eight job records while the header budget retains
 exact individual step accounting. A 1 MiB ASCII projection fits the default
-2000000-record foreground budget; a hostile replay reaches its aggregate
+4000000-record foreground budget; a hostile replay reaches its aggregate
 interpretation limit under those defaults in the independent fixture.
 Other work can consume the enclosing budget first; neither cap is bypassed.
 A header-budget refusal is `InterpretationLimit` and
@@ -1245,7 +1245,7 @@ source/lookahead, charset and word work as performed. Structured literal
 transitions also charge one step per consumed byte or repaired escaped
 prefix.
 Replay repeats those charges. Tests retain a one-MiB ASCII literal header
-within the default two-million-record job allowance.
+within the default four-million-record job allowance.
 
 The cursor latches failures; copied checkpoints contain no meter and the
 owner must retain retirement across them. The owner brackets turns with
@@ -1692,7 +1692,7 @@ bytes; unfolding/decoding visit six more and charge six output bytes.
 
 Long ASCII atoms cost about 5.06 records per source byte, including the
 two syntax passes and byte/scalar handoff, plus field/token overhead. A
-256 KiB atom uses roughly two thirds of the default two-million-record
+256 KiB atom uses roughly two thirds of the default four-million-record
 foreground allowance; a permitted 1 MiB header does not necessarily fit
 that allowance. Field admission never promises successful projection under
 a job's remaining work. The owner must account for all selected fields and

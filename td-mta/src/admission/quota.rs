@@ -190,8 +190,16 @@ mod tests {
         )?;
         let quotas = Quotas::new(&plan, Usage::default()).map_err(|_| "invalid fixture caps")?;
         let expected = [
-            4294967296, 250003, 138412032, 272629760, 1003, 71303168, 283115520, 146800640,
-            66060288, 18874368,
+            1099511627776,
+            250003,
+            138412032,
+            272629760,
+            1003,
+            71303168,
+            283115520,
+            146800640,
+            66060288,
+            18874368,
         ];
         for (kind, cap) in ALL.into_iter().zip(expected) {
             assert_eq!(quotas.caps().get(kind)?, cap, "{kind:?}");

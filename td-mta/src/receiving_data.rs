@@ -2,7 +2,7 @@
 use crate::{
     admission::work::{Charge, Meter, Stop},
     ids::EmailId,
-    limits::MIB,
+    limits::{MAX_MESSAGE_BYTES, MIB},
     ports::{self, Clock, Deadline, Tick},
     receiving_headers as headers,
     receiving_input::Message,
@@ -38,7 +38,7 @@ pub(crate) fn content(
     meter: &mut Meter,
     results: Option<&Results>,
 ) -> Result<Content, Error> {
-    let maximum = maximum.min(32 * MIB);
+    let maximum = maximum.min(MAX_MESSAGE_BYTES);
     let allowance = headers::allowance(message.hostname, results).map_err(Error::Input)?;
     if message.header_bytes == 0
         || message.header_bytes > MIB

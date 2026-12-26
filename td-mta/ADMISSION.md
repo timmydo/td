@@ -173,7 +173,7 @@ rate is 65536 bytes/second, configurable down to 4096, never zero. Use the
 validated Content-Length when known; otherwise use the relevant upload/request
 cap. Downloads use known blob length; retained JMAP responses use their exact
 length. The absolute deadline never moves as bytes arrive. This permits a
-32 MiB transfer at 64 KiB/second while still bounding slow trickles. Idle timers
+50 MiB transfer at 64 KiB/second while still bounding slow trickles. Idle timers
 remain separate. Online ACME's short control lease remains its tighter cap.
 
 HTTP timers apply to distinct states: header receipt, body receipt, server

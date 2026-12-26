@@ -18,7 +18,7 @@ use crate::{
     https_upload::{Request, Response},
     https_upload_body::Plan as Ingress,
     ids::{AccountId, BlobId, DeviceId},
-    limits::MIB,
+    limits::MAX_MESSAGE_BYTES,
     ports::{Clock, CommitFailure, Deadline, Error, Tick, Transport},
     smtp_receiving::Control,
     store_fs::PinnedBlob,
@@ -34,7 +34,7 @@ use td_mta_schema::{
 };
 
 /// The most bytes one stored body has.
-pub(super) const MAX_BYTES: u64 = 32 * MIB as u64;
+pub(super) const MAX_BYTES: u64 = MAX_MESSAGE_BYTES as u64;
 /// How long the store may take to keep an upload or to give a download.
 const STORE_MS: u64 = 60_000;
 const READ_MS: u64 = 30_000;

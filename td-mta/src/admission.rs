@@ -66,8 +66,8 @@ pub mod timers;
 pub mod work;
 
 settings! { DiskLimits {
-    body_bytes: 4 * GIB, 1, 4 * GIB;
-    blob_count: 250000, 1, 1000000;
+    body_bytes: 1024 * GIB, 1, 1024 * GIB;
+    blob_count: 1000000000, 1, 1000000000;
     response_bytes: 128 * MIB, 1, GIB;
     response_total_bytes: 256 * MIB, 1, 4 * GIB;
     cache_bytes: 128 * MIB, 1024, GIB;
@@ -77,7 +77,7 @@ settings! { DiskLimits {
 settings! { WorkLimits {
     foreground_seconds: 120, 120, 16 * 120;
     foreground_io_bytes: 8 * GIB, 8 * GIB, 16 * 8 * GIB;
-    foreground_records: 2000000, 2000000, 16 * 2000000;
+    foreground_records: 4000000, 2000000, 16 * 2000000;
     changes_seconds: 30, 30, 16 * 30;
     changes_io_bytes: 128 * MIB, 128 * MIB, 16 * 128 * MIB;
     changes_records: 1000000, 1000000, 16 * 1000000;
@@ -305,11 +305,11 @@ mod tests {
                 ..DiskLimits::default()
             },
             DiskLimits {
-                blob_count: 1000001,
+                blob_count: 1000000001,
                 ..DiskLimits::default()
             },
             DiskLimits {
-                body_bytes: 4 * GIB + 1,
+                body_bytes: 1024 * GIB + 1,
                 ..DiskLimits::default()
             },
             DiskLimits {

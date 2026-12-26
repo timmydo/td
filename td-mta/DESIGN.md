@@ -1211,8 +1211,8 @@ work remain correctness requirements regardless of memory performance.
 The initial performance goals are RSS below 64 MiB idle and below 128 MiB
 under the section 15 workload. They are provisional tuning goals, not a
 byte-exact architectural budget or a prerequisite for implementing adapters.
-Concurrent near-32-MiB ingress exceeds the initial 128-MiB workload goal;
-RESOURCES.md records the measurement and provisional 512-MiB planning default.
+Concurrent near-50-MiB ingress exceeds the initial 128-MiB workload goal;
+RESOURCES.md records the measurement and provisional 704-MiB planning default.
 That configurable planning budget is not an RSS limit or release memory claim. Record RSS and cgroup memory separately, including
 page-cache effects, workload, concurrency and sampling limitations. A ledger
 sum or isolated allocation probe establishes neither result.
@@ -1275,7 +1275,7 @@ current proposal and implemented limits. Its byte partitions and TLS
 allowances are planning estimates, not mandatory per-component ceilings.
 Limits::plan checks the ledger against an operator-configurable positive
 memory budget while retaining individual connection, queue, message and
-allocation bounds. The provisional 512-MiB default incorporates the resident
+allocation bounds. The provisional 704-MiB default incorporates the resident
 ingress ledger and concurrent measurements recorded in RESOURCES.md; it is
 a planning limit, not a measured RSS guarantee. The store's server has a
 memory limit of its own. Maintenance must share bounded capacity with
@@ -1307,13 +1307,13 @@ Initial default ceilings (validated together at startup):
 
 | Resource | Default limit |
 | --- | --- |
-| Simultaneous inbound SMTP sessions | 32, at most 2 per SMTP peer key |
+| Simultaneous inbound SMTP sessions | 32, at most 6 per SMTP peer key |
 | Accepted inbound mail per peer key | Bursts of 100 messages and 256 MiB, then 120 messages/hour and about 1 GiB/day |
-| Active HTTPS connections | 16 serving ordinary requests, with a separate cap of 2 TLS handshakes |
-| Event-source connections | 8, in their own slots beside the ordinary connections; at most 15 of all 24 connections per IPv4 address or IPv6 /64 |
+| Active HTTPS connections | 32 serving ordinary requests, with a separate cap of 2 TLS handshakes |
+| Event-source connections | 32, in their own slots beside the ordinary connections; at most 31 of all 64 connections per IPv4 address or IPv6 /64 |
 | Concurrent smart-host deliveries | 1 |
 | Concurrent body/search jobs | 3 |
-| Incoming message or uploaded blob | 32 MiB hard maximum, bounded resident ingress |
+| Incoming message or uploaded blob | 50 MiB hard maximum, bounded resident ingress |
 | Owner-imported legacy message and stored-body reads | 64 MiB hard maximum |
 | Aggregate header bytes / MIME nesting / MIME parts | 256 KiB / 32 / 1024 |
 | SMTP recipients per transaction | 100 |
@@ -1322,8 +1322,8 @@ Initial default ceilings (validated together at startup):
 | JSON nesting / parser tokens per request | 32 / 32768 |
 | Combined body-worker header cache (`index_cache_bytes`) | 4 MiB |
 | Storage read views | 6, each with bounded row/key/cursor scratch and a database snapshot |
-| Bodies retained by upload leases | 128 MiB per account, expiry after 24 hours, reclaimed by the next upload or relay retention |
-| Retained submission storage | 256 MiB and 1000 submissions |
+| Bodies retained by upload leases | 1 GiB per account, expiry after 24 hours, reclaimed by the next upload or relay retention |
+| Waiting submissions | 4 GiB and 10000 submissions per account |
 | Maintenance sort scratch on disk | 64 MiB per account |
 | Active log plus retained generations (validated; no file sink uses them) | 8 MiB each, 4 retained |
 
@@ -1822,13 +1822,15 @@ and the accepted-mail rate use the same socket peer key: the exact IPv4 address
 resident jobs per key across the four total jobs. A full DATA allowance uses
 the bounded pre-354 retry path.
 
-A key may spend a burst of 100 messages and 4,096 64 KiB blocks
-(256 MiB), refilled at one message per 30 seconds and one block per 5,273
-ms (about 1 GiB a day). A message counts once however many local accounts
-it reached: each account's intake from the key is bounded alike, and a
-list post to several accounts does not spend the budget several times.
-The largest message is 512 blocks, so one message cannot keep a key
-refused for more than its own 45-minute refill. Charges follow acceptance,
+A key may spend a burst of 1,000 messages and 32,768 64 KiB blocks
+(2 GiB), refilled at one message per 3 seconds (1,200 an hour) and one
+block per 527 ms (about 10 GiB a day), so a busy list or a large provider
+sending from one address is not held back for hours. A message counts once
+however many local accounts it reached: each account's intake from the key
+is bounded alike, and a list post to several accounts does not spend the
+budget several times. The largest message is 800 blocks, so one message
+cannot keep a key refused for more than its own seven-minute refill.
+Charges follow acceptance,
 so refused, uncertain and unreportable deliveries cost nothing, and a
 transaction already past MAIL completes. While either balance exceeds its
 burst, MAIL receives `421 4.7.0 Too much mail from this address, try again
@@ -1842,11 +1844,11 @@ addresses stop receiving for everyone.
 
 The limit is address fairness, not sender identity. Distributed senders
 defeat it, and so does one holder of a routed IPv6 prefix: a /56 is 256
-keys, a /48 65,536, each with its own burst, so account quotas remain the
+keys, a /48 65,536, each with its own burst, so the store's room remains the
 backstop. Senders behind one key share its budget: a NAT pool, or a large
 provider sending from one /64, where one of its users can delay (never
-lose) the provider's other mail here, as filling an account's quota would
-refuse everyone's. The per-peer session limit (two by default) bounds the
+lose) the provider's other mail here, as filling the store would
+refuse everyone's. The per-peer session limit (six by default) bounds the
 in-flight overshoot past a throttled key for both address families. State
 is per process and resets on restart or reload, so several receiving
 processes multiply the budget. There is no per-account aggregate rate,
@@ -2229,7 +2231,7 @@ request head are pending, but it does occupy a slot, and a refused one keeps
 its slot through its response and bounded drain. A new connection of either
 class can therefore wait in the listen backlog while the slots are full;
 the budgets decide refusals, not when a slot frees. Each network peer can
-occupy at most the smallest of sixteen, the pool size minus one and
+occupy at most the smallest of thirty-two, the pool size minus one and
 `https_connections` minus one, so one peer always leaves a slot and an
 ordinary admission for another; a peer is never limited below one
 connection. The cap counts streams too, so a small ordinary budget also
@@ -2238,7 +2240,7 @@ of either kind per network peer. A promoted stream releases its earlier
 response storage when it is admitted.
 Connections and authentication attempts use the same peer key as SMTP:
 the IPv4 address (including mapped IPv4), or the IPv6 /64 prefix. In a private Unix-socket
-profile, all clients share up to sixteen slots, subject to the configured
+profile, all clients share up to thirty-two slots, subject to the configured
 pool size. Per-peer connection refusals emit the bounded, rate-limited
 admission-refused event before closing the unauthenticated socket. No peer
 address or credential is retained in that event. Authentication uses fixed
@@ -2505,7 +2507,7 @@ fresh final budget/deadline check. Durable quota admission and the
 transaction belong to draft publication.
 
 Draft publication composes outside the database transaction into one
-buffer of at most the selected message ceiling (32 MiB), under the original
+buffer of at most the selected message ceiling (50 MiB), under the original
 request work meter and deadline. It then atomically publishes its Blob,
 JMAP-origin Email, one existing mailbox membership, `$draft` and `$seen`,
 thread anchor, quota counters, receipt and Email/Thread/Mailbox history.
@@ -2739,7 +2741,7 @@ under one original deadline and work meter. Shared MIME scanning locates the
 bounded root header section; `submission_envelope` derives the envelope
 (section 11.4) and `transmitted_headers` filters the headers. The remaining
 body bytes are copied without interpretation into one retained copy of at
-most 32 MiB; original stored bytes remain unchanged.
+most 50 MiB; original stored bytes remain unchanged.
 
 The `transmitted_headers` worker removes root Bcc and Resent-Bcc fields,
 including folded continuations and duplicates, from a private outgoing copy.

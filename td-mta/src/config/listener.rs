@@ -1120,14 +1120,15 @@ mod tests {
             }
             if case != 0 {
                 let mut smtp = input(Kind::DirectSmtp, "127.0.0.1:25");
+                let over = plan.limits().smtp_per_peer as u64 + 1;
                 smtp.session_limit = Some(if case == 2 {
                     pool + 1
                 } else if case == 3 {
-                    3
+                    over
                 } else {
                     pool - 3
                 });
-                smtp.per_peer_limit = Some(if case == 3 { 3 } else { 1 });
+                smtp.per_peer_limit = Some(if case == 3 { over } else { 1 });
                 b.listener(&mut arena, "smtp", smtp, at(2)).unwrap();
             }
             if case == 4 {

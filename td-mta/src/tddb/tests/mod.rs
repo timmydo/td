@@ -324,7 +324,7 @@ fn send(
 ) -> String {
     let clock = Arc::new(RuntimeClock::new());
     let limits = Limits {
-        message_bytes: 16 << 20,
+        message_bytes: crate::limits::MAX_MESSAGE_BYTES,
         header_bytes: 256 << 10,
         recipients: 100,
         work: WorkLimits::default(),
@@ -992,7 +992,7 @@ fn one_request_asks_for_as_many_emails_as_two_methods_may() {
 #[test]
 fn a_message_of_very_many_short_lines_is_taken() {
     let site = Site::new();
-    let mail = format!("{MESSAGE}{}", "\r\n".repeat(1_500_000));
+    let mail = format!("{MESSAGE}{}", "\r\n".repeat(4_500_000));
     deliver(site.service(), &["alice@example.test"], &mail);
     assert_eq!(total(&site, ALICE), 1);
 }
