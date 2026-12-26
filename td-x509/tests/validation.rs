@@ -367,6 +367,10 @@ fn every_algorithm_verifies_and_a_changed_signature_does_not() {
 fn the_public_roots_are_anchors() {
     let roots: Vec<_> = public_roots().collect::<Result<_, _>>().unwrap();
     assert!(roots.len() > 100);
+    for root in &roots {
+        // As `public_roots` does not.
+        Anchor::from_parts(root.subject(), root.key(), None, root.path_length()).unwrap();
+    }
     let keys: BTreeSet<_> = roots.iter().map(Anchor::key).collect();
     assert_eq!(keys.len(), roots.len());
     let limited: Vec<_> = roots.iter().filter(|root| root.is_limited()).collect();

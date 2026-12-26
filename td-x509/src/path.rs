@@ -68,8 +68,18 @@ impl<'a> Anchor<'a> {
         constraints: Option<&'a [u8]>,
         path_length: Option<u8>,
     ) -> Result<Self, Error> {
-        let (identifier, bits) = split_key(key)?;
-        PublicKey::from_parts(identifier, bits)?.check()?;
+        let anchor = Self::unchecked(subject, key, constraints, path_length)?;
+        anchor.public_key()?.check()?;
+        Ok(anchor)
+    }
+
+    /// The same but for that check of its key.
+    fn unchecked(
+        subject: &'a [u8],
+        key: &'a [u8],
+        constraints: Option<&'a [u8]>,
+        path_length: Option<u8>,
+    ) -> Result<Self, Error> {
         if subject.is_empty() {
             return Err(Error::Encoding);
         }
@@ -180,12 +190,11 @@ pub(super) struct Root {
     pub(super) distrust_after: Option<u64>,
 }
 
-/// The roots Mozilla trusts for servers, as of `BUNDLE`. Checked again at each
-/// call, so for a program to keep; a test holds that none is refused.
+/// The roots Mozilla trusts for servers, as of `BUNDLE`. A test checks their
+/// keys, which is too dear for each program that starts.
 pub fn public_roots() -> impl Iterator<Item = Result<Anchor<'static>, Error>> {
     ROOTS.iter().map(|root| {
-        let anchor =
-            Anchor::from_parts(root.subject, root.key, root.constraints, root.path_length)?;
+        let anchor = Anchor::unchecked(root.subject, root.key, root.constraints, root.path_length)?;
         Ok(match root.distrust_after {
             Some(last) => anchor.distrusted_after(last),
             None => anchor,
