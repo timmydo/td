@@ -1895,6 +1895,48 @@ mark_read = true
 }
 
 #[test]
+fn a_rules_run_over_a_folder_leaves_out_the_message_it_cannot_read() {
+    let mut h = CliHarness::start();
+    assert!(h.send(json!({"command":"connect", "account":"test"}))["ok"].is_true());
+    assert!(h.send(json!({"command":"list_mailboxes"}))["ok"].is_true());
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    std::fs::write(
+        h._config_dir.path().join("rules.toml"),
+        r#"
+[[rule]]
+name = "file-not-trusted"
+[rule.match.not]
+header = "From"
+regex = "trusted@example.com"
+[rule.actions]
+move_to = "Archive"
+"#,
+    )
+    .unwrap();
+    {
+        let store =
+            td_kv::Store::open(&h._config_dir.path().join("cache/td-mail/test.tdkv")).unwrap();
+        let mut txn = store.write();
+        txn.insert(
+            "op_queue",
+            &td_kv::Key::from_u64(1),
+            br#"{"kind":"run_rules_for_mailbox","mailbox_id":"mbox-inbox"}"#,
+        );
+        txn.commit().unwrap();
+    }
+    h.server().refuse_read("email-001", "messageInterpretation");
+    h.restart();
+    assert!(h.send(json!({"command":"connect", "account":"test"}))["ok"].is_true());
+    assert!(h.send(json!({"command":"list_mailboxes"}))["ok"].is_true());
+    let folder = |id| h.server().email_state(id).unwrap().0;
+    assert_eq!(folder("email-002"), "mbox-archive");
+    assert_eq!(folder("email-003"), "mbox-archive");
+    // Without its From no rule can tell.
+    assert_eq!(folder("email-001"), "mbox-inbox");
+}
+
+#[test]
 fn replayed_rule_plan_retains_flag_after_a_successful_move() {
     let mut h = CliHarness::start();
     assert!(h.send(json!({"command":"connect", "account":"test"}))["ok"].is_true());

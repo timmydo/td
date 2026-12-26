@@ -1182,14 +1182,34 @@ impl JmapClient {
             ]);
         }
         properties.extend(extra_properties.iter().map(String::as_str));
-        let mut emails = Vec::new();
         let batch_size = if bodies {
             self.max_objects_in_get.min(50)
         } else {
             self.max_objects_in_get
         };
+        let mut emails = self.read_isolating(ids, &properties, bodies, batch_size)?;
+        for email in &mut emails {
+            if bodies {
+                email.extra.remove("tdMailSummary");
+            } else {
+                email.extra.insert("tdMailSummary".into(), Json::Bool(true));
+            }
+        }
+        Ok(emails)
+    }
+
+    /// A message the server cannot interpret comes back marked unreadable, with
+    /// its stored metadata alone, and does not fail the others.
+    fn read_isolating(
+        &self,
+        ids: &[String],
+        properties: &[&str],
+        bodies: bool,
+        batch_size: usize,
+    ) -> Result<Vec<Email>, JmapError> {
+        let mut emails = Vec::new();
         for chunk in ids.chunks(batch_size) {
-            if let Some(mut batch) = self.read_projection(chunk, &properties, bodies)? {
+            if let Some(mut batch) = self.read_projection(chunk, properties, bodies)? {
                 emails.append(&mut batch);
                 continue;
             }
@@ -1200,7 +1220,7 @@ impl JmapClient {
             for id in chunk {
                 let one = std::slice::from_ref(id);
                 if chunk.len() > 1 {
-                    if let Some(mut batch) = self.read_projection(one, &properties, bodies)? {
+                    if let Some(mut batch) = self.read_projection(one, properties, bodies)? {
                         emails.append(&mut batch);
                         continue;
                     }
@@ -1228,13 +1248,6 @@ impl JmapClient {
                     log_warn!("[JMAP] Message {} has unreadable content", email.id);
                 }
                 emails.append(&mut stored);
-            }
-        }
-        for email in &mut emails {
-            if bodies {
-                email.extra.remove("tdMailSummary");
-            } else {
-                email.extra.insert("tdMailSummary".into(), Json::Bool(true));
             }
         }
         Ok(emails)
@@ -1304,6 +1317,8 @@ impl JmapClient {
         Err(Self::method_error("Email/get", method))
     }
 
+    /// Read what filing rules look at. A message the server cannot interpret
+    /// is marked unreadable.
     pub fn get_emails_for_rules(
         &self,
         ids: &[String],
@@ -1333,37 +1348,9 @@ impl JmapClient {
             "mailboxIds",
         ];
 
-        let extra_strs: Vec<&str> = extra_properties.iter().map(|s| s.as_str()).collect();
-        properties.extend(extra_strs);
+        properties.extend(extra_properties.iter().map(String::as_str));
 
-        let request = JmapRequest {
-            using: vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            method_calls: vec![MethodCall(
-                "Email/get",
-                json!({
-                    "accountId": self.account_id,
-                    "ids": ids,
-                    "properties": properties
-                }),
-                "0".to_string(),
-            )],
-        };
-
-        let response = self.call(request)?;
-
-        if let Some(method_response) = response.method_responses.first() {
-            if method_response.0 == "Email/get" {
-                let email_response =
-                    EmailGetResponse::from_json(&method_response.1).map_err(JmapError::Parse)?;
-                log_info!(
-                    "[JMAP] Email/get (rules) returned {} emails",
-                    email_response.list.len()
-                );
-                return Ok(email_response.list);
-            }
-        }
-
-        Err(JmapError::Api("Unexpected response".to_string()))
+        self.read_isolating(ids, &properties, false, self.max_objects_in_get)
     }
 
     pub fn get_email(&self, id: &str) -> Result<Option<Email>, JmapError> {

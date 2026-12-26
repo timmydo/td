@@ -4018,6 +4018,8 @@ fn fetch_emails_chunked(
     Ok(out)
 }
 
+/// The messages that rules can judge. One the server cannot interpret is left
+/// out, and is not marked processed: a later run tries it again.
 fn fetch_rule_emails_chunked(
     client: &JmapClient,
     ids: &[String],
@@ -4032,6 +4034,7 @@ fn fetch_rule_emails_chunked(
         let mut batch = client
             .get_emails_for_rules(chunk, custom_headers)
             .map_err(|e| e.to_string())?;
+        batch.retain(|email| !email.is_unreadable());
         out.append(&mut batch);
     }
     Ok(out)

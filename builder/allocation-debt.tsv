@@ -2204,8 +2204,8 @@ td-mail/src/config.rs	allocating-conversion	24
 td-mail/src/config.rs	allocation-macro	31
 td-mail/src/config.rs	unchecked-growth-or-clone	17
 td-mail/src/jmap/client.rs	allocating-constructor	3
-td-mail/src/jmap/client.rs	allocating-conversion	91
-td-mail/src/jmap/client.rs	allocation-macro	96
+td-mail/src/jmap/client.rs	allocating-conversion	88
+td-mail/src/jmap/client.rs	allocation-macro	94
 td-mail/src/jmap/client.rs	unchecked-growth-or-clone	39
 td-mail/src/jmap/types.rs	allocating-constructor	5
 td-mail/src/jmap/types.rs	allocating-conversion	12
