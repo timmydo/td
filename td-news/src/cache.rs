@@ -14,18 +14,39 @@ const FEED_INDEX: &str = "feed_index";
 /// feed still carrying one does not bring it back as unread.
 const DROPPED: &str = "dropped";
 
-/// What the stored articles may take before `trim` drops read ones: with
-/// the store's own overhead it fits what the jail leaves beside the
-/// costliest rendering at the largest window measured (README.md,
-/// "Memory").
+/// What the stored articles may take before `trim` drops read ones, and
+/// then the text of old unread ones: with the store's own overhead it fits
+/// what the jail leaves beside the costliest rendering at the largest
+/// window measured (README.md, "Memory").
 pub const ARTICLE_BYTES: usize = 8 << 20;
 
 /// How many dropped articles are remembered, some 2 MB of them.
 const REMEMBERED: usize = 16 << 10;
 
-/// A read article `trim` may drop: when it was published, its place in the
-/// feed's index, whose newest arrivals lead, and what it takes.
+/// An article `trim` may drop or shorten: when it was published, its place
+/// in the feed's index, whose newest arrivals lead, and what it takes.
 type Droppable = (Option<i64>, usize, usize);
+
+/// What a trim did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Trimmed {
+    dropped: usize,
+    shortened: usize,
+}
+
+/// A feed in a trim: its key, its index, what its articles take, and the
+/// read and the unread of them, the next to go last.
+struct Holding<'a> {
+    url: &'a [u8],
+    hashes: Vec<String>,
+    held: usize,
+    read: Vec<Droppable>,
+    unread: Vec<Droppable>,
+}
+
+/// What stands in an unread article whose text went to make room.
+pub const SHORTENED: &str =
+    "<p>This article's text was let go to make room for newer ones. Open its link to read it.</p>";
 
 /// The cache file. A new name, because the store is a different format:
 /// a redb file left at the old name would be read as a damaged log, and
@@ -311,36 +332,39 @@ impl Cache {
         Ok(summaries)
     }
 
-    /// Brings the stored articles under `ARTICLE_BYTES` by dropping read
-    /// ones, never an unread one. The feed that holds the most gives
-    /// first, and of its read articles the oldest. A failure is logged:
+    /// Brings the stored articles under `ARTICLE_BYTES` by dropping read ones
+    /// and, when those are not enough, the text of unread ones: an unread
+    /// article keeps its title and link. The feed that holds the most gives
+    /// first, and of its articles the oldest. A failure is logged:
     /// what is stored stays whole, and the next refresh trims again.
     pub fn trim(&self) {
         let said = |line: std::fmt::Arguments<'_>| {
             td_alloc::format_in(&td_alloc::Alloc::UNLIMITED, line).unwrap_or_default()
         };
         match self.trim_to(ARTICLE_BYTES, REMEMBERED) {
-            Ok(0) => {}
-            Ok(n) => crate::log::info(said(format_args!("{n} old read articles dropped"))),
+            Ok(Trimmed { dropped: 0, shortened: 0 }) => {}
+            Ok(Trimmed { dropped, shortened }) => crate::log::info(said(format_args!(
+                "to make room, {dropped} old read articles dropped and the text of {shortened} old unread ones"
+            ))),
             Err(error) => crate::log::warn(said(format_args!("articles not trimmed: {error}"))),
         }
     }
 
     /// `trim` to `limit` bytes, remembering `remembered` dropped articles;
-    /// how many were dropped.
-    fn trim_to(&self, limit: usize, remembered: usize) -> Result<usize, Untrimmed> {
+    /// what it did.
+    fn trim_to(&self, limit: usize, remembered: usize) -> Result<Trimmed, Untrimmed> {
         let admission = td_alloc::Alloc::UNLIMITED;
         // The writer first, so that nothing is marked unread in between.
         let mut txn = self.store.write();
         let stored = self.store.read();
         let mut total = article_bytes(&stored);
         if total <= limit {
-            return Ok(0);
+            return Ok(Trimmed::default());
         }
         // Room for some refreshes, so that not each of them does this.
         let target = limit - limit / 8;
         let articles = stored.table(ARTICLES);
-        let mut feeds: Vec<(&[u8], Vec<String>, usize, Vec<Droppable>)> = Vec::new();
+        let mut feeds: Vec<Holding<'_>> = Vec::new();
         for (url, index) in stored.table(FEED_INDEX).iter().flat_map(|t| t.iter()) {
             let hashes = td_json::parse_slice(index)
                 .ok()
@@ -348,6 +372,7 @@ impl Cache {
                 .unwrap_or_default();
             let mut held = 0usize;
             let mut read: Vec<Droppable> = Vec::new();
+            let mut unread: Vec<Droppable> = Vec::new();
             for (place, hash) in hashes.iter().enumerate() {
                 let key = Key::from_str(hash);
                 let Some(value) = articles.as_ref().and_then(|table| table.get(&key)) else {
@@ -355,35 +380,53 @@ impl Cache {
                 };
                 let bytes = key.len().saturating_add(value.len());
                 held = held.saturating_add(bytes);
-                if let Some(article) = parse_article(value).filter(|article| article.read) {
+                if let Some(article) = parse_article(value) {
                     let published = datetime_sort_key(article.published.as_deref());
-                    td_alloc::push_in(&admission, &mut read, (published, place, bytes))?;
+                    // Only its text goes, and only one longer than its notice.
+                    let text = article.description.len() + article.content.len();
+                    if article.read {
+                        td_alloc::push_in(&admission, &mut read, (published, place, bytes))?;
+                    } else if text > SHORTENED.len() {
+                        td_alloc::push_in(&admission, &mut unread, (published, place, bytes))?;
+                    }
                 }
             }
             // The next to go is last: the oldest, or of one date the
             // earliest to arrive.
-            read.sort_unstable_by_key(|&(published, place, _)| {
-                (std::cmp::Reverse(published), place)
-            });
-            td_alloc::push_in(&admission, &mut feeds, (url, hashes, held, read))?;
+            for articles in [&mut read, &mut unread] {
+                articles.sort_unstable_by_key(|&(published, place, _)| {
+                    (std::cmp::Reverse(published), place)
+                });
+            }
+            td_alloc::push_in(
+                &admission,
+                &mut feeds,
+                Holding {
+                    url,
+                    hashes,
+                    held,
+                    read,
+                    unread,
+                },
+            )?;
         }
 
         let now = td_civil_std::now_unix().max(0).to_be_bytes();
         // In the order they went.
         let mut gone: Vec<Vec<u8>> = Vec::new();
         while total > target {
-            let Some((_, hashes, held, read)) = feeds
+            let Some(feed) = feeds
                 .iter_mut()
-                .filter(|(_, _, _, read)| !read.is_empty())
-                .max_by_key(|(_, _, held, _)| *held)
+                .filter(|feed| !feed.read.is_empty())
+                .max_by_key(|feed| feed.held)
             else {
                 break;
             };
-            let Some((_, place, bytes)) = read.pop() else {
+            let Some((_, place, bytes)) = feed.read.pop() else {
                 break;
             };
-            *held = held.saturating_sub(bytes);
-            let Some(key) = hashes.get(place).map(|hash| Key::from_str(hash)) else {
+            feed.held = feed.held.saturating_sub(bytes);
+            let Some(key) = feed.hashes.get(place).map(|hash| Key::from_str(hash)) else {
                 continue;
             };
             // Another feed's index may have named it already.
@@ -393,15 +436,60 @@ impl Cache {
                 td_alloc::push_in(&admission, &mut gone, key)?;
             }
         }
-        let dropped = gone.len();
-        if dropped == 0 {
-            return Ok(0);
+        // Read ones were not enough: old unread ones give their text.
+        let mut shortened = 0usize;
+        let enough = if total > limit { target } else { limit };
+        while total > enough {
+            let Some(feed) = feeds
+                .iter_mut()
+                .filter(|feed| !feed.unread.is_empty())
+                .max_by_key(|feed| feed.held)
+            else {
+                break;
+            };
+            let Some((_, place, bytes)) = feed.unread.pop() else {
+                break;
+            };
+            let Some(hash) = feed.hashes.get(place) else {
+                continue;
+            };
+            let key = Key::from_str(hash);
+            let Some(value) = txn.get(ARTICLES, &key) else {
+                feed.held = feed.held.saturating_sub(bytes);
+                continue;
+            };
+            let holds = key.len().saturating_add(value.len());
+            // Another feed's index may have named it already.
+            if holds != bytes {
+                feed.held = feed.held.saturating_sub(bytes.saturating_sub(holds));
+                continue;
+            }
+            let Some(article) = parse_article(value) else {
+                continue;
+            };
+            let short = Article {
+                description: String::new(),
+                content: SHORTENED.into(),
+                ..article
+            }
+            .to_json()
+            .to_vec();
+            let freed = bytes.saturating_sub(key.len().saturating_add(short.len()));
+            txn.insert(ARTICLES, &key, &short);
+            feed.held = feed.held.saturating_sub(freed);
+            total = total.saturating_sub(freed);
+            shortened += 1;
         }
-        for (url, hashes, _, _) in &mut feeds {
-            let before = hashes.len();
-            hashes.retain(|hash| txn.get(ARTICLES, &Key::from_str(hash)).is_some());
-            if let Some(url) = Key::as_str(url).filter(|_| hashes.len() != before) {
-                insert_json(&mut txn, FEED_INDEX, url, &hashes_to_json(hashes));
+        let dropped = gone.len();
+        if dropped == 0 && shortened == 0 {
+            return Ok(Trimmed::default());
+        }
+        for feed in feeds.iter_mut().filter(|_| dropped > 0) {
+            let before = feed.hashes.len();
+            feed.hashes
+                .retain(|hash| txn.get(ARTICLES, &Key::from_str(hash)).is_some());
+            if let Some(url) = Key::as_str(feed.url).filter(|_| feed.hashes.len() != before) {
+                insert_json(&mut txn, FEED_INDEX, url, &hashes_to_json(&feed.hashes));
             }
         }
         // One trim may drop more than are remembered: the last to go are.
@@ -427,11 +515,11 @@ impl Cache {
         drop(feeds);
         drop(stored);
         txn.commit()?;
-        Ok(dropped)
+        Ok(Trimmed { dropped, shortened })
     }
 
     /// What the stored articles take when that is over the limit, which
-    /// after a `trim` unread ones alone do.
+    /// after a `trim` only the titles and links of unread ones do.
     pub fn over_limit(&self) -> Option<usize> {
         Some(article_bytes(&self.store.read())).filter(|&bytes| bytes > ARTICLE_BYTES)
     }
@@ -762,8 +850,12 @@ mod tests {
         cache
             .apply_refresh_batch(&[refresh(FEED_URL, carried())])
             .unwrap();
-        assert_eq!(cache.trim_to(64 << 10, 8).unwrap(), 0, "under the limit");
-        assert_eq!(cache.trim_to(30 << 10, 8).unwrap(), 2);
+        assert_eq!(
+            cache.trim_to(64 << 10, 8).unwrap().dropped,
+            0,
+            "under the limit"
+        );
+        assert_eq!(cache.trim_to(30 << 10, 8).unwrap().dropped, 2);
         drop(cache);
         let cache = Cache::open_at(path).unwrap();
         assert_eq!(hashes(&cache, FEED_URL), ["new", "unread"]);
@@ -777,8 +869,8 @@ mod tests {
         assert_eq!(hashes(&cache, FEED_URL), ["new", "unread"]);
 
         // Nothing left but what is unread: that stays, over the limit.
-        assert_eq!(cache.trim_to(1 << 10, 8).unwrap(), 1);
-        assert_eq!(cache.trim_to(1 << 10, 8).unwrap(), 0);
+        assert_eq!(cache.trim_to(1 << 10, 8).unwrap().dropped, 1);
+        assert_eq!(cache.trim_to(1 << 10, 8).unwrap().dropped, 0);
         assert_eq!(hashes(&cache, FEED_URL), ["unread"]);
     }
 
@@ -798,12 +890,48 @@ mod tests {
                 refresh(FEED_URL, busy),
             ])
             .unwrap();
-        assert_eq!(cache.trim_to(60 << 10, 64).unwrap(), 6);
+        assert_eq!(cache.trim_to(60 << 10, 64).unwrap().dropped, 6);
         assert_eq!(hashes(&cache, QUIET), ["quiet"]);
         assert_eq!(
             hashes(&cache, FEED_URL),
             ["busy16", "busy17", "busy18", "busy19"]
         );
+    }
+
+    /// An article of two feeds whose text went through the one counts for
+    /// the other no more, which would give more of its own for it.
+    #[test]
+    fn a_shortened_article_counts_for_neither_of_its_feeds() {
+        const OTHER: &str = "https://example.com/other";
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("cache.tdkv")).unwrap();
+        cache
+            .apply_refresh_batch(&[
+                refresh(
+                    FEED_URL,
+                    vec![
+                        sized("both", false, 1, 10),
+                        sized("a2", false, 2, 10),
+                        sized("a3", false, 3, 10),
+                        sized("a4", false, 4, 10),
+                        sized("a5", false, 5, 5),
+                    ],
+                ),
+                refresh(
+                    OTHER,
+                    vec![sized("b2", false, 2, 10), sized("b3", false, 3, 10)],
+                ),
+            ])
+            .unwrap();
+        // A refresh gives an article to one feed; an index may name it twice.
+        cache.put_feed_index(OTHER, &["b3", "b2", "both"].map(String::from));
+        // 45 and 30 KiB: `both` and a2 go, then a3 of the 25 left before
+        // b2 of the 20.
+        assert_eq!(cache.trim_to(46 << 10, 8).unwrap().shortened, 3);
+        for (hash, short) in [("both", true), ("a2", true), ("a3", true), ("b2", false)] {
+            let article = cache.get_article(hash).unwrap();
+            assert_eq!(article.content == SHORTENED, short, "{hash}");
+        }
     }
 
     /// Undated articles of one feed go by arrival, the earliest first.
@@ -820,7 +948,7 @@ mod tests {
                 .apply_refresh_batch(&[refresh(FEED_URL, vec![undated])])
                 .unwrap();
         }
-        assert_eq!(cache.trim_to(25 << 10, 8).unwrap(), 1);
+        assert_eq!(cache.trim_to(25 << 10, 8).unwrap().dropped, 1);
         assert_eq!(hashes(&cache, FEED_URL), ["second", "third"]);
     }
 
@@ -836,7 +964,7 @@ mod tests {
                 vec![sized("gone", true, 1, 10), sized("kept", false, 2, 10)],
             )])
             .unwrap();
-        assert_eq!(cache.trim_to(15 << 10, 8).unwrap(), 1);
+        assert_eq!(cache.trim_to(15 << 10, 8).unwrap().dropped, 1);
         assert_eq!(cache.mark_read(["gone", "kept"], true).unwrap(), 1);
         assert!(cache.get_article("kept").unwrap().read);
         assert_eq!(cache.mark_read(["gone"], false).unwrap_err(), NOT_KEPT);
@@ -856,7 +984,7 @@ mod tests {
         cache
             .apply_refresh_batch(&[refresh(FEED_URL, vec![sized("now", true, 1, 10)])])
             .unwrap();
-        assert_eq!(cache.trim_to(1 << 10, 3).unwrap(), 1);
+        assert_eq!(cache.trim_to(1 << 10, 3).unwrap().dropped, 1);
         let stored = cache.store.read();
         let known: Vec<_> = stored
             .table(DROPPED)
@@ -884,7 +1012,7 @@ mod tests {
             cache
                 .apply_refresh_batch(&[refresh(FEED_URL, read.collect())])
                 .unwrap();
-            assert_eq!(cache.trim_to(1 << 10, 3).unwrap(), 5);
+            assert_eq!(cache.trim_to(1 << 10, 3).unwrap().dropped, 5);
             assert!(hashes(&cache, FEED_URL).is_empty());
             let stored = cache.store.read();
             let known: Vec<_> = stored
@@ -912,7 +1040,30 @@ mod tests {
         cache
             .apply_refresh_batch(&[refresh(FEED_URL, unread.collect())])
             .unwrap();
-        assert_eq!(cache.get_feed_index(FEED_URL).unwrap().len(), 9);
+        // Every unread article stays; the oldest of them give their text,
+        // for good, though the feed still carries it.
+        assert!(cache.over_limit().is_none());
+        let unread = (1..=9).map(|day| sized(&format!("u{day}"), false, day, 1 << 10));
+        let summaries = cache
+            .apply_refresh_batch(&[refresh(FEED_URL, unread.collect())])
+            .unwrap();
+        assert_eq!((summaries[0].new_articles, summaries[0].unread), (0, 9));
+        for day in 1..=9 {
+            let article = cache.get_article(&format!("u{day}")).unwrap();
+            assert_eq!(article.content == SHORTENED, day <= 3, "{day}");
+            assert!(!article.read && !article.title.is_empty() && !article.link.is_empty());
+        }
+        // What has no text left to give is said at the start.
+        let mut txn = cache.store.write();
+        for n in 0..=(ARTICLE_BYTES >> 20) {
+            let long = Article {
+                title: "t".repeat(1 << 20),
+                ..article(&format!("long{n}"), false)
+            };
+            insert_json(&mut txn, ARTICLES, &long.hash, &long.to_json());
+        }
+        txn.commit().unwrap();
+        cache.trim();
         assert!(cache.over_limit().is_some_and(|bytes| bytes > 9 << 20));
     }
 
