@@ -1845,8 +1845,8 @@ fn run_command_inner(sh: &mut Shell, cmd: &Cmd) -> R<()> {
 }
 
 /// The commands that set `PIPESTATUS` themselves are bash's: a simple command
-/// (function calls and bare assignments among them), a subshell, a `[[ ]]`
-/// (`run_untimed`) and a pipeline. A brace group, `if`, loop, `case` or
+/// (function calls and bare assignments among them), a subshell, a `[[ ]]` or a
+/// `(( ))` (`run_untimed`) and a pipeline. A brace group, `if`, loop, `case` or
 /// definition leaves what ran inside it standing.
 fn run_command_dispatch(sh: &mut Shell, cmd: &Cmd) -> R<()> {
     match cmd {

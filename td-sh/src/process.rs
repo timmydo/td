@@ -1347,10 +1347,10 @@ fn is_own_redirected_compound(cmd: &Cmd) -> bool {
 /// job — `fork_shell` carries `concurrent` into every nested shell of one, and
 /// the sole non-test caller is `exec_external`,
 /// between whose `hold` and drop no shell code runs. So the depth is 0 or 1 and
-/// the saved-answer branch is unreachable outside tests. It is kept because the
-/// property it enforces is what a SECOND caller would need and cannot be seen to
-/// be missing from the call site that adds one — not because it fixes a live
-/// failure.
+/// the branch that adds a reference is unreachable outside tests. It is kept
+/// because the property it enforces is what a SECOND caller would need and cannot
+/// be seen to be missing from the call site that adds one — not because it fixes
+/// a live failure.
 ///
 /// A signal IGNORED ON ENTRY is left alone: POSIX says the shell cannot reset one,
 /// `may_set_signal` is what remembers that, and a shell that already ignores

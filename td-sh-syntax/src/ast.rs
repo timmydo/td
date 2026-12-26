@@ -64,6 +64,15 @@ impl SynErr {
         }
     }
 
+    /// The same failure in text whose end is known, which no more input can
+    /// change.
+    pub fn bounded(self) -> Self {
+        Self {
+            incomplete: false,
+            ..self
+        }
+    }
+
     pub fn is_out_of_memory(&self) -> bool {
         self.oom
     }

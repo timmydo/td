@@ -1033,6 +1033,10 @@ fn dq_word_from_str_at(
 /// "except that a double-quote inside the expression is not treated specially",
 /// so NEITHER quote character quotes here: both reach the arithmetic lexer, which
 /// rejects them. That is why `$(( '1' + 2 ))` is an error and not 3.
+///
+/// The end of `text` was found before this, by a reading in which quotes can
+/// hide what opens here. Another line would find the same end again, so nothing
+/// left open asks for one.
 fn arith_from_str_at(
     allowance: &ShellAllowance,
     text: &str,
@@ -1040,7 +1044,9 @@ fn arith_from_str_at(
     line: u32,
     bash: bool,
 ) -> Syn<Word> {
-    lexer_over(allowance, text, depth, line, bash)?.scan_dq_run(true, false)
+    lexer_over(allowance, text, depth, line, bash)?
+        .scan_dq_run(true, false)
+        .map_err(SynErr::bounded)
 }
 
 /// `line` is where `text` begins in the SCRIPT, not in `text`: an operand is a

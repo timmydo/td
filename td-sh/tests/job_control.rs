@@ -829,21 +829,25 @@ fn the_shells_own_thread_takes_the_keys() -> Result<(), Box<dyn std::error::Erro
     let shown = shell.shown("echo \"first $$.\"; ./child masks $$")?;
     let first = shown.rsplit("first ").next().unwrap_or_default();
     let first = first.split('.').next().unwrap_or_default();
-    let mut masks: Vec<(bool, &str)> = shown
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("thread ")?
-                .strip_suffix('.')?
-                .split_once(' ')
-        })
-        .map(|(thread, mask)| (thread == first, mask))
-        .collect();
-    masks.sort_by_key(|(first, _)| !first);
-    assert_eq!(
-        masks,
-        [(true, "0000000000080006"), (false, "0000000000000000")],
-        "{shown:?}"
-    );
+    let mut own = None;
+    let mut others = Vec::new();
+    for (thread, mask) in shown.lines().filter_map(|line| {
+        line.strip_prefix("thread ")?
+            .strip_suffix('.')?
+            .split_once(' ')
+    }) {
+        let mask = u64::from_str_radix(mask, 16)?;
+        if thread == first {
+            own = Some(mask);
+        } else {
+            others.push(mask);
+        }
+    }
+    let own = own.ok_or_else(|| format!("no first thread in {shown:?}"))?;
+    // SIGINT, SIGQUIT and SIGTSTP, beside whatever the test was started with.
+    let keys = 0x8_0006;
+    assert_eq!(own & keys, keys, "{shown:?}");
+    assert_eq!(others, [own & !keys], "{shown:?}");
     Ok(())
 }
 

@@ -1936,6 +1936,21 @@ mod tests {
     /// two subshells would not.
     #[test]
     fn a_double_paren_keeps_no_prompt_waiting() {
+        let read = |text: &str, bash: bool| {
+            let mut rest = text.split_inclusive('\n').chain(["echo more\n"; 3]);
+            let mut reads = 0;
+            let parsed = prompt_unit(
+                &ShellAllowance::default(),
+                &Aliases::new(),
+                1,
+                bash,
+                &mut || {
+                    reads += 1;
+                    rest.next().map_or(More::Eof, |l| More::Line(l.into()))
+                },
+            );
+            (parsed.is_ok(), reads)
+        };
         for (text, lines) in [
             ("((echo a # it's\n); echo b)\n", 2),
             ("((read x <<E; echo $x\nit's ((\nE\n); echo b)\n", 4),
@@ -1954,22 +1969,36 @@ mod tests {
             ("((echo $(case x in x) echo \"'\";; esac)); echo b)\n", 1),
         ] {
             for bash in [false, true] {
-                let mut rest = text.split_inclusive('\n').chain(["echo more\n"; 3]);
-                let mut reads = 0;
-                let parsed = prompt_unit(
-                    &ShellAllowance::default(),
-                    &Aliases::new(),
-                    1,
-                    bash,
-                    &mut || {
-                        reads += 1;
-                        rest.next().map_or(More::Eof, |l| More::Line(l.into()))
-                    },
-                );
-                assert_eq!(parsed.is_ok(), !text.contains("&;"), "{text} {bash}");
-                assert_eq!(reads, lines, "{text} {bash}");
+                let good = !text.contains("&;");
+                assert_eq!(read(text, bash), (good, lines), "{text} {bash}");
             }
         }
+        // What is open where an expression has ended is an error in it: every
+        // further line would find the same end again.
+        for (text, plain) in [
+            ("(( '${' ))\n}\n))\n", true),
+            ("(( '$(' ))\n)\n))\n", true),
+            ("(( '`' ))\n`\n))\n", true),
+            ("(( $'${' ))\n}\n))\n", true),
+            ("(( ${a:-'${'} ))\n}\n))\n", true),
+            ("( (( '${' )) )\n}\n))\n", true),
+            ("echo $(( ${ ))\n}\n))\n", false),
+            ("echo ${a:$((`))}\n`\n))}\n", false),
+        ] {
+            assert_eq!(read(text, false), (plain, 1), "{text}");
+            assert_eq!(read(text, true), (false, 1), "{text}");
+        }
+        // In a substitution it is found once that is read by itself.
+        assert_eq!(read("echo $( (( '${' )) )\n}\n)) )\n", true), (true, 1));
+        let body = parse_subst_body(
+            &ShellAllowance::default(),
+            " (( '${' )) ",
+            &Aliases::new(),
+            1,
+            false,
+            true,
+        );
+        assert!(body.is_err_and(|e| !e.is_incomplete()));
     }
 
     /// Neither reading of a `((` reads the ones within it both ways again.
