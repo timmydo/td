@@ -20,7 +20,11 @@ pub mod abort {
     /// The device or its password is no longer valid.
     pub const UNAUTHENTICATED: u16 = 3;
     pub const CAPACITY: u16 = 6;
+    /// The store already holds something else there.
+    pub const CONFLICT: u16 = 7;
     pub const QUOTA: u16 = 9;
+    /// The store was replaced by another since the caller read it.
+    pub const EPOCH: u16 = 14;
 }
 
 /// Lifetime of a new mail transaction in milliseconds.

@@ -124,9 +124,15 @@ impl MailboxMutator for Changes<'_> {
         _: &mut Meter,
     ) -> Result<MailboxDeleteCompletion, UploadError> {
         self.allow(request.account, request.device)?;
-        // An id this server never gives out names no folder.
-        let folder = request.mailbox.map_or([0; 16], |id| *id.as_bytes());
+        let folder = request.mailbox.map(|id| *id.as_bytes());
         let done = self.apply(request.expected, |db, last| {
+            // An id this server never gives out names no folder.
+            let Some(folder) = folder else {
+                return Ok(Deletion {
+                    folder: [0; 16],
+                    result: MailboxDeleteResult::NotFound,
+                });
+            };
             let args =
                 [Value::Bytes(self.account.as_bytes()), Value::Bytes(&folder)].map(Arg::Value);
             let state = singleton(db, "mailbox_destroy_state", &args, |row| {

@@ -104,6 +104,7 @@ pub(super) fn refusal(error: Refused) -> Error {
         Refused::Aborted { reason, .. } => match reason {
             AbortReason::Constraint(abort::QUOTA) => Error::Quota,
             AbortReason::Constraint(abort::POLICY | abort::UNAUTHENTICATED) => Error::Forbidden,
+            AbortReason::Constraint(abort::CONFLICT | abort::EPOCH) => Error::Conflict,
             AbortReason::Constraint(abort::CAPACITY) | AbortReason::Space => Error::Capacity,
             AbortReason::Constraint(_) => Error::Corrupt,
             AbortReason::Deadline => Error::Deadline,
@@ -129,6 +130,8 @@ mod tests {
         assert_eq!(abort(abort::POLICY), Error::Forbidden);
         assert_eq!(abort(abort::UNAUTHENTICATED), Error::Forbidden);
         assert_eq!(abort(abort::CAPACITY), Error::Capacity);
+        assert_eq!(abort(abort::CONFLICT), Error::Conflict);
+        assert_eq!(abort(abort::EPOCH), Error::Conflict);
         assert_eq!(abort(u16::MAX), Error::Corrupt);
         assert_eq!(refusal(Refused::Stopped), Error::Deadline);
         assert_eq!(refusal(Refused::Exhausted), Error::Busy);

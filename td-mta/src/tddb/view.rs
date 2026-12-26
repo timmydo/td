@@ -8,7 +8,7 @@ use crate::{
     dkim, dmarc,
     email_response::EmailMetadata,
     format::{row::BlobRow, Sequence},
-    ids::{AccountId, BlobId, EmailId, MailboxId, StoreEpoch, ThreadId},
+    ids::{AccountId, BlobId, DeviceId, EmailId, MailboxId, StoreEpoch, ThreadId},
     mailbox_response::MailboxCounts,
     ports::{BlobReader, Error, ThreadEmail, ThreadEmails, ViewIdentity},
     sender_authentication::{stored, trace_name, Results},
@@ -151,17 +151,14 @@ pub(super) fn identity(
     })
 }
 
-pub(super) fn admitted(
+/// The salt and the verifier of a device, and whether it may be used. An
+/// unknown one looks like one that may not, so that both cost the same work.
+pub(super) fn credential(
     db: &mut Writer<'_, RoleSocket>,
     account: AccountId,
-    device: &Presented,
-) -> Result<bool, snapshot::Error> {
-    let id = device.id();
-    let args = [
-        Value::Bytes(account.as_bytes()),
-        Value::Bytes(id.as_bytes()),
-    ]
-    .map(Arg::Value);
+    device: DeviceId,
+) -> Result<([u8; 32], [u8; 32], bool), snapshot::Error> {
+    let args = [account.as_bytes(), device.as_bytes()].map(|id| Arg::Value(Value::Bytes(id)));
     let stored = singleton(db, "device_credential", &args, |row| {
         match (row.get(0), row.get(1), row.get(2)) {
             (Some(Value::Bytes(salt)), Some(Value::Bytes(verifier)), Some(revoked)) => {
@@ -170,8 +167,15 @@ pub(super) fn admitted(
             _ => Err(snapshot::Error::Integrity),
         }
     })?;
-    // An unknown device costs the same work as a wrong password.
-    let (salt, verifier, active) = stored.unwrap_or(([0; 32], [0; 32], false));
+    Ok(stored.unwrap_or(([0; 32], [0; 32], false)))
+}
+
+pub(super) fn admitted(
+    db: &mut Writer<'_, RoleSocket>,
+    account: AccountId,
+    device: &Presented,
+) -> Result<bool, snapshot::Error> {
+    let (salt, verifier, active) = credential(db, account, device.id())?;
     let matched = device
         .matches(account, &salt, &verifier)
         .map_err(|_| snapshot::Error::Integrity)?;

@@ -23,12 +23,16 @@ use td_mta_schema::{
 
 /// The most emails one query for their keywords takes.
 const WORDED: usize = 3;
+/// The most keywords email_destroy_wide deletes.
+const KEYWORDS: u64 = 1024;
 
 struct Item {
     email: Id,
     thread: Id,
     blob: Id,
     recipients: u64,
+    /// The anchor of its Message-ID was read. It has no other.
+    anchored: bool,
     /// One call deletes this email alone.
     wide: bool,
 }
@@ -67,6 +71,7 @@ impl Deletions {
                     Some(Value::Null) => 0,
                     _ => uint(row, 6)?,
                 },
+                anchored: false,
                 wide: false,
             });
             Ok(())
@@ -82,6 +87,13 @@ impl Deletions {
         let mut anchors = 0;
         ids.query(db, "email_anchors", account, |row| {
             sequence_within(row, 1, last)?;
+            let email = id(row, 0)?;
+            let at = items.binary_search_by_key(&email, |item| item.email);
+            let item = at.ok().and_then(|at| items.get_mut(at));
+            let item = item.ok_or(snapshot::Error::Integrity)?;
+            if std::mem::replace(&mut item.anchored, true) {
+                return Err(snapshot::Error::Integrity);
+            }
             anchors += 1;
             Ok(())
         })?;
@@ -148,6 +160,9 @@ impl Deletions {
                 Ok(())
             })?;
             for (item, words) in part.iter_mut().zip(words) {
+                if words > KEYWORDS {
+                    return Err(snapshot::Error::Capacity);
+                }
                 counts.keywords += words;
                 item.wide |= destroys_wide(0, words, 0);
                 counts.wide += u64::from(item.wide);

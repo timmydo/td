@@ -1,5 +1,7 @@
 //! Changes made over JMAP, by one device and by two at once.
 use super::*;
+use crate::ids::DeviceId;
+use td_mta_schema::snapshot;
 
 /// The answer to one `method` of Alice's, sent with `password`.
 pub(super) fn ask(
@@ -147,34 +149,40 @@ fn a_change_whose_answer_is_lost_is_made_once() {
     }
 }
 
+/// Revokes Alice's first device when a request has read the account, and
+/// before it changes it. Her phone has made the folder `Work` by then. The
+/// change then has the fate `cut`.
+fn revoked_meanwhile(site: &Site, cut: Option<Cut>) -> Relay {
+    let run = site.run.clone();
+    let phone = Presented::parse(site.phone.expose()).unwrap().id();
+    let device = Presented::parse(site.password.expose()).unwrap().id();
+    Relay::with(&site.run, Role::Frontend, move |before| {
+        if before > 0 {
+            return None;
+        }
+        let budget = budget();
+        let mail = MailSchema::load(&budget).unwrap();
+        let mut db = connect(&mail, &run, Role::Owner, &budget);
+        let revoke = [
+            Value::Bytes(ALICE.as_bytes()),
+            Value::Bytes(device.as_bytes()),
+            Value::Bytes(&[3; 16]),
+            Value::Bytes(&[4; 32]),
+            Value::Bytes(&EPOCH),
+        ];
+        call(&mut db, "device_revoke", &revoke).unwrap();
+        store_folder(&mut db, phone, [9; 16], "Work");
+        cut
+    })
+}
+
 #[test]
 fn a_device_revoked_meanwhile_changes_nothing() {
     let mut site = Site::new();
     deliver(site.service(), &["alice@example.test"], MESSAGE);
     let email = emails(&site).remove(0);
     let run = site.run.clone();
-    let device = *Presented::parse(site.password.expose())
-        .unwrap()
-        .id()
-        .as_bytes();
-    let relay = {
-        let run = run.clone();
-        // After the request has read the account, and before it changes it.
-        Relay::with(&run.clone(), Role::Frontend, move |_| {
-            let budget = budget();
-            let mail = MailSchema::load(&budget).unwrap();
-            let mut db = connect(&mail, &run, Role::Owner, &budget);
-            let revoke = [
-                Value::Bytes(ALICE.as_bytes()),
-                Value::Bytes(&device),
-                Value::Bytes(&[3; 16]),
-                Value::Bytes(&[4; 32]),
-                Value::Bytes(&EPOCH),
-            ];
-            call(&mut db, "device_revoke", &revoke).unwrap();
-            None
-        })
-    };
+    let relay = revoked_meanwhile(&site, None);
     site.run = relay.run();
     let flag = json!({"update": {email.as_str(): {"keywords/$flagged": true}}});
     let answer = set(&site, &site.password, flag);
@@ -183,6 +191,75 @@ fn a_device_revoked_meanwhile_changes_nothing() {
     assert_eq!(seen(&site, &email).1, json!({}));
 }
 
+/// Alice's phone makes a folder, by a connection to the store itself.
+fn store_folder(db: &mut Writer<'_, RoleSocket>, phone: DeviceId, id: [u8; 16], name: &str) {
+    let account = Value::Bytes(ALICE.as_bytes());
+    let last = snapshot::service(db, 5000, &EPOCH, |db| {
+        snapshot::singleton(db, "account_state", &[Arg::Value(account)], |row| {
+            Ok(match row.get(0) {
+                Some(Value::Uint(last)) => last,
+                other => panic!("{other:?}"),
+            })
+        })
+    });
+    let last = last.unwrap().unwrap();
+    let begin = [
+        account,
+        Value::Uint(last),
+        Value::Bool(true),
+        Value::Uint(1),
+        Value::Bytes(&VERSION),
+        Value::Bytes(phone.as_bytes()),
+    ]
+    .map(Arg::Value);
+    let next = Value::Uint(last + 1);
+    let make = [
+        account,
+        next,
+        Value::Uint(0),
+        Value::Bytes(&id),
+        Value::Text(name),
+    ];
+    let make = make.map(Arg::Value);
+    let call = |name, args| CallIn {
+        statement: db.statement(name).unwrap(),
+        args,
+    };
+    let calls = [
+        call("publish_begin", &begin[..]),
+        call("mailbox_create", &make[..]),
+    ];
+    db.publish(&calls, |_| 5000, |_, _| ()).unwrap();
+}
+
+#[test]
+fn a_device_revoked_meanwhile_is_not_told_what_another_one_did() {
+    let mut site = Site::new();
+    let run = site.run.clone();
+    // The change is lost. When it is tried again there is nothing to change.
+    let relay = revoked_meanwhile(&site, Some(Cut::Before));
+    site.run = relay.run();
+    let args = json!({"create": {"new": {"name": "Work"}}});
+    let answer = ask(site.service(), &site.password, "Mailbox/set", args);
+    assert_eq!(answer, json!({"type": "forbidden"}));
+    site.run = run;
+    assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_id_that_is_no_id_names_no_folder() {
+    let site = Site::new();
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let phone = Presented::parse(site.phone.expose()).unwrap().id();
+    store_folder(&mut db, phone, [0; 16], "Work");
+    let args = json!({"destroy": ["nothing"]});
+    let answer = ask(site.service(), &site.password, "Mailbox/set", args);
+    assert_eq!(answer["notDestroyed"]["nothing"]["type"], json!("notFound"));
+    assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 2);
+}
+
+/// Alice's emails in the order they came.
+/// Alice's emails in the order they came.
 /// Alice's emails in the order they came.
 pub(super) fn emails(site: &Site) -> Vec<String> {
     let (ids, _) = all(site, EmailScope::All, true, 1024);
@@ -484,6 +561,34 @@ fn changes_are_read_past_one_page_of_them() {
     let found = ask(site.service(), &site.phone, "Email/changes", args);
     assert_eq!(found["created"].as_array().unwrap().len(), MANY, "{found}");
     assert_eq!(found["hasMoreChanges"], json!(false));
+}
+
+#[test]
+fn an_email_with_too_many_keywords_is_refused_and_kept() {
+    let site = Site::new();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let (ids, _) = all(&site, EmailScope::All, true, 1);
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let statement = db.statement("keywords_add").unwrap();
+    let email = [Value::Bytes(ids[0].as_bytes())];
+    let last = view(&site, ALICE, |view| view.identity().committed_sequence);
+    let words: Vec<_> = (0..1025).map(|word| format!("k{word}")).collect();
+    for word in &words {
+        let args = [
+            Arg::Value(Value::Bytes(ALICE.as_bytes())),
+            Arg::Value(Value::Uint(last.number())),
+            Arg::Value(Value::Text(word)),
+            Arg::Array(&email),
+        ];
+        let args = &args;
+        db.publish(&[CallIn { statement, args }], |_| 5000, |_, _| ())
+            .unwrap();
+    }
+    let email = local(ids[0]);
+    let done = set(&site, &site.password, json!({"destroy": [email]}));
+    let limit = json!({"type": "serverFail", "description": "storageWorkLimit"});
+    assert_eq!(done, limit);
+    assert_eq!(emails(&site), [email]);
 }
 
 #[test]

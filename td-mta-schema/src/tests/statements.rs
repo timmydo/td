@@ -3798,7 +3798,9 @@ fn the_abort_codes_callers_act_on_are_the_schemas() {
         ("unauthenticated", crate::abort::UNAUTHENTICATED),
         ("policy", crate::abort::POLICY),
         ("capacity", crate::abort::CAPACITY),
+        ("conflict", crate::abort::CONFLICT),
         ("quota", crate::abort::QUOTA),
+        ("epoch", crate::abort::EPOCH),
     ] {
         let line = format!("abort {name} = {code};");
         assert!(source.lines().any(|l| l == line), "{line}");
