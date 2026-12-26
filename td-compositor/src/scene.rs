@@ -31,16 +31,12 @@ pub(crate) const TITLE_HEIGHT: usize = 20;
 const TITLE_TEXT_TOP: usize = (TITLE_HEIGHT - crate::text::CELL_HEIGHT) / 2;
 const TITLE_TEXT_LEFT: usize = 6;
 /// What every client's surfaces together may make td hold in its own
-/// memory: the larger of this floor and `SCENE_OUTPUTS` whole outputs. An
-/// output is at most `MAX_UI_FRAME_BYTES`, so no output lifts it past
-/// 512 MiB. Each client is bounded first by its own ceiling.
-const MIN_SCENE_BYTES: usize = 128 * 1024 * 1024;
-/// Sixteen copied windows the size of the output, or eight GPU ones, each
-/// of which costs td a snapshot and a copy destination.
-const SCENE_OUTPUTS: usize = 16;
-/// Client dmabufs td may hold under lease, across every client: far more
-/// than it may copy on a small output, because holding one keeps a
-/// client's allocation alive rather than growing td's own memory. Each
+/// memory, whatever the output's size: sixteen of the largest frames an
+/// output has. Each client is bounded first by its own ceiling.
+pub(crate) const MAX_SCENE_BYTES: usize = 512 * 1024 * 1024;
+/// Client dmabufs td may hold under lease, across every client. Holding one
+/// keeps a client's allocation alive rather than growing td's own memory,
+/// so this is counted beside `MAX_SCENE_BYTES`, not within it. Each
 /// client is bounded first by its own ceiling; this bounds what all of them
 /// together make td keep, each buffer once however many surfaces show it
 /// (`Runtime::lease_dmabuf`).
@@ -1012,8 +1008,6 @@ pub struct Scene {
     layout: Layout,
     pointer_x: i32,
     pointer_y: i32,
-    /// The scene's host-byte ceiling; see `MIN_SCENE_BYTES`.
-    surface_limit: usize,
     surface_charge: BufferCharge,
     /// Current pre-role or retired-subsurface pixels owned by the server.
     /// These reservations keep them inside the shared scene ceiling until
@@ -1114,7 +1108,6 @@ impl Scene {
             layout: Layout::new(),
             pointer_x: 0,
             pointer_y: 0,
-            surface_limit: MIN_SCENE_BYTES,
             surface_charge: BufferCharge::none(),
             inactive_surface_charges: BTreeMap::new(),
             hint: None,
@@ -1705,17 +1698,6 @@ impl Scene {
         self.surfaces.get_mut(&key)
     }
 
-    /// Take the surface ceiling from the output's size.
-    pub(crate) fn bound_to_output(&mut self, output: crate::output::OutputDimensions) {
-        self.surface_limit = output
-            .width
-            .saturating_mul(output.height)
-            .saturating_mul(4)
-            .min(crate::MAX_UI_FRAME_BYTES)
-            .saturating_mul(SCENE_OUTPUTS)
-            .max(MIN_SCENE_BYTES);
-    }
-
     /// What the scene's surfaces and inactive reservations are charged.
     #[cfg(test)]
     pub(crate) fn surface_charge(&self) -> BufferCharge {
@@ -1803,7 +1785,7 @@ impl Scene {
             .checked_add(charge)
             .ok_or_else(|| "scene inactive charge accounting overflow".to_string())?;
         let ceiling = BufferCeiling {
-            host_bytes: self.surface_limit,
+            host_bytes: MAX_SCENE_BYTES,
             // Leases bound device memory, once per held buffer: a scene
             // total would count a buffer shown on two surfaces twice.
             device_bytes: usize::MAX,
@@ -2241,7 +2223,7 @@ impl Scene {
             .checked_add(surface.charge())
             .ok_or_else(|| "scene charge accounting overflow".to_string())?;
         let ceiling = BufferCeiling {
-            host_bytes: self.surface_limit,
+            host_bytes: MAX_SCENE_BYTES,
             // Leases bound device memory, once per held buffer: a scene
             // total would count a buffer shown on two surfaces twice.
             device_bytes: usize::MAX,
@@ -2473,6 +2455,13 @@ impl Scene {
 
     pub fn app_id(&self, key: SurfaceKey) -> Option<&str> {
         self.app_ids.get(&key).map(String::as_str)
+    }
+
+    pub(crate) fn client_app_ids(&self, client: u64) -> impl Iterator<Item = &str> {
+        self.app_ids
+            .iter()
+            .filter(move |(key, _)| key.client == client)
+            .map(|(_, id)| id.as_str())
     }
 
     /// A mapped toplevel whose own app id is `app_id`, the first by key:
@@ -6379,7 +6368,7 @@ mod tests {
             client: 1,
             object: 1,
         };
-        scene.surface_charge = BufferCharge::shm(MIN_SCENE_BYTES);
+        scene.surface_charge = BufferCharge::shm(MAX_SCENE_BYTES);
         let refused = scene
             .commit(key, surface([1, 2, 3, 0], 8, 8))
             .expect_err("the ceiling passed a surface it cannot hold");
@@ -8243,9 +8232,9 @@ mod tests {
             object: 1,
         };
         // A stand-in for copies filling the host ceiling but for two 8x8
-        // dmabufs' snapshots and destinations: committing 128 MiB of real
+        // dmabufs' snapshots and destinations: committing 512 MiB of real
         // surfaces would test nothing more.
-        scene.surface_charge = BufferCharge::shm(MIN_SCENE_BYTES - 1024);
+        scene.surface_charge = BufferCharge::shm(MAX_SCENE_BYTES - 1024);
         scene
             .commit(key, Surface::dmabuf_for_test(8, 8, MAX_SCENE_DEVICE_BYTES))
             .unwrap();
@@ -8256,11 +8245,11 @@ mod tests {
             scene.surface_charge.device_bytes(),
             MAX_SCENE_DEVICE_BYTES + 256
         );
-        assert_eq!(scene.surface_charge.host_bytes(), MIN_SCENE_BYTES);
+        assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
         let full = |needed: usize| {
             format!(
-                "scene surfaces need {} bytes, exceeding {MIN_SCENE_BYTES}",
-                MIN_SCENE_BYTES + needed
+                "scene surfaces need {} bytes, exceeding {MAX_SCENE_BYTES}",
+                MAX_SCENE_BYTES + needed
             )
         };
         let refused = scene
@@ -9205,34 +9194,21 @@ mod tests {
         );
     }
 
-    /// Tabs and other workspaces keep whole-output pixels, so the shared
-    /// ceiling follows the output instead of ending at four UHD windows.
+    /// Tabs and other workspaces keep whole-output pixels: sixteen windows
+    /// of the largest output fit the one shared total, and no more bytes.
     #[test]
-    fn the_scene_ceiling_holds_sixteen_windows_of_any_output() {
+    fn the_scene_ceiling_holds_sixteen_windows_of_the_largest_output() {
         let window = |object| SurfaceKey { client: 1, object };
-        for (width, height, limit) in [
-            (1280, 800, MIN_SCENE_BYTES),
-            (2880, 1800, 16 * 2880 * 1800 * 4),
-            (3840, 2160, 16 * 3840 * 2160 * 4),
-            (16_384, 16_384, 16 * crate::MAX_UI_FRAME_BYTES),
-        ] {
-            let mut scene = Scene::new();
-            scene.bound_to_output(crate::output::OutputDimensions { width, height });
-            assert_eq!(scene.surface_limit, limit, "{width}x{height}");
-            let frame = (width * height * 4).min(crate::MAX_UI_FRAME_BYTES);
-            for object in 0..16 {
-                scene
-                    .replace_inactive_surface(window(object), BufferCharge::shm(frame))
-                    .unwrap();
-            }
+        let mut scene = Scene::new();
+        for object in 0..16 {
             scene
-                .replace_inactive_surface(window(16), BufferCharge::shm(limit - 16 * frame))
+                .replace_inactive_surface(window(object), BufferCharge::shm(MAX_SCENE_BYTES / 16))
                 .unwrap();
-            assert!(scene
-                .replace_inactive_surface(window(17), BufferCharge::shm(4))
-                .is_err());
         }
-        // The lease ceiling on client device memory does not follow it.
+        assert_eq!(MAX_SCENE_BYTES / 16, crate::MAX_UI_FRAME_BYTES);
+        assert!(scene
+            .replace_inactive_surface(window(17), BufferCharge::shm(4))
+            .is_err());
         assert_eq!(MAX_SCENE_DEVICE_BYTES, 512 * 1024 * 1024);
     }
 
@@ -9248,14 +9224,14 @@ mod tests {
             object: 20,
         };
         scene
-            .replace_inactive_surface(first, BufferCharge::shm(MIN_SCENE_BYTES))
+            .replace_inactive_surface(first, BufferCharge::shm(MAX_SCENE_BYTES))
             .unwrap();
         assert!(!scene.layout.contains(first));
         assert!(!scene.surfaces.contains_key(&first));
         assert!(scene
             .replace_inactive_surface(second, BufferCharge::shm(4))
             .is_err());
-        assert_eq!(scene.surface_charge.host_bytes(), MIN_SCENE_BYTES);
+        assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
         scene
             .replace_inactive_surface(first, BufferCharge::shm(4))
             .unwrap();
@@ -9308,7 +9284,7 @@ mod tests {
             active_bytes.saturating_sub(48)
         );
         assert!(scene
-            .replace_inactive_surface(child, BufferCharge::shm(MIN_SCENE_BYTES))
+            .replace_inactive_surface(child, BufferCharge::shm(MAX_SCENE_BYTES))
             .is_err());
         assert_eq!(
             scene

@@ -13544,7 +13544,7 @@ mod tests {
             match *marker {
                 "TD-DMABUF-HOSTILE-CEILING" => good.push_str(
                     "wayland: td-compositor: Wayland client 8: client surfaces need \
-                     268435456 device bytes, exceeding 49938432\n",
+                     268435456 device bytes, exceeding 66322432\n",
                 ),
                 "TD-DMABUF-HOSTILE-UNSIGNALLED" => good.push_str(
                     "wayland: td-compositor: client 9 let 3 fences in a row pass their bound\n",

@@ -2894,7 +2894,7 @@ every buffer ceiling is fed one: the scene's surface total and its
 inactive-surface reservations, the per-client cursor allowance, the
 per-client buffer ceiling `client_surface_total` enforces. What a ceiling
 BOUNDS is still a byte count named per resource — `BufferCeiling` carries
-`host_bytes` and `device_bytes` — so `MIN_SCENE_BYTES` and its neighbours
+`host_bytes` and `device_bytes` — so `MAX_SCENE_BYTES` and its neighbours
 keep their names, and prose naming the LIMIT stays right to call them byte
 ceilings. Prose about the MEASURED side drops the word, because that side is
 a charge: `fits` takes one, which is what stops a kind being admitted by a
@@ -2943,7 +2943,7 @@ The four sites state their device limits:
   charged once, by the runtime's leases (`Runtime::lease_dmabuf`), at
   `MAX_SCENE_DEVICE_BYTES` (512 MiB) whatever the output's size: at least
   what the scene may copy, since a held dmabuf keeps a client's allocation
-  alive rather than growing td's own memory, and about three clients' worth
+  alive rather than growing td's own memory, and more than one client's worth
   of the per-client limit at UHD. On the target APUs device memory is
   ordinary RAM ("Device
   memory" in `applications/hardware-rendering.md`);
@@ -2951,11 +2951,12 @@ The four sites state their device limits:
   linear bytes when it is committed, and a dmabuf has none until a copy
   lands, so a dmabuf cursor is declined as an oversized one is, given back
   at once from a commit, and td's cross stands;
-- the per-client buffer ceiling, `client_surface_ceiling`, allows four
+- the per-client buffer ceiling, `client_surface_ceiling`, allows eight
   output-sized buffers (`CLIENT_OUTPUT_DMABUFS`, each capped at
   `MAX_UI_FRAME_BYTES`) beside the `MAX_UI_FRAME_BYTES` allowance for
   smaller surfaces the copied limit leaves, which also absorbs a driver's
-  pitch, height and page padding. Four is one buffer in each state the
+  pitch, height and page padding. Eight is two output-sized surfaces that
+  redraw together, each with one buffer in each state the
   lease rule holds a dmabuf in: current, awaiting its fence, queued behind
   that, and replaced but awaiting the flip that replaced it. Its host half
   is checked against the client's per-surface copies and compositions, its
@@ -4324,7 +4325,7 @@ charge is two quantities and a pair taken together would report neither.
 order, no trailing data, the minimum and maximum sentinel-pixel counts, at
 least one object/pool/shm byte/copied byte/copied buffer, and each resource's
 absolute ceiling before it reproduces the line. For copied pixels that is
-64 MiB. Commit admission applies the output-specific budget. Matching surface
+288 MiB. Commit admission applies the output-specific budget. Matching surface
 keys remain after the one-shot publication so launcher activation can reuse
 the service-owned window; role, surface and client teardown remove them and their
 telemetry registration. `probe-application SOCKET ID RGB-A RGB-B` connects and
@@ -5574,11 +5575,21 @@ may additionally retain the previous generation's bounded set while the one
 new initial serial is pending, for at most 33 serials total; the tracker
 enforces the retained-generation bound itself. Output pixels and the bundled
 demo's generated buffer each have a 32 MiB ceiling. Each Wayland connection
-gets a retained-surface budget of 32 MiB plus one tightly packed output frame
-at four bytes per pixel, up to 64 MiB. The extra frame lets an output-sized
-window coexist with a client's other surfaces and any shadow pixels beyond
-the window geometry. Cursor-role pixels are outside that total and carry their
-own PER-CLIENT ceiling of 1 MiB, which is four cursors at the maximum
+gets a retained-surface budget of 32 MiB plus eight tightly packed output
+frames (`CLIENT_OUTPUT_FRAMES`) at four bytes per pixel, up to 288 MiB. A
+copied surface of the output's size costs one frame and a GPU one two, its
+snapshot and its copy destination, so a window of a copied toplevel under GPU
+content costs three: the frames hold two such windows and one more GPU
+surface, and the 32 MiB menus and the shadow pixels beyond the window
+geometry. A commit this budget refuses is logged with a second line that
+names the client's app ids, at most four, the refused surface and the twelve
+largest held, each by role, size, kind and bytes of td's memory. One refused
+for its GPU buffer, by the client's or the scene's device ceiling or the
+lease count, is logged with a line of its own: the app ids, the refused
+buffer with its device bytes and its surface, and what the client's leases
+hold, their number, their device bytes and the eight largest. Cursor-role
+pixels are outside that total and carry their own PER-CLIENT ceiling of
+1 MiB, which is four cursors at the maximum
 dimension below or an ordinary animated set hundreds of frames deep. Per
 client rather than one shared ledger, for the reason the tile path is: a
 single first-come total lets one client that pointed with a few full-size
@@ -5618,14 +5629,14 @@ still make it materialise an image of full output size at once. Its buffer is
 released either way, because a client left waiting on a buffer it is entitled
 to reuse stops drawing altogether — a worse failure than the cursor it asked
 for not appearing. The complete
-scene retains at most sixteen output frames of td's own memory at four
-bytes per pixel, never less than 128 MiB and, since a frame is at most
-32 MiB, never more than 512 MiB. It is one total for every client because
+scene retains at most 512 MiB of td's own memory (`MAX_SCENE_BYTES`),
+whatever the output's size. It is one total for every client because
 windows on other workspaces and behind tabs keep their pixels, each a whole
-output: sixteen copied windows fit on any output, or eight GPU ones, which
-cost a snapshot and a copy destination each. Past it, the client whose
-commit does not fit is disconnected. No one connection reaches it, since
-its own budget above is at most 64 MiB, but several together can. Rendering
+output: sixteen copied windows of the largest output fit, or eight GPU ones,
+which cost a snapshot and a copy destination each. Past it, the client whose
+commit does not fit is disconnected. No one connection reaches it, and up to
+2880x1800 two at their own budgets above leave room for a third's window; at
+3840x2160 two such, or several large programs together, can. Rendering
 clips rows and columns to the output before visiting pixels. These are
 availability bounds on what clients make td hold, not isolation between
 mutually distrusting users.

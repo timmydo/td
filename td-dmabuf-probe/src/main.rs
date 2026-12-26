@@ -78,7 +78,7 @@ const INVALID_WL_BUFFER: u32 = 7;
 /// One pixel past the compositor's largest surface side (16384).
 const OVERSIZED: u32 = 16_385;
 /// A square vgem buffer's side whose 32-bit pixels, 256 MiB, pass any
-/// client's device ceiling at outputs up to 3840x2160 (32 MiB beside four
+/// client's device ceiling at outputs up to 2880x1800 (32 MiB beside eight
 /// output-sized buffers).
 const CEILING_SIDE: u32 = 8192;
 

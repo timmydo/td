@@ -80,7 +80,7 @@ copy's middle pixel. The probe reads state; it never looks at the screen.
   `create_immed` (`invalid_wl_buffer`).
 - The device ceiling: a commit of a 256 MiB vgem buffer, never written so
   it costs the guest nothing, ends the client, past any client's device
-  ceiling at outputs up to 3840x2160.
+  ceiling at outputs up to 2880x1800.
 - A fence that never signals: each of two commits expires between 2.5 and
   7 s after it (the bound is 3 s), the window keeps its colour, the run
   counts, the buffer is given back; the third ends the client, no sooner

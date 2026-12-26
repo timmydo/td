@@ -1212,7 +1212,6 @@ impl Runtime {
         let display = Display::new(backend.idle_sleep(), Instant::now());
         let mut scene = Scene::new();
         scene.set_cursor_plane(backend.cursor_plane());
-        scene.bound_to_output(backend.dimensions());
         Runtime {
             admission: crate::allocation::Alloc::UNLIMITED,
             scene,
@@ -1585,6 +1584,12 @@ impl Runtime {
             due: None,
         });
         Ok(token)
+    }
+
+    /// `client`'s leased dmabufs, each its wl_buffer id and device bytes.
+    pub(crate) fn held_dmabufs(&self, client: u64) -> impl Iterator<Item = (u32, usize)> + '_ {
+        let leases = self.leases.get(&client).into_iter().flatten();
+        leases.map(|lease| (lease.object, lease.charge.device_bytes()))
     }
 
     /// What `client`'s leases hold, which its device ceiling bounds.
@@ -8443,6 +8448,17 @@ impl Runtime {
                     app_id: window.app_id,
                 }
             })
+    }
+
+    /// The size of what `key` shows in the scene, if it holds a buffer.
+    pub(crate) fn shown_size(&self, key: SurfaceKey) -> Option<(usize, usize)> {
+        let surface = self.scene.surface(key)?;
+        Some((surface.width(), surface.height()))
+    }
+
+    /// The app ids of `client`'s windows, for a log line that names it.
+    pub(crate) fn client_app_ids(&self, client: u64) -> impl Iterator<Item = &str> {
+        self.scene.client_app_ids(client)
     }
 
     #[cfg(test)]

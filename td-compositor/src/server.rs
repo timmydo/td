@@ -29,6 +29,7 @@ use crate::seat_queue::SeatReceiver;
 use crate::session::SocketPolicy;
 use crate::{socket, sys, wire, MAX_UI_DIMENSION, MAX_UI_FRAME_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -210,7 +211,6 @@ const DECORATION_CONFIGURE: u16 = 0;
 const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CLIENT_SHM_POOLS: usize = 16;
 const MAX_CLIENT_SHM_BYTES: usize = 256 * 1024 * 1024;
-const MAX_CLIENT_SURFACE_BYTES: usize = 2 * MAX_UI_FRAME_BYTES;
 const MAX_CLIENT_BUFFER: usize = 256 * 1024;
 const MAX_PENDING_FDS: usize = 64;
 const MAX_OBJECTS: usize = 512;
@@ -2418,25 +2418,215 @@ fn supervise_seat_worker(
     result
 }
 
-/// Leave room for an output-sized surface alongside the client's other pixels.
+/// Output-sized frames of td's own memory one client's surfaces may hold
+/// beside the `MAX_UI_FRAME_BYTES` allowance for menus and shadows. A GPU
+/// surface holds two, its snapshot and its copy destination, and a copy one,
+/// so a window of a copied toplevel under GPU content holds three: two such
+/// windows, and one more output-sized GPU surface.
+const CLIENT_OUTPUT_FRAMES: usize = 8;
+
+/// The most any output lets one client's surfaces hold in td's own memory.
+const MAX_CLIENT_SURFACE_BYTES: usize = (1 + CLIENT_OUTPUT_FRAMES) * MAX_UI_FRAME_BYTES;
+
 fn client_surface_limit(output: OutputDimensions) -> usize {
     let frame_bytes = output
         .width
         .saturating_mul(output.height)
         .saturating_mul(SHM_BYTES_PER_PIXEL)
         .min(MAX_UI_FRAME_BYTES);
-    MAX_UI_FRAME_BYTES + frame_bytes
+    MAX_UI_FRAME_BYTES.saturating_add(frame_bytes.saturating_mul(CLIENT_OUTPUT_FRAMES))
+}
+
+/// Surfaces `ChargedSurfaces` names one by one, largest first.
+const LOGGED_SURFACES: usize = 12;
+
+/// What a client's surfaces hold when a commit is refused for it: the
+/// refused one, then the largest held, each by role, size, kind and bytes.
+struct ChargedSurfaces<'a> {
+    client: &'a Client,
+    runtime: &'a Runtime,
+    refused: u32,
+    size: Option<(usize, usize)>,
+    charge: BufferCharge,
+}
+
+impl ChargedSurfaces<'_> {
+    fn surface(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        id: u32,
+        size: Option<(usize, usize)>,
+        charge: BufferCharge,
+    ) -> fmt::Result {
+        write!(f, " {id}=")?;
+        let objects = &self.client.objects;
+        let role = match objects.get(&id) {
+            Some(Object::Surface(state)) => state.role,
+            _ => None,
+        };
+        match role {
+            None => f.write_str("roleless")?,
+            Some(SurfaceRole::Cursor) => f.write_str("cursor")?,
+            Some(SurfaceRole::XdgRetired) => f.write_str("former-xdg")?,
+            Some(SurfaceRole::SubsurfaceRetired) => f.write_str("former-subsurface")?,
+            Some(SurfaceRole::Subsurface(object)) => match objects.get(&object) {
+                Some(Object::Subsurface {
+                    parent: Some(parent),
+                    ..
+                }) => write!(f, "subsurface-of-{parent}")?,
+                _ => f.write_str("subsurface")?,
+            },
+            Some(SurfaceRole::Xdg(xdg)) => match objects.get(&xdg) {
+                Some(Object::XdgSurface {
+                    role_object: Some(RoleObject::Toplevel(_)),
+                    ..
+                }) => f.write_str("window")?,
+                Some(Object::XdgSurface {
+                    role_object: Some(RoleObject::Popup(_)),
+                    ..
+                }) => f.write_str("popup")?,
+                _ => f.write_str("xdg")?,
+            },
+        }
+        match size {
+            Some((width, height)) => write!(f, ",{width}x{height}")?,
+            None => f.write_str(",unshown")?,
+        }
+        let kind = if charge.copies() > 0 { "shm" } else { "gpu" };
+        write!(f, ",{kind},{}", charge.host_bytes())
+    }
+
+    /// The size of what `id` shows, or keeps while it has no role.
+    fn held_size(&self, id: u32) -> Option<(usize, usize)> {
+        let key = SurfaceKey {
+            client: self.client.id,
+            object: id,
+        };
+        self.runtime.shown_size(key).or_else(|| {
+            let Some(Object::Surface(state)) = self.client.objects.get(&id) else {
+                return None;
+            };
+            let kept = state.inactive_contents.as_ref()?;
+            Some((kept.width(), kept.height()))
+        })
+    }
+}
+
+impl fmt::Display for ChargedSurfaces<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let charges = self.client.mapped_charges.iter();
+        let (largest, others, other_bytes) = largest_first::<_, LOGGED_SURFACES>(
+            charges.map(|(&id, &charge)| (charge.host_bytes(), (id, charge))),
+        );
+        let apps = AppIds(self.runtime, self.client.id);
+        write!(
+            f,
+            "Wayland client {} surfaces: apps{apps}; refused",
+            self.client.id
+        )?;
+        self.surface(f, self.refused, self.size, self.charge)?;
+        f.write_str("; held")?;
+        for (_, (id, charge)) in largest.into_iter().flatten() {
+            self.surface(f, id, self.held_size(id), charge)?;
+        }
+        write!(f, "; {others} more, {other_bytes} bytes")
+    }
+}
+
+/// The `N` largest of `entries` in order, then the number and the bytes of
+/// the rest.
+fn largest_first<T: Copy, const N: usize>(
+    entries: impl Iterator<Item = (usize, T)>,
+) -> ([Option<(usize, T)>; N], usize, usize) {
+    let mut largest = [None; N];
+    let (mut others, mut other_bytes) = (0usize, 0usize);
+    for entry in entries {
+        let mut entry = Some(entry);
+        for slot in &mut largest {
+            if slot.is_none_or(|(held, _)| entry.is_some_and(|(bytes, _)| bytes > held)) {
+                std::mem::swap(slot, &mut entry);
+            }
+        }
+        if let Some((bytes, _)) = entry {
+            others = others.saturating_add(1);
+            other_bytes = other_bytes.saturating_add(bytes);
+        }
+    }
+    (largest, others, other_bytes)
+}
+
+/// The first four app ids of a client's windows, quoted.
+struct AppIds<'a>(&'a Runtime, u64);
+
+impl fmt::Display for AppIds<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut named = false;
+        for app_id in self.0.client_app_ids(self.1).take(4) {
+            write!(f, " {app_id:?}")?;
+            named = true;
+        }
+        if !named {
+            f.write_str(" none")?;
+        }
+        Ok(())
+    }
+}
+
+/// Buffers `HeldDmabufs` names one by one, largest first.
+const LOGGED_DMABUFS: usize = 8;
+
+/// What a client's leases hold when a GPU buffer is refused: the refused
+/// buffer and the surface it was for, then the leases' number, their sum
+/// and the largest, each a wl_buffer id and its device bytes.
+struct HeldDmabufs<'a> {
+    runtime: &'a Runtime,
+    client: u64,
+    surface: u32,
+    size: Option<(usize, usize)>,
+    buffer: u32,
+    charge: BufferCharge,
+}
+
+impl fmt::Display for HeldDmabufs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let apps = AppIds(self.runtime, self.client);
+        write!(
+            f,
+            "Wayland client {} GPU buffers: apps{apps}; refused {}={} on surface {}",
+            self.client,
+            self.buffer,
+            self.charge.device_bytes(),
+            self.surface
+        )?;
+        match self.size {
+            Some((width, height)) => write!(f, ",{width}x{height}")?,
+            None => f.write_str(",unshown")?,
+        }
+        let (mut buffers, mut held) = (0usize, 0usize);
+        for (_, bytes) in self.runtime.held_dmabufs(self.client) {
+            buffers = buffers.saturating_add(1);
+            held = held.saturating_add(bytes);
+        }
+        write!(f, "; holds {buffers} buffers, {held} bytes; largest")?;
+        let leases = self.runtime.held_dmabufs(self.client);
+        let (largest, _, _) =
+            largest_first::<_, LOGGED_DMABUFS>(leases.map(|(buffer, bytes)| (bytes, buffer)));
+        for (bytes, buffer) in largest.into_iter().flatten() {
+            write!(f, " {buffer}={bytes}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Output-sized dmabufs one client may make td hold at once. The lease rule
 /// (applications/hardware-rendering.md, "Accepting GPU buffers") holds a
 /// dmabuf while it is a surface's current buffer, while its commit awaits
 /// its fence or is queued behind that one, and after it is replaced until
-/// the flip that replaced it completes: four, so a fullscreen client's swap
-/// chain fits with one buffer in each of those states.
-const CLIENT_OUTPUT_DMABUFS: usize = 4;
+/// the flip that replaced it completes: eight, so two output-sized surfaces
+/// that redraw together fit with one buffer in each of those states.
+const CLIENT_OUTPUT_DMABUFS: usize = 8;
 
-/// The device memory one client may make td hold: its swap chain at the
+/// The device memory one client may make td hold: its swap chains at the
 /// output's size beside the same allowance the copied limit leaves for
 /// smaller surfaces, which also absorbs a driver's pitch, height and page
 /// padding, since a dmabuf is charged its whole allocation.
@@ -2863,6 +3053,24 @@ impl Client {
             mapped_total: BufferCharge::none(),
             resources,
         })
+    }
+
+    /// Log what the client's surfaces hold beside the commit refused for it.
+    fn log_charges(
+        &self,
+        runtime: &Runtime,
+        refused: u32,
+        size: Option<(usize, usize)>,
+        charge: BufferCharge,
+    ) {
+        let surfaces = ChargedSurfaces {
+            client: self,
+            runtime,
+            refused,
+            size,
+            charge,
+        };
+        eprintln!("td-compositor: {surfaces}");
     }
 
     fn clear_surface_charge(&mut self, surface: u32) {
@@ -6390,6 +6598,7 @@ impl Client {
             }
         }
         let ceiling = client_surface_ceiling(runtime.dimensions());
+        let size = pending_buffer.as_ref().and_then(PendingBuffer::dimensions);
         let action = match pending_buffer {
             None => {
                 if let (Some(placement), true) = (popup, input_region_changed || geometry.is_some())
@@ -6529,13 +6738,24 @@ impl Client {
                             lease,
                             fence,
                         } => {
-                            *lease = Some(runtime.lease_dmabuf(
+                            let held = runtime.lease_dmabuf(
                                 self.id,
                                 object,
                                 *serial,
                                 buffer.charge(),
                                 ceiling,
-                            )?);
+                            );
+                            *lease = Some(held.inspect_err(|_| {
+                                let buffers = HeldDmabufs {
+                                    runtime,
+                                    client: self.id,
+                                    surface: id,
+                                    size,
+                                    buffer: object,
+                                    charge: buffer.charge(),
+                                };
+                                eprintln!("td-compositor: {buffers}");
+                            })?);
                             // The fences it carries as it is committed; a
                             // synchronized child's were taken at its own
                             // commit. A role-less surface's waits too: a new
@@ -6551,7 +6771,8 @@ impl Client {
                         .get(&id)
                         .copied()
                         .unwrap_or_else(BufferCharge::none);
-                    let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
+                    let next = client_surface_total(self.mapped_total, prior, charge, ceiling)
+                        .inspect_err(|_| self.log_charges(runtime, id, size, charge))?;
                     self.resources.observe_copied(next);
                     self.mapped_charges.insert(id, charge);
                     self.mapped_total = next;
@@ -18966,6 +19187,305 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
+    /// A program whose window fills the desktop: a copied toplevel under two
+    /// GPU subsurfaces, each held as a snapshot and a copy destination, and a
+    /// menu's worth beside them. At 1920x1200 it holds the 46,091,520 bytes a
+    /// ThinkPad logged when a start was refused at 32 MiB and one output.
+    #[test]
+    fn a_window_filling_the_desktop_fits_its_client_at_every_output() {
+        for (width, height, held) in [
+            (1920, 1200, 46_091_520),
+            (2880, 1800, 102_721_920),
+            (3840, 2160, 163_979_520),
+        ] {
+            let dir = crate::temp_dir::TempDir::new("td-wayland-full-window").unwrap();
+            let framebuffer =
+                Framebuffer::test_file(&dir.path().join("fb"), width, height, width * 4).unwrap();
+            let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
+            install_foreign_toplevel(&mut client, 5, 9, 10, 50);
+            client.insert(20, Object::Subcompositor).unwrap();
+            for (surface, role) in [(6, 30), (7, 31), (8, 32)] {
+                client
+                    .insert(surface, Object::Surface(SurfaceState::default()))
+                    .unwrap();
+                get_subsurface(&mut client, role, surface, 5).unwrap();
+                client
+                    .dispatch(
+                        request(role, 5, wire::Builder::new()).unwrap(),
+                        &mut VecDeque::new(),
+                    )
+                    .unwrap();
+            }
+            // The tile inside the bar, the borders and the title.
+            let (tile_width, tile_height) = (width - 4, height - 48);
+            let size = tile_width * tile_height * 4;
+            let file = File::create(dir.path().join("pool")).unwrap();
+            file.set_len(size as u64).unwrap();
+            let pool = Pool {
+                file: Arc::new(File::open(dir.path().join("pool")).unwrap()),
+                charge: Arc::new(AtomicUsize::new(size)),
+                size,
+            };
+            for (id, width, height) in [(40, tile_width, tile_height), (41, 520, 936)] {
+                client
+                    .create_buffer(
+                        pool.clone(),
+                        id,
+                        0,
+                        i32::try_from(width).unwrap(),
+                        height as i32,
+                        i32::try_from(width * 4).unwrap(),
+                        SHM_XRGB8888,
+                    )
+                    .unwrap();
+            }
+            for id in [60, 61] {
+                let content = DmabufBuffer::for_test(tile_width, tile_height, size);
+                client
+                    .insert(id, Object::Dmabuf(DmabufObject::new(content)))
+                    .unwrap();
+            }
+            commit_surface_request(&mut client, 5);
+            let (_, serial, _) = receive_configure(&mut peer, &mut Vec::new(), 9, 10);
+            let mut ack = wire::Builder::new();
+            ack.u32(serial);
+            client
+                .dispatch(request(9, 4, ack).unwrap(), &mut VecDeque::new())
+                .unwrap();
+            for (surface, buffer) in [(5, 40), (8, 41), (6, 60), (7, 61)] {
+                attach_surface(&mut client, surface, buffer).unwrap();
+                client
+                    .dispatch(
+                        request(surface, 6, wire::Builder::new()).unwrap(),
+                        &mut VecDeque::new(),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(client.mapped_total.host_bytes(), held, "{width}x{height}");
+            // Every surface is named, largest first, for the refusal's line.
+            let locked = runtime.lock().unwrap();
+            let logged = ChargedSurfaces {
+                client: &client,
+                runtime: &locked,
+                refused: 7,
+                size: Some((1, 1)),
+                charge: BufferCharge::shm(4),
+            }
+            .to_string();
+            let (w, h) = (tile_width, tile_height);
+            assert_eq!(
+                logged,
+                format!(
+                    "Wayland client 88 surfaces: apps none; refused 7=subsurface-of-5,1x1,shm,4; \
+                     held 6=subsurface-of-5,{w}x{h},gpu,{gpu} 7=subsurface-of-5,{w}x{h},gpu,{gpu} \
+                     5=window,{w}x{h},shm,{size} 8=subsurface-of-5,520x936,shm,1946880; \
+                     0 more, 0 bytes",
+                    gpu = size * 2
+                )
+            );
+        }
+    }
+
+    /// The largest dmabuf a driver would allocate for the tile: its rows
+    /// padded to 256 bytes.
+    fn tile_dmabuf(width: usize, height: usize) -> usize {
+        ((width - 4) * 4).next_multiple_of(256) * (height - 48)
+    }
+
+    /// Programs at their limits leave the shared total room for others: two
+    /// beside a full window (a copy under GPU content, three frames) up to
+    /// 2880x1800, and one beside two such windows at 3840x2160.
+    #[test]
+    fn programs_at_their_limit_leave_the_scene_room_for_others() {
+        for (width, height, greedy, windows) in [
+            (1280, 800, 2, 1),
+            (1920, 1200, 2, 1),
+            (2880, 1800, 2, 1),
+            (3840, 2160, 1, 2),
+        ] {
+            let output = OutputDimensions { width, height };
+            let limit = client_surface_limit(output);
+            let mut scene = crate::scene::Scene::new();
+            let holders = std::iter::repeat_n(limit, greedy)
+                .chain(std::iter::repeat_n(3 * width * height * 4, windows));
+            for (client, bytes) in (1u64..).zip(holders) {
+                let key = SurfaceKey { client, object: 1 };
+                scene
+                    .replace_inactive_surface(key, BufferCharge::shm(bytes))
+                    .unwrap();
+            }
+            assert!(limit <= MAX_CLIENT_SURFACE_BYTES, "{width}x{height}");
+        }
+    }
+
+    /// Two GPU surfaces of the tile's size redraw at once: each holds the
+    /// buffer shown, one awaiting its fence, one queued behind that and one
+    /// replaced but still on glass.
+    #[test]
+    fn two_redrawing_gpu_surfaces_fit_the_device_ceiling_at_every_output() {
+        for (width, height) in [(1920, 1200), (2880, 1800), (3840, 2160)] {
+            let (chain, _log) = crate::drm::testing::chain(120, 80);
+            let mut runtime = Runtime::new(chain);
+            let output = OutputDimensions { width, height };
+            let ceiling = client_surface_ceiling(output);
+            let charge = BufferCharge::dmabuf(tile_dmabuf(width, height));
+            let mut held = Vec::new();
+            for serial in 0..8 {
+                held.push(
+                    runtime
+                        .lease_dmabuf(1, 60, serial, charge, ceiling)
+                        .unwrap(),
+                );
+            }
+            let rest = ceiling.device_bytes - 8 * charge.device_bytes();
+            let refused = runtime
+                .lease_dmabuf(1, 60, 9, BufferCharge::dmabuf(rest + 1), ceiling)
+                .err()
+                .unwrap();
+            assert!(refused.contains("device bytes, exceeding"), "{refused}");
+        }
+    }
+
+    /// A client on an in-memory output, for lines the log prints.
+    fn logged_client() -> (Client, UnixStream, Arc<Mutex<Runtime>>) {
+        let (chain, _log) = crate::drm::testing::chain(120, 80);
+        let runtime = Arc::new(Mutex::new(Runtime::new(chain)));
+        let (server, peer) = UnixStream::pair().unwrap();
+        let client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
+        (client, peer, runtime)
+    }
+
+    /// The breakdown names twelve surfaces and counts the rest.
+    #[test]
+    fn a_refusals_breakdown_is_bounded() {
+        let (mut client, _peer, runtime) = logged_client();
+        for id in 0..20u32 {
+            client
+                .mapped_charges
+                .insert(100 + id, BufferCharge::shm(id as usize + 1));
+        }
+        let logged = ChargedSurfaces {
+            client: &client,
+            runtime: &runtime.lock().unwrap(),
+            refused: 5,
+            size: None,
+            charge: BufferCharge::composition(8),
+        }
+        .to_string();
+        assert!(
+            logged.contains("held 119=roleless,unshown,shm,20 118="),
+            "{logged}"
+        );
+        assert!(
+            logged.contains(" 108=roleless,unshown,shm,9; 8 more, 36 bytes"),
+            "{logged}"
+        );
+        assert!(!logged.contains(" 107="), "{logged}");
+    }
+
+    /// A refused GPU buffer's line gives device bytes, what the client's
+    /// leases hold and no other client's, and the eight largest.
+    #[test]
+    fn a_refused_gpu_buffers_line_gives_what_the_leases_hold() {
+        let (client, _peer, runtime) = logged_client();
+        let mut runtime = runtime.lock().unwrap();
+        let ceiling = client_surface_ceiling(OutputDimensions {
+            width: 1920,
+            height: 1200,
+        });
+        let line = |runtime: &Runtime, charge| {
+            HeldDmabufs {
+                runtime,
+                client: client.id,
+                surface: 6,
+                size: Some((64, 64)),
+                buffer: 90,
+                charge,
+            }
+            .to_string()
+        };
+        let large = BufferCharge::dmabuf(256 << 20);
+        assert_eq!(
+            line(&runtime, large),
+            "Wayland client 88 GPU buffers: apps none; refused 90=268435456 on surface 6,64x64; \
+             holds 0 buffers, 0 bytes; largest"
+        );
+        let mut held = Vec::new();
+        for (holder, object) in (0..10).map(|index| (88, 60 + index)).chain([(89, 70)]) {
+            let bytes = 4096 * (object as usize - 59);
+            held.push(
+                runtime
+                    .lease_dmabuf(
+                        holder,
+                        object,
+                        u64::from(object),
+                        BufferCharge::dmabuf(bytes),
+                        ceiling,
+                    )
+                    .unwrap(),
+            );
+        }
+        let refused = runtime
+            .lease_dmabuf(88, 90, 90, large, ceiling)
+            .err()
+            .unwrap();
+        assert!(refused.contains("device bytes, exceeding"), "{refused}");
+        assert_eq!(runtime.leased_bytes(88), 225_280);
+        assert_eq!(
+            line(&runtime, large),
+            "Wayland client 88 GPU buffers: apps none; refused 90=268435456 on surface 6,64x64; \
+             holds 10 buffers, 225280 bytes; largest 69=40960 68=36864 67=32768 66=28672 \
+             65=24576 64=20480 63=16384 62=12288"
+        );
+    }
+
+    /// Both lines name the client's own app ids, quoted, and at most four.
+    #[test]
+    fn a_refusal_names_four_of_the_clients_app_ids() {
+        let (client, _peer, runtime) = logged_client();
+        let mut runtime = runtime.lock().unwrap();
+        for (holder, object, app_id) in [
+            (87, 1, "other"),
+            (88, 1, "one"),
+            (88, 2, "two\n\"x\""),
+            (88, 3, "three"),
+            (88, 4, "four"),
+            (88, 5, "five"),
+            (89, 1, "another"),
+        ] {
+            let key = SurfaceKey {
+                client: holder,
+                object,
+            };
+            runtime.set_application_id(key, app_id).unwrap();
+        }
+        let apps = r#": apps "one" "two\n\"x\"" "three" "four"; refused "#;
+        let charge = BufferCharge::dmabuf(4096);
+        let surfaces = ChargedSurfaces {
+            client: &client,
+            runtime: &runtime,
+            refused: 5,
+            size: None,
+            charge,
+        }
+        .to_string();
+        assert!(surfaces.contains(apps), "{surfaces}");
+        let buffers = HeldDmabufs {
+            runtime: &runtime,
+            client: client.id,
+            surface: 5,
+            size: None,
+            buffer: 90,
+            charge,
+        }
+        .to_string();
+        assert!(buffers.contains(apps), "{buffers}");
+        assert!(buffers.contains(" on surface 5,unshown; "), "{buffers}");
+    }
+
     #[test]
     fn resizing_a_large_toplevel_keeps_its_subsurface_within_the_client_budget() {
         let dir = crate::temp_dir::TempDir::new("td-wayland-surface-budget").unwrap();
@@ -26435,7 +26955,7 @@ mod tests {
     }
 
     /// A client's dmabufs are bounded by device memory, beside and apart from
-    /// its copies: its swap chain at the output's size, four buffers deep,
+    /// its copies: eight buffers of the output's size, two swap chains of four,
     /// plus the allowance for smaller surfaces the copied limit leaves.
     #[test]
     fn a_clients_dmabufs_are_bounded_by_device_memory_apart_from_its_copies() {
@@ -26451,11 +26971,11 @@ mod tests {
             width: 16_384,
             height: 16_384,
         });
-        assert_eq!(hd.device_bytes, MAX_UI_FRAME_BYTES + 4 * 1920 * 1080 * 4);
-        assert_eq!(uhd.device_bytes, MAX_UI_FRAME_BYTES + 4 * 3840 * 2160 * 4);
+        assert_eq!(hd.device_bytes, MAX_UI_FRAME_BYTES + 8 * 1920 * 1080 * 4);
+        assert_eq!(uhd.device_bytes, MAX_UI_FRAME_BYTES + 8 * 3840 * 2160 * 4);
         assert_eq!(
             huge.device_bytes,
-            5 * MAX_UI_FRAME_BYTES,
+            9 * MAX_UI_FRAME_BYTES,
             "a frame is capped"
         );
         // Copies to the host limit and dmabufs to the device limit at once.
@@ -26516,8 +27036,8 @@ mod tests {
             width: 3840,
             height: 2160,
         });
-        assert_eq!(hd_limit, 41_848_832);
-        assert_eq!(uhd_limit, 66_732_032);
+        assert_eq!(hd_limit, 99_909_632);
+        assert_eq!(uhd_limit, 298_975_232);
         let hd = client_surface_ceiling(OutputDimensions {
             width: 1920,
             height: 1080,
