@@ -55,7 +55,7 @@ mod gate_bodies;
 mod gate_inputs;
 mod gate_timing;
 mod gates;
-use td_engine::{gzip, gzip_file};
+use td_engine::gzip;
 mod host_bin;
 mod host_run;
 mod install_apps;
@@ -209,13 +209,6 @@ fn nar_hash_size_path(path: &Path) -> Result<(String, u64), std::io::Error> {
     ))
 }
 
-fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 /// Enter a fresh user and mount namespace, mapped to root, whose mount tree is
 /// private, so a mount made in it never propagates to the host — `unshare -m`'s
 /// actual behaviour, not merely a fresh mount-namespace id.
@@ -319,47 +312,6 @@ fn named_file_entries_under(args: &[String]) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == text;
-    }
-    let starts_with_star = pattern.starts_with('*');
-    let ends_with_star = pattern.ends_with('*');
-    let mut rest = text;
-    let mut first = true;
-    for part in pattern.split('*').filter(|p| !p.is_empty()) {
-        if first && !starts_with_star {
-            let Some(next) = rest.strip_prefix(part) else {
-                return false;
-            };
-            rest = next;
-            first = false;
-            continue;
-        }
-        let Some(pos) = rest.find(part) else {
-            return false;
-        };
-        let Some(next) = rest.get(pos + part.len()..) else {
-            return false;
-        };
-        rest = next;
-        first = false;
-    }
-    ends_with_star || rest.is_empty()
-}
-
-fn first_file_named(pattern: &str, roots: &[String]) -> Result<Option<PathBuf>, String> {
-    for file in named_file_entries_under(roots)? {
-        let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if wildcard_match(pattern, name) {
-            return Ok(Some(file));
-        }
-    }
-    Ok(None)
-}
-
 fn tree_fingerprint(args: &[String]) -> Result<String, String> {
     let files = regular_files_under(args)?;
     let mut h = sha256::Sha256::new();
@@ -373,33 +325,6 @@ fn tree_fingerprint(args: &[String]) -> Result<String, String> {
         h.update(b"\n");
     }
     Ok(sha256::to_base16(&h.finalize()))
-}
-
-fn tree_first_containing(needle: &str, roots: &[String]) -> Result<Option<PathBuf>, String> {
-    for file in regular_files_under(roots)? {
-        let bytes = std::fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
-        if bytes_contains(&bytes, needle.as_bytes()) {
-            return Ok(Some(file));
-        }
-    }
-    Ok(None)
-}
-
-fn path_older_than(path: &str, days: &str) -> Result<bool, String> {
-    let days = days
-        .parse::<u64>()
-        .map_err(|e| format!("parse days `{days}`: {e}"))?;
-    let secs = days
-        .checked_mul(86_400)
-        .ok_or_else(|| format!("days `{days}` is too large"))?;
-    let modified = std::fs::metadata(path)
-        .map_err(|e| format!("stat {path}: {e}"))?
-        .modified()
-        .map_err(|e| format!("mtime {path}: {e}"))?;
-    let age = std::time::SystemTime::now()
-        .duration_since(modified)
-        .unwrap_or_default();
-    Ok(age.as_secs() > secs)
 }
 
 fn unique_lock_path(lock_file: &str, stem: &str) -> Result<String, String> {
@@ -738,7 +663,7 @@ fn remove_store_path(path: &Path) -> Result<(), String> {
 /// client-side ladder lock used to serialize recipe-check builds; it is held SHARED since
 /// checks stopped queueing on it, so concurrent committers are the ordinary case rather
 /// than the exception this was written for. Those exceptions still hold too — a
-/// parent-death-orphaned builder child, or a direct `store-commit`/`build-plan` with
+/// parent-death-orphaned builder child, or a direct `build-plan` with
 /// TD_PERSIST_* at the cache — and since recovery DELETES a torn orphan, an unlocked second
 /// writer racing the snapshot could clobber a just-registered path. Different stores use
 /// different lock files, so unrelated builds never contend. Blocks until free; the guard
@@ -1444,7 +1369,7 @@ fn merge_regs(existing: Option<&[u8]>, new_regs: &[OutputReg]) -> Result<Vec<u8>
 
 /// Read-modify-write `merge_regs` against an on-disk persistent DB: load DEST-DB if
 /// it exists (a missing file = the first commit), union the NEW outputs in, write it
-/// back. The store dir's bytes are interned by the caller (`store-commit`).
+/// back. The store dir's bytes are interned by the caller (`commit_scratch_to_store`).
 fn merge_output_db(dest_db: &Path, new_regs: &[OutputReg]) -> Result<(), String> {
     let existing = match std::fs::read(dest_db) {
         Ok(b) => Some(b),
@@ -2272,7 +2197,7 @@ fn registration_text(regs: &[OutputReg]) -> String {
 /// Intern a finished build SCRATCH (its `registration` + `newstore/<base>` trees) into a
 /// PERSISTENT store and MERGE its registration into the accumulating DB — the build-into
 /// half of an incremental store. Idempotent (a content path already present is a no-op).
-/// Shared by the `store-commit` subcommand and build-plan's persistent-store build-into.
+/// `build-plan`'s persistent-store build-into.
 fn commit_scratch_to_store(
     scratch: &Path,
     store_dir: &str,
@@ -2336,7 +2261,7 @@ fn commit_scratch_to_store(
     // Persist the engine-issued receipt beside the db, keyed by the producing drv
     // (re #469 round-7): a later persistent_realization reuse of these outputs
     // requires it to match the then-current plan identity. A scratch without a
-    // receipt (a plain store-commit of interned trees) commits bytes + rows only —
+    // receipt commits bytes + rows only —
     // such entries are simply never receipt-reusable.
     if let Ok(receipt) = std::fs::read_to_string(scratch.join("receipt")) {
         if let Some(rp) = regs
@@ -2651,7 +2576,7 @@ impl PersistentHit {
 /// Parse a SCRATCH/registration blob into per-output records. The blob is the
 /// `path`/`nar-hash`/`nar-size`/`reference`*/`deriver` blocks `build_and_register`
 /// writes — one block per output, a `path ` line opening each. Order is preserved.
-/// Shared by `cached_realization` (the build cache) and `store-commit` (interning a
+/// Shared by `cached_realization` (the build cache) and `commit_scratch_to_store` (interning a
 /// finished build into the persistent store), so both read the registration the same way.
 fn parse_registration_blocks(text: &str) -> Vec<OutputReg> {
     let mut recs: Vec<OutputReg> = Vec::new();
@@ -4605,10 +4530,9 @@ fn build_recipe(
         })
         .transpose()?;
     // td assembles the .drv ITSELF (pure Rust, no guix (derivation …), no Guile, no
-    // daemon) and writes it to SCRATCH — the SAME assembly `assemble-recipe` uses, so a
-    // separate process (the build daemon) realizes a byte-identical td-assembled drv. The
-    // drv's builder is the stable ABI-token identity path; the real builder (this
-    // override, or the running binary) is resolved + bound at realize.
+    // daemon) and writes it to SCRATCH. The drv's builder is the stable ABI-token
+    // identity path; the real builder (this override, or the running binary) is
+    // resolved + bound at realize.
     let t_recipe = std::time::Instant::now();
     let t = std::time::Instant::now();
     let (drv_path, drv_file, parsed, _) = assemble_recipe_drv(
@@ -4752,7 +4676,7 @@ fn build_recipe(
                     println!("OUT={} {}", o.name, r.store_path);
                 }
                 // A fresh scratch reusing a prior build's output still needs the registration
-                // + td.db a real build writes (downstream staging / a later store-commit).
+                // + td.db a real build writes (downstream staging / a later commit).
                 std::fs::write(scratch.join("registration"), registration_text(&regs))
                     .map_err(|e| e.to_string())?;
                 write_output_db(&regs, &scratch.join("td.db"))?;
@@ -5450,10 +5374,7 @@ fn push_drv_env_line(spec: &mut String, name: &str, value: &str) -> Result<(), S
     Ok(())
 }
 
-/// Shared by `build-plan` (which then realizes it daemon-free) and `assemble-recipe`
-/// (assemble-only, so a SEPARATE process — the build daemon — realizes the td-assembled
-/// drv). Splitting assembly from realization is what lets td's own daemon, not a `guix
-/// repl`-emitted drv, be the build's input (own-builder-daemon §5).
+/// `build-plan` realizes what this assembles, without a daemon.
 fn assemble_recipe_drv(
     recipe_json: &str,
     lock_file: &str,
@@ -8123,131 +8044,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         Some("check") => check_loop::cli(&admission, args.get(2..).unwrap_or(&[])),
         Some("gate-crates") => affected::gate_crates_cli(&admission, args.get(2..).unwrap_or(&[])),
         Some("lock") => lock_cli(args.get(2..).unwrap_or(&[])),
-        Some("files") => match args.get(2..).filter(|rest| !rest.is_empty()) {
-            Some(rest) => match regular_files_under(rest) {
-                Ok(files) => {
-                    for f in files {
-                        println!("{}", f.display());
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: files: {e}");
-                    ExitCode::FAILURE
-                }
-            },
-            None => {
-                eprintln!("usage: td-builder files PATH...");
-                ExitCode::from(2)
-            }
-        },
-        Some("files-name-first") => match (args.get(2), args.get(3..)) {
-            (Some(pattern), Some(roots)) if !roots.is_empty() => {
-                match first_file_named(pattern, roots) {
-                    Ok(Some(p)) => {
-                        println!("{}", p.display());
-                        ExitCode::SUCCESS
-                    }
-                    Ok(None) => ExitCode::FAILURE,
-                    Err(e) => {
-                        eprintln!("td-builder: files-name-first: {e}");
-                        ExitCode::FAILURE
-                    }
-                }
-            }
-            _ => {
-                eprintln!("usage: td-builder files-name-first PATTERN PATH...");
-                ExitCode::from(2)
-            }
-        },
-        Some("tree-fingerprint") => match args.get(2..).filter(|roots| !roots.is_empty()) {
-            Some(roots) => match tree_fingerprint(roots) {
-                Ok(fp) => {
-                    println!("{fp}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: tree-fingerprint: {e}");
-                    ExitCode::FAILURE
-                }
-            },
-            None => {
-                eprintln!("usage: td-builder tree-fingerprint PATH...");
-                ExitCode::from(2)
-            }
-        },
-        Some("tree-contains") => match (args.get(2), args.get(3..)) {
-            (Some(needle), Some(roots)) if !roots.is_empty() => {
-                match tree_first_containing(needle, roots) {
-                    Ok(Some(_)) => ExitCode::SUCCESS,
-                    Ok(None) => ExitCode::FAILURE,
-                    Err(e) => {
-                        eprintln!("td-builder: tree-contains: {e}");
-                        ExitCode::FAILURE
-                    }
-                }
-            }
-            _ => {
-                eprintln!("usage: td-builder tree-contains NEEDLE PATH...");
-                ExitCode::from(2)
-            }
-        },
-        Some("tree-not-contains") => match (args.get(2), args.get(3..)) {
-            (Some(needle), Some(roots)) if !roots.is_empty() => {
-                match tree_first_containing(needle, roots) {
-                    Ok(Some(p)) => {
-                        eprintln!(
-                            "td-builder: tree-not-contains: {} contains {}",
-                            p.display(),
-                            needle
-                        );
-                        ExitCode::FAILURE
-                    }
-                    Ok(None) => ExitCode::SUCCESS,
-                    Err(e) => {
-                        eprintln!("td-builder: tree-not-contains: {e}");
-                        ExitCode::FAILURE
-                    }
-                }
-            }
-            _ => {
-                eprintln!("usage: td-builder tree-not-contains NEEDLE PATH...");
-                ExitCode::from(2)
-            }
-        },
-        Some("tree-first-containing") => match (args.get(2), args.get(3..)) {
-            (Some(needle), Some(roots)) if !roots.is_empty() => {
-                match tree_first_containing(needle, roots) {
-                    Ok(Some(p)) => {
-                        println!("{}", p.display());
-                        ExitCode::SUCCESS
-                    }
-                    Ok(None) => ExitCode::FAILURE,
-                    Err(e) => {
-                        eprintln!("td-builder: tree-first-containing: {e}");
-                        ExitCode::FAILURE
-                    }
-                }
-            }
-            _ => {
-                eprintln!("usage: td-builder tree-first-containing NEEDLE PATH...");
-                ExitCode::from(2)
-            }
-        },
-        Some("path-older-than") => match (args.get(2), args.get(3), args.get(4)) {
-            (Some(path), Some(days), None) => match path_older_than(path, days) {
-                Ok(true) => ExitCode::SUCCESS,
-                Ok(false) => ExitCode::FAILURE,
-                Err(e) => {
-                    eprintln!("td-builder: path-older-than: {e}");
-                    ExitCode::FAILURE
-                }
-            },
-            _ => {
-                eprintln!("usage: td-builder path-older-than PATH DAYS");
-                ExitCode::from(2)
-            }
-        },
         Some("daemon-budget-check") => match (args.get(2), args.get(3), args.get(4)) {
             (Some(log), Some(budget), None) => match daemon_budget_check(log, budget) {
                 Ok((peak, starts)) => {
@@ -8539,76 +8335,8 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
-        // S3a — parse the ATerm drv and print the canonical dump.
-        Some("drv-parse") if args.len() == 3 => match std::fs::read(&args[2]) {
-            Ok(bytes) => match drv::parse(&bytes) {
-                Ok(d) => {
-                    print!("{}", drv::dump(&d));
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: drv-parse {}: {e}", args[2]);
-                    ExitCode::FAILURE
-                }
-            },
-            Err(e) => {
-                eprintln!("td-builder: drv-parse {}: {e}", args[2]);
-                ExitCode::FAILURE
-            }
-        },
-        // evaluator-as-library (sub-task 2): round-trip a `.drv` — parse then
-        // re-serialize — and exit 0 only if byte-identical to the file. Proves the
-        // ATerm serializer matches the daemon's writer on a real derivation.
-        Some("drv-roundtrip") if args.len() == 3 => match std::fs::read(&args[2]) {
-            Ok(bytes) => match drv::parse(&bytes) {
-                Ok(d) => {
-                    let re = drv::serialize(&d);
-                    if re.as_bytes() == bytes.as_slice() {
-                        println!("OK {}", args[2]);
-                        ExitCode::SUCCESS
-                    } else {
-                        eprintln!("DIFFER: re-serialized {} is not byte-identical", args[2]);
-                        ExitCode::FAILURE
-                    }
-                }
-                Err(e) => {
-                    eprintln!("td-builder: drv-roundtrip {}: {e}", args[2]);
-                    ExitCode::FAILURE
-                }
-            },
-            Err(e) => {
-                eprintln!("td-builder: drv-roundtrip {}: {e}", args[2]);
-                ExitCode::FAILURE
-            }
-        },
-        // evaluator-as-library (sub-task 3): compute a `.drv`'s OWN store path
-        // from its content + references (inputDrvs ∪ inputSrcs), the daemon's
-        // makeTextPath. Prints the computed path; the rung compares it to the real
-        // one. Proves nix-base32 + make-store-path match guix.
-        Some("drv-path") if args.len() == 3 => {
-            let file = &args[2];
-            let run = || -> Result<String, String> {
-                let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-                let d = drv::parse(&bytes).map_err(|e| e.to_string())?;
-                let name = store::name_from_store_path(file)
-                    .ok_or_else(|| format!("{file} is not a store path"))?;
-                let mut refs: Vec<String> = d.input_drvs.iter().map(|(p, _)| p.clone()).collect();
-                refs.extend(d.input_srcs.iter().cloned());
-                Ok(store::drv_store_path(&name, &bytes, &refs))
-            };
-            match run() {
-                Ok(path) => {
-                    println!("{path}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: drv-path {file}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         // drv-refs: print a `.drv`'s DIRECT references — the store paths folded into its own
-        // content-addressed path (inputDrvs ∪ inputSrcs), the exact set `drv-path`/the daemon's
+        // content-addressed path (inputDrvs ∪ inputSrcs), the exact set the daemon's
         // makeTextPath uses. Parsed from the `.drv` bytes (drv::parse), so it is guix-free and
         // needs no store DB / no `guix gc --references`. One path per line, sorted+deduped —
         // the reference list `store-add-referenced` folds back in. Usage: drv-refs FILE
@@ -8632,95 +8360,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("td-builder: drv-refs {file}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // evaluator-as-library (sub-task 4): compute output `out`'s store path via
-        // the recursive hashDerivationModulo. Prints the computed path; the rung
-        // compares it to the real one. Proves the modulo recursion matches guix.
-        Some("drv-outpath") if args.len() == 3 => {
-            let file = &args[2];
-            let read = |p: &str| std::fs::read(p).map_err(|e| e.to_string());
-            let run = || -> Result<String, String> {
-                let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-                let d = drv::parse(&bytes).map_err(|e| e.to_string())?;
-                let drv_name = store::name_from_store_path(file)
-                    .and_then(|n| n.strip_suffix(".drv").map(str::to_string))
-                    .ok_or_else(|| format!("{file} is not a .drv store path"))?;
-                store::output_path(&d, &drv_name, "out", &read)
-            };
-            match run() {
-                Ok(path) => {
-                    println!("{path}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: drv-outpath {file}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // evaluator-as-library (sub-task 5): CONSTRUCT the `.drv` from its skeleton
-        // — recompute every output path + the `.drv`'s own store path + serialize —
-        // and verify byte-identical (path AND content) to guix's. This is the
-        // §6-named differential: identical `.drv` both ways, with guix the oracle.
-        Some("drv-emit") if args.len() == 3 => {
-            let file = &args[2];
-            let read = |p: &str| std::fs::read(p).map_err(|e| e.to_string());
-            let run = || -> Result<(), String> {
-                let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-                let d = drv::parse(&bytes).map_err(|e| e.to_string())?;
-                let drv_name = store::name_from_store_path(file)
-                    .and_then(|n| n.strip_suffix(".drv").map(str::to_string))
-                    .ok_or_else(|| format!("{file} is not a .drv store path"))?;
-                let (path, content) = store::construct_drv(&d, &drv_name, &read)?;
-                let path_ok = path == *file;
-                let content_ok = content.as_bytes() == bytes.as_slice();
-                if path_ok && content_ok {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "DIFFER: store path {} (computed {path}); content {}",
-                        if path_ok { "matches" } else { "MISMATCH" },
-                        if content_ok { "matches" } else { "MISMATCH" },
-                    ))
-                }
-            };
-            match run() {
-                Ok(()) => {
-                    println!("OK {file}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: drv-emit {file}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // td-drv-build (sub-task 2): like drv-emit, but WRITE the constructed `.drv`
-        // to OUT (so the td-builder executor can build it). Prints the computed store
-        // path. The end-to-end rung then builds OUT in the td-builder sandbox.
-        Some("drv-emit-to") if args.len() == 4 => {
-            let (oracle, out_file) = (&args[2], &args[3]);
-            let read = |p: &str| std::fs::read(p).map_err(|e| e.to_string());
-            let run = || -> Result<String, String> {
-                let bytes = std::fs::read(oracle).map_err(|e| e.to_string())?;
-                let d = drv::parse(&bytes).map_err(|e| e.to_string())?;
-                let drv_name = store::name_from_store_path(oracle)
-                    .and_then(|n| n.strip_suffix(".drv").map(str::to_string))
-                    .ok_or_else(|| format!("{oracle} is not a .drv store path"))?;
-                let (path, content) = store::construct_drv(&d, &drv_name, &read)?;
-                std::fs::write(out_file, content.as_bytes()).map_err(|e| e.to_string())?;
-                Ok(path)
-            };
-            match run() {
-                Ok(path) => {
-                    println!("{path}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: drv-emit-to {oracle}: {e}");
                     ExitCode::FAILURE
                 }
             }
@@ -9215,54 +8854,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
-        // gzip-decompress: expand a gzip member stream with td's std-only reader.
-        Some("gzip-decompress") if args.len() == 4 => {
-            let (input, out_file) = (&args[2], &args[3]);
-            match gzip_file::decompress_file(&admission, Path::new(input))
-                .and_then(|bytes| std::fs::write(out_file, bytes).map_err(|e| e.to_string()))
-            {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("td-builder: gzip-decompress: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // tar-extract / tar-gz-extract / tar-bz2-extract: extract POSIX tar
-        // archives with td's std-only extractor and gzip/bzip2 readers. This is
-        // intentionally small: enough for source seed archives and frozen seed
-        // closure tars, without adding an unpacker dependency or requiring host
-        // tar/gzip/bzip2.
-        Some("tar-extract") if args.len() == 4 => {
-            let (tarball, dest) = (&args[2], &args[3]);
-            match tar::extract_tar(Path::new(tarball), Path::new(dest)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("td-builder: tar-extract: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        Some("tar-gz-extract") if args.len() == 4 => {
-            let (tarball, dest) = (&args[2], &args[3]);
-            match tar::extract_tar_gz(Path::new(tarball), Path::new(dest)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("td-builder: tar-gz-extract: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        Some("tar-bz2-extract") if args.len() == 4 => {
-            let (tarball, dest) = (&args[2], &args[3]);
-            match tar::extract_tar_bz2(Path::new(tarball), Path::new(dest)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("td-builder: tar-bz2-extract: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         // td-store-db: ADD a path to a td-OWNED store ourselves — the daemon's
         // addToStore (the WRITE side), in pure Rust. td computes the addTextToStore
         // path (`make_text_path`), WRITES the content into STORE-DIR as a canonical
@@ -9668,33 +9259,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
-        // td-store-db: COMMIT a finished build into a PERSISTENT td store — the
-        // build-into half of an accumulating store+DB that survives across separate
-        // `td-builder` invocations (vs the per-build scratch a one-shot build leaves).
-        // Given a build SCRATCH (its `registration` + `newstore/<base>` trees, as
-        // `build-plan` writes), INTERN each output tree into STORE-DIR at
-        // its basename (idempotent — a content path already present is a no-op) and
-        // MERGE its registration into DB (the accumulating `ValidPaths`/`Refs`, via
-        // `merge_output_db`) instead of clobbering. A later, SEPARATE invocation then
-        // reads those outputs back out of STORE-DIR + DB (store-query/store-verify/
-        // store-closure) — build-into / read-back across builds, no daemon. Usage:
-        //   store-commit STORE-DIR DB SCRATCH
-        Some("store-commit") if args.len() == 5 => {
-            let (store_dir, db_path, scratch) = (&args[2], &args[3], &args[4]);
-            let run = || commit_scratch_to_store(Path::new(scratch), store_dir, Path::new(db_path));
-            match run() {
-                Ok(paths) => {
-                    for p in paths {
-                        println!("{p}");
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: store-commit: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         // td-store-db: VERIFY a td store's integrity ourselves — the daemon's
         // `guix gc --verify --check-contents`, in pure Rust. Reads the recorded
         // registration from a td store DB (`store_db_read`, #36), re-NAR-hashes each
@@ -9978,23 +9542,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // in release mode with the host's cargo and installed in
         // ~/.local/bin; ./install-apps execs this (install_apps.rs).
         Some("install-apps") => install_apps::run(args.get(2..).unwrap_or(&[])),
-        // td-builder assert-static PATH — verify a host-built control-plane binary
-        // is FULLY static: no PT_INTERP, no DT_NEEDED, no run-path. The no-leakage
-        // invariant enforced at every host build site (re #469) so a dynamically
-        // linked control-plane tool can never drag its host glibc/libgcc closure —
-        // or a mutable guix-home runpath — into a build. Used by
-        // recipe-eval-tool.sh to fail closed if a toolchain silently linked the
-        // evaluator dynamically.
-        Some("assert-static") if args.len() == 3 => match elf::assert_static(Path::new(&args[2])) {
-            Ok(()) => {
-                println!("static ok: {}", args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("td-builder: assert-static: {e}");
-                ExitCode::FAILURE
-            }
-        },
         Some("daemon") if args.len() == 5 => {
             let (socket, seed_dir, scratch) = (args[2].clone(), args[3].clone(), args[4].clone());
             // Fail fast on a half-set builder override (the children re-read the same env).
@@ -10303,40 +9850,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
-        // td-builder assemble-recipe — ASSEMBLE a recipe's `.drv` with NO Guile and
-        // NO realize (own-builder-daemon §5): read RECIPE-JSON + LOCK and assemble the
-        // `.drv` (store::assemble_drv) to SCRATCH/<name>-<version>.drv, WITHOUT building
-        // it — so a SEPARATE process (the persistent build daemon) realizes the
-        // td-assembled drv. The drv's builder is the STABLE ABI-token identity path
-        // (store::builder_identity_path), independent of which td-builder binary
-        // assembles or realizes it; the realizing process binds the real builder (its
-        // TD_BUILDER_* override, else its own binary) at that path. Prints `DRV=<file>`
-        // then one `OUT=<name> <store-path>` per output. Usage:
-        //   assemble-recipe RECIPE-JSON-FILE LOCK SCRATCH
-        Some("assemble-recipe") if args.len() == 5 => {
-            let (recipe_file, lock, scratch) = (&args[2], &args[3], &args[4]);
-            let run = || -> Result<(), String> {
-                let recipe_json =
-                    std::fs::read_to_string(recipe_file).map_err(|e| e.to_string())?;
-                let (drv_path, drv_file, parsed, _source) =
-                    assemble_recipe_drv(&recipe_json, lock, Path::new(scratch), None)?;
-                eprintln!(
-                    "td-builder: assemble-recipe: assembled {drv_path} (assemble-only, not realized)"
-                );
-                println!("DRV={}", drv_file.display());
-                for o in &parsed.outputs {
-                    println!("OUT={} {}", o.name, o.path);
-                }
-                Ok(())
-            };
-            match run() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("td-builder: assemble-recipe {recipe_file}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         // A hand-written plan/lock pair would be an untyped ingress channel that could
         // stage arbitrary host paths as `seed` entries. The only plan entrance is
         // `--auto` below — locks synthesized from the recipe graph, seed paths
@@ -10456,65 +9969,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                         eprintln!("td-builder: profile: {e}");
                         ExitCode::FAILURE
                     }
-                }
-            }
-        }
-        // elf-interp FILE — print FILE's program interpreter (PT_INTERP), or nothing for a
-        // shared object. td's OWN ELF reader (no patchelf / no guix tool).
-        Some("elf-interp") if args.len() == 3 => match elf::read_interp(Path::new(&args[2])) {
-            Ok(Some(i)) => {
-                println!("{i}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => ExitCode::SUCCESS, // no interpreter (e.g. a .so)
-            Err(e) => {
-                eprintln!("td-builder: elf-interp {}: {e}", args[2]);
-                ExitCode::FAILURE
-            }
-        },
-        // elf-set-interp FILE NEW — rewrite FILE's PT_INTERP to NEW: in place when it fits
-        // the existing slot, else GROWN (string appended at EOF, mapped by repurposing the
-        // PT_NOTE segment into a covering PT_LOAD — see elf::set_interp), so a full hashed
-        // /td/store/<hash>-glibc.../ld loader path fits. The one patchelf feature the
-        // Rust toolchain relinking needs, owned by td in Rust so the build path adds NO guix tool.
-        Some("elf-set-interp") if args.len() == 4 => {
-            match elf::set_interp(Path::new(&args[2]), &args[3]) {
-                Ok(()) => {
-                    eprintln!("td-builder: elf-set-interp {} -> {}", args[2], args[3]);
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: elf-set-interp {}: {e}", args[2]);
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // elf-rpath FILE — print FILE's run-path (DT_RUNPATH, else legacy DT_RPATH), or
-        // nothing for a static binary / one with no run-path. td's OWN ELF reader.
-        Some("elf-rpath") if args.len() == 3 => match elf::read_rpath(Path::new(&args[2])) {
-            Ok(Some(r)) => {
-                println!("{r}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => ExitCode::SUCCESS, // no run-path
-            Err(e) => {
-                eprintln!("td-builder: elf-rpath {}: {e}", args[2]);
-                ExitCode::FAILURE
-            }
-        },
-        // elf-set-rpath FILE NEW — rewrite FILE's DT_RPATH/DT_RUNPATH to NEW in place (must
-        // fit the existing .dynstr slot). Makes a toolchain binary self-sufficient — bake an
-        // absolute /td/store run-path so it finds its shared libc with no LD_LIBRARY_PATH
-        // wrapper. The second patchelf feature td owns in Rust (no guix tool on the path).
-        Some("elf-set-rpath") if args.len() == 4 => {
-            match elf::set_rpath(Path::new(&args[2]), &args[3]) {
-                Ok(()) => {
-                    eprintln!("td-builder: elf-set-rpath {} -> {}", args[2], args[3]);
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: elf-set-rpath {}: {e}", args[2]);
-                    ExitCode::FAILURE
                 }
             }
         }
@@ -10972,22 +10426,10 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             );
             eprintln!("       td-builder no-std [--manifest-path td-CRATE/Cargo.toml]");
             eprintln!("       td-builder engine-fingerprint          # the engine-source digest the evaluator keys its memos on");
-            eprintln!("       td-builder files PATH...");
-            eprintln!("       td-builder files-name-first PATTERN PATH...");
-            eprintln!("       td-builder tree-fingerprint PATH...");
-            eprintln!("       td-builder tree-contains NEEDLE PATH...");
-            eprintln!("       td-builder tree-not-contains NEEDLE PATH...");
-            eprintln!("       td-builder tree-first-containing NEEDLE PATH...");
-            eprintln!("       td-builder path-older-than PATH DAYS");
             eprintln!("       td-builder daemon-budget-check LOG BUDGET");
-            eprintln!("       td-builder gzip-decompress GZFILE OUTFILE");
             eprintln!("       td-builder nar-hash PATH");
             eprintln!("       td-builder nar-dump PATH OUT");
             eprintln!("       td-builder nar-restore NARFILE DEST");
-            eprintln!("       td-builder tar-extract TARFILE DEST");
-            eprintln!("       td-builder tar-gz-extract TAR_GZ_FILE DEST");
-            eprintln!("       td-builder tar-bz2-extract TAR_BZ2_FILE DEST");
-            eprintln!("       td-builder drv-parse FILE.drv");
             eprintln!("       td-builder drv-refs FILE.drv");
             eprintln!("       td-builder store-register STORE-PATH DERIVER CANDIDATES-FILE OUT-DB");
             eprintln!("       td-builder store-query DB info|references|references-only|outputs");
@@ -11009,7 +10451,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             eprintln!("       td-builder recipe-eval-place BASEDIR   # build td-recipe-eval (memoized on recipes/)");
             eprintln!("       td-builder provision-rust              # print the guix-free rust toolchain PATH fragment");
             eprintln!("       td-builder provision-cc                # print the guix-free C toolchain PATH fragment");
-            eprintln!("       td-builder assert-static PATH          # fail unless PATH is a fully static binary");
             eprintln!("       td-builder autotools-build   # as a derivation builder");
             eprintln!("       td-builder rust-build        # as a derivation builder (cargo)");
             eprintln!("       td-builder cmake-build       # as a derivation builder (cmake)");
@@ -11347,40 +10788,6 @@ mod tests {
         assert!(!cargo_test_reported_nonzero_tests(
             b"test result: ok. 0 passed; 0 failed"
         ));
-    }
-
-    #[test]
-    fn loop_tree_helpers_find_names_and_bytes() {
-        let _d_cleanup = crate::test_temp::TempDir::new("td-loop-tree").unwrap();
-        let d = _d_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("a/b")).unwrap();
-        std::fs::write(d.join("a/b/libstdc++.so.6.0"), b"hello /td/store").unwrap();
-        std::os::unix::fs::symlink("libstdc++.so.6.0", d.join("a/b/libstdc++.so.6")).unwrap();
-        std::fs::write(d.join("a/cc1"), b"compiler").unwrap();
-        let roots = vec![d.display().to_string()];
-        assert_eq!(
-            first_file_named("libstdc++.so.6", &roots).unwrap().unwrap(),
-            d.join("a/b/libstdc++.so.6")
-        );
-        assert_eq!(
-            first_file_named("libstdc++.so.6*", &roots)
-                .unwrap()
-                .unwrap(),
-            d.join("a/b/libstdc++.so.6")
-        );
-        assert_eq!(
-            tree_first_containing("/td/store", &roots).unwrap().unwrap(),
-            d.join("a/b/libstdc++.so.6.0")
-        );
-        assert_eq!(
-            first_file_named("cc1", &roots).unwrap().unwrap(),
-            d.join("a/cc1")
-        );
-        assert!(tree_first_containing("/gnu/store", &roots)
-            .unwrap()
-            .is_none());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

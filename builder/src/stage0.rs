@@ -45,7 +45,7 @@
 //!
 //! - `stage0_place` — the ONE entry point every stage0 consumer goes through
 //!   (the gate bodies' PlacedStage0, the check prelude, td-recipe-eval's
-//!   check-runner, gate 171): memoized on a `tree-fingerprint` of the builder
+//!   check-runner, gate 171): memoized on a fingerprint of the builder
 //!   source (BASEDIR/.stage0-meta records fingerprint + placed path), locked
 //!   against concurrent placers sharing BASEDIR, and the stage0 places ITSELF
 //!   via its own `store-add-builder` — no guix-built td-builder anywhere.

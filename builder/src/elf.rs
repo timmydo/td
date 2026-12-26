@@ -43,8 +43,8 @@ const NT_GNU_BUILD_ID: u32 = 3;
 const SHF_ALLOC: u64 = 2;
 const MAX_SECTION_NAME_TABLE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SECTION_HEADER_BYTES: usize = 4096;
-/// Write a class-width word (u64 on ELF64, low u32 on ELF32) at `off`, little-endian.
-pub use td_engine::elf_edit::{set_interp, set_rpath};
+#[cfg(test)]
+use td_engine::elf_edit::{set_interp, set_rpath};
 
 fn align4_u64(value: u64) -> Result<u64, String> {
     value

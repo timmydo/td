@@ -205,24 +205,6 @@ fn hash_derivation_modulo(
     Ok(sha256_bytes(drv::serialize(&masked).as_bytes()))
 }
 
-/// Compute the output store path for output `out_name` of a NORMAL derivation
-/// `d` whose name is `drv_name` (the `.drv` basename without the `.drv` suffix):
-/// `make-store-path("output:<name>", hashDerivationModulo(d, mask), drv_name[-name])`.
-pub fn output_path(
-    d: &Derivation,
-    drv_name: &str,
-    out_name: &str,
-    read: &impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<String, String> {
-    let mut cache = HashMap::new();
-    let h = hash_derivation_modulo(d, true, &mut cache, read)?;
-    Ok(output_path_from_modulo(
-        &sha256::to_base16(&h),
-        drv_name,
-        out_name,
-    ))
-}
-
 fn output_path_from_modulo(modulo_hex: &str, drv_name: &str, out_name: &str) -> String {
     let name = if out_name == "out" {
         drv_name.to_string()

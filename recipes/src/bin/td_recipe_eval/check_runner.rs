@@ -722,7 +722,7 @@ fn clear_ladder(lw: &Path) -> Result<(), String> {
         // ENOTEMPTY), and unlinking a still-live lock pathname lets a fresh committer recreate +
         // lock a NEW inode at the same path while a waiter holds the old one. The commit lock is
         // held only across the instant rename, excluding an orphaned builder child mid-commit
-        // (the ladder lock does not cover a direct store-commit); once lw is renamed its pathname
+        // (the ladder lock does not cover a direct build-plan); once lw is renamed its pathname
         // is gone, and no committer can recreate `<lw>/build-cache.commit.lock` until a fresh
         // build — which must first take the ladder lock we still hold — recreates lw.
         {
@@ -3524,7 +3524,7 @@ impl<'a> RecipeCheckRunner<'a> {
     fn evict_build_cache_if_over_watermark(&self, cap: u64) -> Result<(), String> {
         // Take the SAME stable commit lock the builder holds during a commit, held across reap +
         // size + rename + reap, so eviction never renames the cache out from under an uncovered
-        // committer (an orphaned builder child, or a direct store-commit) the outer ladder lock
+        // committer (an orphaned builder child, or a direct build-plan) the outer ladder lock
         // does not cover. Lock ordering is always ladder -> commit, so no inversion / deadlock.
         let _cache_lock = lock_file(&self.cache_commit_lock_path())?;
         self.reap_cache_tombstones()?;

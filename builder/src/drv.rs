@@ -234,8 +234,7 @@ pub fn parse(input: &[u8]) -> Result<Derivation, ParseError> {
     })
 }
 
-/// Escape a value for the one-line `drv-parse` dump (the ATerm escapes,
-/// so the dump round-trips visually even for multi-line env values).
+/// Escape a string as ATerm does.
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -247,39 +246,6 @@ fn escape(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             c => out.push(c),
         }
-    }
-    out
-}
-
-/// The canonical line-based dump `td-builder drv-parse` prints.
-pub fn dump(drv: &Derivation) -> String {
-    let mut out = String::new();
-    for o in &drv.outputs {
-        out.push_str(&format!(
-            "output {} {} {} {}\n",
-            o.name,
-            o.path,
-            if o.hash_algo.is_empty() {
-                "-"
-            } else {
-                &o.hash_algo
-            },
-            if o.hash.is_empty() { "-" } else { &o.hash }
-        ));
-    }
-    for (path, names) in &drv.input_drvs {
-        out.push_str(&format!("input-drv {} {}\n", path, names.join(",")));
-    }
-    for s in &drv.input_srcs {
-        out.push_str(&format!("input-src {s}\n"));
-    }
-    out.push_str(&format!("platform {}\n", drv.platform));
-    out.push_str(&format!("builder {}\n", drv.builder));
-    for a in &drv.args {
-        out.push_str(&format!("arg {}\n", escape(a)));
-    }
-    for (k, v) in &drv.env {
-        out.push_str(&format!("env {}={}\n", escape(k), escape(v)));
     }
     out
 }
@@ -453,18 +419,5 @@ mod tests {
             .unwrap_err()
             .what
             .contains("trailing"));
-    }
-
-    #[test]
-    fn dump_is_stable_and_escaped() {
-        let drv = parse(sample().as_bytes()).unwrap();
-        let d = dump(&drv);
-        assert!(d.starts_with("output out /gnu/store/aaa-x - -\n"));
-        assert!(d.contains("input-drv /gnu/store/bbb-dep.drv lib,out\n"));
-        assert!(d.contains("platform x86_64-linux\n"));
-        // Multi-line env values stay one dump line.
-        let txt = r#"Derive([("out","/gnu/store/aaa-x","","")],[],[],"s","/b",[],[("v","a\nb")])"#;
-        let d = dump(&parse(txt.as_bytes()).unwrap());
-        assert!(d.contains("env v=a\\nb\n"));
     }
 }

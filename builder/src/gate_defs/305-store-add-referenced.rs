@@ -7,7 +7,7 @@
 //! file), and REGISTERS the path with its `Refs` to the referenced paths. The canonical
 //! referenced content-addressed item is a `.drv` (referenced by its input drvs/srcs).
 //! R3 (guix-retirement ladder → #261): the subject `.drv` is now the one td ASSEMBLED
-//! (gate_bodies::store_subject — assemble-recipe, guix/Guile off PATH), NOT `guix build -d`, and
+//! (gate_bodies::store_subject, guix/Guile off PATH), NOT `guix build -d`, and
 //! its references are read with `td-builder drv-refs` (parse inputDrvs ∪ inputSrcs), NOT `guix
 //! gc --references`. So this gate runs with guix OFF PATH. The removable guix oracle (the
 //! stored `.drv` byte-identical to the DAEMON's own + references == `guix gc --references`) is

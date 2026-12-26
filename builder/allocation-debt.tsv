@@ -61,10 +61,10 @@ builder/src/crypto_portable.rs	unchecked-growth-or-clone	1
 builder/src/debian_runtime.rs	allocating-conversion	10
 builder/src/debian_runtime.rs	allocation-macro	13
 builder/src/drv.rs	allocating-constructor	1
-builder/src/drv.rs	allocating-conversion	3
-builder/src/drv.rs	allocation-macro	14
+builder/src/drv.rs	allocating-conversion	2
+builder/src/drv.rs	allocation-macro	7
 builder/src/drv.rs	heap-owner	1
-builder/src/drv.rs	unchecked-growth-or-clone	37
+builder/src/drv.rs	unchecked-growth-or-clone	30
 builder/src/efi.rs	allocating-constructor	1
 builder/src/efi.rs	allocating-conversion	3
 builder/src/efi.rs	allocation-macro	1
@@ -106,10 +106,10 @@ builder/src/lock.rs	allocating-conversion	3
 builder/src/lock.rs	allocation-macro	2
 builder/src/lock.rs	unchecked-growth-or-clone	1
 builder/src/main.rs	allocating-constructor	13
-builder/src/main.rs	allocating-conversion	399
-builder/src/main.rs	allocation-macro	474
+builder/src/main.rs	allocating-conversion	384
+builder/src/main.rs	allocation-macro	464
 builder/src/main.rs	heap-owner	6
-builder/src/main.rs	unchecked-growth-or-clone	311
+builder/src/main.rs	unchecked-growth-or-clone	309
 builder/src/main_integration.rs	allocating-conversion	29
 builder/src/main_integration.rs	allocation-macro	30
 builder/src/main_integration.rs	unchecked-growth-or-clone	5
