@@ -31,7 +31,7 @@ device together; and `getsockopt(2)`, pinned to
 `applications/audio.md#the-daemon-and-its-account` authorizes a peer.
 Everything else rides `std`: the PCM node is an ordinary `std::fs::File`
 opened nonblocking with `O_WRONLY` for playback or `O_RDONLY` for
-capture. `/proc/asound/pcm` and each card's `id`
+capture. `/proc/asound/pcm`, each card's `id` and whether it has a `usbid`
 are ordinary reads, and the socket is a
 `std::os::unix::net::UnixListener`. There is no descriptor adoption and
 no mapping — the plain shape td-kexec, td-netd, td-init, td-login,
@@ -105,13 +105,14 @@ request in `rsi` is.
 **The card's mixer, five control requests, each pinned by value.** A codec
 boots with its output amplifiers muted and its master gain at the bottom,
 and the kernel leaves them to userspace, so the active output's card,
-and for the microphone mute each offered card with a capture device
-(`applications/audio.md#reaching-the-hardware`, "The microphone mute"),
+and for the microphone mute and a recording each card with a microphone
+(`applications/audio.md#reaching-the-hardware`, "The microphone mute" and
+"Which microphone"),
 has its control node, `/dev/snd/controlC<card>`, opened read-write and
 `O_NONBLOCK` by `card.rs` alone
 (`applications/audio.md#reaching-the-hardware`, "The card's mixer"), for
 `ELEM_LIST` (`0xC0505510`), `ELEM_INFO` (`0xC1105511`), `ELEM_READ`
-(`0xC4C85512`, the headphone jack's state,
+(`0xC4C85512`, a headphone or microphone jack's state,
 `applications/audio.md#reaching-the-hardware` "Ports"), `ELEM_WRITE`
 (`0xC4C85513`) and `TLV_READ` (`0xC008551A`). They are composed through
 a second composer over the same shared one, naming the control type byte

@@ -677,7 +677,6 @@ mod tests {
                 id: key.to_owned(),
                 name: description.to_owned(),
                 subdevices: 1,
-                capture_subdevices: 0,
             },
             key: key.to_owned(),
             name: name.to_owned(),

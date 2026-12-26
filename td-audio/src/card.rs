@@ -14,7 +14,8 @@
 //! microphone mute (applications/audio.md#reaching-the-hardware, "The microphone mute") writes each
 //! card's capture switches, `Capture Switch` and `<input> Capture Switch`, which is what a
 //! ThinkPad's mic-mute LED shows. Nothing else is touched: in particular not the `Mic`, `Line` or
-//! `Beep` playback elements, which route an input back into the output, and no capture gain.
+//! `Beep` playback elements, which route an input back into the output. A recording (audio.md, "Which
+//! microphone") reads its card's microphone jacks and sets its capture gains to 0 dB.
 //!
 //! The node is the root-owned `/dev/snd/controlC<card>` td-seatd hands to the
 //! audio account beside its playback nodes. Its buffers are fixed: no element
@@ -61,6 +62,9 @@ const VOLUME_SUFFIX: &[u8] = b" Playback Volume";
 /// named input's capture switch.
 const CAPTURE_SWITCH: &[u8] = b"Capture Switch";
 const CAPTURE_SUFFIX: &[u8] = b" Capture Switch";
+/// The gains beside them. Boosts before the converter are left alone.
+const CAPTURE_VOLUME: &[u8] = b"Capture Volume";
+const CAPTURE_VOLUME_SUFFIX: &[u8] = b" Capture Volume";
 
 /// Elements kept per card, for one purpose. An HD-audio laptop has five or
 /// six output elements, one or two capture switches and a headphone jack.
@@ -74,6 +78,11 @@ const IFACE_MIXER: i32 = 2;
 const IFACE_CARD: i32 = 0;
 /// The jack HD-audio names for a headphone (or headset) socket.
 const HEADPHONE_JACK: &[u8] = b"Headphone Jack";
+/// How HD-audio's names for a microphone socket end: `Mic Jack`, `Headset Mic
+/// Jack`, `Front Mic Jack`. A pin with no detection is a `Phantom Jack`.
+const MICROPHONE_JACK: &[u8] = b"Mic Jack";
+/// How its name for a built-in microphone starts.
+const INTERNAL: &[u8] = b"Internal";
 /// The switch whose presence says the card has internal speakers.
 const SPEAKER_SWITCH: &[u8] = b"Speaker Playback Switch";
 /// `SNDRV_CTL_ELEM_TYPE_BOOLEAN` and `SNDRV_CTL_ELEM_TYPE_INTEGER`.
@@ -117,6 +126,10 @@ enum Role {
     Volume,
     /// A capture switch, which the microphone mute writes.
     Capture,
+    /// A capture gain, set to 0 dB for a recording.
+    CaptureVolume,
+    /// A microphone jack: read-only, whether something is plugged in.
+    MicrophoneJack,
     /// A headphone jack: read-only, whether something is plugged in.
     HeadphoneJack,
 }
@@ -138,6 +151,8 @@ struct Element {
 enum Purpose {
     /// The playing output's stage: its switches and gains.
     Output,
+    /// A recording: its capture gains and microphone jacks.
+    Record,
     /// The microphone mute: its capture switches, with no gain described.
     Input,
 }
@@ -145,7 +160,8 @@ enum Purpose {
 impl Purpose {
     fn keeps(self, role: Role) -> bool {
         match self {
-            Self::Output => role != Role::Capture,
+            Self::Output => matches!(role, Role::Switch | Role::Volume | Role::HeadphoneJack),
+            Self::Record => matches!(role, Role::CaptureVolume | Role::MicrophoneJack),
             Self::Input => role == Role::Capture,
         }
     }
@@ -254,17 +270,19 @@ impl Card {
         let access = read_u32(&info.0, INFO_ACCESS)?;
         let count = usize::try_from(read_u32(&info.0, INFO_COUNT)?).unwrap_or(0);
         let wanted = match role {
-            Role::Switch | Role::Capture | Role::HeadphoneJack => TYPE_BOOLEAN,
-            Role::Volume => TYPE_INTEGER,
+            Role::Switch | Role::Capture | Role::HeadphoneJack | Role::MicrophoneJack => {
+                TYPE_BOOLEAN
+            }
+            Role::Volume | Role::CaptureVolume => TYPE_INTEGER,
         };
         let needed = match role {
-            Role::HeadphoneJack => ACCESS_READ,
+            Role::HeadphoneJack | Role::MicrophoneJack => ACCESS_READ,
             _ => ACCESS_READWRITE,
         };
         if kind != wanted || access & needed != needed || count == 0 || count > MAX_VALUES {
             return Ok(None);
         }
-        let unity = if role == Role::Volume && access & ACCESS_TLV_READ != 0 {
+        let unity = if wanted == TYPE_INTEGER && access & ACCESS_TLV_READ != 0 {
             let min = read_i64(&info.0, INFO_MIN)?;
             let max = read_i64(&info.0, INFO_MAX)?;
             let mut tlv = Tlv::zeroed();
@@ -286,9 +304,13 @@ impl Card {
     /// Set each output gain whose scale is known to 0 dB. Every element is
     /// tried; the first failure is the answer.
     pub fn unity(&mut self) -> io::Result<()> {
+        self.set_unity(Role::Volume)
+    }
+
+    fn set_unity(&mut self, role: Role) -> io::Result<()> {
         let mut outcome = Ok(());
         for element in self.elements.into_iter().flatten() {
-            let (Role::Volume, Some(unity)) = (element.role, element.unity) else {
+            let Some(unity) = element.unity.filter(|_| element.role == role) else {
                 continue;
             };
             let written = self.write(element, unity);
@@ -307,9 +329,18 @@ impl Card {
     /// (applications/audio.md#reaching-the-hardware, "Ports"): `None` for a card with no headphone
     /// jack, which has nothing to say. A jack that will not read is the error.
     pub fn ports(&self) -> io::Result<Option<Ports>> {
+        let plugged = self.plugged(Role::HeadphoneJack)?;
+        Ok(plugged.map(|headphones| Ports {
+            speakers: self.speakers,
+            headphones,
+        }))
+    }
+
+    /// Whether anything is in a jack of `role`: `None` for a card with none.
+    fn plugged(&self, role: Role) -> io::Result<Option<bool>> {
         let mut plugged = None;
         for element in self.elements.into_iter().flatten() {
-            if element.role != Role::HeadphoneJack {
+            if element.role != role {
                 continue;
             }
             let mut buffer = ElemValue::zeroed();
@@ -318,10 +349,7 @@ impl Card {
             let value = read_i64(&buffer.0, VALUE_AT)?;
             plugged = Some(plugged.unwrap_or(false) || value != 0);
         }
-        Ok(plugged.map(|headphones| Ports {
-            speakers: self.speakers,
-            headphones,
-        }))
+        Ok(plugged)
     }
 
     /// Turn every capture switch off for the microphone mute, on otherwise.
@@ -356,6 +384,18 @@ impl Card {
 /// follower.
 pub fn set_input_muted(card: u32, muted: bool) -> io::Result<()> {
     Card::open_for(card, Purpose::Input)?.set_input_muted(muted)
+}
+
+/// Whether a microphone is plugged into one of card `card`'s jacks.
+pub fn microphone_plugged(card: u32) -> io::Result<bool> {
+    let card = Card::open_for(card, Purpose::Record)?;
+    Ok(card.plugged(Role::MicrophoneJack)?.unwrap_or(false))
+}
+
+/// Set card `card`'s capture gains to 0 dB (applications/audio.md#reaching-the-hardware, "Which
+/// microphone").
+pub fn set_capture_unity(card: u32) -> io::Result<()> {
+    Card::open_for(card, Purpose::Record)?.set_unity(Role::CaptureVolume)
 }
 
 /// `/dev/snd/controlC<card>` into `out`; its length.
@@ -404,13 +444,21 @@ fn element_role(id: &[u8]) -> Option<Role> {
     let iface = read_i32(id, ID_IFACE).ok()?;
     let name = id_name(id)?;
     if iface == IFACE_CARD {
-        return (name == HEADPHONE_JACK).then_some(Role::HeadphoneJack);
+        return if name == HEADPHONE_JACK {
+            Some(Role::HeadphoneJack)
+        } else {
+            (name.ends_with(MICROPHONE_JACK) && !name.starts_with(INTERNAL))
+                .then_some(Role::MicrophoneJack)
+        };
     }
     if iface != IFACE_MIXER {
         return None;
     }
     if name == CAPTURE_SWITCH || name.ends_with(CAPTURE_SUFFIX) {
         return Some(Role::Capture);
+    }
+    if name == CAPTURE_VOLUME || name.ends_with(CAPTURE_VOLUME_SUFFIX) {
+        return Some(Role::CaptureVolume);
     }
     let (stage, role) = if let Some(stage) = name.strip_suffix(SWITCH_SUFFIX) {
         (stage, Role::Switch)
@@ -633,6 +681,8 @@ mod tests {
             ("Bass Speaker Playback Switch", Role::Switch),
             ("Capture Switch", Role::Capture),
             ("Internal Mic Capture Switch", Role::Capture),
+            ("Capture Volume", Role::CaptureVolume),
+            ("Mic Capture Volume", Role::CaptureVolume),
         ] {
             assert_eq!(element_role(&id(IFACE_MIXER, name)), Some(role), "{name}");
         }
@@ -641,7 +691,6 @@ mod tests {
             "Mic Playback Volume",
             "Line Playback Switch",
             "Beep Playback Switch",
-            "Capture Volume",
             "Mic Boost Volume",
             "Auto-Mute Mode",
             "Headphone Jack",
@@ -656,7 +705,17 @@ mod tests {
             element_role(&id(IFACE_CARD, "Headphone Jack")),
             Some(Role::HeadphoneJack)
         );
-        for jack in ["Mic Jack", "Speaker Phantom Jack", "HDMI/DP,pcm=3 Jack"] {
+        for jack in ["Mic Jack", "Headset Mic Jack", "Front Mic Jack"] {
+            let role = element_role(&id(IFACE_CARD, jack));
+            assert_eq!(role, Some(Role::MicrophoneJack), "{jack}");
+        }
+        for jack in [
+            "Internal Mic Jack",
+            "Mic Phantom Jack",
+            "Line Jack",
+            "Speaker Phantom Jack",
+            "HDMI/DP,pcm=3 Jack",
+        ] {
             assert_eq!(element_role(&id(IFACE_CARD, jack)), None, "{jack}");
         }
         assert_eq!(element_role(&id(IFACE_MIXER, "Headphone Jack")), None);

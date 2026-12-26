@@ -12,15 +12,15 @@
 //! asked plays everything 8.8% sharp and reports success.
 
 use crate::card::Card;
-use crate::device::Playback;
+use crate::device::{Kind, Microphone, Microphones, Playback};
 use crate::pcm::{
-    boundary_for, HwParamsExt, Identity, Interval, Mask, PcmInfoExt, Range, SwParamsExt,
-    ACCESS_RW_INTERLEAVED, FORMAT_S16_LE, STREAM_PLAYBACK, SUBFORMAT_STD,
+    boundary_for, Format, HwParamsExt, Identity, Interval, Mask, PcmInfoExt, Range, SwParamsExt,
+    ACCESS_RW_INTERLEAVED, STREAM_CAPTURE, STREAM_PLAYBACK, SUBFORMAT_STD,
 };
 use crate::sink::{AudioSink, Spec, Wait};
 use crate::sys::{self, HwParams, PcmInfo, Ready, SwParams};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
@@ -40,6 +40,7 @@ const PCM_PROTOCOL_MAJOR: u32 = 2;
 /// What to ask the device for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
+    pub format: Format,
     pub rate: u32,
     pub channels: u32,
     /// The transfer granularity to aim for. The device gets the final say and
@@ -56,6 +57,7 @@ pub struct Request {
 impl Default for Request {
     fn default() -> Self {
         Self {
+            format: Format::S16,
             rate: crate::sink::RATE,
             channels: crate::sink::CHANNELS,
             period_frames: 1024,
@@ -64,8 +66,83 @@ impl Default for Request {
     }
 }
 
-/// Open only the capture half of an offered duplex device.
-pub(crate) fn microphone(card: u32, device: u32) -> io::Result<File> {
+/// What a microphone delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub format: Format,
+    pub channels: u32,
+    pub rate: u32,
+}
+
+/// The rates a microphone is asked for, in order. 48 kHz leads because a
+/// clip's 16 kHz divides it.
+const CAPTURE_RATES: &[u32] = &[48_000, 96_000, 44_100, 32_000, 16_000];
+const CAPTURE_FORMATS: &[Format] = &[Format::S16, Format::S32, Format::S24Packed];
+const CAPTURE_CHANNELS: &[u32] = &[2, 1];
+/// A recording's ring: as long as playback's, in four periods, which is the
+/// one count AMD's digital microphones take.
+const CAPTURE_PERIOD_FRAMES: u32 = 2048;
+const CAPTURE_PERIODS: u32 = 4;
+
+/// The first shape a recording can use that `offers` accepts. An error is a
+/// device that did not answer, not one that offers something else.
+fn choose_shape(mut offers: impl FnMut(Request) -> io::Result<bool>) -> io::Result<Request> {
+    for &rate in CAPTURE_RATES {
+        for &format in CAPTURE_FORMATS {
+            for &channels in CAPTURE_CHANNELS {
+                let request = Request {
+                    format,
+                    rate,
+                    channels,
+                    period_frames: CAPTURE_PERIOD_FRAMES,
+                    periods: CAPTURE_PERIODS,
+                };
+                if offers(request)? {
+                    return Ok(request);
+                }
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the microphone offers no format this daemon records",
+    ))
+}
+
+/// Open the first of `found` that opens, in the order a recording prefers
+/// them (applications/audio.md#reaching-the-hardware, "Which microphone").
+/// Opening one powers it; dropping the file stops it.
+pub(crate) fn microphone(found: &Microphones, playing: Option<u32>) -> io::Result<(File, Shape)> {
+    let order = found.preferred(playing, |card| {
+        crate::card::microphone_plugged(card).unwrap_or(false)
+    });
+    first_microphone(&order, open_microphone, &mut io::stderr())
+}
+
+fn first_microphone<T>(
+    order: &Microphones,
+    open: impl Fn(Microphone) -> io::Result<T>,
+    err: &mut dyn Write,
+) -> io::Result<T> {
+    let mut failed = io::Error::from(io::ErrorKind::NotFound);
+    for microphone in order.iter() {
+        match open(microphone) {
+            Ok(opened) => {
+                let _ = writeln!(err, "td-audio: recording from {microphone}");
+                return Ok(opened);
+            }
+            Err(error) => {
+                let _ = writeln!(err, "td-audio: {microphone} would not open: {error}");
+                failed = error;
+            }
+        }
+    }
+    Err(failed)
+}
+
+/// Open only the capture half of a card, in a shape it offers, recording.
+fn open_microphone(microphone: Microphone) -> io::Result<(File, Shape)> {
+    let Microphone { card, device, kind } = microphone;
     let mut buffer = [0; 64];
     let path =
         crate::allocation::format_into(&mut buffer, format_args!("/dev/snd/pcmC{card}D{device}c"))
@@ -79,16 +156,43 @@ pub(crate) fn microphone(card: u32, device: u32) -> io::Result<File> {
     sys::info(fd, &mut info)?;
     let id = info.identity()?;
     if sys::pversion(fd)? >> 16 != PCM_PROTOCOL_MAJOR
-        || id.stream != 1
+        || id.stream != STREAM_CAPTURE
         || u32::try_from(id.card) != Ok(card)
         || id.device != device
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    configure(fd, Request::default())?;
+    let request = choose_shape(|request| {
+        let mut params = HwParams::zeroed();
+        constrain(&mut params, request)?;
+        match sys::hw_refine(fd, &mut params) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(false),
+            Err(e) => Err(e),
+        }
+    })?;
+    let chosen = configure(fd, request)?;
+    // A codec boots its capture gain at the bottom, as it does its output
+    // gain, and nobody else sets it. A USB microphone starts at its maker's
+    // level, which is left alone.
+    if kind != Kind::Usb {
+        if let Err(error) = crate::card::set_capture_unity(card) {
+            let _ = writeln!(
+                io::stderr(),
+                "td-audio: card {card} kept its capture gain: {error}"
+            );
+        }
+    }
     sys::prepare(fd)?;
     sys::start(fd)?;
-    Ok(file)
+    Ok((
+        file,
+        Shape {
+            format: request.format,
+            channels: chosen.channels,
+            rate: chosen.rate,
+        },
+    ))
 }
 
 /// A configured playback PCM.
@@ -280,7 +384,7 @@ struct Chosen {
 fn constrain(params: &mut HwParams, request: Request) -> io::Result<()> {
     params.set_any()?;
     params.set_mask(Mask::Access, ACCESS_RW_INTERLEAVED)?;
-    params.set_mask(Mask::Format, FORMAT_S16_LE)?;
+    params.set_mask(Mask::Format, request.format.code())?;
     params.set_mask(Mask::Subformat, SUBFORMAT_STD)?;
     params.set_interval(Interval::Channels, request.channels)?;
     params.set_interval(Interval::Rate, request.rate)?;
@@ -370,8 +474,10 @@ fn configure(fd: RawFd, request: Request) -> io::Result<Chosen> {
         io::Error::new(
             e.kind(),
             format!(
-                "the device cannot do {} Hz {}-channel S16_LE interleaved: {e}",
-                request.rate, request.channels
+                "the device cannot do {} Hz {}-channel {} interleaved: {e}",
+                request.rate,
+                request.channels,
+                request.format.name()
             ),
         )
     })?;
@@ -445,9 +551,10 @@ fn readback(params: &HwParams, request: Request) -> io::Result<Chosen> {
         )));
     }
     let format = params.mask_exact(Mask::Format)?;
-    if format != Some(FORMAT_S16_LE) {
+    if format != Some(request.format.code()) {
         return Err(refused(format!(
-            "the device chose sample format {format:?}, not S16_LE"
+            "the device chose sample format {format:?}, not {}",
+            request.format.name()
         )));
     }
     let subformat = params.mask_exact(Mask::Subformat)?;
@@ -473,10 +580,12 @@ fn readback(params: &HwParams, request: Request) -> io::Result<Chosen> {
     }
     let frame_bits = params.require_exact(Interval::FrameBits)?;
     let sample_bits = params.require_exact(Interval::SampleBits)?;
-    if sample_bits != 16 || frame_bits != channels.saturating_mul(16) {
+    let wanted_bits = request.format.bytes() as u32 * 8;
+    if sample_bits != wanted_bits || frame_bits != channels.saturating_mul(wanted_bits) {
         return Err(refused(format!(
             "the device chose {sample_bits}-bit samples in {frame_bits}-bit frames, which is \
-             not {channels}-channel S16_LE"
+             not {channels}-channel {}",
+            request.format.name()
         )));
     }
     let frame_bytes = sys::FrameBytes::from_frame_bits(frame_bits).ok_or_else(|| {
@@ -776,6 +885,73 @@ mod tests {
     use super::*;
     use crate::pcm::HwParamsExt;
 
+    /// A microphone is taken in what it offers: AMD's PDM only 32-bit
+    /// stereo at 48 kHz, a simple USB one 16-bit mono at 44.1 kHz.
+    #[test]
+    fn a_microphone_is_taken_in_the_shape_it_offers() {
+        let of = |r: Request| (r.format, r.channels, r.rate);
+        for only in [
+            (Format::S32, 2, 48_000),
+            (Format::S16, 1, 44_100),
+            (Format::S24Packed, 1, 96_000),
+        ] {
+            let chosen = choose_shape(|request| Ok(of(request) == only)).unwrap();
+            assert_eq!(of(chosen), only);
+        }
+        let any = choose_shape(|_| Ok(true)).unwrap();
+        assert_eq!(of(any), (Format::S16, 2, 48_000));
+        let none = choose_shape(|_| Ok(false)).unwrap_err();
+        assert_eq!(none.kind(), io::ErrorKind::Unsupported);
+        // A device that went away is not asked again.
+        let mut asked = 0;
+        let gone = choose_shape(|_| {
+            asked += 1;
+            Err(io::Error::from_raw_os_error(19))
+        });
+        assert_eq!(gone.unwrap_err().raw_os_error(), Some(19));
+        assert_eq!(asked, 1);
+    }
+
+    /// AMD's PDM takes exactly four periods of 512 to 1024 frames
+    /// (`acp63_pdm_hardware_capture`): the longest ring it has is asked for,
+    /// and a codec's stays playback's.
+    #[test]
+    fn a_microphone_gets_the_longest_ring_it_offers() {
+        let request = choose_shape(|_| Ok(true)).unwrap();
+        let sizes = choose_sizes(open(512, 1024), open(2048, 4096), request).unwrap();
+        assert_eq!(sizes, (1024, 4096));
+        let sizes = choose_sizes(open(64, 8192), open(128, 65536), request).unwrap();
+        assert_eq!(sizes, (2048, 8192));
+    }
+
+    /// A preferred microphone that will not open gives way to the next, and
+    /// says so; with none left its error is the answer.
+    #[test]
+    fn the_first_microphone_that_opens_records() {
+        let found = Microphones::of([3, 4].map(|card| Microphone {
+            card,
+            device: 0,
+            kind: Kind::Internal,
+        }));
+        let mut err = Vec::new();
+        let busy = |microphone: Microphone| match microphone.card {
+            3 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            card => Ok(card),
+        };
+        assert_eq!(first_microphone(&found, busy, &mut err).unwrap(), 4);
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("card 3 device 0 (internal microphone) would not open"));
+        assert!(err.contains("recording from card 4 device 0"), "{err}");
+        let none: io::Result<()> = first_microphone(
+            &found,
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+            &mut Vec::new(),
+        );
+        assert_eq!(none.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let empty = first_microphone(&Microphones::default(), busy, &mut Vec::new());
+        assert_eq!(empty.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn idle_release_drops_the_poll_fd_and_keeps_jack_state_on_reopen() {
         let root = td_fs::TempDir::new("audio-pcm").unwrap();
@@ -905,7 +1081,7 @@ mod tests {
         );
         assert_eq!(
             params.mask_exact(Mask::Format).unwrap(),
-            Some(FORMAT_S16_LE)
+            Some(Format::S16.code())
         );
         assert_eq!(
             params.mask_exact(Mask::Subformat).unwrap(),

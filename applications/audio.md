@@ -386,8 +386,8 @@ userspace, and a laptop's mute LED (the ThinkPad's `platform::mute`,
 under the kernel's `audio-mute` trigger) shows that switch, lit; with
 nothing turning it on, every frame the daemon writes reaches a muted
 amplifier. So the daemon opens the active output's card control node,
-and for the microphone mute (below) each offered card with a capture
-device, `/dev/snd/controlC<card>`, which td-seatd assigns to `audio` beside the
+and for the microphone mute and a recording (below) each card with a
+microphone, `/dev/snd/controlC<card>`, which td-seatd assigns to `audio` beside the
 playback nodes (`applications/audio.md#the-daemon-and-its-account`), for
 five requests and no others: `ELEM_LIST`, `ELEM_INFO`, `ELEM_READ`,
 `ELEM_WRITE` and `TLV_READ`, value-pinned in `unsafe/td-audio.md`. Its
@@ -396,8 +396,8 @@ Switch` or `<stage> Playback Volume` for a fixed list of output stages
 (`Master`, `PCM`, `Speaker`, `Bass Speaker`, `Headphone`,
 `Headphone+LO`, `Front`, `Surround`, `Center`, `LFE`, `Side`, `Line
 Out`); the `Mic`, `Line` and `Beep` playback elements, which route an
-input back into the output, and every capture gain are left alone, and
-the capture switches are the microphone mute's alone. The first time an
+input back into the output, are left alone. The capture gains are a
+recording's and the capture switches the microphone mute's. The first time an
 output plays, each output gain whose TLV dB scale it reads (`DB_SCALE`,
 `DB_MINMAX`, `DB_MINMAX_MUTE`, or a `DB_RANGE` of them) is set to the
 highest value at or below 0 dB; a gain with another scale or none is
@@ -453,17 +453,22 @@ would cost it every level). Starting unmuted turns every capture switch
 on where the kernel left it off, and a restart forgets a mute the human
 set. A restart also ends any recording. The daemon writes the mute to
 every capture switch, `Capture Switch` and `<input> Capture Switch` on
-the mixer interface, of each offered output's card that has a capture
-device, once per card: at start, on each change, and when an output
-appears, through the same control requests, opening the card for
+the mixer interface, of each card with a microphone ("Which microphone"
+below), whether or not it plays, once per card: at start, on each
+change, and when a microphone appears or goes, through the same control
+requests, opening the card for
 its capture switches alone, with no gain described. A card that will not
 take it, a control node left root's say, is tried again after a rescan
 period that doubles with each failure up to 64 seconds, or at once when
-the mute asked for changes or an output appears, and is said once,
-named, until every card follows. No hardware capture gain is
-touched, and a capture-only card (a USB microphone with no playback, a
-DMIC behind a driver td does not build) is not an offered output and is
-not told. A controller or the compositor is shown it as one source,
+the mute asked for changes or a microphone appears, and is said once,
+named, until every card follows.
+
+The switches light the LED; they are not what silences. While muted the
+daemon starts no recording, and a mute ends the one under way and closes
+its device, unread and unanswered. So a card with no capture switch, as
+the T14s's digital microphones are, is as silent as one with, and the LED,
+which follows the codec's switch whichever card records, is true for both.
+A controller or the compositor is shown the microphone as one source,
 `td-audio-input` ("Microphone"), index 0, suspended, with no
 ports. They set its mute with `SET_SOURCE_MUTE` and its independent
 software gain with `SET_SOURCE_VOLUME` by index, name or `@DEFAULT_SOURCE@`.
@@ -487,10 +492,51 @@ Closing cancels. A mute interrupts capture even if cleared again in
 the same pass. The worker discards an unfinished prompt at 12 seconds or a
 memo at 302 seconds, allowing two seconds for the stop request.
 
-Use a duplex PCM on the active output, otherwise the first offered
-duplex PCM. Verify identity and configure 48 kHz S16_LE interleaved
-stereo as for playback. Prepare and start explicitly. Read nonblocking
-on the worker and average three frames into each 16 kHz mono sample.
+**Which microphone.** A recording chooses its microphone when it starts
+and keeps it to its end. `/proc/asound/pcm` gives each card one, its first
+capture PCM, read at start and again with the outputs ("Hotplug" below).
+The test loopback is none, nor is anything whose PCM or card id says HDMI:
+it records a display link's sound. A card is a USB one if it has a `usbid`
+beside its id, internal if it only records and is not on USB (a laptop's
+digital microphones), and otherwise a codec. The order is:
+
+1. a codec with something in a microphone jack, a card-interface boolean
+   whose name ends in `Mic Jack` and does not start with `Internal`, read
+   when the recording starts;
+2. a USB microphone, whether or not its card also plays;
+3. the internal microphones;
+4. a codec with nothing in its jack, which is what a laptop whose codec
+   holds its built-in microphone, or a desktop, has.
+
+Within a step the card that plays comes first, then the lowest number.
+The jack leads because a headset is plugged in to be used now, while a
+webcam or a dock leaves its USB microphone there for good. The first that
+opens records; one that does not is said on stderr and passed over, as is
+the one chosen. Unplugging the one recording ends the recording.
+
+The device is opened when a recording starts and closed when it ends, so
+a microphone draws power, and holds off its controller's runtime suspend,
+only while something records. A suspend stops the PCM, which ends the
+recording as a lost device does; the next one opens it afresh.
+
+Verify identity and take the first shape the device offers, by rate 48,
+96, 44.1, 32 and then 16 kHz, within a rate S16_LE, S32_LE and then
+S24_3LE, within a format stereo and then mono. AMD's digital microphones
+offer only S32_LE stereo at 48 kHz. Configure it as playback is, with a ring
+as long but in four periods, the one count they take, prepare
+and start explicitly. Before that, on any card but a USB one, set each
+capture gain, `Capture Volume` and `<input> Capture Volume`, whose dB
+scale is read to the highest value at or below 0 dB. A codec boots it at
+the bottom (-17.25 dB on the T14s's) and leaves it to userspace, exactly
+as its output gain, and the input level's 150% could not make up for
+it. A USB microphone starts at the level its maker chose, which is kept.
+Boosts ahead of the converter are left alone.
+
+Read nonblocking on the worker, whole frames at a time. The high 16 bits
+of a sample's place are the clip's, so a wider sample loses only its low
+end. Each 16 kHz mono sample is the average over the channels and over
+the time it spans, an input frame counting for the part inside: at 48 kHz,
+of three frames.
 Each clip takes the input level when its worker starts. The default
 on daemon start is 100% (unity). The worker applies the cube of the
 level relative to unity to the average, saturating at signed 16-bit

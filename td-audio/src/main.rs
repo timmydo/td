@@ -122,7 +122,8 @@ usage: td-audio devices [--proc PATH]
        td-audio watch [--socket PATH]
        td-audio play [--socket PATH] MILLISECONDS
 
-  devices      list the playback PCMs /proc/asound/pcm reports
+  devices      list the playback PCMs /proc/asound/pcm reports, then the
+               microphones
   tone         play a deterministic tone through the ALSA back end, or render
                it to a WAVE file with --wav and touch no device at all
   verify-tone  check a recorded WAVE against the tone that should be in it:
@@ -199,6 +200,7 @@ fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
     let wanted = options.card.zip(options.device);
     let admission = allocation::Alloc::UNLIMITED;
     let mut outputs = device::outputs(&admission, &options.proc_pcm, wanted)?;
+    let microphones = device::microphones(&admission, &options.proc_pcm)?;
     let saved = match state::load(&admission, &options.state) {
         Ok(saved) => saved.unwrap_or_default(),
         Err(error) => {
@@ -239,7 +241,7 @@ fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
     let mut server = serve::Server::bind(admission, &options.socket, sink, policy)?
         .with_outputs(set, open_alsa)
         .with_idle_release(td_power::t14s())
-        .with_input(card::set_input_muted)
+        .with_input(microphones, card::set_input_muted)
         .rescanning(std::mem::take(&mut options.proc_pcm), wanted);
     if !state::directory(&options.state).is_dir() {
         let _ = writeln!(
@@ -512,6 +514,9 @@ fn devices(arguments: &[OsString]) -> io::Result<()> {
     }
     for playback in &found {
         writeln!(stdout, "{}\t{playback}", playback.node().display())?;
+    }
+    for microphone in device::microphones(&admission, &options.proc_pcm)?.iter() {
+        writeln!(stdout, "{microphone}")?;
     }
     Ok(())
 }
@@ -889,7 +894,6 @@ mod tests {
                 id: name.to_owned(),
                 name: name.to_owned(),
                 subdevices: 1,
-                capture_subdevices: 0,
             },
             key: format!("C{card}:0"),
             name: name.to_owned(),
@@ -1869,7 +1873,6 @@ mod tests {
                 id: key.to_owned(),
                 name: key.to_owned(),
                 subdevices: 1,
-                capture_subdevices: 0,
             },
             key: key.to_owned(),
             name: key.to_owned(),

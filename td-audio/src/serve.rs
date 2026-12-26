@@ -15,6 +15,8 @@
 //! wait is one `poll(2)` over the listener, every client, and the PCM together,
 //! so a client that writes and a device that drains are the same event loop.
 
+use crate::alsa::Shape;
+use crate::device::Microphones;
 use crate::mixer::Mixer;
 use crate::output::OutputSet;
 use crate::proto::{error, subscription};
@@ -45,35 +47,65 @@ fn voice_listener() -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Three stereo 48 kHz frames per mono 16 kHz sample. Keep the partial
-/// sum across reads because a period need not be divisible by three.
+/// A clip's rate, mono.
+const CLIP_RATE: u32 = 16_000;
+
+/// One microphone's frames, averaged to mono 16 kHz. Each output sample is
+/// the mean of the time it spans, an input frame counting for the part of it
+/// inside: at 48 kHz, of three frames. The partial sum is kept across reads,
+/// since a read need not end on an output sample.
 #[derive(Default)]
 struct Mono {
-    sum: i32,
-    frames: u8,
+    sum: i64,
+    /// How much of an output sample `sum` holds, `rate` being all of it.
+    held: u32,
     bytes: usize,
 }
 
 impl Mono {
-    fn downsample(&mut self, stereo: &[u8], out: &mut [u8], gain: f32) -> io::Result<()> {
-        let (frames, tail) = stereo.as_chunks::<4>();
-        if !tail.is_empty() {
+    fn downsample(
+        &mut self,
+        shape: Shape,
+        pcm: &[u8],
+        out: &mut [u8],
+        gain: f32,
+    ) -> io::Result<()> {
+        let width = shape.format.bytes();
+        let channels = shape.channels as usize;
+        let frames = pcm.chunks_exact(width.saturating_mul(channels).max(1));
+        if shape.rate == 0 || channels == 0 || !frames.remainder().is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        for &[a, b, c, d] in frames {
-            self.sum +=
-                i32::from(i16::from_le_bytes([a, b])) + i32::from(i16::from_le_bytes([c, d]));
-            self.frames += 1;
-            if self.frames == 3 {
-                let end = self.bytes + 2;
-                // The float-to-integer cast saturates boosted samples at both rails.
-                let sample = (self.sum as f32 * gain / 6.0) as i16;
-                out.get_mut(self.bytes..end)
+        // A whole output sample, every channel at full scale 32 bits.
+        let whole = f64::from(shape.rate) * f64::from(shape.channels) * 65_536.0;
+        for frame in frames {
+            let mut mixed = 0i64;
+            for sample in frame.chunks_exact(width) {
+                // The sample's bytes are the high ones of 32 bits.
+                let mut word = [0; 4];
+                word.get_mut(4usize.saturating_sub(width)..)
+                    .filter(|high| high.len() == sample.len())
                     .ok_or(io::ErrorKind::InvalidData)?
-                    .copy_from_slice(&sample.to_le_bytes());
-                self.bytes = end;
-                self.frames = 0;
-                self.sum = 0;
+                    .copy_from_slice(sample);
+                mixed += i64::from(i32::from_le_bytes(word));
+            }
+            let mut left = CLIP_RATE;
+            while left > 0 {
+                let part = left.min(shape.rate - self.held);
+                self.sum += mixed * i64::from(part);
+                self.held += part;
+                left -= part;
+                if self.held == shape.rate {
+                    let end = self.bytes + 2;
+                    // The float-to-integer cast saturates boosted samples at both rails.
+                    let sample = (self.sum as f64 * f64::from(gain) / whole) as i16;
+                    out.get_mut(self.bytes..end)
+                        .ok_or(io::ErrorKind::InvalidData)?
+                        .copy_from_slice(&sample.to_le_bytes());
+                    self.bytes = end;
+                    self.held = 0;
+                    self.sum = 0;
+                }
             }
         }
         Ok(())
@@ -84,7 +116,7 @@ fn record_from<R: Read>(
     mut stream: UnixStream,
     mut clip: Vec<u8>,
     gain: f32,
-    open: impl FnOnce() -> io::Result<R>,
+    open: impl FnOnce() -> io::Result<(R, Shape)>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut begin = [0];
@@ -97,10 +129,17 @@ fn record_from<R: Read>(
     let limit = seconds as usize * 32000;
     stream.set_nonblocking(true)?;
     let start = Instant::now();
-    let mut file = open()?;
+    let (mut file, shape) = open()?;
     let mut mono = Mono::default();
     let mut sent = 0;
     let mut buffer = [0; 8192];
+    // Whole frames, as the device requires, and at most 40 ms: with an
+    // unsent tail under 6400 bytes the clip buffer holds it at any rate.
+    let frame = shape.format.bytes().saturating_mul(shape.channels as usize);
+    let frames = (shape.rate as usize / 25).min(buffer.len() / frame.max(1));
+    let room = buffer
+        .get_mut(..frames * frame)
+        .ok_or(io::ErrorKind::InvalidData)?;
     loop {
         if start.elapsed() >= Duration::from_secs(seconds) {
             return Ok(());
@@ -112,10 +151,11 @@ fn record_from<R: Read>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             _ => return Ok(()),
         }
-        match file.read(&mut buffer) {
+        match file.read(room) {
             Ok(0) => return Ok(()),
             Ok(n) => mono.downsample(
-                buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?,
+                shape,
+                room.get(..n).ok_or(io::ErrorKind::InvalidData)?,
                 &mut clip,
                 gain,
             )?,
@@ -641,6 +681,8 @@ pub struct Server<S: AudioSink> {
     /// When the playing device's ports were last read (applications/audio.md#reaching-the-hardware,
     /// "Ports").
     ports_read: Option<Instant>,
+    /// Every card's microphone, as last listed.
+    microphones: Microphones,
     /// Writes the microphone mute to one card's capture switches; `None`
     /// for a daemon with none to write.
     input: Option<InputSwitch>,
@@ -714,6 +756,7 @@ impl<S: AudioSink> Server<S> {
             hardware_muted: None,
             hardware_failed: None,
             ports_read: None,
+            microphones: Microphones::default(),
             input: None,
             input_applied: None,
             input_failed: None,
@@ -738,9 +781,11 @@ impl<S: AudioSink> Server<S> {
         &mut self.sink
     }
 
-    /// Write the microphone mute to each offered card with a capture device
+    /// Record from `microphones`, until a rescan lists others, and write the
+    /// microphone mute to each one's card
     /// through `input`.
-    pub fn with_input(mut self, input: InputSwitch) -> Self {
+    pub fn with_input(mut self, microphones: Microphones, input: InputSwitch) -> Self {
+        self.microphones = microphones;
         self.input = Some(input);
         self
     }
@@ -894,15 +939,9 @@ impl<S: AudioSink> Server<S> {
     }
 
     fn start_voice(&mut self, stream: UnixStream) {
-        let outputs = self.mixer.outputs();
-        let Some(pcm) = std::iter::once(outputs.active())
-            .chain(outputs.entries())
-            .filter_map(|e| e.playback.as_ref())
-            .find(|p| p.capture_subdevices != 0)
-        else {
-            return;
-        };
-        let (card, device) = (pcm.card, pcm.device);
+        let playing = self.mixer.outputs().active().playback.as_ref();
+        let playing = playing.map(|playback| playback.card);
+        let microphones = self.microphones;
         let Ok(clip) = crate::allocation::filled_vec(&self.admission, 8192, 0u8) else {
             return;
         };
@@ -911,7 +950,9 @@ impl<S: AudioSink> Server<S> {
         };
         let gain = self.mixer.input_gain();
         if let Ok(worker) = std::thread::Builder::new().spawn(move || {
-            let _ = record_from(stream, clip, gain, || crate::alsa::microphone(card, device));
+            let _ = record_from(stream, clip, gain, || {
+                crate::alsa::microphone(&microphones, playing)
+            });
         }) {
             self.recorder = Some((cancel, worker));
         }
@@ -1021,7 +1062,7 @@ impl<S: AudioSink> Server<S> {
         }
     }
 
-    /// Tell each offered card that has a capture device the microphone mute
+    /// Tell each card that has a microphone the microphone mute
     /// when they have not been told it yet (applications/audio.md#reaching-the-hardware, "The
     /// microphone mute"), once per card. A card that will not take it, a control node left root's
     /// say, is tried again, every card, after a rescan period that doubles with each failure up to
@@ -1041,28 +1082,10 @@ impl<S: AudioSink> Server<S> {
         {
             return;
         }
-        let entries = self.mixer.outputs().entries();
-        let capture_card = |entry: &crate::output::Entry| {
-            entry
-                .playback
-                .as_ref()
-                .filter(|playback| playback.capture_subdevices > 0)
-                .map(|playback| playback.card)
-        };
         let mut failure = None;
-        for (at, entry) in entries.iter().enumerate() {
-            let Some(card) = capture_card(entry) else {
-                continue;
-            };
-            let told = entries
-                .iter()
-                .take(at)
-                .any(|earlier| capture_card(earlier) == Some(card));
-            if told {
-                continue;
-            }
-            if let Err(error) = input(card, muted) {
-                failure = Some((card, error));
+        for microphone in self.microphones.iter() {
+            if let Err(error) = input(microphone.card, muted) {
+                failure = Some((microphone.card, error));
             }
         }
         match failure {
@@ -1872,6 +1895,16 @@ impl<S: AudioSink> Server<S> {
         };
         rescan.last = Instant::now();
         let retry = rescan.retry.take();
+        // Listed apart from the outputs: a microphone may come or go alone. A
+        // table that cannot be read keeps them, and says so below.
+        if let Ok(microphones) = crate::device::microphones(&self.admission, &rescan.pcm) {
+            if microphones != self.microphones {
+                self.microphones = microphones;
+                // One that appeared has not been told the microphone mute.
+                self.input_applied = None;
+                self.input_failed = None;
+            }
+        }
         let found = match crate::device::rescan(&self.admission, &rescan.pcm, rescan.wanted) {
             Ok(found) => {
                 if std::mem::take(&mut rescan.failing) {
@@ -1913,11 +1946,6 @@ impl<S: AudioSink> Server<S> {
         }
         for entry in &change.removed {
             self.announce_output(entry, "went away", subscription::EVENT_REMOVE);
-        }
-        // A card that appeared has not been told the microphone mute.
-        if !change.added.is_empty() {
-            self.input_applied = None;
-            self.input_failed = None;
         }
         for index in &change.added {
             let outputs = self.mixer.outputs();
@@ -2443,14 +2471,187 @@ fn report_disconnect(
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
+    /// What every microphone delivered before others were taken.
+    const STEREO: Shape = Shape {
+        format: Format::S16,
+        channels: 2,
+        rate: 48_000,
+    };
+
+    fn microphones(cards: &[(u32, u32)]) -> Microphones {
+        Microphones::of(cards.iter().map(|&(card, device)| Microphone {
+            card,
+            device,
+            kind: Kind::Internal,
+        }))
+    }
+
+    /// AMD's digital microphones: 32-bit samples, whose high half is the
+    /// clip's sample, not its low one.
+    #[test]
+    fn wide_samples_keep_their_high_bits() {
+        let sample = 0x1234_5678i32;
+        for (format, bytes) in [
+            (Format::S32, sample.to_le_bytes().to_vec()),
+            (Format::S24Packed, sample.to_le_bytes()[1..].to_vec()),
+            (Format::S16, sample.to_le_bytes()[2..].to_vec()),
+        ] {
+            for channels in [1, 2] {
+                let shape = Shape {
+                    format,
+                    channels,
+                    rate: 48_000,
+                };
+                let mut out = [0; 2];
+                let pcm = bytes.repeat(3 * channels as usize);
+                Mono::default()
+                    .downsample(shape, &pcm, &mut out, 1.0)
+                    .unwrap();
+                assert_eq!(i16::from_le_bytes(out), 0x1234, "{format:?} {channels}");
+                let mut torn = Mono::default();
+                assert!(torn.downsample(shape, &pcm[1..], &mut [0; 8], 1.0).is_err());
+            }
+        }
+        // Full scale in both channels neither wraps nor loses its sign.
+        let shape = Shape {
+            format: Format::S32,
+            ..STEREO
+        };
+        for (sample, expected) in [(i32::MIN, i16::MIN), (i32::MAX, i16::MAX)] {
+            let mut out = [0; 2];
+            let pcm = sample.to_le_bytes().repeat(6);
+            Mono::default()
+                .downsample(shape, &pcm, &mut out, 1.0)
+                .unwrap();
+            assert_eq!(i16::from_le_bytes(out), expected);
+        }
+    }
+
+    /// A second at any rate is a second of clip, however the reads cut it,
+    /// and a steady level stays that level.
+    #[test]
+    fn every_rate_becomes_sixteen_kilohertz() {
+        for rate in [96_000, 48_000, 44_100, 32_000, 16_000, 8_000] {
+            let shape = Shape {
+                format: Format::S16,
+                channels: 1,
+                rate,
+            };
+            let mut mono = Mono::default();
+            let mut out = vec![0; 32_000];
+            for read in 1_000i16.to_le_bytes().repeat(rate as usize).chunks(774) {
+                mono.downsample(shape, read, &mut out, 1.0).unwrap();
+            }
+            assert_eq!(mono.bytes, 32_000, "{rate}");
+            assert!(out.chunks(2).all(|s| s == 1_000i16.to_le_bytes()), "{rate}");
+        }
+        let shape = Shape { rate: 0, ..STEREO };
+        assert!(Mono::default()
+            .downsample(shape, &[0; 4], &mut [0; 8], 1.0)
+            .is_err());
+    }
+
+    /// A card with no capture switch is silenced all the same: the mute ends
+    /// the recording, closes the device and nothing of the clip is answered.
+    #[test]
+    fn a_mute_closes_a_recording_microphone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CLOSED: AtomicBool = AtomicBool::new(false);
+        struct Loud;
+        impl Read for Loud {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(1));
+                out.fill(0x55);
+                Ok(out.len())
+            }
+        }
+        impl Drop for Loud {
+            fn drop(&mut self) {
+                CLOSED.store(true, Ordering::SeqCst);
+            }
+        }
+        let (mut server, _path) = server("mute-closes");
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&[3]).unwrap();
+        let cancel = stream.try_clone().unwrap();
+        let shape = Shape {
+            format: Format::S32,
+            ..STEREO
+        };
+        let worker = std::thread::spawn(move || {
+            let _ = record_from(stream, vec![0; 8192], 1.0, || Ok((Loud, shape)));
+        });
+        server.recorder = Some((cancel, worker));
+        let mut first = [0; 6401];
+        client.read_exact(&mut first).unwrap();
+        assert!(!CLOSED.load(Ordering::SeqCst));
+        server.mixer.set_input_muted(true);
+        server.service_voice();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.recorder.is_some() {
+            assert!(Instant::now() < deadline, "the mute left it recording");
+            std::thread::sleep(Duration::from_millis(1));
+            server.service_voice();
+        }
+        assert!(CLOSED.load(Ordering::SeqCst), "the microphone stays open");
+        let _ = client.write_all(&[1]);
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+        assert!(
+            rest.is_empty() || rest.first() == Some(&255),
+            "a finished clip was answered"
+        );
+        server.shutdown();
+    }
+
+    /// A microphone that appears alone, with no output beside it, is found
+    /// by a rescan and told the mute; one that goes is told nothing.
+    #[test]
+    fn a_microphone_that_only_records_is_hotplugged() {
+        let (server, _path, proc) = hotplug_server("hotplug-mic", &[(0, "Intel")]);
+        let mut server = server.with_input(Microphones::default(), record_input);
+        passes(&mut server, 1);
+        assert_eq!(server.input_applied, Some(false));
+        let table = std::fs::read_to_string(proc.path().join("pcm")).unwrap();
+        let listed = format!("{table}24-00: USB Audio : USB Audio : capture 1\n");
+        std::fs::write(proc.path().join("pcm"), listed).unwrap();
+        std::fs::create_dir(proc.path().join("card24")).unwrap();
+        std::fs::write(proc.path().join("card24/id"), "Mic\n").unwrap();
+        std::fs::write(proc.path().join("card24/usbid"), "0d8c:0014\n").unwrap();
+        assert!(!server.rescan_outputs());
+        assert_eq!(server.mixer.outputs().entries().len(), 1, "not an output");
+        assert_eq!(
+            server.microphones.iter().collect::<Vec<_>>(),
+            [Microphone {
+                card: 24,
+                device: 0,
+                kind: Kind::Usb
+            }]
+        );
+        assert_eq!(server.input_applied, None);
+        server.follow_input();
+        assert!(INPUT_WRITES.lock().unwrap().contains(&(24, false)));
+        std::fs::write(proc.path().join("pcm"), table).unwrap();
+        assert!(!server.rescan_outputs());
+        assert_eq!(server.microphones, Microphones::default());
+        server.shutdown();
+    }
+
     #[test]
     fn voice_record_scales_both_complete_blocks_and_the_final_tail() {
         let (mut client, stream) = UnixStream::pair().unwrap();
-        struct Mic(std::io::Cursor<Vec<u8>>);
+        // The tail comes in a read of its own: stop only once it was taken.
+        struct Mic(std::io::Cursor<Vec<u8>>, std::sync::mpsc::Sender<()>);
         impl Read for Mic {
             fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
                 match self.0.read(out)? {
-                    0 => Err(io::ErrorKind::WouldBlock.into()),
+                    0 => {
+                        let _ = self.1.send(());
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
                     n => Ok(n),
                 }
             }
@@ -2459,18 +2660,20 @@ pub(crate) mod tests {
         let mut mixer = Mixer::new(Spec::fixed());
         mixer.set_input_volume(crate::mixer::VOLUME_NORM / 2);
         let gain = mixer.input_gain();
-        let source = Mic(std::io::Cursor::new(vec![8; 38412]));
+        let (drained, all_read) = std::sync::mpsc::channel();
+        let source = Mic(std::io::Cursor::new(vec![8; 38412]), drained);
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let worker = std::thread::spawn(move || {
-            record_from(stream, vec![0; CLIP_BYTES], gain, || Ok(source))
+            record_from(stream, vec![0; CLIP_BYTES], gain, || Ok((source, STEREO)))
         });
         client.write_all(&[3]).unwrap();
         let mut packet = [0; 6401];
         client.read_exact(&mut packet).unwrap();
         assert_eq!(packet[0], 255);
         assert_eq!(&packet[1..], &[1; 6400]);
+        all_read.recv_timeout(Duration::from_secs(2)).unwrap();
         client.write_all(&[1]).unwrap();
         worker.join().unwrap().unwrap();
         let mut tail = Vec::new();
@@ -2497,7 +2700,7 @@ pub(crate) mod tests {
             .unwrap();
         let size = CLIP_BYTES + 6400;
         let worker = std::thread::spawn(move || {
-            record_from(stream, vec![0; 8192], 1.0, || Ok(Mic(size * 6)))
+            record_from(stream, vec![0; 8192], 1.0, || Ok((Mic(size * 6), STEREO)))
         });
         client.write_all(&[4]).unwrap();
         for _ in 0..size / 6400 {
@@ -2529,6 +2732,7 @@ pub(crate) mod tests {
             let mut out = [0; 2];
             Mono::default()
                 .downsample(
+                    STEREO,
                     &sample.to_le_bytes().repeat(6),
                     &mut out,
                     mixer.input_gain(),
@@ -2542,13 +2746,16 @@ pub(crate) mod tests {
     fn voice_mixes_complete_stereo_frames_across_periods_and_stops_at_capacity() {
         let mut mono = super::Mono::default();
         let mut out = [0; 2];
-        mono.downsample(&[6, 0, 0, 0], &mut out, 1.0).unwrap();
-        mono.downsample(&[12, 0, 0, 0, 0, 0, 0, 0], &mut out, 1.0)
+        mono.downsample(STEREO, &[6, 0, 0, 0], &mut out, 1.0)
+            .unwrap();
+        mono.downsample(STEREO, &[12, 0, 0, 0, 0, 0, 0, 0], &mut out, 1.0)
             .unwrap();
         assert_eq!(i16::from_le_bytes(out), 3);
-        assert!(mono.downsample(&[0; 12], &mut out, 1.0).is_err());
+        assert!(mono.downsample(STEREO, &[0; 12], &mut out, 1.0).is_err());
     }
     use super::*;
+    use crate::device::{Kind, Microphone};
+    use crate::pcm::Format;
     use crate::proto::command;
     use crate::sink::{AudioSink, MemorySink, Wait};
     use crate::tag;
@@ -2604,7 +2811,7 @@ pub(crate) mod tests {
             Policy::for_uid(own_uid()).with_output_uid(own_uid()),
         )
         .unwrap()
-        .with_input(record_input);
+        .with_input(microphones(&[(23, 0)]), record_input);
         let found = vec![crate::device::Output {
             playback: crate::device::Playback {
                 card: 23,
@@ -2612,7 +2819,6 @@ pub(crate) mod tests {
                 id: "test".into(),
                 name: "test".into(),
                 subdevices: 1,
-                capture_subdevices: 1,
             },
             key: "test:0".into(),
             name: "test".into(),
@@ -5435,7 +5641,6 @@ pub(crate) mod tests {
                     id: (*description).to_owned(),
                     name: (*description).to_owned(),
                     subdevices: 1,
-                    capture_subdevices: 0,
                 },
                 key: format!("C{card}:0"),
                 name: (*name).to_owned(),
@@ -5956,7 +6161,7 @@ pub(crate) mod tests {
         assert!(!path.exists());
     }
 
-    /// The microphone mute each card with a capture device was told, in
+    /// The microphone mute each card with a microphone was told, in
     /// order; cards 20 to 22 are this file's microphone test's alone.
     static INPUT_WRITES: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
 
@@ -5985,7 +6190,6 @@ pub(crate) mod tests {
                 id: "C23D0".to_owned(),
                 name: "C23D0".to_owned(),
                 subdevices: 1,
-                capture_subdevices: 1,
             },
             key: "C23:0".to_owned(),
             name: "c23-0".to_owned(),
@@ -5993,7 +6197,7 @@ pub(crate) mod tests {
         let set = OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap();
         let mut server = server
             .with_outputs(set, memory_output)
-            .with_input(record_input);
+            .with_input(microphones(&[(23, 0)]), record_input);
         let tries = || {
             INPUT_WRITES
                 .lock()
@@ -6077,22 +6281,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// Each card with a capture device is told the microphone mute once on
-    /// the first pass, however many of its devices are outputs, and a card
-    /// with none is not; again on a change, and not twice over.
+    /// Each card with a microphone is told the microphone mute once on the
+    /// first pass, one that is no output included, and an output with none is
+    /// not; again on a change, and not twice over.
     #[test]
     fn each_capture_card_follows_the_microphone_mute_once() {
         let (server, path) = server("input-mute");
-        let found = [(20, 0, 1), (20, 1, 1), (21, 0, 1), (22, 3, 0)]
+        let found = [(20, 0), (20, 1), (22, 3)]
             .iter()
-            .map(|(card, device, capture)| crate::device::Output {
+            .map(|(card, device)| crate::device::Output {
                 playback: crate::device::Playback {
                     card: *card,
                     device: *device,
                     id: format!("C{card}D{device}"),
                     name: format!("C{card}D{device}"),
                     subdevices: 1,
-                    capture_subdevices: *capture,
                 },
                 key: format!("C{card}:{device}"),
                 name: format!("c{card}-{device}"),
@@ -6101,7 +6304,7 @@ pub(crate) mod tests {
         let set = OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap();
         let mut server = server
             .with_outputs(set, memory_output)
-            .with_input(record_input);
+            .with_input(microphones(&[(20, 0), (21, 0)]), record_input);
         let mine = || {
             INPUT_WRITES
                 .lock()

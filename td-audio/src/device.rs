@@ -45,8 +45,6 @@ pub struct Playback {
     /// How many playback substreams the device has. At least one, or this is
     /// not a `Playback`.
     pub subdevices: u32,
-    /// Capture substreams on this same device.
-    pub capture_subdevices: u32,
 }
 
 impl Playback {
@@ -115,8 +113,19 @@ impl From<allocation::Error> for LineError {
     }
 }
 
-/// One line. `Ok(None)` is a well-formed capture-only device.
-fn parse_line(admission: &impl Reservations, line: &str) -> Result<Option<Playback>, LineError> {
+/// One line's fields, the card's text as it wrote it.
+struct Fields<'a> {
+    card: u32,
+    device: u32,
+    id: &'a str,
+    name: &'a str,
+    /// Playback subdevices, if the device plays.
+    playback: Option<u32>,
+    /// Capture subdevices; none records nothing.
+    capture: u32,
+}
+
+fn fields(line: &str) -> Result<Fields<'_>, &'static str> {
     let (address, rest) = line.split_once(": ").ok_or("no 'CC-DD: ' prefix")?;
     let (card, device) = address.split_once('-').ok_or("no card-device address")?;
     let card: u32 = card.parse().map_err(|_| "card number is not a number")?;
@@ -155,19 +164,31 @@ fn parse_line(admission: &impl Reservations, line: &str) -> Result<Option<Playba
         None => (head.trim(), head.trim()),
     };
 
-    let Some((subdevices, _)) = playback else {
+    Ok(Fields {
+        card,
+        device,
+        id,
+        name,
+        playback: playback.map(|(count, _)| count),
+        capture: capture.map_or(0, |(count, _)| count),
+    })
+}
+
+/// One line. `Ok(None)` is a well-formed capture-only device.
+fn parse_line(admission: &impl Reservations, line: &str) -> Result<Option<Playback>, LineError> {
+    let fields = fields(line)?;
+    let Some(subdevices) = fields.playback else {
         return Ok(None);
     };
     if subdevices == 0 {
         return Err(LineError::Invalid("a playback device with no subdevices"));
     }
     Ok(Some(Playback {
-        card,
-        device,
-        id: sanitise(admission, id)?,
-        name: sanitise(admission, name)?,
+        card: fields.card,
+        device: fields.device,
+        id: sanitise(admission, fields.id)?,
+        name: sanitise(admission, fields.name)?,
         subdevices,
-        capture_subdevices: capture.map(|(count, _)| count).unwrap_or(0),
     }))
 }
 
@@ -409,9 +430,188 @@ pub(crate) fn is_display_link(playback: &Playback) -> bool {
     playback.id.starts_with("HDMI")
 }
 
+/// What a microphone is behind, which decides when it is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A card that also plays and is not on USB: an analog codec, whose
+    /// microphone jack says whether one is plugged in.
+    Codec,
+    /// A USB card, whether or not it plays.
+    Usb,
+    /// A card that only records and is not on USB: a laptop's digital
+    /// microphones.
+    Internal,
+}
+
+/// One card's first capture PCM, as a recording may use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Microphone {
+    pub card: u32,
+    pub device: u32,
+    pub kind: Kind,
+}
+
+impl fmt::Display for Microphone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            Kind::Codec => "codec",
+            Kind::Usb => "USB",
+            Kind::Internal => "internal",
+        };
+        write!(
+            f,
+            "card {} device {} ({kind} microphone)",
+            self.card, self.device
+        )
+    }
+}
+
+/// The most cards ALSA registers (`SNDRV_CARDS`).
+const MAX_CARDS: usize = 32;
+
+/// Every card's microphone, at most one a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Microphones([Option<Microphone>; MAX_CARDS]);
+
+impl Microphones {
+    pub fn iter(&self) -> impl Iterator<Item = Microphone> + '_ {
+        self.0.iter().copied().flatten()
+    }
+
+    #[cfg(test)]
+    pub fn of(found: impl IntoIterator<Item = Microphone>) -> Self {
+        let mut kept = Self::default();
+        for microphone in found {
+            kept.keep(microphone);
+        }
+        kept
+    }
+
+    /// Keep `found`, or in its place the lower device of the same card.
+    /// Dropped past the most cards the kernel registers.
+    fn keep(&mut self, found: Microphone) {
+        for slot in &mut self.0 {
+            match slot {
+                Some(kept) if kept.card == found.card => {
+                    kept.device = kept.device.min(found.device);
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    *slot = Some(found);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// In the order a recording tries them
+    /// (applications/audio.md#reaching-the-hardware, "Which microphone"): one
+    /// plugged into a codec's jack, a USB one, the internal ones, then a
+    /// codec with nothing in its jack. Within each, the card that plays comes
+    /// first, then the lowest card. `plugged` reads a codec card's jack.
+    pub fn preferred(&self, playing: Option<u32>, plugged: impl Fn(u32) -> bool) -> Self {
+        let mut ranked = self.0.map(|slot| {
+            slot.map_or((u8::MAX, true, u32::MAX, None), |microphone| {
+                let rank = match microphone.kind {
+                    Kind::Codec if plugged(microphone.card) => 0,
+                    Kind::Usb => 1,
+                    Kind::Internal => 2,
+                    Kind::Codec => 3,
+                };
+                let elsewhere = playing != Some(microphone.card);
+                (rank, elsewhere, microphone.card, slot)
+            })
+        });
+        ranked.sort_unstable_by_key(|(rank, elsewhere, card, _)| (*rank, *elsewhere, *card));
+        Self(ranked.map(|(_, _, _, slot)| slot))
+    }
+}
+
+/// Every microphone the table lists, by card. The test loopback and anything
+/// named HDMI, which records a display link's sound, are none.
+pub fn microphones(admission: &impl Reservations, pcm: &Path) -> io::Result<Microphones> {
+    let raw = read_table(admission, pcm)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| io::ErrorKind::InvalidData)?;
+    let root = pcm.parent().unwrap_or(Path::new("/"));
+    let mut found = Microphones::default();
+    let listed = || {
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                fields(line.trim_end())
+                    .map_err(|what| io::Error::new(io::ErrorKind::InvalidData, what))
+            })
+    };
+    for line in listed() {
+        let line = line?;
+        if line.capture == 0
+            || (line.id == TEST_LOOPBACK_PCM && line.name == TEST_LOOPBACK_PCM)
+            || names_hdmi(line.id)
+            || names_hdmi(line.name)
+        {
+            continue;
+        }
+        let mut path = String::new();
+        allocation::reserve_string_in(
+            admission,
+            &mut path,
+            root.as_os_str()
+                .len()
+                .saturating_add("/card4294967295/usbid".len()),
+        )
+        .map_err(refused)?;
+        allocation::write_fmt_in(
+            admission,
+            &mut path,
+            format_args!("{}/card{}/id", root.display(), line.card),
+        )
+        .map_err(refused)?;
+        let mut id = [0; CARD_ID_BYTES];
+        if names_hdmi(card_id(admission, &path, line.card, false, &mut id)?) {
+            continue;
+        }
+        path.clear();
+        allocation::write_fmt_in(
+            admission,
+            &mut path,
+            // Only snd-usb-audio's cards have one.
+            format_args!("{}/card{}/usbid", root.display(), line.card),
+        )
+        .map_err(refused)?;
+        let plays =
+            listed().any(|other| other.is_ok_and(|o| o.card == line.card && o.playback.is_some()));
+        found.keep(Microphone {
+            card: line.card,
+            device: line.device,
+            kind: if Path::new(&path).exists() {
+                Kind::Usb
+            } else if plays {
+                Kind::Codec
+            } else {
+                Kind::Internal
+            },
+        });
+    }
+    Ok(found)
+}
+
+fn names_hdmi(text: &str) -> bool {
+    text.as_bytes()
+        .windows(4)
+        .any(|word| word.eq_ignore_ascii_case(b"HDMI"))
+}
+
 /// Read and parse the kernel's table.
 pub fn read(admission: &impl Reservations, path: &Path) -> io::Result<Vec<Playback>> {
-    let describe = |e: io::Error| match allocation::format_in(
+    let raw = read_table(admission, path)?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| describe(admission, path, io::ErrorKind::InvalidData.into()))?;
+    parse(admission, text)
+}
+
+fn describe(admission: &impl Reservations, path: &Path, e: io::Error) -> io::Error {
+    match allocation::format_in(
         admission,
         format_args!(
             "{}: {e} — is CONFIG_SND enabled in the running kernel?",
@@ -420,13 +620,16 @@ pub fn read(admission: &impl Reservations, path: &Path) -> io::Result<Vec<Playba
     ) {
         Ok(message) => io::Error::new(e.kind(), message),
         Err(_) => e,
-    };
-    let mut file = fs::File::open(path).map_err(describe)?;
+    }
+}
+
+fn read_table(admission: &impl Reservations, path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path).map_err(|e| describe(admission, path, e))?;
     let mut raw = Vec::new();
     let mut chunk = [0; 4096];
     loop {
         match file.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return Ok(raw),
             Ok(n) => allocation::extend_from_slice_in(
                 admission,
                 &mut raw,
@@ -434,12 +637,9 @@ pub fn read(admission: &impl Reservations, path: &Path) -> io::Result<Vec<Playba
             )
             .map_err(refused)?,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(describe(e)),
+            Err(e) => return Err(describe(admission, path, e)),
         }
     }
-    let text =
-        std::str::from_utf8(&raw).map_err(|_| describe(io::ErrorKind::InvalidData.into()))?;
-    parse(admission, text)
 }
 
 /// The device this daemon will use when nobody named one.
@@ -746,7 +946,6 @@ mod tests {
             .unwrap();
         assert_eq!(analog.name, "ALC1220 Analog");
         assert_eq!(analog.subdevices, 1);
-        assert_eq!(analog.capture_subdevices, 1);
         assert_eq!(
             analog.node().to_string_lossy(),
             "/dev/snd/pcmC1D0p",
@@ -782,6 +981,86 @@ mod tests {
         let err = select(&UNLIMITED, &devices, Some((1, 2))).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("card 1 device 2"));
+    }
+
+    /// The T14s Gen 4 AMD's table with its digital microphones' card, which
+    /// only records and whose PCM has no name (`soc_create_pcm`).
+    const T14S: &str = "\
+00-00: Loopback PCM : Loopback PCM : playback 8 : capture 8
+00-01: Loopback PCM : Loopback PCM : playback 8 : capture 8
+01-03: HDMI 0 : HDMI 0 : playback 1
+01-07: HDMI 1 : HDMI 1 : playback 1
+02-00: ALC257 Analog : ALC257 Analog : playback 1 : capture 1
+03-00: DMIC capture dmic-hifi-0 :  : capture 1
+";
+
+    fn order(found: &Microphones, playing: Option<u32>, plugged: Option<u32>) -> Vec<(u32, u32)> {
+        found
+            .preferred(playing, |card| Some(card) == plugged)
+            .iter()
+            .map(|microphone| (microphone.card, microphone.device))
+            .collect()
+    }
+
+    /// The rule of applications/audio.md, "Which microphone": the internal
+    /// one with nothing plugged in, a headset in the jack before anything,
+    /// a USB one, playing or not, before the internal one.
+    #[test]
+    fn a_plugged_in_microphone_comes_before_the_internal_one() {
+        let ids = [(0, "Loopback"), (1, "Generic"), (2, "Generic_1")];
+        let dir = proc_tree("mics", T14S, &ids);
+        let pcm = dir.path().join("pcm");
+        let found = microphones(&UNLIMITED, &pcm).unwrap();
+        let kinds: Vec<_> = found.iter().map(|m| (m.card, m.kind)).collect();
+        assert_eq!(kinds, [(2, Kind::Codec), (3, Kind::Internal)]);
+        // The speakers play on card 2, and still its empty jack comes last.
+        assert_eq!(order(&found, Some(2), None), [(3, 0), (2, 0)]);
+        assert_eq!(order(&found, Some(1), Some(2)), [(2, 0), (3, 0)]);
+
+        // A USB microphone that cannot play, and a headset that can.
+        let table = format!(
+            "{T14S}04-00: USB Audio : USB Audio : capture 1\n\
+             05-00: USB Audio : USB Audio : playback 1 : capture 1\n\
+             05-01: USB Audio #1 : USB Audio #1 : capture 1\n"
+        );
+        fs::write(&pcm, table).unwrap();
+        for card in [4, 5] {
+            let card = dir.path().join(format!("card{card}"));
+            fs::create_dir(&card).unwrap();
+            fs::write(card.join("usbid"), "0d8c:0014\n").unwrap();
+        }
+        let found = microphones(&UNLIMITED, &pcm).unwrap();
+        assert_eq!(
+            order(&found, Some(2), None),
+            [(4, 0), (5, 0), (3, 0), (2, 0)]
+        );
+        assert_eq!(
+            order(&found, Some(5), None),
+            [(5, 0), (4, 0), (3, 0), (2, 0)]
+        );
+        assert_eq!(
+            order(&found, Some(5), Some(2)),
+            [(2, 0), (5, 0), (4, 0), (3, 0)]
+        );
+    }
+
+    /// The loopback and what records a display link are no microphone, by
+    /// PCM name or card id; a codec's capture-only second PCM is its card's,
+    /// not an internal microphone.
+    #[test]
+    fn what_records_no_microphone_is_not_one() {
+        let table = "00-00: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
+                     01-00: ALC1220 Analog : ALC1220 Analog : playback 1 : capture 1\n\
+                     01-02: ALC1220 Alt Analog : ALC1220 Alt Analog : capture 1\n\
+                     02-00: HDMI Capture : HDMI Capture : capture 1\n\
+                     03-00: USB Audio : USB Audio : capture 1\n";
+        let dir = proc_tree("no-mics", table, &[(1, "PCH"), (3, "Hdmi4K")]);
+        let found = microphones(&UNLIMITED, &dir.path().join("pcm")).unwrap();
+        let found: Vec<_> = found.iter().map(|m| (m.card, m.device, m.kind)).collect();
+        assert_eq!(found, [(1, 0, Kind::Codec)]);
+        fs::write(dir.path().join("pcm"), "nonsense\n").unwrap();
+        assert!(microphones(&UNLIMITED, &dir.path().join("pcm")).is_err());
+        assert!(microphones(&UNLIMITED, &dir.path().join("absent")).is_err());
     }
 
     /// The ThinkPad T14s Gen 4 AMD's table, captured: the loopback, then
@@ -945,7 +1224,6 @@ mod tests {
             .unwrap()
             .expect("a playback device");
         assert_eq!(found.subdevices, 2, "the real field wins");
-        assert_eq!(found.capture_subdevices, 1);
         assert!(
             found.name.contains("monitor"),
             "the name was cut at the first marker: {:?}",
@@ -966,7 +1244,6 @@ mod tests {
         let devices = parse(&UNLIMITED, "00-00: A : B : C : playback 2 : capture 1\n").unwrap();
         let only = devices.first().unwrap();
         assert_eq!(only.subdevices, 2);
-        assert_eq!(only.capture_subdevices, 1);
         assert_eq!(only.card, 0);
         assert_eq!(only.device, 0);
     }

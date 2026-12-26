@@ -89,12 +89,51 @@ pub enum Interval {
 /// `SNDRV_PCM_ACCESS_RW_INTERLEAVED`. The whole of applications/audio.md#reaching-the-hardware's
 /// "no mmap" decision is this one value.
 pub const ACCESS_RW_INTERLEAVED: u32 = 3;
-/// `SNDRV_PCM_FORMAT_S16_LE`.
-pub const FORMAT_S16_LE: u32 = 2;
+/// A little-endian sample format this daemon transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// `S16_LE`, the only one playback uses.
+    S16,
+    /// `S32_LE`: AMD's digital microphones offer nothing else.
+    S32,
+    /// `S24_3LE`, three bytes a sample, as some USB microphones offer alone.
+    S24Packed,
+}
+
+impl Format {
+    /// Its `SNDRV_PCM_FORMAT_*` number.
+    pub const fn code(self) -> u32 {
+        match self {
+            Format::S16 => 2,
+            Format::S32 => 10,
+            Format::S24Packed => 32,
+        }
+    }
+
+    /// Bytes per sample.
+    pub const fn bytes(self) -> usize {
+        match self {
+            Format::S16 => 2,
+            Format::S32 => 4,
+            Format::S24Packed => 3,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Format::S16 => "S16_LE",
+            Format::S32 => "S32_LE",
+            Format::S24Packed => "S24_3LE",
+        }
+    }
+}
+
 /// `SNDRV_PCM_SUBFORMAT_STD`.
 pub const SUBFORMAT_STD: u32 = 0;
 /// `SNDRV_PCM_STREAM_PLAYBACK`, as `snd_pcm_info.stream` reports it.
 pub const STREAM_PLAYBACK: i32 = 0;
+/// `SNDRV_PCM_STREAM_CAPTURE`.
+pub const STREAM_CAPTURE: i32 = 1;
 
 impl Mask {
     /// `SNDRV_PCM_HW_PARAM_ACCESS` is 0 and `FIRST_MASK` is `ACCESS`, so the
@@ -608,7 +647,7 @@ mod tests {
         params
             .set_mask(Mask::Access, ACCESS_RW_INTERLEAVED)
             .unwrap();
-        params.set_mask(Mask::Format, FORMAT_S16_LE).unwrap();
+        params.set_mask(Mask::Format, Format::S16.code()).unwrap();
         assert_eq!(params.mask_exact(Mask::Access).unwrap(), Some(3));
         assert_eq!(params.mask_exact(Mask::Format).unwrap(), Some(2));
         // Subformat was left open, and reads back as such.

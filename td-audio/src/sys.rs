@@ -32,8 +32,8 @@
 //! own output amplifiers muted and its master gain at the bottom, and the
 //! kernel leaves turning them on to userspace (applications/audio.md#reaching-the-hardware, "The
 //! card's mixer"). So the active output's card control node, `controlC<card>`, and for the
-//! microphone mute each offered card's with a capture device, is opened for exactly five requests:
-//! `ELEM_LIST`, `ELEM_INFO`, `ELEM_READ` (the headphone jack), `ELEM_WRITE` and `TLV_READ`. Adding,
+//! microphone mute and a recording each card's with a microphone, is opened for exactly five requests:
+//! `ELEM_LIST`, `ELEM_INFO`, `ELEM_READ` (the jacks), `ELEM_WRITE` and `TLV_READ`. Adding,
 //! replacing, removing or locking an element, writing a TLV, its event stream and the power
 //! requests stay outside: the confinement tests refuse them by name, and the call-site pins keep
 //! any other request from being composed.
