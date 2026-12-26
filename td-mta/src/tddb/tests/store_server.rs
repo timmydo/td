@@ -10,6 +10,8 @@ use td_fs::TempDir;
 use td_mta_schema::write::Role;
 
 const PATIENCE: Duration = Duration::from_secs(300);
+/// Creating a store writes all of it, and it grows if a test needs more.
+const SIZE: &str = "32M";
 
 pub struct Store {
     /// In memory where it can be: TESTING.md, "Synced fixture state on a
@@ -26,17 +28,22 @@ fn program() -> Command {
 
 impl Store {
     pub fn create(schema: &str) -> Self {
+        Self::sized(schema, SIZE, "")
+    }
+
+    /// A store of `size` with these lines in its server's settings.
+    pub fn sized(schema: &str, size: &str, settings: &str) -> Self {
         let memory = TempDir::new_in(Path::new("/dev/shm"), "mail-store");
-        Self::within(memory.unwrap(), schema)
+        Self::within(memory.unwrap(), schema, size, settings)
     }
 
     /// A store that can be restored, on the disk: a restore runs its server
     /// beside the store, which needs a directory nobody else may write above.
     pub fn on_disk(schema: &str) -> Self {
-        Self::within(TempDir::new("mail-store").unwrap(), schema)
+        Self::within(TempDir::new("mail-store").unwrap(), schema, SIZE, "")
     }
 
-    fn within(dir: TempDir, schema: &str) -> Self {
+    fn within(dir: TempDir, schema: &str, size: &str, settings: &str) -> Self {
         let store = Self {
             dir,
             run: TempDir::new("mail-store-run").unwrap(),
@@ -51,7 +58,7 @@ impl Store {
             Role::Acme,
             Role::Owner,
         ];
-        let config: String = roles
+        let roles: String = roles
             .iter()
             .map(|role| {
                 format!(
@@ -60,9 +67,9 @@ impl Store {
                 )
             })
             .collect();
-        fs::write(store.file("mail.conf"), config).unwrap();
+        fs::write(store.file("mail.conf"), settings.to_owned() + &roles).unwrap();
         let mut create = program();
-        create.args(["create", "--size", "32M", "--store"]);
+        create.args(["create", "--size", size, "--store"]);
         create.arg(store.file("mail.store"));
         create.arg("--schema").arg(store.file("mail.tdb"));
         assert!(create.status().unwrap().success());
@@ -96,6 +103,13 @@ impl Store {
         assert!(self.ask("stop"));
         let mut server = self.server.take().unwrap();
         assert!(server.wait().unwrap().success());
+    }
+
+    /// An end without warning.
+    pub fn kill(&mut self) {
+        let mut server = self.server.take().unwrap();
+        server.kill().unwrap();
+        server.wait().unwrap();
     }
 
     /// Wait for the end that somebody else asked for.

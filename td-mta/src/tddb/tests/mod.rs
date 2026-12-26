@@ -175,6 +175,7 @@ struct Site {
     /// The number of the selected configuration.
     selected: AtomicU64,
     epoch: [u8; 16],
+    quotas: Quotas,
 }
 
 impl Site {
@@ -183,10 +184,13 @@ impl Site {
     }
 
     fn with(schema: &'static str) -> Self {
+        Self::on(schema, Server::create(schema))
+    }
+
+    fn on(schema: &'static str, mut store: Server) -> Self {
         use Value::{Blob, Bool, Bytes, Null, Text, Time, Uint};
         let budget = budget();
         let mail = MailSchema::parse(schema, &budget).unwrap();
-        let mut store = Server::create(schema);
         store.start();
         let mut entropy = SystemEntropy::try_new().unwrap();
         let (device, password) = device_credentials::generate(ALICE, &mut entropy).unwrap();
@@ -255,6 +259,13 @@ impl Site {
             bobs,
             selected: AtomicU64::new(1),
             epoch: EPOCH,
+            quotas: Quotas {
+                body_bytes: 1 << 30,
+                blob_count: 100_000,
+                upload_bytes: 1 << 20,
+                queue_bytes: 1 << 28,
+                queue_submissions: 1000,
+            },
         }
     }
 
@@ -274,13 +285,7 @@ impl Site {
                 generation: self.selected.load(Ordering::SeqCst),
                 version: VERSION,
             },
-            quotas: Quotas {
-                body_bytes: 1 << 30,
-                blob_count: 100_000,
-                upload_bytes: 1 << 20,
-                queue_bytes: 1 << 28,
-                queue_submissions: 1000,
-            },
+            quotas: self.quotas,
         }
     }
 }
@@ -901,6 +906,78 @@ fn wire_answer(answer: Answer<'_>) -> Vec<u8> {
     frame.truncate(length);
     frame
 }
+
+#[test]
+fn a_message_that_comes_while_the_store_restarts_is_stored_once() {
+    const MAIL: usize = 60;
+    let mut site = Site::new();
+    let mut store = std::mem::replace(&mut site.store, Server::create(td_mta_schema::SCHEMA));
+    let sent = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            for _ in 0..MAIL {
+                // The sender comes again with what was refused for now.
+                loop {
+                    let to = ["alice@example.test"];
+                    let reply = send(site.service(), &to, MESSAGE, None, 30_000);
+                    if reply.starts_with("250 ") {
+                        break;
+                    }
+                    assert!(reply.starts_with("451 "), "{reply}");
+                }
+                sent.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        // Once told to end, and then without having been told, as in a power
+        // cut, each time with a message on its way.
+        for (after, told) in [(5, true), (20, false), (35, true), (50, false)] {
+            while sent.load(Ordering::SeqCst) < after && !sender.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if told {
+                store.stop();
+            } else {
+                store.kill();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            store.start();
+        }
+        sender.join().unwrap();
+        assert_eq!(total(&site, ALICE), MAIL as u64);
+    });
+}
+
+#[test]
+fn a_full_store_takes_no_mail_until_there_is_room_again() {
+    let to = ["alice@example.test"];
+    let store = Server::sized(td_mta_schema::SCHEMA, "32M", "max-size 32M\n");
+    let site = Site::on(td_mta_schema::SCHEMA, store);
+    let line = format!("{}\r\n", "x".repeat(76));
+    let mail = format!("{MESSAGE}{}", line.repeat((1 << 20) / line.len()));
+    let mut taken = 0;
+    let refused = loop {
+        let reply = send(site.service(), &to, &mail, None, 30_000);
+        if !reply.starts_with("250 ") {
+            break reply;
+        }
+        taken += 1;
+        assert!(taken < 32);
+    };
+    assert!(refused.starts_with("451 "), "{refused}");
+    assert!(taken > 8, "{taken}");
+    // It is still read, and what is deleted makes room.
+    let mail_now = changes::emails(&site);
+    assert_eq!(mail_now.len(), taken);
+    let gone = json!({"destroy": mail_now});
+    let gone = changes::set(&site, &site.password, gone);
+    assert_eq!(gone["destroyed"].as_array().unwrap().len(), taken, "{gone}");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !send(site.service(), &to, &mail, None, 30_000).starts_with("250 ") {
+        assert!(Instant::now() < until, "no room came back");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn one_request_asks_for_as_many_emails_as_two_methods_may() {
     let site = Site::new();
