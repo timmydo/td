@@ -5123,7 +5123,11 @@ A mask change affects every cell using that slot even when the index
 is unchanged.
 The CPU raster is the pixel oracle. A widget window can opt in with
 `window::TextRenderer`. Its application supplies the driver and a stable
-private image per import slot. The toolkit probes once after binding
+private image per import slot. The `window::image_renderer` adapter
+takes an application probe, size predicate and image drawing function.
+It holds one default-empty image per slot, requires successful discovery
+for size checks and drawing, and resets the image on discard.
+The toolkit probes once after binding
 on a connection offering DMA-BUF v4. It owns import, release and
 fallback. A callback does not release an image. Keep pending and busy
 slots through resize and feedback changes. Discard stale slots on

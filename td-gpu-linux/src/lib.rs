@@ -2,9 +2,11 @@
 #![deny(unsafe_code)]
 
 mod desktop;
+mod mixed;
 mod render;
 mod sys;
 
+pub use mixed::MixedImage;
 pub use sys::{LinearPlane, RenderNode, SnapshotError, Snapshotter, Surface, SNAPSHOT_IOCTLS};
 pub use td_gpu::client::Layout;
 

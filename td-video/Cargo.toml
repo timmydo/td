@@ -23,6 +23,7 @@ indexing_slicing = "deny"
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-jpeg = { path = "../td-jpeg" }
+td-gpu-linux = { path = "../td-gpu-linux" }
 td-ui = { path = "../td-ui" }
 
 [dev-dependencies]

@@ -242,6 +242,71 @@ pub trait TextRenderer {
     fn discard(&mut self, slot: usize);
 }
 
+type DrawImage<I> = for<'a> fn(
+    &'a mut I,
+    u64,
+    (usize, usize),
+    &[u8],
+    Option<&[u8]>,
+) -> Option<(&'a std::fs::File, usize)>;
+
+/// Adapt an application device probe and an image per import slot.
+/// The default image must be empty. Discard drops all its resources.
+pub fn image_renderer<I: Default>(
+    discover: fn() -> Option<u64>,
+    supports: fn((usize, usize)) -> bool,
+    draw: DrawImage<I>,
+) -> impl TextRenderer {
+    ImageRenderer {
+        device: None,
+        images: std::array::from_fn(|_| I::default()),
+        discover,
+        supports,
+        draw,
+    }
+}
+
+struct ImageRenderer<I> {
+    device: Option<u64>,
+    images: [I; crate::client::BUFFERS],
+    discover: fn() -> Option<u64>,
+    supports: fn((usize, usize)) -> bool,
+    draw: DrawImage<I>,
+}
+
+impl<I: Default> TextRenderer for ImageRenderer<I> {
+    fn discover(&mut self) -> Option<u64> {
+        self.device = (self.discover)();
+        self.device
+    }
+
+    fn supports(&self, size: (usize, usize)) -> bool {
+        self.device.is_some() && (self.supports)(size)
+    }
+
+    fn render(
+        &mut self,
+        slot: usize,
+        size: (usize, usize),
+        data: &[u8],
+        previous: Option<&[u8]>,
+    ) -> Option<(&std::fs::File, usize)> {
+        (self.draw)(
+            self.images.get_mut(slot)?,
+            self.device?,
+            size,
+            data,
+            previous,
+        )
+    }
+
+    fn discard(&mut self, slot: usize) {
+        if let Some(image) = self.images.get_mut(slot) {
+            *image = I::default();
+        }
+    }
+}
+
 struct Rendering<'a> {
     driver: &'a mut dyn TextRenderer,
     scratch: Vec<u8>,

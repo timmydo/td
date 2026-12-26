@@ -274,7 +274,19 @@ fn run() -> Result<(), Error> {
         let handle = std::thread::Builder::new()
             .spawn_scoped(scope, || worker.run(file, movie, &budget))
             .map_err(|_| "Cannot start video decoder")?;
-        let result = td_ui::window::run(&mut window, stream, std::env::temp_dir(), face);
+        let mut renderer = td_ui::window::image_renderer(
+            || Some(td_gpu_linux::RenderNode::discover()?.device()),
+            td_gpu_linux::MixedImage::supports,
+            td_gpu_linux::MixedImage::draw,
+        );
+        let result = td_ui::window::run_with_renderer(
+            &mut window,
+            stream,
+            std::env::temp_dir(),
+            face,
+            None,
+            Some(&mut renderer),
+        );
         let error = window.player.error;
         drop(window);
         std::thread::ScopedJoinHandle::join(handle).map_err(|_| "Video decoder stopped")?;

@@ -46,7 +46,9 @@ its profile, one bounded store in its own account's data directory
 (§6, "The profile"); it
 writes no other file but one the person saves, or bookmarks exported, into
 a Downloads the human granted it (§5, "Saving"). Its window can use
-client-side GPU text rendering (td-ui/DESIGN.md "The GPU path"). It is
+client-side GPU text rendering (td-ui/DESIGN.md "The GPU path").
+The window uses one [mixed image](../td-gpu-linux/DESIGN.md#application-contract)
+per import slot through `td_ui::window::image_renderer`. It is
 not registered as `BROWSER`, nor the OpenURI target unless a caller asks
 for it (§7).
 

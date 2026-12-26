@@ -50,6 +50,17 @@ name = "td-fs"
 version = "0.1.0"
 
 [[package]]
+name = "td-gpu"
+version = "0.1.0"
+
+[[package]]
+name = "td-gpu-linux"
+version = "0.1.0"
+dependencies = [
+ "td-gpu",
+]
+
+[[package]]
 name = "td-jpeg"
 version = "0.1.0"
 dependencies = [
@@ -106,6 +117,7 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-fs",
+ "td-gpu-linux",
  "td-jpeg",
  "td-test-compositor",
  "td-ui",

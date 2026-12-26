@@ -8667,7 +8667,7 @@ fn run_window(
     let kept = td_ui::theme_file::Kept::host(app.app_id());
     app.dark = kept.0.theme().prefers_dark();
     app.launch(start.as_deref());
-    let mut renderer = BrowserRenderer::default();
+    let mut renderer = browser_renderer(|| Some(td_gpu_linux::RenderNode::discover()?.device()));
     let ran = td_ui::window::run_with_kept_theme(
         &mut app,
         stream,
@@ -8685,53 +8685,12 @@ fn run_window(
     ran
 }
 
-#[derive(Default)]
-struct BrowserRenderer {
-    device: Option<u64>,
-    images: [Option<td_gpu_linux::Surface>; td_ui::client::BUFFERS],
-}
-
-impl BrowserRenderer {
-    fn layout((width, height): (usize, usize)) -> Option<td_gpu_linux::Layout> {
-        td_gpu_linux::Layout::text(width.try_into().ok()?, height.try_into().ok()?).ok()
-    }
-}
-
-impl td_ui::window::TextRenderer for BrowserRenderer {
-    fn discover(&mut self) -> Option<u64> {
-        self.device = Some(td_gpu_linux::RenderNode::discover()?.device());
-        self.device
-    }
-
-    fn supports(&self, size: (usize, usize)) -> bool {
-        Self::layout(size).is_some()
-    }
-
-    fn render(
-        &mut self,
-        slot: usize,
-        size: (usize, usize),
-        data: &[u8],
-        prior: Option<&[u8]>,
-    ) -> Option<(&std::fs::File, usize)> {
-        let image = self.images.get_mut(slot)?;
-        let next = match image.take() {
-            Some(previous) => previous.redraw(data, None, prior)?,
-            None => {
-                let layout = Self::layout(size)?;
-                td_gpu_linux::RenderNode::reopen(self.device?)?.render(layout, data)?
-            }
-        };
-        *image = Some(next);
-        let current = image.as_ref()?;
-        Some((current.image(), current.layout().output().pitch as usize))
-    }
-
-    fn discard(&mut self, slot: usize) {
-        if let Some(image) = self.images.get_mut(slot) {
-            *image = None;
-        }
-    }
+fn browser_renderer(discover: fn() -> Option<u64>) -> impl td_ui::window::TextRenderer {
+    td_ui::window::image_renderer(
+        discover,
+        td_gpu_linux::MixedImage::supports,
+        td_gpu_linux::MixedImage::draw,
+    )
 }
 
 #[cfg(test)]
@@ -8740,9 +8699,19 @@ mod tests {
     #[test]
     fn text_eligibility_checks_padded_output_per_frame() {
         use td_ui::window::TextRenderer;
-        let renderer = super::BrowserRenderer::default();
+        let mut renderer = super::browser_renderer(|| Some(0));
+        let size = (3840, 2160);
+        assert!(!renderer.supports(size));
+        assert!(renderer.render(0, size, &[], None).is_none());
+        assert_eq!(renderer.discover(), Some(0));
+        assert!(renderer.render(0, size, &[], None).is_none());
+        renderer.discard(0);
+        assert!(renderer.supports(size));
         assert!(!renderer.supports((3841, 2160)));
-        assert!(renderer.supports((3840, 2160)));
+        assert!(!renderer.supports((8192, 1024)));
+        let invalid = td_ui::client::BUFFERS;
+        assert!(renderer.render(invalid, size, &[], None).is_none());
+        renderer.discard(invalid);
     }
 
     mod address;

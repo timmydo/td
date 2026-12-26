@@ -51,6 +51,13 @@ Wayland slot and fall back to shared memory. Use a fresh image after a
 resize or cell-size change. Dropping a surface closes its files. Other
 holders of the exported image can retain its contents.
 
+A caller can keep one `MixedImage` per import slot for mixed frames.
+The caller supplies the discovered device, checks compositor feedback
+and decides when the slot is released. A fresh slot opens a private
+file on that device. An existing slot requires the same device and
+extent and uses the same export for every successful redraw. A mismatch
+or a failed redraw empties the slot. Retire its import on failure.
+
 ## Diagnostics
 
 The standalone `td-gpu-selftest` wrapper calls `diagnostic()`. Only

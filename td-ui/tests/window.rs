@@ -623,6 +623,50 @@ fn the_window_names_the_toplevel_and_lays_the_surface_out_on_configure() {
 }
 
 #[test]
+fn image_renderer_keeps_each_slots_history_until_discard() {
+    use td_ui::window::{image_renderer, TextRenderer};
+    #[derive(Default)]
+    struct Image {
+        file: Option<File>,
+        last: Option<u8>,
+    }
+    let mut driver = image_renderer(
+        || Some(41),
+        |size| size == (1, 1),
+        |image: &mut Image, device, size, data, previous| {
+            assert_eq!(device, 41);
+            assert_eq!(size, (1, 1));
+            assert_eq!(image.last, previous.map(|bytes| bytes[0]));
+            image.last = Some(data[0]);
+            let file = image
+                .file
+                .get_or_insert_with(|| File::open("/dev/null").unwrap());
+            Some((file, 4))
+        },
+    );
+    assert!(!driver.supports((1, 1)));
+    assert!(driver.render(0, (1, 1), &[8], None).is_none());
+    assert_eq!(driver.discover(), Some(41));
+    assert!(driver.supports((1, 1)));
+    assert!(!driver.supports((2, 1)));
+    for (slot, value, previous) in [(0, 3, None), (1, 4, None), (0, 5, Some(3))] {
+        let previous = previous.map(|v| [v]);
+        let (_, pitch) = driver
+            .render(
+                slot,
+                (1, 1),
+                &[value],
+                previous.as_ref().map(|v| v.as_slice()),
+            )
+            .unwrap();
+        assert_eq!(pitch, 4);
+    }
+    driver.discard(0);
+    assert!(driver.render(0, (1, 1), &[6], None).is_some());
+    assert!(driver.render(1, (1, 1), &[7], Some(&[4])).is_some());
+}
+
+#[test]
 fn renderer_import_release_and_failure_paint_each_frame_once() {
     struct Driver {
         files: [File; 2],

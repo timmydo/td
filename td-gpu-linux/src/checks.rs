@@ -549,6 +549,7 @@ mod confinement {
             "sys.rs",
             "render.rs",
             "desktop.rs",
+            "mixed.rs",
             "checks.rs",
             "model.rs",
         ];
@@ -571,6 +572,7 @@ mod confinement {
             (include_str!("lib.rs"), "#![deny(unsafe_code)]"),
             (include_str!("render.rs"), ""),
             (include_str!("desktop.rs"), ""),
+            (include_str!("mixed.rs"), ""),
             (include_str!("sys.rs"), ""),
         ] {
             let code = compact(file);

@@ -70,6 +70,19 @@ display buffer. A seek or resize supersedes an outstanding result for a
 different target. A failed decode stops playback and shows the reason.
 Closing joins the worker after any outstanding read.
 
+The live window offers the [td-ui GPU path](../td-ui/DESIGN.md#the-gpu-path)
+when the compositor advertises Linux DMA-BUF v4. It requires a
+[qualified gfx1103 render node](../td-gpu-linux/DESIGN.md), matching
+device feedback and linear XRGB8888. The player passes the toolkit's
+mixed frame directly to a reusable GPU image for each import slot
+through `td_ui::window::image_renderer`.
+The GPU draws literal picture colors and resolves text coverage.
+The toolkit waits for release before reusing an image and uses
+shared memory while importing, for unsupported sizes or devices, and
+after a failed render or import. The toolkit bounds mixed scratch at
+32 MiB. Each of up to three slots holds a code page and input and
+output objects of at most 32 MiB each. Preview remains CPU-only.
+
 The worker converts to opaque BGRA at the fitted display size with
 nearest-neighbour sampling. Two display buffers are each bounded by the
 toolkit's 32 MiB surface limit. The AVI index budget excludes these,
