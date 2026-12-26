@@ -91,12 +91,18 @@ impl AsRef<std::ffi::OsStr> for TempDir {
     }
 }
 
+/// How long a directory's path grows before `remove` moves it up. A name of
+/// 255 bytes below it stays far from the 4,096 the kernel takes.
+const LONG_PATH: usize = 2048;
+
 /// Reclaim an abandoned, exclusively owned tree, restoring access on
 /// directories as needed. The caller must verify ownership and fence
 /// writers and mount changes throughout removal.
-pub fn remove(path: &Path) -> io::Result<()> {
-    let mut pending = vec![(path.to_path_buf(), false)];
-    while let Some((path, visited)) = pending.pop() {
+/// Any depth is removed: git allows a path that is too long to name once it
+/// is checked out, and a directory near that is moved up below `path`.
+pub fn remove(root: &Path) -> io::Result<()> {
+    let mut pending = vec![(root.to_path_buf(), false)];
+    while let Some((mut path, visited)) = pending.pop() {
         if visited {
             fs::remove_dir(path)?;
             continue;
@@ -115,6 +121,19 @@ pub fn remove(path: &Path) -> io::Result<()> {
             &path,
             fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
         )?;
+        if path.as_os_str().len() > LONG_PATH && path != root && path.parent() != Some(root) {
+            let short = loop {
+                let name = format!("moved-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+                let short = root.join(name);
+                match fs::symlink_metadata(&short) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break short,
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+            };
+            fs::rename(&path, &short)?;
+            path = short;
+        }
         pending.push((path.clone(), true));
         // Close each directory before descending; depth consumes no handles
         // or call stack, including fixtures testing overdeep trees.
@@ -175,6 +194,36 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "kept");
     }
+
+    /// Two chains, one moved to the end of the other, are deeper than any
+    /// path the kernel takes, and only the rename could make them so.
+    #[test]
+    fn a_tree_deeper_than_the_longest_path_is_removed() {
+        let dir = TempDir::new("td-temp-deep").unwrap();
+        let owned = dir.join("..");
+        let chain = |name: &str| {
+            let mut path = dir.join(name);
+            for _ in 0..10 {
+                path.push("n".repeat(250));
+            }
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("file"), "x").unwrap();
+            path
+        };
+        let (upper, lower) = (chain("upper"), chain("lower"));
+        // The tree may hold the names the move would take first.
+        let next = NEXT.load(Ordering::Relaxed);
+        for id in next..next + 64 {
+            fs::create_dir(owned.join(format!("moved-{id}"))).unwrap();
+        }
+        for path in [lower.as_path(), lower.parent().unwrap()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        fs::rename(dir.join("lower"), upper.join("lower")).unwrap();
+        dir.cleanup().unwrap();
+        assert!(!owned.exists());
+    }
+
     #[test]
     fn hard_links_keep_their_modes_and_names_are_unique() {
         let outside = TempDir::new("td-temp-hardlink").unwrap();
