@@ -32,84 +32,9 @@ one below.
 
 ## Stacks
 
-### What a PR sits on
-
-The forge decides this when it prepares a PR. It walks back from the tip,
-as "Commit series" does, until it meets main. The first commit below the
-tip that was ever pushed as the tip of another PR is the boundary:
-
-| That other PR | Then |
-| --- | --- |
-| is open | this one sits on it, at its current version |
-| has landed, in this or a later version, and main still has it | this one goes on main |
-| was closed without landing | no boundary; the walk goes on |
-
-The PR's own commits are those after the boundary, or after main where
-there is none. A draft is never a PR below. A branch name used again after
-a landing or deletion is another PR.
-
-Earlier tips count because an agent often amends the lower PR while the
-upper one still holds its old commits. If each of two PRs contains a tip
-of the other, a current tip beats an earlier one, and otherwise the older
-push is below, so a stack never forms a circle. Of two branches with the
-same tip neither is below; once one lands, the other is `empty`.
-
-A push can also open a PR at a commit that another PR already holds. So
-each new tip is looked up once in every other open PR, and one that holds
-it is prepared again.
-
-### The candidate
-
-A candidate goes on a commit, its `against`, which today is always main's
-tip. For a PR on another it becomes the result of the lower one's current
-candidate. The row also names that candidate and main's tip under the
-stack. Then:
-
-- the PR page shows the PR's own changes as it is, since it compares
-  `against` with the result;
-- nothing lands early: approval and landing require main's tip to be
-  `against` ("Approval", "Local landing"). Reading, reviewing and the
-  standing approval require the same today; they accept a candidate whose
-  main and lower candidate are current;
-- a PR is displaced when main or the candidate below is. A pass prepares
-  the bottom first and then what sits on it.
-
-The replay takes only the commits after the boundary, starting from the
-boundary's tree, as it does after a landed prefix ("Local landing
-preview"). That one rule covers a PR below that was amended, that landed
-under new commit IDs, or that landed as it was. A replay changes no
-branch: the upper branch holds the old lower commits until its author
-rebases.
-
-A replay needs its target as a verified snapshot, and an unlanded result
-is in none. The forge builds that pack as a rebuilding landing does and
-keeps it as a cache beside the branch indexes.
-
-| Event below | The upper PR |
-| --- | --- |
-| pushed, amended or rebased | is replayed onto the new version |
-| landed, by any way | is prepared on main, with its own commits only |
-| sent back, deferred, in conflict | waits; its last page stays readable |
-| branch deleted, not landed | takes over the commits it still holds |
-
-In the last case the reviews did not cover those commits, so another is
-asked for. The page says "BRANCH was closed; its 3 commits are now part of
-this PR". To drop them, the author rebases.
-
-### Approval of an upper PR
-
-A standing approval of an upper PR covers its own commits, never those
-below, which wait for an approval of their own. It survives every clean
-replay and every later push, as any standing approval does, and lands them
-on the same terms: a pass of the full check and an agent's review of the
-newest push. `auto-land.policy` is read from main, never from an unlanded
-PR below.
-
-The page of what changed since the approval compares with the approved
-base, which is an unlanded result that main never gets once anything below
-is replayed. For such a PR it compares with main's tip under the stack.
-What changed below since is told file by file, since the approval's record
-names the old side of every file the approved change touches.
+What a PR sits on, its candidate and its page are in
+[DESIGN.md](DESIGN.md#stacks). A PR on another is reviewed and checked
+once it is on main; what follows is about doing so before.
 
 ### Agents' reviews of an upper PR
 
@@ -184,21 +109,9 @@ for, is not part of this design.
 - The **PR page** links the PRs below and above and says "Lands after
   BRANCH" where that holds, and "Failed with BRANCH and 2 others; checking
   fewer" or "Failed on its own" after a failure.
-- **`checks`** appends BELOW, the branch it sits on or `-`.
-
-## Store
-
-The tables and columns only add. If a forge was updated since the last
-increment, the next one takes the next version.
-
-- `pushed_tips` (tip, branch, revision): every tip pushed to a branch.
-- `candidates`: `below`, the candidate it goes on, null for main; `main`,
-  main's tip under the stack.
 
 ## Bounds
 
-- At most eight unlanded PRs of a stack are prepared; one above them
-  waits.
 - A new branch must meet a tip of main within 64 commits, those of the PRs
   below included ("Where a branch meets main").
 
@@ -211,15 +124,9 @@ Each lands with its tests and amends the sections named.
   main's file has them only once the forge that reads them is deployed.
   Tests: the table, for each position of the bad PR; a failure that does
   not repeat. Amends "A group", "Landing policy" and "The check tool".
-- **Stacks.** The boundary, the candidate on the one below and its page.
-  Until the next two increments a stacked PR is reviewed and approved once
-  it is on main. Tests: each row of both tables; reused names, circles and
-  drafts; nothing lands before the PR below. Amends "Durable
-  preparations", "Queue preparation" and `DEVELOPMENT.md` ("Push").
 - **Reviews of an upper PR.** Tests: only its own commits are the change;
   a review survives a clean replay and not a changed source base. Amends
   "Agents' reviews".
-- **Approvals of an upper PR**, and stacks in groups. Tests: an approval
-  survives an amended PR below and a push; an unlanded policy is never read;
-  the commits a closed PR below leaves are reviewed. Amends "Standing
-  approval".
+- **Stacks in the line and in groups.** Tests: a stack's order; a member
+  left out takes those on top of it along; nothing lands before the PR
+  below. Amends "The line" and "A group".

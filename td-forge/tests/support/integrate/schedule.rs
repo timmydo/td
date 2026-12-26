@@ -85,7 +85,14 @@ fn preserve_selection_and_continue_after_prefix() {
 }
 
 pub(super) const LATER: &str = "refs/heads/work/z";
+/// Push a commit of its own to `LATER`. On the topic's, the topic's next
+/// push would sit on that PR.
 pub(super) fn also_submit(f: &Fixture, base: &str) {
+    let commit = ["commit-tree", "HEAD^{tree}", "-p", base, "-m", "later"];
+    also_push(f, base, &f.git(&commit));
+}
+
+fn also_push(f: &Fixture, base: &str, tip: &str) {
     f.run(&["fork-ref", "repo", MAIN, base, LATER]);
     let root = f.scratch.path();
     let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {LATER}"#);
@@ -95,7 +102,7 @@ pub(super) fn also_submit(f: &Fixture, base: &str) {
             "push",
             &receive,
             &format!("file://{}/repo", root.display()),
-            &format!("HEAD:{LATER}"),
+            &format!("{tip}:{LATER}"),
         ],
         f.db.run(),
     );
@@ -179,7 +186,7 @@ fn extra_headers_block_rewritten_history() {
 fn already_landed_and_unsupported_submissions() {
     let (f, base) = start("sha1", "branch");
     let tip = f.submit("shared");
-    also_submit(&f, &base);
+    also_push(&f, &base, "HEAD");
     let both = f.run(PREPARE);
     assert_eq!(
         both,
@@ -213,7 +220,7 @@ fn conflict_does_not_displace_a_ticket() {
     f.git(&["checkout", "-b", "later", &onto]);
     f.git(&["commit", "--allow-empty", "-m", "another"]);
     let later = f.git(&["rev-parse", "HEAD"]);
-    also_submit(&f, &onto);
+    also_push(&f, &onto, "HEAD");
     assert_eq!(
         f.run(PREPARE),
         format!("conflict {TOPIC} {pin}\nprepared {LATER} 8:{later}\n")

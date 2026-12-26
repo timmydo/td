@@ -372,7 +372,10 @@ fn invalidate(f: &Fixture) {
     for e in fs::read_dir(f.scratch.join("repo")).unwrap() {
         let path = e.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap();
-        if name.starts_with("verified-ref-") || name.starts_with("verified-root-") {
+        if ["verified-ref-", "verified-on-", "verified-root-"]
+            .iter()
+            .any(|kind| name.starts_with(kind))
+        {
             let mut bytes = fs::read(&path).unwrap();
             assert_eq!(bytes.get(..8), Some(&b"tdgit\0\0\x04"[..]));
             *bytes.get_mut(7).unwrap() = 3;
@@ -743,10 +746,10 @@ fn warm_clone_and_review_pages_are_bounded() {
     // fixture (in parentheses: queries, rows), below what one more query
     // per PR in the queue (six) or per check would add. The queue also reads
     // main's landing policy once, for the buttons that approve. It already
-    // queries each PR's state.
+    // queries each PR's state, and reads what each sits on.
     for (name, query, status, queries, rows) in [
-        ("queue", String::new(), 200, 51, 34),   // (50, 32)
-        ("PR", format!("pr={pr}"), 200, 31, 19), // (31, 16)
+        ("queue", String::new(), 200, 52, 40),   // (51, 38)
+        ("PR", format!("pr={pr}"), 200, 33, 19), // (33, 17)
         ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
         ("history", format!("history={pr}"), 200, 27, 14), // (25, 11)
         ("builders", "builders".to_owned(), 200, 6, 4), // (4, 2)
@@ -773,7 +776,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     let (html, w) = page(&f, "", 200);
     let off = "Automatic landing is off: main has no <code>auto-land.policy</code> file";
     assert_eq!(html.matches(off).count(), 6);
-    limits.at_most("queue of approved PRs", "queries", w.queries, 53); // 51
+    limits.at_most("queue of approved PRs", "queries", w.queries, 54); // 52
 
     // Every one reviewed and passing, but prepared again on a moved main,
     // whose own check failed for one: four queries more for each PR.
@@ -816,10 +819,83 @@ fn warm_clone_and_review_pages_are_bounded() {
         5
     );
     assert_eq!(html.matches("Check failed on the current main").count(), 1);
-    limits.at_most("queue on a moved main", "queries", w.queries, 77); // 75
+    limits.at_most("queue on a moved main", "queries", w.queries, 78); // 76
     let (html, w) = page(&f, &format!("pr={failed}"), 200);
     assert!(html.contains("id=\"failed-on-main\""));
-    limits.at_most("PR on a moved main", "queries", w.queries, 56); // 54
+    limits.at_most("PR on a moved main", "queries", w.queries, 59); // 57
+    limits.finish();
+}
+
+/// PRs on top of each other: what each sits on is found once per push, and
+/// neither an idle pass nor a page looks for it again.
+#[test]
+#[ignore = "requires host Git"]
+fn stacks_are_found_once() {
+    let f = forge();
+
+    branch(&f, "a");
+
+    for name in ["b", "c", "d"] {
+        let branch = format!("work/{name}");
+        f.git(&["-C", "client", "checkout", "-q", "-b", &branch]);
+        commit(&f, name);
+        push(&f);
+    }
+    let pass = || {
+        let args = ["prepare-queue", "repo", "Scheduler <s@example.test>"];
+        let out = f.command(&args).env("TD_FORGE_WORK", "1").output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            Work::parse(&out.stderr),
+        )
+    };
+    let mut limits = Limits::new("stacks");
+    let (said, w) = pass();
+    assert_eq!(said.matches("prepared ").count(), 4, "{said}");
+    // Main's index is warm; each push and each result is a few objects.
+    limits.at_most("four new PRs", "complete verifications", w.complete, 0);
+    limits.at_most("four new PRs", "objects verified", w.verified, 800);
+    let (said, w) = pass();
+    assert_eq!(said, "");
+    limits.at_most("an idle pass", "objects verified", w.verified, 0);
+    limits.at_most("an idle pass", "bytes inflated", w.inflated, 0);
+    limits.at_most("an idle pass", "transactions", w.transactions, 0);
+    // A pass by hand looks at each PR's stored commits again; the loop does
+    // so only after a ref changed.
+    limits.at_most("an idle pass", "queries", w.queries, 68); // 64
+    let queue = f.run(&["queue", "repo"]);
+    let line = queue.lines().find(|l| l.contains("work/d ")).unwrap();
+    let ticket = line.split(' ').nth(6).unwrap();
+    assert!(line.contains(" stacked "), "{line}");
+    for (name, query) in [("queue", String::new()), ("PR", format!("pr={ticket}"))] {
+        let (_, w) = page(&f, &query, 200);
+        limits.warm_read(name, w);
+        limits.at_most(name, "transactions", w.transactions, 0);
+        limits.at_most(name, "queries", w.queries, 60);
+    }
+    // One lands: those above need no other preparation.
+    let line = queue.lines().find(|l| l.contains("work/a ")).unwrap();
+    let (ticket, result) = (
+        line.split(' ').nth(6).unwrap(),
+        line.split(' ').nth(8).unwrap(),
+    );
+    f.run(&["override-checks", "repo", ticket, result, "why"]);
+    f.run(&["approve", "repo", ticket, result, "0", "-"]);
+    f.run(&["land", "repo", ticket, result]);
+    let (said, w) = pass();
+    assert_eq!(said, "");
+    limits.at_most("after a landing", "complete verifications", w.complete, 0);
+    for name in ["b", "c", "d"] {
+        let line = queue.lines().find(|l| l.contains(&format!("work/{name} ")));
+        let ticket = line.unwrap().split(' ').nth(6).unwrap();
+        let (_, w) = page(&f, &format!("pr={ticket}"), 200);
+        limits.warm_read("PR after a landing", w);
+    }
     limits.finish();
 }
 
@@ -857,7 +933,7 @@ fn issue_pages_are_bounded() {
     let mut before = handler.totals();
     // As for the other pages, a little above today's (queries, rows).
     for (name, query, queries, rows) in [
-        ("queue without PRs", "", 10, 5),
+        ("queue without PRs", "", 11, 5),
         ("list", "issues=open", 4, 1030),
         ("last page", "issues=open&page=21", 4, 1030),
         ("search", "issues=open&find=nothing", 4, 1030),

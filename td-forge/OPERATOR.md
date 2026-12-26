@@ -1692,11 +1692,17 @@ one to the front, or keep one out until you release it:
 ```sh
 ssh operator front-landing "$approval"
 ssh operator hold-landing "$approval"
-ssh operator release-landing "$approval"
+ssh operator release-landing "$approval" "$ticket"
 ```
 
 A branch on hold is neither checked nor landed, and approving it again
 does not end the hold ([the line](DESIGN.md#the-line)).
+An approval is also on hold while the PR has commits that another PR was
+the first to push and that you did not see when you approved, as when the
+branch below is closed; the list then says `took COMMIT BRANCH` under it.
+Look at the PR and release it with the ticket of that candidate, the list's
+PREPARED, to approve them too. Without a ticket only your own hold ends
+([commits that change hands](DESIGN.md#commits-that-change-hands)).
 
 The [review site](#make-a-decision) does all of this too. A pause keeps
 every standing approval and ends the checks that only a single branch's
@@ -2020,6 +2026,12 @@ a disposable repository first.
    with **Land when ready**, after the full checks pass on the
    combined result, or after a rebase onto main. The suite ID
    identifies which tools, inputs and rules produced the checks.
+
+   A PR on top of another open one is listed under **On another PR** with
+   the branch it lands after. Its page links that PR and shows only the
+   commits on top of it. Decide on the lower one first: once that has
+   landed, the upper one is offered like any other. **Conflicts with
+   BRANCH** means that its author has to rebase it on that branch.
 2. Review the PR page from the top. The change summary's counts cover
    the combined diff against main. Each of the first 200 commit
    subjects opens that commit's page, and **more in series** opens

@@ -44,6 +44,41 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         Ok(())
     }
 
+    /// Append a commit held here and then its first `most - 1` ancestors that the
+    /// target does not hold, newest first, stopping before a merge's
+    /// parents. One the target holds is appended alone, and the answer is
+    /// then false.
+    pub fn unheld(
+        &mut self,
+        target: &Reader<'_, A, H>,
+        mut id: Id,
+        most: usize,
+        output: &mut Vec<Id>,
+    ) -> Result<bool, Error> {
+        if self.format.ne(&target.format) {
+            return Err(Error::Tip);
+        }
+        push_in(self.admission, output, id)?;
+        let mut bytes = MAX_BODIES;
+        if target.contains(id)? {
+            return Ok(false);
+        }
+        for _ in 1..most {
+            let body = self.lookup(id, Kind::Commit)?;
+            bytes = bytes.checked_sub(body.len()).ok_or(Error::Limit)?;
+            match linear_commit(self.format, &body) {
+                Ok((_, Some(parent))) => id = parent,
+                Ok((_, None)) | Err(Error::NonLinear) => break,
+                Err(e) => return Err(e),
+            }
+            if target.contains(id)? {
+                break;
+            }
+            push_in(self.admission, output, id)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn review_walk(
         &mut self,
         target: &mut Reader<'_, A, H>,
@@ -492,6 +527,30 @@ mod tests {
             topic.review_walk(&mut collision, Some(id(1)), |_, _, _| Ok(())),
             Err(Error::Checksum)
         );
+    }
+
+    #[test]
+    fn unheld_commits_stop_at_the_target_a_merge_and_the_limit() {
+        let a = Alloc::UNLIMITED;
+        let full = fixture(false);
+        let mut base = Vec::new();
+        whole(&mut base, 1, &body(3, false));
+        whole(&mut base, 2, &[]);
+        let raw = pack(2, &base);
+        let name = id(3).to_string();
+        let bottom = Tip { id: &name, ..TIP };
+        let target = bottom.reader(&a, &raw, None, digest).unwrap();
+        let list = |data: &[u8], onto: &Reader<'_, Alloc, _>, most| {
+            let mut out = Vec::new();
+            let mut topic = TIP.reader(&a, data, None, digest).unwrap();
+            let own = topic.unheld(onto, id(1), most, &mut out).unwrap();
+            (own, out)
+        };
+        assert_eq!(list(&full, &target, 9), (true, vec![id(1), id(2)]));
+        assert_eq!(list(&full, &target, 1), (true, vec![id(1)]));
+        assert_eq!(list(&fixture(true), &target, 9), (true, vec![id(1)]));
+        let same = TIP.reader(&a, &full, None, digest).unwrap();
+        assert_eq!(list(&full, &same, 9), (false, vec![id(1)]));
     }
 
     #[test]

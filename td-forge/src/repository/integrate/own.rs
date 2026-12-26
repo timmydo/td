@@ -55,7 +55,7 @@ fn show(
             }
         }
     }
-    writeln!(out, " {place}")
+    writeln!(out, " {place} {}", item.below().unwrap_or("-"))
 }
 
 /// Run an agent's request. It needs the access a push needs, and covers
@@ -89,9 +89,7 @@ pub(in crate::repository) fn agent<'a>(
             let (format, _) = current(db)?;
             let (grant, _) = ssh::authorized(db, admission, actor, format)?;
             let Some(job) = job else {
-                queue::read(admission, db, format, &mut items, |name| {
-                    receive::covers(&grant, name)
-                })?;
+                items = queue::read(admission, db, |name| receive::covers(&grant, name))?;
                 if !items.is_empty() {
                     line = standing::line(admission, db)?;
                     group::tell(admission, db, &mut line)?;

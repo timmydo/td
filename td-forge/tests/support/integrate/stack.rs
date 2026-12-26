@@ -1,0 +1,995 @@
+//! PRs on top of other open PRs.
+use super::*;
+
+#[path = "below.rs"]
+mod below;
+#[path = "moves.rs"]
+mod moves;
+#[path = "stored.rs"]
+mod stored;
+
+const LOWER: &str = "refs/heads/work/lower";
+const UPPER: &str = "refs/heads/work/upper";
+const TOP: &str = "refs/heads/work/top";
+
+/// A protected forge and a client whose local branches are named after the
+/// forge's.
+struct Pile {
+    f: Fixture,
+    base: String,
+}
+
+fn local(topic: &str) -> String {
+    topic.replace("refs/heads/", "my/")
+}
+
+impl Pile {
+    fn new(scope: &str) -> Self {
+        let (f, base) = world(scope, RULES);
+        f.run(&[
+            "set-agent",
+            "repo",
+            "alpha",
+            "1",
+            "refs/heads/",
+            "trusted-sha1",
+        ]);
+        Self { f, base }
+    }
+
+    /// A PR with one commit on main, and another on top of it.
+    fn two(scope: &str) -> Self {
+        let pile = Self::new(scope);
+        pile.start(LOWER, &pile.base);
+        pile.push(LOWER, "a/lower.rs", "lower\n");
+        pile.start(UPPER, &local(LOWER));
+        pile.push(UPPER, "a/upper.rs", "upper\n");
+        pile
+    }
+
+    /// Begin a local branch at a commit.
+    fn start(&self, topic: &str, at: &str) {
+        self.f.git(&["branch", "-f", &local(topic), at]);
+    }
+
+    fn commit(&self, topic: &str, file: &str, text: &str) {
+        self.f.git(&["checkout", "-q", &local(topic)]);
+        fs::write(self.f.scratch.join(file), text).unwrap();
+        self.f.git(&["add", file]);
+        self.f
+            .git(&["commit", "-q", "-m", &format!("{file}: {text}")]);
+        self.f.git(&["checkout", "-q", "work"]);
+    }
+
+    /// Commit a file and push the branch.
+    fn push(&self, topic: &str, file: &str, text: &str) -> String {
+        self.commit(topic, file, text);
+        self.send(topic)
+    }
+
+    /// Rewrite the branch's last commit with another text and push it.
+    fn amend(&self, topic: &str, file: &str, text: &str) -> String {
+        self.f.git(&[
+            "branch",
+            "-f",
+            &local(topic),
+            &format!("{}~1", local(topic)),
+        ]);
+        self.push(topic, file, text)
+    }
+
+    /// Push the local branch over whatever the forge's holds, as an agent.
+    fn send(&self, topic: &str) -> String {
+        let to = format!("{}:{topic}", local(topic));
+        ssh::git_ssh(
+            &self.f,
+            &["push", "-q", "--force", "host:td.git", &to],
+            true,
+        );
+        self.tip(topic)
+    }
+
+    fn tip(&self, topic: &str) -> String {
+        self.f.git(&["rev-parse", &local(topic)])
+    }
+
+    fn main(&self) -> String {
+        main_id(&self.f)
+    }
+
+    /// Prepare as the loop does. What it says of each branch it looked at.
+    fn prepare(&self) -> Vec<(String, String)> {
+        let said = self.f.run(PREPARE);
+        let words = |l: &str| {
+            let mut words = l.split(' ').map(str::to_owned);
+            (words.next().unwrap(), words.next().unwrap())
+        };
+        said.lines().map(words).collect()
+    }
+
+    /// The branch's line in the queue: its state, ticket, through and result.
+    fn row(&self, topic: &str) -> Vec<String> {
+        let queue = self.f.run(&["queue", "repo"]);
+        let line = queue
+            .lines()
+            .find(|l| l.starts_with(&format!("{topic} ")))
+            .unwrap_or_default();
+        line.split(' ').skip(5).map(str::to_owned).collect()
+    }
+
+    fn state(&self, topic: &str) -> String {
+        self.row(topic).first().cloned().unwrap_or_default()
+    }
+
+    fn ticket(&self, topic: &str) -> String {
+        self.row(topic).get(1).cloned().unwrap()
+    }
+
+    fn result(&self, topic: &str) -> String {
+        self.row(topic).get(3).cloned().unwrap()
+    }
+
+    /// Prepare a branch by hand on what its candidate goes on.
+    fn again(&self, topic: &str) {
+        self.select(topic, &self.tip(topic));
+    }
+
+    /// The same, up to one of its commits.
+    fn select(&self, topic: &str, through: &str) {
+        let queue = self.f.run(&["queue", "repo"]);
+        let line = queue.lines().find(|l| l.starts_with(topic)).unwrap();
+        let last = line.split(' ').nth(4).unwrap();
+        let (pin, on) = (pin_on(&self.f, topic), self.under(topic));
+        let who = "Scheduler <s@example.test> 1 +0000";
+        self.f
+            .run(&["prepare", "repo", topic, &pin, &on, through, who, last]);
+    }
+
+    /// What the candidate goes on, and where its own commits begin.
+    fn ground(&self, topic: &str) -> [String; 2] {
+        let log = self
+            .f
+            .run(&["candidate-log", "repo", topic, &pin_on(&self.f, topic)]);
+        let fields: Vec<_> = log.lines().last().unwrap().split(' ').collect();
+        [4, 2].map(|i| fields.get(i).copied().unwrap().to_owned())
+    }
+
+    fn under(&self, topic: &str) -> String {
+        let [under, _] = self.ground(topic);
+        under
+    }
+
+    fn floor(&self, topic: &str) -> String {
+        let [_, floor] = self.ground(topic);
+        floor
+    }
+
+    /// The subjects of the candidate's own commits, oldest first.
+    fn own(&self, topic: &str) -> Vec<String> {
+        let series = self
+            .f
+            .run(&["candidate-series", "repo", &self.ticket(topic)]);
+        let subject = |l: &str| Some(l.strip_suffix('\n').unwrap_or(l).to_owned());
+        series
+            .lines()
+            .filter(|l| l.contains(".rs: "))
+            .filter_map(subject)
+            .collect()
+    }
+
+    /// Land a candidate by hand, without checks.
+    fn land(&self, topic: &str) {
+        let (ticket, result) = (self.ticket(topic), self.result(topic));
+        self.f
+            .run(&["override-checks", "repo", &ticket, &result, "why"]);
+        self.f.run(&["approve", "repo", &ticket, &result, "0", "-"]);
+        self.f.run(&["land", "repo", &ticket, &result]);
+    }
+
+    fn page(&self, topic: &str) -> String {
+        view(&self.f, &format!("pr={}", self.ticket(topic)))
+    }
+}
+
+/// Every way to decide a candidate or to check it is refused.
+fn undecidable(pile: &Pile, topic: &str) {
+    let f = &pile.f;
+    let (ticket, result) = (pile.ticket(topic), pile.result(topic));
+    let main = pile.main();
+    f.reject(&["override-checks", "repo", &ticket, &result, "why"]);
+    f.reject(&["approve", "repo", &ticket, &result, "0", "-"]);
+    f.reject(&["land", "repo", &ticket, &result]);
+    f.run(LAND);
+    assert_eq!(pile.main(), main);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_on_another_goes_on_its_result_and_shows_its_own_commits() {
+    for scope in ["branch", "split", "candidate"] {
+        let pile = Pile::two(scope);
+        let f = &pile.f;
+        assert_eq!(pile.prepare().len(), 2);
+        assert_eq!(pile.state(LOWER), "unchecked");
+        assert_eq!(pile.state(UPPER), "stacked");
+        let floor = pile.tip(LOWER);
+        assert_eq!(pile.ground(UPPER), [pile.result(LOWER), floor]);
+        assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+        // Nothing more to do, and the page says where it stands.
+        assert!(pile.prepare().is_empty());
+        let page = pile.page(UPPER);
+        assert!(visible(&page).contains("Lands after work/lower"), "{page}");
+        assert!(page.contains(&format!("?pr={}", pile.ticket(LOWER))));
+        assert!(page.contains("a/upper.rs") && !page.contains("a/lower.rs"));
+        let queue = view(f, "");
+        assert!(
+            visible(&queue).contains("Lands after work/lower"),
+            "{queue}"
+        );
+        undecidable(&pile, UPPER);
+        // The one below lands as it is: the same candidate can be decided.
+        let ticket = pile.ticket(UPPER);
+        pile.land(LOWER);
+        assert_eq!(pile.state(UPPER), "unchecked");
+        assert_eq!(pile.ticket(UPPER), ticket);
+        assert!(pile.prepare().is_empty());
+        assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+        assert!(!pile.page(UPPER).contains("Lands after"));
+        pile.land(UPPER);
+        for file in ["a/lower.rs", "a/upper.rs"] {
+            f.run(&["cat-path", "repo", MAIN, &pile.main(), file]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_forge_replays_a_pr_when_the_one_below_changes() {
+    let pile = Pile::two("branch");
+    pile.prepare();
+    let (old, result) = (pile.tip(LOWER), pile.result(LOWER));
+    // Amended: the upper one still holds the first version, and only that.
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    assert_eq!(pile.state(UPPER), "stale");
+    undecidable(&pile, UPPER);
+    pile.prepare();
+    assert_eq!(pile.state(UPPER), "stacked");
+    assert_ne!(pile.result(LOWER), result);
+    assert_eq!(pile.ground(UPPER), [pile.result(LOWER), old.clone()]);
+    assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+    // Main moves: both are replayed in one pass.
+    let main = advance(&pile);
+    pile.prepare();
+    assert_eq!(pile.under(LOWER), main);
+    assert_eq!(pile.ground(UPPER), [pile.result(LOWER), old.clone()]);
+    // It lands in the version the upper one never held.
+    pile.land(LOWER);
+    assert_eq!(pile.state(UPPER), "unchecked");
+    let main = advance(&pile);
+    pile.prepare();
+    assert_eq!(pile.ground(UPPER), [main, old]);
+    assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+    assert!(visible(&pile.page(UPPER)).contains("landed with work/lower"));
+    pile.land(UPPER);
+    let text = pile
+        .f
+        .run(&["cat-path", "repo", MAIN, &pile.main(), "a/lower.rs"]);
+    assert_eq!(text, "again\n");
+}
+
+/// Land an unrelated PR.
+fn advance(pile: &Pile) -> String {
+    let main = pile.main();
+    let n = pile.f.run(&["landing-log", "repo"]).lines().count();
+    let topic = format!("refs/heads/work/other{n}");
+    pile.start(&topic, &pile.base);
+    pile.push(&topic, &format!("b/other{n}.rs"), "other\n");
+    pile.prepare();
+    pile.land(&topic);
+    assert_ne!(pile.main(), main);
+    pile.main()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_conflict_with_the_pr_below_names_it() {
+    let pile = Pile::two("branch");
+    pile.push(UPPER, "a/lower.rs", "upper's own\n");
+    pile.prepare();
+    assert_eq!(pile.state(UPPER), "stacked");
+    pile.amend(LOWER, "a/lower.rs", "something else\n");
+    let said = pile.prepare();
+    assert!(
+        said.contains(&("conflict".into(), UPPER.into())),
+        "{said:?}"
+    );
+    let queue = visible(&view(&pile.f, ""));
+    assert!(queue.contains("Conflicts with work/lower"), "{queue}");
+    undecidable(&pile, UPPER);
+    // Rebased onto the new version, it goes on again.
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.prepare();
+    assert_eq!(pile.state(UPPER), "stacked");
+    assert_eq!(pile.floor(UPPER), pile.tip(LOWER));
+}
+
+/// Store a candidate on main for all of a branch's push, as if the replay had
+/// once given this result.
+fn pretend(pile: &Pile, topic: &str, result: &str) {
+    use td_db_types::Value::{Bool, Bytes, Null, Text, Uint};
+    let f = &pile.f;
+    let queue = f.run(&["queue", "repo"]);
+    let line = queue.lines().find(|l| l.starts_with(topic)).unwrap();
+    let words: Vec<_> = line.split(' ').collect();
+    let revision = words.get(1).unwrap().split(':').next().unwrap();
+    let word = |i: usize| words.get(i).unwrap().parse().unwrap();
+    let (decision, previous) = (word(2), word(4));
+    let revision = revision.parse().unwrap();
+    let (main, tip) = (pile.main(), pile.tip(topic));
+    let policy = f.run(&["main-policy", "repo"]);
+    let policy = policy.split(' ').next().unwrap().parse().unwrap();
+    let guard = [("guard_generation", &[Uint(0)][..])];
+    let (ready, _) = f.db.txn_as(support::SCHEMA, &guard);
+    let args = [
+        Text(topic),
+        Uint(revision),
+        Text(&tip),
+        Uint(previous),
+        Bytes(&[7; 32]),
+        Bytes(&ready.store_epoch),
+        Text(&tip),
+        Text(&main),
+        Text(result),
+        Text(&tip),
+        Bytes(WHO.as_bytes()),
+        Uint(decision),
+        Uint(policy),
+        Bytes(&[7; 32]),
+        Text(&pile.base),
+        Uint(1),
+        Bool(true),
+        Null,
+        Null,
+    ];
+    let why = f.db.abort_as(support::SCHEMA, &[("prepare", &args)]).1;
+    assert_eq!(why, None);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_below_that_is_replayed_otherwise_now_is_prepared_again() {
+    // Another result than the one stored.
+    let pile = Pile::two("branch");
+    pretend(&pile, LOWER, &pile.base);
+    let said = pile.prepare();
+    let said: Vec<_> = said.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let all = [("prepared", LOWER), ("moved", UPPER), ("prepared", UPPER)];
+    assert_eq!(said, all);
+    assert_eq!(pile.under(UPPER), pile.result(LOWER));
+    for topic in [LOWER, UPPER] {
+        pile.land(topic);
+    }
+    // None at all: that is the lower one's conflict.
+    let pile = Pile::two("branch");
+    pile.start(OTHER, &pile.base);
+    pile.push(OTHER, "a/lower.rs", "other\n");
+    pile.f.run(&[
+        "mark-review",
+        "repo",
+        LOWER,
+        &pin_on(&pile.f, LOWER),
+        "0",
+        "deferred",
+    ]);
+    pile.prepare();
+    pile.land(OTHER);
+    pile.f.run(&[
+        "mark-review",
+        "repo",
+        LOWER,
+        &pin_on(&pile.f, LOWER),
+        "1",
+        "pending",
+    ]);
+    pretend(&pile, LOWER, &pile.tip(LOWER));
+    let said = pile.prepare();
+    assert!(
+        said.contains(&("conflict".into(), LOWER.into())),
+        "{said:?}"
+    );
+    assert!(said.contains(&("moved".into(), UPPER.into())), "{said:?}");
+    assert!(!visible(&view(&pile.f, "")).contains("Conflicts with work/lower"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_open_pr_is_found_among_many_dead_pushes_of_its_commit() {
+    let pile = Pile::new("branch");
+    pile.start(LOWER, &pile.base);
+    pile.commit(LOWER, "a/lower.rs", "lower\n");
+    for n in 0..20 {
+        let topic = format!("refs/heads/work/dead{n}");
+        pile.start(&topic, &local(LOWER));
+        let tip = pile.send(&topic);
+        let to = format!(":{topic}");
+        ssh::git_ssh(&pile.f, &["push", "-q", "host:td.git", &to], true);
+        assert_eq!(tip, pile.tip(LOWER));
+    }
+    pile.send(LOWER);
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.prepare();
+    assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+}
+
+/// Prepare a branch's whole push by hand, whether or not the forge has
+/// looked at it.
+fn by_hand(pile: &Pile, topic: &str, on: &str, previous: &str) {
+    let pin = pin_on(&pile.f, topic);
+    let tip = pile.tip(topic);
+    let args = ["prepare", "repo", topic, &pin, on, &tip, WHO, previous];
+    pile.f.run(&args);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_preparation_by_hand_looks_at_what_is_new() {
+    // A push onto another PR, before any pass.
+    let pile = Pile::new("candidate");
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, "a/lower.rs", "lower\n");
+    pile.prepare();
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    by_hand(&pile, UPPER, &pile.result(LOWER), "0");
+    assert_eq!(pile.state(UPPER), "stacked");
+    assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+    // The PR below lands, then the first commit of the one above.
+    let first = pile.tip(UPPER);
+    pile.push(UPPER, "a/more.rs", "more\n");
+    pile.land(LOWER);
+    pile.prepare();
+    pile.select(UPPER, &first);
+    pile.land(UPPER);
+    by_hand(&pile, UPPER, &pile.main(), "2");
+    assert_eq!(pile.own(UPPER), ["a/more.rs: more"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_branch_name_used_again_is_another_pr() {
+    let pile = Pile::two("branch");
+    pile.prepare();
+    pile.f
+        .run(&["update-refs", "repo", LOWER, &pile.tip(LOWER), "-"]);
+    // The name comes back with work the upper PR never held.
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, "b/new.rs", "new\n");
+    pile.prepare();
+    assert_eq!(pile.under(UPPER), pile.main());
+    assert_eq!(pile.own(UPPER), ["a/lower.rs: lower", "a/upper.rs: upper"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_stack_three_high_lands_from_its_bottom() {
+    let pile = Pile::two("branch");
+    pile.start(TOP, &local(UPPER));
+    pile.push(TOP, "a/top.rs", "top\n");
+    // One pass prepares all three.
+    pile.prepare();
+    assert_eq!(pile.state(TOP), "stacked");
+    assert_eq!(pile.ground(TOP), [pile.result(UPPER), pile.tip(UPPER)]);
+    assert_eq!(pile.own(TOP), ["a/top.rs: top"]);
+    undecidable(&pile, TOP);
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    pile.prepare();
+    assert_eq!(pile.under(TOP), pile.result(UPPER));
+    assert_eq!(pile.under(UPPER), pile.result(LOWER));
+    for topic in [LOWER, UPPER, TOP] {
+        for above in [UPPER, TOP] {
+            if above != topic && pile.state(above) == "stacked" {
+                undecidable(&pile, above);
+            }
+        }
+        pile.land(topic);
+        pile.prepare();
+    }
+    let files = pile
+        .f
+        .run(&["cat-path", "repo", MAIN, &pile.main(), "a/top.rs"]);
+    assert_eq!(files, "top\n");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn prs_that_hold_each_others_tips_do_not_wait_for_each_other() {
+    let pile = Pile::two("branch");
+    // The lower one takes the upper one's commit, then the upper one that.
+    pile.start(LOWER, &local(UPPER));
+    pile.push(LOWER, "b/lower.rs", "more\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "b/upper.rs", "more\n");
+    pile.prepare();
+    assert_eq!(pile.under(LOWER), pile.main());
+    assert_eq!(pile.state(LOWER), "unchecked");
+    assert_eq!(pile.state(UPPER), "stacked");
+    assert_eq!(pile.own(UPPER), ["b/upper.rs: more"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_draft_is_no_pr_to_sit_on() {
+    let pile = Pile::new("branch");
+    let draft = "refs/heads/draft/lower";
+    pile.start(draft, &pile.base);
+    pile.push(draft, "a/lower.rs", "lower\n");
+    pile.start(UPPER, &local(draft));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.prepare();
+    assert_eq!(pile.under(UPPER), pile.main());
+    assert_eq!(pile.own(UPPER), ["a/lower.rs: lower", "a/upper.rs: upper"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn of_two_branches_at_one_commit_neither_is_below() {
+    let pile = Pile::two("branch");
+    let twin = "refs/heads/work/twin";
+    pile.start(twin, &local(LOWER));
+    pile.send(twin);
+    pile.prepare();
+    assert_eq!(pile.under(LOWER), pile.main());
+    assert_eq!(pile.under(twin), pile.main());
+    // Of the two, the older push is the one below.
+    assert_eq!(pile.under(UPPER), pile.result(LOWER));
+    assert!(visible(&pile.page(UPPER)).contains("Lands after work/lower"));
+    // Closed, it leaves nothing: the other one offers its commits.
+    pile.f
+        .run(&["update-refs", "repo", LOWER, &pile.tip(LOWER), "-"]);
+    pile.prepare();
+    assert_eq!(pile.under(UPPER), pile.result(twin));
+    let page = visible(&pile.page(UPPER));
+    assert!(page.contains("Lands after work/twin"), "{page}");
+    assert!(!page.contains("did not land"), "{page}");
+}
+
+/// A PR's state in an agent's `checks`, and the branch it lands after.
+fn told(pile: &Pile, topic: &str) -> [String; 2] {
+    let mut ask = pile.f.command(&["ssh", "repo", "td.git", "alpha"]);
+    let out = ask.env("SSH_ORIGINAL_COMMAND", "checks td.git").output();
+    let said = String::from_utf8(out.unwrap().stdout).unwrap();
+    let start = format!("{topic} ");
+    let line = said.lines().find(|l| l.starts_with(&start)).unwrap();
+    let words: Vec<_> = line.split(' ').collect();
+    [2, 8].map(|i| words.get(i).copied().unwrap().to_owned())
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn checks_name_the_pr_below() {
+    let pile = Pile::two("branch");
+    pile.prepare();
+    assert_eq!(told(&pile, LOWER), ["unchecked", "-"]);
+    assert_eq!(told(&pile, UPPER), ["stacked", LOWER]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn commits_the_pr_below_gave_up_are_the_upper_ones() {
+    let pile = Pile::new("branch");
+    pile.start(LOWER, &pile.base);
+    let first = pile.push(LOWER, "a/one.rs", "one\n");
+    pile.push(LOWER, "a/two.rs", "two\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.prepare();
+    assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+    pile.start(LOWER, &first);
+    pile.send(LOWER);
+    let both = ["a/two.rs: two", "a/upper.rs: upper"];
+    pile.prepare();
+    assert_eq!(pile.ground(UPPER), [pile.result(LOWER), first.clone()]);
+    assert_eq!(pile.own(UPPER), both);
+    // What it holds next does not stand for them, open or landed.
+    pile.push(LOWER, "a/three.rs", "three\n");
+    pile.push(UPPER, "a/upper.rs", "more\n");
+    pile.prepare();
+    let all = [&both[..], &["a/upper.rs: more"]].concat();
+    assert_eq!(pile.ground(UPPER), [pile.result(LOWER), first]);
+    assert_eq!(pile.own(UPPER), all);
+    pile.land(LOWER);
+    advance(&pile);
+    pile.prepare();
+    assert_eq!(pile.own(UPPER), all);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_copy_of_another_pr_does_not_stand_for_its_commits_later() {
+    let pile = Pile::two("branch");
+    let twin = "refs/heads/work/twin";
+    pile.start(twin, &local(LOWER));
+    pile.send(twin);
+    pile.prepare();
+    assert_eq!(pile.under(UPPER), pile.result(LOWER));
+    // The copy turns to other work, and the original is closed.
+    pile.start(twin, &pile.base);
+    pile.push(twin, "b/twin.rs", "twin\n");
+    pile.prepare();
+    assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+    pile.f
+        .run(&["update-refs", "repo", LOWER, &pile.tip(LOWER), "-"]);
+    pile.prepare();
+    let both = ["a/lower.rs: lower", "a/upper.rs: upper"];
+    assert_eq!(pile.under(UPPER), pile.main());
+    assert_eq!(pile.own(UPPER), both);
+    // Nor once it lands with that work.
+    pile.land(twin);
+    pile.push(UPPER, "a/upper.rs", "more\n");
+    pile.prepare();
+    assert_eq!(pile.under(UPPER), pile.main());
+    assert_eq!(pile.own(UPPER), [&both[..], &["a/upper.rs: more"]].concat());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_that_main_had_does_not_stand_for_what_main_lost() {
+    let pile = Pile::two("branch");
+    let f = &pile.f;
+    pile.prepare();
+    // Main has this one's commit when the forge first looks at it, and is
+    // then rewritten without.
+    let begun = "refs/heads/work/begun";
+    pile.start(begun, &local(LOWER));
+    pile.send(begun);
+    pile.land(LOWER);
+    assert_eq!(pile.tip(begun), pile.main());
+    pile.prepare();
+    let old = "refs/heads/work/old";
+    f.run(&["fork-ref", "repo", MAIN, &pile.main(), old]);
+    pile.start(old, &pile.base);
+    pile.push(old, "b/other.rs", "other\n");
+    f.run(&["set-main", "repo", old, &pile.main(), "why"]);
+    pile.start(begun, &pile.base);
+    pile.push(begun, "b/begun.rs", "begun\n");
+    // This one is new to the forge after all that, so it lists the commit.
+    pile.push(UPPER, "a/upper.rs", "more\n");
+    pile.prepare();
+    let all = ["a/lower.rs: lower", "a/upper.rs: upper", "a/upper.rs: more"];
+    assert_eq!(pile.under(UPPER), pile.main());
+    assert_eq!(pile.own(UPPER), all);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_reset_to_the_new_version_of_another_gives_up_its_commits() {
+    let pile = Pile::two("branch");
+    pile.start(TOP, &local(UPPER));
+    pile.push(TOP, "a/top.rs", "top\n");
+    pile.prepare();
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.send(UPPER);
+    pile.prepare();
+    let both = ["a/upper.rs: upper", "a/top.rs: top"];
+    assert_eq!(pile.under(TOP), pile.result(LOWER));
+    assert_eq!(pile.own(TOP), both);
+    pile.push(UPPER, "b/new.rs", "new\n");
+    pile.prepare();
+    assert_eq!(pile.own(TOP), both);
+    pile.land(LOWER);
+    pile.land(UPPER);
+    pile.prepare();
+    assert_eq!(pile.own(TOP), both);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn commits_main_was_rewritten_without_are_the_upper_ones() {
+    let pile = Pile::two("branch");
+    let f = &pile.f;
+    pile.prepare();
+    pile.land(LOWER);
+    let old = "refs/heads/work/old";
+    f.run(&["fork-ref", "repo", MAIN, &pile.main(), old]);
+    pile.start(old, &pile.base);
+    pile.push(old, "b/other.rs", "other\n");
+    f.run(&["set-main", "repo", old, &pile.main(), "why"]);
+    pile.prepare();
+    assert_eq!(pile.under(UPPER), pile.main());
+    assert_eq!(pile.own(UPPER), ["a/lower.rs: lower", "a/upper.rs: upper"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_above_eight_others_waits() {
+    let pile = Pile::new("branch");
+    let topic = |n: usize| format!("refs/heads/work/n{n}");
+    let mut at = pile.base.clone();
+    for n in 1..=9 {
+        pile.start(&topic(n), &at);
+        at = pile.push(&topic(n), &format!("a/n{n}.rs"), "text\n");
+    }
+    assert_eq!(pile.prepare().len(), 8);
+    assert_eq!(pile.state(&topic(8)), "stacked");
+    assert_eq!(pile.state(&topic(9)), "unprepared");
+    let queue = visible(&view(&pile.f, ""));
+    assert!(queue.contains("Waiting for the PR below"), "{queue}");
+    pile.land(&topic(1));
+    assert_eq!(pile.prepare().len(), 1);
+    assert_eq!(pile.state(&topic(9)), "stacked");
+}
+
+/// Main got the first four with another branch, and the queue lists the top
+/// one first.
+#[test]
+#[ignore = "requires host Git"]
+fn an_empty_pr_does_not_count_among_the_eight() {
+    let pile = Pile::new("branch");
+    let topic = |n: usize| format!("refs/heads/work/n{}", 40 - n);
+    let mut at = pile.base.clone();
+    for n in 1..=12 {
+        pile.start(&topic(n), &at);
+        at = pile.push(&topic(n), &format!("a/n{n}.rs"), "text\n");
+    }
+    pile.prepare();
+    pile.start(OTHER, &local(&topic(4)));
+    pile.push(OTHER, "a/other.rs", "other\n");
+    pile.f
+        .run(&["set-main", "repo", OTHER, &pile.main(), "why"]);
+    // The first one is another by now, so the other three sit on work.
+    pile.start(&topic(1), &pile.base);
+    pile.push(&topic(1), "b/new.rs", "new\n");
+    pile.prepare();
+    pile.prepare();
+    let states = |some: &[usize]| -> Vec<_> {
+        let state = |n: &usize| pile.state(&topic(*n));
+        some.iter().map(state).collect()
+    };
+    assert_eq!(states(&[1, 2, 4]), ["unchecked", "stale", "stale"]);
+    assert_eq!(pile.under(&topic(5)), pile.result(&topic(1)));
+    assert_eq!(states(&[5, 11, 12]), ["stacked", "stacked", "unprepared"]);
+}
+
+/// The active approvals: each branch's state and place in the line.
+fn approvals(pile: &Pile) -> Vec<[String; 3]> {
+    let list = pile.f.run(&["standing-approvals", "repo"]);
+    list.lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("took "))
+        .map(|l| {
+            let words: Vec<_> = l.split(' ').collect();
+            [1, 5, 9].map(|i| words.get(i).copied().unwrap().to_owned())
+        })
+        .collect()
+}
+
+/// Approve the branch's current candidate to land when ready.
+fn stands(pile: &Pile, topic: &str) {
+    let (ticket, result) = (pile.ticket(topic), pile.result(topic));
+    pile.f.run(&["land-when-ready", "repo", &ticket, &result]);
+}
+
+/// Pass the branch's check and its review.
+fn passes(pile: &Pile, topic: &str) {
+    let f = &pile.f;
+    let pin = pin_on(f, topic);
+    schedule::latest_on(f, topic, &pin).pass_on(f, topic, &pin, 0);
+    opinion::review_on(f, topic, "approve", "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn one_approval_of_an_upper_pr_lasts_until_it_lands() {
+    let pile = Pile::two("candidate");
+    let f = &pile.f;
+    pile.prepare();
+    let page = pile.page(UPPER);
+    assert!(visible(&page).contains("Land when ready"), "{page}");
+    stands(&pile, UPPER);
+    let page = visible(&pile.page(UPPER));
+    assert!(page.contains("after the PR below"), "{page}");
+    let waits = [UPPER, "stacked", "-"].map(str::to_owned);
+    assert_eq!(approvals(&pile), std::slice::from_ref(&waits));
+    // It says nothing of the lower one, which nobody approved.
+    passes(&pile, LOWER);
+    let main = pile.main();
+    f.run(LAND);
+    assert_eq!(pile.main(), main);
+    // A new version below, and a push of its own.
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    pile.push(UPPER, "a/upper.rs", "more\n");
+    pile.prepare();
+    assert_eq!(approvals(&pile), std::slice::from_ref(&waits));
+    let since = visible(&view(f, &format!("since={}", pile.ticket(UPPER))));
+    assert!(since.contains("a/upper.rs"), "{since}");
+    f.run(LAND);
+    assert_eq!(pile.main(), main);
+    // Once the lower one has landed, it needs its own check and review.
+    pile.land(LOWER);
+    pile.prepare();
+    let main = pile.main();
+    f.run(LAND);
+    assert_eq!(pile.main(), main);
+    passes(&pile, UPPER);
+    f.run(LAND);
+    assert_ne!(pile.main(), main);
+    let text = f.run(&["cat-path", "repo", MAIN, &pile.main(), "a/upper.rs"]);
+    assert_eq!(text, "more\n");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_policy_of_an_unlanded_pr_is_never_read() {
+    for (rules, theirs, on) in [("", RULES, false), (RULES, "nonsense\n", true)] {
+        let (f, base) = world("branch", rules);
+        f.run(&[
+            "set-agent",
+            "repo",
+            "alpha",
+            "1",
+            "refs/heads/",
+            "trusted-sha1",
+        ]);
+        let pile = Pile { f, base };
+        pile.start(LOWER, &pile.base);
+        pile.push(LOWER, POLICY, theirs);
+        pile.start(UPPER, &local(LOWER));
+        pile.push(UPPER, "a/upper.rs", "upper\n");
+        pile.prepare();
+        let page = visible(&pile.page(UPPER));
+        assert_eq!(page.contains("Land when ready"), on, "{page}");
+        assert_eq!(page.contains("Automatic landing is off"), !on, "{page}");
+    }
+}
+
+/// As after the update that brought stacks, too.
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_prepared_on_main_moves_when_one_below_it_opens() {
+    let pile = Pile::new("branch");
+    pile.start(LOWER, &pile.base);
+    pile.commit(LOWER, "a/lower.rs", "lower\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.prepare();
+    let both = ["a/lower.rs: lower", "a/upper.rs: upper"];
+    assert_eq!(pile.own(UPPER), both);
+    assert!(!pile.page(UPPER).contains("id=\"below\""));
+    let old = pile.ticket(UPPER);
+    stands(&pile, UPPER);
+    pile.send(LOWER);
+    pile.prepare();
+    assert_ne!(pile.ticket(UPPER), old);
+    assert_eq!(pile.state(UPPER), "stacked");
+    assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
+    assert_eq!(approvals(&pile).len(), 1);
+}
+
+/// The queue's section a PR is in.
+fn section(html: &str, topic: &str) -> String {
+    let rows = html.split("<article");
+    let before: String = rows.take_while(|r| !below::begins(r, topic)).collect();
+    let (_, id) = before.rsplit_once("<h2 id=\"").unwrap();
+    id.split('"').next().unwrap().to_owned()
+}
+
+/// What can be true of a PR while it waits to land, the section that puts it
+/// in, and what its row and its page say.
+const HELD_UP: &[(&str, &str, &str)] = &[
+    ("approved", "standing", ""),
+    ("held", "hold", "On hold: not checked and not landed"),
+    (
+        "part",
+        "standing",
+        "Only its first commits are selected: yours to land",
+    ),
+    ("empty", "blocked", "Its commits cannot be put on main"),
+];
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_on_another_stands_in_the_section_of_one_on_main() {
+    for &(what, wanted, says) in HELD_UP {
+        for topic in [LOWER, UPPER] {
+            let pile = Pile::two("branch");
+            let f = &pile.f;
+            let first = pile.tip(topic);
+            pile.push(topic, "b/more.rs", "more\n");
+            pile.prepare();
+            stands(&pile, topic);
+            match what {
+                "held" => line::act(f, "hold-landing", topic),
+                "part" => pile.select(topic, &first),
+                "empty" => {
+                    pile.start(OTHER, &local(topic));
+                    pile.push(OTHER, "b/other.rs", "other\n");
+                    f.run(&["set-main", "repo", OTHER, &pile.main(), "why"]);
+                    pile.prepare();
+                }
+                _ => (),
+            }
+            let html = view(f, "");
+            assert_eq!(section(&html, topic), wanted, "{what} {topic}");
+            let says = match (says, topic) {
+                ("", UPPER) => "Approved to land when ready, after the PR below",
+                ("", _) => "Lands when checks pass and an agent's review allows it",
+                _ => says,
+            };
+            let row = below::says(&pile, topic);
+            assert!(row.contains(says), "{what} {topic}: {row}");
+            if what != "empty" {
+                let page = visible(&pile.page(topic));
+                assert!(page.contains(says), "{what} {topic}: {page}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_issue_names_the_pr_on_another_that_closes_it() {
+    let pile = Pile::two("branch");
+    issues::file(&pile.f, "other", "One");
+    pile.f.git(&["checkout", "-q", &local(UPPER)]);
+    let text = "Upper\n\nFixes #1001\n\nChecks: all";
+    pile.f.git(&["commit", "-q", "--amend", "-m", text]);
+    pile.f.git(&["checkout", "-q", "work"]);
+    pile.send(UPPER);
+    pile.prepare();
+    let (_service, site) = review::sessions::issues::site(&pile.f);
+    let named = |pile: &Pile| {
+        let page = site.get("issue=1001", 200);
+        let link = format!(
+            r#"<p>Closed when this lands: <a href="/?pr={}">"#,
+            pile.ticket(UPPER)
+        );
+        assert_eq!(page.contains(&link), page.contains("Closed when"), "{page}");
+        page.contains(&link)
+    };
+    stands(&pile, UPPER);
+    assert!(named(&pile));
+    // The one below is another candidate: it stands on nothing.
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    assert!(!named(&pile));
+    pile.prepare();
+    assert!(named(&pile));
+    pile.land(LOWER);
+    pile.prepare();
+    assert!(named(&pile));
+}
+
+/// Approved once the one below had landed, and approved before that
+/// changed: only the second was on a version main never got.
+#[test]
+#[ignore = "requires host Git"]
+fn what_changed_since_an_approval_tells_a_rewritten_main_from_a_new_pr_below() {
+    for landed in [true, false] {
+        let pile = Pile::two("branch");
+        let f = &pile.f;
+        pile.prepare();
+        if landed {
+            pile.land(LOWER);
+        }
+        stands(&pile, UPPER);
+        if landed {
+            let old = "refs/heads/work/old";
+            f.run(&["fork-ref", "repo", MAIN, &pile.main(), old]);
+            pile.start(old, &pile.base);
+            pile.push(old, "b/other.rs", "other\n");
+            f.run(&["set-main", "repo", old, &pile.main(), "why"]);
+        } else {
+            pile.amend(LOWER, "a/lower.rs", "again\n");
+        }
+        pile.amend(UPPER, "a/upper.rs", "again\n");
+        pile.prepare();
+        let page = visible(&view(f, &format!("since={}", pile.ticket(UPPER))));
+        let says = [
+            page.contains("Main was rewritten since you approved"),
+            page.contains("The PR below it has changed since you approved"),
+        ];
+        assert_eq!(says, [landed, !landed], "{page}");
+    }
+}

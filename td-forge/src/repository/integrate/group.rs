@@ -1,13 +1,10 @@
 //! One full check for several approved branches (DESIGN.md, "A group").
 use super::*;
 use standing::{Mark, Place, Wanted};
-use td_git::object::{Commit, Committer};
+use td_git::object::Committer;
 
 /// The most branches in one group, as `group_members` reads.
 const MOST: usize = 8;
-// Where the index of a group's trees is cached. An index is read only for
-// the packs it was made of, so a branch of this name just loses its own.
-const TREES: &str = "refs/heads/td-forge/group";
 
 /// A branch as its group checks it, with the tree main then has.
 pub(super) struct Member {
@@ -106,12 +103,12 @@ pub(super) fn next(
         let Some(ticket) = mark.ticket else {
             continue;
         };
-        let (ticket, selected, ()) =
-            match Ticket::load(admission, path, &ticket, |_, _, _, _, _| Ok(())) {
-                Ok(loaded) => loaded,
-                Err(Failure::Refs(refs::Error::Stale)) => continue,
-                Err(e) => return Err(e),
-            };
+        let (ticket, selected, ()) = match Ticket::load(admission, path, &ticket, |_, _, _| Ok(()))
+        {
+            Ok(loaded) => loaded,
+            Err(Failure::Refs(refs::Error::Stale)) => continue,
+            Err(e) => return Err(e),
+        };
         if chain.is_none() {
             // Main moved since the queue was read.
             if selected.target.id != queue.main {
@@ -123,7 +120,6 @@ pub(super) fn next(
             }
             chain = Some(Chain {
                 head: selected.target,
-                name: MAIN,
                 members: Vec::new(),
                 objects: selected.objects,
             });
@@ -138,12 +134,11 @@ pub(super) fn next(
     }
 }
 
-/// Main with the branches so far on top.
+/// Main with the branches so far on top. Its index is cached under main's name,
+/// among those of what has not landed.
 struct Chain {
     objects: Objects,
     head: Head,
-    // The branch name its index is cached under.
-    name: &'static str,
     members: Vec<Member>,
 }
 
@@ -161,30 +156,17 @@ impl Chain {
         submission: &Head,
         mark: &Mark,
     ) -> Result<(), Failure> {
-        let format = ticket.format;
-        let tip = checked_tip(format, &ticket.topic, &ticket.tip, submission)?;
-        let mut buf = [0; 64];
-        let onto = td_git::Tip::from_ref(format, schedule::hex(&mut buf, self.head.id)?, self.name)
-            .ok_or_else(invalid)?;
-        let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
-        let mut data = Vec::new();
-        let replayed = self.objects.inspect(admission, submission, tip, |topic| {
-            self.objects.inspect(admission, &self.head, onto, |target| {
-                if let Some(id) = submission.integrated {
-                    topic.replay_after(id)?;
-                }
-                let mut commits = Vec::new();
-                topic.landing_series(target, ticket.through, who, &mut commits)?;
-                let last = commits.last().ok_or_else(invalid)?;
-                let commit = Commit::parse(format, &last.body).ok_or_else(invalid)?;
-                topic.landing_bundle(target, ticket.through, who, last.id, &mut data)?;
-                Ok((last.id, commit.tree))
-            })
-        });
+        let climb = stack::Climb {
+            submission,
+            tip: checked_tip(ticket.format, &ticket.topic, &ticket.tip, submission)?,
+            floor: Some(ticket.source),
+            through: ticket.through,
+            who: Committer::parse(&ticket.who).ok_or_else(invalid)?,
+        };
         use td_git::pack::Error;
-        let mut hex = [0; 64];
-        let (id, tree) = match replayed {
-            Ok(replayed) => replayed,
+        let replayed = climb.onto(admission, &self.objects, &mut self.head, MAIN, MAIN);
+        let tree = match replayed {
+            Ok(tree) => tree,
             Err(
                 Failure::Conflict(..)
                 | Failure::ExtraHeaders(_)
@@ -193,21 +175,7 @@ impl Chain {
             ) => return Ok(()),
             Err(e) => return Err(e),
         };
-        let mut buf = [0; 256];
-        let header = td_git::pack::candidate_header(&mut buf, format, self.head.id, id)?;
-        let incoming = data.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
-        let mut buf = [0; 64];
-        let tip = td_git::Tip::from_ref(format, schedule::hex(&mut buf, id)?, TREES)
-            .ok_or_else(invalid)?;
-        let base = Some(&self.head);
-        let received = self
-            .objects
-            .receive_pack(admission, base, self.name, tip, incoming);
-        let installed = match received {
-            Ok(installed) => installed,
-            Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        let mut hex = [0; 64];
         let short = |_| Failure::Refs(refs::Error::Allocation);
         let member = Member {
             ticket: mark.ticket.ok_or_else(invalid)?,
@@ -217,14 +185,6 @@ impl Chain {
             topic: td_alloc::string_in(admission, &ticket.topic).map_err(short)?,
         };
         td_alloc::push_in(admission, &mut self.members, member).map_err(short)?;
-        td_alloc::push_in(admission, &mut self.head.bases, self.head.id).map_err(short)?;
-        td_alloc::push_in(admission, &mut self.head.parts, installed.branch.1.digest)
-            .map_err(short)?;
-        self.head.id = id;
-        self.name = TREES;
-        if let Some(index) = installed.index {
-            self.objects.cache_branch(TREES, &index);
-        }
         Ok(())
     }
 
@@ -283,7 +243,7 @@ impl Chain {
             return Ok(Next::WAIT);
         }
         let mut buf = [0; 64];
-        let tip = td_git::Tip::from_ref(format, schedule::hex(&mut buf, result)?, TREES)
+        let tip = td_git::Tip::from_ref(format, schedule::hex(&mut buf, result)?, MAIN)
             .ok_or_else(invalid)?;
         let suffix = self
             .objects
@@ -575,8 +535,17 @@ fn holds(
             return Ok(false);
         }
         if std::mem::take(&mut next) {
+            // It came to sit on another PR, which is not in the group, and
+            // lands only after that.
+            if let Some(stack) = stack::read(db, member.revision)? {
+                if stack.sits(db)? {
+                    return Ok(false);
+                }
+            }
             // Prepared on this main, it must be what was checked.
-            let ready = mark.ticket.filter(|_| mark.state != "stale");
+            let ready = mark
+                .ticket
+                .filter(|_| !matches!(mark.state, "stale" | "stacked"));
             if let Some(ticket) = ready {
                 if !leaves(db, &ticket, &member.tree)? {
                     return Ok(false);

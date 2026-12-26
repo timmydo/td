@@ -6,7 +6,7 @@ mod compare;
 mod line;
 mod policy;
 pub(super) use compare::{Contents, Delta, Fresh};
-pub(super) use line::{front, hold, line, Place};
+pub(super) use line::{front, hold, line, release, Place};
 use opinion::wanted::Progress;
 pub(super) use policy::{
     of_main as policy, state as policy_at, State as Policy, Tip as MainTip, NAME as POLICY,
@@ -25,7 +25,17 @@ pub(super) struct Consent {
     pub(super) at_ms: u64,
     change: [u8; 32],
     size: u64,
+    /// Kept out of the line, by the owner or by what is `beyond`.
     pub(super) held: bool,
+    /// The current candidate has commits of another PR that the owner has not
+    /// seen in it.
+    pub(super) beyond: bool,
+    /// The current candidate took commits over.
+    foreign: bool,
+    /// Those commits, where the forge knows them.
+    pub(super) unseen: Vec<stack::Taken>,
+    /// The candidate they saw last: the one approved, or released on.
+    pub(super) seen: [u8; 32],
     front_ms: u64,
     /// The check of a group with this push failed: it is checked alone.
     pub(super) alone: bool,
@@ -43,9 +53,8 @@ impl Consent {
         if bytes::<16>(r, 3)? != *epoch {
             return Ok(None);
         }
-        let (Some(Value::Bool(held)), Some(Value::Bool(alone))) = (r.get(8), r.get(11)) else {
-            return Err(invalid().into());
-        };
+        let held = stack::flag(r, 8)?;
+        let beyond = stack::flag(r, 13)?;
         Ok(Some(Self {
             id: bytes(r, 0)?,
             ticket: bytes(r, 1)?,
@@ -55,11 +64,30 @@ impl Consent {
             at_ms: number(r, 5)?,
             change: bytes(r, 6)?,
             size: number(r, 7)?,
-            held,
-            alone,
+            held: held || beyond,
+            beyond,
+            foreign: stack::flag(r, 14)?,
+            unseen: Vec::new(),
+            seen: bytes(r, 12)?,
+            alone: stack::flag(r, 11)?,
             front_ms: number(r, 9)?,
             revision: number(r, 10)?,
         }))
+    }
+}
+
+impl Consent {
+    /// Compare what the current candidate took over with what the owner saw.
+    fn compare(&mut self, admission: &impl Reservations, db: &mut Db<'_>) -> Result<(), Failure> {
+        if !self.foreign {
+            return Ok(());
+        }
+        if let Some(ticket) = opinion::prepared(db, &self.topic)? {
+            self.unseen = stack::taken_over(admission, db, &ticket, Some(&self.seen))?;
+            self.beyond |= !self.unseen.is_empty();
+            self.held |= self.beyond;
+        }
+        Ok(())
     }
 }
 
@@ -78,6 +106,9 @@ fn all(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Vec<Consent>, F
         }
         Ok(())
     })?;
+    for consent in &mut list {
+        consent.compare(admission, db)?;
+    }
     list.sort_unstable_by_key(|c| (std::cmp::Reverse(c.front_ms), c.revision));
     Ok(list)
 }
@@ -138,6 +169,7 @@ impl Mark {
         (checks, state): (&Checks, &'static str),
         gate: opinion::Gate,
         review: Progress,
+        overtaken: bool,
     ) -> Result<Self, Failure> {
         let mut mark = Self {
             ticket: Some(*ticket),
@@ -148,7 +180,10 @@ impl Mark {
             review,
             ..Self::unprepared(consent)
         };
-        if state == "pass" {
+        if mark.pending() && overtaken {
+            mark.state = "stale";
+        }
+        if mark.state == "pass" {
             mark.waits = on_main(db, ticket, checks)?;
         }
         Ok(mark)
@@ -162,7 +197,16 @@ impl Mark {
     ) -> Result<Self, Failure> {
         let (checks, state) = read_status(db, ticket)?;
         let review = opinion::wanted::progress(db, consent.revision, gate)?;
-        Self::new(db, consent, ticket, (&checks, state), gate, review)
+        let overtaken = stack::overtaken(db, ticket)?;
+        Self::new(
+            db,
+            consent,
+            ticket,
+            (&checks, state),
+            gate,
+            review,
+            overtaken,
+        )
     }
 
     fn unprepared(consent: Consent) -> Self {
@@ -202,9 +246,10 @@ pub(super) fn marks(
                     Some(p) => {
                         let review = item.map(|i| i.review).unwrap_or_default();
                         let status = (&p.checks, p.state);
+                        let over = item.is_some_and(|i| i.overtaken(items));
                         Mark {
                             part: item.is_some_and(|i| i.tip != p.through),
-                            ..Mark::new(db, consent, &p.ticket, status, gate, review)?
+                            ..Mark::new(db, consent, &p.ticket, status, gate, review, over)?
                         }
                     }
                     None => Mark {
@@ -276,7 +321,10 @@ pub(super) fn mark(
         Ok(())
     })?;
     match found {
-        Some(consent) => Mark::load(db, consent, ticket, gate).map(Some),
+        Some(mut consent) => {
+            consent.compare(admission, db)?;
+            Mark::load(db, consent, ticket, gate).map(Some)
+        }
         None => Ok(None),
     }
 }
@@ -616,7 +664,7 @@ fn target(
 /// since. It holds nothing where the candidate is no longer current or is
 /// too large to keep.
 fn kept(admission: &impl Reservations, path: &Path, token: &[u8; 32]) -> Result<Vec<u8>, Failure> {
-    let record = Ticket::load(admission, path, token, |_, _, _, _, _| Ok(())).and_then(
+    let record = Ticket::view(admission, path, token, |_, _, _| Ok(())).and_then(
         |(ticket, selected, ())| {
             ticket.pair(selected)?.inspect(admission, |topic, onto| {
                 let (raw, commits) = changes(&ticket, topic, onto)?;
@@ -733,6 +781,9 @@ pub(super) enum Beyond<'r, 'c> {
     Unknown,
     /// Main changed this file as well or, with no path, was rewound.
     Moved(Option<&'c [u8]>),
+    /// It was approved on a version of a PR below that did not land, or
+    /// landed as another commit.
+    Below,
     Files {
         deltas: &'r [Delta<'c>],
         /// The commits that are not approved ones replayed.
@@ -749,8 +800,8 @@ pub(super) fn beyond<T, A: Reservations>(
     token: &[u8; 32],
     visit: impl FnOnce(Beyond<'_, '_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let (ticket, selected, (same, against)) =
-        Ticket::load(admission, path, token, |db, format, _, _, _| {
+    let (ticket, selected, (same, against, was_main)) =
+        Ticket::view(admission, path, token, |db, format, _| {
             let read = |db: &mut Db<'_>, ticket: &[u8; 32]| {
                 let mut found = None;
                 db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
@@ -764,7 +815,9 @@ pub(super) fn beyond<T, A: Reservations>(
             };
             let (approved, against) = read(db, &consent.ticket)?;
             // The same commits, perhaps replayed onto a newer main.
-            Ok((read(db, token)?.0 == approved, against))
+            let same = read(db, token)?.0 == approved;
+            let lease = stack::lease(db, &consent.ticket)?;
+            Ok((same, against, stack::was_main(db, &lease)?))
         })?;
     if same {
         return visit(Beyond::Nothing);
@@ -789,9 +842,14 @@ pub(super) fn beyond<T, A: Reservations>(
         let (deltas, fresh) = if let Some(new) = compare::on_top(&approved.steps, &steps) {
             compare::above(admission, new)?
         } else {
-            // Main was rewound past the approval's base.
+            // Main never got the result of a PR below that changed since, or
+            // was rewound past the approval's base.
             if !onto.contains(against)? {
-                return visit(Beyond::Moved(None));
+                return visit(if was_main {
+                    Beyond::Moved(None)
+                } else {
+                    Beyond::Below
+                });
             }
             onto.diff_paths(against, &mut moved)?;
             let moved = compare::records(admission, &moved)?;
@@ -1128,8 +1186,14 @@ fn one(
                 return Ok(None);
             };
             let (checks, state) = read_status(db, &ticket)?;
+            if stack::overtaken(db, &ticket)? {
+                return Ok(None);
+            }
             // An override or the owner's own approval is theirs to land.
-            if matches!(state, "stale" | "landed" | "approved" | "overridden") {
+            if matches!(
+                state,
+                "stale" | "stacked" | "landed" | "approved" | "overridden"
+            ) {
                 return Ok(None);
             }
             let gate = opinion::gate(db, &ticket)?;
@@ -1318,6 +1382,9 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                     }
                 }
                 writeln!(out, " {}", mark.place)?;
+                for run in &c.unseen {
+                    writeln!(out, "took {} {}", run.upto, run.from.as_str())?;
+                }
             }
             Ok(())
         })
@@ -1357,9 +1424,13 @@ pub(super) fn run(
         ("cancel-landing", (Some(id), None, None)) => {
             cancel(path, &checks::digest(arg(id)?)?, overrides::CLI_ACTOR)
         }
-        ("hold-landing" | "release-landing", (Some(id), None, None)) => {
-            let id = checks::digest(arg(id)?)?;
-            hold(path, &id, command == "hold-landing")
+        ("hold-landing", (Some(id), None, None)) => hold(path, &checks::digest(arg(id)?)?),
+        ("release-landing", (Some(id), ticket, None)) => {
+            let seen = ticket
+                .as_ref()
+                .map(|t| checks::digest(arg(t)?))
+                .transpose()?;
+            release(admission, path, &checks::digest(arg(id)?)?, seen.as_ref())
         }
         ("front-landing", (Some(id), None, None)) => front(path, &checks::digest(arg(id)?)?),
         ("pause-landing", (None, None, None)) => pause_landing(path, overrides::CLI_ACTOR),

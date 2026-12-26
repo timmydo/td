@@ -13,7 +13,7 @@ struct Line {
 }
 
 /// Push a commit that writes `file`, a branch's first one on `base`.
-fn push_on(f: &Fixture, base: &str, topic: &str, file: &str, text: &str) {
+pub(super) fn push_on(f: &Fixture, base: &str, topic: &str, file: &str, text: &str) {
     let local = topic.replace("refs/heads/work/", "my-");
     if !f.run(&["show-ref", "repo"]).contains(topic) {
         f.run(&["fork-ref", "repo", MAIN, base, topic]);

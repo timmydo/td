@@ -1,4 +1,4 @@
-store forge version 16;
+store forge version 17;
 
 role forge;
 abort moved = 1;
@@ -181,6 +181,8 @@ table events {
     -- Main's states also need position = 0 and submitted = false, which
     -- main_tip filters: a partial predicate is one conjunct.
     index main_tips (new_tip) where name = 'refs/heads/main',
+    -- Every tip pushed to a branch, for what another push sits on.
+    index pushed (new_tip, generation desc) where submitted = true,
     -- When a branch was deleted, or landed whole.
     index ended (name) where new_tip = '-',
     foreign key (pack) references external_objects,
@@ -231,11 +233,87 @@ table candidates {
     -- The replay onto `against` merged no file by lines; false also for a
     -- candidate from before version 13 recorded it.
     clean bool default false,
+    -- The candidate below, on whose result this one goes; null on main.
+    -- It stays once that one has landed: `current` in `eligibility` tells.
+    below bytes(32)?,
+    -- The pack that holds the result below over what that one goes on.
+    carried bytes(32)?,
+    -- `taken_commits` has all it took over: not of a candidate from before
+    -- version 17, nor of one with commits that `own_commits` lacks.
+    listed bool default false,
     primary key (revision, sequence),
     unique index by_ticket (ticket),
     index by_topic (topic),
+    -- What was prepared on a candidate, the newest first.
+    index by_below (below, revision desc, sequence desc),
     check (revision > 0 and sequence > 0 and policy > 0),
     check (scope in ('topic', 'candidate', 'split')),
+}
+
+-- The commits a push held that main did not, its tip at 0 and then down.
+-- Recorded once, when the forge first looks at the push.
+table own_commits {
+    revision u64,
+    position u32,
+    id text(64),
+    -- Nothing is left out: neither past the 256th nor of what is too large.
+    whole bool,
+    primary key (revision, position),
+    unique index by_id (revision, id),
+    -- The first push that held a commit.
+    index by_commit (id, revision),
+    check (revision > 0),
+}
+
+-- The commits that landed, by the IDs they were pushed with: which PR
+-- brought each to main last, and when.
+table landed_commits {
+    id text(64),
+    topic text(211),
+    generation u64,
+    primary key (id),
+    check (generation > 0),
+}
+
+-- What an open push sits on: the PR `below`, or '' for main. Its own
+-- commits are those after `floor`, or '-' where main alone bounds them.
+-- `landed` names the PR that brought those up to `floor` to main.
+table stacks {
+    revision u64,
+    below text(211),
+    landed text(211),
+    floor text(64),
+    primary key (revision),
+    check (revision > 0 and (below = '' or landed = '')),
+    check (floor != '-' or (below = '' and landed = '')),
+}
+
+-- The pushes whose commits are still to be listed. No candidate of a later
+-- push is made before.
+table unlisted {
+    revision u64,
+    topic text(211),
+    primary key (revision),
+    check (revision > 0),
+}
+
+-- The commits of a candidate, by their place in its push, that another PR
+-- was the first to push, and that one's branch.
+table taken_commits {
+    ticket bytes(32),
+    id text(64),
+    position u32,
+    topic text(211),
+    primary key (ticket, id),
+}
+
+-- When a branch let go of all it held, so that whatever becomes of it later
+-- is other work: a push that left it no commits of its own, as main has its
+-- tip or an older open PR ends there too, or an operator's replacement.
+table emptied {
+    topic text(211),
+    generation u64,
+    primary key (topic, generation),
 }
 
 table attempts {
@@ -437,11 +515,14 @@ table consents {
     -- The owner keeps the branch out of the line, or moved it to the front.
     held bool default false,
     front_ms u64 default 0,
+    -- The candidate the owner saw last: the one approved, or released on.
+    seen bytes(32) default x'0000000000000000000000000000000000000000000000000000000000000000',
     primary key (id),
     unique index standing (topic) where active = true,
     index by_age (at_ms) where active = true,
     index by_ticket (ticket, at_ms),
     index by_change (change),
+    index by_topic (topic, at_ms),
     foreign key (change) references external_objects,
     check (actor != '' and size > 0),
     check ((active = true and ended = '-')
@@ -1053,6 +1134,16 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
     for s in stood {
         update consents set active = false, ended = 'removed' where id = s.id;
     }
+    -- So does the PR the branch had, though the branch is still there.
+    let over = select singleton from repository
+        where singleton = 1 and $received = false and $old != '-';
+    for o in over {
+        insert emptied (topic, generation) values ($name, $g) on conflict ignore;
+    }
+    let pushed = select singleton from repository where singleton = 1 and $received = true;
+    for p in pushed {
+        insert unlisted (revision, topic) values ($g, $name);
+    }
     insert events (generation, position, name, old_tip, new_tip, pack, submitted)
         values ($g, $pos, $name, $old, $tip, $pack, $received);
 }
@@ -1075,6 +1166,7 @@ command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
     }
     update branches set tip = $tip, series = $series, submission = $g,
         decision = 0, prepared = 0, disposition = 'pending' where name = $name;
+    insert unlisted (revision, topic) values ($g, $name);
     insert events (generation, position, name, old_tip, new_tip, pack, series, submitted)
         values ($g, $pos, $name, $old, $tip, $root, $series, true);
 }
@@ -1371,6 +1463,213 @@ query triage(context bytes(32)) for forge {
     from branches as b where b.submission > 0 order by key limit 1025 scan 256
 }
 
+query recorded(revision u64) for forge {
+    select position from own_commits where revision = $revision and position = 0
+}
+
+command record_commits(revision u64, ids [text(64); 256], topic text(211), own bool, whole bool) for forge {
+    delete from unlisted where revision = $revision;
+    for id, n in $ids {
+        insert own_commits (revision, position, id, whole) values ($revision, n, id, $whole) on conflict ignore;
+    }
+    let gone = select singleton from repository where singleton = 1 and $own = false;
+    for g in gone {
+        insert emptied (topic, generation) values ($topic, $revision) on conflict ignore;
+    }
+}
+
+-- Whether a branch held nothing of its own from one push until another. The
+-- first counts: what it ends in was never that branch's.
+query gave_up(topic text(211), after u64, until u64) for forge {
+    select generation from emptied
+    where topic = $topic and generation >= $after and generation < $until
+    order by key limit 1
+}
+
+-- The pushes whose tip is one of a push's commits below its own tip: of each
+-- commit the newest, since those of branches long gone stay here.
+query held_tips(revision u64) for forge {
+    select p.position, p.id, e.generation, e.name from own_commits as p
+        join events as e using pushed limit 64 scan 65 on e.new_tip = p.id and e.submitted = true
+    where p.revision = $revision and p.position > 0 order by key limit 990
+}
+
+-- A current candidate that goes on another one's result.
+query borne(ticket bytes(32)) for forge {
+    select c.ticket from candidates as c using by_below
+        join branches as b on b.name = c.topic and b.submission = c.revision and b.prepared = c.sequence
+    where c.below = $ticket order by key limit 1 scan 256
+}
+
+-- A branch's pushes by which it let go of what the one `after` held: of a
+-- commit below that one's tip, or of a tip main had. The forge tells other
+-- ways when it lists a push; these also of pushes from before it did, and
+-- where main has what is left.
+query went_back(topic text(211), after u64, until u64) for forge {
+    select e.generation from events as e using by_topic
+    where e.name = $topic and e.submitted = true and e.generation > $after and e.generation < $until
+        and (exists(select p.position from own_commits as p using by_id
+                where p.revision = $after and p.id = e.new_tip and p.position > 0)
+            or exists(select m.generation from events as m using main_tips
+                where m.name = 'refs/heads/main' and m.new_tip = e.new_tip and m.generation < e.generation))
+    order by key limit 1 scan 256
+}
+
+-- The nearest to its tip of a push's commits that another push holds too.
+query shared(revision u64, other u64) for forge {
+    select p.position, p.id from own_commits as p
+    where p.revision = $revision and exists(select o.id from own_commits as o using by_id
+        where o.revision = $other and o.id = p.id)
+    order by key limit 1 scan 256
+}
+
+-- The commits of a push that some PR brought to main.
+query landed_parts(revision u64) for forge {
+    select p.position, p.id, l.topic, l.generation from own_commits as p
+        join landed_commits as l on l.id = p.id
+    where p.revision = $revision order by key limit 256
+}
+
+query unlisted() for forge {
+    select revision, topic from unlisted order by key limit 64
+}
+
+-- One whose packs cannot be read. `events` still has its tip.
+command skip_push(revision u64) for forge {
+    delete from unlisted where revision = $revision;
+}
+
+-- Which of a candidate's own commits another PR was the first to push. All
+-- earlier pushes are listed; of one from before version 17, or that cannot
+-- be read, the tip still counts. A branch's name used again is another PR.
+command take_commits(ticket bytes(32)) for forge {
+    let c = select topic, revision, through, source_base from candidates using by_ticket
+        where ticket = $ticket;
+    let last = select position from own_commits using by_id
+        where revision = c.revision and id = c.through;
+    for l in last {
+        let own = select o.position, o.id from own_commits as o
+            where o.revision = c.revision and o.position >= l.position
+                and not exists(select b.id from own_commits as b using by_id
+                    where b.revision = c.revision and b.id = c.source_base and b.position <= o.position)
+            order by key limit 256 scan 257;
+        for o in own {
+            let first = select p.revision, e.name from own_commits as p using by_commit
+                join events as e on e.generation = p.revision and e.position = 0
+                where p.id = o.id order by key limit 1;
+            for f in first {
+                let other = select singleton from repository where singleton = 1
+                    and not exists(select t.generation from events as t using pushed
+                        where t.new_tip = o.id and t.submitted = true and t.generation < f.revision
+                            and t.name = c.topic scan 64)
+                    and (f.name != c.topic
+                        or exists(select b.name from branches as b where b.name = c.topic and b.replaced > f.revision)
+                        or exists(select x.generation from events as x using ended where x.name = c.topic
+                            and x.new_tip = '-' and x.generation > f.revision and x.generation < c.revision));
+                for x in other {
+                    insert taken_commits (ticket, id, position, topic)
+                        values ($ticket, o.id, o.position, f.name) on conflict ignore;
+                }
+                let tip = select t.generation, t.name from events as t using pushed
+                    where t.new_tip = o.id and t.submitted = true and t.generation < f.revision
+                        and (t.name < 'refs/heads/draft/' or t.name >= 'refs/heads/draft0')
+                    order by key desc limit 1 scan 64;
+                for t in tip {
+                    let before = select singleton from repository where singleton = 1
+                        and (t.name != c.topic
+                            or exists(select b.name from branches as b where b.name = c.topic and b.replaced > t.generation)
+                            or exists(select x.generation from events as x using ended where x.name = c.topic
+                                and x.new_tip = '-' and x.generation > t.generation and x.generation < c.revision));
+                    for x in before {
+                        insert taken_commits (ticket, id, position, topic)
+                            values ($ticket, o.id, o.position, t.name) on conflict ignore;
+                    }
+                }
+            }
+        }
+        update candidates using by_ticket set listed = true where ticket = $ticket
+            and (exists(select b.id from own_commits as b using by_id
+                    where b.revision = c.revision and b.id = c.source_base)
+                or exists(select b.id from own_commits as b
+                    where b.revision = c.revision and b.position = 0 and b.whole = true));
+    }
+    -- An approval from before version 17 was given on it.
+    let old = select id from consents using by_ticket where ticket = $ticket limit 8;
+    for s in old {
+        update consents set seen = $ticket where id = s.id and active = true
+            and seen = x'0000000000000000000000000000000000000000000000000000000000000000';
+    }
+}
+
+-- The candidates from before version 17 that count: the current ones, and
+-- those that an approval was given on.
+query unlooked() for forge {
+    select c.ticket from branches as b
+        join candidates as c on c.revision = b.submission and c.sequence = b.prepared and c.listed = false
+    where b.submission > 0 order by key limit 1025 scan 256
+}
+
+query unlooked_approved() for forge {
+    select s.ticket from consents as s using by_age
+        join candidates as c using by_ticket on c.ticket = s.ticket and c.listed = false
+    where s.active = true order by key limit 1025
+}
+
+-- The commits a candidate took over, and whether another one had them too.
+query taken_over(ticket bytes(32), seen bytes(32)) for forge {
+    select t.position, t.id, t.topic,
+        exists(select a.id from taken_commits as a where a.ticket = $seen and a.id = t.id)
+    from taken_commits as t where t.ticket = $ticket order by key limit 256
+}
+
+-- A candidate from before its push came to sit on an open PR: it holds the
+-- commits of that one too.
+query overtaken(ticket bytes(32)) for forge {
+    select s.below from candidates as c using by_ticket
+        join stacks as s on s.revision = c.revision and s.floor != c.source_base
+        join branches as b on b.name = s.below
+    where c.ticket = $ticket
+}
+
+query own_position(revision u64, id text(64)) for forge {
+    select position from own_commits using by_id where revision = $revision and id = $id
+}
+
+-- When the branch that made a push began: its last end before that.
+query branch_began(topic text(211), revision u64) for forge {
+    select generation from events using ended
+    where name = $topic and new_tip = '-' and generation < $revision order by key desc limit 1
+}
+
+-- How a branch ended after a push: its last tip, and whether it became main.
+query branch_ended(topic text(211), revision u64) for forge {
+    select e.generation, e.old_tip,
+        exists(select l.ticket from landings as l using by_generation where l.generation = e.generation)
+            or exists(select s.id from main_sets as s where s.generation = e.generation)
+    from events as e using ended
+    where e.name = $topic and e.new_tip = '-' and e.generation > $revision
+    order by key limit 1
+}
+
+query main_rewritten() for forge {
+    select generation from main_sets where forward = false order by key desc limit 1 scan 256
+}
+
+query stacks() for forge {
+    select b.submission, s.below, s.landed, s.floor from branches as b
+        join stacks as s on s.revision = b.submission
+    where b.submission > 0 order by key limit 1025 scan 128
+}
+
+query stack(revision u64) for forge {
+    select below, landed, floor from stacks where revision = $revision
+}
+
+command set_stack(revision u64, below text(211), landed text(211), floor text(64)) for forge {
+    insert stacks (revision, below, landed, floor) values ($revision, $below, $landed, $floor)
+        on conflict update set below = $below, landed = $landed, floor = $floor;
+}
+
 query review_history(revision u64, after u64) for forge {
     select sequence, disposition from decisions
     where revision = $revision and sequence > $after order by key limit 64
@@ -1431,10 +1730,17 @@ query later_plan(revision u64, sequence u64) for forge {
 
 command block_preparation(name text(211), revision u64, tip text(64), previous u64,
                           decision u64, policy u64, epoch bytes(16), against text(64),
-                          through text(64), reason text(9)) for forge {
+                          through text(64), reason text(9), below bytes(32)?) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = $against else stale;
+    -- On main, or on the result of all of another open PR's current candidate.
+    require one repository where singleton = 1 and (($below is null
+            and exists(select m.name from branches as m where m.name = 'refs/heads/main' and m.tip = $against))
+        or exists(select l.ticket from candidates as l using by_ticket where l.ticket = $below
+            and l.epoch = $epoch and l.result = $against and l.through = l.tip and l.topic != $name
+            and exists(select b.name from branches as b where b.name = l.topic and b.submission = l.revision
+                and b.tip = l.tip and b.prepared = l.sequence and b.decision = l.decision
+                and b.disposition = 'pending'))) else stale;
     require one protection where singleton = 1 and version = $policy else stale;
     insert preparation_blocks (revision, previous, decision, policy, epoch, against, through, reason)
         values ($revision, $previous, $decision, $policy, $epoch, $against, $through, $reason)
@@ -1453,17 +1759,25 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
                 ticket bytes(32), epoch bytes(16), through text(64), against text(64),
                 result text(64), tree text(64), who bytes(..1024), decision u64,
                 policy u64, context bytes(32), source_base text(64), prepared_ms u64,
-                clean bool) for forge {
+                clean bool, below bytes(32)?, carried bytes(32)?) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = $against else stale;
+    require none unlisted where revision < $revision else stale;
+    -- On main, or on the result of all of another open PR's current candidate.
+    require one repository where singleton = 1 and (($below is null
+            and exists(select m.name from branches as m where m.name = 'refs/heads/main' and m.tip = $against))
+        or exists(select l.ticket from candidates as l using by_ticket where l.ticket = $below
+            and l.epoch = $epoch and l.result = $against and l.through = l.tip and l.topic != $name
+            and exists(select b.name from branches as b where b.name = l.topic and b.submission = l.revision
+                and b.tip = l.tip and b.prepared = l.sequence and b.decision = l.decision
+                and b.disposition = 'pending'))) else stale;
     require one protection where singleton = 1 and version = $policy else stale;
     let p = select scope, suite from protection where singleton = 1;
     insert candidates (revision, sequence, ticket, epoch, topic, tip, through, against,
-        result, tree, who, decision, policy, scope, suite, context, source_base, prepared_ms, clean)
+        result, tree, who, decision, policy, scope, suite, context, source_base, prepared_ms, clean, below, carried)
         values ($revision, $previous + 1, $ticket, $epoch, $name, $tip, $through, $against,
             $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context, $source_base, $prepared_ms,
-            $clean);
+            $clean, $below, $carried);
     update branches set prepared = $previous + 1 where name = $name;
     -- A new push: the forge asks for its review.
     let first = select singleton from repository where singleton = 1 and $previous = 0
@@ -1474,6 +1788,9 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
     }
 }
 
+-- Whether a candidate can be decided: `current` needs main under it. Without
+-- that it still stands if every other lease holds and the one below, whose
+-- whole result it goes on, does too.
 query eligibility(ticket bytes(32), epoch bytes(16)) for forge {
     select c.revision, c.context,
         c.epoch = $epoch and
@@ -1483,7 +1800,15 @@ query eligibility(ticket bytes(32), epoch bytes(16)) for forge {
         exists(select m.name from branches as m where m.name = 'refs/heads/main'
             and m.tip = c.against) and
         exists(select p.version from protection as p where p.singleton = 1 and p.version = c.policy),
-        c.scope = 'split'
+        c.scope = 'split',
+        c.epoch = $epoch and
+        exists(select b.name from branches as b where b.name = c.topic and
+            b.submission = c.revision and b.tip = c.tip and b.prepared = c.sequence
+            and b.disposition = 'pending' and b.decision = c.decision) and
+        exists(select p.version from protection as p where p.singleton = 1 and p.version = c.policy),
+        exists(select l.ticket from candidates as l using by_ticket where l.ticket = c.below
+            and l.through = l.tip and l.result = c.against),
+        c.below, c.carried, c.against, c.topic
     from candidates as c using by_ticket where c.ticket = $ticket
 }
 
@@ -1657,7 +1982,7 @@ query check_override(ticket bytes(32)) for forge {
 }
 
 query ticket(ticket bytes(32)) for forge {
-    select topic, tip, through, against, result, who from candidates using by_ticket
+    select topic, tip, through, against, result, who, source_base from candidates using by_ticket
     where ticket = $ticket
 }
 
@@ -1738,6 +2063,31 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
         }
     }
     insert landings (ticket, generation, review) values ($ticket, $g, 'none');
+    -- Its commits from the last one down to where it began on main.
+    let last = select position from own_commits using by_id
+        where revision = c.revision and id = c.through;
+    let base = select position from own_commits using by_id
+        where revision = c.revision and id = c.source_base;
+    let whole = select singleton from repository where singleton = 1 and not exists(
+        select id from own_commits using by_id where revision = c.revision and id = c.source_base);
+    for l in last {
+        for b in base {
+            let brought = select id from own_commits
+                where revision = c.revision and position >= l.position and position < b.position limit 256;
+            for own in brought {
+                insert landed_commits (id, topic, generation) values (own.id, c.topic, $g)
+                    on conflict update set topic = c.topic, generation = $g;
+            }
+        }
+        for w in whole {
+            let brought = select id from own_commits
+                where revision = c.revision and position >= l.position limit 256;
+            for own in brought {
+                insert landed_commits (id, topic, generation) values (own.id, c.topic, $g)
+                    on conflict update set topic = c.topic, generation = $g;
+            }
+        }
+    }
     let allowed = select reviewer from agent_reviews using current
         where revision = c.revision and latest = true and verdict != 'wait' and epoch = $epoch
             and (ticket = $ticket or (clean = true and c.clean = true
@@ -1801,8 +2151,8 @@ command stand(id bytes(32), ticket bytes(32), topic text(211), epoch bytes(16), 
     for s in stood {
         update consents set active = false, ended = 'replaced' where id = s.id;
     }
-    insert consents (id, ticket, topic, epoch, actor, at_ms, change, size)
-        values ($id, $ticket, $topic, $epoch, $actor, $at_ms, $change, $size);
+    insert consents (id, ticket, topic, epoch, actor, at_ms, change, size, seen)
+        values ($id, $ticket, $topic, $epoch, $actor, $at_ms, $change, $size, $ticket);
 }
 
 -- What an approval needs of a candidate's branch: whether the candidate is
@@ -1861,6 +2211,12 @@ command join_group(key bytes(32), position u64, ticket bytes(32), consent bytes(
     require none overrides where ticket = $ticket else stale;
     require one consents where id = $consent and active = true and held = false
         and topic = c.topic else stale;
+    -- It has no commit of another PR that the owner has not seen in it.
+    let s = select seen from consents where id = $consent;
+    require one candidates using by_ticket where ticket = $ticket
+        and (listed = true or ticket = s.seen) else stale;
+    require none taken_commits where ticket = $ticket and not exists(select a.id from taken_commits as a
+        where a.ticket = s.seen and a.id = taken_commits.id) scan 257 else stale;
     insert check_group_members (key, position, ticket, revision, consent, tree)
         values ($key, $position, $ticket, c.revision, $consent, $tree);
 }
@@ -1945,10 +2301,20 @@ command vouch(key bytes(32), ticket bytes(32), evidence bytes(32), full u64, rec
     }
 }
 
-command hold_consent(id bytes(32), epoch bytes(16), held bool) for forge {
+command hold_consent(id bytes(32), epoch bytes(16)) for forge {
+    require one consents where id = $id and epoch = $epoch and active = true and held = false else stale;
+    update consents set held = true where id = $id;
+}
+
+-- End a hold on the candidate the owner saw, which the approval covers from
+-- then on.
+command release_consent(id bytes(32), epoch bytes(16), ticket bytes(32)) for forge {
     require one consents where id = $id and epoch = $epoch and active = true
-        and held != $held else stale;
-    update consents set held = $held where id = $id;
+        and (held = true or seen != $ticket) else stale;
+    let s = select topic from consents where id = $id;
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
+        and topic = s.topic else stale;
+    update consents set held = false, seen = $ticket where id = $id;
 }
 
 command front_consent(id bytes(32), epoch bytes(16), at_ms u64) for forge {
@@ -1960,7 +2326,12 @@ query standing() for forge {
     select s.id, s.ticket, s.topic, s.epoch, s.actor, s.at_ms, s.change, s.size, s.held, s.front_ms,
         b.submission,
         exists(select m.key from check_group_members as m using by_consent
-            where m.consent = s.id and m.revision = b.submission and m.alone = true)
+            where m.consent = s.id and m.revision = b.submission and m.alone = true),
+        s.seen,
+        exists(select c.ticket from candidates as c where c.revision = b.submission and c.sequence = b.prepared
+            and c.ticket != s.seen and c.listed = false),
+        exists(select c.ticket from candidates as c where c.revision = b.submission and c.sequence = b.prepared
+            and c.ticket != s.seen and exists(select t.id from taken_commits as t where t.ticket = c.ticket))
     from consents as s using by_age join branches as b on b.name = s.topic
     where s.active = true order by key limit 1025
 }
@@ -1996,7 +2367,12 @@ query standing_for(topic text(211)) for forge {
     select s.id, s.ticket, s.topic, s.epoch, s.actor, s.at_ms, s.change, s.size, s.held, s.front_ms,
         b.submission,
         exists(select m.key from check_group_members as m using by_consent
-            where m.consent = s.id and m.revision = b.submission and m.alone = true)
+            where m.consent = s.id and m.revision = b.submission and m.alone = true),
+        s.seen,
+        exists(select c.ticket from candidates as c where c.revision = b.submission and c.sequence = b.prepared
+            and c.ticket != s.seen and c.listed = false),
+        exists(select c.ticket from candidates as c where c.revision = b.submission and c.sequence = b.prepared
+            and c.ticket != s.seen and exists(select t.id from taken_commits as t where t.ticket = c.ticket))
     from consents as s using standing join branches as b on b.name = s.topic
     where s.topic = $topic and s.active = true
 }
@@ -2060,6 +2436,12 @@ command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_m
     require one consents where id = $consent and active = true and held = false
         and epoch = $epoch and topic = c.topic else stale;
     require none overrides where ticket = $ticket else stale;
+    -- It has no commit of another PR that the owner has not seen in it.
+    let s = select seen from consents where id = $consent;
+    require one candidates using by_ticket where ticket = $ticket
+        and (listed = true or ticket = s.seen) else stale;
+    require none taken_commits where ticket = $ticket and not exists(select a.id from taken_commits as a
+        where a.ticket = s.seen and a.id = taken_commits.id) scan 257 else stale;
     insert automatic_landings (ticket, consent, at_ms) values ($ticket, $consent, $at_ms);
 }
 
@@ -2155,18 +2537,18 @@ query main_set(id bytes(32)) for forge {
 }
 
 query queue() for forge {
-    select name, submission, tip, decision, disposition, prepared
+    select name, submission, tip, decision, disposition, prepared, replaced, integrated
     from branches where submission > 0 order by key limit 1025 scan 128
 }
 
 query queued_ticket(ticket bytes(32)) for forge {
-    select b.name, b.submission, b.tip, b.decision, b.disposition, b.prepared
+    select b.name, b.submission, b.tip, b.decision, b.disposition, b.prepared, b.replaced, b.integrated
     from candidates as c using by_ticket join branches as b on b.name = c.topic
     where c.ticket = $ticket and b.submission = c.revision and b.prepared = c.sequence
 }
 
 query queued(revision u64, sequence u64) for forge {
-    select ticket, through, result, context, source_base, tree, prepared_ms from candidates
+    select ticket, through, result, context, source_base, tree, prepared_ms, below from candidates
     where revision = $revision and sequence = $sequence
 }
 
@@ -2480,16 +2862,17 @@ query named_issues(ticket bytes(32)) for forge {
 }
 
 -- The branches whose current candidate names an open issue. Current is as
--- in `eligibility`, so that each has a page.
+-- in `eligibility`, so that each has a page; the caller asks it of one on
+-- another PR's.
 query naming_issue(number u64, epoch bytes(16)) for forge {
-    select b.name, c.ticket from branches as b
+    select b.name, c.ticket, c.below is not null from branches as b
         join candidates as c on c.revision = b.submission and c.sequence = b.prepared
         join candidate_issues as n on n.ticket = c.ticket and n.number = $number
     where b.submission > 0 and b.prepared > 0 and b.disposition = 'pending'
         and b.tip = c.tip and b.decision = c.decision and c.epoch = $epoch
         and exists(select number from issues where number = $number and open = true)
-        and exists(select m.name from branches as m where m.name = 'refs/heads/main'
-            and m.tip = c.against)
+        and (c.below is not null or exists(select m.name from branches as m
+            where m.name = 'refs/heads/main' and m.tip = c.against))
         and exists(select p.version from protection as p where p.singleton = 1
             and p.version = c.policy)
         and not exists(select ticket from landings where ticket = c.ticket)

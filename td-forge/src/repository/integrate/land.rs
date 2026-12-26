@@ -201,11 +201,10 @@ pub(super) fn admit_pass(
     path: &Path,
     token: &[u8; 32],
 ) -> Result<(), Failure> {
-    let (ticket, selected, exact) =
-        Ticket::load(admission, path, token, |db, _, revision, context, split| {
-            let checks = Checks::read(db, revision, &context, token, split)?;
-            Ok(standing::on_main(db, token, &checks)?.is_none())
-        })?;
+    let (ticket, selected, exact) = Ticket::load(admission, path, token, |db, _, lease| {
+        let checks = lease.checks(db, token)?;
+        Ok(standing::on_main(db, token, &checks)?.is_none())
+    })?;
     if exact {
         return Ok(());
     }
@@ -226,9 +225,9 @@ pub(super) fn run(
     result: &str,
     intent: Intent<'_>,
 ) -> Result<(), Failure> {
-    let (ticket, selected, (pass, exact)) =
-        Ticket::load(admission, path, token, |db, _, revision, context, split| {
-            let checks = Checks::read(db, revision, &context, token, split)?;
+    let (ticket, selected, (pass, exact, borne)) =
+        Ticket::load(admission, path, token, |db, _, lease| {
+            let checks = lease.checks(db, token)?;
             let pass = match intent {
                 Intent::Approved(_) => checks.accepted(),
                 Intent::Standing {
@@ -248,7 +247,12 @@ pub(super) fn run(
             let exact = pass == Pass::NONE
                 || matches!(intent, Intent::Standing { grouped: true, .. })
                 || standing::on_main(db, token, &checks)?.is_none();
-            Ok((pass, exact))
+            let mut borne = false;
+            db.query("borne", &[Arg::Value(Bytes(token))], |_| {
+                borne = true;
+                Ok(())
+            })?;
+            Ok((pass, exact, borne))
         })?;
     let pair = ticket.pair(selected)?;
     let format = pair.tip.format();
@@ -274,7 +278,10 @@ pub(super) fn run(
         })
     };
     let start = pair.target.parts.len();
-    if id == ticket.through
+    // What goes on this candidate names the pack that its replay gives, so with
+    // the pushed packs instead no index of theirs would hold any longer.
+    if !borne
+        && id == ticket.through
         && id == pair.submission.id
         && pair.submission.digest == pair.target.digest
         && pair.submission.parts.starts_with(&pair.target.parts)

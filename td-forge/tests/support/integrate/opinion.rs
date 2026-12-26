@@ -474,7 +474,7 @@ fn a_landing_and_a_wait_exclude_each_other() {
 #[test]
 #[ignore = "requires host Git"]
 fn what_was_there_before_reviews_counts_as_unreviewed() {
-    use td_db_types::Value::{Bool, Bytes, Text, Uint};
+    use td_db_types::Value::{Bool, Bytes, Null, Text, Uint};
     const BEFORE: &[u8] = include_bytes!("../../../schema/forge-v12.tdb");
     let mut f = Fixture {
         db: Database::start_at(12),
@@ -559,9 +559,11 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
             Text(&main),
             Uint(1),
             Bool(true),
+            Null,
+            Null,
         ];
-        // An older store's command does not take the last one.
-        let count = args.len() - usize::from(!clean);
+        // An older store's command does not take the last three.
+        let count = args.len() - if clean { 0 } else { 3 };
         write(db, schema, &[("prepare", args.get(..count).unwrap())]);
     };
     let land = |db: &Database, schema: &[u8], ticket: &[u8; 32], tip, g, root: &[u8; 32]| {
@@ -793,6 +795,8 @@ fn an_approval_that_needed_the_owner_lands_after_the_update() {
         ];
         write(&f.db, NOW, &[("post_review", &post)]);
         assert_eq!(awaits(&f), "pass");
+        // As the first pass after the update does.
+        write(&f.db, NOW, &[("take_commits", &[Bytes(&ticket)])]);
         let evidence = id32(EVIDENCE);
         let bound = [
             Bytes(&ticket),

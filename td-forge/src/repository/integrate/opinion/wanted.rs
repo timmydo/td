@@ -581,7 +581,7 @@ pub(in crate::repository) fn bundle<'a>(
             named(db, format, names)
         })
     })?;
-    let (ticket, selected, ()) = Ticket::load(admission, path, &ticket, |_, _, _, _, _| Ok(()))?;
+    let (ticket, selected, ()) = Ticket::load(admission, path, &ticket, |_, _, _| Ok(()))?;
     ticket.inspect(admission, selected, "candidate-bundle", out)
 }
 

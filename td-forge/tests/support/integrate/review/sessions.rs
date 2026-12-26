@@ -9,7 +9,7 @@ mod console;
 #[path = "fixes.rs"]
 mod fixes;
 #[path = "issues.rs"]
-mod issues;
+pub(in super::super) mod issues;
 #[path = "passkeys.rs"]
 mod passkeys;
 

@@ -104,6 +104,8 @@ struct Head {
     series: u64,
     parts: Vec<[u8; 32]>,
     bases: Vec<Id>,
+    /// Its last commits are of PRs that have not landed: no branch has it.
+    unlanded: bool,
 }
 
 impl Head {
@@ -175,6 +177,7 @@ fn read_head(
             series,
             parts: Vec::new(),
             bases: Vec::new(),
+            unlanded: false,
         });
         Ok(())
     };
@@ -767,6 +770,8 @@ struct Pair<'a> {
     tip: td_git::Tip<'a>,
     target: Head,
     onto: td_git::Tip<'a>,
+    /// The commits up to this one are on the target already.
+    floor: Option<Id>,
 }
 
 impl Pair<'_> {
@@ -779,10 +784,8 @@ impl Pair<'_> {
             .inspect(admission, &self.submission, self.tip, |reader| {
                 self.objects
                     .inspect(admission, &self.target, self.onto, |other| {
-                        if self.onto.reference() == integrate::MAIN {
-                            if let Some(id) = self.submission.integrated {
-                                reader.replay_after(id)?;
-                            }
+                        if let Some(id) = self.floor {
+                            reader.replay_after(id)?;
                         }
                         run(reader, other)
                     })
@@ -849,6 +852,7 @@ fn select_with<'a, T>(
     let onto = checked_tip(format, target, against, &upstream)?;
     Ok((
         Pair {
+            floor: submission.integrated.filter(|_| target == integrate::MAIN),
             ready,
             objects,
             submission,

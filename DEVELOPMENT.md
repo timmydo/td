@@ -317,6 +317,34 @@ git worktree add --track -b <branch> ~/src/td-worktrees/<branch> origin/<branch>
 Deleting a branch closes its pull request:
 `git push origin --delete <branch>`.
 
+### Pull requests on top of others
+
+Do not wait for a pull request to land before going on. Start the next
+branch at its tip and push it as usual:
+
+```text
+git worktree add --no-track -b <upper> ~/src/td-worktrees/<upper> <lower>
+git push -u origin HEAD:refs/heads/<upper>
+```
+
+The forge sees that the branch contains the other pull request's tip. The
+upper one shows only its own commits and lands after the lower one. When
+the lower one is amended, rebased or lands, the forge replays the upper one
+by itself; you need not rebase for that. If its page says "Conflicts with
+<lower>", rebase your own commits onto that branch's new tip and push with
+the lease:
+
+```text
+git rebase --onto origin/<lower> <old lower tip>
+```
+
+If the lower branch is deleted without landing, or reset to an earlier
+commit, the commits it leaves become part of the upper pull request; rebase
+to drop them. The last column of `checks`
+names the branch a pull request sits on. The forge prepares at most eight
+on top of each other, and reviews and checks one once those below it have
+landed (`td-forge/DESIGN.md`, "Stacks").
+
 ### Drafts
 
 To keep unfinished work on the forge, push it as a draft, under `draft/`:

@@ -97,6 +97,17 @@ fn words(
         })?;
     } else if mark.consent.held {
         page.text("On hold: not checked and not landed")?;
+        for run in &mark.consent.unseen {
+            page.text(". You have not approved ")?;
+            foreign(page, run, &mark.consent.topic)?;
+        }
+        if mark.consent.beyond {
+            page.text(if mark.consent.unseen.is_empty() {
+                ". It has too many commits to compare with what you approved. A release approves this version"
+            } else {
+                ". A release approves that too"
+            })?;
+        }
     } else if switch.pause.paused {
         page.text("Automatic landing is paused")?;
     } else if switch.policy != standing::Policy::Valid {
@@ -126,8 +137,11 @@ fn review(mark: &Mark) -> Option<&'static str> {
 
 fn alone(mark: &Mark, state: &str, review: Option<&'static str>) -> &'static str {
     let failed = "Check failed: lands once a new push or a retry passes";
+    let after = "Approved to land when ready, after the PR below";
     match (state, mark.waits.as_ref().map(|w| &w.check)) {
         ("conflict", _) => "Conflicts with main: lands once a push resolves that",
+        ("clash", _) => "Conflicts with the PR below: lands once a push resolves that",
+        ("waits", _) => after,
         ("nonlinear" | "headers" | "empty", _) => {
             "Its commits cannot be put on main: lands once a push changes that"
         }
@@ -140,6 +154,7 @@ fn alone(mark: &Mark, state: &str, review: Option<&'static str>) -> &'static str
         (_, Some(check)) if check.failed() => {
             "Check failed on the current main: lands once a new push or a retry passes"
         }
+        ("stacked", _) => after,
         ("pass", waits) => match (review, waits) {
             (Some(review), _) => review,
             _ if mark.reviewing() => "Waiting for another review",
@@ -167,18 +182,30 @@ fn button(
     name: &str,
     label: &str,
 ) -> Render {
+    press(page, consent, &consent.ticket, name, label)
+}
+
+fn press(
+    page: &mut Page<'_, impl Reservations>,
+    consent: &Consent,
+    ticket: &[u8; 32],
+    name: &str,
+    label: &str,
+) -> Render {
     page.markup(format_args!(
         r#"<button name="{name}" value="{}.{}">{label}</button> "#,
         Id::Sha256(consent.id),
-        Id::Sha256(consent.ticket)
+        Id::Sha256(*ticket)
     ))
 }
 
-/// The buttons that move a branch in the line.
+/// The buttons that move a branch in the line. A release names the candidate
+/// that the page shows.
 fn moves(page: &mut Page<'_, impl Reservations>, mark: &Mark) -> Render {
     let consent = &mark.consent;
     if consent.held {
-        return button(page, consent, "release", "Release");
+        let shown = mark.ticket.as_ref().unwrap_or(&consent.seen);
+        return press(page, consent, shown, "release", "Release");
     }
     if !matches!(mark.place, Place::Nth(1)) {
         button(page, consent, "front", "Move to front")?;
@@ -448,7 +475,8 @@ pub(super) fn submit(
             *requested = Target::Ticket(key);
             let done = match action {
                 "front" => standing::front(path, &id),
-                _ => standing::hold(path, &id, action == "hold"),
+                "hold" => standing::hold(path, &id),
+                _ => standing::release(admission, path, &id, Some(&ticket)),
             };
             if let Err(e) = done {
                 if stale(&e) {
@@ -518,6 +546,12 @@ pub(super) fn since<A: Reservations>(
             Beyond::Unknown => {
                 page.markup(format_args!(
                     r#"<p>The forge kept no copy of what you approved, since main or the branch had already moved on when you did, or it was too large. <a href="?pr={key}">Review the whole PR</a>.</p>"#
+                ))?;
+                return Ok(());
+            }
+            Beyond::Below => {
+                page.markup(format_args!(
+                    r#"<p>The PR below it has changed since you approved, so there is nothing to compare with. <a href="?pr={key}">Review the whole PR</a>.</p>"#
                 ))?;
                 return Ok(());
             }

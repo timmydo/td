@@ -161,7 +161,8 @@ fn render(
     token: &[u8; 32],
     through: u64,
 ) -> Result<(), Failure> {
-    let (revision, context, current, split) = eligibility(db, token)?;
+    let lease = stack::lease(db, token)?;
+    let (revision, context) = (lease.revision, lease.context);
     let args = [Arg::Value(Bytes(token))];
     page.text("<h1>Decision history</h1>")?;
     let push = push_number(page.admission, db, token)?;
@@ -199,8 +200,8 @@ fn render(
     related(db, page, token, false)?;
     let (_, sent) = feedback::list(db, page, token, false)?;
     task(db, page, revision, token, sent)?;
-    let checks = Checks::read(db, revision, &context, token, split)?;
-    let state = classify(db, token, current, &checks)?;
+    let checks = lease.checks(db, token)?;
+    let state = lease_state(db, token, &lease, &checks)?;
     // At most an approval and a landing, or one disposition.
     let mut decisions: [Option<Decision>; 2] = [None, None];
     let mut count = 0;

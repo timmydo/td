@@ -294,7 +294,7 @@ fn claim(
         let checks = &prepared.checks;
         if matches!(
             prepared.state,
-            "stale" | "landed" | "approved" | "overridden"
+            "stale" | "stacked" | "landed" | "approved" | "overridden"
         ) || retry.is_some_and(|r| r.ticket != prepared.ticket)
         {
             continue;
@@ -372,7 +372,7 @@ fn claim(
             let bundle = if group.is_some() {
                 packed.take().ok_or_else(invalid)?
             } else {
-                match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _, _| Ok(())) {
+                match Ticket::load(admission, path, &prepared.ticket, |_, _, _| Ok(())) {
                     Ok((ticket, selected, ())) => bridge::prepare(admission, ticket, selected)?,
                     Err(Failure::Refs(refs::Error::Stale)) => continue,
                     Err(e) => return Err(e),
@@ -563,12 +563,14 @@ fn watch(
     let suite = checks::digest(arg(&suite)?)?;
     let interval = interval(arg(&mode)?)?;
     let argv = program(admission, args)?;
+    let mut seen = None;
     loop {
         schedule::prepare(
             admission,
             path,
             identity,
             schedule::Mode::Automatic(&suite),
+            &mut seen,
             &mut out,
         )?;
         for dispatch in [
@@ -641,6 +643,7 @@ pub(super) fn run(
         }
         let slot = pool::Slot::open(path, arg(&first)?, &suite, retry.is_some())?;
         let mut out = out;
+        let mut seen = None;
         loop {
             if slot.selected(path)? {
                 // Free lost jobs' checks before claiming: they may be retried.
@@ -651,6 +654,7 @@ pub(super) fn run(
                         path,
                         identity,
                         schedule::Mode::Automatic(&suite),
+                        &mut seen,
                         io::sink(),
                     )?;
                 }
@@ -685,6 +689,7 @@ pub(super) fn run(
             path,
             arg(&first)?,
             schedule::Mode::Automatic(&suite),
+            &mut None,
             io::sink(),
         )?;
         return claim(admission, path, &suite, None, Dispatch::Offer, out);

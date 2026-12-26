@@ -44,8 +44,8 @@ impl Mark {
             && self.pending()
     }
 
-    /// Neither failed, decided nor stale.
-    fn pending(&self) -> bool {
+    /// Neither failed, decided nor stale: on main, or on a PR below.
+    pub(super) fn pending(&self) -> bool {
         matches!(
             self.state,
             "unchecked" | "running" | "canceled" | "await-record" | "pass"
@@ -98,17 +98,36 @@ pub(in super::super) fn line(
     Ok(list)
 }
 
-/// Keep a branch out of the line, or let it back in.
-pub(in super::super) fn hold(path: &Path, id: &[u8; 32], held: bool) -> Result<(), Failure> {
+/// Keep a branch out of the line.
+pub(in super::super) fn hold(path: &Path, id: &[u8; 32]) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
+        let epoch = db.ready.store_epoch;
+        let args = [Arg::Value(Bytes(id)), Arg::Value(Bytes(&epoch))];
+        apply(db, "hold_consent", &args)
+    })
+}
+
+/// Let a branch on hold back in, on the candidate the owner looked at. With
+/// none only their own hold ends.
+pub(in super::super) fn release(
+    admission: &impl Reservations,
+    path: &Path,
+    id: &[u8; 32],
+    seen: Option<&[u8; 32]>,
+) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        let all = db.snapshot(|db| all(admission, db))?;
+        let held = all.iter().find(|c| c.id == *id && c.held);
+        let held = held.ok_or(refs::Error::Stale)?;
         let epoch = db.ready.store_epoch;
         let args = [
             Arg::Value(Bytes(id)),
             Arg::Value(Bytes(&epoch)),
-            Arg::Value(Value::Bool(held)),
+            Arg::Value(Bytes(seen.unwrap_or(&held.seen))),
         ];
-        apply(db, "hold_consent", &args)
+        apply(db, "release_consent", &args)
     })
 }
 

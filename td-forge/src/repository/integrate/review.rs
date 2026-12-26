@@ -515,6 +515,9 @@ fn label(state: &str) -> &'static str {
         "canceled" => "Check canceled",
         "landed" => "Prefix landed",
         "conflict" => "Merge conflict",
+        "stacked" => "On another PR",
+        "waits" => "Waiting for the PR below",
+        "clash" => "Conflicts with the PR below",
         "nonlinear" => "Nonlinear history",
         "headers" => "Unsupported commit headers",
         "empty" => "No commits to replay",
@@ -621,7 +624,7 @@ fn badge(
         "badge good"
     } else if matches!(
         state,
-        "fail" | "conflict" | "headers" | "nonlinear" | "empty"
+        "fail" | "conflict" | "clash" | "headers" | "nonlinear" | "empty"
     ) || (matches!(state, "await-record" | "canceled")
         && checks.is_some_and(Checks::given_up))
     {
@@ -644,6 +647,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("failed", "Failed checks"),
     ("blocked", "Preparation blocked"),
     ("checks", "Waiting for checks"),
+    ("stack", "On another PR"),
     ("prepare", "Waiting for preparation"),
     ("draft", "Drafts"),
     ("held", "Prior decisions"),
@@ -659,23 +663,31 @@ fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static
         item.blocked
             .unwrap_or_else(|| item.prepared.as_ref().map_or("unprepared", |p| p.state))
     };
+    let state = match state {
+        "conflict" if item.below().is_some() => "clash",
+        "stale" | "unprepared" if item.waits() => "waits",
+        other => other,
+    };
     let given_up = item.prepared.as_ref().is_some_and(|p| p.checks.given_up());
     let group = match state {
         "await-record" | "canceled" if given_up => "failed",
         "approved" => "land",
         "pass" | "overridden" => "approve",
         "fail" => "failed",
-        "conflict" | "nonlinear" | "headers" | "empty" => "blocked",
+        "conflict" | "clash" | "nonlinear" | "headers" | "empty" => "blocked",
+        "stacked" | "waits" => "stack",
         "running" | "await-record" | "unchecked" | "canceled" => "checks",
         "changes" | "deferred" | "rejected" => "held",
         _ => "prepare",
     };
-    let open = matches!(group, "approve" | "failed" | "checks");
+    // On another PR's candidate it waits for its checks as on main.
+    let waits = group == "checks" || state == "stacked";
+    let open = waits || matches!(group, "approve" | "failed");
     let group = match mark {
         Some(mark) if mark.consent.held && open && state != "overridden" => "hold",
         _ if open && item.gate.wait => "fix",
         Some(mark) if mark.waits.as_ref().is_some_and(Main::failed) => "failed",
-        Some(_) if state == "pass" || group == "checks" => "standing",
+        Some(_) if state == "pass" || waits => "standing",
         _ => group,
     };
     (group, state)
@@ -788,9 +800,11 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 r#"<article class="branch" id="{}"><div>"#,
                 Spot::of(&item.name)
             ))?;
-            let link = prepared.filter(|_| {
+            let link = prepared.filter(|p| {
+                // The page opens only while the candidate stands, whatever
+                // word the row shows.
                 item.blocked.is_none()
-                    && !matches!(state, "stale" | "landed")
+                    && !matches!(p.state, "stale" | "landed")
                     && item.disposition == "pending"
             });
             if let Some(p) = link {
@@ -817,6 +831,14 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     r#"<br><a href="?history={}">Decision history</a>"#,
                     Id::Sha256(p.ticket)
                 ))?;
+            }
+            if let Some(below) = item.below() {
+                page.text(if state == "clash" {
+                    "<br>Conflicts with "
+                } else {
+                    "<br>Lands after "
+                })?;
+                branch(page, below)?;
             }
             // An approved branch's own line may say how its review stands.
             let mut told = false;
@@ -1037,6 +1059,63 @@ fn task(
     Ok(active)
 }
 
+/// Commits that another PR was the first to push, which may have been one of
+/// the same branch, `me`.
+fn foreign(page: &mut Page<'_, impl Reservations>, run: &stack::Taken, me: &str) -> Render {
+    if run.count == 1 {
+        page.text("commit ")?;
+    } else {
+        page.markup(format_args!("{} commits up to ", run.count))?;
+    }
+    short(page, run.upto)?;
+    page.text(" of ")?;
+    if run.from.as_str() == me {
+        return page.text("an earlier PR of this branch");
+    }
+    branch(page, run.from.as_str())
+}
+
+/// The PR page's note on what the PR sits on: `lower` is the candidate this
+/// one goes on and that one's branch.
+fn sits(
+    page: &mut Page<'_, impl Reservations>,
+    stack: &stack::Stack,
+    lower: Option<&([u8; 32], stack::Name)>,
+    (taken, me): (&[stack::Taken], &str),
+    own: bool,
+) -> Render {
+    if let Some((ticket, name)) = lower {
+        page.markup(format_args!(
+            r#"<p class="overview" id="below"><strong>Lands after <a href="?pr={}">"#,
+            Id::Sha256(*ticket)
+        ))?;
+        branch(page, name.as_str())?;
+        page.text("</a></strong>. This page shows only the commits on top of that PR.</p>")?;
+    } else if let Some(name) = stack.below() {
+        // With its own commits only, main has all of the PR below already.
+        if own {
+            return Ok(());
+        }
+        page.text(r#"<p class="overview" id="below"><strong>Lands after "#)?;
+        branch(page, name)?;
+        page.text(
+            "</strong>. This version was prepared before that and holds its commits too.</p>",
+        )?;
+    } else if let (Some(name), Some(floor)) = (stack.landed(), stack.floor) {
+        page.text(r#"<p id="below">Its commits up to "#)?;
+        short(page, floor)?;
+        page.text(" landed with ")?;
+        branch(page, name)?;
+        page.text(" and are left out here.</p>")?;
+    }
+    for run in taken {
+        page.text(r#"<p class="moved">It has "#)?;
+        foreign(page, run, me)?;
+        page.text(", which did not land.</p>")?;
+    }
+    Ok(())
+}
+
 fn detail<W: Write>(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
@@ -1054,6 +1133,10 @@ fn detail<W: Write>(
     };
     let mut drafts = None;
     let mut push = None;
+    // What it sits on, and the candidate it goes on.
+    let mut stack = None;
+    let mut lower = None;
+    let mut taken = Vec::new();
     let mut waived = Page {
         admission: page.admission,
         body: Vec::new(),
@@ -1061,66 +1144,70 @@ fn detail<W: Write>(
     // The check on the current main, where the others passed on another.
     let mut main = None;
     let (ticket, selected, (context, checks, state, policy, full_origin, record_origin)) =
-        Ticket::load(
-            page.admission,
-            path,
-            token,
-            |db, format, revision, context, split| {
-                let checks = Checks::read(db, revision, &context, token, split)?;
-                let state = classify(db, token, true, &checks)?;
-                if matches!(state, "stale" | "landed") {
-                    return Err(refs::Error::Stale.into());
-                }
-                history::waiver(db, &mut waived, token)?;
-                let policy = policy(db)?.ok_or_else(invalid)?;
-                push = history::push_number(page.admission, db, token)?;
-                if matches!(view, diff::View::Commit(_)) {
-                    return Ok((context, checks, state, policy, None, None));
-                }
-                let (count, sent) = feedback::list(db, &mut notes, token, true)?;
-                let active = task(db, &mut notes, revision, token, sent)?;
-                if active {
-                    drafts = Some(count);
-                } else if count > 0 {
-                    notes.text("<p>This grant is no longer active. Drafts cannot be sent.</p>")?;
-                }
-                if matches!(view, diff::View::File(_)) {
-                    return Ok((context, checks, state, policy, None, None));
-                }
+        Ticket::view(page.admission, path, token, |db, format, lease| {
+            let (revision, context) = (lease.revision, lease.context);
+            let checks = lease.checks(db, token)?;
+            let state = lease_state(db, token, lease, &checks)?;
+            stack = stack::read(db, revision)?;
+            taken = stack::taken_over(page.admission, db, token, None)?;
+            if let Some(below) = lease.below().filter(|_| state == "stacked") {
+                lower = Some((below, stack::lease(db, &below)?.topic));
+            }
+            if matches!(state, "stale" | "landed") {
+                return Err(refs::Error::Stale.into());
+            }
+            history::waiver(db, &mut waived, token)?;
+            let policy = policy(db)?.ok_or_else(invalid)?;
+            push = history::push_number(page.admission, db, token)?;
+            if matches!(view, diff::View::Commit(_)) {
+                return Ok((context, checks, state, policy, None, None));
+            }
+            let (count, sent) = feedback::list(db, &mut notes, token, true)?;
+            let active = task(db, &mut notes, revision, token, sent)?;
+            if active {
+                drafts = Some(count);
+            } else if count > 0 {
+                notes.text("<p>This grant is no longer active. Drafts cannot be sent.</p>")?;
+            }
+            if matches!(view, diff::View::File(_)) {
+                return Ok((context, checks, state, policy, None, None));
+            }
 
-                history::related(db, &mut notes, token, true)?;
-                gate = opinion::gate(db, token)?;
-                reviews = opinion::read(page.admission, db, revision)?;
-                progress = opinion::wanted::progress(db, revision, gate)?;
-                let full = origin::read(
-                    page.admission,
-                    db,
-                    format,
-                    revision,
-                    &context,
-                    checks.full.attempt,
-                )?;
-                let record = origin::read(
-                    page.admission,
-                    db,
-                    format,
-                    revision,
-                    token,
-                    checks.record.as_ref().map_or(0, |c| c.attempt),
-                )?;
-                // An approval under an override rests on no check.
-                let unproven = checks.accepted() == Some(Pass::NONE);
-                if matches!(state, "pass" | "approved") && !unproven {
-                    if let Some(m) = standing::on_main(db, token, &checks)? {
-                        let (key, attempt) = (&m.key, m.check.attempt);
-                        let origin =
-                            origin::read(page.admission, db, format, m.revision, key, attempt)?;
-                        main = Some((m, origin));
-                    }
+            history::related(db, &mut notes, token, true)?;
+            gate = opinion::gate(db, token)?;
+            reviews = opinion::read(page.admission, db, revision)?;
+            progress = opinion::wanted::progress(db, revision, gate)?;
+            let full = origin::read(
+                page.admission,
+                db,
+                format,
+                revision,
+                &context,
+                checks.full.attempt,
+            )?;
+            let record = origin::read(
+                page.admission,
+                db,
+                format,
+                revision,
+                token,
+                checks.record.as_ref().map_or(0, |c| c.attempt),
+            )?;
+            // An approval under an override rests on no check.
+            let unproven = checks.accepted() == Some(Pass::NONE);
+            if matches!(state, "pass" | "approved") && !unproven {
+                if let Some(m) = standing::on_main(db, token, &checks)? {
+                    let (key, attempt) = (&m.key, m.check.attempt);
+                    let origin =
+                        origin::read(page.admission, db, format, m.revision, key, attempt)?;
+                    main = Some((m, origin));
                 }
-                Ok((context, checks, state, policy, full, record))
-            },
-        )?;
+            }
+            Ok((context, checks, state, policy, full, record))
+        })?;
+    if state == "stacked" {
+        drafts = None;
+    }
     let key = Id::Sha256(*token);
     page.text(r#"<div class="row"><h1>"#)?;
     branch(page, &ticket.topic)?;
@@ -1152,6 +1239,10 @@ fn detail<W: Write>(
     page.add(&waived.body)?;
     if drafts.is_some() {
         page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
+    }
+    if let Some(stack) = &stack {
+        let own = Some(ticket.source) == stack.floor;
+        sits(page, stack, lower.as_ref(), (&taken, &ticket.topic), own)?;
     }
     // The required checks passed on another main only.
     let older = main.is_some();
@@ -1189,8 +1280,9 @@ fn detail<W: Write>(
         let due = mark.as_ref().is_some_and(|m| m.waits.is_some());
         main = main.filter(|(m, _)| due || m.check.attempt > 0);
         // Only these states show the offer.
-        let shown =
-            actions::OVERRIDABLE.contains(&state) || (state == "pass" && (older || gate.holds()));
+        let shown = state == "stacked"
+            || actions::OVERRIDABLE.contains(&state)
+            || (state == "pass" && (older || gate.holds()));
         if shown && mark.is_none() && !part {
             offered = Some(pause.paused);
         }
@@ -1214,6 +1306,11 @@ fn detail<W: Write>(
                 // A selected prefix takes no review.
                 (!part).then_some(progress),
             )?;
+            // The rules are main's, not those of the PR below.
+            let unlanded = match state {
+                "stacked" => Some(standing::policy(page.admission, path)?),
+                _ => None,
+            };
             // What follows the changes is rendered first, so a failure
             // still chooses the status before any of the page is sent.
             return diff::pr(
@@ -1224,13 +1321,16 @@ fn detail<W: Write>(
                 stream,
                 |tail, onto, merged| {
                     let held = state == "pass" && gate.holds();
-                    let needed = merged || held || actions::OVERRIDABLE.contains(&state);
+                    let stacked = state == "stacked";
+                    let needed = merged || held || stacked || actions::OVERRIDABLE.contains(&state);
                     let offer = match offered.filter(|_| needed) {
                         None => automatic::Offer::No,
-                        Some(paused) => match standing::policy_at(onto)? {
-                            standing::Policy::Valid => automatic::Offer::Yes { paused },
-                            other => automatic::Offer::Off(other),
-                        },
+                        Some(paused) => {
+                            match unlanded.map_or_else(|| standing::policy_at(onto), Ok)? {
+                                standing::Policy::Valid => automatic::Offer::Yes { paused },
+                                other => automatic::Offer::Off(other),
+                            }
+                        }
                     };
                     decision(
                         tail,
@@ -1357,17 +1457,24 @@ fn decision(
     if let Some(open) = open {
         automatic::cost(page, open)?;
     }
-    actions::buttons(
-        page,
-        token,
-        ticket.result,
-        state,
-        checks,
-        drafts,
-        offer,
-        unchecked,
-        gate,
-    )?;
+    if state == "stacked" {
+        page.text(
+            "<p>It lands after the PR below: by itself once you approve that, or by hand.</p>",
+        )?;
+        offer.show(page, token, ticket.result, automatic::Why::Reviews)?;
+    } else {
+        actions::buttons(
+            page,
+            token,
+            ticket.result,
+            state,
+            checks,
+            drafts,
+            offer,
+            unchecked,
+            gate,
+        )?;
+    }
     page.text(r#"</section><details class="meta"><summary>Review details</summary><dl><dt>Branch</dt><dd><code>"#)?;
     page.review_text(ticket.topic.as_bytes(), false)?;
     page.markup(format_args!(

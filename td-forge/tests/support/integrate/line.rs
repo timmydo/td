@@ -68,7 +68,7 @@ fn the_older_push_goes_first_unless_the_owner_says_otherwise() {
     let said = String::from_utf8(out.unwrap().stdout).unwrap();
     for (topic, place) in [(OTHER, "1"), (TOPIC, "2")] {
         let line = said.lines().find(|l| l.starts_with(topic)).unwrap();
-        assert_eq!(line.split(' ').next_back(), Some(place), "{said}");
+        assert_eq!(line.split(' ').nth(7), Some(place), "{said}");
     }
     // The checks go in this order, before an older push without approval.
     assert_eq!(check(&f, "pass").get(3).unwrap(), OTHER);

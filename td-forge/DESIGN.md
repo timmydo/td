@@ -820,6 +820,13 @@ the retained check reports with them.
 - `verified-ref-<SHA-256 of full ref name>` is one replaceable file
   per extended branch name, covering the combined pack including at
   a checkpoint. A fork of an extended branch normally starts cold.
+- `verified-on-<SHA-256 of full ref name>` covers what a branch's PR comes
+  to before it lands, for the PRs on top of it (["Stacks"](#stacks)), and
+  under main's name the trees of a group. Such a snapshot is no branch's
+  current one: whoever reads it publishes its index, and it takes any number
+  of increments without a checkpoint, which would write main's packs anew.
+  The snapshot itself says that it has not landed. No branch name does, so
+  none is reserved, and a branch of any name is stored like every other.
 - `verified-cuts-<manifest SHA-256>` covers the newest segment. In
   order of advance, store 65 records, each the raw ID of the prior
   tip, the first offset after its entries in this segment and the
@@ -1224,12 +1231,15 @@ preparation always needs a new result check, even on the same base.
 
 `prepare REPO BRANCH REV:TIP AGAINST THROUGH COMMITTER PREVIOUS`
 prepares a candidate for protected main using the same replay as
-`landing-series`. Require a pending review. Compare PREVIOUS to the
-last preparation number for this revision, initially 0. Recheck the
-active pin, decision number, main ID, store identity, epoch and policy
-version after replay. Success records the inputs, exact result and
-committer in td-db without writing packs or moving refs. Each new
-preparation supersedes the previous one, even for identical inputs.
+`landing-series`. AGAINST is main's tip or, for a PR on another, the
+result of that one's candidate ("Stacks"); it first looks at every push the
+forge has not seen, as a pass does. Require a pending review. Compare
+PREVIOUS to the last preparation number for this revision, initially 0.
+Recheck the active pin, decision number, main ID, store identity, epoch and
+policy version after replay. Success records the inputs, exact result and
+committer in td-db without moving refs. It writes no pack of the result,
+only of the one below that a PR goes on. Each new preparation supersedes
+the previous one, even for identical inputs.
 
 Output is one line. `candidate-log REPO BRANCH REV:TIP` prints these
 lines oldest first, also for historical submissions. Inspect it after
@@ -1258,6 +1268,8 @@ ticket. Require the active inputs and recompute the result ID before
 exporting commits or a bundle. Review and check work can proceed
 without approval. Each view is advisory and can become stale after
 selection. Always discard incomplete output on failure.
+The bundle of a PR [on another](#stacks) also holds the commits of those
+below, over main.
 
 ### Operator check results
 
@@ -2104,12 +2116,13 @@ check-output PROJECT JOB
 ```
 
 `checks` prints one line for each queued branch the key's grant lets it
-write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB PLACE`. STATE is the
+write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB PLACE BELOW`. STATE is the
 [queue's](#integration-queue). FULL and RECORD are the latest attempts of
 the full and the result check, `-` where there is none, each followed by
 its job or `-`; for a branch of the open [group](#a-group) FULL is the
 group's check. PLACE is the branch's number in [the line](#the-line),
-`held` or `-`. `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
+`held` or `-`. BELOW is the branch it [sits on](#stacks) or `-`.
+`check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
 SHOWN LENGTH`, BRANCH being the last of a group, and then the SHOWN bytes the report retains of the LENGTH
 the check wrote. Printable ASCII, tabs and line feeds are unchanged and
 every other byte is `\xNN`, so the reply is safe on a terminal. It is
@@ -2332,7 +2345,8 @@ or `pass`). Only `approved` binds an explicit operator approval, to
 the current pass or, as attempt 0, to the ticket's check override.
 `overridden` marks an unapproved ticket under a
 [check override](#check-override), and `canceled` a check attempt the
-override ended. `stale` means the candidate or its approval has been
+override ended. `stacked` means that it goes on another PR's candidate and
+cannot be decided before that has landed ("Stacks"). `stale` means the candidate or its approval has been
 displaced. The last two fields preserve the historical approval.
 
 After inspecting the diff, commit series and evidence, the trusted
@@ -2583,7 +2597,9 @@ its latest job, which `retry-check` takes with PREPARED. `await-group`
 says that the branch waits for the check of the open [group](#a-group) or
 for its turn to land on it, and KEY and JOB are that check's; a group's
 check takes no retry. Else each is `-`. `unprepared -` has no candidate.
-PLACE is the branch's number in the line, `held` or `-`.
+PLACE is the branch's number in the line, `held` or `-`. After an approval
+that is on hold for [commits of other PRs](#commits-that-change-hands), a
+line `took COMMIT BRANCH` for each run of them names the last one.
 
 ### The line
 
@@ -2606,7 +2622,10 @@ group](#a-group). The owner changes the line with
   others, the one moved last being the first;
 - `hold-landing REPO APPROVAL`, which keeps it out: it is neither checked
   nor landed, though a check of its own that runs goes on to its end;
-- `release-landing REPO APPROVAL`, which ends the hold.
+- `release-landing REPO APPROVAL [TICKET]`, which ends the hold. With the
+  ticket of a candidate of the branch it also covers the commits that one
+  [took over](#commits-that-change-hands); without one only the owner's own
+  hold ends. The site's button names the candidate of its page.
 
 Both marks belong to the standing approval and end with it; another
 approval of the branch starts without them. A hold of what is held, and a
@@ -2662,7 +2681,9 @@ is where the group started, or has since taken the group's next branches
 alone, each with its recorded tree; while the check policy is the same and
 main has a valid landing policy; and while each branch that has not landed
 has the same push and standing approval, is not on hold, sent back,
-approved or overridden by the owner, and no review keeps it from landing.
+approved or overridden by the owner, and no review keeps it from landing; and
+while the next one has not come to sit on an open PR, after which alone it
+could land.
 New approvals, other pushes, a new order and a pause leave it open, as
 does landing the next branch by hand. Otherwise it could land nothing any
 more: the pass closes it and cancels its running check, which is no lost
@@ -2686,6 +2707,191 @@ until it is pushed again: the good ones land, and the bad one waits for a
 fix or a retry.
 
 `automatic_landings` names the group a landing rests on.
+
+### Stacks
+
+A branch that contains another open PR's tip sits on that PR. Nobody
+declares it. The upper PR shows its own commits only and lands after the
+lower one.
+
+**What a push sits on.** When the forge first looks at a push it lists the
+commits main lacks, newest first, once: up to 256 (`own_commits`). A landing
+records which of them it brought to main (`landed_commits`), so none lands
+twice, whichever PR holds it. The listing stops before a merge's parents,
+which cannot be prepared anyway. A replay takes up to 1,024 commits, but of
+a push with more than 256 a PR that ends below those is not found. Of each
+commit the newest 64 pushes with it as their tip are compared, and 990 for
+the whole push, those nearest its tip first. After
+any ref changes, a [preparation pass](#queue-preparation) finds in the list
+the nearest commit below the tip that was ever pushed as the tip of another
+PR, and stores the answer (`stacks`):
+
+| That other PR | Then |
+| --- | --- |
+| is open | this one sits on it, at its current version |
+| has landed or become main by `set-main`, and main was not rewritten since | this one goes on main without the commits up to there |
+| was closed without landing | the search goes on; the commits are this PR's, but for those it had landed |
+
+Where the current version of an open PR below also holds commits nearer to
+this one's tip than that, they are the lower PR's too, and this one begins
+after them. If it holds this one's tip, this one does not sit on it.
+
+Earlier tips count, since an agent often amends the lower PR while the upper
+one still holds its old commits. An earlier tip does not once the other PR
+has let go of it: by a push of one of the commits further down, by one of
+nothing of its own (main's commit, or the tip of an older open PR), or by an
+operator's replacement. `emptied` records the last two; a push of a commit
+that was main's tip also counts where the forge never looked at it. Nor does
+it if that earlier push held nothing of its own itself: the commits below it
+never were that PR's. That also goes for a copy that is pushed again after
+the original was closed: the upper PR then shows the commits as its own,
+rather than lose them. What a branch let go of is this one's from then on,
+whatever that branch is pushed or landed with next. The forge knows the
+second kind from the pushes a pass has looked at: of several within one pass
+the last counts, as if the branch had been amended.
+
+A draft is never a PR below. Neither is an earlier push of the same branch,
+and a branch name used again after a landing, a deletion or an operator's
+replacement is another PR.
+
+Where several PRs were pushed at that commit, one that landed comes first,
+then one still at it, then the older push. Of two branches with the same
+tip neither is below; once one has landed, the other has nothing left to
+land. A branch that began at a commit this PR had pushed as its own tip is
+not below it either: another agent's start on an approved PR does not hold
+that PR up. Commits that were only pushed under later ones can be split off
+into a PR of their own below.
+
+Where PRs contain each other's tips in a circle, one of them passes over the
+others of it: one that holds only an earlier tip of the next, or else the
+oldest push. It goes on the next PR below the circle, or on main.
+
+A pass lists every new push once. Of those it could not list then, it tries
+the pending ones again, and no more than four that the
+owner decided on, which nothing waits for. One whose packs cannot be read is
+named in the log of the pass and stays unprepared, and those on top of it
+wait; the pass goes on with the others. It is tried again after the next
+change of a ref, unless it is over.
+
+**The candidate.** A PR on main is prepared on main's tip. One on another PR
+is prepared on the result of that one's current candidate, which it names
+(`below`), and takes the commits after the boundary, replayed from the
+boundary's tree. That covers a lower PR that was amended or landed under
+other commit IDs. The lower candidate must hold all of its branch's current
+push and the PR must be pending.
+
+The name stays when that one lands, so in a line of PRs each names one that
+landed long ago. One place works out what a candidate stands on now (`under`
+in `stack.rs`): it goes down from it and stops at the first one that main is
+under. Any other reader of `below` asks it of a `stacked` candidate only,
+whose name is of an unlanded one.
+
+A lower PR whose tip is in what it goes on already has nothing to land and
+is `empty`. One on top of it goes on, and lands after, what the empty one
+does. The queue alone works that out, for a whole stack from its bottom.
+Preparation takes the candidate the queue names and checks that it still
+stands; the queue's text, `checks` and the PR page name its branch.
+
+No branch holds the result below, so preparation stores it as a pack over
+what the lower candidate goes on (`carried`). The snapshot of a stacked
+candidate is main's, followed by one such pack for each PR below. Its index
+is cached under the lower branch's name, among those of what has not landed
+(["Verified snapshot indexes"](#verified-snapshot-indexes)). When the lower
+PR lands, main gets that very pack, also where it could take the branch's
+own, so the indexes above still hold.
+
+These packs are not in `external_objects`, so an export leaves them out.
+Nothing misses them: a restore changes the store's epoch, no candidate from
+before it is current, and only current ones are opened. The forge prepares
+all again, which writes them anew. Recorded, they would stay in every later
+backup, since candidates are never removed. A collector of packs must keep
+those that a current candidate or one below it names.
+
+Should a newer forge replay the lower PR to another result than its candidate
+names, the pass prepares that one again before the upper one, unless the owner
+has decided on it. A conflict found there is the lower PR's.
+
+**State.** A candidate with main's tip under it is as any other. One on
+another candidate is `stacked`, while its own branch, decision and policy
+and everything below it down to main's tip are current; every reader works
+that out again. Otherwise it is `stale`. Nothing decides a `stacked`
+candidate: approval, a check override, a check and landing each require
+main's tip as its `against`. Once the lower PR has landed as it was
+prepared, main's tip is the commit the upper candidate goes on, and that
+becomes an ordinary current candidate without another preparation. After any
+other change the forge prepares it again.
+
+| The PR below | The upper PR |
+| --- | --- |
+| is pushed, or main moves | is replayed on the new version |
+| has landed | goes on main, with its own commits only |
+| has nothing to land | goes on what that one goes on, with its own commits only |
+| is sent back, deferred, in conflict or partly prepared | waits; its last candidate is `stale`, and the queue links its decision history |
+| is closed, even if another PR gets its name, or lets go of commits | takes over those it still holds, and says so; an [approval](#commits-that-change-hands) may be on hold for it |
+
+**Approval.** The owner can give an upper PR its
+[standing approval](#standing-approval) at any time. It covers that PR, never
+those below, which wait for one of their own, and lasts through every replay
+and push like any other. Nothing of the PR lands before main is under it.
+Then its checks run and it lands on the same terms as any PR. Whether main
+lets anything land by itself is read from main's
+[policy](#landing-policy), never from an unlanded PR below. "What changed since you
+approved" compares with the result the approval named. If the PR below has
+changed since so that main never got that result, and the approved commits
+are not all still there, there is nothing to compare with and the page says
+so.
+
+<a id="commits-that-change-hands"></a>
+**Commits that change hands.** Commits of one PR can become another's: the
+PR below is closed, reset, replaced or pushed on top of the upper one, a
+circle is broken elsewhere, main is rewritten without them, or an author
+pushes them. A candidate has *taken over* a commit if that is among its own
+commits, those the page shows, and the first push that held it was another
+PR's. A branch name used again is another PR. What landed is never among a
+candidate's own commits. Commits that a PR's author remade, by a rebase or
+an amendment, have new IDs and are first pushed by that PR: they are its
+own, as anything its author pushes is. The order of the pushes counts: who
+adds a commit to a PR and pushes a branch on top of it first makes it that
+one's, so push a stack from its bottom. Of several branches in one push the
+forge applies those below first, whatever order Git names them in. An
+operator's bundle is no push.
+
+A standing approval covers a candidate if the owner saw each commit it took
+over among those of the candidate they saw last (`seen`): the one whose
+page they approved, or released a hold on. Otherwise it is on hold until a
+release on a page that shows them, or on the ticket that the release names.
+An approval of the PR they came from does not count, and no push of the
+upper PR ends such a hold. The decision looks at the candidate alone, not at
+what happened to get there: the line, a group and a landing each work it
+out from the store, the last two in their own transactions. The PR page,
+the queue row and `standing-approvals` name the commits and their PRs.
+
+To know who was first, a pass lists the commits of every push, in the order
+they came, also of one that is over by then (`unlisted` has the rest). No
+candidate of a push is prepared before all earlier ones are
+listed, and the transaction that prepares it stores what it took over
+(`taken_commits`). A push that was over before version 17, or whose packs
+cannot be read, counts by its tip alone, which the forge knows without them.
+It holds up nobody else: the pass names it in its log and goes on. An
+approval from before version 17 is compared the same way.
+
+Of a push with 256 commits or more that main lacks, or too large to read,
+the list may lack some. An approval of a candidate that needs those covers
+that very candidate only, and each later one waits for a release.
+
+A candidate prepared before a PR opened below its push holds that one's
+commits too. Nothing checks it for the line or lands it by itself.
+
+At most eight unlanded PRs of a stack are prepared, empty ones not counted.
+One above them waits.
+
+The queue lists such PRs under "On another PR" with "Lands after BRANCH".
+One that is approved to land when ready, on hold or held by a review stands
+in the section a PR on main would, with the same words where they apply.
+If the replay does not come out clean, it is blocked with "Conflicts with
+BRANCH". The PR page names and links the PR below. Its author resolves a
+conflict by rebasing on the lower branch. A page reads the stored answers
+and never searches a pack for them.
 
 ### Agents' reviews
 
@@ -3356,7 +3562,10 @@ evidence before approval.
 
 Run `prepare-queue REPO IDENTITY` periodically or after pushes and
 landings. Give a Git name and email such as `I. Example <i@example.org>`.
-Use one UTC timestamp for this pass. Scan the protected queue once.
+Use one UTC timestamp for this pass. If a ref changed since the last pass,
+first find what each open PR [sits on](#stacks). Scan the protected queue,
+and again after preparing a PR that others sit on, so that one pass prepares
+a stack from its bottom.
 Prepare the full tip of each new pending submission or remaining suffix
 after a prefix lands. Refresh displaced preparations through the same
 selected commit. Leave a current approval or an unapproved ticket
@@ -3376,7 +3585,7 @@ can leave earlier preparations committed. It is safe to repeat a pass.
 
 Keep the latest deterministic preparation blocker per revision in
 td-db. Only show it in the private queue and skip automatic replay
-while the store epoch, policy version, main tip, selected prefix,
+while the store epoch, policy version, the commit it goes on, selected prefix,
 preparation and decision numbers all match the pending submission.
 This applies to conflicts, unsupported headers, nonlinear history
 and empty selections. Never cache limits, storage errors or races.
@@ -4983,7 +5192,7 @@ rebuilt bodies, far from any incremental step. It needs no network,
 takes under a second to generate, and lands one commit so main is a
 root pack and an increment, as the live forge keeps it. To model a
 deploy that changes the verified index format, a test rewrites every
-`verified-ref-` and `verified-root-` file's version byte to the
+`verified-ref-`, `verified-on-` and `verified-root-` file's version byte to the
 previous format's. The scenarios and what each limit allows:
 
 - A PR page after the format change, two first requests at once on the

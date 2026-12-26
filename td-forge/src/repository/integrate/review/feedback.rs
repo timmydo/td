@@ -118,14 +118,13 @@ impl Draft<'_> {
         {
             return Err(Failure::Usage);
         }
-        let (ticket, selected, ()) =
-            Ticket::load(admission, path, token, |db, _, rev, context, split| {
-                let checks = Checks::read(db, rev, &context, token, split)?;
-                if matches!(classify(db, token, true, &checks)?, "stale" | "landed") {
-                    return Err(refs::Error::Stale.into());
-                }
-                Ok(())
-            })?;
+        let (ticket, selected, ()) = Ticket::load(admission, path, token, |db, _, lease| {
+            let checks = lease.checks(db, token)?;
+            if matches!(classify(db, token, true, &checks)?, "stale" | "landed") {
+                return Err(refs::Error::Stale.into());
+            }
+            Ok(())
+        })?;
         let mut anchor = [0; PATH_LIMIT];
         let (name, blob) = diff::anchor(
             admission,

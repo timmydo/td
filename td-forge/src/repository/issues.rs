@@ -457,7 +457,8 @@ impl Named {
         });
     }
 
-    /// Run `prepare` and name the issues in the same transaction.
+    /// Run `prepare` and, in the same transaction, name the issues and look
+    /// at the commits of the candidate.
     pub(super) fn txn(
         &self,
         db: &mut Db<'_>,
@@ -480,9 +481,21 @@ impl Named {
                 Arg::Value(Value::Bool(self.more)),
             ];
         }
-        let calls = calls(prepare, statement, &args);
+        let look = [Arg::Value(Bytes(ticket))];
+        let look = CallIn {
+            statement: db.statement("take_commits")?,
+            args: &look,
+        };
         let n = self.list.iter().flatten().count();
-        db.txn(calls.get(..=n).ok_or_else(invalid)?)
+        let mut all = [look; MAX_NAMED + 2];
+        for (slot, call) in all
+            .iter_mut()
+            .zip(calls(prepare, statement, &args))
+            .take(n + 1)
+        {
+            *slot = call;
+        }
+        db.txn(all.get(..n + 2).ok_or_else(invalid)?)
     }
 }
 

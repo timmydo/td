@@ -448,14 +448,25 @@ fn one(
         };
         let epoch = db.ready.store_epoch;
         let naming = [Arg::Value(Uint(id)), Arg::Value(Bytes(&epoch))];
+        let mut named = Vec::new();
         db.query("naming_issue", &naming, |r| {
-            let ticket = Id::Sha256(bytes::<32>(&r, 1)?);
+            let pr = (stack::named(text(&r, 0)?)?, bytes::<32>(&r, 1)?, store::flag(&r, 2)?);
+            td_alloc::push_in(page.admission, &mut named, pr).map_err(|_| refs::Error::Allocation.into())
+        })?;
+        for (name, ticket, on_top) in &named {
+            if *on_top {
+                let lease = stack::lease(db, ticket)?;
+                if !lease.current && !stack::stands(db, &lease)? {
+                    continue;
+                }
+            }
+            let ticket = Id::Sha256(*ticket);
             prs.markup(format_args!(
                 r#"<p>Closed when this lands: <a href="/?pr={ticket}">"#
             ))?;
-            branch(&mut prs, text(&r, 0)?)?;
-            Ok(prs.text("</a></p>")?)
-        })?;
+            branch(&mut prs, name.as_str())?;
+            prs.text("</a></p>")?;
+        }
         let args = [Arg::Value(Uint(id)), store::stale(db)?];
         db.query("issue", &args, |r| {
             found = true;

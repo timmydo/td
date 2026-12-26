@@ -217,6 +217,7 @@ mod tests {
             series: 0,
             parts: Vec::new(),
             bases: Vec::new(),
+            unlanded: false,
         };
         let mut expected = vec![0];
         for round in 1u8..=4 {

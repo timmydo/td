@@ -11,6 +11,34 @@ pub(super) struct Prepared {
     pub(super) through: Id,
     pub(super) result: Id,
     pub(super) context: [u8; 32],
+    /// The unlanded candidate it goes on, while it is `stacked`.
+    below: Option<[u8; 32]>,
+}
+
+/// What a candidate goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Base {
+    Main(Id),
+    /// This candidate's result.
+    Below([u8; 32], Id),
+    /// The PR below has no candidate to go on yet.
+    Waits,
+}
+
+impl Base {
+    pub(super) fn against(self) -> Option<Id> {
+        match self {
+            Self::Main(id) | Self::Below(_, id) => Some(id),
+            Self::Waits => None,
+        }
+    }
+
+    pub(super) fn below(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Below(ticket, _) => Some(ticket),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Item {
@@ -26,6 +54,17 @@ pub(super) struct Item {
     pub(super) decision: u64,
     pub(super) disposition: &'static str,
     pub(super) sequence: u64,
+    /// What the push sits on, once the forge has looked at it.
+    pub(super) stack: Option<stack::Stack>,
+    /// The commits selected are in what it goes on already.
+    spent: bool,
+    /// What a candidate of it goes on now.
+    pub(super) base: Base,
+    /// The open PR that holds that up, or ''. One that sits on a PR with
+    /// nothing to land comes after what that one sits on.
+    on: stack::Name,
+    /// How many unlanded PRs that makes, itself included.
+    depth: usize,
 }
 
 impl Item {
@@ -48,6 +87,11 @@ impl Item {
                 _ => return Err(invalid().into()),
             },
             sequence: number(&r, 5)?,
+            stack: None,
+            spent: false,
+            base: Base::Waits,
+            on: stack::Name::new(),
+            depth: 1,
         })
     }
 
@@ -71,11 +115,15 @@ impl Item {
                     Id::from_hex(format, text(&r, 4)?).ok_or_else(invalid)?,
                     Id::from_hex(format, text(&r, 5)?).ok_or_else(invalid)?,
                     number(&r, 6)?,
+                    match r.get(7) {
+                        Some(Value::Null) => None,
+                        _ => Some(bytes::<32>(&r, 7)?),
+                    },
                 ));
                 Ok(())
             },
         )?;
-        let (ticket, through, result, context, source, tree, prepared_ms) =
+        let (ticket, through, result, context, source, tree, prepared_ms, below) =
             selected.ok_or_else(invalid)?;
         let (checks, state) = read_status(db, &ticket)?;
         self.prepared = Some(Prepared {
@@ -88,29 +136,86 @@ impl Item {
             through,
             result,
             context,
+            // The row names the one below also once that has landed.
+            below: below.filter(|_| state == "stacked"),
         });
         Ok(())
     }
 
+    /// The commit to prepare, if the item needs a candidate.
     pub(super) fn selection(&self) -> Option<Id> {
-        if self.disposition != "pending" || is_draft(&self.name) {
+        if self.disposition != "pending" || is_draft(&self.name) || self.base == Base::Waits {
             return None;
         }
-        match &self.prepared {
-            None => Some(self.tip),
-            Some(p) if p.state == "landed" => Some(self.tip),
-            Some(p) if p.state == "stale" => Some(p.through),
-            Some(_) => None,
+        let Some(p) = &self.prepared else {
+            return Some(self.tip);
+        };
+        let through = if self.spent { self.tip } else { p.through };
+        match (p.state, self.base) {
+            ("landed", _) => Some(self.tip),
+            ("stale", _) => Some(through),
+            // The owner decided on this very candidate.
+            ("approved" | "overridden", _) => None,
+            ("stacked", Base::Below(ticket, _)) if p.below == Some(ticket) => None,
+            ("stacked", _) | (_, Base::Below(..)) => Some(through),
+            _ => None,
         }
     }
 
-    fn block(&mut self, db: &mut Db<'_>, main: Id, version: u64) -> Result<(), Failure> {
-        let Some(through) = self.selection() else {
+    /// What a PR on top of this one goes on, how deep, and whose that is.
+    fn bears(&self) -> Result<(Base, usize, stack::Name), Failure> {
+        // All of it is on its own base already.
+        let whole = self.selection() == Some(self.tip);
+        if self.disposition == "pending" && self.blocked == Some("empty") && whole {
+            return Ok((self.base, self.depth, self.on));
+        }
+        let name = stack::named(&self.name)?;
+        if self.disposition != "pending" || self.base == Base::Waits {
+            return Ok((Base::Waits, 1, name));
+        }
+        Ok(match &self.prepared {
+            Some(p)
+                if self.selection().is_none()
+                    && p.through == self.tip
+                    && self.depth < stack::MOST =>
+            {
+                (Base::Below(p.ticket, p.result), self.depth + 1, name)
+            }
+            _ => (Base::Waits, 1, name),
+        })
+    }
+
+    /// Look up what blocks its preparation. One of selected commits that are
+    /// in what it goes on already gives way to the rest of the push.
+    fn block(&mut self, db: &mut Db<'_>, version: u64) -> Result<(), Failure> {
+        let (Some(through), Some(against)) = (self.selection(), self.base.against()) else {
             return Ok(());
         };
+        self.blocked = self.blocks(db, version, against, self.tip)?;
+        if through != self.tip {
+            let part = match self.blocked {
+                None => self.blocks(db, version, against, through)?,
+                whole => whole,
+            };
+            self.spent = self.blocked.is_some() || part == Some("empty");
+            if !self.spent {
+                self.blocked = part;
+            }
+        }
+        Ok(())
+    }
+
+    fn blocks(
+        &self,
+        db: &mut Db<'_>,
+        version: u64,
+        against: Id,
+        through: Id,
+    ) -> Result<Option<&'static str>, Failure> {
         let epoch = db.ready.store_epoch;
         let mut a = [0; 64];
         let mut b = [0; 64];
+        let mut blocked = None;
         db.query(
             "preparation_block",
             &[
@@ -119,11 +224,11 @@ impl Item {
                 Arg::Value(Uint(self.decision)),
                 Arg::Value(Uint(version)),
                 Arg::Value(Bytes(&epoch)),
-                Arg::Value(Text(schedule::hex(&mut a, main)?)),
+                Arg::Value(Text(schedule::hex(&mut a, against)?)),
                 Arg::Value(Text(schedule::hex(&mut b, through)?)),
             ],
             |r| {
-                self.blocked = Some(match text(&r, 0)? {
+                blocked = Some(match text(&r, 0)? {
                     "conflict" => "conflict",
                     "headers" => "headers",
                     "nonlinear" => "nonlinear",
@@ -132,7 +237,36 @@ impl Item {
                 });
                 Ok(())
             },
-        )
+        )?;
+        Ok(blocked)
+    }
+
+    /// The open PR it lands after.
+    pub(super) fn below(&self) -> Option<&str> {
+        Some(self.on.as_str()).filter(|s| !s.is_empty())
+    }
+
+    /// Nothing can be prepared before the PR below is.
+    pub(super) fn waits(&self) -> bool {
+        self.base == Base::Waits && self.below().is_some()
+    }
+
+    /// Whether the push came to sit on an open PR after its candidate was
+    /// prepared, as `stack::overtaken` asks the store.
+    pub(super) fn overtaken(&self, items: &[Self]) -> bool {
+        let (Some(stack), Some(p)) = (&self.stack, &self.prepared) else {
+            return false;
+        };
+        let open = |name| items.iter().any(|i| i.name == name);
+        stack.floor != Some(p.source) && stack.below().is_some_and(open)
+    }
+
+    /// Its candidate can be decided and holds its own commits only, so main
+    /// has all below them.
+    fn owns(&self) -> bool {
+        let floor = self.stack.as_ref().and_then(|s| s.floor);
+        let on_main = |p: &&Prepared| !matches!(p.state, "stale" | "stacked");
+        self.prepared.as_ref().filter(on_main).map(|p| p.source) == floor && floor.is_some()
     }
 
     pub(super) fn state(&self) -> &'static str {
@@ -169,11 +303,86 @@ impl Item {
     }
 }
 
+/// Say what each item's candidate goes on, from the bottom of its stack,
+/// and what blocks the preparation of one.
+fn settle(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    items: &mut [Item],
+    main: Id,
+    version: u64,
+) -> Result<(), Failure> {
+    stack::all(db, |revision, stack| {
+        if let Some(item) = items.iter_mut().find(|i| i.revision == revision) {
+            item.stack = Some(stack);
+        }
+        Ok(())
+    })?;
+    let short = |_| refs::Error::Allocation;
+    let mut lower = Vec::new();
+    for item in items.iter() {
+        let below = item.stack.as_ref().and_then(|s| s.below());
+        let at = below.and_then(|name| items.iter().position(|b| b.name == name));
+        td_alloc::push_in(admission, &mut lower, at).map_err(short)?;
+    }
+    let mut done = td_alloc::filled_vec(admission, items.len(), false).map_err(short)?;
+    for top in 0..items.len() {
+        // Each turn settles the lowest one of the stack that is left.
+        while done.get(top) == Some(&false) {
+            let lower = |i: usize| lower.get(i).copied().flatten();
+            let left = |i| lower(i).filter(|j| done.get(*j) == Some(&false));
+            let mut at = top;
+            for _ in 0..items.len() {
+                let Some(below) = left(at) else { break };
+                at = below;
+            }
+            let below = items
+                .get(at)
+                .and_then(|i| i.stack.as_ref())
+                .map(|s| s.below());
+            let (base, depth, on) = match below {
+                // The forge has yet to look at the push.
+                None => (Base::Waits, 1, stack::Name::new()),
+                Some(None) => (Base::Main(main), 1, stack::Name::new()),
+                Some(Some(name)) => match lower(at) {
+                    Some(j) if done.get(j) == Some(&true) => {
+                        items.get(j).ok_or_else(invalid)?.bears()?
+                    }
+                    // It is gone, or they changed places meanwhile.
+                    _ => {
+                        let on_main = items.get(at).is_some_and(Item::owns);
+                        let name = if on_main { "" } else { name };
+                        (Base::Waits, 1, stack::named(name)?)
+                    }
+                },
+            };
+            let item = items.get_mut(at).ok_or_else(invalid)?;
+            (item.base, item.depth, item.on) = (base, depth, on);
+            item.block(db, version)?;
+            *done.get_mut(at).ok_or_else(invalid)? = true;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Queue {
     pub(super) ready: td_db_client::wire::Ready,
     pub(super) main: Id,
     pub(super) policy: Policy,
     pub(super) items: Vec<Item>,
+}
+
+impl Queue {
+    /// The item whose candidate another one goes on, and what to prepare it
+    /// again from. None if the owner decided on that very candidate.
+    pub(super) fn lower(&self, item: &Item) -> Option<(&Item, (Id, Id))> {
+        let ticket = item.base.below()?;
+        let of = |i: &&Item| i.prepared.as_ref().is_some_and(|p| p.ticket == ticket);
+        let lower = self.items.iter().find(of)?;
+        let p = lower.prepared.as_ref()?;
+        let decided = matches!(p.state, "approved" | "overridden");
+        (!decided).then_some((lower, (p.through, lower.base.against()?)))
+    }
 }
 
 pub(super) enum View<'a> {
@@ -188,77 +397,64 @@ pub(super) fn select(
 ) -> Result<Queue, Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| {
-            let (format, _) = current(db)?;
-            let policy = policy(db)?.ok_or(refs::Error::Stale)?;
-            let mut main = None;
-            db.query("branch", &[Arg::Value(Text(MAIN))], |r| {
-                main = Some(Id::from_hex(format, text(&r, 0)?).ok_or_else(invalid)?);
-                Ok(())
-            })?;
-            let main = main.ok_or(Failure::MissingBranch)?;
-            let mut items = Vec::new();
-            let key;
-            let (query, args): (&str, &[Arg<'_>]) = if let View::Ticket(id) = view {
-                key = [Arg::Value(Bytes(id))];
-                ("queued_ticket", &key)
-            } else {
-                ("queue", &[])
-            };
-            db.query(query, args, |r| {
-                if items.len() == refs::MAX_BRANCHES {
-                    return Err(refs::Error::Limit.into());
-                }
-                td_alloc::push_in(admission, &mut items, Item::read(admission, format, r)?)
-                    .map_err(|_| refs::Error::Allocation)?;
-                Ok(())
-            })?;
-            for item in &mut items {
-                // A draft has no PR, whatever prepared it before this rule.
-                if !is_draft(&item.name) {
-                    item.resolve(db, format)?;
-                }
-                if matches!(view, View::Blockers) {
-                    item.block(db, main, policy.version)?;
-                }
-            }
-            if matches!(view, View::Blockers) {
-                opinion::gates(db, &mut items)?;
-            }
-            Ok(Queue {
-                ready: db.ready,
-                main,
-                policy,
-                items,
-            })
-        })
+        db.snapshot(|db| load(admission, db, view))
     })
 }
 
-/// The queue's items whose branch `wanted` names, with their checks.
+/// The queue's items whose branch `wanted` names, as the queue has them.
 pub(super) fn read(
     admission: &impl Reservations,
     db: &mut Db<'_>,
-    format: Format,
-    items: &mut Vec<Item>,
     wanted: impl Fn(&str) -> bool,
-) -> Result<(), Failure> {
-    let mut seen = 0;
-    db.query("queue", &[], |r| {
-        if seen == refs::MAX_BRANCHES {
-            return Err(refs::Error::Limit.into());
-        }
-        seen += 1;
-        if wanted(text(&r, 0)?) {
-            td_alloc::push_in(admission, items, Item::read(admission, format, r)?)
-                .map_err(|_| refs::Error::Allocation)?;
-        }
+) -> Result<Vec<Item>, Failure> {
+    let mut items = load(admission, db, View::Plain)?.items;
+    items.retain(|item| wanted(&item.name));
+    Ok(items)
+}
+
+fn load(admission: &impl Reservations, db: &mut Db<'_>, view: View<'_>) -> Result<Queue, Failure> {
+    let (format, _) = current(db)?;
+    let policy = policy(db)?.ok_or(refs::Error::Stale)?;
+    let mut main = None;
+    db.query("branch", &[Arg::Value(Text(MAIN))], |r| {
+        main = Some(Id::from_hex(format, text(&r, 0)?).ok_or_else(invalid)?);
         Ok(())
     })?;
-    for item in items.iter_mut().filter(|item| !is_draft(&item.name)) {
-        item.resolve(db, format)?;
+    let main = main.ok_or(Failure::MissingBranch)?;
+    let mut items = Vec::new();
+    let key;
+    let (query, args): (&str, &[Arg<'_>]) = if let View::Ticket(id) = view {
+        key = [Arg::Value(Bytes(id))];
+        ("queued_ticket", &key)
+    } else {
+        ("queue", &[])
+    };
+    db.query(query, args, |r| {
+        if items.len() == refs::MAX_BRANCHES {
+            return Err(refs::Error::Limit.into());
+        }
+        td_alloc::push_in(admission, &mut items, Item::read(admission, format, r)?)
+            .map_err(|_| refs::Error::Allocation)?;
+        Ok(())
+    })?;
+    for item in &mut items {
+        // A draft has no PR, whatever prepared it before this rule.
+        if !is_draft(&item.name) {
+            item.resolve(db, format)?;
+        }
     }
-    Ok(())
+    if !matches!(view, View::Ticket(_)) {
+        settle(admission, db, &mut items, main, policy.version)?;
+    }
+    if matches!(view, View::Blockers) {
+        opinion::gates(db, &mut items)?;
+    }
+    Ok(Queue {
+        ready: db.ready,
+        main,
+        policy,
+        items,
+    })
 }
 
 pub(super) fn list(

@@ -373,10 +373,14 @@ impl AgentPush<'_> {
             Vec::new()
         };
         let mut reasons: Vec<Option<&str>> = Vec::new();
+        for _ in &orders {
+            td_alloc::push_in(admission, &mut reasons, None).map_err(pack::Error::from)?;
+        }
         let mut first = None;
         let mut installed = false;
         let mut unpacked = true;
-        for (n, order) in orders.iter().enumerate() {
+        for n in self.bottom_up(admission, &orders, &bytes)? {
+            let order = orders.get(n).ok_or_else(invalid)?;
             let repeated = orders
                 .get(..n)
                 .is_some_and(|before| before.iter().any(|o| o.name == order.name));
@@ -401,7 +405,7 @@ impl AgentPush<'_> {
                     Some(reason)
                 }
             };
-            td_alloc::push_in(admission, &mut reasons, reason).map_err(pack::Error::from)?;
+            *reasons.get_mut(n).ok_or_else(invalid)? = reason;
         }
         let unpack = if unpacked || installed {
             "ok"
@@ -419,6 +423,49 @@ impl AgentPush<'_> {
             (None, Err(e)) if installed => Err(Failure::Committed(e)),
             (None, written) => Ok(written?),
         }
+    }
+
+    // The commands' places in the order they are applied: a branch before
+    // those whose sent history holds its new tip. The first push of a commit
+    // says whose it is, which the client's order of the names must not.
+    fn bottom_up(
+        &self,
+        admission: &impl Reservations,
+        orders: &[Order],
+        bytes: &[u8],
+    ) -> Result<Vec<usize>, Failure> {
+        let short = pack::Error::from;
+        let sent = orders.iter().filter(|o| o.new.is_some()).count();
+        // The tips that each one's history reaches first.
+        let mut under = Vec::new();
+        for order in orders {
+            let mut buf = [0; 64];
+            let below = order.new.filter(|_| sent > 1).and_then(|new| {
+                let id = format_into(&mut buf, format_args!("{new}")).ok()?;
+                let tip = Tip::from_ref(self.format, id, &order.name)?;
+                let mut pack = tip.thin(admission, bytes, &hash).ok()?;
+                let other = |id| id != new && orders.iter().any(|o| o.new == Some(id));
+                pack.frontier(&mut |id| Ok(other(id))).ok()
+            });
+            // What cannot be read is refused in its turn.
+            td_alloc::push_in(admission, &mut under, below.unwrap_or_default()).map_err(short)?;
+        }
+        let mut places: Vec<usize> = Vec::new();
+        while places.len() < orders.len() {
+            let left = |n: &usize| !places.contains(n);
+            let waits = |n: &usize| {
+                let mut later = (0..orders.len()).filter(left);
+                later.any(|m| {
+                    let tip = orders.get(m).and_then(|o| o.new);
+                    let below = under.get(*n);
+                    tip.is_some_and(|tip| below.is_some_and(|b| b.contains(&tip)))
+                })
+            };
+            let next = (0..orders.len()).filter(left).find(|n| !waits(n));
+            let next = next.or((0..orders.len()).find(left)).ok_or_else(invalid)?;
+            td_alloc::push_in(admission, &mut places, next).map_err(short)?;
+        }
+        Ok(places)
     }
 
     // One command, checked and published on its own.

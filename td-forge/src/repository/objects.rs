@@ -79,14 +79,18 @@ pub(super) struct Installed {
 enum Slot<'a> {
     Root(&'a [u8; 32]),
     Branch(&'a str),
+    Unlanded(&'a str),
     Cuts(&'a [u8; 32]),
 }
 
 /// Where a snapshot's verified index is cached: a single pack by its
-/// digest, a branch of several by the branch's name.
+/// digest, a branch of several by the branch's name. A snapshot that has not
+/// landed is no branch's, whatever name it goes by, so its slots are its own.
 fn slot<'a>(base: &'a Head, name: &'a str, snapshot: &Snapshot) -> Slot<'a> {
     if snapshot.bodies.0.len() == 1 {
         Slot::Root(&base.digest)
+    } else if base.unlanded {
+        Slot::Unlanded(name)
     } else {
         Slot::Branch(name)
     }
@@ -125,6 +129,9 @@ impl std::fmt::Display for Slot<'_> {
         match self {
             Self::Root(digest) => write!(f, "verified-root-{}", Hex(*digest)),
             Self::Cuts(digest) => write!(f, "verified-cuts-{}", Hex(*digest)),
+            Self::Unlanded(name) => {
+                write!(f, "verified-on-{}", Hex(&Sha256::digest(name.as_bytes())))
+            }
             Self::Branch(name) => {
                 write!(f, "verified-ref-{}", Hex(&Sha256::digest(name.as_bytes())))
             }
@@ -1144,6 +1151,43 @@ impl Objects {
                 index: None,
             });
         };
+        self.stack_on(
+            admission,
+            base,
+            base_ref,
+            tip,
+            incoming,
+            base.parts.len() == MAX_INCREMENTS,
+        )
+    }
+
+    /// Store a result that has not landed as one pack more than `base`, and
+    /// cache its index. It takes any number of increments, since no branch
+    /// gets them: a checkpoint would write main's packs anew.
+    pub(super) fn put_unlanded(
+        &self,
+        admission: &(impl Reservations + Sync),
+        base: &Head,
+        base_ref: &str,
+        tip: td_git::Tip<'_>,
+        incoming: &[u8],
+    ) -> Result<(Id, Pack), Failure> {
+        let installed = self.stack_on(admission, base, base_ref, tip, incoming, false)?;
+        if let Some(index) = installed.index {
+            let _ = self.save_index(Slot::Unlanded(tip.reference()), &index);
+        }
+        Ok(installed.branch)
+    }
+
+    fn stack_on(
+        &self,
+        admission: &(impl Reservations + Sync),
+        base: &Head,
+        base_ref: &str,
+        tip: td_git::Tip<'_>,
+        incoming: &[u8],
+        checkpoint: bool,
+    ) -> Result<Installed, Failure> {
         // A rebuild verifies the stored base again; the incoming pack is
         // an advance, charged its own bounded budget regardless.
         let timed_tip = tip.time_bounded();
@@ -1152,7 +1196,6 @@ impl Objects {
             self.pin(admission, base, update.base_limit())
         })?;
         let cache = self.cache(admission, base, base_ref, &snapshot)?;
-        let checkpoint = base.parts.len() == MAX_INCREMENTS;
         let fast = match cache {
             Some(cache) => timed("extend-indexed", || {
                 update.extend_index(
@@ -1926,6 +1969,7 @@ mod tests {
             series: 1,
             parts: vec![save(b"+more")],
             bases: vec![Id::Sha1([2; 20])],
+            unlanded: false,
         };
         let a = Alloc::UNLIMITED;
         assert!(matches!(
@@ -1983,6 +2027,7 @@ mod tests {
             series: 0,
             parts: Vec::new(),
             bases: Vec::new(),
+            unlanded: false,
         };
         let raw = objects.load_snapshot(&a, &standalone, size).ok().unwrap();
         let (mut single, _) = objects.pin(&a, &standalone, size).ok().unwrap();

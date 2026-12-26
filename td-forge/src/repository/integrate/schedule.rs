@@ -72,13 +72,35 @@ pub(super) fn repeat(
     }
 }
 
+/// Prepare what needs a candidate, the bottom of each stack first.
 pub(super) fn prepare(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     identity: &str,
     mode: Mode<'_>,
+    seen: &mut Option<u64>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    stack::refresh(admission, path, seen)?;
+    // The next pass prepares what is left.
+    for pass in 0..stack::MOST {
+        if !round(admission, path, identity, &mode, pass == 0, &mut out)? {
+            break;
+        }
+    }
+    Ok(out.flush()?)
+}
+
+/// One pass over the queue. Whether it prepared a candidate that a PR on top
+/// waits for.
+fn round(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    identity: &str,
+    mode: &Mode<'_>,
+    first: bool,
+    out: &mut impl Write,
+) -> Result<bool, Failure> {
     let mut buf = [0; 1024];
     let who = committer(identity, &mut buf)?;
     let view = match mode {
@@ -86,60 +108,94 @@ pub(super) fn prepare(
         Mode::Automatic(_) => queue::View::Blockers,
     };
     let queue = queue::select(admission, path, view)?;
-    if matches!(mode, Mode::Automatic(s) if *s != queue.policy.suite) {
+    if matches!(mode, Mode::Automatic(s) if **s != queue.policy.suite) {
         return Err(refs::Error::Stale.into());
     }
-    let mut main = [0; 64];
-    let against = hex(&mut main, queue.main)?;
+    let mut more = false;
+    let mut tell = |item: &queue::Item, state: &str| -> Result<(), Failure> {
+        writeln!(out, "{state} {} {}:{}", item.name, item.revision, item.tip)?;
+        let on_top = |i: &queue::Item| i.below() == Some(&item.name);
+        more |= matches!(state, "prepared" | "empty") && queue.items.iter().any(on_top);
+        Ok(())
+    };
     for item in &queue.items {
-        let Some(through) = item.selection() else {
+        let (Some(through), Some(against)) = (item.selection(), item.base.against()) else {
             continue;
         };
-        if item.blocked.is_some() {
+        // The operator's own pass tries each again, once.
+        if item.blocked.is_some() && !(first && matches!(mode, Mode::Manual)) {
             continue;
         }
-        let mut tip = [0; 64];
-        let mut last = [0; 64];
-        let request = Request {
-            pin: Pin {
-                name: &item.name,
-                revision: item.revision,
-                tip: hex(&mut tip, item.tip)?,
-            },
-            against,
-            through: hex(&mut last, through)?,
-            who,
-            previous: item.sequence,
-        };
-        use td_git::pack::Error;
-        let state =
-            match request.prepare(admission, path, Some((&queue, item.decision)), io::sink()) {
-                Ok(()) => "prepared",
-                Err(Failure::Conflict(..)) => "conflict",
-                Err(Failure::ExtraHeaders(_)) => "headers",
-                Err(Failure::NoSelection) => "empty",
-                Err(Failure::Pack(Error::NonLinear)) => "nonlinear",
-                Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => "limit",
-                Err(
-                    Failure::MissingSubmission
-                    | Failure::MissingBranch
-                    | Failure::Refs(refs::Error::Stale)
-                    | Failure::StaleTip,
-                ) => "moved",
-                Err(e) => return Err(e),
-            };
-        let state = if matches!(state, "conflict" | "headers" | "empty" | "nonlinear") {
-            match persist(path, &queue, &request, item.decision, state) {
-                Ok(()) => state,
-                Err(Failure::Refs(refs::Error::Stale)) => "moved",
-                Err(e) => return Err(e),
+        let state = match one(admission, path, &queue, item, (through, against), who)? {
+            Some(state) => state,
+            // The one below is prepared again, unless the owner decided on it.
+            None => {
+                if let Some((lower, on)) = queue.lower(item) {
+                    let state = one(admission, path, &queue, lower, on, who)?;
+                    tell(lower, state.unwrap_or("moved"))?;
+                }
+                "moved"
             }
-        } else {
-            state
         };
-        writeln!(out, "{state} {} {}:{}", item.name, item.revision, item.tip)?;
+        tell(item, state)?;
     }
-    Ok(out.flush()?)
+    Ok(more)
+}
+
+/// Prepare one item's commits up to `through` onto `against` and say how that
+/// went; none if what the candidate below was prepared to is no longer what
+/// its replay gives.
+fn one(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    queue: &queue::Queue,
+    item: &queue::Item,
+    (through, against): (Id, Id),
+    who: &[u8],
+) -> Result<Option<&'static str>, Failure> {
+    use td_git::pack::Error;
+    let (mut a, mut b, mut c) = ([0; 64], [0; 64], [0; 64]);
+    let request = Request {
+        pin: Pin {
+            name: &item.name,
+            revision: item.revision,
+            tip: hex(&mut a, item.tip)?,
+        },
+        against: hex(&mut b, against)?,
+        below: item.base.below(),
+        through: hex(&mut c, through)?,
+        who,
+        previous: item.sequence,
+        floor: item.stack.as_ref().and_then(|s| s.floor),
+    };
+    let state = match request.prepare(admission, path, Some((queue, item.decision)), io::sink()) {
+        Ok(()) => "prepared",
+        Err(Failure::Conflict(..)) => "conflict",
+        Err(Failure::ExtraHeaders(_)) => "headers",
+        Err(Failure::NoSelection) => "empty",
+        Err(Failure::Pack(Error::NonLinear)) => "nonlinear",
+        Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => "limit",
+        Err(
+            Failure::MissingSubmission
+            | Failure::MissingBranch
+            | Failure::Refs(refs::Error::Stale)
+            | Failure::StaleTip,
+        ) => "moved",
+        Err(Failure::CandidateMismatch) if request.below.is_some() => return Ok(None),
+        Err(e) if stack::unreadable(&e) => {
+            stack::report(&item.name, &e);
+            "unreadable"
+        }
+        Err(e) => return Err(e),
+    };
+    if matches!(state, "conflict" | "headers" | "empty" | "nonlinear") {
+        return match persist(path, queue, &request, item.decision, state) {
+            Ok(()) => Ok(Some(state)),
+            Err(Failure::Refs(refs::Error::Stale)) => Ok(Some("moved")),
+            Err(e) => Err(e),
+        };
+    }
+    Ok(Some(state))
 }
 
 fn persist(
@@ -149,6 +205,7 @@ fn persist(
     decision: u64,
     reason: &str,
 ) -> Result<(), Failure> {
+    let below = request.below.as_ref();
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         if queue.ready.store_id != db.ready.store_id
@@ -170,6 +227,7 @@ fn persist(
                 Arg::Value(Text(request.against)),
                 Arg::Value(Text(request.through)),
                 Arg::Value(Text(reason)),
+                Arg::Value(below.map_or(Value::Null, |ticket| Bytes(ticket))),
             ],
         )
     })

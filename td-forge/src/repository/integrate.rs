@@ -18,6 +18,7 @@ mod review;
 pub(crate) mod reviewer;
 mod schedule;
 mod set_main;
+mod stack;
 mod standing;
 
 #[derive(Clone, Copy)]
@@ -234,6 +235,7 @@ pub(crate) fn run(
         let suite = checks::digest(arg(&suite)?)?;
         let mut sweep = None;
         let mut retries = standing::Retries::default();
+        let mut seen = None;
         return schedule::repeat(command, arg(&seconds)?, || {
             if sweep.is_none() {
                 issues::begin_landed()?;
@@ -244,6 +246,7 @@ pub(crate) fn run(
                     path,
                     identity,
                     schedule::Mode::Automatic(&suite),
+                    &mut seen,
                     &mut out,
                 )?;
                 // A landing moves main under every other candidate.
@@ -263,7 +266,8 @@ pub(crate) fn run(
         let (Some(who), None) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
-        return schedule::prepare(admission, path, arg(&who)?, schedule::Mode::Manual, out);
+        let (who, mode) = (arg(&who)?, schedule::Mode::Manual);
+        return schedule::prepare(admission, path, who, mode, &mut None, out);
     }
     if matches!(
         command,
@@ -316,8 +320,17 @@ pub(crate) fn run(
             return Err(Failure::Usage);
         };
         let ticket = checks::digest(arg(&raw)?)?;
-        let (ticket, selected, ()) =
-            Ticket::load(admission, path, &ticket, |_, _, _, _, _| Ok(()))?;
+        let (ticket, selected, main) = Ticket::view(admission, path, &ticket, |db, _, lease| {
+            if lease.current || command != "candidate-bundle" {
+                return Ok(None);
+            }
+            stack::main_under(db, lease)
+        })?;
+        // Nobody has the result below that a stacked one goes on.
+        if let Some(main) = main {
+            let objects = connect(|db| Ok(Objects::open(path, &db.ready.store_id, false)?))?;
+            return stack::bundle(admission, &objects, main, (ticket, selected), out);
+        }
         return ticket.inspect(admission, selected, command, out);
     }
     if matches!(command, "approve" | "candidate-status") {
@@ -385,13 +398,29 @@ pub(crate) fn run(
         ) else {
             return Err(Failure::Usage);
         };
-        let request = Request {
+        let mut request = Request {
             pin,
             against: arg(&against)?,
+            below: None,
             through: arg(&through)?,
             who: who.as_encoded_bytes(),
             previous: previous_number(arg(&prev)?)?,
+            floor: None,
         };
+        request.parse()?;
+        // What each push sits on may have changed since the last pass.
+        stack::refresh(admission, path, &mut None)?;
+        let queue = queue::select(admission, path, queue::View::Plain)?;
+        let mut items = queue.items.iter();
+        let item = items.find(|i| i.name == request.pin.name);
+        let mut hex = [0; 64];
+        if let Some((item, base)) = item.and_then(|i| Some((i, i.base.against()?))) {
+            // On main instead it holds what an open PR below does too.
+            if schedule::hex(&mut hex, base)? == request.against {
+                request.below = item.base.below();
+                request.floor = item.stack.as_ref().and_then(|s| s.floor);
+            }
+        }
         return request.prepare(admission, path, None, out);
     }
     if command == "main-policy" && args.next().is_none() {
@@ -507,40 +536,92 @@ fn same_store(ready: &td_db_client::wire::Ready, pair: &Pair<'_>) -> Result<(), 
 
 struct Request<'a> {
     pin: Pin<'a>,
+    /// Main's tip, or the result of `below`.
     against: &'a str,
+    /// The candidate it goes on, as the queue says.
+    below: Option<[u8; 32]>,
     through: &'a str,
     who: &'a [u8],
     previous: u64,
+    /// Where its own commits begin, if the caller knows.
+    floor: Option<Id>,
+}
+
+/// What a PR is prepared on: main, or the result of another candidate.
+struct Ground {
+    main: Head,
+    below: Option<([u8; 32], Ticket, Selected)>,
+    floor: Option<Id>,
 }
 
 impl Request<'_> {
-    fn prepare(
+    /// Load what `against` names: main, or all of the PR below.
+    fn ground(
         &self,
         admission: &impl Reservations,
+        db: &mut Db<'_>,
         path: &Path,
-        expected: Option<(&queue::Queue, u64)>,
-        mut out: impl Write,
-    ) -> Result<(), Failure> {
-        use td_git::object::{Commit, Committer};
+        format: Format,
+        submission: &Head,
+    ) -> Result<Ground, Failure> {
+        let against = Id::from_hex(format, self.against).ok_or(Failure::StaleTip)?;
+        let main = branch(admission, db, format, MAIN)?.ok_or(Failure::MissingBranch)?;
+        let Some(ticket) = self.below else {
+            if main.id != against {
+                return Err(Failure::StaleTip);
+            }
+            return Ok(Ground {
+                main,
+                below: None,
+                floor: self.floor.or(submission.integrated),
+            });
+        };
+        let objects = Objects::open(path, &db.ready.store_id, false)?;
+        let lease = stack::lease(db, &ticket)?;
+        let (lower, selected) = Ticket::find(admission, db, objects, &ticket, &lease)?;
+        if lower.result != against || lower.through != selected.submission.id {
+            return Err(Failure::StaleTip);
+        }
+        Ok(Ground {
+            main,
+            below: Some((ticket, lower, selected)),
+            floor: self.floor,
+        })
+    }
+
+    /// The candidate's sequence, last commit and committer.
+    fn parse(&self) -> Result<(u64, Id, td_git::object::Committer<'_>), Failure> {
         if is_draft(self.pin.name) {
             return Err(Failure::Draft);
         }
         let sequence = self.previous.checked_add(1).ok_or(Failure::Usage)?;
         let last = self.pin.parse_id(self.through)?;
         self.pin.parse_id(self.against)?;
-        let who = Committer::parse(self.who).ok_or(Failure::Usage)?;
+        let who = td_git::object::Committer::parse(self.who).ok_or(Failure::Usage)?;
+        Ok((sequence, last, who))
+    }
+
+    fn prepare(
+        &self,
+        admission: &(impl Reservations + Sync),
+        path: &Path,
+        expected: Option<(&queue::Queue, u64)>,
+        mut out: impl Write,
+    ) -> Result<(), Failure> {
+        use td_git::object::Commit;
+        let (sequence, last, who) = self.parse()?;
         let lease = [
             Arg::Value(Text(self.pin.name)),
             Arg::Value(Uint(self.pin.revision)),
             Arg::Value(Text(self.pin.tip)),
         ];
-        let (pair, (policy, decision)) = select_with(
-            admission,
-            path,
-            (self.pin.name, self.pin.tip),
-            (MAIN, self.against),
-            Some(&self.pin),
-            |db| {
+        let (objects, ready, format, submission, ground, policy, decision) = connect(|db| {
+            let objects = Objects::open(path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                self.pin.require_active(db)?;
+                let submission =
+                    branch(admission, db, format, self.pin.name)?.ok_or(Failure::MissingBranch)?;
                 let p = policy(db)?.ok_or(refs::Error::Stale)?;
                 let mut decision = None;
                 db.query("preparation", &lease, |r| {
@@ -549,9 +630,28 @@ impl Request<'_> {
                     }
                     Ok(())
                 })?;
-                Ok((p, decision.ok_or(refs::Error::Stale)?))
-            },
-        )?;
+                let decision = decision.ok_or(refs::Error::Stale)?;
+                let ground = self.ground(admission, db, path, format, &submission)?;
+                Ok((objects, db.ready, format, submission, ground, p, decision))
+            })
+        })?;
+        let Ground { main, below, floor } = ground;
+        let (target, onto, below) = match below {
+            None => (main, stack::named(MAIN)?, None),
+            Some((ticket, lower, selected)) => {
+                let (head, name, pack) = stack::result(admission, &lower, selected)?;
+                (head, name, Some((ticket, pack)))
+            }
+        };
+        let pair = Pair {
+            ready,
+            objects,
+            tip: checked_tip(format, self.pin.name, self.pin.tip, &submission)?,
+            onto: checked_tip(format, onto.as_str(), self.against, &target)?,
+            floor,
+            submission,
+            target,
+        };
         if let Some((queue, n)) = expected {
             same_store(&queue.ready, &pair)?;
             if n != decision || queue.policy.version != policy.version {
@@ -612,6 +712,12 @@ impl Request<'_> {
                 Arg::Value(Text(source)),
                 Arg::Value(Uint(checks::timestamp_ms())),
                 Arg::Value(Value::Bool(clean)),
+                Arg::Value(
+                    below
+                        .as_ref()
+                        .map_or(Value::Null, |(ticket, _)| Bytes(ticket)),
+                ),
+                Arg::Value(below.as_ref().map_or(Value::Null, |(_, pack)| Bytes(pack))),
             ];
             let prepare = CallIn {
                 statement: db.statement("prepare")?,
@@ -722,23 +828,8 @@ fn approved(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Option<Approval>, Fail
 }
 
 fn eligibility(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(u64, [u8; 32], bool, bool), Failure> {
-    let mut key = None;
-    let epoch = db.ready.store_epoch;
-    db.query(
-        "eligibility",
-        &[Arg::Value(Bytes(ticket)), Arg::Value(Bytes(&epoch))],
-        |r| {
-            let Some(Value::Bool(current)) = r.get(2) else {
-                return Err(invalid().into());
-            };
-            let Some(Value::Bool(split)) = r.get(3) else {
-                return Err(invalid().into());
-            };
-            key = Some((number(&r, 0)?, bytes::<32>(&r, 1)?, current, split));
-            Ok(())
-        },
-    )?;
-    key.ok_or(Failure::MissingCandidate)
+    let lease = stack::lease(db, ticket)?;
+    Ok((lease.revision, lease.context, lease.current, lease.split))
 }
 
 struct Check {
@@ -889,10 +980,25 @@ impl Checks {
 }
 
 fn read_status(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(Checks, &'static str), Failure> {
-    let (revision, context, current, split) = eligibility(db, ticket)?;
-    let checks = Checks::read(db, revision, &context, ticket, split)?;
-    let state = classify(db, ticket, current, &checks)?;
+    let lease = stack::lease(db, ticket)?;
+    let checks = lease.checks(db, ticket)?;
+    let state = lease_state(db, ticket, &lease, &checks)?;
     Ok((checks, state))
+}
+
+/// A candidate's state. One that goes on another PR's result is `stacked`:
+/// it can be read and not decided until main is that result.
+fn lease_state(
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+    lease: &stack::Lease,
+    checks: &Checks,
+) -> Result<&'static str, Failure> {
+    let state = classify(db, ticket, lease.current, checks)?;
+    if state == "stale" && stack::stands(db, lease)? {
+        return Ok("stacked");
+    }
+    Ok(state)
 }
 
 fn classify(
@@ -962,61 +1068,97 @@ struct Ticket {
     against: String,
     result: Id,
     who: Vec<u8>,
+    /// Its own commits are those after this one.
+    source: Id,
+    /// The branch whose snapshot it goes on: main, or an unlanded result.
+    onto: stack::Name,
 }
 
 impl Ticket {
+    /// A candidate that can be decided, since main is under it.
     fn load<T>(
         admission: &impl Reservations,
         path: &Path,
         ticket: &[u8; 32],
-        check: impl FnOnce(&mut Db<'_>, Format, u64, [u8; 32], bool) -> Result<T, Failure>,
+        check: impl FnOnce(&mut Db<'_>, Format, &stack::Lease) -> Result<T, Failure>,
+    ) -> Result<(Self, Selected, T), Failure> {
+        Self::select(admission, path, ticket, true, check)
+    }
+
+    /// A candidate that can be read: that, or one on another PR's result.
+    fn view<T>(
+        admission: &impl Reservations,
+        path: &Path,
+        ticket: &[u8; 32],
+        check: impl FnOnce(&mut Db<'_>, Format, &stack::Lease) -> Result<T, Failure>,
+    ) -> Result<(Self, Selected, T), Failure> {
+        Self::select(admission, path, ticket, false, check)
+    }
+
+    fn select<T>(
+        admission: &impl Reservations,
+        path: &Path,
+        ticket: &[u8; 32],
+        decide: bool,
+        check: impl FnOnce(&mut Db<'_>, Format, &stack::Lease) -> Result<T, Failure>,
     ) -> Result<(Self, Selected, T), Failure> {
         connect(|db| {
             let objects = Objects::open(path, &db.ready.store_id, false)?;
             db.snapshot(|db| {
-                let (format, _) = current(db)?;
-                let (revision, context, current, split) = eligibility(db, ticket)?;
-                if !current {
+                let lease = stack::lease(db, ticket)?;
+                if decide && !lease.current {
                     return Err(refs::Error::Stale.into());
                 }
-                let mut result = None;
-                let ready = db.ready;
-                db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
-                    let field = |i| {
-                        td_alloc::string_in(admission, text(&r, i)?)
-                            .map_err(|_| Failure::Refs(refs::Error::Allocation))
-                    };
-                    let Some(Bytes(who)) = r.get(5) else {
-                        return Err(invalid().into());
-                    };
-                    result = Some(Self {
-                        ready,
-                        format,
-                        topic: field(0)?,
-                        tip: field(1)?,
-                        through: Id::from_hex(format, text(&r, 2)?).ok_or_else(invalid)?,
-                        against: field(3)?,
-                        result: Id::from_hex(format, text(&r, 4)?).ok_or_else(invalid)?,
-                        who: td_alloc::copy_vec(admission, who)
-                            .map_err(|_| refs::Error::Allocation)?,
-                    });
-                    Ok(())
-                })?;
-                let inputs = result.ok_or_else(invalid)?;
-                let submission =
-                    branch(admission, db, format, &inputs.topic)?.ok_or(Failure::MissingBranch)?;
-                let target = branch(admission, db, format, MAIN)?.ok_or(Failure::MissingBranch)?;
-                Ok((
-                    inputs,
-                    Selected {
-                        objects,
-                        submission,
-                        target,
-                    },
-                    check(db, format, revision, context, split)?,
-                ))
+                let (inputs, selected) = Self::find(admission, db, objects, ticket, &lease)?;
+                let format = inputs.format;
+                let checked = check(db, format, &lease)?;
+                Ok((inputs, selected, checked))
             })
         })
+    }
+
+    fn find(
+        admission: &impl Reservations,
+        db: &mut Db<'_>,
+        objects: Objects,
+        ticket: &[u8; 32],
+        lease: &stack::Lease,
+    ) -> Result<(Self, Selected), Failure> {
+        let (format, _) = current(db)?;
+        let (target, onto) = stack::target(admission, db, format, lease)?;
+        let mut result = None;
+        let ready = db.ready;
+        db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
+            let field = |i| {
+                td_alloc::string_in(admission, text(&r, i)?)
+                    .map_err(|_| Failure::Refs(refs::Error::Allocation))
+            };
+            let Some(Bytes(who)) = r.get(5) else {
+                return Err(invalid().into());
+            };
+            result = Some(Self {
+                ready,
+                format,
+                topic: field(0)?,
+                tip: field(1)?,
+                through: Id::from_hex(format, text(&r, 2)?).ok_or_else(invalid)?,
+                against: field(3)?,
+                result: Id::from_hex(format, text(&r, 4)?).ok_or_else(invalid)?,
+                who: td_alloc::copy_vec(admission, who).map_err(|_| refs::Error::Allocation)?,
+                source: Id::from_hex(format, text(&r, 6)?).ok_or_else(invalid)?,
+                onto,
+            });
+            Ok(())
+        })?;
+        let inputs = result.ok_or_else(invalid)?;
+        let submission =
+            branch(admission, db, format, &inputs.topic)?.ok_or(Failure::MissingBranch)?;
+        let selected = Selected {
+            objects,
+            submission,
+            target,
+        };
+        Ok((inputs, selected))
     }
 
     fn pair(&self, selected: Selected) -> Result<Pair<'_>, Failure> {
@@ -1024,7 +1166,8 @@ impl Ticket {
         Ok(Pair {
             ready: self.ready,
             tip: checked_tip(format, &self.topic, &self.tip, &selected.submission)?,
-            onto: checked_tip(format, MAIN, &self.against, &selected.target)?,
+            onto: checked_tip(format, self.onto.as_str(), &self.against, &selected.target)?,
+            floor: Some(self.source),
             objects: selected.objects,
             submission: selected.submission,
             target: selected.target,

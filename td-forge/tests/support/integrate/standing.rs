@@ -8,6 +8,8 @@ mod group;
 mod line;
 #[path = "opinion.rs"]
 mod opinion;
+#[path = "stack.rs"]
+mod stack;
 
 const POLICY: &str = "auto-land.policy";
 
