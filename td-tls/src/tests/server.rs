@@ -739,6 +739,14 @@ fn hellos() {
             &|h| h.set(SHARES, run(2, &[&[0, 29], &run(2, &[0; 32])[..]].concat())),
             Error::Illegal,
         ),
+        // The form of a whole list is read before what is in it is judged.
+        (
+            &|h| {
+                let twice = shares(&[Group::X25519; 2]);
+                h.set(SHARES, run(2, &[&twice[2..], &[0]].concat()));
+            },
+            Error::Decode,
+        ),
         (&|h| h.set(SHARES, run(2, &[0, 29, 0, 0])), Error::Decode),
         (&|h| h.set(SHARES, run(2, &[0, 29, 0])), Error::Decode),
         (&|h| h.set(NAME, named(b"other.example")), Error::Host),
@@ -776,7 +784,22 @@ fn a_clients_tickets_are_whole() {
     let nameless = run(2, &[0; 6]);
     let binder = run(2, &run(1, &[7; 32]));
     let short = run(2, &run(1, &[7; 31]));
+    // One pair is whole and then either list goes on, however wrongly.
+    let more = |ticket: &[u8], binder: &[u8]| {
+        let pair = tickets(1, 1);
+        let (first, second) = pair.split_at(2 + usize::from(pair[1]));
+        [
+            run(2, &[&first[2..], ticket].concat()),
+            run(2, &[&second[2..], binder].concat()),
+        ]
+        .concat()
+    };
+    assert_eq!(judge(more(&[], &[])), Ok(()));
     for malformed in [
+        more(&[9], &[]),
+        more(&[0; 6], &[]),
+        more(&[], &[9]),
+        more(&[], &run(1, &[7; 31])),
         vec![],
         tickets(0, 0),
         tickets(1, 0),
@@ -830,9 +853,14 @@ fn server_names() {
         read(run(2, &[&one[..], &one].concat())),
         Err(Error::Illegal)
     );
+    for tail in [&[0][..], &[0, 0, 9, b'a'], &[0, 0, 0], &[1, 0, 0]] {
+        let list = [&one[..], tail].concat();
+        assert_eq!(read(run(2, &list)), Err(Error::Decode), "{tail:?}");
+    }
     let mut other = named(b"a.b");
     other[2] = 1;
     assert_eq!(read(other), Err(Error::Illegal));
+    assert_eq!(read(run(2, &[1, 0, 0])), Err(Error::Decode));
     assert_eq!(read(vec![]), Err(Error::Decode));
     assert_eq!(read(run(2, &[])), Err(Error::Decode));
     assert_eq!(read([named(b"a.b"), vec![0]].concat()), Err(Error::Decode));

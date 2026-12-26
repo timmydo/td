@@ -203,6 +203,11 @@ pub(crate) fn extensions<'a>(
     list: &'a [u8],
     mut each: impl FnMut(u16, &'a [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let mut form = Reader::new(list);
+    while !form.is_empty() {
+        form.u16()?;
+        form.run16()?;
+    }
     let mut list = Reader::new(list);
     let mut seen = Seen::new();
     while !list.is_empty() {
@@ -590,18 +595,28 @@ fn tickets(value: &[u8]) -> Result<(), Error> {
     let mut tickets = Reader::new(value.run16()?);
     let mut binders = Reader::new(value.run16()?);
     value.end()?;
-    loop {
-        let ticket = tickets.run16()?;
-        tickets.take(4)?;
-        if ticket.is_empty() || binders.run8()?.len() < 32 {
+    if tickets.is_empty() || binders.is_empty() {
+        return Err(Error::Decode);
+    }
+    // Both to their ends before one is held to the other.
+    let (mut offered, mut bound) = (0_usize, 0_usize);
+    while !tickets.is_empty() {
+        if tickets.run16()?.is_empty() {
             return Err(Error::Decode);
         }
-        match (tickets.is_empty(), binders.is_empty()) {
-            (true, true) => return Ok(()),
-            (false, false) => {}
-            _ => return Err(Error::Illegal),
-        }
+        tickets.take(4)?;
+        offered = offered.saturating_add(1);
     }
+    while !binders.is_empty() {
+        if binders.run8()?.len() < 32 {
+            return Err(Error::Decode);
+        }
+        bound = bound.saturating_add(1);
+    }
+    if offered != bound {
+        return Err(Error::Illegal);
+    }
+    Ok(())
 }
 
 /// The version a client's hello leads to: the newest that both have.
@@ -634,6 +649,10 @@ fn entries(value: &[u8]) -> Result<&[u8], Error> {
     let mut value = Reader::new(value);
     let list = value.run16()?;
     value.end()?;
+    let mut entries = Reader::new(list);
+    while !entries.is_empty() {
+        share(&mut entries)?;
+    }
     let (mut entries, mut seen) = (Reader::new(list), Seen::new());
     while !entries.is_empty() {
         seen.once(share(&mut entries)?.0)?;
@@ -657,13 +676,21 @@ fn asked(value: &[u8]) -> Result<Asked<'_>, Error> {
     let mut value = Reader::new(value);
     let mut list = Reader::new(value.run16()?);
     value.end()?;
-    let kind = list.u8()?;
-    let name = list.run16()?;
-    if kind != 0 || !list.is_empty() {
-        return Err(Error::Illegal);
+    // A name of any kind begins with its length (RFC 6066 3).
+    let mut entry = || {
+        let (kind, name) = (list.u8()?, list.run16()?);
+        if name.is_empty() {
+            return Err(Error::Decode);
+        }
+        Ok((kind, name, list.is_empty()))
+    };
+    let (kind, name, only) = entry()?;
+    let mut last = only;
+    while !last {
+        last = entry()?.2;
     }
-    if name.is_empty() {
-        return Err(Error::Decode);
+    if kind != 0 || !only {
+        return Err(Error::Illegal);
     }
     let name = core::str::from_utf8(name).map_err(|_| Error::Illegal)?;
     match ServerName::parse(name) {

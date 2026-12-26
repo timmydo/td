@@ -219,6 +219,21 @@ fn a_missing_extension() {
     }
 }
 
+/// A list that cannot be read is that, whatever is wrong with what is in it.
+#[test]
+fn extensions_are_read_whole_before_they_are_judged() {
+    let read = |list: &[u8]| said::encrypted_extensions(&run(2, list), true, Alpn::Http1).err();
+    for (inside, error) in [
+        (list(&[(0, &[]), (0, &[])]), Error::Illegal),
+        (list(&[(9, &[])]), Error::Extension),
+    ] {
+        assert_eq!(read(&inside), Some(error));
+        for tail in [&[0][..], &[0, 7], &[0, 7, 0, 1]] {
+            assert_eq!(read(&[&inside[..], tail].concat()), Some(Error::Decode));
+        }
+    }
+}
+
 /// The same for a client's hello, whichever version it leads to.
 #[test]
 fn a_clients_malformed_extensions() {
