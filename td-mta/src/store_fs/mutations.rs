@@ -248,26 +248,8 @@ impl MailboxResults {
                 ResultEntry::OverQuota => MailboxCreateResult::OverQuota,
                 ResultEntry::InvalidName => MailboxCreateResult::InvalidName,
                 ResultEntry::AlreadyExists => MailboxCreateResult::AlreadyExists,
-                _ => return None,
             })
         })
-    }
-}
-
-impl MailboxDeleteResult {
-    pub(crate) fn deletion(
-        target: Option<MailboxId>,
-        row: crate::mailbox_mutation::ResultEntry,
-    ) -> Result<Self, ports::Error> {
-        use crate::mailbox_mutation::ResultEntry;
-        match row {
-            ResultEntry::Destroyed(id) if Some(id) == target => Ok(Self::Destroyed),
-            ResultEntry::NotFound => Ok(Self::NotFound),
-            ResultEntry::Forbidden => Ok(Self::Forbidden),
-            ResultEntry::HasChild => Ok(Self::HasChild),
-            ResultEntry::HasEmail => Ok(Self::HasEmail),
-            _ => Err(ports::Error::Corrupt),
-        }
     }
 }
 
@@ -309,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_results_keep_batch_order_and_check_deletion_targets() {
+    fn mailbox_results_keep_batch_order() {
         use crate::mailbox_mutation::ResultEntry as Entry;
         let id = MailboxId::from_bytes([7; 16]);
         let mut rows = [Entry::OverQuota; MAX_MAILBOX_CREATES];
@@ -327,25 +309,9 @@ mod tests {
             [MailboxCreateResult::Created(id)]
         );
         assert!(MailboxResults::creations(&[]).unwrap().is_empty());
-        for bad in [
-            &[Entry::NotFound][..],
-            &[Entry::InvalidName; MAX_MAILBOX_CREATES + 1][..],
-        ] {
-            assert_eq!(
-                MailboxResults::creations(bad).err(),
-                Some(ports::Error::Corrupt)
-            );
-        }
-        let deleted = Entry::Destroyed(id);
         assert_eq!(
-            MailboxDeleteResult::deletion(Some(id), deleted),
-            Ok(MailboxDeleteResult::Destroyed)
+            MailboxResults::creations(&[Entry::InvalidName; MAX_MAILBOX_CREATES + 1]).err(),
+            Some(ports::Error::Corrupt)
         );
-        for target in [None, Some(MailboxId::from_bytes([2; 16]))] {
-            assert_eq!(
-                MailboxDeleteResult::deletion(target, deleted),
-                Err(ports::Error::Corrupt)
-            );
-        }
     }
 }

@@ -189,7 +189,7 @@ fn host(
         let _ = command(&mut tls);
     }
 }
-type Outcome = Result<(), connector::SocketFailure<Wire, ()>>;
+type Outcome = Result<(), connector::SocketFailure<()>>;
 fn attempt(
     material: &Material,
     clock: Arc<dyn Clock>,
@@ -266,7 +266,6 @@ fn scripted(material: &Material, mode: Mode, at: At, act: Act) -> Outcome {
 fn reason(outcome: Outcome) -> (Stage, Option<Failure>, Option<TlsError>) {
     let failure = outcome.err().unwrap();
     let route = failure.route(false);
-    drop(failure.buffers.unwrap());
     let refused = failure.refused.map(|refused| {
         assert!(refused.peer.is_loopback());
         refused.reason

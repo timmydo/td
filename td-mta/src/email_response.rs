@@ -101,12 +101,6 @@ impl Stored {
         };
         Ok(())
     }
-    pub(crate) fn selects_mailboxes(self) -> bool {
-        self.has(MAILBOXES)
-    }
-    pub(crate) fn selects_keywords(self) -> bool {
-        self.has(KEYWORDS)
-    }
     pub(crate) fn selects_authentication(self) -> bool {
         self.has(AUTHENTICATION)
     }

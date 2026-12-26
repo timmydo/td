@@ -71,26 +71,6 @@ pub(in crate::jmap_request::dispatch) fn search_verified(
     result
 }
 
-/// Derive fields only after complete traversal under the supplied original
-/// snapshot, work and interpretation limits. A permanent representation bound
-/// returns None; operational failures expose no partial fields.
-pub fn collect_verified_search(
-    pin: &mut PinnedBlob<'_, '_>,
-    limits: &Limits,
-    clock: &dyn Clock,
-    work: &mut Meter,
-) -> Result<Option<SearchFields>, Error> {
-    let (fields, result) = collect(pin, limits, clock, work)?;
-    if let Some(stop) = work.stopped() {
-        return Err(mime(stop));
-    }
-    charge(work, clock, 0)?;
-    if fields.representation_full() && result == Err(Error::StorageCapacity) {
-        return Ok(None);
-    }
-    result?;
-    Ok(Some(fields))
-}
 /// Derive the fields as far as the message can be read within the same
 /// bounds. Where its own content or size ends that, what was read until then
 /// is returned, marked as incomplete. Only operational failures are errors, a
@@ -102,11 +82,10 @@ pub fn collect_search_start(
     work: &mut Meter,
 ) -> Result<SearchFields, Error> {
     let (mut fields, result) = collect(pin, limits, clock, work)?;
-    let spent = work.stopped().is_some() || fields.representation_full();
     match result {
         Ok(()) => charge(work, clock, 0)?,
         Err(Error::MessageInterpretation | Error::MessageCost) => fields.set_incomplete(),
-        Err(Error::StorageCapacity) if spent => fields.set_incomplete(),
+        Err(Error::StorageCapacity) if work.stopped().is_some() => fields.set_incomplete(),
         Err(error) => return Err(error),
     }
     Ok(fields)
@@ -442,6 +421,17 @@ mod tests {
             })
         }
     }
+    /// The fields of a message that can be read to its end.
+    fn complete(
+        pin: &mut PinnedBlob<'_, '_>,
+        limits: &Limits,
+        clock: &dyn Clock,
+        work: &mut Meter,
+    ) -> Result<SearchFields, Error> {
+        let (fields, result) = collect(pin, limits, clock, work)?;
+        charge(work, clock, 0)?;
+        result.map(|()| fields)
+    }
     fn work(records: u64) -> Meter {
         Meter::new(
             td_mime::time::Deadline::at(Tick(99)),
@@ -487,14 +477,8 @@ mod tests {
     #[test]
     fn collected_fields_match_verified_traversal_without_reinterpreting_mime() {
         crate::store_fs::with_pinned_fixture(MESSAGE, &Fixed, |mut pin| {
-            let fields = collect_verified_search(
-                &mut pin,
-                &Limits::default(),
-                &Fixed,
-                &mut work(100_000_000),
-            )
-            .unwrap()
-            .unwrap();
+            let fields =
+                complete(&mut pin, &Limits::default(), &Fixed, &mut work(100_000_000)).unwrap();
             assert!(fields.bytes() < MESSAGE.len());
             for query in [
                 "gardéner sender@example.test harvest report.bin",
@@ -520,14 +504,8 @@ mod tests {
         });
         let source = attached("Subject: Orchard\r\n\r\nInner text");
         crate::store_fs::with_pinned_fixture(source.as_bytes(), &Fixed, |mut pin| {
-            let fields = collect_verified_search(
-                &mut pin,
-                &Limits::default(),
-                &Fixed,
-                &mut work(100_000_000),
-            )
-            .unwrap()
-            .unwrap();
+            let fields =
+                complete(&mut pin, &Limits::default(), &Fixed, &mut work(100_000_000)).unwrap();
             assert!(fields
                 .matches("orchard inner", &mut work(100_000_000), &Fixed)
                 .unwrap());
@@ -542,18 +520,13 @@ mod tests {
         let source = b"Subject: Found\r\nContent-Type: message/global\r\n\r\nbody";
         crate::store_fs::with_pinned_fixture(source, &Fixed, |mut pin| {
             assert!(matches!(
-                collect_verified_search(
-                    &mut pin,
-                    &Limits::default(),
-                    &Fixed,
-                    &mut work(100_000_000)
-                ),
+                complete(&mut pin, &Limits::default(), &Fixed, &mut work(100_000_000)),
                 Err(Error::MessageInterpretation)
             ));
         });
         crate::store_fs::with_pinned_fixture(MESSAGE, &Fixed, |mut pin| {
             assert!(matches!(
-                collect_verified_search(&mut pin, &Limits::default(), &Fixed, &mut work(1)),
+                complete(&mut pin, &Limits::default(), &Fixed, &mut work(1)),
                 Err(Error::StorageCapacity)
             ));
         });
@@ -577,8 +550,8 @@ mod tests {
                 },
             );
             assert!(matches!(
-                collect_verified_search(&mut pin, &Limits::default(), &Fixed, &mut budget),
-                Ok(None)
+                complete(&mut pin, &Limits::default(), &Fixed, &mut budget),
+                Err(Error::MessageCost)
             ));
             assert!(budget.stopped().is_none());
         });
@@ -605,7 +578,7 @@ mod tests {
             expire: u64::MAX,
         };
         crate::store_fs::with_pinned_fixture(source.as_bytes(), &Fixed, |mut pin| {
-            assert!(collect_verified_search(
+            assert!(complete(
                 &mut pin,
                 &Limits::default(),
                 &baseline,
@@ -619,7 +592,7 @@ mod tests {
         };
         crate::store_fs::with_pinned_fixture(source.as_bytes(), &Fixed, |mut pin| {
             assert!(matches!(
-                collect_verified_search(
+                complete(
                     &mut pin,
                     &Limits::default(),
                     &expiring,
@@ -637,13 +610,12 @@ mod tests {
             format!("{}\r\n", "x".repeat(998)).repeat(1050)
         );
         crate::store_fs::with_pinned_fixture(source.as_bytes(), &Fixed, |mut pin| {
-            let fields = collect_verified_search(
+            let fields = complete(
                 &mut pin,
                 &Limits::default(),
                 &Fixed,
                 &mut work(64 * 1024 * 1024),
             )
-            .unwrap()
             .unwrap();
             assert!(fields
                 .matches("tailneedle", &mut work(2_000_000), &Fixed)

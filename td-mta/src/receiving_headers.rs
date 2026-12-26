@@ -8,7 +8,7 @@ use crate::{
     ids::EmailId,
     ports,
 };
-use std::{borrow::Cow, fmt::Write as _, net::IpAddr};
+use std::{fmt::Write as _, net::IpAddr};
 use td_mime::{header_message_ids as ids, headers};
 
 const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
@@ -218,7 +218,7 @@ pub(crate) fn extent(source: &[u8], start: u64, end: u64) -> Result<&[u8], Error
 }
 
 pub(crate) struct Headers<'a> {
-    source: Cow<'a, [u8]>,
+    source: &'a [u8],
     available: usize,
     pub identifiers: Identifiers,
     scanner: headers::Scanner,
@@ -227,27 +227,11 @@ pub(crate) struct Headers<'a> {
     end: Option<headers::End>,
 }
 impl<'a> Headers<'a> {
-    pub fn new(limit: usize) -> Result<Self, HeaderError> {
-        let capacity = limit.checked_add(1000).ok_or(Error::Capacity)?;
-        let mut source = Vec::new();
-        source
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::Capacity)?;
-        Ok(Self {
-            source: Cow::Owned(source),
-            available: 0,
-            identifiers: Identifiers::default(),
-            scanner: headers::Scanner::new(0, limit as u64),
-            position: 0,
-            limit,
-            end: None,
-        })
-    }
     /// Borrow already admitted immutable DATA instead of retaining tentative
     /// field-name bytes in the header arena. Only recognized fields spend its cap.
     pub fn resident(source: &'a [u8], limit: usize) -> Self {
         Self {
-            source: Cow::Borrowed(source),
+            source,
             available: 0,
             identifiers: Identifiers::default(),
             scanner: headers::Scanner::new(0, limit as u64),
@@ -272,20 +256,13 @@ impl<'a> Headers<'a> {
             .available
             .checked_add(input.len())
             .ok_or(Error::Capacity)?;
-        match &mut self.source {
-            Cow::Owned(source) => {
-                if next > self.limit.checked_add(1000).ok_or(Error::Capacity)? {
-                    return Err(HeaderError::HeaderLimit);
-                }
-                source.extend_from_slice(input);
-            }
-            Cow::Borrowed(source) => {
-                let part = source.get(self.available..next).ok_or(Error::Invalid)?;
-                // The resident path advances only through that original source.
-                if !input.is_empty() && !std::ptr::eq(part, input) {
-                    return Err(Error::Invalid.into());
-                }
-            }
+        // The scan advances only through that original source.
+        let part = self
+            .source
+            .get(self.available..next)
+            .ok_or(Error::Invalid)?;
+        if !input.is_empty() && !std::ptr::eq(part, input) {
+            return Err(Error::Invalid.into());
         }
         self.available = next;
         self.scan(last, work)
@@ -310,7 +287,7 @@ impl<'a> Headers<'a> {
                 .ok_or(Error::Capacity)?;
             match progress.status {
                 headers::Status::Field(field) => {
-                    self.identifiers.field(&self.source, field, work)?
+                    self.identifiers.field(self.source, field, work)?
                 }
                 headers::Status::Yield => {}
                 headers::Status::NeedInput => return Ok(false),
@@ -335,7 +312,7 @@ impl<'a> Headers<'a> {
                 let Some(item) = ring.newest(index) else {
                     break;
                 };
-                if let Some(id) = candidate(&self.source, item, &mut scratch, work)? {
+                if let Some(id) = candidate(self.source, item, &mut scratch, work)? {
                     td_alloc::push_in(
                         admission,
                         &mut anchors,
@@ -349,7 +326,7 @@ impl<'a> Headers<'a> {
             .identifiers
             .own
             .map(|item| {
-                candidate(&self.source, item, &mut scratch, work)?
+                candidate(self.source, item, &mut scratch, work)?
                     .map(|id| copy_identifier(admission, id, work))
                     .transpose()
             })
@@ -400,15 +377,15 @@ impl<'a> Headers<'a> {
                 .ok_or(Error::Capacity)?;
             match progress.status {
                 headers::Status::Field(field) => {
-                    let name = extent(&self.source, field.name_start, field.name_end)?;
+                    let name = extent(self.source, field.name_start, field.name_end)?;
                     let forged = name.eq_ignore_ascii_case(b"authentication-results")
                         && crate::sender_authentication::claims_receiver(
-                            extent(&self.source, field.value_start, field.value_end)?,
+                            extent(self.source, field.value_start, field.value_end)?,
                             authserv_id,
                         );
                     if !name.eq_ignore_ascii_case(b"return-path") && !forged {
                         let end = field.value_end.checked_add(2).ok_or(Error::Capacity)?;
-                        let bytes = extent(&self.source, field.name_start, end)?;
+                        let bytes = extent(self.source, field.name_start, end)?;
                         if !bytes.ends_with(b"\r\n") {
                             return Err(Error::Invalid.into());
                         }

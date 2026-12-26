@@ -3,7 +3,6 @@
 use super::{Now, Relay, Step, Turn, Worker};
 use crate::{
     ports::Error,
-    queue_retention::RETENTION_MS,
     tddb::{
         change::{Calls, Id, Plan},
         service::{capacity, id},
@@ -19,6 +18,8 @@ use td_mta_schema::{
     write::Writer,
 };
 
+/// Completed messages stay 30 days (QUEUE.md).
+const RETENTION_MS: i64 = 30 * 86_400_000;
 /// How long attempts_reclaim keeps an attempt.
 const ATTEMPT_MS: i64 = 3_600_000;
 /// The most attempts, and the most uploads, one call removes.

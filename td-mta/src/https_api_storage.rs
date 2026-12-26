@@ -1,5 +1,5 @@
 //! Admission for JMAP input and dispatch-owned heap, through their final owner.
-//! Response files, TLS and PostgreSQL have separate contracts.
+//! Response files, TLS and the store have separate contracts.
 use crate::{limits::ResourcePlan, ports::Error};
 use td_alloc::{Budget, Buffer};
 use td_json::arena::Token;

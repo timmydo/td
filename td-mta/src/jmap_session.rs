@@ -51,7 +51,7 @@ impl Session {
     ) -> Result<Self, Error> {
         Self::prepare(origin, account, resources, concurrency, false)
     }
-    /// Prepared PostgreSQL sending profile; caller must implement the td-mail
+    /// The sending profile; the caller must implement the td-mail
     /// send and reconciliation flows before exposing this Session.
     pub fn mail_submission(
         origin: Origin<'_>,

@@ -35,7 +35,7 @@ const DEFAULTS: &[&str] = &[
     "mailboxIds",
     "attachments",
 ];
-/// Validated, bounded fields shared by the local and PostgreSQL adapters.
+/// Validated, bounded fields.
 pub struct Selection {
     stored: Stored,
     headers: td_alloc::BudgetVec<Name>,
@@ -106,12 +106,6 @@ impl Selection {
         }
         Ok(())
     }
-    pub(super) fn header_names(&self) -> impl Iterator<Item = &[u8]> + Clone {
-        self.headers.iter().map(|name| name.bytes())
-    }
-    pub(super) fn headers_only(&self) -> bool {
-        !self.body() && !self.headers.is_empty()
-    }
     pub(super) fn body(&self) -> bool {
         self.text || self.html || self.attachments || self.preview || self.values
     }
@@ -139,8 +133,8 @@ fn validate_name<'a>(
     };
     Ok(property)
 }
+pub use body::collect_search_start;
 pub(super) use body::search_verified;
-pub use body::{collect_search_start, collect_verified_search};
 pub use body::{write_verified, Output};
 pub(super) struct BodyProjection<'a> {
     pub metadata: crate::email_response::EmailMetadata,

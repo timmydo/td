@@ -15,7 +15,7 @@ use crate::{
     smtp_relay_connect::{self as connector, setup, Plan, Profile, Scratch, SocketFailure, Stage},
     smtp_wire::LINE_BYTES,
     tls_admission::HandshakePool,
-    tls_io::{TlsWireStorage, TLS_WIRE_BYTES},
+    tls_io::TLS_WIRE_BYTES,
     tls_policy::{TlsPolicies, TlsRefused},
 };
 use std::sync::Arc;
@@ -158,10 +158,7 @@ impl<'h, 'f> Stages<'h, 'f> {
     }
 
     /// What a failure says about the smart host, and what to log.
-    pub(in crate::tddb) fn failed<B: TlsWireStorage>(
-        &self,
-        failure: SocketFailure<B, Error>,
-    ) -> (Unreachable, Failed) {
+    pub(in crate::tddb) fn failed(&self, failure: SocketFailure<Error>) -> (Unreachable, Failed) {
         let (connector::Error::Protocol(error) | connector::Error::Publication(error)) =
             failure.error;
         // A stage ends by itself only while the smart host is silent.

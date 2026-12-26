@@ -3,14 +3,6 @@ use crate::ids::{BootId, RouteClaimId};
 
 pub const LEASE_MS: i64 = 30_000;
 
-/// Historical receipt only; observe/renew must establish current ownership.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Grant {
-    pub generation: u64,
-    pub claimed_at: i64,
-    pub expires_at: i64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Busy,

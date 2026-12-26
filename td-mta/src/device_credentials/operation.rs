@@ -6,59 +6,21 @@ use crate::{
     },
     ids::{AccountId, DeviceId, DeviceOperationId, StoreEpoch},
 };
-use std::time::{Duration, Instant, SystemTime};
 use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 
 pub(crate) type Label = td_alloc::SmallText<DEVICE_LABEL_BYTES>;
-
-/// A Creation without a stored receipt is refused once this old. A retired row
-/// was revoked after it was inserted, so its Creation is over 30 days old and
-/// can never be published again.
-pub const CREATION_LIFETIME: Duration = Duration::from_secs(24 * 3600);
-
-/// When a Creation was prepared, on two clocks: the monotonic one misses
-/// suspend and snapshot-restore, which the wall clock counts.
-#[derive(Clone, Copy)]
-struct Clocks {
-    monotonic: Instant,
-    wall: SystemTime,
-}
-impl Clocks {
-    fn now() -> Self {
-        Self {
-            monotonic: Instant::now(),
-            wall: SystemTime::now(),
-        }
-    }
-}
-
-/// Past `CREATION_LIFETIME` on either clock. A wall clock set backwards
-/// leaves the monotonic bound.
-fn stale(prepared: Clocks, now: Clocks) -> bool {
-    now.monotonic.saturating_duration_since(prepared.monotonic) > CREATION_LIFETIME
-        || now
-            .wall
-            .duration_since(prepared.wall)
-            .is_ok_and(|age| age > CREATION_LIFETIME)
-}
 
 /// Retain before publication, including after an uncertain response. The
 /// password is intentionally neither Debug nor Clone and is never sent to the store.
 pub struct Creation {
     pub(crate) epoch: StoreEpoch,
-    pub(crate) account: AccountId,
     pub(crate) credential: Credential,
     password: DevicePassword,
     pub(crate) label: Label,
     pub(crate) created: i64,
     pub(crate) digest: [u8; 32],
-    prepared: Clocks,
 }
 impl Creation {
-    pub(crate) fn stale(&self) -> bool {
-        stale(self.prepared, Clocks::now())
-    }
-
     pub fn device_id(&self) -> DeviceId {
         self.credential.id
     }
@@ -81,7 +43,7 @@ pub fn prepare_creation(
     let (credential, password) =
         device_credentials::generate(account, &mut entropy).map_err(|_| Error::Unavailable)?;
     let digest = hash(&[
-        b"td-mta PostgreSQL device creation v1\0",
+        b"td-mta device creation v1\0",
         epoch.as_bytes(),
         account.as_bytes(),
         credential.id.as_bytes(),
@@ -92,13 +54,11 @@ pub fn prepare_creation(
     ])?;
     Ok(Creation {
         epoch,
-        account,
         credential,
         password,
         label: Label::copy(label).ok_or(Error::Invalid)?,
         created,
         digest,
-        prepared: Clocks::now(),
     })
 }
 
@@ -106,15 +66,8 @@ pub fn prepare_creation(
 #[derive(Clone, Copy)]
 pub struct Revocation {
     pub(crate) epoch: StoreEpoch,
-    pub(crate) account: AccountId,
-    pub(crate) device: DeviceId,
     pub(crate) id: DeviceOperationId,
     pub(crate) digest: [u8; 32],
-}
-impl Revocation {
-    pub fn operation_id(&self) -> DeviceOperationId {
-        self.id
-    }
 }
 pub fn prepare_revocation(
     epoch: StoreEpoch,
@@ -129,28 +82,14 @@ pub fn prepare_revocation(
         .map_err(|_| Error::Unavailable)?;
     let id = DeviceOperationId::from_bytes(id);
     let digest = hash(&[
-        b"td-mta PostgreSQL device revocation v1\0",
+        b"td-mta device revocation v1\0",
         epoch.as_bytes(),
         account.as_bytes(),
         device.as_bytes(),
         id.as_bytes(),
         &revoked.to_be_bytes(),
     ])?;
-    Ok(Revocation {
-        epoch,
-        account,
-        device,
-        id,
-        digest,
-    })
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RevocationOutcome {
-    /// This exact retained operation has a durable receipt.
-    Recorded,
-    /// Another operation already revoked this device. This call wrote nothing.
-    AlreadyRevoked,
+    Ok(Revocation { epoch, id, digest })
 }
 
 fn hash(parts: &[&[u8]]) -> Result<[u8; 32], Error> {
@@ -222,31 +161,5 @@ mod tests {
             prepare_revocation(epoch, account, request.device_id(), u64::MAX).err(),
             Some(Error::Invalid)
         );
-    }
-
-    #[test]
-    fn creations_go_stale_after_their_lifetime_on_either_clock() {
-        let prepared = Clocks::now();
-        let after = |monotonic: Duration, wall: Duration| Clocks {
-            monotonic: prepared.monotonic + monotonic,
-            wall: prepared.wall + wall,
-        };
-        let over = CREATION_LIFETIME + Duration::from_millis(1);
-        let zero = Duration::ZERO;
-        assert!(!stale(prepared, prepared));
-        assert!(!stale(
-            prepared,
-            after(CREATION_LIFETIME, CREATION_LIFETIME)
-        ));
-        assert!(stale(prepared, after(over, zero)));
-        // Suspend or snapshot-restore: only the wall clock moved on.
-        assert!(stale(prepared, after(zero, over)));
-        // A wall clock set backwards, or an earlier sample, stays fresh.
-        let earlier = Clocks {
-            monotonic: prepared.monotonic,
-            wall: prepared.wall - Duration::from_secs(3600),
-        };
-        assert!(!stale(prepared, earlier));
-        assert!(!stale(after(Duration::from_secs(1), zero), prepared));
     }
 }

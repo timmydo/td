@@ -134,9 +134,6 @@ impl ResolvedProfile {
     pub fn into_storage(self) -> storage::Storage {
         self.text.into_storage()
     }
-    pub(crate) fn into_candidate(self) -> storage::Candidate {
-        self.text.candidate
-    }
     pub(crate) fn resolved_text(&self) -> &ResolvedText {
         &self.text
     }

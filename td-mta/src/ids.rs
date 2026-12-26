@@ -82,7 +82,6 @@ object_ids!(
     SubmissionExpiryId,
     SubmissionCancelId,
     RouteClaimId,
-    RouteRepairId,
     AttemptRecoveryId,
     MailboxOperationId,
     StoreEpoch,

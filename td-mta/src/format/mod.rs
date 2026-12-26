@@ -1,5 +1,5 @@
 //! Canonical bounded metadata keys, values and operation input codecs.
-//! PostgreSQL owns metadata and immutable body persistence.
+//! td-db holds the rows and bodies.
 use std::fmt;
 
 pub mod batch;

@@ -336,59 +336,17 @@ fn selected_profile_provider_failure_does_not_publish_or_consume_a_generation_sl
 }
 
 #[test]
-fn certificate_rotation_reuses_capacity_after_old_sessions_close() {
+fn a_listener_is_checked_against_the_days_of_its_certificate() {
     let _serial = serial();
     let material = Material::new();
-    let profile = resolved_profile(7);
-    let set = published_profile(&material, &profile);
+    let set = published_profile(&material, &resolved_profile(7));
     let lease = set.current().unwrap();
-    let policies = lease.value();
-    let pool = HandshakePool::new(2).unwrap();
-    let session = |name| {
-        let (input, output) = buffers();
-        let id = TlsPolicies::listener(&lease, name).unwrap();
-        TlsPolicies::reserve_session(set.current().unwrap(), id, &pool, input, output)
-            .unwrap()
-            .construct()
-            .unwrap()
-    };
-    let old = {
-        let _publishing = policies.certificates.write().unwrap();
-        let smtp = TlsPolicies::listener(&lease, "smtp").unwrap();
-        TlsPolicies::check_receiving_certificate(&lease, smtp, 1_800_000_000_000).unwrap();
-        assert_eq!(
-            TlsPolicies::check_receiving_certificate(&lease, smtp, 0),
-            Err(Error::Tls)
-        );
-        session("smtp")
-    };
+    let check = |id, at| TlsPolicies::check_receiving_certificate(&lease, id, at);
+    let smtp = TlsPolicies::listener(&lease, "smtp").unwrap();
+    assert_eq!(check(smtp, 1_800_000_000_000), Ok(()));
+    assert_eq!(check(smtp, 0), Err(Error::Tls));
     let relay = TlsPolicies::relay(&lease).unwrap();
-    {
-        let table = policies.current_certificates().unwrap();
-        for index in [relay.index, u16::MAX] {
-            assert!(matches!(table.value().get(index), Err(Error::Invalid)));
-        }
-    }
-    let replacement = Material::new();
-    let renew = || policies.prepare_certificates(&profile, |r| replacement.open(r));
-    policies.publish_certificates(renew().unwrap()).unwrap();
-    let current = {
-        let _publishing = policies.published_certificates.write().unwrap();
-        session("https")
-    };
-    assert_ne!(
-        old.lease.certificates.as_ref().unwrap().id(),
-        current.lease.certificates.as_ref().unwrap().id()
-    );
-    assert_eq!(renew().unwrap_err(), Error::Busy);
-    drop(old);
-    policies.publish_certificates(renew().unwrap()).unwrap();
-    assert_eq!(renew().unwrap_err(), Error::Busy);
-    drop(current);
-    for _ in 0..3 {
-        policies.publish_certificates(renew().unwrap()).unwrap();
-    }
-    assert_eq!(TlsPolicies::relay(&lease).unwrap(), relay);
+    assert_eq!(check(relay, 1_800_000_000_000), Err(Error::Invalid));
 }
 
 #[test]
@@ -757,10 +715,7 @@ fn exchange(
         let (input, output) = buffers();
         TlsIo::new(
             TcpTransport::from_stream(stream).unwrap(),
-            TlsPolicies::resolve(lease, id)
-                .unwrap()
-                .session(lease.value().current_certificates().ok().as_ref(), id.index)
-                .unwrap(),
+            TlsPolicies::resolve(lease, id).unwrap().session().unwrap(),
             source.clone(),
             deadline,
             deadline,
@@ -899,8 +854,11 @@ certificate = "sts"
             ("https-sts-copy", 1, true),
         ] {
             let id = TlsPolicies::listener(&lease, listener).unwrap();
-            let certificates = lease.value().current_certificates().unwrap();
-            let config = &certificates.value().get(id.index).unwrap().config;
+            let policy = TlsPolicies::resolve(&lease, id).unwrap();
+            let Configuration::Server(server) = &policy.configuration else {
+                panic!("{listener} serves no certificate");
+            };
+            let config = &server.config;
             assert_eq!(config.identity_count(), identities);
             assert_eq!(config.binding_count(), 2);
             assert_eq!(

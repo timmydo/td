@@ -75,7 +75,7 @@ impl Service<'_> {
             };
             let blob = BlobId::from_bytes(next.blob);
             let mut pin = PinnedBlob::from_verified(&mut body, blob, next.row)?;
-            search_index::prepare_start(&mut pin, self.schema.reading, job)?
+            search_index::prepare(&mut pin, self.schema.reading, job)?
         };
         drop(bytes);
         let mut db = self.connect(Role::Owner, job, entropy)?;

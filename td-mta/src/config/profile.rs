@@ -1,6 +1,6 @@
 //! Structural instance roles; neither authorization nor serving capability.
 
-/// Stable role bits for future PostgreSQL profile rows. A profile is never
+/// Stable role bits of a profile as the store holds them. A profile is never
 /// an idle instance: at least receiving, JMAP or relay must be selected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Roles(u8);

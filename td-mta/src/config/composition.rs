@@ -210,12 +210,12 @@ address = "127.0.0.1:53"
 host = "relay.example.test"
 port = 465
 username = "relay-user"
-password_file = "/postgres-material/01010101010101010101010101010101"
+password_file = "/material/01010101010101010101010101010101"
 "#;
         let cert = r#"[certificate "public"]
 mode = "files"
-chain_file = "/postgres-material/02020202020202020202020202020202"
-key_file = "/postgres-material/03030303030303030303030303030303"
+chain_file = "/material/02020202020202020202020202020202"
+key_file = "/material/03030303030303030303030303030303"
 "#;
         let smtp = r#"[listener "smtp"]
 kind = "direct_smtp"

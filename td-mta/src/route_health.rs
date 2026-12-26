@@ -1,9 +1,4 @@
-//! What the last failure means for a route, and the receipts that change it.
-use crate::ids::{AccountId, AttemptId, BootId, RouteClaimId, RouteRepairId, StoreEpoch};
-use td_crypto::{Crypto, Digest, Provider};
-
-/// Another route's retired settlement is kept this long after preparation.
-pub const RECEIPT_RETENTION_MS: i64 = 3_600_000;
+//! What the last failure means for a route.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct State {
@@ -91,101 +86,9 @@ impl Failure {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Action {
-    Failure(AttemptId, Failure),
-    Repair(RouteRepairId, u64),
-    Success(AttemptId),
-}
-pub(crate) struct Key<'a> {
-    pub epoch: StoreEpoch,
-    pub account: AccountId,
-    pub route: &'a str,
-    pub destination: &'a [u8; 32],
-    pub operation: RouteClaimId,
-    pub boot: BootId,
-    pub generation: u64,
-}
-impl Key<'_> {
-    pub fn digest(&self, action: Action) -> Option<[u8; 32]> {
-        let mut hash = Provider.sha256().ok()?;
-        let mut field = |value: &[u8]| {
-            hash.update(&(value.len() as u64).to_be_bytes()).ok()?;
-            hash.update(value).ok()
-        };
-        field(match action {
-            Action::Failure(..) => b"td-mta route failure v1",
-            Action::Repair(..) => b"td-mta route repair v1",
-            Action::Success(..) => b"td-mta route success v1",
-        })?;
-        for bytes in [
-            self.epoch.as_bytes().as_slice(),
-            self.account.as_bytes(),
-            self.route.as_bytes(),
-            self.destination,
-            self.operation.as_bytes(),
-            self.boot.as_bytes(),
-            &self.generation.to_be_bytes(),
-        ] {
-            field(bytes)?;
-        }
-        match action {
-            Action::Failure(attempt, failure) => {
-                field(attempt.as_bytes())?;
-                field(&failure.code().to_be_bytes())?;
-            }
-            Action::Repair(id, generation) => {
-                field(&generation.to_be_bytes())?;
-                field(id.as_bytes())?;
-            }
-            Action::Success(attempt) => field(attempt.as_bytes())?,
-        }
-        hash.finish().ok()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn health_receipt_actions_preserve_v1() {
-        let key = Key {
-            epoch: StoreEpoch::from_bytes([1; 16]),
-            account: AccountId::from_bytes([2; 16]),
-            route: "relay",
-            destination: &[3; 32],
-            operation: RouteClaimId::from_bytes([4; 16]),
-            boot: BootId::from_bytes([5; 16]),
-            generation: 6,
-        };
-        let attempt = AttemptId::from_bytes([7; 16]);
-        let repair = RouteRepairId::from_bytes([8; 16]);
-        for (action, expected) in [
-            (
-                Action::Failure(attempt, Failure::Protocol),
-                [
-                    147, 162, 186, 205, 55, 101, 64, 252, 57, 145, 57, 129, 118, 12, 17, 3, 5, 100,
-                    134, 75, 185, 204, 55, 20, 71, 42, 32, 121, 34, 170, 250, 174,
-                ],
-            ),
-            (
-                Action::Repair(repair, 9),
-                [
-                    158, 40, 246, 108, 197, 69, 123, 67, 132, 153, 228, 199, 174, 225, 248, 132,
-                    46, 0, 95, 58, 38, 82, 244, 44, 202, 183, 185, 26, 196, 188, 162, 6,
-                ],
-            ),
-            (
-                Action::Success(attempt),
-                [
-                    120, 109, 46, 235, 30, 114, 243, 166, 254, 120, 73, 9, 63, 59, 79, 11, 40, 23,
-                    14, 224, 115, 164, 131, 47, 148, 240, 106, 111, 61, 118, 16, 171,
-                ],
-            ),
-        ] {
-            assert_eq!(key.digest(action), Some(expected))
-        }
-    }
     #[test]
     fn route_health_decodes_backoff_and_explicit_repair_without_clock_reversal() {
         let clear = State {

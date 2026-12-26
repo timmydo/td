@@ -190,17 +190,6 @@ impl Producer {
             }
         }
     }
-    pub fn performance_status(
-        &self,
-        output: &mut crate::bounded::TextBuffer<'_>,
-    ) -> Result<(), crate::bounded::Error> {
-        crate::performance::encode_status(
-            output,
-            self.boot,
-            self.generation,
-            self.clock.sample().ok().map(|time| time.utc_ms),
-        )
-    }
     pub fn writer_failed(&self) {
         add(&self.failures, 1);
         self.degraded.store(true, Ordering::Relaxed);

@@ -1,9 +1,8 @@
 //! Complete search interpretation, rebuilt only from a verified immutable body.
-use crate::postgres_probe::Client;
 use crate::{
     admission::work::{Charge, Meter},
     clock::RuntimeClock,
-    jmap_request::dispatch::{collect_search_start, collect_verified_search, SearchFields},
+    jmap_request::dispatch::{collect_search_start, SearchFields},
     limits::Limits,
     ports::Error,
     store_fs::PinnedBlob,
@@ -11,7 +10,6 @@ use crate::{
 use std::time::Instant;
 use td_crypto::{BulkSha256, Digest};
 
-pub(crate) const VERSION: i32 = SearchFields::VERSION as i32;
 pub(crate) const MAX_BYTES: usize = SearchFields::MAX_ENCODED;
 pub(crate) struct Prepared {
     pub(crate) fields: Vec<u8>,
@@ -19,26 +17,6 @@ pub(crate) struct Prepared {
     /// The message may hold more than the fields say.
     pub(crate) incomplete: bool,
     pub(crate) digest: [u8; 32],
-}
-
-pub(crate) fn store(
-    client: &Client,
-    metadata: crate::postgres_body::BlobMetadata,
-    value: Option<Prepared>,
-) -> Result<bool, crate::postgres_probe::DbError> {
-    let account = metadata.identity.account;
-    let blob = metadata.blob;
-    if let Some(value) = value {
-        client.execute("INSERT INTO td_mta.blob_search(account,blob_id,version,body_length,body_digest,fields,fields_digest,candidate_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(account,blob_id) DO UPDATE SET version=EXCLUDED.version,body_length=EXCLUDED.body_length,body_digest=EXCLUDED.body_digest,fields=EXCLUDED.fields,fields_digest=EXCLUDED.fields_digest,candidate_text=EXCLUDED.candidate_text", &[&account.as_bytes().as_slice(), &blob.as_bytes().as_slice(), &VERSION, &(metadata.body.length as i64), &metadata.body.digest.as_slice(), &value.fields, &value.digest.as_slice(), &value.candidate_text])?;
-        Ok(true)
-    } else {
-        // A refused rebuild must not retain earlier, incompatible evidence.
-        client.execute(
-            "DELETE FROM td_mta.blob_search WHERE account=$1 AND blob_id=$2",
-            &[&account.as_bytes().as_slice(), &blob.as_bytes().as_slice()],
-        )?;
-        Ok(false)
-    }
 }
 
 pub(crate) fn compatible(limits: &Limits) -> bool {
@@ -87,36 +65,6 @@ fn operation(error: crate::jmap_request::dispatch::Error) -> Error {
     }
 }
 
-/// Only interpretation refusals and permanent representation bounds are skips.
-/// Operational failures abort the administrative transaction.
-pub(crate) fn prepare(
-    pin: &mut PinnedBlob<'_, '_>,
-    deadline: Instant,
-) -> Result<Option<Prepared>, Error> {
-    prepared(
-        pin,
-        MESSAGE,
-        deadline,
-        |pin, limits, clock, work| match collect_verified_search(pin, limits, clock, work) {
-            Err(crate::jmap_request::dispatch::Error::MessageInterpretation) => Ok(None),
-            collected => collected,
-        },
-    )
-}
-
-/// What can be said of any message, whatever is in it: if it cannot be read
-/// to its end, what comes before that, marked as incomplete.
-pub(crate) fn prepare_start(
-    pin: &mut PinnedBlob<'_, '_>,
-    most: Charge,
-    deadline: Instant,
-) -> Result<Prepared, Error> {
-    prepared(pin, most, deadline, |pin, limits, clock, work| {
-        collect_search_start(pin, limits, clock, work).map(Some)
-    })?
-    .ok_or(Error::Invalid)
-}
-
 /// What reading one message for its text may cost.
 pub(crate) const MESSAGE: Charge = Charge {
     io_bytes: 512 * 1024 * 1024,
@@ -125,17 +73,13 @@ pub(crate) const MESSAGE: Charge = Charge {
     unlinks: 0,
 };
 
-fn prepared(
+/// What can be said of any message, whatever is in it: if it cannot be read
+/// to its end, what comes before that, marked as incomplete.
+pub(crate) fn prepare(
     pin: &mut PinnedBlob<'_, '_>,
     most: Charge,
     deadline: Instant,
-    collect: impl FnOnce(
-        &mut PinnedBlob<'_, '_>,
-        &Limits,
-        &RuntimeClock,
-        &mut Meter,
-    ) -> Result<Option<SearchFields>, crate::jmap_request::dispatch::Error>,
-) -> Result<Option<Prepared>, Error> {
+) -> Result<Prepared, Error> {
     use crate::ports::BlobReader;
     check_deadline(deadline)?;
     let clock = RuntimeClock::new();
@@ -146,26 +90,24 @@ fn prepared(
         mime_depth: 32,
         ..Limits::default()
     };
-    let collected = collect(pin, &limits, &clock, &mut work);
+    let collected = collect_search_start(pin, &limits, &clock, &mut work);
     pin.check_deadline()?;
     check_deadline(deadline)?;
-    let Some(fields) = collected.map_err(operation)? else {
-        return Ok(None);
-    };
+    let fields = collected.map_err(operation)?;
     let incomplete = fields.incomplete();
     let fields = fields.encode().map_err(operation)?;
     pin.check_deadline()?;
     let digest = digest(pin.digest(), pin.len(), &fields, deadline)?;
     let candidate_text = candidate_text(&fields, deadline)?;
-    Ok(Some(Prepared {
+    Ok(Prepared {
         fields,
         candidate_text,
         incomplete,
         digest,
-    }))
+    })
 }
 
-// Keep field boundaries and replace PostgreSQL text's forbidden NUL. Operands
+// Keep field boundaries and replace NUL, which text columns refuse. Operands
 // containing NUL are never used as index filters; the matcher sees original fields.
 fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
     if encoded.len() > MAX_BYTES {
@@ -214,6 +156,7 @@ fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     fn encoded(fields: &[&str]) -> Vec<u8> {
@@ -260,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn preparation_skips_interpretation_but_refuses_expired_work() {
+    fn preparation_marks_what_it_cannot_read_but_refuses_expired_work() {
         use crate::ports::{Clock, Tick, Time};
         struct Fixed;
         impl Clock for Fixed {
@@ -276,16 +219,12 @@ mod tests {
             &Fixed,
             |mut pin| {
                 assert!(matches!(
-                    prepare(&mut pin, Instant::now()),
+                    prepare(&mut pin, MESSAGE, Instant::now()),
                     Err(Error::Deadline)
                 ));
-                assert!(matches!(
-                    prepare(
-                        &mut pin,
-                        Instant::now() + std::time::Duration::from_secs(3600)
-                    ),
-                    Ok(None)
-                ));
+                let later = Instant::now() + std::time::Duration::from_secs(3600);
+                let prepared = prepare(&mut pin, MESSAGE, later).unwrap();
+                assert!(prepared.incomplete);
             },
         );
     }

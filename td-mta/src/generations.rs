@@ -156,13 +156,6 @@ pub struct PreparedGeneration<T> {
     retained: GenerationLease<T>,
 }
 
-impl<T> PreparedGeneration<T> {
-    /// Cold identity inspection does not publish or clone the reserved owner.
-    pub(crate) fn inspect(&self) -> (GenerationId, &T) {
-        (self.retained.id(), self.retained.value())
-    }
-}
-
 impl<T> std::fmt::Debug for PreparedGeneration<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PreparedGeneration(<redacted>)")
@@ -295,15 +288,6 @@ impl<T> GenerationSet<T> {
             permit,
             payload: PhantomData,
         })
-    }
-
-    /// Cold publication retaining a lease only when the original domain accepts.
-    pub(crate) fn publish_retained(
-        &mut self,
-        prepared: PreparedGeneration<T>,
-    ) -> Result<(GenerationLease<T>, RetiredGeneration<T>), PublicationRefusal<T>> {
-        let lease = prepared.retained.clone();
-        self.publish(prepared).map(|retired| (lease, retired))
     }
 
     /// Publish under the coordinator's exclusive ownership. A candidate is

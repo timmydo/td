@@ -67,7 +67,6 @@ pub struct SearchFields {
     incomplete: bool,
     new_field: bool,
     whitespace: bool,
-    representation_full: bool,
 }
 impl SearchFields {
     pub const VERSION: u32 = 1;
@@ -83,7 +82,6 @@ impl SearchFields {
             incomplete: false,
             new_field: true,
             whitespace: false,
-            representation_full: false,
         }
     }
 
@@ -93,10 +91,6 @@ impl SearchFields {
 
     pub fn bytes(&self) -> usize {
         self.bytes
-    }
-
-    pub(super) fn representation_full(&self) -> bool {
-        self.representation_full
     }
 
     pub(crate) fn incomplete(&self) -> bool {
@@ -257,7 +251,6 @@ impl Sink for SearchFields {
         self.fields.clear();
         self.bytes = 0;
         self.incomplete = false;
-        self.representation_full = false;
         self.field();
     }
     fn field(&mut self) {
@@ -281,8 +274,7 @@ impl Sink for SearchFields {
             .checked_add(c.len_utf8())
             .ok_or(Error::StorageCapacity)?;
         if bytes > Self::MAX_BYTES || (self.new_field && self.fields.len() == Self::MAX_FIELDS) {
-            self.representation_full = true;
-            return Err(Error::StorageCapacity);
+            return Err(Error::MessageCost);
         }
         work.charge(
             clock.monotonic().map_err(Error::Storage)?,
@@ -682,25 +674,21 @@ mod tests {
         fields.bytes = SearchFields::MAX_BYTES;
         assert_eq!(
             fields.scalar('x', &mut build, &Fixed),
-            Err(Error::StorageCapacity)
+            Err(Error::MessageCost)
         );
         assert!(fields.fields().next().is_none());
-        assert!(fields.representation_full());
         fields.reset();
-        assert!(!fields.representation_full());
         assert_eq!(
             fields.scalar('x', &mut work(), &Fixed),
             Err(Error::StorageCapacity)
         );
-        assert!(!fields.representation_full());
         for _ in 0..SearchFields::MAX_FIELDS {
             fields.text("x", &mut build, &Fixed).unwrap();
         }
         assert_eq!(
             fields.text("x", &mut build, &Fixed),
-            Err(Error::StorageCapacity)
+            Err(Error::MessageCost)
         );
-        assert!(fields.representation_full());
         let mut expired = Meter::new(
             td_mime::time::Deadline::at(crate::ports::Tick(1)),
             Charge::default(),

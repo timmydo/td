@@ -59,10 +59,6 @@ pub struct Reply<'a, B: TlsWireStorage> {
     reply: NormalizedReplyReader<'a>,
 }
 impl<B: TlsWireStorage> Reply<'_, B> {
-    /// Fence transport while retaining complete normalized parser storage.
-    pub(crate) fn abort(&mut self) {
-        self.session.connection_mut().abort();
-    }
     pub fn code(&self) -> Result<u16, Error> {
         self.reply.code().ok_or(Error::Invalid)
     }
@@ -165,6 +161,7 @@ impl<'a, B: TlsWireStorage> Exchange<'a, B> {
             }),
         }
     }
+    #[cfg(test)]
     pub(crate) fn writes_pending(&self) -> bool {
         matches!(self.phase, Phase::Write(_) | Phase::Flush)
     }

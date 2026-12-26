@@ -13,7 +13,6 @@ pub enum Error {
 pub struct Route {
     name: String,
     destination: [u8; 32],
-    definition: [u8; 32],
 }
 impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,9 +27,6 @@ impl Route {
     /// credential and trust versions may rotate without silently rerouting mail.
     pub fn destination(&self) -> &[u8; 32] {
         &self.destination
-    }
-    pub(crate) fn compatible(&self, other: &Self) -> bool {
-        self.name != other.name || self.definition == other.definition
     }
     pub(crate) fn from_relay(
         admission: &(impl td_alloc::Reservations + ?Sized),
@@ -47,17 +43,9 @@ impl Route {
             relay.transport.name().as_bytes(),
             relay.username.as_bytes(),
         ])?;
-        let definition = digest(&[
-            b"td-mta route definition v1",
-            &destination,
-            relay.password_file.as_bytes(),
-            &[u8::from(relay.ca_file.is_some())],
-            relay.ca_file.unwrap_or("").as_bytes(),
-        ])?;
         Ok(Self {
             name: owned,
             destination,
-            definition,
         })
     }
 }
@@ -89,7 +77,7 @@ mod tests {
             port: 465,
             transport: Transport::ImplicitTls,
             username: "user",
-            password_file: "/postgres-material/one",
+            password_file: "/material/one",
             ca_file: None,
         };
         let desktop = Route::from_relay(&admission, "desktop", relay).unwrap();
@@ -107,7 +95,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(default.name(), "desktop");
-        assert!(default.compatible(&desktop));
         for changed in [
             Relay {
                 host: "other.example.test",
@@ -125,21 +112,19 @@ mod tests {
         ] {
             let changed = Route::from_relay(&admission, "desktop", changed).unwrap();
             assert_ne!(desktop.destination(), changed.destination());
-            assert!(!desktop.compatible(&changed));
         }
         for changed in [
             Relay {
-                password_file: "/postgres-material/two",
+                password_file: "/material/two",
                 ..relay
             },
             Relay {
-                ca_file: Some("/postgres-material/trust"),
+                ca_file: Some("/material/trust"),
                 ..relay
             },
         ] {
             let changed = Route::from_relay(&admission, "desktop", changed).unwrap();
             assert_eq!(desktop.destination(), changed.destination());
-            assert!(!desktop.compatible(&changed));
         }
         for name in ["", "Personal", "../route", "a b"] {
             assert_eq!(

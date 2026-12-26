@@ -2,16 +2,12 @@
 use crate::{
     config::{certificate, graph, inputs, listener, materialize::ResolvedText, outbound},
     gateway_policy::{GatewayFingerprint, GatewayPolicy},
-    generations::{GenerationConstruction, GenerationLease, GenerationSet, PreparedGeneration},
+    generations::{GenerationConstruction, GenerationLease, PreparedGeneration},
     ports::{Error, TlsPolicyId},
     tls_admission::{HandshakePermit, HandshakePool},
     tls_io::TlsWireStorage,
 };
-use std::{
-    io::Read,
-    net::SocketAddr,
-    sync::{Arc, RwLock, TryLockError},
-};
+use std::{io::Read, net::SocketAddr, sync::Arc};
 use td_crypto::{
     ClientConfig, ClockHandle, Crypto, Digest, IdentitySelection, Provider, ServerConfig,
     ServerIdentity, TlsProtocol, TlsSession, TlsStatus, TrustStore,
@@ -115,7 +111,7 @@ enum Binding {
 }
 
 enum Configuration {
-    Server,
+    Server(ServerCertificate),
     Gateway(Box<GatewayPolicy>),
     Client(Arc<ClientConfig>),
 }
@@ -145,14 +141,9 @@ impl Policy {
         }
     }
 
-    fn session(
-        &self,
-        certificates: Option<&GenerationLease<ServerCertificates>>,
-        index: u16,
-    ) -> Result<TlsSession, Error> {
+    fn session(&self) -> Result<TlsSession, Error> {
         match (&self.configuration, &self.binding) {
-            (Configuration::Server, Binding::Listener(_)) => {
-                let server = certificates.ok_or(Error::Invalid)?.value().get(index)?;
+            (Configuration::Server(server), Binding::Listener(_)) => {
                 TlsSession::server(Arc::clone(&server.config)).map_err(|_| Error::Tls)
             }
             (Configuration::Gateway(policy), Binding::Listener(_)) => policy.new_session(),
@@ -169,26 +160,9 @@ struct ServerCertificate {
     config: Arc<ServerConfig>,
     validity: (u64, u64),
 }
-pub(crate) struct ServerCertificates([Option<ServerCertificate>; listener::MAX_LISTENERS]);
-impl ServerCertificates {
-    fn get(&self, index: u16) -> Result<&ServerCertificate, Error> {
-        self.0
-            .get(usize::from(index))
-            .and_then(Option::as_ref)
-            .ok_or(Error::Invalid)
-    }
-}
-struct SessionPolicy {
-    configuration: GenerationLease<TlsPolicies>,
-    certificates: Option<GenerationLease<ServerCertificates>>,
-}
-/// Configuration bindings are immutable. Server certificates rotate together
-/// within that configuration, with at most two retained certificate tables.
+/// Configuration bindings are immutable, and so are the certificates.
 /// Counts/input caps are not a native allocation or aggregate byte qualification.
 pub struct TlsPolicies {
-    clock: Arc<ClockHandle>,
-    certificates: RwLock<GenerationSet<ServerCertificates>>,
-    published_certificates: RwLock<Option<GenerationLease<ServerCertificates>>>,
     policies: Vec<Policy>,
     coverage: PolicyCoverage,
 }
@@ -349,15 +323,6 @@ impl TlsPolicies {
                 (Binding::Listener(actual), Binding::Listener(expected)) if actual == expected)
         })
     }
-    /// Passive provenance for the profile prepared in the same generation.
-    pub(crate) fn prepared_relay(
-        prepared: &PreparedGeneration<Self>,
-    ) -> Result<TlsPolicyId, Error> {
-        let (generation, policies) = prepared.inspect();
-        Self::find_in(generation.get(), policies, |policy| {
-            matches!(policy.binding, Binding::Relay { .. })
-        })
-    }
     pub fn relay(lease: &GenerationLease<Self>) -> Result<TlsPolicyId, Error> {
         Self::find(lease, |policy| {
             matches!(policy.binding, Binding::Relay { .. })
@@ -372,20 +337,14 @@ impl TlsPolicies {
         lease: &GenerationLease<Self>,
         predicate: impl Fn(&Policy) -> bool,
     ) -> Result<TlsPolicyId, Error> {
-        Self::find_in(lease.id().get(), lease.value(), predicate)
-    }
-    fn find_in(
-        generation: u64,
-        policies: &Self,
-        predicate: impl Fn(&Policy) -> bool,
-    ) -> Result<TlsPolicyId, Error> {
-        let index = policies
+        let index = lease
+            .value()
             .policies
             .iter()
             .position(predicate)
             .ok_or(Error::NotFound)?;
         Ok(TlsPolicyId {
-            generation,
+            generation: lease.id().get(),
             index: u16::try_from(index).map_err(|_| Error::Invalid)?,
         })
     }
@@ -451,76 +410,14 @@ impl TlsPolicies {
         utc_ms: i64,
     ) -> Result<(), Error> {
         let policy = Self::resolve(lease, id)?;
-        if !matches!(policy.configuration, Configuration::Server) {
+        let Configuration::Server(server) = &policy.configuration else {
             return Err(Error::Invalid);
-        }
-        let certificates = lease.value().current_certificates()?;
-        let (first, last) = certificates.value().get(id.index)?.validity;
+        };
+        let (first, last) = server.validity;
         let now = u64::try_from(utc_ms).map_err(|_| Error::Tls)? / 1000;
         if now < first || now > last {
             return Err(Error::Tls);
         }
-        Ok(())
-    }
-
-    fn current_certificates(&self) -> Result<GenerationLease<ServerCertificates>, Error> {
-        // Publication writes one handle at a time. If the writer is paused,
-        // the other handle still supplies a complete published generation.
-        // Retry only if publication advances between the two try-reads.
-        loop {
-            match self.certificates.try_read() {
-                Ok(set) => return set.current().ok_or(Error::Invalid),
-                Err(TryLockError::Poisoned(_)) => return Err(Error::Conflict),
-                Err(TryLockError::WouldBlock) => (),
-            }
-            match self.published_certificates.try_read() {
-                Ok(lease) => return lease.as_ref().cloned().ok_or(Error::Invalid),
-                Err(TryLockError::Poisoned(_)) => return Err(Error::Conflict),
-                Err(TryLockError::WouldBlock) => (),
-            }
-        }
-    }
-
-    pub(crate) fn prepare_certificates<R: Read>(
-        &self,
-        configuration: &crate::config::materialize::ResolvedProfile,
-        mut open: impl FnMut(MaterialRequest<'_>) -> Result<R, Error>,
-    ) -> Result<PreparedGeneration<ServerCertificates>, Error> {
-        let reserved = self
-            .certificates
-            .read()
-            .map_err(|_| Error::Conflict)?
-            .reserve()?;
-        reserved.construct(|| {
-            configuration
-                .candidate()
-                .with_graph(|records, text| {
-                    let graph = records.view(text).map_err(|_| Error::Invalid)?;
-                    let identities = load_identities(graph, &self.clock, &mut open, self.coverage)?;
-                    server_certificates(graph, &self.clock, &identities, |_| Ok(()))
-                })
-                .map_err(|_| Error::Invalid)?
-        })
-    }
-
-    pub(crate) fn publish_certificates(
-        &self,
-        prepared: PreparedGeneration<ServerCertificates>,
-    ) -> Result<(), Error> {
-        let (current, retired) = self
-            .certificates
-            .write()
-            .map_err(|_| Error::Conflict)?
-            .publish_retained(prepared)
-            .map_err(|refusal| refusal.error())?;
-        let previous = {
-            let mut published = self
-                .published_certificates
-                .write()
-                .map_err(|_| Error::Conflict)?;
-            Option::replace(&mut *published, current)
-        };
-        drop((previous, retired));
         Ok(())
     }
 
@@ -533,22 +430,9 @@ impl TlsPolicies {
         input: B,
         output: B,
     ) -> Result<SessionPreparation<B>, SessionRefusal<B>> {
-        let result = (|| {
-            let policy = Self::resolve(&lease, id)?;
-            let permit = pool.reserve()?;
-            let certificates = if matches!(policy.configuration, Configuration::Server) {
-                Some(lease.value().current_certificates()?)
-            } else {
-                None
-            };
-            Ok((permit, certificates))
-        })();
-        match result {
-            Ok((permit, certificates)) => Ok(SessionPreparation {
-                lease: SessionPolicy {
-                    configuration: lease,
-                    certificates,
-                },
+        match Self::resolve(&lease, id).and_then(|_| pool.reserve()) {
+            Ok(permit) => Ok(SessionPreparation {
+                lease,
                 permit,
                 id,
                 input,
@@ -573,7 +457,7 @@ impl TlsPolicies {
 /// ```
 #[must_use = "construct on a TLS worker or recover the reserved buffers"]
 pub struct SessionPreparation<B: TlsWireStorage> {
-    lease: SessionPolicy,
+    lease: GenerationLease<TlsPolicies>,
     permit: HandshakePermit,
     id: TlsPolicyId,
     input: B,
@@ -581,9 +465,7 @@ pub struct SessionPreparation<B: TlsWireStorage> {
 }
 impl<B: TlsWireStorage> SessionPreparation<B> {
     pub fn construct(self) -> Result<SessionReservation<B>, SessionRefusal<B>> {
-        match TlsPolicies::resolve(&self.lease.configuration, self.id)
-            .and_then(|p| p.session(self.lease.certificates.as_ref(), self.id.index))
-        {
+        match TlsPolicies::resolve(&self.lease, self.id).and_then(Policy::session) {
             Ok(session) => Ok(SessionReservation {
                 session,
                 lease: self.lease,
@@ -622,7 +504,7 @@ impl<B: TlsWireStorage> std::fmt::Debug for SessionPreparation<B> {
 pub struct SessionReservation<B: TlsWireStorage> {
     // Drop order retires native state before material and handshake capacity.
     session: TlsSession,
-    lease: SessionPolicy,
+    lease: GenerationLease<TlsPolicies>,
     permit: HandshakePermit,
     id: TlsPolicyId,
     input: B,
@@ -636,7 +518,7 @@ impl<B: TlsWireStorage> SessionReservation<B> {
         self.session.status()
     }
     pub fn role(&self) -> Result<PolicyRole, Error> {
-        TlsPolicies::role(&self.lease.configuration, self.id)
+        TlsPolicies::role(&self.lease, self.id)
     }
     /// Abort native state before releasing its generation/permit; reuse buffers
     /// explicitly. Ordinary Drop frees owned arrays instead of pooling them.
@@ -799,7 +681,6 @@ fn build<R: Read>(
 ) -> Result<TlsPolicies, Error> {
     let profiles = graph.certificates().map_err(|_| Error::Invalid)?;
     let mut policies = Vec::new();
-    let mut certificates = GenerationSet::at_startup();
     let capacity = match coverage {
         PolicyCoverage::ClientsOnly | PolicyCoverage::RelayOnly => 2,
         PolicyCoverage::Complete | PolicyCoverage::ListenersOnly => MAX_POLICIES,
@@ -819,27 +700,10 @@ fn build<R: Read>(
             open,
             coverage == PolicyCoverage::ClientsOnly,
         )?;
-        return Ok(TlsPolicies {
-            policies,
-            coverage,
-            clock,
-            published_certificates: RwLock::new(None),
-            certificates: RwLock::new(certificates),
-        });
+        return Ok(TlsPolicies { policies, coverage });
     }
     let identities = load_identities(graph, &clock, open, coverage)?;
-    let prepared = certificates.prepare(|| {
-        server_certificates(graph, &clock, &identities, |row| {
-            push(
-                &mut policies,
-                Policy {
-                    binding: listener_binding(row)?,
-                    configuration: Configuration::Server,
-                },
-            )
-        })
-    })?;
-    drop(certificates.publish(prepared).map_err(|r| r.error())?);
+    append_servers(&mut policies, graph, &clock, &identities)?;
     let listeners = graph.listeners().map_err(|_| Error::Invalid)?;
     // One read per gateway: every listener in this generation uses the same CA bytes.
     let gateways = graph.gateways().map_err(|_| Error::Invalid)?;
@@ -903,13 +767,7 @@ fn build<R: Read>(
     if policies.len() > MAX_POLICIES {
         return Err(Error::Capacity);
     }
-    Ok(TlsPolicies {
-        policies,
-        coverage,
-        clock,
-        published_certificates: RwLock::new(certificates.current()),
-        certificates: RwLock::new(certificates),
-    })
+    Ok(TlsPolicies { policies, coverage })
 }
 
 fn load_identities<'t, R: Read>(
@@ -1009,14 +867,12 @@ fn identity(
         .ok_or(Error::Invalid)
 }
 
-fn server_certificates(
+fn append_servers(
+    policies: &mut Vec<Policy>,
     graph: graph::View<'_, '_>,
     clock: &Arc<ClockHandle>,
     identities: &[(&str, Arc<ServerIdentity>)],
-    mut bind: impl FnMut(listener::Listener<'_>) -> Result<(), Error>,
-) -> Result<Box<ServerCertificates>, Error> {
-    let mut servers = ServerCertificates(std::array::from_fn(|_| None));
-    let mut slots = servers.0.iter_mut();
+) -> Result<(), Error> {
     // Within this graph a profile has only two HTTPS views: with/without JMAP.
     let mut https_identities: Vec<HttpsIdentity<'_>> = Vec::new();
     let https_capacity = certificate::MAX_PROFILES * 2;
@@ -1122,14 +978,18 @@ fn server_certificates(
             _ => return Err(Error::Invalid),
         }
         .map_err(|_| Error::Tls)?;
-        let slot = slots.next().ok_or(Error::Capacity)?;
-        bind(row)?;
-        *slot = Some(ServerCertificate {
-            config: Arc::new(native),
-            validity,
-        });
+        push(
+            policies,
+            Policy {
+                binding: listener_binding(row)?,
+                configuration: Configuration::Server(ServerCertificate {
+                    config: Arc::new(native),
+                    validity,
+                }),
+            },
+        )?;
     }
-    Ok(Box::new(servers))
+    Ok(())
 }
 
 fn relay_credentials_digest(username: &str, password: &str) -> Result<[u8; 32], Error> {

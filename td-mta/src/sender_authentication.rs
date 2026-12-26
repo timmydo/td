@@ -254,7 +254,7 @@ fn authserv_id_matches(value: &[u8], authserv_id: &str) -> Option<bool> {
     Some(token.eq_ignore_ascii_case(authserv_id.as_bytes()))
 }
 
-/// Stored vocabulary, read back from PostgreSQL text columns.
+/// Stored vocabulary, read back from text columns.
 pub(crate) mod stored {
     use crate::{dkim, dmarc, spf};
     use td_crypto::DkimAlgorithm;

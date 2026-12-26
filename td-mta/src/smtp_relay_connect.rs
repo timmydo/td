@@ -84,27 +84,25 @@ impl Scratch<'_> {
         }
     }
 }
-pub(crate) struct SocketFailure<B: TlsWireStorage, F> {
+pub(crate) struct SocketFailure<F> {
     pub(crate) stage: Stage,
     pub(crate) error: Error<F>,
     /// The smart host does not take this user name and password.
     pub(crate) auth_rejected: bool,
     /// The peer and the reason, if TLS did not come about with it.
     pub(crate) refused: Option<TlsRefused>,
-    pub(crate) buffers: Result<(B, B), ports::Error>,
 }
-impl<B: TlsWireStorage, F> SocketFailure<B, F> {
-    fn local(stage: Stage, error: ports::Error, buffers: Result<(B, B), ports::Error>) -> Self {
+impl<F> SocketFailure<F> {
+    fn local(stage: Stage, error: ports::Error) -> Self {
         Self {
             stage,
             error: Error::Protocol(error),
             auth_rejected: false,
             refused: None,
-            buffers,
         }
     }
-    fn session(stage: Stage, value: SessionRefusal<B>) -> Self {
-        Self::local(stage, value.error(), Ok(value.into_buffers()))
+    fn session<B: TlsWireStorage>(stage: Stage, value: SessionRefusal<B>) -> Self {
+        Self::local(stage, value.error())
     }
     /// What this failure says about the route. Rejected credentials and a
     /// failed TLS identity hold it for an operator; a smart host that could
@@ -170,7 +168,7 @@ pub(crate) fn setup<B: TlsWireStorage, E: Entropy, P: Plan>(
     entropy: E,
     wire: &mut Meter,
     database: &mut Meter,
-) -> Result<auth::Session<B>, SocketFailure<B, P::Refusal>> {
+) -> Result<auth::Session<B>, SocketFailure<P::Refusal>> {
     let clock = plan.clock();
     let candidate = profile.configuration().candidate();
     let mut hostname_bytes = [0; 255];
@@ -237,13 +235,7 @@ pub(crate) fn setup<B: TlsWireStorage, E: Entropy, P: Plan>(
     let (policy, port, transport, hostname, username, password, addresses, count) =
         match before_socket {
             Ok(value) => value,
-            Err(error) => {
-                return Err(SocketFailure::local(
-                    Stage::Resolve,
-                    error,
-                    Ok((input, output)),
-                ))
-            }
+            Err(error) => return Err(SocketFailure::local(Stage::Resolve, error)),
         };
     if let Err(error) = plan.validate(database) {
         return Err(SocketFailure {
@@ -251,18 +243,11 @@ pub(crate) fn setup<B: TlsWireStorage, E: Entropy, P: Plan>(
             error: Error::Publication(error),
             auth_rejected: false,
             refused: None,
-            buffers: Ok((input, output)),
         });
     }
     let cap = match plan.deadline(wire) {
         Ok(cap) => cap,
-        Err(error) => {
-            return Err(SocketFailure::local(
-                Stage::Dial,
-                error,
-                Ok((input, output)),
-            ))
-        }
+        Err(error) => return Err(SocketFailure::local(Stage::Dial, error)),
     };
     let plain = match addresses
         .get(..count)
@@ -270,13 +255,7 @@ pub(crate) fn setup<B: TlsWireStorage, E: Entropy, P: Plan>(
         .and_then(|addresses| crate::outbound_dial::connect(addresses, port, &clock, cap, wire))
     {
         Ok(plain) => plain,
-        Err(error) => {
-            return Err(SocketFailure::local(
-                Stage::Dial,
-                error,
-                Ok((input, output)),
-            ))
-        }
+        Err(error) => return Err(SocketFailure::local(Stage::Dial, error)),
     };
     let reserved = TlsPolicies::reserve_session(
         GenerationLease::<TlsPolicies>::clone(profile.policies()),
@@ -324,7 +303,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
     scratch: &mut Scratch<'_>,
     wire: &mut Meter,
     database: &mut Meter,
-) -> Result<auth::Session<B>, SocketFailure<B, P::Refusal>> {
+) -> Result<auth::Session<B>, SocketFailure<P::Refusal>> {
     let Peer {
         transport,
         hostname,
@@ -343,7 +322,6 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                     outbound::Transport::RequiredStartTls => Stage::StartTls,
                 },
                 error,
-                Ok(reserved.into_buffers()),
             ))
         }
     };
@@ -365,11 +343,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                 .map_err(|error| SocketFailure::session(Stage::StartTls, error))?;
                 let ready = loop {
                     if let Err(error) = charge(clock.as_ref(), cap, wire, 512) {
-                        return Err(SocketFailure::local(
-                            Stage::StartTls,
-                            error,
-                            Ok(initial.into_buffers()),
-                        ));
+                        return Err(SocketFailure::local(Stage::StartTls, error));
                     }
                     match initial
                         .advance()
@@ -379,11 +353,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                         RelayStartTlsProgress::Pending(next) => initial = next,
                     }
                     if let Err(error) = pause(clock.as_ref(), cap) {
-                        return Err(SocketFailure::local(
-                            Stage::StartTls,
-                            error,
-                            Ok(initial.into_buffers()),
-                        ));
+                        return Err(SocketFailure::local(Stage::StartTls, error));
                     }
                 };
                 let mut upgrade = ready
@@ -394,11 +364,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                     .map_err(|error| SocketFailure::session(Stage::StartTls, error))?;
                 loop {
                     if let Err(error) = charge(clock.as_ref(), cap, wire, 512) {
-                        return Err(SocketFailure::local(
-                            Stage::StartTls,
-                            error,
-                            Ok(upgrade.into_buffers()),
-                        ));
+                        return Err(SocketFailure::local(Stage::StartTls, error));
                     }
                     match upgrade
                         .advance()
@@ -408,11 +374,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                         ClientUpgradeProgress::Pending(next) => upgrade = next,
                     }
                     if let Err(error) = pause(clock.as_ref(), cap) {
-                        return Err(SocketFailure::local(
-                            Stage::StartTls,
-                            error,
-                            Ok(upgrade.into_buffers()),
-                        ));
+                        return Err(SocketFailure::local(Stage::StartTls, error));
                     }
                 }
             }
@@ -425,45 +387,32 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
             Ok(Handshake::Pending) => {}
             Err(error) => {
                 let refused = connection.refusal();
-                let buffers = connection.into_buffers();
                 return Err(SocketFailure {
                     refused,
-                    ..SocketFailure::local(Stage::Handshake, error, buffers)
+                    ..SocketFailure::local(Stage::Handshake, error)
                 });
             }
         }
         if let Err(error) = pause(clock.as_ref(), cap) {
-            return Err(SocketFailure::local(
-                Stage::Handshake,
-                error,
-                connection.into_buffers(),
-            ));
+            return Err(SocketFailure::local(Stage::Handshake, error));
         }
     }
     let mut exchange =
-        ehlo::Exchange::new(connection, hostname, scratch.ehlo(), clock.clone(), cap).map_err(
-            |failure| SocketFailure::local(Stage::Ehlo, failure.error, failure.into_buffers()),
-        )?;
+        ehlo::Exchange::new(connection, hostname, scratch.ehlo(), clock.clone(), cap)
+            .map_err(|failure| SocketFailure::local(Stage::Ehlo, failure.error))?;
     let session = loop {
         if let Err(error) = charge(clock.as_ref(), cap, wire, 2 * TLS_WIRE_BYTES as u64) {
-            return Err(SocketFailure::local(
-                Stage::Ehlo,
-                error,
-                exchange.into_buffers(),
-            ));
+            return Err(SocketFailure::local(Stage::Ehlo, error));
         }
-        match exchange.advance().map_err(|failure| {
-            SocketFailure::local(Stage::Ehlo, failure.error, failure.into_buffers())
-        })? {
+        match exchange
+            .advance()
+            .map_err(|failure| SocketFailure::local(Stage::Ehlo, failure.error))?
+        {
             ehlo::Progress::Ready(session) => break session,
             ehlo::Progress::Pending(next) => exchange = next,
         }
         if let Err(error) = pause(clock.as_ref(), cap) {
-            return Err(SocketFailure::local(
-                Stage::Ehlo,
-                error,
-                exchange.into_buffers(),
-            ));
+            return Err(SocketFailure::local(Stage::Ehlo, error));
         }
     };
     if let Err(error) = plan.validate(database) {
@@ -472,18 +421,11 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
             error: Error::Publication(error),
             auth_rejected: false,
             refused: None,
-            buffers: session.into_buffers(),
         });
     }
     let cap = match plan.deadline(wire) {
         Ok(cap) => cap,
-        Err(error) => {
-            return Err(SocketFailure::local(
-                Stage::Auth,
-                error,
-                session.into_buffers(),
-            ))
-        }
+        Err(error) => return Err(SocketFailure::local(Stage::Auth, error)),
     };
     let mut exchange = auth::Exchange::new(
         session,
@@ -495,7 +437,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
         wire,
     )
     .and_then(auth::Exchange::with_initial_response)
-    .map_err(|failure| SocketFailure::local(Stage::Auth, failure.error, failure.into_buffers()))?;
+    .map_err(|failure| SocketFailure::local(Stage::Auth, failure.error))?;
     loop {
         match exchange.advance() {
             Ok(auth::Progress::Ready(session)) => return Ok(session),
@@ -506,16 +448,11 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                     error: Error::Protocol(failure.error),
                     auth_rejected: matches!(failure.peer_rejection(), Some(530 | 534 | 535 | 538)),
                     refused: None,
-                    buffers: failure.into_buffers(),
                 })
             }
         }
         if let Err(error) = pause(clock.as_ref(), cap) {
-            return Err(SocketFailure::local(
-                Stage::Auth,
-                error,
-                exchange.into_buffers(),
-            ));
+            return Err(SocketFailure::local(Stage::Auth, error));
         }
     }
 }
