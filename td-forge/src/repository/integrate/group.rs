@@ -59,6 +59,11 @@ impl Mark {
             (_, state) => state,
         }
     }
+
+    /// Its checks have passed, and the next landing pass lands it.
+    fn lands(&self) -> bool {
+        self.check() == "pass" && self.may()
+    }
 }
 
 /// Whether some of the line are checked or about to land, whose landing
@@ -70,10 +75,25 @@ pub(super) fn under_way(items: &[queue::Item], line: &[Mark]) -> bool {
         let record = own.and_then(|p| p.checks.record.as_ref());
         record.is_some_and(|r| r.state == "running")
     };
-    let lands = |m: &Mark| m.check() == "pass" && m.may();
     line.iter()
         .filter(|m| matches!(m.place, Place::Nth(_)))
-        .any(|m| m.group.is_some() || m.check() == "running" || lands(m) || result(m))
+        .any(|m| m.group.is_some() || m.check() == "running" || m.lands() || result(m))
+}
+
+/// Whether main is about to move under the line, or some that could stand in
+/// it are about to be prepared on main. A branch that only runs its check may
+/// take hours, so it is none of these.
+pub(super) fn settling(items: &[queue::Item], line: &[Mark]) -> bool {
+    let passed = |m: &Mark| match &m.group {
+        Some(group) => group.check.state == "pass",
+        None => matches!(m.place, Place::Nth(_)) && m.lands(),
+    };
+    let prepares = |m: &Mark| {
+        let item = items.iter().find(|i| i.name == m.consent.topic);
+        item.is_some_and(|i| i.prepares() && !i.gate.holds() && !standing::awaited(i.review))
+    };
+    line.iter()
+        .any(|m| !m.consent.held && (passed(m) || prepares(m)))
 }
 
 /// What the line's next full check is. A group ends before a branch that

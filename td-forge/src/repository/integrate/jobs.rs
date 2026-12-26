@@ -207,6 +207,7 @@ struct Seen {
     documents: light::Documents,
     /// The refs that `schedule::prepare` last placed the stacks for.
     stacks: Option<u64>,
+    patience: order::Patience,
 }
 
 /// What the line's branches are checked for at once, by the ID no ticket has.
@@ -222,7 +223,10 @@ fn claim(
     retry: Option<&Retry>,
     dispatch: Dispatch<'_>,
     Seen {
-        retries, documents, ..
+        retries,
+        documents,
+        patience,
+        ..
     }: &mut Seen,
     mut out: impl Write,
 ) -> Result<(), Failure> {
@@ -245,6 +249,9 @@ fn claim(
         dispatch,
         Dispatch::Pool(..) | Dispatch::Offer | Dispatch::One(_)
     );
+    // Only an endpoint asks again, and so can tell when it is enough.
+    let settling = plan.settling && matches!(dispatch, Dispatch::Pool(..));
+    let settling = patience.waits(settling, queue.main, Instant::now());
     let mut marks = Some(marks);
     let mut wait = false;
     let (mut formed, mut packed) = (None, None);
@@ -252,6 +259,9 @@ fn claim(
     let mut unable = None;
     for step in &plan.steps {
         let due = step.kind != Kind::Record;
+        if settling && due {
+            continue;
+        }
         if light && due {
             let item = queue.items.get(step.item);
             let ticket = item.and_then(|i| Some(i.prepared.as_ref()?.ticket));

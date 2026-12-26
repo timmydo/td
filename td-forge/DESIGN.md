@@ -1412,6 +1412,17 @@ full check of another push waits for a builder. Otherwise it goes on: its
 result still tells the author something. A check that no connected builder
 took, or that the operator retried, goes on too.
 
+An endpoint hands out no full check in the moments when that would keep the
+line back for the length of one: while a branch of the line or of a group
+has passed and is about to land, and while an approved branch that a review
+allows is not yet prepared on the current main, or on the PR below, though
+nothing blocks that. The first would leave a builder busy when the next
+group can start; the second would check one branch alone that goes with the
+others. A line whose check merely runs keeps no other builder idle, and
+result checks and an explicit retry go on. So that a landing or a
+preparation that hangs stops no checks, each endpoint waits at most two
+minutes on one main. The commands do not ask again and do not wait.
+
 A candidate whose check cannot be handed out for a reason of its own, as
 where a pack is missing, keeps nobody back: the endpoint says so on stderr,
 takes the next one, and tries it again after 15 seconds and then after
@@ -2786,7 +2797,8 @@ At most one group is open. While it is and main has a landing policy, no
 branch of the line gets a full check of its own or lands by itself, and
 newer ones wait for the next group. Of several callers that put one
 together at once, one gets it and the others leave the line alone.
-Branches outside the line are checked as ever.
+Branches outside the line are checked meanwhile, but no full check starts
+while a group that has passed lands ("The order of checks").
 
 What a branch's review allowed was its commits, so it covers them on top of
 the group's other branches too, merged by lines or not

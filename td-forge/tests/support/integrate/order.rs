@@ -428,16 +428,14 @@ pub(in super::super) struct Peer {
 
 impl Peer {
     pub(in super::super) fn new(f: &Fixture, name: &str, request: u8) -> Self {
+        Self::of(f, "serve-ready", name, request)
+    }
+
+    pub(in super::super) fn of(f: &Fixture, serve: &str, name: &str, request: u8) -> Self {
         use std::io::Write;
         use std::process::Stdio;
         let mut child = f
-            .command(&[
-                "serve-ready",
-                "repo",
-                name,
-                "Scheduler <s@example.test>",
-                SUITE,
-            ])
+            .command(&[serve, "repo", name, "Scheduler <s@example.test>", SUITE])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -528,4 +526,60 @@ fn a_small_slot_leaves_code_to_the_others() {
     let mut full = Peer::new(&f, "z", 4);
     assert!(full.job(30).unwrap().contains(A));
     assert_eq!(small.job(4), None);
+}
+
+/// Main moved, and of the two approved PRs only one is prepared on it. A
+/// small slot prepares none itself, so the other stays as it is.
+#[test]
+#[ignore = "requires host Git"]
+fn no_full_check_starts_before_the_line_is_prepared_on_main() {
+    for end in ["prepared", "held"] {
+        let (f, base) = pushed_all("candidate", &[]);
+        f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
+        for topic in [A, B] {
+            let file = topic.replace(GRANT, "unsafe/") + ".md";
+            push_on(&f, &base, topic, &file, "new\n");
+        }
+        f.run(PREPARE);
+        for topic in [A, B] {
+            stand(&f, &plan(&f, topic));
+            opinion::review_on(&f, topic, "approve", "");
+        }
+        let main = land_other(&f, &base, "b/y.rs", "other\n");
+        let pin = pin_on(&f, A);
+        plan_on(&f, A, &pin, &main, pin.split(':').nth(1).unwrap(), "1");
+        let mut small = Peer::new(&f, "z", 8);
+        assert_eq!(small.job(4), None, "{end}");
+        match end {
+            "prepared" => drop(f.run(PREPARE)),
+            // Nobody waits for one that is not to land.
+            _ => line::act(&f, "hold-landing", B),
+        }
+        assert!(small.job(30).unwrap().contains(A), "{end}");
+    }
+}
+
+/// While a group is checked, a push outside the line is too. Once it has
+/// passed, the next one waits until all of it is on main.
+#[test]
+#[ignore = "requires host Git"]
+fn no_full_check_starts_while_a_group_lands() {
+    let line = group::Line::on(pushed_all("candidate", &[A, B, C, D]));
+    let f = &line.f;
+    f.run(&["set-builder", "repo", "z", "0", "1", "2"]);
+    for topic in [A, B] {
+        line.approve(topic);
+    }
+    let checked = line.start();
+    let mut first = Peer::new(f, "z", 4);
+    assert!(first.job(30).unwrap().contains(C));
+    line.end(&checked, "pass");
+    let mut second = Peer::new(f, "z", 4);
+    for topic in [A, B] {
+        assert_eq!(second.job(4), None, "{topic}");
+        let landed = f.run(LAND);
+        assert!(landed.contains(topic), "{landed}");
+    }
+    // The oldest, prepared again on that main.
+    assert!(second.job(30).unwrap().contains(C));
 }

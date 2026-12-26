@@ -162,6 +162,11 @@ impl Item {
         }
     }
 
+    /// The next preparation pass makes a candidate of it.
+    pub(super) fn prepares(&self) -> bool {
+        self.blocked.is_none() && self.selection().is_some() && self.base.against().is_some()
+    }
+
     /// What a PR on top of this one goes on, how deep, and whose that is.
     fn bears(&self) -> Result<(Base, usize, stack::Name), Failure> {
         // All of it is on its own base already.

@@ -42,8 +42,10 @@ impl Play {
     const TOPICS: &[&str] = &["one", "two", "three", "four"];
 
     fn new(seed: u64) -> Self {
+        let pile = Pile::new("branch");
+        pile.f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
         Self {
-            pile: Pile::new("branch"),
+            pile,
             seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             commits: 0,
             prs: Default::default(),
@@ -308,11 +310,60 @@ impl Play {
         }
     }
 
+    /// The same as a builder: it is given a check at once, which passes.
+    fn built(&self) -> Vec<String> {
+        let mut builder = order::Peer::of(&self.pile.f, "serve-builder", "z", 2);
+        let job = builder.job(2).unwrap_or_default();
+        let job: Vec<_> = job.split_whitespace().map(str::to_owned).collect();
+        assert!(!job.is_empty(), "a check is due");
+        self.pile.end(&job, "pass");
+        job
+    }
+
+    /// Run the next check. The line goes first, and a push for which one is
+    /// due is never left out; a builder is not even told to wait, as all are
+    /// prepared.
+    fn check(&self, builder: bool) {
+        let rows = approvals(&self.pile);
+        let lined = |[_, _, place]: &[String; 3]| place.parse::<u64>().is_ok();
+        let state = |r: &[String; 3], all: &[&str]| {
+            let [_, state, _] = r;
+            lined(r) && all.contains(&&**state)
+        };
+        let lands = rows.iter().any(|r| state(r, &["await-group", "pass"]));
+        let due = ["unchecked", "canceled", "await-main"];
+        let first = rows.iter().find(|r| !lands && state(r, &due));
+        let left = self.open.keys().filter(|t| {
+            let mut own = rows.iter().filter(|[name, ..]| name == *t);
+            // A landed one is gone from the queue.
+            self.pile.state(t) == "unchecked"
+                && self.pile.said(t) == "pending"
+                && told(&self.pile, t) == ["unchecked", "-"]
+                && !own.any(|r| lands || r.ends_with(&["held".to_owned()]))
+        });
+        let left: Vec<_> = left.cloned().collect();
+        let due = first.is_some() || !left.is_empty();
+        let job = match builder && !lands && due {
+            true => self.built(),
+            false => self.pile.check("pass"),
+        };
+        match job.get(group::BRANCH) {
+            None => assert!(!due, "nobody checks {first:?} {left:?}"),
+            Some(topic) => assert!(
+                first.is_none()
+                    || rows
+                        .iter()
+                        .any(|r| r.starts_with(&[topic.clone()]) && lined(r)),
+                "{topic} goes before {first:?}"
+            ),
+        }
+    }
+
     /// Let everything land that may, and hold the forge to its rules.
     fn pass(&mut self) {
         let before = self.landed();
         let mut known = self.pile.f.run(&["landing-log", "repo"]).lines().count();
-        for _ in 0..4 {
+        for round in 0..4 {
             self.pile.prepare();
             self.show();
             self.holds();
@@ -327,7 +378,7 @@ impl Play {
                     }
                 }
             }
-            self.pile.check("pass");
+            self.check(round == 0);
             self.pile.f.run(LAND);
             known = self.allowed(known);
         }

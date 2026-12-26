@@ -3,6 +3,7 @@
 use super::*;
 use queue::{Item, Queue};
 use standing::{Mark, Place};
+use std::time::{Duration, Instant};
 
 /// A push moves up one turn for each of these it has waited.
 const RISE_MS: u64 = 6 * 3_600_000;
@@ -132,6 +133,25 @@ pub(super) struct Plan {
     why: Vec<(u64, Option<Why>)>,
     /// The line waits for those of it that are checked or land now.
     under_way: bool,
+    /// Some of the line land or are prepared now, which takes seconds.
+    pub(super) settling: bool,
+}
+
+/// Since when an endpoint hands out no full check, and on which main.
+#[derive(Default)]
+pub(super) struct Patience(Option<(Id, Instant)>);
+
+impl Patience {
+    /// So a preparation or a landing that hangs stops no checks.
+    const LONGEST: Duration = Duration::from_secs(120);
+
+    /// Whether full checks wait, as some of the line are `settling`.
+    pub(super) fn waits(&mut self, settling: bool, main: Id, now: Instant) -> bool {
+        let began = self.0.filter(|(at, _)| *at == main);
+        self.0 = settling.then(|| began.unwrap_or((main, now)));
+        self.0
+            .is_some_and(|(_, since)| now.duration_since(since) < Self::LONGEST)
+    }
 }
 
 /// What a push waits for.
@@ -297,6 +317,7 @@ impl Plan {
             steps: Vec::new(),
             why: Vec::new(),
             under_way: landing && group::under_way(items, marks),
+            settling: landing && group::settling(items, marks),
         };
         for (at, (item, (push, found))) in items.iter().zip(&pushes).enumerate() {
             let turn = push.turn();
@@ -357,6 +378,7 @@ impl Plan {
             steps,
             why: Vec::new(),
             under_way: false,
+            settling: false,
         })
     }
 
@@ -687,6 +709,7 @@ mod tests {
     fn a_waiting_push_says_how_many_checks_go_first() {
         let mut plan = Plan {
             under_way: false,
+            settling: false,
             steps: vec![
                 step(3, Turn::Result, Kind::Record, Some(0)),
                 step(1, Turn::Ready, Kind::Full, Some(0)),
@@ -723,5 +746,31 @@ mod tests {
         }
         assert_eq!(said(0), "Waiting for a builder: 1 check goes first");
         assert_eq!(said(2), "Waiting for a builder: 2 checks go first");
+    }
+
+    #[test]
+    fn an_endpoint_waits_two_minutes_for_each_main() {
+        let (one, two) = (Id::Sha1([1; 20]), Id::Sha1([2; 20]));
+        let start = Instant::now();
+        let mut patience = Patience::default();
+        for (at, settling, main, waits) in [
+            (0, false, one, false),
+            // From the first look on, not from the last.
+            (10, true, one, true),
+            (129, true, one, true),
+            (130, true, one, false),
+            (500, true, one, false),
+            // A landing is progress.
+            (501, true, two, true),
+            (620, true, two, true),
+            (621, true, two, false),
+            // Nothing is awaited, and later something else is.
+            (622, false, two, false),
+            (900, true, two, true),
+            (1020, true, two, false),
+        ] {
+            let now = start + Duration::from_secs(at);
+            assert_eq!(patience.waits(settling, main, now), waits, "{at}");
+        }
     }
 }
