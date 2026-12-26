@@ -53,6 +53,16 @@ Inter prediction includes intra-coded blocks, neighboring and explicit
 vectors, all four split partitions, border extension, chroma vector
 averaging and six-tap or bilinear subpixel prediction.
 
+For a shared motion vector, interpolation processes the entire luma or
+chroma block. Each horizontal result rounds and clips to a byte before
+vertical filtering. A bounded stack buffer holds at most 21 rows of
+16 pixels, including the five tap rows beyond a luma macroblock.
+Scalar tests cover all subpixel phases, block sizes and picture edges.
+Skipped blocks clear coefficient contexts and ignore residual storage
+left by earlier blocks. Boolean range normalization consumes at most
+one byte per symbol, including the same final-byte check as serial
+shifting. Every symbol still counts against the packet work limit.
+
 ## WebP containers and alpha
 
 Lossy alpha can be raw or VP8L-compressed, with all four alpha filters.

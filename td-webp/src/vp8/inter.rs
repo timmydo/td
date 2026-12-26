@@ -319,12 +319,19 @@ impl Motion {
     ) -> Result<(), Error> {
         // A zero-motion macroblock is a common exact copy on static backgrounds.
         if self.mode == 1 {
-            y.copy_macroblock(ry, mx, my, 16)?;
-            u.copy_macroblock(ru, mx, my, 8)?;
-            return v.copy_macroblock(rv, mx, my, 8);
+            y.copy_macroblock::<16>(ry, mx, my)?;
+            u.copy_macroblock::<8>(ru, mx, my)?;
+            return v.copy_macroblock::<8>(rv, mx, my);
+        }
+        if !self.split() {
+            let luma = at(&self.vectors, 0)?;
+            let chroma = self.chroma(0, version)?;
+            y.project::<16>(ry, mx * 16, my * 16, luma, version)?;
+            u.project::<8>(ru, mx * 8, my * 8, chroma, version)?;
+            return v.project::<8>(rv, mx * 8, my * 8, chroma, version);
         }
         for (i, mv) in self.vectors.iter().enumerate() {
-            y.project(
+            y.project::<4>(
                 ry,
                 mx * 16 + (i % 4) * 4,
                 my * 16 + (i / 4) * 4,
@@ -336,8 +343,8 @@ impl Motion {
             let vector = self.chroma(i, version)?;
             let x = mx * 8 + (i % 2) * 4;
             let row = my * 8 + (i / 2) * 4;
-            u.project(ru, x, row, vector, version)?;
-            v.project(rv, x, row, vector, version)?;
+            u.project::<4>(ru, x, row, vector, version)?;
+            v.project::<4>(rv, x, row, vector, version)?;
         }
         Ok(())
     }
@@ -362,16 +369,15 @@ fn taps(fraction: i32, version: usize) -> Result<[i32; 6], Error> {
 }
 
 impl Plane {
-    fn copy_macroblock(
+    fn copy_macroblock<const N: usize>(
         &mut self,
         reference: &Self,
         mx: usize,
         my: usize,
-        size: usize,
     ) -> Result<(), Error> {
-        for row in 0..size {
-            let start = (my * size + row) * self.width + mx * size;
-            let end = start + size;
+        for row in 0..N {
+            let start = (my * N + row) * self.width + mx * N;
+            let end = start + N;
             self.data
                 .get_mut(start..end)
                 .ok_or(Error::Bitstream)?
@@ -380,13 +386,27 @@ impl Plane {
         Ok(())
     }
 
-    fn padded(&self, x: i32, y: i32) -> Result<i32, Error> {
-        let x = x.clamp(0, self.width as i32 - 1) as usize;
-        let y = y.clamp(0, self.height as i32 - 1) as usize;
-        Ok(i32::from(at(&self.data, y * self.width + x)?))
+    // Extend only rows that actually cross the reference boundary.
+    fn source_row<'a>(
+        &'a self,
+        x: i32,
+        y: i32,
+        len: usize,
+        edge: &'a mut [u8; 21],
+    ) -> Result<&'a [u8], Error> {
+        let row = y.clamp(0, self.height as i32 - 1) as usize;
+        if x >= 0 && x as usize + len <= self.width {
+            return crate::take(&self.data, row * self.width + x as usize, len);
+        }
+        let row = crate::take(&self.data, row * self.width, self.width)?;
+        let out = edge.get_mut(..len).ok_or(Error::Bitstream)?;
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = at(row, (x + i as i32).clamp(0, self.width as i32 - 1) as usize)?;
+        }
+        Ok(out)
     }
 
-    fn project(
+    fn project<const N: usize>(
         &mut self,
         reference: &Self,
         x: usize,
@@ -398,54 +418,116 @@ impl Plane {
         let sy = y as i32 + (mv.y >> 3);
         let fx = mv.x & 7;
         let fy = mv.y & 7;
-        if fx == 0 && fy == 0 {
-            for j in 0..4 {
-                if sx >= 0 && sx + 4 <= reference.width as i32 {
-                    let row = (sy + j as i32).clamp(0, reference.height as i32 - 1) as usize;
-                    let src = row * reference.width + sx as usize;
-                    let dst = (y + j) * self.width + x;
-                    self.data
-                        .get_mut(dst..dst + 4)
-                        .ok_or(Error::Bitstream)?
-                        .copy_from_slice(reference.data.get(src..src + 4).ok_or(Error::Bitstream)?);
-                } else {
-                    for i in 0..4 {
-                        self.set(
-                            x + i,
-                            y + j,
-                            reference.padded(sx + i as i32, sy + j as i32)?,
-                        )?;
-                    }
-                }
-            }
-            return Ok(());
-        }
         let horizontal = taps(fx, version)?;
         let vertical = taps(fy, version)?;
-        let clip = |sum: i32| ((sum + 64) >> 7).clamp(0, 255);
-        // Horizontal interpolation includes the five extra vertical tap rows.
-        let mut rows = [[0; 4]; 9];
-        for (j, row) in rows.iter_mut().enumerate() {
-            for (i, value) in row.iter_mut().enumerate() {
-                let mut sum = 0;
-                for (k, weight) in horizontal.into_iter().enumerate() {
-                    if weight != 0 {
-                        sum += weight
-                            * reference.padded(sx + i as i32 + k as i32 - 2, sy + j as i32 - 2)?;
-                    }
+        // A whole luma block needs at most 16 pixels plus five tap
+        // positions. Reuse each horizontally filtered row across all
+        // adjacent subblocks sharing this motion vector.
+        let mut edge = [0u8; 21];
+        let mut rows = [[0u8; N]; 21];
+        for j in 0..if fy == 0 { N } else { N + 5 } {
+            let out = if fy == 0 {
+                let start = (y + j) * self.width + x;
+                self.data
+                    .get_mut(start..start + N)
+                    .ok_or(Error::Bitstream)?
+            } else {
+                rows.get_mut(j).ok_or(Error::Bitstream)?.as_mut_slice()
+            };
+            let py = sy + j as i32 - if fy == 0 { 0 } else { 2 };
+            if fx == 0 {
+                out.copy_from_slice(reference.source_row(sx, py, N, &mut edge)?);
+            } else {
+                let src = reference.source_row(sx - 2, py, N + 5, &mut edge)?;
+                for (dst, &samples) in out.iter_mut().zip(src.array_windows::<6>()) {
+                    *dst = interpolate(samples, horizontal);
                 }
-                *value = clip(sum);
             }
         }
-        for j in 0..4 {
-            for i in 0..4 {
-                let mut sum = 0;
-                for (row, weight) in rows.iter().skip(j).zip(vertical) {
-                    sum += weight * at(row, i)?;
+        if fy != 0 {
+            for (j, [a, b, c, d, e, f]) in rows.array_windows::<6>().take(N).enumerate() {
+                let start = (y + j) * self.width + x;
+                let out = self
+                    .data
+                    .get_mut(start..start + N)
+                    .ok_or(Error::Bitstream)?;
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = interpolate(
+                        [
+                            at(a, i)?,
+                            at(b, i)?,
+                            at(c, i)?,
+                            at(d, i)?,
+                            at(e, i)?,
+                            at(f, i)?,
+                        ],
+                        vertical,
+                    );
                 }
-                self.set(x + i, y + j, clip(sum))?;
             }
         }
         Ok(())
+    }
+}
+
+#[inline]
+fn interpolate([a, b, c, d, e, f]: [u8; 6], [p, q, r, s, t, u]: [i32; 6]) -> u8 {
+    let sum = i32::from(a) * p
+        + i32::from(b) * q
+        + i32::from(c) * r
+        + i32::from(d) * s
+        + i32::from(e) * t
+        + i32::from(f) * u;
+    ((sum + 64) >> 7).clamp(0, 255) as u8
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+    fn compare<const N: usize>() {
+        let mut reference = Plane::new(&UNLIMITED, 32, 32).unwrap();
+        let mut target = Plane::new(&UNLIMITED, N, N).unwrap();
+        for (i, p) in reference.data.iter_mut().enumerate() {
+            *p = (i * i + 17 * i) as u8;
+        }
+        let round = |v: i32| ((v + 64) >> 7).clamp(0, 255);
+        for version in [0, 1] {
+            for (sx, sy) in [(-3, -5), (6, 7), (27, 29)] {
+                for fx in 0..8 {
+                    for fy in 0..8 {
+                        let mv = Vector {
+                            x: sx * 8 + fx,
+                            y: sy * 8 + fy,
+                        };
+                        target.project::<N>(&reference, 0, 0, mv, version).unwrap();
+                        let h = taps(fx, version).unwrap();
+                        let v = taps(fy, version).unwrap();
+                        for (i, &pixel) in target.data.iter().enumerate() {
+                            let mut sum = 0;
+                            for (j, &vertical) in v.iter().enumerate() {
+                                let y = (sy + (i / N + j) as i32 - 2).clamp(0, 31) as usize;
+                                let mut row = 0;
+                                for (k, &horizontal) in h.iter().enumerate() {
+                                    let x = (sx + (i % N + k) as i32 - 2).clamp(0, 31) as usize;
+                                    row += horizontal * i32::from(reference.data[y * 32 + x]);
+                                }
+                                sum += vertical * round(row);
+                            }
+                            assert_eq!(pixel, round(sum) as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_interpolation_matches_scalar_at_all_phases() {
+        compare::<4>();
+        compare::<8>();
+        compare::<16>();
     }
 }

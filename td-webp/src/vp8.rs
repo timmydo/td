@@ -46,6 +46,7 @@ impl<'a> Bool<'a> {
             limit: crate::MAX_WORK,
         }
     }
+    #[inline]
     fn bit(&mut self, probability: u8) -> Result<bool, Error> {
         if !self.initialized {
             self.value = (u32::from(at(self.bytes, 0)?) << 8) | u32::from(at(self.bytes, 1)?);
@@ -63,15 +64,16 @@ impl<'a> Bool<'a> {
         } else {
             self.range = split;
         }
-        while self.range < 128 {
-            self.range <<= 1;
-            self.value <<= 1;
-            self.shifts += 1;
-            if self.shifts == 8 {
-                self.shifts = 0;
-                self.value |= u32::from(at(self.bytes, self.pos)?);
-                self.pos += 1;
-            }
+        // The selected interval is in 1..=254. Normalize in one shift,
+        // fetching at most one byte at the exact original read boundary.
+        let shift = self.range.leading_zeros() - 24;
+        self.value <<= shift;
+        self.range <<= shift;
+        self.shifts += shift;
+        if self.shifts >= 8 {
+            self.shifts -= 8;
+            self.value |= u32::from(at(self.bytes, self.pos)?) << self.shifts;
+            self.pos += 1;
         }
         Ok(one)
     }
@@ -427,9 +429,7 @@ fn coefficient_block(
     context: usize,
     quant: [i32; 2],
 ) -> Result<([i32; 16], bool), Error> {
-    const TREE: [i8; 22] = [
-        -11, 2, 0, 4, -1, 6, 8, 12, -2, 10, -3, -4, 14, 16, -5, -6, 18, 20, -7, -8, -9, -10,
-    ];
+    const LARGE: [i8; 16] = [2, 6, -2, 4, -3, -4, 8, 10, -5, -6, 12, 14, -7, -8, -9, -10];
     const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
     const ZIG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
     const CATS: [&[u8]; 6] = [
@@ -447,10 +447,20 @@ fn coefficient_block(
     for pos in usize::from(plane == 0)..16 {
         let atp = ((plane * 8 + at(&BANDS, pos)?) * 3 + context) * 11;
         let p = probs.get(atp..atp + 11).ok_or(Error::Bitstream)?;
-        let token = bits.tree(&TREE, p, if zero { 2 } else { 0 })?;
-        if token == 11 {
+        // End-of-block, zero and unit magnitude dominate the token tree.
+        if !zero && !bits.bit(at(p, 0)?)? {
             break;
         }
+        if !bits.bit(at(p, 1)?)? {
+            zero = true;
+            context = 0;
+            continue;
+        }
+        let token = if !bits.bit(at(p, 2)?)? {
+            1
+        } else {
+            bits.tree(&LARGE, p.get(3..).ok_or(Error::Bitstream)?, 0)?
+        };
         let mut value = token as i32;
         if token >= 5 {
             let cat = token - 5;
@@ -460,10 +470,10 @@ fn coefficient_block(
             }
             value = at(&[5, 7, 11, 19, 35, 67], cat)? + extra;
         }
-        zero = value == 0;
-        nonzero |= !zero;
+        zero = false;
+        nonzero = true;
         context = value.min(2) as usize;
-        if !zero && bits.bit(128)? {
+        if bits.bit(128)? {
             value = -value;
         }
         let dequant = value * at(&quant, usize::from(pos != 0))?;
@@ -549,47 +559,77 @@ impl Plane {
     fn set(&mut self, x: usize, y: usize, v: i32) -> Result<(), Error> {
         put(&mut self.data, y * self.width + x, v.clamp(0, 255) as u8)
     }
-    fn predict(&mut self, x: usize, y: usize, size: usize, mode: usize) -> Result<(), Error> {
-        let mut sum = 0;
-        let mut n = 0;
-        if x != 0 {
-            for i in 0..size {
-                sum += self.get(x as isize - 1, (y + i) as isize)?;
-            }
-            n += size as i32;
+    fn predict<const N: usize>(&mut self, x: usize, y: usize, mode: usize) -> Result<(), Error> {
+        let mut top = [127u8; N];
+        let mut left = [129u8; N];
+        if y != 0 && mode != 2 {
+            top.copy_from_slice(crate::take(&self.data, (y - 1) * self.width + x, N)?);
         }
-        if y != 0 {
-            for i in 0..size {
-                sum += self.get((x + i) as isize, y as isize - 1)?;
+        if x != 0 && mode != 1 {
+            for (i, pixel) in left.iter_mut().enumerate() {
+                *pixel = at(&self.data, (y + i) * self.width + x - 1)?;
             }
-            n += size as i32;
         }
-        let dc = if n == 0 { 128 } else { (sum + n / 2) / n };
-        for by in 0..size {
-            for bx in 0..size {
-                let top = self.get((x + bx) as isize, y as isize - 1)?;
-                let left = self.get(x as isize - 1, (y + by) as isize)?;
-                let v = match mode {
-                    0 => dc,
-                    1 => top,
-                    2 => left,
-                    3 => top + left - self.get(x as isize - 1, y as isize - 1)?,
-                    _ => return Err(Error::Bitstream),
-                };
-                self.set(x + bx, y + by, v)?;
+        if mode == 0 {
+            let sum = |row: &[u8]| row.iter().map(|&p| u32::from(p)).sum::<u32>();
+            let n = N as u32;
+            let dc = match (x == 0, y == 0) {
+                (true, true) => 128,
+                (false, true) => (sum(&left) + n / 2) / n,
+                (true, false) => (sum(&top) + n / 2) / n,
+                (false, false) => (sum(&left) + sum(&top) + n) / (2 * n),
+            };
+            left.fill(dc as u8);
+        }
+        let corner = if mode == 3 {
+            self.get(x as isize - 1, y as isize - 1)?
+        } else {
+            0
+        };
+        for (i, p) in left.into_iter().enumerate() {
+            let start = (y + i) * self.width + x;
+            let row = self
+                .data
+                .get_mut(start..start + N)
+                .ok_or(Error::Bitstream)?;
+            match mode {
+                0 | 2 => row.fill(p),
+                1 => row.copy_from_slice(&top),
+                3 => {
+                    let delta = i32::from(p) - corner;
+                    for (dst, &v) in row.iter_mut().zip(&top) {
+                        *dst = (i32::from(v) + delta).clamp(0, 255) as u8;
+                    }
+                }
+                _ => return Err(Error::Bitstream),
             }
         }
         Ok(())
     }
     fn add(&mut self, x: usize, y: usize, coeffs: [i32; 16]) -> Result<(), Error> {
-        if coeffs == [0; 16] {
-            return Ok(());
-        }
-        let residual = transform(coeffs, false)?;
-        for (i, p) in residual.into_iter().enumerate() {
-            let x = x + i % 4;
-            let y = y + i / 4;
-            self.set(x, y, self.get(x as isize, y as isize)? + p)?;
+        let residual = if coeffs
+            .get(1..)
+            .ok_or(Error::Bitstream)?
+            .iter()
+            .all(|&c| c == 0)
+        {
+            let dc = (at(&coeffs, 0)? + 4) >> 3;
+            if dc == 0 {
+                return Ok(());
+            }
+            [dc; 16]
+        } else {
+            transform(coeffs, false)?
+        };
+        for (i, block) in residual.as_chunks::<4>().0.iter().enumerate() {
+            let start = (y + i) * self.width + x;
+            let row = self
+                .data
+                .get_mut(start..start + 4)
+                .ok_or(Error::Bitstream)?;
+            for (dst, &p) in row.iter_mut().zip(block) {
+                *dst = (i32::from(*dst) + p).clamp(0, 255) as u8;
+            }
         }
         Ok(())
     }
@@ -699,8 +739,8 @@ fn coefficients(
     mb: &mut Macroblock,
     above: &mut [u8; 9],
     left: &mut [u8; 9],
-) -> Result<[[i32; 16]; 24], Error> {
-    let mut blocks = [[0i32; 16]; 24];
+    blocks: &mut [[i32; 16]; 24],
+) -> Result<(), Error> {
     if mb.skip {
         above.get_mut(..8).ok_or(Error::Bitstream)?.fill(0);
         left.get_mut(..8).ok_or(Error::Bitstream)?.fill(0);
@@ -708,7 +748,7 @@ fn coefficients(
             put(above, 8, 0)?;
             put(left, 8, 0)?;
         }
-        return Ok(blocks);
+        return Ok(());
     }
     let q = params.quantizers(mb.segment)?;
     if mb.y != 4 {
@@ -746,7 +786,7 @@ fn coefficients(
         put(above, ax, u8::from(nz))?;
         put(left, ly, u8::from(nz))?;
     }
-    Ok(blocks)
+    Ok(())
 }
 fn filter_segment(
     mut p: [i32; 8],
@@ -755,7 +795,7 @@ fn filter_segment(
     level: i32,
     sharpness: i32,
     key: bool,
-) -> [i32; 8] {
+) -> Option<[i32; 8]> {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = p;
     let mut interior = level;
     if sharpness > 0 {
@@ -764,7 +804,7 @@ fn filter_segment(
     interior = interior.max(1);
     let edge = 2 * (level + if macroblock { 2 } else { 0 }) + interior;
     if 2 * (p0 - q0).abs() + (p1 - q1).abs() / 2 > edge {
-        return p;
+        return None;
     }
     if !simple
         && [
@@ -778,7 +818,7 @@ fn filter_segment(
         .iter()
         .any(|d| d.abs() > interior)
     {
-        return p;
+        return None;
     }
     let threshold = if !key && level >= 40 {
         3
@@ -822,7 +862,7 @@ fn filter_segment(
             q3,
         ];
     }
-    p
+    Some(p)
 }
 impl Plane {
     fn filter_edge(
@@ -835,21 +875,49 @@ impl Plane {
         level: i32,
     ) -> Result<(), Error> {
         let (x, y) = origin;
-        let (stride, step) = if vertical {
-            (1, self.width)
-        } else {
-            (self.width, 1)
+        let edge = y * self.width + x;
+        let filter = |samples: [u8; 8]| {
+            filter_segment(
+                samples.map(i32::from),
+                params.simple,
+                macroblock,
+                level,
+                params.sharpness,
+                params.key,
+            )
         };
+        // Both filters give zero correction across a symmetric center.
+        if vertical {
+            let start = edge.checked_sub(4).ok_or(Error::Bitstream)?;
+            for i in 0..size {
+                let offset = start + i * self.width;
+                let segment: &mut [u8; 8] = self
+                    .data
+                    .get_mut(offset..offset + 8)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(Error::Bitstream)?;
+                let [_, _, p1, p0, q0, q1, _, _] = *segment;
+                if p0 == q0 && p1 == q1 {
+                    continue;
+                }
+                if let Some(out) = filter(*segment) {
+                    *segment = out.map(|v| v as u8);
+                }
+            }
+            return Ok(());
+        }
+        let start = edge.checked_sub(4 * self.width).ok_or(Error::Bitstream)?;
+        let row = |j: usize| crate::take(&self.data, start + j * self.width, size);
+        if row(3)? == row(4)? && row(2)? == row(5)? {
+            return Ok(());
+        }
         for i in 0..size {
-            let edge = y * self.width + x + i * step;
-            let start = edge.checked_sub(4 * stride).ok_or(Error::Bitstream)?;
-            let sample = |j: usize| at(&self.data, start + j * stride).map(i32::from);
+            let sample = |j: usize| at(&self.data, start + j * self.width + i);
             let (p1, p0, q0, q1) = (sample(2)?, sample(3)?, sample(4)?, sample(5)?);
-            // Both filters give a zero correction across a symmetric edge.
             if p0 == q0 && p1 == q1 {
                 continue;
             }
-            let segment = [
+            if let Some(out) = filter([
                 sample(0)?,
                 sample(1)?,
                 p1,
@@ -858,18 +926,9 @@ impl Plane {
                 q1,
                 sample(6)?,
                 sample(7)?,
-            ];
-            let out = filter_segment(
-                segment,
-                params.simple,
-                macroblock,
-                level,
-                params.sharpness,
-                params.key,
-            );
-            if out != segment {
+            ]) {
                 for (j, v) in out.into_iter().enumerate().take(7).skip(1) {
-                    put(&mut self.data, start + j * stride, v as u8)?;
+                    put(&mut self.data, start + j * self.width + i, v as u8)?;
                 }
             }
         }
@@ -882,11 +941,8 @@ impl Plane {
         size: usize,
         mb: &Macroblock,
         params: &Params,
+        level: i32,
     ) -> Result<(), Error> {
-        let level = params.strength(mb)?;
-        if level == 0 {
-            return Ok(());
-        }
         let (x, y) = (mx * size, my * size);
         if mx != 0 {
             self.filter_edge((x, y), size, true, true, params, level)?;
@@ -952,6 +1008,9 @@ fn reconstruct_packet(
     let mut u = Plane::new(admission, mw * 8, mh * 8)?;
     let mut v = Plane::new(admission, mw * 8, mh * 8)?;
     let mut above = zeros(admission, mw, [0u8; 9])?;
+    // Every coded macroblock overwrites all coefficients. A skipped one
+    // only clears its contexts and never reads the previous residuals.
+    let mut coeffs = [[0i32; 16]; 24];
     let mut work = first.work;
     for my in 0..mh {
         let mut left = [0u8; 9];
@@ -962,36 +1021,43 @@ fn reconstruct_packet(
             let mb = macroblocks.get_mut(my * mw + mx).ok_or(Error::Bitstream)?;
             let before = bits.work;
             bits.limit = before + crate::MAX_WORK.checked_sub(work).ok_or(Error::Limit)?;
-            let coeffs = coefficients(
+            coefficients(
                 bits,
                 &params,
                 mb,
                 above.get_mut(mx).ok_or(Error::Bitstream)?,
                 &mut left,
+                &mut coeffs,
             )?;
             work += bits.work - before;
-            let intra = mb.motion.reference == 0;
-            if !intra {
+            let small_intra = mb.motion.reference == 0 && mb.y == 4;
+            if mb.motion.reference == 0 {
+                if !small_intra {
+                    y.predict::<16>(mx * 16, my * 16, mb.y)?;
+                }
+                u.predict::<8>(mx * 8, my * 8, mb.uv)?;
+                v.predict::<8>(mx * 8, my * 8, mb.uv)?;
+            } else {
                 let reference = decoder.reference(mb.motion.reference)?;
                 mb.motion
                     .predict(reference, (&mut y, &mut u, &mut v), mx, my, params.version)?;
-                if !mb.nonzero {
-                    continue;
-                }
-            } else if mb.y != 4 {
-                y.predict(mx * 16, my * 16, 16, mb.y)?;
+            }
+            if !small_intra && !mb.nonzero {
+                continue;
             }
             for i in 0..16 {
                 let (x, py) = (mx * 16 + (i % 4) * 4, my * 16 + (i / 4) * 4);
-                if intra && mb.y == 4 {
+                if small_intra {
                     y.small_prediction(x, py, usize::from(at(&mb.modes, i)?))?;
                 }
-                y.add(x, py, at(&coeffs, i)?)?;
+                if mb.nonzero {
+                    y.add(x, py, at(&coeffs, i)?)?;
+                }
+            }
+            if !mb.nonzero {
+                continue;
             }
             for (plane, offset) in [(&mut u, 16), (&mut v, 20)] {
-                if intra {
-                    plane.predict(mx * 8, my * 8, 8, mb.uv)?;
-                }
                 for i in 0..4 {
                     plane.add(
                         mx * 8 + (i % 2) * 4,
@@ -1006,10 +1072,14 @@ fn reconstruct_packet(
         for my in 0..mh {
             for mx in 0..mw {
                 let mb = macroblocks.get(my * mw + mx).ok_or(Error::Bitstream)?;
-                y.filter(mx, my, 16, mb, &params)?;
+                let level = params.strength(mb)?;
+                if level == 0 {
+                    continue;
+                }
+                y.filter(mx, my, 16, mb, &params, level)?;
                 if !params.simple {
-                    u.filter(mx, my, 8, mb, &params)?;
-                    v.filter(mx, my, 8, mb, &params)?;
+                    u.filter(mx, my, 8, mb, &params, level)?;
+                    v.filter(mx, my, 8, mb, &params, level)?;
                 }
             }
         }
@@ -1211,6 +1281,58 @@ fn rgba(
 mod tests {
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
+    #[test]
+    fn bulk_normalization_matches_serial_bits_and_budget() {
+        let data = include_bytes!("../tests/fixtures/slide.ivf");
+        let mut bits = Bool::new(data);
+        bits.limit = 16384;
+        let mut range = 255u32;
+        let mut value = u32::from(u16::from_be_bytes([data[0], data[1]]));
+        let (mut pos, mut shifts) = (2, 0);
+        for i in 0..bits.limit {
+            let prob = (i * 71) as u8;
+            let split = 1 + (((range - 1) * u32::from(prob)) >> 8);
+            let one = value >= (split << 8);
+            if one {
+                value -= split << 8;
+                range -= split;
+            } else {
+                range = split;
+            }
+            while range < 128 {
+                range <<= 1;
+                value <<= 1;
+                shifts += 1;
+                if shifts == 8 {
+                    value |= u32::from(data[pos]);
+                    pos += 1;
+                    shifts = 0;
+                }
+            }
+            assert_eq!(bits.bit(prob), Ok(one));
+            assert_eq!(
+                (bits.range, bits.value, bits.pos, bits.shifts),
+                (range, value, pos, shifts)
+            );
+        }
+        assert_eq!(bits.bit(128), Err(Error::Limit));
+    }
+
+    #[test]
+    fn dc_only_matches_full_transform() {
+        let mut plane = Plane::new(&UNLIMITED, 4, 4).unwrap();
+        for dc in [-32768, -1024, -5, -4, 0, 3, 4, 7, 1024, 32767] {
+            plane.data.fill(127);
+            let mut coeffs = [0; 16];
+            coeffs[0] = dc;
+            let expected = transform(coeffs, false)
+                .unwrap()
+                .map(|v| (127 + v).clamp(0, 255) as u8);
+            plane.add(0, 0, coeffs).unwrap();
+            assert_eq!(plane.data, expected);
+        }
+    }
+
     #[test]
     fn independent_libwebp_planes() {
         for (data, expected) in [
