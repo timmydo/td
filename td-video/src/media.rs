@@ -172,6 +172,23 @@ impl Movie {
         })
     }
 
+    // Only the window knows whether a decoded picture reached the front.
+    pub fn retain_display(&mut self, frame: u64) {
+        let Source::Indexed(index) = &self.source else {
+            return;
+        };
+        if index.vp8
+            && self.stream.retained != Some(frame)
+            && index
+                .locate(frame)
+                .is_ok_and(|goal| goal + 1 == self.stream.next)
+            && self.stream.decoder.yuv_row(0).is_some()
+        {
+            self.stream.decoder.retain_display();
+            self.stream.retained = Some(frame);
+        }
+    }
+
     pub fn render(
         &mut self,
         file: &mut (impl Read + Seek),
@@ -199,9 +216,14 @@ impl Movie {
         out.height = height;
         match &self.source {
             Source::Indexed(index) if index.vp8 => {
+                if self.stream.retained == Some(target.frame) {
+                    return planar(out, self.info, (2, 2), false, |row| {
+                        self.stream.decoder.retained_yuv_row(row)
+                    });
+                }
                 self.stream
                     .picture(index, target.frame, self.info, file, raw, admission)?;
-                planar(out, self.info, 2, false, |row| {
+                planar(out, self.info, (2, 2), false, |row| {
                     self.stream.decoder.yuv_row(row)
                 })
             }
@@ -262,7 +284,7 @@ impl Movie {
                 let (u, v) = uv.split_at_checked(uv.len() / 2).ok_or(FRAMES)?;
                 let (dx, dy) = yuv.chroma;
                 let stride = width.div_ceil(dx);
-                planar(out, self.info, dx, yuv.full, |row| {
+                planar(out, self.info, yuv.chroma, yuv.full, |row| {
                     let c = (row / dy) * stride;
                     Some((
                         y.get(row * width..row * width + width)?,
@@ -278,12 +300,25 @@ impl Movie {
 fn planar<'a>(
     out: &mut Fitted,
     info: Info,
-    dx: usize,
+    (dx, dy): (usize, usize),
     full: bool,
     row_at: impl Fn(usize) -> Option<(&'a [u8], &'a [u8], &'a [u8])>,
 ) -> Result<()> {
     let Info { width, height, .. } = info;
     let native = (out.width, out.height) == (width, height) && dx == 2 && width.is_multiple_of(2);
+    if native && dy == 2 && width.is_multiple_of(32) {
+        for (i, rows) in out.bgra.chunks_mut(8 * width).enumerate() {
+            let (y, u, v) = row_at(2 * i).ok_or(FRAMES)?;
+            let (top, bottom) = rows.split_at_mut_checked(4 * width).ok_or(FRAMES)?;
+            if bottom.is_empty() {
+                native_row(top, y, u, v, full);
+            } else {
+                let (other, _, _) = row_at(2 * i + 1).ok_or(FRAMES)?;
+                paired_rows(top, bottom, y, other, u, v, full);
+            }
+        }
+        return Ok(());
+    }
     if native {
         for (row, dest) in out.bgra.chunks_exact_mut(4 * width).enumerate() {
             let (y, u, v) = row_at(row).ok_or(FRAMES)?;
@@ -344,6 +379,47 @@ fn resample(
         previous = Some((sy, dest));
     }
     Ok(())
+}
+
+// Two 4:2:0 rows share chroma. Compare whole luma strips before
+// repeating a conversion. Keep nonuniform strips on the vector loop.
+fn paired_rows(
+    top: &mut [u8],
+    bottom: &mut [u8],
+    first: &[u8],
+    second: &[u8],
+    u: &[u8],
+    v: &[u8],
+    full: bool,
+) {
+    let output = top
+        .as_chunks_mut::<128>()
+        .0
+        .iter_mut()
+        .zip(bottom.as_chunks_mut::<128>().0);
+    let luma = first
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(second.as_chunks::<32>().0);
+    let chroma = u.as_chunks::<16>().0.iter().zip(v.as_chunks::<16>().0);
+    for (((a, b), (y, z)), (cb, cr)) in output.zip(luma).zip(chroma) {
+        let &[level, ..] = y;
+        let &[blue, ..] = cb;
+        let &[red, ..] = cr;
+        if *y == [level; 32] && *cb == [blue; 16] && *cr == [red; 16] {
+            a.as_chunks_mut::<4>()
+                .0
+                .fill(pair_pixel(level, blue, red, full));
+        } else {
+            native_row(a, y, cb, cr, full);
+        }
+        if y == z {
+            b.copy_from_slice(a);
+        } else {
+            native_row(b, z, cb, cr, full);
+        }
+    }
 }
 
 // Load adjacent luma samples as a word. Their chroma is shared, so
@@ -424,6 +500,7 @@ fn read_frame(
 #[derive(Default)]
 struct VideoState {
     decoder: td_webp::Vp8Decoder,
+    retained: Option<u64>,
     next: usize,
 }
 
@@ -450,11 +527,15 @@ impl VideoState {
                 }
                 from -= 1;
             }
-            if from != self.next {
-                *self = Self::default();
-                self.next = from;
-            }
-            for p in index.packets.get(from..=goal).ok_or(BAD)? {
+            // A keyframe resets prediction without releasing the window's
+            // retained display. Advance the cursor only on success.
+            for (i, p) in index
+                .packets
+                .get(from..=goal)
+                .ok_or(BAD)?
+                .iter()
+                .enumerate()
+            {
                 read_frame(file, p.offset, p.bytes, raw, admission)?;
                 let tag = *raw.first().ok_or(BAD)?;
                 if (tag & 1 == 0) != p.key || (tag & 16 != 0) != p.show {
@@ -473,7 +554,7 @@ impl VideoState {
                 if visible != p.show {
                     return Err(BAD);
                 }
-                self.next += 1;
+                self.next = from + i + 1;
             }
         }
         Ok(())
@@ -564,6 +645,48 @@ mod tests {
     }
 
     #[test]
+    fn subsampling_and_luma_both_govern_strip_reuse() {
+        let info = Info {
+            width: 96,
+            height: 3,
+            numerator: 1,
+            denominator: 1,
+            frames: 1,
+            format: "Y4M",
+        };
+        let mut out = crate::player::empty();
+        out.width = 96;
+        out.height = 3;
+        out.bgra.resize(96 * 3 * 4, 0);
+        let mut y = [53; 288];
+        for i in 32..64 {
+            y[i] = i as u8;
+            y[i + 96] = i as u8;
+        }
+        y[96 + 17] = 200;
+        let mut u = [105; 144];
+        u[48..96].fill(179);
+        let mut v = [162; 144];
+        for (cb, cr) in [(230, 162), (105, 255)] {
+            u[47] = cb;
+            v[32] = cr;
+            for full in [true, false] {
+                for dy in [1, 2] {
+                    planar(&mut out, info, (2, dy), full, |r| {
+                        let c = r / dy * 48;
+                        Some((&y[96 * r..96 * r + 96], &u[c..c + 48], &v[c..c + 48]))
+                    })
+                    .unwrap();
+                    for (i, pixel) in out.bgra.as_chunks::<4>().0.iter().enumerate() {
+                        let c = (i / 96 / dy) * 48 + (i % 96) / 2;
+                        assert_eq!(*pixel, bgra(y[i], u[c], v[c], full));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fitted_planar_pixels_match_scalar_centres() {
         let y: Vec<u8> = (0..1024).map(|i| (i * 13) as u8).collect();
         for (width, dx) in [(32, 2), (31, 2), (32, 1)] {
@@ -582,7 +705,7 @@ mod tests {
                 out.height = h;
                 out.bgra.resize(w * h * 4, 0);
                 for full in [false, true] {
-                    planar(&mut out, info, dx, full, |r| {
+                    planar(&mut out, info, (dx, 2), full, |r| {
                         let a = r * width;
                         let c = (r / 2) * width.div_ceil(dx);
                         Some((&y[a..a + width], &y[300 + c..], &y[600 + c..]))

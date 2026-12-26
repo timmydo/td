@@ -24,7 +24,11 @@ includes both in the timed runs.
 After warming each command once, the harness times five separate
 runs each with output sent to the null device, rotating which program
 runs first. FPS is 120 divided by median wall seconds. The harness
-prints all five samples in microseconds.
+prints all five samples in microseconds. On Linux with procfs it also
+sums the child processes' user and kernel CPU ticks for the five timed
+runs, excluding warm-up and pixel checks. Compare these totals as ratios
+on the same host. They exclude scheduler wait time, but CPU frequency,
+cache contention and the clock tick resolution still affect them.
 
 When reporting results, identify the complete revisions of both players,
 the FFmpeg version and host, and include the sample times. Shared host

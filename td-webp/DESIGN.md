@@ -40,14 +40,21 @@ is displayed. When true, `yuv_row(row)` borrows the unpadded luma row
 and two corresponding half-width chroma rows in Y, Cb, Cr order.
 Chroma rounds up at odd edges. Out-of-range rows, invisible pictures
 and any subsequent decode attempt invalidate access to that row or
-picture. An unreferenced display slot is released before reconstruction
-of the next packet.
+picture.
+
+`retain_display()` keeps the current planar display for redraw across
+subsequent packet attempts, including invisible pictures, failed
+packets and keyframes with different dimensions. `retained_yuv_row(row)`
+borrows the same slices under the retained dimensions. Each call to
+`retain_display()` replaces that selection or clears it if there is
+no current planar display.
 
 The decoder retains last, golden and alternate reference pictures as
-indices into a four-slot pool. A new picture and its state become
-visible only after successful reconstruction and output admission.
-Reference updates can share a picture. Slots needed by neither
-prediction nor display are released immediately. The stream carries segmentation, filter deltas
+indices into a five-slot pool. The current and retained displays can
+share those slots. A new picture and its state become visible only
+after successful reconstruction and output admission. Slots needed
+by neither prediction nor either display are released immediately.
+The stream carries segmentation, filter deltas
 and entropy probabilities between frames according to refresh flags.
 Inter prediction includes intra-coded blocks, neighboring and explicit
 vectors, all four split partitions, border extension, chroma vector
@@ -122,8 +129,10 @@ At most three filtered reference pictures coexist with the current
 reconstruction, each with one luma plane padded to 16-pixel multiples
 and two half-size chroma planes. Each picture takes less than 25 MiB
 under the dimension limits. Per-macroblock storage is released before
-allocating the displayed RGBA output. Decoder allocations stay below
-170 MiB, excluding the caller's packet and previously returned frames.
+allocating the displayed RGBA output. Retaining a display keeps one
+additional picture at most, without copying or allocating new storage.
+Decoder allocations stay below 170 MiB without a retained display
+or 195 MiB with one, excluding the caller's packet and returned frames.
 
 The format references are Google's WebP RIFF container and lossless
 bitstream specifications and RFC 6386 for VP8. Algorithm arithmetic uses explicit wrapping

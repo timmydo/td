@@ -133,7 +133,31 @@ fn textured_video() {
     benchmark(&[("grain.avi", 1280 * 720), ("grain.webm", 1280 * 720)]);
 }
 
+// Linux stat fields 16 and 17 include user and kernel time of waited
+// children. Start at field 3 since the command can contain spaces and ')'.
+fn child_ticks(stat: &str) -> Option<u64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let user = fields.nth(13)?.parse::<u64>().ok()?;
+    user.checked_add(fields.next()?.parse().ok()?)
+}
+
+fn cpu() -> Option<u64> {
+    child_ticks(&std::fs::read_to_string("/proc/self/stat").ok()?)
+}
+
+#[test]
+fn reads_only_waited_child_times() {
+    assert_eq!(
+        child_ticks("1 (a ) b) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18"),
+        Some(33)
+    );
+    assert_eq!(child_ticks("1 (short) R 1"), None);
+}
+
 fn benchmark(inputs: &[(&str, usize)]) {
+    // Both manual tests account for children of this test process.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SERIAL.lock().unwrap();
     let ffmpeg = std::env::var_os("TD_BENCH_FFMPEG").unwrap();
     let root = std::env::var_os("TD_BENCH_CLIPS").unwrap();
     let ffmpeg = Path::new(&ffmpeg);
@@ -154,19 +178,25 @@ fn benchmark(inputs: &[(&str, usize)]) {
         println!("{file}");
         compare(&clip, ffmpeg, pixels, baseline);
         let mut samples = vec![[0u128; 5]; programs.len()];
+        let mut ticks = vec![Some(0u64); programs.len()];
         for round in 0..=5 {
             for j in 0..programs.len() {
                 let id = (round + j) % programs.len();
                 let mut cmd = command(programs[id].1, &clip);
                 cmd.stdout(Stdio::null());
+                let before = cpu();
                 let now = Instant::now();
                 assert!(cmd.status().unwrap().success());
                 if round > 0 {
                     samples[id][round - 1] = now.elapsed().as_micros();
+                    ticks[id] = ticks[id].and_then(|t| t.checked_add(cpu()?.checked_sub(before?)?));
                 }
             }
         }
-        for ((name, _), times) in programs.iter().zip(&mut samples) {
+        for (((name, _), times), count) in programs.iter().zip(&mut samples).zip(&ticks) {
+            if let Some(n) = count {
+                println!("{name} total CPU ticks {n}");
+            }
             times.sort_unstable();
             println!(
                 "{name} {times:?} us, {:.1} fps",

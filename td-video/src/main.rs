@@ -42,7 +42,7 @@ const KEYS: &[(&str, &str)] = &[
 // One request in flight. Swap the old front buffer back to the worker.
 enum Slot {
     Idle(Fitted),
-    Request(Target, Fitted),
+    Request(Target, Option<u64>, Fitted),
     Working,
     Ready(Target, Fitted, Result<(), &'static str>),
     Stop,
@@ -63,11 +63,15 @@ impl Worker {
             else {
                 return;
             };
-            let Slot::Request(target, mut out) = std::mem::replace(&mut *slot, Slot::Working)
+            let Slot::Request(target, shown, mut out) =
+                std::mem::replace(&mut *slot, Slot::Working)
             else {
                 return;
             };
             drop(slot);
+            if let Some(frame) = shown {
+                movie.retain_display(frame);
+            }
             let result = movie.render(&mut file, target, &mut raw, &mut out, budget);
             let Ok(mut slot) = self.slot.lock() else {
                 return;
@@ -126,11 +130,18 @@ impl Handler for Window<'_> {
         let Ok(mut slot) = self.worker.slot.lock() else {
             return Flow::Quit;
         };
-        if matches!(*slot, Slot::Ready(..)) {
+        if let Slot::Ready(target, ..) = &*slot {
+            // Hold an early picture (or its error) in the back buffer.
+            if *target != want && p.request() == Some(*target) {
+                return Flow::Continue;
+            }
             if let Slot::Ready(target, mut buffer, result) =
                 std::mem::replace(&mut *slot, Slot::Working)
             {
-                if !self.interrupted || target == want {
+                let late = target.frame < want.frame
+                    && target.width == want.width
+                    && target.height == want.height;
+                if target == want || (late && !self.interrupted) {
                     if let Err(error) = result {
                         p.error = Some(error);
                         p.sound = None;
@@ -144,10 +155,10 @@ impl Handler for Window<'_> {
                 *slot = Slot::Idle(buffer);
             }
         }
-        if p.shown != Some(want) && p.error.is_none() && matches!(*slot, Slot::Idle(_)) {
+        if let Some(request) = p.request().filter(|_| matches!(*slot, Slot::Idle(_))) {
             if let Slot::Idle(buffer) = std::mem::replace(&mut *slot, Slot::Working) {
                 self.interrupted = false;
-                *slot = Slot::Request(want, buffer);
+                *slot = Slot::Request(request, p.shown.map(|t| t.frame), buffer);
                 self.worker.wake.notify_one();
             }
         }
@@ -348,5 +359,68 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "td-video: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn prepare_next_frame_but_hold_picture_and_errors_until_due() {
+        let budget = Budget::new(4096).unwrap();
+        let surface = Surface::new(800, 600, Default::default()).unwrap();
+        let player = Player::new(
+            surface,
+            media::Info {
+                width: 16,
+                height: 16,
+                numerator: 25,
+                denominator: 1,
+                frames: 3,
+                format: "Y4M",
+            },
+        );
+        let first = player.target();
+        let second = Target { frame: 1, ..first };
+        let third = Target { frame: 2, ..first };
+        let worker = Worker {
+            slot: Mutex::new(Slot::Ready(first, player::empty(), Ok(()))),
+            wake: Condvar::new(),
+        };
+        let mut window = Window {
+            player,
+            budget: &budget,
+            worker: &worker,
+            interrupted: false,
+        };
+        let _ = window.poll(100);
+        assert_eq!(window.player.shown, Some(first));
+        assert!(
+            matches!(*worker.slot.lock().unwrap(), Slot::Request(t, Some(0), _) if t == second)
+        );
+        *worker.slot.lock().unwrap() = Slot::Ready(second, player::empty(), Ok(()));
+        let _ = window.poll(139);
+        assert_eq!(window.player.shown, Some(first));
+        assert_eq!(window.wait_ms(139), 1);
+        let _ = window.poll(140);
+        assert_eq!(window.player.shown, Some(second));
+        assert!(matches!(*worker.slot.lock().unwrap(), Slot::Request(t, Some(1), _) if t == third));
+        *worker.slot.lock().unwrap() = Slot::Ready(third, player::empty(), Err("late"));
+        let _ = window.poll(179);
+        assert!(window.player.error.is_none());
+        window.player.pause_at(1);
+        window.interrupted = true;
+        let _ = window.poll(180);
+        assert!(window.player.error.is_none());
+        assert!(matches!(*worker.slot.lock().unwrap(), Slot::Idle(_)));
+        window.player.pause_at(2);
+        let _ = window.poll(181);
+        assert!(matches!(*worker.slot.lock().unwrap(), Slot::Request(t, Some(1), _) if t == third));
+        *worker.slot.lock().unwrap() = Slot::Ready(third, player::empty(), Ok(()));
+        let _ = window.poll(182);
+        assert_eq!(window.player.shown, Some(third));
+        assert!(matches!(*worker.slot.lock().unwrap(), Slot::Idle(_)));
     }
 }

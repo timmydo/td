@@ -1189,7 +1189,8 @@ pub fn vp8_header(data: &[u8]) -> Result<Header, Error> {
 #[derive(Default)]
 pub struct Vp8Decoder {
     header: Option<Header>,
-    pictures: [Option<Picture>; 4],
+    pictures: [Option<Picture>; 5],
+    retained: Option<(usize, Header)>,
     display: Option<usize>,
     refs: [usize; 3],
     map: Vec<u8>,
@@ -1228,11 +1229,27 @@ impl Vp8Decoder {
     /// Unpadded Y, Cb and Cr slices for a luma row of the displayed
     /// 4:2:0 picture, valid until the next decode or advance attempt.
     pub fn yuv_row(&self, row: usize) -> Option<(&[u8], &[u8], &[u8])> {
-        let header = self.header?;
+        self.row(self.display?, self.header?, row)
+    }
+
+    /// Keep the current planar display across future packets, replacing
+    /// the previous retention. With no display this releases it.
+    pub fn retain_display(&mut self) {
+        self.retained = self.display.zip(self.header);
+        self.release_unused();
+    }
+
+    /// Borrow a row from the last display kept by retain_display.
+    pub fn retained_yuv_row(&self, row: usize) -> Option<(&[u8], &[u8], &[u8])> {
+        let (slot, header) = self.retained?;
+        self.row(slot, header, row)
+    }
+
+    fn row(&self, slot: usize, header: Header, row: usize) -> Option<(&[u8], &[u8], &[u8])> {
         if row >= header.height {
             return None;
         }
-        let (y, u, v) = self.pictures.get(self.display?)?.as_ref()?;
+        let (y, u, v) = self.pictures.get(slot)?.as_ref()?;
         let cw = header.width.div_ceil(2);
         Some((
             crate::take(&y.data, row * y.width, header.width).ok()?,
@@ -1247,13 +1264,8 @@ impl Vp8Decoder {
         data: &[u8],
         planar: bool,
     ) -> Result<Option<Rgba8>, Error> {
-        // A displayed frame need not be a prediction reference. Release
-        // that slot before reconstruction to keep the four-picture bound.
-        if let Some(slot) = self.display.take() {
-            if !self.refs.contains(&slot) {
-                put(&mut self.pictures, slot, None)?;
-            }
-        }
+        self.display = None;
+        self.release_unused();
         if data.len() > crate::MAX_INPUT_BYTES {
             return Err(Error::Limit);
         }
@@ -1276,8 +1288,10 @@ impl Vp8Decoder {
         } else {
             None
         };
-        let slot = (0..4)
-            .find(|i| !self.refs.contains(i))
+        let slot = self
+            .pictures
+            .iter()
+            .position(Option::is_none)
             .ok_or(Error::Bitstream)?;
         let refs = params.references(self.refs, slot)?;
         put(&mut self.pictures, slot, Some(picture))?;
@@ -1295,12 +1309,17 @@ impl Vp8Decoder {
         self.header = Some(header);
         self.refs = refs;
         self.display = (planar && tag & 16 != 0).then_some(slot);
+        self.release_unused();
+        Ok(image)
+    }
+
+    fn release_unused(&mut self) {
+        let retained = self.retained.map(|(slot, _)| slot);
         for (i, frame) in self.pictures.iter_mut().enumerate() {
-            if self.display != Some(i) && !self.refs.contains(&i) {
+            if self.display != Some(i) && retained != Some(i) && !self.refs.contains(&i) {
                 *frame = None;
             }
         }
-        Ok(image)
     }
 }
 pub(super) fn decode(

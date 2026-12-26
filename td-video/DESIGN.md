@@ -61,8 +61,11 @@ validated on decode. MP4, H.264, HEVC, VP9, AV1 and compressed audio
   budget. The player assumes square pixels and fixed dimensions.
 - [td-webp](../td-webp/DESIGN.md) decodes VP8 on the CPU. The worker
   updates references even on invisible packets or skipped displays.
-  It keeps the last displayed planes for redraw, converts only the
-  requested frame and restarts at a keyframe on backward seeks.
+  The window identifies the displayed frame on each worker request.
+  The decoder retains its planes even when decoding ahead fails. A
+  resize can rescale those planes without a seek or a second decode.
+  The worker converts only the requested frame and restarts at a
+  keyframe on other backward seeks.
   Seeking across more than 512 dependent packets in one request fails.
 
 - YUV4MPEG2 uses a header of at most 1024 bytes including the newline,
@@ -124,7 +127,10 @@ which can block on a full listener backlog.
 Without sound the td-ui window uses monotonic milliseconds. A
 millisecond advances the clock by the rate numerator and a frame spans
 1000 times the denominator, so fractional rates keep their timing.
-Playback begins counting after the first decode. Late playback requests
+Playback begins counting after the first decode. During playback the
+worker prepares the next picture in the existing back buffer. The UI
+holds it or its error until the clock reaches that frame. Pausing and
+scrubbing request only the selected frame. Late playback requests
 the current frame and skips intervening displays. The worker owns the
 file, reads one frame at a time and recycles its raw buffer and the old
 display buffer. A seek or resize supersedes an outstanding result for a
@@ -147,14 +153,20 @@ output objects of at most 32 MiB each. Preview remains CPU-only.
 The worker converts to opaque BGRA at the fitted display size. For
 even-width 4:2:0 and 4:2:2, pairs share chroma and use signed 16-bit
 arithmetic equivalent to the scalar BT.601 conversion. Native-size
-output goes directly into the display buffer. Resizing maps pixel
+output goes directly into the display buffer. For 4:2:0 widths divisible
+by 32, each pair of rows shares chroma. Equal 32-sample luma strips
+reuse the first row's converted pixels. A completely constant strip
+needs only one conversion. Resizing maps pixel
 centres once per column and reuses repeated rows. For reductions
 beyond 4:1 horizontally, only sampled pixels need conversion.
 
 Two display buffers are each bounded by the toolkit's 32 MiB surface
 limit. Scaling uses up to 16 KiB of column positions and one 16 KiB
 source row on the stack. The index budget excludes these, the raw
-frame, decoder scratch, reference pictures and UI storage. The native
+frame, decoder scratch, reference pictures and UI storage. Retaining
+the live VP8 display shares its decoded planes without copying. It
+keeps at most one extra picture of up to 24 MiB outside the index
+budget. The preview and unpaced output omit this retention. The native
 compositor test observes playback, a step back and resumed playback
 in captured pixels, then checks that the process closes.
 

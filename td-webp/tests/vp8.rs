@@ -153,6 +153,39 @@ fn mutated_interframes_stay_bounded() {
 }
 
 #[test]
+fn retained_display_survives_decoding_ahead_and_dimension_changes() {
+    let mut decoder = Vp8Decoder::default();
+    let mut packets = packets();
+    assert!(decoder.retained_yuv_row(0).is_none());
+    assert!(decoder
+        .advance(&UNLIMITED, packets.next().unwrap())
+        .unwrap());
+    let (y, u, v) = decoder.yuv_row(47).unwrap();
+    let saved = (y.to_vec(), u.to_vec(), v.to_vec());
+    let address = y.as_ptr();
+    decoder.retain_display();
+    let smaller = &include_bytes!("fixtures/single-lossy.webp")[20..];
+    for packet in packets.chain([smaller]) {
+        decoder.advance(&UNLIMITED, packet).unwrap();
+        let row = decoder.retained_yuv_row(47).unwrap();
+        assert_eq!(row.0.as_ptr(), address);
+        assert_eq!(
+            row,
+            (saved.0.as_slice(), saved.1.as_slice(), saved.2.as_slice())
+        );
+        assert!(decoder.retained_yuv_row(48).is_none());
+    }
+    decoder.retain_display();
+    assert_eq!(decoder.retained_yuv_row(0).unwrap().0.len(), 1);
+    assert!(decoder.retained_yuv_row(1).is_none());
+    assert!(decoder.advance(&UNLIMITED, &[]).is_err());
+    assert!(decoder.yuv_row(0).is_none());
+    assert!(decoder.retained_yuv_row(0).is_some());
+    decoder.retain_display();
+    assert!(decoder.retained_yuv_row(0).is_none());
+}
+
+#[test]
 fn planar_display_lifetime_padding_and_reference_updates() {
     let mut planar = Vp8Decoder::default();
     let mut rgb = Vp8Decoder::default();

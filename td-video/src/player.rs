@@ -102,6 +102,18 @@ impl Player {
         }
     }
 
+    pub fn request(&self) -> Option<Target> {
+        if self.error.is_some() {
+            return None;
+        }
+        let current = self.target();
+        if self.shown != Some(current) {
+            return Some(current);
+        }
+        let frame = current.frame + 1;
+        (self.advancing() && frame < self.info.frames).then_some(Target { frame, ..current })
+    }
+
     pub fn wait(&self) -> u64 {
         if self.error.is_some() {
             return 1000;

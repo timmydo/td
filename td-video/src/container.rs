@@ -640,6 +640,51 @@ mod tests {
     }
 
     #[test]
+    fn resizing_a_long_gop_preserves_the_display_across_prefetch() {
+        let budget = Budget::new(1 << 20).unwrap();
+        for fail in [false, true] {
+            let mut bytes = ivf_clip();
+            for stamp in 3u64..=514 {
+                bytes.extend((DELTA.len() as u32).to_le_bytes());
+                bytes.extend(stamp.to_le_bytes());
+                let mut packet = DELTA.to_vec();
+                if fail && stamp == 514 {
+                    packet[0] |= 8;
+                }
+                bytes.extend(packet);
+            }
+            let mut file = Cursor::new(bytes);
+            let mut movie = Movie::open(&mut file, &budget).unwrap();
+            let mut raw = Vec::new();
+            let mut out = crate::player::empty();
+            let mut render = |movie: &mut Movie, file: &mut Cursor<Vec<u8>>, frame, size| {
+                movie.render(
+                    file,
+                    Target {
+                        frame,
+                        width: size,
+                        height: size,
+                    },
+                    &mut raw,
+                    &mut out,
+                    &budget,
+                )
+            };
+            for frame in 0..=513 {
+                render(&mut movie, &mut file, frame, 16).unwrap();
+            }
+            movie.retain_display(513);
+            assert_eq!(render(&mut movie, &mut file, 514, 16).is_err(), fail);
+            file.get_mut().clear();
+            render(&mut movie, &mut file, 513, 8).unwrap();
+            movie.retain_display(513);
+            render(&mut movie, &mut file, 513, 12).unwrap();
+            assert_eq!(out.bgra.len(), 12 * 12 * 4);
+            assert!(out.bgra.as_chunks::<4>().0.iter().all(|p| p[2] > 250));
+        }
+    }
+
+    #[test]
     fn redraw_after_failed_packet_rebuilds_display() {
         let budget = Budget::new(1 << 20).unwrap();
         let mut bytes = ivf_clip();
