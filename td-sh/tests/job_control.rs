@@ -1918,9 +1918,18 @@ fn a_reset_trap_stops_nothing_of_the_prompts_own() -> Result<(), Box<dyn std::er
     let mut shell = interactive(":")?;
     let hold = shell.fifo("hold")?;
     shell.shown("./child")?;
-    for typed in ["trap - TSTP", "trap '' TSTP; trap - TSTP"] {
+    for (typed, within) in [
+        ("trap - TSTP", ""),
+        ("trap '' TSTP; trap - TSTP", ""),
+        (":", "trap - TSTP;"),
+        (":", "trap '' TSTP; trap - TSTP;"),
+        (":", ": \"$(trap - TSTP)\";"),
+    ] {
         shell.shown(typed)?;
-        shell.say("echo \"$(./child -c 'echo REA\"\"DY >&2; read x < hold; echo go\"\"t')\"")?;
+        shell.say(&format!(
+            "echo \"$({within} ./child -c 'echo REA\"\"DY >&2; read x < hold; echo go\"\"t')\""
+        ))?;
+        let typed = format!("{typed}, {within}");
         shell.transcript.until(b"READY\r\n");
         shell.at_rest()?;
         shell.terminal.master().write_all(SUSPEND)?;

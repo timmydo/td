@@ -1876,7 +1876,9 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
         interactive: false,
         interrupts: sh.interrupts,
         group: sh.group.as_ref().map(crate::group::Member::share),
-        ignores_stops: false,
+        // The process goes on ignoring them for the prompt, whichever of its
+        // clones resets a trap.
+        ignores_stops: sh.ignores_stops,
         // Carried, so a subshell inside a stage is still inside the pipeline.
         concurrent: sh.concurrent,
         // Fresh, never cloned: see the field's note.
