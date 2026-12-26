@@ -53,7 +53,7 @@ pub fn recipe() -> Recipe {
     // The fetch socket, its one way to the network (no `shared=network`),
     // and the Wayland socket it draws in. Only the account's own home holds
     // profile data. No terminal. One bus name, under `org.td.web.*`,
-    // where the portal finds td-web to hand it a link. Keep 748 MiB
+    // where the portal finds td-web to hand it a link. Keep 768 MiB
     // for the existing window, page and resource terms. Allow four
     // 160 MiB site processes, 64 MiB for transport and 32 MiB for text.
     // td-web/DESIGN.md §10 and the_page_budgets_fit_the_jail own the
@@ -63,8 +63,8 @@ pub fn recipe() -> Recipe {
         .and_then(|permissions| permissions.with_socket(PermissionSocket::Fetch))
         .and_then(PermissionPolicy::with_dri)
         .and_then(|permissions| permissions.with_session_bus(LINKS_NAMES, BusAccess::Own))
-        .and_then(|permissions| permissions.with_memory_high(1484 * 1024 * 1024))
-        .and_then(|permissions| permissions.with_memory_max(1612 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_high(1504 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_max(1632 * 1024 * 1024))
         .and_then(|permissions| permissions.with_pids_max(53))
         .and_then(|permissions| permissions.with_cpu_max(100_000, 100_000))
     else {
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(permissions.session_bus().count(), 1);
         assert_eq!(
             permissions.to_keyfile(),
-            "format=2\n\n[Context]\nsockets=wayland;fetch\ndevices=dri\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1556086784\nmemory-max=1690304512\npids-max=53\ncpu-max=100000 100000\n"
+            "format=2\n\n[Context]\nsockets=wayland;fetch\ndevices=dri\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1577058304\nmemory-max=1711276032\npids-max=53\ncpu-max=100000 100000\n"
         );
         let steps = recipe.steps.as_ref().expect("steps");
         for (file, dest) in [

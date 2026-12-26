@@ -362,8 +362,8 @@ fn marked<'b>(buffer: &'b mut [u8], mark: &str, label: &str) -> &'b str {
 }
 
 /// What the status row says when a tab would pass `MAX_TABS`.
-const TABS_FULL: &str = "at most 32 tabs are open; Ctrl+W closes one";
-const _: () = assert!(MAX_TABS == 32, "TABS_FULL names the bound");
+const TABS_FULL: &str = "1000 tabs are open, the most a window holds; Ctrl+W closes one";
+const _: () = assert!(MAX_TABS == 1000, "TABS_FULL names the bound");
 /// What it says when the window's budget refuses to keep a tab.
 const NO_ROOM_FOR_TAB: &str = "no memory to keep the tab; it stays shown";
 
@@ -3449,6 +3449,16 @@ impl App {
         }
     }
 
+    /// What the status row counts of the page's pictures and fonts, by
+    /// itself; what a layout did not draw changes with the layout.
+    fn told(&self) -> (Option<pictures::Count>, usize) {
+        let pictures = self.current.pictures.as_ref();
+        (
+            pictures.map(|p| p.count(|_| true, |_| false)),
+            self.current.fonts.as_ref().map_or(0, Fonts::large),
+        )
+    }
+
     /// The page's own fonts (DESIGN.md, "Web fonts"): those its first
     /// layout with its own styles wants, looked for once it is shown;
     /// those come taken; those wanted asked for as slots free while no
@@ -4211,6 +4221,31 @@ impl App {
         }));
     }
 
+    /// Why `save` would not save `doc`, if so.
+    fn unsaved(
+        doc: &Document,
+        admission: &impl td_alloc::Reservations,
+    ) -> Option<Cow<'static, str>> {
+        if doc.status == 0 && doc.refetch.is_none() {
+            return Some(Cow::Borrowed("not saved: the page could not be fetched"));
+        }
+        if doc.refetch.is_none() && !save::complete(doc.status) {
+            return Some(status_message(
+                admission,
+                format_args!("not saved: the server answered {}", doc.status),
+                "not saved: the server did not return a successful status",
+            ));
+        }
+        // A POST's answer is saved only as it arrived: fetched again, its
+        // form would be sent again (DESIGN.md §11, "Forms").
+        if doc.posted.is_some() && !doc.holds() {
+            return Some(Cow::Borrowed(
+                "not saved: this page is a form's answer, not fetched again to save",
+            ));
+        }
+        None
+    }
+
     /// Saves the document shown into Downloads (DESIGN.md §5, "Saving")
     /// on a worker's thread, once Downloads is found writable: the body
     /// kept of a reply td-web does not show, else the document fetched
@@ -4224,24 +4259,8 @@ impl App {
             self.message = Some(Cow::Borrowed("nothing to save: this page is td-web's own"));
             return;
         };
-        if doc.status == 0 && doc.refetch.is_none() {
-            self.message = Some(Cow::Borrowed("not saved: the page could not be fetched"));
-            return;
-        }
-        if doc.refetch.is_none() && !save::complete(doc.status) {
-            self.message = Some(status_message(
-                &admission,
-                format_args!("not saved: the server answered {}", doc.status),
-                "not saved: the server did not return a successful status",
-            ));
-            return;
-        }
-        // A POST's answer is saved only as it arrived: fetched again, its
-        // form would be sent again (DESIGN.md §11, "Forms").
-        if doc.posted.is_some() && !doc.holds() {
-            self.message = Some(Cow::Borrowed(
-                "not saved: this page is a form's answer, not fetched again to save",
-            ));
+        if let Some(why) = Self::unsaved(doc, &admission) {
+            self.message = Some(why);
             return;
         }
         let Some(url) = copy_url(&admission, url) else {
@@ -7460,11 +7479,25 @@ impl App {
             }
         }
         if let Some(note) = &doc.note {
-            add_part(format_args!("{note}"));
+            let whole = match doc.cut() && Self::unsaved(doc, budget).is_none() {
+                true => "; Ctrl+S saves them all",
+                false => "",
+            };
+            add_part(format_args!("{note}{whole}"));
         }
         if self.blocking.unavailable() {
             add_part(format_args!(
                 "blocking unavailable: no room for the filter lists' index"
+            ));
+        }
+        let large = self.current.fonts.as_ref().map_or(0, Fonts::large);
+        if large > 0 {
+            let (are, their) = match large {
+                1 => ("is", "its"),
+                _ => ("are", "their"),
+            };
+            add_part(format_args!(
+                "{large} of the page's fonts {are} too large; {their} text is in td-web's own"
             ));
         }
         let blocked = self.current.tally.as_ref().map_or(0, Tally::count);
@@ -7518,7 +7551,21 @@ impl App {
             }
             let laid = self.current.laid();
             let drawn = |node| drawn_in(laid, node);
-            if let Some(count) = self.current.pictures.as_ref().map(|p| p.count(drawn)) {
+            let opens = |node: Option<NodeId>| {
+                let alone = |node| {
+                    laid.is_some_and(|laid| {
+                        let tree = laid.tree();
+                        tree.link(node).is_none() && html_img(tree.document(), node).is_some()
+                    })
+                };
+                doc.script.is_none() && node.is_none_or(alone)
+            };
+            if let Some(count) = self
+                .current
+                .pictures
+                .as_ref()
+                .map(|p| p.count(drawn, opens))
+            {
                 if count.out {
                     add_part(format_args!(
                         "loading pictures, {} of {} shown",
@@ -7531,11 +7578,33 @@ impl App {
                     } else {
                         ""
                     };
+                    let mut buffer = [0; 96];
+                    let one = count.of == 1;
+                    let hint = match (count.alone, one) {
+                        (0, _) => "",
+                        (_, true) => "; a click opens it alone",
+                        (alone, _) if alone < count.large => "; a click on an image opens it alone",
+                        _ => "; a click opens one alone",
+                    };
+                    let large = match count.large {
+                        0 => Ok(""),
+                        _ if one => td_alloc::format_into(
+                            &mut buffer,
+                            format_args!(", too large here{hint}"),
+                        ),
+                        large => td_alloc::format_into(
+                            &mut buffer,
+                            format_args!(", {large} too large here{hint}"),
+                        ),
+                    };
+                    let large = large.unwrap_or(", too large here");
                     if count.of == 1 {
-                        add_part(format_args!("the page's picture is not shown{again}"));
+                        add_part(format_args!(
+                            "the page's picture is not shown{large}{again}"
+                        ));
                     } else {
                         add_part(format_args!(
-                            "{} of the page's {} pictures {are} not shown{again}",
+                            "{} of the page's {} pictures {are} not shown{large}{again}",
                             count.not, count.of
                         ));
                     }
@@ -7972,6 +8041,7 @@ impl Handler for App {
             self.settle();
             self.redraw = true;
         }
+        let told = self.told();
         self.pictures();
         for tab in self.tabs.parked_mut() {
             if let Some(pictures) = tab.kept.as_mut().and_then(|k| k.page.pictures.as_mut()) {
@@ -7979,6 +8049,8 @@ impl Handler for App {
             }
         }
         self.fonts();
+        // A refusal changes no more than what the status row says of them.
+        self.redraw |= self.told() != told;
         // How a viewer ended, said once the status row is not a prompt's.
         let ended = match self.prompted() {
             true => 0,
@@ -8237,12 +8309,14 @@ impl Canvas for Raster<'_, '_> {
 /// The id a picture shown as the page is drawn by, which no layout's
 /// inline picture takes.
 const PAGE_PICTURE: u64 = u64::MAX;
+/// The most tabs a strip shows at once, across the widest window.
+const STRIP_TABS: usize = td_ui::raster::MAX_AXIS / td_ui::chrome::TAB_WIDTH + 1;
 /// One recording id per tab in the same frame, above layout ids.
 const FIRST_TAB_ICON: u64 = PAGE_PICTURE - MAX_TABS as u64;
 
 impl App {
     fn tab_icon(&self, index: usize) -> Option<&Fitted> {
-        let page = match self.tabs.iter().nth(index)? {
+        let page = match self.tabs.get(index)? {
             Some(parked) => &parked.kept.as_ref()?.page,
             None => &self.current,
         };
@@ -8283,19 +8357,20 @@ impl App {
             self.paint_address(entry, canvas);
         }
         if let Some(strip) = self.strip() {
-            let mut names = [const { [0u8; STRIP_NAME] }; MAX_TABS];
-            let labels =
-                self.tabs
-                    .iter()
-                    .enumerate()
-                    .zip(&mut names)
-                    .map(|((index, tab), name)| {
-                        let icon = self.tab_icon(index).is_some();
-                        let pinned = self.tabs.pinned(index);
-                        let columns = strip.title_columns(index, icon).unwrap_or_default();
-                        let columns = columns.saturating_sub(usize::from(pinned));
-                        (self.strip_name(tab, columns, name), pinned, icon)
-                    });
+            let mut names = [const { [0u8; STRIP_NAME] }; STRIP_TABS];
+            let mut names = names.iter_mut();
+            // Those scrolled out of the strip are not named.
+            let labels = self.tabs.iter().enumerate().map(|(index, tab)| {
+                let shown = strip.tab(index).and_then(|_| names.next());
+                let Some(name) = shown else {
+                    return ("", false, false);
+                };
+                let icon = self.tab_icon(index).is_some();
+                let pinned = self.tabs.pinned(index);
+                let columns = strip.title_columns(index, icon).unwrap_or_default();
+                let columns = columns.saturating_sub(usize::from(pinned));
+                (self.strip_name(tab, columns, name), pinned, icon)
+            });
             strip.emit_with_icons(labels, bounds, &mut |draw| canvas.draw(draw));
             for index in 0..self.tabs.len() {
                 if let Some(rect) = strip.icon(index) {
@@ -17342,7 +17417,7 @@ mod tests {
                         "{name} at {scale}: pictures {:?}, refused {why:?}, laid by {settles} \
                          settles taking {relaid:.1?}, the last {:.1?} after the page, the term \
                          holding {:.2} MiB",
-                        pictures.count(|node| drawn_in(app.current.laid(), node)),
+                        pictures.count(|node| drawn_in(app.current.laid(), node), |_| false),
                         shown.elapsed(),
                         pictures.term().used() as f64 / 1048576.0,
                     );
@@ -18295,7 +18370,7 @@ mod tests {
             typed(&mut app, &format!("example.org/p{n}"));
             assert_eq!(
                 notes(&mut app),
-                "32 of the page's style sheets were not applied",
+                "62 of the page's style sheets were not applied",
                 "page {n}"
             );
         }
@@ -18527,6 +18602,177 @@ mod tests {
         slots_free(&app);
     }
 
+    /// The service's side of a limit: a body past what was asked for is
+    /// refused.
+    struct Limited(Table);
+
+    impl Fetcher for Limited {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            let reply = self.0.get(url, ask, cookie)?;
+            match reply.body.len() as u64 > ask.limit {
+                true => Err(fetch::LARGE.into()),
+                false => Ok(reply),
+            }
+        }
+    }
+
+    /// A picture past `MAX_PICTURE_BODY` is asked again as large and
+    /// shown; one past `MAX_LARGE_PICTURE`, and a font past its bound, are
+    /// said to be too large, with what to do.
+    #[test]
+    fn what_is_too_large_for_a_page_is_said() {
+        let padded = |len: u64| {
+            let mut body = png(30, 20, [255, 0, 0]);
+            body.resize(len as usize, 0);
+            body
+        };
+        let table = Table::default()
+            .page(
+                "https://example.org/p",
+                "text/html",
+                "<style>@font-face{font-family:big;src:url(/f.woff)}p{font-family:big}</style>\
+                 <p>text<img src=/a.png><img src=/b.png><img src=/c.png>",
+            )
+            .page("https://example.org/one", "text/html", "<img src=/c.png>")
+            .picture(
+                "https://example.org/a.png",
+                &padded(pictures::MAX_PICTURE_BODY),
+            )
+            .picture(
+                "https://example.org/b.png",
+                &padded(pictures::MAX_LARGE_PICTURE),
+            )
+            .picture(
+                "https://example.org/c.png",
+                &padded(pictures::MAX_LARGE_PICTURE + 1),
+            )
+            .picture(
+                "https://example.org/f.woff",
+                &vec![0; fonts::MAX_FONT_BODY as usize + 1],
+            );
+        let mut app = app_over(Arc::new(Limited(table)));
+        typed(&mut app, "example.org/p");
+        pictured(&mut app);
+        assert_eq!(fits(&app).len(), 2);
+        let said = notes(&mut app);
+        assert!(
+            said.contains(
+                "1 of the page's 3 pictures is not shown, 1 too large here; a click opens one alone"
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("1 of the page's fonts is too large; its text is in td-web's own"),
+            "{said}"
+        );
+        typed(&mut app, "example.org/one");
+        pictured(&mut app);
+        assert_eq!(
+            notes(&mut app),
+            "the page's picture is not shown, too large here; a click opens it alone"
+        );
+        slots_free(&app);
+        // Where no click opens it, none is said to: in a link, behind a box,
+        // on a page that runs scripts.
+        for (name, page, script) in [
+            ("linked", "<a href=/x><img src=/c.png></a>", false),
+            (
+                "behind",
+                "<div style='height:9px;background:url(/c.png)'></div>",
+                false,
+            ),
+            ("script", "<img src=/c.png><script>1</script>", true),
+        ] {
+            let url = format!("https://example.org/{name}");
+            let table = Table::default().page(&url, "text/html", page).picture(
+                "https://example.org/c.png",
+                &padded(pictures::MAX_LARGE_PICTURE + 1),
+            );
+            let mut app = app_over(Arc::new(Limited(table)));
+            app.script = script;
+            app.open(&url);
+            settle(&mut app);
+            pictured(&mut app);
+            let said = notes(&mut app);
+            assert!(
+                said.contains("the page's picture is not shown, too large here"),
+                "{name}: {said}"
+            );
+            assert!(!said.contains("click"), "{name}: {said}");
+        }
+    }
+
+    /// A font another origin serves is asked for with that origin's grant on
+    /// a page that runs scripts: too large, it is said all the same.
+    #[test]
+    fn another_origins_font_too_large_for_a_page_is_said() {
+        let table = Table::default()
+            .page(
+                "https://example.org/p",
+                "text/html",
+                "<style>@font-face{font-family:big;src:url(https://fonts.example/f.woff)}\
+                 p{font-family:big}</style><p>text<script>1</script>",
+            )
+            .picture(
+                "https://fonts.example/f.woff",
+                &vec![0; fonts::MAX_FONT_BODY as usize + 1],
+            );
+        let table = Arc::new(table);
+        let mut app = app_over(table.clone());
+        app.script = true;
+        app.open("https://example.org/p");
+        settle(&mut app);
+        relaid(&mut app);
+        fonted(&mut app);
+        assert!(!table.origins.lock().unwrap().is_empty(), "asked by grant");
+        let said = notes(&mut app);
+        assert!(
+            said.contains("1 of the page's fonts is too large"),
+            "{said}"
+        );
+        slots_free(&app);
+    }
+
+    /// A candidate too large even alone gives way to the next below it.
+    #[test]
+    fn a_smaller_candidate_is_shown_for_one_too_large() {
+        let mut large = png(12, 6, [0, 0, 255]);
+        large.resize(pictures::MAX_LARGE_PICTURE as usize + 1, 0);
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/s",
+                    "text/html",
+                    "<body style=margin:0><img src=/one.png srcset='/two.png 2x, /three.png 3x'>",
+                )
+                .picture("https://example.org/one.png", &png(4, 2, [255, 0, 0]))
+                .picture("https://example.org/two.png", &png(8, 4, [0, 255, 0]))
+                .picture("https://example.org/three.png", &large),
+        );
+        let mut app = app_at(table.clone(), 3);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        let asked: Vec<_> = asks(&table, ".png")
+            .into_iter()
+            .map(|(url, ask)| (url, ask.limit))
+            .collect();
+        let three = "https://example.org/three.png".to_string();
+        assert_eq!(
+            asked,
+            [
+                (three.clone(), pictures::MAX_PICTURE_BODY),
+                (three, pictures::MAX_LARGE_PICTURE),
+                (
+                    "https://example.org/two.png".into(),
+                    pictures::MAX_PICTURE_BODY
+                ),
+            ]
+        );
+        assert_eq!(fits(&app).len(), 1);
+        assert_eq!(notes(&mut app), "");
+        slots_free(&app);
+    }
+
     /// Background pictures are asked once each, a sheet's URL joined
     /// against the sheet's, a `style` attribute's against the page's;
     /// laid, painted and counted as pictures; one only a box laid with
@@ -18572,7 +18818,12 @@ mod tests {
         assert_eq!(pixel(&app, &pixels, at(20, 10)), [0, 0, 255, 255]);
         assert_eq!(pixel(&app, &pixels, at(10, 30)), [255, 0, 0, 255]);
         assert_eq!(pixel(&app, &pixels, at(10, 50)), [255, 0, 0, 255]);
-        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        let count = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .count(|_| true, |_| true);
         assert_eq!((count.shown, count.of, count.out), (2, 2, false));
         slots_free(&app);
         // A page naming no URL in its styles makes no pictures to ask.
@@ -18603,7 +18854,12 @@ mod tests {
         pictured(&mut app);
         assert!(asks(&table, ".png").is_empty());
         assert_eq!(tiles_painted(&mut app), 2);
-        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        let count = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .count(|_| true, |_| true);
         assert_eq!((count.shown, count.of), (1, 1));
         let pixels = window_pixels(&mut app);
         let frame = app.current.view.frame(&app.pane());
@@ -19280,7 +19536,12 @@ mod tests {
         asked(&mut app, &gate, m);
         until(&mut app, "s was not laid", |app| fits(app).len() == 1);
         assert_eq!(first_shown(&app).as_deref(), Some(s));
-        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        let count = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .count(|_| true, |_| true);
         assert_eq!((count.shown, count.of, count.not), (1, 1, 0));
         apart.remove(0).send(()).unwrap();
         pictured(&mut app);
@@ -19488,7 +19749,12 @@ mod tests {
         }
         assert_eq!(pictures::tests::PUTS.with(std::cell::Cell::get), 0);
         assert_eq!(refused(&app, 0), None);
-        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        let count = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .count(|_| true, |_| true);
         assert_eq!((count.shown, count.of, count.not), (1, 1, 0));
         assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
         drop(hold);
@@ -20317,7 +20583,7 @@ mod tests {
     }
 
     /// td-ui's pixel bound, one of td's own, falls as room does; with
-    /// nothing lower the picture is refused as failed, as it was.
+    /// nothing lower the picture is refused as too large.
     #[test]
     fn a_candidate_past_the_pixel_bound_falls_to_the_one_below() {
         let table = Arc::new(
@@ -20345,7 +20611,7 @@ mod tests {
         let mut app = tight(table.clone(), 2);
         typed(&mut app, "example.org/i");
         pictured(&mut app);
-        assert_eq!(refused(&app, 0), Some(pictures::Why::Failed));
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Large));
         slots_free(&app);
     }
 
@@ -23353,7 +23619,10 @@ mod tests {
         assert_eq!(asked, first);
         assert_eq!(
             notes(&mut app),
-            format!("2 of the page's {count} pictures are not shown")
+            format!(
+                "2 of the page's {count} pictures are not shown, 2 too large here; \
+                 a click opens one alone"
+            )
         );
         slots_free(&app);
     }
@@ -23847,7 +24116,10 @@ mod tests {
         assert_eq!(fits(&app), vec![(nodes[0], 15, 15)]);
         assert_eq!(laid(&app).short(), 1);
         assert_eq!(glyph_text(&mut app), "bb");
-        assert_eq!(notes(&mut app), "1 of the page's 2 pictures is not shown");
+        assert_eq!(
+            notes(&mut app),
+            "1 of the page's 2 pictures is not shown, 1 too large here; a click opens one alone"
+        );
         slots_free(&app);
     }
 
@@ -24290,7 +24562,9 @@ mod tests {
             assert_eq!(fits(&app)[0].0, nodes[0]);
             assert_eq!(laid(&app).short(), 1);
             assert_eq!(app.current.refit, Some(laid(&app).want));
-            assert!(notes(&mut app).ends_with("1 of the page's 2 pictures is not shown"));
+            assert!(notes(&mut app).ends_with(
+                "1 of the page's 2 pictures is not shown, 1 too large here; a click opens one alone"
+            ));
         }
         slots_free(&app);
     }
@@ -24644,6 +24918,28 @@ mod tests {
             .filter(|(url, _)| !url.ends_with("/f"))
             .collect();
         assert_eq!(asked, [("https://example.org/i.woff".to_string(), true)]);
+        slots_free(&app);
+    }
+
+    /// A font of as many bytes as one may have is laid; the one past that is
+    /// `another_origins_font_too_large_for_a_page_is_said`'s.
+    #[test]
+    fn a_font_as_large_as_one_may_be_is_drawn() {
+        let mut font = fonts::tests::ttf(&['\u{e000}'], 900);
+        font.resize(fonts::MAX_FONT_BODY as usize, 0);
+        let page = "<style>@font-face{font-family:Icons;src:url(/i.ttf)}\
+                    p{font-family:Icons}</style><p>\u{e000}";
+        let table = Table::default()
+            .page("https://example.org/f", "text/html", page)
+            .picture("https://example.org/i.ttf", &font);
+        let mut app = app_over(Arc::new(Limited(table)));
+        typed(&mut app, "example.org/f");
+        fonted(&mut app);
+        let drawn = families(&mut app);
+        assert!(
+            drawn.contains(&('\u{e000}', TextFamily::Page(0))),
+            "{drawn:?}"
+        );
         slots_free(&app);
     }
 
@@ -25025,6 +25321,107 @@ mod tests {
             "each in turn, none past the one that loads"
         );
         slots_free(&app);
+    }
+
+    /// A picture refused as it is asked for, and a font too large, change
+    /// only what the status row says: it is painted then, not at the next
+    /// key.
+    #[test]
+    fn a_refusal_that_only_the_status_row_tells_is_painted() {
+        for (page, said) in [
+            (
+                "<img src=mailto:a@example.org>",
+                "the page's picture is not shown",
+            ),
+            (
+                "<style>@font-face{font-family:big;src:url(/f.woff)}p{font-family:big}</style>\
+                 <p>text",
+                "1 of the page's fonts is too large",
+            ),
+        ] {
+            let table = Table::default()
+                .page("https://example.org/p", "text/html", page)
+                .picture(
+                    "https://example.org/f.woff",
+                    &vec![0; fonts::MAX_FONT_BODY as usize + 1],
+                );
+            let mut app = app_over(Arc::new(Limited(table)));
+            // Nothing is asked for until a slot is free.
+            let held: Vec<_> = std::iter::from_fn(|| app.slots.take_within(usize::MAX)).collect();
+            app.open("https://example.org/p");
+            settle(&mut app);
+            relaid(&mut app);
+            app.redraw = false;
+            app.poll(0);
+            assert!(!app.needs_redraw(), "{said}: nothing has changed");
+            assert!(!notes(&mut app).contains(said), "{said}: too early");
+            drop(held);
+            let deadline = std::time::Instant::now() + WAIT;
+            while !notes(&mut app).contains(said) {
+                assert!(std::time::Instant::now() < deadline, "{said}: not said");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                app.redraw = false;
+                app.poll(0);
+            }
+            assert!(app.needs_redraw(), "{said}: said, and not painted");
+            slots_free(&app);
+        }
+    }
+
+    /// A source too large gives way to the next too; the font is said to be
+    /// too large only when none of them loads.
+    #[test]
+    fn a_font_too_large_gives_way_to_its_next_source() {
+        let font = fonts::tests::ttf(&['\u{e000}'], 900);
+        for (next, loads) in [("d.ttf", true), ("gone.ttf", false)] {
+            let page = format!(
+                "<style>@font-face{{font-family:Icons;src:url(/big.woff),url(/{next})}}\
+                 p{{font-family:Icons}}</style><p>\u{e000}"
+            );
+            let table = Table::default()
+                .page("https://example.org/s", "text/html", &page)
+                .picture(
+                    "https://example.org/big.woff",
+                    &vec![0; fonts::MAX_FONT_BODY as usize + 1],
+                )
+                .reply("https://example.org/gone.ttf", 404, &[], b"")
+                .reply("https://example.org/d.ttf", 200, &[], &font);
+            let mut app = app_over(Arc::new(Limited(table)));
+            typed(&mut app, "example.org/s");
+            fonted(&mut app);
+            let fonts = app.current.fonts.as_ref().unwrap();
+            assert_eq!(fonts.count(), (usize::from(loads), 1), "{next}");
+            let said = notes(&mut app);
+            assert_eq!(
+                said.contains("1 of the page's fonts is too large"),
+                !loads,
+                "{next}: {said}"
+            );
+            slots_free(&app);
+        }
+    }
+
+    /// A page cut at its bound is said to be saved whole by `Ctrl+S` where
+    /// that saves it, and not where it refuses.
+    #[test]
+    fn a_page_cut_names_ctrl_s_only_where_it_saves() {
+        let mut page = b"<p>shown<!--".to_vec();
+        page.resize(MAX_MARKUP + 10, b'x');
+        let html: &[(&str, &str)] = &[("content-type", "text/html")];
+        let table = Table::default()
+            .reply("https://example.org/whole", 200, html, &page)
+            .reply("https://example.org/gone", 404, html, &page);
+        let mut app = app_over(Arc::new(table));
+        for (path, saves) in [("whole", true), ("gone", false)] {
+            app.open(&format!("https://example.org/{path}"));
+            settle(&mut app);
+            let said = notes(&mut app);
+            assert!(said.contains("bytes are shown"), "{path}: {said}");
+            assert_eq!(said.contains("Ctrl+S saves them all"), saves, "{path}");
+        }
+        let answer = &app.current.doc;
+        let budget = &app.window_budget;
+        assert!(App::unsaved(answer, budget).is_some());
     }
 
     #[test]

@@ -235,7 +235,12 @@ fn icon_does_not_supply_the_same_url_to_style_or_change_page_counts() {
     pictured(&mut app);
     assert_eq!(asks(&table, "i.png").len(), 2);
     assert!(app.tab_icon(0).is_some());
-    let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+    let count = app
+        .current
+        .pictures
+        .as_ref()
+        .unwrap()
+        .count(|_| true, |_| true);
     assert_eq!((count.shown, count.of), (1, 1));
 }
 

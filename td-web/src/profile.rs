@@ -33,15 +33,15 @@ const REWRITE_KEY: &[u8] = b"rewrite";
 pub const REWRITE_INTERVAL: u64 = 60;
 /// The most bytes the profile's entries hold together, as td-kv counts
 /// an entry: its table's name, key and value and 13 bytes of framing.
-pub const BUDGET: usize = 2628 << 10;
+pub const BUDGET: usize = 4608 << 10;
 /// The most entries it holds. td-kv keeps every entry in memory, each
 /// with its own allocations beside its bytes.
-pub const MAX_ROWS: usize = 4096;
+pub const MAX_ROWS: usize = 5120;
 /// The largest store file opened. td-kv rewrites its log once it is past
 /// twice the entries it holds, so a file td-web wrote stays under three
 /// times `BUDGET` and one commit; replaying reads a record whole, so one
 /// past this is not read, and is left alone.
-pub const MAX_FILE: u64 = 10 << 20;
+pub const MAX_FILE: u64 = 16 << 20;
 /// The most bytes of a path the profile is opened at.
 const MAX_PATH: usize = 4096;
 /// What td-kv adds to an entry's table, key and value.
@@ -194,11 +194,12 @@ pub const ZOOM: Table = Table {
     bytes: 3 << 10,
 };
 
-/// Opt-in restart addresses and the preference itself.
+/// Opt-in restart addresses, room for each tab's at its longest, and the
+/// preference itself.
 pub const SESSION: Table = Table {
     name: "session",
     rows: crate::tabs::MAX_TABS + 1,
-    bytes: 68 << 10,
+    bytes: 2 << 20,
 };
 
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with

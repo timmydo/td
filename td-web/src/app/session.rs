@@ -10,6 +10,20 @@ const ACTIVE: u8 = 2;
 const CROSS_SITE: u8 = 4;
 const PUBLIC: u8 = 8;
 
+/// The tabs saved under a key of two bytes, the place in one. A td-web
+/// that holds no more reads no other, and restores nothing of a longer
+/// list but leaves it.
+const NARROW_TABS: usize = 32;
+
+/// A saved tab's place and flags: a byte of place, or two in a longer list.
+fn place(key: &[u8]) -> Option<(usize, u8)> {
+    match *key {
+        [at, flags] => Some((usize::from(at), flags)),
+        [high, low, flags] => Some((usize::from(u16::from_be_bytes([high, low])), flags)),
+        _ => None,
+    }
+}
+
 fn entry_to_save(entry: &Entry) -> Option<(&Url, Option<&str>, &fetch::Resent)> {
     if entry.posted.is_some() || entry.source {
         return None;
@@ -96,47 +110,59 @@ impl App {
         ))
     }
 
-    pub(super) fn session_rows(&self, mut emit: impl FnMut(&[u8], &[u8])) {
-        for (at, tab) in self.tabs.iter().enumerate() {
-            let address = match tab {
-                Some(tab) => tab.here.as_ref().and_then(entry_to_save),
-                None => self.active_to_save(),
-            };
-            let Some((url, fragment, request)) = address else {
-                continue;
-            };
-            // The session format cannot carry the rules of a form's page.
-            if request.forms.is_some() {
-                continue;
-            }
-            let mut flags = if self.tabs.pinned(at) { PIN } else { 0 };
-            if tab.is_none() {
-                flags |= ACTIVE;
-            }
-            if request.public {
-                flags |= PUBLIC;
-            }
-            match request.context {
-                Context::SameSite => {}
-                Context::CrossSiteNavigation => flags |= CROSS_SITE,
-                Context::CrossSitePost => continue,
-            }
-            let hash = if fragment.is_some() { "#" } else { "" };
-            let mut buffer = [0; td_url::MAX_URL];
-            let Ok(text) = td_alloc::format_into(
-                &mut buffer,
-                format_args!(
-                    "{}{}{}{}",
-                    url.origin(),
-                    url.path_and_query(),
-                    hash,
-                    fragment.unwrap_or("")
-                ),
-            ) else {
-                continue;
-            };
-            emit(&[at as u8, flags], text.as_bytes());
+    /// What tab `at` is saved as, its text written in `buffer`: none for
+    /// one with no address to save.
+    pub(super) fn session_row<'b>(
+        &self,
+        at: usize,
+        buffer: &'b mut [u8; td_url::MAX_URL],
+    ) -> Option<(u8, &'b str)> {
+        let tab = self.tabs.get(at)?;
+        let (url, fragment, request) = match tab {
+            Some(tab) => tab.here.as_ref().and_then(entry_to_save),
+            None => self.active_to_save(),
+        }?;
+        // The session format cannot carry the rules of a form's page.
+        if request.forms.is_some() {
+            return None;
         }
+        let mut flags = if self.tabs.pinned(at) { PIN } else { 0 };
+        if tab.is_none() {
+            flags |= ACTIVE;
+        }
+        if request.public {
+            flags |= PUBLIC;
+        }
+        match request.context {
+            Context::SameSite => {}
+            Context::CrossSiteNavigation => flags |= CROSS_SITE,
+            Context::CrossSitePost => return None,
+        }
+        let hash = if fragment.is_some() { "#" } else { "" };
+        let text = td_alloc::format_into(
+            buffer,
+            format_args!(
+                "{}{}{}{}",
+                url.origin(),
+                url.path_and_query(),
+                hash,
+                fragment.unwrap_or("")
+            ),
+        )
+        .ok()?;
+        Some((flags, text))
+    }
+
+    /// Whether the saved row `key` is a tab's as it is now, but for its
+    /// address.
+    fn session_holds(&self, key: &[u8], wide: bool) -> bool {
+        let mut buffer = [0; td_url::MAX_URL];
+        place(key).is_some_and(|(at, flags)| {
+            wide == (key.len() == 3)
+                && self
+                    .session_row(at, &mut buffer)
+                    .is_some_and(|(now, _)| now == flags)
+        })
     }
 
     pub(super) fn checkpoint(&mut self, now: u64) {
@@ -157,20 +183,31 @@ impl App {
             return Ok(());
         }
         let profile = self.profile.as_ref().map_err(|e| *e)?;
-        let unchanged = profile.scan(&profile::SESSION, |rows| {
-            let mut saved = rows.filter(|(key, _)| *key != ON);
-            let mut same = true;
-            self.session_rows(|key, text| same &= saved.next() == Some((key, text)));
-            same && saved.next().is_none()
+        let wide = self.tabs.len() > NARROW_TABS;
+        let mut write = profile.writing();
+        // Only what changed is written, a list of many tabs being long.
+        write.retain(&profile::SESSION, |key, _| {
+            key == ON || self.session_holds(key, wide)
         });
-        if unchanged {
+        let mut buffer = [0; td_url::MAX_URL];
+        let mut changed = write.usage(&profile::SESSION).0 != write.rows(&profile::SESSION);
+        for at in 0..self.tabs.len() {
+            let Some((flags, text)) = self.session_row(at, &mut buffer) else {
+                continue;
+            };
+            let [high, low] = u16::try_from(at).unwrap_or(u16::MAX).to_be_bytes();
+            let (narrow, long) = ([low, flags], [high, low, flags]);
+            let key: &[u8] = if wide { &long } else { &narrow };
+            if write.get(&profile::SESSION, key) != Some(text.as_bytes()) {
+                write.put(&profile::SESSION, key, text.as_bytes());
+                changed = true;
+            }
+        }
+        if !changed {
             return Ok(());
         }
-        let mut write = profile.writing();
-        write.clear(&profile::SESSION);
-        write.put(&profile::SESSION, ON, YES);
-        self.session_rows(|key, text| write.put(&profile::SESSION, key, text));
-        if !write.fit(&profile::SESSION, |_| ()) {
+        let (rows, bytes) = write.usage(&profile::SESSION);
+        if rows > profile::SESSION.rows || bytes > profile::SESSION.bytes {
             return Err(Unkept::TooLarge);
         }
         write.owe_rewrite();
@@ -196,8 +233,8 @@ impl App {
         let saved = profile.scan(&profile::SESSION, |rows| {
             let mut previous = None;
             let items = rows.filter(|(key, _)| *key != ON).map(|(key, value)| {
-                let &[at, flags] = key else { return None };
-                if usize::from(at) >= MAX_TABS
+                let (at, flags) = place(key)?;
+                if at >= MAX_TABS
                     || previous.is_some_and(|last| last >= at)
                     || flags & !(PIN | ACTIVE | CROSS_SITE | PUBLIC) != 0
                 {

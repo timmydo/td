@@ -153,6 +153,13 @@ fn measure_for(fonts: Option<&FontData>, want: Want, memory: &Budget) -> Measure
 }
 
 impl Document {
+    /// Whether `note` says that the page is not shown whole.
+    pub fn cut(&self) -> bool {
+        self.note.as_deref().is_some_and(|note| note.ends_with(CUT))
+    }
+}
+
+impl Document {
     fn with_body(url: Option<Url>, status: u16, body: Body) -> Self {
         Self {
             url,
@@ -1674,6 +1681,9 @@ impl Renderer {
 #[cfg(not(panic = "unwind"))]
 compile_error!("td-web's render thread catches a rendering's panic: its build must unwind");
 
+/// How a note of a page cut ends.
+const CUT: &str = "are shown";
+
 /// What the status row notes of a page's text (DESIGN.md §8): the
 /// encoding it was decoded from when that is not UTF-8, and how much of
 /// it is shown when not all of it. Only a note, so none when there is no
@@ -1686,7 +1696,7 @@ fn noted(memory: &Budget, encoding: Encoding, read: usize, size: usize) -> Optio
     let (name, between) = named.map_or(("", ""), |name| (name, " · "));
     td_alloc::format_in(
         memory,
-        format_args!("{name}{between}only the first {read} of the page's {size} bytes are shown"),
+        format_args!("{name}{between}only the first {read} of the page's {size} bytes {CUT}"),
     )
     .ok()
 }

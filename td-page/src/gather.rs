@@ -13,8 +13,9 @@ use td_charset::{Decoder, Encoding};
 use td_html::document::NodeId;
 use td_url::{Reference, Url};
 
-/// The most sheets a page links and imports, `data:` ones among them.
-pub const MAX_SHEET_FETCHES: usize = 32;
+/// The most sheets a page links and imports, `data:` ones among them: as
+/// many as td-css sets, beside the two of its own.
+pub const MAX_SHEET_FETCHES: usize = td_css::cascade::MAX_SHEETS - 2;
 /// How deep imports nest: a sheet a page links or holds is at depth
 /// zero, what it imports at one.
 pub const MAX_IMPORT_DEPTH: u8 = 4;
@@ -1706,10 +1707,10 @@ mod tests {
         assert_eq!(sheets.imports.capacity(), MAX_SHEET_FETCHES);
         assert_eq!(sheets.taken, MAX_SHEET_FETCHES);
         // Five sheets a style element, its two imports, a data: link, its
-        // import and a link: the count is met in the seventh, its data:
+        // import and a link: the count is met in the thirteenth, its data:
         // link and link left out; past it each is counted but the data:
         // link's import, never read.
-        assert_eq!(sheets.tally().skipped, 2 + 93 * 4);
+        assert_eq!(sheets.tally().skipped, 2 + 87 * 4);
         assert!(sheets.bytes() <= MAX_HELD);
         sheets.finish();
         // Every style element is still applied, in tree order, those past

@@ -60,6 +60,7 @@ struct Counts {
     out: AtomicUsize,
     scripts: AtomicUsize,
     sockets: AtomicUsize,
+    large: AtomicBool,
 }
 
 /// The window's subresource slots: how many fetches are out.
@@ -127,6 +128,32 @@ impl Slots {
     /// How many fetches are out, all kinds together.
     pub fn out(&self) -> usize {
         self.0.out.load(Ordering::SeqCst)
+    }
+}
+
+impl Slot {
+    /// The window's one place for a body past `MAX_PICTURE_BODY`, waited
+    /// for until `deadline`; none past it or once `gone`.
+    pub(crate) fn large(&self, deadline: Instant, gone: &dyn Fn() -> bool) -> Option<Large> {
+        let counts = self.counts.try_clone().ok()?;
+        loop {
+            if gone() || Instant::now() >= deadline {
+                return None;
+            }
+            if !self.counts.large.swap(true, Ordering::SeqCst) {
+                return Some(Large(counts));
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+}
+
+/// Held until the large body is let go.
+pub(crate) struct Large(BudgetShared<Counts>);
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        self.0.large.store(false, Ordering::SeqCst);
     }
 }
 
@@ -460,6 +487,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 Ok(_)
                 | Err(
                     Failure::Fetch
+                    | Failure::Large
                     | Failure::Mixed
                     | Failure::Redirect
                     | Failure::Away(_)
@@ -658,6 +686,31 @@ mod tests {
         assert!(other.take_script().is_some());
         drop((pictures, sheets));
         assert_eq!(slots.out(), 0);
+    }
+
+    /// One large body in the window at a time: another waits its turn, and
+    /// is refused past its deadline or once its page is gone.
+    #[test]
+    fn large_bodies_take_turns() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let slots = Slots::new(&budget).unwrap();
+        let (one, two) = (slots.take().unwrap(), slots.take().unwrap());
+        let soon = || Instant::now() + 2 * TICK;
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        let now = Instant::now();
+        assert!(one.large(now, &|| false).is_none(), "past it, none out");
+        assert!(one.large(later, &|| true).is_none(), "gone, none out");
+        let held = one.large(later, &|| false).unwrap();
+        assert!(two.large(soon(), &|| false).is_none(), "past its deadline");
+        assert!(two.large(later, &|| true).is_none(), "its page gone");
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| two.large(later, &|| false).is_some());
+            std::thread::sleep(2 * TICK);
+            assert!(!waiting.is_finished());
+            drop(held);
+            assert!(waiting.join().unwrap());
+        });
+        assert!(one.large(later, &|| false).is_some(), "let go again");
     }
 
     #[test]

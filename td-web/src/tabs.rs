@@ -5,8 +5,10 @@
 
 use td_alloc::{Budget, BudgetError, BudgetVec};
 
-/// The most tabs a window holds.
-pub const MAX_TABS: usize = 32;
+/// The most tabs a window holds, several times what a person keeps: a
+/// parked tab is its addresses, with a page only while there is room, and
+/// the window's budget refuses a tab it has none for.
+pub const MAX_TABS: usize = 1000;
 /// The most closed tabs kept to open again, the oldest let go first.
 pub const MAX_CLOSED: usize = 16;
 
@@ -65,7 +67,7 @@ impl<T> Tabs<T> {
             } else if tabs.room() {
                 tabs.slots.push_within_capacity(Some(tab)).ok()?;
             } else {
-                // All 32 saved places plus an explicit launch address.
+                // All saved places plus an explicit launch address.
                 break;
             }
             tabs.pins += usize::from(pin);
@@ -116,6 +118,11 @@ impl<T> Tabs<T> {
         if from != to && self.pinned(from) == self.pinned(to) {
             self.place(from, to);
         }
+    }
+
+    /// Tab `at`: its parked state, none for the one shown.
+    pub fn get(&self, at: usize) -> Option<Option<&T>> {
+        self.slots.get(at).map(Option::as_ref)
     }
 
     /// Each tab in order: its parked state, none for the one shown.

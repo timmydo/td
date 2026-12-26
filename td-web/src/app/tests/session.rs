@@ -306,13 +306,15 @@ fn invalid_launch_addresses_never_displace_a_saved_tab() {
         let mut a = app_with_profile(Arc::new(site()), &dir);
         a.toggle_restore();
         typed(&mut a, "example.org/");
-        for _ in 1..MAX_TABS {
+        for _ in 1..=MAX_TABS {
             a.open_tab(
                 td_url::address("example.org/a").unwrap(),
                 false,
                 crate::app::Chooser::Person,
             );
         }
+        assert_eq!(a.tabs.len(), MAX_TABS);
+        assert_eq!(a.status_text(), crate::app::TABS_FULL);
         a.save_tabs().unwrap();
     }
     for address in ["not an address", "mailto:a@example.org"] {
@@ -324,6 +326,52 @@ fn invalid_launch_addresses_never_displace_a_saved_tab() {
         assert_eq!(a.address.text(), "https://example.org/");
         a.save_tabs().unwrap();
     }
+}
+
+/// A list an older td-web holds is written as it reads it, a longer one in
+/// a form of its own; both come back in order, and one unchanged is not
+/// written again.
+#[test]
+fn a_short_list_stays_in_the_older_form() {
+    let dir = td_fs::TempDir::new("td-web-long-session").unwrap();
+    let mut a = app_with_profile(Arc::new(site()), &dir);
+    a.toggle_restore();
+    typed(&mut a, "example.org/");
+    let open = |a: &mut App, n: usize| {
+        let url = td_url::address(&format!("example.org/a#{n}")).unwrap();
+        a.open_tab(url, false, crate::app::Chooser::Person);
+    };
+    let keys = |a: &App| -> Vec<usize> {
+        let profile = a.profile.as_ref().unwrap();
+        profile.scan(&crate::profile::SESSION, |rows| {
+            rows.filter(|(key, _)| *key != b"on")
+                .map(|(key, _)| key.len())
+                .collect()
+        })
+    };
+    let file = || std::fs::read(dir.path().join("td-web/profile.tdkv")).unwrap();
+    for n in 1..32 {
+        open(&mut a, n);
+    }
+    a.save_tabs().unwrap();
+    assert_eq!(keys(&a), [2; 32]);
+    open(&mut a, 32);
+    a.save_tabs().unwrap();
+    assert_eq!(keys(&a), [3; 33]);
+    let written = file();
+    a.save_tabs().unwrap();
+    assert_eq!(file(), written, "nothing changed");
+    drop(a);
+    let mut a = app_with_profile(Arc::new(site()), &dir);
+    a.resume_tabs(false);
+    assert_eq!((a.tabs.len(), a.tabs.active()), (33, 0));
+    settle(&mut a);
+    key(&mut a, "C-S-Tab");
+    settle(&mut a);
+    let last = a.address.text().to_owned();
+    key(&mut a, "C-w");
+    a.save_tabs().unwrap();
+    assert_eq!(keys(&a), [2; 32], "short again, without {last}");
 }
 
 #[test]

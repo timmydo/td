@@ -757,7 +757,10 @@ impl Fetcher for Service {
         storage.status = td_fetch_client::request_public_within(
             method, url, headers, bytes, ask.limit, left, storage,
         )
-        .map_err(|_| Failure::Fetch)?;
+        .map_err(|why| match outgrown(&why) {
+            Some(LARGE) => Failure::Large,
+            _ => Failure::Fetch,
+        })?;
         Ok(())
     }
 
@@ -819,7 +822,10 @@ fn reply_of(
             headers: response.headers,
             body: response.body,
         })
-        .map_err(|why| why.to_string())
+        .map_err(|why| match outgrown(&why) {
+            Some(LARGE) => LARGE.into(),
+            _ => why.to_string(),
+        })
 }
 
 /// A document as it arrived: the URL that answered, after redirects, and
@@ -1175,6 +1181,8 @@ const UNENCRYPTED: &str =
 /// Why a subresource was not had.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Failure {
+    /// Its body is past what was asked for.
+    Large,
     /// The service refused it, or the fetch failed.
     Fetch,
     /// A hop over `http` for an `https` page: mixed content.
@@ -1403,20 +1411,26 @@ impl<'a> RequestPolicy<'a> {
         if self.simple_method() && !media {
             return Ok(());
         }
-        fetcher.script(
-            url,
-            Ask {
-                limit: ask.limit.min(64 << 10),
-                ..ask
-            },
-            "",
-            origin,
-            ScriptHop::Preflight {
-                method: self.method,
-                media,
-            },
-            reply,
-        )?;
+        fetcher
+            .script(
+                url,
+                Ask {
+                    limit: ask.limit.min(64 << 10),
+                    ..ask
+                },
+                "",
+                origin,
+                ScriptHop::Preflight {
+                    method: self.method,
+                    media,
+                },
+                reply,
+            )
+            // What is too large is the preflight's answer, not what is asked for.
+            .map_err(|why| match why {
+                Failure::Large => Failure::Fetch,
+                why => why,
+            })?;
         if stopped() || ask.deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(Failure::Stopped);
         }
@@ -1596,7 +1610,10 @@ pub fn subresource_request(
         } else {
             fetcher
                 .get(&target, ask, cookie)
-                .map_err(|_| Failure::Fetch)?
+                .map_err(|why| match why.as_str() {
+                    LARGE => Failure::Large,
+                    _ => Failure::Fetch,
+                })?
         };
         if bound.is_some_and(|b| b.method == FetchMethod::Head) && !reply.body.is_empty() {
             return Err(Failure::Fetch);
@@ -1954,7 +1971,10 @@ pub mod tests {
                     }
                 }
             }
-            .map_err(|_| Failure::Fetch)?;
+            .map_err(|why| match why.as_str() {
+                LARGE => Failure::Large,
+                _ => Failure::Fetch,
+            })?;
             Ok(())
         }
         fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {

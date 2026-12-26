@@ -36,7 +36,7 @@ use td_page::inline::{
 };
 use td_page::page::Laid;
 use td_page::sources::{self, Attribute, Chosen, Environment};
-use td_page::tree::Tree;
+use td_page::tree::{Past, Tree};
 use td_url::{Reference, Url};
 /// How often, at most, pictures that came lay the page out again, in ms.
 pub const PICTURE_SETTLE: u64 = 250;
@@ -53,6 +53,10 @@ pub const PICTURE_SLOTS: usize = 6;
 pub const FIT_WORK: u64 = 32 << 20;
 /// The most bytes of a picture's body, asked of the service as its limit.
 pub const MAX_PICTURE_BODY: u64 = 4 << 20;
+/// The same of the one picture in the window that is past it at a time: a
+/// photograph or a screenshot at its full size, which a page seldom has
+/// many of.
+pub const MAX_LARGE_PICTURE: u64 = 16 << 20;
 /// The most refusals by td's own bounds a picture takes after its first,
 /// a page's life long, first asks and replacements alike, each of which
 /// may have fetched a body; past them it asks nothing more, not even
@@ -154,7 +158,7 @@ fn tell(told: Option<&Told>, what: &'static str) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Why {
     /// Its fetch failed or was refused: an answer other than `2xx`, mixed
-    /// content, too many redirects, a body past `MAX_PICTURE_BODY`, past
+    /// content, too many redirects, past
     /// `PICTURE_WAIT`; or what came is no picture td-web decodes, or an
     /// SVG its work could not paint even at its least scale, or past what
     /// is left of its page's `PAGE_SVG_READ`.
@@ -166,22 +170,24 @@ pub enum Why {
     Skipped,
     /// `Escape` stopped it before it came.
     Stopped,
+    /// Its body is past `MAX_LARGE_PICTURE`, or past `MAX_PICTURE_BODY`
+    /// while others held the place for a large one.
+    Large,
     /// An answer only: td-ui's pixel bound refused its size, one of td's
-    /// own bounds, which a lower candidate may pass. An entry it leaves
-    /// with nothing lower shows `Failed`, as it did before.
+    /// own bounds, which a lower candidate may pass; shown as `Large`.
     Size,
 }
 
 /// Whether `why` is one of td's own bounds refusing what came, a room or
 /// a size a lower candidate may fit.
 fn bound(why: Why) -> bool {
-    matches!(why, Why::Room | Why::Size)
+    matches!(why, Why::Room | Why::Size | Why::Large)
 }
 
 /// The refusal an entry shows for `why`.
 fn shown(why: Why) -> Why {
     match why {
-        Why::Size => Why::Failed,
+        Why::Size => Why::Large,
         why => why,
     }
 }
@@ -758,9 +764,15 @@ pub struct Pictures {
     came: u32,
     settled: u32,
     laid_at: Option<u64>,
-    /// `img`s with a `src`, a `srcset` or a `picture`'s `source` past
-    /// `MAX_PICTURES`.
-    past: usize,
+    /// `img`s with a `src`, a `srcset` or a `picture`'s `source`, and
+    /// drawings, past `MAX_PICTURES`.
+    past: Past,
+    /// Background pictures not taken: past `MAX_BACKGROUNDS`, or a URL
+    /// past its bound. One written two ways can count twice.
+    over: usize,
+    /// Of the layout last gathered from, one more whose text the term had no
+    /// room to note: it is counted anew at the next.
+    unkept: usize,
     /// The `data:` picture last handed to the render thread.
     data_at: Option<usize>,
     /// The last drawing of the batch last handed to it.
@@ -872,6 +884,11 @@ pub struct Count {
     pub of: usize,
     pub not: usize,
     pub out: bool,
+    /// Of `not`, those td-web had no room for, too large for a page, but for
+    /// a drawing in the page: it is nowhere else to be seen.
+    pub large: usize,
+    /// Of `large`, those a click opens alone.
+    pub alone: usize,
     /// `Escape` stopped some: a reload asks for them again.
     pub stopped: bool,
 }
@@ -993,6 +1010,8 @@ impl Pictures {
             settled: 0,
             laid_at: None,
             past: tree.past(),
+            over: 0,
+            unkept: 0,
             data_at: None,
             drawings_at: None,
             agains,
@@ -1484,6 +1503,7 @@ impl Pictures {
         if self.inbox.gone.load(Ordering::SeqCst) {
             return;
         }
+        self.unkept = 0;
         let mut work = MAX_URL_WORK;
         laid.background_urls(|sheet, from, text| {
             let Ok(sheet) = sheet.map(u16::try_from).transpose() else {
@@ -1497,6 +1517,7 @@ impl Pictures {
             if self.keys.len() >= MAX_BACKGROUND_KEYS {
                 return false;
             }
+            let over = self.over;
             // A `data:` URL is its own, whatever its base, not joined,
             // and asks nothing.
             let at = if is_data(text) {
@@ -1524,6 +1545,9 @@ impl Pictures {
                 })
             });
             let kept = key.and_then(|key| self.keys.try_push(key)).is_ok();
+            if !kept && self.over > over {
+                (self.over, self.unkept) = (over, 1);
+            }
             self.keys.sort_unstable_by_key(|key| key.hash);
             kept
         });
@@ -1592,6 +1616,7 @@ impl Pictures {
             false => td_url::MAX_URL,
         };
         if self.backdrops.len() >= MAX_BACKGROUNDS || url.len() > most {
+            self.over = self.over.saturating_add(1);
             return Ok(None);
         }
         self.backdrops.try_push(Backdrop {
@@ -2483,20 +2508,40 @@ impl Pictures {
     /// What the status row says of them. A picture settled is shown
     /// unless the layout shown did not draw it (`drawn` false): its box's
     /// copy was refused. One with no box, `display: none`, counts as
-    /// shown, a drawing refused for having none too.
-    pub fn count(&self, drawn: impl Fn(NodeId) -> bool) -> Count {
+    /// shown, a drawing refused for having none too. `opens` says whether a
+    /// click on a node opens its picture alone, and of none, on an unlinked
+    /// `img` past `MAX_PICTURES`, which has no entry here.
+    pub fn count(
+        &self,
+        drawn: impl Fn(NodeId) -> bool,
+        opens: impl Fn(Option<NodeId>) -> bool,
+    ) -> Count {
+        let Past {
+            drawings,
+            linked,
+            images,
+        } = self.past;
+        // A drawing past the bound is only not shown, as one refused.
+        let large = [linked, images, self.over, self.unkept]
+            .iter()
+            .fold(0usize, |all, n| all.saturating_add(*n));
+        let past = large.saturating_add(drawings);
         let mut count = Count {
-            of: self.entries.len().saturating_add(self.past),
-            not: self.past,
+            of: self.entries.len().saturating_add(past),
+            not: past,
+            large,
+            alone: if opens(None) { images } else { 0 },
             ..Count::default()
         };
         for entry in self.entries.iter() {
+            let mut large = false;
             match &entry.state {
                 State::Shown { came, .. } if *came <= self.settled => {
                     if drawn(entry.node) {
                         count.shown += 1;
                     } else {
                         count.not += 1;
+                        large = true;
                     }
                 }
                 State::Shown { .. } | State::Wanted | State::Asked => count.out = true,
@@ -2506,7 +2551,12 @@ impl Pictures {
                 State::Refused(why) => {
                     count.not += 1;
                     count.stopped |= *why == Why::Stopped;
+                    large = matches!(why, Why::Room | Why::Large);
                 }
+            }
+            if large && !entry.drawing {
+                count.large += 1;
+                count.alone += usize::from(opens(Some(entry.node)));
             }
         }
         // Background pictures count as pictures: shown once laid, which
@@ -2522,6 +2572,7 @@ impl Pictures {
                 State::Refused(why) => {
                     count.not += 1;
                     count.stopped |= *why == Why::Stopped;
+                    count.large += usize::from(matches!(why, Why::Room | Why::Large));
                 }
             }
         }
@@ -2798,31 +2849,44 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 site.host(),
             );
             let judge = |url: &Url, redirected| access.is_none_or(|a| a.admits(url, redirected));
-            let fetched = match Url::parse(url.as_str()) {
-                Ok(url) => {
-                    let fetcher = fetcher.as_ref();
-                    let policy = match icon {
-                        Some(origin) => Some(
-                            RequestPolicy::local(origin, true)
-                                .judged(&judge)
-                                .upgrading(access.is_some_and(|a| a.upgrades())),
-                        ),
-                        None => access.map(|a| {
-                            RequestPolicy::passive(a.origin(), &judge).upgrading(a.upgrades())
-                        }),
-                    };
-                    fetch::subresource_request(
-                        &screen, fetcher, &cookies, &site, foreign, url, ask, &gone, policy,
-                    )
-                    .map(|(loaded, _)| loaded)
-                }
-                Err(_) => Err(Failure::Fetch),
+            let request = |ask: Ask| {
+                let url = Url::parse(url.as_str()).map_err(|_| Failure::Fetch)?;
+                let fetcher = fetcher.as_ref();
+                let policy = match icon {
+                    Some(origin) => Some(
+                        RequestPolicy::local(origin, true)
+                            .judged(&judge)
+                            .upgrading(access.is_some_and(|a| a.upgrades())),
+                    ),
+                    None => access.map(|a| {
+                        RequestPolicy::passive(a.origin(), &judge).upgrading(a.upgrades())
+                    }),
+                };
+                fetch::subresource_request(
+                    &screen, fetcher, &cookies, &site, foreign, url, ask, &gone, policy,
+                )
+                .map(|(loaded, _)| loaded)
             };
+            let mut fetched = request(ask);
+            // Asked again as large, one in the window at a time.
+            let mut large = None;
+            if icon.is_none() && matches!(fetched, Err(Failure::Large)) {
+                large = slot.large(deadline, &gone);
+                if large.is_some() {
+                    fetched = request(Ask {
+                        limit: MAX_LARGE_PICTURE,
+                        deadline: Some(Instant::now() + PICTURE_WAIT),
+                        ..PICTURE
+                    });
+                }
+            }
             // Let go before it is decoded into the same term.
             drop((url, site, page, blocking, tally, cookies));
-            // Its page gone, past its wait, or anything but `2xx`: failed,
+            // Its page gone, past its wait, or anything else but `2xx`: failed,
             // as `owed` drops.
-            if let Ok(loaded) = fetched {
+            if matches!(fetched, Err(Failure::Large)) {
+                owed.answer(Outcome::Refused(Why::Large));
+            } else if let Ok(loaded) = fetched {
                 const TYPES: &[&str] = &[
                     "image/jpeg",
                     "image/png",
@@ -2846,7 +2910,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                     });
                 }
             }
-            drop(slot);
+            drop((slot, large));
         })
         .map(drop)
         .map_err(drop)
@@ -3921,7 +3985,8 @@ pub(crate) mod tests {
 
     /// A page's background pictures are wanted from its layout, each URL
     /// once however its boxes write it, at most `MAX_BACKGROUNDS`, a
-    /// layout shown again naming nothing new; `Escape` stops those out,
+    /// layout shown again naming nothing new; those past it are counted,
+    /// each way it is written; `Escape` stops those out,
     /// counted not shown.
     #[test]
     fn background_pictures_are_gathered_once_and_stopped() {
@@ -3954,13 +4019,72 @@ pub(crate) mod tests {
         assert!(pictures.wanted());
         pictures.gather(&laid, None, &url);
         assert_eq!(pictures.keys.len(), 2 * (MAX_BACKGROUNDS + 2));
+        // One whose text finds no room to be noted is counted once, however
+        // often a layout names it.
+        let term = pictures.term.try_clone().unwrap();
+        let full = term.charge(term.limit() - term.used()).unwrap();
+        let one = crate::made::laid("<div style='height:1px;background:url(/x.png)'></div>");
+        for _ in 0..3 {
+            pictures.gather(&one, None, &url);
+            assert_eq!(pictures.count(|_| true, |_| true).large, 5);
+        }
+        drop(full);
+        pictures.gather(&laid, None, &url);
         assert!(pictures.stop());
-        let count = pictures.count(|_| true);
+        let count = pictures.count(|_| true, |_| true);
+        assert_eq!(count.alone, 0, "a click opens no background");
         assert_eq!(
-            (count.of, count.not, count.stopped, count.out),
-            (MAX_BACKGROUNDS, MAX_BACKGROUNDS, true, false)
+            (count.of, count.not, count.large, count.stopped, count.out),
+            (MAX_BACKGROUNDS + 4, MAX_BACKGROUNDS + 4, 4, true, false)
         );
         assert!(!pictures.out());
+    }
+
+    /// Of the pictures past the bound, a drawing is only not shown, and a
+    /// click opens an image alone, but not one in a link.
+    #[test]
+    fn pictures_past_the_bound_are_said_by_what_a_click_does() {
+        let url = Url::parse("https://bg.example/p").unwrap();
+        for (beyond, large, alone) in [
+            ("<svg width=4 height=4></svg>", 0, 0),
+            ("<a href=/x><img src=/a.png></a>", 1, 0),
+            ("<img src=/a.png>", 1, 1),
+        ] {
+            let page = Budget::new(64 << 20).unwrap();
+            let within = "<svg width=4 height=4></svg>".repeat(MAX_PICTURES);
+            let laid = crate::made::laid(&format!("{within}{beyond}"));
+            let env = Environment::default();
+            let pictures = Pictures::new(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env)
+                .unwrap()
+                .unwrap();
+            let count = pictures.count(|_| true, |_| true);
+            assert_eq!((count.of, count.not), (MAX_PICTURES + 1, 1), "{beyond}");
+            assert_eq!((count.large, count.alone), (large, alone), "{beyond}");
+            assert_eq!(pictures.count(|_| true, |_| false).alone, 0, "{beyond}");
+        }
+    }
+
+    /// A drawing in the page that found no room is not said to be too large
+    /// to show here, as an image that did not is: there is no other place.
+    #[test]
+    fn a_drawing_refused_for_room_is_only_not_shown() {
+        let url = Url::parse("https://bg.example/p").unwrap();
+        let page = Budget::new(64 << 20).unwrap();
+        let laid = crate::made::laid("<svg width=4 height=4></svg><img src=/a.png>");
+        let env = Environment::default();
+        let mut pictures = Pictures::new(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env)
+            .unwrap()
+            .unwrap();
+        for why in [Why::Room, Why::Large] {
+            for entry in pictures.entries.iter_mut() {
+                entry.state = State::Refused(why);
+            }
+            let count = pictures.count(|_| true, |_| true);
+            assert_eq!((count.of, count.not), (2, 2));
+            assert_eq!((count.large, count.alone), (1, 1), "{why:?}");
+            let count = pictures.count(|_| true, |_| false);
+            assert_eq!((count.large, count.alone), (1, 0), "{why:?}");
+        }
     }
 
     /// A URL is found among those named by its key, each lookup charged

@@ -26,7 +26,7 @@ mod tests {
         // The window at 3840x2160, §3's measured 144 MB rounded up, and the
         // jail's memory-high and pids-max are copied by hand and reviewed.
         const WINDOW: usize = 145_000_000;
-        const MEMORY_HIGH: usize = 1484 << 20;
+        const MEMORY_HIGH: usize = 1504 << 20;
         const SITE_COUNT: usize = crate::sites::SITES;
         const CHILD: usize = crate::sites::SITE_BYTES + (32 << 20);
         const CHANNEL: usize = crate::realms::TRANSPORT;
@@ -38,7 +38,9 @@ mod tests {
         assert!(td_page::gather::MAX_SHEET <= MAX_SUBRESOURCE);
         // A font's body too, which shares the subresources' slots.
         assert!(crate::fonts::MAX_FONT_BODY as usize <= MAX_SUBRESOURCE);
-        let subresources = crate::subresource::MAX_SUBRESOURCES * MAX_SUBRESOURCE;
+        // One picture at a time is a large one.
+        let large = crate::pictures::MAX_LARGE_PICTURE as usize - MAX_SUBRESOURCE;
+        let subresources = crate::subresource::MAX_SUBRESOURCES * MAX_SUBRESOURCE + large;
         // Socket bodies stay in the page's script child budget. Count
         // four worker stacks plus URL and service setup separately.
         use crate::subresource::socket;
@@ -101,7 +103,7 @@ mod tests {
             // The filter lists' index and the text it reads ("Blocking").
             + crate::blocking::MEMORY
             + root.limit();
-        assert!(total + 20_000_000 <= 748 << 20, "{total}");
+        assert!(total + 20_000_000 <= 768 << 20, "{total}");
         let all = total + SITE_COUNT * CHILD + CHANNEL + td_ui::window::MIXED_FRAME_BYTES;
         assert!(all + 20_000_000 <= MEMORY_HIGH, "{all}");
         const PIDS_MAX: usize = 53;

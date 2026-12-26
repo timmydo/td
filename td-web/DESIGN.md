@@ -152,8 +152,8 @@ devices=dri
 org.td.web.*=own
 
 [Resources]
-memory-high=1556086784
-memory-max=1690304512
+memory-high=1577058304
+memory-max=1711276032
 pids-max=53
 cpu-max=100000 100000
 ```
@@ -220,7 +220,7 @@ budgets are counted for, beside its window's shared-memory buffers, 9,
 all, §10's window term. A larger output's three buffers, 177 MB at
 5120x2880 and 398 MB at 7680x4320, come out of what the pages leave.
 Mixed rendering adds at most 32 MiB of CPU scratch.
-`memory-high` is 1,484 MiB and `memory-max` 1,612 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
+`memory-high` is 1,504 MiB and `memory-max` 1,632 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
 fetch client, §10's "Measuring and checking"), the costliest page td-layout
@@ -958,9 +958,9 @@ the jail is the account's own (§3). `profile.rs` holds it:
   opening it cuts a torn tail, as it does any): a later format migrates
   its own predecessor, and an earlier td-web never writes over a later
   one's entries.
-- **Bounded.** At most `BUDGET` (2628 KiB) of entries, as td-kv counts
+- **Bounded.** At most `BUDGET` (4,608 KiB) of entries, as td-kv counts
   one (its table's name, key and value and 13 bytes of framing), and
-  `MAX_ROWS` (4096) entries; a file past `MAX_FILE` (10 MiB) is not
+  `MAX_ROWS` (5,120) entries; a file past `MAX_FILE` (16 MiB) is not
   read, one of exactly that size is. td-kv rewrites its log once it is
   past twice its live entries, so a file td-web writes stays under
   three times `BUDGET` and one commit. A profile past any of these is
@@ -1066,7 +1066,7 @@ empties ("Site files"),
 `bookmarks`, 1,000 rows and 252 KiB ("Bookmarks"; these and the cookies
 stand here only while their own store does not open), `search`, one
 row and 128 bytes ("Address search"), and `zoom`, one
-row and 3 KiB (§8, "Page zoom"), and `session`, 33 rows and 68 KiB
+row and 3 KiB (§8, "Page zoom"), and `session`, 1,001 rows and 2 MiB
 ("Session restoration"). A write to a table is one
 td-kv commit, fitted to its share before it is made, its oldest rows
 let go first for cookies and history. Bookmarks refuse
@@ -1547,9 +1547,12 @@ at a window poll and on a clean exit, compare the eligible tabs with
 the saved list. Commit a changed list in one transaction. If the
 process ends unexpectedly the next launch uses the last committed
 list, so edits since that checkpoint can be lost. The
-profile's `session` table holds at most 33 rows and 68 KiB. The
+profile's `session` table holds at most 1,001 rows and 2 MiB, which is
+every tab at the longest address saved. Only the rows that changed are
+written. The
 `on` row with value `1` enables the feature. A tab's key holds its
-position and flags for pin, active, cross-site and public-only
+position, in one byte and past 32 tabs in two, and flags for pin, active,
+cross-site and public-only
 requests. Its value
 holds the URL including query and fragment, up to 2048 bytes. Longer
 addresses, source views, internal pages, forms' POST answers, blank
@@ -1565,7 +1568,9 @@ page these are the final GET's, including redirect restrictions. A
 failed GET keeps its initial request so an offline launch cannot
 discard a tab. A failed POST never supplies a restart address. A valid
 HTTP or HTTPS launch address gets its own tab after the saved ones, taking the last
-place if all 32 were saved. A skipped active page opens a blank tab.
+place if all 1,000 were saved. A skipped active page opens a blank tab. An
+older td-web, begun after a rollback, restores a list of at most 32 tabs;
+a longer one it says it cannot restore, and keeps.
 If the saved list cannot be read into the window budget, leave it
 untouched. Choosing Disable restore or forgetting history turns off
 restoration, clears these rows and requests a profile rewrite.
@@ -2104,7 +2109,7 @@ shows no suggestion at all, so nothing of the history it keeps aside
 appears in it; making a window private or not lets the suggestions
 shown go.
 
-**Tabs.** A window holds at most `MAX_TABS` (32) tabs, in order
+**Tabs.** A window holds at most `MAX_TABS` (1,000) tabs, in order
 (`tabs.rs`). The tab shown is the window's state as this section
 describes it; each other tab is parked: its back and forward history,
 the entry of the page it showed or was going to (its URL and fragment,
@@ -2150,7 +2155,10 @@ history's form bodies are (Styled documents, "Memory"); those bodies
 stay charged to that budget while their tab is parked, so every tab's
 together are bounded by it, however many tabs keep them. A budget that
 refuses a parked tab's charge leaves the tab shown, and the status row
-says so. The tabs' table, its 32 places and the 16 closed tabs'
+says so: that, not the count, is what bounds a tab's memory, and only a
+few parked tabs keep a page (below). Only a person's own act opens a tab,
+so no page can fill the table. The tabs' table, its 1,000 places and the
+16 closed tabs'
 (below), is taken from that budget once, as the window starts. A page
 kept stays in its own page budget under the root, as when it was
 shown, so it too is within `PAGES`, and tabs add no term to the jail's
@@ -3525,7 +3533,7 @@ through td-alloc as well. Any refusal follows "Cuts" below.
 | page | tree, styled and layout together | 224 MiB, td-layout's `MAX_PAGE_BYTES` |
 | sheets | their text, linked and imported sheets' kept for the page's life, compiled rules and scratch; referenced strings/tokens remain charged until their final owner drops | 40 MiB |
 | pictures | inline pictures' pixels, their fitted copies, the peak of the one decoding and their bookkeeping | 48 MiB |
-| fonts | the page's own fonts (below, "Web fonts"): each decoded font, at most `MAX_FONT_BYTES` (2 MiB), a WOFF's 32 KiB DEFLATE window while it decodes, the set of them (its list of their rules; each rule's descriptors stay charged to the sheets term, as computed styles' shared strings do), each measure's 16 KiB of coverage, the entries and URLs of those wanted | 8 MiB |
+| fonts | the page's own fonts (below, "Web fonts"): each decoded font, at most `MAX_FONT_BYTES` (4 MiB), a WOFF's 32 KiB DEFLATE window while it decodes, the set of them (its list of their rules; each rule's descriptors stay charged to the sheets term, as computed styles' shared strings do), each measure's 16 KiB of coverage, the entries and URLs of those wanted | 8 MiB |
 | chosen files | the names of the files the person chose for the page's file inputs and their open descriptors (`files.rs`), held beside the page in its budget | 32 a choice, `MAX_CHOSEN` |
 
 The ceilings of page, sheets, pictures and fonts sum to `PAGES`, so a
@@ -3566,12 +3574,12 @@ over the corpus for hostile sheets, which it refuses.
 
 The fonts term, 8 MiB, is taken from the sheets term rather than the
 jail's margin: the corpus's sheets need 27.2 MiB of its 40. It holds
-three fonts at their 2 MiB bound with room beside them for the wanted
+one font at its 4 MiB bound with room beside it for the wanted
 fonts' entries and URLs, each measure's 16 KiB of coverage and a WOFF
 decoding's 32 KiB window, and the usual web font of 20 to 200 KiB many
 times over; a font it has not the room for is refused for room and its
 text drawn in td's faces. A font's body in flight is a subresource's
-(below, "The jail"), at most `MAX_FONT_BODY` (1 MiB) of
+(below, "The jail"), at most `MAX_FONT_BODY` (4 MiB) of
 `MAX_SUBRESOURCE`. A page's fonts stay charged while anything holds
 them: its layouts, the render thread's measure for a relayout, the
 window's measure and its raster's faces. The page let go, by a
@@ -3716,9 +3724,10 @@ relayout does not fit beside it and lets the old layout go first.
   place (§3);
 - the saves, 2.5 MiB (`MAX_SAVES` of a 512 KiB stack, a frame, a write
   buffer and a head, §5);
-- the subresources' bodies, 32 MiB (`MAX_SUBRESOURCES` of
+- the subresources' bodies, 44 MiB (`MAX_SUBRESOURCES` of
   `MAX_SUBRESOURCE`, below, "Subresources"), a sheet's at most 1 MiB
-  and a picture's 4 MiB (`MAX_PICTURE_BODY`), each held by its fetch
+  and a picture's 4 MiB (`MAX_PICTURE_BODY`), one of them at a time up to
+  16 MiB (`MAX_LARGE_PICTURE`), each held by its fetch
   thread, and so by its slot, until the render thread has decoded it;
 - the four WebSocket workers, each a 256 KiB stack and 64 KiB for URL
   parsing and service setup, 1,280 KiB in all. Their buffers, queued
@@ -3734,7 +3743,7 @@ relayout does not fit beside it and lets the old layout go first.
   private jar of the window is made from one pair of those terms, so a
   private jar a fetch still holds after the window left private shares
   them with the next, never a third;
-- the profile's td-kv tables, 16.9 MB (§6, "The profile"): twice its
+- the profile's td-kv tables, 27.5 MB (§6, "The profile"): twice its
   `BUDGET` of entries with each of its `MAX_ROWS` entries' key and
   value allocations and map slot reckoned at 128 bytes, since a commit
   copies the tables a reader still holds, and the one record replaying
@@ -3761,10 +3770,10 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 2.6 + 33.6 + 2.62 + 12.8 + 16.9 + 36.0 + 20.9 + 6.8 + 67.1 +
+13.5 + 67.1 + 2.6 + 46.1 + 2.62 + 12.8 + 27.5 + 36.0 + 20.9 + 6.8 + 67.1 +
 335.5 ≈
-760.6 MB,
-over 20 MB below 748 MiB. The jail also allows four site processes
+783.6 MB,
+over 20 MB below 768 MiB. The jail also allows four site processes
 of 160 MiB each, 64 MiB for transport and 32 MiB for mixed text scratch.
 Each of the three GPU slots holds one code page and input and output
 allocations of at most 32 MiB each. The GTT limits describe the driver's
@@ -3782,7 +3791,7 @@ before script heaps and binding transfers approach their limits.
 These are planning terms under the aggregate jail limit. A child's
 512 MiB address-space limit also counts virtual mappings and does
 not guarantee a 160 MiB resident bound. The jail throttles at
-1,484 MiB and ends the workload at 1,612 MiB. A test,
+1,504 MiB and ends the workload at 1,632 MiB. A test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, with the term ceilings summing to `PAGES` and the root's
 limit at `PAGES` and its control blocks, its terms taken from the
@@ -4004,17 +4013,15 @@ fetched and decoded a body, and a picture is refused so at most
 `MAX_FALLBACKS` (4) times more a page's life long, then asks nothing
 more, not even another holder's candidate that would fit:
 a set refused whole is asked for once and four times below, then
-refused for room, or as failed for its size. A candidate the term
+refused for room, or as too large. A candidate the term
 refuses as it is asked for, nothing fetched and nothing learned of it,
 is refused for room as before, no ceiling set and none counted, and is
 asked again by a later choice worth it once there is room. A candidate
 refused otherwise (a failed fetch, an answer not 2xx, a body that does
 not decode, one skipped or stopped) asks nothing lower, nor does a page
 with no candidates, which refuses as before, its size refused as
-failed. A fetched body past `MAX_PICTURE_BODY` is refused as failed, a
-lower candidate untried: td-fetch-client answers a reply past its limit
-as it does any failure, and telling it apart needs a typed limit
-refusal from it, left for later. No `data:` URL is past it, an
+too large. A fetched body past its limit is refused so too, a lower
+candidate then tried. No `data:` URL is past it, an
 attribute being at most td-html's `MAX_ATTRIBUTE_BYTES` (asserted at
 compile time). A page that later frees room in its term does not take
 the picture back above its ceiling until a reload.
@@ -4098,7 +4105,8 @@ decoded (td-css's per-input bound, asked of the service as the body's
 limit; a sheet in another encoding whose decoded text passes it is left
 out after decoding, the status row saying so); 4 MiB in all of the
 gathered sheets' text and their imports' media lists, a sheet arriving
-past it left out; at most `MAX_SHEET_FETCHES` (32) sheets linked and
+past it left out; at most `MAX_SHEET_FETCHES` (62, the set's 64 below less
+td-web's own two) sheets linked and
 imported, `data:` ones among them, counted as they are found, the
 `<link>`s and `<style>` imports in tree order with the page, each
 sheet's imports as it arrives, one past it left out; and imports four
@@ -4118,9 +4126,23 @@ text, the nearest the corpus comes to either bound; the others 0 to
 image/png,image/jpeg,image/gif,image/webp,image/svg+xml,*/*;q=0.1`,
 SVG after the rasters, AVIF decoded but not named while td-avif covers
 only part of it (§5), its body at
-most `MAX_PICTURE_BODY` (4 MiB, `MAX_SUBRESOURCE`), a `data:` one's
+most `MAX_PICTURE_BODY` (4 MiB, `MAX_SUBRESOURCE`), or as below, a `data:` one's
 decoded bytes the same, and each hop the `deadline` of what is left of
 its `PICTURE_WAIT` (30 s from its ask).
+
+A picture the service refuses as past that is asked again for at most
+`MAX_LARGE_PICTURE` (16 MiB: a photograph or a screenshot at full size),
+with a wait of its own, once it has the window's one place for a large
+body (`Slot::large`), which it waits for within its first wait and holds
+until it is decoded. So a page of large pictures costs the jail one large
+body, not one a slot, and shows them one after another. The status row
+says how many of a page's pictures were too large, by their bytes, their
+pixels, the pictures term or the counts, and that a click opens one
+alone, where a document's bounds hold ("Bounds"), if a click does: not on
+a page that runs scripts, in a link, or for a background. A drawing in the
+page has no address to open, and is only said to be not shown. The row
+says too how many of the page's fonts were too large. The page itself sees
+a picture that failed, as before.
 
 **Slots.** Subresources have a count of their own, `MAX_SUBRESOURCES`
 (8) fetches out across the window, stopped ones included until the
@@ -4468,7 +4490,8 @@ holds back the page's own sheet's from them; a `data:` one, asking
 nothing, is kept once by its URL alone. They are at most
 `MAX_BACKGROUNDS` (64) a page, and the ways a page's styles name
 them, a sheet and a text each, at most `MAX_BACKGROUND_KEYS` (256);
-one past either draws nothing. Their texts are the pictures term's
+one past the first is counted not shown, one past the second draws
+nothing. Their texts are the pictures term's
 bookkeeping ("Memory"): each picture's URL, a `data:` one at most
 `MAX_DATA_URL` and another at most `MAX_URL`, each way's text as
 written, at most td-css's longest token, and the URL of the `data:`
@@ -4925,7 +4948,7 @@ its own styles (`F9`) asks for none. Each is a subresource as a picture
 is ("Subresources", "Requests"): each hop checked by the blocking
 lists as kind `font` ("Blocking"), a GET sent `public`, its redirects
 followed, mixed content refused, `accept: font/woff,font/ttf,font/otf,
-*/*;q=0.1`, its body at most `MAX_FONT_BODY` (1 MiB), its wait
+*/*;q=0.1`, its body at most `MAX_FONT_BODY` (4 MiB), its wait
 `FONT_WAIT` (`PICTURE_WAIT`'s 30 s), and the page's own site's cookies
 sent and kept; one whose sheet is foreign, as §6 "Cookies" has it
 (had from another site at any redirect hop, or imported at any depth
@@ -4945,12 +4968,13 @@ while no navigation is out. A font's thread hands a
 into the fonts term ("Memory") and puts it in the page's inbox, a
 place a font: a TrueType font (`00 01 00 00` or `true`) is copied,
 WOFF 1.0 decoded by td-woff (td-woff/DESIGN.md), each held to
-`MAX_FONT_BYTES` (2 MiB) and read by td-font's reader before it is kept;
+`MAX_FONT_BYTES` (4 MiB) and read by td-font's reader before it is kept;
 CFF-flavoured OpenType (`OTTO`, bare or in WOFF), a collection and
 WOFF 2.0 are refused as fonts td does not draw, anything else as
-failed. A font refused, for whatever cause, leaves its text in the
-next font of its family list or td's faces; nothing is noted in the
-status row.
+failed. A source refused as any of these, too large among them, gives way
+to its rule's next. A font of which none is left leaves its text in the
+next font of its family list or td's faces; the status row counts those
+that had one too large ("Slots").
 
 **Laid as they come.** The window takes the inbox at each poll, each
 font come making a new set of the page's fonts (td-page's
@@ -6730,9 +6754,7 @@ order; each is its own design amendment when it starts:
   (`dense`, baseline self-alignment, `order`, subgrid);
   the rest of generated content (counters, `quotes`,
   `::marker`).
-- **Pictures.** A lower candidate tried for a fetched body past
-  `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
-  AVIF sources once its coverage is whole; navigated SVG. For inline
+- **Pictures.** AVIF sources once its coverage is whole; navigated SVG. For inline
   drawings: the page's CSS reaching inside one (`fill`, `stroke`, class
   rules), which needs SVG properties in td-css and per-element
   overrides in td-svg; a `<use>` of another drawing's `<symbol>`, as

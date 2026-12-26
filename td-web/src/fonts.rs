@@ -38,10 +38,12 @@ pub(crate) fn with_wide(faces: td_ui::prose::Faces) -> td_ui::prose::Faces {
 pub const FONT_SETTLE: u64 = crate::pictures::PICTURE_SETTLE;
 /// How long a font's fetch is given, from its ask.
 pub const FONT_WAIT: Duration = crate::pictures::PICTURE_WAIT;
-/// The most bytes a font's body is fetched to.
-pub const MAX_FONT_BODY: u64 = 1 << 20;
-/// The most bytes a font decodes to: its sfnt, held while the page is.
-pub const MAX_FONT_BYTES: usize = 2 << 20;
+/// The most bytes a font's body is fetched to: a whole script's font, a
+/// subset for a page being a hundredth of it.
+pub const MAX_FONT_BODY: u64 = 4 << 20;
+/// The most bytes a font decodes to: its sfnt, held while the page is, of
+/// the fonts term.
+pub const MAX_FONT_BYTES: usize = 4 << 20;
 /// What a font asks for.
 pub const ACCEPT: &str = "font/woff,font/ttf,font/otf,*/*;q=0.1";
 /// What a font asks: `public` whatever its page's reach; its deadline is
@@ -67,7 +69,7 @@ pub enum Why {
     /// A font td does not draw: CFF outlines, a collection, WOFF 2.0.
     Unsupported,
     /// The fonts term had not the room for it, or it decodes past
-    /// `MAX_FONT_BYTES`.
+    /// `MAX_FONT_BYTES`, or its body is past `MAX_FONT_BODY`.
     Room,
     /// Not fetched: no source of a scheme td-web fetches.
     Skipped,
@@ -185,10 +187,12 @@ enum State {
 /// cookies.
 struct Entry {
     /// Its rule's sources td reads, joined, in order: the next is asked
-    /// when one fails or is a font td does not draw.
+    /// when one fails, is too large or is a font td does not draw.
     urls: BudgetVec<BudgetString>,
     /// The one asked, or to be.
     source: usize,
+    /// A source was too large, whatever the next became.
+    large: bool,
     foreign: bool,
     state: State,
 }
@@ -293,6 +297,7 @@ impl Fonts {
             entries.try_push(Entry {
                 urls,
                 source: 0,
+                large: false,
                 foreign,
                 state,
             })?;
@@ -419,10 +424,13 @@ impl Fonts {
             let Some(entry) = self.entries.get_mut(at) else {
                 continue;
             };
-            // A source that failed, or is a font td does not draw, gives
+            entry.large |= state == State::Refused(Why::Room);
+            // A source that failed, is too large or a font td does not draw gives
             // way to the next, as CSS Fonts 4 takes the first that loads.
-            let next = matches!(state, State::Refused(Why::Failed | Why::Unsupported))
-                && entry.source + 1 < entry.urls.len()
+            let next = matches!(
+                state,
+                State::Refused(Why::Failed | Why::Unsupported | Why::Room)
+            ) && entry.source + 1 < entry.urls.len()
                 && self.inbox.rearm(at);
             if next {
                 entry.source += 1;
@@ -483,6 +491,19 @@ impl Fonts {
         self.entries
             .iter()
             .any(|entry| matches!(entry.state, State::Wanted | State::Out))
+    }
+
+    /// How many have no source td draws and one that was too large for the
+    /// page, their text in td's own.
+    pub fn large(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| match entry.state {
+                State::Refused(Why::Room) => true,
+                State::Refused(Why::Failed | Why::Unsupported) => entry.large,
+                _ => false,
+            })
+            .count()
     }
 
     /// How many came, and how many were wanted.
@@ -601,7 +622,9 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 Err(_) => Err(Failure::Fetch),
             };
             drop((url, site, page, blocking, tally, cookies));
-            if let Ok(loaded) = fetched {
+            if matches!(fetched, Err(Failure::Large)) {
+                owed.answer(Answer::Refused(Why::Room));
+            } else if let Ok(loaded) = fetched {
                 const TYPES: &[&str] = &[
                     "font/woff",
                     "application/font-woff",

@@ -241,9 +241,14 @@ fn a_form_cut_short_is_upgraded_again_and_not_saved() {
                 asked.iter().all(|url| url.starts_with("https://")),
                 "{method} {asked:?}"
             );
-            app.session_rows(|_, text| {
-                assert!(!String::from_utf8_lossy(text).contains("/go"), "{method}");
-            });
+            let mut buffer = [0; td_url::MAX_URL];
+            for at in 0..app.tabs.len() {
+                let saved = app.session_row(at, &mut buffer);
+                assert!(
+                    saved.is_none_or(|(_, text)| !text.contains("/go")),
+                    "{method}"
+                );
+            }
             app.reload();
             settle(&mut app);
         }

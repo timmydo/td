@@ -44,6 +44,17 @@ pub struct Interaction {
     pub visible: bool,
 }
 
+/// The pictures past `MAX_PICTURES`, which the tree does not list, by
+/// what a click on one does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Past {
+    /// Inline drawings: they have no address to open.
+    pub drawings: usize,
+    /// `img`s in a link, which the click follows.
+    pub linked: usize,
+    pub images: usize,
+}
+
 pub struct Tree {
     interaction: Interaction,
     hovered: Option<BudgetShared<BudgetVec<u8>>>,
@@ -74,7 +85,7 @@ struct Tables {
     /// (`Tree::drawing`), in tree order: the first `MAX_PICTURES` of
     /// them, and how many more there are.
     pictures: BudgetVec<NodeId>,
-    past: usize,
+    past: Past,
     base: Option<NodeId>,
     /// The base as the page's session judged it, none without a `base`
     /// element. Not set for a page without a session: the element says it.
@@ -706,7 +717,7 @@ impl Tree {
         let mut sheets = BudgetVec::new(page)?;
         let mut joined = BudgetVec::new(page)?;
         let mut pictures = BudgetVec::new(page)?;
-        let mut past = 0usize;
+        let mut past = Past::default();
         let mut base = document.projected_base().flatten();
         let mut title = None;
         // The preferred style sheet set's name: the first titled sheet's
@@ -811,13 +822,17 @@ impl Tree {
                         sheets.try_push(id)?
                     }
                     "img" if picture(&mut walk, id, element) => {
-                        listed(&mut pictures, &mut past, id)?;
+                        let beyond = match own {
+                            Some(_) => &mut past.linked,
+                            None => &mut past.images,
+                        };
+                        listed(&mut pictures, beyond, id)?;
                     }
                     _ => {}
                 }
             } else if let Some(element) = element {
                 if element.namespace == Namespace::Svg && element.name.as_str() == "svg" {
-                    listed(&mut pictures, &mut past, id)?;
+                    listed(&mut pictures, &mut past.drawings, id)?;
                 }
                 foreign = Some(last_within(&document, id));
             }
@@ -1174,9 +1189,9 @@ impl Tree {
             })
     }
 
-    /// How many `img` elements that name a picture, and inline drawings,
-    /// are past `MAX_PICTURES`.
-    pub fn past(&self) -> usize {
+    /// The `img` elements that name a picture, and inline drawings, that
+    /// are past `MAX_PICTURES`, counted.
+    pub fn past(&self) -> Past {
         self.tables.past
     }
 
@@ -1514,7 +1529,7 @@ fn write_drawing(
     Ok(())
 }
 
-/// `id` listed in `pictures`, or counted `past` them beyond
+/// `id` listed in `pictures`, or counted in `past` beyond
 /// `MAX_PICTURES`.
 fn listed(
     pictures: &mut BudgetVec<NodeId>,
@@ -2267,7 +2282,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(ids, ["a", "b", "c", "d", "e"]);
-        assert_eq!(tree.past(), 0);
+        assert_eq!(tree.past(), Past::default());
         for &id in tree.pictures() {
             let svg = tree
                 .document()
@@ -2278,10 +2293,16 @@ pub(crate) mod tests {
         }
         let most = crate::inline::MAX_PICTURES;
         let many = self::tree(&format!(
-            "<p>{}<img src=x.png>",
+            "<p>{}<img src=x.png><a href=y><img src=y.png><svg /></a><img src=z.png>",
             "<svg width=1 height=1></svg>".repeat(most)
         ));
-        assert_eq!((many.pictures().len(), many.past()), (most, 1));
+        assert_eq!(many.pictures().len(), most);
+        let past = Past {
+            drawings: 1,
+            linked: 1,
+            images: 2,
+        };
+        assert_eq!(many.past(), past, "each by what a click on it does");
         assert!(many.pictures().iter().all(|&id| many.drawing(id)));
     }
 

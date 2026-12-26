@@ -4,7 +4,6 @@ use super::{AtomicBool, Budget, BudgetShared, Mutex, Ordering, Renderer};
 use crate::{
     document::Dropped,
     origins::{Kept, Origins},
-    tabs::MAX_TABS,
 };
 use td_js_web::{script::Step, Storage};
 
@@ -56,7 +55,8 @@ struct Data {
     storage: Storage,
     /// The `visits` whose open origins the disk's store was told.
     told: u64,
-    tabs: [Option<BudgetShared<AtomicBool>>; MAX_TABS],
+    /// Each tab that has used storage, at the number its areas are under.
+    tabs: td_alloc::BudgetVec<Option<BudgetShared<AtomicBool>>>,
 }
 
 impl Window {
@@ -97,7 +97,7 @@ impl Window {
                         data: Mutex::new(Data {
                             storage,
                             told: 0,
-                            tabs: std::array::from_fn(|_| None),
+                            tabs: td_alloc::BudgetVec::new(&b).ok()?,
                         }),
                     },
                 )
@@ -209,7 +209,7 @@ impl Backend {
         if self.forgetting.load(Ordering::Acquire) {
             return None;
         }
-        for i in 0..MAX_TABS {
+        for i in 0..data.tabs.len() {
             let slot = data.tabs.get_mut(i)?;
             if slot.as_ref().is_some_and(|t| !t.load(Ordering::Acquire)) {
                 *slot = None;
@@ -363,9 +363,17 @@ impl Grant {
         }) {
             Some(i) => i,
             None => {
-                let i = data.tabs.iter().position(Option::is_none)?;
-                *data.tabs.get_mut(i)? = Some(self.tab.try_clone().ok()?);
-                i
+                let tab = self.tab.try_clone().ok()?;
+                match data.tabs.iter().position(Option::is_none) {
+                    Some(i) => {
+                        *data.tabs.get_mut(i)? = Some(tab);
+                        i
+                    }
+                    None => {
+                        data.tabs.try_push(Some(tab)).ok()?;
+                        data.tabs.len().checked_sub(1)?
+                    }
+                }
             }
         };
         // Before it runs too: a tab closed since protects nothing more.
@@ -416,7 +424,7 @@ mod tests {
             data: Mutex::new(Data {
                 storage: Storage::new(&b).unwrap(),
                 told: 0,
-                tabs: std::array::from_fn(|_| None),
+                tabs: td_alloc::BudgetVec::new(&b).unwrap(),
             }),
         };
         let disk = Disk {
