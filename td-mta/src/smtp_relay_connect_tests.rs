@@ -84,7 +84,7 @@ pub(super) fn sockets() -> (TcpTransport, TcpTransport) {
         TcpTransport::from_stream(right).unwrap(),
     )
 }
-pub(super) fn send(peer: &mut impl Transport, mut bytes: &[u8]) {
+pub(crate) fn send(peer: &mut impl Transport, mut bytes: &[u8]) {
     loop {
         if bytes.is_empty() {
             match peer.flush() {

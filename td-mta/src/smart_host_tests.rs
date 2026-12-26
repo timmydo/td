@@ -1,6 +1,6 @@
 //! A smart host on loopback, whose answers a test decides.
 use super::{
-    relay_connect_tests::{command, send, sockets, Wire},
+    relay_connect_tests::{command, sockets, Wire},
     *,
 };
 use crate::{
@@ -9,6 +9,8 @@ use crate::{
     transport::TcpTransport,
 };
 use std::sync::Mutex;
+
+pub(crate) use super::relay_connect_tests::send;
 
 /// What the smart host hears next.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,23 +124,33 @@ fn serve(
             Err(_) => return,
         }
     }
+    send(&mut tls, b"220 ready\r\n");
+    converse(&mut tls, offer, answer, taken);
+}
+
+/// Hear mail over `tls` until the client leaves or `answer` has none.
+pub(crate) fn converse(
+    tls: &mut impl Transport,
+    offer: &str,
+    answer: &Answer<'_>,
+    taken: &Mutex<Vec<Taken>>,
+) {
     let say = |tls: &mut _, reply: Reply| {
         let reply = reply?;
         send(tls, format!("{reply}\r\n").as_bytes());
         Some(reply)
     };
-    say(&mut tls, Some("220 ready".into()));
     let (mut from, mut to) = (String::new(), Vec::new());
     loop {
-        let line = String::from_utf8(command(&mut tls)).unwrap();
+        let line = String::from_utf8(command(tls)).unwrap();
         let heard = match line.split([' ', ':', '\r']).next().unwrap() {
             "" => return,
             "EHLO" => {
-                say(&mut tls, Some(offer.into()));
+                say(tls, Some(offer.into()));
                 continue;
             }
             "AUTH" => {
-                say(&mut tls, Some("235 welcome".into()));
+                say(tls, Some("235 welcome".into()));
                 continue;
             }
             "MAIL" => Heard::Mail(path(&line).unwrap()),
@@ -146,7 +158,7 @@ fn serve(
             "DATA" => Heard::Data,
             other => panic!("{other}"),
         };
-        let Some(reply) = say(&mut tls, answer(heard)) else {
+        let Some(reply) = say(tls, answer(heard)) else {
             return;
         };
         match heard {
@@ -156,10 +168,10 @@ fn serve(
                 if answer(Heard::Body).is_none() {
                     return;
                 }
-                let Some(body) = message(&mut tls) else {
+                let Some(body) = message(tls) else {
                     return;
                 };
-                let Some(reply) = say(&mut tls, answer(Heard::Message(&body))) else {
+                let Some(reply) = say(tls, answer(Heard::Message(&body))) else {
                     return;
                 };
                 if reply.starts_with('2') {

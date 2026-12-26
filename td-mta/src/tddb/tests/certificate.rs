@@ -25,17 +25,45 @@ const TOKEN: &str = "a-token-of-the-certificate-authority";
 
 /// An authority that checks nothing but what it reads on port 80. It learns
 /// the certificate's key from the store, which must have it by then.
-struct Authority<'a> {
+pub(super) struct Authority<'a> {
     store: Store<'a>,
     machine: &'a Machine,
     challenge: &'a RwLock<Current>,
     status: &'static str,
     orders: u32,
+    /// Who signed the last certificate.
+    pub root: Vec<u8>,
     /// Answer the next exchange with this status, and an hour to wait.
     busy: Option<u16>,
 }
 
-impl Authority<'_> {
+impl<'a> Authority<'a> {
+    pub fn new(work: &Issuance<'a>) -> Self {
+        Self {
+            store: work.store,
+            machine: work.machine,
+            challenge: work.challenge,
+            status: "",
+            orders: 0,
+            root: Vec::new(),
+            busy: None,
+        }
+    }
+
+    /// Take steps until there is a certificate.
+    pub fn certify(&mut self, work: &Issuance<'_>) {
+        let until = Instant::now() + Duration::from_secs(300);
+        loop {
+            match work.step(self).unwrap() {
+                Step::Certified => break,
+                Step::Progress => {}
+                Step::Wait => std::thread::sleep(Duration::from_millis(200)),
+                step => panic!("{step:?}"),
+            }
+            assert!(Instant::now() < until, "no certificate");
+        }
+    }
+
     fn state(&self) -> State {
         let Store {
             schema,
@@ -56,7 +84,7 @@ impl Authority<'_> {
         state.unwrap()
     }
 
-    fn chain(&self) -> Vec<u8> {
+    fn chain(&mut self) -> Vec<u8> {
         let mut document = [0; P256_PKCS8_CAPACITY];
         let length = Provider.generate_p256(&mut document).unwrap();
         let root = Provider.load_p256(&document[..length]).unwrap();
@@ -64,8 +92,8 @@ impl Authority<'_> {
         let key = Provider.load_p256_pem(key.as_bytes()).unwrap();
         let names = [self.machine.acme.names[0].as_str()];
         let own = certificate_names(&key, &root, false, 2, &names, false);
-        let root = certificate(&root, &root, true);
-        [pem("CERTIFICATE", &own), pem("CERTIFICATE", &root)].concat()
+        self.root = pem("CERTIFICATE", &certificate(&root, &root, true));
+        [pem("CERTIFICATE", &own), self.root.clone()].concat()
     }
 
     fn order(&self) -> Json {
@@ -183,14 +211,7 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
         machine: &machine,
         challenge: &challenge,
     };
-    let mut authority = Authority {
-        store,
-        machine: &machine,
-        challenge: &challenge,
-        status: "",
-        orders: 0,
-        busy: None,
-    };
+    let mut authority = Authority::new(&work);
     // The empty store, and then the one that nobody agreed in.
     assert_eq!(work.step(&mut authority), Ok(Step::Terms));
     let mut owner = Owner::open(store, soon()).unwrap();
@@ -203,16 +224,7 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     assert_eq!((known.generation, known.failures), (0, 0));
 
     // The account, the order, the answer on port 80, the certificate.
-    let until = Instant::now() + Duration::from_secs(300);
-    loop {
-        match work.step(&mut authority).unwrap() {
-            Step::Certified => break,
-            Step::Progress => {}
-            Step::Wait => std::thread::sleep(Duration::from_millis(200)),
-            step => panic!("{step:?}"),
-        }
-        assert!(Instant::now() < until, "no certificate");
-    }
+    authority.certify(&work);
     known = owner.certificate(&machine).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (1, 0));
     let now = RuntimeClock::new().sample().unwrap().utc_ms;

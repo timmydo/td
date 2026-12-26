@@ -1,0 +1,676 @@
+//! The whole mail server as its processes on one machine: a message comes
+//! in, td-mail reads and answers it, and the smart host takes the answer.
+//! What is outside of the machine stands in this process.
+use super::{
+    super::{Issuance, Owner},
+    certificate::Authority,
+    settings::{issued, soon, LINE},
+    store_server::Store as Server,
+    *,
+};
+use crate::{
+    account_configuration::{self as edits, Edit, SmartHost},
+    acme::challenge::Current,
+    config::preimage,
+    machine::{Listening, Machine},
+    ports::{IoProgress, Transport},
+    tls_io::{TlsIo, TLS_WIRE_BYTES},
+    tls_policy::tests::smart_host::{converse, polite, send, Taken},
+    transport::TcpTransport,
+};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::DirBuilderExt,
+            net::{UnixListener, UnixStream},
+        },
+    },
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Mutex, RwLock,
+    },
+    thread,
+};
+use td_crypto::{
+    ClientConfig, ClockHandle, IdentitySelection, ServerConfig, ServerIdentity, TlsProtocol,
+    TlsSession, TrustStore,
+};
+use td_fs::TempDir;
+
+const HOST: &str = "mx.example.test";
+const SMART_HOST: &str = "smart-host.test";
+const PATIENCE: Duration = Duration::from_secs(300);
+const PROTOCOL: &str = "td-fetch 1";
+
+type Line = TlsIo<TcpTransport, Box<[u8; TLS_WIRE_BYTES]>>;
+
+/// TLS over `socket`, once both sides agreed.
+fn agree(socket: TcpStream, session: TlsSession) -> Line {
+    let clock = Arc::new(RuntimeClock::new());
+    let end = Deadline::after(clock.monotonic().unwrap(), 60_000).unwrap();
+    let wire = || Box::new([0; TLS_WIRE_BYTES]);
+    let socket = TcpTransport::from_stream(socket).unwrap();
+    let line = TlsIo::new(socket, session, clock, end, end, wire(), wire());
+    let mut line = line.ok().unwrap();
+    while line.handshake().unwrap().is_none() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    line
+}
+
+fn time() -> Arc<ClockHandle> {
+    let clock = Arc::new(RuntimeClock::new());
+    Arc::new(ClockHandle::new(crate::clock::TlsClockSource::new(clock)))
+}
+
+/// All that comes before the other side closes.
+fn rest(line: &mut impl Transport) -> Vec<u8> {
+    let (mut all, mut part) = (Vec::new(), [0; 4096]);
+    loop {
+        match line.read(&mut part) {
+            Ok(IoProgress::Bytes(count)) => all.extend_from_slice(&part[..count]),
+            Ok(IoProgress::Pending) => thread::sleep(Duration::from_millis(1)),
+            _ => return all,
+        }
+    }
+}
+
+/// What base64 lines say.
+fn decoded(lines: &str) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut bytes, mut bits, mut held) = (Vec::new(), 0u32, 0);
+    for digit in lines.bytes() {
+        let Some(value) = DIGITS.iter().position(|known| *known == digit) else {
+            continue;
+        };
+        bits = bits << 6 | value as u32;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+/// What is outside of the machine.
+struct World {
+    mail: TcpListener,
+    names: UdpSocket,
+    identity: Arc<ServerIdentity>,
+    taken: Mutex<Vec<Taken>>,
+    over: AtomicBool,
+}
+
+impl World {
+    fn new(chain: &[u8], key: &[u8]) -> Self {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.ok().map(|now| now.as_secs());
+        let identity = ServerIdentity::from_pem(chain, key, &[SMART_HOST], now).unwrap();
+        let names = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        names
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mail = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        mail.set_nonblocking(true).unwrap();
+        Self {
+            mail,
+            names,
+            identity: Arc::new(identity),
+            taken: Mutex::default(),
+            over: AtomicBool::new(false),
+        }
+    }
+
+    /// DNS that knows the smart host's address and nothing else.
+    fn answer_names(&self) {
+        while !self.over.load(Ordering::Acquire) {
+            let mut packet = [0; 512];
+            let Ok((count, peer)) = self.names.recv_from(&mut packet) else {
+                continue;
+            };
+            let (_, length) = crate::dns_wire::Name::read(&packet[..count], 12).unwrap();
+            let end = 12 + length + 4;
+            let known = packet[12..].starts_with(b"\x0asmart-host\x04test\x00");
+            let mut answer = packet[..end].to_vec();
+            answer[2] |= 0x80;
+            if known && packet[end - 3] == 1 {
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                answer.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+            }
+            answer.extend_from_slice(&packet[end..count]);
+            let _ = self.names.send_to(&answer, peer);
+        }
+    }
+
+    /// A smart host that speaks TLS after STARTTLS and takes everything.
+    fn take_mail(&self) {
+        while !self.over.load(Ordering::Acquire) {
+            let Ok((mut socket, _)) = self.mail.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            socket.set_nonblocking(false).unwrap();
+            let mut heard = BufReader::new(socket.try_clone().unwrap());
+            socket.write_all(b"220 ready\r\n").unwrap();
+            let mut plain = |reply: &[u8]| {
+                heard.read_line(&mut String::new()).unwrap();
+                socket.write_all(reply).unwrap();
+            };
+            plain(b"250-host\r\n250 STARTTLS\r\n");
+            plain(b"220 go on\r\n");
+            let config = ServerConfig::new(
+                std::slice::from_ref(&self.identity),
+                TlsProtocol::Smtp,
+                IdentitySelection::DefaultIdentity,
+                None,
+                time(),
+            );
+            let session = TlsSession::server(Arc::new(config.unwrap())).unwrap();
+            let mut line = agree(socket, session);
+            let offer = "250-host\r\n250-8BITMIME\r\n250 AUTH PLAIN";
+            converse(&mut line, offer, &polite, &self.taken);
+        }
+    }
+
+    /// Wait until the smart host has this many messages.
+    fn taken(&self, count: usize) -> Vec<Taken> {
+        let until = Instant::now() + PATIENCE;
+        loop {
+            let taken = self.taken.lock().unwrap().clone();
+            if taken.len() >= count {
+                return taken;
+            }
+            assert!(Instant::now() < until, "the smart host has {taken:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Lets the threads of the world end, also when the test fails.
+struct Over<'w>(&'w World);
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.over.store(true, Ordering::Release);
+    }
+}
+
+/// The machine the server runs on: its files and its listeners.
+struct Place {
+    dir: TempDir,
+    run: PathBuf,
+    listeners: [(&'static str, TcpListener); 3],
+}
+
+impl Place {
+    fn new(run: PathBuf, names: SocketAddr) -> Self {
+        let dir = TempDir::new("mail-machine").unwrap();
+        for name in ["scratch", "home"] {
+            let mut private = std::fs::DirBuilder::new();
+            private.mode(0o700).create(dir.path().join(name)).unwrap();
+        }
+        let write = |name: &str, text: String| {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        };
+        write("mail", format!("{HOST} {LINE}\n"));
+        write("resolv.conf", format!("nameserver {names}\n"));
+        let bound = |role| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            (role, listener)
+        };
+        Self {
+            dir,
+            run,
+            listeners: ["receive", "web", "acme"].map(bound),
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn listener(&self, role: &str) -> Option<&TcpListener> {
+        let mut known = self.listeners.iter();
+        known.find(|(name, _)| *name == role).map(|(_, own)| own)
+    }
+
+    fn address(&self, role: &str) -> SocketAddr {
+        self.listener(role).unwrap().local_addr().unwrap()
+    }
+
+    fn machine(&self, budget: &Budget) -> Machine {
+        let text = |name| std::fs::read_to_string(self.file(name)).unwrap();
+        let listening = Listening {
+            smtp: self.address("receive"),
+            https: self.address("web"),
+        };
+        Machine::new(budget, &text("mail"), &text("resolv.conf"), listening).unwrap()
+    }
+
+    /// Start one process the way its unit does.
+    fn serve(&self, role: &'static str) -> Service {
+        let tests = std::env::current_exe().unwrap();
+        let program = tests.ancestors().nth(2).unwrap().join("td-mta");
+        let mut command = Command::new(program);
+        command.args(["serve", role, "--run"]).arg(&self.run);
+        command.arg("--mail").arg(self.file("mail"));
+        command.arg("--resolvers").arg(self.file("resolv.conf"));
+        if role == "web" {
+            command.arg("--scratch").arg(self.file("scratch"));
+        }
+        command.stdin(match self.listener(role) {
+            Some(own) => Stdio::from(OwnedFd::from(own.try_clone().unwrap())),
+            None => Stdio::null(),
+        });
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (tell, said) = mpsc::channel();
+        thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                let _ = tell.send(line);
+            }
+        });
+        Service { role, child, said }
+    }
+}
+
+/// One process of the server.
+struct Service {
+    role: &'static str,
+    child: Child,
+    said: Receiver<String>,
+}
+
+impl Service {
+    /// Wait until it says that its state is this.
+    fn says(&self, state: &str) {
+        let expected = format!("\"state\":\"{state}\"");
+        let (until, mut before) = (Instant::now() + PATIENCE, Vec::new());
+        while let Ok(line) = self
+            .said
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            if line.contains(&expected) {
+                return;
+            }
+            before.push(line);
+        }
+        panic!("{} is not {state} but {before:?}", self.role);
+    }
+
+    /// End it as the supervisor does.
+    fn end(mut self) {
+        let mut stop = Command::new("kill");
+        stop.arg("-TERM").arg(self.child.id().to_string());
+        assert!(stop.status().unwrap().success());
+        let until = Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < until, "{} does not end", self.role);
+            thread::sleep(Duration::from_millis(20));
+        };
+        let last: Vec<_> = self.said.iter().collect();
+        assert!(status.success(), "{}: {last:?}", self.role);
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What td-fetchd does for td-mail: requests from a socket, over TLS.
+struct Fetch {
+    at: SocketAddr,
+    trust: Vec<u8>,
+}
+
+impl Fetch {
+    fn serve(&self, listener: &UnixListener, over: &AtomicBool) {
+        while !over.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => self.one(stream),
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    fn one(&self, stream: UnixStream) {
+        stream.set_nonblocking(false).unwrap();
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let mut next = || {
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            line.trim_end_matches('\n').to_owned()
+        };
+        assert_eq!(next(), PROTOCOL);
+        let (mut method, mut url, mut headers) = (String::new(), String::new(), String::new());
+        let mut length = 0;
+        loop {
+            let line = next();
+            match line.split_once(' ') {
+                None => break,
+                Some(("method", value)) => method = value.to_owned(),
+                Some(("url", value)) => url = value.to_owned(),
+                Some(("header", value)) => headers.push_str(&format!("{value}\r\n")),
+                Some(("body", value)) => length = value.parse().unwrap(),
+                Some(_) => {}
+            }
+        }
+        let mut body = vec![0; length];
+        input.read_exact(&mut body).unwrap();
+        let origin = format!("https://{HOST}:{}", self.at.port());
+        let path = url.strip_prefix(&origin).unwrap();
+        let config = ClientConfig::new(
+            &TrustStore::from_pem(&self.trust).unwrap(),
+            time(),
+            TlsProtocol::Http1,
+        );
+        let session = TlsSession::client(Arc::new(config.unwrap()), HOST).unwrap();
+        let mut line = agree(TcpStream::connect(self.at).unwrap(), session);
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {HOST}:{}\r\nConnection: close\r\n\
+             Content-Length: {length}\r\n{headers}\r\n",
+            self.at.port()
+        );
+        send(&mut line, head.as_bytes());
+        send(&mut line, &body);
+        let all = rest(&mut line);
+        let split = all.windows(4).position(|four| four == b"\r\n\r\n").unwrap();
+        let (head, body) = (
+            std::str::from_utf8(&all[..split]).unwrap(),
+            &all[split + 4..],
+        );
+        let mut lines = head.split("\r\n");
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap();
+        let mut reply = format!("{PROTOCOL}\nstatus {status}\n");
+        for header in lines {
+            let (name, value) = header.split_once(':').unwrap();
+            let name = name.to_ascii_lowercase();
+            reply.push_str(&format!("header {name}: {}\n", value.trim()));
+        }
+        reply.push_str(&format!("body {}\n\n", body.len()));
+        let mut stream = stream;
+        // The client may have given up.
+        let _ = stream.write_all(&[reply.as_bytes(), body].concat());
+    }
+}
+
+/// td-mail as one person uses it, by its commands instead of its window.
+struct Reader {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    home: PathBuf,
+}
+
+impl Reader {
+    fn start(place: &Place, address: &str, password: &str) -> Self {
+        let home = place.file("home").join(address);
+        std::fs::create_dir(&home).unwrap();
+        let config = home.join("config.toml");
+        let port = place.address("web").port();
+        let text = format!(
+            "[account.test]\nwell_known_url = \"https://{HOST}:{port}/.well-known/jmap\"\n\
+             username = \"{address}\"\npassword_command = \"echo {password}\"\n\
+             [mail]\nreply_from = \"{address}\"\n"
+        );
+        std::fs::write(&config, text).unwrap();
+        let program = std::env::var_os("TD_MTA_TEST_MAIL_CLIENT");
+        let mut child = Command::new(program.expect("run through crypto-cargo test"))
+            .arg("--cli")
+            .arg(format!("--config={}", config.display()))
+            .env("XDG_RUNTIME_DIR", place.file("home"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            home,
+        };
+        reader.ask(json!({"command": "connect", "account": "test"}));
+        reader
+    }
+
+    fn ask(&mut self, command: Json) -> Json {
+        writeln!(self.input, "{command}").unwrap();
+        let mut answer = String::new();
+        self.output.read_line(&mut answer).unwrap();
+        let answer = td_json::parse(answer.trim()).unwrap();
+        assert_eq!(answer["ok"], json!(true), "{command}: {answer}");
+        answer
+    }
+
+    /// The messages in the folder with this name, newest first.
+    fn folder(&mut self, name: &str) -> Vec<Json> {
+        let folders = self.ask(json!({"command": "list_mailboxes"}));
+        let folders = folders["mailboxes"].as_array().unwrap().to_vec();
+        let own = folders.iter().find(|folder| folder["name"] == json!(name));
+        let id = own.unwrap()["id"].clone();
+        let page = json!({"command": "query_emails", "mailbox_id": id, "limit": 50});
+        self.ask(page)["emails"].as_array().unwrap().to_vec()
+    }
+
+    /// Answer a message with one line.
+    fn answer(&mut self, message: &Json, line: &str) {
+        let id = message["id"].clone();
+        let reply = self.ask(json!({"command": "reply_draft", "id": id}));
+        let drafts = self.home.join("state/td-mail/drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        let path = drafts.join("td-mail-draft-1-2.eml");
+        let draft = format!("{}\n{line}\n", reply["draft"].as_str().unwrap());
+        std::fs::write(&path, draft).unwrap();
+        self.ask(json!({"command": "send_draft", "path": path.to_str().unwrap()}));
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Give `at` a message as another server does.
+fn hand_in(at: SocketAddr, to: &str, subject: &str) {
+    let socket = TcpStream::connect(at).unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut replies = BufReader::new(socket.try_clone().unwrap());
+    let mut expect = |code: &str| loop {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        assert!(line.starts_with(code), "{line}");
+        if line.as_bytes().get(3) == Some(&b' ') {
+            break;
+        }
+    };
+    let say = |text: String| (&socket).write_all(text.as_bytes()).unwrap();
+    expect("220");
+    say("EHLO elsewhere.test\r\n".into());
+    expect("250");
+    say("MAIL FROM:<carol@elsewhere.test>\r\n".into());
+    expect("250");
+    say(format!("RCPT TO:<{to}>\r\n"));
+    expect("250");
+    say("DATA\r\n".into());
+    expect("354");
+    say(format!(
+        "From: carol@elsewhere.test\r\nTo: {to}\r\nSubject: {subject}\r\n\
+         Message-ID: <{}@elsewhere.test>\r\n\r\nHello.\r\n.\r\n",
+        subject.replace(' ', "-")
+    ));
+    expect("250");
+    say("QUIT\r\n".into());
+    expect("221");
+}
+
+#[test]
+fn a_message_comes_in_and_its_answer_goes_out() {
+    let _configuration = preimage::tests::lock();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let [authority, chain, key] = issued(SMART_HOST);
+    let world = World::new(&chain, &key);
+    let run = server.run();
+    let place = Place::new(run.clone(), world.names.local_addr().unwrap());
+    let machine = place.machine(&budget);
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    thread::scope(|scope| {
+        let _over = Over(&world);
+        scope.spawn(|| world.answer_names());
+        scope.spawn(|| world.take_mail());
+
+        // An empty store: everything waits.
+        let [receive, web, relay, upkeep, acme] =
+            ["receive", "web", "relay", "upkeep", "acme"].map(|role| place.serve(role));
+        for service in [&receive, &web, &relay, &upkeep] {
+            service.says("waiting-for-setup");
+        }
+        acme.says("waiting-for-terms");
+        let mut challenge = TcpStream::connect(place.address("acme")).unwrap();
+        write!(
+            challenge,
+            "GET /.well-known/acme-challenge/none HTTP/1.1\r\nHost: {HOST}\r\n\r\n"
+        )
+        .unwrap();
+        let mut refused = String::new();
+        challenge.read_to_string(&mut refused).unwrap();
+        assert!(refused.starts_with("HTTP/1.1 404 "), "{refused}");
+        // The authority in this process takes its place.
+        acme.end();
+
+        // The operator's work.
+        let mut owner = Owner::open(store, soon()).unwrap();
+        let password = owner.password(b"secret").unwrap();
+        let vouches = owner.authority(&authority).unwrap();
+        let host = SmartHost {
+            host: SMART_HOST,
+            port: world.mail.local_addr().unwrap().port(),
+            username: "example",
+            password: &password,
+            authority: Some(&vouches),
+        };
+        let old = owner.selected().unwrap();
+        let mut text = edits::smart_host(&old.text, &host).unwrap();
+        text = edits::domain(&text, "example.test").unwrap();
+        let people = ["alice@example.test", "bob@example.test"];
+        let mut accounts = Vec::new();
+        for (index, address) in people.iter().enumerate() {
+            let account = owner.create_account().unwrap();
+            let created = Edit::Create {
+                account,
+                identity: IdentityId::from_bytes([10 + index as u8; 16]),
+                address,
+                name: "",
+                username: address,
+            };
+            text = edits::edit(&text, &created).unwrap();
+            accounts.push(account);
+        }
+        owner.select(&old, &text, &machine).unwrap();
+        relay.says("ready");
+        upkeep.says("ready");
+        for service in [&receive, &web] {
+            service.says("waiting-for-certificate");
+        }
+        owner.accept_terms(&machine).unwrap();
+        let challenge = RwLock::new(Current {
+            names: machine.acme.names.clone(),
+            token: String::new(),
+            authorization: String::new(),
+            expires: Instant::now(),
+        });
+        let issuance = Issuance {
+            store,
+            machine: &machine,
+            challenge: &challenge,
+        };
+        let mut authority = Authority::new(&issuance);
+        authority.certify(&issuance);
+        receive.says("ready");
+        web.says("ready");
+
+        let socket = place.file("home").join("td-fetch");
+        std::fs::create_dir(&socket).unwrap();
+        let socket = UnixListener::bind(socket.join("socket")).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let fetch = Fetch {
+            at: place.address("web"),
+            trust: authority.root.clone(),
+        };
+        let over = &world.over;
+        scope.spawn(move || fetch.serve(&socket, over));
+
+        let mut readers = Vec::new();
+        for (address, account) in people.into_iter().zip(accounts) {
+            let device = owner.create_device(account, "laptop").unwrap();
+            let password = std::str::from_utf8(device.password()).unwrap();
+            readers.push(Reader::start(&place, address, password));
+        }
+        for address in people {
+            hand_in(place.address("receive"), address, &format!("For {address}"));
+        }
+        // The answers wait while the relay is away, and survive that
+        // everything ends.
+        relay.end();
+        for (reader, address) in readers.iter_mut().zip(people) {
+            let inbox = reader.folder("Inbox");
+            assert_eq!(inbox.len(), 1, "{inbox:?}");
+            assert_eq!(inbox[0]["subject"], json!(format!("For {address}")));
+            reader.answer(&inbox[0], &format!("Grüße von {address}."));
+        }
+        for service in [receive, web, upkeep] {
+            service.end();
+        }
+        assert!(world.taken(0).is_empty());
+        server.stop();
+        server.start();
+        let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));
+        for service in &services {
+            service.says("ready");
+        }
+
+        let mut taken = world.taken(2);
+        taken.sort_by(|a, b| a.from.cmp(&b.from));
+        for (taken, address) in taken.iter().zip(people) {
+            assert_eq!(taken.from, address);
+            assert_eq!(taken.to, ["carol@elsewhere.test"]);
+            // Any smart host takes it, whatever language it is in.
+            assert!(taken.body.is_ascii(), "{}", taken.body);
+            let (head, body) = taken.body.split_once("\r\n\r\n").unwrap();
+            let subject = base64(format!("Re: For {address}").as_bytes());
+            assert!(head.contains(&subject), "{head}");
+            let body = decoded(body);
+            let line = format!("Grüße von {address}.");
+            assert!(body.contains(&line), "{body}");
+        }
+        for reader in &mut readers {
+            assert_eq!(reader.folder("Sent").len(), 1);
+        }
+        for service in services {
+            service.end();
+        }
+    });
+}

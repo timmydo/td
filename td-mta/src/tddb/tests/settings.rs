@@ -11,7 +11,7 @@ use crate::{
 };
 use td_crypto::P256_PKCS8_CAPACITY;
 
-const LINE: &str = "postmaster@example.test https://ca.example.test/directory";
+pub(super) const LINE: &str = "postmaster@example.test https://ca.example.test/directory";
 const RESOLVERS: &str = "# by DHCP\nnameserver 192.0.2.53\nnameserver 192.0.2.53\n";
 const SERVICES: [Role; 3] = [Role::Receive, Role::Frontend, Role::Relay];
 
@@ -25,7 +25,7 @@ pub(super) fn machine(budget: &Budget, name: &str) -> Machine {
 }
 
 /// An authority, a certificate it gave `name`, and the key of that one.
-fn issued(name: &str) -> [Vec<u8>; 3] {
+pub(super) fn issued(name: &str) -> [Vec<u8>; 3] {
     let mut keys = [[0; P256_PKCS8_CAPACITY]; 2];
     let [root, leaf] = keys.each_mut().map(|key| {
         let length = Provider.generate_p256(key).unwrap();
