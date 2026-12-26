@@ -435,6 +435,10 @@ Root persists a monotonically increasing job ID, status and logs under
 then syncs its directory. Queuing is recorded before execution. Each status
 records the selected commit, deployment when known, and reboot choice.
 Only one job runs. SSH and terminal lifetimes do not own it.
+Each new job removes the status and log of all but the last 50 jobs
+(`KEPT_JOBS`, weeks of daily updates); asking for an older one says so. A
+job's number is one above both the recorded sequence and the highest number
+in the job folder, so a lost sequence reuses none and stops nothing.
 
 Cancellation and the transition to installation are serialized under one
 lock. Cancellation before that transition prevents publication; afterward

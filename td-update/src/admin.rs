@@ -31,6 +31,9 @@ const SOCKET: &str = "/run/td-admin/control";
 const REPLY_BYTES: u64 = 3 + 3 * LOG_TAIL;
 /// How much of a job's log `logs` returns: its newest bytes.
 const LOG_TAIL: u64 = 65536;
+/// The jobs whose status and log stay: weeks of daily updates. Each new
+/// job removes what older ones left.
+const KEPT_JOBS: u64 = 50;
 /// The primary account's read-only socket: job status and logs only.
 const STATUS_DIRECTORY: &str = "/run/td-admin-status";
 const STATUS_SOCKET: &str = "/run/td-admin-status/status";
@@ -87,11 +90,16 @@ fn parse(words: &[&str]) -> Result<Request> {
     }
 }
 
-fn job_id(text: &str) -> Result<u64> {
-    if text.is_empty() || text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("invalid job ID".into());
+/// A job's number as it is written: digits, with no zero before them.
+fn job_number(text: &str) -> Option<u64> {
+    if text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    text.parse().map_err(|_| "invalid job ID".into())
+    text.parse().ok()
+}
+
+fn job_id(text: &str) -> Result<u64> {
+    job_number(text).ok_or_else(|| "invalid job ID".into())
 }
 
 fn root() -> Result<()> {
@@ -1014,20 +1022,22 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
     let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
     match request {
         Request::Status(id) => {
-            return if id.is_none() || id == Some(job.id) {
-                Ok(job.text.clone())
+            let Some(id) = id.filter(|id| *id != job.id) else {
+                return Ok(job.text.clone());
+            };
+            let path = Path::new(STATE).join("jobs").join(format!("{id}.status"));
+            return if crate::present(&path)? {
+                read(&path, 16384)
             } else {
-                read(
-                    &Path::new(STATE)
-                        .join("jobs")
-                        .join(format!("{}.status", id.ok_or("missing job ID")?)),
-                    16384,
-                )
-            }
+                Err(no_record(id, job.id))
+            };
         }
         Request::Logs(id) => {
             let path = job_log(id.unwrap_or(job.id));
             if !crate::present(&path)? {
+                if let Some(id) = id.filter(|id| *id != job.id) {
+                    return Err(no_record(id, job.id));
+                }
                 return Ok("No build log yet.\n".into());
             }
             let mut file = io(File::open(path), "open build log")?;
@@ -1090,13 +1100,15 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
         Request::Rollback { reboot } => (Restart::from(reboot), "rollback"),
         _ => return Err("invalid job request".into()),
     };
-    let (id, log) = allocate_log(&Path::new(STATE).join("jobs"), job.id)?;
+    let jobs = Path::new(STATE).join("jobs");
+    let (id, log) = allocate_log(&jobs, job.id)?;
     publish(&Path::new(STATE).join("sequence"), &format!("{id}\n"))?;
+    // The new job matters more than the room the old ones take.
+    if let Err(error) = retire_jobs(&jobs, id) {
+        eprintln!("td-admin: {error}");
+    }
     let text = format!("job {id}: queued {operation}\nreboot {restart}\n");
-    publish(
-        &Path::new(STATE).join("jobs").join(format!("{id}.status")),
-        &text,
-    )?;
+    publish(&jobs.join(format!("{id}.status")), &text)?;
     publish(Path::new(STATUS), &text)?;
     *job = Job {
         active: true,
@@ -1186,22 +1198,59 @@ fn end_log(id: u64, reason: &str) {
     }
 }
 
+/// The number a file of the job folder belongs to: `N.log`, `N.status`, or
+/// an interrupted publication's `N.next`.
+fn job_of(name: &std::ffi::OsStr) -> Option<u64> {
+    let (number, kind) = name.to_str()?.split_once('.')?;
+    matches!(kind, "log" | "status" | "next").then_some(())?;
+    job_number(number)
+}
+
+/// The next job's number and log: above `previous` and every number the
+/// folder holds, so a lost or older sequence file neither reuses one nor
+/// stops the next job.
 fn allocate_log(directory: &Path, previous: u64) -> Result<(u64, File)> {
-    let mut id = previous;
-    for _ in 0..1024 {
-        id = id.checked_add(1).ok_or("admin job counter exhausted")?;
-        match OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join(format!("{id}.log")))
-        {
-            Ok(file) => return Ok((id, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("create update log: {error}")),
+    let mut last = previous;
+    for entry in io(fs::read_dir(directory), "list jobs")? {
+        if let Some(id) = job_of(&io(entry, "list jobs")?.file_name()) {
+            last = last.max(id);
         }
     }
-    Err("too many interrupted job allocations".into())
+    let id = last.checked_add(1).ok_or("admin job counter exhausted")?;
+    let file = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join(format!("{id}.log")))
+        .map_err(|error| format!("create update log: {error}"))?;
+    Ok((id, file))
+}
+
+/// Removes what the jobs before the last `KEPT_JOBS` up to `current` left.
+/// It takes them one by one from the listing, however many there are. A
+/// file that stays keeps no other: the first error is told at the end, and
+/// the next job tries again.
+fn retire_jobs(directory: &Path, current: u64) -> Result<()> {
+    let mut outcome = Ok(());
+    for entry in io(fs::read_dir(directory), "list jobs")? {
+        let entry = io(entry, "list jobs")?;
+        if job_of(&entry.file_name()).is_some_and(|id| current.saturating_sub(id) >= KEPT_JOBS) {
+            let removed = io(fs::remove_file(entry.path()), "remove an old job's record");
+            outcome = outcome.and(removed);
+        }
+    }
+    outcome
+}
+
+/// Why job `id` has no record, once `latest` is the last one.
+fn no_record(id: u64, latest: u64) -> String {
+    if id > latest || id == 0 {
+        format!("there is no job {id}; the latest is {latest}")
+    } else if latest - id < KEPT_JOBS {
+        format!("job {id} left no such record")
+    } else {
+        format!("job {id} is no longer kept: the last {KEPT_JOBS} jobs are, up to {latest}")
+    }
 }
 
 fn recovered_status(id: u64, previous: &str) -> String {
@@ -2607,6 +2656,63 @@ mod tests {
         assert!(recovered.contains("not running after service restart"));
         assert!(recovered.contains("job 2: building"));
         assert_eq!(recovered_status(2, &recovered), recovered);
+    }
+
+    #[test]
+    fn old_jobs_go_and_a_lost_sequence_continues_above_the_folder() {
+        let scratch = crate::temp_dir::TempDir::new("admin-retire").unwrap();
+        let jobs = scratch.path();
+        // Far more jobs than are kept, under a sequence that was lost.
+        for id in 1..=1100 {
+            for kind in ["log", "status"] {
+                fs::write(jobs.join(format!("{id}.{kind}")), "").unwrap();
+            }
+        }
+        for other in ["7.next", "notes", "07.log", "8.txt"] {
+            fs::write(jobs.join(other), "").unwrap();
+        }
+        let (id, _) = allocate_log(jobs, 0).unwrap();
+        assert_eq!(id, 1101);
+        retire_jobs(jobs, id).unwrap();
+        let left = |id: u64| {
+            ["log", "status", "next"].map(|kind| jobs.join(format!("{id}.{kind}")).exists())
+        };
+        assert_eq!(left(1101), [true, false, false]);
+        assert_eq!(left(1101 - KEPT_JOBS + 1), [true, true, false]);
+        assert_eq!(left(1101 - KEPT_JOBS), [false; 3]);
+        assert_eq!(left(7), [false; 3]);
+        assert_eq!(
+            fs::read_dir(jobs).unwrap().count() as u64,
+            2 * KEPT_JOBS - 1 + 3
+        );
+        // The sequence still counts when it is ahead.
+        assert_eq!(allocate_log(jobs, 2000).unwrap().0, 2001);
+        assert!(no_record(3, 1101).contains("the last 50 jobs"));
+        assert!(no_record(1102, 1101).contains("no job 1102"));
+        // One of those that are kept may have left none.
+        assert_eq!(no_record(1052, 1101), "job 1052 left no such record");
+        assert!(no_record(1051, 1101).contains("no longer kept"));
+    }
+
+    /// A directory in a record's place cannot be removed as one.
+    #[test]
+    fn a_record_that_stays_keeps_no_other() {
+        let scratch = crate::temp_dir::TempDir::new("admin-stays").unwrap();
+        let jobs = scratch.path();
+        for id in 1..=200 {
+            let log = jobs.join(format!("{id}.log"));
+            if id % 40 == 0 {
+                fs::create_dir(log).unwrap();
+            } else {
+                fs::write(log, "").unwrap();
+            }
+        }
+        assert!(retire_jobs(jobs, 200).is_err());
+        let left: Vec<u64> = (1..=150)
+            .filter(|id| jobs.join(format!("{id}.log")).exists())
+            .collect();
+        assert_eq!(left, [40, 80, 120]);
+        assert!(jobs.join("151.log").exists());
     }
 
     #[test]
