@@ -17,10 +17,10 @@ the image carries it and how an account moves in from another server. The
 `td-mta serve` runs the five services of this server. It receives mail over
 SMTP, serves td-mail, hands outgoing mail to the smart host and reports what
 was not delivered, fills the search index, and gets and renews the
-certificate. Until the server can be used:
+certificate. The operator commands set it up, back it up and restore it.
+Until the server can be used:
 
-- there are no operator commands, so nothing sets a server up, and no image
-  that runs it;
+- there is no image that runs it;
 - the crate still holds the code and the `postgres` commands of the server
   before this one, which nothing serves any longer. The change that finishes
   this server deletes them;
@@ -148,8 +148,9 @@ understood like any other.
 A message that is not all ASCII goes only to a smart host that offers to take
 such messages (8BITMIME), as the large providers do. Any other smart host
 would refuse it every time, so it fails at once and the sender gets a report:
-the server does not rewrite messages. The messages that td-mail writes are
-always ASCII, whatever language they are in.
+the server does not rewrite messages. What td-mail and the server's own reports
+say is always sent as ASCII, whatever language it is in. Only a message that
+td-mail forwards as an attachment stays as it was received.
 
 A message is tried again for five days. Then the relay gives up on it and
 reports that to the sender. A clock that is wrong must not make it do so too
@@ -332,54 +333,92 @@ expiry the server refuses mail temporarily.
 
 `ssh operator COMMAND` runs one command as `td-mta`. A command prints one
 JSON line, takes secrets on standard input only and never prints one, except
-that `device-create` prints the new password once.
+that a new device's password is shown once. A command that changed nothing
+says why, and what to do. [OPERATING.md](OPERATING.md) says in which order to
+use them.
 
 | Command | Work |
 | --- | --- |
 | `accept-terms` | allow certificate issuance |
-| `domain-add` | receive for a domain |
-| `smart-host-set` | set a route's host, port and user, password on standard input |
-| `account-create`, `account-update`, `account-list` | accounts and their names |
-| `alias-add`, `alias-remove`, `identity-add`, `identity-remove` | receiving and sending addresses |
-| `device-create`, `device-list`, `device-revoke` | td-mail passwords |
-| `route-repair` | resume a route held for a refused password or certificate |
-| `account-copy` | move an account in |
-| `status`, `logs` | health and the application log |
-| `backup-key-set` | set or replace the backup machine's Ed25519 public key, given on standard input |
-| `release-restored` | open a restored store |
+| `smart-host-set HOST PORT USER` | sign in to the smart host as the relay will, and use it if that works |
+| `account-create ADDRESS [NAME]` | an account with its address, its domain and a password for td-mail |
+| `account-list` | every address and its account |
+| `device-create ADDRESS LABEL`, `device-list ADDRESS`, `device-revoke ADDRESS ID` | td-mail passwords |
+| `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |
+| `dns` | the records the domains need, and whether DNS has them |
+| `status`, `logs [COUNT]` | health and the application log |
+| `backup` | a verified copy of the store, on standard output |
+| `restore` | take the store from a backup on standard input |
+
+`smart-host-set` reads the password from the first line of its standard input.
+Certificates after it are who vouches for the smart host, if no public
+authority does. An account has one address, and a domain is received for as
+soon as an account has an address in it. Further addresses of an account, and
+changing or closing one, come with the first account that needs them.
 
 ### Backup and restore
 
-One key has the `backup` role. It may run exactly two commands: `backup`, which
-streams a verified online backup of the store, and `status`. It gets no shell,
-and every other command and any argument is refused. The operator sets the key
-with `backup-key-set`, which replaces the one before it: a machine that no
-longer pulls backups loses its access that way. The image carries no backup
-key, and until one is set `status` reports that there is no backup.
+One key has the `backup` role. It may run exactly two commands: `backup` and
+`status`. It gets no shell, and every other command and any argument is
+refused.
 
 A machine elsewhere pulls a backup once a day and keeps the last seven. The
 backup contains all mail and all credentials, so that machine is trusted as
-the server is. A provider's daily disk snapshot is a second copy, not a
-replacement.
+the server is. A backup is taken while the server works. It is first written
+whole to the data disk, which therefore needs as much free space as the store
+uses, and every block of it is checked before the first byte leaves. So a slow
+connection does not hold the store. `status` alarms when the last backup that
+left whole is older than a day and a half.
+
+**A provider's snapshot of the disk is not a backup.** A server started from
+one does not know that it is old: it sends again what waited when the snapshot
+was taken, and passwords revoked since work again. Only `restore` prevents
+that. For the same reason nobody opens a backup by hand with td-db's own tools:
+td-db refuses every service on such a store until its barrier is cleared, and
+`restore` is what clears it safely.
 
 If the disk is lost, mail and changes since the last backup are lost with
 it, up to one day.
 
-A restored store has a new epoch and refuses every service until
-`release-restored`. That command revokes all device passwords, closes the
-messages that were waiting in the queue as undecided, since some may already
-have been sent, and leaves a failure notice for each in its account; nothing is
-resent by itself. It then selects the restored configuration again under the
-new epoch. Fence the old machine first.
+`restore` puts a backup on a new server. It refuses one that has an account
+already, so it never replaces mail. It opens the copy where no service can
+reach it, changes there what a copy from the past must not keep, and only then
+puts it in the place of the empty store. After a failure the server is as empty
+as before, and the command can be repeated. What it changes:
+
+- **A message that still waited in the backup is never sent again.** The old
+  server may have sent it after the backup was made, and nothing in the backup
+  can tell. So none of them stays in the queue: each is closed as undecided,
+  and its sender finds a report in the Inbox and sends it again if it is
+  missing. No command releases them.
+- Every device password is revoked, since one may have been revoked after the
+  backup. Make new ones with `device-create`.
+- The store gets a new identity, so nothing that a service of the old server
+  still wants to write is accepted.
+
+Switch the old machine off first, if it still runs. The new one sends and
+receives as soon as the restore is done.
 
 ### Monitoring
 
-`status` reports each unit, the certificate's remaining days, the age of the
-oldest queued message, held routes, how full the store and disk are, the age
-of the last backup and the last results of upkeep. It exits nonzero when any
-of them needs attention. The machine that pulls the backups runs it on a
-schedule and raises the alert. The server sends no mail about itself: a
+`status` reports the certificate's remaining days, how long the oldest message
+has waited to be sent, whether the smart host was refused, whether the time
+service has heard the time from the network, how full the store is and when
+the last backup was given out. `attention` names what needs a person, and the
+command fails if it names anything. The machine that pulls the backups runs it
+on a schedule and raises the alert. The server sends no mail about itself: a
 mail server that is down cannot report that it is.
+
+| `attention` | What to do |
+| --- | --- |
+| `no-smart-host`, `no-account`, `terms-not-accepted` | the setup is not finished |
+| `no-certificate`, `certificate-renewal` | see `logs`; port 80 must be reachable from anywhere |
+| `unsent-mail` | a message waits for more than four hours: `logs` says why |
+| `route-repair` | `smart-host-set` with the right password, or `route-repair` |
+| `no-network-time` | mail comes and goes, but nothing is given up or removed; see the time service |
+| `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
+| `store-nearly-full` | four fifths of the store are used |
+| `backup` | the last backup is older than a day and a half, or there is none |
 
 ## Moving an account in
 

@@ -2,14 +2,13 @@
 //! in, td-mail reads and answers it, and the smart host takes the answer.
 //! What is outside of the machine stands in this process.
 use super::{
-    super::{Issuance, Owner},
+    super::Issuance,
     certificate::Authority,
-    settings::{issued, soon, LINE},
+    settings::{issued, LINE},
     store_server::Store as Server,
     *,
 };
 use crate::{
-    account_configuration::{self as edits, Edit, SmartHost},
     acme::challenge::Current,
     config::preimage,
     machine::{Listening, Machine},
@@ -49,18 +48,18 @@ const PROTOCOL: &str = "td-fetch 1";
 
 type Line = TlsIo<TcpTransport, Box<[u8; TLS_WIRE_BYTES]>>;
 
-/// TLS over `socket`, once both sides agreed.
-fn agree(socket: TcpStream, session: TlsSession) -> Line {
+/// TLS over `socket`, if both sides agree.
+fn agree(socket: TcpStream, session: TlsSession) -> Option<Line> {
     let clock = Arc::new(RuntimeClock::new());
     let end = Deadline::after(clock.monotonic().unwrap(), 60_000).unwrap();
     let wire = || Box::new([0; TLS_WIRE_BYTES]);
     let socket = TcpTransport::from_stream(socket).unwrap();
     let line = TlsIo::new(socket, session, clock, end, end, wire(), wire());
     let mut line = line.ok().unwrap();
-    while line.handshake().unwrap().is_none() {
+    while line.handshake().ok()?.is_none() {
         thread::sleep(Duration::from_millis(1));
     }
-    line
+    Some(line)
 }
 
 fn time() -> Arc<ClockHandle> {
@@ -128,8 +127,10 @@ impl World {
         }
     }
 
-    /// DNS that knows the smart host's address and nothing else.
+    /// DNS that knows the smart host, the server, and that the server takes
+    /// the domain's mail.
     fn answer_names(&self) {
+        const ANSWER: &[u8] = &[0xc0, 12, 0];
         while !self.over.load(Ordering::Acquire) {
             let mut packet = [0; 512];
             let Ok((count, peer)) = self.names.recv_from(&mut packet) else {
@@ -137,13 +138,24 @@ impl World {
             };
             let (_, length) = crate::dns_wire::Name::read(&packet[..count], 12).unwrap();
             let end = 12 + length + 4;
-            let known = packet[12..].starts_with(b"\x0asmart-host\x04test\x00");
+            let (name, kind) = (&packet[12..12 + length], packet[end - 3]);
             let mut answer = packet[..end].to_vec();
             answer[2] |= 0x80;
-            if known && packet[end - 3] == 1 {
+            let mut data: Vec<u8> = Vec::new();
+            match (name, kind) {
+                (b"\x0asmart-host\x04test\x00" | b"\x02mx\x07example\x04test\x00", 1) => {
+                    data.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                }
+                (b"\x07example\x04test\x00", 15) => {
+                    data.extend_from_slice(b"\x00\x0a\x02mx\xc0\x0c");
+                }
+                _ => {}
+            }
+            if !data.is_empty() {
                 answer[7] = 1;
-                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-                answer.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                answer.extend_from_slice(ANSWER);
+                answer.extend_from_slice(&[kind, 0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
+                answer.extend_from_slice(&data);
             }
             answer.extend_from_slice(&packet[end..count]);
             let _ = self.names.send_to(&answer, peer);
@@ -174,7 +186,10 @@ impl World {
                 time(),
             );
             let session = TlsSession::server(Arc::new(config.unwrap())).unwrap();
-            let mut line = agree(socket, session);
+            // Its certificate may be refused.
+            let Some(mut line) = agree(socket, session) else {
+                continue;
+            };
             let offer = "250-host\r\n250-8BITMIME\r\n250 AUTH PLAIN";
             converse(&mut line, offer, &polite, &self.taken);
         }
@@ -241,16 +256,16 @@ fn program() -> PathBuf {
     program
 }
 
-/// The machine the server runs on: its files and its listeners.
+/// The machine the server runs on: its store, its files and its listeners.
 struct Place {
     program: PathBuf,
     dir: TempDir,
-    run: PathBuf,
+    server: Server,
     listeners: [(&'static str, TcpListener); 3],
 }
 
 impl Place {
-    fn new(run: PathBuf, names: SocketAddr) -> Self {
+    fn new(names: SocketAddr) -> Self {
         let dir = TempDir::new("mail-machine").unwrap();
         for name in ["scratch", "home"] {
             let mut private = std::fs::DirBuilder::new();
@@ -265,12 +280,64 @@ impl Place {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             (role, listener)
         };
+        let mut server = Server::on_disk(td_mta_schema::SCHEMA);
+        server.start();
         Self {
             program: program(),
             dir,
-            run,
+            server,
             listeners: ["receive", "web", "acme"].map(bound),
         }
+    }
+
+    /// What an operator command says, and whether all was well.
+    fn operator(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
+        let mut operator = Command::new(&self.program);
+        operator.arg("operator").arg("--run").arg(self.server.run());
+        operator.arg("--mail").arg(self.file("mail"));
+        operator.arg("--resolvers").arg(self.file("resolv.conf"));
+        operator
+            .arg("--store")
+            .arg(self.server.file("mail.store"))
+            .arg("--database-config")
+            .arg(self.server.file("mail.conf"))
+            .arg("--database")
+            .arg(std::env::var_os("TD_MTA_TEST_DB_SERVER").unwrap());
+        operator.args(command.split(' '));
+        operator.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = operator.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // A command that is refused reads nothing.
+        let _ = stdin.write_all(input);
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        (output.status.success(), output.stdout)
+    }
+
+    /// The line of a command, and whether all was well.
+    fn told(&self, command: &str, input: &[u8]) -> (bool, Json) {
+        let (well, line) = self.operator(command, input);
+        let line = std::str::from_utf8(&line).unwrap();
+        (well, td_json::parse(line.trim()).expect(line))
+    }
+
+    fn done(&self, command: &str, input: &[u8]) -> Json {
+        let (well, line) = self.told(command, input);
+        assert!(well, "{command}: {line}");
+        line
+    }
+
+    /// td-fetchd for the people who use this server.
+    fn fetch(&self, trust: &[u8]) -> (UnixListener, Fetch) {
+        let socket = self.file("home").join("td-fetch");
+        std::fs::create_dir(&socket).unwrap();
+        let socket = UnixListener::bind(socket.join("socket")).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let fetch = Fetch {
+            at: self.address("web"),
+            trust: trust.to_vec(),
+        };
+        (socket, fetch)
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -298,7 +365,9 @@ impl Place {
     /// Start one process the way its unit does.
     fn serve(&self, role: &'static str) -> Service {
         let mut command = Command::new(&self.program);
-        command.args(["serve", role, "--run"]).arg(&self.run);
+        command
+            .args(["serve", role, "--run"])
+            .arg(self.server.run());
         command.arg("--mail").arg(self.file("mail"));
         command.arg("--resolvers").arg(self.file("resolv.conf"));
         if role == "web" {
@@ -422,7 +491,7 @@ impl Fetch {
             TlsProtocol::Http1,
         );
         let session = TlsSession::client(Arc::new(config.unwrap()), HOST).unwrap();
-        let mut line = agree(TcpStream::connect(self.at).unwrap(), session);
+        let mut line = agree(TcpStream::connect(self.at).unwrap(), session).unwrap();
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {HOST}:{}\r\nConnection: close\r\n\
              Content-Length: {length}\r\n{headers}\r\n",
@@ -597,17 +666,28 @@ pub(super) fn hand_in(at: SocketAddr, to: &str, subject: &str) {
     expect("221");
 }
 
+/// What `status` finds wrong.
+fn attention(place: &Place) -> Vec<String> {
+    let (well, line) = place.told("status", b"");
+    let found = line["attention"].as_array().unwrap();
+    assert_eq!(well, found.is_empty(), "{line}");
+    let names = found.iter().map(|name| name.as_str().unwrap().to_owned());
+    names.collect()
+}
+
+const SERVICES: [&str; 4] = ["receive", "web", "relay", "upkeep"];
+const PEOPLE: [&str; 2] = ["alice@example.test", "bob@example.test"];
+
 #[test]
 fn a_message_comes_in_and_its_answer_goes_out() {
     let _configuration = preimage::tests::lock();
     let budget = budget();
     let mail = MailSchema::load(&budget).unwrap();
-    let mut server = Server::create(td_mta_schema::SCHEMA);
-    server.start();
     let [authority, chain, key] = issued(SMART_HOST);
     let world = World::new(&chain, &key);
-    let run = server.run();
-    let place = Place::new(run.clone(), world.names.local_addr().unwrap());
+    let names = world.names.local_addr().unwrap();
+    let mut place = Place::new(names);
+    let run = place.server.run();
     let machine = place.machine(&budget);
     let store = Store {
         schema: &mail,
@@ -620,11 +700,11 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         scope.spawn(|| world.take_mail());
 
         // An empty store: everything waits.
-        let [receive, web, relay, upkeep, acme] =
-            ["receive", "web", "relay", "upkeep", "acme"].map(|role| place.serve(role));
-        for service in [&receive, &web, &relay, &upkeep] {
+        let services = SERVICES.map(|role| place.serve(role));
+        for service in &services {
             service.says("waiting-for-setup");
         }
+        let acme = place.serve("acme");
         acme.says("waiting-for-terms");
         let mut challenge = TcpStream::connect(place.address("acme")).unwrap();
         write!(
@@ -637,42 +717,34 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         assert!(refused.starts_with("HTTP/1.1 404 "), "{refused}");
         // The authority in this process takes its place.
         acme.end();
+        let missing = ["no-smart-host", "no-account", "terms-not-accepted"];
+        assert_eq!(attention(&place)[..3], missing);
 
-        // The operator's work.
-        let mut owner = Owner::open(store, soon()).unwrap();
-        let password = owner.password(b"secret").unwrap();
-        let vouches = owner.authority(&authority).unwrap();
-        let host = SmartHost {
-            host: SMART_HOST,
-            port: world.mail.local_addr().unwrap().port(),
-            username: "example",
-            password: &password,
-            authority: Some(&vouches),
-        };
-        let old = owner.selected().unwrap();
-        let mut text = edits::smart_host(&old.text, &host).unwrap();
-        text = edits::domain(&text, "example.test").unwrap();
-        let people = ["alice@example.test", "bob@example.test"];
-        let mut accounts = Vec::new();
-        for (index, address) in people.iter().enumerate() {
-            let account = owner.create_account().unwrap();
-            let created = Edit::Create {
-                account,
-                identity: IdentityId::from_bytes([10 + index as u8; 16]),
-                address,
-                name: "",
-                username: address,
-            };
-            text = edits::edit(&text, &created).unwrap();
-            accounts.push(account);
-        }
-        owner.select(&old, &text, &machine).unwrap();
+        // The operator sets the server up. A smart host whose certificate
+        // nobody vouches for is not taken.
+        let port = world.mail.local_addr().unwrap().port();
+        let set = format!("smart-host-set {SMART_HOST} {port} example");
+        let (well, line) = place.told(&set, b"secret\n");
+        assert_eq!((well, &line["error"]), (false, &json!("certificate")));
+        assert_eq!(attention(&place)[0], missing[0]);
+        let secrets = [b"secret\n", &authority[..]].concat();
+        place.done(&set, &secrets);
+        let made = PEOPLE.map(|address| {
+            let made = place.done(&format!("account-create {address} Ann O'Neil"), b"");
+            made["password"].as_str().unwrap().to_owned()
+        });
+        let again = format!("account-create {}", PEOPLE[0]);
+        assert_eq!(place.told(&again, b"").1["error"], json!("exists"));
+        let known = place.done("account-list", b"");
+        assert_eq!(known["accounts"].as_array().unwrap().len(), 2);
+        place.done("dns", b"");
+        let [receive, web, relay, upkeep] = services;
         relay.says("ready");
         upkeep.says("ready");
         for service in [&receive, &web] {
             service.says("waiting-for-certificate");
         }
-        owner.accept_terms(&machine).unwrap();
+        place.done("accept-terms", b"");
         let challenge = RwLock::new(Current {
             names: machine.acme.names.clone(),
             token: String::new(),
@@ -688,48 +760,47 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         authority.certify(&issuance);
         receive.says("ready");
         web.says("ready");
+        // No time service runs in a test.
+        assert_eq!(attention(&place), ["no-network-time", "backup"]);
 
-        let socket = place.file("home").join("td-fetch");
-        std::fs::create_dir(&socket).unwrap();
-        let socket = UnixListener::bind(socket.join("socket")).unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let fetch = Fetch {
-            at: place.address("web"),
-            trust: authority.root.clone(),
-        };
         let over = &world.over;
+        let (socket, fetch) = place.fetch(&authority.root);
         scope.spawn(move || fetch.serve(&socket, over));
-
-        let mut readers = Vec::new();
-        for (address, account) in people.into_iter().zip(accounts) {
-            let device = owner.create_device(account, "laptop").unwrap();
-            let password = std::str::from_utf8(device.password()).unwrap();
-            readers.push(Reader::start(&place, address, password));
-        }
-        for address in people {
+        let mut readers: Vec<_> = PEOPLE
+            .iter()
+            .zip(&made)
+            .map(|(address, password)| Reader::start(&place, address, password))
+            .collect();
+        for address in PEOPLE {
             hand_in(place.address("receive"), address, &format!("For {address}"));
         }
         // The answers wait while the relay is away, and survive that
         // everything ends.
         relay.end();
-        for (reader, address) in readers.iter_mut().zip(people) {
+        for (reader, address) in readers.iter_mut().zip(PEOPLE) {
             let inbox = reader.folder("Inbox");
             assert_eq!(inbox.len(), 1, "{inbox:?}");
             assert_eq!(inbox[0]["subject"], json!(format!("For {address}")));
             reader.answer(&inbox[0], &format!("Grüße von {address}."));
         }
+        let waiting = place.told("status", b"").1;
+        assert_eq!(waiting["oldest_unsent_minutes"], json!(0), "{waiting}");
+        // They go to whichever smart host is set when they are sent.
+        place.done(&format!("{set}-two"), &secrets);
+        let (well, backup) = place.operator("backup", b"");
+        assert!(well);
         for service in [receive, web, upkeep] {
             service.end();
         }
         assert!(world.taken(0).is_empty());
-        server.stop();
+        place.server.stop();
         let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));
         let acme = place.serve("acme");
         for service in &services {
             service.says("waiting-for-store");
         }
         acme.says("certificate-failed");
-        server.start();
+        place.server.start();
         for service in &services {
             service.says("ready");
         }
@@ -738,7 +809,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
 
         let mut taken = world.taken(2);
         taken.sort_by(|a, b| a.from.cmp(&b.from));
-        for (taken, address) in taken.iter().zip(people) {
+        for (taken, address) in taken.iter().zip(PEOPLE) {
             assert_eq!(taken.from, address);
             assert_eq!(taken.to, ["carol@elsewhere.test"]);
             // Any smart host takes it, whatever language it is in.
@@ -757,6 +828,14 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             let working = Duration::from_millis(super::super::api::EXECUTION_MS).as_secs();
             assert!(reader.patience() > working + 30);
         }
+        assert_eq!(attention(&place), ["no-network-time"]);
+        let sent = place.told("status", b"").1;
+        assert!(sent.get("oldest_unsent_minutes").is_none(), "{sent}");
+        let events = place.done("logs 5", b"");
+        assert_eq!(events["events"].as_array().unwrap().len(), 5);
+        // A server in use is never replaced by a backup.
+        let (well, line) = place.told("restore", &backup);
+        assert_eq!((well, &line["error"]), (false, &json!("in-use")));
         // With other DNS servers each has to begin anew.
         let resolvers = place.file("resolv.conf");
         let mut other = std::fs::read_to_string(&resolvers).unwrap();
@@ -764,6 +843,47 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         std::fs::write(&resolvers, other).unwrap();
         for service in services {
             service.ends();
+        }
+        place.server.stop();
+
+        // The machine is lost. The backup is from before the answers were
+        // sent, so in it they still wait.
+        let mut place = Place::new(names);
+        let services = SERVICES.map(|role| place.serve(role));
+        for service in &services {
+            service.says("waiting-for-setup");
+        }
+        let acme = place.serve("acme");
+        acme.says("waiting-for-terms");
+        let line = place.done("restore", &backup);
+        assert_eq!(line["devices_revoked"], json!(2));
+        assert_eq!(line["undecided_recipients"], json!(2));
+        place.server.ended();
+        place.server.start();
+        for service in &services {
+            service.says("ready");
+        }
+        let (socket, fetch) = place.fetch(&authority.root);
+        scope.spawn(move || fetch.serve(&socket, over));
+        for address in PEOPLE {
+            let made = place.done(&format!("device-create {address} new laptop"), b"");
+            let mut reader = Reader::start(&place, address, made["password"].as_str().unwrap());
+            // The relay reports that it does not know what became of the
+            // answer, instead of sending it a second time.
+            let until = Instant::now() + PATIENCE;
+            while reader.folder("Inbox").len() < 2 {
+                assert!(Instant::now() < until, "no report for {address}");
+                thread::sleep(Duration::from_millis(200));
+            }
+            let devices = place.done(&format!("device-list {address}"), b"");
+            let devices = devices["devices"].as_array().unwrap();
+            let revoked = devices.iter().filter(|one| one.get("revoked").is_some());
+            assert_eq!((devices.len(), revoked.count()), (2, 1));
+        }
+        assert_eq!(world.taken(0).len(), 2);
+        acme.end();
+        for service in services {
+            service.end();
         }
     });
 }

@@ -1,0 +1,491 @@
+//! What the operator of the mail server can ask for (SERVER.md, "Operator
+//! commands").
+use super::{adapter, json_text, Failure};
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+use td_mta::{
+    account_configuration::{self as edits, Edit, SmartHost},
+    ids::{AccountId, DeviceId, IdentityId},
+    machine::{Listening, Machine},
+    network_time, ports,
+    tddb::{self, MailSchema, Owner, Store},
+};
+
+mod backup;
+mod status;
+
+/// What a command may use of the memory.
+const BUDGET: usize = 64 << 20;
+/// How long a command may take in the store.
+const TIME: Duration = Duration::from_secs(60);
+/// The longest password with its line end, and the most certificates.
+const MAX_SECRET: u64 = 2 << 20;
+/// How many events `logs` shows if nobody says.
+const LOGS: usize = 100;
+
+pub(super) struct Options {
+    run: PathBuf,
+    mail: PathBuf,
+    resolvers: PathBuf,
+    store: PathBuf,
+    database: PathBuf,
+    database_config: PathBuf,
+    words: Vec<String>,
+}
+
+/// The machine's files come from options, which only a test and the image
+/// give. The command is what is left.
+pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options> {
+    let mut options = Options {
+        run: "/run/td-mta".into(),
+        mail: "/var/lib/td/mail".into(),
+        resolvers: "/etc/resolv.conf".into(),
+        store: "/var/home/td-mta/mail.store".into(),
+        database: "/bin/td-db-server".into(),
+        database_config: "/etc/td-mta/database".into(),
+        words: Vec::new(),
+    };
+    let mut args = args.map(OsString::into_string);
+    while let Some(word) = args.next() {
+        let word = word.ok()?;
+        let place = match word.as_str() {
+            _ if !options.words.is_empty() => {
+                options.words.push(word);
+                continue;
+            }
+            "--run" => &mut options.run,
+            "--mail" => &mut options.mail,
+            "--resolvers" => &mut options.resolvers,
+            "--store" => &mut options.store,
+            "--database" => &mut options.database,
+            "--database-config" => &mut options.database_config,
+            _ => {
+                options.words.push(word);
+                continue;
+            }
+        };
+        *place = args.next()?.ok()?.into();
+    }
+    (!options.words.is_empty()).then_some(options)
+}
+
+/// What a command answers: the fields of its line, and whether all is well.
+struct Answer {
+    fields: String,
+    well: bool,
+}
+impl From<String> for Answer {
+    fn from(fields: String) -> Self {
+        Self { fields, well: true }
+    }
+}
+
+/// Run one command and print its line.
+pub(super) fn run(options: &Options) -> io::Result<ExitCode> {
+    let command = options.words.first().map_or("", String::as_str);
+    let result = execute(options);
+    let mut out = io::stdout().lock();
+    let name = json_text(command);
+    let code = match result {
+        // The whole output was the backup.
+        Ok(None) => return Ok(ExitCode::SUCCESS),
+        Ok(Some(answer)) => {
+            writeln!(
+                out,
+                "{{\"schema\":1,\"command\":\"{name}\",\"status\":\"ok\"{}}}",
+                answer.fields
+            )?;
+            if answer.well {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(refusal) => {
+            let mut err = io::stderr().lock();
+            let out: &mut dyn Write = if command == "backup" {
+                &mut err
+            } else {
+                &mut out
+            };
+            writeln!(
+                out,
+                "{{\"schema\":1,\"command\":\"{name}\",\"status\":\"error\",\
+                 \"stage\":\"{}\",\"error\":\"{}\",\"help\":\"{}\"}}",
+                refusal.stage,
+                refusal.code,
+                json_text(&refusal.help)
+            )?;
+            if refusal.stage == "arguments" {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    };
+    out.flush()?;
+    Ok(code)
+}
+
+/// Why nothing was done, and what to do about it.
+struct Refusal {
+    stage: &'static str,
+    code: &'static str,
+    help: String,
+}
+impl Refusal {
+    fn new(stage: &'static str, code: &'static str, help: impl Into<String>) -> Self {
+        Self {
+            stage,
+            code,
+            help: help.into(),
+        }
+    }
+}
+impl From<Failure> for Refusal {
+    fn from(failure: Failure) -> Self {
+        Self::new(failure.stage, failure.code, "")
+    }
+}
+impl From<ports::Error> for Refusal {
+    fn from(error: ports::Error) -> Self {
+        adapter("store", error).into()
+    }
+}
+impl From<tddb::Failure> for Refusal {
+    fn from(error: tddb::Failure) -> Self {
+        match error {
+            tddb::Failure::Text(why) => Self::new("configuration", "refused", why),
+            tddb::Failure::Secret => Self::new(
+                "input",
+                "secret",
+                "it is empty, too long, or not of the kind asked for",
+            ),
+            tddb::Failure::Superseded => Self::new(
+                "store",
+                "superseded",
+                "another command was faster and nothing was changed: repeat this one",
+            ),
+            tddb::Failure::Unknown => Self::new(
+                "store",
+                "unknown",
+                "the change may have been made: look before you repeat it",
+            ),
+            tddb::Failure::Store(error) => error.into(),
+        }
+    }
+}
+impl From<edits::Error> for Refusal {
+    fn from(error: edits::Error) -> Self {
+        let code = match error {
+            edits::Error::Syntax => "syntax",
+            edits::Error::Capacity => "capacity",
+            edits::Error::Missing => "missing",
+            edits::Error::Conflict => "conflict",
+            edits::Error::Invalid => "invalid",
+        };
+        Self::new("configuration", code, "")
+    }
+}
+impl From<io::Error> for Refusal {
+    fn from(error: io::Error) -> Self {
+        Self::new("files", "io", error.to_string())
+    }
+}
+
+const USAGE: &str = "accept-terms | smart-host-set HOST PORT USER < PASSWORD [AND CERTIFICATES] | \
+account-create ADDRESS [NAME] | account-list | device-create ADDRESS LABEL | \
+device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
+backup | restore < BACKUP";
+
+fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
+    let mut words = [""; 4];
+    let mut rest = String::new();
+    for (index, word) in options.words.iter().enumerate() {
+        match words.get_mut(index) {
+            Some(cell) => *cell = word,
+            None => {
+                rest.push(' ');
+                rest.push_str(word);
+            }
+        }
+    }
+    let budget = td_alloc::Budget::new(BUDGET).map_err(|_| ports::Error::Capacity)?;
+    let schema = MailSchema::load(&budget)?;
+    let context = Context {
+        options,
+        machine: machine(options, &budget)?,
+        store: Store {
+            schema: &schema,
+            run: &options.run,
+            budget: &budget,
+        },
+    };
+    let answer = match (words, rest.as_str()) {
+        (["accept-terms", "", ..], _) => context.accept_terms()?,
+        (["smart-host-set", host, port, user], "") if !user.is_empty() => {
+            context.smart_host(host, port, user)?
+        }
+        (["account-create", address, first, second], rest) if !address.is_empty() => {
+            let name = format!("{first} {second}{rest}");
+            context.create_account(address, name.trim_end())?
+        }
+        (["account-list", "", ..], _) => context.accounts()?,
+        (["device-create", address, first, second], rest) if !first.is_empty() => {
+            let label = format!("{first} {second}{rest}");
+            context.create_device(address, label.trim_end())?
+        }
+        (["device-list", address, "", _], _) if !address.is_empty() => context.devices(address)?,
+        (["device-revoke", address, id, ""], _) if !id.is_empty() => {
+            context.revoke_device(address, id)?
+        }
+        (["route-repair", "", ..], _) => context.repair()?,
+        (["dns", "", ..], _) => context.dns()?,
+        (["status", "", ..], _) => context.status()?,
+        (["logs", count, "", _], _) => context.logs(count)?,
+        (["backup", "", ..], _) => {
+            context.backup()?;
+            return Ok(None);
+        }
+        (["restore", "", ..], _) => context.restore()?,
+        _ => return Err(Refusal::new("arguments", "invalid-arguments", USAGE)),
+    };
+    Ok(Some(answer))
+}
+
+fn machine(options: &Options, budget: &td_alloc::Budget) -> Result<Machine, Refusal> {
+    let text = |path, stage| super::serve::text(path, stage);
+    let mail = text(&options.mail, "mail")?;
+    let resolvers = text(&options.resolvers, "resolvers")?;
+    Machine::new(budget, &mail, &resolvers, Listening::default())
+        .map_err(|error| adapter("machine", error).into())
+}
+
+struct Context<'a> {
+    options: &'a Options,
+    machine: Machine,
+    store: Store<'a>,
+}
+
+impl<'a> Context<'a> {
+    fn owner(&self) -> Result<Owner<'a>, Refusal> {
+        Ok(Owner::open(self.store, Instant::now() + TIME)?)
+    }
+
+    fn accept_terms(&self) -> Result<Answer, Refusal> {
+        self.owner()?.accept_terms(&self.machine)?;
+        Ok(format!(
+            ",\"authority\":\"{}\"",
+            json_text(&self.machine.acme.directory)
+        )
+        .into())
+    }
+
+    fn smart_host(&self, host: &str, port: &str, username: &str) -> Result<Answer, Refusal> {
+        let port = port
+            .parse()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| Refusal::new("arguments", "port", "it is 465 or 587 for most"))?;
+        let mut input = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_SECRET)
+            .read_to_end(&mut input)?;
+        let end = input.iter().position(|byte| *byte == b'\n');
+        let (password, certificates) = input.split_at(end.unwrap_or(input.len()));
+        let password = password.strip_suffix(b"\r").unwrap_or(password);
+        let certificates = certificates.trim_ascii();
+        let certificates = (!certificates.is_empty()).then_some(certificates);
+
+        let mut owner = self.owner()?;
+        // Named before anything is stored, so a refusal leaves nothing.
+        let trial = SmartHost {
+            host,
+            port,
+            username,
+            password: "/password",
+            authority: certificates.map(|_| "/authority"),
+        };
+        let old = owner.selected()?;
+        let text = edits::smart_host(&old.text, &trial)?;
+        owner
+            .sign_in(&text, &self.machine, password, certificates)
+            .map_err(|why| {
+                Refusal::new("smart-host", why.code(), "the smart host was not changed")
+            })?;
+        let password = owner.password(password)?;
+        let authority = match certificates {
+            Some(certificates) => Some(owner.authority(certificates)?),
+            None => None,
+        };
+        let new = SmartHost {
+            password: &password,
+            authority: authority.as_deref(),
+            ..trial
+        };
+        owner.select(&old, &edits::smart_host(&old.text, &new)?, &self.machine)?;
+        Ok(",\"signed-in\":true".to_owned().into())
+    }
+
+    fn create_account(&self, address: &str, name: &str) -> Result<Answer, Refusal> {
+        let (_, domain) = address
+            .rsplit_once('@')
+            .ok_or_else(|| Refusal::new("arguments", "address", "it has no @"))?;
+        let mut owner = self.owner()?;
+        let old = owner.selected()?;
+        if edits::owner(&old.text, address)?.is_some() {
+            return Err(Refusal::new(
+                "configuration",
+                "exists",
+                "the address has an account: device-create makes another password",
+            ));
+        }
+        let account = owner.create_account()?;
+        let text = edits::domain(&old.text, domain)?;
+        let text = edits::edit(
+            &text,
+            &Edit::Create {
+                account,
+                identity: IdentityId::from_bytes(*account.as_bytes()),
+                address,
+                name,
+                username: address,
+            },
+        )?;
+        owner.select(&old, &text, &self.machine)?;
+        self.device(&mut owner, account, address, "td-mail")
+    }
+
+    fn accounts(&self) -> Result<Answer, Refusal> {
+        let selected = self.owner()?.selected()?;
+        let mut fields = ",\"accounts\":[".to_owned();
+        let mut comma = "";
+        edits::addresses(&selected.text, |address, account| {
+            let address = json_text(address);
+            fields.push_str(&format!(
+                "{comma}{{\"address\":\"{address}\",\"account\":\"{account}\"}}"
+            ));
+            comma = ",";
+        })?;
+        fields.push(']');
+        Ok(fields.into())
+    }
+
+    /// The account of `address`, which its operator knows it by.
+    fn known(&self, owner: &mut Owner<'_>, address: &str) -> Result<AccountId, Refusal> {
+        let selected = owner.selected()?;
+        edits::owner(&selected.text, address)?.ok_or_else(|| {
+            Refusal::new(
+                "configuration",
+                "missing",
+                "no account has the address: account-list shows all",
+            )
+        })
+    }
+
+    fn create_device(&self, address: &str, label: &str) -> Result<Answer, Refusal> {
+        let mut owner = self.owner()?;
+        let account = self.known(&mut owner, address)?;
+        self.device(&mut owner, account, address, label)
+    }
+
+    /// Make a password and show it, which nothing does again.
+    fn device(
+        &self,
+        owner: &mut Owner<'_>,
+        account: AccountId,
+        address: &str,
+        label: &str,
+    ) -> Result<Answer, Refusal> {
+        let new = owner.create_device(account, label)?;
+        let password = std::str::from_utf8(new.password()).map_err(|_| ports::Error::Corrupt)?;
+        let host = self.machine.acme.names.first().map_or("", String::as_str);
+        Ok(format!(
+            ",\"account\":\"{account}\",\"device\":\"{}\",\
+             \"well_known_url\":\"https://{host}/.well-known/jmap\",\
+             \"username\":\"{}\",\"password\":\"{}\"",
+            new.device_id(),
+            json_text(address),
+            json_text(password)
+        )
+        .into())
+    }
+
+    fn devices(&self, address: &str) -> Result<Answer, Refusal> {
+        let mut owner = self.owner()?;
+        let account = self.known(&mut owner, address)?;
+        let mut fields = ",\"devices\":[".to_owned();
+        for (index, device) in owner.devices(account)?.iter().enumerate() {
+            if index > 0 {
+                fields.push(',');
+            }
+            fields.push_str(&format!(
+                "{{\"device\":\"{}\",\"label\":\"{}\",\"created\":\"{}\"",
+                device.id,
+                json_text(&device.label),
+                date(device.created)
+            ));
+            if let Some(at) = device.revoked {
+                fields.push_str(&format!(",\"revoked\":\"{}\"", date(at)));
+            }
+            fields.push('}');
+        }
+        fields.push(']');
+        Ok(fields.into())
+    }
+
+    fn revoke_device(&self, address: &str, id: &str) -> Result<Answer, Refusal> {
+        let id = DeviceId::parse(id)
+            .map_err(|_| Refusal::new("arguments", "device", "device-list shows the names"))?;
+        let mut owner = self.owner()?;
+        let account = self.known(&mut owner, address)?;
+        let revoked = owner.revoke_device(account, id)?;
+        Ok(format!(",\"revoked\":{revoked}").into())
+    }
+
+    fn repair(&self) -> Result<Answer, Refusal> {
+        // The relay opens a closed route under any newer configuration.
+        let mut owner = self.owner()?;
+        let held = owner.queue()?.held;
+        let old = owner.selected()?;
+        owner.select(&old, &old.text, &self.machine)?;
+        Ok(format!(",\"released\":{held}").into())
+    }
+
+    fn logs(&self, count: &str) -> Result<Answer, Refusal> {
+        let count = match count {
+            "" => LOGS,
+            count => count
+                .parse()
+                .ok()
+                .filter(|count| (1..=1000).contains(count))
+                .ok_or_else(|| Refusal::new("arguments", "count", "from 1 to 1000"))?,
+        };
+        let mut fields = ",\"events\":[".to_owned();
+        let events = self.owner()?.logged(count)?;
+        for (index, logged) in events.iter().rev().enumerate() {
+            if index > 0 {
+                fields.push(',');
+            }
+            fields.push_str(&format!(
+                "{{\"at\":\"{}\",\"service\":\"{}\",\"event\":{}}}",
+                date(logged.at),
+                json_text(&logged.service),
+                logged.event
+            ));
+        }
+        fields.push(']');
+        Ok(fields.into())
+    }
+}
+
+/// A time as people read it.
+fn date(ms: i64) -> String {
+    td_civil::format_rfc3339_utc(ms.div_euclid(1000))
+}

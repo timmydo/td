@@ -385,7 +385,8 @@ directory is in the temporary directory: the server takes none below a
 directory that others may write to, as `/dev/shm` is. The store has 32 MiB,
 since creating one writes all of it, and grows if a test needs more. Tests
 that run at once take about 60 MB each there, so `RUST_TEST_THREADS` bounds
-what a host with many processors needs. One test
+what a host with many processors needs. The tests of the whole server keep
+theirs on the disk, since a restore runs its server beside the store. One test
 runs the whole server: every service as its own process, a store, `td-mail`
 from the same checkout (`TD_MTA_TEST_MAIL_CLIENT`) as the client, and DNS, the
 certificate authority, td-fetchd and the smart host as stand-ins inside the

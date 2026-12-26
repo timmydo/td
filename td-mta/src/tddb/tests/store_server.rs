@@ -12,7 +12,8 @@ use td_mta_schema::write::Role;
 const PATIENCE: Duration = Duration::from_secs(300);
 
 pub struct Store {
-    /// In memory: TESTING.md, "Synced fixture state on a loaded host".
+    /// In memory where it can be: TESTING.md, "Synced fixture state on a
+    /// loaded host".
     dir: TempDir,
     /// The server takes none below a directory others may write to.
     run: TempDir,
@@ -25,8 +26,19 @@ fn program() -> Command {
 
 impl Store {
     pub fn create(schema: &str) -> Self {
+        let memory = TempDir::new_in(Path::new("/dev/shm"), "mail-store");
+        Self::within(memory.unwrap(), schema)
+    }
+
+    /// A store that can be restored, on the disk: a restore runs its server
+    /// beside the store, which needs a directory nobody else may write above.
+    pub fn on_disk(schema: &str) -> Self {
+        Self::within(TempDir::new("mail-store").unwrap(), schema)
+    }
+
+    fn within(dir: TempDir, schema: &str) -> Self {
         let store = Self {
-            dir: TempDir::new_in(Path::new("/dev/shm"), "mail-store").unwrap(),
+            dir,
             run: TempDir::new("mail-store-run").unwrap(),
             server: None,
         };
@@ -86,11 +98,17 @@ impl Store {
         assert!(server.wait().unwrap().success());
     }
 
+    /// Wait for the end that somebody else asked for.
+    pub fn ended(&mut self) {
+        let mut server = self.server.take().unwrap();
+        assert!(server.wait().unwrap().success());
+    }
+
     pub fn run(&self) -> PathBuf {
         self.run.path().to_path_buf()
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub fn file(&self, name: &str) -> PathBuf {
         Path::new(self.dir.path()).join(name)
     }
 

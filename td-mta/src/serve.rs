@@ -91,7 +91,7 @@ fn inherited() -> Result<TcpListener, Failure> {
     Ok(listener)
 }
 
-fn text(path: &Path, stage: &'static str) -> Result<String, Failure> {
+pub(super) fn text(path: &Path, stage: &'static str) -> Result<String, Failure> {
     let bytes = td_fs::read_bounded(path, 4096).map_err(|_| failure(stage, "io"))?;
     String::from_utf8(bytes).map_err(|_| failure(stage, "invalid"))
 }
