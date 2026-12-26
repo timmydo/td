@@ -20,7 +20,6 @@ was not delivered, fills the search index, and gets and renews the
 certificate. The operator commands set it up, back it up and restore it.
 Until the server can be used:
 
-- there is no image that runs it;
 - the crate still holds the code and the `postgres` commands of the server
   before this one, which nothing serves any longer. The change that finishes
   this server deletes them;

@@ -358,10 +358,11 @@ there is no claim of global commit ordering across that operator choice.
 The source builder warms and builds the running image's profile and
 requires its build receipt to name that same profile. The server ships
 the same administration service and dedicated build identity as the desktop.
-The opt-in forge and builder servers build `forge-server-x86-64` and
-`builder-server-x86-64` respectively. Each accepts only its own profile's
-source build receipt. Both skip automatic publisher bootstrap.
-The builder has no release profile and needs `update-from-source`.
+The opt-in forge, builder and mail servers build `forge-server-x86-64`,
+`builder-server-x86-64` and `mail-server-x86-64`. Each accepts only its
+own profile's source build receipt. All skip automatic publisher bootstrap.
+The builder and mail servers have no release profile and need
+`update-from-source`.
 A forge can use signed updates when its disk was composed with a
 publisher. Without one it needs `update-from-source` too. An installed
 server has no console login, and SSH cannot run `configure-release`.

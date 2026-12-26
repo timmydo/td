@@ -64,6 +64,16 @@ the project and what its checks printed; what a stolen one learns is in
 and restarts nothing.
 See [forge deployment](../td-forge/DESIGN.md#td-server-profile).
 
+The opt-in mail server uses the marker `td-mta-key-only` for UID/GID 970 in
+the same way. Its shell is the mail program, which runs only the commands of
+the role that the key's forced command names: `operator` for the root-owned
+keys of the volume, `backup` for the one key the operator set. This identity
+owns the store with all mail and credentials, and is in the groups of the
+four service-only accounts (971 to 974) to give each its database socket.
+Those hold no privilege and see only their own role's part of the store. The
+primary account and the administrator have no mail authority.
+See [the mail server](../td-mta/SERVER.md#accounts-and-units).
+
 The native desktop connection extends primary-account SSH authority to
 ordinary application pixels, input and text selections while the session
 runs. Full-credential processes of that account can reach the same local

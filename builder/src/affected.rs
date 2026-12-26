@@ -1629,7 +1629,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // The forge target stages its database dependencies.
+    // The forge and mail targets stage these trees.
     if !p.contains("..")
         && p.split_once('/').is_some_and(|(name, _)| {
             matches!(
@@ -1641,6 +1641,11 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
                     | "td-db-client"
                     | "td-db-plan"
                     | "td-db-server"
+                    | "td-mta"
+                    | "td-mta-schema"
+                    | "td-header"
+                    | "td-mime"
+                    | "td-postgres"
             )
         })
     {
@@ -1649,16 +1654,6 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         sel.add_target("recipe-checks");
         return;
     }
-    // Mail and its private readers have no target recipe.
-    if pattern_matches(
-        "td-mta/*|td-mta-schema/*|td-header/*|td-mime/*|td-postgres/*",
-        p,
-    ) && !p.contains("..")
-    {
-        sel.add_preflight("cargo-test");
-        return;
-    }
-
     // The gateway and its transport stack are also built for the server image.
     if pattern_matches(
         "td-acme/*|td-crypto/*|td-http/*|td-https/*|td-transport/*",
@@ -2472,6 +2467,7 @@ const BOOT_FILES: &[&str] = &[
     "recipes/src/recipes/server-x86-64.rs",
     "recipes/src/recipes/builder-server-x86-64.rs",
     "recipes/src/recipes/forge-server-x86-64.rs",
+    "recipes/src/recipes/mail-server-x86-64.rs",
     "recipes/src/recipes/td-forge-test.rs",
     "recipes/src/fixtures/forge_probe.rs",
     "td-forge/src/appliance.rs",
@@ -13977,19 +13973,7 @@ mod tests {
         assert!(!recipes.is_empty());
         for path in recipes {
             let text = std::fs::read_to_string(&path).unwrap();
-            for spelling in [
-                "td-pinentry",
-                "td_pinentry",
-                "td-mta",
-                "td_mta::",
-                "td-header",
-                "td_header",
-                "td-mime",
-                "td_mime",
-                "td-postgres",
-                "td_postgres",
-                "td_mta_schema",
-            ] {
+            for spelling in ["td-pinentry", "td_pinentry"] {
                 assert!(
                     !text.contains(spelling),
                     "{} names {spelling}; revisit its affected-check mapping",
@@ -13998,14 +13982,7 @@ mod tests {
             }
         }
         let staged = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
-        for name in [
-            "td-pinentry",
-            "td-mta",
-            "td-header",
-            "td-mime",
-            "td-postgres",
-            "td-nocloud",
-        ] {
+        for name in ["td-pinentry", "td-nocloud"] {
             assert!(!staged.contains(name), "{name} now enters a recipe closure");
         }
     }
@@ -14022,6 +13999,7 @@ mod tests {
             "td-db-plan/Cargo.lock",
             "td-db-client/src/lib.rs",
             "td-db-server/src/lib.rs",
+            "td-mta-schema/statements.tdb",
         ] {
             let selection = compute_selection(&root, &[path.into()]);
             assert_eq!(selection.preflights, ["cargo-test"], "{path}");
@@ -14029,16 +14007,6 @@ mod tests {
             assert!(
                 selection.targets.iter().any(|t| t == "recipe-checks"),
                 "{path}"
-            );
-        }
-        {
-            let path = "td-mta-schema/statements.tdb";
-            let selection = compute_selection(&root, &[path.into()]);
-            assert_eq!(selection.preflights, ["cargo-test"], "{path}");
-            assert!(
-                selection.targets.is_empty(),
-                "{path}: {:?}",
-                selection.targets
             );
         }
         let commands = cargo_test_cmds(&root, &["td-db-types/Cargo.toml".into()]).unwrap();
@@ -14077,7 +14045,7 @@ mod tests {
     }
 
     #[test]
-    fn header_lexical_changes_run_shared_crate_and_mail_only() {
+    fn header_lexical_changes_run_the_shared_crate_and_mail() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
             return;
@@ -14113,8 +14081,7 @@ mod tests {
                     .any(|command| command.contains("--workspace")),
                 "{path}"
             );
-            assert!(!output.contains("td-builder check"), "{path}: {output}");
-            assert!(!output.contains("recipe-checks scope"), "{path}: {output}");
+            assert!(output.contains("check recipe-checks"), "{path}: {output}");
         }
         assert!(path_output(&root, "td-header/DESIGN.md").contains("Selected checks: none"));
         for path in ["td-header-x/src/lib.rs", "td-header/../td-sh/src/main.rs"] {
@@ -14337,7 +14304,7 @@ mod tests {
     }
 
     #[test]
-    fn mime_paths_run_shared_and_mail_consumers_only() {
+    fn mime_paths_run_the_shared_crate_and_mail() {
         let root = repo_root();
         if !root.join("td-mime/Cargo.toml").is_file() {
             return;
@@ -14357,8 +14324,7 @@ mod tests {
                 ))));
             }
             let output = path_output(&root, path);
-            assert!(!output.contains("td-builder check"), "{output}");
-            assert!(!output.contains("recipe-checks scope"), "{output}");
+            assert!(output.contains("check recipe-checks"), "{path}: {output}");
         }
         assert!(path_output(&root, "td-mime/DESIGN.md").contains("Selected checks: none"));
         for path in ["td-mime-extra/src/lib.rs", "td-mime/../td-sh/src/main.rs"] {
@@ -14402,7 +14368,7 @@ mod tests {
             let output = path_output(&root, path);
             assert!(output.contains("--manifest-path td-mta/Cargo.toml"));
             assert!(output.contains("--workspace"), "{output}");
-            assert!(!output.contains("td-builder check"), "{output}");
+            assert!(output.contains("check recipe-checks"), "{path}: {output}");
             assert!(!output.contains("discovered crate"), "{output}");
         }
         // Any of these also takes the workspace legs, as any read crate's does.
@@ -14423,7 +14389,7 @@ mod tests {
             assert!(commands.iter().any(|c| is_workspace_cmd(c)), "{path}");
             assert_ne!(commands, gate_cmds(), "{path}");
             let output = path_output(&root, path);
-            assert!(!output.contains("td-builder check"), "{output}");
+            assert!(output.contains("check recipe-checks"), "{path}: {output}");
             assert!(!output.contains("discovered crate"), "{output}");
         }
         for path in ["td-mta-extra/src/main.rs", "td-mta/../td-sh/src/main.rs"] {
@@ -14624,7 +14590,7 @@ mod tests {
                 );
             }
             let output = path_output(&root, path);
-            assert!(!output.contains("td-builder check"), "{output}");
+            assert!(output.contains("check recipe-checks"), "{path}: {output}");
         }
         assert!(path_output(&root, "td-postgres/DESIGN.md").contains("Selected checks: none"));
         for path in [

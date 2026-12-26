@@ -34,6 +34,7 @@ use td_recipe::td_boot_protocol as protocol;
 
 pub(crate) const FORGE: &str = "forge-server-x86-64";
 const BUILDER: &str = "builder-server-x86-64";
+const MAIL: &str = "mail-server-x86-64";
 pub(crate) const STEM: &str = super::server::STEM;
 pub(crate) const DEFAULT_RAW_OUT: &str = "dist/td-server-x86-64.img";
 pub(crate) const DEFAULT_VHD_OUT: &str = "dist/td-server-x86-64.vhd";
@@ -58,6 +59,7 @@ enum ServerProfile {
     Standard,
     Builder,
     Forge(PathBuf),
+    Mail(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,14 @@ impl ServerImageOptions {
             ServerProfile::Standard => STEM,
             ServerProfile::Builder => BUILDER,
             ServerProfile::Forge(_) => FORGE,
+            ServerProfile::Mail(_) => MAIL,
+        }
+    }
+
+    fn mail(&self) -> Option<&Path> {
+        match &self.profile {
+            ServerProfile::Mail(dir) => Some(dir),
+            _ => None,
         }
     }
 
@@ -100,11 +110,13 @@ impl ServerImageOptions {
 pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
-         [--admin-key FILE] [--builder | --forge DIR | --devbox] [--size GIB] [--vhd | --iso] \
+         [--admin-key FILE] [--builder | --forge DIR | --mail DIR | --devbox] [--size GIB] [--vhd | --iso] \
          [--from-release [--release-url URL] [--release-root FILE]] [--publisher-url URL --publisher-root FILE]\n       \
          --builder               grant the primary account KVM access on a persistent disk\n       \
          --forge DIR             build the persistent forge with operator.pub, primary,\n       \
          \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
+         --mail DIR              build the persistent mail server with operator.pub and\n       \
+         \x20                       mail (see td-mta/OPERATING.md)\n       \
          --devbox                mark a persistent disk a devbox's, whose sshd keeps\n       \
          \x20                       a NoCloud seed's keys (td-forge/DEVBOXES.md)\n       \
          --admin-key FILE        enroll Ed25519 admin keys, one per line\n       \
@@ -114,7 +126,7 @@ pub(crate) fn usage() -> String {
          --user NAME             the account SSH admits (default $USER)\n       \
          --authorized-keys FILE  OpenSSH {KEY_TYPE} public keys it admits; repeatable\n       \
          \x20                       (default every ~/.ssh/*.pub holding only {KEY_TYPE}\n       \
-         \x20                       keys, excluding admin and forge operator keys)\n       \
+         \x20                       keys, excluding admin and operator keys)\n       \
          --size GIB              the disk's size (default {DEFAULT_DISK_GIB})\n       \
          --vhd                   append a fixed-VHD footer, the disk format Azure\n       \
          \x20                       takes and AWS imports (at most {MAX_VHD_GIB} GiB)\n       \
@@ -124,7 +136,7 @@ pub(crate) fn usage() -> String {
          --publisher-root FILE   its public root document (both options together,\n       \
          \x20                       raw or VHD, standard or forge server)\n       \
          --from-release          compose from the signed prebuilt release instead of\n       \
-         \x20                       building the system; not with --builder\n       \
+         \x20                       building the system; not with --builder or --mail\n       \
          --release-url URL       its repository: https://, loopback http:// or\n       \
          \x20                       file:/absolute/path (default {ENDPOINT})\n       \
          --release-root FILE     the root document it must verify under (default\n       \
@@ -178,16 +190,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
                 }
             }
             "--authorized-keys" => keys.push(PathBuf::from(value("a file")?)),
-            "--builder" | "--forge" => {
+            "--builder" | "--forge" | "--mail" => {
                 if profile != ServerProfile::Standard {
                     return Err(
-                        "--builder and --forge are mutually exclusive and cannot repeat".into(),
+                        "--builder, --forge and --mail are mutually exclusive and cannot repeat"
+                            .into(),
                     );
                 }
-                profile = if argument == "--builder" {
-                    ServerProfile::Builder
-                } else {
-                    ServerProfile::Forge(PathBuf::from(value("a directory")?))
+                profile = match argument.as_str() {
+                    "--forge" => ServerProfile::Forge(PathBuf::from(value("a directory")?)),
+                    "--mail" => ServerProfile::Mail(PathBuf::from(value("a directory")?)),
+                    _ => ServerProfile::Builder,
                 };
             }
             "--devbox" => {
@@ -249,7 +262,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     }
     let format = format.unwrap_or(Format::Raw);
     if profile != ServerProfile::Standard && format == Format::Iso {
-        return Err("--builder and --forge require a persistent disk".into());
+        return Err("--builder, --forge and --mail require a persistent disk".into());
     }
     if devbox && (profile != ServerProfile::Standard || format == Format::Iso) {
         return Err(td_engine::allocation::string_in(
@@ -263,7 +276,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     let publisher = match (publisher_url, publisher_root) {
         (None, None) => None,
         (Some(url), Some(root)) => {
-            if profile == ServerProfile::Builder || format == Format::Iso {
+            let builds = matches!(profile, ServerProfile::Builder | ServerProfile::Mail(_));
+            if builds || format == Format::Iso {
                 return Err(refuse(
                     "a publisher requires a standard or forge server disk",
                 ));
@@ -287,8 +301,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     if !released && source != Source::default() {
         return Err("--release-url and --release-root go with --from-release".into());
     }
-    if released && profile == ServerProfile::Builder {
-        return Err("the builder server has no signed release; build it from source".into());
+    if released && matches!(profile, ServerProfile::Builder | ServerProfile::Mail(_)) {
+        return Err("this server has no signed release; build it from source".into());
     }
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
@@ -367,6 +381,7 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
     }
     let operators = options
         .forge()
+        .or(options.mail())
         .map(|dir| {
             read_key_file(&super::fixture_path(
                 &Alloc::UNLIMITED,
@@ -383,10 +398,10 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         operators.as_deref(),
         options.keys.is_empty(),
     )?;
-    if let (Some(dir), Some(operators)) = (options.forge(), operators) {
+    if let (Some(dir), Some(operators)) = (options.forge(), &operators) {
         let read = |name| read_key_file(&super::fixture_path(&Alloc::UNLIMITED, dir, name)?);
         account.enroll_forge(
-            &operators,
+            operators,
             read("primary")?,
             read("backup")?,
             read("known_hosts")?,
@@ -422,6 +437,10 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
                 .map_err(|_| String::new())?,
             trust,
         });
+    }
+    if let (Some(dir), Some(operators)) = (options.mail(), &operators) {
+        let settings = super::fixture_path(&Alloc::UNLIMITED, dir, "mail")?;
+        account.enroll_mail(operators, read_key_file(&settings)?)?;
     }
     if options.devbox {
         account.enroll_devbox()?;
@@ -1278,7 +1297,12 @@ mod tests {
             assert_eq!(image.publisher, Some((pair[1].into(), pair[3].into())));
             assert_eq!(image.stem(), if choices.is_empty() { STEM } else { FORGE });
         }
-        for bad in [vec!["--builder"], vec!["--iso"], pair.to_vec()] {
+        for bad in [
+            vec!["--builder"],
+            vec!["--mail", "cfg"],
+            vec!["--iso"],
+            pair.to_vec(),
+        ] {
             assert!(parse_args(&args(&[bad.as_slice(), &pair].concat())).is_err());
         }
         assert!(parse_args(&args(&pair[..2])).is_err());
@@ -1345,6 +1369,10 @@ mod tests {
             PathBuf::from(DEFAULT_ISO_OUT)
         );
         assert_eq!(
+            parse_args(&args(&["--mail", "config"])).unwrap().stem(),
+            MAIL
+        );
+        assert_eq!(
             parse_args(&args(&["--forge", "config"])).unwrap().stem(),
             FORGE
         );
@@ -1403,6 +1431,12 @@ mod tests {
             vec!["--devbox", "--devbox"],
             vec!["--devbox", "--builder"],
             vec!["--forge", "c", "--devbox"],
+            vec!["--forge", "c", "--mail", "m"],
+            vec!["--mail", "m", "--builder"],
+            vec!["--mail", "m", "--mail", "m"],
+            vec!["--mail", "m", "--iso"],
+            vec!["--mail", "m", "--devbox"],
+            vec!["--mail", "m", "--from-release"],
             vec!["--out"],
             vec!["--out", "a", "--out", "b"],
             vec!["--user", "a", "--user", "b"],

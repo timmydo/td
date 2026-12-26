@@ -2356,6 +2356,13 @@ mod tests {
         ("forge-server-x86-64", "{root}/real-root/etc/netup"),
         ("forge-server-x86-64", "{root}/real-root/etc/bootsuccess"),
         ("forge-server-x86-64", "{root}/real-root/etc/healthwatch"),
+        ("mail-server-x86-64", "{root}/selector-init"),
+        ("mail-server-x86-64", "{root}/deployment-init"),
+        ("mail-server-x86-64", "{root}/real-root/etc/shutdown"),
+        ("mail-server-x86-64", "{root}/real-root/etc/rootcheck"),
+        ("mail-server-x86-64", "{root}/real-root/etc/netup"),
+        ("mail-server-x86-64", "{root}/real-root/etc/bootsuccess"),
+        ("mail-server-x86-64", "{root}/real-root/etc/healthwatch"),
     ];
 
     /// True if `cmd` appears in `s` as a whole command word. Every
@@ -2970,6 +2977,7 @@ mod tests {
                         | "server-x86-64"
                         | "builder-server-x86-64"
                         | "forge-server-x86-64"
+                        | "mail-server-x86-64"
                 ) && matches!(
                     path.as_str(),
                     "{root}/selector-init" | "{root}/deployment-init"
@@ -3022,6 +3030,7 @@ mod tests {
             ("server-x86-64", 0, 1),
             ("builder-server-x86-64", 0, 1),
             ("forge-server-x86-64", 0, 1),
+            ("mail-server-x86-64", 0, 1),
         ] {
             let recipe = recipes
                 .iter()

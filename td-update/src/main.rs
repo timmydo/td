@@ -365,6 +365,7 @@ fn profile_from_os_release(release: &str) -> Result<&'static str> {
         (Some("server-x86-64"), None) => Ok("server-x86-64"),
         (Some("builder-server-x86-64"), None) => Ok("builder-server-x86-64"),
         (Some("forge-server-x86-64"), None) => Ok("forge-server-x86-64"),
+        (Some("mail-server-x86-64"), None) => Ok("mail-server-x86-64"),
         _ => Err("expected one supported VARIANT_ID in /etc/os-release".into()),
     }
 }
@@ -935,6 +936,7 @@ fn main() {
             "server-x86-64",
             "forge-server-x86-64",
             "builder-server-x86-64",
+            "mail-server-x86-64",
         ] {
             let text = format!("ID=td\nVARIANT_ID={variant}\nBUILD_ID=abc\n");
             assert_eq!(profile_from_os_release(&text).unwrap(), variant);

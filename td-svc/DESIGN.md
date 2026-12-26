@@ -1861,7 +1861,7 @@ path is untrusted (a link, not a regular file, not root's, or writable
 by others); a marker that only the command's stricter check refuses, or
 another device at that path, fails the unit. Neither changes anything.
 Neither the ordinary server nor the forge grants this access. The
-builder image starts no worker and cannot also select `--forge`.
+builder image starts no worker and cannot also select `--forge` or `--mail`.
 
 The optional `forge-server-x86-64` variant defines eight daemons after
 sysinit. `forge-db` runs as td-git; its probe, `td-forge appliance
@@ -1895,6 +1895,16 @@ shutdown.
 Boot health still depends on the server services, so an
 uninitialized repository or unreachable remote leaves SSH available.
 See [the account and storage contract](../td-forge/DESIGN.md#td-server-profile).
+
+The optional `mail-server-x86-64` variant adds the desktop's `time` daemon,
+the oneshot `mta-disk`, which mounts the store's disk, and six daemons.
+`mta-db` requires the disk; its probe waits until the store answers with the
+packaged schema. The other five require `mta-db`. Three of them exec a fixed
+root launcher that binds one port and gives the listener to a service
+account, as `review-https` does. Before `/var` is unmounted at shutdown, the
+script unmounts the store's disk. Boot health does not depend on mail, so a
+server without its disk still admits its administrator.
+See [accounts and units](../td-mta/SERVER.md#accounts-and-units).
 
 Each shared unit is the desktop's stanza key for key, which a recipe test
 holds, except three. hostname is ordered after
@@ -1998,7 +2008,7 @@ every `--authorized-keys` file. With no file named, it takes every
 `~/.ssh/*.pub` holding only keys the account admits and names each file it
 skipped and why. A named file with no key or an invalid line is refused.
 Discovery excludes explicitly enrolled administrator
-and forge operator keys. Supply `--authorized-keys` to grant those keys
+and forge or mail operator keys. Supply `--authorized-keys` to grant those keys
 shell access as well. Key
 comments are kept. The image is td-install/DESIGN.md §4's layout at a
 512-byte sector, sized by `--size` (8 GiB by default). The ESP holds the
@@ -2037,7 +2047,7 @@ The private test network has no upstream Git service.
 
 `--from-release` composes the same image from a published deployment
 (net/RELEASES.md) and builds no recipe. It takes every option but
-`--builder`, whose profile has no release stream. Building from source is
+`--builder` and `--mail`, whose profiles have no release stream. Building from source is
 the default and needs no td site. `--release-url` names another
 repository, `file:/absolute/path` included, and `--release-root` another
 root document. The defaults are the endpoint and root that td-admin

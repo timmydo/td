@@ -680,9 +680,12 @@ fn initialize_official_release() -> Result<()> {
     recovery::finish(state)?;
     if !crate::present(Path::new(RELEASE_POLICY))? {
         let profile = crate::installed_profile()?;
-        // The builder has no signed release stream; a forge follows its own
-        // only once configure-release names it.
-        if matches!(profile, "forge-server-x86-64" | "builder-server-x86-64") {
+        // The builder and mail servers have no signed release stream. A forge
+        // follows its own only once configure-release names it.
+        if matches!(
+            profile,
+            "forge-server-x86-64" | "builder-server-x86-64" | "mail-server-x86-64"
+        ) {
             return Ok(());
         }
         initialize_release(state, OFFICIAL_ENDPOINT, OFFICIAL_ROOT, profile)?;

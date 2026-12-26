@@ -166,11 +166,9 @@ struct User {
     gecos: &'static str,
     home: &'static str,
     shell: &'static str,
-    /// Supplementary groups; the primary group is `name`. NOTE: `build_group` only
-    /// materialises `"wheel"` (gid 10) today; declaring any other supplementary group
-    /// would be silently dropped from `/etc/group`, so `system_def_is_self_consistent`
-    /// rejects it at `cargo test`. To support a new group, give it a gid in
-    /// `build_group` first, then it may be named here.
+    /// Supplementary groups: `"wheel"` (gid 10), or the primary group of another
+    /// account of the same profile. The tests refuse any other name, which
+    /// `build_group` would leave out. The primary group is `name`.
     groups: &'static [&'static str],
     passwordless: bool,
     /// Mark this account with td-login's exact service-only class.
@@ -960,6 +958,64 @@ const FORGE: SystemDef = SystemDef {
     ..SERVER
 };
 
+/// The mail server (td-mta/SERVER.md, "The image").
+const MAIL: SystemDef = SystemDef {
+    stem: "mail-server-x86-64",
+    users: &[
+        ROOT_ACCOUNT,
+        ADMIN_ACCOUNT,
+        ADMIN_BUILD_ACCOUNT,
+        PROFILER_ACCOUNT,
+        NETD_ACCOUNT,
+        INSTALLER_ACCOUNT,
+        PRIMARY_ACCOUNT,
+        // In the groups of the services, whose sockets it makes.
+        User {
+            name: "td-mta",
+            uid: 970,
+            gid: 970,
+            gecos: "Mail Store",
+            home: "/home/td-mta",
+            shell: "/bin/td-mta",
+            groups: &["td-mta-in", "td-mta-out", "td-mta-web", "td-mta-acme"],
+            ..ADMIN_ACCOUNT
+        },
+        User {
+            name: "td-mta-in",
+            uid: 971,
+            gid: 971,
+            gecos: "Mail Receiving",
+            home: "/home/td-mta-in",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-mta-out",
+            uid: 972,
+            gid: 972,
+            gecos: "Mail Relay",
+            home: "/home/td-mta-out",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-mta-web",
+            uid: 973,
+            gid: 973,
+            gecos: "Mail Clients",
+            home: "/home/td-mta-web",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-mta-acme",
+            uid: 974,
+            gid: 974,
+            gecos: "Mail Certificates",
+            home: "/home/td-mta-acme",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+    ],
+    ..SERVER
+};
+
 impl SystemDef {
     fn hosts_kvm(&self) -> bool {
         self.desktop() || self.stem == BUILDER.stem
@@ -967,6 +1023,10 @@ impl SystemDef {
 
     fn forge(&self) -> bool {
         self.stem == FORGE.stem
+    }
+
+    fn mail(&self) -> bool {
+        self.stem == MAIL.stem
     }
 
     fn desktop(&self) -> bool {
@@ -1564,7 +1624,13 @@ fn build_group(sys: &SystemDef) -> String {
     let mut s = String::new();
     // Primary group per user (group name == user name).
     for u in sys.users {
-        s.push_str(&format!("{}:x:{}:\n", u.name, u.gid));
+        let members: Vec<&str> = sys
+            .users
+            .iter()
+            .filter(|member| member.groups.contains(&u.name))
+            .map(|member| member.name)
+            .collect();
+        s.push_str(&format!("{}:x:{}:{}\n", u.name, u.gid, members.join(",")));
     }
     s.push_str(&format!("{SSHD_PRIVSEP_USER}:x:{SSHD_PRIVSEP_GID}:\n"));
     // A `wheel` group (gid 10) whose members are the users that declare it.
@@ -1595,11 +1661,19 @@ fn build_group(sys: &SystemDef) -> String {
     s
 }
 
+/// Whether `build_group` puts a member into `group`.
+#[cfg(test)]
+fn known_group(sys: &SystemDef, group: &str) -> bool {
+    group == "wheel" || sys.users.iter().any(|user| user.name == group)
+}
+
 fn gets_generic_persistent_home_setup(user: &User) -> bool {
-    // Keep publisher and gateway credentials across deployments.
+    // Keep publisher and gateway credentials across deployments. The mail
+    // gateway holds its uploads there.
     user.uid != 0
         && user.uid != ADMIN_ACCOUNT.uid
-        && (!user.service_only || matches!(user.name, "td-publish" | "td-review-https"))
+        && (!user.service_only
+            || matches!(user.name, "td-publish" | "td-review-https" | "td-mta-web"))
 }
 
 /// Root's generated record, which the autotest health leg requires whole.
@@ -1633,6 +1707,8 @@ fn password_field(u: &User) -> &'static str {
         "td-admin-key-only"
     } else if u.name == "td-git" {
         "td-git-key-only"
+    } else if u.name == "td-mta" {
+        "td-mta-key-only"
     } else if u.service_only {
         "!td-service"
     } else if u.passwordless {
@@ -1888,6 +1964,36 @@ const SERVER_TD_SVC_UNITS: &[&str] = &[
 fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
     match sys.profile {
         Profile::Desktop => TD_SVC_UNITS,
+        Profile::Server if sys.mail() => &[
+            "time",
+            "mta-disk",
+            "mta-db",
+            "mta-acme",
+            "mta-receive",
+            "mta-web",
+            "mta-relay",
+            "mta-upkeep",
+            "server-setup",
+            "power-button",
+            "metadata",
+            "hostname",
+            "profiler",
+            "profiler-evidence",
+            "network",
+            "cloud-metadata",
+            "bootsuccess",
+            "healthwatch",
+            "forge-worker",
+            "forge-reviewer",
+            "sshd",
+            "td-admin",
+            "td-firstboot",
+            "devbox-glibc",
+            "devbox-kvm",
+            "devbox-keys",
+            "rootcheck",
+            "netup",
+        ],
         Profile::Server if sys.forge() => &[
             "forge-db",
             "forge-prepare",
@@ -2141,6 +2247,95 @@ stop=leaf
 log=/var/log/svc/review-https.log
 ";
 
+/// td-mta/SERVER.md, "Accounts and units".
+const MAIL_UNITS: &str = "
+[time]
+type=daemon
+exec=/bin/td-time serve
+after=td-firstboot
+requires=td-firstboot
+restart=on-failure
+log=/var/log/svc/time.log
+
+# Mounts the disk of the store, and formats one that is blank. Without it
+# the units below are skipped until the next boot.
+[mta-disk]
+type=oneshot
+exec=/bin/td-disks server-data 9c1f3b52-6f0e-4d7c-8a51-2d3f6b7e9a04 /var/home/td-mta 970
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+timeout=180
+log=/var/log/svc/mta-disk.log
+
+[mta-db]
+type=daemon
+exec=/bin/td-login exec-as td-mta -- /bin/td-mta appliance database
+after=mta-disk
+requires=mta-disk
+ready=/bin/td-login exec-as td-mta -- /bin/td-mta appliance database-ready
+ready-timeout=300
+restart=always
+stop=leaf
+log=/var/log/svc/mta-db.log
+
+[mta-acme]
+type=daemon
+exec=/bin/td-mta appliance acme
+after=mta-db
+requires=mta-db
+restart=always
+stop=leaf
+log=/var/log/svc/mta-acme.log
+
+[mta-receive]
+type=daemon
+exec=/bin/td-mta appliance receive
+after=mta-db
+requires=mta-db
+restart=always
+stop=leaf
+log=/var/log/svc/mta-receive.log
+
+[mta-web]
+type=daemon
+exec=/bin/td-mta appliance web
+after=mta-db
+requires=mta-db
+restart=always
+stop=leaf
+log=/var/log/svc/mta-web.log
+
+[mta-relay]
+type=daemon
+exec=/bin/td-login exec-service-as td-mta-out -- /bin/td-mta serve relay
+after=mta-db
+requires=mta-db
+restart=always
+stop=leaf
+log=/var/log/svc/mta-relay.log
+
+[mta-upkeep]
+type=daemon
+exec=/bin/td-login exec-as td-mta -- /bin/td-mta serve upkeep
+after=mta-db
+requires=mta-db
+restart=always
+stop=leaf
+log=/var/log/svc/mta-upkeep.log
+";
+
+/// The store server's settings: each role's socket admits its account.
+const MAIL_DATABASE: &str = "\
+connections 64
+cache-frames 8192
+max-size 32G
+role owner group 970 reserve 6 uploads 4
+role receive group 971 reserve 8 uploads 4
+role relay group 972 reserve 4 uploads 4
+role frontend group 973 reserve 16 uploads 4
+role acme group 974 reserve 2
+";
+
 /// `/etc/td-svc.conf` — the boot's ordering contract, as a graph rather than as line
 /// order in the inittab.
 ///
@@ -2205,7 +2400,13 @@ fn build_td_svc_conf(sys: &SystemDef) -> String {
 /// hostname, so a candidate whose only way in does not listen is not marked
 /// healthy.
 fn build_server_td_svc_conf(sys: &SystemDef) -> String {
-    let forge = if sys.forge() { FORGE_UNITS } else { "" };
+    let service = if sys.forge() {
+        FORGE_UNITS
+    } else if sys.mail() {
+        MAIL_UNITS
+    } else {
+        ""
+    };
     let sysinit = "hostname,td-firstboot,rootcheck,netup";
     format!(
         "# Generated by the server-x86-64 recipe. Edit build_server_td_svc_conf, not this file.\n\
@@ -2380,7 +2581,7 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          restart=always\n\
          log=/var/log/svc/sshd.log\n\
          console=yes\n\
-         stop=leaf\n{forge}",
+         stop=leaf\n{service}",
         metadata = svc_timeouts::METADATA,
         hostname = svc_timeouts::HOSTNAME,
         firstboot = svc_timeouts::FIRSTBOOT,
@@ -3695,6 +3896,8 @@ fn sshd_render_step(sys: &SystemDef) -> &'static str {
         "/bin/td-firstboot render-primary-sshd /sysroot || exit 1"
     } else if sys.forge() {
         "/bin/td-firstboot render-primary-sshd --forge /sysroot || exit 1"
+    } else if sys.mail() {
+        "/bin/td-firstboot render-primary-sshd --mail /sysroot || exit 1"
     } else {
         "/bin/td-firstboot render-primary-sshd --provisioned-keys /sysroot || exit 1"
     }
@@ -3903,6 +4106,18 @@ fn build_deployment_init(sys: &SystemDef) -> String {
     {
         return String::new();
     }
+    if sys.mail()
+        && allocation::push_str_in(
+            &allocation::Alloc::UNLIMITED,
+            &mut init,
+            "/bin/td-util mkdir /sysroot/run/td-mta\n\
+         /bin/td-util chown 970:970 /sysroot/run/td-mta\n\
+         /bin/td-util chmod 0711 /sysroot/run/td-mta\n",
+        )
+        .is_err()
+    {
+        return String::new();
+    }
     // The forge's retired public origin left a setting, a snapshot tree, a
     // gateway home holding a key under an unassigned uid, and unit logs.
     // Nothing reads them; a failed removal must not cost a boot.
@@ -3975,14 +4190,21 @@ fn build_tty_session() -> String {
         .into()
 }
 
+/// The disk of the store is mounted below `/var`, if it was there.
+const MAIL_DISK_RELEASE: &str = "\
+if /bin/grep -q ' /var/home/td-mta ' /proc/mounts; then \
+/bin/umount /var/home/td-mta || { echo 'td-shutdown: umount of the mail disk failed' >&2; ok=0; }; fi
+";
+
 fn build_shutdown(sys: &SystemDef) -> String {
     if !sys.desktop() {
         // No application or portal files to release.
+        let disk = if sys.mail() { MAIL_DISK_RELEASE } else { "" };
         return format!(
             "#!/bin/sh\n\
              ok=1\n\
              /bin/td-init sync || {{ echo 'td-shutdown: sync failed' >&2; ok=0; }}\n\
-             /bin/umount /var || {{ echo 'td-shutdown: umount /var failed' >&2; ok=0; }}\n\
+             {disk}/bin/umount /var || {{ echo 'td-shutdown: umount /var failed' >&2; ok=0; }}\n\
              /bin/umount -a -r --exclude /run || {{ echo 'td-shutdown: final unmount failed' >&2; ok=0; }}\n\
              /bin/td-util test \"$ok\" = 1 && echo {SYSTEM_SHUTDOWN_MARKER}\n"
         );
@@ -5566,7 +5788,8 @@ fn sshd_jail_evidence() -> String {
     )
 }
 
-/// Every parent directory needed by either `/etc` table, including intermediate
+/// Every parent directory needed by either `/etc` table or by the file that names
+/// the mail services' database, including intermediate
 /// parents. The same list drives staging and the fail-closed directory and symlink
 /// sweeps, so adding a nested immutable name cannot create an unchecked subtree.
 fn etc_dirs(sys: &SystemDef) -> Vec<&'static str> {
@@ -5575,6 +5798,7 @@ fn etc_dirs(sys: &SystemDef) -> Vec<&'static str> {
         .iter()
         .map(|entry| entry.etc)
         .chain(immutable_etc(sys).into_iter().map(|entry| entry.etc))
+        .chain(sys.mail().then_some("td-mta/database"))
     {
         for (index, _) in path.match_indices('/') {
             if let Some(dir) = path.get(..index) {
@@ -6623,6 +6847,26 @@ fn collect_root_steps(
                 exec: false,
             })?;
         }
+    }
+    if sys.mail() {
+        for name in ["td-mta", "td-db-server", "td-disks", "td-time"] {
+            add(Step::CopyTree {
+                from: format!("{{in:{name}}}"),
+                dest: format!("{{root}}/real-root{{in:{name}}}"),
+            })?;
+            add(Step::Symlink {
+                target: format!("{{in:{name}}}/bin/{name}"),
+                link: format!("{{root}}/real-root/bin/{name}"),
+            })?;
+        }
+        add(Step::MkDir {
+            path: "{root}/real-root/etc/td-mta".into(),
+        })?;
+        add(Step::WriteFile {
+            path: "{root}/real-root/etc/td-mta/database".into(),
+            content: MAIL_DATABASE.into(),
+            exec: false,
+        })?;
     }
     for link in [
         "{root}/real-root/bin/td-update",
@@ -7788,6 +8032,10 @@ pub(super) fn forge_recipe() -> Recipe {
     system_recipe(&allocation::Alloc::UNLIMITED, &FORGE)
 }
 
+pub(super) fn mail_recipe() -> Recipe {
+    system_recipe(&allocation::Alloc::UNLIMITED, &MAIL)
+}
+
 /// The desktop additions to the standard server: the session substrate, the td-ui
 /// programs, in-guest update and installation, the development VM bridge,
 /// the session authority and td-ui's faces.
@@ -7827,9 +8075,11 @@ fn profile_inputs(sys: &SystemDef, inputs: &[&'static str]) -> Vec<&'static str>
             sys.desktop()
                 || !DESKTOP_INPUTS.contains(input)
                 || (*input == "td-seatd" && sys.hosts_kvm())
+                || (matches!(*input, "td-disks" | "td-time") && sys.mail())
         })
-        .chain(sys.forge().then_some("td-db-server"))
+        .chain((sys.forge() || sys.mail()).then_some("td-db-server"))
         .chain(sys.forge().then_some("td-https"))
+        .chain(sys.mail().then_some("td-mta"))
         .collect()
 }
 
@@ -8284,7 +8534,7 @@ mod tests {
     #[test]
     fn root_skeleton_modes_are_independent_of_the_builders_umask() {
         const ROOT: &str = "{root}/real-root";
-        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE, &MAIL] {
             let steps = system_recipe(&TEST_ALLOC, sys).steps.unwrap();
             let mut expected = vec![ROOT];
             let mut normalized = false;
@@ -13347,18 +13597,8 @@ td_login() {
                 u.name,
                 u.shell
             );
-            // build_group materialises only `wheel` from a declared supplementary
-            // group (svc-log follows the primary by uid instead); any
-            // other declared group would be silently dropped from /etc/group (its
-            // membership lost), so reject it until build_group learns to emit it.
             for g in u.groups {
-                assert!(
-                    *g == "wheel",
-                    "user '{}' declares supplementary group '{}', but build_group only \
-                     materialises \"wheel\"; give it a gid in build_group before naming it here",
-                    u.name,
-                    g
-                );
+                assert!(known_group(&SYSTEM, g), "{}: {g}", u.name);
             }
         }
         assert!(
@@ -15231,7 +15471,7 @@ td_login() {
         // The image's own file keeps naming no build.
         assert!(!build_os_release(&SYSTEM).contains("BUILD_ID"));
         assert!(!build_os_release(&SYSTEM).contains("VERSION"));
-        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE, &MAIL] {
             let variant = format!("VARIANT_ID={}", sys.stem);
             assert!(build_os_release(sys).lines().any(|line| line == variant));
         }
@@ -20688,7 +20928,7 @@ mod server_tests {
     /// (td-forge/DEVBOXES.md, "The machine").
     #[test]
     fn every_profile_stages_td_mux() {
-        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE, &MAIL] {
             let steps = real_root_steps(&TEST_ALLOC, sys).unwrap();
             assert!(
                 steps.iter().any(|step| matches!(
@@ -20737,7 +20977,7 @@ mod server_tests {
                 _ => None,
             })
         };
-        for sys in [&SERVER, &BUILDER, &FORGE] {
+        for sys in [&SERVER, &BUILDER, &FORGE, &MAIL] {
             let steps = real_root_steps(&TEST_ALLOC, sys).unwrap();
             for at in ["/lib64", GLIBC_DEFAULT_DIR] {
                 assert_eq!(link(&steps, at).as_deref(), Some(NATIVE_GLIBC_RUN), "{at}");
@@ -20792,7 +21032,7 @@ mod server_tests {
         let run = format!("[ -e {NATIVE_GLIBC_RUN} ] || [ -L {NATIVE_GLIBC_RUN} ]");
         assert!(SERVER_GLIBC_ROOTCHECK.contains(&marker));
         assert!(SERVER_GLIBC_ROOTCHECK.contains(&run));
-        for sys in [&SERVER, &BUILDER, &FORGE] {
+        for sys in [&SERVER, &BUILDER, &FORGE, &MAIL] {
             assert!(build_rootcheck(sys).contains(SERVER_GLIBC_ROOTCHECK));
             let shape = shape_check(&TEST_ALLOC, sys);
             for link in ["lib64", "lib/x86_64-linux-gnu"] {
@@ -20816,12 +21056,13 @@ mod server_tests {
         assert_eq!(profile_sections(&SERVER, text), "a; b; s; c");
         assert_eq!(profile_sections(&BUILDER, text), "a; b; s; k; c");
         assert_eq!(profile_sections(&FORGE, text), "a; b; s; c");
+        assert_eq!(profile_sections(&MAIL, text), "a; b; s; c");
         // An unmatched marker stays where the shell will refuse to run it.
         assert_eq!(
             profile_sections(&SERVER, "a; @DESKTOP{@b"),
             "a; @DESKTOP{@b"
         );
-        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE, &MAIL] {
             let check = shape_check(&TEST_ALLOC, sys);
             for marker in [
                 DESKTOP_OPEN,
@@ -21001,7 +21242,7 @@ mod server_tests {
     /// desktop that do not depend on a seat or a console login.
     #[test]
     fn the_servers_accounts_are_self_consistent() {
-        for sys in [&SERVER, &BUILDER, &FORGE] {
+        for sys in [&SERVER, &BUILDER, &FORGE, &MAIL] {
             let users = sys.users;
             for user in users {
                 for (what, same) in [
@@ -21034,10 +21275,14 @@ mod server_tests {
                     user.name
                 );
                 assert!(valid_account_name(user.name), "{}", user.name);
+                for group in user.groups {
+                    assert!(known_group(sys, group), "{}: {group}", user.name);
+                }
                 assert!(valid_home(user.uid, user.home), "{}", user.name);
                 assert!(
                     (user.uid == ADMIN_ACCOUNT.uid && user.shell == "/bin/td-admin")
                         || (sys.forge() && user.name == "td-git" && user.shell == "/bin/td-forge")
+                        || (sys.mail() && user.name == "td-mta" && user.shell == "/bin/td-mta")
                         || user
                             .shell
                             .strip_prefix("/bin/")
@@ -21076,7 +21321,7 @@ mod server_tests {
     /// nothing requiring it.
     #[test]
     fn a_server_grants_kvm_only_on_a_builder_or_under_the_devbox_marker() {
-        for sys in [&SERVER, &BUILDER, &FORGE] {
+        for sys in [&SERVER, &BUILDER, &FORGE, &MAIL] {
             let table = tests::parse_table(&build_td_svc_conf(sys));
             let unit = |name: &str| {
                 table
@@ -21115,7 +21360,7 @@ mod server_tests {
         assert_eq!(build_td_svc_conf(&BUILDER), build_td_svc_conf(&SERVER));
         assert_eq!(build_group(&BUILDER), build_group(&SERVER));
         assert_eq!(build_passwd(&BUILDER), build_passwd(&SERVER));
-        for sys in [&SERVER, &FORGE] {
+        for sys in [&SERVER, &FORGE, &MAIL] {
             assert!(!build_inittab(sys).contains("assign-kvm"));
             assert!(!shape_check(&TEST_ALLOC, sys).contains("{in:td-seatd}"));
         }
@@ -21256,6 +21501,108 @@ mod server_tests {
                 !ssh_policy::config("ada", form, ssh_policy::Provisioned::Server)
                     .contains("td-git")
             );
+        }
+    }
+
+    #[test]
+    fn the_mail_profile_serves_mail_and_only_its_disk_admits_the_store() {
+        let table = build_td_svc_conf(&MAIL);
+        assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
+        let units = tests::parse_table(&table);
+        let unit = |name: &str| {
+            units
+                .iter()
+                .find(|(unit, _)| unit == name)
+                .map(|(_, keys)| keys)
+                .unwrap()
+        };
+        assert_eq!(value(unit("mta-db"), "requires"), Some("mta-disk"));
+        assert_eq!(value(unit("mta-db"), "after"), Some("mta-disk"));
+        for (name, exec) in [
+            ("mta-acme", "/bin/td-mta appliance acme"),
+            ("mta-receive", "/bin/td-mta appliance receive"),
+            ("mta-web", "/bin/td-mta appliance web"),
+            (
+                "mta-relay",
+                "/bin/td-login exec-service-as td-mta-out -- /bin/td-mta serve relay",
+            ),
+            (
+                "mta-upkeep",
+                "/bin/td-login exec-as td-mta -- /bin/td-mta serve upkeep",
+            ),
+        ] {
+            assert_eq!(value(unit(name), "exec"), Some(exec));
+            assert_eq!(value(unit(name), "requires"), Some("mta-db"), "{name}");
+            assert_eq!(value(unit(name), "after"), Some("mta-db"), "{name}");
+            assert_eq!(value(unit(name), "restart"), Some("always"), "{name}");
+            assert_eq!(value(unit(name), "stop"), Some("leaf"), "{name}");
+        }
+        // The one time service of td, as the desktop runs it.
+        let desktop = tests::parse_table(&build_td_svc_conf(&SYSTEM));
+        let time = desktop.iter().find(|(unit, _)| unit == "time").unwrap();
+        assert_eq!(unit("time"), &time.1);
+
+        let passwd = build_passwd(&MAIL);
+        assert!(
+            passwd.contains("td-mta:td-mta-key-only:970:970:Mail Store:/home/td-mta:/bin/td-mta\n")
+        );
+        for (role, account) in [
+            ("owner", "td-mta"),
+            ("receive", "td-mta-in"),
+            ("relay", "td-mta-out"),
+            ("frontend", "td-mta-web"),
+            ("acme", "td-mta-acme"),
+        ] {
+            let user = MAIL.users.iter().find(|user| user.name == account).unwrap();
+            assert!(
+                MAIL_DATABASE.contains(&format!("role {role} group {} ", user.gid)),
+                "{role}"
+            );
+            if account != "td-mta" {
+                assert!(user.service_only && user.shell == "/bin/false");
+                // The store's server gives each socket to its account.
+                assert!(supplementary_gids(&MAIL, "td-mta").contains(&user.gid));
+            }
+        }
+        assert_eq!(MAIL_DATABASE.matches("role ").count(), 5);
+        // The image check looks into no other directory under /etc.
+        let steps = real_root_steps(&TEST_ALLOC, &MAIL).unwrap();
+        let etc = "{root}/real-root/etc/";
+        for step in &steps {
+            if let Step::MkDir { path } = step {
+                if let Some(dir) = path.strip_prefix(etc) {
+                    assert!(etc_dirs(&MAIL).contains(&dir), "/etc/{dir} is undeclared");
+                }
+            }
+        }
+
+        let init = build_deployment_init(&MAIL);
+        assert!(init.contains("render-primary-sshd --mail /sysroot"));
+        assert!(init.contains("chown 970:970 /sysroot/run/td-mta\n"));
+        assert!(init.contains("chmod 0711 /sysroot/run/td-mta\n"));
+        assert!(init.contains("chown 973:973 /sysroot/var/home/td-mta-web\n"));
+        let shutdown = build_shutdown(&MAIL);
+        assert!(
+            shutdown.find("umount /var/home/td-mta").unwrap()
+                < shutdown.find("/bin/umount /var ||").unwrap()
+        );
+        assert_eq!(
+            shutdown.replace(MAIL_DISK_RELEASE, ""),
+            build_shutdown(&SERVER)
+        );
+
+        let inputs = profile_inputs(&MAIL, DESKTOP_INPUTS);
+        assert_eq!(inputs, ["td-time", "td-disks", "td-db-server", "td-mta"]);
+        let policy = ssh_policy::config(
+            "ada",
+            ssh_policy::Form::Ordinary,
+            ssh_policy::Provisioned::Mail,
+        );
+        assert!(policy.contains("AllowUsers ada td-admin td-mta\n"));
+        assert!(policy.contains("Match User td-mta\n\tAuthorizedKeysFile /var/lib/td/mail-key .ssh/authorized_keys\n\tPermitTTY no\n\tMaxSessions 1\n"));
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
+            assert!(!build_passwd(sys).contains("td-mta"));
+            assert!(!build_td_svc_conf(sys).contains("td-mta"));
         }
     }
 }

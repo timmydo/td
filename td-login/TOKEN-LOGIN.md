@@ -842,7 +842,8 @@ The optional forge variant explicitly lists the primary, td-admin
 and td-git in both forms. Only td-git reads `/var/lib/td/forge-key`
 and its own delegated `.ssh/authorized_keys`. It accepts one channel
 without a PTY. The forge shell requires per-key forced commands. No
-provisioned primary or metadata key grants a forge role by default.
+provisioned primary or metadata key grants a forge role by default. The mail
+variant does the same for td-mta with `/var/lib/td/mail-key`.
 
 ## Cutover
 

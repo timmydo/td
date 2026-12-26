@@ -57,6 +57,8 @@ pub(crate) struct ProvisionedAccount {
     admin_key: Option<String>,
     pub(crate) publisher: Option<super::native_boot::server_image::Publisher>,
     forge: Option<Forge>,
+    /// The operator keys and settings of a mail server (td-mta/SERVER.md).
+    mail: Option<(String, String)>,
     /// Whether the volume carries the devbox marker (td-forge/DEVBOXES.md).
     devbox: bool,
 }
@@ -140,6 +142,7 @@ impl ProvisionedAccount {
             admin_key: None,
             publisher: None,
             forge: None,
+            mail: None,
             devbox: false,
         };
         if let Some(admin) = admin {
@@ -221,6 +224,20 @@ impl ProvisionedAccount {
             _ => return Err("forge listen requires 'direct' and the review origin".into()),
         };
         forge.review = review;
+        Ok(())
+    }
+
+    /// `settings` is one line: host name, ACME contact, ACME directory.
+    pub(crate) fn enroll_mail(&mut self, keys: &str, settings: String) -> Result<(), String> {
+        let mut operator = String::new();
+        role_keys(&mut operator, keys, "restrict,command=\"operator\" ")?;
+        // The forge's line without its last word.
+        let mut line = String::new();
+        append(&mut line, settings.trim_end())?;
+        append(&mut line, " --defer-acme")?;
+        web_host(&line)
+            .map_err(|error| format!("mail: expected HOST EMAIL DIRECTORY_URL: {error}"))?;
+        self.mail = Some((operator, settings));
         Ok(())
     }
 
@@ -345,6 +362,10 @@ impl ProvisionedAccount {
             if forge.direct {
                 write_line("@var/lib/td/forge-listen", "direct")?;
             }
+        }
+        if let Some((operator, settings)) = &self.mail {
+            write_line("@var/lib/td/mail-key", operator)?;
+            write_line("@var/lib/td/mail", settings.trim_end())?;
         }
         if self.devbox {
             write_line(DEVBOX_MARKER, "td-devbox")?;
@@ -752,6 +773,46 @@ mod tests {
                 format!("example {}", key(4)),
             )
             .is_err());
+    }
+
+    #[test]
+    fn mail_enrollment_stages_the_operator_keys_and_the_settings() {
+        let stem = "mail-server-x86-64";
+        let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
+        for user in ["td-mta", "td-mta-in", "td-mta-web"] {
+            assert!(ProvisionedAccount::new(stem, user, &key(1)).is_err());
+        }
+        let mut account = ProvisionedAccount::new(stem, "ada", &key(1)).unwrap();
+        const LINE: &str = "mail.example.test ops@example.test https://ca.example.test/directory";
+        for wrong in [
+            "",
+            "mail.example.test",
+            "Mail.example.test ops@example.test https://ca.example.test/directory",
+            "mail.example.test ops https://ca.example.test/directory",
+            "mail.example.test ops@example.test http://ca.example.test/directory",
+            "a.test b@c.test https://d.test/ --defer-acme",
+            "a.test b@c.test https://d.test/\na.test b@c.test https://d.test/",
+        ] {
+            assert!(
+                account.enroll_mail(&key(2), wrong.into()).is_err(),
+                "{wrong}"
+            );
+        }
+        assert!(account.enroll_mail("", LINE.into()).is_err());
+        account.enroll_mail(&key(2), format!("{LINE}\n")).unwrap();
+        let seed = crate::test_temp::TempDir::new("mail-enrollment").unwrap();
+        account.stage(seed.path()).unwrap();
+        for (name, text) in [
+            (
+                "mail-key",
+                format!("restrict,command=\"operator\" {}\n", key(2)),
+            ),
+            ("mail", format!("{LINE}\n")),
+        ] {
+            let path = seed.path().join("@var/lib/td").join(name);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
+        }
     }
 
     #[test]

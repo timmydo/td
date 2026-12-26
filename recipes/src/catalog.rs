@@ -567,6 +567,7 @@ mod tests {
                 "td-https",
                 "td-mail",
                 "td-mixer",
+                "td-mta",
                 "td-mux",
                 "td-net",
                 "td-news",
@@ -761,6 +762,7 @@ mod tests {
                 "td-gpu-linux",
                 "td-h1",
                 "td-h2",
+                "td-header",
                 "td-html",
                 "td-http",
                 "td-https",
@@ -780,8 +782,11 @@ mod tests {
                 "td-mail",
                 "td-markdown",
                 "td-math",
+                "td-mime",
                 "td-mixer",
                 "td-mixer-model",
+                "td-mta",
+                "td-mta-schema",
                 "td-mux",
                 "td-mux-core",
                 "td-news",
@@ -798,6 +803,7 @@ mod tests {
                 "td-pixels",
                 "td-png",
                 "td-portal",
+                "td-postgres",
                 "td-primitives",
                 "td-protector",
                 "td-pty",
@@ -876,6 +882,7 @@ mod tests {
             "server-x86-64",
             "builder-server-x86-64",
             "forge-server-x86-64",
+            "mail-server-x86-64",
         ];
         while let Some(stem) = pending.pop() {
             if reached.contains(&stem) {
@@ -1002,6 +1009,12 @@ mod tests {
             ),
             (
                 "forge-server-x86-64",
+                "deployment",
+                "{out}/deployment/debug-size",
+                td_engine::target_profile::DEPLOYMENT_DEBUG_CEILING_BYTES,
+            ),
+            (
+                "mail-server-x86-64",
                 "deployment",
                 "{out}/deployment/debug-size",
                 td_engine::target_profile::DEPLOYMENT_DEBUG_CEILING_BYTES,

@@ -942,8 +942,9 @@ readers also include test-only and prose readers, and readers no recipe
 builds at all. A scope none of whose crates any recipe reads runs every
 check and says so.
 
-The forge and database targets stage `td-forge`, `td-git`, `td-db`,
-`td-db-types`, `td-db-client`, `td-db-plan` and `td-db-server`. Edits
+The forge, database and mail targets stage `td-forge`, `td-git`, `td-db`,
+`td-db-types`, `td-db-client`, `td-db-plan`, `td-db-server`, `td-mta`,
+`td-mta-schema`, `td-header`, `td-mime` and `td-postgres`. Edits
 select check and recipe-checks alongside host Cargo and affected readers,
 but for `td-forge/tests/`, which staging leaves out (`BUILD-CACHE.md`,
 "Local-source staging") and which selects host Cargo alone.
@@ -951,13 +952,11 @@ The static `td-https` target stages its own tree and local dependencies
 in its lock. These paths also select check and recipe-checks. Changes to
 `td-transport`, `td-http` or `td-acme` reach both services through the
 host crypto wrapper. The ACME gateway fixture reads td-inflate directly.
-Mail-only paths (`td-mta`, `td-header`, `td-mime` and `td-postgres`)
-select host Cargo with workspace checks. If a selection confined
+If a selection confined
 to the mail crate has drifted from the pinned dependencies, the entire
 Cargo preflight runs. The builder and feed derive their default vendor
 plan from every recipe lock, including those outside the desktop graph.
-Changes confined to `td-mta-schema` select
-host Cargo with workspace checks. Other paths retain their usual gates.
+Other paths retain their usual gates.
 
 A file under `builder/src/`, or `builder/Cargo.toml`, runs the
 builder/recipes/engine workspace legs, not every crate's, unless

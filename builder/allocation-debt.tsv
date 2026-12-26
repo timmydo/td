@@ -524,7 +524,7 @@ recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	allocat
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	allocation-macro	15
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	unchecked-growth-or-clone	3
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-conversion	6
-recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	11
+recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	12
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	3
 recipes/src/bin/td_recipe_eval/checks/release_source.rs	allocating-conversion	10
 recipes/src/bin/td_recipe_eval/checks/release_source.rs	allocation-macro	16
@@ -629,8 +629,8 @@ recipes/src/recipes/system-secret-vm-test.rs	allocating-conversion	2
 recipes/src/recipes/system-secret-vm-test.rs	allocation-macro	7
 recipes/src/recipes/system-secret-vm-test.rs	unchecked-growth-or-clone	5
 recipes/src/recipes/system-x86-64.rs	allocating-constructor	1
-recipes/src/recipes/system-x86-64.rs	allocating-conversion	91
-recipes/src/recipes/system-x86-64.rs	allocation-macro	162
+recipes/src/recipes/system-x86-64.rs	allocating-conversion	93
+recipes/src/recipes/system-x86-64.rs	allocation-macro	166
 recipes/src/recipes/system-x86-64.rs	heap-owner	6
 recipes/src/recipes/system-x86-64.rs	unchecked-growth-or-clone	134
 recipes/src/recipes/td-adblock-notice.rs	allocation-macro	1
