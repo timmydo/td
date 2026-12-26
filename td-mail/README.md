@@ -1,4 +1,4 @@
-# td-mail (Timmy's Mail Console)
+# Mail (`td-mail`)
 
 `td-mail` is a Rust mail client (MUA) for reading and triaging email over JMAP, in a td-ui window: mailboxes, messages and threads as lists, a message read in td-ui's editor pane.
 

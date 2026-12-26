@@ -4144,6 +4144,7 @@ mod frame_tests {
         key(&mut session, "Home");
         key(&mut session, "Return");
         assert_eq!(session.stack.root_account(), None);
+        assert_eq!(session.title(), "Mail - All inboxes");
         let asked = |commands: &Receiver<BackendCommand>, inbox: &str| {
             commands.try_iter().any(|command| {
                 matches!(command, BackendCommand::QueryEmails { mailbox_id, .. } if mailbox_id == inbox)
@@ -5490,9 +5491,7 @@ mod frame_tests {
             assert!(text.contains(expected), "{expected}: {text}");
         }
         assert!(
-            session
-                .title()
-                .starts_with("td-mail - Timmy's Mail Console (refreshed "),
+            session.title().starts_with("Mail (refreshed "),
             "{}",
             session.title()
         );

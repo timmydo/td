@@ -1,6 +1,6 @@
-# Timmy's News
+# News (`td-news`)
 
-`td-news` (Timmy's News) is a Rust news reader for RSS/Atom feeds. It fetches
+`td-news` is a Rust news reader for RSS/Atom feeds. It fetches
 feeds, caches articles in a small key/value store, and shows them in a
 keyboard/mouse-first window of its own: the feeds and the articles in
 td-ui's lists, and an article in td-ui's editor pane, read-only.

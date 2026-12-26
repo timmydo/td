@@ -554,7 +554,7 @@ fn print_prompt(topic: &str) -> io::Result<()> {
             let config_path = default_config_path();
             write!(
                 out,
-                r#"I need help generating a configuration file for td-mail (Timmy's Mail Console), a terminal email client that connects via JMAP.
+                r#"I need help generating a configuration file for td-mail, a mail client that connects via JMAP.
 
 The config file goes at: {}
 
@@ -643,7 +643,7 @@ Please ask me for my email provider, username, and how I store passwords, then g
                 .unwrap_or_else(|| PathBuf::from("rules.toml"));
             write!(
                 out,
-                r#"I need help generating a rules file for td-mail (Timmy's Mail Console), a terminal email client.
+                r#"I need help generating a rules file for td-mail, a mail client.
 
 The rules file goes at: {}
 

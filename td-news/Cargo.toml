@@ -2,7 +2,7 @@
 name = "td-news"
 version = "0.1.0"
 edition = "2021"
-description = "Timmy's News: an RSS and Atom reader in a td-ui window, td's news application"
+description = "An RSS and Atom reader in a td-ui window, td's news application"
 license = "MIT"
 
 [package.metadata.td-gate]

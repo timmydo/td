@@ -546,9 +546,9 @@ impl MailboxListView {
             return format!("Delete folder '{}'?", name);
         }
         let title = if self.account_names.len() > 1 {
-            format!("td-mail - {}", self.current_account)
+            format!("Mail - {}", self.current_account)
         } else {
-            "td-mail - Timmy's Mail Console".to_string()
+            "Mail".to_string()
         };
         match self.last_refreshed {
             Some(ts) => format!("{} (refreshed {})", title, format_system_time(ts)),
@@ -1358,9 +1358,7 @@ mod tests {
         );
         let scene = view.scene();
         assert!(
-            scene
-                .title
-                .starts_with("td-mail - Timmy's Mail Console (refreshed "),
+            scene.title.starts_with("Mail (refreshed "),
             "{}",
             scene.title
         );

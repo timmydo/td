@@ -156,7 +156,7 @@ impl Handler for Session<'_> {
     }
 
     fn title(&self) -> &str {
-        "Timmy's News"
+        "News"
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
@@ -248,6 +248,7 @@ mod tests {
             cmd_tx: &cmd_tx,
             resp_rx: &resp_rx,
         };
+        assert_eq!(session.title(), "News");
         assert!(session.desktop_actions().contains(&Open));
         session.desktop_action(Open, "");
         assert_eq!(session.app.view, View::ArticleList);

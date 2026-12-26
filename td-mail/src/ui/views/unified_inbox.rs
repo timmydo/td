@@ -635,7 +635,7 @@ impl View for UnifiedInboxView {
             status = format!("{message} | {status}");
         }
         Scene {
-            title: "td-mail - All inboxes".to_string(),
+            title: "Mail - All inboxes".to_string(),
             labels: LABELS,
             keys: KEYS,
             entry: None,
