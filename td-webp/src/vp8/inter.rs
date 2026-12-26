@@ -317,12 +317,6 @@ impl Motion {
         my: usize,
         version: usize,
     ) -> Result<(), Error> {
-        // A zero-motion macroblock is a common exact copy on static backgrounds.
-        if self.mode == 1 {
-            y.copy_macroblock::<16>(ry, mx, my)?;
-            u.copy_macroblock::<8>(ru, mx, my)?;
-            return v.copy_macroblock::<8>(rv, mx, my);
-        }
         if !self.split() {
             let luma = at(&self.vectors, 0)?;
             let chroma = self.chroma(0, version)?;
@@ -369,15 +363,16 @@ fn taps(fraction: i32, version: usize) -> Result<[i32; 6], Error> {
 }
 
 impl Plane {
-    fn copy_macroblock<const N: usize>(
+    pub(super) fn copy_run<const N: usize>(
         &mut self,
         reference: &Self,
         mx: usize,
         my: usize,
+        count: usize,
     ) -> Result<(), Error> {
         for row in 0..N {
             let start = (my * N + row) * self.width + mx * N;
-            let end = start + N;
+            let end = start + count * N;
             self.data
                 .get_mut(start..end)
                 .ok_or(Error::Bitstream)?
@@ -487,9 +482,9 @@ mod tests {
     use super::*;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
-    fn compare<const N: usize>() {
-        let mut reference = Plane::new(&UNLIMITED, 32, 32).unwrap();
-        let mut target = Plane::new(&UNLIMITED, N, N).unwrap();
+    fn compare<const N: usize>(width: usize, dx: usize, dy: usize) {
+        let mut reference = Plane::new(&UNLIMITED, width, width).unwrap();
+        let mut target = Plane::new(&UNLIMITED, width, width).unwrap();
         for (i, p) in reference.data.iter_mut().enumerate() {
             *p = (i * i + 17 * i) as u8;
         }
@@ -499,20 +494,25 @@ mod tests {
                 for fx in 0..8 {
                     for fy in 0..8 {
                         let mv = Vector {
-                            x: sx * 8 + fx,
-                            y: sy * 8 + fy,
+                            x: (sx - dx as i32) * 8 + fx,
+                            y: (sy - dy as i32) * 8 + fy,
                         };
-                        target.project::<N>(&reference, 0, 0, mv, version).unwrap();
+                        target
+                            .project::<N>(&reference, dx, dy, mv, version)
+                            .unwrap();
                         let h = taps(fx, version).unwrap();
                         let v = taps(fy, version).unwrap();
-                        for (i, &pixel) in target.data.iter().enumerate() {
+                        for i in 0..N * N {
+                            let pixel = target.data[(dy + i / N) * width + dx + i % N];
                             let mut sum = 0;
                             for (j, &vertical) in v.iter().enumerate() {
-                                let y = (sy + (i / N + j) as i32 - 2).clamp(0, 31) as usize;
+                                let y = (sy + (i / N + j) as i32 - 2).clamp(0, width as i32 - 1)
+                                    as usize;
                                 let mut row = 0;
                                 for (k, &horizontal) in h.iter().enumerate() {
-                                    let x = (sx + (i % N + k) as i32 - 2).clamp(0, 31) as usize;
-                                    row += horizontal * i32::from(reference.data[y * 32 + x]);
+                                    let x = (sx + (i % N + k) as i32 - 2).clamp(0, width as i32 - 1)
+                                        as usize;
+                                    row += horizontal * i32::from(reference.data[y * width + x]);
                                 }
                                 sum += vertical * round(row);
                             }
@@ -526,8 +526,10 @@ mod tests {
 
     #[test]
     fn block_interpolation_matches_scalar_at_all_phases() {
-        compare::<4>();
-        compare::<8>();
-        compare::<16>();
+        compare::<4>(32, 4, 8);
+        compare::<8>(32, 8, 16);
+        compare::<16>(32, 16, 16);
+        compare::<8>(8, 0, 0);
+        compare::<16>(16, 0, 0);
     }
 }

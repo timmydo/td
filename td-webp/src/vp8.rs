@@ -788,176 +788,220 @@ fn coefficients(
     }
     Ok(())
 }
-fn filter_segment(
-    mut p: [i32; 8],
+#[derive(Clone, Copy)]
+struct Filter {
+    interior: i32,
+    edge: i32,
+    threshold: i32,
     simple: bool,
-    macroblock: bool,
-    level: i32,
-    sharpness: i32,
-    key: bool,
-) -> Option<[i32; 8]> {
-    let [p3, p2, p1, p0, q0, q1, q2, q3] = p;
-    let mut interior = level;
-    if sharpness > 0 {
-        interior = (interior >> if sharpness > 4 { 2 } else { 1 }).min(9 - sharpness);
-    }
-    interior = interior.max(1);
-    let edge = 2 * (level + if macroblock { 2 } else { 0 }) + interior;
-    if 2 * (p0 - q0).abs() + (p1 - q1).abs() / 2 > edge {
-        return None;
-    }
-    if !simple
-        && [
-            (p3 - p2),
-            (p2 - p1),
-            (p1 - p0),
-            (q1 - q0),
-            (q2 - q1),
-            (q3 - q2),
-        ]
-        .iter()
-        .any(|d| d.abs() > interior)
-    {
-        return None;
-    }
-    let threshold = if !key && level >= 40 {
-        3
-    } else if level >= 40 || (!key && level >= 20) {
-        2
-    } else if level >= 15 {
-        1
-    } else {
-        0
-    };
-    let hev = (p1 - p0).abs() > threshold || (q1 - q0).abs() > threshold;
-    let clip = |v: i32| v.clamp(-128, 127);
-    if !simple && macroblock && !hev {
-        let w = clip(clip(p1 - q1) + 3 * (q0 - p0));
-        let a = (27 * w + 63) >> 7;
-        let b = (18 * w + 63) >> 7;
-        let c = (9 * w + 63) >> 7;
-        p = [
-            p3,
-            (p2 + c).clamp(0, 255),
-            (p1 + b).clamp(0, 255),
-            (p0 + a).clamp(0, 255),
-            (q0 - a).clamp(0, 255),
-            (q1 - b).clamp(0, 255),
-            (q2 - c).clamp(0, 255),
-            q3,
-        ];
-    } else {
-        let a = clip((if simple || hev { clip(p1 - q1) } else { 0 }) + 3 * (q0 - p0));
-        let down = clip(a + 4) >> 3;
-        let up = clip(a + 3) >> 3;
-        let outer = if !simple && !hev { (down + 1) >> 1 } else { 0 };
-        p = [
-            p3,
-            p2,
-            (p1 + outer).clamp(0, 255),
-            (p0 + up).clamp(0, 255),
-            (q0 - down).clamp(0, 255),
-            (q1 - outer).clamp(0, 255),
-            q2,
-            q3,
-        ];
-    }
-    Some(p)
 }
-impl Plane {
-    fn filter_edge(
-        &mut self,
-        origin: (usize, usize),
-        size: usize,
-        vertical: bool,
-        macroblock: bool,
-        params: &Params,
-        level: i32,
-    ) -> Result<(), Error> {
-        let (x, y) = origin;
-        let edge = y * self.width + x;
-        let filter = |samples: [u8; 8]| {
-            filter_segment(
-                samples.map(i32::from),
-                params.simple,
-                macroblock,
-                level,
-                params.sharpness,
-                params.key,
-            )
+
+impl Filter {
+    fn new(level: i32, params: &Params) -> Self {
+        let sharpness = params.sharpness;
+        let key = params.key;
+        let mut interior = level;
+        if sharpness > 0 {
+            interior = (interior >> if sharpness > 4 { 2 } else { 1 }).min(9 - sharpness);
+        }
+        interior = interior.max(1);
+        let edge = 2 * level + interior;
+        let threshold = if !key && level >= 40 {
+            3
+        } else if level >= 40 || (!key && level >= 20) {
+            2
+        } else if level >= 15 {
+            1
+        } else {
+            0
         };
+
+        Self {
+            interior,
+            edge,
+            threshold,
+            simple: params.simple,
+        }
+    }
+    #[inline]
+    fn segment<const MB: bool>(self, pixels: [u8; 8]) -> [u8; 8] {
+        let [_, _, p1, p0, q0, q1, _, _] = pixels;
         // Both filters give zero correction across a symmetric center.
-        if vertical {
-            let start = edge.checked_sub(4).ok_or(Error::Bitstream)?;
-            for i in 0..size {
-                let offset = start + i * self.width;
-                let segment: &mut [u8; 8] = self
-                    .data
-                    .get_mut(offset..offset + 8)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(Error::Bitstream)?;
-                let [_, _, p1, p0, q0, q1, _, _] = *segment;
-                if p0 == q0 && p1 == q1 {
-                    continue;
-                }
-                if let Some(out) = filter(*segment) {
-                    *segment = out.map(|v| v as u8);
-                }
-            }
-            return Ok(());
+        if p0 == q0 && p1 == q1 {
+            return pixels;
         }
-        let start = edge.checked_sub(4 * self.width).ok_or(Error::Bitstream)?;
-        let row = |j: usize| crate::take(&self.data, start + j * self.width, size);
-        if row(3)? == row(4)? && row(2)? == row(5)? {
-            return Ok(());
+        let Self {
+            interior,
+            edge,
+            threshold,
+            simple,
+        } = self;
+        let edge = edge + if MB { 4 } else { 0 };
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = pixels.map(i32::from);
+        if 2 * (p0 - q0).abs() + (p1 - q1).abs() / 2 > edge {
+            return pixels;
         }
-        for i in 0..size {
-            let sample = |j: usize| at(&self.data, start + j * self.width + i);
-            let (p1, p0, q0, q1) = (sample(2)?, sample(3)?, sample(4)?, sample(5)?);
-            if p0 == q0 && p1 == q1 {
-                continue;
+        if !simple
+            && [
+                (p3 - p2),
+                (p2 - p1),
+                (p1 - p0),
+                (q1 - q0),
+                (q2 - q1),
+                (q3 - q2),
+            ]
+            .iter()
+            .any(|d| d.abs() > interior)
+        {
+            return pixels;
+        }
+
+        let hev = (p1 - p0).abs() > threshold || (q1 - q0).abs() > threshold;
+        let clip = |v: i32| v.clamp(-128, 127);
+        let p = if !simple && MB && !hev {
+            let w = clip(clip(p1 - q1) + 3 * (q0 - p0));
+            let a = (27 * w + 63) >> 7;
+            let b = (18 * w + 63) >> 7;
+            let c = (9 * w + 63) >> 7;
+            [
+                p3,
+                (p2 + c).clamp(0, 255),
+                (p1 + b).clamp(0, 255),
+                (p0 + a).clamp(0, 255),
+                (q0 - a).clamp(0, 255),
+                (q1 - b).clamp(0, 255),
+                (q2 - c).clamp(0, 255),
+                q3,
+            ]
+        } else {
+            let a = clip((if simple || hev { clip(p1 - q1) } else { 0 }) + 3 * (q0 - p0));
+            let down = clip(a + 4) >> 3;
+            let up = clip(a + 3) >> 3;
+            let outer = if !simple && !hev { (down + 1) >> 1 } else { 0 };
+            [
+                p3,
+                p2,
+                (p1 + outer).clamp(0, 255),
+                (p0 + up).clamp(0, 255),
+                (q0 - down).clamp(0, 255),
+                (q1 - outer).clamp(0, 255),
+                q2,
+                q3,
+            ]
+        };
+        p.map(|v| v as u8)
+    }
+}
+
+impl Plane {
+    fn vertical<const N: usize, const MB: bool>(
+        &mut self,
+        edge: usize,
+        filter: Filter,
+    ) -> Result<(), Error> {
+        let start = edge.checked_sub(4).ok_or(Error::Bitstream)?;
+        // Adjacent lanes often repeat. Reuse the correction only when all
+        // eight samples match; the all-zero initial lane filters to itself.
+        let mut last = [0u8; 8];
+        let mut out = last;
+        for i in 0..N {
+            let offset = start + i * self.width;
+            let segment = self
+                .data
+                .get_mut(offset..)
+                .and_then(<[u8]>::first_chunk_mut::<8>)
+                .ok_or(Error::Bitstream)?;
+            if *segment != last {
+                last = *segment;
+                out = filter.segment::<MB>(last);
             }
-            if let Some(out) = filter([
-                sample(0)?,
-                sample(1)?,
-                p1,
-                p0,
-                q0,
-                q1,
-                sample(6)?,
-                sample(7)?,
-            ]) {
-                for (j, v) in out.into_iter().enumerate().take(7).skip(1) {
-                    put(&mut self.data, start + j * self.width + i, v as u8)?;
-                }
-            }
+            *segment = out;
         }
         Ok(())
     }
-    fn filter(
+
+    fn horizontal<const N: usize, const MB: bool>(
+        &mut self,
+        edge: usize,
+        filter: Filter,
+    ) -> Result<(), Error> {
+        let start = edge.checked_sub(4 * self.width).ok_or(Error::Bitstream)?;
+        let mut rows = self
+            .data
+            .get_mut(start..)
+            .ok_or(Error::Bitstream)?
+            .chunks_mut(self.width);
+        let mut row = || {
+            rows.next()
+                .and_then(<[u8]>::first_chunk_mut::<N>)
+                .ok_or(Error::Bitstream)
+        };
+        let [a, b, c, d, e, f, g, h] = [
+            row()?,
+            row()?,
+            row()?,
+            row()?,
+            row()?,
+            row()?,
+            row()?,
+            row()?,
+        ];
+        if d == e && c == f {
+            return Ok(());
+        }
+        let mut last = [0u8; 8];
+        let mut out = last;
+        for i in 0..N {
+            let segment = [
+                at(a, i)?,
+                at(b, i)?,
+                at(c, i)?,
+                at(d, i)?,
+                at(e, i)?,
+                at(f, i)?,
+                at(g, i)?,
+                at(h, i)?,
+            ];
+            if segment != last {
+                last = segment;
+                out = filter.segment::<MB>(last);
+            }
+            let [_, p2, p1, p0, q0, q1, q2, _] = out;
+            if MB {
+                put(b, i, p2)?;
+                put(g, i, q2)?;
+            }
+            put(c, i, p1)?;
+            put(d, i, p0)?;
+            put(e, i, q0)?;
+            put(f, i, q1)?;
+        }
+        Ok(())
+    }
+
+    fn filter<const N: usize>(
         &mut self,
         mx: usize,
         my: usize,
-        size: usize,
         mb: &Macroblock,
-        params: &Params,
-        level: i32,
+        filter: Filter,
     ) -> Result<(), Error> {
-        let (x, y) = (mx * size, my * size);
+        let start = (my * self.width + mx) * N;
+        let inner = mb.y == 4 || mb.nonzero;
         if mx != 0 {
-            self.filter_edge((x, y), size, true, true, params, level)?;
+            self.vertical::<N, true>(start, filter)?;
         }
-        if mb.y == 4 || mb.nonzero {
-            for dx in (4..size).step_by(4) {
-                self.filter_edge((x + dx, y), size, true, false, params, level)?;
+        if inner {
+            for dx in (4..N).step_by(4) {
+                self.vertical::<N, false>(start + dx, filter)?;
             }
         }
         if my != 0 {
-            self.filter_edge((x, y), size, false, true, params, level)?;
+            self.horizontal::<N, true>(start, filter)?;
         }
-        if mb.y == 4 || mb.nonzero {
-            for dy in (4..size).step_by(4) {
-                self.filter_edge((x, y + dy), size, false, false, params, level)?;
+        if inner {
+            for dy in (4..N).step_by(4) {
+                self.horizontal::<N, false>(start + dy * self.width, filter)?;
             }
         }
         Ok(())
@@ -1014,11 +1058,33 @@ fn reconstruct_packet(
     let mut work = first.work;
     for my in 0..mh {
         let mut left = [0u8; 9];
+        let mut copied = 0;
         let bits = partitions
             .get_mut(my % params.partitions)
             .ok_or(Error::Bitstream)?;
+        let row = macroblocks
+            .get_mut(my * mw..(my + 1) * mw)
+            .ok_or(Error::Bitstream)?;
         for mx in 0..mw {
-            let mb = macroblocks.get_mut(my * mw + mx).ok_or(Error::Bitstream)?;
+            // Batch contiguous copies on static backgrounds.
+            if mx >= copied {
+                let rest = row.get(mx..).ok_or(Error::Bitstream)?;
+                let motion = &rest.first().ok_or(Error::Bitstream)?.motion;
+                if motion.mode == 1 && motion.reference != 0 {
+                    let count = rest
+                        .iter()
+                        .take_while(|b| {
+                            b.motion.mode == 1 && b.motion.reference == motion.reference
+                        })
+                        .count();
+                    let (ry, ru, rv) = decoder.reference(motion.reference)?;
+                    y.copy_run::<16>(ry, mx, my, count)?;
+                    u.copy_run::<8>(ru, mx, my, count)?;
+                    v.copy_run::<8>(rv, mx, my, count)?;
+                    copied = mx + count;
+                }
+            }
+            let mb = row.get_mut(mx).ok_or(Error::Bitstream)?;
             let before = bits.work;
             bits.limit = before + crate::MAX_WORK.checked_sub(work).ok_or(Error::Limit)?;
             coefficients(
@@ -1037,7 +1103,7 @@ fn reconstruct_packet(
                 }
                 u.predict::<8>(mx * 8, my * 8, mb.uv)?;
                 v.predict::<8>(mx * 8, my * 8, mb.uv)?;
-            } else {
+            } else if mx >= copied {
                 let reference = decoder.reference(mb.motion.reference)?;
                 mb.motion
                     .predict(reference, (&mut y, &mut u, &mut v), mx, my, params.version)?;
@@ -1076,10 +1142,11 @@ fn reconstruct_packet(
                 if level == 0 {
                     continue;
                 }
-                y.filter(mx, my, 16, mb, &params, level)?;
+                let filter = Filter::new(level, &params);
+                y.filter::<16>(mx, my, mb, filter)?;
                 if !params.simple {
-                    u.filter(mx, my, 8, mb, &params, level)?;
-                    v.filter(mx, my, 8, mb, &params, level)?;
+                    u.filter::<8>(mx, my, mb, filter)?;
+                    v.filter::<8>(mx, my, mb, filter)?;
                 }
             }
         }
@@ -1316,6 +1383,20 @@ mod tests {
             );
         }
         assert_eq!(bits.bit(128), Err(Error::Limit));
+    }
+
+    #[test]
+    fn normalization_rejects_missing_refill_even_mid_shift() {
+        for n in 2..=6 {
+            let mut bits = Bool::new(&[0; 6][..n]);
+            // Probability zero selects a one-wide interval at value zero.
+            // Each bit needs seven shifts, so refill straddles a shift.
+            for _ in 1..n {
+                assert_eq!(bits.bit(0), Ok(false));
+            }
+            assert_eq!(bits.bit(0), Err(Error::Bitstream));
+            assert_eq!(bits.pos, n);
+        }
     }
 
     #[test]
