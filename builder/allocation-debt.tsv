@@ -3091,7 +3091,7 @@ td-pass/src/app/tests.rs	allocating-conversion	68
 td-pass/src/app/tests.rs	allocation-macro	115
 td-pass/src/app/tests.rs	unchecked-growth-or-clone	13
 td-pass/src/backend.rs	allocating-constructor	1
-td-pass/src/backend.rs	allocating-conversion	25
+td-pass/src/backend.rs	allocating-conversion	27
 td-pass/src/backend.rs	allocation-macro	3
 td-pass/src/backend.rs	unchecked-growth-or-clone	7
 td-pass/src/backend/fixture.rs	allocating-conversion	12
@@ -3516,9 +3516,9 @@ td-secret/src/portable_lifecycle.rs	allocating-conversion	16
 td-secret/src/portable_lifecycle.rs	allocation-macro	3
 td-secret/src/portable_lifecycle.rs	unchecked-growth-or-clone	23
 td-secret/src/portable_notebook.rs	allocating-constructor	1
-td-secret/src/portable_notebook.rs	allocating-conversion	4
+td-secret/src/portable_notebook.rs	allocating-conversion	6
 td-secret/src/portable_notebook.rs	allocation-macro	1
-td-secret/src/portable_notebook.rs	unchecked-growth-or-clone	2
+td-secret/src/portable_notebook.rs	unchecked-growth-or-clone	6
 td-secret/src/portable_pass.rs	allocating-conversion	11
 td-secret/src/portable_pass.rs	heap-owner	1
 td-secret/src/portable_pass.rs	unchecked-growth-or-clone	1

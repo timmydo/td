@@ -17,7 +17,7 @@ pub const MAX_COPY: usize = 4 * 1024 * 1024 + 16 + 65 + 8 * 1196;
 /// The notebook's bounds, td-secret's: the most entries, the longest
 /// title and the largest body, in bytes. A password store's entry past
 /// them is not imported.
-pub const MAX_ENTRIES: usize = 1024;
+pub const MAX_ENTRIES: usize = 16 * 1024;
 pub const MAX_TITLE: usize = 512;
 pub const MAX_BODY: usize = 64 * 1024;
 /// Longest PIN the window can submit to a notebook key.

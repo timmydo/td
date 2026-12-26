@@ -455,12 +455,12 @@ fn serve(jobs: &Receiver<Job>, answers: &Receiver<(Op, Answer)>, replies: &Sende
                         let mut progress = |done, total| {
                             let _ = replies.send(Reply::Reading { op, done, total });
                         };
-                        let admit = |titles: &[&str]| room(vault, titles);
+                        let admit = |titles: &[&str]| room(vault.entries(), titles);
                         let stop = || cancel.cancelled();
                         let read = crate::store::read(&folder, &admit, &stop, &mut progress);
                         match read {
                             Ok(store) => {
-                                let read = stage(vault, store);
+                                let read = stage(vault.entries(), store);
                                 let reply = Reply::Store {
                                     op,
                                     found: read.0.found.len(),
@@ -612,13 +612,14 @@ struct Staged {
     held: Vec<(usize, EntryId, u64)>,
 }
 
-/// Whether `vault` has room for the titles of a store not already its
-/// own, asked before any entry is decrypted.
-fn room(vault: &pass::Vault, titles: &[&str]) -> Result<(), String> {
-    let have = vault.entries().len();
+/// Whether a notebook of the entries `own` has room for the titles of a
+/// store not already its own, asked before any entry is decrypted.
+fn room<'a>(own: impl Iterator<Item = pass::Summary<'a>>, titles: &[&str]) -> Result<(), String> {
+    let held: std::collections::BTreeSet<&str> = own.map(|entry| entry.title).collect();
+    let have = held.len();
     let new = titles
         .iter()
-        .filter(|title| !vault.entries().any(|entry| entry.title == **title))
+        .filter(|title| !held.contains(**title))
         .count();
     if have + new > pass::MAX_ENTRIES {
         return Err(format!(
@@ -630,18 +631,21 @@ fn room(vault: &pass::Vault, titles: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Keeps `store` for import, naming to the window the titles `vault`
-/// already holds and the entries skipped.
-fn stage(
-    vault: &pass::Vault,
+/// Keeps `store` for import, naming to the window the titles a notebook of
+/// the entries `own` already holds and the entries skipped.
+fn stage<'a>(
+    own: impl Iterator<Item = pass::Summary<'a>>,
     store: crate::store::Store,
 ) -> (Staged, Vec<Text>, Vec<(Text, &'static str)>) {
     let mut held = Vec::new();
     let mut titles = Vec::new();
+    let own: std::collections::BTreeMap<&str, (EntryId, u64)> = own
+        .map(|entry| (entry.title, (entry.id, entry.revision)))
+        .collect();
     for (index, found) in store.found.iter().enumerate() {
         let title = found.title.as_str();
-        if let Some(entry) = vault.entries().find(|entry| entry.title == title) {
-            held.push((index, entry.id, entry.revision));
+        if let Some((id, revision)) = own.get(title) {
+            held.push((index, *id, *revision));
             titles.push(found.title.clone());
         }
     }
@@ -844,6 +848,64 @@ mod tests {
     fn a_backup_is_enrolled_only_when_asked_for() {
         assert_eq!(creation(true), pass::Creation::PrimaryAndBackup);
         assert_eq!(creation(false), pass::Creation::PrimaryOnly);
+    }
+
+    /// The entries of a notebook, titled by `titles` and numbered in order.
+    fn entries(titles: &[String]) -> impl Iterator<Item = pass::Summary<'_>> {
+        titles.iter().zip(0u64..).map(|(title, n)| pass::Summary {
+            id: u128::from(n).to_be_bytes(),
+            revision: n + 1,
+            title,
+        })
+    }
+
+    #[test]
+    fn a_store_has_room_up_to_the_bound_and_not_one_past_it() {
+        let titles: Vec<String> = (0..=pass::MAX_ENTRIES).map(|n| format!("e{n}")).collect();
+        let all: Vec<&str> = titles.iter().map(String::as_str).collect();
+        // The store brings every title; those the notebook holds take no room.
+        for held in [0, 1, pass::MAX_ENTRIES / 2, pass::MAX_ENTRIES] {
+            let own = titles.get(..held).unwrap();
+            let fits = all.get(..pass::MAX_ENTRIES).unwrap();
+            assert_eq!(room(entries(own), fits), Ok(()));
+            let refused = room(entries(own), &all).unwrap_err();
+            assert!(
+                refused.contains(&format!("holds {held} entries"))
+                    && refused.contains(&format!("{} new ones", all.len() - held))
+                    && refused.contains("than its 16384"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn held_titles_of_a_large_store_keep_their_own_identity_and_revision() {
+        let titles: Vec<String> = (0..pass::MAX_ENTRIES).map(|n| format!("e{n}")).collect();
+        // The store lists them backwards, every other one under a new title.
+        let found = titles.iter().enumerate().rev().map(|(n, title)| {
+            let title = if n % 2 == 0 {
+                title.clone()
+            } else {
+                format!("new {n}")
+            };
+            crate::store::Found {
+                title: Text::new(title),
+                body: Text::new(String::new()),
+            }
+        });
+        let store = crate::store::Store {
+            found: found.collect(),
+            skipped: Vec::new(),
+        };
+        let (staged, held, skipped) = stage(entries(&titles), store);
+        assert_eq!(staged.found.len(), pass::MAX_ENTRIES);
+        assert_eq!((held.len(), staged.held.len()), (8192, 8192));
+        assert!(skipped.is_empty());
+        for (title, (index, id, revision)) in held.iter().zip(&staged.held) {
+            let n = pass::MAX_ENTRIES - 1 - index;
+            assert_eq!(title.as_str(), format!("e{n}"));
+            assert_eq!((*id, *revision), ((n as u128).to_be_bytes(), n as u64 + 1));
+        }
     }
 
     fn request() -> pass::Request {

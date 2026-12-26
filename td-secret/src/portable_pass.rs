@@ -242,7 +242,9 @@ impl std::fmt::Display for Failure {
                 EntryError::Title => "a title is 1 to 512 bytes of text without control characters",
                 EntryError::Duplicate => "another entry has this title",
                 EntryError::Body => "the entry is too large",
-                EntryError::Full => "the notebook is full",
+                EntryError::Full => {
+                    "the notebook is full, at 16,384 entries or 4 MiB of text; delete or shorten some first"
+                }
                 EntryError::Credential => "invalid credential or conflicting account binding",
             }),
             Error::Uncertain => f.write_str(crate::notebook_wire::UNCERTAIN),
@@ -1220,6 +1222,17 @@ pub(in crate::portable) mod tests {
             assert_eq!(failure.uncertain(), failure.0 == Error::Uncertain);
             assert_eq!(failure.cancelled(), failure.0 == cancelled);
         }
+    }
+
+    /// The text names both bounds, so it follows them.
+    #[test]
+    fn a_full_notebook_names_its_bounds_and_the_way_out() {
+        assert_eq!(MAX_ENTRIES, 16_384);
+        assert_eq!(super::super::MAX_PLAIN, 4 << 20);
+        assert_eq!(
+            Failure(Error::Entry(EntryError::Full)).to_string(),
+            "the notebook is full, at 16,384 entries or 4 MiB of text; delete or shorten some first"
+        );
     }
 
     #[test]

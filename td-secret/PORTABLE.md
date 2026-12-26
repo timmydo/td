@@ -182,8 +182,10 @@ Standalone mode refuses a computer key.
 
 ## Storage and resource limits
 
-The initial bound is 1024 entries, 512 UTF-8 bytes per nonempty title, 64 KiB
-per body and 4 MiB of serialized plaintext for the whole notebook. Empty
+The bound is 16,384 entries, 512 UTF-8 bytes per nonempty title, 64 KiB
+per body and 4 MiB of serialized plaintext for the whole notebook, which is
+held in memory whole: with every entry used, 256 bytes for each. A version
+whose bound was 1024 entries refuses a larger notebook, unchanged. Empty
 bodies are valid. Titles reject controls and are labels, never paths. Entry
 IDs are random, stable and independent of titles. Titles, contents and entry
 revisions are all encrypted. Exact text bytes, including line endings, are
@@ -1091,7 +1093,7 @@ unlocked session: list, read, create, edit, rename and delete. Listing
 yields each entry's stable ID, revision and title in stored order; reading
 returns one entry. Every change names the entry revision its caller last
 read. A stale revision, a missing entry, an empty, oversized,
-control-bearing or duplicate title, an oversized body, the 1024-entry limit
+control-bearing or duplicate title, an oversized body, the 16,384-entry limit
 and the 4 MiB plaintext bound are refused with typed entry errors before any
 token is presented. Renaming an entry to its own title is not a duplicate.
 Entry revisions are relative to the session's notebook; a vault changed by

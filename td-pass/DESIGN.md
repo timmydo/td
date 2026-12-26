@@ -240,7 +240,7 @@ run standalone. No refusal falls back to another mode.
   the notebook cannot take, a name not UTF-8, a link, another kind of
   file and a folder that cannot be read are skipped with why. Before
   anything is decrypted the vault thread refuses a store whose new
-  titles would take the notebook past its 1024 entries; the 4 MiB
+  titles would take the notebook past its 16,384 entries; the 4 MiB
   plaintext bound is td-secret's to refuse at the save. Each entry, in
   title order, is opened here without following a link or waiting on a
   FIFO, bounded at four times a body, and given as standard input to the

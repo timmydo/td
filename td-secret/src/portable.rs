@@ -30,7 +30,10 @@ const MAGIC: &[u8; 8] = b"TDVAULT2";
 const WRAP: &[u8] = b"td-secret/portable/wrap/v2";
 const SLOT: &[u8] = b"td-secret/portable/slot/v2\0";
 const BODY: &[u8] = b"td-secret/portable/body/v2\0";
-const MAX_ENTRIES: usize = 1024;
+/// With `MAX_PLAIN`, which bounds what is held in memory, 256 bytes an
+/// entry; the format counts entries in 32 bits. An earlier version refuses
+/// a notebook of more than 1,024 and leaves it as it is.
+const MAX_ENTRIES: usize = 16 * 1024;
 const MAX_TITLE: usize = 512;
 const MAX_BODY: usize = 64 * 1024;
 const MAX_PASSWORD: usize = 4096;

@@ -107,15 +107,99 @@ pub(super) struct Committed {
     pub revision: Option<u64>,
 }
 
-fn title_error(entries: &[Entry], skip: Option<usize>, title: &str) -> Option<EntryError> {
-    if title.is_empty() || title.len() > MAX_TITLE || title.chars().any(char::is_control) {
-        return Some(EntryError::Title);
+/// The next notebook as changes build it. Its entries are found by their
+/// titles and ids through two orders of their positions, so that a large
+/// import does not compare every change with every entry, and no title is
+/// copied.
+struct Draft {
+    entries: Vec<Entry>,
+    titles: Vec<usize>,
+    ids: Vec<usize>,
+}
+
+impl Draft {
+    fn new(entries: Vec<Entry>) -> Self {
+        let sorted = |order: fn(&Entry, &Entry) -> std::cmp::Ordering| {
+            let mut both: Vec<(usize, &Entry)> = entries.iter().enumerate().collect();
+            both.sort_unstable_by(|(_, a), (_, b)| order(a, b));
+            both.into_iter().map(|(at, _)| at).collect()
+        };
+        Self {
+            titles: sorted(|a, b| a.title().cmp(b.title())),
+            ids: sorted(|a, b| a.id.cmp(&b.id)),
+            entries,
+        }
     }
-    entries
-        .iter()
-        .enumerate()
-        .any(|(index, entry)| Some(index) != skip && entry.title() == title)
-        .then_some(EntryError::Duplicate)
+
+    /// Where `title` is in `titles`, or would be.
+    fn titled(&self, title: &str) -> Result<usize, usize> {
+        self.titles.binary_search_by(|at| {
+            self.entries
+                .get(*at)
+                .map_or("", |entry| entry.title())
+                .cmp(title)
+        })
+    }
+
+    /// Where `id` is in `ids`, or would be.
+    fn identified(&self, id: &EntryId) -> Result<usize, usize> {
+        self.ids
+            .binary_search_by(|at| self.entries.get(*at).map(|entry| &entry.id).cmp(&Some(id)))
+    }
+
+    fn position(&self, id: &EntryId) -> Option<usize> {
+        self.ids.get(self.identified(id).ok()?).copied()
+    }
+
+    /// The position of the entry `id`, if it is as the change's caller read it.
+    fn find(&self, id: &EntryId, base: u64) -> Result<usize, Error> {
+        let index = self.position(id).ok_or(Error::Entry(EntryError::Missing))?;
+        if self.entries.get(index).map(|entry| entry.revision) != Some(base) {
+            return Err(Error::Entry(EntryError::Stale));
+        }
+        Ok(index)
+    }
+
+    /// Whether `title` may be the entry `skip`'s, or a new one's.
+    fn title_error(&self, skip: Option<usize>, title: &str) -> Option<EntryError> {
+        if title.is_empty() || title.len() > MAX_TITLE || title.chars().any(char::is_control) {
+            return Some(EntryError::Title);
+        }
+        let held = self.titled(title).ok()?;
+        (self.titles.get(held).copied() != skip).then_some(EntryError::Duplicate)
+    }
+
+    fn push(&mut self, entry: Entry) {
+        let index = self.entries.len();
+        let (Ok(title) | Err(title)) = self.titled(entry.title());
+        let (Ok(id) | Err(id)) = self.identified(&entry.id);
+        self.titles.insert(title, index);
+        self.ids.insert(id, index);
+        self.entries.push(entry);
+    }
+
+    fn replace_text(&mut self, index: usize, title: String, body: Vec<u8>, revision: u64) {
+        let held = self.entries.get(index).map_or("", |entry| entry.title());
+        if let Ok(at) = self.titled(held) {
+            self.titles.remove(at);
+        }
+        let (Ok(at) | Err(at)) = self.titled(&title);
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.replace_text(title, body);
+            entry.revision = revision;
+        }
+        self.titles.insert(at, index);
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.entries.remove(index);
+        for order in [&mut self.titles, &mut self.ids] {
+            order.retain(|at| *at != index);
+            for at in order.iter_mut().filter(|at| **at > index) {
+                *at -= 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -171,12 +255,14 @@ impl Session {
         if changes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut entries: Vec<Entry> = self.notebook().entries.iter().map(Entry::copy).collect();
+        let mut draft = Draft::new(self.notebook().entries.iter().map(Entry::copy).collect());
         let mut committed = Vec::with_capacity(changes.len());
         for change in changes {
-            committed.push(apply_one(&mut entries, change, random)?);
+            committed.push(apply_one(&mut draft, change, random)?);
         }
-        let notebook = Notebook { entries };
+        let notebook = Notebook {
+            entries: draft.entries,
+        };
         if notebook.validate().is_err() {
             return Err(Error::Entry(EntryError::Full));
         }
@@ -185,22 +271,12 @@ impl Session {
     }
 }
 
-/// Applies one change to the next notebook's `entries`.
+/// Applies one change to the next notebook.
 fn apply_one(
-    entries: &mut Vec<Entry>,
+    draft: &mut Draft,
     change: Change,
     random: &mut impl Read,
 ) -> Result<Committed, Error> {
-    let find = |entries: &[Entry], id: &EntryId, base: u64| {
-        let index = entries
-            .iter()
-            .position(|entry| &entry.id == id)
-            .ok_or(Error::Entry(EntryError::Missing))?;
-        if entries.get(index).map(|entry| entry.revision) != Some(base) {
-            return Err(Error::Entry(EntryError::Stale));
-        }
-        Ok(index)
-    };
     Ok(match change {
         Change::Credential {
             id,
@@ -228,19 +304,19 @@ fn apply_one(
                 },
                 (Some(id), None) => Change::Rename { id, base, title },
             };
-            let committed = apply_one(entries, change, random)?;
-            let entry = entries
-                .iter_mut()
-                .find(|entry| entry.id == committed.id)
+            let committed = apply_one(draft, change, random)?;
+            let entry = draft
+                .position(&committed.id)
+                .and_then(|index| draft.entries.get_mut(index))
                 .ok_or(Error::Entry(EntryError::Missing))?;
             entry.replace_password(password.map(|text| text.take().into_bytes()));
             committed
         }
         Change::Create { title, body } => {
-            if entries.len() >= MAX_ENTRIES {
+            if draft.entries.len() >= MAX_ENTRIES {
                 return Err(Error::Entry(EntryError::Full));
             }
-            if let Some(error) = title_error(entries, None, title.as_str()) {
+            if let Some(error) = draft.title_error(None, title.as_str()) {
                 return Err(Error::Entry(error));
             }
             if body.as_str().len() > MAX_BODY {
@@ -250,10 +326,10 @@ fn apply_one(
             random
                 .read_exact(&mut id)
                 .map_err(|_| Error::Refused("portable entropy unavailable".into()))?;
-            if entries.iter().any(|entry| entry.id == id) {
+            if draft.position(&id).is_some() {
                 return Err(Error::Refused("portable entry identity collided".into()));
             }
-            entries.push(Entry::new(id, 1, title.take(), body.take().into_bytes()));
+            draft.push(Entry::new(id, 1, title.take(), body.take().into_bytes()));
             Committed {
                 id,
                 revision: Some(1),
@@ -265,43 +341,39 @@ fn apply_one(
             title,
             body,
         } => {
-            let index = find(entries, &id, base)?;
-            if let Some(error) = title_error(entries, Some(index), title.as_str()) {
+            let index = draft.find(&id, base)?;
+            if let Some(error) = draft.title_error(Some(index), title.as_str()) {
                 return Err(Error::Entry(error));
             }
             if body.as_str().len() > MAX_BODY {
                 return Err(Error::Entry(EntryError::Body));
             }
             let revision = next(base)?;
-            let entry = entries
-                .get_mut(index)
-                .ok_or(Error::Entry(EntryError::Missing))?;
-            entry.replace_text(title.take(), body.take().into_bytes());
-            entry.revision = revision;
+            draft.replace_text(index, title.take(), body.take().into_bytes(), revision);
             Committed {
                 id,
                 revision: Some(revision),
             }
         }
         Change::Rename { id, base, title } => {
-            let index = find(entries, &id, base)?;
-            if let Some(error) = title_error(entries, Some(index), title.as_str()) {
+            let index = draft.find(&id, base)?;
+            if let Some(error) = draft.title_error(Some(index), title.as_str()) {
                 return Err(Error::Entry(error));
             }
             let revision = next(base)?;
-            let entry = entries
-                .get_mut(index)
+            let entry = draft
+                .entries
+                .get(index)
                 .ok_or(Error::Entry(EntryError::Missing))?;
             let body = entry.body().to_vec();
-            entry.replace_text(title.take(), body);
-            entry.revision = revision;
+            draft.replace_text(index, title.take(), body, revision);
             Committed {
                 id,
                 revision: Some(revision),
             }
         }
         Change::Password { id, base, password } => {
-            let index = find(entries, &id, base)?;
+            let index = draft.find(&id, base)?;
             if password
                 .as_ref()
                 .is_some_and(|text| text.as_str().is_empty() || text.as_str().len() > MAX_PASSWORD)
@@ -309,7 +381,8 @@ fn apply_one(
                 return Err(Error::Entry(EntryError::Credential));
             }
             let revision = next(base)?;
-            let entry = entries
+            let entry = draft
+                .entries
                 .get_mut(index)
                 .ok_or(Error::Entry(EntryError::Missing))?;
             entry.replace_password(password.map(|text| text.take().into_bytes()));
@@ -325,16 +398,18 @@ fn apply_one(
             binding,
             allow,
         } => {
-            let index = find(entries, &id, base)?;
+            let index = draft.find(&id, base)?;
             if allow
-                && entries
+                && draft
+                    .entries
                     .iter()
                     .any(|entry| entry.id != id && entry.bindings().contains(&binding))
             {
                 return Err(Error::Entry(EntryError::Credential));
             }
             let revision = next(base)?;
-            let entry = entries
+            let entry = draft
+                .entries
                 .get_mut(index)
                 .ok_or(Error::Entry(EntryError::Missing))?;
             entry
@@ -347,8 +422,8 @@ fn apply_one(
             }
         }
         Change::Delete { id, base } => {
-            let index = find(entries, &id, base)?;
-            entries.remove(index);
+            let index = draft.find(&id, base)?;
+            draft.remove(index);
             Committed { id, revision: None }
         }
     })
@@ -795,6 +870,52 @@ mod tests {
         let entry = fixture.session.entry(&mail.id).unwrap();
         assert_eq!((entry.revision, entry.body()), (1, b"old".as_slice()));
         assert_eq!(fixture.apply(edit()).unwrap().revision, Some(2));
+    }
+
+    /// The orders find what a comparison with every entry finds, whatever
+    /// changes came before.
+    #[test]
+    fn a_draft_finds_by_title_and_id_as_a_scan_does() {
+        let named = |n: u8| format!("t{}", n % 40);
+        let mut draft = Draft::new(Vec::new());
+        let mut seed = 1u32;
+        for step in 0..4000u32 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let [_, op, a, b] = seed.to_le_bytes();
+            let title = named(b);
+            let mut id = [0; 16];
+            id[..4].copy_from_slice(&step.wrapping_mul(2_654_435_761).to_be_bytes());
+            let some = (!draft.entries.is_empty()).then(|| usize::from(a) % draft.entries.len());
+            match (op % 4, some) {
+                (0, Some(index)) => draft.remove(index),
+                (1, Some(index)) => {
+                    if draft.title_error(Some(index), &title).is_none() {
+                        draft.replace_text(index, title.clone(), Vec::new(), 2);
+                    }
+                }
+                _ => {
+                    if draft.title_error(None, &title).is_none() {
+                        draft.push(Entry::new(id, 1, title.clone(), Vec::new()));
+                    }
+                }
+            }
+            let entries = &draft.entries;
+            assert_eq!([draft.titles.len(), draft.ids.len()], [entries.len(); 2]);
+            for title in (0..40).map(named) {
+                let scan = entries.iter().position(|entry| entry.title() == title);
+                for skip in [None, Some(0), scan] {
+                    let held = scan.filter(|_| scan != skip);
+                    assert_eq!(
+                        draft.title_error(skip, &title),
+                        held.map(|_| EntryError::Duplicate)
+                    );
+                }
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                assert_eq!(draft.position(&entry.id), Some(index));
+            }
+            assert_eq!(draft.position(&[0xff; 16]), None);
+        }
     }
 
     #[test]

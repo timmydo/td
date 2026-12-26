@@ -565,7 +565,7 @@ mod tests {
             many.file(&format!("{n}.gpg"), "x");
         }
         match walk(&many.0, &|| false).err() {
-            Some(Stop::Failed(text)) => assert!(text.contains("1024 entries"), "{text}"),
+            Some(Stop::Failed(text)) => assert!(text.contains("16384 entries"), "{text}"),
             other => panic!("{other:?}"),
         }
     }
