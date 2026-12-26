@@ -367,6 +367,33 @@ mutation check does not change.
 | Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `notice_candidates`' `scan 10001` relies on | 2 | `overQuota` on EmailSubmission/set create | the end of a queued message: delivery, a stored report or cancellation | not mutated here |
 | Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` |
 
+## What only grows
+
+A count that only rises, or a table that only fills, must never be what ends
+the mail. Each one there is, what lowers it, and what happens if that stands
+still for a year. `tddb/tests/lasting.rs` in td-mta runs mail through a store
+whose every number of 1,024 and 256 is 4, many times over, and shows that what
+is over leaves no row behind. Receiving a message keeps no record of its own:
+its recipients' rows go with the email.
+
+| What grows | With what | What lowers it, and who does it | A year without that |
+| --- | --- | --- | --- |
+| accounts.sequence, td-db's commit, log and object numbers, application_log_state.next_id | every change | nothing: 64 bits, a million a second for 500,000 years | - |
+| changes | every change | upkeep, every 30 seconds, down to the last 50,000 of an account | the table grows in the store; mail goes on; `services` shows upkeep silent |
+| submissions, recipients, submission_attempts, a sent body | a message sent | the relay, a step a round and all of it every ten minutes, 30 days after the end | the store grows; the queue does not, since a message leaves it when it is accepted |
+| leases and the bodies of uploads | an upload | the next upload, or the relay, a day later | the account's day of uploads stays used until the next upload clears it |
+| submission_expiry_receipts | a message given up | the next message given up or sent, 64 at a time, after an hour | nothing refers to them |
+| application_logs | an event | the ring's 65,536 places, 600 a minute, 30 days | the oldest are written over |
+| devices | a device made | revoked ones: the next creation, after 30 days | they count for nothing |
+| config_materials | a password or certificate set | the next selection | a few rows |
+| config_versions | an operator's change | nothing: one text of at most 192 KiB each | - |
+| route_owners, route_health | a name of a smart host | nothing: one row a name | - |
+| route_health.failure_count and td-mta's own failure counts | a failure | a success; they stop at their type's end | the longest wait, an hour, stays the longest |
+| acme_profiles | a set of the certificate's names | nothing: 16 sets | the operator's command says so; renewal goes on |
+| blob_search, threads, thread_anchors, mailbox_threads | a message | go with the message | - |
+| td-db's operation receipts | every write | td-db-server's writer, 1,024 a step, after an hour | the store grows by about 100 bytes a write |
+| The trigram index's document numbers and its total | a message | document numbers are not used again, 32 bits; the total falls when parts are merged | past 2^32 word parts, three to four million messages, the merges stop: mail still comes, searching slows |
+
 ## Category 3
 
 - **Pages evicted between sends.** td-db pins every page a run reaches

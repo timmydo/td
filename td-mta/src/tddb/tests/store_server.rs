@@ -131,6 +131,36 @@ impl Store {
         assert!(program().args(args).status().unwrap().success());
     }
 
+    /// The server's process.
+    pub fn process(&self) -> u32 {
+        self.server.as_ref().unwrap().id()
+    }
+
+    /// One of its counts, by the start of its line.
+    pub fn stat(&self, name: &str) -> u64 {
+        let mut ask = program();
+        ask.args(["stats", "--run"]).arg(self.run());
+        let said = String::from_utf8(ask.output().unwrap().stdout).unwrap();
+        let line = said.lines().find_map(|line| line.strip_prefix(name));
+        line.unwrap().parse().unwrap()
+    }
+
+    /// How many rows all its tables hold.
+    pub fn rows(&self) -> u64 {
+        let out = self.file("export");
+        let _ = fs::remove_file(&out);
+        let mut export = program();
+        export.args(["export", "--run"]).arg(self.run());
+        assert!(export.arg("--out").arg(&out).status().unwrap().success());
+        let mut count = program();
+        count.args(["verify-export", "--in"]).arg(&out);
+        let said = count.output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+        let said = String::from_utf8([said.stdout, said.stderr].concat()).unwrap();
+        let before = said.split(" rows,").next().unwrap();
+        before.rsplit(' ').next().unwrap().parse().unwrap()
+    }
+
     fn ask(&self, what: &str) -> bool {
         let mut ask = program();
         ask.args([what, "--run"]).arg(self.run());

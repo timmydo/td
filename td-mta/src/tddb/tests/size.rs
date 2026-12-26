@@ -3,6 +3,7 @@
 //! `TD_MTA_TEST_MESSAGES=100000 .. a_large_account --ignored --nocapture`.
 use super::{
     super::{Owner, Pass},
+    blobs::with_a_photo,
     changes::{ask, inbox, set, TO},
     sending::{drafted, hand_in},
     *,
@@ -19,6 +20,20 @@ fn time<V>(what: &str, run: impl FnOnce() -> V) -> V {
     let value = run();
     println!("{:>9.3} s  {what}", began.elapsed().as_secs_f64());
     value
+}
+
+/// What the store server has spent so far.
+fn spent(site: &Site) -> [f64; 2] {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", site.store.process())).unwrap();
+    // The 14th and 15th fields, after the program's name in brackets.
+    let after = stat.rsplit(')').next().unwrap();
+    let ticks: f64 = after
+        .split_ascii_whitespace()
+        .skip(11)
+        .take(2)
+        .map(|field| field.parse::<f64>().unwrap())
+        .sum();
+    [ticks / 100.0, site.store.stat("checkpoints ") as f64]
 }
 
 fn mail(number: usize) -> String {
@@ -47,10 +62,11 @@ fn mail(number: usize) -> String {
 fn a_large_account() {
     let messages: usize =
         std::env::var("TD_MTA_TEST_MESSAGES").map_or(2000, |number| number.parse().unwrap());
+    let frames = std::env::var("TD_MTA_TEST_FRAMES").unwrap_or("8192".to_owned());
     let server = Server::sized(
         td_mta_schema::SCHEMA,
         "256M",
-        "connections 64\ncache-frames 8192\nmax-size 256G\n",
+        &format!("connections 64\ncache-frames {frames}\nmax-size 256G\n"),
     );
     let mut site = Site::on(td_mta_schema::SCHEMA, server);
     site.quotas.blob_count = 1_000_000;
@@ -67,16 +83,19 @@ fn a_large_account() {
 
     let empty = state();
     time(&format!("{messages} messages arrive"), || {
-        let mut began = Instant::now();
+        let (mut began, mut before) = (Instant::now(), spent(&site));
         for number in 0..messages {
             deliver(site.service(), TO, &mail(number));
-            if number % 10_000 == 9_999 {
+            if number % 5_000 == 4_999 {
+                let now = spent(&site);
+                let [cpu, checkpoints] = std::array::from_fn(|index| now[index] - before[index]);
                 println!(
-                    "{:>9.3} s  up to {}",
+                    "{:>9.3} s  up to {}: the store worked {cpu:.1} s, \
+                     {checkpoints} checkpoints",
                     began.elapsed().as_secs_f64(),
                     number + 1
                 );
-                began = Instant::now();
+                (began, before) = (Instant::now(), now);
             }
         }
     });
@@ -226,6 +245,19 @@ fn a_large_account() {
         });
         assert_eq!(gone["destroyed"], json!([folder]), "{gone}");
     }
+
+    let photo = with_a_photo(25_000_000);
+    time("a message with 25 MB attached arrives", || {
+        deliver(site.service(), TO, &photo);
+    });
+    time("and is shown", || {
+        let newest = ids(&page(0, 1, json!({"inMailbox": inbox()})));
+        let args = json!({"ids": newest, "properties": ["preview", "attachments"]});
+        let shown = ask(site.service(), &site.phone, "Email/get", args);
+        let part = &shown["list"][0]["attachments"][0];
+        assert_eq!(part["name"], json!("photo.jpg"));
+        assert_eq!(part["size"], json!((25_000_000 / 57 + 1) * 57));
+    });
 
     let waiting = messages.min(2000);
     time(&format!("{waiting} messages handed in"), || {
