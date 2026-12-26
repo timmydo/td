@@ -31,7 +31,10 @@ The opt-in forge server also uses an unsupported hash marker
 with an SSH original request can enter the forge dispatcher. This
 identity owns private submissions, checks, decisions and the database.
 The primary account has no implicit forge authority. UID/GID 981 is
-service-only and owns the outbound SSH keys. The Git account can
+service-only and owns the outbound SSH keys. While an update that the
+administrator installed waits for the checks to end, the Git account's word
+moves its restart within a limit of two hours; it can neither cause nor
+prevent one (`../td-update/ADMIN.md`, "Restart when idle"). The Git account can
 request publication to the fixed peers and must be trusted with that
 authority. When the operator configures
 [devbox consoles](../td-forge/DEVBOXES.md#browser-console), the Git

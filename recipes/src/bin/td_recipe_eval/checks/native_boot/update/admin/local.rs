@@ -467,9 +467,11 @@ mod tests {
         let admin = include_str!("../../../../../../../../td-update/src/admin.rs");
         for text in [
             "Request::Update { reboot: false } => Some(\"admin-update update --no-reboot\"),",
-            "Request::Update { reboot } => (reboot, \"update\"),",
-            "Request::SourceUpdate { reboot } => (reboot, \"source-update\"),",
-            "let text = format!(\"job {id}: queued {operation}\\nreboot {reboot}\\n\");",
+            "Request::Update { reboot } => (Restart::from(reboot), \"update\"),",
+            "Request::SourceUpdate { reboot } => (Restart::from(reboot), \"source-update\"),",
+            "Self::No => \"false\",",
+            "Self::Now => \"true\",",
+            "let text = format!(\"job {id}: queued {operation}\\nreboot {restart}\\n\");",
             "let text = format!(\"job {}: {phase}\\n{}\\n\", job.id, detail);",
             "record(shared, \"downloading signed release\", endpoint)?;",
             "record(shared, \"fetching main\", UPSTREAM)?;",

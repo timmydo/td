@@ -56,7 +56,8 @@ SSH command vocabulary cannot enroll or replace keys.
 
 `ssh td-admin@HOST update` submits a job and returns its ID immediately.
 `update --no-reboot` installs without rebooting.
-`update-from-source [--no-reboot]` explicitly selects a local source build. `rollback [--no-reboot]`
+`update-from-source [--no-reboot | --when-idle]` explicitly selects a local
+source build; `--when-idle` is for a forge ("Restart when idle"). `rollback [--no-reboot]`
 restores the exact current/previous selector pair through td-boot and also
 reboots by default; a changed pair refuses inside the boot transaction. `status` returns the latest
 job's state (or `status ID` a retained job); `logs [ID]` returns the last 64 KiB of its build log,
@@ -215,7 +216,11 @@ job. Both are exactly 65 bytes, and `/run` is empty after a boot.
   requested after an update or a rollback), `failed`, `rollback-failed`
   and `reboot-failed`. The counter moves every 15 seconds while a job
   runs and not otherwise. The file goes when a job ends well or is
-  cancelled; a failure stays until the next job or the next boot.
+  cancelled; a failure stays until the next job or the next boot. An
+  update that waits for the forge ("Restart when idle") has not ended: it
+  stays `installing` and the counter moves. `ready` follows when that
+  restart is cancelled. The wait has no step of its own, since an image
+  with a forge has no desktop to show it.
 - `ready` is the ID of an installed deployment that awaits its first
   boot, and a newline. It is written only when the `current` selector
   names another deployment than `/run/td-deployment` and td-boot's
@@ -433,7 +438,8 @@ Only one job runs. SSH and terminal lifetimes do not own it.
 
 Cancellation and the transition to installation are serialized under one
 lock. Cancellation before that transition prevents publication; afterward
-it is refused and the operation must finish. A failed fetch, build,
+it is refused and the operation must finish; a restart that waits can still
+be given up ("Restart when idle"). A failed fetch, build,
 validation or publication never requests reboot. Successful installation
 requests `/bin/td-svc reboot` unless suppressed; the supervisor owns ordered
 shutdown. A failure to request reboot does not undo an installed deployment.
@@ -454,6 +460,58 @@ short form the startup menu's label shows (`td-install/DESIGN.md`, "Installed
 startup menu"). `--no-reboot` therefore leaves the running system reporting the
 commit it booted from until the next boot. A rollback reports the commit of the
 deployment it restores, or none if that deployment predates this.
+
+## Restart when idle
+
+A restart of the forge cuts off the checks that its builders run, and a
+full one takes about an hour. `update-from-source --when-idle` installs
+like `--no-reboot` and then restarts once the forge has no full check
+running, at the latest two hours after the installation. That limit is
+fixed. Until the installation nothing is held back, so an update that
+fails or is cancelled changes nothing. While it waits the job is active and
+its status is `installed, restarts when no full check runs`:
+
+- `reboot` restarts at once;
+- `cancel` gives the restart up. The system stays installed and starts at
+  the next boot;
+- another update or rollback gets this job's status and starts nothing.
+
+The last of `reboot` and `cancel` counts until the restart is decided,
+which is within a second. Only the admin SSH key may ask for it: neither
+local consent nor the attention menu's `U` offers it. A machine whose image
+is not `forge-server-x86-64` refuses the option before a job starts.
+
+Root and the forge tell each other this in two small files. Neither is
+kept across a boot.
+
+- `/run/td-restart/state`, root:980 mode 0640 in root:980 mode 0750
+  `/run/td-restart`, holds `waiting JOB TIME` or `restarting JOB TIME` and a
+  line feed. TIME is in seconds after the boot (`/proc/uptime`), so setting
+  the clock moves nothing: the limit, or the moment of the request. Root
+  writes `restarting` before each reboot that this service requests, whatever
+  asked for it, and removes the file when the supervisor refuses it, when
+  the wait is given up and when the service starts. If root cannot write
+  it, an ordered reboot still goes ahead, but a wait fails with the system
+  installed.
+- `/run/td-forge/idle`, the forge account's, holds `idle JOB` and a line
+  feed while no full check runs. It is a hint. Root opens it without
+  following a link and without waiting, and takes it only from a regular
+  file of UID 980 that is at most 30 seconds old, not of the future, and
+  has exactly these bytes with this job's number. Anything else means that
+  a check runs.
+
+So the forge can choose when, within the two hours, a restart comes that
+the administrator has already ordered. It cannot cause one, prevent one or
+put it off beyond the limit, and builders and agents gain nothing. If the
+forge is gone, the restart comes at the limit. If this service ends
+meanwhile, the next one does not restart by itself ("Job lifetime"); if
+none starts, the forge ignores the file ten minutes after its time. What
+the forge does with the file says td-forge/DESIGN.md, "A restart for an
+update".
+
+The wait does not hold the enrollment lease. When its end finds another
+administrative step holding it, the restart waits up to five minutes for
+that and then fails with the system installed.
 
 ## Installed-machine oracle
 

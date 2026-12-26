@@ -383,7 +383,8 @@ pub(crate) mod tests {
     use std::os::unix::fs::{symlink, MetadataExt};
 
     const RUNNING_ID: &str = "7a09a8c734d4b3c17f528e8efad3923a101ad31eed035c807f484e521d2cd481";
-    const FIRST: &str = "3fa1667e7de0276b11f61fe44554e76427f58b485684507748f815f40d458a3b";
+    pub(crate) const FIRST: &str =
+        "3fa1667e7de0276b11f61fe44554e76427f58b485684507748f815f40d458a3b";
     const SECOND: &str = "08f59be2c8edcc7b0d2e91305b726784cd326a41e663c2ec47984d95b40d801e";
 
     /// A machine that booted `RUNNING_ID`, as td-boot's volume has it.
@@ -434,12 +435,12 @@ pub(crate) mod tests {
         }
 
         /// What td-boot's installation of `id` leaves.
-        fn install(&self, id: &str) {
+        pub(crate) fn install(&self, id: &str) {
             self.attempts(id, "td-boot-attempt-v1\nremaining 3\n");
             self.select(id);
         }
 
-        fn read(&self, name: &str) -> Option<String> {
+        pub(crate) fn read(&self, name: &str) -> Option<String> {
             fs::read_to_string(self.scratch.path().join("td-update-status").join(name)).ok()
         }
 

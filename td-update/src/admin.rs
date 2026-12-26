@@ -14,10 +14,15 @@ use std::time::Duration;
 
 #[path = "publisher_recovery.rs"]
 mod recovery;
+#[path = "restart.rs"]
+mod restart;
+use restart::{Phase, Told};
 
 pub(crate) const ADMIN_UID: u32 = 986;
 pub(crate) const BUILD_UID: u32 = 985;
 const STATE: &str = "/var/lib/td-admin";
+/// The latest job's status.
+const STATUS: &str = "/var/lib/td-admin/status";
 const BUILD_HOME: &str = "/var/lib/td-admin-build";
 const SOCKET: &str = "/run/td-admin/control";
 /// The longest reply a client reads: `OK`, then a whole `LOG_TAIL`, every
@@ -42,13 +47,21 @@ const RELEASE_EVIDENCE: &str = "/var/lib/td-admin-build/release-state.metadata";
 const UPSTREAM: &str = "https://github.com/timmydo/td.git";
 const OFFICIAL_ENDPOINT: &str = "https://releases.tdlinux.org";
 const OFFICIAL_ROOT: &str = include_str!("official.root");
-const HELP: &str = "td-admin update [--no-reboot] | update-from-source [--no-reboot] | rollback [--no-reboot] | status [JOB] | logs [JOB] | cancel | reboot\nSSH: ssh td-admin@HOST update [--no-reboot]\nUpdates download a valid signed release and reboot by default. Jobs survive disconnects.\nUse update-from-source explicitly to build trusted upstream main.\nLocally, update and update-from-source queue a request; approve H on secure attention.\nAt the machine, Ctrl+Alt+Escape then U builds and installs main with no prompt or reboot.\nLocally, the primary account also reads status and logs; cancel, rollback and reboot stay with the admin key.\nInitial setup: td-admin enroll-key PUBLIC_KEY_FILE, then approve H on secure attention.\nKey recovery: td-admin trust-publisher ROOT_FILE SHA256, then approve H; trusts future releases.\nOne image only: td-update trust-image DIRECTORY SHA256, then approve I.\n";
+const HELP: &str = "td-admin update [--no-reboot] | update-from-source [--no-reboot | --when-idle] | rollback [--no-reboot] | status [JOB] | logs [JOB] | cancel | reboot\nSSH: ssh td-admin@HOST update [--no-reboot]\nUpdates download a valid signed release and reboot by default. Jobs survive disconnects.\nUse update-from-source explicitly to build trusted upstream main.\nOn a forge, --when-idle restarts after the running check, at most two hours later; reboot or cancel meanwhile.\nLocally, update and update-from-source queue a request; approve H on secure attention.\nAt the machine, Ctrl+Alt+Escape then U builds and installs main with no prompt or reboot.\nLocally, the primary account also reads status and logs; cancel, rollback and reboot stay with the admin key.\nInitial setup: td-admin enroll-key PUBLIC_KEY_FILE, then approve H on secure attention.\nKey recovery: td-admin trust-publisher ROOT_FILE SHA256, then approve H; trusts future releases.\nOne image only: td-update trust-image DIRECTORY SHA256, then approve I.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
-    Update { reboot: bool },
-    SourceUpdate { reboot: bool },
-    Rollback { reboot: bool },
+    Update {
+        reboot: bool,
+    },
+    SourceUpdate {
+        reboot: bool,
+    },
+    /// Trusted main, restarted into once the forge has no full check running.
+    SourceWhenIdle,
+    Rollback {
+        reboot: bool,
+    },
     Status(Option<u64>),
     Logs(Option<u64>),
     Cancel,
@@ -61,6 +74,7 @@ fn parse(words: &[&str]) -> Result<Request> {
         ["update", "--no-reboot"] => Ok(Request::Update { reboot: false }),
         ["update-from-source"] => Ok(Request::SourceUpdate { reboot: true }),
         ["update-from-source", "--no-reboot"] => Ok(Request::SourceUpdate { reboot: false }),
+        ["update-from-source", "--when-idle"] => Ok(Request::SourceWhenIdle),
         ["rollback"] => Ok(Request::Rollback { reboot: true }),
         ["rollback", "--no-reboot"] => Ok(Request::Rollback { reboot: false }),
         ["status"] => Ok(Request::Status(None)),
@@ -174,6 +188,7 @@ struct Job {
     active: bool,
     cancel: bool,
     installing: bool,
+    hold: Hold,
     id: u64,
     text: String,
     /// What the desktop's status bar reads, once the service has it.
@@ -211,6 +226,7 @@ impl Job {
     /// for: that can come after another failure.
     fn finish(&mut self, error: Option<&str>) {
         self.active = false;
+        self.hold = Hold::No;
         let end = match error {
             None => End::Done,
             Some(error) if matches!(error.lines().next(), Some(CANCELLED | ROLLBACK_CANCELLED)) => {
@@ -221,6 +237,45 @@ impl Job {
         if let Some(bar) = &self.bar {
             bar.end(self.shown.take(), end);
         }
+    }
+}
+
+/// An installed job that waits for the forge, and what an administrator asked
+/// of it meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Hold {
+    #[default]
+    No,
+    Waiting,
+    Cancelled,
+    Now,
+}
+
+/// Whether a job restarts the machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restart {
+    No,
+    Now,
+    WhenIdle,
+}
+
+impl From<bool> for Restart {
+    fn from(reboot: bool) -> Self {
+        if reboot {
+            Self::Now
+        } else {
+            Self::No
+        }
+    }
+}
+
+impl std::fmt::Display for Restart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::No => "false",
+            Self::Now => "true",
+            Self::WhenIdle => "when-idle",
+        })
     }
 }
 
@@ -247,7 +302,7 @@ fn record(shared: &Shared, phase: &str, detail: &str) -> Result<()> {
             .join(format!("{}.status", job.id)),
         &text,
     )?;
-    publish(&Path::new(STATE).join("status"), &text)?;
+    publish(Path::new(STATUS), &text)?;
     job.text = text;
     job.follow(phase);
     Ok(())
@@ -692,7 +747,7 @@ fn download_update(shared: &Shared, reboot: bool, log: &File) -> Result<()> {
     let (revision, deployment) = release_receipt(&receipt)?;
     install(
         shared,
-        reboot,
+        Restart::from(reboot),
         revision,
         deployment,
         Path::new(DOWNLOAD),
@@ -768,7 +823,7 @@ fn download_worker(endpoint: &str, running: &str) -> Result<()> {
     ))
 }
 
-fn update_source(shared: &Shared, reboot: bool, log: &File) -> Result<()> {
+fn update_source(shared: &Shared, reboot: Restart, log: &File) -> Result<()> {
     record(shared, "fetching main", UPSTREAM)?;
     let revision = select(log, shared)?;
     cancelled(shared)?;
@@ -788,7 +843,7 @@ fn update_source(shared: &Shared, reboot: bool, log: &File) -> Result<()> {
 
 fn install(
     shared: &Shared,
-    reboot: bool,
+    reboot: Restart,
     revision: &str,
     deployment: &str,
     source: &Path,
@@ -812,11 +867,109 @@ fn install(
         log,
     )?;
     record(shared, "installed", &detail)?;
-    if reboot {
+    if reboot == Restart::Now {
         record(shared, "reboot requested", &detail)?;
-        operation(&["reboot-child"])?;
+        reboot_machine(shared)?;
     }
     Ok(())
+}
+
+/// Whether this machine runs the forge, whose checks a restart cuts off.
+fn forge() -> bool {
+    crate::installed_profile() == Ok("forge-server-x86-64")
+}
+
+/// Asks for the orderly reboot, which the forge hears of first. The
+/// supervisor refusing it takes that back.
+fn reboot(told: Told<'_>, job: u64, group: u32, ask: impl FnOnce() -> Result<()>) -> Result<()> {
+    // The forge not hearing of it never withholds the reboot.
+    if let Err(error) =
+        restart::uptime().and_then(|now| told.say(Phase::Restarting, job, now, group))
+    {
+        eprintln!("td-admin: tell the forge of the restart: {error}");
+    }
+    ask()?;
+    told.keep();
+    Ok(())
+}
+
+fn request_reboot(told: Told<'_>, job: u64) -> Result<()> {
+    let ask = || operation(&["reboot-child"]);
+    if forge() {
+        reboot(told, job, restart::FORGE, ask)
+    } else {
+        ask()
+    }
+}
+
+fn reboot_machine(shared: &Shared) -> Result<()> {
+    let job = shared.lock().map_err(|_| "admin state lock poisoned")?.id;
+    request_reboot(Told::new(Path::new(restart::STATE)), job)
+}
+
+/// An installed job's restart: once the forge says that no full check
+/// runs, when an administrator asks, or at the limit. Nothing holds the
+/// enrollment lease meanwhile.
+fn restart_when_idle(shared: &Shared) -> Result<()> {
+    let id = {
+        let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
+        job.hold = Hold::Waiting;
+        job.id
+    };
+    // What the installation recorded.
+    let text = read(Path::new(STATUS), 16384)?;
+    let detail = text
+        .split_once('\n')
+        .map_or("", |(_, rest)| rest.trim_end());
+    let told = Told::new(Path::new(restart::STATE));
+    let limit = io(restart::uptime(), "read the uptime")?.saturating_add(restart::LIMIT);
+    record(
+        shared,
+        "installed, restarts when no full check runs",
+        detail,
+    )?;
+    io(
+        told.say(Phase::Waiting, id, limit, restart::FORGE),
+        "tell the forge that a restart waits",
+    )?;
+    let pause = || std::thread::sleep(Duration::from_secs(1));
+    if !wait(shared, limit, restart::uptime, || restart::idle(id), pause)? {
+        return record(shared, "installed, restart cancelled", detail);
+    }
+    let mut now = io(restart::uptime(), "read the uptime")?;
+    let last = now.saturating_add(restart::GRACE);
+    let _lease = loop {
+        match enrollment_lease(Path::new(STATE)) {
+            Err(_) if now < last => pause(),
+            lease => break lease?,
+        }
+        now = io(restart::uptime(), "read the uptime")?;
+    };
+    record(shared, "reboot requested", detail)?;
+    request_reboot(told, id)
+}
+
+/// Whether to restart, once that is decided: the last administrator's
+/// word, else the forge's hint, else the limit.
+fn wait(
+    shared: &Shared,
+    limit: u64,
+    now: impl Fn() -> std::io::Result<u64>,
+    idle: impl Fn() -> bool,
+    pause: impl Fn(),
+) -> Result<bool> {
+    loop {
+        let due = idle() || io(now(), "read the uptime")? >= limit;
+        {
+            let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
+            if due || job.hold != Hold::Waiting {
+                let restart = job.hold != Hold::Cancelled;
+                job.hold = Hold::No;
+                return Ok(restart);
+            }
+        }
+        pause();
+    }
 }
 
 pub(crate) fn selector(volume: &Path, slot: &str) -> Result<String> {
@@ -852,7 +1005,7 @@ fn rollback(shared: &Shared, reboot: bool) -> Result<()> {
     record(shared, "rolled back", &detail)?;
     if reboot {
         record(shared, "reboot requested", &detail)?;
-        operation(&["reboot-child"])?;
+        reboot_machine(shared)?;
     }
     Ok(())
 }
@@ -894,39 +1047,57 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
             if !job.active {
                 return Ok(job.text.clone());
             }
+            if job.hold != Hold::No {
+                job.hold = Hold::Cancelled;
+                return Ok("Restart cancelled. The installed system starts at the next boot.\n".into());
+            }
             if job.installing {
                 return Err("installation has started; it must finish".into());
             }
             job.cancel = true;
             return Ok("Cancellation requested. Use status to observe completion.\n".into());
         }
+        Request::Reboot if job.hold != Hold::No => {
+            job.hold = Hold::Now;
+            return Ok("Reboot requested.\n".into());
+        }
         Request::Reboot if job.active => return Err("an update is active; use status".into()),
         Request::Reboot => {
             let _lease = enrollment_lease(Path::new(STATE))?;
-            operation(&["reboot-child"])?;
+            request_reboot(Told::new(Path::new(restart::STATE)), job.id)?;
             return Ok("Reboot requested.\n".into());
         }
-        Request::Update { .. } | Request::SourceUpdate { .. } | Request::Rollback { .. }
+        Request::Update { .. }
+        | Request::SourceUpdate { .. }
+        | Request::SourceWhenIdle
+        | Request::Rollback { .. }
             if job.active =>
         {
             return Ok(job.text.clone())
         }
-        Request::Update { .. } | Request::SourceUpdate { .. } | Request::Rollback { .. } => {}
+        Request::SourceWhenIdle if !forge() => {
+            return Err("--when-idle waits for the checks of a forge, and this machine runs none; use update-from-source".into())
+        }
+        Request::Update { .. }
+        | Request::SourceUpdate { .. }
+        | Request::SourceWhenIdle
+        | Request::Rollback { .. } => {}
     }
-    let (reboot, operation) = match request {
-        Request::Update { reboot } => (reboot, "update"),
-        Request::SourceUpdate { reboot } => (reboot, "source-update"),
-        Request::Rollback { reboot } => (reboot, "rollback"),
+    let (restart, operation) = match request {
+        Request::Update { reboot } => (Restart::from(reboot), "update"),
+        Request::SourceUpdate { reboot } => (Restart::from(reboot), "source-update"),
+        Request::SourceWhenIdle => (Restart::WhenIdle, "source-update"),
+        Request::Rollback { reboot } => (Restart::from(reboot), "rollback"),
         _ => return Err("invalid job request".into()),
     };
     let (id, log) = allocate_log(&Path::new(STATE).join("jobs"), job.id)?;
     publish(&Path::new(STATE).join("sequence"), &format!("{id}\n"))?;
-    let text = format!("job {id}: queued {operation}\nreboot {reboot}\n");
+    let text = format!("job {id}: queued {operation}\nreboot {restart}\n");
     publish(
         &Path::new(STATE).join("jobs").join(format!("{id}.status")),
         &text,
     )?;
-    publish(&Path::new(STATE).join("status"), &text)?;
+    publish(Path::new(STATUS), &text)?;
     *job = Job {
         active: true,
         id,
@@ -934,23 +1105,27 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
         bar: job.bar.take(),
         ..Job::default()
     };
-    job.begin(operation == "rollback", reboot);
+    job.begin(operation == "rollback", restart != Restart::No);
     keep_beating(shared, id);
     let worker = Arc::clone(shared);
     if let Err(error) = std::thread::Builder::new()
         .name("admin-update".into())
         .spawn(move || {
-            let result = (|| {
+            let result = (|| -> Result<()> {
                 let _lease = enrollment_lease(Path::new(STATE))?;
                 recovery::finish(Path::new(STATE))?;
                 if operation == "update" {
-                    update(&worker, reboot, &log)
+                    update(&worker, restart == Restart::Now, &log)
                 } else if operation == "source-update" {
-                    update_source(&worker, reboot, &log)
+                    update_source(&worker, restart, &log)
                 } else {
-                    rollback(&worker, reboot)
+                    rollback(&worker, restart == Restart::Now)
                 }
             })();
+            let result = result.and_then(|()| match restart {
+                Restart::WhenIdle => restart_when_idle(&worker),
+                Restart::No | Restart::Now => Ok(()),
+            });
             if let Err(error) = &result {
                 let prior = worker
                     .lock()
@@ -1072,6 +1247,18 @@ fn serve() -> Result<()> {
     drain_group(GIT_GROUP)?;
     drain_group(OPERATION_GROUP)?;
     drain_group(BUILD_GROUP)?;
+    if forge() {
+        // Nothing waits any more; and nothing here withholds an update.
+        let shown = Path::new(restart::DIRECTORY);
+        if let Err(error) = directory(shown, 0, restart::FORGE, 0o750).and_then(|()| {
+            io(
+                restart::clear(Path::new(restart::STATE)),
+                "end a waiting restart",
+            )
+        }) {
+            eprintln!("td-admin: {error}");
+        }
+    }
     // A failed bootstrap must not prevent explicit source updates or rollback.
     if let Err(error) = initialize_official_release() {
         eprintln!("td-admin: publisher initialization failed: {error}");
@@ -1085,14 +1272,14 @@ fn serve() -> Result<()> {
     } else {
         0
     };
-    let status = Path::new(STATE).join("status");
-    let text = if crate::present(&status)? {
-        let text = recovered_status(id, &read(&status, 16384)?);
+    let status = Path::new(STATUS);
+    let text = if crate::present(status)? {
+        let text = recovered_status(id, &read(status, 16384)?);
         publish(
             &Path::new(STATE).join("jobs").join(format!("{id}.status")),
             &text,
         )?;
-        publish(&status, &text)?;
+        publish(status, &text)?;
         text
     } else {
         "No update has been requested.\n".into()
@@ -2163,6 +2350,173 @@ mod tests {
         assert!(request(&shared, Request::Cancel).is_err());
         assert!(cancelled(&shared).is_ok());
         assert_eq!(request(&shared, Request::Status(Some(7))).unwrap(), before);
+    }
+
+    /// The option exists for this one request, over the control socket
+    /// alone, and a machine without a forge refuses it before a job starts.
+    #[test]
+    fn a_restart_when_idle_is_the_admin_keys_alone_and_needs_a_forge() {
+        let words = ["update-from-source", "--when-idle"];
+        assert_eq!(parse(&words), Ok(Request::SourceWhenIdle));
+        for words in [
+            vec!["update", "--when-idle"],
+            vec!["rollback", "--when-idle"],
+            vec!["update-from-source", "--when-idle", "60"],
+            vec!["update-from-source", "--no-reboot", "--when-idle"],
+        ] {
+            assert!(parse(&words).is_err(), "{words:?}");
+        }
+        assert_eq!(consented_update(&words), None);
+        assert_eq!(local_update(&words), Ok(false));
+        assert!(submit(&words).is_err());
+        assert!(!readable(&Request::SourceWhenIdle));
+        let reply = "job 7: queued source-update\nreboot when-idle\n";
+        assert!(!queued(reply, &words));
+        assert!(!queued(reply, &["update-from-source"]));
+        assert!(!queued(reply, &["update-from-source", "--no-reboot"]));
+
+        assert!(!forge(), "these tests run on no forge");
+        let shared: Shared = Arc::default();
+        let refused = request(&shared, Request::SourceWhenIdle).unwrap_err();
+        assert!(refused.contains("use update-from-source"), "{refused}");
+        assert!(!shared.lock().unwrap().active);
+        // A running job answers with its status, as to any other update.
+        shared.lock().unwrap().active = true;
+        shared.lock().unwrap().text = "job 3: building\n".into();
+        let status = request(&shared, Request::SourceWhenIdle).unwrap();
+        assert_eq!(status, "job 3: building\n");
+    }
+
+    fn holding() -> Shared {
+        Arc::new(Mutex::new(Job {
+            active: true,
+            installing: true,
+            hold: Hold::Waiting,
+            id: 7,
+            text: "job 7: installed, restarts when no full check runs\n".into(),
+            ..Job::default()
+        }))
+    }
+
+    #[test]
+    fn a_waiting_restart_comes_with_the_hint_or_at_the_limit() {
+        use std::cell::Cell;
+        for (quiet_after, ends) in [(Some(0), 100), (Some(40), 140), (None, 200)] {
+            let shared = holding();
+            let now = Cell::new(100);
+            let idle = || quiet_after.is_some_and(|after| now.get() >= 100 + after);
+            let pause = || {
+                assert_eq!(shared.lock().unwrap().hold, Hold::Waiting);
+                now.set(now.get() + 1);
+            };
+            assert_eq!(wait(&shared, 200, || Ok(now.get()), idle, pause), Ok(true));
+            assert_eq!(now.get(), ends);
+            // It is decided: nothing takes it back.
+            assert_eq!(shared.lock().unwrap().hold, Hold::No);
+            assert!(request(&shared, Request::Cancel).is_err());
+            assert!(request(&shared, Request::Reboot).is_err());
+        }
+    }
+
+    #[test]
+    fn cancel_and_reboot_end_the_wait_and_another_update_does_not() {
+        for (asked, restarts) in [
+            (vec![Request::Cancel], false),
+            (vec![Request::Reboot], true),
+            (vec![Request::Reboot, Request::Cancel], false),
+            (vec![Request::Cancel, Request::Reboot], true),
+        ] {
+            let shared = holding();
+            for other in [
+                Request::Update { reboot: true },
+                Request::SourceUpdate { reboot: false },
+                Request::SourceWhenIdle,
+                Request::Rollback { reboot: true },
+            ] {
+                let status = request(&shared, other).unwrap();
+                assert!(status.starts_with("job 7: installed"), "{status}");
+                assert_eq!(shared.lock().unwrap().hold, Hold::Waiting);
+            }
+            let pause = || {
+                for asked in &asked {
+                    request(&shared, *asked).unwrap();
+                }
+            };
+            assert_eq!(
+                wait(&shared, 200, || Ok(100), || false, pause),
+                Ok(restarts)
+            );
+        }
+    }
+
+    /// The wait is still the job's: its record keeps moving until the
+    /// restart is decided, and a cancelled one leaves the system ready.
+    #[test]
+    fn the_bar_follows_a_job_until_its_restart_is_decided() {
+        for (asked, phase, left) in [
+            (Request::Cancel, "installed, restart cancelled", None),
+            (Request::Reboot, "reboot requested", Some("restarting")),
+        ] {
+            let machine = bar::tests::Machine::new();
+            let shared = holding();
+            {
+                let mut job = shared.lock().unwrap();
+                job.bar = Some(machine.bar);
+                job.begin(false, true);
+                job.follow("installing");
+                machine.install(bar::tests::FIRST);
+                job.follow("installed, restarts when no full check runs");
+            }
+            let pause = || {
+                let before = machine.read("job").unwrap();
+                assert!(before.starts_with("installing "), "{before}");
+                assert!(shared.lock().unwrap().beat(7));
+                assert_ne!(machine.read("job").unwrap(), before);
+                assert_eq!(machine.read("ready"), None);
+                request(&shared, asked).unwrap();
+            };
+            let restarts = wait(&shared, 200, || Ok(100), || false, pause);
+            assert_eq!(restarts, Ok(left.is_some()));
+            let mut job = shared.lock().unwrap();
+            job.follow(phase);
+            job.finish(None);
+            assert!(!job.beat(7));
+            assert_eq!(machine.step().as_deref(), left);
+            let ready = machine.read("ready").unwrap();
+            assert_eq!(ready.trim_end(), bar::tests::FIRST);
+        }
+    }
+
+    /// A restart the supervisor refuses leaves no word that one is coming:
+    /// the forge would take a check it loses later for one it cut off.
+    #[test]
+    fn a_refused_reboot_takes_its_announcement_back() {
+        let scratch = crate::temp_dir::TempDir::new("admin-reboot").unwrap();
+        let state = scratch.path().join("state");
+        let group = fs::metadata(scratch.path()).unwrap().gid();
+        let said = || fs::read_to_string(&state).unwrap();
+        let waiting = || {
+            let told = Told::new(&state);
+            told.say(Phase::Waiting, 7, 9000, group).unwrap();
+            told
+        };
+        let refused = reboot(waiting(), 7, group, || {
+            assert!(said().starts_with("restarting 7 "));
+            Err("refused".into())
+        });
+        assert_eq!(refused, Err("refused".into()));
+        assert!(!state.exists());
+        assert_eq!(reboot(waiting(), 7, group, || Ok(())), Ok(()));
+        assert!(said().starts_with("restarting 7 "));
+        // A forge that cannot be told does not keep the machine up.
+        let gone = scratch.path().join("gone/state");
+        let mut asked = false;
+        let ask = || {
+            asked = true;
+            Ok(())
+        };
+        assert_eq!(reboot(Told::new(&gone), 7, group, ask), Ok(()));
+        assert!(asked);
     }
 
     #[test]
