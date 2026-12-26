@@ -1,6 +1,9 @@
 //! Receiving protocol state, without sockets, credentials or a storage adapter.
 use crate::{
-    config::{routing::Routing, values::certificate_name},
+    config::{
+        routing::Routing,
+        values::{certificate_name, MAX_LOCAL_BYTES},
+    },
     format::row::{MAX_ADDRESS, MAX_RECEIPT_BYTES, MAX_RECIPIENTS},
     ids::AccountId,
     limits::MAX_MESSAGE_BYTES,
@@ -1019,8 +1022,14 @@ fn path<'a>(input: &'a str, prefix: &str, null: bool) -> Option<(&'a str, &'a st
         return Some((address, parameters));
     }
     let (local, host) = address.rsplit_once('@')?;
-    if local.is_empty() || local.len() > 64 || !domain(host) {
+    if local.is_empty() || !domain(host) {
         return None;
+    }
+    // RFC 5321 wants 64 bytes taken and no more refused than need be. Lists
+    // and forwarders put a whole address into the sender's local part.
+    if local.len() > MAX_LOCAL_BYTES {
+        let plain = |atom: &str| !atom.is_empty() && atom.bytes().all(td_acme::contact::atext);
+        return (null && local.split('.').all(plain)).then_some((address, parameters));
     }
     // Reuse the configured mailbox's ASCII local syntax with a fixed DNS suffix.
     // SMTP additionally permits the empty quoted local part (which has no route).

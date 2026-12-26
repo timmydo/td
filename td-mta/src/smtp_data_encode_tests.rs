@@ -34,6 +34,7 @@ fn encoded(input: &[u8], body: Body, split: usize, out_size: usize) -> Result<Ve
     }
     owner.finish(Tick(2), &mut meter)?;
     assert_eq!(consumed, input.len());
+    assert!(sendable(input));
     assert_eq!(
         before.io_bytes - meter.remaining().io_bytes,
         input.len() as u64
@@ -81,6 +82,8 @@ fn strict_framing_and_seven_bit_policy_refuse_without_repair() {
         b".\nQUIT\r\n",
         b"\xff\r\n",
     ] {
+        // Only the encoder knows whether it may send eight bits.
+        assert_eq!(sendable(input), input == b"\xff\r\n");
         for split in 0..=input.len() {
             assert_eq!(
                 encoded(input, Body::SevenBit, split, 1),
@@ -106,6 +109,7 @@ fn line_limit_excludes_transparency_and_includes_required_crlf() {
         let output = encoded(&input, Body::SevenBit, MAX_LINE_CONTENT, 1).unwrap();
         assert_eq!(output.len(), 1000 + usize::from(first == b'.'));
         input.insert(MAX_LINE_CONTENT, b'x');
+        assert!(!sendable(&input));
         assert_eq!(
             encoded(&input, Body::SevenBit, MAX_LINE_CONTENT, 256),
             Err(Error::InvalidData)

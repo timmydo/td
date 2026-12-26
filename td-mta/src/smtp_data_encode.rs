@@ -202,6 +202,16 @@ impl Encoder {
     }
 }
 const _: () = assert!(std::mem::size_of::<Encoder>() <= 96);
+/// Whether the encoder takes all of `message` as an 8-bit body.
+pub(crate) fn sendable(message: &[u8]) -> bool {
+    let mut lines = message.split_inclusive(|byte| *byte == b'\n');
+    lines.all(|line| {
+        line.strip_suffix(b"\r\n").is_some_and(|line| {
+            line.len() <= MAX_LINE_CONTENT && !line.iter().any(|byte| matches!(byte, 0 | b'\r'))
+        })
+    })
+}
+
 #[cfg(test)]
 #[path = "smtp_data_encode_tests.rs"]
 mod tests;

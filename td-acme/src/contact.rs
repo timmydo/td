@@ -3,7 +3,7 @@ pub const MAX_ADDRESS: usize = 254;
 pub const MAX_LOCAL_BYTES: usize = 64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidContact;
-fn atext(b: u8) -> bool {
+pub fn atext(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,

@@ -544,6 +544,19 @@ fn starttls_handoff_resets_and_refuses_plaintext_tail() {
 }
 #[test]
 fn smtp_paths_are_not_header_addresses_or_relay_instructions() {
+    let long = "b".repeat(70);
+    let sender = format!("FROM:<list-return+{long}=example.org@example.test>");
+    let (address, _) = path(&sender, "FROM:", true).unwrap();
+    assert_eq!(address, &sender[6..sender.len() - 1]);
+    // Nobody here has such an address.
+    assert!(path(&sender, "FROM:", false).is_none());
+    for bad in [
+        format!("FROM:<{long}..x@example.test>"),
+        format!("FROM:<{long} x@example.test>"),
+        format!("FROM:<{}@example.test>", "b".repeat(254)),
+    ] {
+        assert!(path(&bad, "FROM:", true).is_none(), "{bad}");
+    }
     for (wire, expected) in [
         ("FROM:<>", ""),
         (

@@ -225,7 +225,8 @@ nonempty sources. The extra transparency dot does not count against the line
 limit. Seven-bit mode refuses high-bit octets; eight-bit mode is only a caller
 policy choice and grants no EHLO/MAIL negotiation evidence. It does not
 repair line endings, re-encode MIME, validate headers, or acquire source
-custody. Runtime admission must select a transport-compatible immutable body.
+custody. `EmailSubmission/set` refuses a message that the encoder would refuse
+even as an eight-bit body.
 
 The encoder never emits a DATA terminator, even on completion. Its output is
 provisional until consuming finish; any framing/work refusal requires discard

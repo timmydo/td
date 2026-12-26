@@ -3,7 +3,7 @@ use crate::{
     admission::work::{Charge, Meter, Stop},
     mime_headers::{self, Scanner, Status},
     ports::{self, BlobReader, Clock, Deadline},
-    submission_envelope, transmitted_headers,
+    smtp_data_encode, submission_envelope, transmitted_headers,
 };
 use td_alloc::{Budget, BudgetString, BudgetVec};
 
@@ -11,6 +11,7 @@ use td_alloc::{Budget, BudgetString, BudgetVec};
 pub enum Error {
     Work(ports::Error),
     Envelope(submission_envelope::Error),
+    /// It is not a message that SMTP can carry.
     Headers,
     Capacity,
 }
@@ -201,6 +202,11 @@ pub(crate) fn freeze(
         offset += read as u64;
     }
     bytes.truncate(written);
+    // The smart host would never get it, and its sender would hear of that
+    // only after days.
+    if !smtp_data_encode::sendable(bytes.as_slice()) {
+        return Err(Error::Headers);
+    }
     charge(clock, meter, Charge::default())?;
     Ok(Output {
         bytes,
@@ -296,7 +302,7 @@ mod tests {
     #[test]
     fn fragmented_reads_preserve_body_and_strip_blind_fields() {
         let headers = b"From: main@example.test\r\nTo: one@example.test\r\nBcc: hidden@example.test,\r\n one@EXAMPLE.test\r\nResent-Bcc: other@example.test\r\nX-Keep: yes\r\n\r\n";
-        let body = b"Bcc: body bytes stay\r\n\0\xff";
+        let body = b"Bcc: body bytes stay\r\n\xff\r\n";
         let input = [headers.as_slice(), body].concat();
         for step in [1, 2, 7, 4096] {
             let output = run(&input, step).unwrap();
@@ -316,19 +322,39 @@ mod tests {
             );
         }
         let mut large = input[..input.len() - body.len()].to_vec();
-        large.extend(std::iter::repeat_n(b'x', 12000));
-        assert!(run(&large, 127)
-            .unwrap()
-            .bytes
-            .ends_with(&vec![b'x'; 12000]));
+        let lines = [[b'x'; 98].as_slice(), b"\r\n"].concat().repeat(120);
+        large.extend(&lines);
+        assert!(run(&large, 127).unwrap().bytes.ends_with(&lines));
+    }
+    #[test]
+    fn a_body_that_smtp_cannot_carry_is_refused_at_once() {
+        let long = "x".repeat(999);
+        for (body, fits) in [
+            ("", true),
+            ("a\r\n.\r\n", true),
+            (&long[1..], false),
+            (&format!("{}\r\n", &long[1..]), true),
+            (&format!("{long}\r\n"), false),
+            ("no end", false),
+            ("a\nb\r\n", false),
+            ("a\rb\r\n", false),
+            ("a\0b\r\n", false),
+        ] {
+            let whole = format!("From: main@example.test\r\nTo: one@example.test\r\n\r\n{body}");
+            match run(whole.as_bytes(), 4096) {
+                Ok(_) => assert!(fits, "{body:?}"),
+                Err(Error::Headers) => assert!(!fits, "{body:?}"),
+                Err(error) => panic!("{error:?}"),
+            }
+        }
     }
     #[test]
     fn eight_bit_body_does_not_authorize_utf8_headers() {
         let prefix = "From: main@example.test\r\nTo: one@example.test\r\n";
         for step in [1, 7, 4096] {
-            let headers = format!("{prefix}Subject: café\r\n\r\nASCII body");
+            let headers = format!("{prefix}Subject: café\r\n\r\nASCII body\r\n");
             assert!(matches!(run(headers.as_bytes(), step), Err(Error::Headers)));
-            let body = format!("{prefix}Subject: ASCII\r\n\r\ncafé");
+            let body = format!("{prefix}Subject: ASCII\r\n\r\ncafé\r\n");
             assert_eq!(
                 run(body.as_bytes(), step).unwrap().bytes.as_slice(),
                 body.as_bytes()
@@ -337,7 +363,7 @@ mod tests {
     }
     #[test]
     fn identity_headers_work_size_and_source_failures_refuse() {
-        let input = b"From: main@example.test\r\nTo: one@example.test\r\n\r\nbody";
+        let input = b"From: main@example.test\r\nTo: one@example.test\r\n\r\nbody\r\n";
         assert!(matches!(
             run(
                 b"From: other@example.test\r\nTo: one@example.test\r\n\r\n",
@@ -425,7 +451,7 @@ mod tests {
     #[test]
     fn refusal_releases_all_header_envelope_and_output_storage() {
         let bytes =
-            b"From: main@example.test\r\nTo: a@example.test\r\nBcc: b@example.test\r\n\r\npayload";
+            b"From: main@example.test\r\nTo: a@example.test\r\nBcc: b@example.test\r\n\r\npayload\r\n";
         let run = |memory: &Budget| {
             super::freeze(
                 memory,
@@ -461,7 +487,7 @@ mod tests {
                     output.recipients.as_slice(),
                     ["a@example.test", "b@example.test"]
                 );
-                assert!(output.bytes.ends_with(b"\r\n\r\npayload"));
+                assert!(output.bytes.ends_with(b"\r\n\r\npayload\r\n"));
             }
             assert_eq!(memory.used(), Budget::metadata_bytes());
         }
