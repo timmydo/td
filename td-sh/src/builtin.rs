@@ -211,14 +211,17 @@ fn list_jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
             .list(&sh.allowance, how)
             .map_err(|_| Sig::Allocation)?;
     }
+    // As `wait` finds them: one that has ended has its last state.
+    sh.jobs.reap();
+    let mut unknown = None;
     for spec in specs {
         let Some(at) = sh.jobs.position(spec) else {
-            err_line(sh, &format!("{spec}: no such job"));
-            return status(sh, 2);
+            unknown = Some(spec);
+            break;
         };
         // Those named after it are still to be looked up.
         let one = Listing {
-            only: Some(at),
+            only: Some(sh.jobs.label(at).0),
             forget: false,
             ..how
         };
@@ -230,8 +233,16 @@ fn list_jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
         )
         .map_err(|_| Sig::Allocation)?;
     }
+    if how.forget {
+        sh.jobs.forget_heard(&sh.allowance);
+    }
     // `out` sets `$?` (0, or 1 on write error); do not overwrite it.
-    out(sh, text.as_bytes())
+    out(sh, text.as_bytes())?;
+    if let Some(spec) = unknown {
+        err_line(sh, &format!("{spec}: no such job"));
+        return status(sh, 2);
+    }
+    Ok(())
 }
 
 /// `wait [id...]` -- collect background jobs.

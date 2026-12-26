@@ -73,6 +73,7 @@ const HUP_ON: u8 = b'h';
 
 const SIGHUP: i32 = 1;
 const SIGTERM: i32 = 15;
+const SIGSTOP: i32 = 19;
 const SIGINT: u8 = 2;
 const SIGTSTP: u8 = 20;
 const SIGTTIN: i32 = 21;
@@ -974,11 +975,6 @@ impl GroupJob {
         self.holder.group().pause()
     }
 
-    /// Whether a signal to the group has been seen to end the job.
-    pub fn killed(&self) -> bool {
-        self.holder.group().state().killed().is_some()
-    }
-
     /// Let a stopped job go on in the background.
     pub fn go_on(&mut self) -> io::Result<()> {
         self.go(Stage::Behind)
@@ -1004,6 +1000,21 @@ impl GroupJob {
             self.holder.hear(TICK_MS, resuming)?;
         }
         Ok(())
+    }
+
+    /// SIGSTOP was sent to the group, and no holder reports that one. Where there
+    /// are programs it is they who stop the job.
+    pub fn stop(&self) {
+        let mut state = self.holder.group().state();
+        if state.programs == 0 {
+            state.halt(SIGSTOP);
+        }
+    }
+
+    /// Take in a signal that was sent to the group, and may have ended it.
+    pub fn struck(&mut self) -> io::Result<()> {
+        self.catch_up(false)?;
+        self.holder.look()
     }
 
     /// Give the job the terminal and wait until it stops or ends.

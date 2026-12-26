@@ -1770,6 +1770,96 @@ fn kill_knows_its_signal_beside_any_operand() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// The group with its `-` and a signal in its option's own word name what the
+/// others do: a stopped job goes on, and one that ends is told of.
+#[test]
+fn kill_finds_the_job_whichever_way_it_is_named() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let job = "{ read x <&9; echo go''t=$x; } | ./child -c 'while read y; do echo $y; done'";
+    let hold = shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    for go_on in ["kill -CONT -$!", "kill -sCONT %1", "kill -n18 %1"] {
+        shell.shown(&format!("{job} &"))?;
+        shell.at_rest()?;
+        shell.shown("kill -STOP $!")?;
+        shell.at_rest()?;
+        let shown = shell.shown("jobs")?;
+        assert!(shown.contains("Stopped"), "{go_on}: {shown:?}");
+        let shown = shell.shown(&format!("{go_on}; jobs"))?;
+        assert!(shown.contains("Running"), "{go_on}: {shown:?}");
+        let_on(&hold)?;
+        shell.transcript.until(b"got=on\r\n");
+        shell.told(String::new(), "Done")?;
+    }
+    for (end, news) in [
+        ("kill -TERM -- -$!", "Terminated"),
+        ("kill -sTERM %1", "Terminated"),
+        ("kill -n9 %1", "Killed"),
+    ] {
+        shell.shown(&format!("{job} &"))?;
+        shell.at_rest()?;
+        shell.shown("kill -STOP $!")?;
+        shell.at_rest()?;
+        let shown = shell.shown(end)?;
+        shell.told(shown, news)?;
+        assert_eq!(shell.others()?, "", "{end}");
+    }
+    Ok(())
+}
+
+/// SIGSTOP stops a job of which no program runs, too.
+#[test]
+fn a_stop_is_for_the_shells_part_of_a_job_too() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    shell.shown("( read x <&9; echo go''t=$x ) &")?;
+    let shown = shell.shown("kill -STOP %1; jobs")?;
+    assert!(shown.contains("Stopped"), "{shown:?}");
+    let shown = shell.shown("kill -CONT %1; jobs")?;
+    assert!(shown.contains("Running"), "{shown:?}");
+    let_on(&hold)?;
+    shell.transcript.until(b"got=on\r\n");
+    Ok(())
+}
+
+/// A job that ignores the signal it is sent is neither waited for nor over.
+#[test]
+fn a_signal_the_job_ignores_ends_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("trap '' TERM; exec 9<> hold")?;
+    shell.shown("( read x <&9; echo go''t=$x ) &")?;
+    let started = Instant::now();
+    let shown = shell.shown("kill %1; jobs")?;
+    assert!(started.elapsed() < Duration::from_secs(1), "{shown:?}");
+    assert!(shown.contains("Running"), "{shown:?}");
+    let_on(&hold)?;
+    shell.transcript.until(b"got=on\r\n");
+    Ok(())
+}
+
+/// `jobs %1` tells of an end as `jobs` does, once, whatever is named after it.
+#[test]
+fn a_finished_job_is_told_of_once_by_name() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    for (ask, lines) in [("jobs %1", 1), ("jobs %1 %9", 1), ("jobs %1 %1", 2)] {
+        // The program ends once the job has, and before a prompt tells of it.
+        shell.say(&format!(
+            "( exit 3 ) & ./child -c 'read x <&9'; {ask}; jobs"
+        ))?;
+        shell.at_rest()?;
+        let_on(&hold)?;
+        let shown = shell.prompt();
+        assert_eq!(shown.matches("Exit 3").count(), lines, "{ask}: {shown:?}");
+        let shown = shell.shown("jobs")?;
+        assert!(!shown.contains("Exit"), "{ask}: {shown:?}");
+    }
+    Ok(())
+}
+
 /// A shell that was started ignoring SIGINT goes on ignoring it once a job of
 /// its own has had the terminal.
 #[test]
@@ -1840,5 +1930,26 @@ fn a_reset_trap_stops_nothing_of_the_prompts_own() -> Result<(), Box<dyn std::er
         shell.transcript.until(b"got\r\n");
         shell.prompt();
     }
+    Ok(())
+}
+
+/// Only a job that still runs is waited for on the way out.
+#[test]
+fn leaving_waits_for_no_job_that_is_over() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    shell.shown("set -e")?;
+    shell.say("( : ) & ./child -c 'read x <&9; echo le\"\"ft; exit 3'")?;
+    // The program ends only once the job is over.
+    shell.at_rest()?;
+    let_on(&hold)?;
+    let shown = shell.transcript.through(b"left\r\n");
+    let mut shown = String::from_utf8_lossy(&shown).into_owned();
+    shell.session.0.wait()?;
+    shown.push_str(&String::from_utf8_lossy(
+        &shell.transcript.within(Duration::from_millis(200)),
+    ));
+    assert!(!shown.contains("Waiting"), "{shown:?}");
     Ok(())
 }

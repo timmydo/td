@@ -2585,7 +2585,9 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
         let at = if word.starts_with('%') {
             sh.jobs.position(word)
         } else {
-            word.parse().ok().and_then(|id| sh.jobs.led_by(id))
+            // Its group is the same number with a `-`.
+            let id = word.strip_prefix('-').unwrap_or(word).parse().ok();
+            id.and_then(|id| sh.jobs.led_by(id))
         };
         match at.map(|at| (at, sh.jobs.leader(at))) {
             Some((at, Some(id))) => {
@@ -2607,7 +2609,9 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
     }
     run_external(sh, &words, path, arg0, false)?;
     let is = |names: &[&str]| {
-        signal.is_some_and(|given| {
+        // `-s` and `-n` may have it in their own word.
+        let attached = signal.and_then(|given| given.strip_prefix(['s', 'n']));
+        signal.into_iter().chain(attached).any(|given| {
             let (sig, rest) = given.split_at_checked(3).unwrap_or_default();
             let given = if sig.eq_ignore_ascii_case("SIG") {
                 rest
@@ -2619,12 +2623,15 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
     };
     let ends = signal.is_none() || is(&["TERM", "15", "HUP", "1", "KILL", "9"]);
     let resumes = is(&["CONT", "18"]);
+    let stops = is(&["STOP", "19"]);
     if sh.status == 0 {
         for (at, _) in &named {
             if ends {
                 sh.jobs.end(*at);
             } else if resumes {
                 sh.jobs.go_on(*at);
+            } else if stops {
+                sh.jobs.stop(*at);
             }
         }
     }

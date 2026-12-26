@@ -266,8 +266,8 @@ pub struct Listing {
     pub long: bool,
     pub running: bool,
     pub stopped: bool,
-    /// One job, by its place in the table.
-    pub only: Option<usize>,
+    /// One job, by its number.
+    pub only: Option<u32>,
     /// Drop the finished jobs once they are listed, as a prompt does.
     pub forget: bool,
 }
@@ -550,7 +550,7 @@ impl Jobs {
                 continue;
             };
             let state = job.state_by(stopped);
-            if how.only.is_some_and(|only| only != at)
+            if how.only.is_some_and(|only| only != job.number)
                 || how.running && state != Heard::Running
                 || how.stopped && state != Heard::Stopped
             {
@@ -595,7 +595,8 @@ impl Jobs {
         Ok(out)
     }
 
-    fn forget_heard(&mut self, room: &impl Reservations) {
+    /// Drop the finished jobs that the operator has been told of.
+    pub fn forget_heard(&mut self, room: &impl Reservations) {
         while let Some(at) = self.jobs.iter().position(|job| job.heard == Heard::Done) {
             let job = self.jobs.remove(at);
             self.release(job.number);
@@ -672,7 +673,8 @@ impl Jobs {
     }
 
     /// Whether `join_threads` has any to wait for.
-    pub fn any_running(&self) -> bool {
+    pub fn any_running(&mut self) -> bool {
+        self.reap();
         self.jobs.iter().any(|job| match &job.task {
             Task::Thread(_) => true,
             Task::Group(group) => group.stopped().is_none(),
@@ -753,19 +755,22 @@ impl Jobs {
         };
     }
 
+    /// Have a job stopped whose group was sent SIGSTOP.
+    pub fn stop(&mut self, at: usize) {
+        if let Some(Task::Group(group)) = self.jobs.get(at).map(|job| &job.task) {
+            group.stop();
+        }
+    }
+
     /// Let a job have the signal it was sent, which is to end it: a stopped one
     /// gets it when it goes on, and one with threads has them told.
     pub fn end(&mut self, at: usize) {
         self.go_on(at);
-        for _ in 0..2000 {
-            self.reap();
-            match self.jobs.get(at).map(|job| &job.task) {
-                Some(Task::Group(group)) if !group.killed() => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                _ => break,
-            }
+        if let Some(Task::Group(group)) = self.jobs.get_mut(at).map(|job| &mut job.task) {
+            // As in `go_on`.
+            let _ = group.struck();
         }
+        self.reap();
     }
 
     /// The place of the job `fg` or `bg` is to act on.

@@ -1746,5 +1746,10 @@ mod confinement {
         ] {
             assert_eq!(squeezed.matches(pin).count(), 1, "{pin}");
         }
+        // No other set of signals is blocked: these are the two above, `block`
+        // and `restore_mask` themselves, the type and what `block` returns.
+        for (name, count) in [("block(", 3), ("Mask(", 6)] {
+            assert_eq!(squeezed.matches(name).count(), count, "{name}");
+        }
     }
 }
