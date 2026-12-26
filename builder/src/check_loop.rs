@@ -525,7 +525,10 @@ pub(crate) fn warm_native(root: &Path) -> Result<(), String> {
 /// Prepare the admitted crypto closure before offline host Cargo.
 fn warm_crypto_sources(root: &Path) -> Result<(), String> {
     crate::crypto_build::validate(root, "td-crypto")?;
-    if vendor_is_complete(root, "td-crypto", Some("td-crypto/Cargo.lock")) {
+    // On td-tls nothing is fetched.
+    if crate::crypto_policy::engine(root)? == crate::crypto_policy::Engine::Td
+        || vendor_is_complete(root, "td-crypto", Some("td-crypto/Cargo.lock"))
+    {
         return Ok(());
     }
     let deadline = warm_timeout_secs().map(|n| Instant::now() + Duration::from_secs(n));

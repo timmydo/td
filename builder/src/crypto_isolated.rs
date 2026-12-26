@@ -1994,8 +1994,9 @@ const MOUNTED_SOURCES: &[(&str, &str, &[&str])] = &[
 ];
 
 fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
+    let engine = crate::crypto_policy::engine(root)?;
     fs::create_dir(destination).map_err(|e| format!("create portable source root: {e}"))?;
-    for package in crate::crypto_policy::sources("td-mta") {
+    for package in crate::crypto_policy::sources(engine, "td-mta") {
         let source = root.join(package);
         let staged = destination.join(package);
         fs::create_dir(&staged).map_err(|e| format!("create portable crate directory: {e}"))?;
@@ -2009,6 +2010,10 @@ fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
         }
     }
     for (package, directory, names) in MOUNTED_SOURCES {
+        // Over td-tls these are crates of the build, staged whole above.
+        if crate::crypto_policy::sources(engine, "td-mta").any(|local| local == *package) {
+            continue;
+        }
         // Every directory from the crate's own down.
         let depth = directory.split('/').count() + 1;
         for ancestor in root.join(package).join(directory).ancestors().take(depth) {
@@ -3889,6 +3894,12 @@ Disassembly of section .text:\n\n\
             fs::create_dir(path.join(".cargo")).unwrap();
             fs::write(path.join(".cargo/config.toml"), "do not copy").unwrap();
         }
+        // The one manifest staging reads: it names the engine.
+        fs::write(
+            root.join("td-crypto/Cargo.toml"),
+            include_str!("../../td-crypto/Cargo.toml"),
+        )
+        .unwrap();
         let mounted: Vec<_> = MOUNTED_SOURCES
             .iter()
             .flat_map(|(package, directory, names)| {
@@ -3958,7 +3969,8 @@ Disassembly of section .text:\n\n\
         }
         assert!(!destination.join("td-https").exists());
         assert!(destination.join("td-transport").exists());
-        for package in crate::crypto_policy::sources("td-mta") {
+        let engine = crate::crypto_policy::engine(&root).unwrap();
+        for package in crate::crypto_policy::sources(engine, "td-mta") {
             assert_eq!(
                 fs::read(destination.join(package).join("src/lib.rs")).unwrap(),
                 b"source"
@@ -3978,6 +3990,43 @@ Disassembly of section .text:\n\n\
         fs::remove_file(root.join("td-mta/src/link.rs")).unwrap();
         fs::remove_file(root.join("td-mta/Cargo.lock")).unwrap();
         assert!(stage_sources(&root, &scratch.0.join("missing")).is_err());
+    }
+
+    /// Over td-tls what is mounted before is a dependency, staged once.
+    #[test]
+    fn a_tree_on_td_tls_is_staged() {
+        let scratch = crate::test_temp::TempDir::new("td-crypto-staged").unwrap();
+        let root = scratch.join("checkout");
+        let packages = || {
+            crate::crypto_policy::sources(crate::crypto_policy::Engine::Td, "td-mta")
+                .filter(|package| *package != "td-crypto")
+        };
+        for package in packages().chain(["td-crypto"]) {
+            fs::create_dir_all(root.join(package).join("src")).unwrap();
+            for name in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+                fs::write(root.join(package).join(name), "source").unwrap();
+            }
+        }
+        let manifest = include_str!("../../td-crypto/Cargo.toml");
+        let manifest = crate::crypto_policy::tests::moved(manifest);
+        fs::write(root.join("td-crypto/Cargo.toml"), manifest).unwrap();
+        for (package, directory, names) in MOUNTED_SOURCES {
+            let directory = root.join(package).join(directory);
+            fs::create_dir_all(&directory).unwrap();
+            for name in *names {
+                fs::write(directory.join(name), "source").unwrap();
+            }
+        }
+        let staged = scratch.join("staged");
+        stage_sources(&root, &staged).unwrap();
+        for package in packages() {
+            assert!(staged.join(package).join("Cargo.lock").is_file());
+        }
+        for (package, directory, names) in MOUNTED_SOURCES {
+            for name in *names {
+                assert!(staged.join(package).join(directory).join(name).is_file());
+            }
+        }
     }
 
     #[test]

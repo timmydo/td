@@ -61,7 +61,9 @@ The shared host vendor checks each archive against td-crypto's lock.
 Crypto and all its consumers select the same eight registry packages,
 td-tls-provider's seven and webpki-roots. They differ only in local
 crates. Exact manifests, locks and active features are pinned in the
-shared policy. Mail's POSTGRES.md owns SQL and database resource semantics;
+shared policy, which also admits these crates over td-tls
+(td-tls/DESIGN.md, "The policy"). Mail's POSTGRES.md owns SQL and database
+resource semantics;
 STORAGE.md owns local runtime and response scratch.
 
 `td-crypto` does not depend on td-mta, its identifiers, configuration grammar,

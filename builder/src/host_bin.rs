@@ -278,6 +278,9 @@ fn extract_native_vendor(root: &Path) -> Result<NativeVendor, String> {
     extract_vendor(root, "td-net", "net/Cargo.lock")
 }
 
+/// The registry sources a lock names, checked and unpacked. td-crypto's over
+/// td-tls names none, and gives an empty directory: there Cargo finds nothing
+/// from outside.
 fn extract_vendor(root: &Path, destination: &str, lock_path: &str) -> Result<NativeVendor, String> {
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     let shared = home.map(|home| Path::new(&home).join(".td/crates"));
@@ -313,10 +316,16 @@ fn extract_locked(
     let archives = prepared.0.join("archives");
     // td-feed publishes archives. Verify private copies before extraction.
     let vendor = vendored_set(root, destination);
-    let want = Some(crate::cargo_lock::parse_lock_checksums(&lock))
-        .filter(|want| !want.is_empty())
-        .ok_or("the lock pins no checksummed crates")?;
+    let want = crate::cargo_lock::parse_lock_checksums(&lock);
     let staged = match crates {
+        // td-crypto over td-tls: the one lock with nothing external.
+        _ if want.is_empty()
+            && destination == "td-crypto"
+            && lock.lines().any(|line| line == "name = \"td-tls\"") =>
+        {
+            Ok(0)
+        }
+        _ if want.is_empty() => Err("its lock names nothing from outside".into()),
         Crates::Any(shared) => {
             let dirs = [vendor.as_path(), shared.unwrap_or(&vendor)];
             crate::stage_locked_crates(&dirs, &lock, &want, &archives)
@@ -1092,6 +1101,21 @@ mod native_vendor_tests {
         fs::write(&archive, "corrupt").unwrap();
         assert!(prepare_crypto_vendor(&fixture).is_err());
         fs::remove_file(archive).unwrap();
+        assert!(prepare_crypto_vendor(&fixture).is_err());
+        let local = "version = 4\n\n[[package]]\nname = \"td-crypto\"\nversion = \"0.1.0\"\n";
+        let lock = fixture.join("td-crypto/Cargo.lock");
+        fs::write(&lock, local).unwrap();
+        let refused = prepare_crypto_vendor(&fixture).unwrap_err();
+        assert!(refused.contains("nothing from outside"), "{refused}");
+        let local = format!("{local}\n[[package]]\nname = \"td-tls\"\nversion = \"0.1.0\"\n");
+        fs::write(&lock, &local).unwrap();
+        fs::create_dir(fixture.join("net")).unwrap();
+        fs::write(fixture.join("net/Cargo.lock"), &local).unwrap();
+        let refused = prepare_native_vendor(&fixture).unwrap_err();
+        assert!(refused.contains("nothing from outside"), "{refused}");
+        let prepared = prepare_crypto_vendor(&fixture).unwrap();
+        assert_eq!(fs::read_dir(&prepared).unwrap().count(), 0);
+        fs::write(prepared.join("smuggled"), "").unwrap();
         assert!(prepare_crypto_vendor(&fixture).is_err());
     }
 

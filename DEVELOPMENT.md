@@ -584,7 +584,10 @@ carries no `paths`, `[patch]`, `[source]` or `include` key, and a declared
 that reach it: exact manifests, locks, root Cargo configuration and active
 features are pinned in `builder/src/crypto_policy.rs`, and no roster crate
 outside `crypto_policy::ADMITTED` may depend on a crate in that list,
-directly or transitively. `td-crypto/DESIGN.md`, "Status and ownership",
+directly or transitively. The policy knows a second form of that closure,
+over td-tls, and holds a tree wholly to the one its `td-crypto/Cargo.toml`
+names. That form has nothing external, so there any crate may depend on
+td-crypto. `td-crypto/DESIGN.md`, "Status and ownership",
 says which crates those are and what each may use. Any new external
 dependency needs principle-2 sign-off (`AGENTS.md`).
 

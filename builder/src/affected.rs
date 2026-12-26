@@ -6223,12 +6223,18 @@ fn shell_quote(p: &Path) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LockMembers {
     Count(usize),
-    Roster { own: String, allowed: Vec<String> },
-    Crypto { own: String },
+    Roster {
+        own: String,
+        allowed: Vec<String>,
+    },
+    Crypto {
+        own: String,
+        engine: crate::crypto_policy::Engine,
+    },
 }
 
 /// The shared lock guard. Count/Roster require the exact local package set
-/// and no registry source; Crypto requires its complete reviewed lock hash.
+/// and no registry source; Crypto requires what the tree's engine does.
 pub(crate) fn assert_dependency_free(
     root: &Path,
     lock: &str,
@@ -6244,8 +6250,8 @@ pub(crate) fn assert_dependency_free(
 /// The check itself, over the lock's TEXT — no filesystem, so its cases are
 /// literals in the test rather than a fixture tree.
 fn dependency_free(lock: &str, text: &str, expected: &LockMembers) -> Result<(), String> {
-    if let LockMembers::Crypto { own } = expected {
-        return crate::crypto_policy::lock_pin(own, text);
+    if let LockMembers::Crypto { own, engine } = expected {
+        return crate::crypto_policy::lock_pin(*engine, own, text);
     }
     let names = lock_package_names(lock, text)?;
     match expected {
@@ -6296,7 +6302,7 @@ fn dependency_free(lock: &str, text: &str, expected: &LockMembers) -> Result<(),
 /// table is refused. A package without a name, a second name in one block, or
 /// a name listed twice is malformed rather than absent: a guard that reads
 /// nothing out of a lock it cannot parse has stopped guarding.
-fn lock_package_names(lock: &str, text: &str) -> Result<Vec<String>, String> {
+pub(crate) fn lock_package_names(lock: &str, text: &str) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     let mut open = false;
     let mut named = false;
@@ -7160,7 +7166,7 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, String> {
 /// where a path dependency points, the lock guard holds each lock to them, and
 /// `--frozen` holds cargo to the lock.
 ///
-/// Crypto uses exact reviewed pins;
+/// Crypto uses exact reviewed pins, or on td-tls its exact local graph;
 /// every other roster closure stays std-only. `--frozen` does not stand in: it
 /// demands that the committed lock RESOLVE, not that it be empty.
 pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMembers)>, String> {
@@ -7192,11 +7198,13 @@ pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMemb
         let members = if crate::crypto_policy::admitted(&krate.name) {
             LockMembers::Crypto {
                 own: krate.name.clone(),
+                engine: crate::crypto_policy::engine(root)?,
             }
         } else {
             if closure
                 .iter()
                 .any(|name| crate::crypto_policy::admitted(name))
+                && crate::crypto_policy::engine(root)? == crate::crypto_policy::Engine::Rustls
             {
                 return Err(format!(
                     "{} may not inherit the external crypto closure",

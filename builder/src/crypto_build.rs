@@ -11,7 +11,9 @@ pub(crate) fn validate(root: &Path, name: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_sources(root: &Path, name: &str) -> Result<()> {
-    for name in crate::crypto_policy::sources(name) {
+    let engine = crate::crypto_policy::engine(root)?;
+    crate::crypto_policy::on(engine, name)?;
+    for name in crate::crypto_policy::sources(engine, name) {
         crate::crypto_policy::no_build_script(root, name)?;
         for file in ["Cargo.toml", "Cargo.lock"] {
             let text = std::fs::read_to_string(root.join(name).join(file))
@@ -19,7 +21,7 @@ pub(crate) fn validate_sources(root: &Path, name: &str) -> Result<()> {
             if file == "Cargo.toml" {
                 crate::crypto_policy::manifest_pin(name, &text)?;
             } else {
-                crate::crypto_policy::lock_pin(name, &text)?;
+                crate::crypto_policy::lock_pin(engine, name, &text)?;
             }
         }
     }

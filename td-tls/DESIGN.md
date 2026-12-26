@@ -602,17 +602,35 @@ use together.
 identities and trust stores over td-tls, in `td-crypto/src/over_td_tls`, take
 the place of those over Rustls. td-net's transport moves onto td-tls itself.
 
-`builder/src/crypto_policy.rs` admits `td-crypto` and its fellows by the
-digest of their manifests and locks. The `td-builder` that checks a landing
-may be main's, which would refuse the cutover's manifests. So a landing
-before it teaches the policy to admit exactly those two sets of digests, the
-present and the next, and the cutover removes the old set.
-
 It comes before td-mta moves its mail to td-db, so that the new server
 starts on td-tls. What a consumer can see of it: td-net requires the extended
 master secret of a TLS 1.2 server, td-net no longer resumes sessions, the
 public roots come from the pinned bundle in place of `webpki-roots`, and a
 server follows the client's order of suites, not its own.
+
+### The policy
+
+`builder/src/crypto_policy.rs` admits `td-crypto` and its fellows, and the
+`td-builder` that checks a landing is main's. So it knows both sides of the
+cutover before the cutover comes. `td-crypto/Cargo.toml` says which side a
+tree is on, and the whole tree is judged by that:
+
+- **On Rustls**, every manifest and lock has its reviewed digest, and the
+  active graph is the reviewed one.
+- **On td-tls**, `td-crypto`'s manifest differs from the reviewed one in
+  comments and in its dependencies alone, which are exactly `td-primitives`,
+  `td-tls` and `td-x509`, by path. The lock of each admitted crate names its
+  reviewed local crates, those two in place of `td-tls-provider`, and no
+  other package, table or `source`; the active graph is the same set. All
+  other manifests, and the locks of the std-only siblings, keep their
+  digests. Cargo gets an empty vendor directory. `td-tls-provider` must be
+  gone. Another roster crate may then depend on these, as nothing external
+  comes with them.
+
+A consumer's lock is held by names, not by a digest, since a consumer may
+gain a local crate before the cutover: then the policy's one list of local
+crates changes, and serves both sides. The cutover deletes the side of
+Rustls.
 
 ### Behind td-crypto's facade
 

@@ -53,7 +53,7 @@ builder/src/crypto_musl.rs	allocating-conversion	13
 builder/src/crypto_musl.rs	allocation-macro	20
 builder/src/crypto_musl.rs	unchecked-growth-or-clone	1
 builder/src/crypto_policy.rs	allocating-conversion	11
-builder/src/crypto_policy.rs	allocation-macro	17
+builder/src/crypto_policy.rs	allocation-macro	19
 builder/src/crypto_policy.rs	unchecked-growth-or-clone	2
 builder/src/crypto_portable.rs	allocating-conversion	22
 builder/src/crypto_portable.rs	allocation-macro	42
