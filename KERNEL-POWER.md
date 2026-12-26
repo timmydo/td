@@ -15,7 +15,7 @@ even when the machine has all its drivers.
 | CPU frequency | Intel and AMD P-state drivers, ACPI CPPC and schedutil are present. The legacy `X86_ACPI_CPUFREQ` fallback is absent. Check older machines for a scaling driver before deciding whether to add it. |
 | Platform sleep | Suspend, the freezer, AMD PMC and ACPI power, battery, button, thermal and fan support are present. Firmware determines available sleep states. Test suspend separately from display blanking. |
 | Device power | PCIe ASPM follows firmware defaults. USB has a two-second autosuspend delay. Per-device runtime policy, active audio streams, display links and device interrupts can still prevent deep idle. Check actual runtime status before changing policy. |
-| Audio | `SND_HDA_POWER_SAVE_DEFAULT=0` disables automatic HDA power saving at boot. The T14s opts in at runtime. Check both open PCM handles and runtime suspend residency. |
+| Audio | `SND_HDA_POWER_SAVE_DEFAULT=0` disables automatic HDA power saving at boot. The T14s opts in at runtime. Its microphone controller (ACP 6.3) enables its own runtime suspend, a few seconds after a recording closes it. Check both open PCM handles and runtime suspend residency. |
 | Workqueues | `WQ_POWER_EFFICIENT_DEFAULT` is off. Measure CPU placement and latency before changing where eligible kernel work runs. |
 | Profiling | The [profiler](td-profiler/DESIGN.md) samples at 19 Hz per online CPU on the T14s Gen 4 AMD type 21F9, 99 Hz elsewhere. Check timer interrupts separately from collector scheduling. |
 

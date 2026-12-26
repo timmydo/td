@@ -278,6 +278,12 @@ const CONFIG: &[&str] = &[
     "CONFIG_I2C_HID_ACPI=y",
     "CONFIG_HID_MULTITOUCH=y",
     "CONFIG_SND_HDA_CODEC_REALTEK=y",
+    "CONFIG_SND_SOC=y",
+    "CONFIG_SND_AMD_ACP_CONFIG=y",
+    "CONFIG_SND_SOC_AMD_ACP63_TOPLEVEL=y",
+    "CONFIG_SND_SOC_AMD_PS=y",
+    "CONFIG_SND_SOC_AMD_PS_MACH=y",
+    "# CONFIG_SND_SOC_INTEL_SST_TOPLEVEL is not set",
     "CONFIG_IOMMU_SUPPORT=y",
     "CONFIG_AMD_IOMMU=y",
     "CONFIG_IRQ_REMAP=y",
@@ -867,9 +873,22 @@ pub fn recipe() -> Recipe {
     //    including DMCUB for display power management.
     //    AMD_PMC and the CMOS RTC support s2idle entry and wake accounting.
     //    PCIe ASPM follows the firmware policy, without forcing unsupported states.
-    //    Its internal microphones sit on
-    //    the ACP 6.3 PDM controller, whose SND_SOC_AMD_PS driver and SND_SOC
-    //    are not built.
+    //    Its internal microphones sit on the ACP 6.3 PDM controller, a sound
+    //    card of their own that only records. SND_SOC_AMD_PS is the PCI and
+    //    PDM DMA driver and SND_SOC_AMD_PS_MACH the card; both sit behind
+    //    SND_SOC, SND_AMD_ACP_CONFIG and SND_SOC_AMD_ACP63_TOPLEVEL, which
+    //    prompt, so all five are written, and the card selects its codec,
+    //    SND_SOC_DMIC, guarded only. It loads no firmware. No list of
+    //    machines decides whether the card appears, the machine's firmware
+    //    does: the ACP's pin configuration must name PDM, and its ACPI child
+    //    at address 2 have "acp-audio-device-type" 2. Without them the driver
+    //    binds, prints nothing and makes no card.
+    //    SOUNDWIRE_AMD stays off, so no SoundWire
+    //    codec is looked for; SND_SOC_AMD_PS's SoundWire helpers are code
+    //    without a device. Under SND_SOC the Intel DSP drivers default on
+    //    and bring the SoundWire device class with them, so their menu,
+    //    SND_SOC_INTEL_SST_TOPLEVEL, is pinned off. Unasked: SND_SOC
+    //    selects REGMAP_I2C, and its helpers follow by default.
     //
     //    Wi-Fi: the T14s's Qualcomm WCN6855 (QCNFA765) on ath11k over PCI,
     //    with cfg80211 and mac80211 under it, all written. ATH11K_PCI
@@ -1425,6 +1444,9 @@ mod tests {
         ("CONFIG_HID_MULTITOUCH=y", "HID_MULTITOUCH off — the T14s precision touchpad stays a relative mouse with no finger tool"),
         ("CONFIG_SND_HDA_CODEC_REALTEK=y", "SND_HDA_CODEC_REALTEK off — the T14s Realtek codec falls back to the generic parser"),
         ("CONFIG_SND_HDA_CODEC_ALC269=y", "SND_HDA_CODEC_ALC269 off — the ALC257 family on the T14s has no Realtek fixups"),
+        ("CONFIG_SND_SOC_AMD_PS=y", "SND_SOC_AMD_PS off — the ACP 6.3 controller of the T14s's internal microphones has no driver"),
+        ("CONFIG_SND_SOC_AMD_PS_MACH=y", "SND_SOC_AMD_PS_MACH off — the ACP 6.3 microphones never become a sound card"),
+        ("CONFIG_SND_SOC_DMIC=y", "SND_SOC_DMIC off — the ACP 6.3 microphone card has no codec to bind and never registers"),
         ("CONFIG_GPIO_ACPI=y", "GPIO_ACPI off — the I2C touchpad gets no interrupt and GPIO-signalled ACPI events (_AEI) are lost"),
         ("CONFIG_IOMMU_SUPPORT=y", "IOMMU_SUPPORT off — IRQ_REMAP and the IOMMU drivers stay hidden, so X86_X2APIC cannot be built"),
         ("CONFIG_AMD_IOMMU=y", "AMD_IOMMU off — the AMD IOMMU goes unused: no interrupt remapping (an x2APIC handover falls back to xAPIC) and no DMA isolation"),
@@ -1583,6 +1605,7 @@ mod tests {
         ("CONFIG_USB_NET_NET1080", "USB_NET_NET1080 on — NetChip host-to-host cables are USB drivers nothing asked for"),
         ("CONFIG_USB_NET_CDC_SUBSET", "USB_NET_CDC_SUBSET on — Belkin and ARM Linux host-to-host links are USB drivers nothing asked for"),
         ("CONFIG_USB_NET_ZAURUS", "USB_NET_ZAURUS on — Sharp Zaurus links are USB drivers nothing asked for"),
+        ("CONFIG_SND_SOC_INTEL_SST_TOPLEVEL", "SND_SOC_INTEL_SST_TOPLEVEL on — SND_SOC is built for the ACP 6.3 microphones alone, with no Intel DSP driver"),
     ];
 
     /// The lock names this exact `CONFIG_X=value` line.
@@ -1778,6 +1801,11 @@ mod tests {
             "I2C_HID_ACPI",
             "HID_MULTITOUCH",
             "SND_HDA_CODEC_REALTEK",
+            "SND_SOC",
+            "SND_AMD_ACP_CONFIG",
+            "SND_SOC_AMD_ACP63_TOPLEVEL",
+            "SND_SOC_AMD_PS",
+            "SND_SOC_AMD_PS_MACH",
             "IOMMU_SUPPORT",
             "AMD_IOMMU",
             "IRQ_REMAP",
@@ -1796,6 +1824,7 @@ mod tests {
             "I2C_HID_CORE",
             "GPIO_ACPI",
             "SND_HDA_CODEC_ALC269",
+            "SND_SOC_DMIC",
         ] {
             assert!(
                 !text.contains(&format!("CONFIG_{symbol}[ =]/d")),

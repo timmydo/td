@@ -99,8 +99,9 @@ linux-firmware files, including DMCUB for display power management. AMD PMC,
 the CMOS RTC and PCIe ASPM following firmware policy supply the s2idle platform support. Physical secure attention offers
 `Z: SLEEP`, then Enter, with a presented lock before sleep for enrolled
 sessions. The compositor retains its single-output KMS profile; this is not
-external-display or hotplug support. Its internal microphones are on the ACP,
-whose audio drivers are not built. Suspend/resume is a hardware-validation
+external-display or hotplug support. Its internal microphones are on the ACP
+6.3 controller, a sound card that only records ("Which microphone",
+`applications/audio.md`). Suspend/resume is a hardware-validation
 target, not yet an acceptance claim: test repeated short and long sleeps on
 AC and battery, panel recovery, keyboard/TrackPoint/touchpad, Wi-Fi, token
 unlock and the kernel's hardware sleep statistics on the machine. It has
