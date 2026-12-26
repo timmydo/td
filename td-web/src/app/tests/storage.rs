@@ -9,13 +9,14 @@ const COUNTER: &str = r#"<p id=x>off</p><script>
     document.getElementById('x').textContent=count(localStorage)+'/'+count(sessionStorage);
 </script>"#;
 
+fn counters() -> Table {
+    site()
+        .page(FIRST, "text/html", COUNTER)
+        .page(SECOND, "text/html", COUNTER)
+        .redirect(REDIRECT, FIRST)
+}
 fn browser() -> App {
-    let mut app = app_over(Arc::new(
-        site()
-            .page(FIRST, "text/html", COUNTER)
-            .page(SECOND, "text/html", COUNTER)
-            .redirect(REDIRECT, FIRST),
-    ));
+    let mut app = app_over(Arc::new(counters()));
     app.script = true;
     app
 }
@@ -219,16 +220,8 @@ fn database_grants_follow_the_document_and_forget_both_scopes() {
     let mut app = app_with_profile(pages.clone(), &dir);
     app.script = true;
     check(&mut app, FIRST, "3");
-    let profile = app.profile.as_ref().unwrap();
-    let image = profile.writing();
-    assert_eq!(
-        image
-            .get(&profile::DATABASES, b"https://example.org")
-            .unwrap()
-            .get(4..12),
-        Some(1u64.to_le_bytes().as_slice())
-    );
-    drop(image);
+    let image = kept_databases(app.profile.as_ref().unwrap(), "https://example.org");
+    assert_eq!(image.get(4..12), Some(1u64.to_le_bytes().as_slice()));
     check(&mut app, DELETE, "done");
     drop(app);
     let mut app = app_with_profile(pages.clone(), &dir);
@@ -289,18 +282,26 @@ fn site_controls_honour_the_no_script_switch() {
     assert!(framed_text(&mut a).contains("JavaScript disabled"));
 }
 
+/// What `origin` keeps, as a page reads it.
+fn kept_databases(profile: &crate::profile::Profile, origin: &str) -> Vec<u8> {
+    let budget = td_alloc::Budget::new(16 << 20).unwrap();
+    let mut out = td_alloc::BudgetVec::new(&budget).unwrap();
+    let origins = profile.origins().unwrap();
+    origins.held().read(origin, &mut out).unwrap();
+    out.to_vec()
+}
+
 #[test]
-fn site_storage_removes_only_the_selected_modes_database_row() {
+fn site_storage_removes_only_the_selected_modes_databases() {
     let dir = td_fs::TempDir::new("td-web-site-clear").unwrap();
     let mut a = app_with_profile(Arc::new(site()), &dir);
     let profile = a.profile.as_ref().unwrap().try_clone().unwrap();
-    let table = &crate::profile::DATABASES;
-    let here = b"https://example.org";
-    let there = b"https://example.org:8443";
-    let mut txn = profile.writing();
-    txn.put(table, here, b"here");
-    txn.put(table, there, b"there");
-    txn.commit().unwrap();
+    let here = "https://example.org";
+    let there = "https://example.org:8443";
+    for (origin, image) in [(here, b"here".as_slice()), (there, b"there")] {
+        let mut held = profile.origins().unwrap().held();
+        assert_eq!(held.write(origin, image), crate::origins::Kept::Yes);
+    }
     for private in [true, false] {
         key(&mut a, "C-S-p");
         assert_eq!(a.private, private);
@@ -308,9 +309,8 @@ fn site_storage_removes_only_the_selected_modes_database_row() {
         a.open_site(Some(menu::Clear::Storage));
         key(&mut a, "Down");
         key(&mut a, "Return");
-        let txn = profile.writing();
-        assert_eq!(txn.found(table, here), private);
-        assert!(txn.found(table, there));
+        assert_eq!(!kept_databases(&profile, here).is_empty(), private);
+        assert_eq!(kept_databases(&profile, there), b"there");
     }
 }
 
@@ -334,21 +334,27 @@ fn site_confirmation_fits_and_forgets_deleted_database_bytes() {
     let mut a = app_with_profile(Arc::new(site()), &dir);
     typed(&mut a, "example.org/");
     let profile = a.profile.as_ref().unwrap().try_clone().unwrap();
-    let table = &crate::profile::DATABASES;
-    let here = b"https://example.org";
-    let mut txn = profile.writing();
-    txn.put(table, b"https://other.example", &[0; 2048]);
+    let origins = profile.origins().unwrap();
     let marker = b"old-database-contents";
-    txn.put(table, here, marker);
-    txn.commit().unwrap();
-    let mut txn = profile.writing();
-    txn.remove(table, here);
-    txn.commit().unwrap();
+    for (origin, image) in [
+        ("https://other.example", [0; 2048].as_slice()),
+        ("https://example.org", marker),
+    ] {
+        assert_eq!(
+            origins.held().write(origin, image),
+            crate::origins::Kept::Yes
+        );
+    }
+    origins.finish();
     let on_disk = || {
-        std::fs::read(dir.path().join("td-web/profile.tdkv"))
-            .unwrap()
-            .windows(marker.len())
-            .any(|s| s == marker)
+        let sites = dir.path().join("td-web").join(crate::origins::DIRECTORY);
+        let files = std::fs::read_dir(sites).unwrap();
+        let held: Vec<Vec<u8>> = files
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .collect();
+        assert!(!held.is_empty(), "the other's stays");
+        held.iter()
+            .any(|file| file.windows(marker.len()).any(|s| s == marker))
     };
     assert!(on_disk());
     a.input(
@@ -413,4 +419,108 @@ fn settings_lead_to_confirmed_exact_host_cookie_removal() {
             .scan(&profile::COOKIES, |rows| rows.count()),
         1
     );
+}
+
+/// What the disk does not delete is not said to be cleared, for one site or
+/// for all; the page's own deletion of it is refused.
+#[test]
+fn a_disk_that_keeps_what_is_cleared_is_said() {
+    let dir = td_fs::TempDir::new("td-web-stuck").unwrap();
+    let mut a = app_with_profile(Arc::new(site()), &dir);
+    typed(&mut a, "example.org/");
+    let profile = a.profile.as_ref().unwrap().try_clone().unwrap();
+    let origins = profile.origins().unwrap();
+    let here = "https://example.org";
+    let written = origins.held().write(here, b"kept");
+    assert_eq!(written, crate::origins::Kept::Yes);
+    origins.stick(here);
+    a.open_site(Some(menu::Clear::Storage));
+    key(&mut a, "Down");
+    key(&mut a, "Return");
+    let said = a.message.clone().unwrap();
+    assert!(said.contains("refused to delete"), "{said}");
+    key(&mut a, "C-S-Delete");
+    let said = a.message.clone().unwrap();
+    assert!(said.contains("refused to delete"), "{said}");
+    assert_eq!(kept_databases(&profile, here), b"");
+}
+
+/// A closed tab's site may be let go for room by the very next page that
+/// writes, not only by the one after it.
+#[test]
+fn a_closed_tab_protects_its_site_no_longer() {
+    let dir = td_fs::TempDir::new("td-web-closed").unwrap();
+    let mut a = app_with_profile(Arc::new(counters()), &dir);
+    a.script = true;
+    visit(&mut a, FIRST, "1/1");
+    key(&mut a, "C-t");
+    visit(&mut a, SECOND, "1/1");
+    let profile = a.profile.as_ref().unwrap().try_clone().unwrap();
+    let origins = profile.origins().unwrap();
+    let origin = |address: &str| {
+        let url = td_url::Url::parse(address).unwrap();
+        url.origin().to_owned()
+    };
+    assert!(origins.has_open(&origin(FIRST)) && origins.has_open(&origin(SECOND)));
+    key(&mut a, "C-1");
+    key(&mut a, "C-w");
+    settle(&mut a);
+    let mut tab = None;
+    let grant = a
+        .storage
+        .grant(&a.window_budget, &mut tab, &a.cookies, Instant::now())
+        .unwrap();
+    let seen = grant.with(|_, _| {
+        Some((
+            origins.has_open(&origin(FIRST)),
+            origins.has_open(&origin(SECOND)),
+        ))
+    });
+    assert_eq!(seen, Some((false, true)));
+}
+
+/// A site's databases at their whole size, past what all sites together
+/// had, are kept by a page and read by one after a restart.
+#[test]
+fn eight_mebibytes_of_a_sites_databases_last_past_a_restart() {
+    let dir = td_fs::TempDir::new("td-web-large-site").unwrap();
+    let page = |script: &str| {
+        format!("<p id=x>off</p><script>const x=document.getElementById('x');{script}</script>")
+    };
+    // Four of a million characters, two bytes each: all but the last of it.
+    let write = page(
+        r#"let left=4;
+        for(const name of ["a","b","c","d"]) {
+            const r=indexedDB.open(name);
+            r.onupgradeneeded=()=>r.result.createObjectStore("s").put("w".repeat(1000000),1);
+            r.onsuccess=()=>{if(--left===0)x.textContent="kept";};
+            r.onerror=()=>x.textContent="refused "+name;
+        }"#,
+    );
+    let read = page(
+        r#"let sum=0,left=4;
+        for(const name of ["a","b","c","d"]) {
+            const r=indexedDB.open(name);
+            r.onsuccess=()=>r.result.transaction("s").objectStore("s").get(1).onsuccess=
+                e=>{sum+=e.target.result.length;if(--left===0)x.textContent=sum;};
+        }"#,
+    );
+    let (writes, reads) = ("https://example.org/write", "https://example.org/read");
+    let table = Arc::new(
+        site()
+            .page(writes, "text/html", &write)
+            .page(reads, "text/html", &read),
+    );
+    for (url, want) in [(writes, "kept"), (reads, "4000000")] {
+        let mut a = app_with_profile(table.clone(), &dir);
+        a.script = true;
+        a.open(url);
+        let end = Instant::now() + WAIT;
+        while a.loading.is_some() || page_text(&a).trim() == "off" {
+            assert!(Instant::now() < end, "the databases did not answer");
+            a.poll(0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(page_text(&a).trim(), want);
+    }
 }

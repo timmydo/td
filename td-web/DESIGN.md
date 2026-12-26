@@ -152,9 +152,9 @@ devices=dri
 org.td.web.*=own
 
 [Resources]
-memory-high=1488977920
-memory-max=1623195648
-pids-max=52
+memory-high=1509949440
+memory-max=1644167168
+pids-max=53
 cpu-max=100000 100000
 ```
 
@@ -205,7 +205,8 @@ thread. Normal browsing admits unlimited attempts within the byte limit.
 What td-alloc does not hold is a fixed term beside it: the window,
 td-ui's atlas pages, the bodies of the fetches out, the filter lists'
 index, in a budget of its own, and their text ("Blocking"), the
-profile's tables (§6, "The profile") and
+profile's tables (§6, "The profile"), the images of site files waiting to
+be written ("Site files") and
 `WORKING` (§10, "Memory" and "The jail"). Every heavy step runs on
 one render thread, for every fetch thread, one job at a time; a
 navigation stopped or overtaken before its turn takes none, and a
@@ -219,7 +220,7 @@ budgets are counted for, beside its window's shared-memory buffers, 9,
 all, §10's window term. A larger output's three buffers, 177 MB at
 5120x2880 and 398 MB at 7680x4320, come out of what the pages leave.
 Mixed rendering adds at most 32 MiB of CPU scratch.
-`memory-high` is 1,420 MiB and `memory-max` 1,548 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
+`memory-high` is 1,440 MiB and `memory-max` 1,568 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
 fetch client, §10's "Measuring and checking"), the costliest page td-layout
@@ -367,7 +368,8 @@ there may be four additional socket workers (§10, "Page scripts"),
 26. Allow two threads each for up to four site processes, 34. The
 deadline-bound GET connector can have up to four td-fs helper
 threads, including those completing after a caller timeout, for
-38 in all, leaving 14 under 52. Leave this margin since
+38, and the writer of site files is one more, for 39 in all, leaving
+14 under 53. Leave this margin since
 td-svc does not restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
@@ -1012,16 +1014,18 @@ bytes the profile holds, or why none is kept: `none`, `no-directory`,
 `private` (a window started private).
 
 Each table beside `meta` has its share of the bounds, the shares and
-`meta`'s two entries within `BUDGET` and `MAX_ROWS` (a test holds the sum),
+all that `meta` may hold within `BUDGET` and `MAX_ROWS` (a test holds the
+sum),
 so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
 768 KiB ("Cookies", "Kept between runs"), `history`, 1,000 rows and
-512 KiB ("History"), `indexed`, 128 rows and 1 MiB ("Storage"),
+512 KiB ("History"), `indexed`, 128 rows and 1 MiB, which td-web only
+empties ("Site files"),
 `bookmarks`, 1,000 rows and 252 KiB ("Bookmarks"), `search`, one
 row and 128 bytes ("Address search"), and `zoom`, one
 row and 3 KiB (§8, "Page zoom"), and `session`, 33 rows and 68 KiB
 ("Session restoration"). A write to a table is one
 td-kv commit, fitted to its share before it is made, its oldest rows
-let go first for cookies and history. Bookmarks and databases refuse
+let go first for cookies and history. Bookmarks refuse
 a write that would require eviction.
 
 **Cookies.** td-web keeps a cookie jar, `cookies.rs`, as RFC 6265bis
@@ -1240,32 +1244,161 @@ is shared across the window's tabs by origin. `sessionStorage` is per
 tab and origin, retained on reload, navigation and parking even when
 the page gives way. Closing a tab revokes its grants. Opening a closed
 tab again starts with empty session storage. IndexedDB shares that
-origin. In ordinary browsing it persists between runs when the
-cookie jar has a profile. The
-`indexed` table holds at most 128 origin rows in 1 MiB including
-framing. The key is the exact serialized origin. A full table
-refuses the write without evicting another origin. The renderer
-commits the replacement before exposing success. Private browsing
-and runs without a profile keep databases in memory.
+origin. In ordinary browsing with a profile it persists between runs
+("Site files"). Private browsing and runs without a profile keep
+databases in memory.
 
 Changing mode closes every tab for storage too. Entering private mode
 sets aside the ordinary backend and starts a fresh one. Leaving drops
 the private one and restores the ordinary local data.
 `Ctrl+Shift+Delete` forgets every origin's storage with the cookies,
-including the ordinary backend set aside while private. The
-profile writer clears the database table in the cookie transaction.
-Both backends refuse new tasks during this operation. An old task
-taking the writer checks for clearing under the same lock. Even
-if the commit fails, disable database persistence for the rest of
-this run so later grants cannot restore the forgotten rows. The next
-cookie reconciliation retries the deletion and requests a rewrite.
+including the ordinary backend set aside while private, and removes
+every site file. Both backends refuse new tasks during this operation. An
+old task taking the store of site files checks for clearing under the
+same lock.
 
-Each backend is created on demand under a 16 MiB child of `PAGES`
+Each backend is created on demand under a 40 MiB child of `PAGES`
 (§10, "Memory"), including its table capacity and the window's tab
-tokens. Each origin has at most 5 MiB of UTF-16 keys and values across
-its local, session and database areas together. The budget holds old
-and new values during replacement. A storage refusal at script startup
-takes the ordinary script-off fallback.
+tokens. An origin has at most 5 MiB of UTF-16 keys and values across
+its local and session areas together, and 8 MiB of databases beside
+them. Databases that have a site file are held here only for speed: past
+half the budget, those of every origin but the running one are let go
+and read again when used. The budget holds old and new values during
+replacement. A storage refusal at script startup takes the ordinary
+script-off fallback.
+
+**Site files.** `src/origins.rs` keeps each origin's databases in a file
+of its own in `sites/` beside the profile, named by the SHA-256 of the
+serialized origin, mode and place as the profile's. The file holds a
+magic with its format, when the origin was last used and on how many
+days, with a check of its own, the origin, and the image td-js-web
+reads and writes. It is replaced whole, by a synced file renamed over
+it and a sync of the directory, so a reader and a crash find one image or
+the other. A later format's file is counted, and neither read nor
+replaced nor let go. A start removes files cut short, within their magic
+too, and what a crash
+left half made.
+
+A commit is taken in memory, read back from there at once, and written
+two seconds after the first one not yet on the disk, by one thread that
+ends when nothing waits; closing the window writes what waits. A page
+that commits often so costs one sync in two seconds, also while one of its
+commits is being written. A crash or a power
+cut may take back an origin's commits of the last two seconds (and of the
+write under way), never part of one. The browser's own memory for images
+waiting is bounded; a commit past it pays for writing them out.
+
+What each bound protects, and what a hostile page can do with it:
+
+- One origin has at most 8 MiB (`DATABASE_BYTES`, td-js-web/DESIGN.md,
+  "IndexedDB"), since each commit writes its image whole.
+- All files together take a twentieth of the file system, and at most
+  half of what they and the free space are: no number of sites fills the
+  disk. A file counts as a ten-thousandth of the share at least, so the
+  number of files is bounded with their bytes.
+- The origins of one name, a host's last two labels or an address whole,
+  take a fifth of the share. A name past it makes room among its own
+  origins, so no name pushes out the others' data with subdomains or
+  ports. Without a public suffix list, all names under one such as
+  `co.uk` share a fifth. A person with several registered names has
+  several fifths and can push out what is used least: for that the days
+  of use count, below.
+- Nothing goes for a write before that write is on the disk: a site's
+  refused or failed write costs no other site anything. What waits in
+  memory is counted apart from what is on the disk: it takes none of the
+  share yet, is no space of the disk's, and is let go for no other. By it
+  the files may pass their share until it is written.
+- What goes for room is a whole origin, never part of one, never one a
+  tab has open (the origin of each tab's latest page), and never the write
+  that asks. First goes the one whose last use, a day added for each day
+  it was used on up to sixty, is longest ago: what sites seen once,
+  moments ago, have stored goes before that of a site used on many days. A
+  time ahead of the clock counts as now, and a clock set back adds no day.
+- When only open origins are left, the files may pass the share, up to
+  twice it, but never half of what they and the free space are: that
+  bounds their sum, so many writes take no more than one could.
+- A refusal is a `QuotaExceededError`. It depends on the origin's own
+  bound, on its own name's origins, or on a disk that is full, so a page
+  learns nothing of other sites from it; that another origin was let go
+  is not told. There is no `navigator.storage`: an estimate would have to
+  answer from the origin's own bound. How long an answer takes is not
+  evened out: it waits where another site's image is being written.
+
+The status row says a refusal once, with what to do: past the origin's
+bound or the name's, to clear site data in `Ctrl+I`; for the disk, to make
+room. A disk that refuses a write is asked for no other, and tried again
+after a minute, the refused one last; what waits stays in memory meanwhile
+and new commits are refused. Said again only once the disk has taken a
+write in between, or the site was cleared.
+
+Forgetting is said to be done only when the files are gone and their
+directory is synced. It waits for a write of the same origin that is on its
+way, and removes what that, or one the disk refused, left half made. A
+page's own `deleteDatabase` that the disk refuses answers with an error,
+the databases as they were. What the person clears is gone from the window
+at once; a file that the disk does not remove, or the files of a store that
+could not be opened, get a row `forget` in `meta`, with the origin's key
+behind it when one site was cleared, that holds the time up to which files
+are forgotten. The status row says that it is tried again at the next
+start, which removes the files last written up to that time before anything
+reads them, and the row once none is left. A file made meanwhile is made
+younger than the row, or refused where the clock was set back past it. At
+most eight sites (`MARKS`) are owed so, one for all beside them; past that,
+or when the disk refuses the row too, the window says that the data may
+return, and the row for all goes with the next commit the disk takes. An
+older td-web leaves the rows alone.
+
+**Forgetting in steps.** Cookies and older rows are in the profile's file and
+databases in files, and no commit covers both. So the first step of
+forgetting all says the whole: one commit clears the rows, gives `filed`
+another number and puts the row `forget` for all files written until then.
+Then the files go one by one, their directory is synced, and a last commit
+takes the rows `forget` out. The sites' store is held from before the mark
+until after the files, so no page's write comes between. Stopped after the
+first commit, at any step, the next start ends it before anything reads;
+stopped before it, all is as it was. What the disk may refuse:
+
+- The first commit: the rest is tried all the same, and the window says that
+  the data may return. The next answer that sets a cookie clears every row
+  again, also one whose cookie a script has set anew and not yet written,
+  and no row but what the jar holds since is put.
+- A file: `forget` stays, for the next start.
+- The last commit: `forget` stays, and says nothing of what is written
+  later, which is made younger.
+- Both the mark and a file: the next commit the disk takes, of whatever,
+  carries the mark.
+- At a start, the note of what an older td-web forgot: no file is opened in
+  that run, and whatever writes `filed` in it puts `forget` for all in the
+  same commit, since `filed` would hide that forgetting.
+
+A mark, for one site or for all, reaches to the present, or to the time of
+a file it is about where a clock that was ahead wrote it. That is taken
+before the first file goes: a power cut may undo a removal whose directory
+was not synced, and the file is back with its own time.
+
+One site's databases are one file, or one commit where that holds a row an
+older td-web left and the mark. `src/tests/forgotten.rs` tests all of it as a
+table: it takes the profile's directory before every step, refuses each
+step alone, with all until the answer and with all after it, and opens what
+is left with a willing disk, also with every removal that was not synced
+undone, as a power cut may.
+
+A profile whose `indexed` table holds rows, as td-web kept databases before
+they had files, is carried over at the start: each row into its file,
+synced, and only then all rows out of the profile and its log. A crash at
+any step leaves the rows for the next start. Where a file exists it stays:
+rows beside one were written by an older td-web run after it, and carry no
+time that would say they are newer. An older td-web, run after a rollback,
+leaves `sites/` alone and finds an empty table but for a mark, the row
+`filed`. Its `Ctrl+Shift+Delete` clears that with the table, and a start
+that finds the mark gone there, but still in `meta`, removes every site
+file, so what was forgotten there does not come back. The mark holds a
+number, the same in both, at first the clock's; every forgetting of
+cookies, a site's too, raises it in its own commit, as does the start that
+finds the mark gone: a store that a later td-web keeps beside the profile
+and that names another number holds what is forgotten. When the directory
+cannot be made or a row not carried, the rows stay, databases last for the
+run, and the window says so.
 
 **Settings.** `Ctrl+,` or Settings in the browser menu opens a panel
 for site information, the search provider, tab recovery, private
@@ -1288,12 +1421,14 @@ other hosts and storage alone. With the jar locked, remove the matching
 profile rows and request a rewrite before clearing live cookies. A refused
 commit leaves both copies alone. Future responses can set new cookies.
 
-The window takes the profile writer before queuing a single origin on
-the active backend. It releases the queue lock before committing the
-deletion and requesting a rewrite. An earlier task using that writer
+The window takes the store of site files before queuing a single origin on
+the active backend, and removes the file and any older row before it lets
+go. An earlier task using that store
 checks the pending origin before database access. A second clear while
 one is queued reports busy. The next backend access drains the request,
-or clears everything if a global clear intervened. Failure to delete a
+or clears everything if a global clear intervened. A site file the disk
+does not delete is said so and tried again at the next start ("Site
+files"). Failure to delete a
 durable image warns that saved data can return.
 
 Only the render thread takes the backend lock. The window marks the
@@ -3540,6 +3675,9 @@ relayout does not fit beside it and lets the old layout go first.
   value allocations and map slot reckoned at 128 bytes, since a commit
   copies the tables a reader still holds, and the one record replaying
   or writing holds whole, at most `MAX_FILE`;
+- the store of site files, 20.9 MB (§6, "Site files"): its budget,
+  `origins::MEMORY`, the images waiting and one beside them with the names
+  of the files, and its writer's stack;
 - the filter lists, 6.8 MB: their index's budget, `blocking::INDEX`
   (3 MiB and its control block), and the 3.5 MiB of their text it reads,
   resident once read ("Blocking");
@@ -3553,8 +3691,9 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 2.6 + 33.6 + 2.62 + 4.5 + 16.9 + 6.8 + 67.1 + 335.5 ≈ 695.3 MB,
-over 20 MB below 684 MiB. The jail also allows four site processes
+13.5 + 67.1 + 2.6 + 33.6 + 2.62 + 4.5 + 16.9 + 20.9 + 6.8 + 67.1 + 335.5 ≈
+716.2 MB,
+over 20 MB below 704 MiB. The jail also allows four site processes
 of 160 MiB each, 64 MiB for transport and 32 MiB for mixed text scratch.
 Each of the three GPU slots holds one code page and input and output
 allocations of at most 32 MiB each. The GTT limits describe the driver's
@@ -3572,7 +3711,7 @@ before script heaps and binding transfers approach their limits.
 These are planning terms under the aggregate jail limit. A child's
 512 MiB address-space limit also counts virtual mappings and does
 not guarantee a 160 MiB resident bound. The jail throttles at
-1,420 MiB and ends the workload at 1,548 MiB. A test,
+1,440 MiB and ends the workload at 1,568 MiB. A test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, with the term ceilings summing to `PAGES` and the root's
 limit at `PAGES` and its control blocks, its terms taken from the

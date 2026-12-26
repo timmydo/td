@@ -218,7 +218,7 @@ impl App {
             }
             self.message = Some(Cow::Borrowed(match bookmarks::remove(&profile, id) {
                 Forgetting::Done => "bookmark removed",
-                Forgetting::Owed => "bookmark removed, profile rewrite pending",
+                Forgetting::Owed | Forgetting::Later => "bookmark removed, profile rewrite pending",
                 Forgetting::Refused => "could not remove bookmark",
             }));
         } else {

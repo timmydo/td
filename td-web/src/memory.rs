@@ -26,7 +26,7 @@ mod tests {
         // The window at 3840x2160, §3's measured 144 MB rounded up, and the
         // jail's memory-high and pids-max are copied by hand and reviewed.
         const WINDOW: usize = 145_000_000;
-        const MEMORY_HIGH: usize = 1420 << 20;
+        const MEMORY_HIGH: usize = 1440 << 20;
         const SITE_COUNT: usize = crate::sites::SITES;
         const CHILD: usize = crate::sites::SITE_BYTES + (32 << 20);
         const CHANNEL: usize = crate::realms::TRANSPORT;
@@ -83,6 +83,8 @@ mod tests {
             + saves
             + cookies
             + profile
+            + crate::origins::MEMORY
+            + crate::origins::STACK
             + subresources
             + sockets
             + connectors
@@ -90,11 +92,12 @@ mod tests {
             // The filter lists' index and the text it reads ("Blocking").
             + crate::blocking::MEMORY
             + root.limit();
-        assert!(total + 20_000_000 <= 684 << 20, "{total}");
+        assert!(total + 20_000_000 <= 704 << 20, "{total}");
         let all = total + SITE_COUNT * CHILD + CHANNEL + td_ui::window::MIXED_FRAME_BYTES;
         assert!(all + 20_000_000 <= MEMORY_HIGH, "{all}");
-        const PIDS_MAX: usize = 52;
-        let tasks = 6
+        const PIDS_MAX: usize = 53;
+        // The writer of sites' files with them.
+        let tasks = 7
             + crate::app::MAX_WORKERS
             + crate::app::MAX_SAVES
             + crate::subresource::MAX_SUBRESOURCES

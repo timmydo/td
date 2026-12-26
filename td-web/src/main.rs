@@ -29,6 +29,9 @@ mod document;
 mod fetch;
 mod files;
 mod fonts;
+#[cfg(test)]
+#[path = "tests/forgotten.rs"]
+mod forgotten;
 mod forms;
 mod history;
 mod left_out;
@@ -68,6 +71,7 @@ mod message;
     reason = "the shared broker codec is broader than one client"
 )]
 mod name;
+mod origins;
 mod pages;
 mod pick;
 mod picture;

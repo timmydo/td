@@ -858,7 +858,7 @@ const NEWS_ALLOWED: &[u32] = &[
 // The web launcher and file publisher also have argument rules.
 const WEB_ALLOWED: &[u32] = &[
     75,  // fdatasync: td-kv
-    138, // fstatfs: the free space a save leaves
+    138, // fstatfs: the free space a save and site storage leave
 ];
 
 // The browser's child launcher. Each argument branch returns before

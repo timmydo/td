@@ -874,8 +874,8 @@ and script allocation failure still terminate execution.
 ## IndexedDB
 
 The same grant gives the page an `indexedDB` factory.
-A third area holds a database snapshot per name. It follows the
-local area's origin rules and shares its quota.
+A third area holds a database snapshot per name. It follows the local
+area's origin rules, and has a bound of its own: the image below.
 Calls on localStorage or sessionStorage cannot see or clear it.
 The host's clear operation forgets all three areas. Each upgrade
 or creation takes a fresh generation number from that origin.
@@ -906,14 +906,32 @@ numbers other than NaN or strings. A store can use separate keys
 or a single named field and optional auto-increment. Values use the
 worker graph codec described below. Reads return fresh copies.
 
-A database holds up to 64 stores with up to 512 rows each.
-One transaction accepts 256 requests. Each value and the complete
-snapshot, including encoded values, must fit both the codec limits
-and 262,144 UTF-16 units of serialized text. Script memory bounds
-temporary copies. IDBKeyRange restricts reads, counts, deletion and
+A database holds up to 64 stores. A transaction reads and a commit
+writes a whole database in the page's own script memory, so its bounds
+are those a page of 32 MiB meets with room beside them; past any of
+them a call throws or a commit aborts with QuotaExceededError, and the
+page goes on. The serialized snapshot, every key and encoded value in
+it, has at most 2,097,152 UTF-16 units; so have the keys and values of
+what one transaction writes, while they wait. A database has at most
+16,384 rows, each more than a kilobyte there however short: 26,000 of
+20 characters filled a page that did nothing else, and more text than
+the bound was refused before it did. One value has at most 32,768
+values within it. At most 4,096 requests wait in one transaction; those
+done do not count, so a cursor may walk any number of rows. The host is
+told of a refusal for what one origin may keep (`Databases::full`), and
+the browser says so.
+
+A snapshot is a JSON list of the format 2, the version, the generation
+and the stores: of each its name, key path, whether it counts keys, the
+next key, the keys in order and the encoded values beside them. A list of
+1 or -1 stands for an infinite key. A snapshot of another shape is the
+graph of an earlier td-web (a number for a later format, refused as
+UnknownError and kept): it is read, and the next commit writes it in
+this one. Rows are sought by halving. IDBKeyRange restricts reads,
+counts, deletion and
 object-store cursors. Value and key cursors visit primary keys in
-either direction. An advance or continuation reuses the request and
-counts against the transaction limit. Seek from the prior key after
+either direction. An advance or continuation reuses the request.
+Seek from the prior key after
 each queued update or deletion, so shifts in row positions do not
 skip or repeat records. Value cursor writes use the existing
 transaction and require the original primary key. Indexes, compound keys, blocking
@@ -929,11 +947,19 @@ result. Only a successful atomic host write publishes that change.
 Removing the final database removes the image. Outstanding grants
 keep the generation counter even then.
 
+What the host keeps is held here for speed. Past half of the storage
+budget, the databases of every origin but the running one are let go, and
+restored when next used; what no tab has open goes with its last tab.
+`Storage::open` names the origins tabs have open: of each tab, that of the
+latest page started in it.
+
 An image contains ASCII IDB1, the origin's u64 generation counter
-below 2^53 and one to 256 pairs of database name and opaque graph.
+below 2^53 and one to 4,096 pairs of database name and opaque graph.
 Names are unique. Each field is a u32 count of UTF-16 units followed
 by those units. All integers are little endian. The entire image
-is at most 1 MiB. Host quotas can be smaller.
+is at most 8 MiB (`DATABASE_BYTES`): each commit writes it whole. A
+commit past it aborts with QuotaExceededError, with a host store or
+without. Host quotas can be smaller.
 
 ## Cloning data
 

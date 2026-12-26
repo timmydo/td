@@ -1,10 +1,17 @@
 //! Only the renderer takes the backend lock. The window revokes a tab
 //! or requests a clear even while a page's task is running.
 use super::{AtomicBool, Budget, BudgetShared, Mutex, Ordering, Renderer};
-use crate::{document::Dropped, tabs::MAX_TABS};
+use crate::{
+    document::Dropped,
+    origins::{Kept, Origins},
+    tabs::MAX_TABS,
+};
 use td_js_web::{script::Step, Storage};
 
-const STORAGE: usize = 16 << 20;
+/// What sites' storage takes in memory, of the pages' own: a half for what
+/// is held, and beside it one origin's databases, their image and a new
+/// value of one as it is committed.
+const STORAGE: usize = 5 * td_js_web::DATABASE_BYTES;
 
 #[derive(Default)]
 pub struct Window {
@@ -47,6 +54,8 @@ pub struct Backend {
 
 struct Data {
     storage: Storage,
+    /// The `visits` whose open origins the disk's store was told.
+    told: u64,
     tabs: [Option<BudgetShared<AtomicBool>>; MAX_TABS],
 }
 
@@ -87,6 +96,7 @@ impl Window {
                         forgetting: AtomicBool::new(false),
                         data: Mutex::new(Data {
                             storage,
+                            told: 0,
                             tabs: std::array::from_fn(|_| None),
                         }),
                     },
@@ -131,30 +141,31 @@ impl Window {
         }
     }
 
-    /// Queue one exact origin on the active backend. Take the profile
-    /// writer before publishing so an older task cannot restore its image.
+    /// Queue one exact origin on the active backend. Take the disk's
+    /// store before publishing so an older task cannot restore its image.
     pub fn clear_origin(
         &self,
         origin: td_alloc::BudgetString,
         profile: Option<&crate::profile::Profile>,
         renderer: &Renderer,
     ) -> Result<crate::profile::Forgetting, &'static str> {
-        let mut txn = profile.map(|p| p.writing());
-        if let Some(txn) = txn.as_mut() {
-            txn.remove(&crate::profile::DATABASES, origin.as_bytes());
-        }
+        // Held until the origin is pending and its file gone, so that no
+        // older task writes it again.
+        let mut held = profile
+            .and_then(|p| p.origins())
+            .map(|origins| origins.held());
         if let Some(backend) = &self.active {
             let mut pending = backend.pending.lock().map_err(|_| "storage unavailable")?;
             if pending.is_some() {
                 return Err("storage busy, try again");
             }
-            *pending = Some(origin);
+            *pending = Some(origin.try_clone().map_err(|_| "storage busy, try again")?);
         }
-        let outcome = match txn {
-            // Deleted databases may still appear in older log records.
-            Some(txn) => txn.commit_and_rewrite(),
-            _ => crate::profile::Forgetting::Done,
+        let outcome = match profile {
+            Some(profile) => profile.forget_origin(held.as_mut(), origin.as_str()),
+            None => crate::profile::Forgetting::Done,
         };
+        drop(held);
         self.sweep(renderer);
         Ok(outcome)
     }
@@ -220,8 +231,7 @@ impl Backend {
 }
 
 pub(super) struct Disk<'a> {
-    disabled: &'a AtomicBool,
-    profile: &'a crate::profile::Profile,
+    origins: &'a Origins,
     backend: &'a Backend,
 }
 impl Disk<'_> {
@@ -240,51 +250,35 @@ impl td_js_web::Databases for Disk<'_> {
         origin: &str,
         out: &mut td_alloc::BudgetVec<u8>,
     ) -> Result<(), td_js::Termination> {
-        let txn = self.profile.writing();
+        let mut held = self.origins.held();
         if self.clearing(origin) {
             return Err(td_js::Termination::Cancelled);
         }
-        if self.disabled.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if let Some(image) = txn.get(&crate::profile::DATABASES, origin.as_bytes()) {
-            out.try_extend_from_slice(image)?;
-        }
-        Ok(())
+        held.read(origin, out).map_err(|e| match e.kind() {
+            std::io::ErrorKind::OutOfMemory => td_js::Termination::OutOfMemory,
+            _ => td_js::Termination::Cancelled,
+        })
     }
     fn write(&self, origin: &str, image: &[u8]) -> bool {
-        let mut txn = self.profile.writing();
-        // Hold the same writer as Forget before checking the flags.
+        // Hold the store as Forget does before checking the flags.
+        let mut held = self.origins.held();
         if self.clearing(origin) {
             return false;
         }
-        if self.disabled.load(Ordering::Acquire) {
-            return true;
-        }
-        let table = &crate::profile::DATABASES;
-        let key = origin.as_bytes();
         if image.is_empty() {
-            txn.remove(table, key);
-        } else {
-            if txn.get(table, key) == Some(image) {
-                return true;
-            }
-            txn.put(table, key, image);
-            let (n, bytes) = txn.usage(table);
-            if n > table.rows || bytes > table.bytes {
-                return false;
-            }
+            return held.delete(origin).is_ok();
         }
-        txn.commit().is_ok()
+        held.write(origin, image) == Kept::Yes
+    }
+    fn full(&self, origin: &str) {
+        self.origins.held().full(origin);
     }
 }
 
 impl Grant {
     pub(super) fn disk(&self) -> Option<Disk<'_>> {
-        let (profile, disabled) = self.cookies.database_profile()?;
         Some(Disk {
-            profile,
-            disabled,
+            origins: self.cookies.origins()?,
             backend: &self.backend,
         })
     }
@@ -346,7 +340,19 @@ impl Grant {
         }
     }
 
-    pub(super) fn with<T>(&self, run: impl FnOnce(&mut Storage, u64) -> Option<T>) -> Option<T> {
+    /// Tells the disk's store which origins tabs have open, when that may
+    /// have changed.
+    fn tell_open(&self, data: &mut Data) {
+        if data.told == data.storage.visits() {
+            return;
+        }
+        data.told = data.storage.visits();
+        if let Some(origins) = self.cookies.origins() {
+            origins.held().open_now(data.storage.open());
+        }
+    }
+
+    pub(crate) fn with<T>(&self, run: impl FnOnce(&mut Storage, u64) -> Option<T>) -> Option<T> {
         let mut data = self.backend.lock()?;
         if !self.tab.load(Ordering::Acquire) {
             return None;
@@ -362,7 +368,11 @@ impl Grant {
                 i
             }
         };
-        run(&mut data.storage, index as u64)
+        // Before it runs too: a tab closed since protects nothing more.
+        self.tell_open(&mut data);
+        let result = run(&mut data.storage, index as u64);
+        self.tell_open(&mut data);
+        result
     }
 }
 
@@ -397,30 +407,26 @@ mod tests {
     fn database_writes_are_atomic_and_clearing_beats_an_old_grant() {
         use td_js_web::Databases;
         let dir = td_fs::TempDir::new("td-web-database").unwrap();
-        let profile =
-            crate::profile::open_at(&dir.path().join("profile"), &dir.path().join("aside"))
-                .unwrap()
-                .profile;
-        let b = Budget::new(16 << 20).unwrap();
+        let origins = Origins::open(dir.path(), |_, _| false).unwrap();
+        let b = Budget::new(32 << 20).unwrap();
         let backend = Backend {
             pending: Mutex::new(None),
             clear: AtomicBool::new(false),
             forgetting: AtomicBool::new(false),
             data: Mutex::new(Data {
                 storage: Storage::new(&b).unwrap(),
+                told: 0,
                 tabs: std::array::from_fn(|_| None),
             }),
         };
-        let disabled = AtomicBool::new(false);
         let disk = Disk {
-            disabled: &disabled,
-            profile: &profile,
+            origins: &origins,
             backend: &backend,
         };
         let origin = "https://a.test";
         let mut out = td_alloc::BudgetVec::new(&b).unwrap();
         assert!(disk.write(origin, b"first"));
-        assert!(!disk.write(origin, &vec![0; 1 << 20]));
+        assert!(!disk.write(origin, &vec![0; td_js_web::DATABASE_BYTES + 1]));
         assert!(disk.write("https://b.test", b"other"));
         disk.read(origin, &mut out).unwrap();
         assert_eq!(out.as_slice(), b"first");
@@ -430,19 +436,20 @@ mod tests {
         assert!(disk.write("https://b.test", b"other"));
         backend.sweep();
         backend.forgetting.store(true, Ordering::Release);
-        disabled.store(true, Ordering::Release);
         assert!(disk.read(origin, &mut out).is_err());
         assert!(!disk.write(origin, b"late"));
         backend.clear.store(true, Ordering::Release);
         backend.forgetting.store(false, Ordering::Release);
         assert!(!disk.write(origin, b"late"));
         backend.sweep();
-        disabled.store(true, Ordering::Release);
         out.clear();
         disk.read(origin, &mut out).unwrap();
-        assert!(out.is_empty());
-        assert!(disk.write(origin, b"lost"));
-        disabled.store(false, Ordering::Release);
+        assert_eq!(out.as_slice(), b"first");
+        // Refused by the disk, the page hears so and has it still.
+        let was = origins.stick(origin);
+        assert!(!disk.write(origin, b""));
+        crate::origins::tests::unstick(dir.path(), origin, &was);
+        out.clear();
         disk.read(origin, &mut out).unwrap();
         assert_eq!(out.as_slice(), b"first");
         assert!(disk.write(origin, b""));

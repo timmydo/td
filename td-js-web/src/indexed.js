@@ -5,13 +5,26 @@
     const create=Object.create, define=Object.defineProperty, read=Object.getOwnPropertyDescriptor;
     const plain=Object.setPrototypeOf, array=Array.isArray, text=String, apply=Reflect.apply;
     const floor=Math.floor, safe=Number.isSafeInteger, includes=String.prototype.includes;
+    const stringify=JSON.stringify, parse=JSON.parse, most=1/0;
+    // Moves dense rows as one block, and calls nothing a page can replace.
+    const move=Array.prototype.copyWithin;
     const slots=new WeakMap(), get=WeakMap.prototype.get, put=WeakMap.prototype.set;
     const Failure=Error, Bad=TypeError;
-    const maxRequests=256, maxStores=64, maxRows=512, maxWire=262144;
+    // A transaction reads and a commit writes a whole database, as JSON of
+    // its names, keys and encoded values. Its text, the values within one
+    // record and the requests waiting are bounded by the script memory.
+    const maxWire=2097152, maxValues=32768, maxRequests=4096, maxStores=64, format=2;
+    // A row takes more than a kilobyte of it however short.
+    const maxRows=16384;
     function failure(name) {
         const e=new Failure(name);
         define(e,"name",{__proto__:null,value:name,configurable:true});
         return e;
+    }
+    // Refused for what one site may keep, which the window tells the person.
+    function quota() {
+        storage("full");
+        return failure("QuotaExceededError");
     }
     function string(s) {
         if(typeof s==="symbol") throw new Bad("Expected a string");
@@ -76,19 +89,69 @@
     function storage(op,key,value) {
         return native("storage",2,op,key,value);
     }
+    // Rows are two lists in key order, not an object each. JSON has no
+    // infinite number: a list of its sign stands for one.
     function load(name) {
         const saved=storage("get",name);
-        return saved===null?null:codec.decode(saved);
+        if(saved===null)return null;
+        let from=parse(saved);
+        const data={__proto__:null,version:0,generation:0,stores:list()};
+        if(from[0]!==format) {
+            // A later form is refused, not misread.
+            if(typeof from[0]==="number")throw failure("UnknownError");
+            // As kept before: one graph, an array for each row.
+            from=codec.decode(saved);
+            data.version=from.version;
+            data.generation=from.generation;
+            for(let i=0;i<from.stores.length;i++) {
+                const s=from.stores[i], keys=list(), values=list();
+                for(let j=0;j<s.rows.length;j++) {
+                    keys[j]=s.rows[j][0];
+                    values[j]=s.rows[j][1];
+                }
+                data.stores[i]={__proto__:null,name:s.name,path:s.path,auto:s.auto,next:s.next,keys,values};
+            }
+            return data;
+        }
+        data.version=from[1];
+        data.generation=from[2];
+        from=from[3];
+        for(let i=0;i<from.length;i++) {
+            const s=from[i], keys=plain(s[4],null), values=plain(s[5],null);
+            if(keys.length && typeof keys[0]==="object")keys[0]=keys[0][0]*most;
+            const last=seat(keys,"");
+            if(last<keys.length && typeof keys[last]==="object")keys[last]=most;
+            data.stores[i]={__proto__:null,name:s[0],path:s[1],auto:s[2],next:s[3],keys,values};
+        }
+        return data;
     }
     function bounded(value) {
         let saved;
-        try {saved=codec.encode(value);}
-        catch (_) {throw failure("QuotaExceededError");}
-        if(saved.length>maxWire)throw failure("QuotaExceededError");
+        try {saved=codec.encode(value,undefined,undefined,maxWire,maxValues);}
+        catch (_) {throw quota();}
+        if(saved.length>maxWire)throw quota();
         return saved;
     }
+    // What a key takes of the text a database holds.
+    function units(k){return typeof k==="string"?k.length:0}
+    // Ends the use of `db.data`.
     function commit(db) {
-        if(!storage("set",db.name,bounded(db.data)))
+        const stores=list();
+        let text=0, rows=0;
+        for(let i=0;i<db.data.stores.length;i++) {
+            const s=db.data.stores[i], keys=s.keys, values=s.values;
+            rows+=values.length;
+            for(let j=0;j<values.length;j++)text+=values[j].length+units(keys[j]);
+            // Refused before it is written once more in memory.
+            if(text>maxWire || rows>maxRows)throw quota();
+            const last=seat(keys,most);
+            if(last<keys.length && keys[last]===most)keys[last]=plain([1],null);
+            if(keys.length && keys[0]===-most)keys[0]=plain([-1],null);
+            stores[i]=plain([s.name,s.path,s.auto,s.next,keys,values],null);
+        }
+        const saved=stringify(plain([format,db.data.version,db.data.generation,stores],null));
+        if(saved.length>maxWire)throw quota();
+        if(!storage("set",db.name,saved))
             throw failure("QuotaExceededError");
     }
     function list(){return plain([],null)}
@@ -96,12 +159,15 @@
         define(object,key,{__proto__:null,value,enumerable:true,writable:true,configurable:true});
     }
     function insert(items,index,value) {
-        for(let i=items.length;i>index;i--) field(items,i,items[i-1]);
+        const n=items.length;
+        field(items,n,value);
+        if(index===n)return;
+        apply(move,items,[index+1,index,n]);
         field(items,index,value);
     }
-    function remove(items,index) {
-        for(let i=index;i+1<items.length;i++) items[i]=items[i+1];
-        items.length--;
+    function remove(items,index,n=1) {
+        apply(move,items,[index,index+n]);
+        items.length-=n;
     }
     function find(schema,name) {
         for(let i=0;i<schema.length;i++) if(schema[i].name===name) return i;
@@ -135,7 +201,14 @@
     function open(name,version,remove) {
         const r=request(null,null,true);
         post(()=>{
-            let data=load(name);
+            let data=null;
+            try {data=load(name);}
+            catch(_) {
+                if(!remove) {
+                    finish(r,undefined,failure("UnknownError"));
+                    return;
+                }
+            }
             const old=data?data.version:0;
             if(remove) {
                 if(!storage("remove",name)) {
@@ -232,7 +305,7 @@
             let i=0;
             while(i<db.stores.length && db.stores[i].name<name)i++;
             insert(db.stores,i,info);
-            insert(db.data.stores,i,{__proto__:null,name,path,auto,next:1,rows:list()});
+            insert(db.data.stores,i,{__proto__:null,name,path,auto,next:1,keys:list(),values:list()});
             return store(db.upgrade,info);
         }
         deleteObjectStore(name) {
@@ -277,7 +350,7 @@
 
     function transaction(db,scope,mode) {
         const t={__proto__:null,db,scope,mode,requests:list(),handles:list(),
-            done:false,committing:false,active:false,aborted:null};
+            done:false,committing:false,active:false,aborted:null,waiting:0,ran:0};
         expose(IDBTransaction,t);
         return t;
     }
@@ -294,7 +367,6 @@
     }
     function run(t,old=undefined) {
         const db=t.db;
-        let i=0;
         try {
             if(t.mode!=="versionchange" && !t.aborted) {
                 db.data=load(db.name);
@@ -303,8 +375,15 @@
                     throw failure("InvalidStateError");
                 }
             }
-            while(!t.aborted && i<t.requests.length) {
-                const pending=t.requests[i++];
+            while(!t.aborted && t.ran<t.requests.length) {
+                const pending=t.requests[t.ran];
+                t.requests[t.ran++]=null;
+                t.waiting-=pending.text;
+                // Those done are let go, many at a time; they do not count (`crowded`).
+                if(t.ran===t.requests.length || t.ran===1024) {
+                    remove(t.requests,0,t.ran);
+                    t.ran=0;
+                }
                 let value;
                 try {value=execute(db.data,pending);}
                 catch(e) {
@@ -328,10 +407,10 @@
                 db.stores=t.previous;
                 t.scope=db.stores;
             }
-            while(i<t.requests.length) finish(t.requests[i++].r,undefined,failure("AbortError"));
+            while(t.ran<t.requests.length) finish(t.requests[t.ran++].r,undefined,failure("AbortError"));
         }
         t.previous=null;
-        t.requests.length=0;
+        t.requests.length=t.ran=0;
         t.handles.length=0;
         send(t,new Event(t.aborted?"abort":"complete"));
     }
@@ -412,26 +491,38 @@
         schedule(c,undefined,1);
         return r.object;
     }
+    // Whether as many requests wait as may: the ones run are not among them.
+    function crowded(t) {return t.requests.length-t.ran>=maxRequests;}
     function schedule(c,target,n) {
         const t=c.s.t;
-        if(t.requests.length>=maxRequests)throw failure("QuotaExceededError");
+        if(crowded(t))throw failure("QuotaExceededError");
         c.positioned=false;
         c.r.done=false;
         c.r.result=undefined;
-        t.requests[t.requests.length]={__proto__:null,r:c.r,info:c.s.info,op:"cursor",c,target,n};
+        t.requests[t.requests.length]={__proto__:null,r:c.r,info:c.s.info,op:"cursor",text:0,c,target,n};
     }
-    function stepCursor(p,rows) {
+    function stepCursor(p,keys,values) {
         const c=p.c, step=c.reverse?-1:1;
         let left=p.n;
         // Re-seek by primary key. Earlier requests may have changed the rows.
-        for(let i=c.reverse?rows.length-1:0;i>=0 && i<rows.length;i+=step) {
-            const row=rows[i], k=row[0];
-            if(c.range && !within(c.range,k))continue;
+        let i=c.reverse?keys.length-1:0;
+        const from=c.k!==undefined?c.k:c.range?(c.reverse?c.range.upper:c.range.lower):undefined;
+        if(from!==undefined) {
+            i=seat(keys,from);
+            if(c.reverse && i===keys.length)i--;
+        }
+        for(;i>=0 && i<keys.length;i+=step) {
+            const k=keys[i];
+            if(c.range && !within(c.range,k)) {
+                const last=c.reverse?c.range.lower:c.range.upper;
+                if(last!==undefined && cmp(k,last)*step>=0)break;
+                continue;
+            }
             if(c.k!==undefined && cmp(k,c.k)*step<=0)continue;
             if(p.target!==undefined && cmp(k,p.target)*step<0)continue;
             if(--left)continue;
             c.k=k;
-            c.value=c.keys?undefined:codec.decode(row[1]);
+            c.value=c.keys?undefined:codec.decode(values[i]);
             c.positioned=true;
             return c.object;
         }
@@ -493,9 +584,9 @@
         if(write) {
             if(info.path!==null && k!==undefined)throw failure("DataError");
             t.active=false;
-            try {value=codec.encode(value,undefined,dataRecord);}
+            try {value=codec.encode(value,undefined,dataRecord,maxWire,maxValues,quota);}
             finally {t.active=true;}
-            if(value.length>maxWire)throw failure("QuotaExceededError");
+            if(value.length>maxWire)throw quota();
             if(info.path!==null) {
                 const item=codec.decode(value);
                 if(item===null || typeof item!=="object")throw failure("DataError");
@@ -518,16 +609,30 @@
         }
         active(t);
         if(info.deleted)throw failure("InvalidStateError");
-        if(t.requests.length>=maxRequests)throw failure("QuotaExceededError");
+        // More waiting than a commit could keep is refused, not held.
+        const text=write?value.length+units(k):0;
+        if(crowded(t) || t.waiting+text>maxWire)
+            throw failure("QuotaExceededError");
+        t.waiting+=text;
         const r=request(t.object,cursor?cursor.object:object);
-        t.requests[t.requests.length]={__proto__:null,op,info,k,value,count,r,range};
+        t.requests[t.requests.length]={__proto__:null,op,info,k,value,text,count,r,range};
         return r.object;
+    }
+    // The first of `keys`, in order, at or past `k`.
+    function seat(keys,k) {
+        let low=0, high=keys.length;
+        while(low<high) {
+            const middle=(low+high)>>>1;
+            if(cmp(keys[middle],k)<0)low=middle+1;
+            else high=middle;
+        }
+        return low;
     }
     function execute(data,p) {
         if(p.info.deleted)throw failure("InvalidStateError");
-        const store=data.stores[find(data.stores,p.info.name)], rows=store.rows, op=p.op;
-        if(op==="clear"){rows.length=0;return;}
-        if(op==="cursor")return stepCursor(p,rows);
+        const store=data.stores[find(data.stores,p.info.name)], keys=store.keys, values=store.values, op=p.op;
+        if(op==="clear"){keys.length=0;values.length=0;return;}
+        if(op==="cursor")return stepCursor(p,keys,values);
         let k=p.k, value=p.value;
         if((op==="put"||op==="add") && k===undefined) {
             k=store.next;
@@ -538,36 +643,40 @@
                 value=bounded(item);
             }
         }
-        let at=0;
         if(op==="put"||op==="add") {
-            while(at<rows.length && cmp(rows[at][0],k)<0)at++;
-            const found=at<rows.length && rows[at][0]===k;
+            const at=seat(keys,k);
+            const found=at<keys.length && keys[at]===k;
             if(found && op==="add")throw failure("ConstraintError");
-            if(!found && rows.length>=maxRows)throw failure("QuotaExceededError");
             if(store.auto && typeof k==="number" && k>=store.next)store.next=floor(k)+1;
-            if(found)rows[at][1]=value;
-            else insert(rows,at,[k,value]);
+            if(found)values[at]=value;
+            else {insert(keys,at,k);insert(values,at,value);}
             return k;
         }
         const r=p.range;
-        if(r)while(at<rows.length && !within(r,rows[at][0]))at++;
-        if(op==="get")return at<rows.length?codec.decode(rows[at][1]):undefined;
-        if(op==="getKey")return at<rows.length?rows[at][0]:undefined;
-        let end=at;
-        while(end<rows.length && (!r || within(r,rows[end][0])))end++;
-        const n=end-at;
+        let at=0, end=keys.length;
+        if(r) {
+            if(r.lower!==undefined) {
+                at=seat(keys,r.lower);
+                if(r.lowerOpen && at<end && keys[at]===r.lower)at++;
+            }
+            if(r.upper!==undefined) {
+                end=seat(keys,r.upper);
+                if(!r.upperOpen && end<keys.length && keys[end]===r.upper)end++;
+            }
+        }
+        if(op==="get")return at<end?codec.decode(values[at]):undefined;
+        if(op==="getKey")return at<end?keys[at]:undefined;
+        const n=end>at?end-at:0;
         if(op==="delete") {
-            for(let i=end;i<rows.length;i++)rows[i-n]=rows[i];
-            rows.length-=n;
+            if(n) {remove(keys,at,n);remove(values,at,n);}
             return;
         }
         if(op==="count")return n;
-        const values=[];
+        const all=[];
         for(let i=0;i<n && (!p.count || i<p.count);i++) {
-            const row=rows[at+i];
-            field(values,i,op==="getAllKeys"?row[0]:codec.decode(row[1]));
+            field(all,i,op==="getAllKeys"?keys[at+i]:codec.decode(values[at+i]));
         }
-        return values;
+        return all;
     }
     class IDBObjectStore {
         constructor(){throw new Bad("Illegal constructor")}

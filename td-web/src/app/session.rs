@@ -51,7 +51,9 @@ impl App {
             }
             match result {
                 Forgetting::Done => "tab restoration off, saved tabs forgotten",
-                Forgetting::Owed => "tab restoration off, profile rewrite pending",
+                Forgetting::Owed | Forgetting::Later => {
+                    "tab restoration off, profile rewrite pending"
+                }
                 Forgetting::Refused => "could not turn off tab restoration",
             }
         } else {

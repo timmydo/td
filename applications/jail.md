@@ -1073,7 +1073,7 @@ mount table and create, write and sync an unnamed file (`openat`,
 `read`, `write`, `fsync`, `statx`). Only web adds `linkat` (265),
 with source directory AT_FDCWD and flags AT_SYMLINK_FOLLOW, to give
 that file its first name via its /proc/self/fd link, and `fstatfs` (138),
-which reads the free space that a save leaves: it takes
+which reads the free space that a save and site storage leave: it takes
 a descriptor the jail already holds and changes nothing. For `linkat`
 seccomp checks
 the low 32 bits of both int arguments. It cannot prove the source

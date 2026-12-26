@@ -7,9 +7,10 @@
     const plain=Object.prototype, apply=Reflect.apply, text=String, big=BigInt;
     const Table=Map, get=Table.prototype.get, put=Table.prototype.set;
     const stringify=JSON.stringify, parse=JSON.parse, Failure=Error;
-    function refuse() {
-        const e=new Failure("Unsupported data");
-        define(e,"name",{__proto__:null,value:"DataCloneError",configurable:true});
+    function refuse(name="DataCloneError") {
+        if(typeof name==="function")throw name();
+        const e=new Failure(name==="DataCloneError"?"Unsupported data":"Too much data");
+        define(e,"name",{__proto__:null,value:name,configurable:true});
         throw e;
     }
     function field(object,k,value) {
@@ -68,13 +69,15 @@
         for(let i=0;i<s.length;i++) bytes[i]=apply(code,s,[i]);
         return apply(backing,bytes,[]);
     }
-    function encode(value,moves,allow) {
+    // `most` bounds the text, `count` the values visited, of one graph;
+    // `large` makes the error past either.
+    function encode(value,moves,allow,most=262144,count=4096,large=undefined) {
         const pending=setProto([],null);
         function pack(x,node) {
             check(x);
             const bytes=new Bytes(x), n=apply(length,bytes,[]);
             units+=n;
-            if(units>262144) refuse();
+            if(units>most) refuse(large);
             const chunks=setProto([],null), block=setProto([],null);
             for(let i=0;i<n;i++) {
                 block[block.length]=bytes[i];
@@ -90,11 +93,11 @@
         let visits=0, units=0;
         function string(s) {
             units+=s.length;
-            if(units>262144) refuse();
+            if(units>most) refuse(large);
             return s;
         }
         function take(x) {
-            if(++visits>4096) refuse();
+            if(++visits>count) refuse(large);
             if(x===null || typeof x==="boolean") return x;
             if(typeof x==="string") return string(x);
             if(typeof x==="number") {

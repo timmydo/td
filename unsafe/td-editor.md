@@ -46,8 +46,8 @@ resolve the descriptor link without the capability required for
 AT_EMPTY_PATH. The final component under the borrowed destination
 directory must be absent. Neither name outlives the call. No C pointer
 or descriptor is returned. On error no weaker publication is tried.
-td-web alone calls `space`, for the free space its saves
-leave. It borrows an opened file across the call and lends the
+td-web alone calls `space`, for the free space its saves and its site
+storage leave. It borrows an opened file across the call and lends the
 kernel fifteen words of the caller's stack, `struct statfs` with its
 tail padding; it returns two sizes and changes nothing.
 The editor's confinement test pins the entire module and its constants.

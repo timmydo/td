@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Instant;
 
+use crate::origins::{Held, Left, Origins};
 use td_kv::{Error as KvError, ReadTxn, Store, WriteTxn};
 use td_ui::xdg::{self, Base};
 
@@ -77,12 +78,43 @@ pub const BOOKMARKS: Table = Table {
     bytes: 252 << 10,
 };
 
-/// One versioned image per origin. A full table refuses new data.
+/// Site databases as td-web kept them before they had files of their own
+/// (`crate::origins`): carried there at the start, and written no more.
 pub const DATABASES: Table = Table {
     name: "indexed",
     rows: 128,
     bytes: 1 << 20,
 };
+
+/// The row in `META` and in `DATABASES` that says that files hold the
+/// databases (`Profile::forgotten`): no origin's name. Both hold one number,
+/// another after each forgetting of cookies, so that a store beside this
+/// file that names it is known to be from before. An older td-web's
+/// forgetting takes the row from `DATABASES` alone.
+const FILED: &[u8] = b"filed";
+/// The row in `META` that says that site files last written up to the time
+/// it holds (`origins::Left`) are forgotten, though the disk refused to
+/// remove them: the next start does. With an origin's key behind the name,
+/// that origin's only.
+const FORGET: &[u8] = b"forget";
+/// The most of the latter: a person clears one site at a time, on a disk
+/// that refuses. One past them is told that its data may return.
+const MARKS: usize = 8;
+const FORGET_KEY: usize = FORGET.len() + 32;
+
+/// The number a row holds.
+fn number(value: &[u8]) -> Option<u64> {
+    value.try_into().ok().map(u64::from_be_bytes)
+}
+
+/// `FORGET`'s name for the origin of `key`.
+fn forget_key(key: &crate::origins::Key) -> [u8; FORGET_KEY] {
+    let mut name = [0; FORGET_KEY];
+    let (head, tail) = name.split_at_mut(FORGET.len());
+    head.copy_from_slice(FORGET);
+    tail.copy_from_slice(key);
+    name
+}
 
 pub const SEARCH: Table = Table {
     name: "search",
@@ -105,7 +137,7 @@ pub const SESSION: Table = Table {
 };
 
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
-/// `meta`'s two entries beside them.
+/// all that `meta` may hold beside them.
 #[cfg(test)]
 const TABLES: &[&Table] = &[
     &COOKIES, &HISTORY, &BOOKMARKS, &DATABASES, &SEARCH, &ZOOM, &SESSION,
@@ -175,6 +207,9 @@ impl fmt::Display for Unkept {
 /// The open profile.
 pub struct Profile {
     store: Store,
+    /// Where sites keep their databases; none when the disk refused it, or
+    /// refused what `DATABASES` holds, which then stays.
+    origins: Option<Origins>,
     /// The clock rewrites are spaced by.
     began: Instant,
     /// The second, since `began`, of the last rewrite tried, plus one;
@@ -183,9 +218,20 @@ pub struct Profile {
     /// The generation the last owed mark was written with: each mark is
     /// another, so a rewrite takes away only the mark it found.
     marks: AtomicU64,
+    /// Until when all site files are forgotten, though the disk refused both
+    /// to remove them and `FORGET`: the next commit it takes says so.
+    unmarked: AtomicU64,
     /// Called between a rewrite and its taking the mark away, in tests.
     #[cfg(test)]
     between: std::sync::Mutex<Option<Between>>,
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        if let Some(origins) = &self.origins {
+            origins.close();
+        }
+    }
 }
 
 /// What a test runs between a rewrite and its taking the mark away.
@@ -203,16 +249,20 @@ pub enum Forgetting {
     /// The rows are gone, but the disk refused the rewrite: their bytes
     /// stay in the file until the rewrite owed is made.
     Owed,
+    /// What sites stored is not all deleted: the disk refused, and the
+    /// next start tries again before anything reads it.
+    Later,
     /// The profile refused the write: it holds them still.
     Refused,
 }
 
 impl Forgetting {
-    /// What two forgettings did together: refused if either was, else
-    /// owed if either was.
+    /// What two forgettings did together: refused if either was, else later,
+    /// else owed, if either was.
     pub fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::Refused, _) | (_, Self::Refused) => Self::Refused,
+            (Self::Later, _) | (_, Self::Later) => Self::Later,
             (Self::Owed, _) | (_, Self::Owed) => Self::Owed,
             (Self::Done, Self::Done) => Self::Done,
         }
@@ -228,6 +278,11 @@ pub struct Opened {
 /// The status row's word that a damaged profile was set aside.
 pub const SET_ASIDE_NOTICE: &str =
     "the profile could not be read: it was set aside as profile.tdkv.damaged and a new one begun";
+
+/// Said when the sites' store could not be opened, or not all carried there.
+pub const ORIGINS_NOTICE: &str =
+    "what sites store is kept for this run only: the disk refused its directory; what they \
+     stored before stays there";
 
 /// The profile under the data directory `XDG_DATA_HOME` and `HOME` name.
 pub fn open(data: Option<&OsStr>, home: Option<&OsStr>) -> Result<Opened, Unkept> {
@@ -264,11 +319,13 @@ pub fn open_at(file: &Path, aside: &Path) -> Result<Opened, Unkept> {
         }
         Err(other) => return Err(kv_unkept(other)),
     };
-    let profile = Profile {
+    let mut profile = Profile {
         store,
+        origins: None,
         began: Instant::now(),
         rewritten: AtomicU64::new(0),
         marks: AtomicU64::new(0),
+        unmarked: AtomicU64::new(0),
         #[cfg(test)]
         between: std::sync::Mutex::new(None),
     };
@@ -282,6 +339,10 @@ pub fn open_at(file: &Path, aside: &Path) -> Result<Opened, Unkept> {
         // Kept owed when refused, for the next commit past the interval.
         let _ = profile.rewrite();
     }
+    let directory = file.with_file_name(crate::origins::DIRECTORY);
+    if profile.filed().is_ok() {
+        profile.origins = profile.carried(&directory).ok();
+    }
     Ok(Opened { profile, set_aside })
 }
 
@@ -293,7 +354,209 @@ fn kv_unkept(error: KvError) -> Unkept {
 }
 
 impl Profile {
-    /// Stamp a new profile with the current format or upgrade versions 1 and 2 before using its rows.
+    /// The number of the last forgetting (`FILED`).
+    #[cfg(test)]
+    pub(crate) fn forgettings(&self) -> Option<u64> {
+        let read = self.store.read();
+        let held = |table| {
+            read.table(table)
+                .and_then(|t| t.get(FILED))
+                .and_then(number)
+        };
+        held(META).filter(|n| held(DATABASES.name) == Some(*n))
+    }
+
+    /// Notes that files hold what sites keep, for `Writing::forgotten`.
+    /// Refused, no file may be read or written: one could be forgotten, or
+    /// be taken for forgotten at the next start.
+    fn filed(&self) -> Result<(), Unkept> {
+        let mut writing = self.writing();
+        if writing.txn.get(META, FILED).is_some() && !writing.forgotten() {
+            return Ok(());
+        }
+        Self::renumber(&mut writing);
+        writing.commit()
+    }
+
+    /// The sites' store in `directory`, without what is forgotten
+    /// (`FORGET`), and with every database this profile still holds as a
+    /// row carried into it. The rows go only once all files are on the disk;
+    /// a crash before that leaves both, and the next start ends it. Rows
+    /// beside a file are an older td-web's, run since: they carry no time, so
+    /// the file stays.
+    fn carried(&self, directory: &Path) -> io::Result<Origins> {
+        let read = self.store.read();
+        let meta = read.table(META);
+        let until = |name: &[u8]| {
+            let at = meta.and_then(|meta| meta.get(name))?;
+            at.try_into().ok().map(u64::from_be_bytes)
+        };
+        let all = until(FORGET);
+        let gone = |key: &crate::origins::Key, at: u64| {
+            all.is_some_and(|until| at <= until)
+                || until(&forget_key(key)).is_some_and(|until| at <= until)
+        };
+        let origins = Origins::open(directory, gone)?;
+        let refused = || io::Error::other("the profile refused");
+        let mut held = origins.held();
+        let mut any = false;
+        self.scan(&DATABASES, |rows| {
+            for (key, image) in rows.filter(|(key, _)| *key != FILED) {
+                any = true;
+                if let Ok(origin) = std::str::from_utf8(key) {
+                    held.carry(origin, image)?;
+                }
+            }
+            Ok::<(), io::Error>(())
+        })?;
+        // The marks say no more than the files still there need, so that
+        // what is written from here on is younger. Refused, nothing may be
+        // written there: the next start would take it for forgotten.
+        let marked = |meta: td_kv::Table<'_>| meta.iter().any(|(name, _)| name.starts_with(FORGET));
+        if meta.is_some_and(marked) {
+            held.synced().map_err(|_| refused())?;
+            let mut writing = self.writing();
+            writing.unmark();
+            let mut left = None;
+            for (key, at) in held.owed().iter().filter(|(key, at)| gone(key, *at)) {
+                if all.is_some_and(|until| *at <= until) {
+                    left = left.max(Some(*at));
+                } else {
+                    writing.put_entry(META, &forget_key(key), &at.to_be_bytes());
+                }
+            }
+            if let Some(at) = left {
+                writing.put_entry(META, FORGET, &at.to_be_bytes());
+            }
+            writing.commit().map_err(|_| refused())?;
+        }
+        drop(held);
+        if any {
+            let mut writing = self.writing();
+            Self::clear_databases(&mut writing);
+            if writing.commit_and_rewrite() == Forgetting::Refused {
+                return Err(refused());
+            }
+        }
+        Ok(origins)
+    }
+
+    /// Clears every site's rows in `writing`, keeping the note that files
+    /// hold the rest, if it is there (`Writing::forgotten`).
+    fn clear_databases(writing: &mut Writing<'_>) {
+        writing.retain(&DATABASES, |key, _| key == FILED);
+    }
+
+    /// `clear_databases` as the person's forgetting asks for all sites.
+    pub fn forget_databases(writing: &mut Writing<'_>) {
+        Self::clear_databases(writing);
+        Self::renumber(writing);
+    }
+
+    /// Notes in `writing` that the person forgot cookies: what a later
+    /// td-web keeps beside this file is from before (`FILED`). An older
+    /// td-web's forgetting that the start could not note is noted with it,
+    /// since both rows are there from here on.
+    pub fn renumber(writing: &mut Writing<'_>) {
+        if writing.forgotten() {
+            writing.put_entry(META, FORGET, &u64::MAX.to_be_bytes());
+        }
+        let last = writing.txn.get(META, FILED).and_then(number);
+        // The first by the clock: one begun anew after a damaged profile is
+        // no number a store beside it has.
+        let next = last.map_or_else(crate::origins::nanoseconds, |last| last.wrapping_add(1));
+        let next = next.to_be_bytes();
+        writing.put_entry(META, FILED, &next);
+        writing.put_entry(DATABASES.name, FILED, &next);
+    }
+
+    /// Where sites keep their databases.
+    pub fn origins(&self) -> Option<&Origins> {
+        self.origins.as_ref()
+    }
+
+    /// Forgets all cookies and what every site keeps. The first commit says
+    /// all of it, the files by a mark (`FORGET`), so that whatever stops
+    /// the rest, the next start ends it. The sites' store is held
+    /// throughout: no page's write comes between the mark and the files.
+    pub fn forget_all(&self) -> Forgetting {
+        let mut held = self.origins().map(Origins::held);
+        let until = held.as_ref().map_or(u64::MAX, |held| held.until(None));
+        let mut writing = self.writing();
+        writing.clear(&COOKIES);
+        Self::forget_databases(&mut writing);
+        writing.forget_until(FORGET, until);
+        let rows = writing.commit_and_rewrite();
+        let left = held.as_mut().map_or(Err(Left(until)), Held::clear);
+        let files = match left {
+            Ok(()) => {
+                // No mark has anything left to say; one that stays here is
+                // older than what is written from now on.
+                self.unmarked.store(0, SeqCst);
+                let mut writing = self.writing();
+                let unmarked = !writing.unmark() || writing.commit().is_ok();
+                if let Some(held) = &held {
+                    if unmarked {
+                        held.unmarked();
+                    } else {
+                        held.marked(until);
+                    }
+                }
+                Forgetting::Done
+            }
+            Err(_) => self.forget_later(self.writing(), None, until),
+        };
+        rows.and(files)
+    }
+
+    /// Forgets what `origin` keeps, in the store held and in older rows.
+    pub fn forget_origin(&self, held: Option<&mut Held<'_>>, origin: &str) -> Forgetting {
+        let left = held.map_or(Err(Left(u64::MAX)), |held| held.remove(origin));
+        let mut writing = self.writing();
+        let row = writing.remove(&DATABASES, origin.as_bytes());
+        match left {
+            Ok(()) if row => writing.commit_and_rewrite(),
+            Ok(()) => Forgetting::Done,
+            // The row and the mark in one commit, so that no part of it is
+            // refused alone.
+            Err(Left(until)) => self.forget_later(writing, Some(origin), until),
+        }
+    }
+
+    /// Commits `writing`, a row it removed included, with the note that
+    /// files the disk did not remove are forgotten, `origin`'s or all.
+    fn forget_later(
+        &self,
+        mut writing: Writing<'_>,
+        origin: Option<&str>,
+        until: u64,
+    ) -> Forgetting {
+        let Some(origin) = origin else {
+            if !writing.forget_until(FORGET, until) || writing.commit().is_ok() {
+                return Forgetting::Later;
+            }
+            self.unmarked.fetch_max(until, SeqCst);
+            return Forgetting::Refused;
+        };
+        let name = forget_key(&crate::origins::key(origin));
+        let marks = self.store.read().table(META).map_or(0, |meta| {
+            let others = meta.iter().map(|(other, _)| other);
+            others
+                .filter(|other| other.starts_with(FORGET))
+                .filter(|other| other.len() == FORGET_KEY && *other != name)
+                .count()
+        });
+        let noted = if marks >= MARKS {
+            Forgetting::Refused
+        } else {
+            writing.forget_until(&name, until);
+            Forgetting::Later
+        };
+        noted.and(writing.commit_and_rewrite())
+    }
+
+    /// Stamp a new profile with the current format or upgrade versions 1 and 2
+    /// before using its rows.
     fn admit(&self) -> Result<(), Unkept> {
         let read = self.store.read();
         let version = read.table(META).and_then(|meta| meta.get(VERSION_KEY));
@@ -427,6 +690,40 @@ pub struct Writing<'a> {
 }
 
 impl Writing<'_> {
+    /// Whether an older td-web, run after a rollback, forgot what sites
+    /// keep: it clears `DATABASES`, `FILED` with it, and leaves `META`.
+    fn forgotten(&self) -> bool {
+        let filed = |table| self.txn.get(table, FILED).is_some();
+        filed(META) && !filed(DATABASES.name)
+    }
+
+    /// Puts the mark `name` (`FORGET`) up to `until`, unless it is there and
+    /// reaches as far: whether it put it.
+    fn forget_until(&mut self, name: &[u8], until: u64) -> bool {
+        let held = self.txn.get(META, name).and_then(number);
+        if held.is_some_and(|held| held >= until) {
+            return false;
+        }
+        self.put_entry(META, name, &until.to_be_bytes());
+        true
+    }
+
+    /// Removes every mark (`FORGET`) the write found: whether there was one.
+    fn unmark(&mut self) -> bool {
+        let mut any = false;
+        let Some(base) = self.base.take() else {
+            return any;
+        };
+        for (name, _) in base.table(META).into_iter().flat_map(|meta| meta.iter()) {
+            if name.starts_with(FORGET) {
+                any = true;
+                self.txn.remove(META, name);
+            }
+        }
+        self.base = Some(base);
+        any
+    }
+
     /// Whether `table` held `key` as the write found it, before its own
     /// changes.
     pub fn found(&self, table: &Table, key: &[u8]) -> bool {
@@ -603,8 +900,21 @@ impl Writing<'_> {
     }
 
     fn commit_only(mut self) -> Result<(), Unkept> {
+        let unmarked = self.profile.unmarked.load(SeqCst);
+        if unmarked > 0 {
+            self.forget_until(FORGET, unmarked);
+        }
         self.base = None;
-        self.txn.commit().map_err(|_| Unkept::Io)
+        let profile = self.profile;
+        #[cfg(test)]
+        if crate::forgotten::step() {
+            return Err(Unkept::Io);
+        }
+        self.txn.commit().map_err(|_| Unkept::Io)?;
+        let _ = profile
+            .unmarked
+            .compare_exchange(unmarked, 0, SeqCst, SeqCst);
+        Ok(())
     }
 }
 
@@ -636,6 +946,10 @@ impl Profile {
         let now = self.began.elapsed().as_secs().saturating_add(1);
         self.rewritten.store(now, SeqCst);
         let (found, len) = self.mark();
+        #[cfg(test)]
+        if crate::forgotten::step() {
+            return Err(Unkept::Io);
+        }
         self.store.compact().map_err(|_| Unkept::Io)?;
         #[cfg(test)]
         if let Some(between) = self.between.lock().ok().and_then(|mut slot| slot.take()) {
@@ -646,6 +960,10 @@ impl Profile {
         let mut txn = self.store.write();
         if len > 0 && txn.get(META, REWRITE_KEY) == found.get(..len) {
             txn.remove(META, REWRITE_KEY);
+        }
+        #[cfg(test)]
+        if crate::forgotten::step() {
+            return Err(Unkept::Io);
         }
         txn.commit().map_err(|_| Unkept::Io)
     }
@@ -703,7 +1021,10 @@ mod tests {
         let data = OsString::from(dir.path());
         let opened = open(Some(&data), None).unwrap();
         assert!(!opened.set_aside);
-        assert_eq!(opened.profile.bytes(), ENTRY_FRAMING + 4 + 7 + 1);
+        assert_eq!(
+            opened.profile.bytes(),
+            3 * ENTRY_FRAMING + (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8)
+        );
         drop(opened);
         assert!(dir.path().join("td-web/profile.tdkv").is_file());
         let store = Store::open(dir.path().join(FILE)).unwrap();
@@ -740,6 +1061,250 @@ mod tests {
         assert!(matches!(open_in(&dir), Err(Unkept::Locked)));
         drop(first);
         assert!(open_in(&dir).is_ok());
+    }
+
+    fn image(profile: &Profile, origin: &str) -> Vec<u8> {
+        let budget = td_alloc::Budget::new(16 << 20).unwrap();
+        let mut out = td_alloc::BudgetVec::new(&budget).unwrap();
+        let origins = profile.origins().unwrap();
+        origins.held().read(origin, &mut out).unwrap();
+        out.to_vec()
+    }
+
+    fn put_rows(profile: &Profile, rows: &[(&str, &[u8])]) {
+        let mut writing = profile.writing();
+        for (origin, image) in rows {
+            writing.put(&DATABASES, origin.as_bytes(), image);
+        }
+        writing.commit().unwrap();
+    }
+
+    /// Databases an older td-web kept as rows are carried into files, once
+    /// and whole; what it writes after a rollback is carried too, but not
+    /// over a file, and it finds a profile it opens.
+    #[test]
+    fn older_databases_are_carried_into_files_of_their_own() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let (file, _) = paths(&dir);
+        let (a, b, c) = ("https://a.test", "https://b.test", "http://c.test:80");
+        let rows = |dir: &TempDir| {
+            let store = Store::open(paths(dir).0).unwrap();
+            let read = store.read();
+            assert_eq!(read.table(META).unwrap().get(VERSION_KEY), Some(VERSION));
+            let table = read.table(DATABASES.name).unwrap();
+            assert!(table.get(FILED).is_some());
+            table.len() - 1
+        };
+        let opened = open_in(&dir).unwrap();
+        put_rows(&opened.profile, &[(a, b"first image"), (b, b"other")]);
+        let forgettings = opened.profile.forgettings();
+        assert!(forgettings.is_some());
+        drop(opened);
+        assert_eq!(rows(&dir), 2);
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(image(&opened.profile, a), b"first image");
+        assert_eq!(image(&opened.profile, b), b"other");
+        assert_eq!(opened.profile.forgettings(), forgettings, "none is");
+        let log = std::fs::read(&file).unwrap();
+        assert!(!log.windows(11).any(|part| part == b"first image"));
+        {
+            let mut held = opened.profile.origins().unwrap().held();
+            assert_eq!(held.write(a, b"newer"), crate::origins::Kept::Yes);
+        }
+        drop(opened);
+        assert_eq!(rows(&dir), 0);
+        // An older td-web runs again, as after a rollback, and knows none.
+        let store = Store::open(&file).unwrap();
+        let mut write = store.write();
+        write.insert(DATABASES.name, a.as_bytes(), b"of the older");
+        write.insert(DATABASES.name, c.as_bytes(), b"new there");
+        write.commit().unwrap();
+        drop(store);
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(image(&opened.profile, a), b"newer", "no row says when");
+        assert_eq!(image(&opened.profile, c), b"new there");
+        drop(opened);
+        assert_eq!(rows(&dir), 0);
+    }
+
+    /// Stopped or refused at any step of the carrying, the next start ends
+    /// it: the rows go last.
+    #[test]
+    fn carrying_databases_resumes_where_it_stopped() {
+        let (a, b) = ("https://a.test", "https://b.test");
+        for step in 0..4 {
+            let dir = TempDir::new("td-web-profile").unwrap();
+            let sites = dir.path().join("td-web").join(crate::origins::DIRECTORY);
+            let opened = open_in(&dir).unwrap();
+            put_rows(&opened.profile, &[(a, b"one"), (b, b"two")]);
+            drop(opened);
+            match step {
+                // Before anything, and with the directory refused.
+                0 => {
+                    std::fs::remove_dir_all(&sites).unwrap();
+                    std::fs::write(&sites, b"no directory").unwrap();
+                    let opened = open_in(&dir).unwrap();
+                    assert!(opened.profile.origins().is_none());
+                    assert_eq!(opened.profile.scan(&DATABASES, |rows| rows.count()), 3);
+                    drop(opened);
+                    std::fs::remove_file(&sites).unwrap();
+                }
+                // Within a file, with one of two made, with both.
+                1 => std::fs::write(sites.join("partial-1"), b"TDSITE1\nhalf").unwrap(),
+                _ => {
+                    let origins = Origins::open(&sites, |_, _| false).unwrap();
+                    let mut held = origins.held();
+                    held.carry(a, b"one").unwrap();
+                    if step == 3 {
+                        held.carry(b, b"two").unwrap();
+                    }
+                }
+            }
+            let opened = open_in(&dir).unwrap();
+            assert_eq!(image(&opened.profile, a), b"one", "{step}");
+            assert_eq!(image(&opened.profile, b), b"two", "{step}");
+            assert_eq!(opened.profile.scan(&DATABASES, |rows| rows.count()), 1);
+        }
+    }
+
+    /// Site files the disk does not remove are said to be there still, and
+    /// go at the next start that finds it willing, before anything reads
+    /// them: one site's, or all, or those of a store that never opened.
+    #[test]
+    fn what_the_disk_kept_of_the_forgotten_goes_at_a_later_start() {
+        use crate::origins::{tests::unstick, Kept, DIRECTORY};
+        let (a, b, c) = ("https://a.test", "https://b.test", "https://c.test");
+        let marks = |opened: &Opened| {
+            let read = opened.profile.store.read();
+            let meta = read.table(META).unwrap();
+            let marks = meta.iter().filter(|(name, _)| name.starts_with(FORGET));
+            marks.count()
+        };
+        for all in [false, true] {
+            let dir = TempDir::new("td-web-profile").unwrap();
+            let sites = dir.path().join("td-web").join(DIRECTORY);
+            let opened = open_in(&dir).unwrap();
+            for (origin, image) in [(a, b"old"), (b, b"too")] {
+                let mut held = opened.profile.origins().unwrap().held();
+                assert_eq!(held.write(origin, image), Kept::Yes);
+            }
+            let origins = opened.profile.origins().unwrap();
+            let was = origins.stick(a);
+            let said = if all {
+                opened.profile.forget_all()
+            } else {
+                opened.profile.forget_origin(Some(&mut origins.held()), a)
+            };
+            assert_eq!(said, Forgetting::Later);
+            assert_eq!(marks(&opened), 1);
+            assert_eq!(origins.held().write(c, b"new"), Kept::Yes);
+            drop(opened);
+            // Refused again: owed still, nothing of it read, all else kept.
+            let opened = open_in(&dir).unwrap();
+            assert_eq!(image(&opened.profile, a), b"");
+            assert_eq!(marks(&opened), 1);
+            drop(opened);
+            unstick(&sites, a, &was);
+            let opened = open_in(&dir).unwrap();
+            assert_eq!(image(&opened.profile, a), b"");
+            assert_eq!(marks(&opened), 0);
+            let other: &[u8] = if all { b"" } else { b"too" };
+            assert_eq!(image(&opened.profile, b), other);
+            assert_eq!(image(&opened.profile, c), b"new");
+            // The store away while the person forgets.
+            drop(opened);
+            let away = dir.join("away");
+            std::fs::rename(&sites, &away).unwrap();
+            std::fs::write(&sites, b"no directory").unwrap();
+            let opened = open_in(&dir).unwrap();
+            assert!(opened.profile.origins().is_none());
+            let said = if all {
+                opened.profile.forget_all()
+            } else {
+                opened.profile.forget_origin(None, c)
+            };
+            assert_eq!(said, Forgetting::Later);
+            drop(opened);
+            std::fs::remove_file(&sites).unwrap();
+            std::fs::rename(&away, &sites).unwrap();
+            let opened = open_in(&dir).unwrap();
+            assert_eq!(image(&opened.profile, c), b"");
+            assert_eq!(image(&opened.profile, b), other);
+            assert_eq!(marks(&opened), 0);
+        }
+    }
+
+    /// The marks have their bound, past which the person is told that the
+    /// data may return; one for all is always taken, by the next commit
+    /// when the disk refused its own.
+    #[test]
+    fn marks_of_the_forgotten_are_bounded_and_the_one_for_all_is_not_lost() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let profile = open_in(&dir).unwrap().profile;
+        let later = |n: usize| {
+            profile.forget_later(profile.writing(), Some(&format!("https://{n}.test")), 5)
+        };
+        for n in 0..MARKS {
+            assert_eq!(later(n), Forgetting::Later);
+        }
+        assert_eq!(later(MARKS), Forgetting::Refused);
+        assert_eq!(later(0), Forgetting::Later, "the same again");
+        assert_eq!(
+            profile.forget_later(profile.writing(), None, 6),
+            Forgetting::Later
+        );
+        // A shorter one after it does not take it back.
+        assert_eq!(
+            profile.forget_later(profile.writing(), None, 3),
+            Forgetting::Later
+        );
+        for (unmarked, until) in [(1u64, 6u64), (7, 7), (3, 7)] {
+            profile.unmarked.store(unmarked, SeqCst);
+            profile.writing().commit().unwrap();
+            let read = profile.store.read();
+            let mark = read.table(META).unwrap().get(FORGET).unwrap();
+            assert_eq!(mark, until.to_be_bytes());
+            assert_eq!(profile.unmarked.load(SeqCst), 0);
+        }
+    }
+
+    /// An older td-web, run after a rollback, forgets site data by clearing
+    /// its table: the files it does not know go at the next start. A
+    /// profile set aside as damaged says nothing of the kind.
+    #[test]
+    fn what_an_older_td_web_forgets_goes_from_the_files() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let (file, _) = paths(&dir);
+        let a = "https://a.test";
+        let keep = |opened: &Opened| {
+            let mut held = opened.profile.origins().unwrap().held();
+            assert_eq!(held.write(a, b"kept"), crate::origins::Kept::Yes);
+        };
+        let opened = open_in(&dir).unwrap();
+        keep(&opened);
+        drop(opened);
+        std::fs::write(&file, b"not a store at all, and long enough").unwrap();
+        let opened = open_in(&dir).unwrap();
+        assert!(opened.set_aside);
+        assert_eq!(image(&opened.profile, a), b"kept");
+        // This td-web's own forgetting leaves the mark.
+        let before = opened.profile.forgettings().unwrap();
+        let mut writing = opened.profile.writing();
+        Profile::forget_databases(&mut writing);
+        writing.commit().unwrap();
+        drop(opened);
+        assert_eq!(image(&open_in(&dir).unwrap().profile, a), b"kept");
+        let store = Store::open(&file).unwrap();
+        let mut write = store.write();
+        write.remove(DATABASES.name, FILED);
+        write.commit().unwrap();
+        drop(store);
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(image(&opened.profile, a), b"");
+        assert_eq!(opened.profile.forgettings(), Some(before + 2), "both");
+        keep(&opened);
+        drop(opened);
+        assert_eq!(image(&open_in(&dir).unwrap().profile, a), b"kept");
     }
 
     #[test]
@@ -892,20 +1457,22 @@ mod tests {
         assert!(matches!(open_in(&dir), Err(Unkept::TooLarge)));
     }
 
-    /// The tables' shares, with `meta`'s two entries, fit the profile's
-    /// bounds, so a profile td-web wrote always opens again.
+    /// The tables' shares, with all `meta` may hold and the note beside the
+    /// databases' rows (`FILED`), fit the profile's bounds, so a profile
+    /// td-web wrote always opens again.
     #[test]
     fn the_tables_fit_the_profiles_bounds() {
-        let meta = 2 * ENTRY_FRAMING
-            + 2 * META.len()
-            + VERSION_KEY.len()
-            + VERSION.len()
-            + REWRITE_KEY.len()
-            + MARK;
+        let entry = |key: &[u8], value: usize| ENTRY_FRAMING + META.len() + key.len() + value;
+        let meta = entry(VERSION_KEY, VERSION.len())
+            + entry(REWRITE_KEY, MARK)
+            + entry(FILED, 8)
+            + (ENTRY_FRAMING + DATABASES.name.len() + FILED.len() + 8)
+            + entry(FORGET, 8)
+            + MARKS * entry(&[0; FORGET_KEY], 8);
         let bytes: usize = TABLES.iter().map(|table| table.bytes).sum();
         let rows: usize = TABLES.iter().map(|table| table.rows).sum();
         assert!(bytes + meta <= BUDGET, "{bytes}");
-        assert!(rows + 2 <= MAX_ROWS, "{rows}");
+        assert!(rows + 5 + MARKS <= MAX_ROWS, "{rows}");
     }
 
     const SMALL: Table = Table {
@@ -1079,6 +1646,9 @@ mod tests {
             std::fs::read(&aside).unwrap(),
             b"not a td-kv log, and long enough"
         );
-        assert_eq!(opened.profile.bytes(), ENTRY_FRAMING + 4 + 7 + 1);
+        assert_eq!(
+            opened.profile.bytes(),
+            3 * ENTRY_FRAMING + (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8)
+        );
     }
 }

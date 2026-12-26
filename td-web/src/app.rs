@@ -484,6 +484,10 @@ const FILES_NOT_KEPT: &str =
 /// Said when the jar forgot its cookies and the profile refused to.
 const FORGOT_IN_MEMORY: &str =
     "the cookies are forgotten for this run, but the profile refused to forget them; tried again";
+/// Said when the disk refused to delete all that sites stored.
+const FORGOT_FILES_LATER: &str =
+    "the cookies are forgotten, but the disk refused to delete all that sites stored; \
+     tried again when td-web starts";
 /// Said when the profile forgot them but the disk refused the rewrite
 /// that takes their bytes out of its file.
 const FORGOT_NOT_REWRITTEN: &str =
@@ -1715,6 +1719,9 @@ impl App {
             Err(unkept) => Err(unkept),
         };
         self.load_zoom();
+        if self.profile.as_ref().is_ok_and(|p| p.origins().is_none()) {
+            self.message = Some(Cow::Borrowed(profile::ORIGINS_NOTICE));
+        }
         if let Err(unkept) = self.profile {
             self.message = Some(Cow::Borrowed(unkept.notice()));
         }
@@ -4088,10 +4095,21 @@ impl App {
         }
     }
 
+    /// Where sites keep their databases, a private window's none among them.
+    fn origins(&self) -> Option<&crate::origins::Origins> {
+        self.profile
+            .as_ref()
+            .ok()
+            .and_then(|profile| profile.origins())
+    }
+
     /// What closing the window waits for: a save writing its file is
     /// waited for, its write and syncs unbounded in time; one still
     /// fetching is dropped and writes nothing.
     fn finish_saving(&mut self) {
+        if let Some(origins) = self.origins() {
+            origins.finish();
+        }
         while let Some(saving) = self.saving.take(|_| true) {
             let dropped = saving
                 .state
@@ -6510,7 +6528,7 @@ impl App {
         self.message = Some(Cow::Borrowed(match bookmarks::find(&profile, url) {
             Some(id) => match bookmarks::remove(&profile, id) {
                 Forgetting::Done => "the bookmark is let go",
-                Forgetting::Owed => {
+                Forgetting::Owed | Forgetting::Later => {
                     "the bookmark is let go, but it stays in the profile's file until a rewrite \
                      the disk refused; tried again"
                 }
@@ -6806,7 +6824,7 @@ impl App {
             (_, Forgetting::Refused) => Some(Cow::Borrowed(
                 "the history could not be forgotten: the profile refused",
             )),
-            (_, Forgetting::Owed) => Some(Cow::Borrowed(
+            (_, Forgetting::Owed | Forgetting::Later) => Some(Cow::Borrowed(
                 "the history is forgotten, but its pages stay in the profile's file until a \
                  rewrite the disk refused; tried again",
             )),
@@ -6928,6 +6946,7 @@ impl App {
         self.storage.forgetting(false);
         self.message = match forgot.cookies {
             _ if forgot.profile == Forgetting::Refused => Some(Cow::Borrowed(FORGOT_IN_MEMORY)),
+            _ if forgot.profile == Forgetting::Later => Some(Cow::Borrowed(FORGOT_FILES_LATER)),
             _ if forgot.profile == Forgetting::Owed => Some(Cow::Borrowed(FORGOT_NOT_REWRITTEN)),
             0 if self.script => Some(Cow::Borrowed("forgot Web Storage")),
             1 if self.script => Some(Cow::Borrowed("forgot 1 cookie and Web Storage")),
@@ -7960,6 +7979,12 @@ impl Handler for App {
         }
         // A profile refusing cookies, said once a run (DESIGN.md §6,
         // "Kept between runs").
+        if !self.prompted() {
+            if let Some(notice) = self.origins().and_then(|o| o.take_notice()) {
+                self.message = Some(Cow::Borrowed(notice.says()));
+                self.redraw = true;
+            }
+        }
         if !self.prompted() && self.cookies.unkept_once() {
             self.message = Some(Cow::Borrowed(cookies::UNKEPT_NOTICE));
             self.redraw = true;

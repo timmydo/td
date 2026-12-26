@@ -169,7 +169,7 @@ impl App {
         let Some(url) = self.site_url() else { return };
         let message = match self.cookies.forget_host(&url.destination.host) {
             Forgetting::Done => "Host cookies cleared, storage kept",
-            Forgetting::Owed => "Host cookies cleared, profile rewrite pending",
+            Forgetting::Owed | Forgetting::Later => "Host cookies cleared, profile rewrite pending",
             Forgetting::Refused => "Could not clear host cookies",
         };
         self.message = Some(Cow::Borrowed(message));
@@ -184,6 +184,9 @@ impl App {
         let status = match self.storage.clear_origin(origin, profile, &self.renderer) {
             Ok(Forgetting::Done) => "Site storage cleared, cookies kept",
             Ok(Forgetting::Owed) => "Site storage cleared, profile rewrite pending",
+            Ok(Forgetting::Later) => {
+                "The disk refused to delete saved databases, tried again when td-web starts"
+            }
             Ok(Forgetting::Refused) => "Could not delete saved databases, data may return",
             Err(reason) => reason,
         };

@@ -8,7 +8,7 @@ fn open(store: &mut Storage, origin: &str, tab: u64, markup: &str) -> StoredSess
             origin,
             tab,
             markup,
-            &Budget::new(64 << 20).unwrap(),
+            &Budget::new(32 << 20).unwrap(),
             EngineOptions {
                 hash_key: [3, 4],
                 stress: false,

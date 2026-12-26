@@ -6,25 +6,35 @@ use td_js::{Binding, BindingError, EngineOptions, Fault, Host, Reply, StrView, T
 
 mod durable;
 use durable::Commit;
-pub use durable::Databases;
+pub use durable::{Databases, DATABASE_BYTES};
 
+/// The text an origin's localStorage and sessionStorages hold together, in
+/// UTF-16 units: 5 MiB, what pages expect of other browsers.
 const MAX_UNITS: usize = (5 << 20) / 2;
 
 pub struct Storage {
     origins: BudgetVec<Origin>,
+    /// The page starts so far: the latest of a tab's names what it has open.
+    visits: u64,
 }
 
 struct Origin {
     name: BudgetString,
+    /// Of `local` and the tabs' areas; `databases` counts its own.
     units: usize,
     local: Area,
     databases: Area,
+    /// Whether the host keeps `databases`, so that they can be let go here.
+    kept: bool,
+    /// Whether `databases` holds them; if not, they are read when used.
+    loaded: bool,
     generation: u64,
     tabs: BudgetVec<Tab>,
 }
 
 struct Tab {
     id: u64,
+    visit: u64,
     grant: BudgetShared<()>,
     session: Area,
 }
@@ -51,6 +61,7 @@ struct Access<'a> {
     host: &'a mut dyn PageHost,
     local: &'a mut Area,
     databases: &'a mut Area,
+    loaded: &'a mut bool,
     generation: &'a mut u64,
     session: &'a mut Area,
     units: &'a mut usize,
@@ -86,6 +97,7 @@ impl Storage {
     pub fn new(memory: &Budget) -> Result<Self, Termination> {
         Ok(Self {
             origins: BudgetVec::new(memory)?,
+            visits: 0,
         })
     }
 
@@ -158,6 +170,8 @@ impl Storage {
                 break;
             }
         }
+        // Room is made before what is read takes it.
+        self.trim(index.unwrap_or(usize::MAX));
         let new_origin = index.is_none();
         let i = index.unwrap_or(self.origins.len());
         if new_origin {
@@ -165,16 +179,22 @@ impl Storage {
             let (databases, generation) = durable::restore(b, origin, host)?;
             self.origins.try_push(Origin {
                 name: BudgetString::copy(b, origin)?,
-                units: databases.units,
+                units: 0,
                 local: Area::new(b)?,
                 databases,
+                kept: host.databases().is_some(),
+                loaded: true,
                 generation,
                 tabs: BudgetVec::new(b)?,
             })?;
         }
+        self.visits += 1;
+        let visit = self.visits;
+        self.trim(i);
         let o = self.origins.get_mut(i).ok_or(Fault::Corrupt)?;
         let previous = o.tabs.len();
-        let result = o.load(tab, page, options, host, queue);
+        o.kept = host.databases().is_some();
+        let result = o.load((tab, visit), page, options, host, queue);
         // A stopped task may have written data that a later page should see.
         if result.is_err() {
             if o.tabs.len() > previous
@@ -195,8 +215,46 @@ impl Storage {
         result.map(Some)
     }
 
+    /// The origins tabs have open: of each tab, that of the latest page
+    /// started in it.
+    pub fn open(&self) -> impl Iterator<Item = &str> {
+        self.origins
+            .iter()
+            .filter(|o| o.tabs.iter().any(|t| self.latest(t)))
+            .map(|o| o.name.as_str())
+    }
+
+    fn latest(&self, tab: &Tab) -> bool {
+        self.origins
+            .iter()
+            .flat_map(|o| o.tabs.iter())
+            .all(|t| t.id != tab.id || t.visit <= tab.visit)
+    }
+
+    /// How often a page was started or a tab closed: `open` answers alike
+    /// between two.
+    pub fn visits(&self) -> u64 {
+        self.visits
+    }
+
+    /// Databases the host keeps are held here for speed. Past half the
+    /// memory, those of every origin but the running one are let go and
+    /// read again when used.
+    fn trim(&mut self, running: usize) {
+        let b = self.origins.budget();
+        if b.used() <= b.limit() / 2 {
+            return;
+        }
+        for (i, o) in self.origins.iter_mut().enumerate() {
+            if i != running && o.kept && o.loaded {
+                o.let_go();
+            }
+        }
+    }
+
     /// Invalidate all grants for this tab before its id is reused.
     pub fn close_tab(&mut self, tab: u64) {
+        self.visits += 1;
         for i in (0..self.origins.len()).rev() {
             let Some(o) = self.origins.get_mut(i) else {
                 continue;
@@ -206,6 +264,9 @@ impl Storage {
                     o.units -= t.session.units;
                     compact(&mut o.tabs);
                 }
+            }
+            if o.tabs.is_empty() && o.kept {
+                o.let_go();
             }
             if o.tabs.is_empty() && o.local.entries.is_empty() && o.databases.entries.is_empty() {
                 self.origins.remove(i);
@@ -237,7 +298,9 @@ impl Storage {
                 continue;
             }
             o.local.clear(&mut o.units);
-            o.databases.clear(&mut o.units);
+            // Reads through to the host's from here: they are gone there too.
+            let mut units = o.databases.units;
+            o.databases.clear(&mut units);
             for t in o.tabs.iter_mut() {
                 t.session.clear(&mut o.units);
             }
@@ -250,31 +313,45 @@ impl Storage {
         grant: &BudgetShared<()>,
         host: &'a mut dyn PageHost,
     ) -> Result<Access<'a>, Termination> {
-        for o in self.origins.iter_mut() {
+        let mut found = None;
+        'origins: for (i, o) in self.origins.iter().enumerate() {
             check(host)?;
-            for t in o.tabs.iter_mut() {
+            for (j, t) in o.tabs.iter().enumerate() {
                 check(host)?;
                 if BudgetShared::ptr_eq(&t.grant, grant) {
-                    return Ok(Access {
-                        origin: &o.name,
-                        host,
-                        local: &mut o.local,
-                        databases: &mut o.databases,
-                        generation: &mut o.generation,
-                        session: &mut t.session,
-                        units: &mut o.units,
-                    });
+                    found = Some((i, j));
+                    break 'origins;
                 }
             }
         }
-        Err(Termination::Cancelled)
+        let (i, j) = found.ok_or(Termination::Cancelled)?;
+        self.trim(i);
+        let o = self.origins.get_mut(i).ok_or(Fault::Corrupt)?;
+        o.kept = host.databases().is_some();
+        Ok(Access {
+            origin: &o.name,
+            host,
+            local: &mut o.local,
+            databases: &mut o.databases,
+            loaded: &mut o.loaded,
+            generation: &mut o.generation,
+            session: &mut o.tabs.get_mut(j).ok_or(Fault::Corrupt)?.session,
+            units: &mut o.units,
+        })
     }
 }
 
 impl Origin {
+    /// Databases the host keeps: read again when used.
+    fn let_go(&mut self) {
+        self.loaded = false;
+        let mut units = self.databases.units;
+        self.databases.clear(&mut units);
+    }
+
     fn load(
         &mut self,
-        tab: u64,
+        (tab, visit): (u64, u64),
         page: Prepared,
         options: EngineOptions,
         host: &mut dyn PageHost,
@@ -292,17 +369,20 @@ impl Origin {
             let b = self.tabs.budget();
             self.tabs.try_push(Tab {
                 id: tab,
+                visit,
                 grant: BudgetShared::new(b, ())?,
                 session: Area::new(b)?,
             })?;
         }
         let t = self.tabs.get_mut(index).ok_or(Fault::Corrupt)?;
+        t.visit = visit;
         let grant = t.grant.try_clone()?;
         let mut access = Access {
             origin: &self.name,
             host,
             local: &mut self.local,
             databases: &mut self.databases,
+            loaded: &mut self.loaded,
             generation: &mut self.generation,
             session: &mut t.session,
             units: &mut self.units,
@@ -675,10 +755,27 @@ impl Host for Access<'_> {
             return self.host.binding(call);
         }
         let mut commit = None;
+        let mut units;
+        let mut total = &mut *self.units;
         let area = match call.number(1)? {
             0.0 => &mut *self.local,
             1.0 => &mut *self.session,
             2.0 => {
+                // Before the restore: it needs none, and one refused would
+                // end the script that is to have its error.
+                if call.text(2)?.same(StrView::Latin1(b"full")) {
+                    if let Some(databases) = self.host.databases() {
+                        databases.full(self.origin);
+                    }
+                    return Ok(Reply::Undefined);
+                }
+                if !*self.loaded {
+                    let memory = self.databases.entries.budget();
+                    let (area, generation) = durable::restore(memory, self.origin, self.host)?;
+                    *self.databases = area;
+                    *self.generation = generation.max(*self.generation);
+                    *self.loaded = true;
+                }
                 // Never reuse a token after deletion or clearing while
                 // old connections to this origin might still be live.
                 if call.text(2)?.same(StrView::Latin1(b"generation")) {
@@ -692,11 +789,13 @@ impl Host for Access<'_> {
                     origin: self.origin,
                     generation: *self.generation,
                 });
+                units = self.databases.units;
+                total = &mut units;
                 &mut *self.databases
             }
             _ => return Err(BindingError::Type("Unknown storage area")),
         };
-        area.call(self.host, self.units, call, commit)
+        area.call(self.host, total, call, commit)
     }
 }
 
@@ -767,7 +866,8 @@ impl Area {
             .and_then(|i| self.entries.get(i))
             .map_or(0, |e| key.len() + e.value.len());
         let new = key.len() + value.len();
-        if *total - old + new > MAX_UNITS {
+        // A database's bound is its image's.
+        if commit.is_none() && *total - old + new > MAX_UNITS {
             return Ok(false);
         }
         let b = self.entries.budget();

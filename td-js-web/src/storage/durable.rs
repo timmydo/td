@@ -6,12 +6,18 @@ pub trait Databases {
     fn read(&self, origin: &str, out: &mut BudgetVec<u8>) -> Result<(), Termination>;
     /// Atomically replace one origin, removing it for the empty image.
     fn write(&self, origin: &str, image: &[u8]) -> bool;
+    /// The origin was refused for more than one origin may keep.
+    fn full(&self, _origin: &str) {}
 }
 
 const MAGIC: &[u8] = b"IDB1";
-const ENTRIES: usize = 256;
+/// The databases of one origin: each is sought by name among them all.
+const ENTRIES: usize = 4096;
 const BAD: Termination = Termination::Fault(Fault::Corrupt);
-const LIMIT: usize = 1 << 20;
+/// The most bytes of one origin's image. A commit writes it whole, and a
+/// page's script holds a database whole besides, so it is bounded by what
+/// one step may take (DESIGN.md, "IndexedDB").
+pub const DATABASE_BYTES: usize = 8 << 20;
 const GENERATIONS: u64 = 1 << 53;
 
 fn take<'a>(raw: &mut &'a [u8], n: usize) -> Result<&'a [u8], Termination> {
@@ -48,7 +54,7 @@ pub(super) fn restore(
         return Ok((area, 0));
     }
     let mut raw = bytes.as_slice();
-    if raw.len() > LIMIT || take(&mut raw, MAGIC.len())? != MAGIC {
+    if raw.len() > DATABASE_BYTES || take(&mut raw, MAGIC.len())? != MAGIC {
         return Err(BAD);
     }
     let generation = u64::from_le_bytes(take(&mut raw, 8)?.try_into().map_err(|_| BAD)?);
@@ -88,9 +94,6 @@ impl Commit<'_> {
         skip: Option<usize>,
         append: Option<(&[u16], &[u16])>,
     ) -> Result<bool, Termination> {
-        if host.databases().is_none() {
-            return Ok(true);
-        }
         let rows = || {
             area.entries
                 .iter()
@@ -102,9 +105,15 @@ impl Commit<'_> {
         let mut len = MAGIC.len() + 8;
         for (i, (key, value)) in rows().enumerate() {
             len += 8 + 2 * (key.len() + value.len());
-            if i >= ENTRIES || len > LIMIT {
+            if i >= ENTRIES || len > DATABASE_BYTES {
+                if let Some(databases) = host.databases() {
+                    databases.full(self.origin);
+                }
                 return Ok(false);
             }
+        }
+        if host.databases().is_none() {
+            return Ok(true);
         }
         if len == MAGIC.len() + 8 {
             check(host)?;

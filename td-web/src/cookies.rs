@@ -733,7 +733,8 @@ pub struct Cookies {
     /// Whether the profile may hold rows, or bytes in its log, the jar
     /// does not: a write or a rewrite it refused, made good at the next.
     owed: AtomicBool,
-    databases_disabled: AtomicBool,
+    /// Whether the person forgot databases that older rows still hold.
+    databases_owed: AtomicBool,
 }
 
 /// No cookie the profile refused; one refused, not yet said; said.
@@ -777,7 +778,7 @@ impl Cookies {
             profile: OnceLock::new(),
             unkept: AtomicU8::new(UNKEPT_NONE),
             owed: AtomicBool::new(false),
-            databases_disabled: AtomicBool::new(false),
+            databases_owed: AtomicBool::new(false),
         };
         let shared = BudgetShared::new(term, cookies)?;
         if term.limit().saturating_sub(term.used()) < MAX_TEXT {
@@ -810,11 +811,9 @@ impl Cookies {
         }
     }
 
-    pub(crate) fn database_profile(&self) -> Option<(&Profile, &AtomicBool)> {
-        if self.databases_disabled.load(SeqCst) {
-            return None;
-        }
-        self.profile.get().map(|p| (&**p, &self.databases_disabled))
+    /// Where sites keep their databases; none for a private window's jar.
+    pub(crate) fn origins(&self) -> Option<&crate::origins::Origins> {
+        self.profile.get().and_then(|profile| profile.origins())
     }
 
     /// Commit under the jar lock, leaving both copies intact on refusal.
@@ -827,6 +826,7 @@ impl Cookies {
             write.retain(&profile::COOKIES, |key, value| {
                 read_row(key, value).is_none_or(|row| row.domain != host)
             });
+            Profile::renumber(&mut write);
             write.commit_and_rewrite()
         } else {
             Forgetting::Done
@@ -861,16 +861,11 @@ impl Cookies {
         // Under the jar's lock, so no cookie kept meanwhile is lost.
         let profile = match self.profile.get() {
             None => Forgetting::Done,
-            Some(profile) => {
-                let mut writing = profile.writing();
-                writing.clear(&profile::COOKIES);
-                writing.clear(&profile::DATABASES);
-                writing.commit_and_rewrite()
-            }
+            Some(profile) => profile.forget_all(),
         };
         if profile == Forgetting::Refused {
-            // A later grant must not reload an origin the user cleared.
-            self.databases_disabled.store(true, SeqCst);
+            // Those rows are read only at a start.
+            self.databases_owed.store(true, SeqCst);
             // Made good at the next answer's write; a rewrite refused is
             // the profile's to make (`Writing::commit`).
             self.owed.store(true, SeqCst);
@@ -929,15 +924,21 @@ impl Cookies {
         };
         let mut writing = profile.writing();
         let owed = self.owed.swap(false, SeqCst);
-        if owed && self.databases_disabled.load(SeqCst) {
-            writing.clear(&profile::DATABASES);
+        let forgotten = owed && self.databases_owed.load(SeqCst);
+        if forgotten {
+            Profile::forget_databases(&mut writing);
+            // Every row, also one a script has set again since and not yet
+            // ended: that is written when its task ends.
+            writing.clear(&profile::COOKIES);
         }
         if owed || url.script {
             // A refused HTTP write or a batch of script edits. Reconcile
             // from the current jar, including any intervening clear.
-            writing.retain(&profile::COOKIES, |key, value| {
-                read_row(key, value).is_some_and(|row| jar.holds(&row))
-            });
+            if !forgotten {
+                writing.retain(&profile::COOKIES, |key, value| {
+                    read_row(key, value).is_some_and(|row| jar.holds(&row))
+                });
+            }
             for cookie in jar.cookies.iter_mut() {
                 let needs_write = match cookie.persistence {
                     Persistence::ScriptEdit => url.script,
@@ -990,12 +991,37 @@ impl Cookies {
             core::hint::black_box(&key);
         }
         let kept = fitted && writing.commit().is_ok();
+        if kept && owed {
+            self.databases_owed.store(false, SeqCst);
+        }
         if !kept {
             self.owed.store(true, SeqCst);
             let _ = self
                 .unkept
                 .compare_exchange(UNKEPT_NONE, UNKEPT_UNTOLD, SeqCst, SeqCst);
         }
+    }
+
+    /// A task's script sets `line` at `url`, not yet kept: `script_ends`
+    /// ends the task.
+    #[cfg(test)]
+    pub(crate) fn script_sets(&self, url: &Url, line: &str) {
+        let scope = Scope {
+            script: true,
+            ..Scope::http(url)
+        };
+        if let Ok(mut jar) = self.jar.lock() {
+            let _ = jar.store_noting(scope, line, now(), &mut |_| {});
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn script_ends(&self, url: &Url) {
+        let scope = Scope {
+            script: true,
+            ..Scope::http(url)
+        };
+        self.keep_lines(scope, core::iter::empty(), false, &|| false);
     }
 
     /// Marks the profile as owing the jar a write, as a disk refusing a
@@ -2605,6 +2631,10 @@ mod tests {
         cookies.keep(&home, &lines(&["session=; Max-Age=0"]));
         assert!(!file_holds(&dir, b"s3cr3t-login"), "the logout's value");
         assert!(file_holds(&dir, b"k33p"));
+        // What a later td-web keeps beside the profile can tell both.
+        let first = profile.forgettings().unwrap();
+        assert_eq!(cookies.forget_host("example.net"), Forgetting::Done);
+        assert_eq!(profile.forgettings(), Some(first + 1));
         let forgot = cookies.forget();
         assert_eq!(
             forgot,
@@ -2613,6 +2643,7 @@ mod tests {
                 profile: Forgetting::Done
             }
         );
+        assert_eq!(profile.forgettings(), Some(first + 2));
         assert!(!file_holds(&dir, b"k33p"), "the forgotten value");
         assert!(rows(&profile).is_empty());
     }
@@ -2722,14 +2753,19 @@ mod tests {
         }
         assert_eq!(rows(&profile), ["stale=v"]);
         cookies.owe();
-        cookies.databases_disabled.store(true, SeqCst);
+        cookies.databases_owed.store(true, SeqCst);
         cookies.keep(&home, &lines(&["other=2"]));
         assert_eq!(rows(&profile), ["kept=1"]);
         assert!(profile
             .writing()
             .get(&profile::DATABASES, b"origin")
             .is_none());
-        assert!(cookies.database_profile().is_none());
+        // Once: a later write that is owed forgets nothing again.
+        let number = profile.forgettings();
+        cookies.owe();
+        cookies.keep(&home, &lines(&["more=3; Max-Age=60"]));
+        assert_eq!(rows(&profile).len(), 2);
+        assert_eq!(profile.forgettings(), number);
     }
 
     /// An owed write is made good with the jar's persistent cookies past
