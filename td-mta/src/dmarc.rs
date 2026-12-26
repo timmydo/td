@@ -81,14 +81,21 @@ pub struct Report {
 }
 
 impl Report {
+    /// Whether the author's domain asks for it, or the message leaves open
+    /// whose policy that would be.
     pub(crate) fn junk(&self) -> bool {
-        self.outcome == Outcome::Fail
-            && matches!(
+        match self.outcome {
+            Outcome::Fail => matches!(
                 self.policy.and_then(|p| p.effective),
                 Some(Disposition::Quarantine | Disposition::Reject)
-            )
+            ),
+            // With an author this is an error in the domain's own policy.
+            Outcome::Permerror => self.author.is_none(),
+            Outcome::None | Outcome::Pass | Outcome::Temperror => false,
+        }
     }
 
+    /// The receiver could not find out.
     pub fn unavailable() -> Self {
         Self {
             outcome: Outcome::Temperror,
@@ -99,6 +106,7 @@ impl Report {
         }
     }
 
+    /// The message names no single author domain that can be read.
     pub fn invalid_author() -> Self {
         Self {
             outcome: Outcome::Permerror,

@@ -4743,6 +4743,8 @@ own rows; all copies share the same immutable body. Gateway, imported, JMAP
 and failure-notice Emails have none, nor do Emails received before schema
 46. During publication a validated direct-MX DMARC failure under an effective
 quarantine or reject policy files the Email in the mailbox with role `junk`.
+So does a `permerror` without an author, which says that From names no single
+domain that can be read.
 Every other result follows ordinary Inbox delivery. The receiver uses its
 own result for the current transaction. SMTP success and quota checks apply
 to both destinations.
@@ -4812,10 +4814,13 @@ add rows. Separate service logins grant INSERT to the receiving login and
 SELECT to the frontend; a single runtime login needs full DML. Rows
 cascade with their Email.
 
-The receiver accepts DNS A-labels in From. A raw Unicode domain requires
-IDNA conversion and yields a temporary DMARC result on this SMTP profile.
+The receiver accepts DNS A-labels in From. A raw Unicode domain would need
+IDNA conversion, which this SMTP profile lacks, and yields `permerror`.
 Multiple mailboxes with the same domain can supply one author. Distinct
-domains or multiple From fields are ambiguous and yield `permerror`. A
+domains or multiple From fields are ambiguous and yield `permerror`, as do
+a missing or malformed From and one that exceeds a limit: that too is the
+sender's choice. These have no `dmarc_author`; a `permerror` with one is an
+error in the policy that domain published. A
 DMARC `pass` means an authenticated SPF or DKIM identifier aligned with the
 author; `fail` means a policy was found and the evidence established
 alignment failure; an absent policy yields `none`. For a missing or invalid

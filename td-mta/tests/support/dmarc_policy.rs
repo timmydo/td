@@ -667,7 +667,7 @@ fn verified_1024_bit_rsa_counts_for_dmarc_with_unaligned_spf() {
 }
 
 #[test]
-fn only_a_definitive_failure_can_file_to_junk() {
+fn only_a_definitive_failure_or_a_hidden_author_can_file_to_junk() {
     for (outcome, files) in [
         (Outcome::Fail, true),
         (Outcome::Pass, false),
@@ -679,6 +679,8 @@ fn only_a_definitive_failure_can_file_to_junk() {
             outcome,
             ..Report::unavailable()
         };
+        assert_eq!(report.junk(), outcome == Outcome::Permerror);
+        report.author = Some("author.example".to_owned());
         assert!(!report.junk());
         report.policy = Some(Requested {
             disposition: Disposition::Reject,

@@ -1014,7 +1014,11 @@ SPF result is in Authentication-Results, and the client address, HELO and
 envelope sender that field would repeat are already in Received and
 Return-Path, so any Received-SPF in a stored message is the peer's
 untrusted claim. Direct MX files a definitive DMARC failure in Junk when the
-effective policy requests quarantine or rejection. td-mta sends no DMARC
+effective policy requests quarantine or rejection. It does the same with a
+message whose From field leaves open whose policy applies: one that is
+missing, repeated, unreadable, longer than 16 KiB or without an ASCII domain,
+or that names several domains. What the receiver itself fails to do, for want
+of time, memory or an answer from DNS, files nothing in Junk. td-mta sends no DMARC
 aggregate or failure reports, and leaves outbound DKIM signing to the smart
 host. SMTP accepts custody and the recipient can recover the message. A
 sender cannot avoid this by exceeding a DKIM limit or by a slow signing

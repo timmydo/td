@@ -902,6 +902,24 @@ references across calls are not part of td-mail's create flow; clients read
 returned IDs or list mailboxes. A duplicate name is a refusal, not a second
 folder and not a claim that a lost earlier response failed to commit.
 
+## Senders in td-mail
+
+td-mail shows the sender that From claims, and nowhere says that the claim is
+true or false. The folder is the answer: a message that the policy of its
+author domain disowns, or that leaves open which domain that is (DESIGN.md,
+"Direct MX"), is in Junk, and td-mail shows it there like any other. It adds no
+mark in the list or in the message. A mark would come late, for a reader who
+already looks through Junk, and its absence elsewhere would read as a promise
+that the server does not make: most mail in Inbox comes from domains without
+a policy.
+
+Of several From fields td-mail shows the last, and one it cannot read as the
+text it is; so what it shows for such a message need not be what another
+program shows. That is why these messages do not reach Inbox. Moving one there
+is the reader's decision, and the server does not move it back. The results
+themselves are in the message's Authentication-Results field and in the
+`senderAuthentication` property, for whoever wants to look.
+
 ## td-mail permanent deletion profile
 
 Email/set accepts a pure destroy array under fresh device Email-mutation

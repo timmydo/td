@@ -297,6 +297,56 @@ mod tests {
         }
     }
 
+    /// No form of From that leaves its domain open puts a message in Inbox
+    /// that names a domain whose policy would keep it out.
+    #[test]
+    fn a_from_field_that_hides_the_author_goes_to_junk() {
+        let envelope = crate::smtp_session::Envelope {
+            ehlo: "other.example".into(),
+            reverse_path: "sender@other.example".into(),
+            recipients: Vec::new(),
+            eight_bit: false,
+            declared_bytes: None,
+        };
+        let run = |admission, from: &str, current: &dyn Fn() -> bool| {
+            let raw = format!("{from}Subject: Hello\r\n\r\nbody\r\n");
+            let message = Message {
+                raw: raw.as_bytes(),
+                header_limit: 256 * 1024,
+                envelope: &envelope,
+                spf: Some(spf::Outcome::Pass),
+            };
+            evaluate_message(admission, message, &mut Policy, 0, current, &|_| ())
+                .dmarc
+                .finish(spf::Outcome::Pass)
+        };
+        static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+        let unlimited = &UNLIMITED;
+        let plain = "From: ceo@author.example\r\n";
+        for from in [
+            plain.to_owned(),
+            format!("From: owner@other.example\r\n{plain}"),
+            format!("{plain}From: owner@other.example\r\n"),
+            "From: ceo@author.example, owner@other.example\r\n".to_owned(),
+            "From: ceo@author.example x\r\n".to_owned(),
+            format!("From:{}ceo@author.example\r\n", "\r\n ".repeat(6000)),
+            format!(
+                "From: {}{}ceo@author.example\r\n",
+                "(".repeat(40),
+                ")".repeat(40)
+            ),
+            "From: ceo@\u{e4}uthor.example\r\n".to_owned(),
+            "From: ceo\r\n".to_owned(),
+            String::new(),
+        ] {
+            let report = run(unlimited, &from, &|| true);
+            assert!(report.junk(), "{from:.60} {report:?}");
+        }
+        // What the receiver fails to do says nothing of the message.
+        assert!(!run(unlimited, plain, &|| false).junk());
+        assert!(!run(&td_alloc::Alloc::new(0), plain, &|| true).junk());
+    }
+
     /// Four slow signing domains, or more signatures and tags than the
     /// verifier examines, leave a forged author a definite failure.
     #[test]

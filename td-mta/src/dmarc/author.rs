@@ -12,7 +12,11 @@ const MAX_FROM: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
+    /// The message names no author domain, more than one, or none that can be
+    /// read within the limits of this profile. That is the sender's choice.
     Invalid,
+    /// The receiver could not look, for want of time or memory. Nothing in
+    /// the message leads to it.
     Unavailable,
 }
 
@@ -39,7 +43,7 @@ impl Scan<'_> {
             let input = prefix.get(pos..).ok_or(Error::Invalid)?;
             let step = scanner
                 .poll(input, prefix.len() == raw.len(), Tick(0), &mut self.meter)
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|_| Error::Invalid)?;
             pos += step.consumed;
             match step.status {
                 headers::Status::Field(f) => {
@@ -65,7 +69,7 @@ impl Scan<'_> {
                     }
                     return from.ok_or(Error::Invalid);
                 }
-                headers::Status::NeedInput => return Err(Error::Unavailable),
+                headers::Status::NeedInput => return Err(Error::Invalid),
                 headers::Status::Yield => {}
             }
         }
@@ -83,7 +87,7 @@ impl Scan<'_> {
                     return Err(Error::Invalid)
                 }
                 Ok(phrase::Status::Yield) => {}
-                Err(_) => return Err(Error::Unavailable),
+                Err(_) => return Err(Error::Invalid),
             }
         }
     }
@@ -96,7 +100,7 @@ impl Scan<'_> {
                 Ok(cfws::Status::Complete(end)) => return Ok(end.position == source.len()),
                 Ok(cfws::Status::Yield | cfws::Status::Comment(_)) => {}
                 Err(cfws::Error::Malformed) => return Err(Error::Invalid),
-                Err(_) => return Err(Error::Unavailable),
+                Err(_) => return Err(Error::Invalid),
             }
         }
     }
@@ -113,7 +117,7 @@ impl Scan<'_> {
                 }
                 Ok(mailbox::Status::Yield) => {}
                 Err(mailbox::Error::Malformed) => return Err(Error::Invalid),
-                Err(_) => return Err(Error::Unavailable),
+                Err(_) => return Err(Error::Invalid),
             }
         }
     }
@@ -130,7 +134,7 @@ impl Scan<'_> {
                     if right {
                         if !part.is_ascii() {
                             // The receiving profile has no SMTPUTF8/IDNA conversion.
-                            return Err(Error::Unavailable);
+                            return Err(Error::Invalid);
                         }
                         let end = length + part.len();
                         buf.get_mut(length..end)
@@ -151,7 +155,7 @@ impl Scan<'_> {
                 }
                 Ok(addr::Status::Yield) => {}
                 Err(addr::Error::Malformed) => return Err(Error::Invalid),
-                Err(_) => return Err(Error::Unavailable),
+                Err(_) => return Err(Error::Invalid),
             }
         }
     }
@@ -178,7 +182,7 @@ pub(crate) fn domain(
     };
     let from = scan.find_from(raw, limit)?;
     if from.len() > MAX_FROM {
-        return Err(Error::Unavailable);
+        return Err(Error::Invalid);
     }
     let mut chosen: Option<String> = None;
     let mut buf = [0; MAX_CERTIFICATE_NAME_BYTES];
@@ -189,7 +193,7 @@ pub(crate) fn domain(
         scan.running()?;
         match parser
             .poll(Tick(0), &mut scan.meter)
-            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Invalid)?
         {
             items::Status::Item(item) => {
                 if item.unclosed {
@@ -311,12 +315,9 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_input_and_resource_limits_are_inconclusive() {
+    fn what_the_sender_makes_unreadable_is_not_the_receivers_failure() {
         let raw = b"From: a@example.org\r\nOther: too much\r\n\r\n";
-        assert_eq!(
-            domain(&UNLIMITED, raw, 22, &|| true),
-            Err(Error::Unavailable)
-        );
+        assert_eq!(domain(&UNLIMITED, raw, 22, &|| true), Err(Error::Invalid));
         assert_eq!(
             domain(&UNLIMITED, raw, MAX_HEADERS, &|| false),
             Err(Error::Unavailable)
@@ -328,11 +329,19 @@ mod tests {
         }
         raw.extend_from_slice(b"\r\n");
         assert_eq!(extract(&raw).as_deref(), Ok("example.org"));
-        let oversized = format!("From: {} <a@example.org>\r\n\r\n", "x".repeat(MAX_FROM));
-        assert_eq!(extract(oversized.as_bytes()), Err(Error::Unavailable));
         assert_eq!(
-            extract("From: x@é.example\r\n\r\n".as_bytes()),
+            domain(&td_alloc::Alloc::new(0), &raw, MAX_HEADERS, &|| true),
             Err(Error::Unavailable)
         );
+        for value in [
+            format!("{} <a@example.org>", "x".repeat(MAX_FROM)),
+            format!("{}a@example.org", "\r\n ".repeat(MAX_FROM / 3)),
+            format!("{}{} a@example.org", "(".repeat(33), ")".repeat(33)),
+            "x@é.example".to_owned(),
+        ] {
+            let raw = format!("From: {value}\r\n\r\n");
+            let found = extract(raw.as_bytes());
+            assert_eq!(found, Err(Error::Invalid), "{value:.40}");
+        }
     }
 }
