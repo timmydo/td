@@ -251,6 +251,43 @@ fn contact_uri(contact: &str) -> Result<String, Error> {
     Ok(result)
 }
 
+fn fresh_nonce(exchange: &mut impl Exchange, url: &str) -> Result<String, Error> {
+    let response = exchange.exchange("HEAD", url, &[])?;
+    rate_limit(&response)?;
+    if !(200..300).contains(&response.status) {
+        return Err(Error::Protocol);
+    }
+    response.nonce.ok_or(Error::Protocol)
+}
+/// Post with a nonce already at hand. An error leaves open whether the
+/// authority acted; any response is its answer.
+fn post(
+    state: &State,
+    exchange: &mut impl Exchange,
+    nonce_url: &str,
+    mut nonce: String,
+    url: &str,
+    payload: &[u8],
+    register: bool,
+) -> Result<Response, Error> {
+    let key = Provider.load_p256_pem(state.account_key.as_bytes())?;
+    let account = (!register).then_some(state.account.as_str());
+    let mut again = true;
+    loop {
+        let body = super::jws(&key, url, &nonce, account, payload)?;
+        let response = exchange.exchange("POST", url, &body)?;
+        let stale = std::mem::take(&mut again)
+            && response.status == 400
+            && json(&response).is_ok_and(|problem| {
+                problem.get("type").and_then(Json::as_str)
+                    == Some("urn:ietf:params:acme:error:badNonce")
+            });
+        nonce = match stale.then(|| fresh_nonce(exchange, nonce_url)) {
+            Some(Ok(nonce)) => nonce,
+            _ => return Ok(response),
+        };
+    }
+}
 fn signed(
     settings: &Settings,
     state: &State,
@@ -261,37 +298,21 @@ fn signed(
     register: bool,
 ) -> Result<Response, Error> {
     endpoint(settings, url)?;
-    let key = Provider.load_p256_pem(state.account_key.as_bytes())?;
-    for attempt in 0..2 {
-        let nonce = exchange.exchange("HEAD", nonce_url, &[])?;
-        rate_limit(&nonce)?;
-        if !(200..300).contains(&nonce.status) {
-            return Err(Error::Protocol);
-        }
-        let nonce = nonce.nonce.as_deref().ok_or(Error::Protocol)?;
-        let body = super::jws(
-            &key,
-            url,
-            nonce,
-            if register {
-                None
-            } else {
-                Some(state.account.as_str())
-            },
-            payload,
-        )?;
-        let response = exchange.exchange("POST", url, &body)?;
-        rate_limit(&response)?;
-        if attempt == 0
-            && response.status == 400
-            && json(&response)?.get("type").and_then(Json::as_str)
-                == Some("urn:ietf:params:acme:error:badNonce")
-        {
-            continue;
-        }
-        return Ok(response);
-    }
-    Err(Error::Protocol)
+    let nonce = fresh_nonce(exchange, nonce_url)?;
+    let response = post(state, exchange, nonce_url, nonce, url, payload, register)?;
+    rate_limit(&response)?;
+    Ok(response)
+}
+/// Give up an order that cannot end in a certificate. The caller counts the
+/// error, and its delay comes before the next order.
+fn give_up(state: &mut State, store: &mut impl Persistence, now: i64) -> Result<(), Error> {
+    state.retire_order(now)?;
+    store.save(state, None)?;
+    Err(Error::Refused)
+}
+/// The authority no longer knows the resource.
+fn gone(response: &Response) -> bool {
+    matches!(response.status, 404 | 410)
 }
 fn identifiers(settings: &Settings, value: &Json) -> Result<(), Error> {
     let entries = value
@@ -362,16 +383,17 @@ pub fn advance(
         return Ok(());
     }
     if state.order.is_empty() {
-        // Persist the attempt marker before newOrder. An ambiguous response is
-        // quarantined for a day, rather than repeatedly issuing new orders.
+        // Persist the attempt marker before newOrder. Without an answer the
+        // order may exist: wait a day rather than repeatedly issue new ones.
         if state.order_started_ms != 0 && now < state.order_started_ms.saturating_add(86400000) {
             state.next_ms = state.order_started_ms.saturating_add(86400000);
             store.save(state, None)?;
             return Ok(());
         }
+        let url = endpoint(settings, text(&directory, "newOrder")?)?;
+        let nonce = fresh_nonce(exchange, &nonce_url)?;
         state.order_started_ms = now;
         store.save(state, None)?;
-        let url = endpoint(settings, text(&directory, "newOrder")?)?;
         let names = Json::Arr(
             settings
                 .names
@@ -388,7 +410,13 @@ pub fn advance(
             .set("identifiers", names)
             .build()
             .to_vec();
-        let response = signed(settings, state, exchange, &nonce_url, &url, &payload, false)?;
+        let response = post(state, exchange, &nonce_url, nonce, &url, &payload, false)?;
+        if !(200..300).contains(&response.status) {
+            // Refused: there is no order, and nothing to wait a day for.
+            state.order_started_ms = 0;
+            store.save(state, None)?;
+        }
+        rate_limit(&response)?;
         if response.status != 201 {
             return Err(Error::Protocol);
         }
@@ -410,6 +438,9 @@ pub fn advance(
         &[],
         false,
     )?;
+    if gone(&response) {
+        return give_up(state, store, now);
+    }
     if response.status != 200 {
         return Err(Error::Protocol);
     }
@@ -494,6 +525,9 @@ pub fn advance(
         "valid" => {
             let url = endpoint(settings, text(&order, "certificate")?)?;
             let response = signed(settings, state, exchange, &nonce_url, &url, &[], false)?;
+            if gone(&response) {
+                return give_up(state, store, now);
+            }
             if response.status != 200
                 || response
                     .content_type
@@ -553,7 +587,7 @@ pub fn advance(
             *state = published;
             return Ok(());
         }
-        "invalid" => state.retire_order(now.saturating_add(86400000))?,
+        "invalid" => return give_up(state, store, now),
         _ => return Err(Error::Protocol),
     }
     store.save(state, None)

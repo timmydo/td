@@ -20,6 +20,11 @@ Supply a clock and drive `order::advance` through its retry deadlines.
 Publish a verified certificate and its matching key together. Keep the
 current identity usable during renewal and retry while valid.
 
+An error from `advance` is counted with `State::failed`, which sets the
+next attempt. An order that the authority refused or forgot is given up
+as such an error, and the next one is ordered with a new key after the
+delay. A new order whose answer was lost is not repeated for a day.
+
 ## HTTP-01
 
 `challenge::serve` accepts a dedicated TCP listener.

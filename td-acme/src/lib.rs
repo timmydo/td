@@ -18,6 +18,8 @@ pub enum Error {
     Deadline,
     Database,
     Conflict,
+    /// The authority refused or forgot the order.
+    Refused,
     RetryAt(i64),
 }
 impl From<td_crypto::Error> for Error {

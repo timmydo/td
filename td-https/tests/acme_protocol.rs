@@ -479,6 +479,83 @@ fn ambiguous_new_order_is_not_immediately_reissued() {
     assert_eq!(store.0.lock().unwrap().order_calls, 0);
     assert!(state.next_ms >= NOW + 86400000);
 }
+/// Answers some paths with a status of its own, or not at all.
+struct Refusing {
+    ca: Ca,
+    answers: Vec<(&'static str, Result<Response, Error>)>,
+}
+impl Exchange for Refusing {
+    fn exchange(&mut self, method: &str, url: &str, body: &[u8]) -> Result<Response, Error> {
+        match self
+            .answers
+            .iter()
+            .position(|(path, _)| url.ends_with(path))
+        {
+            Some(at) => self.answers.remove(at).1,
+            None => self.ca.exchange(method, url, body),
+        }
+    }
+}
+#[test]
+fn refused_new_order_may_be_asked_for_again_and_a_lost_one_may_not() {
+    let refused = |status| Ok(response(status, Json::Null));
+    for (answers, again) in [
+        (vec![("/nonce", Err(Error::Transport))], true),
+        (vec![("/new-order", refused(403))], true),
+        (vec![("/new-order", refused(429))], true),
+        (vec![("/new-order", refused(500))], true),
+        (vec![("/new-order", Err(Error::Transport))], false),
+        (vec![("/new-order", refused(201))], false),
+    ] {
+        let (settings, mut state, mut store, mut ca) = setup();
+        ca.bad_nonce = false;
+        state.account = "https://localhost/account".into();
+        store.save(&state, None).unwrap();
+        let mut ca = Refusing { ca, answers };
+        let case = format!("{:?}", ca.answers[0].0);
+        let now = NOW + 1000;
+        assert!(
+            acme::order::advance(&settings, &mut state, &mut ca, &mut store, NOW).is_err(),
+            "{case}"
+        );
+        state = State::decode(&store.0.lock().unwrap().bytes).unwrap();
+        acme::order::advance(&settings, &mut state, &mut ca, &mut store, now).unwrap();
+        assert_eq!(!state.order.is_empty(), again, "{case}");
+        assert_eq!(state.next_ms > now, !again, "{case}");
+    }
+}
+#[test]
+fn order_that_cannot_end_in_a_certificate_is_given_up_as_a_failure() {
+    let invalid = r#"{"status":"invalid","identifiers":[{"type":"dns","value":"localhost"}]}"#;
+    let invalid = response(200, td_json::parse(invalid).unwrap());
+    for (path, answer, finalized) in [
+        ("/order", invalid, false),
+        ("/order", response(404, Json::Null), false),
+        ("/order", response(410, Json::Null), false),
+        ("/cert", response(404, Json::Null), true),
+    ] {
+        let (settings, mut state, mut store, mut ca) = setup();
+        ca.bad_nonce = false;
+        state.account = "https://localhost/account".into();
+        state.order = "https://localhost/order".into();
+        state.order_started_ms = NOW;
+        store.0.lock().unwrap().finalized = finalized;
+        let key = state.certificate_key.clone();
+        let answers = vec![(path, Ok(answer))];
+        let mut ca = Refusing { ca, answers };
+        assert_eq!(
+            acme::order::advance(&settings, &mut state, &mut ca, &mut store, NOW),
+            Err(Error::Refused)
+        );
+        state = State::decode(&store.0.lock().unwrap().bytes).unwrap();
+        assert!(state.order.is_empty() && state.certificate_key != key);
+        state.failed(NOW);
+        assert_eq!((state.failures, state.next_ms), (1, NOW + 60_000));
+        let next = state.next_ms;
+        acme::order::advance(&settings, &mut state, &mut ca, &mut store, next).unwrap();
+        assert!(!state.order.is_empty());
+    }
+}
 #[test]
 fn foreign_order_url_is_refused_before_network() {
     let (settings, mut state, mut store, mut ca) = setup();
