@@ -994,13 +994,17 @@ fn an_auto_step_sets_exposure_and_contrast_as_one() {
     off.auto(90, 45).unwrap();
     assert_eq!(off.steps().len(), 2);
     assert_eq!(off.steps()[0].text(), "off auto 1.12 0.60");
-    // A full history refuses it, as any step.
+    // A full history gives it an old step's place, as any step; one whose
+    // every step a later version wrote has none to give.
     let mut text = String::from("td-photo edit 1\n");
     for n in 1..=library::MAX_STEPS {
         text.push_str(&format!("step-{n} on look mono\n"));
     }
     let mut full = Sidecar::parse(text.as_bytes()).unwrap();
-    assert_eq!(full.auto(112, 60), Err(Error::HistoryFull));
+    full.auto(112, 60).unwrap();
+    assert_eq!(full.steps().len(), library::MAX_STEPS);
+    let mut later = Sidecar::parse(text.replace("look", "newer").as_bytes()).unwrap();
+    assert_eq!(later.auto(112, 60), Err(Error::HistoryFull));
     // An absent key holds zero, so auto choosing zero for both is no step.
     let mut empty = Sidecar::default();
     empty.auto(0, 0).unwrap();
@@ -1593,7 +1597,8 @@ fn a_history_folds_its_steps_and_the_keys_are_its_summary() {
     let mut reset = stale.clone();
     reset.reset();
     assert_eq!(reset.text(), "td-photo edit 1\nfuture 1\n");
-    // A full history refuses a further step until one goes.
+    // A full history gives a further step the place of the oldest step
+    // that a later one overrides.
     let mut full = Sidecar::default();
     for i in 0..library::MAX_STEPS {
         // The keys alternate and each value differs from the one in force,
@@ -1607,22 +1612,55 @@ fn a_history_folds_its_steps_and_the_keys_are_its_summary() {
         }
     }
     assert_eq!(full.steps().len(), library::MAX_STEPS);
-    assert_eq!(
-        full.set(Key::Crop, Some("0.1000 0.1000 0.5000 0.5000")),
-        Err(Error::HistoryFull)
-    );
-    assert_eq!(full.set(Key::Flag, Some("pick")), Ok(()));
     // Its last step still takes a value up: no step is added.
+    let before = full.clone();
     assert_eq!(full.set(Key::Look, Some("look-full")), Ok(()));
     assert_eq!(full.look(), Some("look-full"));
+    assert_eq!(full.steps()[..127], before.steps()[..127]);
+    // One more goes in for step 1, an exposure that step 3 replaced.
+    let before = full.clone();
+    full.set(Key::Crop, Some("0.1000 0.1000 0.5000 0.5000"))
+        .unwrap();
     assert_eq!(full.steps().len(), library::MAX_STEPS);
-    assert!(full.undo());
-    assert_eq!(
-        full.set(Key::Crop, Some("0.1000 0.1000 0.5000 0.5000")),
-        Ok(())
-    );
+    assert_eq!(full.steps()[..127], before.steps()[1..]);
+    assert_eq!(full.look(), before.look());
+    assert_eq!(full.exposure(), before.exposure());
     let text = full.text();
     assert_eq!(Sidecar::parse(text.as_bytes()).unwrap(), full);
+    // Every undo is as it was.
+    let mut undone = full.clone();
+    let mut as_before = before.clone();
+    assert!(undone.undo());
+    for _ in 0..124 {
+        assert_eq!(undone.exposure(), as_before.exposure());
+        assert_eq!(undone.look(), as_before.look());
+        assert!(undone.undo() && as_before.undo());
+    }
+    // A clarity set once, early, is in force and never goes, while a
+    // thousand edits follow it.
+    let mut long = Sidecar::default();
+    long.set(Key::Clarity, Some("0.40")).unwrap();
+    for i in 0..1000 {
+        long.set(Key::Look, Some(&format!("l{i}"))).unwrap();
+        long.set(Key::Exposure, Some(&format!("{}.{:02}", i % 5, i % 100)))
+            .unwrap();
+    }
+    assert_eq!(long.steps().len(), library::MAX_STEPS);
+    assert_eq!(long.clarity(), Some(40));
+    assert_eq!(long.look(), Some("l999"));
+    // With nothing overridden, the way out is said.
+    let mut off = Sidecar::default();
+    for i in 0..library::MAX_STEPS {
+        off.set(Key::Look, Some(&format!("l{i}"))).unwrap();
+        assert!(off.toggle_step(i));
+    }
+    assert_eq!(
+        off.set(Key::Exposure, Some("1.00")),
+        Err(Error::HistoryFull)
+    );
+    assert_eq!(off.set(Key::Flag, Some("pick")), Ok(()));
+    assert!(off.delete_step(0));
+    assert_eq!(off.set(Key::Exposure, Some("1.00")), Ok(()));
     // Every malformed step line refuses the file: out of sequence, a
     // leading zero, past the ceiling, not on|off, a key that does not
     // develop, a value outside the key's grammar.
@@ -1662,6 +1700,9 @@ fn a_history_folds_its_steps_and_the_keys_are_its_summary() {
     );
     assert_eq!(
         Error::HistoryFull.to_string(),
-        format!("history holds {} steps", library::MAX_STEPS)
+        format!(
+            "history holds {} steps, all in use; delete one first",
+            library::MAX_STEPS
+        )
     );
 }

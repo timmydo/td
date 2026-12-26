@@ -45,9 +45,10 @@ pub const CELL_W: usize = THUMB_WIDTH + 2 * CELL_PAD;
 pub const CELL_H: usize = CELL_PAD + THUMB_HEIGHT + CELL_PAD / 2 + CELL_HEIGHT + CELL_PAD / 2;
 /// The most photos a roll may hold in the model, the same ceiling the
 /// verbs put on a folder, and the most sidecar text they may hold between
-/// them; a roll past either is refused rather than held.
-pub const MAX_PHOTOS: usize = 100_000;
-pub const MAX_SIDECAR_TOTAL: usize = 64 << 20;
+/// them (some 60,000 photos with a full history each); a roll past either
+/// is refused rather than held.
+pub const MAX_PHOTOS: usize = 1_000_000;
+pub const MAX_SIDECAR_TOTAL: usize = 256 << 20;
 /// The reason a photo is shown as refused when its sidecar would take the
 /// roll past `MAX_SIDECAR_TOTAL`.
 pub const OVER_BUDGET: &str = "over the roll's sidecar budget";

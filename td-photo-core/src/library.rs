@@ -47,7 +47,8 @@ pub const MAX_LOOK_STEM: usize = 64;
 pub const MAX_KEY: usize = 32;
 /// The develop history's line keys: `step-1`, `step-2`, ...
 pub const STEP_PREFIX: &str = "step-";
-/// A history holds at most this many steps.
+/// A history holds at most this many steps: what earlier versions read, and
+/// under the sidecar's bytes. A further one takes an old step's place.
 pub const MAX_STEPS: usize = 128;
 /// The step key of an auto step, which sets exposure and contrast at once.
 pub const AUTO: &str = "auto";
@@ -78,7 +79,8 @@ pub enum Error {
     /// The numbered line is a `step-N` out of sequence, past `MAX_STEPS`,
     /// or not `on|off KEY VALUE` over a develop key.
     Step(usize),
-    /// The history holds `MAX_STEPS`; a step must go before one comes.
+    /// The history holds `MAX_STEPS`, none of which a later one overrides;
+    /// a step must go before one comes.
     HistoryFull,
 }
 
@@ -93,7 +95,12 @@ impl fmt::Display for Error {
             Self::Value(key) => write!(f, "malformed {} value", key.name()),
             Self::Repeated(key) => write!(f, "{} given twice", key.name()),
             Self::Step(number) => write!(f, "line {number} is not the next step"),
-            Self::HistoryFull => write!(f, "history holds {MAX_STEPS} steps"),
+            Self::HistoryFull => {
+                write!(
+                    f,
+                    "history holds {MAX_STEPS} steps, all in use; delete one first"
+                )
+            }
         }
     }
 }
@@ -816,17 +823,48 @@ impl Sidecar {
             .map(|(key, value)| (key.as_str(), value.as_str()))
     }
 
+    /// Makes place for a step in a full history: the oldest step that a
+    /// later one in force overrides goes, the one overridden earliest
+    /// first, so the picture and every undo back to that point stay as
+    /// they are. A later version's step is never taken for overridden, and
+    /// with none to take the history is full.
+    fn make_room(&mut self) -> Result<(), Error> {
+        if self.steps.len() < MAX_STEPS {
+            return Ok(());
+        }
+        let overridden_at = |at: usize| {
+            let step = self.steps.get(at)?;
+            Key::ALL
+                .iter()
+                .filter(|key| step.sets(**key).is_some())
+                .map(|key| {
+                    self.steps
+                        .iter()
+                        .skip(at + 1)
+                        .position(|later| later.on && later.sets(*key).is_some())
+                })
+                .try_fold(None, |last, next| Some(last.max(Some(next?))))?
+                .map(|after| at + after)
+        };
+        let (_, oldest) = (0..self.steps.len())
+            .filter_map(|at| Some((overridden_at(at)?, at)))
+            .min()
+            .ok_or(Error::HistoryFull)?;
+        self.steps.remove(oldest);
+        Ok(())
+    }
+
     /// Sets a known key, or clears it with `None`. The flag is set in
     /// place, appended if absent. A develop key is a step of the history:
     /// when the last step is on and sets the same key to a value, that
     /// step takes the new value (a run of exposure nudges, crops or looks
-    /// is one step, undone as one); otherwise one is added, and a full
-    /// history refuses it. A clear is its own step, never taken up and
-    /// never taking a value up, so undoing it brings the value back. A
-    /// value the key already holds is no step, nor is the whole look set
-    /// on an absent look intensity, which holds it. The keys are rewritten
-    /// from the history. The value is held to the key's grammar, the same
-    /// one `parse` holds a file to.
+    /// is one step, undone as one); otherwise one is added, a full
+    /// history making place for it (`make_room`). A clear is its own step,
+    /// never taken up and never taking a value up, so undoing it brings
+    /// the value back. A value the key already holds is no step, nor is
+    /// the whole look set on an absent look intensity, which holds it. The
+    /// keys are rewritten from the history. The value is held to the key's
+    /// grammar, the same one `parse` holds a file to.
     pub fn set(&mut self, key: Key, value: Option<&str>) -> Result<(), Error> {
         if let Some(value) = value {
             check(key, value)?;
@@ -856,9 +894,7 @@ impl Sidecar {
                 last.value = value;
             }
             _ => {
-                if self.steps.len() >= MAX_STEPS {
-                    return Err(Error::HistoryFull);
-                }
+                self.make_room()?;
                 self.steps.push(Step {
                     on: true,
                     key: StepKey::Known(key),
@@ -920,8 +956,8 @@ impl Sidecar {
     /// Sets exposure and contrast at once as one auto step, undone as
     /// one: when the last step is an auto step that is on it takes the
     /// new values (auto run again, say after a crop), otherwise one is
-    /// added, and a full history refuses it. Values the keys already hold
-    /// (an absent key holding zero) are no step. Each is held to its
+    /// added, a full history making place for it. Values the keys already
+    /// hold (an absent key holding zero) are no step. Each is held to its
     /// key's range.
     pub fn auto(&mut self, exposure: i32, contrast: i32) -> Result<(), Error> {
         let text = auto_text(exposure, contrast);
@@ -939,9 +975,7 @@ impl Sidecar {
         match self.steps.last_mut() {
             Some(last) if last.on && last.key == StepKey::Auto => last.value = Some(text),
             _ => {
-                if self.steps.len() >= MAX_STEPS {
-                    return Err(Error::HistoryFull);
-                }
+                self.make_room()?;
                 self.steps.push(Step {
                     on: true,
                     key: StepKey::Auto,

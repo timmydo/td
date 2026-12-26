@@ -1094,9 +1094,6 @@ fn develop_preview(
 
 // ----------------------------------------------------------------- export
 
-/// Numbered names tried for one export before it gives up.
-const MAX_EXPORT_NAMES: u32 = 1000;
-
 /// One export as asked for: the original and its sidecar's exposure, contrast,
 /// tonal regions, clarity, lighting, crop and look with its intensity as the file held them when the export was asked for, and the
 /// settings it is written with, so the verb, the replay and the window's pool
@@ -1630,33 +1627,7 @@ pub(crate) fn export_file(
         let _ = fs::remove_file(&temporary);
         return Err(format!("{}: {why}", temporary.display()));
     }
-    let mut published = None;
-    for n in 1..=MAX_EXPORT_NAMES {
-        let name = if n == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem}-{n}.{ext}")
-        };
-        let out = dir.join(name);
-        match publish(&temporary, &out) {
-            Ok(()) => {
-                published = Some(out);
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(format!("{}: {e}", out.display()));
-            }
-        }
-    }
-    let Some(out) = published else {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "{}: {MAX_EXPORT_NAMES} names for {stem} are taken",
-            dir.display()
-        ));
-    };
+    let out = publish_named(&temporary, &dir, &stem, ext)?;
     Ok(Exported {
         out,
         raw: decoded.map(|(frame, _)| frame),
@@ -1820,6 +1791,27 @@ fn own_folder(roll: &Path, name: &str) -> Result<PathBuf, String> {
         Ok(meta) if meta.is_dir() => Ok(dir),
         Ok(_) => Err(format!("{}: not a directory", dir.display())),
         Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
+/// Publishes `temporary` in `dir` as `STEM.EXT`, or `STEM-2.EXT` and so on,
+/// the first name free. Each taken name costs one refused link. On a
+/// failure `temporary`, the caller's own, is removed.
+fn publish_named(temporary: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
+    let mut n = 1u64;
+    loop {
+        let out = dir.join(match n {
+            1 => format!("{stem}.{ext}"),
+            n => format!("{stem}-{n}.{ext}"),
+        });
+        match publish(temporary, &out) {
+            Ok(()) => return Ok(out),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n = n.saturating_add(1),
+            Err(e) => {
+                let _ = fs::remove_file(temporary);
+                return Err(format!("{}: {e}", out.display()));
+            }
+        }
     }
 }
 
@@ -2524,16 +2516,12 @@ pub(crate) struct Fitted {
     saturation: f32,
 }
 
-/// The stems the window's camera match tries, in order: `camera-match`,
-/// then `camera-match-2` up to this.
-const MAX_MATCH_STEMS: usize = 99;
-
 /// The first of `camera-match`, `camera-match-2`, ... that names no file
 /// in the user looks: the window's fit, which has no `--name`, never
 /// writes over a look, a fit of its own included.
-fn free_match_stem() -> Result<String, String> {
-    let dir = looks_dir()?;
-    for n in 1..=MAX_MATCH_STEMS {
+fn free_match_stem(dir: &Path) -> Result<String, String> {
+    let mut n = 1u64;
+    loop {
         let stem = match n {
             1 => "camera-match".to_string(),
             n => format!("camera-match-{n}"),
@@ -2542,13 +2530,9 @@ fn free_match_stem() -> Result<String, String> {
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(stem),
             Err(e) => return Err(format!("{}: {e}", path.display())),
-            Ok(_) => {}
+            Ok(_) => n = n.saturating_add(1),
         }
     }
-    Err(format!(
-        "{}: camera-match through camera-match-{MAX_MATCH_STEMS} are all taken",
-        dir.display()
-    ))
 }
 
 /// The camera match of `roll` into the user look `stem`: a stem the
@@ -2853,10 +2837,11 @@ fn user_looks(dir: &Path) -> Result<Vec<(String, String)>, String> {
 // ---------------------------------------------------------------- library
 
 /// How deep under SRC an import looks (cards keep photos a few folders
-/// down), and how many directory entries an import or a listing reads
-/// before giving up.
+/// down).
 const IMPORT_DEPTH: usize = 8;
-const MAX_ENTRIES: usize = 100_000;
+/// How many entries of one folder a roll or the looks read before giving
+/// up: some 100 MB of names, and years of photos kept in a single folder.
+const MAX_ENTRIES: usize = 1_000_000;
 
 /// The sidecar beside an original.
 fn sidecar_path(original: &Path) -> PathBuf {
@@ -3396,7 +3381,7 @@ fn read_roll(roll: &Path) -> Result<Vec<String>, String> {
     for (seen, entry) in fs::read_dir(roll).map_err(named)?.enumerate() {
         if seen >= MAX_ENTRIES {
             return Err(format!(
-                "{}: more than {MAX_ENTRIES} entries",
+                "{}: more than {MAX_ENTRIES} entries in one folder; move some to another",
                 roll.display()
             ));
         }
@@ -3421,7 +3406,7 @@ fn import(src: &Path, dest: &Path) -> Result<(), String> {
         return Err(format!("{}: not a directory", src.display()));
     }
     let mut sources = Vec::new();
-    collect_originals(src, 0, &mut sources, &mut 0)?;
+    collect_originals(src, 0, &mut sources)?;
     sources.sort();
     let (mut imported, mut skipped, mut conflicts, mut unread) = (0usize, 0usize, 0usize, 0usize);
     let stdout = io::stdout();
@@ -3574,27 +3559,16 @@ fn copy_in(data: &[u8], target: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Every original under `dir`, to `IMPORT_DEPTH`, links not followed.
-fn collect_originals(
-    dir: &Path,
-    depth: usize,
-    files: &mut Vec<PathBuf>,
-    seen: &mut usize,
-) -> Result<(), String> {
+/// Every original under `dir`, to `IMPORT_DEPTH`, links not followed:
+/// names alone, however many, since each file is then copied by itself.
+fn collect_originals(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<(), String> {
     let named = |e: io::Error| format!("{}: {e}", dir.display());
     for entry in fs::read_dir(dir).map_err(named)? {
         let entry = entry.map_err(named)?;
-        *seen += 1;
-        if *seen > MAX_ENTRIES {
-            return Err(format!(
-                "{}: more than {MAX_ENTRIES} entries under the source",
-                dir.display()
-            ));
-        }
         let kind = entry.file_type().map_err(named)?;
         if kind.is_dir() {
             if depth < IMPORT_DEPTH {
-                collect_originals(&entry.path(), depth + 1, files, seen)?;
+                collect_originals(&entry.path(), depth + 1, files)?;
             }
         } else if kind.is_file() && entry.file_name().to_str().is_some_and(library::is_original) {
             files.push(entry.path());
@@ -3750,7 +3724,7 @@ impl Session {
             bytes = bytes.saturating_add(photo.bytes());
             if bytes > ui::MAX_SIDECAR_TOTAL {
                 return Err(format!(
-                    "{}: sidecars over {} bytes between them",
+                    "{}: edits over {} bytes between them; move some photos to another folder",
                     roll.display(),
                     ui::MAX_SIDECAR_TOTAL
                 ));
@@ -4315,7 +4289,10 @@ impl Session {
         }
         let roll = self.ui.roll().ok_or(ui::Error::NoRoll)?;
         let roll = PathBuf::from(OsStr::from_bytes(roll));
-        let request = match free_match_stem().and_then(|stem| match_request(&roll, stem)) {
+        let request = match looks_dir()
+            .and_then(|dir| free_match_stem(&dir))
+            .and_then(|stem| match_request(&roll, stem))
+        {
             Ok(request) => request,
             Err(why) => {
                 note(&why);
@@ -5285,10 +5262,10 @@ mod tests {
         for name in ["DSC_0001.NEF", "DSC_0002.NEF"] {
             fs::write(roll.join(name), name).unwrap();
         }
-        // A full history: the step is refused.
+        // A full history with no step to give up: the step is refused.
         let mut full = String::from("td-photo edit 1\n");
         for n in 1..=library::MAX_STEPS {
-            full.push_str(&format!("step-{n} on look mono\n"));
+            full.push_str(&format!("step-{n} on newer mono\n"));
         }
         fs::write(roll.join("DSC_0002.NEF.edit"), &full).unwrap();
         let mut session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
@@ -5395,7 +5372,7 @@ mod tests {
         // A pick with a full history: its step is refused.
         let mut full = String::from(pick);
         for n in 1..=library::MAX_STEPS {
-            full.push_str(&format!("step-{n} on look mono\n"));
+            full.push_str(&format!("step-{n} on newer mono\n"));
         }
         fs::write(second.join("DSC_0001.NEF"), "DSC_0001.NEF").unwrap();
         fs::write(second.join("DSC_0001.NEF.edit"), &full).unwrap();
@@ -5559,5 +5536,31 @@ mod tests {
             .ends_with("is the roll itself"));
         assert!(own_folder(&roll, "rejected").is_ok());
         let _ = fs::remove_dir_all(&roll);
+    }
+
+    /// No count of earlier files refuses an export or a fit.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn taken_names_never_end_the_search_for_a_free_one() {
+        let dir = td_fs::TempDir::new("td-photo-names").unwrap();
+        let made = dir.join("made.tmp");
+        fs::write(&made, b"new").unwrap();
+        let plain = publish_named(&made, &dir, "DSC", "jpg").unwrap();
+        assert_eq!(plain, dir.join("DSC.jpg"));
+        fs::write(&made, b"next").unwrap();
+        for n in 2..=1005 {
+            fs::write(dir.join(format!("DSC-{n}.jpg")), b"").unwrap();
+        }
+        let out = publish_named(&made, &dir, "DSC", "jpg").unwrap();
+        assert_eq!(out, dir.join("DSC-1006.jpg"));
+        assert_eq!(fs::read(out).unwrap(), b"next");
+        assert!(!made.exists());
+
+        assert_eq!(free_match_stem(&dir).unwrap(), "camera-match");
+        fs::write(dir.join("camera-match.look"), b"").unwrap();
+        for n in 2..=120 {
+            fs::write(dir.join(format!("camera-match-{n}.look")), b"").unwrap();
+        }
+        assert_eq!(free_match_stem(&dir).unwrap(), "camera-match-121");
     }
 }

@@ -418,7 +418,7 @@ fn the_action_table_is_closed_aligned_and_reachable() {
     );
     assert_eq!(ui::CELL_W, 176);
     assert_eq!(ui::CELL_H, 152);
-    assert_eq!(ui::MAX_PHOTOS, 100_000);
+    assert_eq!(ui::MAX_PHOTOS, 1_000_000);
     for (filter, word) in [
         (Filter::All, "all"),
         (Filter::Picks, "picks"),
@@ -1058,16 +1058,16 @@ fn flags_change_the_sidecar_through_effects_and_never_a_refused_one() {
     assert_eq!(big.bytes(), 32_768);
     let mut roll = Controller::new(surface(800, 600));
     assert_eq!(
-        roll.open("big", b"/b", vec![big.clone(); 2_049])
+        roll.open("big", b"/b", vec![big.clone(); 8_193])
             .unwrap_err(),
         ui::Error::Refused
     );
     assert_eq!(roll.roll(), None);
     // Exactly the budget is admitted, and nothing more fits.
-    roll.open("big", b"/b", vec![big.clone(); 2_048]).unwrap();
-    assert_eq!(roll.photos().len(), 2_048);
+    roll.open("big", b"/b", vec![big.clone(); 8_192]).unwrap();
+    assert_eq!(roll.photos().len(), 8_192);
     assert!(roll.fits(0, 32_768) && !roll.fits(0, 32_769));
-    assert!(!roll.fits(2_048, 0));
+    assert!(!roll.fits(8_192, 0));
     // The budget holds at every settle too: a sidecar that grew past it
     // since the roll opened is not held, and the photo is shown as refused.
     let bigger = Photo {

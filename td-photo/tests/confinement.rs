@@ -402,8 +402,8 @@ fn budgets_are_the_documented_values() {
     assert_eq!(td_photo::tiff::MAX_IFDS, 64);
     assert_eq!(td_photo::tiff::MAX_CHAIN, 16);
     assert_eq!(td_photo::tiff::MAX_ENTRIES, 4096);
-    assert_eq!(td_photo::ui::MAX_PHOTOS, 100_000);
-    assert_eq!(td_photo::ui::MAX_SIDECAR_TOTAL, 64 << 20);
+    assert_eq!(td_photo::ui::MAX_PHOTOS, 1_000_000);
+    assert_eq!(td_photo::ui::MAX_SIDECAR_TOTAL, 256 << 20);
     assert_eq!(td_photo::ui::THUMB_CACHE_BYTES, 256 << 20);
     assert_eq!(td_photo::ui::MAX_WAIT_MS, 4_000);
     assert_eq!(td_photo::look::MAX_LOOK_BYTES, 4096);
@@ -496,7 +496,6 @@ fn budgets_are_the_documented_values() {
     };
     assert!(export.bands().eq([(0, 64), (64, 64), (128, 1)]));
     assert!(main.contains("for (first, rows) in geometry.bands()"));
-    assert!(main.contains("const MAX_EXPORT_NAMES: u32 = 1000;"));
     let jpeg = read("src/jpeg.rs");
     assert!(jpeg.contains("crate::develop::bands("));
     assert!(read("../td-photo-core/src/jpeg.rs").contains("pub const QUALITY: u8 = 92;"));

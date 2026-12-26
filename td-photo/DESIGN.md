@@ -930,7 +930,7 @@ The library is folders of originals; there is no database.
   never set writes blanks in that shape). Import looks eight folders deep under
   the source (a card keeps its photos a few folders down) and follows no link
   under it; the source itself may be one, as a mounted card often is. A roll is
-  listed by name, regular files only, and a folder of more than 100,000 entries
+  listed by name, regular files only, and a folder of more than a million entries
   is refused; a supported file is one whose extension is `nef` or `NEF` (JPEG
   and DNG are not supported), and `NAME.part`, a dotfile or a name with a
   control character in it is not one.
@@ -1050,10 +1050,15 @@ The library is folders of originals; there is no database.
   A clear is a step of its own, never taken up and never taking a value
   up, so undoing an uncrop brings the crop back. A value the key already
   holds is no step; the flag is a cull decision, never a step; and a
-  history of `MAX_STEPS` (128) refuses a further step until one goes
-  (its last step still takes a value up). The `step-` key prefix is the
-  history's: a `step-` line that is not a step is a fault, not an
-  unknown line kept.
+  history of `MAX_STEPS` (128, all an earlier version reads) gives a
+  further step the place of an old one: of the steps a later one in force
+  overrides, the one overridden earliest, on or off. The picture stays as
+  it is and so does every undo back to the step that overrode it; before
+  that, an undo steps over what went. Only a history whose every step is
+  the last word on a key, or a later version's, refuses a further step
+  until one is deleted (its last step still takes a value up). The
+  `step-` key prefix is the history's: a `step-` line that is not a step
+  is a fault, not an unknown line kept.
   `undo` takes the last step back, a step may be turned off (its
   key falls back to the earlier step's value, or clears: a look
   intensity cleared is the whole look again) or deleted (the
@@ -1099,8 +1104,8 @@ The library is folders of originals; there is no database.
   one. Neither that folder nor `exported/` is listed as part of the roll.
 - **Export** writes `exported/STEM.jpg` beside the roll, `STEM` the
   original's name without its extension, or `STEM-2.jpg`, `STEM-3.jpg` and
-  so on: the first free number from 2 when the plain name is taken, at most
-  `MAX_EXPORT_NAMES` (1000) tried, and a gap left by a removed export is
+  so on: the first free number from 2 when the plain name is taken, however
+  many are, and a gap left by a removed export is
   filled before a new number is taken. The folder is created, once the raw
   is decoded and the export planned, when absent; anything else at its
   name, a link included, is refused. The stream is developed and coded a
@@ -1969,13 +1974,12 @@ parentheses when it is not the default and the name has the room
 
 The window's `match-look` (`M`, in any mode with a roll) is the verb
 over the open roll without `--name`: the stem is the first of
-`camera-match`, `camera-match-2` .. `camera-match-99` (`MAX_MATCH_STEMS`)
-naming no file in the user looks (`free_match_stem`), so a fit never
-writes over a look, an earlier fit included, and all of them taken is
-`refused`. The request (`MatchRequest`: the roll, the photos chosen,
-the stem and its path) is settled on the dispatch through the verb's
-`match_request`, so a directory that cannot be made is `refused` before
-anything is developed; the replay fits (`match_fit`) and writes
+`camera-match`, `camera-match-2` and so on naming no file in the user
+looks (`free_match_stem`), so a fit never writes over a look, an earlier
+fit included. `MatchRequest` holds the request: the roll, the photos
+chosen, the stem and its path. It is settled on the dispatch through the
+verb's `match_request`, so a directory that cannot be made is `refused`
+before anything is developed; the replay fits (`match_fit`) and writes
 (`write_fitted`) within the request, `refused` when nothing could be
 matched or the write failed, while the window hands the fit to its pool
 (Concurrency) and writes the look as the fit lands
@@ -2383,8 +2387,8 @@ thumbnail is not ready paints a neutral placeholder and its name, never blocks.
 - Budgets are named constants the tests pin: `RAW_CACHE_BYTES` 512 MiB,
   `THUMB_CACHE_BYTES` 256 MiB in memory, `MAX_FILE_BYTES` 512 MiB,
   `MAX_RAW_SAMPLES` 128 Mi, `MAX_IFDS` 64, `MAX_ENTRIES` 4096,
-  `MAX_PHOTOS` 100,000 originals in an open roll and `MAX_SIDECAR_TOTAL`
-  64 MiB of sidecar text between them, `MAX_WAIT_MS` 4,000 ms for one
+  `MAX_PHOTOS` a million originals in an open roll and `MAX_SIDECAR_TOTAL`
+  256 MiB of sidecar text between them, `MAX_WAIT_MS` 4,000 ms for one
   `wait-idle`, `CONTROL_JOBS_PER_TURN` 8 requests a turn, `MAX_AXIS`
   16384 for raw and image axes alike, `MAX_IMAGE_PIXELS` 64 Mi for any
   one image buffer (768 MiB as `f32` RGB, under a 32-bit target's
@@ -2735,8 +2739,9 @@ falling back to the whole and reset clearing it, a
 later version's step kept in place and written back, taken by undo, toggle
 and delete, beside a flag step and a known key's bad value refused, an auto
 step setting both keys, taken up when last and on (one turned off not), no
-step for the values held, refused by a full history, undone, toggled and
-deleted as one, a nudge after it its own, its grammar and its refusals, and
+step for the values held, taking an old step's place in a full history,
+undone, toggled and deleted as one, a nudge after it its own, its
+grammar and its refusals, and
 the roll and dating rules with a two-IFD TIFF carrying only a capture time; and
 runs the built binary over a temporary library: an import dated and undated,
 eight folders deep and not nine, through a linked source and past a linked
