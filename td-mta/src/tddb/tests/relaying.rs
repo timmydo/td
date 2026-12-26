@@ -774,6 +774,31 @@ fn a_message_nobody_took_in_time_is_given_up_and_reported() {
 }
 
 #[test]
+fn a_store_that_is_slow_once_does_not_keep_a_message_from_being_given_up() {
+    let schema = altered("now() + 432000000", "now() + 3000");
+    // A second instead of ten.
+    let schema = replaced(schema, "now() < $at + 10000", "now() < $at + 1000");
+    let site = Site::with(schema.leak());
+    let process = Process::new(1);
+    let id = message(&site);
+    let slow = Relay::with(&site.run, Role::Relay, |before| {
+        if before == 1 {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        None
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    process.confirm();
+    let service = Service {
+        run: &slow.run(),
+        ..site.service()
+    };
+    let relay = process.relay(service);
+    let mut nobody = Closed(Failure::Network);
+    until(&site, &relay, &mut nobody, &id, |states| states == [5, 5]);
+}
+
+#[test]
 fn a_full_account_gets_a_short_report() {
     let site = Site::new();
     let process = Process::new(1);

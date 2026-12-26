@@ -102,7 +102,8 @@ impl Worker<'_, '_> {
     pub(super) fn notify(&mut self, owed: &Owed, at: i64) -> Result<Turn, Error> {
         if at.saturating_sub(owed.completed) <= FULL_MS {
             match self.notice(owed, at, true) {
-                Err(Halt::Aborted(abort::QUOTA) | Halt::Failed(Error::Capacity)) => {}
+                Err(Halt::Aborted(abort::QUOTA) | Halt::Failed(Error::Capacity | Error::Quota)) => {
+                }
                 done => return Ok(done.map(|()| Turn::Done)?),
             }
         }

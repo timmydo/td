@@ -23,7 +23,7 @@ struct Expired<'a> {
     ordinals: Vec<Value<'static>>,
     operation: Id,
     digest: [u8; 32],
-    cutoff: i64,
+    at: i64,
     last: u64,
 }
 
@@ -36,7 +36,7 @@ impl Plan for Expired<'_> {
         }
         let [submission, operation] =
             [&self.submission, &self.operation].map(|id| Value::Bytes(id));
-        let [cutoff, last] = [Value::Time(self.cutoff), Value::Uint(self.last)];
+        let [at, last] = [Value::Time(self.at), Value::Uint(self.last)];
         for ordinal in &self.ordinals {
             calls.item(*ordinal)?;
         }
@@ -46,7 +46,7 @@ impl Plan for Expired<'_> {
                 submission,
                 Value::Text(self.relay.route),
                 Value::Bytes(&DESTINATION),
-                cutoff,
+                at,
                 Value::Null,
             ],
         )?;
@@ -57,11 +57,11 @@ impl Plan for Expired<'_> {
                 Value::Bytes(&self.digest),
                 submission,
                 Value::Uint(self.ordinals.len() as u64),
-                cutoff,
+                at,
                 last,
             ],
         )?;
-        calls.add_unnumbered("expiry_batch_publish", &[last, cutoff])
+        calls.add_unnumbered("expiry_batch_publish", &[last, at])
     }
 }
 
@@ -88,13 +88,13 @@ impl Worker<'_, '_> {
         // One batch a second passes, whatever becomes of it.
         let admitted = guard.admit_expiry(sample);
         drop(guard);
-        let cutoff = match admitted {
-            Ok(admitted) => admitted.cutoff_utc_ms(),
+        match admitted {
+            Ok(_) => {}
             Err(queue_clock::Error::RateLimited | queue_clock::Error::Unstable) => {
                 return Ok(Turn::Idle)
             }
             Err(_) => return Err(Error::Invalid),
-        };
+        }
         let done = self.commit(None, |db, now| {
             let args = [relay.account.as_bytes(), &submission];
             let args = args.map(|id| Arg::Value(Value::Bytes(id)));
@@ -111,7 +111,8 @@ impl Worker<'_, '_> {
                 ordinals,
                 operation,
                 digest,
-                cutoff,
+                // The store refuses a time that is ten seconds old.
+                at: now.at,
                 last: now.last,
             })
         });
