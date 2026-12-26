@@ -14,8 +14,15 @@ const MAX_SCREEN_CELLS: usize = 1_048_576;
 const MAX_SCREEN_BYTES: usize = 32 * 1024 * 1024;
 const _: () = assert!(MAX_SCREEN_CELLS * core::mem::size_of::<Cell>() <= MAX_SCREEN_BYTES);
 const MAX_HISTORY_CELLS: usize = 1_048_576;
-const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_HISTORY_LINES: usize = 16_384;
+/// The lines' widths summed, which takes no memory but is what one search
+/// reads at most. Every line there may be fits at 128 columns, and half at
+/// 256.
+const MAX_HISTORY_TEXT: usize = 128 * MAX_HISTORY_LINES;
+/// The resource: a terminal's memory. Reserved once and touched only as
+/// output fills it, so an idle terminal has none of it. Of a build's log,
+/// some 50 characters a line and 28 bytes each, it holds 20,000 lines.
+const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HISTORY_LINES: usize = 65_536;
 const HISTORY_ALLOCATOR_MARGIN: usize = 1024 * 1024;
 const MAX_CSI_PARAMS: usize = 32;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
@@ -207,7 +214,7 @@ struct History {
     arena: Vec<Cell>,
     write: usize,
     /// The lines' widths summed, what scrollback holds as text, which
-    /// `MAX_HISTORY_CELLS` bounds.
+    /// `MAX_HISTORY_TEXT` bounds.
     cells: usize,
     /// The cells the lines keep in the arena, which `max_cells` bounds.
     stored: usize,
@@ -271,7 +278,7 @@ impl History {
         }
         while self.lines.len() >= self.max_lines
             || self.stored.saturating_add(stored) > self.max_cells
-            || self.cells.saturating_add(columns) > MAX_HISTORY_CELLS
+            || self.cells.saturating_add(columns) > MAX_HISTORY_TEXT
         {
             let Some(line) = self.lines.pop_front() else {
                 return false;

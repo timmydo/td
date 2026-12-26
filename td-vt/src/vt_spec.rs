@@ -1963,7 +1963,7 @@ fn assert_terminal_invariants(terminal: &Terminal) {
             );
         }
         assert!(screen.history.max_cells <= MAX_HISTORY_CELLS);
-        assert!(screen.history.cells <= MAX_HISTORY_CELLS);
+        assert!(screen.history.cells <= MAX_HISTORY_TEXT);
         assert!(
             screen.history.storage_bytes()
                 <= MAX_HISTORY_BYTES.saturating_sub(HISTORY_ALLOCATOR_MARGIN)
@@ -2960,22 +2960,53 @@ fn row_extents_bound_their_text_through_every_edit() {
 
 /// Lines that keep no cells still count their width as text, which bounds
 /// what a search expands: a flood of wrapped spaces at the widest grid
-/// stays within `MAX_HISTORY_CELLS` of text, oldest evicted first.
+/// stays within `MAX_HISTORY_TEXT` of text, oldest evicted first.
 #[test]
 fn history_text_is_bounded_however_few_cells_lines_keep() {
     let width = 4_096;
     let mut terminal = Terminal::new(1, width).unwrap();
     let row = vec![b' '; width];
-    for _ in 0..600 {
+    for _ in 0..2100 {
         terminal.feed(&row);
     }
     let history = &terminal.primary.history;
     assert_eq!(history.stored, 0);
-    assert_eq!(history.cells, MAX_HISTORY_CELLS);
-    assert_eq!(history.lines.len(), MAX_HISTORY_CELLS / width);
-    assert_eq!(terminal.history_pushed(), 599);
-    assert_eq!(terminal.history_cells(), MAX_HISTORY_CELLS);
+    assert_eq!(history.cells, MAX_HISTORY_TEXT);
+    assert_eq!(history.lines.len(), MAX_HISTORY_TEXT / width);
+    assert_eq!(terminal.history_pushed(), 2099);
+    assert_eq!(terminal.history_cells(), MAX_HISTORY_TEXT);
     assert_eq!(terminal.search("x", None, Toward::Older), None);
+}
+
+/// Short lines are kept to the line count whatever the width, up to what a
+/// search may read, and one line more takes the oldest.
+#[test]
+fn a_wide_terminal_keeps_as_many_lines_as_a_narrow_one() {
+    for (columns, most) in [
+        (80, MAX_HISTORY_LINES),
+        (128, MAX_HISTORY_LINES),
+        (256, MAX_HISTORY_LINES / 2),
+    ] {
+        let mut terminal = Terminal::new(1, columns).unwrap();
+        for _ in 0..most {
+            terminal.feed(b"a line of it\r\n");
+        }
+        assert_eq!(terminal.history_lines(), most, "{columns}");
+        terminal.feed(b"\r\n");
+        assert_eq!(terminal.history_lines(), most, "{columns}");
+        assert_eq!(terminal.history_pushed(), most as u64 + 1);
+    }
+}
+
+/// A long build's log, 50 characters a line, on a wide window.
+#[test]
+fn a_long_builds_log_is_kept() {
+    let mut terminal = Terminal::new(50, 200).unwrap();
+    for _ in 0..20_000 {
+        terminal.feed(&[b'x'; 50]);
+        terminal.feed(b"\r\n");
+    }
+    assert!(terminal.history_lines() >= 19_950);
 }
 
 /// A line wider than the arena is refused, even one that would keep no

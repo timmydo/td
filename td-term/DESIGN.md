@@ -189,8 +189,9 @@ evicting a stored link or consuming an id.
 Resource ceilings are part of the model contract:
 
 - at most 32 CSI parameters;
-- at most 1,048,576 history cells of text (the lines' widths summed),
-  16,384 history lines, and 16 MiB of history storage, in which a line
+- at most 65,536 history lines, 8,388,608 history cells of text (the
+  lines' widths summed, all of them at 128 columns), and 32 MiB of history
+  storage, reserved once and touched as output fills it, in which a line
   keeps its cells only up to the last that is not a default blank (a space
   in no rendition), so short lines in a wide grid keep more lines;
 - at most 1 MiB of queued PTY output, 64 KiB of queued keyboard input
@@ -1051,7 +1052,7 @@ about mid-view, or as low as still shows its last. The text searched
 primary, its history: one line per line the child wrote, its wrapped
 rows joined by their marks, so a match can span a wrap, each row read
 only as wide as the screen. A search reads every cell it passes, so the
-history's text ceiling (1,048,576 cells) bounds how much history it
+history's text ceiling (8,388,608 cells) bounds how much history it
 scans. It streams each logical line through a prefix matcher using
 fixed storage for the 256 query scalars and their prefix lengths.
 Wraps carry a partial match across rows. Hard breaks reset it. The
