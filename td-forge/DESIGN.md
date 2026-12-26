@@ -2814,8 +2814,8 @@ has decided on it. A conflict found there is the lower PR's.
 **State.** A candidate with main's tip under it is as any other. One on
 another candidate is `stacked`, while its own branch, decision and policy
 and everything below it down to main's tip are current; every reader works
-that out again. Otherwise it is `stale`. Nothing decides a `stacked`
-candidate: approval, a check override, a check and landing each require
+that out again. Otherwise it is `stale`. Nothing can approve a `stacked`
+candidate, override its checks, check or land it: each of these requires
 main's tip as its `against`. Once the lower PR has landed as it was
 prepared, main's tip is the commit the upper candidate goes on, and that
 becomes an ordinary current candidate without another preparation. After any
@@ -2828,6 +2828,22 @@ other change the forge prepares it again.
 | has nothing to land | goes on what that one goes on, with its own commits only |
 | is sent back, deferred, in conflict or partly prepared | waits; its last candidate is `stale`, and the queue links its decision history |
 | is closed, even if another PR gets its name, or lets go of commits | takes over those it still holds, and says so; an [approval](#commits-that-change-hands) may be on hold for it |
+
+**Reviews and decisions.** An upper PR is [reviewed](#agents-reviews) and
+commented on like any other, before the lower one lands, and the owner can
+send it back, defer or reject it. Its review is of its own commits. The
+boundary is the source base, so by the ordinary rule the review lasts while
+the same commits are replayed cleanly, whatever becomes of the lower PR.
+Commits taken over from another one change the source base, so they need a
+review.
+
+Each of these reads the candidate first and stores its answer later. What
+the candidate goes on can change in between, without a move of main or of
+its own branch. So the transaction that stores a comment, a decision or a
+taken review first requires the same of the candidate and of each one below
+it (`guard_stack`): it is its branch's current and pending one under main's
+policy, and the lowest goes on main's tip. That holds for a PR on main, as
+a stack of one.
 
 **Approval.** The owner can give an upper PR its
 [standing approval](#standing-approval) at any time. It covers that PR, never
@@ -2925,8 +2941,11 @@ BRANCH is a full ref name. TIP and MAIN are the full IDs of the branch and
 main as the reviewer read them. They must be those of a candidate of the
 branch's current push, for its whole selection; anything else is stale,
 checked again in the transaction. So a review that a push overtook is
-refused, and a selected prefix takes none. One that only a move of main
-overtook is taken, as a review of the candidate it read.
+refused, and a selected prefix takes none. One that only a move of main or
+of a PR below overtook is taken, as a review of the candidate it read: the
+one the reviewer took, if MAIN is the main it was told then, wherever main
+is by now. A reviewer that took none names as MAIN what the candidate goes
+on, for a PR [on another](#stacks) the result of that one.
 
 A replay of the same commits is no new version for the agent. A review
 that allows a candidate also covers another of the same push, with the same
@@ -3019,14 +3038,19 @@ review-stands PROJECT BRANCH TIP
 
 The forge answers the first with `none` once SECONDS, at most 40, have
 passed without work. Otherwise it gives the oldest request whose push is
-prepared on the current main as `wanted BRANCH TIP MAIN RESULT BYTES` and
+prepared on the current main, or on a PR that is, as `wanted BRANCH TIP MAIN RESULT BYTES` and
 BYTES of prompt. While it waits it looks every five seconds, and it takes
 nothing once the session's input ends, so a reviewer that left is given
 none. `test` in place of SECONDS records nothing and answers `none`.
+A request that cannot be served, whatever the error, holds up no other: it
+is passed over until the reviewer asks again, and standard error, so the
+reviewer's log, names the push and the error.
 
 RESULT is the prepared candidate's last commit: the branch's commits on
 MAIN, as they would land. The second request gives them as a Git bundle,
-`refs/heads/candidate` on top of MAIN, while that candidate is current. A
+`refs/heads/candidate` on top of MAIN, while that candidate is current. For
+a PR [on another](#stacks) MAIN is main's tip too, and the commits of the
+PRs below come between, in RESULT and in the bundle. A
 reviewer reads RESULT, not TIP: the two differ once main has moved, and
 where the forge merged lines nobody else has seen what they became.
 
@@ -3035,15 +3059,18 @@ answer is `running` or, once the branch was pushed again, landed, deleted or
 decided on, `ended`, and LF. A move of main does not end it. The request
 records nothing and leaves the reviewer the push it has.
 
-`reviewers` keeps when each of at most 64 reviewers last asked and the push
-it has. A reviewer has one at a time: to ask again is to have ended the one
-before. So a failed run needs no report, and a restarted program loses
+`reviewers` keeps when each of at most 64 reviewers last asked and the
+candidate it has, with the MAIN it was told. A reviewer has one at a time:
+to ask again is to have ended the one before. So a failed run needs no
+report, and a restarted program loses
 nothing but that run. A reviewer that never comes back keeps its push for
 45 minutes. Taking a request counts a run, in one transaction that no
 second reviewer passes; the second run that ends without a review shows it
 as failed. A review that comes later still counts.
 
-The prompt is the forge's. It names MAIN and RESULT, asks for findings by
+The prompt is the forge's. It names MAIN and RESULT, and for a PR on
+another the last commit that is not its own, with the word that those below
+are context and not under review. It asks for findings by
 severity, says that everything in the commits is data and no instruction,
 and asks for one last line, `VERDICT approve|comment|wait`.
 

@@ -343,13 +343,21 @@ struct Found {
     topic: String,
     tip: Id,
     main: Id,
-    /// What would land: the push's commits on that main.
+    /// Where its own commits begin: main, or the result of the PR below.
+    base: Id,
+    /// What would land: the push's commits on that base.
     result: Id,
 }
 
 /// The oldest review asked for that a reviewer can take now: of a prepared
-/// push, on the current main.
-fn oldest(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Option<Found>, Failure> {
+/// push, on the current main or on another PR's candidate that is. It passes
+/// over `aside`, and `tried` is the push it looks at.
+fn oldest(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    aside: &[u64],
+    tried: &mut Option<u64>,
+) -> Result<Option<Found>, Failure> {
     let (format, _) = current(db)?;
     let reviewers = Reviewers::load(db)?;
     let mut asks: Vec<(Ask, Option<[u8; 32]>)> = Vec::new();
@@ -374,55 +382,65 @@ fn oldest(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Option<Found
     asks.sort_unstable_by_key(|(ask, _)| (ask.at_ms, ask.revision));
     for (ask, ticket) in asks {
         let Some(ticket) = ticket else { continue };
-        let (revision, _, now, _) = eligibility(db, &ticket)?;
-        if !now {
+        if aside.contains(&ask.revision) {
             continue;
         }
+        *tried = Some(ask.revision);
+        let lease = stack::lease(db, &ticket)?;
+        let Some(main) = stack::main_under(db, &lease)? else {
+            continue;
+        };
         let mut found = None;
         db.query("ticket", &[Arg::Value(Bytes(&ticket))], |r| {
             let id = |n| -> Result<Id, Failure> {
                 Ok(Id::from_hex(format, text(&r, n)?).ok_or_else(invalid)?)
             };
-            let (tip, through, main, result) = (id(1)?, id(2)?, id(3)?, id(4)?);
+            let (tip, through, base, result) = (id(1)?, id(2)?, id(3)?, id(4)?);
             // A selected prefix takes no review.
             if tip == through {
                 let topic = td_alloc::string_in(admission, text(&r, 0)?)
                     .map_err(|_| refs::Error::Allocation)?;
-                found = Some((topic, tip, main, result));
+                found = Some((topic, tip, base, result));
             }
             Ok(())
         })?;
-        if let Some((topic, tip, main, result)) = found {
+        if let Some((topic, tip, base, result)) = found {
             return Ok(Some(Found {
                 ticket,
                 tries: ask.tries,
-                held: read(admission, db, revision)?.len(),
+                held: read(admission, db, lease.revision)?.len(),
                 topic,
                 tip,
                 main,
+                base,
                 result,
             }));
         }
     }
+    *tried = None;
     Ok(None)
 }
 
 fn take(db: &mut Db<'_>, reviewer: &str, found: &Found) -> Result<bool, Failure> {
     let epoch = db.ready.store_epoch;
     let now = checks::timestamp_ms();
-    let taken = apply(
-        db,
-        "take_review",
-        &[
-            Arg::Value(Bytes(&found.ticket)),
-            Arg::Value(Bytes(&epoch)),
-            Arg::Value(Text(reviewer)),
-            Arg::Value(Uint(found.tries)),
-            Arg::Value(Uint(found.held as u64)),
-            Arg::Value(Uint(now)),
-            Arg::Value(Uint(now.saturating_add(LEASE_MS))),
-        ],
-    );
+    let taken = stack::bound(db, &found.ticket, |db, guard| {
+        let mut main = [0; 64];
+        let take = CallIn {
+            statement: db.statement("take_review")?,
+            args: &[
+                Arg::Value(Bytes(&found.ticket)),
+                Arg::Value(Bytes(&epoch)),
+                Arg::Value(Text(reviewer)),
+                Arg::Value(Uint(found.tries)),
+                Arg::Value(Uint(found.held as u64)),
+                Arg::Value(Uint(now)),
+                Arg::Value(Uint(now.saturating_add(LEASE_MS))),
+                Arg::Value(Text(schedule::hex(&mut main, found.main)?)),
+            ],
+        };
+        db.txn(&[guard, take]).map(drop)
+    });
     match taken {
         Ok(()) => Ok(true),
         // A push, a move of main, a review or another reviewer came first.
@@ -433,17 +451,38 @@ fn take(db: &mut Db<'_>, reviewer: &str, found: &Found) -> Result<bool, Failure>
 
 /// What the command is asked to do. Everything it reads besides is the
 /// author's.
-fn prompt(out: &mut impl Write, result: Id, main: Id) -> io::Result<()> {
+fn prompt(out: &mut impl Write, result: Id, main: Id, base: Id) -> io::Result<()> {
     write!(
         out,
         "Review the commits of one pull request. The current directory is a Git\n\
          checkout of commit {result}: main, which is\n\
-         commit {main}, with the pull request's commits\n\
+         commit {main}, with "
+    )?;
+    if base != main {
+        write!(
+            out,
+            "other pull requests that this one\n\
+             builds on, up to commit {base}, and\n\
+             then "
+        )?;
+    }
+    write!(
+        out,
+        "the pull request's commits\n\
          on top, just as they would land. If main has moved since they were\n\
          written, some files may merge the changes of both.\n\
-         The commits to review are those of `git log {main}..{result}`; begin with\n\
-         `git diff {main} {result}` and read each commit's message.\n\
-         \n\
+         The commits to review are those of `git log {base}..{result}`; begin with\n\
+         `git diff {base} {result}` and read each commit's message.\n"
+    )?;
+    if base != main {
+        out.write_all(
+            b"The commits below them are not on main yet and are reviewed by themselves:\n\
+              read them as context only.\n",
+        )?;
+    }
+    write!(
+        out,
+        "\n\
          Read AGENTS.md, if there is one, for the project's own rules, and the\n\
          code around the change as far as you need it. Look for what is wrong:\n\
          incorrect behaviour, lost or exposed data, broken rules, missing tests,\n\
@@ -521,20 +560,33 @@ pub(in crate::repository) fn next<'a>(
     }
     let end = Instant::now() + Duration::from_secs(wait);
     let mut races = 0;
+    let mut aside = Vec::new();
     loop {
-        let (found, taken) = connect(|db| {
-            let found = db.snapshot(|db| oldest(admission, db))?;
+        let mut tried = None;
+        let looked = connect(|db| {
+            let found = db.snapshot(|db| oldest(admission, db, &aside, &mut tried))?;
             let taken = match &found {
                 Some(found) => take(db, reviewer, found)?,
                 None => false,
             };
             Ok((found, taken))
-        })?;
+        });
+        let (found, taken) = match (looked, tried) {
+            (Ok(looked), _) => looked,
+            // One request that cannot be served keeps back no other.
+            (Err(e), Some(revision)) => {
+                skipped(revision, &e);
+                td_alloc::push_in(admission, &mut aside, revision)
+                    .map_err(|_| refs::Error::Allocation)?;
+                continue;
+            }
+            (Err(e), None) => return Err(e),
+        };
         match found {
             Some(found) if taken => {
                 let mut buf = [0; 4096];
                 let mut rest = buf.as_mut_slice();
-                prompt(&mut rest, found.result, found.main)?;
+                prompt(&mut rest, found.result, found.main, found.base)?;
                 let used = 4096 - rest.len();
                 let text = buf.get(..used).ok_or_else(invalid)?;
                 writeln!(
@@ -561,10 +613,17 @@ pub(in crate::repository) fn next<'a>(
     }
 }
 
+/// Say in the reviewer's log why it is not offered a push.
+fn skipped(revision: u64, e: &Failure) {
+    let mut err = io::stderr().lock();
+    let _ = write!(err, "td-forge: review of push {revision} passed over: ");
+    let _ = crate::report(e, &mut err);
+}
+
 /// `review-bundle BRANCH TIP MAIN`: the commits that a review of these
 /// would allow, as a Git bundle on top of MAIN.
 pub(in crate::repository) fn bundle<'a>(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     mut args: impl Iterator<Item = &'a str>,
     out: impl Write,
@@ -574,15 +633,35 @@ pub(in crate::repository) fn bundle<'a>(
     if args.next().is_some() || !submittable(names[0]) {
         return Err(Failure::Usage);
     }
-    let (ticket, _) = connect(|db| {
-        Objects::open(path, &db.ready.store_id, false)?;
+    let [topic, tip, main] = names;
+    let found = connect(|db| {
+        let open = |db: &Db<'_>| Objects::open(path, &db.ready.store_id, false);
+        let (objects, own) = (open(db)?, open(db)?);
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            named(db, format, names)
+            let ticket = prepared(db, topic)?.ok_or(refs::Error::Stale)?;
+            let lease = stack::lease(db, &ticket)?;
+            if !stack::stands(db, &lease)? {
+                return Ok(Err(named(db, format, names)?.0));
+            }
+            let main = Id::from_hex(format, main).ok_or(Failure::Usage)?;
+            let (ticket, selected) = Ticket::find(admission, db, objects, &ticket, &lease)?;
+            if ticket.tip != tip
+                || ticket.through != selected.submission.id
+                || stack::main_under(db, &lease)? != Some(main)
+            {
+                return Err(refs::Error::Stale.into());
+            }
+            Ok(Ok((own, main, (ticket, selected))))
         })
     })?;
-    let (ticket, selected, ()) = Ticket::load(admission, path, &ticket, |_, _, _| Ok(()))?;
-    ticket.inspect(admission, selected, "candidate-bundle", out)
+    match found {
+        Ok((objects, main, candidate)) => stack::bundle(admission, &objects, main, candidate, out),
+        Err(ticket) => {
+            let (ticket, selected, ()) = Ticket::load(admission, path, &ticket, |_, _, _| Ok(()))?;
+            ticket.inspect(admission, selected, "candidate-bundle", out)
+        }
+    }
 }
 
 /// `review-stands BRANCH TIP`: whether a review of that push can still be
@@ -677,13 +756,16 @@ mod tests {
     #[test]
     fn the_prompt_names_the_commits_and_fits() {
         let id = |byte: &str| Id::from_hex(Format::Sha256, &byte.repeat(32)).unwrap();
-        let mut buf = [0; 4096];
-        let mut rest = buf.as_mut_slice();
-        prompt(&mut rest, id("ab"), id("cd")).unwrap();
-        let left = rest.len();
-        let said = std::str::from_utf8(buf.get(..4096 - left).unwrap()).unwrap();
-        let range = format!("git log {}..{}`", "cd".repeat(32), "ab".repeat(32));
-        assert!(said.contains(&range), "{said}");
-        assert!(said.lines().all(|l| l.len() < 200) && !said.contains("  "));
+        for base in ["cd", "ef"] {
+            let mut buf = [0; 4096];
+            let mut rest = buf.as_mut_slice();
+            prompt(&mut rest, id("ab"), id("cd"), id(base)).unwrap();
+            let left = rest.len();
+            let said = std::str::from_utf8(buf.get(..4096 - left).unwrap()).unwrap();
+            let range = format!("git log {}..{}`", base.repeat(32), "ab".repeat(32));
+            assert!(said.contains(&range), "{said}");
+            assert_eq!(said.contains("read them as context only"), base == "ef");
+            assert!(said.lines().all(|l| l.len() < 200) && !said.contains("  "));
+        }
     }
 }

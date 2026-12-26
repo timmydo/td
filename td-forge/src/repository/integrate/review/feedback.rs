@@ -118,9 +118,9 @@ impl Draft<'_> {
         {
             return Err(Failure::Usage);
         }
-        let (ticket, selected, ()) = Ticket::load(admission, path, token, |db, _, lease| {
+        let (ticket, selected, ()) = Ticket::view(admission, path, token, |db, _, lease| {
             let checks = lease.checks(db, token)?;
-            if matches!(classify(db, token, true, &checks)?, "stale" | "landed") {
+            if matches!(lease_state(db, token, lease, &checks)?, "stale" | "landed") {
                 return Err(refs::Error::Stale.into());
             }
             Ok(())
@@ -156,7 +156,13 @@ impl Draft<'_> {
                 Arg::Value(Uint(self.line)),
                 Arg::Value(Text(self.message)),
             ];
-            apply(db, "add_comment", &args)
+            stack::bound(db, token, |db, guard| {
+                let add = CallIn {
+                    statement: db.statement("add_comment")?,
+                    args: &args,
+                };
+                db.txn(&[guard, add]).map(drop)
+            })
         })
     }
 }

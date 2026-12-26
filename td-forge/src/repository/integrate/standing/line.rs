@@ -44,7 +44,7 @@ impl Mark {
             && self.pending()
     }
 
-    /// Neither failed, decided nor stale: on main, or on a PR below.
+    /// Neither failed, decided nor stale.
     pub(super) fn pending(&self) -> bool {
         matches!(
             self.state,

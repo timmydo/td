@@ -35,7 +35,7 @@ fn line(f: &Fixture, verdict: &str) -> String {
     line_on(f, TOPIC, verdict)
 }
 
-fn posted(f: &Fixture, name: &str, line: &str, text: &str) -> bool {
+pub(super) fn posted(f: &Fixture, name: &str, line: &str, text: &str) -> bool {
     let out = ask(f, name, line, text.as_bytes());
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.success(), err.is_empty(), "{err}");

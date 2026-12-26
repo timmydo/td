@@ -598,3 +598,13 @@ fn an_amended_pr_below_does_not_leave_its_old_commit_to_the_upper_one() {
     assert_eq!(told(&pile, UPPER), ["stacked", LOWER]);
     assert_eq!(pile.own(UPPER), ["a/upper.rs: upper"]);
 }
+
+/// The owner releases a hold on the page of the PR as it is now.
+pub(super) fn release(pile: &Pile, topic: &str) {
+    let [_, id, _] = line::listed(&pile.f)
+        .into_iter()
+        .find(|r| r[0] == topic)
+        .unwrap();
+    pile.f
+        .run(&["release-landing", "repo", &id, &pile.ticket(topic)]);
+}

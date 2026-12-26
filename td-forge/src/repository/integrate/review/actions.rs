@@ -40,28 +40,25 @@ pub(in super::super) fn commit_both(
     }
 }
 
+/// Commit `change` after the calls that must hold, and say who made it.
 pub(in super::super) fn commit(
     db: &mut Db<'_>,
     ticket: &[u8; 32],
     actor: Option<&str>,
     action: &str,
-    advance: Option<CallIn<'_>>,
+    before: &[CallIn<'_>],
     change: CallIn<'_>,
 ) -> Result<bool, Failure> {
-    let Some(actor) = actor else {
-        return match advance {
-            Some(first) => db.txn(&[first, change]),
-            None => db.txn(&[change]),
-        };
-    };
-    let audit = CallIn {
-        statement: db.statement("record_web")?,
-        args: &web_args(ticket, actor, action),
-    };
-    match advance {
-        Some(first) => db.txn(&[first, change, audit]),
-        None => db.txn(&[change, audit]),
+    let statement = db.statement("record_web")?;
+    let args = actor.map(|actor| web_args(ticket, actor, action));
+    let audit = args.as_ref().map(|args| CallIn { statement, args });
+    let mut calls = [change; 4];
+    let mut count = 0;
+    for call in before.iter().chain([&change]).chain(&audit) {
+        *calls.get_mut(count).ok_or_else(invalid)? = *call;
+        count += 1;
     }
+    db.txn(calls.get(..count).ok_or_else(invalid)?)
 }
 
 pub(in super::super) fn audit(
@@ -72,7 +69,7 @@ pub(in super::super) fn audit(
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
-            let (revision, ..) = eligibility(db, ticket)?;
+            let revision = stack::lease(db, ticket)?.revision;
             // An override precedes the approval it permits.
             overrides::read(db, ticket, |revision, actor, reason, at_ms| {
                 writeln!(out, "{revision} override {actor} {at_ms} {reason}")?;
@@ -162,6 +159,10 @@ pub(super) fn buttons(
     if let Some(count) = drafts.filter(|n| *n > 0) {
         page.markup(format_args!(r#"<p>Share all {count} drafts with the original task. This closes review for the entire submission and withdraws approval.</p><form method="post" action="?"><button name="share" value="{count}.{value}">Send comments ({count}) and request changes</button></form>"#))?;
     }
+    if state == "stacked" {
+        page.text("<p>It lands after the PR below. Approved now, it lands by itself once that one has. By hand it can only land then.</p>")?;
+        offer.show(page, token, result, Why::Reviews)?;
+    }
     if OVERRIDABLE.contains(&state) {
         offer.show(page, token, result, Why::Unpassed)?;
         page.markup(format_args!(
@@ -249,7 +250,8 @@ fn parse(value: &str) -> Result<[u8; 32], Failure> {
     }
     if !matches!(
         field()?,
-        "approved"
+        "stacked"
+            | "approved"
             | "pass"
             | "running"
             | "unchecked"
@@ -440,18 +442,18 @@ fn disposition(
             Arg::Value(Bytes(&epoch)),
             Arg::Value(Uint(drafts.unwrap_or(0))),
         ];
-        let release = if drafts.is_some() {
-            if action != "changes" {
-                return Err(Failure::Usage);
-            }
-            Some(CallIn {
-                statement: db.statement("deliver_feedback")?,
-                args: &args,
-            })
-        } else {
-            None
+        if drafts.is_some() && action != "changes" {
+            return Err(Failure::Usage);
+        }
+        let release = CallIn {
+            statement: db.statement("deliver_feedback")?,
+            args: &args,
         };
-        if !commit(db, token, actor, action, release, change)? {
+        let done = stack::bound(db, token, |db, guard| match drafts {
+            Some(_) => commit(db, token, actor, action, &[guard, release], change),
+            None => commit(db, token, actor, action, &[guard], change),
+        })?;
+        if !done {
             return Err(refs::Error::Stale.into());
         }
         Ok(())

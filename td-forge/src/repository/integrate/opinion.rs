@@ -106,7 +106,7 @@ fn named(
         id(main).ok_or(Failure::Usage)?,
     );
     let newest = prepared(db, topic)?.ok_or(refs::Error::Stale)?;
-    let (revision, ..) = eligibility(db, &newest)?;
+    let revision = stack::lease(db, &newest)?.revision;
     let mut hex = [0; 64];
     let args = [
         Arg::Value(Uint(revision)),
@@ -120,6 +120,36 @@ fn named(
         Ok(())
     })?;
     Ok((ticket.ok_or(refs::Error::Stale)?, revision))
+}
+
+/// The candidate that a review says it read: what `reviewer` took on that
+/// main, wherever main is by now, or else the one prepared on just that
+/// commit. Another candidate on the same main may hold other commits, those
+/// of a PR below included.
+fn read_by(
+    db: &mut Db<'_>,
+    format: Format,
+    reviewer: &str,
+    names: [&str; 3],
+) -> Result<([u8; 32], u64), Failure> {
+    let [topic, tip, main] = names;
+    let mut taken = None;
+    db.query("taken", &[Arg::Value(Text(reviewer))], |r| {
+        let same = Id::from_hex(format, text(&r, 1)?) == Id::from_hex(format, main);
+        taken = same.then_some(bytes::<32>(&r, 0)?);
+        Ok(())
+    })?;
+    if let Some(ticket) = taken {
+        let mut same = false;
+        db.query("ticket", &[Arg::Value(Bytes(&ticket))], |r| {
+            same = text(&r, 0)? == topic && text(&r, 1)? == tip && text(&r, 2)? == tip;
+            Ok(())
+        })?;
+        if same {
+            return Ok((ticket, stack::lease(db, &ticket)?.revision));
+        }
+    }
+    named(db, format, names)
 }
 
 /// The ticket of a branch's current candidate.
@@ -287,7 +317,7 @@ pub(in crate::repository) fn post<'a>(
         let epoch = db.ready.store_epoch;
         let (ticket, previous) = db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let (ticket, revision) = named(db, format, [topic, tip, main])?;
+            let (ticket, revision) = read_by(db, format, reviewer, [topic, tip, main])?;
             let previous = self::read(admission, db, revision)?
                 .iter()
                 .find(|r| r.latest && r.reviewer.as_str() == reviewer)

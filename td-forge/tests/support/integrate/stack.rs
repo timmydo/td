@@ -121,6 +121,13 @@ impl Pile {
         self.row(topic).first().cloned().unwrap_or_default()
     }
 
+    /// What the owner decided on the branch's push.
+    fn said(&self, topic: &str) -> String {
+        let queue = self.f.run(&["queue", "repo"]);
+        let line = queue.lines().find(|l| l.starts_with(topic)).unwrap();
+        line.split(' ').nth(3).unwrap().to_owned()
+    }
+
     fn ticket(&self, topic: &str) -> String {
         self.row(topic).get(1).cloned().unwrap()
     }
@@ -881,6 +888,7 @@ fn section(html: &str, topic: &str) -> String {
 const HELD_UP: &[(&str, &str, &str)] = &[
     ("approved", "standing", ""),
     ("held", "hold", "On hold: not checked and not landed"),
+    ("wait", "fix", "Waiting for a fix: a review asks for one"),
     (
         "part",
         "standing",
@@ -902,6 +910,11 @@ fn a_pr_on_another_stands_in_the_section_of_one_on_main() {
             stands(&pile, topic);
             match what {
                 "held" => line::act(f, "hold-landing", topic),
+                "wait" => {
+                    let (tip, under) = (pile.tip(topic), pile.under(topic));
+                    let line = format!("review td.git {topic} {tip} {under} wait m high");
+                    assert!(opinion::posted(f, "critic", &line, "Fix this."), "{line}");
+                }
                 "part" => pile.select(topic, &first),
                 "empty" => {
                     pile.start(OTHER, &local(topic));
@@ -992,4 +1005,301 @@ fn what_changed_since_an_approval_tells_a_rewritten_main_from_a_new_pr_below() {
         ];
         assert_eq!(says, [landed, !landed], "{page}");
     }
+}
+/// Take the review a reviewer is offered: branch, tip, main and result, and
+/// the prompt.
+fn offered(pile: &Pile, reviewer: &str) -> Option<([String; 4], String)> {
+    let mut ask = pile
+        .f
+        .command(&["ssh-reviewer", "repo", "td.git", reviewer]);
+    ask.env("SSH_ORIGINAL_COMMAND", "review-next td.git 0");
+    let out = ask.stdin(std::process::Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8(out.stdout).unwrap();
+    let (line, prompt) = said.split_once('\n').unwrap();
+    let words: Vec<_> = line.split(' ').collect();
+    (words.first() == Some(&"wanted")).then(|| {
+        let word = |i: usize| words.get(i).copied().unwrap().to_owned();
+        ([1, 2, 3, 4].map(word), prompt.to_owned())
+    })
+}
+
+fn answers(pile: &Pile, reviewer: &str, offer: &[String; 4], verdict: &str) {
+    let [topic, tip, main, _] = offer;
+    let line = format!("review td.git {topic} {tip} {main} {verdict} m high");
+    assert!(opinion::posted(&pile.f, reviewer, &line, "Fine."), "{line}");
+}
+
+/// Whether a review of the branch's push covers its candidate, so that none
+/// is asked for.
+fn reviewed(pile: &Pile, topic: &str) -> bool {
+    let said = pile.f.run(&["reviews", "repo", topic]);
+    let first: Vec<_> = said.lines().next().unwrap().split(' ').collect();
+    first.get(2..) == Some(&["1", "none"])
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_of_an_upper_pr_reads_and_covers_its_own_commits() {
+    let pile = Pile::two("candidate");
+    let f = &pile.f;
+    pile.prepare();
+    for topic in [LOWER, UPPER] {
+        f.run(&["review-request", "repo", topic]);
+    }
+    let (lower, prompt) = offered(&pile, "one").unwrap();
+    assert_eq!(lower.first().unwrap(), LOWER);
+    assert!(!prompt.contains("other pull requests"), "{prompt}");
+    let (upper, prompt) = offered(&pile, "two").unwrap();
+    let (main, under, result) = (pile.main(), pile.under(UPPER), pile.result(UPPER));
+    let own = [UPPER, &pile.tip(UPPER), &main, &result].map(str::to_owned);
+    assert_eq!(upper, own);
+    assert!(prompt.contains(&format!("`git log {under}..{result}`")));
+    assert!(prompt.contains("read them as context only"), "{prompt}");
+    // What a reviewer that holds main alone fetches is all it needs.
+    let line = format!("review-bundle td.git {UPPER} {} {main}", pile.tip(UPPER));
+    let mut ask = f.command(&["ssh-reviewer", "repo", "td.git", "two"]);
+    let out = ask.env("SSH_ORIGINAL_COMMAND", line).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    fs::write(f.scratch.join("offer.bundle"), &out.stdout).unwrap();
+    let bare = f.scratch.join("reader");
+    fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare", "."]);
+    f.git(&["branch", "reader", &main]);
+    git(&bare, &["fetch", "-q", "..", &format!("reader:{MAIN}")]);
+    git(
+        &bare,
+        &[
+            "fetch",
+            "-q",
+            "../offer.bundle",
+            "refs/heads/candidate:refs/heads/review",
+        ],
+    );
+    git(&bare, &["fsck", "--strict"]);
+    assert_eq!(git(&bare, &["rev-parse", "review"]).trim(), result);
+    let names = git(&bare, &["diff", "--name-only", &under, &result]);
+    assert_eq!(names.trim(), "a/upper.rs");
+    assert!(!reviewed(&pile, UPPER));
+    answers(&pile, "two", &upper, "approve");
+    assert!(reviewed(&pile, UPPER) && !reviewed(&pile, LOWER));
+    // It lasts while the same commits are replayed cleanly.
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    pile.prepare();
+    assert!(reviewed(&pile, UPPER) && !reviewed(&pile, LOWER));
+    pile.land(LOWER);
+    pile.prepare();
+    assert!(reviewed(&pile, UPPER));
+    assert!(offered(&pile, "two").is_none());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn commits_a_closed_pr_leaves_are_reviewed() {
+    let pile = Pile::new("candidate");
+    let f = &pile.f;
+    pile.start(LOWER, &pile.base);
+    pile.commit(LOWER, "a/lower.rs", "lower\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    // Its first candidate holds both commits, on the same main.
+    pile.prepare();
+    pile.send(LOWER);
+    pile.prepare();
+    f.run(&["review-request", "repo", UPPER]);
+    let (upper, _) = offered(&pile, "one").unwrap();
+    answers(&pile, "one", &upper, "approve");
+    assert!(reviewed(&pile, UPPER));
+    stands(&pile, UPPER);
+    f.run(&["update-refs", "repo", LOWER, &pile.tip(LOWER), "-"]);
+    pile.prepare();
+    assert_eq!(pile.under(UPPER), pile.main());
+    // It was the first to be pushed with both, so only the review is anew.
+    assert!(!pile.page(UPPER).contains("which did not land."));
+    assert!(!reviewed(&pile, UPPER));
+    let pin = pin_on(f, UPPER);
+    schedule::latest_on(f, UPPER, &pin).pass_on(f, UPPER, &pin, 0);
+    let main = pile.main();
+    f.run(LAND);
+    assert_eq!(pile.main(), main);
+    // Another is asked for by itself, of all of it.
+    let (again, prompt) = offered(&pile, "one").unwrap();
+    assert!(!prompt.contains("other pull requests"), "{prompt}");
+    answers(&pile, "one", &again, "approve");
+    f.run(LAND);
+    assert_ne!(pile.main(), main);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_owner_sends_an_upper_pr_back_by_itself() {
+    let pile = Pile::two("branch");
+    pile.prepare();
+    let changes = form(&pile.page(UPPER), "changes");
+    done(&pile.f, &changes);
+    pile.prepare();
+    let said = [LOWER, UPPER].map(|t| pile.said(t));
+    assert_eq!(said, ["pending", "changes"]);
+}
+
+/// Whether the store takes something said of a candidate on these, whatever
+/// the program read before.
+fn guarded(pile: &Pile, tickets: &[[u8; 32]]) -> bool {
+    use td_db_client::wire::Arg;
+    use td_db_types::Value::Bytes;
+    let ids: Vec<_> = tickets.iter().map(|t| Bytes(t)).collect();
+    let ask = |epoch: &[u8; 16]| {
+        let args = [
+            Arg::Array(&ids),
+            Arg::Value(*ids.last().unwrap()),
+            Arg::Value(Bytes(epoch)),
+        ];
+        let calls: &[(&str, &[_])] = &[("guard_stack", &args)];
+        pile.f.db.abort_args(support::SCHEMA, calls)
+    };
+    let (ready, why) = ask(&[0; 16]);
+    assert!(why.is_some(), "another store");
+    ask(&ready.store_epoch).1.is_none()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_store_answers_for_every_pr_below() {
+    type Change<'a> = (&'a str, &'a dyn Fn(&Pile));
+    let changes: &[Change<'_>] = &[
+        ("nothing", &|_| ()),
+        ("the lowest is amended", &|p| {
+            p.amend(LOWER, "a/lower.rs", "again\n");
+        }),
+        ("the middle one is amended", &|p| {
+            p.amend(UPPER, "a/upper.rs", "again\n");
+        }),
+        ("the lowest is sent back", &|p| {
+            let pin = pin_on(&p.f, LOWER);
+            p.f.run(&["mark-review", "repo", LOWER, &pin, "0", "changes"]);
+        }),
+        ("the middle one is closed", &|p| {
+            p.f.run(&["update-refs", "repo", UPPER, &p.tip(UPPER), "-"]);
+        }),
+        ("main moves", &|p| {
+            p.start(OTHER, &p.base);
+            p.push(OTHER, "b/other.rs", "other\n");
+            p.prepare();
+            let stack = [TOP, UPPER, LOWER].map(|t| p.ticket(t));
+            p.land(OTHER);
+            assert_eq!(stack, [TOP, UPPER, LOWER].map(|t| p.ticket(t)));
+        }),
+        ("main's policy changes", &|p| {
+            let policy = p.f.run(&["main-policy", "repo"]);
+            let version = policy.split(' ').next().unwrap();
+            let main = p.main();
+            p.f.run(&["protect-main", "repo", &main, version, "split", SUITE]);
+        }),
+    ];
+    for (what, change) in changes {
+        let pile = Pile::two("branch");
+        pile.start(TOP, &local(UPPER));
+        pile.push(TOP, "a/top.rs", "top\n");
+        pile.prepare();
+        let all = [TOP, UPPER, LOWER].map(|t| id32(&pile.ticket(t)));
+        // By itself, an upper one is not on main.
+        assert!(!guarded(&pile, &all[..1]), "{what}");
+        change(&pile);
+        assert_eq!(guarded(&pile, &all), *what == "nothing", "{what}");
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_landing_below_while_a_review_is_offered_refuses_it() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    let pile = Pile::two("branch");
+    let f = &pile.f;
+    pile.prepare();
+    f.run(&["review-request", "repo", UPPER]);
+    let (ticket, before) = (pile.ticket(UPPER), pile.main());
+    let asks = [Text("critic"), Uint(1)];
+    let (ready, asked) = f.db.txn_as(support::SCHEMA, &[("reviewer_asks", &asks)]);
+    assert!(asked);
+    // It landed after the offer was read: the same candidate stands, and on
+    // another main.
+    pile.land(LOWER);
+    assert_eq!(
+        (pile.ticket(UPPER), pile.under(UPPER)),
+        (ticket, pile.main())
+    );
+    let now = pile.main();
+    let ticket = id32(&pile.ticket(UPPER));
+    let take = |main: &str| {
+        let args = [
+            Bytes(&ticket),
+            Bytes(&ready.store_epoch),
+            Text("critic"),
+            Uint(0),
+            Uint(0),
+            Uint(1),
+            Uint(2),
+            Text(main),
+        ];
+        f.db.abort_as(support::SCHEMA, &[("take_review", &args)]).1
+    };
+    assert!(take(&before).is_some());
+    assert_eq!(take(&now), None);
+}
+
+/// The store holds a candidate that nobody can read.
+#[test]
+#[ignore = "requires host Git"]
+fn a_request_that_cannot_be_served_keeps_back_no_other() {
+    use td_db_types::Value::{Bool, Bytes, Null, Text, Uint};
+    let pile = Pile::new("branch");
+    let f = &pile.f;
+    for (topic, file) in [(LOWER, "a/lower.rs"), (UPPER, "a/upper.rs")] {
+        pile.start(topic, &pile.base);
+        pile.push(topic, file, "text\n");
+    }
+    pile.prepare();
+    for topic in [LOWER, UPPER] {
+        f.run(&["review-request", "repo", topic]);
+    }
+    let (main, tip, result) = (pile.main(), pile.tip(LOWER), pile.result(UPPER));
+    let pin = pin_on(f, LOWER);
+    let revision = pin.split(':').next().unwrap().parse().unwrap();
+    let policy = f.run(&["main-policy", "repo"]);
+    let policy = policy.split(' ').next().unwrap().parse().unwrap();
+    let (ready, _) =
+        f.db.txn_as(support::SCHEMA, &[("guard_generation", &[Uint(0)])]);
+    let broken = [
+        Text(LOWER),
+        Uint(revision),
+        Text(&tip),
+        Uint(1),
+        Bytes(&[7; 32]),
+        Bytes(&ready.store_epoch),
+        Text(&tip),
+        Text(&main),
+        Text("no commit"),
+        Text(&tip),
+        Bytes(b"Nobody"),
+        Uint(0),
+        Uint(policy),
+        Bytes(&[7; 32]),
+        Text(&main),
+        Uint(1),
+        Bool(true),
+        Null,
+        Null,
+    ];
+    let why = f.db.abort_as(support::SCHEMA, &[("prepare", &broken)]).1;
+    assert_eq!(why, None);
+    let (offer, _) = offered(&pile, "one").unwrap();
+    let [topic, _, on, made] = offer;
+    assert_eq!([topic.as_str(), &on, &made], [UPPER, &main, &result]);
+    let mut ask = f.command(&["ssh-reviewer", "repo", "td.git", "two"]);
+    ask.env("SSH_ORIGINAL_COMMAND", "review-next td.git 0");
+    let out = ask.stdin(std::process::Stdio::null()).output().unwrap();
+    assert_eq!((out.status.success(), &*out.stdout), (true, &b"none\n"[..]));
+    let log = String::from_utf8(out.stderr).unwrap();
+    let says = format!("td-forge: review of push {revision} passed over: ");
+    assert_eq!(log.matches(&says).count(), 1, "{log}");
 }

@@ -208,6 +208,34 @@ fn what_the_forge_merged_is_what_is_reviewed() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_pr_on_another_is_reviewed_on_top_of_it() {
+    let (f, base) = wanted();
+    let upper = "refs/heads/work/upper";
+    f.git(&["branch", "my-upper", "HEAD"]);
+    group::push_on(&f, &base, upper, "b/y.rs", "other\n");
+    f.run(PREPARE);
+    let cli = "{ git rev-parse refs/heads/main; git log --format=%s refs/heads/main..HEAD; }\\\n\
+               > \"$HOME/.agy/saw\"\n\
+               shift 5; printf '%s' \"$1\" > \"$HOME/.agy/prompt\"\n\
+               echo Fine.; echo VERDICT approve";
+    let account = Account::new(&f, cli);
+    let (good, said) = account.once();
+    assert!(good && said.contains(TOPIC), "{said}");
+    assert_eq!(account.state("saw"), format!("{base}\na/x.rs\n"));
+    // The same program gets the commits below too, and is told whose they are.
+    let (good, said) = account.once();
+    assert!(good && said.contains(&format!("approve {upper}")), "{said}");
+    let saw = format!("{base}\n{upper} b/y.rs\na/x.rs\n");
+    assert_eq!(account.state("saw"), saw);
+    let below = f.git(&["rev-parse", "HEAD"]);
+    let own = format!("git diff {below} ");
+    assert!(account.state("prompt").contains(&own));
+    let said = f.run(&["reviews", "repo", upper]);
+    assert!(said.contains(" 1 none\n"), "{said}");
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn only_a_verdict_in_time_is_a_review() {
     let cases = [
         ("echo Fine.", "", "last line"),

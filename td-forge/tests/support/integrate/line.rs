@@ -22,7 +22,7 @@ fn two_in(scope: &str) -> (Fixture, Plan, Plan) {
 }
 
 /// The approvals in the order listed: branch, ID and place.
-fn listed(f: &Fixture) -> Vec<[String; 3]> {
+pub(super) fn listed(f: &Fixture) -> Vec<[String; 3]> {
     let list = f.run(&["standing-approvals", "repo"]);
     list.lines()
         .skip(1)

@@ -148,7 +148,7 @@ pub(super) fn show(
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             render(db, page, &token, through)?;
-            let revision = eligibility(db, &token)?.0;
+            let revision = stack::lease(db, &token)?.revision;
             Ok((objects, opinion::read(page.admission, db, revision)?))
         })
     })?;

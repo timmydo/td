@@ -1091,11 +1091,8 @@ fn sits(
         ))?;
         branch(page, name.as_str())?;
         page.text("</a></strong>. This page shows only the commits on top of that PR.</p>")?;
-    } else if let Some(name) = stack.below() {
+    } else if let Some(name) = stack.below().filter(|_| !own) {
         // With its own commits only, main has all of the PR below already.
-        if own {
-            return Ok(());
-        }
         page.text(r#"<p class="overview" id="below"><strong>Lands after "#)?;
         branch(page, name)?;
         page.text(
@@ -1205,9 +1202,6 @@ fn detail<W: Write>(
             }
             Ok((context, checks, state, policy, full, record))
         })?;
-    if state == "stacked" {
-        drafts = None;
-    }
     let key = Id::Sha256(*token);
     page.text(r#"<div class="row"><h1>"#)?;
     branch(page, &ticket.topic)?;
@@ -1457,24 +1451,17 @@ fn decision(
     if let Some(open) = open {
         automatic::cost(page, open)?;
     }
-    if state == "stacked" {
-        page.text(
-            "<p>It lands after the PR below: by itself once you approve that, or by hand.</p>",
-        )?;
-        offer.show(page, token, ticket.result, automatic::Why::Reviews)?;
-    } else {
-        actions::buttons(
-            page,
-            token,
-            ticket.result,
-            state,
-            checks,
-            drafts,
-            offer,
-            unchecked,
-            gate,
-        )?;
-    }
+    actions::buttons(
+        page,
+        token,
+        ticket.result,
+        state,
+        checks,
+        drafts,
+        offer,
+        unchecked,
+        gate,
+    )?;
     page.text(r#"</section><details class="meta"><summary>Review details</summary><dl><dt>Branch</dt><dd><code>"#)?;
     page.review_text(ticket.topic.as_bytes(), false)?;
     page.markup(format_args!(

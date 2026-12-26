@@ -103,7 +103,7 @@ impl Advance<'_> {
             };
             let committed = match intent {
                 Intent::Approved(actor) => {
-                    review::commit(db, self.ticket, actor, "land", Some(first), change)?
+                    review::commit(db, self.ticket, actor, "land", &[first], change)?
                 }
                 Intent::ApproveAndLand { actor, record, .. } => {
                     let approve = CallIn {

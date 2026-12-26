@@ -804,7 +804,7 @@ pub(super) struct Lease {
     fits: bool,
     prepared_on: Option<[u8; 32]>,
     carried: Option<[u8; 32]>,
-    against: Id,
+    pub(super) against: Id,
     pub(super) topic: Name,
 }
 
@@ -858,6 +858,7 @@ pub(super) fn lease(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Lease, Failure
 #[derive(Clone, Copy)]
 pub(super) struct Link {
     topic: Name,
+    ticket: [u8; 32],
     result: Id,
     pack: [u8; 32],
 }
@@ -883,6 +884,7 @@ fn under(
         next = self::lease(db, &below)?;
         visit(Link {
             topic: next.topic,
+            ticket: below,
             result,
             pack,
         })?;
@@ -905,6 +907,43 @@ pub(super) fn stands(db: &mut Db<'_>, lease: &Lease) -> Result<bool, Failure> {
 /// or the one below landed as it was prepared.
 pub(super) fn was_main(db: &mut Db<'_>, lease: &Lease) -> Result<bool, Failure> {
     Ok(lease.prepared_on.is_none() || receive::main_tip(db, lease.against)?.is_some())
+}
+
+/// Store something about a candidate that stands: `then` makes the
+/// transaction, whose first call refuses it if the candidate, or one it goes
+/// on, no longer does.
+pub(super) fn bound<T>(
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+    then: impl FnOnce(&mut Db<'_>, CallIn<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mut chain = [*ticket; MOST];
+    let mut count = 1;
+    let top = lease(db, ticket)?;
+    let stands = under(db, &top, |link| {
+        if let Some(next) = chain.get_mut(count) {
+            *next = link.ticket;
+        }
+        count += 1;
+        Ok(())
+    })?;
+    // The rows of a candidate never change, so neither does what lies below.
+    let tickets = chain.each_ref().map(|ticket| Bytes(ticket));
+    let (Some(_), Some(tickets)) = (stands, tickets.get(..count)) else {
+        return Err(refs::Error::Stale.into());
+    };
+    let root = *tickets.last().ok_or_else(invalid)?;
+    let epoch = db.ready.store_epoch;
+    let args = [
+        Arg::Array(tickets),
+        Arg::Value(root),
+        Arg::Value(Bytes(&epoch)),
+    ];
+    let guard = CallIn {
+        statement: db.statement("guard_stack")?,
+        args: &args,
+    };
+    then(db, guard)
 }
 
 /// The snapshot a candidate goes on, and the branch its index is cached under.

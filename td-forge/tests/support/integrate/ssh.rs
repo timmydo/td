@@ -583,7 +583,7 @@ fn mode(format: &str) -> &'static str {
     }
 }
 
-fn grant_of(f: &Fixture, name: &str) -> String {
+pub(super) fn grant_of(f: &Fixture, name: &str) -> String {
     let agents = f.run(&["agents", "repo"]);
     let line = agents.lines().find(|l| l.starts_with(name)).unwrap();
     line.split_whitespace().nth(1).unwrap().to_owned()

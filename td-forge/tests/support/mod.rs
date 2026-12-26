@@ -220,8 +220,23 @@ impl Database {
         schema: &[u8],
         calls: &[(&str, &[td_db_types::Value<'_>])],
     ) -> (Ready, Option<String>) {
+        use td_db_client::wire::Arg;
+        let args: Vec<(&str, Vec<Arg<'_>>)> = calls
+            .iter()
+            .map(|(name, args)| (*name, args.iter().copied().map(Arg::Value).collect()))
+            .collect();
+        let calls: Vec<_> = args.iter().map(|(name, a)| (*name, &a[..])).collect();
+        self.abort_args(schema, &calls)
+    }
+
+    /// The same, of calls that take arrays too.
+    pub fn abort_args(
+        &self,
+        schema: &[u8],
+        calls: &[(&str, &[td_db_client::wire::Arg<'_>])],
+    ) -> (Ready, Option<String>) {
         use td_db_client::client::{Client, Outcome, Transport, TransportError};
-        use td_db_client::wire::{Arg, CallIn, TxnHead};
+        use td_db_client::wire::{CallIn, TxnHead};
         struct Socket(UnixStream);
         impl Transport for Socket {
             fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
@@ -237,10 +252,6 @@ impl Database {
         let mut client = Client::new(Socket(stream), &parsed, &budget).unwrap();
         let digest = <td_primitives::sha::Sha256 as td_primitives::sha::Digest>::digest(schema);
         let ready = client.hello(&digest, "previous").unwrap();
-        let args: Vec<Vec<Arg<'_>>> = calls
-            .iter()
-            .map(|(_, args)| args.iter().copied().map(Arg::Value).collect())
-            .collect();
         // One of its own, or a second transaction is taken for the first.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let op = u128::from(NEXT.fetch_add(1, Ordering::Relaxed));
@@ -252,8 +263,7 @@ impl Database {
         };
         let calls: Vec<CallIn<'_>> = calls
             .iter()
-            .zip(&args)
-            .map(|((name, _), args)| CallIn {
+            .map(|(name, args)| CallIn {
                 statement: client.statement(name).unwrap(),
                 args,
             })

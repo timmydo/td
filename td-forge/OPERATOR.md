@@ -2029,9 +2029,10 @@ a disposable repository first.
 
    A PR on top of another open one is listed under **On another PR** with
    the branch it lands after. Its page links that PR and shows only the
-   commits on top of it. Decide on the lower one first: once that has
-   landed, the upper one is offered like any other. **Conflicts with
-   BRANCH** means that its author has to rebase it on that branch.
+   commits on top of it. **Land when ready** can be given at any time and
+   lands it after the one below. Landing it by hand waits for that one.
+   **Conflicts with BRANCH** means that its author has to rebase it on
+   that branch.
 2. Review the PR page from the top. The change summary's counts cover
    the combined diff against main. Each of the first 200 commit
    subjects opens that commit's page, and **more in series** opens

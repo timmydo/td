@@ -32,23 +32,9 @@ one below.
 
 ## Stacks
 
-What a PR sits on, its candidate and its page are in
-[DESIGN.md](DESIGN.md#stacks). A PR on another is reviewed and checked
-once it is on main; what follows is about doing so before.
-
-### Agents' reviews of an upper PR
-
-A review covers the same push replayed cleanly with the same source base
-("Agents' reviews"). The source base is the boundary, so by the existing
-rule a review survives an amended or landed PR below. One is asked for
-again when a replay merged lines, as today, and when the source base
-changes, which is new: the forge asks only at a push's first preparation.
-
-The reviewer's MAIN is the candidate's `against`, so its comparison holds
-only the PR's own commits. The bundle starts at main's tip, because the
-reviewer does not have the commits below, and the reviewer program sets
-its `main` only after fetching it. The prompt says that the commits below
-are context and not under review.
+What a PR sits on, its candidate, its page and its reviews are in
+[DESIGN.md](DESIGN.md#stacks). A PR on another is checked once it is on
+main; what follows is about doing so before.
 
 ## The line and a group
 
@@ -124,9 +110,6 @@ Each lands with its tests and amends the sections named.
   main's file has them only once the forge that reads them is deployed.
   Tests: the table, for each position of the bad PR; a failure that does
   not repeat. Amends "A group", "Landing policy" and "The check tool".
-- **Reviews of an upper PR.** Tests: only its own commits are the change;
-  a review survives a clean replay and not a changed source base. Amends
-  "Agents' reviews".
 - **Stacks in the line and in groups.** Tests: a stack's order; a member
   left out takes those on top of it along; nothing lands before the PR
   below. Amends "The line" and "A group".

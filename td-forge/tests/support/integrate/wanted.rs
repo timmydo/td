@@ -346,6 +346,7 @@ fn a_reviewer_that_is_gone_keeps_nothing() {
     let first = f.db.txn_as(support::SCHEMA, &[("reviewer_asks", &old)]);
     assert!(first.1);
     let epoch = first.0.store_epoch;
+    let main = main_id(&f);
     let call =
         |calls: &[(&str, &[td_db_types::Value<'_>])]| f.db.abort_as(support::SCHEMA, calls).1;
     let chosen = |name, tries, held, now, until| {
@@ -357,6 +358,7 @@ fn a_reviewer_that_is_gone_keeps_nothing() {
             Uint(held),
             Uint(now),
             Uint(until),
+            Text(&main),
         ];
         let asks = [Text(name), Uint(now)];
         call(&[("reviewer_asks", &asks), ("take_review", &args)])

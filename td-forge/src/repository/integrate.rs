@@ -827,11 +827,6 @@ fn approved(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Option<Approval>, Fail
     Ok(result)
 }
 
-fn eligibility(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(u64, [u8; 32], bool, bool), Failure> {
-    let lease = stack::lease(db, ticket)?;
-    Ok((lease.revision, lease.context, lease.current, lease.split))
-}
-
 struct Check {
     state: &'static str,
     attempt: u64,

@@ -263,3 +263,29 @@ fn exact_renames_take_no_line_comments() {
     assert!(!comment("2", "2", "old"));
     assert!(comment("1", "1", "new"));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_on_another_takes_comments_too() {
+    let (f, base, pin, p) = setup("sha1");
+    let lower = "refs/heads/work/lower";
+    f.run(&["fork-ref", "repo", MAIN, &base, lower]);
+    let root = f.scratch.path();
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {lower}"#);
+    let url = format!("file://{}/repo", root.display());
+    let to = format!("{}~1:{lower}", p.tip);
+    git_run(root, &["push", &receive, &url, &to], f.db.run());
+    f.run(&["prepare-queue", "repo", "Scheduler <s@example.test>"]);
+    // What was read on main is replaced, and no longer takes a comment.
+    save(&f, &p, "0", false);
+    let upper = schedule::latest_on(&f, TOPIC, &pin);
+    let page = |p: &Plan| get(&mut request(&f, &format!("pr={}", p.ticket)), 200);
+    assert!(page(&upper).contains("Lands after"));
+    let args = ["comment", "repo", &upper.ticket, "0", "1", "1", "old", "1"];
+    let said = send(&mut f.command(&args), "Old line needs a test\n");
+    assert!(said.status.success(), "{said:?}");
+    done(&f, &form(&page(&upper), "share"));
+    let log = f.run(&["review-log", "repo", TOPIC, &pin]);
+    assert_eq!(log, "1 changes\n");
+    assert!(ssh::read(&f, "feedback td.git", true).contains(&upper.ticket));
+}

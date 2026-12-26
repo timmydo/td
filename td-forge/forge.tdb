@@ -1,4 +1,4 @@
-store forge version 17;
+store forge version 18;
 
 role forge;
 abort moved = 1;
@@ -717,6 +717,9 @@ table reviewers {
     asked_ms u64,
     revision u64,
     until_ms u64,
+    -- The candidate it reviews, and main's tip as it was told.
+    ticket bytes(32)?,
+    main text(64)?,
     primary key (name),
     check (name != '' and (revision > 0 or until_ms = 0)),
 }
@@ -757,6 +760,11 @@ query reviewers() for forge {
     select name, asked_ms, revision, until_ms from reviewers order by key limit 64
 }
 
+-- What a reviewer took and has not answered.
+query taken(name text(64)) for forge {
+    select ticket, main from reviewers where name = $name and ticket is not null
+}
+
 -- Ask for a review of a branch's current push. `reviews` counts those it
 -- had when an agent asked, who may not ask again once one is posted.
 command ask_review(name text(211), revision u64, tip text(64), actor text(64), owner bool,
@@ -776,20 +784,22 @@ command reviewer_asks(name text(64), at_ms u64) for forge {
     require one repository where singleton = 1 and (held < 64 or
         exists(select name from reviewers where name = $name)) else full;
     insert reviewers (name, asked_ms, revision, until_ms) values ($name, $at_ms, 0, 0)
-        on conflict update set asked_ms = $at_ms, revision = 0, until_ms = 0;
+        on conflict update set asked_ms = $at_ms, revision = 0, until_ms = 0, ticket = null, main = null;
 }
 
 -- Give a reviewer the review asked for of a branch's current candidate.
 -- `reviews` counts those the push had when it was chosen: another since
 -- may be the one asked for.
+-- `guard_stack` comes first and vouches for what the candidate goes on.
 command take_review(ticket bytes(32), epoch bytes(16), reviewer text(64), tries u64,
-                    reviews u32, now_ms u64, until_ms u64) for forge {
+                    reviews u32, now_ms u64, until_ms u64, main text(64)) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
-    let c = select topic, tip, revision, sequence, against
+    let c = select topic, tip, revision, sequence
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    -- What it is told is main now: a landing below since leaves the ticket.
+    require one branches where name = 'refs/heads/main' and tip = $main else stale;
     require one review_requests where revision = c.revision
         and tries = $tries and $tries < 2 else stale;
     let held = select count(*) from agent_reviews where revision = c.revision limit 64;
@@ -797,7 +807,8 @@ command take_review(ticket bytes(32), epoch bytes(16), reviewer text(64), tries 
     require none reviewers where revision = c.revision and until_ms > $now_ms scan 65 else stale;
     require one reviewers where name = $reviewer and revision = 0 else stale;
     update review_requests set tries = $tries + 1 where revision = c.revision;
-    update reviewers set revision = c.revision, until_ms = $until_ms where name = $reviewer;
+    update reviewers set revision = c.revision, until_ms = $until_ms, ticket = $ticket,
+        main = $main where name = $reviewer;
 }
 
 -- Post one agent's review of a candidate of a branch's current push, one
@@ -832,7 +843,8 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
             c.clean, $model, $effort, $verdict,
             case when $size > 0 then $digest else null end, $size, $at_ms);
     update review_requests set open = false, spent = false, tries = 0 where revision = c.revision;
-    update reviewers set revision = 0, until_ms = 0 where name = $reviewer and revision = c.revision;
+    update reviewers set revision = 0, until_ms = 0, ticket = null, main = null
+        where name = $reviewer and revision = c.revision;
 }
 
 -- The newest candidate of a push on a given main.
@@ -1666,7 +1678,8 @@ query stack(revision u64) for forge {
 }
 
 command set_stack(revision u64, below text(211), landed text(211), floor text(64)) for forge {
-    insert stacks (revision, below, landed, floor) values ($revision, $below, $landed, $floor)
+    insert stacks (revision, below, landed, floor)
+        values ($revision, $below, $landed, $floor)
         on conflict update set below = $below, landed = $landed, floor = $floor;
 }
 
@@ -1812,15 +1825,31 @@ query eligibility(ticket bytes(32), epoch bytes(16)) for forge {
     from candidates as c using by_ticket where c.ticket = $ticket
 }
 
+-- A candidate and those it goes on, from the top: each is its branch's
+-- current one, pending under main's policy, and the last, `root`, goes on
+-- main's tip. Which goes on which never changes, so the caller finds that.
+command guard_stack(tickets [bytes(32); 8], root bytes(32), epoch bytes(16)) for forge {
+    for t, n in $tickets {
+        require one candidates using by_ticket where ticket = t and epoch = $epoch else stale;
+        let c = select topic, tip, revision, sequence, decision, policy
+            from candidates using by_ticket where ticket = t;
+        require one branches where name = c.topic and submission = c.revision and tip = c.tip
+            and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+        require one protection where singleton = 1 and version = c.policy else stale;
+    }
+    let r = select against from candidates using by_ticket where ticket = $root;
+    require one branches where name = 'refs/heads/main' and tip = r.against else stale;
+}
+
+-- `guard_stack` comes first and vouches for what the candidate goes on.
 command add_comment(ticket bytes(32), epoch bytes(16), previous u64, actor text(64), step u64,
                     file_num u64, path bytes(..1024), side text(3), blob_id text(64), line_num u64,
                     message text(256)) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
-    let c = select topic, tip, revision, sequence, against, decision, policy from candidates using by_ticket
+    let c = select topic, tip, revision, sequence, decision, policy from candidates using by_ticket
         where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
     require one protection where singleton = 1 and version = c.policy else stale;
     require none landings where ticket = $ticket else stale;
     require one agent_pushes where generation = c.revision else stale;
@@ -1865,15 +1894,15 @@ query task_feedback(name text(64), version u64, delivery u64) for forge {
     order by key desc limit 1
 }
 
+-- `guard_stack` comes first and vouches for what the candidate goes on.
 command disposition(ticket bytes(32), epoch bytes(16), action text(8), approved bool,
                     attempt u64, state text(10), record_attempt u64, record_state text(10)) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
         and $action in ('changes', 'deferred', 'rejected') else stale;
-    let c = select topic, tip, revision, sequence, against, decision, policy, context, scope
+    let c = select topic, tip, revision, sequence, decision, policy, context, scope
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
     require one protection where singleton = 1 and version = c.policy else stale;
     require none landings where ticket = $ticket else stale;
     require one candidates using by_ticket where ticket = $ticket and
