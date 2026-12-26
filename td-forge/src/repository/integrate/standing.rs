@@ -7,7 +7,7 @@ mod line;
 mod policy;
 mod waits;
 pub(super) use compare::{Contents, Delta, Fresh};
-pub(super) use line::{awaited, front, hold, line, release, Place};
+pub(super) use line::{again, awaited, front, hold, line, release, Place};
 use opinion::wanted::Progress;
 pub(super) use policy::{
     of_main as policy, state as policy_at, State as Policy, Tip as MainTip, NAME as POLICY,

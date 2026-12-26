@@ -31,7 +31,7 @@ fn line_on(f: &Fixture, topic: &str, verdict: &str) -> String {
     format!("review td.git {topic} {tip} {main} {verdict} neon-1 high")
 }
 
-fn line(f: &Fixture, verdict: &str) -> String {
+pub(super) fn line(f: &Fixture, verdict: &str) -> String {
     line_on(f, TOPIC, verdict)
 }
 

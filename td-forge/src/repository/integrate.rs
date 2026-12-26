@@ -289,6 +289,7 @@ pub(crate) fn run(
             | "check-queue"
             | "run-check"
             | "retry-check"
+            | "free-checks"
             | "claim-check"
             | "complete-check"
             | "job-log"
@@ -847,6 +848,8 @@ struct Check {
     // Lost attempts of the key, counted to LOST_RETRIES, only while the
     // latest is canceled.
     lost: u64,
+    // `retry-check` put it back, and no builder has taken it since.
+    asked: bool,
 }
 
 impl Check {
@@ -858,6 +861,7 @@ impl Check {
             evidence: None,
             job: None,
             lost: 0,
+            asked: false,
         };
         db.query(
             "latest",
@@ -871,6 +875,7 @@ impl Check {
                     "canceled" => "canceled",
                     _ => return Err(invalid().into()),
                 };
+                check.asked = stack::flag(&r, 4)?;
                 if matches!(check.state, "pass" | "fail") {
                     check.evidence = Some(bytes(&r, 2)?);
                     check.finished_ms = number(&r, 3)?;

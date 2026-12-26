@@ -1439,18 +1439,59 @@ STATE EVIDENCE`. Manual attempts appear only in `check-log`. After
 lost output or a worker outage reconcile with both logs before retrying.
 For a manual takeover use `start-check`.
 
-To replace a stranded or failed scheduled job, use
-`retry-check REPO SUITE TICKET JOB running|fail|canceled`. Supply the
-current ticket and the job and state observed in the log. Require the
-same latest attempt in that state at commit. Never replace a pass or
-manual attempt. Advance the attempt number and return a fresh claim
-line. `claim-check` alone replaces a canceled attempt, which has no
-verdict to lose, and needs no retry, unless its key has lost two
-attempts ("Lost jobs"); then only a retry naming it runs the check
-again.
+#### Retry a check
+
+`retry-check REPO SUITE TICKET JOB running|fail|canceled` puts a job's check
+back for the builders. Supply the current ticket and the job and state observed
+in the log. JOB must be the latest attempt's, in that state, at commit. A pass
+and a manual attempt are never retried. One transaction ends the attempt, a
+running one as `superseded`, and puts after it an attempt that is `canceled`,
+has no job and is marked as asked for. `check-log` lists it. The next
+connected builder takes the check with a new attempt, under the rules of
+"The order of checks". The command starts nothing itself and prints:
+
+```text
+waiting BRANCH REV:TIP KEY ATTEMPT
+```
+
+- It holds for each key: the candidate's own, its result check's, that of
+  the check on the current main and [a group's](#a-group).
+- The last two serve only a landing by itself, so they are refused while
+  automatic landing is paused or main's policy allows none, and while the
+  branch, or one of the group's, has no place in [the line](#the-line), as
+  on hold, where a review asks for a fix or none allows it yet, or where a
+  check of its own failed or was lost too often. The refusal names the
+  branch, and says why and what lifts it. If it comes after the retry,
+  the check waits or ends like one that was never retried. The queue, the
+  PR's page and `checks` say why, and it goes on once that is lifted.
+- A group ends with the retry of its check. Its branches, also those that a
+  failure left to checks of their own, may then be checked together again,
+  with the others of the line. TICKET is the job's. A group of which a branch
+  has landed, was pushed again, was decided or lost its approval is not
+  retried.
+- A second retry of the same job is refused, since a later attempt stands.
+  So is one after a push, a decision, an override or a move of main: the
+  ticket, or the group, is no longer current. A push while the check waits
+  displaces it like any other.
+- A late report of a replaced job is refused.
+- Lost attempts of the key before the retry no longer count ("Lost jobs"). A
+  retry that a builder takes and loses is handed out again like any
+  other check.
+
 A previous full job can belong to a displaced ticket only when the
 current ticket uses exactly the same check key. A result check is
-always ticket-specific. A late completion loses to a committed retry.
+always ticket-specific.
+
+`claim-check` alone replaces a canceled attempt, which has no
+verdict to lose, and needs no retry, unless its key has lost two
+attempts; then only a retry naming the last job runs the check again.
+
+`free-checks REPO` ends each running job that no builder was given, without
+a verdict and as no lost attempt, so that the pool can take its check. It
+clears the key's lost attempts too. It looks at every running attempt. Jobs of `claim-check` and `run-check` look
+the same, so use it only where nobody checks by hand. No operator request
+of the server profile starts such a job, and its `prepare` service runs
+this once as it starts.
 
 ### The order of checks
 
@@ -1491,16 +1532,23 @@ These get no check. The first that holds is the reason told:
   anyway. Its result check, after a full pass, goes on. That reviewer's next
   review, a push or a [check override](#check-override) ends this. Where
   no review comes, for want of a reviewer or because it failed, checks go
-  on.
+  on;
+- for the full check on a moved main, any time at which nothing may land by
+  itself: automatic landing is paused or main's policy allows none, or no
+  review allows the push yet.
 
-An explicit retry is held up by neither the turn nor these reasons, except
-that a PR on another has no check of its own.
+A push's own check, or its result check, that `retry-check` put back goes
+with the approved and reviewed ones, and neither the owner's hold nor a
+review keeps it back. The check on a moved main has no such privilege. A
+retry that the operator pins to one connection or runs by hand is held up
+by neither the turn nor these reasons, but for that check. A PR on another
+has no check of its own in any case.
 
 A review that asks to wait can arrive while the push's full check runs.
 The next landing pass then ends that check, as no lost attempt, if a
 full check of another push waits for a builder. Otherwise it goes on: its
 result still tells the author something. A check that no connected builder
-took, or that the operator retried, goes on too.
+took goes on too, and so does a push's own that the operator retried.
 
 An endpoint hands out no full check in the moments when that would keep the
 line back for the length of one: while a branch of the line or of a group
@@ -1509,7 +1557,7 @@ allows is not yet prepared on the current main, or on the PR below, though
 nothing blocks that. The first would leave a builder busy when the next
 group can start; the second would check one branch alone that goes with the
 others. A line whose check merely runs keeps no other builder idle, and
-result checks and an explicit retry go on. So that a landing or a
+result checks and a retry pinned to one connection go on. So that a landing or a
 preparation that hangs stops no checks, each endpoint waits at most two
 minutes on one main. The commands do not ask again and do not wait.
 
@@ -1600,7 +1648,7 @@ An attempt that a restart of the forge cuts off is not lost ("A restart
 for an update"). A lost attempt reads `canceled` in `check-log` and on
 the pages, and is claimed again automatically like any canceled attempt,
 unless two attempts of its key were lost: a check that keeps losing its
-worker then waits for `retry-check ... canceled` naming the last job, or for
+worker then waits for a [retry](#retry-a-check) naming the last job, or for
 an override. Jobs from `claim-check` and `run-check` have no endpoint
 and are never lost. Recovery never reads a worker's local state and
 never infers a verdict.
@@ -3004,10 +3052,10 @@ agent's review asks to wait, `await-review` that none allows the candidate
 yet, and `await-main` that the full check has yet to pass on the current
 main. `fail-main` says that it failed there. While it waits for that check
 or the check failed, KEY is that check's, which `job-log` takes, and JOB
-its latest job, which `retry-check` takes with PREPARED. `await-group`
-says that the branch waits for the check of the open [group](#a-group) or
-for its turn to land on it, and KEY and JOB are that check's; a group's
-check takes no retry. Else each is `-`. `unprepared -` has no candidate.
+its latest job, which `retry-check` takes with PREPARED, or `-` while a
+retry waits. `await-group` says that the branch waits for the check of the
+open [group](#a-group) or for its turn to land on it, and KEY and JOB are
+that check's. Else each is `-`. `unprepared -` has no candidate.
 PLACE is the branch's number in the line, `held` or `-`. After an approval
 that is on hold for [commits of other PRs](#commits-that-change-hands), a
 line `took COMMIT BRANCH` for each run of them names the last one.
@@ -3125,7 +3173,8 @@ If the check fails, two attempts of it were lost, or a landing on its pass
 failed three times, the pass closes the
 group, and each of its branches that has not landed is checked by itself,
 one on another PR once it is on main, until it is pushed again: the good
-ones land, and the bad one waits for a fix or a retry. It keeps back those on
+ones land, and the bad one waits for a fix or a retry. An operator's retry of
+the group's check puts them together again. The bad one keeps back those on
 top of it and nobody else. Landings that failed for lack of room, memory or
 disk do not count: they say nothing of the branches, whose checks passed.
 The group and the line behind it then wait until there is some.

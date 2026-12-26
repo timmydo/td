@@ -109,15 +109,15 @@ can read all private data in the export, including submissions and logs.
 Keep this key only on the independent vault machine. It grants no
 approval, publication or restore action.
 
-For a ready retry, stop the old worker and inspect the job log. Move
-its key to the role `retry laptop TICKET JOB STATE` with `remove-key`
-and `add-key`, using the exact ticket, job and observed state (`running`
-or `fail`). Reconnect with `work-ready` in `one` mode, then move the key
-back to its original role. For a
-generic digest-only suite, `ssh operator retry-check SUITE TICKET JOB STATE`
-starts a replacement attempt. Transfer the matching candidate bundle
-privately and use `ssh operator complete-check JOB VERDICT DIGEST` only
-after verifying that attempt's report.
+To run a check again, take its job from the log and use
+`ssh operator retry-check SUITE TICKET JOB STATE` with the exact ticket, job
+and observed state (`running`, `fail` or `canceled`). The next builder that is
+free takes it ([retry a check](DESIGN.md#retry-a-check)). To choose the
+machine, stop its worker and move its key to the role `retry laptop TICKET
+JOB STATE` with `remove-key` and `add-key` instead. Reconnect with
+`work-ready` in `one` mode, then move the key back to its original role.
+Use `ssh operator complete-check JOB VERDICT DIGEST` only for a running job
+whose report you recovered and verified.
 
 The operator sends space-separated CLI words with the repository
 argument omitted. No quoting or shell expansion runs on the VM.
@@ -1384,12 +1384,17 @@ check. Read both logs, including after losing command output.
 "$forge" check-log "$repo" "$branch" "$pin" "$key"
 ```
 
-For a ready pool, fix the cause first, such as stale main history
-on a builder. For one connection only, the operator can set a fixed
-retry command on that builder's endpoint. Pin the observed ticket,
-job and state (`running` or `fail`). Run the worker in `one` mode.
-Restore the ordinary endpoint after the attempt. Check the logs
-again if the response is lost.
+For a pool, fix the cause first, such as stale main history on a builder.
+Then put the check back with the observed ticket, job and state (`running`,
+`fail` or `canceled`). The next free builder takes it.
+
+```sh
+"$forge" retry-check "$repo" "$suite" "$ticket" "$job" "$state"
+```
+
+To run it on one machine only, set a fixed retry command on that builder's
+endpoint instead. Run the worker in `one` mode. Restore the ordinary
+endpoint after the attempt. Check the logs again if the response is lost.
 
 ```sh
 "$forge" serve-ready "$repo" laptop "$identity" "$suite" "$ticket" "$job" "$state"
@@ -1409,8 +1414,8 @@ current ticket with the observed job ID and state (`running` or
 "$forge" run-check "$repo" "$suite" "$ticket" "$job" "$state" -- "$bridge"
 ```
 
-For an operator managing dispatch separately, `claim-check` or
-`retry-check` returns a [job description](DESIGN.md#check-scheduling).
+For an operator managing dispatch separately, `claim-check`
+returns a [job description](DESIGN.md#check-scheduling).
 Transfer the matching candidate bundle privately. Only the operator
 records verified outcomes. Never pass the forge socket to a worker.
 
@@ -1745,6 +1750,12 @@ A check that lost its builder twice ended without a result. It is not run
 again by itself, and its branch leaves the line. Once the builder is well,
 retry it with `canceled` in place of `fail`; the queue's badge leads to
 the log of that job, whose address ends in the job's ID.
+
+The next free builder then takes the check. The answer `waiting` names the
+branch, the push, the check's key and the attempt. A refusal says why: another
+attempt came since, the push, main or the approval changed, or nothing may
+land by itself now, as while the branch is on hold, its review asks for a fix
+or landing is paused. Lift that first, then retry.
 
 Take back one approval by the ID the list prints first, or stop all
 automatic landing and start it again:

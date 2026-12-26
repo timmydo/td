@@ -15,6 +15,15 @@ pub(super) struct Member {
     pub(super) topic: String,
 }
 
+impl Member {
+    /// Whether it is the branch as it was put in, under the same approval.
+    pub(super) fn is(&self, mark: &Mark) -> bool {
+        mark.consent.id == self.consent
+            && mark.consent.revision == self.revision
+            && mark.ticket == Some(self.ticket)
+    }
+}
+
 type Name = td_alloc::SmallText<64>;
 
 fn name(hex: &str) -> Result<Name, Failure> {

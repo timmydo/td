@@ -557,6 +557,7 @@ impl Lead {
     fn check(check: &Check, ticket: Option<&[u8; 32]>) -> Self {
         match (check.state, check.job) {
             ("unchecked", _) => Self::Builders,
+            _ if check.asked => Self::Builders,
             (_, Some(job)) => Self::Log(Id::Sha256(job)),
             _ => ticket.map_or(Self::Nowhere, |t| Self::Pr(Id::Sha256(*t), "#checks")),
         }
@@ -611,6 +612,11 @@ fn status(
         "fail" if failed.is_some() => (true, state, failed),
         "running" | "canceled" | "unchecked" | "fail" => (candidate, state, full),
         _ => return (label(state), key.map_or(Lead::Nowhere, Lead::History)),
+    };
+    // An operator's retry leaves an attempt that no job has had yet.
+    let step = match check {
+        Some(c) if step == "canceled" && c.asked => "unchecked",
+        _ => step,
     };
     let words = match (result, step) {
         (false, "running" | "fail" | "canceled") => label(step),
@@ -776,7 +782,7 @@ fn progress(check: &Check, checks: &Checks, ticket: &[u8; 32]) -> (&'static str,
         "pass" => ("Passed", lead),
         "fail" => ("Failed", lead),
         "running" => ("Running", lead),
-        "canceled" => ("Canceled", lead),
+        "canceled" if !check.asked => ("Canceled", lead),
         _ if checks.overridden => ("Not run", Lead::Pr(Id::Sha256(*ticket), "#decision")),
         _ if !std::ptr::eq(check, &checks.full) && checks.full.state != "pass" => {
             ("Not started", Lead::check(&checks.full, Some(ticket)))
@@ -1028,12 +1034,11 @@ fn check_info(
     page: &mut Page<'_, impl Reservations>,
     heading: &str,
     check: &Check,
-    checks: &Checks,
+    (words, lead): (&str, Lead),
     key: &[u8; 32],
     token: &[u8; 32],
     source: Option<origin::Origin>,
 ) -> Render {
-    let (words, lead) = progress(check, checks, token);
     page.markup(format_args!(
         r#"<article class="check"><div class="row"><strong>{heading}</strong>"#
     ))?;
@@ -1041,7 +1046,7 @@ fn check_info(
     page.markup(format_args!(">{words}"))?;
     page.text(lead.close())?;
     page.text("</div>")?;
-    if check.attempt > 0 {
+    if check.attempt > 0 && !check.asked {
         origin::summary(page, token, source.as_ref(), check.state == "pass")?;
     }
     page.markup(format_args!("<details><summary>Check details</summary><dl><dt>Attempt</dt><dd>{}</dd><dt>Check key</dt><dd><code>{}</code></dd>",check.attempt, Id::Sha256(*key)))?;
@@ -1272,7 +1277,7 @@ fn detail<W: Write>(
                     let (key, attempt) = (&m.key, m.check.attempt);
                     let origin =
                         origin::read(page.admission, db, format, m.revision, key, attempt)?;
-                    main = Some((m, origin));
+                    main = Some((m, origin, false));
                 }
             }
             Ok((context, checks, state, policy, full, record))
@@ -1322,7 +1327,7 @@ fn detail<W: Write>(
             rules = standing::policy(page.admission, path)?;
         }
         landing = !pause.paused && rules == standing::Policy::Valid;
-        let on_main = main.as_ref().map(|(m, _)| m.check.state);
+        let on_main = main.as_ref().map(|(m, ..)| m.check.state);
         let due = on_main.or(Some(state).filter(|s| *s != "pass"));
         let waits = matches!(due, Some("unchecked" | "canceled" | "await-record"));
         if waits {
@@ -1399,14 +1404,17 @@ fn detail<W: Write>(
             page.markup(format_args!(r#"<p id="turn">{told}."#))?;
             // Which steps a builder has passes for, only that one knows.
             let runs = !matches!(told.said, order::Said::Not(_));
-            if runs && main.as_ref().is_some_and(|(m, _)| m.check.attempt == 0) {
+            if runs && main.as_ref().is_some_and(|(m, ..)| m.check.attempt == 0) {
                 page.text(" It can be shorter than the first check: a step whose inputs did not change may keep its result.")?;
             }
             page.text("</p>")?;
         }
         // Unless it ran, only an automatic landing makes it due.
         let due = mark.as_ref().is_some_and(|m| m.waits.is_some());
-        main = main.filter(|(m, _)| due || m.check.attempt > 0);
+        main = main.filter(|(m, ..)| due || m.check.attempt > 0);
+        if let Some((.., wanted)) = &mut main {
+            *wanted = due;
+        }
         // Only these states show the offer.
         let shown = state == "stacked"
             || actions::OVERRIDABLE.contains(&state)
@@ -1489,8 +1497,9 @@ fn detail<W: Write>(
     Ok(page.add(&notes.body)?)
 }
 
-/// The full check on the current main, and who started it.
-type OnMain = (Main, Option<origin::Origin>);
+/// The full check on the current main, who started it and whether an
+/// automatic landing waits for it.
+type OnMain = (Main, Option<origin::Origin>, bool);
 
 /// The PR page after its changes: checks, agents' reviews, drafts
 /// and the task, the decision, then the review's details.
@@ -1526,7 +1535,7 @@ fn decision(
         page,
         name,
         &checks.full,
-        checks,
+        progress(&checks.full, checks, token),
         context,
         token,
         full_origin,
@@ -1536,7 +1545,7 @@ fn decision(
             page,
             "Result check",
             record,
-            checks,
+            progress(record, checks, token),
             token,
             token,
             record_origin,
@@ -1544,9 +1553,14 @@ fn decision(
     }
     let failed = main
         .as_ref()
-        .filter(|(m, _)| m.failed())
-        .map(|(m, _)| m.check.given_up());
-    if let Some((main, origin)) = main {
+        .filter(|(m, ..)| m.failed())
+        .map(|(m, ..)| m.check.given_up());
+    if let Some((main, origin, due)) = main {
+        let said = match progress(&main.check, checks, token) {
+            // No builder takes it without the approval.
+            (_, Lead::Builders) if !due => ("Not run", Lead::Pr(Id::Sha256(*token), "#decision")),
+            said => said,
+        };
         check_info(
             page,
             if matches!(policy.scope, Scope::Candidate) {
@@ -1555,7 +1569,7 @@ fn decision(
                 "Submission check on the current main"
             },
             &main.check,
-            checks,
+            said,
             &main.key,
             token,
             origin,
@@ -1805,6 +1819,7 @@ mod tests {
             evidence: None,
             job: claimed.then_some([job; 32]),
             lost: 0,
+            asked: false,
         }
     }
 
@@ -1935,6 +1950,26 @@ mod tests {
             ),
         ] {
             assert_eq!(shown(state, candidate, full, record), want, "{state}");
+        }
+        // An operator's retry waits for a builder like a new push.
+        for (state, candidate, full, words) in [
+            ("canceled", false, "canceled", "Waiting for a builder"),
+            ("await-record", false, "pass", "Result check waiting"),
+            ("canceled", true, "canceled", "Result check waiting"),
+        ] {
+            let asked = |state| Check {
+                job: None,
+                asked: state == "canceled",
+                ..check(state, 1)
+            };
+            let checks = Checks {
+                full: asked(full),
+                record: (full == "pass").then(|| asked("canceled")),
+                approval: None,
+                overridden: false,
+            };
+            let (said, lead) = status(state, candidate, Some(&ticket), Some(&checks));
+            assert!(said == words && matches!(lead, Lead::Builders), "{said}");
         }
     }
 

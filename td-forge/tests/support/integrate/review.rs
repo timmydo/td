@@ -175,18 +175,20 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     }
     let mut last = first.clone();
     for _ in 0..32 {
-        last = id(f.run(&["retry-check", "repo", SUITE, &plan.ticket, &last, "running"]));
+        f.run(&["retry-check", "repo", SUITE, &plan.ticket, &last, "running"]);
+        last = id(f.run(&["claim-check", "repo", SUITE]));
     }
     assert!(view(&f, &ticket).contains(&format!("?{history}#jobs")));
     f.submit("two");
     let recent = view(&f, &history);
-    assert_eq!(recent.matches("?log=").count(), 32);
+    // The page holds 32 attempts, and half of them wait for a retry, with no job.
+    assert_eq!(recent.matches("?log=").count(), 16);
     assert!(!recent.contains(&first) && recent.contains(&last));
     assert!(recent.contains("Canceled") && recent.contains("Superseded"));
-    assert!(recent.contains(&format!("?{history}&amp;through=1#jobs")));
+    assert!(recent.contains(&format!("?{history}&amp;through=33#jobs")));
     // Past the last push there is none more to show.
     let whole = view(&f, &format!("{history}&through={}", u64::MAX));
-    assert_eq!(whole.matches("?log=").count(), 32);
+    assert_eq!(whole.matches("?log=").count(), 16);
     let old = view(&f, &format!("{history}&through=1"));
     assert!(old.contains(&format!("?{log}")) && !old.contains(&last));
     assert!(old.contains("Latest attempts") && !old.contains("Earlier attempts"));

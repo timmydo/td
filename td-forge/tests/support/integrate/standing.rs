@@ -12,6 +12,8 @@ mod opinion;
 pub(super) mod order;
 #[path = "reads.rs"]
 mod reads;
+#[path = "retry.rs"]
+mod retry;
 #[path = "says.rs"]
 mod says;
 #[path = "stack.rs"]
@@ -1077,7 +1079,8 @@ fn a_moved_main_needs_the_full_check_on_the_exact_candidate() {
         assert!(p.status(&f).starts_with("pass "));
         // A retry names it like any other check.
         let job = failed.first().unwrap();
-        let line = f.run(&["retry-check", "repo", SUITE, &p.ticket, job, "fail"]);
+        f.run(&["retry-check", "repo", SUITE, &p.ticket, job, "fail"]);
+        let line = f.run(CLAIM);
         let job = line.split(' ').next().unwrap();
         assert_eq!(f.run(LAND), "");
         f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);

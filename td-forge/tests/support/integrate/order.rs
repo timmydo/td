@@ -28,7 +28,7 @@ fn plan(f: &Fixture, topic: &str) -> Plan {
 }
 
 /// What the author is told: each branch's line, and why it waits.
-fn said(f: &Fixture, topic: &str) -> String {
+pub(super) fn said(f: &Fixture, topic: &str) -> String {
     let mut ask = f.command(&["ssh", "repo", "td.git", "beta"]);
     let out = ask.env("SSH_ORIGINAL_COMMAND", "checks td.git").output();
     let text = String::from_utf8(out.unwrap().stdout).unwrap();
@@ -269,6 +269,30 @@ fn a_review_that_sends_a_push_back_ends_its_check_for_another() {
     assert_eq!(f.run(CLAIM), "");
 }
 
+/// The operator wants to know all the same, also with others waiting.
+#[test]
+#[ignore = "requires host Git"]
+fn a_retry_checks_a_push_that_a_review_sends_back() {
+    let (f, base) = pushed_all("branch", &[A]);
+    let (sent, other) = (A, B);
+    let failed = check(&f, "fail");
+    opinion::review_on(&f, sent, "wait", "Fix it.");
+    let p = plan(&f, sent);
+    let job = failed.first().unwrap();
+    f.run(&["retry-check", "repo", SUITE, &p.ticket, job, "fail"]);
+    assert_eq!(said(&f, sent), "Waiting for a builder: it is next");
+    let bin = schedule::bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    let _held = live(&f, &bin, "z", "held", "wait");
+    wait_for(|| p.status(&f).starts_with("running "));
+    push_on(&f, &base, other, "c/b", "new\n");
+    f.run(PREPARE);
+    f.run(LAND);
+    assert!(p.status(&f).starts_with("running "));
+    fs::write(f.scratch.path().join("held/release"), "").unwrap();
+    wait_for(|| p.status(&f).starts_with("pass "));
+}
+
 /// The packs of the older push are gone: it waits, and the other does not.
 #[test]
 #[ignore = "requires host Git"]
@@ -420,7 +444,8 @@ fn a_long_check_is_still_found_after_many_short_ones() {
             Uint(0),
         ];
         f.db.call_as(support::SCHEMA, "assign_builder", &given);
-        last = f.run(&["retry-check", "repo", SUITE, &ticket, &id, "running"]);
+        f.run(&["retry-check", "repo", SUITE, &ticket, &id, "running"]);
+        last = f.run(CLAIM);
     }
     opinion::review_on(&f, sent, "wait", "Fix it.");
     push_on(&f, &base, other, "c/b", "new\n");

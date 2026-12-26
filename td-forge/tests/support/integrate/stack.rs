@@ -1885,3 +1885,35 @@ fn a_stale_part_is_said_to_be_prepared() {
     pile.f.run(&["land", "repo", ticket, result]);
     assert_eq!(said(), "Approved to land when ready: being prepared");
 }
+
+/// The upper one is on the very main that the lower one left, but not with
+/// it any more.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_whose_lower_pr_landed_is_not_retried() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    let pile = Pile::two("branch");
+    approved(&pile, &[LOWER, UPPER]);
+    let failed = pile.check("fail");
+    assert_eq!(named(&failed), Some(UPPER));
+    pile.line.land();
+    assert_eq!(named(&pile.check("pass")), Some(LOWER));
+    assert_eq!(pile.line.land(), [LOWER]);
+    let (job, ticket) = (failed.first().unwrap(), failed.get(2).unwrap());
+    let upper = schedule::latest_on(&pile.f, UPPER, &pin_on(&pile.f, UPPER));
+    assert_eq!(&upper.ticket, ticket);
+    pile.f
+        .reject(&["retry-check", "repo", SUITE, ticket, job, "fail"]);
+    // Nor by a look from before that landing.
+    let db = &pile.f.db;
+    let (epoch, _) = db.txn_as(support::SCHEMA, &[("guard_generation", &[Uint(0)])]);
+    let (job, ticket, suite) = (id32(job), id32(ticket), id32(SUITE));
+    let args = [
+        Bytes(&job),
+        Bytes(&ticket),
+        Bytes(&epoch.store_epoch),
+        Bytes(&suite),
+        Text("fail"),
+    ];
+    assert!(!db.txn_as(support::SCHEMA, &[("retry_check", &args)]).1);
+}

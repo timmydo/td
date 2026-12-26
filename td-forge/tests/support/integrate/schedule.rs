@@ -540,15 +540,11 @@ fn retry_compares_the_observed_job_and_state() {
     };
     let results = [spawn(), spawn()].map(|child| child.wait_with_output().unwrap());
     assert_eq!(results.iter().filter(|r| r.status.success()).count(), 1);
-    let line = String::from_utf8(
-        results
-            .into_iter()
-            .find(|r| r.status.success())
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    assert!(line.ends_with(" 2 0 -\n"));
+    let waiting = format!("waiting {TOPIC} {pin} {} 2\n", p.context);
+    let said = results.into_iter().find(|r| r.status.success()).unwrap();
+    assert_eq!(String::from_utf8(said.stdout).unwrap(), waiting);
+    let line = f.run(CLAIM);
+    assert!(line.ends_with(" 3 0 -\n"));
     let second = line.split_ascii_whitespace().next().unwrap();
     assert_ne!(second, job);
     f.reject(&retry);
@@ -558,14 +554,15 @@ fn retry_compares_the_observed_job_and_state() {
     for state in ["running", "fail"] {
         f.reject(&["retry-check", "repo", SUITE, &p.ticket, second, state]);
     }
-    let record = claim_with_full(&f, &p, "record", "2");
+    let record = claim_with_full(&f, &p, "record", "3");
     f.run(&["complete-check", "repo", &record, "fail", EVIDENCE]);
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, &record, "running"]);
-    let row = f.run(&["retry-check", "repo", SUITE, &p.ticket, &record, "fail"]);
-    assert!(row.ends_with(&format!(" 2 2 {EVIDENCE}\n")));
+    f.run(&["retry-check", "repo", SUITE, &p.ticket, &record, "fail"]);
+    let row = f.run(CLAIM);
+    assert!(row.ends_with(&format!(" 3 3 {EVIDENCE}\n")));
     let job = row.split_ascii_whitespace().next().unwrap();
     f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
-    assert!(p.status(&f).starts_with("pass 2 "));
+    assert!(p.status(&f).starts_with("pass 3 "));
     let log = f.run(&["job-log", "repo", TOPIC, &pin, &p.ticket]);
     assert_eq!(log.lines().count(), 2);
     assert!(log.contains("record fail") && log.contains("record pass"));
@@ -584,14 +581,15 @@ fn stranded_full_job_follows_context_across_clean_replay() {
     let q = latest(&f, &pin);
     assert_eq!(p.context, q.context);
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, &first, "running"]);
-    let row = f.run(&["retry-check", "repo", SUITE, &q.ticket, &first, "running"]);
-    assert!(row.contains(&q.ticket) && row.ends_with(" 2 0 -\n"));
+    f.run(&["retry-check", "repo", SUITE, &q.ticket, &first, "running"]);
+    let row = f.run(CLAIM);
+    assert!(row.contains(&q.ticket) && row.ends_with(" 3 0 -\n"));
     f.reject(&["complete-check", "repo", &first, "pass", EVIDENCE]);
     let second = row.split_ascii_whitespace().next().unwrap();
     assert_eq!(
         f.run(&["job-log", "repo", TOPIC, &pin, &p.context]),
         format!(
-            "1 {first} {} full superseded -\n2 {second} {} full running -\n",
+            "1 {first} {} full superseded -\n3 {second} {} full running -\n",
             p.ticket, q.ticket
         )
     );

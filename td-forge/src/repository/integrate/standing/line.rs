@@ -37,6 +37,32 @@ impl Mark {
         awaited(self.review)
     }
 
+    /// Why it has no place in the line, and what lifts that. Its place alone
+    /// decides; the rest is only told.
+    pub(in super::super) fn out(&self) -> Option<&'static str> {
+        if matches!(self.place, Place::Nth(_)) {
+            None
+        } else if self.consent.held {
+            Some("is on hold: release-landing lifts that")
+        } else if self.gate.wait {
+            Some(
+                "has a review that asks for a fix: a push lifts that, or that reviewer's next word",
+            )
+        } else if self.reviewing() {
+            Some("waits for a review that is asked for: retry once one allows it")
+        } else if self.gate.missing() {
+            Some("has no review that allows it: ask for one with review-request")
+        } else if self.given_up || self.waits.as_ref().is_some_and(|m| m.check.given_up()) {
+            Some("lost its own check twice: retry that one, or push")
+        } else if self.state == "fail" || self.waits.as_ref().is_some_and(Main::failed) {
+            Some("failed its own check: retry that one, or push")
+        } else if !self.pending() {
+            Some("is decided or has no current candidate: see queue")
+        } else {
+            Some("waits for a PR below that is not in the line: see queue")
+        }
+    }
+
     fn stands(&self) -> bool {
         self.may()
             && !self.given_up
@@ -118,6 +144,19 @@ pub(in super::super) fn line(
     }
     order(&mut list);
     Ok(list)
+}
+
+/// The line as it is once the check on the current main under this key waits
+/// for a builder again. Whether a branch waits for that check.
+pub(in super::super) fn again(marks: &mut [Mark], ticket: &[u8; 32], key: &[u8; 32]) -> bool {
+    let its = marks.iter_mut().filter(|m| m.ticket == Some(*ticket));
+    let mut waits = its.filter_map(|m| m.waits.as_mut());
+    let Some(main) = waits.find(|main| main.key == *key) else {
+        return false;
+    };
+    (main.check.state, main.check.lost) = ("canceled", 0);
+    order(marks);
+    true
 }
 
 /// Keep a branch out of the line.

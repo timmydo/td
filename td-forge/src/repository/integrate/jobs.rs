@@ -7,6 +7,7 @@ pub(super) use bridge::collect;
 pub(crate) mod managed;
 mod pull;
 pub(crate) mod ready;
+mod retry;
 pub(crate) use pull::worker;
 pub(super) use pull::{Inquiry, Standing};
 
@@ -47,6 +48,8 @@ struct Job<'a> {
     exact: Option<&'a standing::Wanted>,
     // The branch is the last of a group, which is checked as a whole.
     group: Option<&'a group::Formed>,
+    // `retry-check` put it back.
+    asked: bool,
 }
 
 impl Job<'_> {
@@ -126,7 +129,7 @@ impl Job<'_> {
                     &root,
                     &self.id,
                     pool::eligible(
-                        self.prior != [0; 32],
+                        self.asked || self.prior != [0; 32],
                         self.prepared.prepared_ms,
                         self.prerequisite
                             .map(|_| self.prepared.checks.full.finished_ms),
@@ -361,6 +364,7 @@ fn claim(
         let job = Job {
             attempt: selected.attempt.checked_add(1).ok_or_else(invalid)?,
             prior: retry.map_or([0; 32], |r| r.job),
+            asked: selected.asked,
             expected,
             id,
             queue: &queue,
@@ -642,6 +646,12 @@ pub(super) fn run(
     mut args: impl Iterator<Item = OsString>,
     out: impl Write,
 ) -> Result<(), Failure> {
+    if command == "free-checks" {
+        return match args.next() {
+            None => retry::free(path),
+            Some(_) => Err(Failure::Usage),
+        };
+    }
     let first = args.next().ok_or(Failure::Usage)?;
     if command == "check-report" {
         if args.next().is_some() {
@@ -766,12 +776,19 @@ pub(super) fn run(
     if command == "check-queue" {
         return watch(admission, path, arg(&first)?, args, out);
     }
-    if matches!(command, "run-check" | "claim-check" | "retry-check") {
+    if command == "retry-check" {
+        let (Some(ticket), Some(job), Some(state), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            return Err(Failure::Usage);
+        };
+        let retry = Retry::parse(arg(&ticket)?, arg(&job)?, arg(&state)?)?;
+        return retry::run(admission, path, &checks::digest(arg(&first)?)?, &retry, out);
+    }
+    if matches!(command, "run-check" | "claim-check") {
         let suite = checks::digest(arg(&first)?)?;
         let mut args = args.peekable();
-        let retry = if command == "retry-check"
-            || (command == "run-check" && args.peek().is_some_and(|a| a != "--"))
-        {
+        let retry = if command == "run-check" && args.peek().is_some_and(|a| a != "--") {
             let (Some(ticket), Some(job), Some(state)) = (args.next(), args.next(), args.next())
             else {
                 return Err(Failure::Usage);

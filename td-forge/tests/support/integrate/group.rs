@@ -966,3 +966,192 @@ fn a_group_has_at_most_eight_branches() {
     assert_eq!(line.land(), group);
     assert_eq!(line.check("pass").get(BRANCH), Some(last));
 }
+
+/// A failed group's branches are checked together again.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_is_checked_again_on_a_retry() {
+    for end in ["fail", "lost"] {
+        let line = Line::new("branch", &[ONE, TWO]);
+        let (key, job, state) = match end {
+            "fail" => {
+                let job = line.check("fail");
+                assert_eq!(line.land(), Vec::<String>::new());
+                (job.get(12).unwrap().clone(), id(&job).to_owned(), "fail")
+            }
+            _ => {
+                line.lose_twice();
+                let said = fs::read_to_string(line.f.scratch.join("bridge.job")).unwrap();
+                let job: Vec<_> = said.split_whitespace().map(str::to_owned).collect();
+                (
+                    job.get(12).unwrap().clone(),
+                    id(&job).to_owned(),
+                    "canceled",
+                )
+            }
+        };
+        assert!(view(&line.f, "").contains("Failed together with others"));
+        let ticket = line.plan(OTHER).ticket;
+        let retry = ["retry-check", "repo", SUITE, &ticket, &job, state];
+        line.f.run(&retry);
+        line.f.reject(&retry);
+        assert!(!view(&line.f, "").contains("Failed together with others"));
+        let again = line.check("pass");
+        assert_eq!(again.get(12), Some(&key), "{end}");
+        assert_eq!(line.land(), [TOPIC, OTHER], "{end}");
+    }
+}
+
+/// Main moved since, so the group that failed is no more.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_of_an_older_main_is_not_retried() {
+    let line = Line::new("branch", &[ONE, TWO]);
+    let job = line.check("fail");
+    line.land();
+    line.push(THIRD, THREE, "third\n");
+    line.f.run(PREPARE);
+    let ticket = line.plan(OTHER).ticket;
+    by_hand(&line.f, &line.plan(THIRD));
+    line.f.run(PREPARE);
+    for ticket in [ticket, line.plan(OTHER).ticket] {
+        line.f
+            .reject(&["retry-check", "repo", SUITE, &ticket, id(&job), "fail"]);
+    }
+}
+
+/// Such a check is only for a landing by itself, of each of its branches.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_is_not_retried_while_one_of_it_may_not_land() {
+    let line = Line::new("branch", &[ONE, TWO]);
+    let failed = line.check("fail");
+    line.land();
+    let ticket = line.plan(OTHER).ticket;
+    let retry = ["retry-check", "repo", SUITE, &ticket, id(&failed), "fail"];
+    let refused = |why: &str| {
+        let said = retry::refusal(&line.f, &retry);
+        assert!(said.contains(why), "{said}");
+    };
+    let list = line.f.run(&["standing-approvals", "repo"]);
+    let held = list.lines().find(|l| l.contains(TOPIC)).unwrap();
+    let consent = held.split(' ').next().unwrap();
+    line.f.run(&["hold-landing", "repo", consent]);
+    refused(&format!("{TOPIC} is on hold"));
+    line.f.run(&["release-landing", "repo", consent]);
+    opinion::review_on(&line.f, TOPIC, "wait", "Fix it.");
+    refused(&format!("{TOPIC} has a review that asks for a fix"));
+    opinion::review_on(&line.f, TOPIC, "approve", "");
+    line.f.run(&["pause-landing", "repo"]);
+    refused("paused: resume-landing");
+    line.f.run(&["resume-landing", "repo"]);
+    line.f.run(&retry);
+    let again = line.check("pass");
+    assert_eq!(again.get(12), failed.get(12));
+    assert_eq!(line.land(), [TOPIC, OTHER]);
+    // Without one of its branches it can never run again.
+    let line = Line::new("branch", &[ONE, TWO]);
+    let failed = line.check("fail");
+    line.land();
+    let ticket = line.plan(OTHER).ticket;
+    line.push(TOPIC, ONE, "another\n");
+    let retry = ["retry-check", "repo", SUITE, &ticket, id(&failed), "fail"];
+    let said = retry::refusal(&line.f, &retry);
+    assert!(said.contains("was pushed again"), "{said}");
+}
+
+/// No landing pass has to come between.
+#[test]
+#[ignore = "requires host Git"]
+fn a_running_group_that_is_retried_is_handed_out_at_once() {
+    let line = Line::new("branch", &[ONE, TWO]);
+    let first = line.start();
+    let ticket = line.plan(OTHER).ticket;
+    line.f
+        .run(&["retry-check", "repo", SUITE, &ticket, id(&first), "running"]);
+    assert!(view(&line.f, "").contains("Waiting for a builder"));
+    line.late(&first);
+    let again = line.check("pass");
+    assert_eq!(again.get(12), first.get(12));
+    assert_eq!(line.land(), [TOPIC, OTHER]);
+}
+
+/// Main is where the group left it, which is no longer the same group.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_of_which_a_branch_landed_is_not_retried() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    let line = Line::new("branch", FILES);
+    let job = line.start();
+    let ticket = line.plan(THIRD).ticket;
+    by_hand(&line.f, &line.plan(TOPIC));
+    let retry = ["retry-check", "repo", SUITE, &ticket, id(&job), "running"];
+    let said = retry::refusal(&line.f, &retry);
+    assert!(said.contains("was pushed again"), "{said}");
+    // Nor does the store take one that was looked at just before.
+    let (epoch, _) = line
+        .f
+        .db
+        .txn_as(support::SCHEMA, &[("guard_generation", &[Uint(0)])]);
+    let (job32, ticket, suite) = (id32(id(&job)), id32(&ticket), id32(SUITE));
+    let args = [
+        Bytes(&job32),
+        Bytes(&ticket),
+        Bytes(&epoch.store_epoch),
+        Bytes(&suite),
+        Text("running"),
+    ];
+    assert!(
+        !line
+            .f
+            .db
+            .txn_as(support::SCHEMA, &[("retry_check", &args)])
+            .1
+    );
+    line.end(&job, "pass");
+    assert_eq!(line.land(), [OTHER, THIRD]);
+}
+
+/// Only branches in the line are ever checked together.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_is_not_retried_while_one_of_it_is_out_of_the_line() {
+    use td_db_types::Value::{Bytes, Uint};
+    for end in ["fail", "lost", "decided"] {
+        let line = Line::new("branch", &[ONE, TWO]);
+        let failed = line.check("fail");
+        line.land();
+        let (first, ticket) = (line.plan(TOPIC).ticket, line.plan(OTHER).ticket);
+        let retry = ["retry-check", "repo", SUITE, &ticket, id(&failed), "fail"];
+        let (own, state, why) = match end {
+            "fail" => (line.check("fail"), "fail", "failed its own check"),
+            "lost" => {
+                let mut own = Vec::new();
+                for _ in 0..2 {
+                    own = line.start();
+                    let lost = [Bytes(&id32(id(&own))), Uint(1)];
+                    line.f.db.call_as(support::SCHEMA, "lose_job", &lost);
+                }
+                (own, "canceled", "lost its own check twice")
+            }
+            _ => {
+                let pin = pin_on(&line.f, TOPIC);
+                line.f
+                    .run(&["mark-review", "repo", TOPIC, &pin, "0", "deferred"]);
+                (Vec::new(), "", "was pushed again, decided")
+            }
+        };
+        line.land();
+        let said = retry::refusal(&line.f, &retry);
+        assert!(said.contains(&format!("{TOPIC} {why}")), "{end}: {said}");
+        if !own.is_empty() {
+            assert_eq!(own.get(BRANCH).unwrap(), TOPIC);
+            // Its own retry brings it back into the line.
+            line.f
+                .run(&["retry-check", "repo", SUITE, &first, id(&own), state]);
+            line.f.run(&retry);
+            assert_eq!(line.check("pass").get(12), failed.get(12), "{end}");
+            assert_eq!(line.land(), [TOPIC, OTHER], "{end}");
+        }
+    }
+}

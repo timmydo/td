@@ -497,6 +497,13 @@ pub(super) fn service(role: &str) -> io::Result<()> {
         "prepare" => loop {
             if Path::new(REPO).try_exists()? {
                 if let Ok(hash) = suite(&mut [0; 128]) {
+                    // No operator request of this profile runs one by hand.
+                    if success(&mut forge("free-checks")).is_err() {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "td-forge: checks that no builder holds were not looked for"
+                        );
+                    }
                     return Err(forge("prepare-live").args([IDENTITY, hash, "5"]).exec());
                 }
             }

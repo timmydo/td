@@ -555,7 +555,8 @@ fn a_check_lost_twice_waits_for_an_explicit_retry() {
         .nth(1)
         .unwrap();
     f.run(&["retry-check", "repo", SUITE, &plan.ticket, job, "canceled"]);
-    assert_eq!(log(), "1 canceled -\n2 canceled -\n3 running -\n");
+    let passed = format!("1 canceled -\n2 canceled -\n3 canceled -\n4 pass {EVIDENCE}\n");
+    wait_for(|| log() == passed);
     for dir in ["held", "again"] {
         std::fs::write(f.scratch.path().join(dir).join("release"), "").unwrap();
     }
