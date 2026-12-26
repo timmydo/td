@@ -1701,14 +1701,26 @@ fn provision_machine_id(path: &Path) -> Result<Outcome, Failure> {
 }
 
 /// Delegate Ed25519 generation and fingerprinting to `ssh-keygen`. A complete existing
-/// pair is preserved; an incomplete pair is a hard error rather than an invitation
-/// to overwrite or silently repair the machine's identity.
+/// pair is preserved. A power cut in the first boot leaves a private key without its
+/// public half, or an empty file: the public half is written from the private key, and
+/// a pair without a private key's bytes, which was never an identity, is generated.
+/// A lone public key means the identity is lost, and that is a hard error.
 fn provision_host_key(config: &Config, plan: &Plan) -> Result<(Outcome, String), Failure> {
-    let private_exists = path_exists(&plan.host_key)?;
-    let public_exists = path_exists(&plan.host_key_pub)?;
-    let outcome = match (private_exists, public_exists) {
+    let private_written = is_written(&plan.host_key)?;
+    let public_written = is_written(&plan.host_key_pub)?;
+    let outcome = match (private_written, public_written) {
         (true, true) => Outcome::Present,
+        (true, false) => {
+            let derived = derive_public_key(config, plan)?;
+            write_durably(&plan.host_key_pub, derived.as_bytes(), 0o644)?;
+            Outcome::Present
+        }
         (false, false) => {
+            // `ssh-keygen` refuses a name that is taken, so an empty file that
+            // cannot be removed is reported there.
+            for path in [&plan.host_key, &plan.host_key_pub] {
+                let _ = std::fs::remove_file(path);
+            }
             let output = std::process::Command::new(&config.keygen)
                 .arg("-q")
                 .arg("-t")
@@ -1731,15 +1743,13 @@ fn provision_host_key(config: &Config, plan: &Plan) -> Result<(Outcome, String),
             require_keygen_success(config, "generate Ed25519 host key", &output)?;
             Outcome::Created
         }
-        _ => {
+        (false, true) => {
             return Err(Failure::Failed(format!(
-                "incomplete SSH host identity: private key {} is {}, public key {} is {}. \
-                 Refusing to replace or reconstruct either file; restore the pair or move \
-                 both aside deliberately",
+                "incomplete SSH host identity: private key {} is missing or empty, public key \
+                 {} is present. Refusing to replace either file; restore the private key or \
+                 move both aside deliberately",
                 plan.host_key.display(),
-                if private_exists { "present" } else { "missing" },
                 plan.host_key_pub.display(),
-                if public_exists { "present" } else { "missing" }
             )))
         }
     };
@@ -1767,34 +1777,10 @@ fn provision_host_key(config: &Config, plan: &Plan) -> Result<(Outcome, String),
     // private key and derive its public half before trusting either one: otherwise a
     // valid but mismatched .pub file would make us report a fingerprint the daemon
     // does not present, while a malformed private key would still look "stable".
-    let output = std::process::Command::new(&config.keygen)
-        .arg("-y")
-        .arg("-P")
-        .arg("")
-        .arg("-f")
-        .arg(&plan.host_key)
-        .output()
-        .map_err(|e| {
-            Failure::Failed(format!(
-                "run `{}` to derive the public key from {}: {e}",
-                config.keygen,
-                plan.host_key.display()
-            ))
-        })?;
-    require_keygen_success(config, "derive Ed25519 public host key", &output)?;
-    let derived = String::from_utf8(output.stdout).map_err(|e| {
-        Failure::Failed(format!(
-            "`{} -y` printed a non-UTF-8 public key for {}: {e}",
-            config.keygen,
-            plan.host_key.display()
-        ))
-    })?;
+    let derived = derive_public_key(config, plan)?;
     let public = std::fs::read_to_string(&plan.host_key_pub)
         .map_err(|e| Failure::Failed(format!("read {}: {e}", plan.host_key_pub.display())))?;
-    let derived_identity = ed25519_public_identity(
-        &derived,
-        &format!("public key derived from {}", plan.host_key.display()),
-    )?;
+    let derived_identity = derived_identity(&derived, plan)?;
     let recorded_identity = ed25519_public_identity(
         &public,
         &format!("recorded public key {}", plan.host_key_pub.display()),
@@ -1852,6 +1838,41 @@ fn provision_host_key(config: &Config, plan: &Plan) -> Result<(Outcome, String),
     Ok((outcome, fingerprint.to_string()))
 }
 
+/// The public key line of the private host key, which `ssh-keygen` parses first.
+fn derive_public_key(config: &Config, plan: &Plan) -> Result<String, Failure> {
+    let output = std::process::Command::new(&config.keygen)
+        .arg("-y")
+        .arg("-P")
+        .arg("")
+        .arg("-f")
+        .arg(&plan.host_key)
+        .output()
+        .map_err(|e| {
+            Failure::Failed(format!(
+                "run `{}` to derive the public key from {}: {e}",
+                config.keygen,
+                plan.host_key.display()
+            ))
+        })?;
+    require_keygen_success(config, "derive Ed25519 public host key", &output)?;
+    let derived = String::from_utf8(output.stdout).map_err(|e| {
+        Failure::Failed(format!(
+            "`{} -y` printed a non-UTF-8 public key for {}: {e}",
+            config.keygen,
+            plan.host_key.display()
+        ))
+    })?;
+    derived_identity(&derived, plan)?;
+    Ok(derived)
+}
+
+fn derived_identity(derived: &str, plan: &Plan) -> Result<(String, String), Failure> {
+    ed25519_public_identity(
+        derived,
+        &format!("public key derived from {}", plan.host_key.display()),
+    )
+}
+
 fn ed25519_public_identity(text: &str, source: &str) -> Result<(String, String), Failure> {
     let mut words = text.split_whitespace();
     let algorithm = words.next();
@@ -1873,9 +1894,19 @@ fn ed25519_public_identity(text: &str, source: &str) -> Result<(String, String),
 }
 
 fn path_exists(path: &Path) -> Result<bool, Failure> {
+    Ok(inspect(path)?.is_some())
+}
+
+/// Whether `path` is there with something in it: a cut between creating a
+/// file and syncing it leaves it empty.
+fn is_written(path: &Path) -> Result<bool, Failure> {
+    Ok(inspect(path)?.is_some_and(|metadata| !metadata.is_file() || metadata.len() > 0))
+}
+
+fn inspect(path: &Path) -> Result<Option<std::fs::Metadata>, Failure> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Failure::Failed(format!(
             "inspect {} before provisioning: {error}",
             path.display()
@@ -3053,6 +3084,102 @@ mod tests {
             "{held}"
         );
         assert_eq!(held.lines().count(), 2);
+    }
+
+    /// What a power cut in the first boot leaves is completed: a private key
+    /// alone keeps its identity, and one that never got its bytes is made
+    /// again. A public key alone, or a private one that does not parse, is
+    /// refused and left as it is.
+    #[test]
+    fn an_interrupted_first_boot_is_completed_and_a_lost_identity_refused() {
+        // The shell writes the script, so no descriptor open for writing it
+        // can reach a child of another test and make its start fail.
+        const KEYGEN: &str = r#"#!/bin/sh
+for path; do :; done
+case "$1" in
+-q) for file in "$path" "$path.pub"; do [ ! -e "$file" ] || exit 1; done
+    echo NEW > "$path"; echo 'ssh-ed25519 NEW' > "$path.pub" ;;
+-y) read -r key < "$path"
+    case "$key" in OLD|NEW) echo "ssh-ed25519 $key" ;; *) exit 1 ;; esac ;;
+-l) echo '256 SHA256:stub td-ssh-host-key (ED25519)' ;;
+esac
+"#;
+        let scratch = td_fs::TempDir::new("td-firstboot-host-key").unwrap();
+        let keygen = scratch.join("keygen");
+        assert!(std::process::Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(KEYGEN)
+            .arg(&keygen)
+            .status()
+            .unwrap()
+            .success());
+        let refused: [Option<&str>; 2] = [None, None];
+        for (case, before, after) in [
+            (
+                "new",
+                [None, None],
+                [Some("NEW\n"), Some("ssh-ed25519 NEW\n")],
+            ),
+            (
+                "public missing",
+                [Some("OLD\n"), None],
+                [Some("OLD\n"), Some("ssh-ed25519 OLD\n")],
+            ),
+            (
+                "public empty",
+                [Some("OLD\n"), Some("")],
+                [Some("OLD\n"), Some("ssh-ed25519 OLD\n")],
+            ),
+            (
+                "private empty",
+                [Some(""), None],
+                [Some("NEW\n"), Some("ssh-ed25519 NEW\n")],
+            ),
+            (
+                "private missing",
+                [None, Some("ssh-ed25519 OLD\n")],
+                refused,
+            ),
+            (
+                "private lost its bytes",
+                [Some(""), Some("ssh-ed25519 OLD\n")],
+                refused,
+            ),
+            ("private malformed", [Some("BAD\n"), None], refused),
+        ] {
+            let state = scratch.join(case);
+            let config = config(&[
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--keygen",
+                keygen.to_str().unwrap(),
+            ])
+            .unwrap();
+            let plan = Plan::of(&config);
+            std::fs::create_dir_all(&plan.key_dir).unwrap();
+            let files = [&plan.host_key, &plan.host_key_pub];
+            for (path, text) in files.iter().zip(before) {
+                if let Some(text) = text {
+                    std::fs::write(path, text).unwrap();
+                }
+            }
+            let read = || files.map(|path| std::fs::read_to_string(path).ok());
+            let held = before.map(|text| text.map(str::to_string));
+            match provision_host_key(&config, &plan) {
+                Ok((outcome, _)) => {
+                    assert_eq!(read(), after.map(|text| text.map(str::to_string)), "{case}");
+                    let made = after[0] == Some("NEW\n");
+                    assert_eq!(outcome == Outcome::Created, made, "{case}");
+                    let modes = files
+                        .map(|path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777);
+                    assert_eq!(modes, [0o600, 0o644], "{case}");
+                }
+                Err(_) => {
+                    assert_eq!(after, refused, "{case}");
+                    assert_eq!(read(), held, "{case}");
+                }
+            }
+        }
     }
 
     #[test]

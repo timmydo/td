@@ -320,19 +320,25 @@ pub fn recipe() -> Recipe {
                        printf '%s\\n' \"$out\" | grep -q TD-FIRSTBOOT && \
                          {{ echo \"td-firstboot emitted a marker for a $case host-key pair: $out\" >&2; exit 1; }}; \
                      done; \
-                     for missing in private public; do \
-                       state=\"{{root}}/state-missing-$missing\"; mkdir -p \"$state/ssh\" || exit 1; \
+                     for case in public-only interrupted; do \
+                       state=\"{{root}}/state-$case\"; mkdir -p \"$state/ssh\" || exit 1; \
                        private=\"$state/ssh/ssh_host_ed25519_key\"; public=\"$private.pub\"; \
-                       printf 'STUB PRIVATE KEY\\n' > \"$private\"; \
-                       printf 'ssh-ed25519 STUB recorded\\n' > \"$public\"; \
-                       chmod 0600 \"$private\"; chmod 0644 \"$public\"; \
-                       case \"$missing\" in private) rm \"$private\" ;; public) rm \"$public\" ;; esac; \
+                       case \"$case\" in \
+                         public-only) printf 'ssh-ed25519 STUB recorded\\n' > \"$public\"; chmod 0644 \"$public\" ;; \
+                         interrupted) printf 'STUB PRIVATE KEY\\n' > \"$private\"; chmod 0600 \"$private\" ;; \
+                       esac; \
                        out=$('{bin}' provision --state-dir \"$state\" \
                          --keygen '{{root}}/keygen-stub' 2>/dev/null); st=$?; \
+                       if [ \"$case\" = interrupted ]; then \
+                         [ \"$st\" -eq 0 ] && [ \"$(cat \"$private\")\" = 'STUB PRIVATE KEY' ] && \
+                           [ \"$(cat \"$public\")\" = 'ssh-ed25519 STUB td-ssh-host-key' ] || \
+                           {{ echo 'td-firstboot did not complete the pair a power cut left without its public key' >&2; exit 1; }}; \
+                         continue; \
+                       fi; \
                        [ \"$st\" -ne 0 ] || \
-                         {{ echo \"td-firstboot accepted a host-key pair missing its $missing half\" >&2; exit 1; }}; \
+                         {{ echo 'td-firstboot accepted a public host key without its private half' >&2; exit 1; }}; \
                        printf '%s\\n' \"$out\" | grep -q TD-FIRSTBOOT && \
-                         {{ echo \"td-firstboot emitted a marker for a pair missing $missing: $out\" >&2; exit 1; }}; \
+                         {{ echo \"td-firstboot emitted a marker for a public host key alone: $out\" >&2; exit 1; }}; \
                      done; \
                      :"
                 ),
@@ -346,7 +352,7 @@ pub fn recipe() -> Recipe {
     });
     steps.push(Step::WriteFile {
         path: "{out}/result".into(),
-        content: "PASS: td-firstboot is a statically-linked ELF64 x86-64 executable (ET_EXEC) with no PT_INTERP and no dynamic NEEDED entry; a first provision mints a 32-hex machine-id, an SSH host key pair, and a deny-all authorized_keys, reporting TD-FIRSTBOOT-NEW-OK; a second provision over the same state reports TD-FIRSTBOOT-STABLE-OK with an unchanged machine-id and host-key fingerprint; and it refuses (non-zero, no marker) a keygen that fails, writes nothing, or reports a malformed fingerprint, an unknown argument, a malformed machine-id, incomplete keypairs, and malformed, wrong-type, or mismatched complete host-key pairs; and with --application-home/--application-owner it provisions the mail (td-mail) and news (td-news) configurations once under HOME/.config as 0700 directories and 0600 files owned by that user, reports the identity STABLE rather than NEW, never rewrites an edited file and restores a missing one, refuses half the pair or a root owner (exit 2), skips an absent home with a diagnostic, and starts td-mail (offline, CLI mode) and td-news (feed load) from the provisioned files\n".into(),
+        content: "PASS: td-firstboot is a statically-linked ELF64 x86-64 executable (ET_EXEC) with no PT_INTERP and no dynamic NEEDED entry; a first provision mints a 32-hex machine-id, an SSH host key pair, and a deny-all authorized_keys, reporting TD-FIRSTBOOT-NEW-OK; a second provision over the same state reports TD-FIRSTBOOT-STABLE-OK with an unchanged machine-id and host-key fingerprint; and it refuses (non-zero, no marker) a keygen that fails, writes nothing, or reports a malformed fingerprint, an unknown argument, a malformed machine-id, a public host key without its private half, and malformed, wrong-type, or mismatched complete host-key pairs; it completes a pair a power cut left without its public key; and with --application-home/--application-owner it provisions the mail (td-mail) and news (td-news) configurations once under HOME/.config as 0700 directories and 0600 files owned by that user, reports the identity STABLE rather than NEW, never rewrites an edited file and restores a missing one, refuses half the pair or a root owner (exit 2), skips an absent home with a diagnostic, and starts td-mail (offline, CLI mode) and td-news (feed load) from the provisioned files\n".into(),
         exec: false,
     });
     steps.push(Step::Require {
