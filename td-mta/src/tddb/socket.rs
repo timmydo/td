@@ -193,11 +193,11 @@ mod tests {
         (socket, peer)
     }
 
-    fn ready(mail: &MailSchema) -> Answer<'static> {
+    fn ready(schema_version: u64) -> Answer<'static> {
         Answer::Ready(Ready {
             store_id: [1; 16],
             store_epoch: [2; 16],
-            schema_version: mail.schema().version(),
+            schema_version,
             commit_seq: 0,
             limits: Limits {
                 blob_max: BLOB_MAX,
@@ -308,7 +308,7 @@ mod tests {
         let budget = Budget::new(64 << 20).unwrap();
         let mail = MailSchema::load(&budget).unwrap();
         let (socket, mut peer) = pair(Duration::from_secs(1), STEP);
-        reply(&mut peer, ready(&mail));
+        reply(&mut peer, ready(mail.schema().version()));
         reply(&mut peer, Answer::Time(31));
         let (mut db, _) = mail
             .hello(Role::Owner, &budget, [7; 16], || Ok(socket))
@@ -338,6 +338,11 @@ mod tests {
                 client::Refusal::SchemaChanged
             )))
         ));
+        // Nor is one that takes the schema, but says it has another version.
+        let (socket, mut peer) = pair(STEP, STEP);
+        reply(&mut peer, ready(mail.schema().version() + 1));
+        let refused = mail.hello(Role::Receive, &budget, [7; 16], || Ok(socket));
+        assert!(matches!(refused, Err(ConnectError::Local(Error::Corrupt))));
     }
 
     #[test]

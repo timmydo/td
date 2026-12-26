@@ -528,7 +528,7 @@ fn only_the_owner_installs_the_store_and_a_restart_keeps_it() {
     let read = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |_| Ok(()));
     assert!(read.is_ok(), "{read:?}");
     let other = td_mta_schema::snapshot::service(&mut db, 5000, &[8; 16], |_| Ok(()));
-    assert!(other.is_err());
+    assert_eq!(other, Err(td_mta_schema::snapshot::Error::Epoch));
 }
 
 #[test]
