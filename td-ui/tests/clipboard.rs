@@ -94,7 +94,7 @@ fn a_picture_arrives_whole_up_to_its_budget_in_no_more_room_than_that() {
     assert!(bytes.capacity() <= MAX_IMAGE_BYTES, "{}", bytes.capacity());
     assert!(bytes.iter().all(|&b| b == 0xa5));
     let over = feed_picture(MAX_IMAGE_BYTES + 1).unwrap_err();
-    assert_eq!(over.to_string(), "clipboard paste byte budget");
+    assert_eq!(over.kind(), io::ErrorKind::FileTooLarge);
     // Bytes that are not UTF-8 are a picture's, and text's failure.
     let (mut incoming, mut peer) = Incoming::begin_image(0).unwrap();
     peer.write_all(&[0xff, 0xfe]).unwrap();

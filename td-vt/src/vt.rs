@@ -21,8 +21,10 @@ const MAX_CSI_PARAMS: usize = 32;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 /// An OSC's payload past this is dropped whole.
 const MAX_OSC: usize = 4096;
-/// A clipboard write is bounded independently of other OSC strings.
-const MAX_CLIPBOARD: usize = 64 * 1024;
+/// A clipboard write is bounded independently of other OSC strings: td's
+/// windows' own clipboard bound (`td_widgets::clipboard::MAX_BYTES`). One
+/// past it is refused, and says so. Held only from a write to its taking.
+const MAX_CLIPBOARD: usize = 1024 * 1024;
 const MAX_CLIPBOARD_OSC: usize = 5 + MAX_CLIPBOARD.div_ceil(3) * 4;
 /// The OSC 8 links the model remembers; a cell whose link has been
 /// forgotten is no link.
@@ -1602,6 +1604,8 @@ pub struct Terminal {
     osc: Vec<u8>,
     osc_overflow: bool,
     clipboard_write: Option<String>,
+    /// A clipboard write was past `MAX_CLIPBOARD`.
+    clipboard_refused: bool,
     /// The OSC 8 links cells name, oldest first, ids rising, at most
     /// `MAX_LINKS`; an id is never given twice, so a forgotten link's
     /// cells can never name a later one.
@@ -1623,13 +1627,24 @@ struct Link {
     uri: String,
 }
 
+fn unpadded(encoded: &[u8]) -> &[u8] {
+    encoded
+        .strip_suffix(b"==")
+        .or_else(|| encoded.strip_suffix(b"="))
+        .unwrap_or(encoded)
+}
+
+/// The text of an OSC 52 write to the clipboard, still encoded; another
+/// selection is not one this profile has.
+fn clipboard_write(osc: &[u8]) -> Option<&[u8]> {
+    osc.strip_prefix(b"52;c;")
+        .or_else(|| osc.strip_prefix(b"52;;"))
+}
+
 /// OSC 52's canonical padded or unpadded base64, never a query or another
 /// selection target. MIME whitespace and nonzero trailing bits are refused.
 fn clipboard_text(admission: &impl Reservations, encoded: &[u8]) -> Option<String> {
-    let unpadded = encoded
-        .strip_suffix(b"==")
-        .or_else(|| encoded.strip_suffix(b"="))
-        .unwrap_or(encoded);
+    let unpadded = unpadded(encoded);
     let padding = encoded.len() - unpadded.len();
     if unpadded.len() % 4 == 1
         || (padding != 0
@@ -1702,6 +1717,7 @@ impl Terminal {
             osc: Vec::new(),
             osc_overflow: false,
             clipboard_write: None,
+            clipboard_refused: false,
             links: VecDeque::new(),
             next_link: 1,
             prompt_pending: false,
@@ -1713,6 +1729,13 @@ impl Terminal {
     /// The adapter owns focus, serial and clipboard policy.
     pub fn take_clipboard_write(&mut self) -> Option<String> {
         self.clipboard_write.take()
+    }
+
+    /// Whether an OSC 52 clipboard write was too large to take since this
+    /// was last asked: the clipboard keeps what it had, which the person
+    /// must be told.
+    pub fn take_clipboard_refused(&mut self) -> bool {
+        core::mem::take(&mut self.clipboard_refused)
     }
 
     /// The window title the child set with OSC 0 or 2, while it has one.
@@ -2455,13 +2478,18 @@ impl Terminal {
     /// A string's byte. An OSC's payload is kept to its bound and acted
     /// on when BEL or ESC (the start of ST) ends it; CAN and SUB cancel it.
     fn string_byte(&mut self, admission: &impl Reservations, kind: StringKind, byte: u8) {
-        if matches!(byte, 0x18 | 0x1a) {
-            self.parser = ParserState::Ground;
-            return;
-        }
-        if matches!(byte, 0x07 | 0x1b) {
-            if kind == StringKind::Osc && !self.osc_overflow {
-                self.dispatch_osc(admission);
+        if matches!(byte, 0x07 | 0x18 | 0x1a | 0x1b) {
+            let cancelled = matches!(byte, 0x18 | 0x1a);
+            if kind == StringKind::Osc && !cancelled {
+                if !self.osc_overflow {
+                    self.dispatch_osc(admission);
+                } else if clipboard_write(&self.osc).is_some() {
+                    self.clipboard_refused = true;
+                }
+            }
+            // A clipboard write's room is not kept.
+            if self.osc.capacity() > 2 * MAX_OSC {
+                self.osc = Vec::new();
             }
             self.parser = if byte == 0x1b {
                 ParserState::Escape
@@ -2471,7 +2499,7 @@ impl Terminal {
             return;
         }
         if kind == StringKind::Osc && !self.osc_overflow {
-            let limit = if self.osc.starts_with(b"52;") {
+            let limit = if clipboard_write(&self.osc).is_some() {
                 MAX_CLIPBOARD_OSC
             } else {
                 MAX_OSC
@@ -2494,12 +2522,11 @@ impl Terminal {
             self.osc_title(admission, text);
         } else if let Some(rest) = payload.strip_prefix(b"8;") {
             self.osc_link(admission, rest);
-        } else if let Some(encoded) = payload
-            .strip_prefix(b"52;c;")
-            .or_else(|| payload.strip_prefix(b"52;;"))
-        {
+        } else if let Some(encoded) = clipboard_write(&payload) {
             if let Some(text) = clipboard_text(admission, encoded) {
                 self.clipboard_write = Some(text);
+            } else if unpadded(encoded).len() * 6 / 8 > MAX_CLIPBOARD {
+                self.clipboard_refused = true;
             }
         } else if payload == b"133;A" || payload.starts_with(b"133;A;") {
             self.prompt_pending = true;

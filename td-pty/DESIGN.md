@@ -28,8 +28,9 @@ teardown path). The raw surface is `unsafe/td-pty.md`'s.
   each reporting its own ending on the caller's channel as `Output` or
   `Waited` and running the caller's `notify` after each send), `Input`,
   the bounded queue the loop fills and the writer drains (`new`, `push`,
-  `close`), over `InputQueue`, which admits a sequence whole or drops it
-  whole and marks the drop for the caller's bell, `write_input`, the
+  `push_paste`, `cut_paste`, `close`), over `InputQueue`, which admits a
+  sequence whole or drops it whole and marks the drop for the caller's
+  bell, `write_input`, the
   `DEV_PTMX`, `READ_CHUNK`, `MAX_OUTPUT_BYTES`, `MAX_OUTPUT_CHUNKS` and
   `MAX_INPUT_BYTES` constants, and `selftest`. `Input::take_for_test` is
   test support, public because a consumer's tests are another crate and
@@ -48,6 +49,12 @@ teardown path). The raw surface is `unsafe/td-pty.md`'s.
   list, and it leads a session on the slave exactly when it asks.
 - A keyboard sequence is admitted whole or dropped whole, and the
   writer never holds the queue's lock across a write.
+- One paste of any size waits in the queue in its place among the keys,
+  outside their 64 KiB, and reaches the child `READ_CHUNK` at a time as it
+  reads; its size is its caller's bound. Another is refused while it waits.
+  `cut_paste` drops what has not been copied out for writing, from a
+  character's start, but for the closing bytes the caller named. The room
+  goes when the queue is empty again.
 - Production code has no `unwrap`, `expect`, panics or panicking indexing.
   Its allocations are recorded debt (`td-alloc/DESIGN.md`); migrating
   them to td-alloc adds a dependency, which amends this list, the

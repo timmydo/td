@@ -393,6 +393,8 @@ pub struct Input {
 
 struct Pending {
     queue: InputQueue,
+    /// The bytes at the queue's front the writer has copied out to write.
+    writing: usize,
     closed: bool,
     failed: Option<String>,
 }
@@ -402,6 +404,7 @@ impl Input {
         Arc::new(Input {
             pending: Mutex::new(Pending {
                 queue: InputQueue::new(),
+                writing: 0,
                 closed: false,
                 failed: None,
             }),
@@ -420,6 +423,25 @@ impl Input {
     /// because its writer is gone would be reporting the wrong one forever.
     /// An explicit [`Input::close`] outranks both.
     pub fn push(&self, bytes: &[u8]) -> Result<bool, String> {
+        self.admit(|queue| queue.push(bytes))
+    }
+
+    /// Queue a paste of any size, which the writer feeds to the child as it
+    /// reads; `false` while an earlier one still waits. `tail` is the bytes
+    /// at its end that close it (`InputQueue::push_paste`).
+    pub fn push_paste(&self, paste: &[u8], tail: usize) -> Result<bool, String> {
+        self.admit(|queue| queue.push_paste(paste, tail))
+    }
+
+    /// Drop what the child has not been given of a waiting paste, but the
+    /// bytes that close it. Whether any was dropped.
+    pub fn cut_paste(&self) -> Result<bool, String> {
+        let mut pending = self.pending.lock().map_err(|_| POISONED)?;
+        let writing = pending.writing;
+        Ok(pending.queue.cut_paste(writing))
+    }
+
+    fn admit(&self, push: impl FnOnce(&mut InputQueue) -> bool) -> Result<bool, String> {
         let mut pending = self.pending.lock().map_err(|_| POISONED)?;
         // An explicit close outranks a death: the caller that closed the queue
         // is the one ending the session, so `false` is the answer it asked for
@@ -430,7 +452,7 @@ impl Input {
         if let Some(failure) = &pending.failed {
             return Err(format!("the terminal stopped accepting input: {failure}"));
         }
-        let admitted = pending.queue.push(bytes);
+        let admitted = push(&mut pending.queue);
         if admitted {
             self.ready.notify_one();
         }
@@ -524,14 +546,12 @@ fn pump(sink: &mut impl Write, input: &Input) -> Result<(), String> {
             }
             chunk.clear();
             chunk.extend_from_slice(pending.queue.front(READ_CHUNK));
+            pending.writing = chunk.len();
         }
         let taken = write_chunk(sink, &chunk)?;
-        input
-            .pending
-            .lock()
-            .map_err(|_| POISONED)?
-            .queue
-            .consume(taken);
+        let mut pending = input.pending.lock().map_err(|_| POISONED)?;
+        pending.writing = 0;
+        pending.queue.consume(taken);
     }
 }
 
@@ -665,7 +685,7 @@ pub fn selftest() -> Result<(), String> {
     if !queue.push(b"a") || queue.is_empty() || queue.len() != 1 {
         return Err("keyboard queue selftest lost an admitted sequence".into());
     }
-    let mut narrow = InputQueue::with_capacity(1);
+    let mut narrow = InputQueue::holding(1);
     if narrow.push(b"\x1bOA") || !narrow.take_dropped() || !narrow.is_empty() {
         return Err("keyboard queue selftest split an oversized sequence".into());
     }

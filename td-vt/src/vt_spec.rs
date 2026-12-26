@@ -3032,17 +3032,37 @@ fn osc52_is_bounded_write_only_utf8_and_chunk_independent() {
         terminal.take_clipboard_write().unwrap().len(),
         MAX_CLIPBOARD
     );
+    assert!(
+        terminal.osc.capacity() <= 2 * MAX_OSC,
+        "its room is given up"
+    );
+    // A malformed write is ignored; one that was only too large says so.
+    terminal.feed(b"\x1b]52;c;?\x07\x1b]52;c;YQ\x18");
+    assert!(!terminal.take_clipboard_refused());
+    // So is one for another selection, whatever its size, and a cancelled
+    // one, whose room goes with it.
+    let long = "A".repeat(MAX_CLIPBOARD_OSC + 1);
+    terminal.feed(b"\x1b]52;p;");
+    terminal.feed(long.as_bytes());
+    terminal.feed(b"\x07");
+    assert!(!terminal.take_clipboard_refused());
+    for cancel in [b"\x18", b"\x1a"] {
+        terminal.feed(b"\x1b]52;c;");
+        terminal.feed(long.as_bytes());
+        terminal.feed(cancel);
+        assert!(terminal.take_clipboard_write().is_none());
+        assert!(!terminal.take_clipboard_refused());
+        assert!(terminal.osc.capacity() <= 2 * MAX_OSC);
+    }
     let over = format!("{}YWE=", "YWFh".repeat(MAX_CLIPBOARD / 3));
     terminal.feed(format!("\x1b]52;c;{over}\x07").as_bytes());
     assert!(terminal.take_clipboard_write().is_none());
-    terminal.feed(
-        format!(
-            "\x1b]52;c;{}\x07\x1b[HOK",
-            "A".repeat(MAX_CLIPBOARD_OSC + 1)
-        )
-        .as_bytes(),
-    );
+    assert!(terminal.take_clipboard_refused());
+    assert!(!terminal.take_clipboard_refused());
+    terminal.feed(format!("\x1b]52;c;{long}\x07\x1b[HOK").as_bytes());
     assert!(terminal.take_clipboard_write().is_none());
+    assert!(terminal.take_clipboard_refused());
+    assert!(terminal.osc.capacity() <= 2 * MAX_OSC);
     assert!(terminal.row_text(0).unwrap().starts_with("OK"));
 }
 

@@ -2615,7 +2615,7 @@ fn a_picture_paste_past_its_budget_fails_with_a_notice() {
     settle(&mut w, 100, |w| !w.handler().notices.is_empty());
     assert_eq!(
         w.handler().notices,
-        ["paste failed: clipboard paste byte budget"]
+        ["paste failed: the clipboard holds more than a paste takes"]
     );
     assert!(!w
         .handler()

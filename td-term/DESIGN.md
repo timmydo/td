@@ -193,11 +193,12 @@ Resource ceilings are part of the model contract:
   16,384 history lines, and 16 MiB of history storage, in which a line
   keeps its cells only up to the last that is not a default blank (a space
   in no rendition), so short lines in a wide grid keep more lines;
-- at most 1 MiB of queued PTY output, 64 KiB of queued keyboard input, and
-  64 KiB of queued terminal replies;
-- an OSC payload of at most 4 KiB (87,389 bytes for an exact `52;`
-  prefix, enough for a 64 KiB base64 clipboard write), one pending decoded
-  clipboard write of at most 64 KiB in each of model and adapter,
+- at most 1 MiB of queued PTY output, 64 KiB of queued keyboard input
+  beside one waiting paste (§3), and 64 KiB of queued terminal replies;
+- an OSC payload of at most 4 KiB (1,398,109 bytes for an exact `52;`
+  prefix, enough for a 1 MiB base64 clipboard write, its room given up
+  when it ends), one pending decoded
+  clipboard write of at most 1 MiB in each of model and adapter,
   a title of at most 256 characters,
   and at most 1024 OSC 8 links, each with a URI of at most 2 KiB and an
   `id=` of at most 256 bytes; and
@@ -812,7 +813,8 @@ terminal wrapped runs on into the next with nothing between them and its
 cells kept to the edge, so a wrapped line copies as the child wrote it;
 any other row loses trailing ASCII spaces and is followed by one newline,
 and the text ends with no trailing space.
-The text is bounded at 64 KiB; a longer one rings rather than being cut.
+The text is bounded at 1 MiB, the bound td's windows share; a longer one
+is refused rather than cut, with a notice (below).
 A range that trims to no bytes is a no-op: it neither replaces the seat
 clipboard nor emits a zero-byte success marker.
 
@@ -949,7 +951,7 @@ a live data device, a selection offering a text MIME, and no paste already in
 flight; otherwise it rings. It is neither PTY key input nor a repeat
 candidate. td-ui's `clipboard::Incoming` makes a private socket pair, the
 client passes one end to the offer's `receive`, and td-term drops its copy of
-that end at once. The reader takes at most 64 KiB against a five-second
+that end at once. The reader takes at most 1 MiB against a five-second
 deadline from the request, in bounded nonblocking steps the turn loop runs at
 least every 50 ms while it is pending. A focus leave, keyboard loss, a
 replacement selection, or the data device's release cancels the transfer, and
@@ -963,13 +965,24 @@ Only complete valid UTF-8 is admitted. Control characters other than tab, CR,
 and LF are refused, including ESC that could terminate a bracketed paste.
 No newline or Enter is appended. Mode 2004 wraps nonempty text in the
 standard `CSI 200~` and `CSI 201~` delimiters; otherwise bytes pass
-unchanged. The whole encoded paste must fit the 64 KiB PTY input queue or none
-is admitted and the terminal rings its visual bell. Empty text is a no-op.
+unchanged. The whole encoded paste waits in the PTY input queue, outside the
+64 KiB its keys share, and reaches the child a chunk at a time as the child
+reads; keys struck meanwhile follow it. A second paste is refused with a
+notice while one waits. A key that sends Control-C first drops what the child
+has not been given of a waiting paste, but the closing delimiter, and says so.
+Empty text is a no-op.
 Successful nonempty paste clears the visual selection and returns to the live
-viewport. Transfer, encoding, and queue failures leave the terminal usable.
+viewport. Transfer and encoding failures leave the terminal usable.
+
+A copy, paste or OSC 52 write refused for its size, a paste refused because
+another waits, and a paste cut short ring and say what happened and what to
+do in inverse video over the view's last row, ahead of a search's or link's
+line and after the close prompt's, until the next key or button press.
 `OSC 52 ; c ; BASE64` (or an empty target in place of `c`) requests a
 clipboard write. Only canonical standard base64, padded or unpadded, decoding
-to valid UTF-8 of at most 64 KiB is accepted; malformed payloads, nonzero
+to valid UTF-8 of at most 1 MiB is accepted; a longer one leaves the
+clipboard as it was, with a notice while the terminal could have written it;
+malformed payloads, nonzero
 unused bits, other selection targets and `?` queries are ignored whole.
 Empty text is a valid write. No escape sequence reads the clipboard or
 writes the primary selection. The pure model retains only the latest valid
@@ -998,7 +1011,7 @@ finishes a selection that holds text, that text becomes the primary
 selection at the release's serial, through a source advertising the same two
 MIMEs, and its sends are written as the clipboard's are, one at a time, and
 silently once written: other programs read the primary selection at every
-middle click. A click that selected nothing, a selection over the 64 KiB
+middle click. A click that selected nothing, a selection over the 1 MiB
 bound, and a drag still held offer nothing, and output that clears the shown
 selection leaves the offer standing. A middle press pastes the primary
 selection under the paste's rules above -- focus, a live device, a text

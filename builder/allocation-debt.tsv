@@ -3375,12 +3375,12 @@ td-protector/src/upgrade_tests.rs	allocating-conversion	21
 td-protector/src/upgrade_tests.rs	allocation-macro	29
 td-protector/src/upgrade_tests.rs	heap-owner	1
 td-protector/src/upgrade_tests.rs	unchecked-growth-or-clone	92
-td-pty/src/lib.rs	allocating-constructor	2
+td-pty/src/lib.rs	allocating-constructor	1
 td-pty/src/lib.rs	allocating-conversion	7
 td-pty/src/lib.rs	allocation-macro	25
 td-pty/src/lib.rs	heap-owner	2
 td-pty/src/lib.rs	unchecked-growth-or-clone	6
-td-pty/src/queue.rs	allocating-constructor	2
+td-pty/src/queue.rs	allocating-constructor	1
 td-pty/src/queue.rs	unchecked-growth-or-clone	1
 td-pulse-protocol/src/client.rs	unchecked-growth-or-clone	1
 td-pulse-protocol/src/tag.rs	allocating-constructor	1
@@ -3836,7 +3836,7 @@ td-taskmgr/src/worker.rs	allocating-conversion	2
 td-taskmgr/src/worker.rs	heap-owner	1
 td-term/src/app.rs	allocating-constructor	4
 td-term/src/app.rs	allocating-conversion	10
-td-term/src/app.rs	allocation-macro	39
+td-term/src/app.rs	allocation-macro	38
 td-term/src/app.rs	heap-owner	2
 td-term/src/app.rs	unchecked-growth-or-clone	31
 td-term/src/job.rs	allocating-conversion	7

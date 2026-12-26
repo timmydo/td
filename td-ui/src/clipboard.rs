@@ -229,6 +229,9 @@ impl std::fmt::Display for PasteError {
             Self::Io(error) if error.kind() == io::ErrorKind::OutOfMemory => {
                 out.write_str("storage refused")
             }
+            Self::Io(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                out.write_str("the clipboard holds more than a paste takes")
+            }
             // The OS description may itself require a heap allocation.
             Self::Io(error) => match error.raw_os_error() {
                 Some(code) => write!(out, "os error {code}"),
@@ -244,7 +247,7 @@ fn read_error(error: Error<io::Error>) -> PasteError {
         Error::Backwards => PasteError::Reason("clipboard clock moved backwards"),
         Error::Deadline => PasteError::Reason("clipboard read deadline"),
         Error::Length => PasteError::Reason("clipboard read length"),
-        Error::Limit => PasteError::Reason("clipboard paste byte budget"),
+        Error::Limit => PasteError::Io(io::ErrorKind::FileTooLarge.into()),
         Error::Storage => PasteError::Io(io::ErrorKind::OutOfMemory.into()),
         Error::Io(error) => PasteError::Io(error),
     }

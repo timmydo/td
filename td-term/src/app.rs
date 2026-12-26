@@ -151,7 +151,17 @@ const CLOSE_KEYS: &str = "; y closes, any other key keeps it";
 /// Pixels per em in a point, at the 96 dots per inch foot sizes its font
 /// by at scale one, so `--font-size 9` is foot's `size=9`.
 const PIXELS_PER_POINT: f32 = 4.0 / 3.0;
-const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+/// The clipboard's own bound, shared by td's windows, for the memory both
+/// sides hold a copy in.
+const MAX_CLIPBOARD_BYTES: usize = td_ui::clipboard::MAX_BYTES;
+const COPY_TOO_LARGE: &str = "copy: over 1 MiB, nothing copied; select less";
+const PASTE_TOO_LARGE: &str = "paste: over 1 MiB, nothing pasted; use a file";
+const PASTE_WAITS: &str = "paste: the last one is still being read; C-c stops it";
+const PASTE_STOPPED: &str = "paste: stopped, the rest was dropped";
+const WRITE_TOO_LARGE: &str = "a program's copy is over 1 MiB; clipboard unchanged";
+const _: () = assert!(MAX_CLIPBOARD_BYTES == 1024 * 1024);
+const PASTE_BEGIN: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
 const CLIPBOARD_PROOF_BYTES: &[u8; 7] = b"Welcome";
 const CLIPBOARD_TARGET_PREFIX: &str = "TD-TERM-CLIPBOARD-TARGET-READY";
 const CLIPBOARD_FOCUS_PREFIX: &str = "TD-TERM-CLIPBOARD-FOCUS-READY serial=";
@@ -683,6 +693,9 @@ pub struct Window {
     /// The browser command a link opens with; none, as in production, is
     /// `BROWSER` then `xdg-open` (td-ui's opener).
     browser: Option<String>,
+    /// What was refused last, over the view's last row until a key or a
+    /// button is pressed.
+    notice: Option<&'static str>,
     /// The close prompt, while one asks.
     closing: Option<Closing>,
     /// How many close prompts have opened, which numbers each.
@@ -765,6 +778,7 @@ impl Window {
             outline: None,
             painted: render::Drawn::new(),
             browser: None,
+            notice: None,
             closing: None,
             asked: 0,
             procfs: PathBuf::from(job::PROC),
@@ -821,6 +835,17 @@ impl Window {
         }
     }
 
+    /// Ring, and say why until the next key or button.
+    fn say(&mut self, notice: &'static str) {
+        self.notice = Some(notice);
+        self.ring();
+        self.stale = true;
+    }
+
+    fn end_notice(&mut self) {
+        self.stale |= self.notice.take().is_some();
+    }
+
     /// Queue bytes for the child whole, or ring: a queue that cannot take a
     /// whole sequence means the child is not draining.
     fn enqueue(&mut self, bytes: &[u8]) -> Result<bool> {
@@ -861,6 +886,10 @@ impl Window {
         let action = keys::action(chord, text, self.modes(), viewing);
         match action {
             keys::Action::Bytes(sequence) => {
+                // An interrupt does not wait behind a paste nobody reads.
+                if sequence.as_slice() == b"\x03" && self.input.cut_paste()? {
+                    self.say(PASTE_STOPPED);
+                }
                 self.send(sequence.as_slice())?;
                 self.typed = true;
                 // Ordinary input returns to the live bottom, so typing never
@@ -878,6 +907,7 @@ impl Window {
 
     fn key(&mut self, serial: u32, key: u32, stroke: &Stroke) -> Result<()> {
         self.clipboard_serial = Some(serial);
+        self.end_notice();
         let chord = stroke.chord.as_str();
         if let Some(closing) = self.closing.as_mut() {
             if closing.answers(self.clock) {
@@ -1199,6 +1229,12 @@ impl Window {
         Some((closing.line.clone(), render::Edge::Bottom))
     }
 
+    /// What was refused last, on the row the close prompt takes first.
+    fn notice_status(&self) -> Option<(String, render::Edge)> {
+        self.notice
+            .map(|notice| (notice.into(), render::Edge::Bottom))
+    }
+
     /// What the frame shows as selected: the search's match while one is
     /// open, else td-term's selection.
     fn shown_selection(&self) -> Option<render::Selection> {
@@ -1411,6 +1447,7 @@ impl Window {
         // A press ends a search, leaving the view where it is, so the press
         // acts on what it was made over.
         if matches!(event, pointer::Event::Button { pressed: true, .. }) {
+            self.end_notice();
             self.keep_open();
             if let Some(search) = self.search.take() {
                 self.selection = search.selection;
@@ -1719,6 +1756,10 @@ impl Window {
     /// terminal wrapped runs on into the next whole, as the child wrote
     /// it; any other ends in a newline with its trailing blanks dropped.
     fn selected_text(&self) -> Result<Option<String>> {
+        self.selected_within(MAX_CLIPBOARD_BYTES)
+    }
+
+    fn selected_within(&self, most: usize) -> Result<Option<String>> {
         let (Some(selection), Some(terminal)) = (self.selection, self.model.as_ref()) else {
             return Ok(None);
         };
@@ -1748,10 +1789,8 @@ impl Window {
             while !joined && selected.len() > line_start && selected.ends_with(' ') {
                 selected.pop();
             }
-            if selected.len() > MAX_CLIPBOARD_BYTES {
-                return Err(format!(
-                    "terminal selection exceeds {MAX_CLIPBOARD_BYTES} bytes"
-                ));
+            if selected.len() > most {
+                return Err(COPY_TOO_LARGE.into());
             }
             if row != end.0 && !joined {
                 selected.push('\n');
@@ -1771,9 +1810,8 @@ impl Window {
         let text = match self.selected_text() {
             Ok(Some(text)) => text,
             Ok(None) => return Ok(()),
-            Err(error) => {
-                let _ = writeln!(std::io::stderr().lock(), "td-term: copy selection: {error}");
-                self.ring();
+            Err(_) => {
+                self.say(COPY_TOO_LARGE);
                 return Ok(());
             }
         };
@@ -1886,18 +1924,28 @@ impl Window {
         match paste_input(text.into_bytes(), bracketed) {
             Ok(bytes) if bytes.is_empty() => {}
             Ok(bytes) => {
-                if self.enqueue(&bytes)? {
+                self.desktop_frame.refresh |= self.desktop_frame.group.take().is_some();
+                let tail = if bracketed { PASTE_END.len() } else { 0 };
+                if self.input.push_paste(&bytes, tail)? {
                     self.typed = true;
                     self.viewport = keys::Viewport::new();
                     self.clear_selection();
                     self.stale = true;
                 } else {
-                    self.ring();
+                    self.say(PASTE_WAITS);
                 }
             }
             Err(_) => self.ring(),
         }
         Ok(())
+    }
+
+    fn paste_failed(&mut self, error: &std::io::Error) {
+        if error.kind() == std::io::ErrorKind::FileTooLarge {
+            self.say(PASTE_TOO_LARGE);
+        } else {
+            self.ring();
+        }
     }
 
     /// One selection's outcome: a change cancels the paste reading it, a
@@ -1956,9 +2004,9 @@ impl Window {
                     Ok(true) => match incoming.finish() {
                         Ok(text) if self.client.input().focused => self.pasted(text)?,
                         Ok(_) => {}
-                        Err(_) => self.ring(),
+                        Err(error) => self.paste_failed(&error),
                     },
-                    Err(_) => self.ring(),
+                    Err(error) => self.paste_failed(&error),
                 }
             }
         }
@@ -2089,6 +2137,7 @@ impl Window {
             .ok_or("the child wrote before the terminal had a model")?;
         terminal.feed(bytes);
         let clipboard = terminal.take_clipboard_write();
+        let refused_write = terminal.take_clipboard_refused();
         if self.selection.is_some()
             && (selection.is_none()
                 || identity != (self.history().epoch, self.alternate(), self.view_top())
@@ -2103,6 +2152,9 @@ impl Window {
             {
                 self.pending_clipboard = Some((serial, text));
             }
+        }
+        if refused_write && self.clipboard_serial.is_some() && self.client.input().focused {
+            self.say(WRITE_TOO_LARGE);
         }
         self.check_search();
         let Some(terminal) = self.model.as_mut() else {
@@ -2846,6 +2898,7 @@ impl App for Window {
             let viewport = self.viewport.offset(terminal.scrollback());
             let status = self
                 .close_status()
+                .or_else(|| self.notice_status())
                 .or_else(|| self.search_status())
                 .or_else(|| self.link_status(wanted.link));
             let snapshot = render::Snapshot::new(terminal, wanted.activated, ringing)
@@ -3015,17 +3068,16 @@ fn paste_input(bytes: Vec<u8>, bracketed: bool) -> Result<Vec<u8>> {
     if bytes.is_empty() {
         return Ok(bytes);
     }
-    let size = bytes.len().saturating_add(if bracketed { 12 } else { 0 });
-    if size > pty::MAX_INPUT_BYTES {
-        return Err("encoded paste exceeds the input queue bound".into());
-    }
     if !bracketed {
         return Ok(bytes);
     }
+    let size = bytes
+        .len()
+        .saturating_add(PASTE_BEGIN.len() + PASTE_END.len());
     let mut result = Vec::with_capacity(size);
-    result.extend_from_slice(b"\x1b[200~");
+    result.extend_from_slice(PASTE_BEGIN);
     result.extend_from_slice(&bytes);
-    result.extend_from_slice(b"\x1b[201~");
+    result.extend_from_slice(PASTE_END);
     Ok(result)
 }
 
@@ -6483,9 +6535,9 @@ mod tests {
     #[test]
     fn the_copy_bound_is_on_the_trimmed_text() {
         let (mut window, _peer) = presented();
-        // The largest grid a 32 MiB frame holds, 128 rows of 512. Full rows
-        // up to the last, which is one character and 511 blanks: the text
-        // copied is under the bound, the row untrimmed would carry it over.
+        // A grid of 128 rows of 512, a whole large screen, is far
+        // under the clipboard's own bound. Full rows up to the last, which
+        // is one character and 511 blanks.
         window
             .adopt(Size {
                 width: 4096,
@@ -6502,9 +6554,11 @@ mod tests {
             extent: (127, 511),
         });
         let text = window.selected_text().unwrap().unwrap();
-        assert!(text.len() <= MAX_CLIPBOARD_BYTES);
-        assert!(text.len() + 511 > MAX_CLIPBOARD_BYTES);
         assert_eq!(text, rows.join("\n"));
+        assert_eq!(text.len(), 65_152);
+        assert!(window.selected_within(text.len()).is_ok());
+        let refused = window.selected_within(text.len() - 1);
+        assert_eq!(refused.unwrap_err(), COPY_TOO_LARGE);
     }
 
     #[test]
@@ -6836,13 +6890,63 @@ mod tests {
         assert!(paste_input(b"\x1b[201~rm".to_vec(), true).is_err());
         assert!(paste_input(vec![0xff], false).is_err());
         assert!(paste_input(Vec::new(), true).unwrap().is_empty());
-        assert!(paste_input(vec![b'x'; pty::MAX_INPUT_BYTES - 11], true).is_err());
-        assert_eq!(
-            paste_input(vec![b'x'; pty::MAX_INPUT_BYTES - 12], true)
-                .unwrap()
-                .len(),
-            pty::MAX_INPUT_BYTES
-        );
+    }
+
+    /// A paste far past the key queue's bound reaches the child whole, in
+    /// order among the keys; another waits for it, and Control-C stops it
+    /// without leaving the child inside the brackets.
+    #[test]
+    fn a_large_paste_is_fed_whole_and_control_c_stops_it() {
+        let (mut window, _peer) = presented();
+        focus(&mut window, 5);
+        let text = "line of a build log\n".repeat(20_000);
+        assert!(text.len() > 6 * pty::MAX_INPUT_BYTES);
+        window.pasted(text.clone()).unwrap();
+        assert!(window.notice.is_none());
+        window.pasted("second".into()).unwrap();
+        assert_eq!(window.notice, Some(PASTE_WAITS));
+        press(&mut window, 30);
+        assert_eq!(window.notice, None, "a key takes the notice away");
+        let fed = window.input.take_for_test();
+        assert_eq!(fed.len(), text.len() + 1);
+        assert_eq!(fed.strip_suffix(b"a"), Some(text.as_bytes()));
+
+        window.output(b"\x1b[?2004h").unwrap();
+        window.pasted(text).unwrap();
+        modifiers(&mut window, CONTROL);
+        press(&mut window, 46);
+        assert_eq!(window.notice, Some(PASTE_STOPPED));
+        assert_eq!(window.input.take_for_test(), b"\x1b[201~\x03");
+        press(&mut window, 46);
+        assert_eq!(window.input.take_for_test(), b"\x03");
+        assert_eq!(window.notice, None);
+    }
+
+    /// What is refused for its size is said on the view's last row.
+    #[test]
+    fn a_refused_size_is_said_on_the_screen() {
+        let (mut window, _peer) = presented();
+        focus(&mut window, 5);
+        window.paste_failed(&std::io::ErrorKind::FileTooLarge.into());
+        assert_eq!(window.notice_status().unwrap().0, PASTE_TOO_LARGE);
+        press(&mut window, 30);
+        assert!(window.notice_status().is_none());
+        let encoded = "YWFh".repeat(MAX_CLIPBOARD_BYTES / 3 + 1);
+        window
+            .output(format!("\x1b]52;c;{encoded}\x07").as_bytes())
+            .unwrap();
+        assert!(window.pending_clipboard.is_none());
+        assert_eq!(window.notice_status().unwrap().0, WRITE_TOO_LARGE);
+        let columns = usize::from(window.cells.unwrap().1);
+        for notice in [
+            COPY_TOO_LARGE,
+            PASTE_TOO_LARGE,
+            PASTE_WAITS,
+            PASTE_STOPPED,
+            WRITE_TOO_LARGE,
+        ] {
+            assert!(notice.len() <= columns, "{notice}");
+        }
     }
 
     #[test]
