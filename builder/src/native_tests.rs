@@ -27,6 +27,7 @@ pub(crate) const NATIVE_BOOT_ENCRYPTED: &str = "native-boot-encrypted";
 pub(crate) const NATIVE_SERVER: &str = "native-boot-server";
 pub(crate) const NATIVE_FORGE: &str = "native-boot-forge";
 pub(crate) const NATIVE_DEVBOX: &str = "native-boot-devbox";
+pub(crate) const NATIVE_MAIL: &str = "native-boot-mail";
 pub(crate) const NATIVE_ADMIN: &str = "native-admin-update";
 pub(crate) const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
 pub(crate) const NATIVE_LOGIN: &str = "native-login-system";
@@ -36,6 +37,7 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_SERVER,
     NATIVE_FORGE,
     NATIVE_DEVBOX,
+    NATIVE_MAIL,
     NATIVE_MEDIA,
     NATIVE_UEFI,
     NATIVE_INSTALL,

@@ -3,8 +3,8 @@
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DEVBOX, NATIVE_DMABUF,
     NATIVE_FORGE, NATIVE_HOTPLUG, NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM,
-    NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET,
-    NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MAIL, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK,
+    NATIVE_SECRET, NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -50,6 +50,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_DEVBOX,
         argv: &[],
         proves: "the server image on a devbox volume boots directly with ACPI on td-vmm's public network, keeps a NoCloud seed's key, reports its host and push keys, admits the seed key over SSH through the inbound forward with the reported host key pinned, runs a foreign-shaped glibc program from the account's ~/.local/bin by path and by a login shell's PATH with the shell, tools and trust store the coding agents' installers need, powers off in order on td-vmm's power button, and on a boot without the seed reports the same keys, still admits the kept key and runs that program again",
+    },
+    Step {
+        name: NATIVE_MAIL,
+        argv: &[],
+        proves: "the mail server's image formats a blank data disk for its store, makes an account over SSH and gives verified backups to a key that can do nothing else, keeps the store over an orderly reboot and a power cut, and without the disk or with a damaged one stays reachable over SSH while it takes no mail and makes no new store",
     },
     Step {
         name: NATIVE_UEFI,
@@ -406,6 +411,7 @@ mod tests {
             NATIVE_SECRET,
             NATIVE_SECRET_SYSTEM,
             NATIVE_DEVBOX,
+            NATIVE_MAIL,
         ] {
             assert!(note.contains(name), "{note}");
         }

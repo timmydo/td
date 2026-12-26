@@ -90,6 +90,7 @@ if [ -f /root/probe ]; then
     fi
     echo TD-FORGE-OK
 fi
+if [ -n "${mail_action:-}" ]; then . /root/mail; fi
 if [ -f /root/session-payload ]; then
     session() { client -i "$identity" -l "$account" "$@"; }
     status=$(session 192.0.2.2 '/bin/td-svc status sshd && /bin/cat /var/log/svc/sshd.log >/dev/null')
@@ -197,6 +198,7 @@ pub(super) struct Peer {
     session_marker: Option<&'static str>,
     admin_marker: Option<&'static str>,
     pub(super) forge: Option<Forge>,
+    pub(super) mail: Option<super::mail::Mail>,
 }
 
 pub(in super::super) use super::super::fixture_path as child;
@@ -341,6 +343,7 @@ impl Peer {
             session_marker: None,
             admin_marker: None,
             forge: None,
+            mail: None,
         })
     }
 
@@ -502,6 +505,46 @@ impl Peer {
         ))
     }
 
+    /// Keys for the mail server's operator, its backup and td-admin, and what
+    /// the peer does with them. Returns the public ones of the first and the
+    /// last: the operator gives the server the second.
+    pub(super) fn provision_mail(
+        &self,
+        runner: &RecipeCheckRunner,
+        root: &Path,
+        script: &[u8],
+    ) -> Result<[String; 2], String> {
+        let admission = runner.admission;
+        let read =
+            |path: &Path| fs::read(path).map_err(|e| error(admission, "read mail peer input", e));
+        let keygen = child(admission, &output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
+        let key = |name| {
+            let private = child(admission, root, name)?;
+            let public = keypair(admission, &keygen, &private)?;
+            Ok::<_, String>((public, read(&private)?))
+        };
+        let (operator, operator_secret) = key("mail-operator")?;
+        let (backup, backup_secret) = key("mail-backup")?;
+        let (admin, admin_secret) = key("mail-admin")?;
+        let database = output(runner, "td-db-server")?;
+        let database = read(&child(admission, &database, "bin/td-db-server")?)?;
+        self.append_archive(
+            admission,
+            &super::super::fixture_archive(
+                admission,
+                &[
+                    file("root/mail", 0o400, script),
+                    file("root/mail-operator", 0o600, &operator_secret),
+                    file("root/mail-backup", 0o600, &backup_secret),
+                    file("root/mail-backup.pub", 0o400, backup.as_bytes()),
+                    file("root/mail-admin", 0o600, &admin_secret),
+                    file("bin/td-db-server", 0o755, &database),
+                ],
+            )?,
+        )?;
+        Ok([operator, admin])
+    }
+
     pub(super) fn expect_installed_admin(&mut self, admission: &Alloc) -> Result<(), String> {
         self.append_archive(
             admission,
@@ -530,6 +573,10 @@ impl Peer {
             "--net",
             "pair-client",
         ]);
+        if self.mail.is_some() {
+            // It holds a whole backup.
+            command.args(["--memory-mib", "1024"]);
+        }
     }
 
     fn spawn(
@@ -599,11 +646,12 @@ impl Peer {
         let expected =
             td_engine::allocation::format_into(&mut buffer, format_args!("TD-PEER-HOSTKEY {key}"))
                 .map_err(|_| String::new())?;
-        let append = match self.forge {
-            Some(Forge::Readback) => {
+        let append = match (self.mail, self.forge) {
+            (Some(mail), _) => mail.arguments(),
+            (None, Some(Forge::Readback)) => {
                 "console=ttyS0 panic=1 rdinit=/peer-init forge_action=readback"
             }
-            Some(Forge::Rollback) => {
+            (None, Some(Forge::Rollback)) => {
                 "console=ttyS0 panic=1 rdinit=/peer-init forge_action=rollback"
             }
             _ => "console=ttyS0 panic=1 rdinit=/peer-init",
@@ -628,6 +676,12 @@ impl Peer {
             outcome,
             "TD-FORGE-OK",
         ];
+        let mail = [
+            login,
+            key,
+            refusal,
+            self.mail.map_or("", super::mail::Mail::marker),
+        ];
         let published = [
             login,
             key,
@@ -641,7 +695,9 @@ impl Peer {
         observe(
             admission,
             &mut serial,
-            if self.forge.is_some() {
+            if self.mail.is_some() {
+                &mail
+            } else if self.forge.is_some() {
                 &forge
             } else if self.admin_marker.is_some() {
                 &published
@@ -674,6 +730,7 @@ mod tests {
             session_marker: None,
             admin_marker: None,
             forge: None,
+            mail: None,
         };
         let mut command = std::process::Command::new("td-vmm");
         peer.arguments(&mut command, "console=ttyS0");

@@ -844,6 +844,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             },
             volume: &volume,
             seed,
+            data: None,
             metadata,
             peer: None,
             devbox: Some(&forward),

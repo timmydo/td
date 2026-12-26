@@ -1,0 +1,259 @@
+//! `native-boot-mail`: the mail server's image keeps its store on a second
+//! disk (td-mta/SERVER.md, "The image"). A blank one is formatted, an account
+//! is made over SSH, and a key pulls backups and can do nothing else. The
+//! store is there after an orderly reboot and after a power cut. Without the
+//! disk, or with one that is damaged, the machine answers over SSH, takes no
+//! mail and makes no new store; the disk put right serves again.
+use super::{
+    child, create_persistent_volume_layout, error, line, peer::Peer, provision_selector,
+    root_owned_identity, End, ImageInputs, Machine, RecipeCheckRunner, Source, TempDir, TestProbes,
+    VolumeLayout, VolumePurpose, KEXEC, SERVER_HEALTH_STEADY_MARKER, SYSTEM_BOOT_SUCCESS_MARKER,
+    TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER,
+};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use td_recipe::td_boot_protocol as protocol;
+
+pub(crate) const STEM: &str = "mail-server-x86-64";
+const ACCOUNT: &str = "grace";
+/// The least that td-disks formats.
+const DISK_BYTES: u64 = 32 << 30;
+/// The magic of a Btrfs superblock in each copy that a disk this size has.
+const MAGIC: &[u64] = &[(64 << 10) + 64, (64 << 20) + 64];
+
+/// The part of the peer that `mail_action` starts.
+const SCRIPT: &[u8] = br#"tell() { echo "mail-probe: $1"; }
+fail() { tell "$1"; exit 1; }
+mail() { client -i "/root/mail-$1" td-mta@192.0.2.2 "$2"; }
+# A command that finds something to attend to also ends with a failure.
+ask() { reply=$(mail "$1" "$2" </dev/null 2>&1) || :; tell "$2: $reply"; }
+has() { case "$reply" in *"$1"*) ;; *) fail "expected $1" ;; esac; }
+has_not() { case "$reply" in *"$1"*) fail "unexpected $1" ;; esac; }
+units() { reply=$(client -i /root/metadata "$account@192.0.2.2" /bin/td-svc status </dev/null); }
+state() {
+    client -i /root/metadata "$account@192.0.2.2" "/bin/td-svc status; /bin/tail -n 5 /var/log/svc/mta-*.log" </dev/null 2>&1 |
+        while IFS= read -r said; do tell "$said"; done
+}
+until_true() {
+    n=0
+    until "$@"; do
+        n=$((n + 1))
+        [ "$n" -lt 90 ] || { state; fail "waited too long for $*"; }
+        /bin/td-util sleep 10
+    done
+}
+answers() { ask operator account-list; case "$reply" in *'"status":"ok"'*) ;; *) return 1 ;; esac; }
+# A machine whose time service hears nothing takes its own clock after ten minutes.
+created() {
+    ask operator 'account-create ada@mail.example.test Ada Example'
+    case "$reply" in
+        *'"status":"ok"'*) ;;
+        *'"error":"clock"'*) return 1 ;;
+        *) fail 'the account was not created' ;;
+    esac
+}
+logged() {
+    client -i /root/metadata "$account@192.0.2.2" "/bin/grep -q '$2' /var/log/svc/mta-$1.log" </dev/null
+}
+gave_up() { units; case "$reply" in *'mta-disk failed '*) ;; *) return 1 ;; esac; }
+kept() {
+    until_true answers
+    has ada@mail.example.test
+    ask backup status
+    has '"command":"status","status":"ok"'
+    mail backup backup > /run/backup </dev/null
+    /bin/td-db-server verify-backup --in /run/backup
+    ask backup status
+    has '"last_backup"'
+    has_not '"backup"'
+}
+case "$mail_action" in
+    setup)
+        until_true answers
+        has_not @
+        until_true created
+        tell 'the account is made'
+        reply=$(mail operator backup-key-set < /root/mail-backup.pub)
+        has '"status":"ok"'
+        for denied in account-list logs restore backup-key-set 'backup now' /bin/sh; do
+            if reply=$(mail backup "$denied" </dev/null 2>&1); then fail "the backup key ran $denied"; fi
+            has_not '"status"'
+        done
+        tell 'the backup key can do nothing else'
+        kept
+        ask operator accept-terms
+        has '"status":"ok"'
+        # Without a smart host that answers, the services take no mail yet.
+        until_true logged receive waiting-for-setup
+        until_true logged web waiting-for-setup
+        until_true logged relay waiting-for-setup
+        # Nor does the authority answer.
+        until_true logged acme certificate-failed
+        /bin/td-netd reach 192.0.2.2 25
+        echo TD-MAIL-SET-UP
+        client -i /root/mail-admin td-admin@192.0.2.2 reboot </dev/null
+        ;;
+    kept)
+        kept
+        echo TD-MAIL-KEPT
+        ;;
+    refused)
+        until_true gave_up
+        tell "$reply"
+        for command in account-list backup status; do
+            ask operator "$command"
+            has '"status":"error"'
+        done
+        if mail operator backup-key-set < /root/mail-backup.pub; then fail 'took a key without the disk'; fi
+        for port in 25 80 443; do
+            if /bin/td-netd reach 192.0.2.2 "$port"; then fail "port $port is open"; fi
+        done
+        echo TD-MAIL-REFUSED
+        ;;
+esac
+"#;
+
+/// What the peer does while the server is up.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mail {
+    /// Everything on a blank disk, and then it reboots the server.
+    Setup,
+    Kept,
+    Refused,
+}
+impl Mail {
+    pub(super) fn arguments(self) -> &'static str {
+        match self {
+            Self::Setup => "console=ttyS0 panic=1 rdinit=/peer-init mail_action=setup",
+            Self::Kept => "console=ttyS0 panic=1 rdinit=/peer-init mail_action=kept",
+            Self::Refused => "console=ttyS0 panic=1 rdinit=/peer-init mail_action=refused",
+        }
+    }
+
+    pub(super) fn marker(self) -> &'static str {
+        match self {
+            Self::Setup => "TD-MAIL-SET-UP",
+            Self::Kept => "TD-MAIL-KEPT",
+            Self::Refused => "TD-MAIL-REFUSED",
+        }
+    }
+}
+
+/// Swap the magics on the disk with `held`.
+fn swap(disk: &Path, held: &mut [[u8; 8]]) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(disk)?;
+    for (at, held) in MAGIC.iter().zip(held) {
+        let mut found = [0; 8];
+        file.read_exact_at(&mut found, *at)?;
+        file.write_all_at(held, *at)?;
+        *held = found;
+    }
+    file.sync_all()
+}
+
+pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    let admission = runner.admission;
+    let inputs = ImageInputs::build_for(runner, STEM)?;
+    let scratch = TempDir::new_in(runner.scratch_dir(), "native-mail")
+        .map_err(|e| error(admission, "create mail fixture", e))?;
+    let root = scratch.path();
+    let identity = root_owned_identity(runner)?;
+    let selector = provision_selector(admission, &inputs.selector, root, &identity)?;
+    let mut peer = Peer::prepare(runner, root, ACCOUNT, None)?;
+    let [operator, admin] = peer.provision_mail(runner, root, SCRIPT)?;
+    let mut account = crate::checks::provisioned_account::ProvisionedAccount::new(
+        STEM,
+        ACCOUNT,
+        peer.public_key.trim_end(),
+    )?;
+    account.enroll_admin(&admin, false)?;
+    // Nothing answers for these names on the private network.
+    account.enroll_mail(
+        &operator,
+        line(
+            admission,
+            format_args!("mail.example.test ops@example.test https://ca.example.test/directory"),
+        )?,
+    )?;
+    let volume = child(admission, root, "mail.btrfs")?;
+    let fixture = create_persistent_volume_layout(
+        &inputs.deployment,
+        &inputs.mkfs,
+        &inputs.btrfs,
+        &volume,
+        VolumeLayout::Basic,
+        false,
+        &identity,
+        TestProbes::NONE,
+        VolumePurpose::Fixture,
+        None,
+        Some(&account),
+        None,
+    )?;
+    let disk = child(admission, root, "data.img")?;
+    File::create_new(&disk)
+        .and_then(|file| file.set_len(DISK_BYTES))
+        .map_err(|e| error(admission, "create the data disk", e))?;
+    let selected = line(
+        admission,
+        format_args!(
+            "{} {}",
+            protocol::SELECTED_CURRENT_MARKER,
+            fixture.initial_id
+        ),
+    )?;
+    let mut boot = |what: &str, mail: Mail, data: Option<&Path>| {
+        println!("native-boot-mail: {what}");
+        peer.mail = Some(mail);
+        let firstboot = match mail {
+            Mail::Setup => TD_FIRSTBOOT_NEW_MARKER,
+            _ => TD_FIRSTBOOT_STABLE_MARKER,
+        };
+        Machine {
+            runner,
+            vmm,
+            source: Source::Linux {
+                kernel: &inputs.kernel,
+                selector: &selector,
+                btrfs: Some(&inputs.btrfs),
+            },
+            volume: &volume,
+            seed: None,
+            data,
+            metadata: None,
+            peer: Some(&peer),
+            devbox: None,
+        }
+        .boot(
+            "",
+            &[
+                &selected,
+                KEXEC,
+                firstboot,
+                SYSTEM_BOOT_SUCCESS_MARKER,
+                SERVER_HEALTH_STEADY_MARKER,
+            ],
+            End::Cut,
+        )
+    };
+    let key = boot("a blank data disk", Mail::Setup, Some(&disk))?;
+    let mut held = [[0; 8]; 2];
+    let mut same = |what: &str, mail, data| {
+        if boot(what, mail, data)? != key {
+            return Err(error(admission, "the host key changed", what));
+        }
+        Ok(())
+    };
+    same("after an orderly reboot", Mail::Kept, Some(&disk))?;
+    same("after a power cut", Mail::Kept, Some(&disk))?;
+    same("without the data disk", Mail::Refused, None)?;
+    let damage = |held: &mut [[u8; 8]]| {
+        swap(&disk, held).map_err(|e| error(admission, "damage the data disk", e))
+    };
+    damage(&mut held)?;
+    same("a damaged data disk", Mail::Refused, Some(&disk))?;
+    damage(&mut held)?;
+    same("the data disk put right", Mail::Kept, Some(&disk))
+}

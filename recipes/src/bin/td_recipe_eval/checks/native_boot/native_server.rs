@@ -16,6 +16,8 @@ use td_engine::allocation::Alloc;
 mod devbox;
 pub(crate) use devbox::run as devbox;
 mod install;
+mod mail;
+pub(crate) use mail::{run as mail, STEM as MAIL};
 mod peer;
 pub(super) use peer::{child, keypair, output};
 use std::io::{self, Read};
@@ -178,6 +180,7 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
                 },
                 volume,
                 seed: None,
+                data: None,
                 metadata: None,
                 peer: Some(peer),
                 devbox: None,
@@ -232,6 +235,7 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         },
         volume: &replacement,
         seed: None,
+        data: None,
         metadata: None,
         peer: None,
         devbox: None,
@@ -290,6 +294,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         },
         volume: &volume,
         seed: None,
+        data: None,
         metadata: None,
         peer: None,
         devbox: None,
@@ -516,6 +521,7 @@ fn published(
         },
         volume: &disk,
         seed: None,
+        data: None,
         metadata: None,
         peer: Some(&peer),
         devbox: None,
@@ -1114,6 +1120,8 @@ fn line(admission: &Alloc, args: std::fmt::Arguments<'_>) -> Result<String, Stri
 const RAM_VOLUME: &str = "TD-BOOT-VOLUME";
 const KEXEC: &str = "kexec_core: Starting new kernel";
 type Fingerprint = [u8; super::SHA256_FINGERPRINT_LEN];
+/// How long a server may take to stop its services and end.
+const RESTART: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, PartialEq)]
 enum End {
@@ -1148,6 +1156,8 @@ struct Machine<'a> {
     source: Source<'a>,
     volume: &'a Path,
     seed: Option<&'a Path>,
+    /// A second disk that the guest may write.
+    data: Option<&'a Path>,
     metadata: Option<&'a [&'a str]>,
     peer: Option<&'a peer::Peer>,
     /// A devbox's public network, forward and controls, without a peer.
@@ -1215,6 +1225,10 @@ impl Machine<'_> {
         if let Some(path) = self.seed {
             command.arg("--seed-ro").arg(path);
         }
+        if let Some(path) = self.data {
+            // A direct boot takes its second disk in the installer's slot.
+            command.arg("--install-target").arg(path);
+        }
         if let Some(forward) = self.devbox {
             if end != End::Cut {
                 return Err(message(admission, "a devbox boot ends with its login"));
@@ -1248,6 +1262,10 @@ impl Machine<'_> {
             // A devbox boot asks for no autotest, so its health is what a
             // published server reports.
             Source::Linux { .. } if self.devbox.is_some() => Checks::Published(self.metadata),
+            // Nor does a mail server's.
+            Source::Linux { .. } if self.peer.is_some_and(|peer| peer.mail.is_some()) => {
+                Checks::Published(self.metadata)
+            }
             Source::Linux { .. } => Checks::Fixture(self.metadata),
         };
         let (key, keys) = observe_keys(
@@ -1289,13 +1307,18 @@ impl Machine<'_> {
                                 markers.contains(&TD_FIRSTBOOT_STABLE_MARKER),
                             )
                         })();
-                        let cut = child.stop();
+                        // It asked td-admin for a reboot, which ends this run.
+                        let cut = if login.is_ok() && peer.mail == Some(mail::Mail::Setup) {
+                            child.wait_reset(admission, Instant::now(), RESTART)
+                        } else {
+                            child.stop().map_err(|e| error(admission, "cut power", e))
+                        };
                         // Also release the reader if a failed power cut left the writer open.
                         let _ = serial.shutdown(std::net::Shutdown::Read);
                         let drained = std::thread::ScopedJoinHandle::join(drain)
                             .map_err(|_| message(admission, "server console drain panicked"))?;
                         login?;
-                        cut.map_err(|e| error(admission, "cut power", e))?;
+                        cut?;
                         drained.map_err(|e| error(admission, "drain server console", e))?;
                         Ok::<_, String>(())
                     })?;
@@ -1563,7 +1586,9 @@ impl Records<'_> {
             .strip_suffix(b"\n")
             .ok_or("unterminated boot record")?;
         let record = record.strip_suffix(b"\r").unwrap_or(record);
-        if record.starts_with(b"forge-probe: ") && record.iter().all(|b| matches!(b, b' '..=b'~')) {
+        if (record.starts_with(b"forge-probe: ") || record.starts_with(b"mail-probe: "))
+            && record.iter().all(|b| matches!(b, b' '..=b'~'))
+        {
             if let Ok(line) = std::str::from_utf8(record) {
                 eprintln!("{line}");
             }

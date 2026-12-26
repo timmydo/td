@@ -211,6 +211,22 @@ have started by themselves, and must end cleanly when the account
 switches them off.
 Run it with `td-recipe-eval native-boot-devbox /absolute/path/to/td-vmm`.
 
+The `native-boot-mail` step boots the mail server's image
+(td-mta/SERVER.md, "The image") directly, with a blank second disk and a
+private SSH peer. Nothing answers for its names, so no certificate comes
+and no mail is sent. The first boot must format the disk. The operator's key
+makes an account, which the server refuses until it takes its own clock ten
+minutes after the start, and registers a backup key. That key must get a
+backup that `td-db-server verify-backup` accepts, and `status`, and be
+refused every other command. The services must come as far as waiting for
+a certificate. td-admin then asks for a reboot, and the machine must end by
+itself. The account must be there in the next two boots, the second
+after a power cut. A boot without the disk and one with both
+superblocks spoiled must reach steady health and answer over SSH, with the
+operator's commands refused and ports 25, 80 and 443 closed. With the
+superblocks put back the account must be there again.
+Run it with `td-recipe-eval native-boot-mail /absolute/path/to/td-vmm`.
+
 The `native-deploy-rollback` step boots a private two-deployment desktop
 disk three times with td-vmm, each beside a second disk whose every read
 fails, which the selector must report and pass over. It uses the AT

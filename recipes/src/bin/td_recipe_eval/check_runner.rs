@@ -960,6 +960,16 @@ pub fn native_boot_cli(
                 ],
                 crate::checks::native_boot::native_server::devbox,
             ),
+            "native-boot-mail" => (
+                &[
+                    crate::checks::native_boot::native_server::MAIL,
+                    "td-ssh",
+                    "td-netd",
+                    "td-db-server",
+                    "td-btrfs",
+                ],
+                crate::checks::native_boot::native_server::mail,
+            ),
             "native-boot-server" => (
                 &[
                     crate::checks::native_boot::server::STEM,
