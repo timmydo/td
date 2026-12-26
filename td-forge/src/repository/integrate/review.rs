@@ -1247,6 +1247,7 @@ fn detail<W: Write>(
             history::related(db, &mut notes, token, true)?;
             gate = opinion::gate(db, token)?;
             reviews = opinion::read(page.admission, db, revision)?;
+            opinion::trace(db, format, &mut reviews, token, gate)?;
             progress = opinion::wanted::progress(db, revision, gate)?;
             let full = origin::read(
                 page.admission,
@@ -1420,6 +1421,9 @@ fn detail<W: Write>(
             return diff::commit(page, &ticket, selected, key, step, stream);
         }
         diff::View::Pr => {
+            let shown = [ticket.through, ticket.source];
+            let leads = opinion::leading(&reviews, token, shown, gate);
+            opinions::about(page, &selected.objects, leads)?;
             let mut said = Page {
                 admission: page.admission,
                 body: Vec::new(),
@@ -1428,7 +1432,7 @@ fn detail<W: Write>(
                 &mut said,
                 &selected.objects,
                 token,
-                &reviews,
+                (&reviews, leads),
                 gate,
                 // A selected prefix takes no review.
                 (!part).then_some(progress),

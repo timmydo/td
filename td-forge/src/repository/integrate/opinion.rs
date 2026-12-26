@@ -93,6 +93,10 @@ impl Gate {
     }
 }
 
+fn id(format: Format, r: &Row<'_>, column: usize) -> Result<Id, Failure> {
+    Ok(Id::from_hex(format, text(r, column)?).ok_or_else(invalid)?)
+}
+
 /// The candidate of a branch's current push that a review names, by the
 /// commits it was made of, and the push.
 fn named(
@@ -217,11 +221,19 @@ pub(super) struct Review {
     pub(super) latest: bool,
     pub(super) at_ms: u64,
     ordinal: u64,
+    /// The candidate it read.
+    ticket: [u8; 32],
+    /// That one's last commit and the one before its first, once traced.
+    commits: Option<[Id; 2]>,
     digest: Option<[u8; 32]>,
     size: u64,
 }
 
 impl Review {
+    fn may_lead(&self, gate: Gate) -> bool {
+        self.latest && (gate.allowed || self.verdict == Verdict::Wait)
+    }
+
     pub(super) fn load(
         &self,
         admission: &impl Reservations,
@@ -233,6 +245,33 @@ impl Review {
         let size = usize::try_from(self.size).map_err(|_| invalid())?;
         reports::load(admission, objects.external(), digest, size.min(MAX_TEXT))
     }
+}
+
+/// The lines a review's two parts start with (`opinion/instructions.txt`).
+const OWNER: &str = "## For the owner";
+const FINDINGS: &str = "## Findings";
+/// The longest part for the owner that is shown apart. One byte escapes to at
+/// most 15, so it leaves the page room for the rest.
+const MAX_OWNER: usize = 16 << 10;
+
+/// A review's part for the owner and its findings. None for a text that
+/// does not keep the convention: it is shown as it is.
+pub(super) fn parts(text: &str) -> Option<(&str, &str)> {
+    let (first, rest) = text.trim_start().split_once('\n')?;
+    if first.trim_end() != OWNER {
+        return None;
+    }
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        let end = at + line.len();
+        if line.trim_end() == FINDINGS {
+            let (part, found) = (rest.get(..at)?.trim(), rest.get(end..)?);
+            let fits = !part.is_empty() && part.len() <= MAX_OWNER;
+            return fits.then_some((part, found.trim_matches(['\r', '\n'])));
+        }
+        at = end;
+    }
+    None
 }
 
 /// A push's reviews, by reviewer and then oldest first.
@@ -257,11 +296,47 @@ pub(super) fn read(
             at_ms: number(&r, 6)?,
             digest: (size > 0).then(|| bytes(&r, 7)).transpose()?,
             size,
+            ticket: bytes(&r, 9)?,
+            commits: None,
         };
         td_alloc::push_in(admission, &mut list, review).map_err(|_| refs::Error::Allocation)?;
         Ok(())
     })?;
     Ok(list)
+}
+
+/// Look up what the reviews that may lead a candidate's page read, where it
+/// was another candidate: one query for each.
+pub(super) fn trace(
+    db: &mut Db<'_>,
+    format: Format,
+    list: &mut [Review],
+    ticket: &[u8; 32],
+    gate: Gate,
+) -> Result<(), Failure> {
+    let other = |r: &&mut Review| r.may_lead(gate) && r.ticket != *ticket;
+    for review in list.iter_mut().filter(other) {
+        db.query("ticket", &[Arg::Value(Bytes(&review.ticket))], |r| {
+            review.commits = Some([id(format, &r, 2)?, id(format, &r, 6)?]);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The review that leads a candidate's page: the newest of the reviewers'
+/// latest ones that covers it, as `review_gate` has it. `shown` are its last
+/// commit and the one before its first. One that asks to wait covers the
+/// commits that it read.
+pub(super) fn leading<'a>(
+    list: &'a [Review],
+    ticket: &[u8; 32],
+    shown: [Id; 2],
+    gate: Gate,
+) -> Option<&'a Review> {
+    let covers = |r: &&Review| r.ticket == *ticket || r.commits == Some(shown);
+    let may = list.iter().filter(|r| r.may_lead(gate));
+    may.filter(covers).max_by_key(|r| r.at_ms)
 }
 
 /// A model as its CLI names it, such as `vendor/model-1.5:high`.
@@ -499,6 +574,33 @@ mod tests {
             std::str::from_utf8(&out).unwrap(),
             "    approve x\n    \n    \\u{1b}[2J \\u{202e}é\t\"~\n    end\n"
         );
+    }
+
+    #[test]
+    fn a_review_that_keeps_the_convention_has_two_parts() {
+        let good = "\n## For the owner \nIt scrolls.\n\nA good way.\n\n## Findings\n\n    None.\n## Findings\n";
+        assert_eq!(
+            parts(good),
+            Some(("It scrolls.\n\nA good way.", "    None.\n## Findings"))
+        );
+        assert_eq!(
+            parts("## For the owner\r\nFine.\r\n## Findings"),
+            Some(("Fine.", ""))
+        );
+        for whole in [
+            "",
+            "No findings.",
+            "## For the owner",
+            "## For the owner\nNo end.",
+            "## For the owner\n \n## Findings\nNone.",
+            "### For the owner\nFine.\n## Findings\nNone.",
+            "First this.\n## For the owner\nFine.\n## Findings\nNone.",
+            "## For the owner\nFine. ## Findings\n### Findings\nNone.",
+        ] {
+            assert_eq!(parts(whole), None, "{whole}");
+        }
+        let long = |n| format!("{OWNER}\n{}\n{FINDINGS}\n", "x".repeat(n));
+        assert!(parts(&long(MAX_OWNER)).is_some() && parts(&long(MAX_OWNER + 1)).is_none());
     }
 
     #[test]

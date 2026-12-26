@@ -10,17 +10,61 @@ use td_git::pack::Error;
 const PR_ROOM: usize = 256 << 10;
 const HISTORY_ROOM: usize = 1 << 20;
 
+/// What the review that leads the page says for the owner, ahead of the
+/// changes. Without such a part it stands whole among the others.
+pub(super) fn about(
+    page: &mut Page<'_, impl Reservations>,
+    objects: &Objects,
+    leads: Option<&Review>,
+) -> Render {
+    let Some(review) = leads else {
+        return Ok(());
+    };
+    // Its entry below says that a text cannot be read.
+    let Ok(text) = review.load(page.admission, objects) else {
+        return Ok(());
+    };
+    let Some((part, _)) = std::str::from_utf8(&text).ok().and_then(opinion::parts) else {
+        return Ok(());
+    };
+    page.text(r#"<section class="overview" id="about"><strong>What this changes</strong>"#)?;
+    let mut open = false;
+    // Blank lines part the paragraphs; the last one ends below.
+    for line in part.lines().chain([""]) {
+        if !line.trim().is_empty() {
+            page.text(if open { "\n" } else { "<p>" })?;
+            page.review_text(line.as_bytes(), true)?;
+            open = true;
+        } else if open {
+            page.text("</p>")?;
+            open = false;
+        }
+    }
+    page.text("<small>Written by the reviewing agent ")?;
+    page.escape(review.reviewer.as_bytes(), false)?;
+    page.markup(format_args!(
+        ". Verdict: {}. <a href=\"#reviews\">Its findings</a></small></section>",
+        says(review.verdict)
+    ))
+}
+
+fn says(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Approve => "Approved",
+        Verdict::Comment => "Approved with comments",
+        Verdict::Wait => "Asks for a fix",
+    }
+}
+
+/// One review. If it `leads` the page, only its findings follow here.
 fn entry(
     page: &mut Page<'_, impl Reservations>,
     objects: &Objects,
     review: &Review,
+    leads: bool,
     room: &mut usize,
 ) -> Render {
-    let verdict = match review.verdict {
-        Verdict::Approve => "Approved",
-        Verdict::Comment => "Approved with comments",
-        Verdict::Wait => "Asks for a fix",
-    };
+    let verdict = says(review.verdict);
     page.markup(format_args!("<article><strong>{verdict}</strong><span>"))?;
     page.escape(review.reviewer.as_bytes(), false)?;
     page.text(" &middot; ")?;
@@ -35,13 +79,19 @@ fn entry(
     let Ok(text) = review.load(page.admission, objects) else {
         return page.text("<p>Its text cannot be read.</p>");
     };
-    if text.is_empty() {
+    let mut said = text.as_slice();
+    let whole = std::str::from_utf8(said).ok().filter(|_| leads);
+    if let Some((_, findings)) = whole.and_then(opinion::parts) {
+        page.text(r##"<p>What it says of the change stands <a href="#about">above</a>.</p>"##)?;
+        said = findings.as_bytes();
+    }
+    if said.is_empty() {
         return Ok(());
     }
     let mark = page.body.len();
     let shown = page
         .text("<pre class=\"commit\"><span>")
-        .and_then(|()| page.review_text(&text, true))
+        .and_then(|()| page.review_text(said, true))
         .and_then(|()| page.text("</span></pre>"));
     let taken = page.body.len().saturating_sub(mark);
     match (shown, room.checked_sub(taken)) {
@@ -134,12 +184,13 @@ pub(super) fn submit(
 }
 
 /// The PR's reviews: each reviewer's latest of this push, and the one
-/// asked for, unless what is shown takes none.
+/// asked for, unless what is shown takes none. The one that `leads` the page
+/// has its first part above.
 pub(super) fn show(
     page: &mut Page<'_, impl Reservations>,
     objects: &Objects,
     token: &[u8; 32],
-    list: &[Review],
+    (list, leads): (&[Review], Option<&Review>),
     gate: Gate,
     progress: Option<Progress>,
 ) -> Render {
@@ -154,7 +205,8 @@ pub(super) fn show(
     }
     let mut room = PR_ROOM;
     for review in latest() {
-        entry(page, objects, review, &mut room)?;
+        let leads = leads.is_some_and(|r| std::ptr::eq(r, review));
+        entry(page, objects, review, leads, &mut room)?;
     }
     Ok(())
 }
@@ -174,7 +226,7 @@ pub(super) fn history(
         if !review.latest {
             page.text("<p>Replaced by the reviewer's next one:</p>")?;
         }
-        entry(page, objects, review, &mut room)?;
+        entry(page, objects, review, false, &mut room)?;
     }
     Ok(())
 }

@@ -458,6 +458,112 @@ fn the_site_says_what_a_pr_waits_for() {
     assert!(history.contains(cut));
 }
 
+/// What a review says for the owner comes before the changes and its
+/// findings after them. A text without the two headings stays whole.
+#[test]
+#[ignore = "requires host Git"]
+fn a_page_begins_with_what_the_review_says_for_the_owner() {
+    let (f, _) = world("branch", RULES);
+    change(&f);
+    let p = ready(&f);
+    let page = pr(&f, &p);
+    assert!(!page.contains("id=\"about\""), "{page}");
+    let parted = |part: &str, findings: &str| {
+        format!("## For the owner\n\n{part}\n\n## Findings\n\n{findings}\n")
+    };
+    let part = "It scrolls <b>faster</b>\u{202e}.\n\nA good way.";
+    review(&f, "comment", &parted(part, "Low: a <i>name</i>."));
+    let page = pr(&f, &p);
+    let at = |text: &str| {
+        assert_eq!(page.matches(text).count(), 1, "{text}: {page}");
+        page.find(text).unwrap()
+    };
+    let shown = at("<p>It scrolls &lt;b&gt;faster&lt;/b&gt;<em>U+202E</em>.</p><p>A good way.</p>");
+    assert!(at("id=\"about\"") < shown && shown < at("id=\"files\""));
+    assert!(at("id=\"files\"") < at("Low: a &lt;i&gt;name&lt;/i&gt;."));
+    assert!(!page.contains("## F"), "{page}");
+    // The record and the author's command keep the text as it was given.
+    let history = view(&f, &format!("history={}", p.ticket));
+    assert!(history.contains("## For the owner\n\nIt scrolls &lt;b&gt;"));
+    assert!(reviews(&f).contains("    ## For the owner\n"));
+    // Another reviewer's newer text leads, and the first one stays whole.
+    let second = |text: &str| assert!(posted(&f, "second", &line(&f, "wait"), text));
+    second(&parted("It scrolls backwards.", "High: the sign."));
+    let page = pr(&f, &p);
+    let (lead, rest) = page.split_once("id=\"files\"").unwrap();
+    assert!(lead.contains("<p>It scrolls backwards.</p>"), "{lead}");
+    assert!(lead.contains("Asks for a fix") && !lead.contains("A good way."));
+    assert!(rest.contains("## For the owner\n\nIt scrolls &lt;b&gt;"));
+    // Blank lines, however many and however ended, part two paragraphs.
+    second(&parted(
+        "One\r\nline.\r\n\r\nTwo.\n \n\n\nThree.",
+        "High: gaps.",
+    ));
+    let page = pr(&f, &p);
+    let shown = "<p>One\nline.</p><p>Two.</p><p>Three.</p>";
+    assert!(page.contains(shown), "{page}");
+    // The longest part leaves room for the rest, however it escapes.
+    let wide = format!("x{}x", "\r".repeat((16 << 10) - 2));
+    second(&parted(&wide, "High: wide."));
+    let page = pr(&f, &p);
+    assert_eq!(page.matches("<em>U+000D</em>").count(), (16 << 10) - 2);
+    assert!(page.contains("id=\"about\"") && page.contains("High: wide."));
+    assert!(page.contains("id=\"decision\""));
+    // As before without the convention, or with a part too long for it.
+    let long = parted(&"y".repeat((16 << 10) + 1), "Medium: long.");
+    for text in ["High: no headings.", &long] {
+        second(text);
+        let page = pr(&f, &p);
+        assert!(!page.contains("id=\"about\""), "{page}");
+        assert!(page.contains(text.trim_end()), "{page}");
+    }
+}
+
+/// Main moves after the review and the same commits are prepared again: what
+/// it says of them leads the new page, too.
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_on_an_older_main_still_leads_the_page() {
+    for verdict in ["approve", "comment", "wait"] {
+        let (f, base) = world("branch", RULES);
+        change(&f);
+        let before = ready(&f);
+        let text = "## For the owner\n\nOne change.\n\n## Findings\n\nLow: a name.";
+        review(&f, verdict, text);
+        land_other(&f, &base, "b/y.rs", "other\n");
+        let after = ready(&f);
+        assert_ne!(after.ticket, before.ticket);
+        let page = pr(&f, &after);
+        let (lead, rest) = page.split_once("id=\"files\"").unwrap();
+        assert!(lead.contains("<p>One change.</p>"), "{page}");
+        assert!(rest.contains("href=\"#about\""), "{page}");
+        assert!(!page.contains("## For the owner"), "{page}");
+        assert!(!page.contains("does not count for this"), "{page}");
+    }
+}
+
+/// A review reads a whole branch, so none leads the page of a part of it.
+#[test]
+#[ignore = "requires host Git"]
+fn no_review_leads_the_page_of_a_selected_prefix() {
+    for verdict in ["comment", "wait"] {
+        let (f, base) = world("branch", RULES);
+        change(&f);
+        let first = f.git(&["rev-parse", "HEAD"]);
+        edit(&f, "a/x.rs", lines("a/x.rs", 11));
+        let p = ready(&f);
+        let text = "## For the owner\n\nBoth commits.\n\n## Findings\n\nLow: a name.";
+        review(&f, verdict, text);
+        assert!(pr(&f, &p).contains("<p>Both commits.</p>"));
+        let part = prepare(&f, &pin(&f), &base, &first, "1");
+        let page = pr(&f, &part);
+        assert!(page.contains("Prefix only"), "{page}");
+        assert!(!page.contains("id=\"about\""), "{page}");
+        assert!(!page.contains("#about"), "{page}");
+        assert!(page.contains(text), "{page}");
+    }
+}
+
 /// A review and a landing meet in the store: whichever commits first
 /// decides, and a landed push takes no more reviews.
 #[test]

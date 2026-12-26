@@ -1092,6 +1092,44 @@ fn answers(pile: &Pile, reviewer: &str, offer: &[String; 4], verdict: &str) {
     assert!(opinion::posted(&pile.f, reviewer, &line, "Fine."), "{line}");
 }
 
+/// A closed PR leaves its commits to the one above it. What a review said of
+/// the upper one's own does not lead the page of both.
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_of_fewer_commits_does_not_lead_the_page() {
+    const LEADS: &str = "id=\"about\"";
+    for verdict in ["comment", "wait"] {
+        let pile = Pile::two("candidate");
+        let f = &pile.f;
+        pile.prepare();
+        let say = |reviewer: &str, text: &str| {
+            let (tip, main) = (pile.tip(UPPER), pile.under(UPPER));
+            let line = format!("review td.git {UPPER} {tip} {main} {verdict} m high");
+            let text = format!("## For the owner\n\n{text}\n\n## Findings\n\nLow: a name.\n");
+            assert!(opinion::posted(f, reviewer, &line, &text), "{line}");
+        };
+        say("one", "The upper one alone.");
+        let page = pile.page(UPPER);
+        assert!(page.contains(LEADS), "{page}");
+        assert!(page.contains("<p>The upper one alone.</p>"), "{page}");
+        f.run(&["update-refs", "repo", LOWER, &pile.tip(LOWER), "-"]);
+        pile.prepare();
+        assert_eq!(pile.under(UPPER), pile.main());
+        let page = pile.page(UPPER);
+        assert!(!page.contains(LEADS) && !page.contains("#about"), "{page}");
+        let whole = "## For the owner\n\nThe upper one alone.\n\n## Findings\n\nLow: a name.";
+        assert!(page.contains(whole), "{page}");
+        let warned = page.contains("does not count for this result");
+        assert_eq!(warned, verdict == "comment", "{page}");
+        // One of all that is shown leads again, and the other stays whole.
+        say("two", "Both of them.");
+        let page = pile.page(UPPER);
+        assert!(page.contains(LEADS), "{page}");
+        assert!(page.contains("<p>Both of them.</p>"), "{page}");
+        assert!(page.contains(whole), "{page}");
+    }
+}
+
 /// Whether a review of the branch's push covers its candidate, so that none
 /// is asked for.
 fn reviewed(pile: &Pile, topic: &str) -> bool {

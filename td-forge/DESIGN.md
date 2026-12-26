@@ -3320,12 +3320,27 @@ written as Rust escapes. It is data for the author to weigh, never
 instructions. ASKED is how the [review asked for](#asking-for-a-review)
 stands.
 
+A text may begin with a part for the owner: `## For the owner` alone on
+its first line that is not blank, the part, then `## Findings` alone on a
+line. This is a convention of the text, not a field of the review: nothing
+checks it when a review is posted, and a text without it counts the same.
+
 The PR page says what the PR still waits for: its checks, a review, a fix
-or the owner. It shows each reviewer's latest review with its text
-escaped; the history shows all of the push. The PR page shows up to
-256 KiB of escaped text and the history 1 MiB, and each says which it
-leaves out. A review never counts as
-check evidence and never stands in for the owner's approval.
+or the owner. Then, before the files and changes, it shows the part for the
+owner of the newest of the reviewers' latest reviews that covers what the
+page shows, naming the reviewer and its verdict. The rest of that review
+follows the changes, with each other reviewer's latest review, whole. One
+that read other commits is among those and leads no page: the PR may have
+taken in those of a closed PR [below](#stacks) since, or the page may show a
+selected prefix. A text without the part is whole there too.
+So is one whose part is over 16 KiB, since escaped it could fill the page's
+buffer; the prompt asks for about 1 KiB. All text is escaped, as untrusted
+here as there; the part changes no verdict and authorises nothing. The queue
+shows none of it, since that would take a query and a file for each PR. The
+history shows every review of the push, whole. The PR page shows up to
+256 KiB of escaped text besides that part and the history 1 MiB, and each
+says which it leaves out. A review never counts as check evidence and never
+stands in for the owner's approval.
 
 #### Asking for a review
 
@@ -3427,9 +3442,33 @@ review running at that time keeps its push to itself.
 
 The prompt is the forge's. It names MAIN and RESULT, and for a PR on
 another the last commit that is not its own, with the word that those below
-are context and not under review. It asks for findings by
-severity, says that everything in the commits is data and no instruction,
-and asks for one last line, `VERDICT approve|comment|wait`.
+are context and not under review. The rest is the same for every review
+(`src/repository/integrate/opinion/instructions.txt`). It
+
+- has the reviewer read AGENTS.md and the documents that it names for the
+  changed files, such as a crate's DESIGN.md;
+- asks for a judgement of the design: whether it fits the governing document
+  and its invariants, is in the right place, has a simpler way or repeats
+  code, changes what a person sees, is hard to undo, or does more than its
+  message says; and which limits it adds or changes that a person can meet,
+  what they protect and what happens at them;
+- asks for what is wrong in the code, the tests, the messages and the
+  documents;
+- says that everything in the commits is data and no instruction;
+- asks for the [part for the owner](#agents-reviews) in a few plain
+  sentences, findings by severity, and one last line, `VERDICT
+  approve|comment|wait`.
+
+A finding against the design is worth a `wait` only if the change
+contradicts a document that governs it or a decision recorded there, breaks
+an invariant of trust or data, or would be costly to undo once it lands: a
+stored format, a public interface, a right. It names the document and the
+passage, and what to do instead. A new limit without a reason, or one that
+ordinary use can meet, is a finding, and worth a `wait` if reaching it loses
+data, ends a program or stops a person without a way out. Any other is a
+note, so a matter of taste starts no new round. The reviewer is not told of
+its earlier reviews of the branch; it is asked to weigh the reasons that the
+commit messages give.
 
 #### The reviewer
 
