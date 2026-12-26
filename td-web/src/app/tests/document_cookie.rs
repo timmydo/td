@@ -259,6 +259,9 @@ fn full_profile_retains_priority_and_accepts_later_writes() {
             .page(NEXT, "text/plain", "done")
             .page(bank, "text/plain", "other"),
     );
+    // The cookies' own store does not open, and the profile keeps them in its
+    // smaller share: these do not fit it.
+    std::fs::create_dir_all(dir.path().join("td-web/cookies.tdkv")).unwrap();
     let mut app = app_with_profile(table.clone(), &dir);
     app.script = true;
     let set = |url: &str, line: &str| {
@@ -278,6 +281,9 @@ fn full_profile_retains_priority_and_accepts_later_writes() {
             &lines,
         );
     }
+    let kept = app.profile.as_ref().unwrap();
+    let kept = kept.scan(&crate::profile::COOKIES, |rows| rows.count());
+    assert!(kept < 9 * cookies::MAX_PER_SITE, "all {kept} fit");
     visit(&mut app, DOC, "page=1");
     app.cookies.owe();
     app.cookies.keep(
@@ -327,7 +333,7 @@ fn a_script_logout_only_rewrites_for_a_durable_cookie() {
         );
     }
     let stored = |needle: &[u8]| {
-        std::fs::read(dir.path().join("td-web/profile.tdkv"))
+        std::fs::read(dir.path().join("td-web/cookies.tdkv"))
             .unwrap()
             .windows(needle.len())
             .any(|s| s == needle)
@@ -373,4 +379,48 @@ fn a_terminated_page_flushes_completed_cookie_writes() {
     let mut app = app_with_profile(table.clone(), &dir);
     visit(&mut app, NEXT, "done");
     assert_eq!(table.sent().last().unwrap().1, "saved=ok");
+}
+
+/// The jar's whole number comes in by answers, is there after a restart,
+/// and is sent; one site's is all of its own, and forgetting takes them.
+#[test]
+fn as_many_cookies_as_are_kept_last_past_a_restart() {
+    let dir = td_fs::TempDir::new("td-web-many-cookies").unwrap();
+    let hosts = cookies::MAX_COOKIES.div_ceil(cookies::MAX_PER_SITE);
+    let host = |n: usize| format!("https://www.host{n}.example/");
+    let mut table = Table::default();
+    for n in 0..hosts {
+        let set: Vec<String> = (0..cookies::MAX_PER_SITE)
+            .take(cookies::MAX_COOKIES - n * cookies::MAX_PER_SITE)
+            .map(|c| format!("c{c}={n}; Max-Age=3600"))
+            .collect();
+        let head: Vec<(&str, &str)> = std::iter::once(("content-type", "text/html"))
+            .chain(set.iter().map(|line| ("set-cookie", line.as_str())))
+            .collect();
+        table = table.reply(&host(n), 200, &head, b"<p>set");
+    }
+    let table = Arc::new(table);
+    let mut app = app_with_profile(table.clone(), &dir);
+    for n in 0..hosts {
+        app.open(&host(n));
+        settle(&mut app);
+    }
+    assert!(!app.cookies.unkept_once(), "each is on the disk");
+    drop(app);
+    let mut app = app_with_profile(table.clone(), &dir);
+    for n in [0, hosts - 2] {
+        app.open(&host(n));
+        settle(&mut app);
+        let sent = table.sent().last().unwrap().1.clone();
+        assert_eq!(sent.split("; ").count(), cookies::MAX_PER_SITE, "{n}");
+        assert!(sent.contains(&format!("c179={n}")), "{sent}");
+    }
+    key(&mut app, "C-S-Delete");
+    let said = app.message.clone().unwrap();
+    assert!(said.contains("6000 cookies"), "{said}");
+    drop(app);
+    let mut app = app_with_profile(table.clone(), &dir);
+    app.open(&host(0));
+    settle(&mut app);
+    assert_eq!(table.sent().last().unwrap().1, "");
 }

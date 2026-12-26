@@ -2,7 +2,7 @@
 //! the jar. No script value supplies a host, path or scheme.
 use super::{
     now, Budget, BudgetError, BudgetString, Context, Cookies, Note, Scope, Set, Site, Url,
-    MAX_COOKIES, MAX_HEADER,
+    MAX_HEADER,
 };
 use std::sync::{MutexGuard, TryLockError};
 use std::time::Duration;
@@ -74,12 +74,11 @@ impl Access<'_> {
         call: &mut Binding<'_>,
         check: impl Fn() -> Result<(), Termination>,
     ) -> Result<Reply<'_>, BindingError> {
-        // Bounded jar scan and ordering, plus the binding's string charges.
-        call.charge((MAX_COOKIES * 16) as u32);
         self.buffer.clear();
         let operation = call.number(1)?;
         if operation == 0.0 {
             if let Some(mut jar) = wait_for_jar(self.cookies, check)? {
+                call.charge(WORK);
                 let _ = jar.header_for(self.scope, Context::SameSite, now(), self.buffer);
             }
             return Ok(Reply::Text(self.buffer.as_str()));
@@ -101,6 +100,7 @@ impl Access<'_> {
             }
         }
         if let Some(mut jar) = wait_for_jar(self.cookies, check)? {
+            call.charge(WORK);
             let mut changed = false;
             let mut removed = false;
             let at = now();
@@ -125,6 +125,11 @@ impl Access<'_> {
         Ok(Reply::Undefined)
     }
 }
+
+/// What scanning and ordering a full jar costs, beside the strings: of one
+/// that is not, no less, since a page can count what it is charged, and with
+/// it other sites' cookies.
+const WORK: u32 = 4 * super::MAX_COOKIES as u32;
 
 // Only expiring a previously durable identity asks for log compaction.
 fn stored(cookie: &super::Cookie, profile: &crate::profile::Profile) -> bool {

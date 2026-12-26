@@ -169,7 +169,10 @@ impl App {
         let Some(url) = self.site_url() else { return };
         let message = match self.cookies.forget_host(&url.destination.host) {
             Forgetting::Done => "Host cookies cleared, storage kept",
-            Forgetting::Owed | Forgetting::Later => "Host cookies cleared, profile rewrite pending",
+            Forgetting::Owed => "Host cookies cleared, profile rewrite pending",
+            Forgetting::Later => {
+                "Host cookies cleared; the file that did not open is emptied when td-web starts"
+            }
             Forgetting::Refused => "Could not clear host cookies",
         };
         self.message = Some(Cow::Borrowed(message));

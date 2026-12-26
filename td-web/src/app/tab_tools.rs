@@ -73,12 +73,12 @@ impl Library {
     fn new(app: &App, collection: Collection) -> Option<Self> {
         let budget = &app.window_budget;
         let profile = app.profile.as_ref().ok()?;
-        let table = match collection {
+        let (store, table) = profile.of(match collection {
             Collection::Bookmarks => &profile::BOOKMARKS,
             Collection::History => &profile::HISTORY,
-        };
-        let mut rows = td_alloc::BudgetVec::with_capacity(budget, table.rows).ok()?;
-        profile.scan(table, |entries| {
+        });
+        let mut rows = td_alloc::BudgetVec::new(budget).ok()?;
+        store.scan(table, |entries| {
             for (key, value) in entries {
                 let (url, title, folder, rank) = match collection {
                     Collection::Bookmarks => {
@@ -108,7 +108,7 @@ impl Library {
                     }
                 }
                 label.push_str_within_capacity(title).ok()?;
-                rows.push_within_capacity(Place {
+                rows.try_push(Place {
                     label,
                     url: td_alloc::BudgetString::copy(budget, url).ok()?,
                     rank,

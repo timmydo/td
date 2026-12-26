@@ -152,8 +152,8 @@ devices=dri
 org.td.web.*=own
 
 [Resources]
-memory-high=1509949440
-memory-max=1644167168
+memory-high=1556086784
+memory-max=1690304512
 pids-max=53
 cpu-max=100000 100000
 ```
@@ -220,7 +220,7 @@ budgets are counted for, beside its window's shared-memory buffers, 9,
 all, §10's window term. A larger output's three buffers, 177 MB at
 5120x2880 and 398 MB at 7680x4320, come out of what the pages leave.
 Mixed rendering adds at most 32 MiB of CPU scratch.
-`memory-high` is 1,440 MiB and `memory-max` 1,568 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
+`memory-high` is 1,484 MiB and `memory-max` 1,612 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
 fetch client, §10's "Measuring and checking"), the costliest page td-layout
@@ -972,6 +972,49 @@ the jail is the account's own (§3). `profile.rs` holds it:
   several times the term before it is refused; only td-web writes the
   account's data directory (§3), and `MAX_FILE` is what bounds such a
   file.
+- **Stores beside it.** The bookmarks and the persistent cookies have
+  td-kv stores of their own beside the profile, `bookmarks.tdkv` and
+  `cookies.tdkv`, one table and a `meta` with the version `1` each,
+  opened, bounded, repaired, set aside when damaged and rewritten as the
+  profile is, so that neither takes the other's room and a change to one
+  writes and rewrites only its own log: a change appends, and td-kv
+  rewrites a log once it is past twice its live entries and 1 MiB, or when
+  a rewrite is owed. `Profile::of` leads to a table's store.
+  `bookmarks`: 20,000 rows and 8 MiB (`OWN_BOOKMARKS`), several times what
+  a heavy keeper has; `cookies`: as many rows and bytes as the jar holds
+  (`OWN_COOKIES`), so that a cookie in the jar has room there. td-kv keeps
+  them in memory, which is what these bounds protect (§10, "The jail").
+- **Rows moved.** Rows of those tables in the profile, where td-web kept
+  them before, move at the start: one commit puts them in their store, a
+  second takes them, and by a rewrite their bytes, out of the profile. A
+  crash between leaves both, and the next start moves only what the store
+  has not: a bookmark by its URL, under an id of its own, and a cookie by
+  its key, where the profile's takes the place of the store's: none is
+  written there while the store is open, so it is the newer. A start after a
+  rollback does the same for what the older td-web kept meanwhile; it leaves
+  the stores alone. Cookies past the room of their store send away its
+  least, as the jar evicts, so that none stays behind and a site's cookies
+  are in one file. A store that cannot be
+  opened is left as it is, its table is kept in the profile for the run
+  within the profile's smaller share, and the status row says so.
+- **Cookies forgotten beside their store.** `cookies.tdkv` names in its
+  `meta`, in the row `of`, the number of the profile's row `filed` ("Site
+  files") it was written under. Every forgetting of all cookies, by this
+  td-web or an older one, leaves another number in the profile's file, in
+  the commit that clears its rows there. A start clears a store that names
+  another number than the profile, or none, in the commit that names the
+  profile's, before anything reads it, and only then moves rows into it. So
+  what is forgotten stays so after a rollback, a crash between the two
+  files, a disk that refuses the second, or while `cookies.tdkv` could not
+  be opened; for the last the window says that the rest goes at a later
+  start. A site's cookies forgotten then cannot be named to the store, which
+  is emptied of all. A profile begun anew after a damaged one begins its
+  number by the clock and names no store's: its cookies go with it. Within a
+  run, a write to a store of another number first clears it, and then puts
+  what the jar holds since: a row that a script has set again, and not yet
+  written, is as old as the others. What this does not reach is one site's
+  cookies forgotten in a td-web without `filed`'s number, which shows none
+  of this store's.
 - **Damage.** A crash's torn tail td-kv repairs itself. A file it
   cannot read otherwise is renamed to `profile.tdkv.damaged`, replacing
   any set aside before, never removed, since what it holds is the
@@ -1020,7 +1063,8 @@ so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
 768 KiB ("Cookies", "Kept between runs"), `history`, 1,000 rows and
 512 KiB ("History"), `indexed`, 128 rows and 1 MiB, which td-web only
 empties ("Site files"),
-`bookmarks`, 1,000 rows and 252 KiB ("Bookmarks"), `search`, one
+`bookmarks`, 1,000 rows and 252 KiB ("Bookmarks"; these and the cookies
+stand here only while their own store does not open), `search`, one
 row and 128 bytes ("Address search"), and `zoom`, one
 row and 3 KiB (§8, "Page zoom"), and `session`, 33 rows and 68 KiB
 ("Session restoration"). A write to a table is one
@@ -1095,17 +1139,27 @@ A `cookie` header lists the cookies a request matches,
 longer paths first, then the earlier created; a cookie that
 would take it past the fetch service's 8 KiB head line is left out,
 and a shorter one after it is still sent; which requests send `Strict`
-ones is below. Its bounds: 50 cookies a site (a
-site being its host until a public suffix list), 1,000 in all and a
-2 MiB term the window gives it, of which the jar keeps one cookie's
-most (6 KiB) spare. Its places, one past 1,000, are taken from the
+ones is below. Its bounds: 180 cookies a site (a
+site being its host until a public suffix list), as many as other browsers
+let a site have, 6,000 in all, twice what they do, and a
+6 MiB term the window gives it, of which the jar keeps one cookie's
+most (6 KiB) spare. Its places, one past 6,000, and as many hashes by which
+an owed write finds its rows, are taken from the
 term when the jar is made, so keeping a cookie never grows them. As
 6265bis §5.7 orders it, a cookie is kept first and the excess removed
-after: the expired, then the site's past its 50, then the jar's past
-1,000 or its spare, at each the least recently used non-Secure cookie
+after: the expired, then the site's past its 180, then those of the hosts
+of one name past a fifth of the jar's number or term, then the jar's past
+6,000 or its spare, at each the least recently used non-Secure cookie
 before any Secure one. So an `http` answer evicts no Secure cookie
 while a non-Secure one, its own included, would do, and a site at its
-50 makes room from its own. The spare is what lets a cookie's text be
+180 makes room from its own. A name is a host's last two labels, or an
+address (`origins::name_of`): whoever sets cookies from any number of
+hosts of one name sends away only that name's. All names under a suffix
+as `co.uk` share its fifth. No page is told what was evicted, and
+`document.cookie` is charged as for a full jar, since a charge by the
+cookies held would count other sites'. The time it takes is not evened
+out: it still grows, by microseconds, with the jar. The spare is
+what lets a cookie's text be
 reserved before any cookie is evicted for it: a reservation refused is
 returned with the jar as it was, and a header refused is sent empty,
 no cookie marked used.
@@ -1160,7 +1214,7 @@ and the header term independent reservation allowances. Each follows its
 budget across fetch threads. A fetch that panics holding the jar leaves it sending
 and keeping nothing more for the session, its state not to be trusted.
 
-**Kept between runs.** The profile's `cookies` table mirrors the jar's
+**Kept between runs.** The `cookies` table mirrors the jar's
 persistent cookies, one row each: its key the domain's and the path's
 lengths in two bytes each, the domain, the path and the name; its value
 when it expires and its creation in eight bytes each, a byte of flags
@@ -1195,7 +1249,9 @@ as script edits. Intervening HTTP writes, evictions and clears
 supersede those edits. Only explicit expiry of a cookie already held
 on disk asks for a logout rewrite. A private jar has no profile.
 
-The table holds at most `MAX_COOKIES` (1,000) rows and 768 KiB, its
+The table's store has room for what the jar holds ("The profile", "Stores
+beside it"); when it did not open, the profile's file keeps 1,000 rows and
+768 KiB, its
 share of the profile (`profile::COOKIES`). Past either, the commit lets
 rows go in the jar's own order of eviction, every non-Secure row before
 any Secure one and then the earliest created, so another site's flood
@@ -1352,8 +1408,9 @@ older td-web leaves the rows alone.
 databases in files, and no commit covers both. So the first step of
 forgetting all says the whole: one commit clears the rows, gives `filed`
 another number and puts the row `forget` for all files written until then.
-Then the files go one by one, their directory is synced, and a last commit
-takes the rows `forget` out. The sites' store is held from before the mark
+Then `cookies.tdkv` is cleared and names that number, the files go one by
+one, their directory is synced, and a last commit takes the rows `forget`
+out. The sites' store is held from before the mark
 until after the files, so no page's write comes between. Stopped after the
 first commit, at any step, the next start ends it before anything reads;
 stopped before it, all is as it was. What the disk may refuse:
@@ -1362,6 +1419,8 @@ stopped before it, all is as it was. What the disk may refuse:
   the data may return. The next answer that sets a cookie clears every row
   again, also one whose cookie a script has set anew and not yet written,
   and no row but what the jar holds since is put.
+- The cookies' store: it names the old number still, and is cleared by the
+  next answer that sets a cookie, or by the next start.
 - A file: `forget` stays, for the next start.
 - The last commit: `forget` stays, and says nothing of what is written
   later, which is made younger.
@@ -1376,7 +1435,8 @@ a file it is about where a clock that was ahead wrote it. That is taken
 before the first file goes: a power cut may undo a removal whose directory
 was not synced, and the file is back with its own time.
 
-One site's databases are one file, or one commit where that holds a row an
+One host's cookies are one commit, in the one store that holds them. One
+site's databases are one file, or one commit where that holds a row an
 older td-web left and the mark. `src/tests/forgotten.rs` tests all of it as a
 table: it takes the profile's directory before every step, refuses each
 step alone, with all until the answer and with all after it, and opens what
@@ -1393,12 +1453,13 @@ leaves `sites/` alone and finds an empty table but for a mark, the row
 `filed`. Its `Ctrl+Shift+Delete` clears that with the table, and a start
 that finds the mark gone there, but still in `meta`, removes every site
 file, so what was forgotten there does not come back. The mark holds a
-number, the same in both, at first the clock's; every forgetting of
-cookies, a site's too, raises it in its own commit, as does the start that
-finds the mark gone: a store that a later td-web keeps beside the profile
-and that names another number holds what is forgotten. When the directory
-cannot be made or a row not carried, the rows stay, databases last for the
-run, and the window says so.
+number, the same in both, at first the clock's. Every forgetting of all
+cookies, and of a site's where their own store is not open, raises it in
+its own commit, as does the start that finds the mark gone. The cookies'
+own store, naming another number, holds what is forgotten and is cleared
+before it is read ("Stores beside it").
+When the directory cannot be made or a row not carried, the rows stay,
+databases last for the run, and the window says so.
 
 **Settings.** `Ctrl+,` or Settings in the browser menu opens a panel
 for site information, the search provider, tab recovery, private
@@ -1564,7 +1625,8 @@ of the target's, and the person chose the address from it.
   else their URLs; entries past the 1 MiB are counted, not listed. It
   names the keys that keep, file, import and export them.
 
-**Bookmarks.** The profile's `bookmarks` table (`bookmarks.rs`) keeps
+**Bookmarks.** The `bookmarks` table (`bookmarks.rs`), in a store of its
+own ("The profile", "Stores beside it"), keeps
 the pages the person keeps: its key an id, eight bytes big endian, one
 past the greatest kept, so the order added; its value the folder's
 length (a byte) and name, at most `MAX_FOLDER` (64) bytes, cut at a
@@ -1582,7 +1644,7 @@ character or one of Unicode's bidirectional formatting characters
 could disguise what it names on a page or the status row: a URL holding
 one is passed over, and a title or folder name holding one is not
 kept, the bookmark named by its URL, or in the folder around it. The
-table holds at most 1,000 rows and 252 KiB (`profile::BOOKMARKS`), and,
+table holds at most 20,000 rows and 8 MiB (`profile::OWN_BOOKMARKS`), and,
 unlike the other tables, lets nothing go to make room: an adding past
 either ends there, and a filing past the bytes is refused, so the
 profile always opens again; the status row says the bookmarks are full.
@@ -1602,14 +1664,15 @@ Only the window's thread writes the table.
   escaped, into the Downloads the human granted td-web, as a save is
   written (§5, "Saving"), under the first free one of
   `bookmarks.html`'s names; the file is made in the window's budget,
-  at most `MAX_EXPORT` (2 MiB), which the table's bound keeps it
+  as large as it needs and at most `MAX_EXPORT`, which the table's bound keeps it
   within. It is written, its `fsync` included, on the window's thread:
-  one file the person asked for, at most 2 MiB, so the window waits on
+  one file the person asked for, a few hundred bytes a bookmark, so the window waits on
   the disk once, as a visit's commit does ("History"); a thread of its
   own would need a save's state of its own for no file larger.
 - `Ctrl+Shift+I` asks td-portal's file chooser for one bookmarks file,
   as a form's file input does ("Form controls"), titled td-web's
-  bookmarks, at most `MAX_IMPORT` (4 MiB), read into the window's
+  bookmarks, at most `MAX_IMPORT` (32 MiB, room for the icons some browsers
+  write into it), read into the window's
   budget, on a thread of its own. Its bookmarks are read as browsers
   write the format: `<H3>` names the folder whose `<DL>` follows,
   `<A HREF>` is a bookmark of the list it is in, `</DL>` ends a list,
@@ -1622,7 +1685,7 @@ Only the window's thread writes the table.
   row in the window's budget, in one snapshot of the profile, before
   td-kv's writer is taken, which is held only to put the rows: a fetch
   keeping cookies meanwhile waits on no reading. A URL kept already is
-  found by its hash's place in a table of 4,096 places in the window's
+  found by its hash's place in a table of twice the rows in the window's
   budget, so a file of many duplicates costs no comparison with every
   row. `td_url::address` makes std `String`s for each bookmark it
   reads, outside td-alloc: a few of at most `MAX_URL` each at a time,
@@ -2173,7 +2236,8 @@ dismisses the list. Input stays out of the page, including a paste
 delivered after dismissal.
 
 History and bookmark search use this same window control with up to
-1000 entries copied under the window budget, newest first. Opening a
+as many entries as their tables keep (1,000 visits, 20,000 bookmarks)
+copied under the window budget, newest first. Opening a
 result follows its URL as a person's choice. Search history is disabled
 in private mode. A bookmark's label includes its folder. Ctrl+Shift+D
 opens the selected bookmark's folder editor. Press Ctrl+Delete twice
@@ -3664,7 +3728,7 @@ relayout does not fit beside it and lets the old layout go first.
   capped at `SCRIPT_SLOTS` including
   late helpers. Allow four 256 KiB stacks and 64 KiB per helper
   for transport setup, 1,280 KiB in all;
-- the cookie jars, 4.5 MB: each its 2 MiB `TERM` and its headers' 128 KiB
+- the cookie jars, 12.8 MB: each its 6 MiB `TERM` and its headers' 128 KiB
   `HEADERS` (§6, "Cookies"), two while the window is private, its own
   kept aside beside the private one (§6, "Private windows"); every
   private jar of the window is made from one pair of those terms, so a
@@ -3678,6 +3742,12 @@ relayout does not fit beside it and lets the old layout go first.
 - the store of site files, 20.9 MB (§6, "Site files"): its budget,
   `origins::MEMORY`, the images waiting and one beside them with the names
   of the files, and its writer's stack;
+- the stores beside it, 36.0 MB: of the bookmarks and of the cookies, each
+  the bytes of its table and what its rows are reckoned at, twice. The
+  record of an import's commit, whose buffer grows to twice the table's
+  bytes, and that of a replay, at most the file (32 MiB), are not in it:
+  for their moment they take the margin under `memory-high` and what the
+  jail has above that;
 - the filter lists, 6.8 MB: their index's budget, `blocking::INDEX`
   (3 MiB and its control block), and the 3.5 MiB of their text it reads,
   resident once read ("Blocking");
@@ -3691,9 +3761,10 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 2.6 + 33.6 + 2.62 + 4.5 + 16.9 + 20.9 + 6.8 + 67.1 + 335.5 ≈
-716.2 MB,
-over 20 MB below 704 MiB. The jail also allows four site processes
+13.5 + 67.1 + 2.6 + 33.6 + 2.62 + 12.8 + 16.9 + 36.0 + 20.9 + 6.8 + 67.1 +
+335.5 ≈
+760.6 MB,
+over 20 MB below 748 MiB. The jail also allows four site processes
 of 160 MiB each, 64 MiB for transport and 32 MiB for mixed text scratch.
 Each of the three GPU slots holds one code page and input and output
 allocations of at most 32 MiB each. The GTT limits describe the driver's
@@ -3711,7 +3782,7 @@ before script heaps and binding transfers approach their limits.
 These are planning terms under the aggregate jail limit. A child's
 512 MiB address-space limit also counts virtual mappings and does
 not guarantee a 160 MiB resident bound. The jail throttles at
-1,440 MiB and ends the workload at 1,568 MiB. A test,
+1,484 MiB and ends the workload at 1,612 MiB. A test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, with the term ceilings summing to `PAGES` and the root's
 limit at `PAGES` and its control blocks, its terms taken from the

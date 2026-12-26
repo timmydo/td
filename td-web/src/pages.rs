@@ -19,6 +19,8 @@ const TAIL: usize = 256;
 struct Html {
     text: BudgetString,
     limit: usize,
+    /// The limit for its end.
+    most: usize,
 }
 
 /// The markup is full: what was being written is cut back.
@@ -29,11 +31,21 @@ impl Html {
         Self::within(budget, MAX_OWN_MARKUP)
     }
 
+    /// Markup that takes its room as it is written, `limit` bytes at most.
+    fn growing(budget: &Budget, limit: usize) -> Result<Self, BudgetError> {
+        Ok(Self {
+            text: BudgetString::new(budget)?,
+            limit: limit.saturating_sub(TAIL),
+            most: limit,
+        })
+    }
+
     /// Markup of at most `capacity` bytes, `TAIL` of them kept for its end.
     fn within(budget: &Budget, capacity: usize) -> Result<Self, BudgetError> {
         Ok(Self {
             text: td_alloc::BudgetString::with_capacity(budget, capacity)?,
             limit: capacity.saturating_sub(TAIL),
+            most: capacity,
         })
     }
 
@@ -41,7 +53,7 @@ impl Html {
         if self.text.len().saturating_add(text.len()) > self.limit {
             return Err(Full);
         }
-        self.text.push_str_within_capacity(text).map_err(|_| Full)
+        self.text.try_push_str(text).map_err(|_| Full)
     }
 
     /// `text`, escaped for an element's content or a quoted attribute.
@@ -75,10 +87,11 @@ impl Html {
         entry(self).inspect_err(|_| self.text.truncate(start))
     }
 
-    /// What follows the entries, within the room kept for it.
-    fn tail(&mut self, text: &str) {
-        self.limit = self.text.capacity();
-        let _ = self.raw(text);
+    /// What follows the entries, within the room kept for it: whether it is
+    /// written, which only markup that grows (`growing`) can lack memory for.
+    fn tail(&mut self, text: &str) -> bool {
+        self.limit = self.most;
+        self.raw(text).is_ok()
     }
 }
 
@@ -133,7 +146,7 @@ pub fn history(profile: &Profile, budget: &Budget) -> Result<BudgetString, Budge
         if left > 0 {
             html.tail("<p>");
             let _ = html.number(left);
-            html.tail(" more not shown.</p>");
+            html.tail(" more not shown here: Ctrl+Alt+H finds them.</p>");
         } else if shown == 0 {
             html.tail("<p>No pages are kept.</p>");
         }
@@ -246,24 +259,24 @@ pub fn bookmarks(profile: &Profile, budget: &Budget) -> Result<BudgetString, Bud
     if left > 0 {
         html.tail("<p>");
         let _ = html.number(left);
-        html.tail(" more not shown.</p>");
+        html.tail(" more not shown here: Ctrl+Alt+B finds them all.</p>");
     } else if shown == 0 {
         html.tail("<p>No bookmarks are kept.</p>");
     }
     Ok(html.text)
 }
 
-/// The most bytes of a bookmarks file td-web exports: every bookmark the
-/// table can hold, each of its characters escaped as long as `&quot;`,
+/// The most bytes of a bookmarks file td-web exports, made as it grows: every
+/// bookmark the table can hold, each character escaped as long as `&quot;`,
 /// and their markup.
-pub const MAX_EXPORT: usize = 2 << 20;
+pub const MAX_EXPORT: usize = 6 * profile::OWN_BOOKMARKS.bytes + 128 * profile::OWN_BOOKMARKS.rows;
 
 /// The bookmarks as a Netscape bookmarks file, as browsers import it:
 /// those in no folder at the top, each folder an `<H3>` and its list.
 /// None when it does not fit `MAX_EXPORT`, which the table's bound
 /// keeps it within.
 pub fn netscape(profile: &Profile, budget: &Budget) -> Result<Option<BudgetString>, BudgetError> {
-    let mut html = Html::within(budget, MAX_EXPORT)?;
+    let mut html = Html::growing(budget, MAX_EXPORT)?;
     let mut fits = html
         .raw(
             "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
@@ -302,9 +315,9 @@ pub fn netscape(profile: &Profile, budget: &Budget) -> Result<Option<BudgetStrin
         }
     })?;
     if folder.named() {
-        html.tail("    </DL><p>\n");
+        fits &= html.tail("    </DL><p>\n");
     }
-    html.tail("</DL><p>\n");
+    fits &= html.tail("</DL><p>\n");
     Ok(fits.then_some(html.text))
 }
 
@@ -371,9 +384,12 @@ mod tests {
         assert!(page.len() <= MAX_OWN_MARKUP);
         let listed = page.matches("<li>").count();
         assert!(listed > 0 && listed < kept, "{listed} of {kept}");
-        assert!(page.contains(&format!("<p>{} more not shown.</p>", kept - listed)));
+        assert!(page.contains(&format!(
+            "<p>{} more not shown here: Ctrl+Alt+H finds them.</p>",
+            kept - listed
+        )));
         assert!(page.contains("example.org/299/"), "the latest listed");
-        assert!(page.ends_with(" more not shown.</p>"));
+        assert!(page.ends_with(" more not shown here: Ctrl+Alt+H finds them.</p>"));
     }
 
     /// The exported file reads back as the bookmarks it was written from,

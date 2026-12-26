@@ -15,10 +15,12 @@ pub const MAX_FOLDER: usize = 64;
 pub const MAX_TITLE: usize = 256;
 /// What ends a title cut to `MAX_TITLE`.
 const ELLIPSIS: &str = "…";
-/// The most bytes of a bookmarks file imported.
-pub const MAX_IMPORT: usize = 4 << 20;
+/// The most bytes of a bookmarks file imported, read whole: some browsers
+/// write each page's icon into it, several KiB a bookmark.
+pub const MAX_IMPORT: usize = 32 << 20;
 /// Said of a file past it.
-pub const IMPORT_LARGE: &str = "not imported: the file is past 4 MiB";
+pub const IMPORT_LARGE: &str =
+    "not imported: the file is past 32 MiB; split it, or remove the icons in it";
 /// The most folders within folders an import follows.
 const MAX_DEPTH: usize = 16;
 /// The farthest a character reference's `;` is from its `&`, as in
@@ -46,6 +48,29 @@ pub enum Refusal {
     Profile,
     /// Not an `http` or `https` URL within td-url's bound.
     Address,
+}
+
+/// What a full table is said to keep, and what makes room.
+pub struct Bound(&'static profile::Table);
+
+impl Bound {
+    pub fn of(profile: &Profile) -> Self {
+        Self(profile.of(&profile::BOOKMARKS).1)
+    }
+}
+
+impl std::fmt::Display for Bound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (rows, kib) = (self.0.rows, self.0.bytes >> 10);
+        let (size, unit) = match kib >> 10 {
+            0 => (kib, "KiB"),
+            mib => (mib, "MiB"),
+        };
+        write!(
+            f,
+            "{rows} bookmarks, or {size} {unit}, are kept; Ctrl+Alt+B removes some"
+        )
+    }
 }
 
 /// `text`'s longest prefix within `most` bytes that ends at a character.
@@ -169,15 +194,18 @@ fn value<'o>(
 
 /// A URL's hash, by which an adding finds the URLs it must compare.
 fn hash(url: &str) -> u64 {
+    looked(url.len());
     url.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
 /// The places of an adding's table of URLs by hash: a power of two past
-/// twice the rows the table and one adding hold together, so a probe
+/// twice the rows the table holds with one adding, so a probe
 /// ends soon at a free place.
-const SLOTS: usize = 4096;
+fn slots(rows: usize) -> usize {
+    rows.saturating_add(1).saturating_mul(2).next_power_of_two()
+}
 /// A free place.
 const EMPTY: usize = usize::MAX;
 
@@ -187,7 +215,7 @@ enum Place {
     Found,
     /// Not there: the free place it would take.
     Free(usize),
-    /// No place is free, which `SLOTS` keeps from happening.
+    /// No place is free, which `slots` keeps from happening.
     Full,
 }
 
@@ -199,6 +227,7 @@ fn place(slots: &[(u64, usize)], sought: u64, same: impl Fn(usize) -> bool) -> P
     let start = usize::try_from(sought & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
     let mut at = start;
     for _ in 0..slots.len() {
+        looked(1);
         match slots.get(at) {
             Some(&(_, EMPTY)) => return Place::Free(at),
             Some(&(hashed, index)) if hashed == sought && same(index) => return Place::Found,
@@ -229,7 +258,8 @@ fn url_at<'a>(kept: &[&'a str], values: &'a [u8], ends: &[usize], index: usize) 
 
 /// The id of the bookmark of `url`, if one keeps it.
 pub fn find(profile: &Profile, url: &str) -> Option<u64> {
-    profile.scan(&profile::BOOKMARKS, |rows| {
+    let (profile, table) = profile.of(&profile::BOOKMARKS);
+    profile.scan(table, |rows| {
         rows.filter_map(|(key, value)| read(key, value))
             .find(|bookmark| bookmark.url == url)
             .map(|bookmark| bookmark.id)
@@ -261,28 +291,26 @@ pub fn add_all(
     give: impl FnOnce(&mut dyn FnMut(&str, &str, &str)),
 ) -> Result<Added, Refusal> {
     let memory = |_: BudgetError| Refusal::Profile;
-    // The rows to add, back to back, and where each ends; one place past
-    // the bound, so the bound is the check below, not the capacity.
-    const ROOM: usize = profile::BOOKMARKS.rows.saturating_add(1);
-    let mut values: BudgetVec<u8> =
-        td_alloc::BudgetVec::with_capacity(budget, profile::BOOKMARKS.bytes).map_err(memory)?;
-    let mut ends: BudgetVec<usize> =
-        td_alloc::BudgetVec::with_capacity(budget, ROOM).map_err(memory)?;
+    let (profile, table) = profile.of(&profile::BOOKMARKS);
+    // The rows to add, back to back, and where each ends.
+    let mut values: BudgetVec<u8> = td_alloc::BudgetVec::new(budget).map_err(memory)?;
+    let mut ends: BudgetVec<usize> = td_alloc::BudgetVec::new(budget).map_err(memory)?;
     let mut done = Added {
         added: 0,
         passed: 0,
         full: false,
     };
-    let next = profile.scan(&profile::BOOKMARKS, |found| {
+    let mut spent = false;
+    let next = profile.scan(table, |found| {
         // The URLs kept, and every URL's place by its hash.
         let mut kept: BudgetVec<&str> =
-            td_alloc::BudgetVec::with_capacity(budget, profile::BOOKMARKS.rows).map_err(memory)?;
+            td_alloc::BudgetVec::with_capacity(budget, table.rows).map_err(memory)?;
         let mut slots: BudgetVec<(u64, usize)> =
-            td_alloc::BudgetVec::filled(budget, SLOTS, (0, EMPTY)).map_err(memory)?;
+            td_alloc::BudgetVec::filled(budget, slots(table.rows), (0, EMPTY)).map_err(memory)?;
         let (mut rows, mut bytes, mut next) = (0usize, 0usize, 1u64);
         for (key, value) in found {
             rows = rows.saturating_add(1);
-            bytes = bytes.saturating_add(profile::entry_bytes(&profile::BOOKMARKS, key, value));
+            bytes = bytes.saturating_add(profile::entry_bytes(table, key, value));
             let Some(bookmark) = read(key, value) else {
                 continue;
             };
@@ -302,7 +330,7 @@ pub fn add_all(
         let mut buffer = [0u8; VALUE_MOST];
         let mut address = [0u8; td_url::MAX_URL];
         give(&mut |folder, title, url| {
-            if done.full {
+            if done.full || spent {
                 return;
             }
             let Some(url) = normal(url, &mut address) else {
@@ -322,19 +350,16 @@ pub fn add_all(
                 done.passed = done.passed.saturating_add(1);
                 return;
             };
-            let cost = profile::entry_bytes(&profile::BOOKMARKS, &next.to_be_bytes(), row);
-            let start = values.as_slice().len();
-            if rows >= profile::BOOKMARKS.rows
-                || bytes.saturating_add(cost) > profile::BOOKMARKS.bytes
-                || start.saturating_add(row.len()) > values.capacity()
-                || values.try_extend_from_slice(row).is_err()
-            {
+            let cost = profile::entry_bytes(table, &next.to_be_bytes(), row);
+            if rows >= table.rows || bytes.saturating_add(cost) > table.bytes {
                 done.full = true;
                 return;
             }
-            if ends.push_within_capacity(values.as_slice().len()).is_err() {
-                values.truncate(start);
-                done.full = true;
+            // Memory that runs out says nothing of the table.
+            if values.try_extend_from_slice(row).is_err()
+                || ends.try_push(values.as_slice().len()).is_err()
+            {
+                spent = true;
                 return;
             }
             if let Some(slot) = slots.get_mut(at) {
@@ -347,6 +372,9 @@ pub fn add_all(
             bytes = bytes.saturating_add(cost);
             done.added = done.added.saturating_add(1);
         });
+        if spent {
+            return Err(Refusal::Profile);
+        }
         Ok(next)
     })?;
     if done.added == 0 {
@@ -356,7 +384,7 @@ pub fn add_all(
     let (mut start, mut id) = (0usize, next);
     for &end in ends.as_slice() {
         let row = values.as_slice().get(start..end).ok_or(Refusal::Profile)?;
-        writing.put(&profile::BOOKMARKS, &id.to_be_bytes(), row);
+        writing.put(table, &id.to_be_bytes(), row);
         start = end;
         id = id.saturating_add(1);
     }
@@ -380,8 +408,9 @@ pub fn add(profile: &Profile, budget: &Budget, title: &str, url: &str) -> Result
 /// Removes bookmark `id`, td-kv's log rewritten so it leaves the file:
 /// what the profile did.
 pub fn remove(profile: &Profile, id: u64) -> Forgetting {
+    let (profile, table) = profile.of(&profile::BOOKMARKS);
     let mut writing = profile.writing();
-    writing.remove(&profile::BOOKMARKS, &id.to_be_bytes());
+    writing.remove(table, &id.to_be_bytes());
     writing.commit_and_rewrite()
 }
 
@@ -390,15 +419,16 @@ pub fn remove(profile: &Profile, id: u64) -> Forgetting {
 /// so no filing makes the profile one that does not open again.
 pub fn file(profile: &Profile, id: u64, folder: &str) -> Result<(), Refusal> {
     let key = id.to_be_bytes();
+    let (profile, table) = profile.of(&profile::BOOKMARKS);
     let mut writing = profile.writing();
     let mut buffer = [0u8; VALUE_MOST];
     let row = writing
-        .get(&profile::BOOKMARKS, &key)
+        .get(table, &key)
         .and_then(|row| read(&key, row))
         .and_then(|bookmark| value(folder.trim(), bookmark.title, bookmark.url, &mut buffer))
         .ok_or(Refusal::Profile)?;
-    writing.put(&profile::BOOKMARKS, &key, row);
-    if writing.usage(&profile::BOOKMARKS).1 > profile::BOOKMARKS.bytes {
+    writing.put(table, &key, row);
+    if writing.usage(table).1 > table.bytes {
         return Err(Refusal::Full);
     }
     writing.commit().map_err(|_| Refusal::Profile)
@@ -407,7 +437,8 @@ pub fn file(profile: &Profile, id: u64, folder: &str) -> Result<(), Refusal> {
 /// The folder of bookmark `id`, copied into `budget`.
 pub fn folder_of(profile: &Profile, id: u64, budget: &Budget) -> Option<BudgetString> {
     let key = id.to_be_bytes();
-    profile.scan(&profile::BOOKMARKS, |rows| {
+    let (profile, table) = profile.of(&profile::BOOKMARKS);
+    profile.scan(table, |rows| {
         rows.filter(|(row, _)| *row == key.as_slice())
             .find_map(|(row, value)| read(row, value))
             .and_then(|bookmark| BudgetString::copy(budget, bookmark.folder).ok())
@@ -421,14 +452,12 @@ pub fn each_by_folder(
     budget: &Budget,
     mut visit: impl FnMut(&Bookmark<'_>),
 ) -> Result<(), BudgetError> {
-    profile.scan(&profile::BOOKMARKS, |rows| {
-        let mut all: td_alloc::BudgetVec<Bookmark<'_>> =
-            td_alloc::BudgetVec::with_capacity(budget, profile::BOOKMARKS.rows)?;
+    let (profile, table) = profile.of(&profile::BOOKMARKS);
+    profile.scan(table, |rows| {
+        let mut all: td_alloc::BudgetVec<Bookmark<'_>> = td_alloc::BudgetVec::new(budget)?;
         for (key, value) in rows {
             if let Some(bookmark) = read(key, value) {
-                if all.push_within_capacity(bookmark).is_err() {
-                    break;
-                }
+                all.try_push(bookmark)?;
             }
         }
         all.sort_unstable_by(|a, b| a.folder.cmp(b.folder).then(a.id.cmp(&b.id)));
@@ -437,6 +466,35 @@ pub fn each_by_folder(
         }
         Ok(())
     })
+}
+
+/// `n` more steps of reading or adding: bytes looked at, URLs compared.
+#[cfg(not(test))]
+fn looked(_: usize) {}
+#[cfg(test)]
+use counted::looked;
+
+/// What tests count, a thread's own.
+#[cfg(test)]
+mod counted {
+    std::thread_local! {
+        static LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    pub fn looked(n: usize) {
+        LOOKED.set(LOOKED.get() + n);
+    }
+    /// The steps since this was last asked.
+    pub fn taken() -> usize {
+        LOOKED.take()
+    }
+}
+
+/// Where `text` has `sought` first: each search of a file is this one, so
+/// that what it looks at is counted.
+fn seek(text: &str, sought: char) -> Option<usize> {
+    let at = text.find(sought);
+    looked(at.map_or(text.len(), |at| at.saturating_add(1)));
+    at
 }
 
 /// Pushes `piece` onto `out`, or as much of it as fits, cut at a
@@ -457,7 +515,7 @@ fn fit(out: &mut BudgetString, piece: &str) -> bool {
 fn decoded(text: &str, out: &mut BudgetString) -> bool {
     out.clear();
     let mut rest = text;
-    while let Some(at) = rest.find('&') {
+    while let Some(at) = seek(rest, '&') {
         let (plain, from) = rest.split_at(at);
         if !fit(out, plain) {
             return false;
@@ -466,6 +524,7 @@ fn decoded(text: &str, out: &mut BudgetString) -> bool {
             .as_bytes()
             .iter()
             .take(MAX_REFERENCE.saturating_add(1))
+            .inspect(|_| looked(1))
             .position(|byte| *byte == b';');
         let decoded = match end.and_then(|end| from.get(1..end)) {
             Some("amp") => Some('&'),
@@ -506,6 +565,7 @@ fn attribute<'t>(tag: &'t str, name: &str) -> Option<&'t str> {
         let at = rest
             .as_bytes()
             .windows(name.len())
+            .inspect(|_| looked(1))
             .position(|window| window.eq_ignore_ascii_case(name.as_bytes()))?;
         let spaced = rest
             .get(..at)
@@ -517,7 +577,7 @@ fn attribute<'t>(tag: &'t str, name: &str) -> Option<&'t str> {
             return match value.chars().next() {
                 Some(quote @ ('"' | '\'')) => {
                     let inner = value.get(1..)?;
-                    inner.find(quote).and_then(|end| inner.get(..end))
+                    seek(inner, quote).and_then(|end| inner.get(..end))
                 }
                 _ => value.split(char::is_whitespace).next(),
             };
@@ -549,14 +609,15 @@ pub fn read_netscape(
     let mut beyond = 0usize;
     let mut passed = 0usize;
     let mut rest = cut(file, MAX_IMPORT);
-    while let Some(open) = rest.find('<') {
+    while let Some(open) = seek(rest, '<') {
         let after = rest.get(open.saturating_add(1)..).unwrap_or_default();
-        let Some(close) = after.find('>') else {
+        let Some(close) = seek(after, '>') else {
             break;
         };
         let tag = after.get(..close).unwrap_or_default();
         let body = after.get(close.saturating_add(1)..).unwrap_or_default();
-        let text = body.split('<').next().unwrap_or_default().trim();
+        let ends = seek(body, '<').unwrap_or(body.len());
+        let text = body.get(..ends).unwrap_or_default().trim();
         let kind = tag.split(char::is_whitespace).next().unwrap_or_default();
         let list = depth
             .checked_sub(1)
@@ -622,7 +683,7 @@ mod tests {
     }
 
     fn listed(profile: &Profile) -> Vec<String> {
-        let budget = Budget::new(1 << 20).unwrap();
+        let budget = Budget::new(4 << 20).unwrap();
         let mut all = Vec::new();
         each_by_folder(profile, &budget, |b| {
             all.push(format!("{}|{}|{}", b.folder, b.title, b.url))
@@ -637,7 +698,7 @@ mod tests {
     fn bookmarks_are_added_filed_listed_and_removed() {
         let dir = TempDir::new("td-web-bookmarks").unwrap();
         let profile = profile_in(&dir);
-        let budget = Budget::new(1 << 20).unwrap();
+        let budget = Budget::new(4 << 20).unwrap();
         add(&profile, &budget, "B", "https://b.example/").unwrap();
         add(&profile, &budget, "A", "https://a.example/").unwrap();
         add(&profile, &budget, "A again", "https://a.example/").unwrap();
@@ -654,8 +715,24 @@ mod tests {
         );
         assert_eq!(remove(&profile, a), Forgetting::Done);
         assert!(find(&profile, "https://a.example/").is_none());
-        let bytes = std::fs::read(dir.path().join("td-web/profile.tdkv")).unwrap();
+        let bytes = std::fs::read(dir.path().join("td-web/bookmarks.tdkv")).unwrap();
         assert!(!bytes.windows(9).any(|w| w == b"a.example"));
+    }
+
+    /// Memory that runs out is not a table that is full, and adds nothing.
+    #[test]
+    fn an_adding_without_memory_is_refused_whole() {
+        let dir = TempDir::new("td-web-bookmarks").unwrap();
+        let profile = profile_in(&dir);
+        let title = "t".repeat(MAX_TITLE);
+        let budget = Budget::new(4 << 20).unwrap();
+        let refused = add_all(&profile, &budget, |put| {
+            for n in 0..profile::OWN_BOOKMARKS.rows {
+                put("", &title, &format!("https://example.org/{n}"));
+            }
+        });
+        assert_eq!(refused, Err(Refusal::Profile));
+        assert!(listed(&profile).is_empty());
     }
 
     /// The table's share ends an adding, nothing let go for it.
@@ -663,8 +740,8 @@ mod tests {
     fn a_full_table_lets_nothing_go() {
         let dir = TempDir::new("td-web-bookmarks").unwrap();
         let profile = profile_in(&dir);
-        let budget = Budget::new(1 << 20).unwrap();
-        let urls: Vec<String> = (0..profile::BOOKMARKS.rows + 3)
+        let budget = Budget::new(32 << 20).unwrap();
+        let urls: Vec<String> = (0..profile::OWN_BOOKMARKS.rows + 3)
             .map(|n| format!("https://example.org/{n}"))
             .collect();
         let done = add_all(&profile, &budget, |put| {
@@ -673,13 +750,27 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(done.added, profile::BOOKMARKS.rows);
+        assert_eq!(done.added, profile::OWN_BOOKMARKS.rows);
         assert!(done.full);
         assert_eq!(
             add(&profile, &budget, "t", "https://new.example/"),
             Err(Refusal::Full)
         );
         assert!(find(&profile, "https://example.org/0").is_some());
+        // All of them are there again at the next start, and in the export.
+        drop(profile);
+        let profile = profile_in(&dir);
+        let kept = profile.of(&profile::BOOKMARKS).0;
+        assert_eq!(
+            kept.scan(&profile::BOOKMARKS, |rows| rows.count()),
+            profile::OWN_BOOKMARKS.rows
+        );
+        let budget = Budget::new(64 << 20).unwrap();
+        let file = crate::pages::netscape(&profile, &budget).unwrap().unwrap();
+        assert_eq!(
+            file.as_str().matches("<DT><A ").count(),
+            profile::OWN_BOOKMARKS.rows
+        );
     }
 
     /// A Netscape file's folders, nested ones by their path, and its
@@ -700,7 +791,7 @@ mod tests {
         let mut found = Vec::new();
         read_netscape(
             file,
-            &Budget::new(1 << 20).unwrap(),
+            &Budget::new(4 << 20).unwrap(),
             |folder, title, url| found.push(format!("{folder}|{title}|{url}")),
         )
         .unwrap();
@@ -726,59 +817,104 @@ mod tests {
             "</DL>".repeat(MAX_DEPTH)
         );
         let mut found = Vec::new();
-        read_netscape(&file, &Budget::new(1 << 20).unwrap(), |folder, _, url| {
+        read_netscape(&file, &Budget::new(4 << 20).unwrap(), |folder, _, url| {
             found.push(format!("{folder}|{url}"))
         })
         .unwrap();
         assert_eq!(found, ["F|https://deep.example/"]);
     }
 
-    /// A file of `MAX_IMPORT` bytes of `&` is read in linear time: no
-    /// reference's `;` is looked for past `MAX_REFERENCE`.
+    /// The steps that reading a file of some `size` bytes of `piece`
+    /// between `before` and `after` takes, and the file's length.
+    fn steps(
+        profile: &Profile,
+        size: usize,
+        [before, piece, after]: [&str; 3],
+    ) -> (usize, usize, Added, usize) {
+        let budget = Budget::new(32 << 20).unwrap();
+        let file = format!("{before}{}{after}", piece.repeat(size / piece.len()));
+        counted::taken();
+        // What the table's own rows take is no part of the file's.
+        add_all(profile, &budget, |_| {}).unwrap();
+        let own = counted::taken();
+        let mut long = 0;
+        let added = add_all(profile, &budget, |put| {
+            long = read_netscape(&file, &budget, |folder, title, url| put(folder, title, url))
+                .unwrap();
+        })
+        .unwrap();
+        (counted::taken() - own, file.len(), added, long)
+    }
+
+    /// Whatever a file holds, each of its bytes is looked at a few times:
+    /// no reference's `;` is looked for past `MAX_REFERENCE`, and a URL is
+    /// found by its hash's place, not by comparing it with every row of a
+    /// full table. Counted, for a small file and one 16 times as large: a
+    /// clock would measure the machine.
     #[test]
     fn a_pathological_file_is_read_in_linear_time() {
-        let half = MAX_IMPORT / 2 - 64;
-        let file = format!(
-            "<DL><DT><A HREF=\"https://e.example/?q={}\">{}</A></DL>",
-            "&".repeat(half),
-            "&".repeat(half)
-        );
-        assert!(file.len() <= MAX_IMPORT);
-        let started = std::time::Instant::now();
-        let mut found = 0;
-        let passed =
-            read_netscape(&file, &Budget::new(1 << 20).unwrap(), |_, _, _| found += 1).unwrap();
-        // Quadratic, this is minutes; linear, milliseconds.
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        assert_eq!((found, passed), (0, 1), "the URL is past MAX_URL");
-        // A file of short duplicate bookmarks, beside a full table's
-        // worth of rows kept: each is found by its hash's place, not by
-        // comparing it with every row.
+        const MOST: usize = 5;
         let dir = TempDir::new("td-web-bookmarks").unwrap();
         let profile = profile_in(&dir);
-        let budget = Budget::new(8 << 20).unwrap();
-        let kept: Vec<String> = (0..profile::BOOKMARKS.rows - 1)
-            .map(|n| format!("https://k.example/{n}"))
-            .collect();
+        let budget = Budget::new(32 << 20).unwrap();
+        // The one kept last: a search from the first would pass them all.
+        let last = format!("https://k.example/{}", profile::OWN_BOOKMARKS.rows - 1);
+        let kept = format!("<DT><A HREF=\"{last}\">d</A>");
+        counted::taken();
         add_all(&profile, &budget, |put| {
-            for url in &kept {
-                put("", "", url);
+            for n in 0..profile::OWN_BOOKMARKS.rows {
+                put("", "", &format!("https://k.example/{n}"));
             }
         })
         .unwrap();
-        let tag = "<DT><A HREF=\"https://k.example/7\">d</A>";
-        let file = format!(
-            "<DL>{}<DT><A HREF=\"https://new.example/\">n</A></DL>",
-            tag.repeat((MAX_IMPORT - 64) / tag.len())
-        );
-        let started = std::time::Instant::now();
-        let done = add_all(&profile, &budget, |put| {
-            read_netscape(&file, &budget, |folder, title, url| put(folder, title, url)).unwrap();
-        })
-        .unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        assert_eq!(done.added, 1, "the one new");
-        assert_eq!(done.passed, (MAX_IMPORT - 64) / tag.len());
+        let filled = counted::taken();
+        let bytes = last.len() * profile::OWN_BOOKMARKS.rows;
+        assert!(filled <= MOST * bytes, "{filled} steps to fill {bytes}");
+        let link = "<DT><A HREF=\"https://e.example/?q=";
+        for size in [64 << 10, 1 << 20] {
+            for (said, parts, passed, long) in [
+                ("a URL of &", [link, "&", "\">t</A>"], 0, 1),
+                (
+                    "a title of &",
+                    ["<A HREF=\"https://k.example/7\">", "&", "</A>"],
+                    1,
+                    0,
+                ),
+                ("an attribute's name", ["<A ", "href ", ">t</A>"], 0, 0),
+                ("tags left open", ["", "<a", ""], 0, 0),
+                ("empty tags", ["", "<>", ""], 0, 0),
+                ("bookmarks kept", ["", &kept, ""], size / kept.len(), 0),
+            ] {
+                let (steps, length, added, urls) = steps(&profile, size, parts);
+                assert!(
+                    steps <= MOST * length,
+                    "{said}: {steps} steps for {length} bytes"
+                );
+                assert_eq!(
+                    (added.added, added.passed, urls),
+                    (0, passed, long),
+                    "{said}"
+                );
+            }
+        }
+    }
+
+    /// What the status row says a table keeps is what the one in use does:
+    /// less in the profile's own file, where theirs did not open.
+    #[test]
+    fn a_full_table_says_its_own_bound() {
+        for (open, says) in [
+            (true, "20000 bookmarks, or 8 MiB, are kept"),
+            (false, "1000 bookmarks, or 252 KiB, are kept"),
+        ] {
+            let dir = TempDir::new("td-web-bookmarks").unwrap();
+            if !open {
+                std::fs::create_dir_all(dir.path().join("td-web/bookmarks.tdkv")).unwrap();
+            }
+            let profile = profile_in(&dir);
+            let said = Bound::of(&profile).to_string();
+            assert!(said.starts_with(says), "{said}");
+        }
     }
 
     /// The import is read before the profile's writer is taken: another
@@ -787,15 +923,17 @@ mod tests {
     fn the_writer_waits_on_no_import() {
         let dir = TempDir::new("td-web-bookmarks").unwrap();
         let profile = profile_in(&dir);
-        let budget = Budget::new(1 << 20).unwrap();
+        let budget = Budget::new(4 << 20).unwrap();
         std::thread::scope(|scope| {
             let (ask, asked) = std::sync::mpsc::channel::<()>();
             let (wrote, written) = std::sync::mpsc::channel::<()>();
-            let other = &profile;
+            // The one store the import writes to.
+            let (other, table) = profile.of(&profile::BOOKMARKS);
+            let key = u64::MAX.to_be_bytes();
             scope.spawn(move || {
                 if asked.recv().is_ok() {
                     let mut writing = other.writing();
-                    writing.put(&profile::HISTORY, b"https://h.example/", b"x");
+                    writing.put(table, &key, b"x");
                     writing.commit().unwrap();
                     let _ = wrote.send(());
                 }
@@ -891,10 +1029,11 @@ mod tests {
     fn filing_past_the_share_is_refused() {
         let dir = TempDir::new("td-web-bookmarks").unwrap();
         let profile = profile_in(&dir);
-        let budget = Budget::new(4 << 20).unwrap();
+        let budget = Budget::new(32 << 20).unwrap();
         let title = "t".repeat(MAX_TITLE);
-        let urls: Vec<String> = (0..profile::BOOKMARKS.rows)
-            .map(|n| format!("https://example.org/{n}"))
+        let long = "l".repeat(1000);
+        let urls: Vec<String> = (0..profile::OWN_BOOKMARKS.rows)
+            .map(|n| format!("https://example.org/{n}?{long}"))
             .collect();
         let done = add_all(&profile, &budget, |put| {
             for url in &urls {
@@ -902,13 +1041,13 @@ mod tests {
             }
         })
         .unwrap();
-        assert!(done.full && done.added < profile::BOOKMARKS.rows);
+        assert!(done.full && done.added < profile::OWN_BOOKMARKS.rows);
         // The last room taken by the shortest bookmarks there are.
         let mut n = 0;
         while add(&profile, &budget, "", &format!("https://s.example/{n}")) == Ok(()) {
             n += 1;
         }
-        let first = find(&profile, "https://example.org/0").unwrap();
+        let first = find(&profile, urls.first().unwrap()).unwrap();
         let folder = "f".repeat(MAX_FOLDER);
         assert_eq!(file(&profile, first, &folder), Err(Refusal::Full));
         assert_eq!(folder_of(&profile, first, &budget).unwrap().as_str(), "");

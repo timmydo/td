@@ -2712,8 +2712,8 @@ pub mod tests {
         use td_alloc::Budget;
 
         let metadata = Budget::metadata_bytes();
-        // Two reservations at startup leave one for the redirect's cookie.
-        let term = Budget::with_reservation_limit(cookies::TERM, 3).unwrap();
+        // Three reservations at startup leave one for the redirect's cookie.
+        let term = Budget::with_reservation_limit(cookies::TERM, 4).unwrap();
         let headers = Budget::with_reservation_limit(metadata + cookies::MAX_HEADER, 1).unwrap();
         let cookies = Cookies::shared(&term, &headers).unwrap();
         let empty = term.used();
@@ -2790,14 +2790,14 @@ pub mod tests {
     #[test]
     fn a_worker_with_no_jar_reservations_can_still_send_stored_cookies() {
         let at = "https://example.org/";
-        // Startup reserves the cookie slots and then the shared jar.
-        for attempts in 0..2 {
+        // Startup reserves the cookie slots, as many hashes and the shared jar.
+        for attempts in 0..3 {
             assert!(matches!(
                 Cookies::for_window(attempts, usize::MAX),
                 Err(td_alloc::BudgetError::Allocation)
             ));
         }
-        for (attempts, sent, kept) in [(2, "", ""), (3, "a=1", "a=1"), (4, "a=1", "a=1; b=2")] {
+        for (attempts, sent, kept) in [(3, "", ""), (4, "a=1", "a=1"), (5, "a=1", "a=1; b=2")] {
             let cookies = Cookies::for_window(attempts, usize::MAX).unwrap();
             keep(&cookies, at, &["a=1"]);
             let table = Table::default().reply(at, 200, &[("set-cookie", "b=2")], b"ok");
@@ -3094,7 +3094,7 @@ pub mod tests {
     /// another site's, or a foreign one, leaves it as it was.
     #[test]
     fn only_a_request_of_the_pages_site_takes_a_header() {
-        let term = td_alloc::Budget::with_reservation_limit(cookies::TERM, 2).unwrap();
+        let term = td_alloc::Budget::with_reservation_limit(cookies::TERM, 3).unwrap();
         let headers = td_alloc::Budget::with_reservation_limit(cookies::HEADERS, 1).unwrap();
         let jar = Cookies::shared(&term, &headers).unwrap();
         let idle = jar.headers_used();

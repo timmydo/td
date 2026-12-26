@@ -484,9 +484,9 @@ const FILES_NOT_KEPT: &str =
 /// Said when the jar forgot its cookies and the profile refused to.
 const FORGOT_IN_MEMORY: &str =
     "the cookies are forgotten for this run, but the profile refused to forget them; tried again";
-/// Said when the disk refused to delete all that sites stored.
+/// Said when the disk refused to delete what was forgotten.
 const FORGOT_FILES_LATER: &str =
-    "the cookies are forgotten, but the disk refused to delete all that sites stored; \
+    "forgotten for this run, but the disk refused to delete all of it; \
      tried again when td-web starts";
 /// Said when the profile forgot them but the disk refused the rewrite
 /// that takes their bytes out of its file.
@@ -1702,8 +1702,8 @@ impl App {
     /// is none, or that a damaged one was set aside.
     fn keep_profile(&mut self, opened: Result<profile::Opened, Unkept>) {
         let shared = opened.and_then(|opened| {
-            if opened.set_aside {
-                self.message = Some(Cow::Borrowed(profile::SET_ASIDE_NOTICE));
+            if let Some(notice) = opened.notice {
+                self.message = Some(Cow::Borrowed(notice));
             }
             BudgetShared::new(&self.window_budget, opened.profile).map_err(|_| Unkept::Memory)
         });
@@ -6500,6 +6500,27 @@ impl App {
         .ok()
     }
 
+    /// Why a bookmark is `not` made or filed, as the status row says it.
+    fn bookmark_refused(
+        &self,
+        profile: &Profile,
+        not: &'static str,
+        why: bookmarks::Refusal,
+    ) -> Cow<'static, str> {
+        let (budget, bound) = (&self.window_budget, bookmarks::Bound::of(profile));
+        match why {
+            bookmarks::Refusal::Full => status_message(budget, format_args!("{not}: {bound}"), not),
+            bookmarks::Refusal::Address => status_message(
+                budget,
+                format_args!("{not}: not an http or https page"),
+                not,
+            ),
+            bookmarks::Refusal::Profile => {
+                status_message(budget, format_args!("{not}: the profile refused"), not)
+            }
+        }
+    }
+
     /// Keeps the page shown as a bookmark, in no folder, or lets its
     /// bookmark go (`Ctrl+D`, DESIGN.md §6, "Bookmarks").
     fn toggle_bookmark(&mut self) {
@@ -6525,22 +6546,20 @@ impl App {
             return;
         };
         let title = self.current.doc.title.as_deref().unwrap_or_default();
-        self.message = Some(Cow::Borrowed(match bookmarks::find(&profile, url) {
-            Some(id) => match bookmarks::remove(&profile, id) {
+        self.message = Some(match bookmarks::find(&profile, url) {
+            Some(id) => Cow::Borrowed(match bookmarks::remove(&profile, id) {
                 Forgetting::Done => "the bookmark is let go",
                 Forgetting::Owed | Forgetting::Later => {
                     "the bookmark is let go, but it stays in the profile's file until a rewrite \
                      the disk refused; tried again"
                 }
                 Forgetting::Refused => "the bookmark could not be let go: the profile refused",
-            },
+            }),
             None => match bookmarks::add(&profile, &self.window_budget, title, url) {
-                Ok(()) => "bookmarked; Ctrl+Shift+D files it in a folder",
-                Err(bookmarks::Refusal::Full) => "not bookmarked: the bookmarks are full",
-                Err(bookmarks::Refusal::Address) => "not bookmarked: not an http or https page",
-                Err(bookmarks::Refusal::Profile) => "not bookmarked: the profile refused",
+                Ok(()) => Cow::Borrowed("bookmarked; Ctrl+Shift+D files it in a folder"),
+                Err(why) => self.bookmark_refused(&profile, "not bookmarked", why),
             },
-        }));
+        });
     }
 
     /// The folder row for the page shown's bookmark, made first if there
@@ -6556,16 +6575,16 @@ impl App {
         };
         let title = self.current.doc.title.as_deref().unwrap_or_default();
         let id = match bookmarks::find(&profile, url) {
-            Some(id) => Some(id),
+            Some(id) => Ok(id),
             None => bookmarks::add(&profile, &self.window_budget, title, url)
-                .ok()
-                .and_then(|()| bookmarks::find(&profile, url)),
+                .and_then(|()| bookmarks::find(&profile, url).ok_or(bookmarks::Refusal::Profile)),
         };
-        let Some(id) = id else {
-            self.message = Some(Cow::Borrowed("not bookmarked: the bookmarks are full"));
-            return;
-        };
-        self.choose_folder(&profile, id);
+        match id {
+            Ok(id) => self.choose_folder(&profile, id),
+            Err(why) => {
+                self.message = Some(self.bookmark_refused(&profile, "not bookmarked", why));
+            }
+        }
     }
 
     fn choose_folder(&mut self, profile: &Profile, id: u64) {
@@ -6599,10 +6618,7 @@ impl App {
                 format_args!("the bookmark is in {kept}"),
                 "the bookmark is filed",
             ),
-            Err(bookmarks::Refusal::Full) => {
-                Cow::Borrowed("the bookmark is not filed: the bookmarks are full")
-            }
-            Err(_) => Cow::Borrowed("the bookmark is not filed: the profile refused"),
+            Err(why) => self.bookmark_refused(&profile, "the bookmark is not filed", why),
         });
     }
 
@@ -6765,18 +6781,19 @@ impl App {
                 put(folder, title, url)
             });
         });
+        let bound = bookmarks::Bound::of(&profile);
         self.message = Some(match (added, read) {
             (Ok(added), Ok(long)) => status_message(
                 budget,
                 format_args!(
-                    "imported {} bookmark{}, {} passed over{}",
+                    "imported {} bookmark{}, {} passed over{}{}",
                     added.added,
                     if added.added == 1 { "" } else { "s" },
                     added.passed.saturating_add(long),
-                    if added.full {
-                        "; the bookmarks are full"
-                    } else {
-                        ""
+                    if added.full { "; " } else { "" },
+                    match added.full {
+                        true => &bound as &dyn fmt::Display,
+                        false => &"",
                     }
                 ),
                 "imported the bookmarks",
@@ -14823,6 +14840,66 @@ mod tests {
             "a window started private keeps no bookmarks"
         );
         temp.cleanup().unwrap();
+    }
+
+    /// As many bookmarks as are kept go in by an import, a file's one more
+    /// said to be left out, are there at the next start, in the list and by
+    /// the keys, and come out in an export that another window takes whole.
+    #[test]
+    fn every_bookmark_kept_goes_through_the_window() {
+        let temp = td_fs::TempDir::new("td-web-many-bookmarks").unwrap();
+        let most = crate::profile::OWN_BOOKMARKS.rows;
+        let mut file = String::from("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n");
+        for n in 0..=most {
+            file += &format!("<DT><A HREF=\"https://example.org/k{n}\">Kept {n}.</A>\n");
+        }
+        file += "</DL><p>\n";
+        let window = |name: &str| {
+            let dir = temp.join(name);
+            let file = dir.join("td-web/profile.tdkv");
+            let mut app = app_over(Arc::new(site()));
+            app.keep_profile(crate::profile::open_at(&file, &dir.join("aside")));
+            app.home = Some(dir);
+            app
+        };
+        let import = |app: &mut App, file: Vec<u8>| {
+            app.picker = Chooser::answering(vec![Answer::Files(vec![("bookmarks.html", file)])]);
+            key(app, "C-S-i");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while app.importing.is_some() && Instant::now() < deadline {
+                app.poll(0);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.message.clone().unwrap()
+        };
+        let mut one = window("one");
+        let said = import(&mut one, file.into_bytes());
+        assert!(said.starts_with("imported 20000 bookmarks"), "{said}");
+        assert!(said.contains("Ctrl+Alt+B removes some"), "{said}");
+        drop(one);
+        let mut one = window("one");
+        typed(&mut one, "example.org/");
+        key(&mut one, "C-d");
+        assert!(one.message.clone().unwrap().contains("20000 bookmarks"));
+        key(&mut one, "C-M-b");
+        let last = format!("Kept {}.", most - 1);
+        one.input(Input::Paste(&last), &mut Board::default());
+        key(&mut one, "C-Delete");
+        key(&mut one, "C-Delete");
+        assert_eq!(one.message.as_deref(), Some("bookmark removed"));
+        key(&mut one, "C-d");
+        let said = one.message.clone().unwrap();
+        assert!(said.starts_with("bookmarked"), "room again: {said}");
+        std::fs::create_dir(temp.join("one/Downloads")).unwrap();
+        key(&mut one, "C-S-x");
+        let said = one.message.clone().unwrap();
+        assert!(said.starts_with("exported"), "{said}");
+        let exported = std::fs::read(temp.join("one/Downloads/bookmarks.html")).unwrap();
+        let mut two = window("two");
+        assert_eq!(
+            import(&mut two, exported),
+            "imported 20000 bookmarks, 0 passed over"
+        );
     }
 
     /// Waits for the chooser's answer and takes it.

@@ -262,3 +262,38 @@ fn removing_another_bookmark_dismisses_a_covered_folder_editor() {
     assert!(app.filing.is_none());
     assert_ne!(app.focus, Focus::Folder);
 }
+
+/// The list opens and finds in every bookmark the table can hold, and in
+/// one past what the profile's own file held.
+#[test]
+fn library_search_holds_as_many_bookmarks_as_are_kept() {
+    let dir = td_fs::TempDir::new("td-library-full").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    let most = crate::profile::OWN_BOOKMARKS.rows;
+    let mut from = 0;
+    for count in [crate::profile::BOOKMARKS.rows + 1, most] {
+        let profile = app.profile.as_ref().unwrap();
+        let added = bookmarks::add_all(profile, &app.window_budget, |put| {
+            for n in from..count {
+                put(
+                    "",
+                    &format!("Kept {n}."),
+                    &format!("https://example.org/{n}"),
+                );
+            }
+        });
+        assert_eq!(added.unwrap().added, count - from);
+        from = count;
+        key(&mut app, "C-M-b");
+        assert!(app.switcher.is_some(), "{count}: {:?}", app.message);
+        let sought = format!("Kept {}.", count - 1);
+        app.input(Input::Paste(&sought), &mut Board::default());
+        assert!(framed_text(&mut app).contains(&sought));
+        key(&mut app, "Escape");
+    }
+    // Past it, the person is told, and nothing is let go.
+    typed(&mut app, "example.org/");
+    key(&mut app, "C-d");
+    let said = app.message.clone().unwrap();
+    assert!(said.contains("20000"), "{said}");
+}

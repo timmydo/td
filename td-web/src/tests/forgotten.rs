@@ -254,6 +254,8 @@ enum Before {
     /// A file, and rows an older td-web left that this start could not
     /// carry: the sites' store is not open.
     Rows,
+    /// As `Files`, and the cookies' own store does not open in this run.
+    Unopened,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -286,6 +288,22 @@ fn prepare(dir: &Path, before: Before) {
             write.insert("indexed", GONE.as_bytes(), b"forgotten in a row");
             write.insert("indexed", KEPT.as_bytes(), b"kept");
         });
+    }
+}
+
+/// The cookies' own store as one that does not open.
+fn away(dir: &Path) {
+    let own = dir.join("cookies.tdkv");
+    std::fs::rename(&own, dir.join("cookies.away")).unwrap();
+    std::fs::create_dir(&own).unwrap();
+}
+
+/// And as it opens again, with all it held.
+fn back(dir: &Path) {
+    let (own, away) = (dir.join("cookies.tdkv"), dir.join("cookies.away"));
+    if away.exists() {
+        std::fs::remove_dir(&own).unwrap();
+        std::fs::rename(&away, &own).unwrap();
     }
 }
 
@@ -322,6 +340,9 @@ fn run(before: Before, ask: Ask, refusal: Refusal) -> Ran {
     };
     if before == Before::Rows {
         begin(Refusal::Ever(1));
+    }
+    if before == Before::Unopened {
+        away(dir.path());
     }
     let window = Window::open(dir.path());
     TRIAL.set(None);
@@ -401,6 +422,7 @@ fn hold(ran: &Ran, before: Before, ask: Ask, refusal: Refusal, power_cut: bool) 
         if power_cut && !cut(dir.path(), ran.at[ran.synced[at]].path()) {
             continue;
         }
+        back(dir.path());
         let window = Window::open(dir.path());
         let now = found(&window);
         drop(window);
@@ -432,7 +454,10 @@ fn hold(ran: &Ran, before: Before, ask: Ask, refusal: Refusal, power_cut: bool) 
             "{said}"
         );
         let all = ask == Ask::All;
-        assert!(all || now.kept_cookie && now.kept_site, "{now:?}, {said}");
+        // A store that did not open is emptied of every host, as is said.
+        let emptied = before == Before::Unopened && ran.answer == Forgetting::Later;
+        let cookie = now.kept_cookie || ask == Ask::Host && emptied;
+        assert!(all || cookie && now.kept_site, "{now:?}, {said}");
         if at < ran.steps || !ran.healed {
             continue;
         }
@@ -485,17 +510,23 @@ fn nor_where_the_sites_store_is_not_open() {
     every_step(Before::Rows);
 }
 
+#[test]
+fn nor_where_the_cookies_store_is_not_open() {
+    every_step(Before::Unopened);
+}
+
 /// An older td-web runs in between, after a rollback: what it keeps is
 /// taken in, and nothing of the forgotten with it.
 #[test]
 fn nor_with_an_older_td_web_in_between() {
-    for before in [Before::Files, Before::Ahead, Before::Rows] {
+    for before in [Before::Files, Before::Ahead, Before::Rows, Before::Unopened] {
         for ask in [Ask::All, Ask::Host, Ask::Origin] {
             let ran = run(before, ask, Refusal::None);
             for (at, dir) in ran.at.iter().enumerate().skip(ran.answered) {
                 older(dir.path(), |write| {
                     write.insert("indexed", OTHER.as_bytes(), b"of the older");
                 });
+                back(dir.path());
                 let window = Window::open(dir.path());
                 let now = found(&window);
                 assert!(ask == Ask::Origin || !now.cookie, "{before:?} {ask:?} {at}");

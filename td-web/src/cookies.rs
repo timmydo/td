@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_url::Url;
 
+use crate::origins::name_of;
 use crate::profile::{self, Forgetting, Profile, Writing};
 
 pub mod script;
@@ -40,15 +41,21 @@ pub const MAX_NAME_VALUE: usize = 4096;
 /// The longest attribute value read (6265bis §5.6): a longer attribute
 /// is ignored, the cookie kept.
 pub const MAX_ATTRIBUTE: usize = 1024;
-/// The most cookies one site keeps; one more evicts the site's least
+/// The most cookies one host keeps, as many as other browsers let a site
+/// have, since sites count on it; one more evicts the host's least
 /// recently used, a non-Secure one before any Secure.
-pub const MAX_PER_SITE: usize = 50;
-/// The most cookies the jar keeps; one more evicts the jar's least
+pub const MAX_PER_SITE: usize = 180;
+/// The most cookies the jar keeps, twice what other browsers do: each is
+/// looked at for a header. One more evicts the jar's least
 /// recently used, a non-Secure one before any Secure.
-pub const MAX_COOKIES: usize = 1000;
+pub const MAX_COOKIES: usize = 6000;
 /// The term a window gives its jar. The jar keeps `MAX_TEXT` of it spare,
 /// evicting as it evicts past `MAX_COOKIES`.
-pub const TERM: usize = 2 << 20;
+pub const TERM: usize = 6 << 20;
+/// The part of the jar's cookies, and of its term, that the hosts of one
+/// name take (`origins::name_of`): past it they evict their own, so no name
+/// sends away the others' cookies with hosts of its own making.
+const NAME_PART: usize = 5;
 /// The most bytes a cookie keeps: its name and value, and a domain and a
 /// path each within an attribute's bound. The jar keeps as many of its
 /// budget spare, so a cookie's text is reserved before any cookie is
@@ -199,6 +206,8 @@ struct Parsed<'a> {
 pub struct Jar {
     cookies: BudgetVec<Cookie>,
     budget: Budget,
+    /// The room of `held`, taken with the places: a full jar has none left.
+    hashes: BudgetVec<u64>,
     /// Counts each cookie kept and each header built: what creation and
     /// access are ordered by.
     clock: u64,
@@ -211,6 +220,7 @@ impl Jar {
     pub fn new(budget: &Budget) -> Result<Self, BudgetError> {
         let jar = Self {
             cookies: td_alloc::BudgetVec::with_capacity(budget, PLACES)?,
+            hashes: td_alloc::BudgetVec::with_capacity(budget, PLACES)?,
             budget: budget.try_clone()?,
             clock: 0,
         };
@@ -334,6 +344,23 @@ impl Jar {
             > MAX_PER_SITE
         {
             if !self.evict(|old| old.domain() == host, note) {
+                break;
+            }
+        }
+        let name = name_of(host);
+        let ours = |old: &Cookie| name_of(old.domain()) == name;
+        loop {
+            let (count, bytes) = self.cookies.iter().filter(|old| ours(old)).fold(
+                (0usize, 0usize),
+                |(count, bytes), old| {
+                    (
+                        count.saturating_add(1),
+                        bytes.saturating_add(old.text.len()),
+                    )
+                },
+            );
+            let over = count > MAX_COOKIES / NAME_PART || bytes > self.budget.limit() / NAME_PART;
+            if !over || !self.evict(ours, note) {
                 break;
             }
         }
@@ -473,23 +500,37 @@ impl Jar {
         }
     }
 
-    /// Whether the jar holds a persistent cookie of `row`'s name, domain
-    /// and path.
-    fn holds(&self, row: &Row<'_>) -> bool {
-        self.cookies.iter().any(|cookie| {
-            cookie.expires.is_some()
-                && cookie.name() == row.name
-                && cookie.domain() == row.domain
-                && cookie.path() == row.path
-        })
+    /// The jar's persistent cookies by hash, to seek many rows in.
+    fn held(&mut self) -> Held<'_> {
+        let seed = std::collections::hash_map::RandomState::new();
+        self.hashes.clear();
+        for cookie in self
+            .cookies
+            .iter()
+            .filter(|cookie| cookie.expires.is_some())
+        {
+            let hash = hash(&seed, [cookie.name(), cookie.domain(), cookie.path()]);
+            // As many as the places.
+            let _ = self.hashes.push_within_capacity(hash);
+        }
+        self.hashes.sort_unstable();
+        Held {
+            seed,
+            hashes: &self.hashes,
+        }
     }
 
     /// Keeps the cookie the profile kept as `row` (DESIGN.md §6,
     /// "Cookies"), unless it has expired at `now`, is not one the jar
     /// would keep, or has no room: whether it was kept. Its creation keeps
     /// its order among those kept before, and the jar's clock goes on
-    /// past it.
-    fn restore(&mut self, row: &Row<'_>, now: u64) -> bool {
+    /// past it. The rows are no copies of one another: only the first `before`
+    /// cookies are, those the jar held already.
+    fn restore(&mut self, row: &Row<'_>, now: u64, before: usize) -> bool {
+        // What the spare was kept beside then has room again, in any order.
+        let size = [row.name, row.value, row.domain, row.path]
+            .iter()
+            .fold(MAX_TEXT, |size, part| size.saturating_add(part.len()));
         if row.expires <= now
             || row.name.len().saturating_add(row.value.len()) > MAX_NAME_VALUE
             || (row.name.is_empty() && row.value.is_empty())
@@ -497,8 +538,8 @@ impl Jar {
             || row.domain.is_empty()
             || row.path.len() > MAX_ATTRIBUTE
             || !row.path.starts_with('/')
-            || self.room() < MAX_TEXT.saturating_add(MAX_TEXT)
-            || self.cookies.iter().any(|old| {
+            || self.room() < size
+            || self.cookies.iter().take(before).any(|old| {
                 old.name() == row.name && old.domain() == row.domain && old.path() == row.path
             })
         {
@@ -530,6 +571,25 @@ impl Jar {
         self.clock = self.clock.max(row.created);
         true
     }
+}
+
+/// The hashes of names, domains and paths, under a seed no site knows.
+struct Held<'a> {
+    seed: std::collections::hash_map::RandomState,
+    hashes: &'a [u64],
+}
+
+impl Held<'_> {
+    fn contains(&self, row: &Row<'_>) -> bool {
+        self.hashes
+            .binary_search(&hash(&self.seed, [row.name, row.domain, row.path]))
+            .is_ok()
+    }
+}
+
+fn hash(seed: &std::collections::hash_map::RandomState, parts: [&str; 3]) -> u64 {
+    use core::hash::BuildHasher as _;
+    seed.hash_one(parts)
 }
 
 /// What forgetting the cookies did.
@@ -667,7 +727,7 @@ fn read_row<'a>(key: &'a [u8], value: &'a [u8]) -> Option<Row<'a>> {
 
 /// The order the profile lets its rows go in, as the jar evicts: a
 /// non-Secure one before any Secure, then the earlier created.
-fn row_order(value: &[u8]) -> (bool, u64) {
+pub(crate) fn row_order(value: &[u8]) -> (bool, u64) {
     let secure = value.get(16).is_some_and(|flags| flags & 1 == 1);
     (secure, row_created(value))
 }
@@ -733,8 +793,9 @@ pub struct Cookies {
     /// Whether the profile may hold rows, or bytes in its log, the jar
     /// does not: a write or a rewrite it refused, made good at the next.
     owed: AtomicBool,
-    /// Whether the person forgot databases that older rows still hold.
-    databases_owed: AtomicBool,
+    /// Whether the person forgot what the profile's own file still holds of
+    /// an older td-web (`Profile::forget_rows`).
+    older_owed: AtomicBool,
 }
 
 /// No cookie the profile refused; one refused, not yet said; said.
@@ -778,7 +839,7 @@ impl Cookies {
             profile: OnceLock::new(),
             unkept: AtomicU8::new(UNKEPT_NONE),
             owed: AtomicBool::new(false),
-            databases_owed: AtomicBool::new(false),
+            older_owed: AtomicBool::new(false),
         };
         let shared = BudgetShared::new(term, cookies)?;
         if term.limit().saturating_sub(term.used()) < MAX_TEXT {
@@ -817,17 +878,26 @@ impl Cookies {
     }
 
     /// Commit under the jar lock, leaving both copies intact on refusal.
+    /// `Later` where the cookies' own store is not open: the start that opens
+    /// it clears it of all, since it cannot be asked for the host's.
     pub fn forget_host(&self, host: &str) -> Forgetting {
         let Ok(mut jar) = self.jar.lock() else {
             return Forgetting::Refused;
         };
         let result = if let Some(profile) = self.profile.get() {
-            let mut write = profile.writing();
-            write.retain(&profile::COOKIES, |key, value| {
+            // The one store that holds any: a start leaves none in the
+            // profile's own file beside an open one.
+            let (store, table) = profile.of(&profile::COOKIES);
+            let mut write = store.writing();
+            write.retain(table, |key, value| {
                 read_row(key, value).is_none_or(|row| row.domain != host)
             });
-            Profile::renumber(&mut write);
-            write.commit_and_rewrite()
+            if profile.keeps_cookies() {
+                write.commit_and_rewrite()
+            } else {
+                Profile::renumber(&mut write);
+                write.commit_and_rewrite().and(Forgetting::Later)
+            }
         } else {
             Forgetting::Done
         };
@@ -865,7 +935,7 @@ impl Cookies {
         };
         if profile == Forgetting::Refused {
             // Those rows are read only at a start.
-            self.databases_owed.store(true, SeqCst);
+            self.older_owed.store(true, SeqCst);
             // Made good at the next answer's write; a rewrite refused is
             // the profile's to make (`Writing::commit`).
             self.owed.store(true, SeqCst);
@@ -922,21 +992,36 @@ impl Cookies {
             }
             return;
         };
-        let mut writing = profile.writing();
         let owed = self.owed.swap(false, SeqCst);
-        let forgotten = owed && self.databases_owed.load(SeqCst);
+        let mut forgotten = owed && self.older_owed.load(SeqCst);
+        let unsettled = forgotten && {
+            // Before the writer below is taken: it may be the same.
+            let refused = profile.forget_rows(None) == Forgetting::Refused;
+            self.older_owed.store(refused, SeqCst);
+            refused
+        };
+        // Its own store refused to forget: what it holds goes before it is
+        // said to be current.
+        let attuned = profile.attuned();
+        forgotten |= !attuned;
+        let owed = owed || forgotten;
+        let (store, table) = profile.of(&profile::COOKIES);
+        let mut writing = store.writing();
         if forgotten {
-            Profile::forget_databases(&mut writing);
             // Every row, also one a script has set again since and not yet
             // ended: that is written when its task ends.
-            writing.clear(&profile::COOKIES);
+            writing.clear(table);
+        }
+        if !attuned {
+            profile.attune(&mut writing);
         }
         if owed || url.script {
             // A refused HTTP write or a batch of script edits. Reconcile
             // from the current jar, including any intervening clear.
             if !forgotten {
-                writing.retain(&profile::COOKIES, |key, value| {
-                    read_row(key, value).is_some_and(|row| jar.holds(&row))
+                let held = jar.held();
+                writing.retain(table, |key, value| {
+                    read_row(key, value).is_some_and(|row| held.contains(&row))
                 });
             }
             for cookie in jar.cookies.iter_mut() {
@@ -970,7 +1055,7 @@ impl Cookies {
         }
         // Past its bounds the profile lets its oldest rows go, which the
         // jar keeps for the session; a write refused keeps none.
-        let fitted = writing.fit(&profile::COOKIES, row_order);
+        let fitted = writing.fit(table, row_order);
         if fitted {
             // An omitted row stays in the jar. Re-putting it on the next
             // write would protect it from fit and evict another site.
@@ -979,8 +1064,8 @@ impl Cookies {
                 if cookie.expires.is_none() || cookie.persistence == Persistence::ScriptEdit {
                     continue;
                 }
-                let present = row_key(cookie, &mut key)
-                    .is_some_and(|key| writing.get(&profile::COOKIES, key).is_some());
+                let present =
+                    row_key(cookie, &mut key).is_some_and(|key| writing.get(table, key).is_some());
                 cookie.persistence = if present {
                     Persistence::Ordinary
                 } else {
@@ -991,8 +1076,8 @@ impl Cookies {
             core::hint::black_box(&key);
         }
         let kept = fitted && writing.commit().is_ok();
-        if kept && owed {
-            self.databases_owed.store(false, SeqCst);
+        if unsettled {
+            self.owed.store(true, SeqCst);
         }
         if !kept {
             self.owed.store(true, SeqCst);
@@ -1057,13 +1142,15 @@ impl Cookies {
             return 0;
         };
         let now = now();
-        let mut writing = profile.writing();
+        let (store, table) = profile.of(&profile::COOKIES);
+        let mut writing = store.writing();
         let mut kept = 0usize;
-        profile.each(&profile::COOKIES, |key, value| {
-            if read_row(key, value).is_some_and(|row| jar.restore(&row, now)) {
+        let before = jar.cookies.len();
+        store.each(table, |key, value| {
+            if read_row(key, value).is_some_and(|row| jar.restore(&row, now, before)) {
                 kept = kept.saturating_add(1);
             } else {
-                writing.remove(&profile::COOKIES, key);
+                writing.remove(table, key);
             }
         });
         // Nothing to remove writes nothing; a removal refused is made good
@@ -2007,12 +2094,11 @@ mod tests {
         // The jar's least recently used non-Secure: s1's first, s0's
         // being Secure.
         let mut jar = self::jar();
-        for site in 0..MAX_COOKIES / MAX_PER_SITE {
-            for n in 0..MAX_PER_SITE {
-                let at = format!("https://s{site}.example/");
-                let secure = if site == 0 { "; Secure" } else { "" };
-                set(&mut jar, &at, &format!("c{n}=1{secure}"));
-            }
+        for n in 0..MAX_COOKIES {
+            let site = n / MAX_PER_SITE;
+            let secure = if site == 0 { "; Secure" } else { "" };
+            let line = format!("c{}=1{secure}", n % MAX_PER_SITE);
+            set(&mut jar, &format!("https://s{site}.example/"), &line);
         }
         assert_eq!(jar.cookies.len(), MAX_COOKIES);
         set(&mut jar, "https://last.example/", "last=1");
@@ -2053,59 +2139,48 @@ mod tests {
         assert!(jar.cookies.iter().all(|cookie| cookie.secure));
     }
 
-    /// A site at its `MAX_PER_SITE` with the term full makes room from
-    /// its own cookies, never another site's; and an answer filling the
-    /// term evicts its own non-Secure cookies before a Secure one of any
-    /// site.
+    /// A host at its `MAX_PER_SITE` makes room from its own cookies, never
+    /// another site's; and answers filling the term evict non-Secure
+    /// cookies before a Secure one of any site.
     #[test]
     fn the_sites_bound_before_the_jars() {
         let attacker = "https://s0.attacker.example/";
-        let big = |n: usize| format!("c{n:02}={}", "v".repeat(4000));
-        let text = big(0).len() - 1 + "s0.attacker.example/".len();
         let banks: Vec<String> = (0..20)
             .map(|n| format!("https://bank{n:02}.example/"))
             .collect();
-        let bank = "sid1bank00.example/".len();
-        let site = |jar: &Jar, host: &str| {
+        let count = |jar: &Jar, host: &str| {
             jar.cookies
                 .iter()
-                .filter(|cookie| cookie.domain() == host)
+                .filter(|cookie| cookie.domain().starts_with(host))
                 .count()
         };
-        let banks_kept = |jar: &Jar| {
-            jar.cookies
-                .iter()
-                .filter(|cookie| cookie.domain().starts_with("bank"))
-                .count()
-        };
-        // Room for the banks' and the site's fifty, with `MAX_TEXT` and
-        // less than one more spare.
-        let room = 20 * bank + MAX_PER_SITE * text + MAX_TEXT + 2000;
-        let budget = Budget::new(places() + room).unwrap();
-        let mut jar = Jar::new(&budget).unwrap();
+        let mut jar = jar();
         for at in &banks {
             assert_eq!(set(&mut jar, at, "sid=1"), Set::Kept);
         }
-        for n in 0..MAX_PER_SITE {
-            assert_eq!(set(&mut jar, attacker, &big(n)), Set::Kept);
+        for n in 0..MAX_PER_SITE + 10 {
+            assert_eq!(set(&mut jar, attacker, &format!("c{n}=v")), Set::Kept);
+            assert_eq!(count(&jar, "bank"), 20, "{n}");
         }
-        assert_eq!(jar.cookies.len(), 20 + MAX_PER_SITE);
-        for n in MAX_PER_SITE..MAX_PER_SITE + 10 {
-            assert_eq!(set(&mut jar, attacker, &big(n)), Set::Kept);
-            assert_eq!(site(&jar, "s0.attacker.example"), MAX_PER_SITE);
-            assert_eq!(banks_kept(&jar), 20, "{n}");
-        }
-        // The term full past the spare: the banks' Secure cookies stay.
-        let room = 20 * bank + MAX_PER_SITE * text + 2000;
-        let budget = Budget::new(places() + room).unwrap();
+        assert_eq!(count(&jar, "s0.attacker.example"), MAX_PER_SITE);
+        // The term full: the banks' Secure cookies stay.
+        let budget = Budget::new(places() + (4 << 20)).unwrap();
         let mut jar = Jar::new(&budget).unwrap();
         for at in &banks {
             assert_eq!(set(&mut jar, at, "sid=1; Secure"), Set::Kept);
         }
-        for n in 0..MAX_PER_SITE + 10 {
-            assert_eq!(set(&mut jar, attacker, &big(n)), Set::Kept);
-            assert_eq!(banks_kept(&jar), 20, "{n}");
+        let value = "v".repeat(4000);
+        for name in 0..8 {
+            for n in 0..MAX_PER_SITE {
+                let at = format!("https://attacker{name}.example/");
+                assert_eq!(set(&mut jar, &at, &format!("c{n}={value}")), Set::Kept);
+            }
+            assert_eq!(count(&jar, "bank"), 20, "{name}");
         }
+        assert!(
+            count(&jar, "attacker") < 8 * MAX_PER_SITE,
+            "the term is full"
+        );
         assert!(budget.used() <= budget.limit());
     }
 
@@ -2120,7 +2195,7 @@ mod tests {
             format!("a={}", "x".repeat(3500)),
         );
         // The allocator refuses.
-        let budget = Budget::with_reservation_limit(TERM, 2).unwrap();
+        let budget = Budget::with_reservation_limit(TERM, 3).unwrap();
         let mut jar = Jar::new(&budget).unwrap();
         assert_eq!(set(&mut jar, at, &old), Set::Kept);
         let was = snapshot(&jar);
@@ -2128,7 +2203,7 @@ mod tests {
         assert_eq!(refused, Err(BudgetError::Allocation));
         assert_eq!(snapshot(&jar), was);
         // The budget is short too, by less than the one replaced.
-        let budget = Budget::with_reservation_limit(TERM, 2).unwrap();
+        let budget = Budget::with_reservation_limit(TERM, 3).unwrap();
         let mut jar = Jar::new(&budget).unwrap();
         assert_eq!(set(&mut jar, at, &old), Set::Kept);
         let was = snapshot(&jar);
@@ -2154,7 +2229,9 @@ mod tests {
     /// Past the jar's budget, its least recently used goes to make room.
     #[test]
     fn eviction_at_the_budget() {
-        let budget = Budget::new(256 << 10).unwrap();
+        // Its table of cookies, and little text beside it.
+        let budget =
+            Budget::new((128 << 10) + MAX_COOKIES * std::mem::size_of::<Cookie>()).unwrap();
         let mut jar = Jar::new(&budget).unwrap();
         let value = "v".repeat(4000);
         for n in 0..40 {
@@ -2447,7 +2524,7 @@ mod tests {
             assert!(legacy_flags(&value));
             let row = read_row(key, &value).unwrap();
             let mut jar = jar();
-            assert!(jar.restore(&row, now()));
+            assert!(jar.restore(&row, now(), 0));
             assert!(jar.cookies[0].http_only);
             let (secure, same_site) = (row.secure, row.same_site);
             value[16] |= NON_HTTP_ONLY;
@@ -2562,7 +2639,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
         {
             let profile = profile_in(&dir);
-            let mut writing = profile.writing();
+            let mut writing = profile.of(&profile::COOKIES).0.writing();
             let key = b"\0\x0bexample.org\0\x01/x";
             writing.put(
                 &profile::COOKIES,
@@ -2588,7 +2665,7 @@ mod tests {
     #[test]
     fn the_profile_keeps_its_newest_cookies_within_its_bound() {
         let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
-        let (cookies, profile, _) = restored(&dir);
+        let (cookies, profile, _) = cramped(&dir);
         let value = "v".repeat(3900);
         let mut set = 0;
         for site in 0..5 {
@@ -2612,9 +2689,55 @@ mod tests {
         assert_eq!(jar.cookies.len(), set);
     }
 
+    /// A name's hosts together keep a fifth of the jar, in number and in
+    /// bytes, and evict their own past it: another site's stay, though not
+    /// Secure and never sent again.
+    #[test]
+    fn a_names_hosts_evict_their_own() {
+        for (value, most) in [
+            (1, MAX_COOKIES / NAME_PART),
+            (4000, TERM / NAME_PART / 4000),
+        ] {
+            let mut jar = jar();
+            set(&mut jar, "https://bank.example/", "session=1");
+            let value = "v".repeat(value);
+            for host in 0..MAX_COOKIES / MAX_PER_SITE + 1 {
+                let at = format!("http://h{host}.attacker.example/");
+                for n in 0..MAX_PER_SITE {
+                    assert_eq!(set(&mut jar, &at, &format!("c{n}={value}")), Set::Kept);
+                }
+            }
+            let theirs = jar.cookies.len() - 1;
+            assert!(
+                theirs <= most && theirs > most - most / 20,
+                "{theirs} of {most}"
+            );
+            assert_eq!(sent(&mut jar, "https://bank.example/"), "session=1");
+        }
+    }
+
+    /// A full jar is restored whole at the next start, from its own file.
+    #[test]
+    fn as_many_as_the_jar_keeps_come_back() {
+        // Past the count, and past the bytes long before it.
+        for (value, sites) in [("value".to_string(), 34), ("v".repeat(3900), 12)] {
+            let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+            let (cookies, profile, _) = restored(&dir);
+            for site in 0..sites {
+                flood(&cookies, site, &value);
+            }
+            assert!(!cookies.unkept_once());
+            let held = cookies.jar.lock().unwrap().cookies.len();
+            assert!(held < sites * MAX_PER_SITE, "{held} are all that fit");
+            assert_eq!(rows(&profile).len(), held);
+            drop((cookies, profile));
+            assert_eq!(restored(&dir).2, held);
+        }
+    }
+
     /// Whether the profile's file holds `needle` anywhere, live or not.
     fn file_holds(dir: &td_fs::TempDir, needle: &[u8]) -> bool {
-        let bytes = std::fs::read(dir.path().join("td-web/profile.tdkv")).unwrap();
+        let bytes = std::fs::read(dir.path().join("td-web/cookies.tdkv")).unwrap();
         bytes.windows(needle.len()).any(|window| window == needle)
     }
 
@@ -2631,10 +2754,10 @@ mod tests {
         cookies.keep(&home, &lines(&["session=; Max-Age=0"]));
         assert!(!file_holds(&dir, b"s3cr3t-login"), "the logout's value");
         assert!(file_holds(&dir, b"k33p"));
-        // What a later td-web keeps beside the profile can tell both.
+        // The host's go from the open store; all of them make it old.
         let first = profile.forgettings().unwrap();
         assert_eq!(cookies.forget_host("example.net"), Forgetting::Done);
-        assert_eq!(profile.forgettings(), Some(first + 1));
+        assert_eq!(profile.forgettings(), Some(first));
         let forgot = cookies.forget();
         assert_eq!(
             forgot,
@@ -2643,7 +2766,7 @@ mod tests {
                 profile: Forgetting::Done
             }
         );
-        assert_eq!(profile.forgettings(), Some(first + 2));
+        assert_eq!(profile.forgettings(), Some(first + 1));
         assert!(!file_holds(&dir, b"k33p"), "the forgotten value");
         assert!(rows(&profile).is_empty());
     }
@@ -2712,7 +2835,7 @@ mod tests {
     #[test]
     fn the_profile_lets_non_secure_rows_go_first() {
         let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
-        let (cookies, profile, _) = restored(&dir);
+        let (cookies, profile, _) = cramped(&dir);
         cookies.keep(
             &url("https://bank.example/"),
             &lines(&["login=1; Secure; Max-Age=60"]),
@@ -2722,6 +2845,16 @@ mod tests {
             flood(&cookies, site, &value);
         }
         assert!(rows(&profile).iter().any(|row| row == "login=1"));
+    }
+
+    /// `restored`, with the cookies' own file refused: the profile's keeps
+    /// them, within the smaller share it has for them.
+    fn cramped(dir: &td_fs::TempDir) -> (Shared, BudgetShared<Profile>, usize) {
+        std::fs::create_dir_all(dir.path().join("td-web/cookies.tdkv")).unwrap();
+        let restored = restored(dir);
+        let (_, table) = restored.1.of(&profile::COOKIES);
+        assert_eq!(table.bytes, profile::COOKIES.bytes);
+        restored
     }
 
     /// `MAX_PER_SITE` cookies of `value` from site `site`, in one answer:
@@ -2739,33 +2872,140 @@ mod tests {
     /// the jar does not hold go, and those it holds are put again.
     #[test]
     fn an_owed_write_is_made_good_at_the_next_answer() {
-        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
-        let (cookies, profile, _) = restored(&dir);
-        let home = url("https://example.org/");
-        cookies.keep(&home, &lines(&["kept=1; Max-Age=60"]));
-        {
-            let mut writing = profile.writing();
-            writing.clear(&profile::COOKIES);
-            writing.put(&profile::DATABASES, b"origin", b"stale");
-            let stale = b"\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\x05\x06v";
-            writing.put(&profile::COOKIES, b"\0\x0bexample.org\0\x01/stale", stale);
-            writing.commit().unwrap();
+        // The cookies in a store of their own, and in the profile's, whose
+        // one writer the clear of older rows takes too: once, and not twice.
+        for open in [restored, cramped] {
+            let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+            let (cookies, profile, _) = open(&dir);
+            let home = url("https://example.org/");
+            cookies.keep(&home, &lines(&["kept=1; Max-Age=60"]));
+            {
+                let mut writing = profile.writing();
+                writing.put(&profile::DATABASES, b"origin", b"stale");
+                writing.commit().unwrap();
+                let mut writing = profile.of(&profile::COOKIES).0.writing();
+                writing.clear(&profile::COOKIES);
+                let stale = b"\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\x05\x06v";
+                writing.put(&profile::COOKIES, b"\0\x0bexample.org\0\x01/stale", stale);
+                writing.commit().unwrap();
+            }
+            assert_eq!(rows(&profile), ["stale=v"]);
+            cookies.owe();
+            cookies.older_owed.store(true, SeqCst);
+            let (done, ended) = std::sync::mpsc::channel();
+            let jar = cookies.try_clone().unwrap();
+            std::thread::spawn(move || {
+                jar.keep(&home, &lines(&["other=2"]));
+                done.send(())
+            });
+            let wait = std::time::Duration::from_secs(60);
+            assert!(ended.recv_timeout(wait).is_ok(), "waits for itself");
+            assert_eq!(rows(&profile), ["kept=1"]);
+            assert!(!cookies.older_owed.load(SeqCst) && !cookies.owed.load(SeqCst));
+            assert!(profile
+                .writing()
+                .get(&profile::DATABASES, b"origin")
+                .is_none());
         }
-        assert_eq!(rows(&profile), ["stale=v"]);
-        cookies.owe();
-        cookies.databases_owed.store(true, SeqCst);
-        cookies.keep(&home, &lines(&["other=2"]));
-        assert_eq!(rows(&profile), ["kept=1"]);
-        assert!(profile
-            .writing()
-            .get(&profile::DATABASES, b"origin")
-            .is_none());
-        // Once: a later write that is owed forgets nothing again.
-        let number = profile.forgettings();
-        cookies.owe();
-        cookies.keep(&home, &lines(&["more=3; Max-Age=60"]));
-        assert_eq!(rows(&profile).len(), 2);
-        assert_eq!(profile.forgettings(), number);
+    }
+
+    /// Cookies forgotten in the profile's file alone do not return from
+    /// their own, whichever td-web forgot them and wherever it stopped;
+    /// those kept since do, and all of them where none was forgotten.
+    #[test]
+    fn forgotten_cookies_do_not_return_from_their_own_store() {
+        type Act<'a> = &'a dyn Fn(&td_fs::TempDir, BudgetShared<Profile>);
+        let raw = |dir: &td_fs::TempDir, act: &dyn Fn(&mut td_kv::WriteTxn<'_>)| {
+            let store = td_kv::Store::open(dir.path().join("td-web/profile.tdkv")).unwrap();
+            let mut write = store.write();
+            act(&mut write);
+            write.commit().unwrap();
+        };
+        let left = |forgotten: Act<'_>| {
+            let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+            let home = url("https://example.org/");
+            let (cookies, profile, _) = restored(&dir);
+            cookies.keep(&home, &lines(&["old=1; Max-Age=600"]));
+            drop(cookies);
+            forgotten(&dir, profile);
+            let (cookies, profile, kept) = restored(&dir);
+            assert_eq!(kept, rows(&profile).len());
+            cookies.keep(&home, &lines(&["new=1; Max-Age=600"]));
+            drop((cookies, profile));
+            let (_, profile, _) = restored(&dir);
+            assert!(rows(&profile).contains(&"new=1".to_string()));
+            let own = std::fs::read(dir.path().join("td-web/cookies.tdkv")).unwrap();
+            assert_eq!(own.windows(3).any(|part| part == b"old"), kept > 0);
+            kept
+        };
+        assert_eq!(left(&|_, _| {}), 1, "none was");
+        let before_files: Act<'_> = &|dir, profile| {
+            drop(profile);
+            raw(dir, &|write| write.remove("indexed", b"filed"));
+        };
+        let before_this: Act<'_> = &|dir, profile| {
+            let next = profile.forgettings().unwrap() + 1;
+            drop(profile);
+            raw(dir, &|write| {
+                write.insert("meta", b"filed", &next.to_be_bytes());
+                write.insert("indexed", b"filed", &next.to_be_bytes());
+            });
+        };
+        let ran_out: Act<'_> = &|dir, profile| {
+            before_this(dir, profile);
+            let store = td_kv::Store::open(dir.path().join("td-web/cookies.tdkv")).unwrap();
+            let read = store.read();
+            let mut write = store.write();
+            for (key, _) in read.table("cookies").unwrap().iter() {
+                write.remove("cookies", key);
+            }
+            write.commit().unwrap();
+        };
+        let stopped: Act<'_> = &|_, profile| {
+            assert_eq!(profile.forget_rows(None), Forgetting::Done);
+        };
+        let begun_anew: Act<'_> = &|dir, profile| {
+            drop(profile);
+            std::fs::remove_file(dir.path().join("td-web/profile.tdkv")).unwrap();
+        };
+        let unopened = |forget: &dyn Fn(&Cookies) -> Forgetting| {
+            left(&|dir, profile| {
+                drop(profile);
+                let file = dir.path().join("td-web/cookies.tdkv");
+                let away = dir.path().join("td-web/away");
+                std::fs::rename(&file, &away).unwrap();
+                let (cookies, _, _) = cramped(dir);
+                assert_eq!(forget(&cookies), Forgetting::Later);
+                drop(cookies);
+                std::fs::remove_dir(&file).unwrap();
+                std::fs::rename(&away, &file).unwrap();
+            })
+        };
+        assert_eq!(left(before_files), 0, "a td-web before site files");
+        assert_eq!(left(before_this), 0, "one before this store");
+        assert_eq!(left(stopped), 0, "stopped between the two files");
+        assert_eq!(left(ran_out), 0, "its bytes, the row gone before");
+        assert_eq!(left(begun_anew), 0, "a new profile");
+        assert_eq!(unopened(&|cookies| cookies.forget().profile), 0);
+        assert_eq!(unopened(&|cookies| cookies.forget_host("example.org")), 0);
+    }
+
+    /// Their own store refusing to forget, the next answer clears it before
+    /// it names it current.
+    #[test]
+    fn a_store_that_did_not_forget_does_at_the_next_answer() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let home = url("https://example.org/");
+        let (cookies, profile, _) = restored(&dir);
+        cookies.keep(&home, &lines(&["old=1; Max-Age=600"]));
+        cookies.jar.lock().unwrap().clear();
+        assert_eq!(profile.forget_rows(None), Forgetting::Done);
+        assert!(!profile.attuned());
+        cookies.keep(&home, &lines(&["new=1; Max-Age=600"]));
+        assert!(profile.attuned());
+        drop((cookies, profile));
+        let (_, profile, _) = restored(&dir);
+        assert_eq!(rows(&profile), ["new=1"]);
     }
 
     /// An owed write is made good with the jar's persistent cookies past
@@ -2775,7 +3015,7 @@ mod tests {
     #[test]
     fn an_owed_write_fits_with_the_jar_past_the_share() {
         let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
-        let (cookies, profile, _) = restored(&dir);
+        let (cookies, profile, _) = cramped(&dir);
         let value = "v".repeat(3900);
         for site in 0..5 {
             flood(&cookies, site, &value);
@@ -2795,7 +3035,7 @@ mod tests {
     #[test]
     fn a_finished_script_write_is_retried_by_http_after_a_fit_refusal() {
         let dir = td_fs::TempDir::new("td-web-cookie-retry").unwrap();
-        let (cookies, profile, _) = restored(&dir);
+        let (cookies, profile, _) = cramped(&dir);
         let home = url("https://example.org/");
         let scope = Scope {
             script: true,
@@ -2808,7 +3048,7 @@ mod tests {
             let now = now();
             for i in 0..4 {
                 let site = url(&format!("https://s{i}.example/"));
-                for j in 0..MAX_PER_SITE {
+                for j in 0..50 {
                     jar.store(&site, &format!("k{j}={value}; Max-Age=3600"), now)
                         .unwrap();
                 }
@@ -2819,7 +3059,7 @@ mod tests {
         cookies.owe();
         cookies.keep_lines(scope, std::iter::empty(), false, &|| false);
         assert!(cookies.unkept_once());
-        let remove: Vec<_> = (0..MAX_PER_SITE)
+        let remove: Vec<_> = (0..50)
             .map(|j| ("set-cookie".into(), format!("k{j}=; Max-Age=0")))
             .collect();
         cookies.keep(&url("https://s0.example/"), &remove);

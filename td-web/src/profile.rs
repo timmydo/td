@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Instant;
 
 use crate::origins::{Held, Left, Origins};
+use td_alloc::{Budget, BudgetShared};
 use td_kv::{Error as KvError, ReadTxn, Store, WriteTxn};
 use td_ui::xdg::{self, Base};
 
@@ -55,11 +56,68 @@ pub struct Table {
     pub bytes: usize,
 }
 
-/// The persistent cookies (DESIGN.md §6, "Cookies"), at most as many as
-/// the jar keeps.
-pub const COOKIES: Table = Table {
+/// A store of the profile's: its file's bounds and, but for the first,
+/// the one table it keeps.
+struct Kind {
+    version: &'static [u8],
+    /// The most bytes and entries it holds.
+    budget: usize,
+    rows: usize,
+    max_file: u64,
+    table: Option<&'static Table>,
+}
+
+const PROFILE: Kind = Kind {
+    version: VERSION,
+    budget: BUDGET,
+    rows: MAX_ROWS,
+    max_file: MAX_FILE,
+    table: None,
+};
+
+/// A store of one table: its entries beside `meta`'s, within them.
+const fn own(table: &'static Table) -> Kind {
+    Kind {
+        version: b"1",
+        budget: table.bytes + 256,
+        rows: table.rows + 4,
+        max_file: 4 * table.bytes as u64,
+        table: Some(table),
+    }
+}
+
+/// The bookmarks' and the cookies' stores beside the profile's: each
+/// file's name, and where a damaged one is set aside.
+const OWN: &[(&str, &str, Kind)] = &[
+    (
+        "bookmarks.tdkv",
+        "bookmarks.tdkv.damaged",
+        own(&OWN_BOOKMARKS),
+    ),
+    ("cookies.tdkv", "cookies.tdkv.damaged", own(&OWN_COOKIES)),
+];
+
+/// The bookmarks in a file of their own: several times what a heavy keeper
+/// has, and all in memory, as td-kv keeps a store.
+pub const OWN_BOOKMARKS: Table = Table {
+    name: "bookmarks",
+    rows: 20_000,
+    bytes: 8 << 20,
+};
+
+/// The persistent cookies in a file of their own, as many as the jar's.
+pub const OWN_COOKIES: Table = Table {
     name: "cookies",
     rows: crate::cookies::MAX_COOKIES,
+    bytes: crate::cookies::TERM,
+};
+
+/// The persistent cookies (DESIGN.md §6, "Cookies") as the profile's own
+/// file holds them when theirs cannot be opened, or as an older td-web
+/// left them.
+pub const COOKIES: Table = Table {
+    name: "cookies",
+    rows: 1000,
     bytes: 768 << 10,
 };
 
@@ -70,7 +128,8 @@ pub const HISTORY: Table = Table {
     bytes: 512 << 10,
 };
 
-/// The pages the person keeps (DESIGN.md §6, "Bookmarks"), never let go
+/// The pages the person keeps (DESIGN.md §6, "Bookmarks") in the profile's
+/// own file, as `COOKIES` are; never let go
 /// to make room.
 pub const BOOKMARKS: Table = Table {
     name: "bookmarks",
@@ -101,6 +160,12 @@ const FORGET: &[u8] = b"forget";
 /// that refuses. One past them is told that its data may return.
 const MARKS: usize = 8;
 const FORGET_KEY: usize = FORGET.len() + 32;
+
+/// The row in the cookies' store's `META` that names the number in `FILED`
+/// it was written under. Under another it is not read, but cleared: some
+/// td-web, of any version, forgot cookies in the profile's file since, or
+/// that file is a new one.
+const OF: &[u8] = b"of";
 
 /// The number a row holds.
 fn number(value: &[u8]) -> Option<u64> {
@@ -204,9 +269,17 @@ impl fmt::Display for Unkept {
     }
 }
 
+/// What a store beside the profile is charged to, apart from what it holds.
+const STORE: usize = 4096;
+
 /// The open profile.
 pub struct Profile {
     store: Store,
+    kind: &'static Kind,
+    /// The stores that keep `BOOKMARKS` and `COOKIES`; none when theirs
+    /// could not be opened, and this one keeps what is added this run.
+    bookmarks: Option<BudgetShared<Profile>>,
+    cookies: Option<BudgetShared<Profile>>,
     /// Where sites keep their databases; none when the disk refused it, or
     /// refused what `DATABASES` holds, which then stays.
     origins: Option<Origins>,
@@ -269,15 +342,26 @@ impl Forgetting {
     }
 }
 
-/// A profile opened, and whether a damaged one was set aside for it.
+/// A profile opened, and what the window says of it, if anything.
 pub struct Opened {
     pub profile: Profile,
-    pub set_aside: bool,
+    pub notice: Option<&'static str>,
 }
 
 /// The status row's word that a damaged profile was set aside.
 pub const SET_ASIDE_NOTICE: &str =
     "the profile could not be read: it was set aside as profile.tdkv.damaged and a new one begun";
+
+/// The same of the bookmarks' or the cookies' store.
+pub const OWN_ASIDE_NOTICE: &str =
+    "the bookmarks or cookies could not be read: they were set aside as *.damaged beside the \
+     profile and new ones begun";
+
+/// Said when the bookmarks' or the cookies' store could not be opened, or
+/// not all moved there.
+pub const OWN_NOTICE: &str =
+    "some bookmarks or cookies could not be read from their file: they are kept, and not shown \
+     this run";
 
 /// Said when the sites' store could not be opened, or not all carried there.
 pub const ORIGINS_NOTICE: &str =
@@ -298,52 +382,43 @@ pub fn open(data: Option<&OsStr>, home: Option<&OsStr>) -> Result<Opened, Unkept
     open_at(Path::new(file), Path::new(aside))
 }
 
-/// The profile at `file`, a damaged one renamed to `aside`.
+/// The profile at `file`, a damaged one renamed to `aside`, with the stores
+/// beside it.
 pub fn open_at(file: &Path, aside: &Path) -> Result<Opened, Unkept> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| Unkept::Io)?;
-    }
-    match std::fs::metadata(file) {
-        Ok(found) if found.len() > MAX_FILE => return Err(Unkept::TooLarge),
-        Ok(_) => {}
-        Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(Unkept::Io),
-    }
-    let (store, set_aside) = match Store::open(file) {
-        Ok(store) => (store, false),
-        // Not a crash's tail, which td-kv repairs: kept aside, not
-        // removed, since bookmarks are the person's.
-        Err(KvError::Corrupt(_)) => {
-            std::fs::rename(file, aside).map_err(|_| Unkept::Io)?;
-            (Store::open(file).map_err(kv_unkept)?, true)
+    let (mut profile, set_aside) = Profile::store_at(file, aside, &PROFILE)?;
+    let mut notice = set_aside.then_some(SET_ASIDE_NOTICE);
+    let filed = profile.filed().is_ok();
+    let mut own = [None, None];
+    for (slot, (name, aside, kind)) in own.iter_mut().zip(OWN) {
+        let (path, away) = (file.with_file_name(name), file.with_file_name(aside));
+        let opened = Profile::store_at(&path, &away, kind).and_then(|(store, set_aside)| {
+            let store = Budget::new(STORE)
+                .and_then(|budget| BudgetShared::new(&budget, store))
+                .map_err(|_| Unkept::Io)?;
+            let all = profile.moved(&store)?;
+            Ok((store, set_aside, all))
+        });
+        match opened {
+            Ok((store, damaged, all)) => {
+                if !all {
+                    notice = Some(OWN_NOTICE);
+                }
+                if damaged {
+                    notice = Some(OWN_ASIDE_NOTICE);
+                }
+                *slot = Some(store);
+            }
+            Err(_) => notice = Some(OWN_NOTICE),
         }
-        Err(other) => return Err(kv_unkept(other)),
-    };
-    let mut profile = Profile {
-        store,
-        origins: None,
-        began: Instant::now(),
-        rewritten: AtomicU64::new(0),
-        marks: AtomicU64::new(0),
-        unmarked: AtomicU64::new(0),
-        #[cfg(test)]
-        between: std::sync::Mutex::new(None),
-    };
-    profile.admit()?;
-    // Past the generation a mark kept from the last run holds.
-    let (found, len) = profile.mark();
-    if let Some(generation) = found.get(..len).and_then(|bytes| bytes.try_into().ok()) {
-        profile.marks.store(u64::from_be_bytes(generation), SeqCst);
     }
-    if profile.owes_rewrite() {
-        // Kept owed when refused, for the next commit past the interval.
-        let _ = profile.rewrite();
-    }
+    let [bookmarks, cookies] = own;
+    profile.bookmarks = bookmarks;
+    profile.cookies = cookies;
     let directory = file.with_file_name(crate::origins::DIRECTORY);
-    if profile.filed().is_ok() {
+    if filed {
         profile.origins = profile.carried(&directory).ok();
     }
-    Ok(Opened { profile, set_aside })
+    Ok(Opened { profile, notice })
 }
 
 fn kv_unkept(error: KvError) -> Unkept {
@@ -354,8 +429,146 @@ fn kv_unkept(error: KvError) -> Unkept {
 }
 
 impl Profile {
+    /// The store at `file` of `kind`, and whether a damaged one was renamed
+    /// to `aside` for it.
+    fn store_at(file: &Path, aside: &Path, kind: &'static Kind) -> Result<(Self, bool), Unkept> {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| Unkept::Io)?;
+        }
+        match std::fs::metadata(file) {
+            Ok(found) if found.len() > kind.max_file => return Err(Unkept::TooLarge),
+            Ok(_) => {}
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Unkept::Io),
+        }
+        let (store, set_aside) = match Store::open(file) {
+            Ok(store) => (store, false),
+            // Not a crash's tail, which td-kv repairs: kept aside, not
+            // removed, since bookmarks are the person's.
+            Err(KvError::Corrupt(_)) => {
+                std::fs::rename(file, aside).map_err(|_| Unkept::Io)?;
+                (Store::open(file).map_err(kv_unkept)?, true)
+            }
+            Err(other) => return Err(kv_unkept(other)),
+        };
+        let profile = Self {
+            store,
+            kind,
+            bookmarks: None,
+            cookies: None,
+            origins: None,
+            began: Instant::now(),
+            rewritten: AtomicU64::new(0),
+            marks: AtomicU64::new(0),
+            unmarked: AtomicU64::new(0),
+            #[cfg(test)]
+            between: std::sync::Mutex::new(None),
+        };
+        profile.admit()?;
+        // Past the generation a mark kept from the last run holds.
+        let (found, len) = profile.mark();
+        if let Some(generation) = found.get(..len).and_then(|bytes| bytes.try_into().ok()) {
+            profile.marks.store(u64::from_be_bytes(generation), SeqCst);
+        }
+        if profile.owes_rewrite() {
+            // Kept owed when refused, for the next commit past the interval.
+            let _ = profile.rewrite();
+        }
+        Ok((profile, set_aside))
+    }
+
+    /// The store that keeps `table`'s entries, and the bounds it has there.
+    pub fn of(&self, table: &'static Table) -> (&Self, &'static Table) {
+        let store = self.keeper(table);
+        (store, store.kind.table.unwrap_or(table))
+    }
+
+    fn keeper(&self, table: &Table) -> &Self {
+        let own = if table.name == BOOKMARKS.name {
+            &self.bookmarks
+        } else if table.name == COOKIES.name {
+            &self.cookies
+        } else {
+            &None
+        };
+        own.as_deref().unwrap_or(self)
+    }
+
+    /// Takes into `own` the rows of its table this profile's file holds, an
+    /// older td-web's, in one commit there and then one that removes them
+    /// here: a crash between leaves both, which the next start takes for
+    /// what `own` holds already. A cookie here takes the place of the same
+    /// there, being the newer; a bookmark there stays, and cookies past
+    /// its room go as the jar evicts them. False when it has no room
+    /// for all bookmarks: they stay here for a later start.
+    fn moved(&self, own: &Self) -> Result<bool, Unkept> {
+        let Some(table) = own.kind.table else {
+            return Ok(true);
+        };
+        if table.name == COOKIES.name {
+            // Refused, `own` is not used: it may hold what is forgotten.
+            if self.forgettings().is_none() {
+                return Err(Unkept::Io);
+            }
+            if !self.named_by(own) {
+                let mut writing = own.writing();
+                // Rows that ran out have left their bytes in its log.
+                let used = own.numbered().is_some() || writing.rows(table) > 0;
+                writing.clear(table);
+                self.attune(&mut writing);
+                if !used {
+                    writing.commit()?;
+                } else if writing.commit_and_rewrite() == Forgetting::Refused {
+                    return Err(Unkept::Io);
+                }
+            }
+        }
+        let mut writing = own.writing();
+        let mut any = false;
+        let mut ids = own.scan(table, |rows| {
+            rows.last()
+                .and_then(|(key, _)| key.try_into().ok())
+                .map_or(0, u64::from_be_bytes)
+        });
+        self.scan(table, |rows| {
+            for (key, value) in rows {
+                any = true;
+                if table.name == BOOKMARKS.name {
+                    // An id of its own: an older td-web counts from one. One
+                    // that cannot be read is kept, as it was there.
+                    let kept = crate::bookmarks::read(key, value)
+                        .is_some_and(|b| crate::bookmarks::find(own, b.url).is_some());
+                    if !kept {
+                        ids = ids.saturating_add(1);
+                        writing.put(table, &ids.to_be_bytes(), value);
+                    }
+                } else {
+                    // The newer: this file gets none while `own` is open.
+                    writing.put(table, key, value);
+                }
+            }
+        });
+        if !any {
+            return Ok(true);
+        }
+        let (rows, bytes) = writing.usage(table);
+        let over = rows > table.rows || bytes > table.bytes;
+        // Cookies as the jar evicts them, so that none stays here, where
+        // forgetting one site's would be two commits.
+        let evicts = table.name == COOKIES.name;
+        if over && !(evicts && writing.fit(table, crate::cookies::row_order)) {
+            return Ok(false);
+        }
+        writing.commit()?;
+        let mut writing = self.writing();
+        writing.clear(table);
+        match writing.commit_and_rewrite() {
+            Forgetting::Refused => Err(Unkept::Io),
+            _ => Ok(true),
+        }
+    }
+
     /// The number of the last forgetting (`FILED`).
-    #[cfg(test)]
     pub(crate) fn forgettings(&self) -> Option<u64> {
         let read = self.store.read();
         let held = |table| {
@@ -441,6 +654,71 @@ impl Profile {
         Ok(origins)
     }
 
+    /// Forgets the cookies and databases in the profile's own file, with its
+    /// number those in the cookies' store, and by a mark the site files
+    /// written up to `until`, in one commit. `Later` where that store is not
+    /// open: the start that opens it clears it. It takes this file's writer,
+    /// which no caller may hold.
+    pub fn forget_rows(&self, until: Option<u64>) -> Forgetting {
+        let mut writing = self.writing();
+        writing.clear(&COOKIES);
+        Self::forget_databases(&mut writing);
+        if let Some(until) = until {
+            writing.forget_until(FORGET, until);
+        }
+        let rows = writing.commit_and_rewrite();
+        match self.cookies {
+            Some(_) => rows,
+            None => rows.and(Forgetting::Later),
+        }
+    }
+
+    /// Forgets the cookies in their own store, after `forget_rows`: `Later`
+    /// when the disk refuses, since the number says that they are old.
+    fn forget_cookies(&self) -> Forgetting {
+        let Some(own) = &self.cookies else {
+            return Forgetting::Done;
+        };
+        let mut writing = own.writing();
+        writing.clear(&OWN_COOKIES);
+        self.attune(&mut writing);
+        match writing.commit_and_rewrite() {
+            Forgetting::Refused => Forgetting::Later,
+            other => other,
+        }
+    }
+
+    /// Whether the cookies' store, if it is open, holds none forgotten.
+    pub fn attuned(&self) -> bool {
+        self.cookies.as_deref().is_none_or(|own| self.named_by(own))
+    }
+
+    /// The number of forgettings a store beside a profile was named with.
+    fn numbered(&self) -> Option<u64> {
+        let read = self.store.read();
+        let named = read.table(META).and_then(|meta| meta.get(OF));
+        named.and_then(number)
+    }
+
+    /// Whether `own` names this profile's number.
+    fn named_by(&self, own: &Self) -> bool {
+        let named = own.numbered();
+        named.is_some() && named == self.forgettings()
+    }
+
+    /// Names this profile's number in `writing`, the cookies' store's, once
+    /// that holds nothing older.
+    pub fn attune(&self, writing: &mut Writing<'_>) {
+        if let Some(now) = self.forgettings() {
+            writing.put_entry(META, OF, &now.to_be_bytes());
+        }
+    }
+
+    /// Whether the cookies' own store is open.
+    pub fn keeps_cookies(&self) -> bool {
+        self.cookies.is_some()
+    }
+
     /// Clears every site's rows in `writing`, keeping the note that files
     /// hold the rest, if it is there (`Writing::forgotten`).
     fn clear_databases(writing: &mut Writing<'_>) {
@@ -476,17 +754,14 @@ impl Profile {
     }
 
     /// Forgets all cookies and what every site keeps. The first commit says
-    /// all of it, the files by a mark (`FORGET`), so that whatever stops
-    /// the rest, the next start ends it. The sites' store is held
-    /// throughout: no page's write comes between the mark and the files.
+    /// all of it, the cookies' store by the number and the files by a mark
+    /// (`FORGET`), so that whatever stops the rest, the next start ends it.
+    /// The sites' store is held throughout: no page's write comes between
+    /// the mark and the files.
     pub fn forget_all(&self) -> Forgetting {
         let mut held = self.origins().map(Origins::held);
         let until = held.as_ref().map_or(u64::MAX, |held| held.until(None));
-        let mut writing = self.writing();
-        writing.clear(&COOKIES);
-        Self::forget_databases(&mut writing);
-        writing.forget_until(FORGET, until);
-        let rows = writing.commit_and_rewrite();
+        let rows = self.forget_rows(Some(until)).and(self.forget_cookies());
         let left = held.as_mut().map_or(Err(Left(until)), Held::clear);
         let files = match left {
             Ok(()) => {
@@ -561,16 +836,17 @@ impl Profile {
         let read = self.store.read();
         let version = read.table(META).and_then(|meta| meta.get(VERSION_KEY));
         match version {
-            Some(VERSION | b"1" | b"2" | b"3") => {}
+            Some(version) if version == self.kind.version => {}
+            Some(b"1" | b"2" | b"3") if self.kind.table.is_none() => {}
             Some(_) => return Err(Unkept::Version),
             None if read.tables().next().is_some() => return Err(Unkept::Version),
             None => {}
         }
         let (rows, bytes) = Self::usage(&read);
-        if rows > MAX_ROWS || bytes > BUDGET {
+        if rows > self.kind.rows || bytes > self.kind.budget {
             return Err(Unkept::TooLarge);
         }
-        if version != Some(VERSION) {
+        if version != Some(self.kind.version) {
             let mut write = self.store.write();
             // Older profiles never opted in to restoring tabs.
             if let Some(table) = read.table(SESSION.name) {
@@ -590,7 +866,7 @@ impl Profile {
                 }
             }
             drop(read);
-            write.insert(META, VERSION_KEY, VERSION);
+            write.insert(META, VERSION_KEY, self.kind.version);
             write.commit().map_err(|_| Unkept::Io)?;
         }
         Ok(())
@@ -598,7 +874,11 @@ impl Profile {
 
     /// The bytes its entries hold, as `BUDGET` counts them.
     pub fn bytes(&self) -> usize {
-        Self::usage(&self.store.read()).1
+        let own = [&self.bookmarks, &self.cookies];
+        own.into_iter()
+            .flatten()
+            .map(|store| store.bytes())
+            .fold(Self::usage(&self.store.read()).1, usize::saturating_add)
     }
 
     /// Its entries and their bytes.
@@ -626,12 +906,13 @@ impl Profile {
         rank: impl FnOnce(Option<td_kv::Table<'_>>, Option<td_kv::Table<'_>>) -> R,
     ) -> R {
         let read = self.store.read();
-        rank(read.table(BOOKMARKS.name), read.table(HISTORY.name))
+        let kept = self.keeper(&BOOKMARKS).store.read();
+        rank(kept.table(BOOKMARKS.name), read.table(HISTORY.name))
     }
 
     /// Calls `row` with each of `table`'s entries, in key order.
     pub fn each(&self, table: &Table, mut row: impl FnMut(&[u8], &[u8])) {
-        let read = self.store.read();
+        let read = self.keeper(table).store.read();
         if let Some(found) = read.table(table.name) {
             for (key, value) in found.iter() {
                 row(key, value);
@@ -645,7 +926,7 @@ impl Profile {
         table: &Table,
         scan: impl FnOnce(&mut dyn Iterator<Item = (&[u8], &[u8])>) -> R,
     ) -> R {
-        let read = self.store.read();
+        let read = self.keeper(table).store.read();
         match read.table(table.name) {
             Some(found) => scan(&mut found.iter()),
             None => scan(&mut core::iter::empty()),
@@ -991,6 +1272,9 @@ impl Profile {
     #[cfg(test)]
     pub fn let_interval_pass(&self) {
         self.rewritten.store(0, SeqCst);
+        for own in [&self.bookmarks, &self.cookies].into_iter().flatten() {
+            own.let_interval_pass();
+        }
     }
 }
 
@@ -1020,10 +1304,10 @@ mod tests {
         let dir = TempDir::new("td-web-profile").unwrap();
         let data = OsString::from(dir.path());
         let opened = open(Some(&data), None).unwrap();
-        assert!(!opened.set_aside);
+        assert!(opened.notice.is_none());
         assert_eq!(
             opened.profile.bytes(),
-            3 * ENTRY_FRAMING + (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8)
+            6 * ENTRY_FRAMING + 3 * (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8) + (4 + 2 + 8)
         );
         drop(opened);
         assert!(dir.path().join("td-web/profile.tdkv").is_file());
@@ -1285,7 +1569,7 @@ mod tests {
         drop(opened);
         std::fs::write(&file, b"not a store at all, and long enough").unwrap();
         let opened = open_in(&dir).unwrap();
-        assert!(opened.set_aside);
+        assert_eq!(opened.notice, Some(SET_ASIDE_NOTICE));
         assert_eq!(image(&opened.profile, a), b"kept");
         // This td-web's own forgetting leaves the mark.
         let before = opened.profile.forgettings().unwrap();
@@ -1307,6 +1591,189 @@ mod tests {
         assert_eq!(image(&open_in(&dir).unwrap().profile, a), b"kept");
     }
 
+    /// An older td-web's cookies past the room of their store send away its
+    /// least, as the jar does: none stays behind in the profile's file.
+    #[test]
+    fn cookies_that_move_into_a_full_store_evict() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let profile = open_in(&dir).unwrap().profile;
+        let (own, table) = profile.of(&COOKIES);
+        let mut writing = own.writing();
+        for n in 0..table.rows {
+            writing.put(table, &n.to_be_bytes(), &[1; 17]);
+        }
+        writing.commit().unwrap();
+        drop(profile);
+        let store = Store::open(paths(&dir).0).unwrap();
+        let mut write = store.write();
+        write.insert(COOKIES.name, b"of the older", &[1; 17]);
+        write.commit().unwrap();
+        drop(store);
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(opened.notice, None);
+        assert_eq!(opened.profile.writing().rows(&COOKIES), 0, "left behind");
+        let (own, table) = opened.profile.of(&COOKIES);
+        assert_eq!(own.writing().rows(table), table.rows);
+        assert!(own.writing().found(table, b"of the older"));
+    }
+
+    /// Bookmarks and cookies of an older td-web move to their own stores
+    /// once; what it keeps after a rollback joins them, nothing kept twice
+    /// and nothing lost, and its forgetting reaches the cookies.
+    #[test]
+    fn bookmarks_and_cookies_move_to_stores_of_their_own() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let (file, _) = paths(&dir);
+        let bookmark = |folder: &str, title: &str, url: &str| {
+            let mut value = vec![folder.len() as u8];
+            value.extend_from_slice(folder.as_bytes());
+            value.extend_from_slice(&(title.len() as u16).to_be_bytes());
+            value.extend_from_slice(title.as_bytes());
+            value.extend_from_slice(url.as_bytes());
+            value
+        };
+        let older = |rows: &[(&Table, &[u8], &[u8])], forgets: bool| {
+            let store = Store::open(&file).unwrap();
+            assert!(store
+                .read()
+                .table(BOOKMARKS.name)
+                .is_none_or(|t| t.is_empty()));
+            let mut write = store.write();
+            write.insert(META, VERSION_KEY, VERSION);
+            for (table, key, value) in rows {
+                write.insert(table.name, key, value);
+            }
+            if forgets {
+                write.remove(DATABASES.name, FILED);
+            }
+            write.commit().unwrap();
+        };
+        let listed = |profile: &Profile| {
+            let budget = td_alloc::Budget::new(8 << 20).unwrap();
+            let mut out = Vec::new();
+            crate::bookmarks::each_by_folder(profile, &budget, |b| {
+                out.push(format!("{} {}/{} {}", b.id, b.folder, b.title, b.url));
+            })
+            .unwrap();
+            out
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let (one, two) = (1u64.to_be_bytes(), 2u64.to_be_bytes());
+        let a = bookmark("", "A", "https://a.test/");
+        let b = bookmark("News", "B", "https://b.test/");
+        older(
+            &[
+                (&BOOKMARKS, &one, &a),
+                (&BOOKMARKS, &two, &b),
+                (&COOKIES, b"key", b"value"),
+            ],
+            false,
+        );
+        for _ in 0..2 {
+            let opened = open_in(&dir).unwrap();
+            assert_eq!(opened.notice, None);
+            assert_eq!(
+                listed(&opened.profile),
+                ["1 /A https://a.test/", "2 News/B https://b.test/"]
+            );
+            assert_eq!(opened.profile.scan(&COOKIES, |rows| rows.count()), 1);
+            assert!(opened
+                .profile
+                .store
+                .read()
+                .table(COOKIES.name)
+                .is_none_or(|t| t.is_empty()));
+            drop(opened);
+            let log = std::fs::read(&file).unwrap();
+            assert!(!log.windows(15).any(|part| part == b"https://a.test/"));
+        }
+        // After a rollback: a page kept again, another under a used id.
+        let c = bookmark("", "C", "https://c.test/");
+        older(
+            &[
+                (&BOOKMARKS, &one, &c),
+                (&BOOKMARKS, &two, &a),
+                (&COOKIES, b"key", b"other"),
+                (&COOKIES, b"new", b"value"),
+            ],
+            false,
+        );
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(
+            listed(&opened.profile),
+            [
+                "1 /A https://a.test/",
+                "3 /C https://c.test/",
+                "2 News/B https://b.test/"
+            ]
+        );
+        let cookies = |profile: &Profile| {
+            let mut rows = Vec::new();
+            profile.each(&COOKIES, |key, value| {
+                rows.push((key.to_vec(), value.to_vec()))
+            });
+            rows
+        };
+        assert_eq!(
+            cookies(&opened.profile),
+            [
+                (b"key".to_vec(), b"other".to_vec()),
+                (b"new".to_vec(), b"value".to_vec())
+            ]
+        );
+        drop(opened);
+        older(&[(&COOKIES, b"after", b"it")], true);
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(
+            cookies(&opened.profile),
+            [(b"after".to_vec(), b"it".to_vec())]
+        );
+        assert_eq!(listed(&opened.profile).len(), 3, "bookmarks stay");
+        drop(opened);
+        // A store that does not open: said, the rest kept, and its file left.
+        let own = dir.path().join("td-web/bookmarks.tdkv");
+        let away = dir.path().join("td-web/away");
+        std::fs::rename(&own, &away).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(opened.notice, Some(OWN_NOTICE));
+        let budget = td_alloc::Budget::new(8 << 20).unwrap();
+        crate::bookmarks::add(&opened.profile, &budget, "D", "https://d.test/").unwrap();
+        assert_eq!(listed(&opened.profile), ["1 /D https://d.test/"]);
+        drop(opened);
+        std::fs::remove_dir(&own).unwrap();
+        std::fs::rename(&away, &own).unwrap();
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(listed(&opened.profile).len(), 4);
+        drop(opened);
+        // An older td-web forgets while the bookmarks' store does not open:
+        // what is kept after that is not taken for forgotten a second time.
+        older(&[(&COOKIES, b"kept", b"it")], true);
+        std::fs::rename(&own, &away).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        for _ in 0..2 {
+            let opened = open_in(&dir).unwrap();
+            assert_eq!(opened.notice, Some(OWN_NOTICE));
+            assert_eq!(cookies(&opened.profile).len(), 1);
+            let origins = opened.profile.origins().unwrap();
+            let mut held = origins.held();
+            assert_eq!(
+                held.write("https://s.test", b"site"),
+                crate::origins::Kept::Yes
+            );
+        }
+        let opened = open_in(&dir).unwrap();
+        assert_eq!(image(&opened.profile, "https://s.test"), b"site");
+    }
+
+    /// The values of `table`'s rows, in the store that keeps them.
+    fn kept(opened: &Opened, table: &'static Table) -> Vec<Vec<u8>> {
+        let (store, table) = opened.profile.of(table);
+        store.scan(table, |rows| {
+            rows.map(|(_, value)| value.to_vec()).collect()
+        })
+    }
+
     #[test]
     fn version_three_keeps_the_profile_and_never_opts_in() {
         let dir = TempDir::new("td-web-profile").unwrap();
@@ -1323,10 +1790,7 @@ mod tests {
         let opened = open_in(&dir).unwrap();
         let read = opened.profile.store.read();
         assert_eq!(read.table(META).unwrap().get(VERSION_KEY), Some(VERSION));
-        assert_eq!(
-            read.table(BOOKMARKS.name).unwrap().get(b"k"),
-            Some(b"kept".as_slice())
-        );
+        assert_eq!(kept(&opened, &BOOKMARKS), [b"kept".to_vec()]);
         assert!(read
             .table(SESSION.name)
             .and_then(|t| t.get(b"on"))
@@ -1348,10 +1812,7 @@ mod tests {
         let opened = open_in(&dir).unwrap();
         let read = opened.profile.store.read();
         assert_eq!(read.table(META).unwrap().get(VERSION_KEY), Some(VERSION));
-        assert_eq!(
-            read.table(COOKIES.name).unwrap().get(b"key"),
-            Some(b"as written".as_slice())
-        );
+        assert_eq!(kept(&opened, &COOKIES), [b"as written".to_vec()]);
     }
 
     #[test]
@@ -1376,15 +1837,8 @@ mod tests {
         let opened = open_in(&dir).unwrap();
         let read = opened.profile.store.read();
         assert_eq!(read.table(META).unwrap().get(VERSION_KEY), Some(VERSION));
-        assert_eq!(
-            read.table(BOOKMARKS.name).unwrap().get(b"k"),
-            Some(b"v".as_slice())
-        );
-        let rows = read.table(COOKIES.name).unwrap();
-        assert_eq!(rows.get(b"ok"), Some([0; 17].as_slice()));
-        assert!(rows.get(b"bad").is_none());
-        assert!(rows.get(b"high").is_none());
-        assert!(rows.get(b"short").is_none());
+        assert_eq!(kept(&opened, &BOOKMARKS), [b"v".to_vec()]);
+        assert_eq!(kept(&opened, &COOKIES), [vec![0; 17]]);
     }
 
     /// A store of another version, or one with tables and no version, is
@@ -1423,7 +1877,7 @@ mod tests {
         let big = std::fs::File::create(&file).unwrap();
         big.set_len(MAX_FILE).unwrap();
         drop(big);
-        assert!(open_in(&dir).unwrap().set_aside);
+        assert_eq!(open_in(&dir).unwrap().notice, Some(SET_ASIDE_NOTICE));
         std::fs::remove_file(&file).unwrap();
         let big = std::fs::File::create(&file).unwrap();
         big.set_len(MAX_FILE + 1).unwrap();
@@ -1641,14 +2095,14 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"not a td-kv log, and long enough").unwrap();
         let opened = open_in(&dir).unwrap();
-        assert!(opened.set_aside);
+        assert_eq!(opened.notice, Some(SET_ASIDE_NOTICE));
         assert_eq!(
             std::fs::read(&aside).unwrap(),
             b"not a td-kv log, and long enough"
         );
         assert_eq!(
             opened.profile.bytes(),
-            3 * ENTRY_FRAMING + (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8)
+            6 * ENTRY_FRAMING + 3 * (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8) + (4 + 2 + 8)
         );
     }
 }
