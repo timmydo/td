@@ -1682,6 +1682,28 @@ query change_page(account bytes(16), kind u8, sequence u64, operation u32)
     order by key limit 128
 }
 
+-- The change log of an account reaches back to its floor: a client whose
+-- state is older than that starts over. An account whose floor is more
+-- than `most` changes behind, or whose log still holds rows up to its
+-- floor, which a cut leaves behind when they are too many for one Txn.
+query history_excess(most u64) for owner {
+    select a.id, a.sequence, a.floor from accounts as a
+    where a.sequence - a.floor > $most
+        or exists(select sequence from changes as c
+            where c.account = a.id and c.sequence <= a.floor)
+    order by key limit 1 scan 1024
+}
+
+-- Raise the floor to `floor`, never past the account's last change, and
+-- delete rows up to it, 1,024 at most.
+command history_cut(account bytes(16), floor u64) for owner {
+    require one accounts where id = $account and sequence >= $floor
+        else integrity;
+    update accounts set floor = $floor where id = $account and floor < $floor;
+    delete from changes where account = $account and sequence <= $floor
+        limit 1024;
+}
+
 -- ---- accounts, devices and configuration (landing 4b) -------------------
 --
 -- The owner's administration (postgres_accounts, postgres_devices,

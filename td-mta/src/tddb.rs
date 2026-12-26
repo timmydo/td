@@ -14,6 +14,7 @@ mod destroy;
 mod drafts;
 mod emails;
 mod folders;
+mod forget;
 mod health;
 mod index;
 mod log;

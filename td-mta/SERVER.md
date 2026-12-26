@@ -61,6 +61,11 @@ a day if none does. An upload whose answer was lost and that the store cannot
 tell about gets no answer: the client uploads again and the other copy
 expires.
 
+A mail program asks what changed since it last looked. The server can say so
+for an account's last 50,000 changes, and `mta-upkeep` forgets the older ones
+as new ones come. A program further behind is told so and reads its lists of
+mail and folders afresh. No message is lost by it.
+
 A search finds a message as soon as it has arrived. It uses an index of what
 messages say, which `mta-upkeep` fills a little later; a message that is not
 in the index yet is read whole, within an allowance of its own, and all such
@@ -265,7 +270,7 @@ shell, except that `td-mta` has the operator commands as its shell.
 | `mta-receive` | `td-mta-in` | `receive` | SMTP on TCP 25 |
 | `mta-web` | `td-mta-web` | `frontend` | JMAP over HTTPS on TCP 443 |
 | `mta-relay` | `td-mta-out` | `relay` | the queue, to every smart host, and its retention |
-| `mta-upkeep` | `td-mta` | `owner` | search index |
+| `mta-upkeep` | `td-mta` | `owner` | search index, length of the change history |
 
 Each of the last five runs `td-mta serve` with `acme`, `receive`, `web`,
 `relay` or `upkeep`. It prints one JSON line when it is ready, or when it

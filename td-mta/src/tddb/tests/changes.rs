@@ -863,3 +863,54 @@ fn emails_in_very_many_folders_are_marked_and_deleted() {
     assert_eq!(done["notDestroyed"], json!(null), "{done}");
     assert_eq!(sums(), (0, 0));
 }
+
+#[test]
+fn a_client_too_far_behind_is_told_to_start_over() {
+    let site = Site::new();
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    // One step that keeps five changes, and forgets four or more.
+    let mut forget = || {
+        let job = Instant::now() + Duration::from_secs(300);
+        site.service().forget_next(5, 3, job, &mut entropy).unwrap()
+    };
+    let state = || {
+        let get = json!({"ids": []});
+        ask(site.service(), &site.phone, "Email/get", get)["state"].clone()
+    };
+    let since = |state: &Json| {
+        let since = json!({"sinceState": state});
+        ask(site.service(), &site.phone, "Email/changes", since)
+    };
+    let states: Vec<_> = (0..12)
+        .map(|_| {
+            let before = state();
+            deliver(site.service(), TO, MESSAGE);
+            before
+        })
+        .collect();
+    let mail = emails(&site);
+    while forget() {}
+    // The last five changes are the last five messages.
+    for (index, state) in states.iter().enumerate() {
+        let answer = since(state);
+        if index < 7 {
+            assert_eq!(
+                answer["type"],
+                json!("cannotCalculateChanges"),
+                "{index}: {answer}"
+            );
+        } else {
+            let created = answer["created"].as_array().unwrap();
+            assert_eq!(created.len(), 12 - index, "{answer}");
+        }
+    }
+    // The mail itself stays, and later changes are told as before.
+    assert_eq!(emails(&site), mail);
+    let before = state();
+    for _ in 0..3 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    assert!(!forget());
+    let created = since(&before)["created"].as_array().unwrap().len();
+    assert_eq!(created, 3);
+}

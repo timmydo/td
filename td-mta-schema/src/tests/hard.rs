@@ -217,6 +217,13 @@ command s2_change_run(account bytes(16), sequence u64, kind u8, first u32,
             values ($account, $sequence, $first + n, $kind, 2, x);
     }
 }
+command s2_sequence(account bytes(16), sequence u64) for owner {
+    update accounts set sequence = $sequence where id = $account;
+}
+query d2_history(account bytes(16)) for owner {
+    select sequence from changes where account = $account
+    order by key limit 4096
+}
 command s2_accounts(sequence u64, ids [bytes(16); 1024]) for owner {
     for x in $ids {
         insert accounts (id, sequence, floor) values (x, $sequence, 0);
@@ -3669,6 +3676,69 @@ fn the_change_log_reads_as_postgres_s() {
         // same, as td-mta must.
         assert_eq!(cut, 0);
         assert!(holds(m, "frontend", "change_page"));
+    });
+}
+
+#[test]
+fn a_cut_history_keeps_what_lies_past_its_floor() {
+    with_world(48, |m, _, e, _| {
+        // 569 rows of changes 11 to 15, then more than one cut deletes.
+        change_world(m, e);
+        ok(m.txn(e, OWNER, &[("s2_sequence", vec![a(id(ACCOUNT)), u(21)])]));
+        for (round, seq) in (16..22u64).enumerate() {
+            let objects: Vec<V> = (0..150).map(|n| nid(n, 0xF0 + round as u8)).collect();
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
+                    "s2_change_run",
+                    vec![a(id(ACCOUNT)), u(seq), u(3), u(0), arr(&objects)],
+                )],
+            ));
+        }
+        let state = m.query(e, OWNER, "d2_account", &[a(id(ACCOUNT))]);
+        let (last, floor) = (state[0][0].u(), state[0][1].u());
+        assert_eq!(floor, 0);
+        let rows = |m: &mut Mta<'_>, e: &Eng<'_>| -> Vec<u64> {
+            m.all(e, OWNER, "d2_history", &[a(id(ACCOUNT))])
+                .iter()
+                .map(|r| r[0].u())
+                .collect()
+        };
+        let excess = |m: &mut Mta<'_>, e: &Eng<'_>, most: u64| {
+            m.query(e, OWNER, "history_excess", &[u(most)])
+        };
+        let cut = |floor: u64| ("history_cut", vec![a(id(ACCOUNT)), u(floor)]);
+        assert!(excess(m, e, last).is_empty());
+        assert_eq!(
+            excess(m, e, last - 1),
+            [vec![id(ACCOUNT), V::U(last), V::U(0)]]
+        );
+        // The floor never passes the last change.
+        assert_eq!(
+            m.txn(e, OWNER, &[cut(last + 1)]),
+            End::Refused(0, m.code("integrity"))
+        );
+        let before = rows(m, e);
+        let to = last - 1;
+        let old = before.iter().filter(|seq| **seq <= to).count();
+        assert!(old > 1024 && old < 2048, "{old}");
+        ok(m.txn(e, OWNER, &[cut(to)]));
+        // The oldest go first, and the rest is found whatever `most` is.
+        assert_eq!(rows(m, e), before[1024..]);
+        assert_eq!(
+            excess(m, e, u64::MAX),
+            [vec![id(ACCOUNT), V::U(last), V::U(to)]]
+        );
+        ok(m.txn(e, OWNER, &[cut(to)]));
+        assert_eq!(rows(m, e), before[old..]);
+        assert!(excess(m, e, u64::MAX).is_empty());
+        // A lower floor changes nothing.
+        ok(m.txn(e, OWNER, &[cut(1)]));
+        let state = m.query(e, OWNER, "d2_account", &[a(id(ACCOUNT))]);
+        assert_eq!(state[0][1], V::U(to));
+        assert_eq!(rows(m, e), before[old..]);
+        assert!(!holds(m, "frontend", "history_cut"));
     });
 }
 

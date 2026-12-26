@@ -2765,6 +2765,8 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("mailbox_destroy_state", "frontend owner"),
     ("mailbox_destroy", "frontend owner"),
     ("change_page", "frontend owner"),
+    ("history_excess", "owner"),
+    ("history_cut", "owner"),
     ("store_epoch", "frontend receive relay acme owner"),
     ("store_install", "owner"),
     ("account_create", "owner"),
