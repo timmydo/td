@@ -587,19 +587,16 @@ that adds one says which were seen to fail.
   sites, three universities' and a research council's. One more server ended
   the handshake with handshake_failure, and nine did not answer. This says
   nothing of servers that are not public websites, mail's among them.
-- **Against others.** Before the cutover, a host-only run of td-tls's own
-  handshake against public servers and against the browsers and mail programs
-  td serves. It is not part of a build, which is offline.
+- **Against others.** Before the cutover, the two runs of "Before the cutover
+  lands". They are not part of a build, which is offline.
 
 ## Adoption
 
 The crates land in parts, each complete and tested, with no consumer moved.
-Then comes a first period, as below, with td-tls in use on a few connections
-between td's own programs and Rustls on all others: the one exception to
-atomic migrations. One landing ends it. That moves every consumer and
-deletes Rustls, `rustls-webpki`, `rustls-pki-types`, `webpki-roots`, their
-closure, `td-tls-provider`, their pins and vendoring, and the documents
-about them.
+One landing then moves every consumer and deletes Rustls, `rustls-webpki`,
+`rustls-pki-types`, `webpki-roots`, their closure, `td-tls-provider`, their
+pins and vendoring, and the documents about them. The two stacks are never in
+use together.
 
 `td-crypto` keeps its facade, so its consumers keep their code: the sessions,
 identities and trust stores over td-tls, in `td-crypto/src/over_td_tls`, take
@@ -677,11 +674,11 @@ way is meant:
   own session.
 
 What it asks of td-mta was measured in a rehearsal, not by a check that runs:
-a copy of the tree at the commit "td-crypto: write the TLS facade over td-tls,
-in tests alone", with `td-crypto` switched to that facade, and the same tree
-unchanged beside it. Both were built for release, for x86-64 with glibc, not
-musl as shipped. Peaks are of a whole probe process, from td-mta's allocation
-probe (requested bytes) and its RSS probe (KiB):
+a copy of the tree with `td-crypto` switched to that facade, and the same tree
+unchanged beside it. The facade was an earlier one, whose client had no room
+for a request behind a server's chain. Both were built for release, for x86-64
+with glibc, not musl as shipped. Peaks are of a whole probe process, from
+td-mta's allocation probe (requested bytes) and its RSS probe (KiB):
 
 | Probe | Rustls, bytes | td-tls, bytes | Rustls, KiB | td-tls, KiB |
 | --- | --- | --- | --- | --- |
@@ -695,7 +692,7 @@ probe (requested bytes) and its RSS probe (KiB):
 | `remote13` | 1,036,592 | 954,193 | 5,160 | 4,276 |
 
 - A client's session takes 84 KiB when made, where one on Rustls takes 3 and
-  grows. The rehearsal's took 68, without room for a request behind the chain.
+  grows. The rehearsal's took 68, without that room.
 - A generation with private roots takes 2.0 MiB, not 1.2, under td-mta's bound
   of 8.
 - The TLS policy test passes on its stack of 240 KiB. How much less would do
@@ -748,45 +745,30 @@ TLS 1.3 and 1.2, both roles, and the root table are there, and:
 - **td-mta's own probes** of allocation, RSS and stack, run again in the
   cutover's landing, on the target it ships for and within its limits. The
   rehearsal above does not stand for them.
-- **A first period**, which has ended as below.
+- **The runs below**, made with the cutover's own code.
 
-### The first period
+### Before the cutover lands
 
-td-tls and Rustls are both in use for a short time, the one exception to
-atomic migrations. It starts when every other condition holds. Three
-connections use td-tls, all made on the forge machine by a unit `tls-trial`,
-once a minute each:
+Two runs, on the branch of the cutover and from a developer's machine. No
+gate repeats them, and what they write down is not in the repository.
 
-| Client | Server | Certificate |
-| --- | --- | --- |
-| `td-curl` on td-tls | the review gateway, `td-https` on Rustls, at `code.tdlinux.org:443` | its public one, under the root table |
-| `td-curl` on td-tls | a second `td-https` on td-tls, on a loopback port | one made for the trial, its own only anchor |
-| `td-curl` on Rustls | the same second `td-https` | the same |
+- **Public servers.** td-net's client on td-tls fetches the start page of each
+  site whose chain was judged ("Chains of public sites"), and one small path of
+  each host that td-net downloads from: once with both versions offered, and
+  once with TLS 1.2 alone, by a build changed for that, as td's client always
+  offers both. A second try is made only where no connection came about. Rustls
+  then makes each fetch that failed once more, which says whether it is the
+  site. The client says nothing of td, bodies are read to a bound and dropped,
+  and what is kept is the status, version, suite, group, sizes and error. Every
+  site that td-tls fails and Rustls does not has its cause written down, and
+  none is a fault of td-tls or td-x509. A server without the extended master
+  secret is refused on purpose.
+- **td-https over loopback.** For at most three hours in all, `td-https` on
+  td-tls answers OpenSSL's client in both versions and a `td-curl` on Rustls,
+  with connections that finish, fall silent and are cut short; it takes one
+  request on each. No refusal is without its cause, and the process's memory
+  and descriptors do not grow with the number of connections.
 
-Each asks for `/` with no cookie or other credential, and drops the answer.
-The second gateway has no application behind it: its empty 502 is the answer
-expected. Each connection is made alternately with TLS 1.3 and with TLS 1.2,
-but for a server on Rustls, which chooses. Nothing else uses td-tls: not the
-review gateway's own answers, not td-net's downloads, not mail, not the
-browser, not ACME.
-
-- **Logged.** One line for each refusal, on either side: the time, the row,
-  the side, the version if settled, and the `Error`, with td-x509's reason. No
-  address, content or key. A client that gets no answer at all is a refusal
-  too. Every hour, one line with the count made and refused for each row. The
-  unit's log is `/var/log/svc/tls-trial.log`, and the hourly lines also go to
-  a file of the trial's own that rotation does not reach.
-- **Switched back.** td-tls is chosen by one argument in the unit's command,
-  and no program's default is it. `td-svc stop tls-trial` ends all three
-  connections at once; nothing else depends on them.
-- **The end.** 14 days after the start. The landing that starts the period
-  writes the last day here and into the unit's program, which makes no
-  connection after it. The day is not moved. By then either the cutover is
-  submitted, or a landing deletes the trial and its use of td-tls. Another
-  period is a new decision of the owner's.
-- **For the cutover to follow.** Every row made at least nine in ten of its
-  20,160 connections. Every refusal has a cause that is written down, and none
-  is a fault of td-tls or td-x509. A fault found there ends the period as
-  failed. The code of both crates is still that which the period ran.
-
-The cutover is then one landing, for every consumer, as above.
+They look for what differs between servers and between implementations. A
+failure that takes days to show, or a server that nobody thought to ask, is
+found only in use: then the fix is a landing, or the revert of one.
