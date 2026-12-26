@@ -11,7 +11,9 @@ file past its word budget (`AGENTS_WORD_BUDGET`, `builder/src/ready.rs`).
 
 Read this file completely. Load other documents only when the task needs
 them. They are normative: code that changes an invariant one states amends
-it in the same landing.
+it in the same landing. Unless a document is to be read completely, read
+its opening, its headings, the sections your change reaches and what those
+cite, not the whole text.
 
 - Before changing files, read `DEVELOPMENT.md` completely: the worktree,
   commit, review, ready and submission workflow, and the crate manifest and
@@ -22,8 +24,8 @@ it in the same landing.
 - Before changing recipe inputs, source pins, the Debian build root, the
   Rust toolchain, what an image ships, or how a foreign payload enters or
   runs, read `TRUST.md`.
-- A crate `td-X` with a `td-X/DESIGN.md` is governed by it; read it before
-  changing the crate or code that relies on its contract.
+- A crate `td-X` with a `td-X/DESIGN.md` is governed by it; read it that
+  way before changing the crate or code that relies on its contract.
 - Documents not named for a crate:
   - outdated pins (sources, the Rust toolchain, the Debian build root,
     Cargo locks): `UPDATING.md`;

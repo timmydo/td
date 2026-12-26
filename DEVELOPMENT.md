@@ -3,8 +3,9 @@
 This is the mutation-only companion to `AGENTS.md`. Read it completely before
 changing the tree. The root file holds the product and coding invariants every
 task needs; this file holds the workflow needed to create a landing. The
-detail documents below are equally normative; read one when a task reaches
-its topic.
+detail documents below are equally normative. When a task reaches the topic
+of one, read its opening, its headings and the sections the change reaches, as
+of every design document (`AGENTS.md`, "What to read").
 
 # Detail documents
 
@@ -687,4 +688,7 @@ the commit message, which already carries them. Keep history in a design
 document only where it still binds behaviour: a compatibility rule for data an
 older version wrote, or a decision the user made and why. Name a passage for
 its topic, never for an increment or a landing, and amend the passage a change
-overtakes rather than adding another beside it.
+overtakes rather than adding another beside it. A reader takes only the opening,
+the headings and the sections a change reaches: say in the opening what holds
+everywhere, let each heading name what its section governs, and cite from a
+section any other that binds the same code.
