@@ -1696,11 +1696,15 @@ fn consume_active_audit_reply(
         .pending_audits
         .remove(&reply_serial)
         .ok_or_else(|| io::Error::other("an active FileChooser audit disappeared"))?;
-    let live_firefox = reply.kind == MessageType::MethodReturn
+    // The pairs `consume_identity_reply` admits.
+    let admitted = match state.active.get(&path) {
+        Some(active) if active.descriptors => "web",
+        _ => "firefox",
+    };
+    let live = reply.kind == MessageType::MethodReturn
         && credentials_app_id(reply, state.application_policy.as_ref())
-            .map(|app_id| app_id.as_deref() == Some("firefox"))
-            .unwrap_or(false);
-    if live_firefox {
+            .is_ok_and(|app_id| app_id.as_deref() == Some(admitted));
+    if live {
         return Ok(true);
     }
     let response = state
@@ -5051,6 +5055,52 @@ mod tests {
                 state.pending_audits.get(&43).map(String::as_str),
                 Some(path)
             );
+        }
+    }
+
+    /// The audit of an open dialog asks for the application it was admitted
+    /// for: td-web where the files go as descriptors, Firefox otherwise.
+    #[test]
+    fn an_audit_keeps_the_dialog_of_the_application_it_admitted() {
+        let (firefox, web) = ((65536, "firefox"), (65540, "web"));
+        for (descriptors, (uid, app_id), kept) in [
+            (false, firefox, true),
+            (true, web, true),
+            (false, web, false),
+            (true, firefox, false),
+        ] {
+            let (service_stream, _broker_stream) = UnixStream::pair().unwrap();
+            let mut connection = Connection {
+                stream: service_stream,
+                serial: 40,
+                unique: Some(":1.10".into()),
+                until: None,
+                setup_events: Vec::new(),
+            };
+            let mut state = service_state();
+            let path = "/org/freedesktop/portal/desktop/request/1_9/audited";
+            state.active.insert(
+                path.into(),
+                ActiveDialog {
+                    owner: ":1.9".into(),
+                    endian: Endian::Little,
+                    cancel: None,
+                    presented: true,
+                    cancelled: false,
+                    filter: None,
+                    descriptors,
+                },
+            );
+            state.pending_audits.insert(41, path.into());
+            let reply = credentials_reply(41, uid, Some(app_id));
+            let (reply, _) = message::decode(&reply, 0).unwrap();
+            assert!(consume_active_audit_reply(&mut connection, &mut state, &reply).unwrap());
+            assert!(state.pending_audits.is_empty());
+            let open = state
+                .active
+                .get(path)
+                .is_some_and(|active| !active.cancelled);
+            assert_eq!(open, kept, "{app_id} {descriptors}");
         }
     }
 

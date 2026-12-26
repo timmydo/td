@@ -286,7 +286,8 @@ complete the service bounds; the bounded reader queue backpressures td-busd
 instead of accumulating frames while a worker reports. A ten-second cadence
 queues active caller revalidation through `GetConnectionCredentials`, so
 sustained new-call saturation cannot starve it and a best-effort
-`NameOwnerChanged` loss cannot preserve a connected dialog indefinitely. A
+`NameOwnerChanged` loss cannot preserve a connected dialog indefinitely. The
+answer must name the application the dialog was admitted for. A
 failed audit, a delivered owner departure, or an owner-authorized Request
 `Close` shuts down a connected worker and suppresses its late completion.
 Cancellation before connection keeps the worker in the admitted slot until it
