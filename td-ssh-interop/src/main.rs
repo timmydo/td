@@ -790,6 +790,18 @@ fn a_configured_remote_command(
         }
         with(tokens)?;
     }
+    with("echo both\n  IgnoreUnknown Reconnect\n  Reconnect yes")?;
+    for (label, client) in [
+        ("td-ssh: takes a block with Reconnect", td),
+        ("ssh: ignores Reconnect where told to", stock),
+    ] {
+        let output = ask(client, &[], &[])?;
+        report.check(
+            label,
+            output.status.success() && output.stdout == b"both\n",
+            || describe(&output),
+        );
+    }
     Ok(())
 }
 

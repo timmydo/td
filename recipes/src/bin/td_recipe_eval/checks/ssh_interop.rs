@@ -11,7 +11,7 @@ const MARKER: &str = "TD-SSH-INTEROP-OK ";
 /// status alone, so the count is held to the number it should be.
 /// Eight image policies (a devbox's two forms among them) each check five
 /// account selections and one parse.
-const CHECKS: u32 = 75 + 8 * (5 + 1);
+const CHECKS: u32 = 77 + 8 * (5 + 1);
 
 pub(super) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     runner.prepare_recipe_target(STEM)?;

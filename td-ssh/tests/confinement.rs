@@ -315,6 +315,7 @@ const CLIENT_SOURCES: &[&str] = &[
     "packet.rs",
     "pattern.rs",
     "prompt.rs",
+    "reconnect.rs",
     "signature.rs",
     "sys.rs",
     "wire.rs",
@@ -344,7 +345,9 @@ fn the_session_terminal_is_stdin_and_only_the_prompt_opens_dev_tty() {
     }
     let client = squeeze(&strip_comments(&source(&tree.rs, "client.rs")));
     assert!(client.contains("sys::terminal_attributes(io::stdin())"));
-    assert!(client.contains("sys::set_terminal_attributes(io::stdin(),&saved.raw())"));
+    assert!(client.contains(
+        "saved.raw_polled()}else{saved.raw()};sys::set_terminal_attributes(io::stdin(),&raw)"
+    ));
     assert!(client.contains("sys::set_terminal_attributes(io::stdin(),&self.saved)"));
 }
 
@@ -475,12 +478,12 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
     ))));
     assert!(monitor.contains("state.encode(&mutframe);drop(state);"));
     let client = squeeze(&strip_comments(&source(&tree.rs, "client.rs")));
-    let run = client.split("pubfnrun(").nth(1).unwrap();
+    let run = client.split("fnline(").nth(1).unwrap();
     let order = [
-        "establish(stream,",
+        "log_in(server,",
         "drop(identities);",
-        // The call: the definition, further down, has `established:`.
-        "session_loop(established,",
+        // Only then is there a line to hold a session on.
+        "Ok(Line{established,",
     ];
     let mut rest = run;
     for step in order {

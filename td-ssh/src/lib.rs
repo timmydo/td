@@ -13,6 +13,7 @@ pub mod msg;
 pub mod packet;
 pub mod pattern;
 pub mod prompt;
+mod reconnect;
 pub mod server;
 pub mod signature;
 pub mod sys;

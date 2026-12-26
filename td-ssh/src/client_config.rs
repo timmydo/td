@@ -61,6 +61,8 @@ pub struct Options {
     pub send_env: Vec<String>,
     pub log_level: Option<LogLevel>,
     pub request_tty: Option<RequestTty>,
+    /// td-ssh's own: an interactive `RemoteCommand` session outlives its connection.
+    pub reconnect: Option<bool>,
     /// As written, `none` included, its tokens not yet expanded.
     remote_command: Option<String>,
     pub kex: Option<Vec<&'static str>>,
@@ -440,6 +442,7 @@ impl Options {
                 Ok(())
             }
             "loglevel" => set(&mut self.log_level, || parse_log_level(&word)),
+            "reconnect" => set(&mut self.reconnect, || parse_bool("Reconnect", &word)),
             "requesttty" => set(&mut self.request_tty, || {
                 match word.to_ascii_lowercase().as_str() {
                     "no" | "false" => Ok(RequestTty::No),

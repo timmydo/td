@@ -86,6 +86,8 @@ Host box
     User alex
     RequestTTY yes
     RemoteCommand td-mux open work --here
+    IgnoreUnknown Reconnect
+    Reconnect yes
 ```
 
 `ssh box` then ends up in the session, and leaves when it is detached or
@@ -100,6 +102,12 @@ itself after a loss has nothing to do here. So terminals cannot take a
 session from each other for ever. One that is displaced while its line
 works is out until a person opens the session there again, and one whose
 line was lost takes it back at most once for that loss.
+
+With `Reconnect yes`, td-ssh runs the command again by itself after the
+line died, as when the laptop changes networks, and the session goes on.
+After a sleep or five minutes it first waits for a key, so a laptop that
+wakes in a bag takes nothing from the desk. `IgnoreUnknown` lets stock
+`ssh` read the same block. td-ssh's design says what it notices and when.
 
 `open` refuses inside the session it names, which would draw itself. A
 session's programs see its name as `TD_MUX`.
@@ -203,4 +211,9 @@ To exercise direct SSH as well, set `TD_MUX_SSH_BIN` to the absolute
 directory containing td-ssh, td-sshd and td-ssh-keygen and append
 `-- --include-ignored`. That fixture uses loopback, a private disposable
 home and temporary keys. It kills the SSH client and reconnects to the
-original shell. No provider CLI or deployed worker is needed.
+original shell, and has td-ssh reconnect by itself over a relay that
+stops passing bytes on: twice in a row, with two terminals, with another
+host key at the address, twenty times, and after five minutes. The last
+two take minutes: leave them out with
+`--skip twenty_lost --skip after_five`. No provider CLI or deployed
+worker is needed.

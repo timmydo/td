@@ -12,6 +12,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -141,10 +142,33 @@ impl Scene {
     }
 
     fn accept(&self) -> Peer {
-        let (mut stream, _) = self.listener.accept().unwrap();
+        self.accept_as([42; 32])
+    }
+
+    /// As the server whose host key this seed makes.
+    fn accept_as(&self, seed: [u8; 32]) -> Peer {
+        self.answer_as(self.arrival(), seed)
+    }
+
+    /// The next connection, or a failure where the client never makes one.
+    fn arrival(&self) -> TcpStream {
+        self.listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => return stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("{error}"),
+            }
+            assert!(start.elapsed() < DEADLINE, "no connection came");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn answer_as(&self, mut stream: TcpStream, seed: [u8; 32]) -> Peer {
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         let client_version = exchange_versions(&mut stream, false).unwrap();
-        let mut env = Env(ed25519::SigningKey::from_seed(&[42; 32]).unwrap());
+        let mut env = Env(ed25519::SigningKey::from_seed(&seed).unwrap());
         let mut kex = Kex::new(
             Role::Server,
             &client_version,
@@ -200,11 +224,25 @@ impl Peer {
         }
     }
 
-    fn login(&mut self) {
+    fn accept_service(&mut self) {
         self.expect(msg::SERVICE_REQUEST);
         let mut accept = Writer::message(msg::SERVICE_ACCEPT);
         accept.str("ssh-userauth");
         self.send(&accept);
+    }
+
+    /// Up to the client's question whether its key would do.
+    fn refuse_none(&mut self) {
+        self.accept_service();
+        self.expect(msg::USERAUTH_REQUEST);
+        let mut failure = Writer::message(msg::USERAUTH_FAILURE);
+        failure.str("publickey").bool(false);
+        self.send(&failure);
+        self.expect(msg::USERAUTH_REQUEST);
+    }
+
+    fn login(&mut self) {
+        self.accept_service();
         let request = self.expect(msg::USERAUTH_REQUEST);
         self.user = Reader::new(&request[1..]).str().unwrap().to_string();
         self.writer.write_packet(&[msg::USERAUTH_SUCCESS]).unwrap();
@@ -213,6 +251,10 @@ impl Peer {
     /// Logged in, with the client's channel confirmed under this window.
     fn open(&mut self, window: u32) {
         self.login();
+        self.open_channel(window);
+    }
+
+    fn open_channel(&mut self, window: u32) {
         let open = self.expect(msg::CHANNEL_OPEN);
         let mut reader = Reader::new(&open[1..]);
         assert_eq!(reader.str().unwrap(), "session");
@@ -1024,6 +1066,469 @@ fn a_refused_pty_stays_cooked_and_says_so() {
     let status = ended(&mut child, &scene);
     assert_eq!(status.code(), Some(3), "{}", scene.stderr());
     terminal.assert_cooked();
+}
+
+/// A client with `Reconnect yes`, as a person's `Host` block has it.
+fn reconnecting(scene: &Scene, terminal: &Terminal, options: &[&str]) -> Killed {
+    Killed(
+        reconnecting_command(scene, terminal, options)
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn reconnecting_command(scene: &Scene, terminal: &Terminal, options: &[&str]) -> Command {
+    let config = scene.dir.path().join("config");
+    fs::write(
+        &config,
+        "Host box\n HostName 127.0.0.1\n User u\n RequestTTY yes\n RemoteCommand enter it\n Reconnect yes\n",
+    )
+    .unwrap();
+    let mut command = Command::new(SSH);
+    command
+        .arg("-F")
+        .arg(&config)
+        .arg("-p")
+        .arg(scene.listener.local_addr().unwrap().port().to_string())
+        .arg("-i")
+        .arg(scene.dir.path().join("key"))
+        .args(["-o", "StrictHostKeyChecking=accept-new", "-o"])
+        .arg(format!(
+            "UserKnownHostsFile={}",
+            scene.dir.path().join("known_hosts").display()
+        ))
+        .args(options)
+        .arg("box")
+        .env("SSH_ASKPASS", scene.dir.path().join("askpass"))
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .stdin(terminal.stdin())
+        .stdout(File::create(scene.dir.path().join("stdout")).unwrap())
+        .stderr(File::create(scene.stderr_path()).unwrap());
+    command
+}
+
+impl Scene {
+    fn stdout(&self) -> String {
+        fs::read_to_string(self.dir.path().join("stdout")).unwrap_or_default()
+    }
+
+    fn says(&self, what: &str) {
+        within(what, || self.stderr().contains(what));
+    }
+
+    /// A server that lets the client in, up to the running command.
+    fn enter(&self, terminal: &Terminal) -> Peer {
+        let mut peer = self.accept();
+        peer.open(1 << 20);
+        peer.grant_pty_and_exec();
+        within("the terminal to go raw", || {
+            terminal.attributes() == terminal.cooked.raw_polled()
+        });
+        peer
+    }
+}
+
+const LOST: &str = "Connection to box lost, reconnecting. Ctrl-C ends.\r\n";
+
+fn typed(peer: &mut Peer) -> Vec<u8> {
+    let data = peer.expect(msg::CHANNEL_DATA);
+    let mut reader = Reader::new(&data[1..]);
+    reader.u32().unwrap();
+    reader.string().unwrap().to_vec()
+}
+
+#[test]
+fn a_lost_session_comes_back_twice_and_ends_with_its_command() {
+    let scene = Scene::new();
+    let mut terminal = Terminal::new();
+    let mut child = reconnecting(&scene, &terminal, &[]);
+    for turn in ["one", "two"] {
+        let mut peer = scene.enter(&terminal);
+        peer.data(format!("\x1b[?1049h\x1b[?1000;2004h{turn}").as_bytes());
+        within(turn, || scene.stdout().contains(turn));
+        terminal.type_keys(turn.as_bytes());
+        assert_eq!(typed(&mut peer), turn.as_bytes());
+        peer.control.shutdown(Shutdown::Both).unwrap();
+        within("the loss to be said", || {
+            scene.stderr().matches(LOST).count() == if turn == "one" { 1 } else { 2 }
+        });
+        // Nowhere to go, and not to be found by the next session.
+        terminal.type_keys(b"meanwhile");
+    }
+    let mut peer = scene.accept();
+    peer.open(1 << 20);
+    assert_eq!(peer.request(true), "pty-req");
+    within("the connection to be said", || {
+        scene.stderr().matches("Connected to box again.").count() == 2
+    });
+    // Typed at a connection that has no terminal yet.
+    terminal.type_keys(b"too soon");
+    peer.answer(true);
+    assert_eq!(peer.request(true), "exec");
+    peer.answer(true);
+    peer.data(b"three");
+    within("three", || scene.stdout().contains("three"));
+    terminal.type_keys(b"three");
+    assert_eq!(typed(&mut peer), b"three");
+    peer.finish(7);
+    assert_eq!(ended(&mut child.0, &scene).code(), Some(7));
+    terminal.assert_cooked();
+    let undone = "\x1b[m\x1b(B\x1b>\x1b[?1000l\x1b[?2004l\x1b[?1049l";
+    assert_eq!(scene.stdout().matches(undone).count(), 2);
+    assert_eq!(scene.stderr().matches("Connected to box again.").count(), 2);
+    assert_eq!(scene.stderr().matches("Permanently added").count(), 1);
+}
+
+/// No error ever comes: the server's machine is not there any more.
+#[test]
+fn a_line_that_went_silent_is_noticed_and_replaced() {
+    let scene = Scene::new();
+    let terminal = Terminal::new();
+    let mut child = reconnecting(
+        &scene,
+        &terminal,
+        &["-o", "ServerAliveInterval=1", "-o", "ServerAliveCountMax=2"],
+    );
+    let silent = scene.enter(&terminal);
+    let mut peer = scene.enter(&terminal);
+    drop(silent);
+    peer.finish(0);
+    assert_eq!(ended(&mut child.0, &scene).code(), Some(0));
+    assert_eq!(scene.stderr().matches(LOST).count(), 1);
+}
+
+/// How far a server answers an attempt before the line dies without a word.
+#[derive(Clone, Copy, Debug)]
+enum Silent {
+    Greeting,
+    Kex,
+    Service,
+    Method,
+    Query,
+    Signature,
+    Channel,
+    Pty,
+    Command,
+}
+
+/// With no limit configured. The next attempt is there within one attempt's limit of
+/// 10 s before the login is through, and within a quiet session's 20 s after it.
+#[test]
+fn a_line_that_dies_at_any_point_of_a_reconnection_is_given_up() {
+    let died_at = |at: Silent| {
+        let scene = Scene::new();
+        let terminal = Terminal::new();
+        let mut child = reconnecting(&scene, &terminal, &[]);
+        let peer = scene.enter(&terminal);
+        peer.control.shutdown(Shutdown::Both).unwrap();
+
+        let stream = scene.arrival();
+        // Held open until the end: nothing tells the client.
+        let line = stream.try_clone().unwrap();
+        let began = Instant::now();
+        let limit = match at {
+            Silent::Greeting => 10,
+            Silent::Kex => {
+                let mut stream = stream;
+                exchange_versions(&mut stream, false).unwrap();
+                10
+            }
+            _ => {
+                let mut peer = scene.answer_as(stream, [42; 32]);
+                match at {
+                    Silent::Service => drop(peer.expect(msg::SERVICE_REQUEST)),
+                    Silent::Method => {
+                        peer.accept_service();
+                        peer.expect(msg::USERAUTH_REQUEST);
+                    }
+                    Silent::Query | Silent::Signature => {
+                        peer.refuse_none();
+                        if matches!(at, Silent::Signature) {
+                            peer.send(&Writer::message(msg::USERAUTH_PK_OK));
+                            peer.expect(msg::USERAUTH_REQUEST);
+                        }
+                    }
+                    Silent::Channel => peer.login(),
+                    Silent::Pty | Silent::Command => {
+                        peer.open(1 << 20);
+                        if matches!(at, Silent::Command) {
+                            assert_eq!(peer.request(true), "pty-req");
+                            peer.answer(true);
+                        }
+                    }
+                    Silent::Greeting | Silent::Kex => {}
+                }
+                if matches!(at, Silent::Channel | Silent::Pty | Silent::Command) {
+                    20
+                } else {
+                    10
+                }
+            }
+        };
+        let next = scene.arrival();
+        let took = began.elapsed();
+        // Its limit, a pause of at most 4 s, and a busy machine.
+        assert!(took < Duration::from_secs(limit + 8), "{at:?}: {took:?}");
+        assert!(took > Duration::from_secs(limit - 1), "{at:?}: {took:?}");
+        let mut peer = scene.answer_as(next, [42; 32]);
+        peer.open(1 << 20);
+        peer.grant_pty_and_exec();
+        peer.finish(0);
+        assert_eq!(ended(&mut child.0, &scene).code(), Some(0), "{at:?}");
+        terminal.assert_cooked();
+        drop(line);
+    };
+    thread::scope(|scope| {
+        for at in [
+            Silent::Greeting,
+            Silent::Kex,
+            Silent::Service,
+            Silent::Method,
+            Silent::Query,
+            Silent::Signature,
+            Silent::Channel,
+            Silent::Pty,
+            Silent::Command,
+        ] {
+            scope.spawn(move || died_at(at));
+        }
+    });
+}
+
+/// As one whose command kills it: tries at about 1, 3, 7 and 12 s after the first.
+#[test]
+fn a_server_that_ends_every_session_at_once_is_not_asked_in_a_loop() {
+    let scene = Scene::new();
+    let terminal = Terminal::new();
+    let _child = reconnecting(&scene, &terminal, &[]);
+    let start = Instant::now();
+    let mut sessions = 0;
+    while start.elapsed() < Duration::from_secs(10) {
+        let mut peer = scene.accept();
+        peer.open(1 << 20);
+        peer.grant_pty_and_exec();
+        peer.control.shutdown(Shutdown::Both).unwrap();
+        sessions += 1;
+    }
+    assert!((3..=5).contains(&sessions), "{sessions} sessions");
+}
+
+/// On the client's own terminal, where the prompt reads the key itself.
+#[test]
+fn ctrl_c_at_a_passphrase_prompt_ends_a_reconnection_as_elsewhere() {
+    let scene = Scene::new();
+    let mut terminal = Terminal::new();
+    fs::write(
+        scene.dir.path().join("key"),
+        include_str!("fixtures/protected_ed25519"),
+    )
+    .unwrap();
+    let mut command = reconnecting_command(&scene, &terminal, &[]);
+    command.env_remove("SSH_ASKPASS_REQUIRE");
+    sys::lead_session(&mut command, true);
+    let mut child = Killed(command.spawn().unwrap());
+    let prompted = |peer: &mut Peer, terminal: &Terminal| {
+        peer.refuse_none();
+        peer.send(&Writer::message(msg::USERAUTH_PK_OK));
+        // The prompt reads with neither echo nor signals, and is not td-ssh's raw.
+        within("the prompt", || {
+            let now = terminal.attributes();
+            now != terminal.cooked && now != terminal.cooked.raw_polled()
+        });
+    };
+    let mut peer = scene.accept();
+    prompted(&mut peer, &terminal);
+    terminal.type_keys(b"hunter2\r");
+    peer.expect(msg::USERAUTH_REQUEST);
+    peer.send(&Writer::message(msg::USERAUTH_SUCCESS));
+    peer.open_channel(1 << 20);
+    peer.grant_pty_and_exec();
+    within("the terminal to go raw", || {
+        terminal.attributes() == terminal.cooked.raw_polled()
+    });
+    peer.control.shutdown(Shutdown::Both).unwrap();
+    let mut peer = scene.accept();
+    prompted(&mut peer, &terminal);
+    terminal.type_keys(b"\x03");
+    assert_eq!(ended(&mut child.0, &scene).code(), Some(130));
+    terminal.assert_cooked();
+}
+
+#[test]
+fn ctrl_c_and_tilde_dot_end_the_wait_for_a_connection() {
+    for (keys, status) in [(b"\x03".as_slice(), 130), (b"\r~.", 130)] {
+        let mut scene = Scene::new();
+        let mut terminal = Terminal::new();
+        let mut child = reconnecting(&scene, &terminal, &[]);
+        let peer = scene.enter(&terminal);
+        // Nobody listens there any more.
+        scene.listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        peer.control.shutdown(Shutdown::Both).unwrap();
+        scene.says("Connection refused (os error 111). Still trying.");
+        assert_eq!(scene.stderr().matches("Still trying").count(), 1);
+        terminal.type_keys(keys);
+        assert_eq!(ended(&mut child.0, &scene).code(), Some(status));
+        terminal.assert_cooked();
+    }
+}
+
+#[test]
+fn another_host_key_ends_a_reconnection_whatever_known_hosts_holds() {
+    let other = [43; 32];
+    for (known, sentence) in [
+        (true, "known_hosts holds both keys"),
+        (false, "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"),
+    ] {
+        let scene = Scene::new();
+        let terminal = Terminal::new();
+        let mut child = reconnecting(&scene, &terminal, &[]);
+        let peer = scene.enter(&terminal);
+        if known {
+            let key = ed25519::SigningKey::from_seed(&other).unwrap();
+            let blob = kex::ed25519_public_blob(&key.public_key());
+            let port = scene.listener.local_addr().unwrap().port();
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(scene.dir.path().join("known_hosts"))
+                .unwrap();
+            writeln!(
+                file,
+                "[127.0.0.1]:{port} ssh-ed25519 {}",
+                td_encoding::base64(&blob)
+            )
+            .unwrap();
+        }
+        peer.control.shutdown(Shutdown::Both).unwrap();
+        // The client hangs up on it.
+        let refused =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scene.accept_as(other)));
+        assert!(refused.is_err());
+        assert_eq!(ended(&mut child.0, &scene).code(), Some(255));
+        assert!(scene.stderr().contains(sentence), "{}", scene.stderr());
+        assert_eq!(
+            scene.stderr().contains("WARNING: REMOTE HOST"),
+            !known,
+            "{}",
+            scene.stderr()
+        );
+        terminal.assert_cooked();
+    }
+}
+
+#[test]
+fn a_server_that_refuses_the_login_ends_a_reconnection() {
+    let scene = Scene::new();
+    let terminal = Terminal::new();
+    let mut child = reconnecting(&scene, &terminal, &[]);
+    let peer = scene.enter(&terminal);
+    peer.control.shutdown(Shutdown::Both).unwrap();
+    let mut peer = scene.accept();
+    peer.expect(msg::SERVICE_REQUEST);
+    let mut accept = Writer::message(msg::SERVICE_ACCEPT);
+    accept.str("ssh-userauth");
+    peer.send(&accept);
+    for _ in 0..2 {
+        peer.expect(msg::USERAUTH_REQUEST);
+        let mut failure = Writer::message(msg::USERAUTH_FAILURE);
+        failure.str("publickey").bool(false);
+        peer.send(&failure);
+    }
+    assert_eq!(ended(&mut child.0, &scene).code(), Some(255));
+    assert!(scene.stderr().contains("Permission denied"));
+    terminal.assert_cooked();
+}
+
+/// Nothing was kept that could unlock it, so the person is asked again, on a terminal
+/// lent for the question and raw again after it.
+#[test]
+fn a_protected_key_is_asked_for_once_for_each_connection() {
+    let scene = Scene::new();
+    let terminal = Terminal::new();
+    let dir = scene.dir.path();
+    fs::write(dir.join("key"), include_str!("fixtures/protected_ed25519")).unwrap();
+    let askpass = dir.join("askpass");
+    fs::write(
+        &askpass,
+        format!(
+            "#!/bin/sh\ncd {}\necho asked >> asked\nuntil test -e answer; do sleep 0.05; done\necho hunter2\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)).unwrap();
+    let asked = || {
+        fs::read_to_string(dir.join("asked"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let mut child = reconnecting(&scene, &terminal, &[]);
+    for turn in 1..=2 {
+        let mut peer = scene.accept();
+        peer.refuse_none();
+        peer.send(&Writer::message(msg::USERAUTH_PK_OK));
+        within("the question", || asked() == turn);
+        terminal.assert_cooked();
+        fs::write(dir.join("answer"), "").unwrap();
+        peer.expect(msg::USERAUTH_REQUEST);
+        fs::remove_file(dir.join("answer")).unwrap();
+        peer.send(&Writer::message(msg::USERAUTH_SUCCESS));
+        peer.open_channel(1 << 20);
+        peer.grant_pty_and_exec();
+        within("the terminal to go raw", || {
+            terminal.attributes() == terminal.cooked.raw_polled()
+        });
+        if turn == 1 {
+            peer.control.shutdown(Shutdown::Both).unwrap();
+        } else {
+            peer.finish(0);
+        }
+    }
+    assert_eq!(ended(&mut child.0, &scene).code(), Some(0));
+    assert_eq!(asked(), 2);
+    terminal.assert_cooked();
+}
+
+/// What answers is no SSH server, and later is.
+#[test]
+fn an_answer_that_is_not_ssh_is_tried_again() {
+    let scene = Scene::new();
+    let terminal = Terminal::new();
+    let mut child = reconnecting(&scene, &terminal, &[]);
+    let peer = scene.enter(&terminal);
+    peer.control.shutdown(Shutdown::Both).unwrap();
+    let mut portal = scene.arrival();
+    portal
+        .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://login/\r\n\r\n\0")
+        .unwrap();
+    scene.enter(&terminal).finish(0);
+    assert_eq!(ended(&mut child.0, &scene).code(), Some(0));
+}
+
+/// A plain command, one on the line, and no `Reconnect`: the loss ends them.
+#[test]
+fn only_a_remote_command_on_a_terminal_reconnects() {
+    for options in [
+        ["-tt", "-o", "RemoteCommand=none", "-o", "Reconnect=yes"].as_slice(),
+        &["-o", "Reconnect=no"],
+        &["-T", "-o", "Reconnect=yes"],
+    ] {
+        let scene = Scene::new();
+        let terminal = Terminal::new();
+        let mut child = reconnecting(&scene, &terminal, options);
+        let mut peer = scene.accept();
+        peer.open(1 << 20);
+        let first = peer.request(true);
+        peer.answer(true);
+        if first == "pty-req" {
+            peer.request(true);
+            peer.answer(true);
+        }
+        peer.control.shutdown(Shutdown::Both).unwrap();
+        assert_eq!(ended(&mut child.0, &scene).code(), Some(255), "{options:?}");
+        assert!(!scene.stderr().contains("econnecting"), "{options:?}");
+        terminal.assert_cooked();
+    }
 }
 
 /// Raw is for a terminal that exists, so it waits for the answer.

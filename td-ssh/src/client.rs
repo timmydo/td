@@ -9,7 +9,8 @@ use crate::conn::{
     CHANNEL_WINDOW,
 };
 use crate::error::{
-    diagnostic, peer_text, primary_output, set_terminal_raw, Error, Patient, Result,
+    diagnostic, diagnostic_args, peer_text, primary_output, set_terminal_raw, Error, Patient,
+    Result,
 };
 use crate::kex::{Kex, KexEnvironment, RandomSource, Role, CIPHER, DEFAULT_KEX};
 use crate::keyfile::{fingerprint_of_blob, PrivateKey, PrivateKeyFile};
@@ -18,6 +19,10 @@ use crate::msg;
 use crate::packet::{exchange_versions, PacketReader, PacketWriter, IDENTIFICATION, MAX_PACKET};
 use crate::pattern::glob;
 use crate::prompt::{host_key_question, Prompter};
+use crate::reconnect::{
+    asking, discard_typed, Chase, Keys, Lifeline, Lost, Modes, News, Reading, Step, ASK_AFTER,
+    ATTEMPT_LIMIT, INTERRUPTED, PATIENCE, SETTLED,
+};
 use crate::sys;
 use crate::wire::{Reader, Writer};
 use std::collections::VecDeque;
@@ -30,7 +35,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,7 +44,7 @@ use td_encoding::{base64, from_base64};
 pub const EXIT_FAILURE: i32 = 255;
 const SESSION_CHANNEL: u32 = 0;
 const WINDOW_POLL: Duration = Duration::from_millis(250);
-const TICK: Duration = Duration::from_secs(1);
+pub(crate) const TICK: Duration = Duration::from_secs(1);
 const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// A goodbye to a peer that stopped reading must not hold up the exit.
 const FAREWELL_WRITE: Duration = Duration::from_secs(1);
@@ -54,7 +59,9 @@ const ESCAPE_BACKLOG: usize = 256;
 /// of an `exec` request to spare (DESIGN.md section 6).
 pub const MAX_REMOTE_COMMAND: usize = MAX_PACKET - 64;
 const DEFAULT_ALIVE_COUNT: u32 = 3;
-const DEFAULT_ESCAPE: u8 = b'~';
+pub(crate) const DEFAULT_ESCAPE: u8 = b'~';
+/// Far past the fifth of a second a poll of the terminal takes to end.
+const KEYS_LAST_READ: Duration = Duration::from_secs(2);
 /// Wrong answers to the host-key question before the connection is refused,
 /// whichever source is answering.
 const HOST_KEY_TRIES: u32 = 3;
@@ -289,6 +296,7 @@ fn checked_host(host: &str) -> Result<String> {
     Ok(host.to_string())
 }
 
+#[derive(Clone, Copy)]
 pub struct Logger {
     level: LogLevel,
 }
@@ -306,6 +314,18 @@ impl Logger {
         }
     }
 
+    pub(crate) fn info_args(&self, text: std::fmt::Arguments<'_>) {
+        if self.level >= LogLevel::Info {
+            diagnostic_args(text);
+        }
+    }
+
+    pub(crate) fn debug_args(&self, text: std::fmt::Arguments<'_>) {
+        if self.level >= LogLevel::Debug {
+            diagnostic_args(format_args!("debug1: {text}"));
+        }
+    }
+
     pub fn error(&self, text: &str) {
         if self.level >= LogLevel::Error {
             diagnostic(text);
@@ -319,6 +339,8 @@ struct ClientEnv<'a> {
     random: RandomSource<File>,
     check: HostCheck,
     pinned: Option<Vec<u8>>,
+    /// The key this session's first connection verified, for one after it.
+    first: Option<Vec<u8>>,
 }
 
 impl KexEnvironment for ClientEnv<'_> {
@@ -346,7 +368,10 @@ impl KexEnvironment for ClientEnv<'_> {
             Some(pinned) if pinned.as_slice() == blob => Ok(()),
             Some(_) => Err(Error::protocol("host key changed during a rekey")),
             None => {
-                self.check.check(blob)?;
+                match &self.first {
+                    Some(first) => self.check.check_again(blob, first)?,
+                    None => self.check.check(blob)?,
+                }
                 self.pinned = Some(td_alloc::copy_vec(self.admission, blob).inspect_err(|_| {
                     self.check.accepted = None;
                 })?);
@@ -370,12 +395,17 @@ enum Verdict {
     Unknown,
 }
 
+#[derive(Default)]
+struct KnownHostsFiles {
+    user: Vec<PathBuf>,
+    global: Vec<PathBuf>,
+}
+
 struct HostCheck {
     name: String,
     display_host: String,
     address: String,
-    user_files: Vec<PathBuf>,
-    global_files: Vec<PathBuf>,
+    files: Arc<KnownHostsFiles>,
     strict: Strict,
     hash: bool,
     batch: bool,
@@ -417,7 +447,7 @@ impl HostCheck {
         enabled: &[&'static str],
     ) -> Result<&'a [&'static str]> {
         let mut pinned = [false; crate::signature::AVAILABLE.len()];
-        for path in self.user_files.iter().chain(&self.global_files) {
+        for path in self.files.user.iter().chain(&self.files.global) {
             let bytes = read_known_hosts(path)?;
             for (&name, found) in enabled.iter().zip(&mut pinned) {
                 if !*found {
@@ -446,7 +476,7 @@ impl HostCheck {
     fn read_files(&self, algorithm: &str, key_b64: &str) -> Result<(Verdict, Vec<String>)> {
         let mut result = Verdict::Unknown;
         let mut warnings = Vec::new();
-        for path in self.user_files.iter().chain(&self.global_files) {
+        for path in self.files.user.iter().chain(&self.files.global) {
             let bytes = read_known_hosts(path)?;
             match known_hosts::lookup(&bytes, &self.name, algorithm, key_b64) {
                 Lookup::Revoked => return Ok((Verdict::Revoked, warnings)),
@@ -473,12 +503,24 @@ impl HostCheck {
 
     fn check(&mut self, blob: &[u8]) -> Result<()> {
         let algorithm = crate::signature::BorrowedMaterial::parse(blob)?.algorithm();
-        let name = crate::signature::name(algorithm);
         let key_b64 = base64(blob);
-        let fingerprint = fingerprint_of_blob(blob);
-        self.logger
-            .debug(&format!("Server host key: {algorithm} {fingerprint}"));
-        let (verdict, warnings) = self.read_files(algorithm, &key_b64)?;
+        self.logger.debug_args(format_args!(
+            "Server host key: {algorithm} {}",
+            fingerprint_of_blob(blob)
+        ));
+        let found = self.read_files(algorithm, &key_b64)?;
+        self.judge(blob, algorithm, &key_b64, found)
+    }
+
+    /// What `known_hosts` said of a key, once, so that every step goes by the same
+    /// reading of it.
+    fn judge(
+        &mut self,
+        blob: &[u8],
+        algorithm: &'static str,
+        key_b64: &str,
+        (verdict, warnings): (Verdict, Vec<String>),
+    ) -> Result<()> {
         match verdict {
             Verdict::Match => Ok(()),
             Verdict::Revoked => {
@@ -499,9 +541,11 @@ impl HostCheck {
                     "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
                      @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
                      @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-                     The {name} host key for {} is now {fingerprint},\n\
+                     The {} host key for {} is now {},\n\
                      which differs from the keys recorded in known_hosts.",
-                    self.name
+                    crate::signature::name(algorithm),
+                    self.name,
+                    fingerprint_of_blob(blob)
                 ));
                 Err(verification_failed())
             }
@@ -513,8 +557,35 @@ impl HostCheck {
                     self.logger
                         .info("Keys of a different type are already known for this host.");
                 }
-                self.unknown(algorithm, &key_b64, &fingerprint)
+                self.unknown(algorithm, key_b64, &fingerprint_of_blob(blob))
             }
+        }
+    }
+
+    /// A later connection of the same session: whatever refuses a first one, and any
+    /// key but the first one's, known_hosts notwithstanding. A person let that key in
+    /// without its being recorded, or `known_hosts` lost it: nothing new is asked, and
+    /// strict checking refuses.
+    fn check_again(&mut self, blob: &[u8], first: &[u8]) -> Result<()> {
+        let algorithm = crate::signature::BorrowedMaterial::parse(blob)?.algorithm();
+        let key_b64 = base64(blob);
+        match self.read_files(algorithm, &key_b64)? {
+            (Verdict::Match, _) if blob == first => Ok(()),
+            (Verdict::Unknown, _) if blob == first && self.strict != Strict::Yes => Ok(()),
+            (verdict @ (Verdict::Match | Verdict::Unknown), _) if blob != first => {
+                self.logger.info_args(format_args!(
+                    "{} now has the host key {}, and this session began with {}.",
+                    self.name,
+                    fingerprint_of_blob(blob),
+                    fingerprint_of_blob(first)
+                ));
+                Err(Error::refused(if verdict == Verdict::Match {
+                    "Not reconnecting: known_hosts holds both keys, but another key can be another machine. Run ssh again to log in to it."
+                } else {
+                    "Not reconnecting: known_hosts does not hold the new key. Run ssh again to check it."
+                }))
+            }
+            found => self.judge(blob, algorithm, &key_b64, found),
         }
     }
 
@@ -555,7 +626,7 @@ impl HostCheck {
     }
 
     fn record(&self, algorithm: &str, key_b64: &str) {
-        let Some(path) = self.user_files.first() else {
+        let Some(path) = self.files.user.first() else {
             return;
         };
         let random = |salt: &mut [u8; 20]| -> io::Result<()> {
@@ -785,6 +856,35 @@ fn auth_read_limit(options: &Options) -> Option<Duration> {
     keepalive_limit(options).or_else(|| connect_limit(options))
 }
 
+/// The same for an attempt to come back, on which the next one waits: never without
+/// a limit, nor longer than its connecting may take.
+fn auth_again_limit(options: &Options) -> Duration {
+    let most = connect_limit(options).map_or(ATTEMPT_LIMIT, |limit| limit.max(ATTEMPT_LIMIT));
+    auth_read_limit(options).map_or(most, |limit| limit.min(most))
+}
+
+/// Seconds `Reconnect` leaves a quiet line alone, and those its answer may take:
+/// `ServerAliveInterval` and its count where they are set.
+fn lifeline_seconds(options: &Options) -> (u32, u32) {
+    match options.server_alive_interval.filter(|value| *value > 0) {
+        None => (ASK_AFTER, PATIENCE),
+        Some(interval) => {
+            let interval = u32::try_from(interval).unwrap_or(u32::MAX);
+            let count = options
+                .server_alive_count_max
+                .unwrap_or(DEFAULT_ALIVE_COUNT)
+                .max(1);
+            (interval, interval.saturating_mul(count))
+        }
+    }
+}
+
+/// A write stuck for as long as an answer may take is a dead line too.
+fn lifeline_write_limit(options: &Options) -> Duration {
+    let (_, patience) = lifeline_seconds(options);
+    Duration::from_secs(u64::from(patience)).min(SESSION_WRITE_LIMIT)
+}
+
 /// Every session's bound on one write, and `ServerAliveInterval`'s if shorter.
 fn session_write_limit(options: &Options) -> Duration {
     keepalive_limit(options).map_or(SESSION_WRITE_LIMIT, |limit| limit.min(SESSION_WRITE_LIMIT))
@@ -857,12 +957,6 @@ impl Write for SetupStream {
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
-}
-
-/// What establishing a connection reads under.
-struct SetupLimits {
-    clock: SetupClock,
-    auth_read: Option<Duration>,
 }
 
 fn is_timeout(error: &Error) -> bool {
@@ -941,8 +1035,8 @@ fn userauth_service<R: Read, W: Write, E: KexEnvironment>(
     }
 }
 
-struct Identity {
-    path: PathBuf,
+struct Identity<'a> {
+    path: &'a Path,
     file: PrivateKeyFile,
 }
 
@@ -965,13 +1059,13 @@ fn identity_problem(uid: u32, mode: u32, caller: u32, path: &Path) -> Option<Str
     None
 }
 
-fn load_identity(
+fn load_identity<'a>(
     admission: &td_alloc::Alloc,
-    path: PathBuf,
+    path: &'a Path,
     logger: &Logger,
-) -> Result<Option<Identity>> {
+) -> Result<Option<Identity<'a>>> {
     // Opened first, so what is judged is what is read.
-    let mut file = match File::open(&path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) => {
             logger.debug(&format!("identity file {} : {error}", path.display()));
@@ -992,7 +1086,7 @@ fn load_identity(
             return Ok(None);
         }
     };
-    if let Some(problem) = identity_problem(metadata.uid(), metadata.mode(), caller, &path) {
+    if let Some(problem) = identity_problem(metadata.uid(), metadata.mode(), caller, path) {
         logger.error(&problem);
         return Ok(None);
     }
@@ -1012,7 +1106,7 @@ fn load_identity(
 
 fn decrypt_identity(
     admission: &td_alloc::Alloc,
-    identity: &Identity,
+    identity: &Identity<'_>,
     attempts: u32,
     mut ask: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<PrivateKey> {
@@ -1073,10 +1167,22 @@ pub fn signed_auth_data_in(
 /// Who to log in as, and with what.
 struct Login<'a> {
     user: &'a str,
-    identities: &'a [Identity],
+    identities: &'a [Identity<'a>],
     prompts: u32,
     batch: bool,
     logger: &'a Logger,
+    /// Who has the terminal, when that is not this thread.
+    terminal: Option<&'a Sender<News<Line>>>,
+}
+
+impl Login<'_> {
+    fn secret(&self, prompt: &str) -> Result<Vec<u8>> {
+        let prompter = Prompter::new(self.batch);
+        match self.terminal {
+            Some(terminal) if !self.batch => asking(terminal, || prompter.secret(prompt)),
+            _ => prompter.secret(prompt),
+        }
+    }
 }
 
 fn authenticate<R: Read, W: Write, E: KexEnvironment>(
@@ -1108,9 +1214,8 @@ fn authenticate<R: Read, W: Write, E: KexEnvironment>(
             AuthReply::Success => return Ok(()),
             AuthReply::KeyOk => {}
         }
-        let key = match decrypt_identity(admission, identity, login.prompts, |prompt| {
-            Prompter::new(login.batch).secret(prompt)
-        }) {
+        let ask = |prompt: &str| login.secret(prompt);
+        let key = match decrypt_identity(admission, identity, login.prompts, ask) {
             Ok(key) => key,
             Err(Error::Aborted) => return Err(Error::Aborted),
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory => {
@@ -1182,9 +1287,15 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter() -> Option<Self> {
+    /// `polled` for a terminal that a lost connection has to give up.
+    fn enter(polled: bool) -> Option<Self> {
         let saved = sys::terminal_attributes(io::stdin()).ok()?;
-        sys::set_terminal_attributes(io::stdin(), &saved.raw()).ok()?;
+        let raw = if polled {
+            saved.raw_polled()
+        } else {
+            saved.raw()
+        };
+        sys::set_terminal_attributes(io::stdin(), &raw).ok()?;
         set_terminal_raw(true);
         Some(Self {
             saved,
@@ -1209,14 +1320,14 @@ impl Drop for TerminalGuard {
 
 /// The escape character then `.`, after a newline, disconnects; it twice sends
 /// itself. Nothing else escapes.
-struct EscapeFilter {
+pub(crate) struct EscapeFilter {
     escape: u8,
     at_line_start: bool,
     pending: bool,
 }
 
 impl EscapeFilter {
-    fn new(escape: u8) -> Self {
+    pub(crate) fn new(escape: u8) -> Self {
         Self {
             escape,
             at_line_start: true,
@@ -1224,15 +1335,20 @@ impl EscapeFilter {
         }
     }
 
-    /// Filters input in place. True when the escape asks to disconnect.
+    /// Appends what is not the escape's to `output`. True when it asks to disconnect.
     fn filter(&mut self, input: &[u8], output: &mut Vec<u8>) -> bool {
+        self.pass(input, |byte| output.push(byte))
+    }
+
+    /// `filter`, with each byte that goes on given to `out`.
+    pub(crate) fn pass(&mut self, input: &[u8], mut out: impl FnMut(u8)) -> bool {
         for byte in input {
             if self.pending {
                 self.pending = false;
                 if *byte == b'.' {
                     return true;
                 }
-                output.push(self.escape);
+                out(self.escape);
                 if *byte == self.escape {
                     self.at_line_start = false;
                     continue;
@@ -1241,7 +1357,7 @@ impl EscapeFilter {
                 self.pending = true;
                 continue;
             }
-            output.push(*byte);
+            out(*byte);
             self.at_line_start = matches!(byte, b'\r' | b'\n');
         }
         false
@@ -1422,7 +1538,10 @@ struct Session {
     want_tty: bool,
     /// Stdin is a terminal, to go raw once a PTY is granted and only then.
     stdin_is_tty: bool,
+    /// Raw already where a lost connection left it so.
     guard: Option<TerminalGuard>,
+    /// With `Reconnect`: what the far side has done to the terminal.
+    modes: Option<Modes>,
     max_packet: u32,
     start_stdin: Option<StdinStarter>,
     /// `-n`: stdin is never read, so nothing else signals EOF.
@@ -1519,10 +1638,15 @@ impl Session {
     /// cooked, and the session usable, as OpenSSH says it does.
     fn on_pty_reply(&mut self, granted: bool) {
         if granted {
-            if self.stdin_is_tty {
-                self.guard = TerminalGuard::enter();
+            match &self.guard {
+                Some(guard) => discard_typed(&guard.saved),
+                None if self.stdin_is_tty => {
+                    self.guard = TerminalGuard::enter(self.modes.is_some());
+                }
+                None => {}
             }
         } else {
+            self.guard = None;
             self.logger.error(&format!(
                 "PTY allocation request failed on channel {SESSION_CHANNEL}"
             ));
@@ -1619,6 +1743,9 @@ impl Session {
                 let _ = reader.u32()?;
                 let data = reader.string()?;
                 self.window.charge(data.len())?;
+                if let Some(modes) = &mut self.modes {
+                    modes.read(data);
+                }
                 if !forward(self.stdout.as_ref(), data) {
                     self.grant_window(data.len(), conn)?;
                 }
@@ -1925,21 +2052,40 @@ struct Established<'a> {
     env: ClientEnv<'a>,
 }
 
-fn establish<'a>(
-    stream: TcpStream,
+/// A server that has said it speaks SSH.
+struct Greeted {
+    stream: SetupStream,
+    write_half: TcpStream,
+    version: String,
+}
+
+impl Greeted {
+    fn by(stream: TcpStream, clock: SetupClock) -> Result<Self> {
+        let write_half = stream.try_clone()?;
+        let mut stream = SetupStream { stream, clock };
+        let version = exchange_versions(&mut stream, true)?;
+        Ok(Self {
+            stream,
+            write_half,
+            version,
+        })
+    }
+}
+
+fn log_in<'a>(
+    server: Greeted,
     mut env: ClientEnv<'a>,
     algorithms: Vec<&'static str>,
     login: &Login<'_>,
     host_algorithms: &[&'static str],
-    limits: SetupLimits,
+    auth_read: Option<Duration>,
 ) -> Result<Established<'a>> {
     let admission = env.admission;
-    let write_half = stream.try_clone()?;
-    let mut stream = SetupStream {
+    let Greeted {
         stream,
-        clock: limits.clock,
-    };
-    let server_version = exchange_versions(&mut stream, true)?;
+        write_half,
+        version: server_version,
+    } = server;
     login
         .logger
         .debug(&format!("Remote protocol version: {server_version}"));
@@ -1953,7 +2099,7 @@ fn establish<'a>(
     }
     let setup = reader.get_mut();
     setup.clock.stop();
-    setup.stream.set_read_timeout(limits.auth_read)?;
+    setup.stream.set_read_timeout(auth_read)?;
     let mut link = AuthLink {
         reader: &mut reader,
         writer: &mut writer,
@@ -1982,7 +2128,229 @@ fn check_command_length(command: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i32> {
+/// Everything a connection is made from: configuration, no secret.
+struct Plan {
+    admission: &'static td_alloc::Alloc,
+    invocation: Invocation,
+    options: Options,
+    host: String,
+    /// The host as the person named it.
+    called: String,
+    port: u16,
+    user: String,
+    files: Arc<KnownHostsFiles>,
+    identity_paths: Vec<PathBuf>,
+    logger: Logger,
+    /// `Reconnect yes`, for a session that has what it is for.
+    reconnect: bool,
+}
+
+struct Line {
+    established: Established<'static>,
+    /// Socket options, not a descriptor's: this handle reaches the live socket
+    /// whatever owns the others by then.
+    control: TcpStream,
+}
+
+/// Why there is no connection, and whether a session that had one tries again.
+struct NoLine {
+    again: bool,
+    error: Error,
+}
+
+impl From<Error> for NoLine {
+    fn from(error: Error) -> Self {
+        Self {
+            again: line_failed(&error),
+            error,
+        }
+    }
+}
+
+impl From<io::Error> for NoLine {
+    fn from(error: io::Error) -> Self {
+        Error::Io(error).into()
+    }
+}
+
+/// The line's fault or the server's going, not an answer: the next attempt may fare
+/// better.
+fn line_failed(error: &Error) -> bool {
+    match error {
+        Error::Io(error) => error.kind() != io::ErrorKind::OutOfMemory,
+        _ => false,
+    }
+}
+
+impl Plan {
+    /// Connects, checks the host and logs in. `first` is the host key of the session's
+    /// first connection, for one after it, and `terminal` who has the terminal then.
+    fn line(
+        &self,
+        first: Option<Vec<u8>>,
+        terminal: Option<&Sender<News<Line>>>,
+    ) -> std::result::Result<Line, NoLine> {
+        let (admission, options, logger) = (self.admission, &self.options, &self.logger);
+        let (host, port, user) = (&self.host, self.port, &self.user);
+        let again = first.is_some();
+        // Read for this connection and gone with its authentication.
+        let mut identities = Vec::new();
+        for path in &self.identity_paths {
+            if let Some(identity) = load_identity(admission, path, logger)? {
+                if options
+                    .pubkey_algorithms
+                    .as_deref()
+                    .unwrap_or(crate::signature::ALGORITHMS)
+                    .contains(&identity.file.public().algorithm())
+                {
+                    td_alloc::push_in(admission, &mut identities, identity).map_err(Error::from)?;
+                }
+            }
+        }
+        let limit = connect_limit(options).or(again.then_some(ATTEMPT_LIMIT));
+        let stream = connect(host, port, self.invocation.ipv6, limit)
+            .map_err(|error| NoLine { again: true, error })?;
+        let _ = stream.set_nodelay(true);
+        apply_socket_limits(&stream, options)?;
+        let auth_read = if again {
+            let limit = auth_again_limit(options);
+            stream.set_write_timeout(Some(limit.min(SESSION_WRITE_LIMIT)))?;
+            Some(limit)
+        } else {
+            auth_read_limit(options)
+        };
+        let control = stream.try_clone()?;
+        let clock = SetupClock::until(limit);
+        let peer_address = stream
+            .peer_addr()
+            .map(|peer| peer.ip())
+            .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        let batch = options.batch_mode.unwrap_or(false);
+        let check = HostCheck {
+            name: known_hosts::host_key_name(options.host_key_alias.as_deref(), host, port),
+            display_host: host.clone(),
+            address: peer_address.to_string(),
+            files: Arc::clone(&self.files),
+            strict: options.strict.unwrap_or(Strict::Ask),
+            hash: options.hash_known_hosts.unwrap_or(false),
+            batch,
+            logger: *logger,
+            accepted: None,
+            clock: clock.clone(),
+        };
+        let configured = options
+            .host_algorithms
+            .as_deref()
+            .unwrap_or(crate::signature::ALGORITHMS);
+        let mut preferred = [""; crate::signature::AVAILABLE.len()];
+        let only;
+        let host_algorithms = if let Some(first) = &first {
+            only = [crate::signature::BorrowedMaterial::parse(first)?.algorithm()];
+            &only
+        } else if options.explicit_host_order {
+            configured
+        } else {
+            check.preferred_host_algorithms(&mut preferred, configured)?
+        };
+        let env = ClientEnv {
+            admission,
+            random: RandomSource(File::open("/dev/random")?),
+            check,
+            pinned: None,
+            first,
+        };
+        let login = Login {
+            user,
+            identities: &identities,
+            prompts: PASSPHRASE_TRIES,
+            batch,
+            logger,
+            terminal,
+        };
+        let algorithms =
+            td_alloc::copy_vec(admission, options.kex.as_deref().unwrap_or(DEFAULT_KEX))
+                .map_err(Error::from)?;
+        let named = |error: Error| match error {
+            Error::Refused(text) if text.starts_with("Permission denied") => {
+                Error::refused_in(admission, format_args!("{user}@{host}: {text}"))
+            }
+            error if is_timeout(&error) => {
+                Error::Refused(timeout_message(&self.invocation.destination))
+            }
+            other => other,
+        };
+        // Whatever answers without being an SSH server, as a hotel's network does
+        // until one has logged in to it, is a line that is not there yet.
+        let server = Greeted::by(stream, clock).map_err(|error| NoLine {
+            again: true,
+            error: named(error),
+        })?;
+        let established = log_in(server, env, algorithms, &login, host_algorithms, auth_read)
+            .map_err(|error| NoLine {
+                again: line_failed(&error),
+                error: named(error),
+            })?;
+        logger.debug("Authenticated.");
+        // The private keys have done all they will this connection.
+        drop(identities);
+        control.set_read_timeout(None)?;
+        if self.reconnect {
+            control.set_write_timeout(Some(lifeline_write_limit(options)))?;
+        }
+        Ok(Line {
+            established,
+            control,
+        })
+    }
+}
+
+/// The session on its first line and, with `Reconnect`, on each one after it.
+fn sessions(plan: Arc<Plan>) -> Result<i32> {
+    let mut line = plan.line(None, None).map_err(|no| no.error)?;
+    let mut chase = Chase::new();
+    let mut guard = None;
+    loop {
+        let began = Instant::now();
+        let peer = line.control.peer_addr().ok();
+        let mut key = line.established.env.pinned.take();
+        line.established.env.pinned = match &key {
+            Some(key) => Some(td_alloc::copy_vec(plan.admission, key)?),
+            None => None,
+        };
+        let (kept, slept) = match session_loop(line, &plan, guard.take())? {
+            Closed::Ended(status) => return Ok(status),
+            Closed::Lost { guard, slept } => (guard, slept),
+        };
+        let lost = Lost {
+            host: &plan.called,
+            logger: &plan.logger,
+            cooked: kept.saved,
+            peer,
+            slept,
+            settled: began.elapsed() >= SETTLED,
+        };
+        let first = key.take().unwrap_or_default();
+        let found = lost.chase(&mut chase, |news| {
+            let first = td_alloc::copy_vec(plan.admission, &first)?;
+            let plan = Arc::clone(&plan);
+            thread::Builder::new().spawn(move || {
+                let _ = news.send(match plan.line(Some(first), Some(&news)) {
+                    Ok(line) => News::Connected(line),
+                    Err(NoLine { again: true, error }) => News::Failed(error),
+                    Err(NoLine { error, .. }) => News::Refused(error),
+                });
+            })?;
+            Ok(())
+        })?;
+        match found {
+            Some(found) => line = found,
+            None => return Ok(INTERRUPTED),
+        }
+        guard = Some(kept);
+    }
+}
+
+pub fn run(admission: &'static td_alloc::Alloc, mut invocation: Invocation) -> Result<i32> {
     if let Some(command) = &invocation.command {
         check_command_length(command)?;
     }
@@ -2051,7 +2419,6 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
     };
     let logger = Logger { level };
 
-    let batch = options.batch_mode.unwrap_or(false);
     let expand = |value: &str| names.path(value);
     let user_files = known_hosts_files(
         admission,
@@ -2066,98 +2433,31 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
         expand,
     )?;
     let identity_paths = identity_paths(admission, &invocation.identity_args, &options, expand)?;
-    let mut identities = Vec::new();
-    for path in identity_paths {
-        if let Some(identity) = load_identity(admission, path, &logger)? {
-            if options
-                .pubkey_algorithms
-                .as_deref()
-                .unwrap_or(crate::signature::ALGORITHMS)
-                .contains(&identity.file.public().algorithm())
-            {
-                td_alloc::push_in(admission, &mut identities, identity)?;
-            }
-        }
+    let terminal = !invocation.stdin_null && sys::is_terminal(io::stdin());
+    let reconnect = options.reconnect == Some(true);
+    let suited = options.remote_command().is_some()
+        && !invocation.no_session
+        && terminal
+        && decide_tty(&invocation, &options, terminal).request;
+    if reconnect && !suited {
+        logger.debug("Reconnect: only for a RemoteCommand with a terminal at both ends");
     }
-
-    let timeout = options
-        .connect_timeout
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs);
-    let stream = connect(&host, port, invocation.ipv6, timeout)?;
-    let _ = stream.set_nodelay(true);
-    apply_socket_limits(&stream, &options)?;
-    // Socket options, not a descriptor's: this handle reaches the live socket
-    // whatever owns the others by then.
-    let control = stream.try_clone()?;
-    let clock = SetupClock::until(connect_limit(&options));
-    let peer_address = stream
-        .peer_addr()
-        .map(|peer| peer.ip())
-        .unwrap_or(IpAddr::from([0, 0, 0, 0]));
-
-    let check = HostCheck {
-        name: known_hosts::host_key_name(options.host_key_alias.as_deref(), &host, port),
-        display_host: host.clone(),
-        address: peer_address.to_string(),
-        user_files,
-        global_files,
-        strict: options.strict.unwrap_or(Strict::Ask),
-        hash: options.hash_known_hosts.unwrap_or(false),
-        batch,
-        logger: Logger { level },
-        accepted: None,
-        clock: clock.clone(),
-    };
-    let configured = options
-        .host_algorithms
-        .as_deref()
-        .unwrap_or(crate::signature::ALGORITHMS);
-    let mut preferred = [""; crate::signature::AVAILABLE.len()];
-    let host_algorithms = if options.explicit_host_order {
-        configured
-    } else {
-        check.preferred_host_algorithms(&mut preferred, configured)?
-    };
-    let env = ClientEnv {
+    sessions(Arc::new(Plan {
         admission,
-        random: RandomSource(File::open("/dev/random")?),
-        check,
-        pinned: None,
-    };
-    let login = Login {
-        user: &user,
-        identities: &identities,
-        prompts: PASSPHRASE_TRIES,
-        batch,
-        logger: &logger,
-    };
-    let algorithms = match options.kex.take() {
-        Some(names) => names,
-        None => td_alloc::copy_vec(admission, DEFAULT_KEX)?,
-    };
-    let limits = SetupLimits {
-        clock,
-        auth_read: auth_read_limit(&options),
-    };
-    let established =
-        establish(stream, env, algorithms, &login, host_algorithms, limits).map_err(|error| {
-            match error {
-                Error::Refused(text) if text.starts_with("Permission denied") => {
-                    Error::Refused(format!("{user}@{host}: {text}"))
-                }
-                error if is_timeout(&error) => {
-                    Error::Refused(timeout_message(&invocation.destination))
-                }
-                other => other,
-            }
-        })?;
-    logger.debug("Authenticated.");
-    // The private keys have done all they will this connection.
-    drop(identities);
-    control.set_read_timeout(None)?;
-
-    session_loop(established, control, &invocation, &options, logger)
+        host: td_alloc::string_in(admission, &host)?,
+        called: original_host,
+        port,
+        user,
+        files: Arc::new(KnownHostsFiles {
+            user: user_files,
+            global: global_files,
+        }),
+        identity_paths,
+        logger,
+        reconnect: reconnect && suited,
+        invocation,
+        options,
+    }))
 }
 
 fn dump_config(
@@ -2169,6 +2469,11 @@ fn dump_config(
     port: u16,
 ) -> i32 {
     let mut out = format!("user {user}\nhostname {host}\nport {port}\n");
+    if options.reconnect == Some(true) {
+        if td_alloc::push_str_in(admission, &mut out, "reconnect yes\n").is_err() {
+            return EXIT_FAILURE;
+        }
+    }
     if let (Some(_), Some(command)) = (options.remote_command(), &invocation.command) {
         let command = String::from_utf8_lossy(command);
         let line = format_args!("remotecommand {command}\n");
@@ -2237,19 +2542,42 @@ fn valid_env_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn session_loop(
-    established: Established<'_>,
-    control: TcpStream,
-    invocation: &Invocation,
-    options: &Options,
-    logger: Logger,
-) -> Result<i32> {
+/// How a session on one connection came to its end.
+enum Closed {
+    Ended(i32),
+    /// The line is gone and the session may not be. The terminal is raw still, with
+    /// its modes put back, and nothing else reads it.
+    Lost {
+        guard: TerminalGuard,
+        slept: bool,
+    },
+}
+
+fn ask_for_an_answer<W: Write, E: KexEnvironment>(conn: &mut Conn<W, E>) -> Result<()> {
+    let mut probe = Writer::message(msg::GLOBAL_REQUEST);
+    probe.str("keepalive@openssh.com").bool(true);
+    conn.send(probe.into_vec())
+}
+
+fn session_loop(line: Line, plan: &Plan, guard: Option<TerminalGuard>) -> Result<Closed> {
+    let Line {
+        established,
+        control,
+    } = line;
+    let (invocation, options, logger) = (&plan.invocation, &plan.options, plan.logger);
     let Established {
         reader,
         writer,
         kex,
         env,
     } = established;
+    let mut lifeline = plan.reconnect.then(|| {
+        let (ask_after, patience) = lifeline_seconds(options);
+        let ends = control.peer_addr().ok();
+        let ours = control.local_addr().ok().map(|ours| ours.ip());
+        Lifeline::new(ask_after, patience, ends.zip(ours))
+    });
+    let reading = Arc::new(Reading::default());
     let (events, receiver) = conn::event_channel();
     let ending = control.try_clone()?;
     let rx_keys = conn::spawn_reader(reader, events.clone(), move || {
@@ -2284,6 +2612,7 @@ fn session_loop(
         let window_stop = window_stop.clone();
         let escaped = escaped.clone();
         let control = control.try_clone()?;
+        let keys = plan.reconnect.then(|| Arc::clone(&reading));
         Some(Box::new(move |max_packet, credit, cooked| {
             if cooked.is_some() {
                 spawn_window_watcher(events.clone(), size, window_stop);
@@ -2300,12 +2629,13 @@ fn session_loop(
                         credit: credit.clone(),
                         max_packet,
                     };
-                    let input = EscapingStdin::spawn(
-                        Patient(io::stdin()),
-                        EscapeFilter::new(DEFAULT_ESCAPE),
-                        exit,
-                        direct,
-                    );
+                    let filter = EscapeFilter::new(DEFAULT_ESCAPE);
+                    let input = match keys {
+                        Some(reading) => {
+                            EscapingStdin::spawn(Keys::new(reading), filter, exit, direct)
+                        }
+                        None => EscapingStdin::spawn(Patient(io::stdin()), filter, exit, direct),
+                    };
                     conn::spawn_source(input, SESSION_CHANNEL, false, max_packet, credit, events);
                 }
                 None => {
@@ -2348,7 +2678,8 @@ fn session_loop(
         exit_code: None,
         want_tty,
         stdin_is_tty,
-        guard: None,
+        guard,
+        modes: plan.reconnect.then(Modes::default),
         max_packet: CHANNEL_MAX_PACKET,
         start_stdin,
         stdin_null,
@@ -2361,10 +2692,12 @@ fn session_loop(
         logger,
     };
 
-    if !no_session {
-        conn.send(Session::open_message())?;
-    }
-    if options.server_alive_interval.is_some_and(|value| value > 0) {
+    let mut opening = if no_session {
+        Ok(())
+    } else {
+        conn.send(Session::open_message())
+    };
+    if lifeline.is_some() || options.server_alive_interval.is_some_and(|value| value > 0) {
         spawn_ticker(events.clone(), TICK)?;
     }
     drop(events);
@@ -2382,6 +2715,9 @@ fn session_loop(
 
     let mut stdout_failure = None;
     let outcome = loop {
+        if let Err(error) = std::mem::replace(&mut opening, Ok(())) {
+            break Err(error);
+        }
         let Ok(event) = receiver.recv() else {
             break Err(Error::protocol("the connection loop lost its events"));
         };
@@ -2402,6 +2738,13 @@ fn session_loop(
                     message.u32(peer).string(&data);
                     if let Err(error) = conn.send(message.into_vec()) {
                         break Err(error);
+                    }
+                }
+                if let Some(lifeline) = &mut lifeline {
+                    if lifeline.key() == Step::Ask {
+                        if let Err(error) = ask_for_an_answer(&mut conn) {
+                            break Err(error);
+                        }
                     }
                 }
             }
@@ -2434,6 +2777,18 @@ fn session_loop(
                 }
             }
             Event::Tick => {
+                if let Some(lifeline) = &mut lifeline {
+                    match lifeline.tick(conn.arrivals()) {
+                        Step::Nothing => {}
+                        Step::Ask => {
+                            if let Err(error) = ask_for_an_answer(&mut conn) {
+                                break Err(error);
+                            }
+                        }
+                        Step::Lost => break Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                    }
+                    continue;
+                }
                 let Some(interval) = alive_interval else {
                     continue;
                 };
@@ -2451,9 +2806,7 @@ fn session_loop(
                             .info(&timeout_message(&invocation.destination));
                         break Err(Error::Disconnected(String::new()));
                     }
-                    let mut probe = Writer::message(msg::GLOBAL_REQUEST);
-                    probe.str("keepalive@openssh.com").bool(true);
-                    if let Err(error) = conn.send(probe.into_vec()) {
+                    if let Err(error) = ask_for_an_answer(&mut conn) {
                         break Err(error);
                     }
                 }
@@ -2486,9 +2839,13 @@ fn session_loop(
     let mut dropped_output = false;
     let mut closed = false;
     let mut transport_end = None;
+    // The terminal of a session that may go on elsewhere stays raw: what is typed
+    // meanwhile is no command for the shell that ran this.
+    let kept =
+        lifeline.is_some() && session.exit_code.is_none() && outcome.as_ref().is_err_and(line_lost);
     finish_output(
         || {
-            if let Some(guard) = &mut session.guard {
+            if let Some(guard) = session.guard.as_mut().filter(|_| !kept) {
                 guard.restore();
             }
         },
@@ -2523,7 +2880,7 @@ fn session_loop(
     }
     if dropped_output {
         session.exit_code = None;
-        if !escaped.load(Ordering::SeqCst) {
+        if !kept && !escaped.load(Ordering::SeqCst) {
             session
                 .logger
                 .info("Output after the connection failed was lost");
@@ -2546,19 +2903,51 @@ fn session_loop(
             (outcome, _) => outcome,
         }
     };
+    if kept && session.exit_code.is_none() && outcome.as_ref().is_err_and(line_lost) {
+        let _ = control.shutdown(Shutdown::Both);
+        reading.stop.store(true, Ordering::SeqCst);
+        let until = Instant::now() + KEYS_LAST_READ;
+        while reading.on.load(Ordering::SeqCst) && Instant::now() < until {
+            thread::sleep(DRAIN_POLL);
+        }
+        if let (Some(mut lifeline), Some(guard), Some(modes)) =
+            (lifeline, session.guard.take(), &mut session.modes)
+        {
+            modes
+                .reset(&mut crate::error::stdout_writer().map_err(Error::Stdout)?)
+                .map_err(Error::Stdout)?;
+            if escaped.load(Ordering::SeqCst) {
+                return Ok(Closed::Ended(EXIT_FAILURE));
+            }
+            return Ok(Closed::Lost {
+                guard,
+                slept: lifeline.slept(),
+            });
+        }
+    }
+    if let Some(guard) = &mut session.guard {
+        guard.restore();
+    }
     match outcome {
         Ok(ending) => {
             let _ = control.set_write_timeout(Some(FAREWELL_WRITE));
             conn.disconnect(msg::DISCONNECT_BY_APPLICATION, "disconnected by user");
-            Ok(session_status(ending, session.exit_code))
+            Ok(Closed::Ended(session_status(ending, session.exit_code)))
         }
         Err(error) => lost_connection(
             error,
             session.exit_code,
             &session.logger,
             &invocation.destination,
-        ),
+        )
+        .map(Closed::Ended),
     }
+}
+
+/// Whether the session behind this may still be there. A server that says it is going,
+/// as one that restarts does, ended the line and not what `RemoteCommand` enters.
+fn line_lost(error: &Error) -> bool {
+    line_failed(error) || matches!(error, Error::Disconnected(_))
 }
 
 /// The connection ended unasked. A command whose status has arrived has finished,
@@ -2956,6 +3345,81 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnections_login_always_has_a_limit() {
+        let limit = |settings: &[&str]| {
+            let mut options = Options::default();
+            for setting in settings {
+                options.apply_option(&UNLIMITED, setting).unwrap();
+            }
+            auth_again_limit(&options).as_secs()
+        };
+        assert_eq!(limit(&[]), 10);
+        assert_eq!(limit(&["ConnectTimeout 60"]), 60);
+        // As on the first connection, where that is shorter.
+        assert_eq!(limit(&["ConnectTimeout 4"]), 4);
+        assert_eq!(limit(&["ServerAliveInterval 2"]), 6);
+        assert_eq!(limit(&["ServerAliveInterval 60"]), 10);
+        assert_eq!(limit(&["ServerAliveInterval 60", "ConnectTimeout 4"]), 10);
+    }
+
+    #[test]
+    fn no_setting_lets_a_write_of_a_reconnecting_session_wait_longer_than_any_other() {
+        let limit = |settings: &[&str]| {
+            let mut options = Options::default();
+            for setting in settings {
+                options.apply_option(&UNLIMITED, setting).unwrap();
+            }
+            lifeline_write_limit(&options).as_secs()
+        };
+        assert_eq!(limit(&[]), 15);
+        assert_eq!(limit(&["ServerAliveInterval 2"]), 6);
+        assert_eq!(limit(&["ServerAliveInterval 900"]), 900);
+        assert_eq!(
+            limit(&["ServerAliveInterval 60", "ServerAliveCountMax 1000"]),
+            900
+        );
+    }
+
+    #[test]
+    fn a_later_connection_is_as_strict_as_the_first() {
+        let dir = td_fs::TempDir::new("td-ssh-again").unwrap();
+        let file = dir.path().join("known_hosts");
+        let blob = kex::ed25519_public_blob(&[1; 32]);
+        let refused = |strict: Strict| {
+            check_for(strict, vec![file.clone()])
+                .check_again(&blob, &blob)
+                .err()
+                .map(|error| error.to_string())
+        };
+        // The host's line is gone since the first connection.
+        for strict in [Strict::Ask, Strict::AcceptNew, Strict::No] {
+            assert_eq!(refused(strict), None);
+        }
+        assert_eq!(
+            refused(Strict::Yes).as_deref(),
+            Some("Host key verification failed.")
+        );
+        fs::write(&file, format!("h ssh-ed25519 {}\n", base64(&blob))).unwrap();
+        assert_eq!(refused(Strict::Yes), None);
+    }
+
+    /// A pipe can be read once: a second reading finds no line, and would let the key in.
+    #[test]
+    fn a_later_connection_reads_known_hosts_once() {
+        let blob = kex::ed25519_public_blob(&[1; 32]);
+        use std::os::fd::AsRawFd;
+        let (reader, mut writer) = io::pipe().unwrap();
+        writeln!(writer, "@revoked h ssh-ed25519 {}", base64(&blob)).unwrap();
+        drop(writer);
+        let path = PathBuf::from(format!("/proc/self/fd/{}", reader.as_raw_fd()));
+        let error = check_for(Strict::AcceptNew, vec![path])
+            .check_again(&blob, &blob)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Host key verification failed.");
+    }
+
+    #[test]
     fn the_escape_filter_uses_the_configured_character() {
         let run = |escape: u8, input: &[u8]| {
             let mut filter = EscapeFilter::new(escape);
@@ -3047,13 +3511,40 @@ mod tests {
         assert!(reader.finish().is_ok());
     }
 
+    /// What establishing a connection reads under.
+    struct SetupLimits {
+        clock: SetupClock,
+        auth_read: Option<Duration>,
+    }
+
+    fn establish<'a>(
+        stream: TcpStream,
+        env: ClientEnv<'a>,
+        algorithms: Vec<&'static str>,
+        login: &Login<'_>,
+        host_algorithms: &[&'static str],
+        limits: SetupLimits,
+    ) -> Result<Established<'a>> {
+        let server = Greeted::by(stream, limits.clock)?;
+        log_in(
+            server,
+            env,
+            algorithms,
+            login,
+            host_algorithms,
+            limits.auth_read,
+        )
+    }
+
     fn check_for(strict: Strict, user_files: Vec<PathBuf>) -> HostCheck {
         HostCheck {
             name: "h".into(),
             display_host: "h".into(),
             address: "127.0.0.1".into(),
-            user_files,
-            global_files: Vec::new(),
+            files: Arc::new(KnownHostsFiles {
+                user: user_files,
+                global: Vec::new(),
+            }),
             strict,
             hash: false,
             batch: true,
@@ -3228,7 +3719,10 @@ mod tests {
         // Absent is empty, and an absent global file does not change that.
         let absent = dir.path().join("absent");
         let mut check = check_for(Strict::No, vec![absent.clone()]);
-        check.global_files = vec![dir.path().join("absent2")];
+        check.files = Arc::new(KnownHostsFiles {
+            user: vec![dir.path().join("absent")],
+            global: vec![dir.path().join("absent2")],
+        });
         check.check(&blob).unwrap();
         check.record_accepted();
         assert!(fs::read_to_string(&absent).unwrap().contains("ssh-ed25519"));
@@ -3447,7 +3941,7 @@ mod tests {
     #[test]
     fn refused_decryption_never_repeats_the_passphrase_prompt() {
         let identity = Identity {
-            path: PathBuf::from("/key"),
+            path: Path::new("/key"),
             file: PrivateKeyFile::parse(
                 &UNLIMITED,
                 include_str!("../tests/fixtures/protected_ed25519"),
@@ -3501,15 +3995,17 @@ mod tests {
             .unwrap();
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load_identity(&UNLIMITED, path.clone(), &quiet())
+        assert!(load_identity(&UNLIMITED, &path, &quiet())
             .unwrap()
             .is_none());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(
-            matches!(load_identity(&td_alloc::Alloc::new(0), path.clone(), &quiet()),
+            matches!(load_identity(&td_alloc::Alloc::new(0), &path, &quiet()),
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
         );
-        assert!(load_identity(&UNLIMITED, path, &quiet()).unwrap().is_some());
+        assert!(load_identity(&UNLIMITED, &path, &quiet())
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -3627,6 +4123,7 @@ mod tests {
             random: RandomSource(File::open("/dev/urandom").unwrap()),
             check: check_for(Strict::No, Vec::new()),
             pinned: None,
+            first: None,
         }
     }
 
@@ -3658,6 +4155,7 @@ mod tests {
             want_tty: false,
             stdin_is_tty: false,
             guard: None,
+            modes: None,
             max_packet: CHANNEL_MAX_PACKET,
             start_stdin: None,
             stdin_null: false,
@@ -4363,6 +4861,7 @@ mod tests {
                 prompts: 3,
                 batch: true,
                 logger: &logger,
+                terminal: None,
             };
             let limits = SetupLimits {
                 clock: SetupClock::until(Some(Duration::from_secs(1))),
@@ -4479,6 +4978,7 @@ mod tests {
             prompts: 3,
             batch: true,
             logger: &logger,
+            terminal: None,
         };
         let limits = SetupLimits {
             clock: SetupClock::default(),
@@ -4797,13 +5297,13 @@ mod tests {
         assert!(session.exit_code.is_none());
     }
 
-    fn test_identity() -> Vec<Identity> {
+    fn test_identity() -> Vec<Identity<'static>> {
         let text = PrivateKey::from_seed_in(&UNLIMITED, &[5; 32], "")
             .unwrap()
             .to_file_in(&UNLIMITED, 1)
             .unwrap();
         vec![Identity {
-            path: PathBuf::from("/test/key"),
+            path: Path::new("/test/key"),
             file: PrivateKeyFile::parse(&UNLIMITED, &text).unwrap(),
         }]
     }
@@ -4843,6 +5343,7 @@ mod tests {
             prompts: 3,
             batch: true,
             logger: &logger,
+            terminal: None,
         };
         let limits = SetupLimits {
             clock: SetupClock::default(),
@@ -4913,6 +5414,7 @@ mod tests {
                 prompts: 3,
                 batch: true,
                 logger: &logger,
+                terminal: None,
             };
             let limits = SetupLimits {
                 clock: SetupClock::default(),
@@ -4971,6 +5473,7 @@ mod tests {
                     prompts: 3,
                     batch: true,
                     logger: &logger,
+                    terminal: None,
                 };
                 let limits = SetupLimits {
                     clock: SetupClock::default(),

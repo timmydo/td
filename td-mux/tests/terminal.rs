@@ -21,6 +21,9 @@ use std::{
 use td_fs::TempDir;
 use td_pty::{ChildCommand, Output, Pty};
 
+#[path = "terminal/reconnect.rs"]
+mod reconnect;
+
 const EXE: &str = env!("CARGO_BIN_EXE_td-mux");
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -451,67 +454,13 @@ fn rejects_untrusted_path_wrong_modes_non_tty_and_command_arguments() {
 #[test]
 #[ignore = "set TD_MUX_SSH_BIN to a directory with td-sshd, td-ssh and td-ssh-keygen"]
 fn reattach_after_losing_a_real_ssh_connection() {
-    struct Daemon(Child);
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let bin = std::path::PathBuf::from(std::env::var_os("TD_MUX_SSH_BIN").unwrap());
+    let bin = reconnect::programs();
     let home = Home::new();
     let dir = home.0.path();
     symlink(EXE, dir.join("mux")).unwrap();
-    for key in ["client", "host"] {
-        assert!(Command::new(bin.join("td-ssh-keygen"))
-            .args(["-q", "-t", "ed25519", "-N", "", "-f", key])
-            .env_clear()
-            .env("HOME", dir)
-            .current_dir(dir)
-            .status()
-            .unwrap()
-            .success());
-    }
-    fs::create_dir(dir.join(".ssh")).unwrap();
-    fs::set_permissions(dir.join(".ssh"), fs::Permissions::from_mode(0o700)).unwrap();
-    let authorized = dir.join(".ssh/authorized_keys");
-    fs::copy(dir.join("client.pub"), &authorized).unwrap();
-    fs::set_permissions(authorized, fs::Permissions::from_mode(0o600)).unwrap();
-    let config = dir.join("sshd_config");
-    fs::write(&config,format!("Port 0\nListenAddress 127.0.0.1\nHostKey {}/host\nAuthorizedKeysFile .ssh/authorized_keys\nPermitRootLogin no\n",dir.display())).unwrap();
-    let log = dir.join("sshd.log");
-    let mut daemon = Daemon(
-        Command::new(bin.join("td-sshd"))
-            .arg("-f")
-            .arg(config)
-            .args(["--single-user", "tester"])
-            .env_clear()
-            .env("HOME", dir)
-            .env("SHELL", "/bin/sh")
-            .current_dir(dir)
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let until = Instant::now() + WAIT;
-    let port = loop {
-        let text = fs::read_to_string(&log).unwrap();
-        if let Some(port) = text
-            .split("listening on port ")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.parse::<u16>().ok())
-        {
-            break port;
-        }
-        assert!(
-            Instant::now() < until && daemon.0.try_wait().unwrap().is_none(),
-            "{text}"
-        );
-        thread::sleep(Duration::from_millis(25));
-    };
-    let key = fs::read_to_string(dir.join("host.pub")).unwrap();
-    fs::write(dir.join("known_hosts"), format!("[127.0.0.1]:{port} {key}")).unwrap();
+    let daemon = reconnect::Daemon::start(&home, "host");
+    let port = daemon.port;
+    fs::write(dir.join("known_hosts"), daemon.known_as(port)).unwrap();
     let launch = |cmd: &str| {
         home.launch(
             &bin.join("td-ssh"),

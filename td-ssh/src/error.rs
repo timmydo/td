@@ -194,6 +194,14 @@ pub fn diagnostic(text: &str) {
     let _ = Patient(io::stderr().lock()).write_all(line.as_bytes());
 }
 
+pub(crate) fn diagnostic_args(text: fmt::Arguments<'_>) {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    match td_alloc::format_in(&admission, text) {
+        Ok(text) => diagnostic(&text),
+        Err(_) => diagnostic("out of memory"),
+    }
+}
+
 /// Use the descriptor itself: Stdout treats EBADF as a successful write.
 pub(crate) fn stdout_writer() -> io::Result<Patient<std::fs::File>> {
     Ok(Patient(io::stdout().as_fd().try_clone_to_owned()?.into()))

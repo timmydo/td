@@ -670,8 +670,8 @@ no other is read: a copied configuration may need editing.
   `SendEnv` (patterns, against the local environment, sending valid names only; OpenSSH's
   `-PATTERN` clearing is not implemented, so such a word clears nothing and, being no
   valid name, sends nothing), `LogLevel`, `RequestTTY`, `PreferredAuthentications` (must include
-  `publickey`), `RemoteCommand` (below), and `RekeyLimit` in bytes, which can only lower the
-  compiled limit and refuses a time.
+  `publickey`), `RemoteCommand` and td's own `Reconnect` (both below), and `RekeyLimit` in
+  bytes, which can only lower the compiled limit and refuses a time.
 - *Algorithm lists.* For `KexAlgorithms` and `Ciphers`, `+` and `^` keep the
   compiled set, `-` subtracts, and a plain list intersects. For
   `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms`, a plain list selects and
@@ -736,6 +736,100 @@ Host box
     RequestTTY yes
     RemoteCommand td-mux open work --here
 ```
+
+**Reconnecting.** `Reconnect yes`, a keyword of td-ssh alone, lets an interactive session
+outlive its connection. It acts only where the command is a configured `RemoteCommand` and
+both ends have a terminal, so never for `git`, `td-remote`, a command on the line or a
+plain shell, where a second run would be another session or a repeated effect. The command
+must be one that finds the person's work again, as `td-mux open` does. One file serves
+stock `ssh` too with `IgnoreUnknown Reconnect` before it:
+
+```text
+Host box
+    HostName box.example.org
+    RequestTTY yes
+    RemoteCommand td-mux open work --here
+    IgnoreUnknown Reconnect
+    Reconnect yes
+```
+
+*Noticing.* Any packet shows that the line lives. After 5 s without one td-ssh sends a
+`keepalive@openssh.com` request, which the server's connection layer answers however busy
+or silent the program is; a key pressed after a second of quiet brings the question
+forward. 15 s without any packet after a question end the connection.
+`ServerAliveInterval` replaces the 5 and, times `ServerAliveCountMax` or its default of
+3, the 15. A total loss of 10 s ends nothing, since TCP repeats a segment about 6 s and
+again 13 s after it was first sent, nor do satellite delays or a line that is merely slow.
+A write that makes no progress for the 15 s, or 900 s if that is less, ends the connection
+too. Seconds count as the client's own loop runs through them, never faster than the
+clock, so a client that was stopped or stuck blames nobody, and an answer that came
+meanwhile counts with the next second.
+
+Every second td-ssh also asks the kernel which address it would now reach the server from,
+by connecting a UDP socket that sends nothing. A different one asks the server at once and
+leaves 5 s for an answer, enough for four resends, so a cable plugged in beside a working
+Wi-Fi changes nothing. If the connection's own address has left the machine too, no answer
+can arrive and it is over 2 s after the change. No route at all is no evidence: a
+Wi-Fi that drops and takes the same address again keeps the connection if it is back
+within the ordinary limits. A move between networks that gives the same address is noticed
+by those limits alone. After a sleep, seen by the wall clock having run more than 5 s
+ahead of the monotonic one, the server is asked at once and has the ordinary 15 s,
+whatever was still unanswered before it.
+
+*Coming back.* The session is over if its exit status arrived, whatever happens to the
+connection. Otherwise a lost connection, or a server that says it is going, leads to
+`Connection to box lost, reconnecting. Ctrl-C ends.` First the private modes the far side
+switched on are switched off again, the alternate screen, mouse, paste and cursor modes
+among them, with colours, character set and keypad reset. Attempts follow at once and
+then 1, 2, 4 and every 5 s after a failure, at once again when the outgoing address
+changes. Each has 10 s to connect and 10 s to exchange keys if `ConnectTimeout` sets no
+other limit. During the login each answer and each write may take 10 s, or a longer
+`ConnectTimeout`, and less where the first connection's own limit is less; the time at a
+passphrase prompt does not count. From there the session's own noticing applies. So a
+line that dies at any point of an attempt holds up the next by seconds. An attempt runs
+on its own thread and is left to its limits if the network changes under it. A name that
+does not resolve, a refusal, a timeout, a connection that ends and an answer that is not
+SSH, such as a public network's login page, are tried again, with the reason said once
+the pause is at its longest. A refused login, a host key
+that is not right and any protocol error end td-ssh with their message and status 255. A
+connection that lasted less than 30 s counts as a failed attempt, so a server that ends
+every session at once is asked every 5 s. There is no last attempt; Ctrl-C, at an
+attempt's passphrase prompt too, and `~.` end the wait, with status 130 and not the 255
+that a loop around `ssh` takes for a lost line. Return is a key like any other, but `~`
+alone waits for the next one, since `~.` must not take the session first.
+
+Only a person takes a session back after an absence, since it may be in use elsewhere by
+then. After a sleep, or 5 minutes after the loss, td-ssh stops trying and says
+`Connection to box lost. Press a key to reconnect, Ctrl-C ends.` Five minutes are longer
+than the restart of a router or a server, a tunnel or a walk through a building, and the
+cost of being wrong is one key. A connection that was still being made when the machine
+fell asleep is dropped on waking.
+
+A reconnection is a first connection in every check, and stricter in one: the host key
+must pass `known_hosts` and be the one the session began with, whose algorithm alone is
+offered. Another key that `known_hosts` also holds ends td-ssh with a sentence of its own.
+The first key passes where `known_hosts` does not hold it, as with
+`UserKnownHostsFile none`, except under `StrictHostKeyChecking yes`.
+Nothing about the host is asked or recorded a second time. Private keys are read from
+their files again, and dropped when the login is through: no key, passphrase or other
+secret is held for a reconnection. So a protected key's passphrase is asked for each time,
+once the server has been reached and accepts that key, at the ordinary prompt.
+
+*Keys.* What was typed before the loss was noticed was sent on the old connection. The
+server receives it there once or never; it is not sent again. What is typed from the
+notice until the next session has its terminal is thrown away, the key that was asked for
+included. The terminal stays raw throughout, so that none of it reaches the local shell,
+and its reads end every fifth of a second, so that they can stop without a key. The
+new session is told the terminal's size of that moment.
+
+*The far side.* An authenticated connection whose client is gone holds a td-sshd session
+process and its signer until its keepalives go unanswered, 900 s ("Server process model",
+*Keepalive*), and with `td-mux open` nothing else: the attachment it had is ended by the
+next one. td-sshd does not limit authenticated connections, so changing networks many
+times refuses nothing. An attempt that dies before its login holds one of the 8
+unauthenticated connections a source may have, for 30 s at most in td's images. Eight that
+are cut off within 30 s, which takes eight losses, not eight failures to connect, would
+have the next refused, and tried again.
 
 **No agent.** `SSH_AUTH_SOCK` is ignored. A key held only in an agent elsewhere
 does not authenticate through td-ssh.
@@ -892,7 +986,9 @@ user authentication, host-key pinning, algorithm restrictions and rekeying.
   packet layers that stops reading, holds its window shut, leaves a rekey hanging or
   floods. The session loop is reached no other way: `~.` under each of those, the
   terminal after each, a refused PTY, a closed stdout's `eow@openssh.com`, inherited
-  `O_NONBLOCK` streams, and a flood's bound by what the socket would take.
+  `O_NONBLOCK` streams, a flood's bound by what the socket would take, and `Reconnect`
+  across lost, silent, refusing and changed servers. td-mux's fixture has it end to end,
+  with td-sshd and a line that goes dead between them (`td-mux/DESIGN.md`).
 - The fences that only a run as root would otherwise show, the uid 0 refusals, the
   locked account and `--single-user` as root, are pure functions with tests of their
   own, whose call sites `tests/confinement.rs` pins.

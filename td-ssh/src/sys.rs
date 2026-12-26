@@ -86,11 +86,25 @@ impl Termios {
         self.lflag &= !(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
         self.cflag &= !(CSIZE | PARENB);
         self.cflag |= CS8;
+        self.reading(1, 0)
+    }
+
+    /// Raw, with a read that returns after a fifth of a second without a key.
+    pub fn raw_polled(self) -> Self {
+        self.raw().reading(0, 2)
+    }
+
+    /// Raw, with a read that returns what there is.
+    pub fn raw_now(self) -> Self {
+        self.raw().reading(0, 0)
+    }
+
+    fn reading(mut self, least: u8, tenths: u8) -> Self {
         if let Some(slot) = self.cc.get_mut(VMIN) {
-            *slot = 1;
+            *slot = least;
         }
         if let Some(slot) = self.cc.get_mut(VTIME) {
-            *slot = 0;
+            *slot = tenths;
         }
         self
     }
