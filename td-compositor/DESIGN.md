@@ -1597,7 +1597,30 @@ acceleration curve, so the one constant serves both reach and precision: a
 60-70 mm pad crosses about 1000 px per stroke, and one pixel is a sixteenth
 of a millimetre.
 
-Buttons are unchanged. A clickpad's press arrives as `BTN_LEFT` and is
+One finger tapping for 30 to 180 ms gives a left click on lift. Both
+axes must be known at landing. Throughout the tap, the sum of the
+absolute X and Y distances from there must stay below 16 whole scaled
+pixels (about 1 mm). The first contact report alone can start a tap.
+Additional fingers, a replacement tracking ID, physical button changes
+or a held button on the pad, relative motion and wheel steps cancel it.
+When no seat button is held at lift, the ordinary button path takes the
+press and release in the same frame, including its overlay and grab rules.
+
+A touchpad report timestamped from the last received non-modifier
+keyboard press or repeat up to 250 ms later suppresses that contact’s
+pointing, scrolling and taps until lift. Reports timestamped before
+the key are outside this window, including after a wall clock step in
+an unpaired session. This uses evdev timestamps across the seat and
+stores no typed character. Physical buttons still work.
+
+An `ABS_MT_TOOL_TYPE` palm report also suppresses the contact. Slots
+0 through 127 retain their tool type across tracking IDs until it
+changes or the stream is discarded. At each report an active palm
+slot suppresses contact even if the palm was named only while
+hovering or in an earlier contact. Unmarked palms cannot be detected
+by shape.
+
+A clickpad's press arrives as `BTN_LEFT` and is
 forwarded with its frame. `BTN_TOUCH` and the `BTN_TOOL_*` keys lie outside
 both `BTN_MOUSE..=BTN_TASK` and the XKB key range, so no client sees them.
 A discard — `SYN_DROPPED`, a button overflow, or the attention cutoff's
@@ -1614,8 +1637,8 @@ NO place for a touchpad and asks the device nothing. A touchpad prints
 `TD-POINTER-TOUCHPAD` with its span and resolution in place of the absolute
 marker.
 
-Deferred: tap-to-click, edge scrolling, palm rejection, pointer
-acceleration and per-slot multitouch tracking. A device that changes
+Deferred: edge scrolling, pointer acceleration and per-slot
+coordinate tracking. A device that changes
 the emulated finger without sending a tool or tracking ID transition
 can still report a jump. The td-vmm fixture has no touchpad. The
 tests in `input.rs` use synthetic touchpad reports.
@@ -6837,7 +6860,8 @@ The landing must prove:
   tablet; its single-finger travel is a distance scaled by resolution or
   span with the remainder carried. Two fingers scroll on one axis without
   moving the pointer, a new contact and a hover move nothing, a clickpad
-  press is delivered while contact keys are not, and
+  press is delivered while contact keys are not, a short stationary tap
+  clicks once, a palm or recent typing suppresses the contact, and
   a discard forgets contact keys and named axes so neither a lost key nor a
   newer snapshot moves the pointer;
 - a batch of 32 pointer reports delivers 32 frames and takes one paint, a lone

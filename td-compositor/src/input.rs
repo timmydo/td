@@ -54,6 +54,9 @@ const REL_HWHEEL: u16 = 6;
 const REL_WHEEL: u16 = 8;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_TOOL_TYPE: u16 = 0x37;
+const MT_TOOL_PALM: i32 = 2;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const KEY_ESC: u16 = 1;
 const KEY_TAB: u16 = 15;
@@ -189,6 +192,8 @@ const TOUCHPAD_PX_PER_MM: i64 = 16;
 const TOUCHPAD_SPAN_PX: i64 = 1024;
 /// Three millimetres of pad travel per emulated wheel notch.
 const TOUCHPAD_NOTCH: i32 = 48;
+const TAP_MS: std::ops::RangeInclusive<u32> = 30..=180;
+const TYPING_GUARD_NS: u128 = 250_000_000;
 const MAX_XKB_EVDEV_KEY: u16 = 247;
 const KEY_EQUAL: u16 = 13;
 const KEY_LEFTBRACE: u16 = 26;
@@ -366,6 +371,7 @@ struct KeyBindings {
     screenshot_open: bool,
     asking: bool,
     consumed: BTreeSet<(usize, u16)>,
+    last_typing: Option<u128>,
     pointer_pending: BTreeSet<usize>,
     pointer_pressed: BTreeSet<(usize, u16)>,
     pointer_forwarded: BTreeSet<u16>,
@@ -1804,8 +1810,32 @@ struct TouchTrack {
     /// One bit per `EXTRA_FINGER_TOOLS` entry held.
     extra: u8,
     scroll: TouchScroll,
+    was_down: bool,
+    blocked: bool,
+    slot: i32,
+    active_slots: u128,
+    palm_slots: u128,
+    tap: Option<Tap>,
     x: TouchAxis,
     y: TouchAxis,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Tap {
+    start: u32,
+    x: i32,
+    y: i32,
+}
+
+impl Tap {
+    fn near(self, axes: AbsoluteAxes, x: i32, y: i32) -> bool {
+        let (sx, sy) = touch_scales(axes);
+        let distance = |now, then, scale| {
+            let delta = i64::from(now) - i64::from(then);
+            touch_pixels(delta, scale, &mut 0).unsigned_abs()
+        };
+        distance(x, self.x, sx).saturating_add(distance(y, self.y, sy)) < 16
+    }
 }
 
 /// Choose one axis once per gesture. Drifting across the other axis
@@ -1849,6 +1879,13 @@ impl TouchScroll {
 }
 
 impl TouchTrack {
+    fn slot_bit(&self) -> u128 {
+        u32::try_from(self.slot)
+            .ok()
+            .and_then(|n| 1u128.checked_shl(n))
+            .unwrap_or(0)
+    }
+
     fn release(&mut self) {
         self.x.release();
         self.y.release();
@@ -1857,7 +1894,12 @@ impl TouchTrack {
 
     fn key(&mut self, code: u16, pressed: bool) {
         match code {
-            BTN_TOUCH => self.touch = pressed,
+            BTN_TOUCH => {
+                if pressed {
+                    self.tap = None;
+                }
+                self.touch = pressed;
+            }
             BTN_TOOL_FINGER => self.finger = pressed,
             BTN_TOOL_DOUBLETAP => self.double = pressed,
             _ => {
@@ -1877,7 +1919,44 @@ impl TouchTrack {
                 }
             }
         }
+        if self.double || self.extra != 0 {
+            self.tap = None;
+        }
         self.release();
+    }
+
+    /// A scroll or physical click cannot turn into a tap when one finger
+    /// remains. Only the first report of a contact can arm it.
+    fn tap(&mut self, axes: AbsoluteAxes, time: u32, clean: bool) -> bool {
+        let was_down = std::mem::replace(&mut self.was_down, self.touch);
+        let blocked = self.blocked;
+        if !self.touch {
+            self.blocked = false;
+        }
+        let previous = self.tap.take();
+        if blocked || !clean || self.double || self.extra != 0 {
+            return false;
+        }
+        let (Some(x), Some(y)) = (self.x.reported, self.y.reported) else {
+            return false;
+        };
+        if !was_down {
+            if self.touch && self.finger {
+                self.tap = Some(Tap { start: time, x, y });
+            }
+            return false;
+        }
+        let Some(tap) = previous.filter(|tap| tap.near(axes, x, y)) else {
+            return false;
+        };
+        let elapsed = time.wrapping_sub(tap.start);
+        if self.touch {
+            if self.finger && elapsed <= *TAP_MS.end() {
+                self.tap = Some(tap);
+            }
+            return false;
+        }
+        TAP_MS.contains(&elapsed)
     }
 
     fn motion(
@@ -1889,7 +1968,10 @@ impl TouchTrack {
     ) -> (i32, i32) {
         self.x.reported = raw_x.or(self.x.reported);
         self.y.reported = raw_y.or(self.y.reported);
-        if !self.touch || self.extra != 0 || self.finger == self.double {
+        // The slot tool type persists across tracking IDs. Wait until
+        // SYN_REPORT so a new finger can replace the previous palm.
+        self.blocked |= self.active_slots & self.palm_slots != 0;
+        if self.blocked || !self.touch || self.extra != 0 || self.finger == self.double {
             return (0, 0);
         }
         let (scale_x, scale_y) = touch_scales(axes);
@@ -2016,6 +2098,7 @@ enum PointerPlace {
 
 #[derive(Debug, Eq, PartialEq)]
 struct PointerFrame {
+    tap: bool,
     time: u32,
     place: PointerPlace,
     buttons: Vec<PointerButtonTransition>,
@@ -2915,6 +2998,7 @@ impl AutomationSeat {
             }
         }
         let frame = PointerFrame {
+            tap: false,
             time: report.time,
             place: PointerPlace::At {
                 x: Fraction {
@@ -3406,11 +3490,32 @@ impl PointerMotion {
             // since only a declared range turns a value into a place.
             (EV_ABS, ABS_X) => self.abs_x = Some(event.value),
             (EV_ABS, ABS_Y) => self.abs_y = Some(event.value),
+            (EV_ABS, ABS_MT_SLOT) => {
+                if let Some(track) = self.touchpad.as_mut() {
+                    track.slot = event.value;
+                }
+            }
             // A replacement inside one report can switch the emulated
             // position to another finger without a change of tool count.
             (EV_ABS, ABS_MT_TRACKING_ID) => {
                 if let Some(track) = self.touchpad.as_mut() {
+                    if event.value >= 0 {
+                        track.active_slots |= track.slot_bit();
+                        track.tap = None;
+                    } else {
+                        track.active_slots &= !track.slot_bit();
+                    }
                     track.release();
+                }
+            }
+            (EV_ABS, ABS_MT_TOOL_TYPE) => {
+                if let Some(track) = self.touchpad.as_mut() {
+                    if event.value == MT_TOOL_PALM {
+                        track.blocked = true;
+                        track.palm_slots |= track.slot_bit();
+                    } else {
+                        track.palm_slots &= !track.slot_bit();
+                    }
                 }
             }
             (EV_KEY, BTN_MOUSE..=BTN_TASK)
@@ -3515,10 +3620,18 @@ impl PointerMotion {
             horizontal: std::mem::take(&mut self.hwheel),
         };
         let (raw_x, raw_y) = (self.abs_x.take(), self.abs_y.take());
+        let mut tap = false;
         let place = match axes {
             Some(axes) if self.touchpad.is_some() => {
                 let (x, y) = self.touchpad.as_mut().map_or((0, 0), |track| {
-                    track.motion(axes, raw_x, raw_y, &mut scroll)
+                    let motion = track.motion(axes, raw_x, raw_y, &mut scroll);
+                    let clean = buttons.is_empty()
+                        && self.pressed.is_empty()
+                        && scroll.is_still()
+                        && dx == 0
+                        && dy == 0;
+                    tap = track.tap(axes, time, clean);
+                    motion
                 });
                 PointerPlace::By {
                     dx: dx.saturating_add(x),
@@ -3549,10 +3662,11 @@ impl PointerMotion {
         // other trace: a notch moves the pointer nowhere and presses nothing,
         // so a frame asked only about motion and buttons would drop every
         // scroll that arrived without one.
-        if silent && buttons.is_empty() && scroll.is_still() {
+        if silent && buttons.is_empty() && scroll.is_still() && !tap {
             return None;
         }
         Some(PointerFrame {
+            tap,
             time,
             place,
             buttons,
@@ -4726,6 +4840,26 @@ fn apply_locked<T: InputTarget>(
     pointer: &mut PointerMotion,
     axes: Option<AbsoluteAxes>,
 ) -> Result<(), String> {
+    if event.kind == EV_KEY
+        && event.code <= MAX_XKB_EVDEV_KEY
+        && !MODIFIER_KEYS.contains(&event.code)
+        && matches!(event.value, KEY_PRESS | KEY_REPEAT)
+    {
+        // Readers can acquire this lock out of timestamp order. Unpaired
+        // evdev streams can also step backward with the realtime clock.
+        bindings.last_typing = Some(event.timestamp);
+    }
+    if event.kind == EV_SYN
+        && event.code == SYN_REPORT
+        && bindings
+            .last_typing
+            .and_then(|start| event.timestamp.checked_sub(start))
+            .is_some_and(|age| age < TYPING_GUARD_NS)
+    {
+        if let Some(track) = pointer.touchpad.as_mut() {
+            track.blocked = true;
+        }
+    }
     let frame = pointer.feed(event, axes);
     if event.kind == EV_REL
         || event.kind == EV_ABS
@@ -4822,25 +4956,44 @@ fn deliver_pointer_frame<T: InputTarget>(
         return finish_attention(runtime, bindings);
     }
     bindings.sync_prompt(runtime.asking());
-    let mut buttons = bindings.pointer_device_changes(device, &frame.buttons, frame.time);
+    const TAP: &[PointerButtonTransition] = &[
+        PointerButtonTransition {
+            code: BTN_LEFT,
+            pressed: true,
+        },
+        PointerButtonTransition {
+            code: BTN_LEFT,
+            pressed: false,
+        },
+    ];
+    let transitions = if frame.tap && bindings.pointer_pressed.is_empty() {
+        TAP
+    } else {
+        &frame.buttons
+    };
+    let mut buttons = bindings.pointer_device_changes(device, transitions, frame.time);
     // The launcher is asked only about THIS device's own presses. The seat's
     // changes are no guide while an overlay withholds presses: those never
     // reach the forwarded set, so another device's release can read there
     // as a press. A report that pressed nothing asks nothing, which also
     // keeps plain motion off a second runtime lock.
-    let pressed_here = frame.buttons.iter().any(|button| button.pressed);
+    let pressed_here = transitions.iter().any(|button| button.pressed);
     // A left press on the open launcher is the launcher's, answered below
     // once the report has put the pointer where the press was made. Not
     // while the sheet is up: that outranks the launcher, and it is never
     // up beside it anyway.
     let launcher_press = bindings.launcher_open
         && !bindings.help_open
-        && frame
-            .buttons
+        && transitions
             .iter()
             .any(|button| button.pressed && button.code == BTN_LEFT);
     if bindings.launcher_open || bindings.help_open || bindings.screenshot_open {
-        buttons.retain(|button| button.state == PointerButtonState::Released);
+        // Only pair a release with a press that reached the client.
+        buttons.retain(|button| {
+            button.state == PointerButtonState::Released
+                && u16::try_from(button.button)
+                    .is_ok_and(|code| bindings.pointer_forwarded.contains(&code))
+        });
     }
     let delivery = match frame.place {
         // The wheel joins this silence test for the reason it joined the
@@ -5275,6 +5428,7 @@ impl DeviceState<'_> {
         self.axes = Some(fresh);
         self.pointer.hold(fresh.x.value, fresh.y.value);
         Some(PointerFrame {
+            tap: false,
             time,
             place: PointerPlace::At {
                 x: AbsoluteAxes::fraction(fresh.x, fresh.x.value),
@@ -7292,6 +7446,233 @@ mod tests {
             ]
         );
         assert_eq!(target.pointer_frames.len(), 4);
+    }
+
+    #[test]
+    fn touchpad_tap_needs_known_axes_and_continuous_contact() {
+        let axes = Some(touchpad_axes());
+        for cancel in [
+            key(BTN_TOOL_DOUBLETAP, KEY_PRESS),
+            abs(10, ABS_MT_TRACKING_ID, 7),
+            abs(10, ABS_Y, 1800),
+        ] {
+            let mut pad = PointerMotion::touchpad();
+            pad.feed(key(BTN_TOUCH, KEY_PRESS), axes);
+            pad.feed(key(BTN_TOOL_FINGER, KEY_PRESS), axes);
+            pad.feed(abs(0, ABS_X, 2000), axes);
+            if cancel.code != ABS_Y {
+                pad.feed(abs(0, ABS_Y, 1800), axes);
+            }
+            pad.feed(syn(0), axes);
+            pad.feed(cancel, axes);
+            if cancel.code == BTN_TOOL_DOUBLETAP {
+                pad.feed(key(BTN_TOOL_DOUBLETAP, KEY_RELEASE), axes);
+            }
+            pad.feed(syn(10), axes);
+            pad.feed(key(BTN_TOUCH, KEY_RELEASE), axes);
+            pad.feed(key(BTN_TOOL_FINGER, KEY_RELEASE), axes);
+            assert_eq!(pad.feed(syn(40), axes), None);
+        }
+    }
+
+    #[test]
+    fn touchpad_typing_window_has_two_bounds_across_devices() {
+        for (code, value, start, blocked) in [
+            (30, KEY_PRESS, 400, false),
+            (30, KEY_PRESS, 1000, true),
+            (30, KEY_REPEAT, 1249, true),
+            (30, KEY_PRESS, 1250, false),
+            (KEY_LEFTSHIFT, KEY_PRESS, 1050, false),
+        ] {
+            let runtime = Mutex::new(RecordingTarget::default());
+            let mut bindings = KeyBindings::default();
+            let mut keyboard = PointerMotion::default();
+            let mut pad = PointerMotion::touchpad();
+            for timestamp in [60_000_000_000, 1_000_000_000] {
+                apply_locked(
+                    &runtime,
+                    Event {
+                        timestamp,
+                        ..key(code, value)
+                    },
+                    1,
+                    &mut bindings,
+                    &mut keyboard,
+                    None,
+                )
+                .unwrap();
+            }
+            let mut send = |event| {
+                apply_locked(
+                    &runtime,
+                    event,
+                    2,
+                    &mut bindings,
+                    &mut pad,
+                    Some(touchpad_axes()),
+                )
+                .unwrap()
+            };
+            for event in [
+                key(BTN_TOUCH, KEY_PRESS),
+                key(BTN_TOOL_FINGER, KEY_PRESS),
+                abs(start, ABS_X, 2000),
+                abs(start, ABS_Y, 2000),
+                syn(start),
+                abs(start + 300, ABS_X, 2500),
+                syn(start + 300),
+                key(BTN_TOOL_FINGER, KEY_RELEASE),
+                key(BTN_TOOL_DOUBLETAP, KEY_PRESS),
+                syn(start + 310),
+                abs(start + 320, ABS_Y, 2300),
+                syn(start + 320),
+            ] {
+                send(event);
+            }
+            let expected = usize::from(!blocked);
+            {
+                let target = runtime.lock().unwrap();
+                assert_eq!(target.pointer_frames.len(), 2 * expected, "{start}");
+                assert_eq!(target.pointer_scrolls.len(), expected, "{start}");
+            }
+            for event in [
+                key(BTN_LEFT, KEY_PRESS),
+                syn(start + 330),
+                key(BTN_LEFT, KEY_RELEASE),
+                syn(start + 340),
+                key(BTN_TOUCH, KEY_RELEASE),
+                key(BTN_TOOL_DOUBLETAP, KEY_RELEASE),
+                syn(start + 350),
+            ] {
+                send(event);
+            }
+            assert_eq!(
+                runtime.lock().unwrap().pointer_frames.len(),
+                2 * expected + 2
+            );
+        }
+    }
+
+    #[test]
+    fn touchpad_palm_type_survives_hover_and_slot_reuse() {
+        let mut pad = PointerMotion::touchpad();
+        let axes = Some(touchpad_axes());
+        for id in 1..=3 {
+            pad.feed(abs(1, 0x2f, 3), axes);
+            pad.feed(abs(1, ABS_MT_TRACKING_ID, id), axes);
+            if id == 1 {
+                pad.feed(abs(1, ABS_MT_TOOL_TYPE, MT_TOOL_PALM), axes);
+            }
+            if id == 3 {
+                pad.feed(abs(1, ABS_MT_TOOL_TYPE, 0), axes);
+            }
+            pad.feed(syn(1), axes);
+            land(&mut pad, axes, 2, 2000, 1800);
+            pad.feed(abs(3, ABS_X, 2010), axes);
+            assert_eq!(pad.feed(syn(3), axes).is_some(), id == 3);
+            pad.feed(abs(42, ABS_MT_TRACKING_ID, -1), axes);
+            pad.feed(key(BTN_TOUCH, KEY_RELEASE), axes);
+            pad.feed(key(BTN_TOOL_FINGER, KEY_RELEASE), axes);
+            assert_eq!(pad.feed(syn(42), axes).is_some(), id == 3);
+        }
+    }
+
+    #[test]
+    fn touchpad_tap_thresholds_and_capture() {
+        let axes = Some(touchpad_axes());
+        let tap = |ms, x, y| {
+            let mut pad = PointerMotion::touchpad();
+            land(&mut pad, axes, 0, 2000, 1800);
+            pad.feed(abs(10, ABS_X, 2000 + x), axes);
+            pad.feed(abs(10, ABS_Y, 1800 + y), axes);
+            pad.feed(syn(10), axes);
+            pad.feed(abs(20, ABS_X, 2000), axes);
+            pad.feed(abs(20, ABS_Y, 1800), axes);
+            pad.feed(syn(20), axes);
+            pad.feed(key(BTN_TOUCH, KEY_RELEASE), axes);
+            pad.feed(key(BTN_TOOL_FINGER, KEY_RELEASE), axes);
+            pad.feed(syn(ms), axes)
+        };
+        assert_eq!(tap(29, 0, 0), None);
+        assert_eq!(tap(180, 40, 20), None);
+        let frame = tap(30, 35, 20).unwrap();
+        assert!(frame.tap);
+        let mut runtime = RecordingTarget::default();
+        let mut bindings = KeyBindings::default();
+        bindings.pointer_pressed.insert((2, BTN_LEFT));
+        deliver_pointer_frame(&mut runtime, &mut bindings, 1, &frame, &BTreeSet::new()).unwrap();
+        bindings.pointer_pressed.clear();
+        bindings.help_open = true;
+        deliver_pointer_frame(&mut runtime, &mut bindings, 1, &frame, &BTreeSet::new()).unwrap();
+        assert!(runtime.pointer_frames.is_empty());
+    }
+
+    #[test]
+    fn touchpad_taps_click_once_and_ignore_palms_typing_and_long_holds() {
+        let mut data = Vec::new();
+        for start in [100, 500, 900, 1300, 1700, 2100, 2500] {
+            if start == 1300 {
+                data.push(Event {
+                    timestamp: 1_290_000_000,
+                    ..key(30, KEY_PRESS)
+                });
+                data.push(Event {
+                    timestamp: 1_295_000_000,
+                    ..key(30, KEY_RELEASE)
+                });
+            }
+            data.extend([
+                key(BTN_TOUCH, KEY_PRESS),
+                key(BTN_TOOL_FINGER, KEY_PRESS),
+                abs(start, ABS_X, 3000),
+                abs(start, ABS_Y, 2100),
+                syn(start),
+            ]);
+            match start {
+                500 => data.extend([abs(550, ABS_X, 3350), syn(550)]),
+                900 => data.extend([abs(930, 0x37, 2), abs(930, ABS_X, 3500), syn(930)]),
+                2100 => data.extend([
+                    key(BTN_LEFT, KEY_PRESS),
+                    syn(2140),
+                    key(BTN_LEFT, KEY_RELEASE),
+                    syn(2160),
+                ]),
+                _ => {}
+            }
+            data.extend([
+                key(BTN_TOUCH, KEY_RELEASE),
+                key(BTN_TOOL_FINGER, KEY_RELEASE),
+                syn(start + if start == 1700 { 300 } else { 90 }),
+            ]);
+        }
+        let (target, result, _) = drain_touchpad(&data, None);
+        assert_eq!(result, Ok(()));
+        let left = |time, state| PointerButtonInput {
+            time,
+            button: u32::from(BTN_LEFT),
+            state,
+        };
+        let click = |time| {
+            (
+                time,
+                0,
+                0,
+                vec![
+                    left(time, PointerButtonState::Pressed),
+                    left(time, PointerButtonState::Released),
+                ],
+            )
+        };
+        assert_eq!(
+            target.pointer_frames,
+            [
+                click(190),
+                (550, 70, 0, Vec::new()),
+                (2140, 0, 0, vec![left(2140, PointerButtonState::Pressed)]),
+                (2160, 0, 0, vec![left(2160, PointerButtonState::Released)]),
+                click(2590),
+            ]
+        );
     }
 
     #[test]
@@ -10064,6 +10445,7 @@ mod tests {
             ..RecordingTarget::default()
         };
         let frame = PointerFrame {
+            tap: false,
             time: 1,
             place: PointerPlace::By { dx: 0, dy: 0 },
             buttons: vec![PointerButtonTransition {
@@ -10820,6 +11202,7 @@ mod tests {
                 value: 0
             }),
             Some(PointerFrame {
+                tap: false,
                 time: 9,
                 place: PointerPlace::By {
                     dx: i32::MAX,
@@ -11716,6 +12099,7 @@ mod tests {
                 value: 0,
             }),
             Some(PointerFrame {
+                tap: false,
                 time: 9,
                 place: PointerPlace::By { dx: 0, dy: 0 },
                 buttons: vec![

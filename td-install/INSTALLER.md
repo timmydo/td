@@ -81,8 +81,9 @@ T430s itself can show those work. A card in the built-in reader is readable
 but never an installation target. The compositor recognizes the touchpad
 from its sysfs properties. One finger moves the pointer and two scroll
 vertically or horizontally when the pad reports a two-finger contact.
-Physical buttons click. Tapping is not supported. The TrackPoint moves
-the pointer relatively. Its wired port is its
+A short one-finger tap clicks. The compositor suppresses touchpad gestures
+while typing and on a reported palm. Physical buttons still click. The
+TrackPoint moves the pointer relatively. The laptop's wired port is its
 network: an Intel 6205 card asks iwlwifi for a pinned file, and that has
 not been tried on the machine.
 
