@@ -242,8 +242,8 @@ PROFILE is a directory of public inputs, never secrets:
 
 Updates are the server's ordinary ones, `td-admin update-from-source` and a
 reboot. The services start only on a store with the schema they were built
-for. There is one version of it so far, so nothing changes a store's schema
-yet.
+for. There is one version of it so far. A test holds its text to that of the
+stores that exist, since nothing changes a store yet.
 
 ### The machine
 

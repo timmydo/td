@@ -3602,8 +3602,8 @@ command materials_prune() for owner {
 
 -- ---- the application log ------------------------------------------------
 --
--- Every service writes the log, and the owner reads it. An
--- append is one Txn: log_sweep, then log_record for each event in order.
+-- Every service may write the log, and the owner reads it. An append is
+-- one Txn: log_sweep, then log_record for each event in order.
 -- The log is a ring of 65,536 slots, of at most a 1,024-byte event and a
 -- 64-byte profile each, so under 72 MiB of rows.
 

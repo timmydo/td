@@ -44,6 +44,18 @@ fn schema_parses_and_plans() {
     assert_eq!(s.tables().len(), 38);
 }
 
+/// A store serves only the text it was made with, comments included. Before
+/// another digest goes here, the stores that exist need a migration.
+#[test]
+fn the_schema_is_the_one_of_the_stores_that_exist() {
+    let digest = td_db::checksum::sha256(SCHEMA.as_bytes());
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        digest,
+        "5f5226ada3ab99cb2a43f9b45db49d95ef58f940b02fbd2b389a58d5e48b4364"
+    );
+}
+
 fn widest(s: &Schema<'_>) -> Vec<(String, u32)> {
     let mut keys = Vec::new();
     let table_name = |t: &Table| s.text(t.name).to_string();
