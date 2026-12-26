@@ -288,6 +288,7 @@ fn fields(line: &str, slots: u8) -> Option<[&str; 10]> {
                 | "assignment"
                 | "check"
                 | "local"
+                | "clean"
                 | "interrupted"
                 | "settled"
         )
@@ -423,6 +424,11 @@ mod tests {
             stats.line(later, &mut buf).unwrap(),
             "health busy 260 1 0 1 0 0 260 assignment 260 stopped 1\n"
         );
+        // One that runs a clean check by itself waits for no person.
+        stats.record(1, Event::Blocked("clean"), start);
+        let line = stats.line(later, &mut buf).unwrap().to_owned();
+        assert_eq!(line, "health busy 260 1 0 1 0 0 260 clean 260\n");
+        assert!(fields(line.trim_end(), 2).is_some());
         // One that settles its job by itself is blocked, not stopped.
         stats.record(1, Event::Blocked("interrupted"), start);
         assert_eq!(

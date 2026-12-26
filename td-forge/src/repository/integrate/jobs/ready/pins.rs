@@ -1118,6 +1118,7 @@ mod tests {
                 &mut Relay {
                     progress: &mut |bytes| live.extend_from_slice(bytes),
                     ended: &mut || ended,
+                    contradicted: 0,
                 },
             );
             let td_curl = concat!(env!("CARGO_MANIFEST_DIR"), "/../net/src/td_curl.rs");

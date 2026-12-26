@@ -583,3 +583,29 @@ fn no_full_check_starts_while_a_group_lands() {
     // The oldest, prepared again on that main.
     assert!(second.job(30).unwrap().contains(C));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_builder_with_a_clean_check_leaves_the_full_ones_to_another() {
+    let (f, base) = pushed_all("candidate", &[A]);
+    f.run(&["set-builder", "repo", "z", "0", "2", "2"]);
+    f.run(&["set-builder", "repo", "y", "0", "1", "2"]);
+    let text = format!("{base} run 0\n");
+    assert!(ready::tell_clean(&f, "z", 0xaa, text.len(), &text));
+    let mut held = Peer::new(&f, "z", 4);
+    assert_eq!(held.job(4), None);
+    // Its small slot goes on.
+    push_on(&f, &base, B, "unsafe/b.md", "new\n");
+    f.run(PREPARE);
+    let mut small = Peer::new(&f, "z", 8);
+    assert!(small.job(30).unwrap().contains(B));
+    // It has the higher priority, and yet does not keep the other from it.
+    let mut other = Peer::new(&f, "y", 4);
+    assert!(other.job(30).unwrap().contains(A));
+    // One that no longer says so is like any other.
+    push_on(&f, &base, C, "c/c.rs", "new\n");
+    f.run(PREPARE);
+    assert_eq!(held.job(4), None);
+    ready::age_clean(&f, "z", 91);
+    assert!(held.job(30).unwrap().contains(C));
+}

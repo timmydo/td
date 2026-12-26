@@ -871,7 +871,7 @@ pub(super) fn check(
     let scratch = Path::new(&config.scratch);
     let result = space::settle(scratch, result);
     if let (Ok(_), Some(machine)) = (&result, &machine) {
-        passes::keep(admission, scratch, machine, asked.job.result, &answers);
+        relay.contradicted = passes::keep(admission, scratch, machine, asked.job.result, &answers);
     }
     result
 }

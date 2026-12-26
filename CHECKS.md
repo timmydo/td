@@ -726,6 +726,11 @@ under check can write that directory, as it can write another crate's
 target directory; it is in the diff under review
 (`td-forge/WARM-CHECKS.md`, "The provenance rule").
 
+`ready --all` selects every check, as if each tracked file had changed, in
+forge mode or not, also where no commit is over the base, as on main
+itself. The forge worker runs its clean check of main so
+(`td-forge/WARM-CHECKS.md`, "The clean check").
+
 The run stops before any check when the branch is refused without them:
 a commit whose record is refused, `AGENTS.md` over its budget, or a tree
 that is not clean. The job fails within seconds, and its log names what

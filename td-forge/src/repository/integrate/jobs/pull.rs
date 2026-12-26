@@ -5,7 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod idle;
 mod inquiry;
+mod overdue;
 mod poll;
 pub(in crate::repository::integrate) use inquiry::Inquiry;
 use poll::CANCEL_POLL;
@@ -19,9 +21,13 @@ const RECONCILE: &[u8] = b"td-forge check 5\n";
 const FULL: &[u8] = b"td-forge check 6\n";
 // A ready worker with a small slot for the checks that end in seconds.
 const LIGHT: &[u8] = b"td-forge check 8\n";
+// A ready worker saying what a clean check of main found.
+const CLEAN: &[u8] = b"td-forge check 7\n";
 // Seconds between looks for room, and heartbeats between them in an idle slot.
 const ROOM_WAIT: u64 = 30;
 const ROOM_BEATS: u32 = 60;
+// The longest wait for the forge to take what a worker tells it.
+const TELL: Duration = Duration::from_secs(60);
 // Seconds between reconcile requests while the forge holds the job.
 const RECONCILE_WAIT: u64 = 15;
 // Assignments in a row a slot reconciles before it stops.
@@ -56,6 +62,8 @@ pub(super) enum Request {
         free: u16,
         needed: u16,
     },
+    /// Nothing: a clean check has ended, and what it found follows.
+    Clean,
 }
 
 pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failure> {
@@ -64,17 +72,22 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     let reconcile = protocol == READY && requested == RECONCILE;
     let full = protocol == READY && requested == FULL;
     let light = protocol == READY && requested == LIGHT;
+    let clean = protocol == READY && requested == CLEAN;
     // Existing workers can still return a single report during a server-first rollout.
     if requested != protocol
         && !reconcile
         && !full
         && !light
+        && !clean
         && !(protocol == READY && requested == *b"td-forge check 3\n")
     {
         return Err(invalid().into());
     }
     if receive::<32>(&mut input)? != *suite {
         return Err(refs::Error::Stale.into());
+    }
+    if clean {
+        return Ok(Request::Clean);
     }
     if full {
         let free = u16::from_be_bytes(receive(&mut input)?);
@@ -88,6 +101,16 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
         return Ok(Request::Reconcile(job));
     }
     Ok(if light { Request::Light } else { Request::Work })
+}
+
+/// What a clean check found, after its request.
+pub(super) fn finding(buf: &mut [u8; ready::FINDING_LIMIT]) -> Result<&str, Failure> {
+    let mut input = io::stdin().lock();
+    let len = usize::from(u16::from_be_bytes(receive(&mut input)?));
+    let text = buf.get_mut(..len).ok_or_else(invalid)?;
+    input.read_exact(text)?;
+    crate::require_eof(input)?;
+    Ok(std::str::from_utf8(text).map_err(|_| invalid())?)
 }
 
 /// How a job, or a review a reviewer took, stands on the forge.
@@ -177,13 +200,52 @@ fn ask(suite: &[u8; 32], transport: &[OsString], job: Id, answer: Stdio) -> Resu
 fn tell_full(suite: &[u8; 32], transport: &[OsString], free: u64, needed: u64) {
     let sizes = [free, needed].map(|bytes| ready::gib(bytes).to_be_bytes());
     let [free, needed] = &sizes;
-    let told = request(suite, transport, FULL, &[free, needed], Stdio::null())
-        .and_then(|mut child| Ok(child.wait()?));
-    if !told.is_ok_and(|status| status.success()) {
+    if !tell(suite, transport, FULL, &[free, needed], || false) {
         let _ = writeln!(
             io::stderr().lock(),
             "td-forge: could not tell the forge that this machine is full"
         );
+    }
+}
+
+/// Tells the forge what a clean check found. One from before the request
+/// refuses it.
+fn tell_clean(
+    suite: &[u8; 32],
+    transport: &[OsString],
+    text: &str,
+    given_up: impl Fn() -> bool,
+) -> bool {
+    u16::try_from(text.len()).is_ok_and(|len| {
+        let fields: &[&[u8]] = &[&len.to_be_bytes(), text.as_bytes()];
+        tell(suite, transport, CLEAN, fields, given_up)
+    })
+}
+
+/// Whether the forge took it, at once and before `given_up`.
+fn tell(
+    suite: &[u8; 32],
+    transport: &[OsString],
+    kind: &[u8],
+    fields: &[&[u8]],
+    given_up: impl Fn() -> bool,
+) -> bool {
+    let started = Instant::now();
+    let Ok(mut child) = request(suite, transport, kind, fields, Stdio::null()) else {
+        return false;
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < TELL && !given_up() => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
     }
 }
 
@@ -528,6 +590,8 @@ struct Connection {
     assigned: bool,
     // Assignments failed in a row since the last success.
     failures: u8,
+    // When a clean check that failed to run may be tried again.
+    clean_after: Option<Instant>,
 }
 
 // A transport that broke rather than a local fault.
@@ -542,6 +606,65 @@ fn lost(error: &io::Error) -> bool {
 impl Connection {
     fn reconnect(&self, error: &io::Error) -> bool {
         self.daemon && !self.assigned && lost(error)
+    }
+}
+
+/// Answers the forge's heartbeats until it has a job, whose header has the
+/// length returned, or 0 where a connection without heartbeats has none.
+fn heartbeats<R: Fn() -> Result<(), Failure> + Sync>(
+    runner: &Runner,
+    connection: &mut Connection,
+    idle: &mut idle::Idle<'_, '_, R>,
+    mut input: impl Read,
+    mut output: impl Write,
+) -> Result<usize, Failure> {
+    // The small slot keeps going beside a clean check and starts none.
+    let managed =
+        matches!(runner, Runner::Ready(_)) && connection.daemon && !connection.mode.light();
+    let mut beats = 0u32;
+    loop {
+        hello(&mut input)?;
+        let n = usize::from(u16::from_be_bytes(receive(&mut input)?));
+        if n != 0 {
+            connection.assigned = true;
+            connection.mode.started()?;
+            return Ok(n);
+        }
+        if !connection.live {
+            return Ok(0);
+        }
+        connection.backoff = 1;
+        if !connection.mode.enabled()? {
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+        }
+        beats = beats.wrapping_add(1);
+        // A clean check may take the room itself, and gives it back.
+        if beats.is_multiple_of(ROOM_BEATS)
+            && !idle.running()
+            && matches!(runner, Runner::Ready(config) if connection.daemon && config.is_short())
+        {
+            let why = "this machine has too little disk space for a check";
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, why).into());
+        }
+        // Before it asks again it runs the check that has waited too long.
+        if managed
+            && beats.is_multiple_of(ROOM_BEATS)
+            && !idle.running()
+            && connection
+                .clean_after
+                .is_none_or(|time| Instant::now() >= time)
+            && matches!(runner, Runner::Ready(config) if config.clean_overdue())
+        {
+            let why = "a clean check of main is overdue";
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, why).into());
+        }
+        output.write_all(b"+")?;
+        output.flush()?;
+        connection.mode.event(Event::Heartbeat);
+        if managed {
+            let mode = connection.mode;
+            idle.beat(|| mode.alone(), &mut connection.clean_after);
+        }
     }
 }
 
@@ -563,35 +686,30 @@ fn exchange(
     })?;
     output.write_all(suite)?;
     output.flush()?;
-    let mut beats = 0u32;
-    let n = loop {
-        hello(&mut input)?;
-        let n = usize::from(u16::from_be_bytes(receive(&mut input)?));
-        if n != 0 {
-            connection.assigned = true;
-            connection.mode.started()?;
-            break n;
-        }
-        if !connection.live {
-            drop(output);
-            crate::require_eof(input)?;
-            return Ok(None);
-        }
-        connection.backoff = 1;
-        if !connection.mode.enabled()? {
-            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
-        }
-        beats = beats.wrapping_add(1);
-        if beats.is_multiple_of(ROOM_BEATS)
-            && matches!(runner, Runner::Ready(config) if connection.daemon && config.is_short())
-        {
-            let why = "this machine has too little disk space for a check";
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, why).into());
-        }
-        output.write_all(b"+")?;
-        output.flush()?;
-        connection.mode.event(Event::Heartbeat);
+    let stop = AtomicBool::new(false);
+    let clean = || match runner {
+        Runner::Ready(config) if config.clean_due() => match config.clean_lock()? {
+            Some(lock) => {
+                let given_up = || stop.load(Ordering::Acquire);
+                let tell = |text: &str| tell_clean(suite, transport, text, &given_up);
+                config.clean_tell(&lock, tell)?;
+                config.clean(&lock, None, &stop)?;
+                Ok(config.clean_tell(&lock, tell)?)
+            }
+            None => Ok(()),
+        },
+        _ => Ok(()),
     };
+    let n = std::thread::scope(|scope| {
+        let _stop = idle::Stop(&stop);
+        let mut idle = idle::Idle::new(scope, &stop, &clean);
+        heartbeats(runner, connection, &mut idle, &mut input, &mut output)
+    })?;
+    if n == 0 {
+        drop(output);
+        crate::require_eof(input)?;
+        return Ok(None);
+    }
     let mut buf = [0; HEADER];
     let line = buf.get_mut(..n).ok_or_else(invalid)?;
     let size = usize::try_from(u64::from_be_bytes(receive(&mut input)?))
@@ -869,6 +987,7 @@ pub(crate) fn worker(
         backoff: 1,
         assigned: false,
         failures: 0,
+        clean_after: None,
     };
     loop {
         if !control.enabled()? {
@@ -939,6 +1058,12 @@ pub(crate) fn worker(
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
             continue;
+        }
+        if let Runner::Ready(config) = &runner {
+            // The room, the enrollment and the last job are another matter now.
+            if daemon && overdue::turn(config, (&suite, &transport), &mut connection) {
+                continue;
+            }
         }
         if gate.available()? {
             let result = poll(
@@ -1049,6 +1174,7 @@ mod tests {
             backoff: 60,
             assigned: false,
             failures: 0,
+            clean_after: None,
         };
         let mut idle = MAGIC.to_vec();
         idle.extend_from_slice(&[0; 2]);

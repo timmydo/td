@@ -24,6 +24,7 @@ pub(super) fn show(
     )?;
     let mut any = false;
     pool::short_of_room(path, |name, free, needed| full(page, name, free, needed))?;
+    pool::cleaned(path, |name, found| clean(page, name, found))?;
     builders::locked(path, |db, root| {
         db.snapshot(|db| {
             if !protected(db)? {
@@ -62,6 +63,64 @@ pub(super) fn full(
     page.markup(format_args!(
         "<p>{name} takes no checks: {free} GB free, {needed} needed.</p>"
     ))?;
+    Ok(())
+}
+
+/// What a builder's last clean check of main found, or why its other checks
+/// wait for one.
+pub(super) fn clean(
+    page: &mut Page<'_, impl Reservations>,
+    name: &str,
+    found: ready::Finding<'_>,
+) -> Result<(), Failure> {
+    if found.verdict == ready::Verdict::Run {
+        page.markup(format_args!(
+            "<p>{name} runs every check on main from an empty disk, since none has \
+             passed there for 14 days. Until it ends, full checks wait or go to \
+             another builder. Result checks, documents-only checks and retries \
+             go on where a slot is free for them.</p>"
+        ))?;
+        return off(page, name, found.off);
+    }
+    let (did, end) = match found.verdict {
+        ready::Verdict::Pass => ("ran", "All passed."),
+        ready::Verdict::Fail => ("ran", "<span class=\"badge del\">Failed</span>"),
+        _ => (
+            "could not finish",
+            "<span class=\"badge del\">No result</span>",
+        ),
+    };
+    page.markup(format_args!("<p>{name} {did} every check on main at "))?;
+    history::short_hex(page, found.commit)?;
+    page.markup(format_args!(" from an empty disk. {end}</p>"))?;
+    off(page, name, found.off)?;
+    if !found.names.is_empty() {
+        page.text("<ul>")?;
+        for step in found.names.lines() {
+            page.text("<li><code>")?;
+            page.escape(step.as_bytes(), false)?;
+            page.text("</code></li>")?;
+        }
+        page.text("</ul>")?;
+    }
+    match found.contradicted {
+        0 => {}
+        1 => page.text("<p>1 step had passed before on the same content. That pass is no longer used.</p>")?,
+        n => page.markup(format_args!(
+            "<p>{n} steps had passed before on the same content. Those passes are no longer used.</p>"
+        ))?,
+    }
+    Ok(())
+}
+
+/// Says that a builder's passes are not reused.
+fn off(page: &mut Page<'_, impl Reservations>, name: &str, off: bool) -> Result<(), Failure> {
+    if off {
+        page.markup(format_args!(
+            "<p>{name} reuses no earlier result until such a check passes: \
+             every check runs all its steps.</p>"
+        ))?;
+    }
     Ok(())
 }
 

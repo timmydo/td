@@ -2249,6 +2249,8 @@ fn render_cargo_test(admission: &allocation::Alloc, cmds: &[CargoLeg]) -> Option
 }
 
 struct Header<'a> {
+    /// Every tracked path counts as changed.
+    all: bool,
     explicit: bool,
     base: &'a str,
     merge_base: &'a str,
@@ -2275,8 +2277,11 @@ fn format_output(
         ));
     }
     o.push('\n');
-    o.push_str("Changed paths:\n");
-    for p in changed {
+    o.push_str(match header.all {
+        true => "Changed paths:\n  every tracked file\n",
+        false => "Changed paths:\n",
+    });
+    for p in changed.iter().filter(|_| !header.all) {
         o.push_str(&format!("  {p}\n"));
     }
     o.push('\n');
@@ -2514,6 +2519,7 @@ Select a right-sized check set from the diff against main.
   td-builder affected-checks --run        # execute selected checks
   td-builder affected-checks --base main  # compare against another base
   td-builder affected-checks --path FILE  # inspect the mapping for FILE
+  td-builder affected-checks --all        # select as if every tracked file changed
   td-builder affected-checks --self-test  # verify the mapping table
 
 This is the local PR-readiness gate for diffs it can classify. It maps changed
@@ -2535,6 +2541,7 @@ fn path_output(
     changed.dedup();
     let sel = compute_selection(root, &changed);
     let header = Header {
+        all: false,
         explicit: true,
         base: "origin/main",
         merge_base: "",
@@ -9253,6 +9260,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
     let mut base = "origin/main".to_string();
     let mut run = false;
     let mut committed_only = false;
+    let mut all_paths = false;
     let mut self_test = false;
     let mut explicit_paths: Vec<String> = Vec::new();
 
@@ -9262,6 +9270,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
             "--run" => run = true,
             "--self-test" => self_test = true,
             "--committed-only" => committed_only = true,
+            "--all" => all_paths = true,
             "--base" => {
                 i += 1;
                 if i >= args.len() {
@@ -9366,23 +9375,29 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
             );
             return RunOutcome::Complete(1);
         };
-        if !committed_only {
-            // Checked for the same reason the committed query is, and the
-            // narrowing below is why it can no longer be left: a swallowed
-            // failure here used to mis-size the check TARGETS, and now also
-            // hides the dirty `builder/` path that is the difference between
-            // two cargo commands and twenty-eight.
-            for q in [
-                &["diff", "--no-renames", "--name-only"][..],
-                &["diff", "--cached", "--no-renames", "--name-only"][..],
-                &["ls-files", "--others", "--exclude-standard"][..],
-            ] {
-                let Some(lines) = git_lines_checked(root, q) else {
-                    eprintln!("affected-checks: git {} failed", q.join(" "));
-                    return RunOutcome::Complete(1);
-                };
-                all.extend(lines);
-            }
+        // Checked for the same reason the committed query is, and the
+        // narrowing below is why it can no longer be left: a swallowed
+        // failure here used to mis-size the check TARGETS, and now also
+        // hides the dirty `builder/` path that is the difference between
+        // two cargo commands and twenty-eight.
+        let dirty: &[&[&str]] = match committed_only {
+            true => &[],
+            false => &[
+                &["diff", "--no-renames", "--name-only"],
+                &["diff", "--cached", "--no-renames", "--name-only"],
+                &["ls-files", "--others", "--exclude-standard"],
+            ],
+        };
+        let tracked: &[&[&str]] = match all_paths {
+            true => &[&["ls-files"]],
+            false => &[],
+        };
+        for q in dirty.iter().chain(tracked) {
+            let Some(lines) = git_lines_checked(root, q) else {
+                eprintln!("affected-checks: git {} failed", q.join(" "));
+                return RunOutcome::Complete(1);
+            };
+            all.extend(lines);
         }
         sort_unique(all)
     };
@@ -9394,6 +9409,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
 
     let sel = compute_selection(root, &changed);
     let header = Header {
+        all: all_paths && !explicit,
         explicit,
         base: &base,
         merge_base: &merge_base,
@@ -13246,6 +13262,7 @@ mod tests {
                 1
             );
             let header = Header {
+                all: false,
                 explicit: true,
                 base: "origin/main",
                 merge_base: "",
@@ -13266,6 +13283,17 @@ mod tests {
             assert!(!output.contains("gate-crates fmt --all"), "{paths:?}");
             assert!(!after.contains("gate-crates net-test"));
         }
+    }
+
+    #[test]
+    fn every_tracked_file_selects_every_check() {
+        let root = repo_root();
+        let changed = git_lines_checked(&root, &["ls-files"]).unwrap();
+        let sel = compute_selection(&root, &changed);
+        assert!(runs_recipe_checks(&sel.targets));
+        assert_eq!(check_scope(&root, &changed, &sel.targets), None);
+        let commands = cargo_test_cmds(&root, &changed).unwrap();
+        assert!(commands.len() >= gate_cmds().len());
     }
 
     #[test]

@@ -230,11 +230,12 @@ fn next<'b>(input: &mut impl BufRead, buf: &'b mut [u8; LINE]) -> io::Result<Opt
 pub(super) const INPUT: &str = "passes";
 
 /// Writes to `place` what check `attempt` need not run again: nothing but
-/// for a first one, as a repeated one is to say more than the last. A list
+/// for a first one, as a repeated one is to say more than the last, and
+/// nothing to any while the clean check of main has no verdict. A list
 /// that cannot be read costs its time, not the check.
 pub(super) fn lend(scratch: &Path, machine: &Id, attempt: u64, place: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(File::create_new(place)?);
-    if attempt == 1 {
+    if attempt == 1 && !clean::off(scratch) {
         let mut buf = [0; 4096];
         let lent = Store::open(scratch, machine, &mut buf).and_then(|store| store.lend(&mut out));
         if let Err(e) = lent {
@@ -249,18 +250,19 @@ pub(super) fn lend(scratch: &Path, machine: &Id, attempt: u64, place: &Path) -> 
 }
 
 /// Takes in what a finished check of `commit` answered; what cannot be kept
-/// is run again by the next one.
+/// is run again by the next one. Returns how many steps failed that an
+/// earlier check had passed.
 pub(super) fn keep(
     admission: &impl Reservations,
     scratch: &Path,
     machine: &Id,
     commit: &str,
     answers: &[u8],
-) {
+) -> u64 {
     let mut buf = [0; 4096];
     let kept = Store::open(scratch, machine, &mut buf)
         .and_then(|store| store.keep(admission, commit, answers));
-    let _ = match kept {
+    let _ = match &kept {
         Ok(change) => writeln!(
             io::stderr().lock(),
             "td-forge: passes new={} failed={} contradicted={}",
@@ -270,6 +272,7 @@ pub(super) fn keep(
         ),
         Err(e) => writeln!(io::stderr().lock(), "td-forge: passes not kept: {e}"),
     };
+    kept.map_or(0, |change| change.contradicted)
 }
 
 /// What the builder left of its answers in the checkout below `job`, or

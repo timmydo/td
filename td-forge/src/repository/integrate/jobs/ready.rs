@@ -1,10 +1,12 @@
 //! Optional td policy adapter. Git, build tools and caches stay on the worker.
 use super::*;
+mod clean;
 mod failures;
 mod kvm;
 mod landed;
 mod log;
 mod manifest;
+pub(in crate::repository::integrate) use clean::{Finding, Verdict, LIMIT as FINDING_LIMIT};
 pub(in crate::repository::integrate) use manifest::{
     entries as manifest_entries, totals as manifest_totals, Entry as ManifestEntry,
 };
@@ -53,6 +55,8 @@ struct Relay<'a> {
     progress: &'a mut dyn FnMut(&[u8]),
     /// Whether the forge has ended this job, so its guest can stop.
     ended: &'a mut dyn FnMut() -> bool,
+    /// How many steps failed that an earlier check had passed.
+    contradicted: u64,
 }
 
 struct Inputs<'a> {
@@ -179,22 +183,25 @@ impl Config {
         let lock = directory(self.mirror()?)?;
         lock.lock()?;
         let _lock = td_fs::HeldLock::new(lock);
-        if !includes()?
-            && (!self.git(&[
-                "fetch",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "--no-write-fetch-head",
-                "--no-auto-maintenance",
-                "--no-prune",
-                "--no-write-commit-graph",
-                "origin",
-                "refs/heads/main:refs/heads/main",
-            ])? || !includes()?)
-        {
+        if !includes()? && (!self.fetch_main()? || !includes()?) {
             return Err(io::Error::other("worker main unavailable").into());
         }
         Ok(())
+    }
+
+    /// Brings the mirror's main to the forge's, under the mirror's lock.
+    fn fetch_main(&self) -> Result<bool, Failure> {
+        self.git(&[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--no-prune",
+            "--no-write-commit-graph",
+            "origin",
+            "refs/heads/main:refs/heads/main",
+        ])
     }
 
     pub(super) fn parse(
@@ -406,7 +413,12 @@ fn execute(
             reports::retain(admission, &config.reports, data)?;
         }
     }
-    let scratch = managed::guests::scratch(Path::new(&config.scratch), config.guest_slot, job.id)?;
+    // A slot's own record of its guest is for the forge's jobs.
+    let slot = config.guest_slot.filter(|_| !job.clean());
+    let scratch = match job.clean() {
+        true => td_fs::TempDir::new_in(Path::new(&config.scratch), clean::TAG)?,
+        false => managed::guests::scratch(Path::new(&config.scratch), slot, job.id)?,
+    };
     let bundle = receive(job, scratch.path(), input, size)?;
     if config.sync {
         config.sync_base(job.against)?;
@@ -445,7 +457,7 @@ fn execute(
         record::encode(admission, job, builder, bundle, &run)?
     };
     scratch.cleanup()?;
-    if let Some(slot) = config.guest_slot {
+    if let Some(slot) = slot {
         managed::guests::retire(slot, Path::new(&config.scratch))?;
     }
     let report_fields = asked.answer(&report)?;
@@ -476,6 +488,7 @@ pub(crate) fn runner(
             let relay = &mut Relay {
                 progress: &mut |_| {},
                 ended: &mut || false,
+                contradicted: 0,
             };
             return Ok(
                 execute(admission, &config, &job, input, None, None, relay)?.send(job.id, out)?

@@ -1847,6 +1847,57 @@ worker's log and costs only time.
 The report page counts the steps that were reused, and names the commit for
 those among the slowest checks. The output has a line for each.
 
+#### The clean check
+
+What it is for and when one is due says `WARM-CHECKS.md`, "The clean
+check". Only a connected daemon with guests, a mirror of main and check
+tools of its own runs one. A slot counts the heartbeats at which no slot
+has a marker, and one with a marker starts the count again. At 600 it looks
+whether `SCRATCH/clean` is absent, old enough or not yet told, and takes
+the lock `clean.lock`, so that one slot runs it. It fetches main and makes
+itself a claim: topic `refs/heads/main`, which no submission can have, the
+tip as the result, its first parent as the base, attempt 2. The rest is a
+full check, but for three things. The adapter adds `--all` to `ready`, the
+third disk begins empty, and the job's directory is named `forge-clean-…`
+and has no note beside the slot markers, as it is no job of the forge. A
+later clean check removes one that was left, by its directory lock.
+
+Meanwhile the slot answers the heartbeats. An offer to it, a marker of
+another slot, a disabled worker and a lost connection each stop the guest as
+a canceled job does, and an offered job begins when it has ended.
+
+`SCRATCH/clean-passed` holds the time of the last one that passed, or of the
+first look. Once that is 14 days old and one is due, the idle slots leave
+their connections, at most a minute later, and the first to take
+`clean.lock` asks for no work. It fetches main. If it cannot, it logs that,
+asks for work and tries again after six hours. Otherwise it sends the
+finding `COMMIT run 0` twice a minute, waits until no slot marker exists,
+at most five hours, fetches main again and runs the check without a
+connection for work. When the forge does not answer this second time, it
+checks the main it has. The commit it sends is main's until the check
+starts, and then the one that is checked. A marker of the small slot no
+longer stops it. As it starts it writes the finding `COMMIT none 0 off` to
+`SCRATCH/clean`, which stands until the check has a verdict. While the note
+says `off`, the worker lends an empty list of passes. A failed one keeps an
+earlier `off`, one that passed ends it. One without a verdict is logged.
+
+Only a disabled worker stops it, before or after it has started. The note
+of before then returns, and the slot ends without asking for work. After
+any other end the slot looks at the enrollment and the free room again
+before it asks.
+
+`SCRATCH/clean` holds the time and `told` or `new`, then the finding:
+`COMMIT pass|fail|none|run CONTRADICTED`, ` off` where no pass is lent, and
+the names of the failed steps, a line each, at most 1024 bytes in all. The
+slot sends `td-forge check 7` and LF over its transport, the 32 suite bytes,
+the finding's length as a big-endian 16-bit number and the finding.
+`serve-ready` keeps it in `builder-clean-NAME` beside the slot markers. The
+pages show it until it is 14 days old, and `run` for 90 seconds. While that
+word stands, the builder's full slots are left out of the choice for work
+("Connected pool"). While the forge has not taken a finding, as one from
+before this request will not, it stays `new` and is sent again when a slot
+next asks for work.
+
 #### Room on the disk
 
 A check that fills the machine's disk could not tell a broken branch from a
@@ -2381,11 +2432,12 @@ expires a check. Stop endpoints before repository restore.
 
 Among builders with fresh idle slots and room below their busy limit,
 prefer higher priority, then least recent assignment, then name.
-Offer to the first waiting slot on that machine. Prepare and transfer
-outside the directory lock. Recheck the winner under lock at claim.
-Advance its turn and record its name and policy version in the claim
-transaction. Hold the busy slot through completion. Limit changes leave
-active work alone. `builder-status REPO` shows NAME IDLE BUSY, including
+Leave out one that has a [clean check](#the-clean-check) to itself, but for
+its small slot and a retry. Offer to the first waiting slot on that machine.
+Prepare and transfer outside the directory lock. Recheck the winner under
+lock at claim. Advance its turn and record its name and policy version in
+the claim transaction. Hold the busy slot through completion. Limit changes
+leave active work alone. `builder-status REPO` shows NAME IDLE BUSY, including
 idle connections above the limit. Counts reflect live sessions.
 `job-builder REPO JOB` shows NAME VERSION TURN for a pool assignment,
 or nothing for an unknown or standalone job.

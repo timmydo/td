@@ -742,6 +742,10 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     pool::short_of_room(path, |name, free, needed| {
         capacity::full(page, name, free, needed)
     })?;
+    pool::cleaned(path, |name, found| match found.verdict {
+        ready::Verdict::Pass => Ok(()),
+        _ => capacity::clean(page, name, found),
+    })?;
     if queue.items.is_empty() {
         page.text("<p>No submissions.</p>")?;
     }

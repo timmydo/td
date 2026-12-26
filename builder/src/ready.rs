@@ -30,6 +30,7 @@ options:
   --record-only   scan the record only; do not run the checks. This is
                   the normal step before a push: the forge runs the
                   checks (DEVELOPMENT.md, `Ready`)
+  --all           run every check, as if each tracked file had changed
   --forge         a forge guest's run (needs TD_CHECK_FORGE=1): answer
                   no check from a writable journal, memo or tool slot, and
                   write the per-check manifest to the pipe on standard
@@ -172,6 +173,8 @@ fn run_at(
                 }
             }
             "--record-only" => record_only = true,
+            // The gate reads it.
+            "--all" => {}
             "--forge" => forge = true,
             "-h" | "--help" => {
                 print!("{HELP}");
@@ -274,7 +277,8 @@ fn gate(
     let behind = git_try(&root, &["rev-list", "--count", &format!("HEAD..{base}")])
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    if commits.is_empty() && dirty == 0 && blocking.is_empty() {
+    let all = args.iter().any(|arg| arg == "--all");
+    if commits.is_empty() && dirty == 0 && blocking.is_empty() && !all {
         println!("ready: no commits over {base} — nothing to land");
         return ExitCode::SUCCESS;
     }
@@ -358,16 +362,16 @@ fn gate(
         println!();
         let mut request = vec!["ready".to_string()];
         request.extend_from_slice(args);
-        match affected::run_selected(
-            &root,
-            &[
-                "--committed-only".to_string(),
-                "--run".to_string(),
-                "--base".to_string(),
-                base.clone(),
-            ],
-            !hosted,
-        ) {
+        let select = [
+            "--all",
+            "--committed-only",
+            "--run",
+            "--base",
+            base.as_str(),
+        ]
+        .map(str::to_string);
+        let select = select.get(usize::from(!all)..).unwrap_or(&select);
+        match affected::run_selected(&root, select, !hosted) {
             affected::RunOutcome::Complete(code) => code,
             affected::RunOutcome::NeedsHost => {
                 println!(
@@ -485,6 +489,15 @@ mod tests {
         assert_eq!(local_ready(root.clone(), &[]), ExitCode::SUCCESS);
         let custom = vec!["--base".to_string(), "main".to_string()];
         assert_eq!(local_ready(root.clone(), &custom), ExitCode::SUCCESS);
+        // Nothing to check in a document, but every file has its checks.
+        let all = vec!["--all".to_string()];
+        assert_eq!(
+            run_at(root.clone(), &all, false, |request| {
+                assert_eq!(request, ["ready", "--all"]);
+                ExitCode::from(24)
+            }),
+            ExitCode::from(24)
+        );
         assert_eq!(
             local_ready(root.clone(), &["--base".into(), "missing".into()]),
             ExitCode::from(2)
@@ -539,6 +552,13 @@ mod tests {
             ExitCode::from(23)
         );
         assert!(forwarded.get());
+        // Main itself has nothing to land, and still its every check.
+        git(&["switch", "-q", "main"]);
+        assert_eq!(local_ready(root.clone(), &[]), ExitCode::SUCCESS);
+        assert_eq!(
+            run_at(root.clone(), &all, false, |_| ExitCode::from(25)),
+            ExitCode::from(25)
+        );
     }
 
     /// A missing trailer costs a forge guest seconds, not a full check.

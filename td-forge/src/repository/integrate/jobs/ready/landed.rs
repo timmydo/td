@@ -28,9 +28,15 @@ const WAITING: usize = 4;
 /// A disk that takes more on the host is not kept.
 const LARGEST: u64 = 32 << 30;
 
-/// The trees of `rev` and its first parents in repository `dir`, the nearest
-/// first. None where Git cannot say.
-fn trees<'a>(dir: &Path, rev: &str, buf: &'a mut [u8; TREES]) -> io::Result<&'a str> {
+/// What `git log` says of `rev` and its first parents in repository `dir`,
+/// the nearest first. None where Git cannot say.
+pub(super) fn log<'a>(
+    dir: &Path,
+    count: &str,
+    format: &str,
+    rev: &str,
+    buf: &'a mut [u8],
+) -> io::Result<&'a str> {
     let mut child = Command::new("git")
         .current_dir(dir)
         .env_clear()
@@ -38,8 +44,15 @@ fn trees<'a>(dir: &Path, rev: &str, buf: &'a mut [u8; TREES]) -> io::Result<&'a 
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .args(["--git-dir=.", "log", "--first-parent", PARENTS])
-        .args(["--format=%T", rev, "--"])
+        .args([
+            "--git-dir=.",
+            "log",
+            "--first-parent",
+            count,
+            format,
+            rev,
+            "--",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -48,6 +61,10 @@ fn trees<'a>(dir: &Path, rev: &str, buf: &'a mut [u8; TREES]) -> io::Result<&'a 
     let len = out.and_then(|out| Ok(kvm::read_text(out, buf)?.len()));
     let len = if child.wait()?.success() { len? } else { 0 };
     std::str::from_utf8(buf.get(..len).ok_or_else(invalid)?).map_err(|_| invalid())
+}
+
+fn trees<'a>(dir: &Path, rev: &str, buf: &'a mut [u8; TREES]) -> io::Result<&'a str> {
+    log(dir, PARENTS, "--format=%T", rev, buf)
 }
 
 /// The trees of main in the worker's repository, none without one.
@@ -230,6 +247,7 @@ impl Start {
     /// Puts the job's own disk into its `dir`: a copy of the kept one that is
     /// nearest to `job`'s main, or else an empty one. Git knows that main in
     /// `repository`. `mirror` may know a later one, whose disk stays.
+    /// A clean check gets an empty one.
     pub(super) fn new(
         scratch: &Path,
         dir: &Path,
@@ -239,9 +257,23 @@ impl Start {
     ) -> Result<Self, Failure> {
         let mut buf = [0; TREES];
         let mut b = [0; TREES];
+        if job.clean() {
+            return Ok(Self::empty(dir, now())?);
+        }
         let own = trees(repository, job.against, &mut buf)?;
         let main = landed(mirror, &mut b)?;
         Ok(Self::choose(scratch, dir, [own, main], job.format, now())?)
+    }
+
+    fn empty(dir: &Path, now: u64) -> io::Result<Self> {
+        let (mut a, mut b) = ([0; 4096], [0; 4096]);
+        let root = child_path(dir, "empty", &mut a)?;
+        fs::create_dir(root)?;
+        kvm::format_disk(dir, root, child_path(dir, DISK, &mut b)?, SIZE)?;
+        Ok(Self {
+            since: now,
+            from: None,
+        })
     }
 
     fn choose(
@@ -256,13 +288,7 @@ impl Start {
         let found = store.pick(trees, main, now)?;
         let disk = child_path(dir, DISK, &mut b)?;
         let Some(tree) = found else {
-            let root = child_path(dir, "empty", &mut c)?;
-            fs::create_dir(root)?;
-            kvm::format_disk(dir, root, disk, SIZE)?;
-            return Ok(Self {
-                since: now,
-                from: None,
-            });
+            return Self::empty(dir, now);
         };
         let kept = child_path(store.dir, tree, &mut c)?;
         let since = since(kept, now).ok_or_else(invalid)?;

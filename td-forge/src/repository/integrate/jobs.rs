@@ -678,6 +678,11 @@ pub(super) fn run(
             pull::Request::Reconcile(job) => {
                 return pull::standing(path, arg(&first)?, &job, out);
             }
+            pull::Request::Clean => {
+                let mut buf = [0; ready::FINDING_LIMIT];
+                let text = pull::finding(&mut buf)?;
+                return pool::clean(path, arg(&first)?, &suite, text);
+            }
             pull::Request::Full { free, needed } => {
                 return pool::full(path, arg(&first)?, &suite, free, needed);
             }

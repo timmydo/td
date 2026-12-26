@@ -132,6 +132,8 @@ group they land in and for main. The worker holds one list for its machine,
 - A failure is never lent, and a step that failed once is run by every later
   check for as long as its inputs are the same, whatever it answered before
   or since.
+- No check gets any while a clean check of main that had the machine to itself
+  has ended without a verdict and none has passed since (below).
 - The second and each later attempt at a check gets an empty list and runs
   everything, as a person who asks for a retry wants to see it run.
 - The list holds for one state of the machine: the guest's image, kernel
@@ -153,25 +155,54 @@ A test that fails now and then can pass once and then be reused, so fewer
 runs see it fail. It is found in three ways. Each change of anything it
 reads runs it again. A failure on inputs that had passed before is counted
 as `contradicted` in the worker's log, and the step then runs in every check
-until its inputs change. The clean check of main (below) runs all of them.
+until its inputs change. The clean check of main runs all of them and shows
+such a failure on the queue page.
 
 ## A wrong output does not live for ever
 
 Recipe outputs are keyed by their inputs, so an output that came out wrong
 would be found again by every later check. Therefore:
 
-- Today a disk's outputs live for seven days at most: then the next check
-  starts from an empty disk. The weekly check below takes that off the PRs.
-- Once a week, when no job waits, a machine checks main's tip from an empty
-  cache disk and compares each recipe output's digest and each check's
-  verdict with those of the landed disk. The clean disk replaces the landed
-  one. A difference goes on the queue page with the recipe or check, and to
-  the worker's log.
-- `td-forge worker forget-disk` drops the landed and the waiting disks, so
-  that the next check is a clean one. `td-forge worker clean-check` runs
-  the weekly check now.
+- A disk's outputs live for seven days at most: then the next check starts
+  from an empty disk. The clean check takes that off the PRs.
+- A person who wants an empty start sooner removes `SCRATCH/landed`, or
+  `SCRATCH/clean` for a clean check at the next idle time.
 
-A job that arrives stops a clean check.
+### The clean check
+
+Reused passes and kept outputs rest on their keys. A clean check looks
+behind them: it runs every check on main's tip, as if every file had changed
+(`ready --all`), from an empty disk and with an empty list of passes.
+
+- It is due six days after one that passed and a day after one that failed.
+  A machine starts it once none of its slots has had a job for ten minutes.
+  One slot runs it, and goes on asking the forge for work.
+- A job for any slot of the machine stops it. It has then found nothing, and
+  is tried again at the next idle time. One that ended without a verdict for
+  another reason is tried again after six hours.
+- It cannot fail to come on a busy machine. Fourteen days after the last one
+  that passed, or after the worker first looked, the next one has the machine
+  to itself. The forge gives the machine's full slots nothing more, and the
+  check starts when the jobs they had have ended, or after five hours, since
+  a slot may wait for a person. Its small slot goes on with result checks and
+  documents-only checks, and so does a retry that a person starts. Another
+  machine takes the full checks, or they wait. The queue page says so.
+- If one that had the machine to itself fails, the next has it a day later.
+- If it ends without a verdict, as at the guest's limit of four hours or with
+  the worker itself, no pass is reused on that machine until a clean check
+  passes. The page says that too. It is tried again every day. Only a worker
+  that is disabled meanwhile leaves things as they were.
+- Its answers go into the list of passes like those of any check: a step that
+  fails though an earlier check had passed it is not reused again until its
+  inputs change.
+- The worker tells the forge the commit, whether it passed, the names of the
+  steps that failed and how many of them had passed before. The queue page
+  shows one that failed until a later one passes, the page of builders also
+  one that passed.
+- One that passed leaves its disk as main's landed one.
+
+It decides nothing: main has landed, and a red one holds back no PR. Its
+report stays with the worker, whose log names the digest.
 
 ## Space
 
@@ -222,7 +253,7 @@ Each lands with its tests and amends the sections of `DESIGN.md` and
 4. **The guest from the branch.** `check-guest`, the second boot and the
    `fail` with the console's end. It follows the landed disk: without one,
    each check would build the kernel to learn that it is the same.
-5. **The clean check of main** and the two commands.
+5. **The clean check of main.** Done.
 
 | Case | Without | With | Basis |
 | --- | --- | --- | --- |

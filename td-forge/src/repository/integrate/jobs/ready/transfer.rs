@@ -203,7 +203,11 @@ impl Config {
                 input.take(size as u64),
                 Some(size as u64),
                 Some(&prior),
-                &mut Relay { progress, ended },
+                &mut Relay {
+                    progress,
+                    ended,
+                    contradicted: 0,
+                },
             )
         })?;
         let data = reports::load(admission, &self.reports, &result.evidence, record::LIMIT)?;

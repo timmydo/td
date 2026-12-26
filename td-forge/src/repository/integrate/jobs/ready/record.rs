@@ -40,6 +40,12 @@ pub(in crate::repository::integrate) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    /// A clean check, which the worker gives itself. No submission's topic
+    /// is main.
+    pub fn clean(&self) -> bool {
+        self.selection[0] == MAIN
+    }
+
     pub fn parse(line: &'a str) -> Result<Self, Failure> {
         if line.len() > pull::HEADER || !line.bytes().all(|c| c == b' ' || c.is_ascii_graphic()) {
             return Err(invalid().into());
@@ -73,7 +79,10 @@ impl<'a> Request<'a> {
             }
             _ => return Err(invalid().into()),
         };
-        if fields.next().is_some() || !submittable(topic) || result == against || source == through
+        if fields.next().is_some()
+            || !(submittable(topic) || topic == MAIN)
+            || result == against
+            || source == through
         {
             return Err(invalid().into());
         }

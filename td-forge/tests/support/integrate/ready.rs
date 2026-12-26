@@ -1323,7 +1323,7 @@ fn reject_wrong_bundle_report_and_retry() {
     f.reject(&["complete-check", "repo", id, "pass", &proof]);
 }
 
-fn wait_for(predicate: impl FnMut() -> bool) {
+pub(super) fn wait_for(predicate: impl FnMut() -> bool) {
     wait_for_secs(60, predicate)
 }
 fn wait_for_secs(secs: u64, mut predicate: impl FnMut() -> bool) {
@@ -1617,7 +1617,7 @@ fn daemon_rejects_bad_mirrors_and_stops_after_missing_base() {
     );
 }
 
-fn managed(f: &Fixture, op: &str) -> Command {
+pub(super) fn managed(f: &Fixture, op: &str) -> Command {
     let mut cmd = f.command(&["worker", op]);
     cmd.env("HOME", f.scratch.path());
     cmd
@@ -1636,7 +1636,7 @@ fn health(f: &Fixture) -> String {
         .to_owned()
 }
 
-fn expect_off(mut service: schedule::Service) {
+pub(super) fn expect_off(mut service: schedule::Service) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while service.0.try_wait().unwrap().is_none() {
         assert!(
@@ -2061,6 +2061,85 @@ fn the_queue_names_a_builder_without_room_until_its_word_is_old() {
         .set_modified(old)
         .unwrap();
     assert!(!page("").contains("takes no checks"));
+}
+
+/// Whether the forge takes `text`, said to have `len` bytes, as what a clean
+/// check on builder `name` found.
+pub(super) fn tell_clean(f: &Fixture, name: &str, suite: u8, len: usize, text: &str) -> bool {
+    use std::io::Write;
+    let mut ask = f
+        .command(&[
+            "serve-ready",
+            "repo",
+            name,
+            "Scheduler <s@example.test>",
+            SUITE,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut request = b"td-forge check 7\n".to_vec();
+    request.extend_from_slice(&[suite; 32]);
+    request.extend_from_slice(&(len as u16).to_be_bytes());
+    request.extend_from_slice(text.as_bytes());
+    // One refused early closes its end.
+    let _ = ask.stdin.take().unwrap().write_all(&request);
+    ask.wait().unwrap().success()
+}
+
+/// Makes builder `name`'s word of its clean check `seconds` old.
+pub(super) fn age_clean(f: &Fixture, name: &str, seconds: u64) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+    let note = f.scratch.join(format!("repo/builder-clean-{name}"));
+    let note = File::options().write(true).open(note).unwrap();
+    note.set_modified(old).unwrap();
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_queue_shows_a_clean_check_of_main_that_failed() {
+    let (f, _) = start("sha1", "candidate");
+    f.run(&["set-builder", "repo", "test", "0", "10", "1"]);
+    let send =
+        |name: &str, suite: u8, len: usize, text: &str| tell_clean(&f, name, suite, len, text);
+    let tell = |text: &str| send("test", 0xaa, text.len(), text);
+    let page = |query: &str| review::get(&mut review::request(&f, query), 200);
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let failed = format!("{commit} fail 1\ncargo test a&b\ntd-c#1\n");
+    assert!(!send("test", 0xab, failed.len(), &failed));
+    assert!(!send("other", 0xaa, failed.len(), &failed));
+    assert!(!send("test", 0xaa, failed.len() + 1, &failed));
+    assert!(!send("test", 0xaa, failed.len() - 1, &failed));
+    assert!(!tell("elsewhere fail 0\n"));
+    assert!(!page("builders").contains("every check on main"));
+    assert!(tell(&failed));
+    for query in ["", "builders"] {
+        let page = page(query);
+        assert!(page.contains("test ran every check on main at <code>0123456789ab</code>"));
+        assert!(page.contains("<li><code>cargo test a&amp;b</code></li><li><code>td-c#1</code>"));
+        assert!(page.contains("1 step had passed before on the same content."));
+    }
+    // One that passed takes its place, and is news only for the builders.
+    assert!(tell(&format!("{commit} pass 0\n")));
+    assert!(!page("").contains("ran every check on main"));
+    assert!(page("builders").contains("from an empty disk. All passed."));
+    // While one has the machine to itself the page says why others wait.
+    assert!(tell(&format!("{commit} run 0\n")));
+    for query in ["", "builders"] {
+        let page = page(query);
+        assert!(page.contains("test runs every check on main from an empty disk, since none has"));
+        assert!(page.contains("full checks wait") && !page.contains("reuses no earlier result"));
+    }
+    age_clean(&f, "test", 91);
+    assert!(!page("").contains("full checks wait"));
+    // One without a verdict ends the reuse, and the page says so.
+    assert!(tell(&format!("{commit} none 0 off\n")));
+    let shown = page("");
+    assert!(shown.contains("test could not finish every check on main at"));
+    assert!(shown.contains("No result") && shown.contains("test reuses no earlier result"));
+    age_clean(&f, "test", 15 * 24 * 60 * 60);
+    assert!(!page("builders").contains("every check on main"));
 }
 
 #[test]

@@ -90,6 +90,41 @@ const FULL: &str = "builder-full-";
 /// A worker repeats its note twice a minute.
 const FULL_FRESH: Duration = Duration::from_secs(90);
 
+/// What a builder's last clean check of main found, by its name.
+const CLEAN: &str = "builder-clean-";
+/// A working machine repeats it within that time.
+const CLEAN_FRESH: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// A builder that has one check to itself says so twice a minute.
+const ALONE_FRESH: Duration = Duration::from_secs(90);
+
+fn fresh(found: &ready::Finding<'_>, age: Duration) -> bool {
+    age <= match found.verdict {
+        ready::Verdict::Run => ALONE_FRESH,
+        _ => CLEAN_FRESH,
+    }
+}
+
+/// Whether builder `name` gives its full slots to a clean check now.
+fn alone(root: &File, name: &str) -> bool {
+    let mut buf = [0; 128];
+    let file = format_args!("/proc/self/fd/{}/{CLEAN}{name}", root.as_raw_fd());
+    let Ok(path) = format_into(&mut buf, file) else {
+        return false;
+    };
+    let path = Path::new(path);
+    let age = path.symlink_metadata().and_then(|meta| meta.modified());
+    let limit = ready::FINDING_LIMIT as u64;
+    let text = td_fs::read_bounded_real_file(path, "builder note", limit);
+    let (Ok(age), Ok(text)) = (age, text) else {
+        return false;
+    };
+    std::str::from_utf8(&text)
+        .ok()
+        .and_then(ready::Finding::parse)
+        .filter(|found| found.verdict == ready::Verdict::Run)
+        .is_some_and(|found| fresh(&found, age.elapsed().unwrap_or_default()))
+}
+
 /// Notes that builder `name` takes no checks for want of disk space.
 pub(super) fn full(
     path: &Path,
@@ -98,6 +133,18 @@ pub(super) fn full(
     free: u16,
     needed: u16,
 ) -> Result<(), Failure> {
+    let mut text = [0; 16];
+    let text = format_into(&mut text, format_args!("{free} {needed}\n")).map_err(|_| invalid())?;
+    note(path, FULL, name, suite, text)
+}
+
+/// Notes what builder `name` found in a clean check.
+pub(super) fn clean(path: &Path, name: &str, suite: &[u8; 32], text: &str) -> Result<(), Failure> {
+    ready::Finding::parse(text).ok_or_else(invalid)?;
+    note(path, CLEAN, name, suite, text)
+}
+
+fn note(path: &Path, kind: &str, name: &str, suite: &[u8; 32], said: &str) -> Result<(), Failure> {
     mirror::check_name(name)?;
     builders::locked(path, |db, root| {
         check_suite(db, suite)?;
@@ -109,12 +156,46 @@ pub(super) fn full(
         if !known {
             return Err(refs::Error::Stale.into());
         }
-        let mut note = [0; 96];
-        let note = format_into(&mut note, format_args!("{FULL}{name}")).map_err(|_| invalid())?;
-        let mut text = [0; 16];
-        let text =
-            format_into(&mut text, format_args!("{free} {needed}\n")).map_err(|_| invalid())?;
-        Ok(td_fs::replace_cache(root, note.as_ref(), text.as_bytes())?)
+        let mut file = [0; 96];
+        let file = format_into(&mut file, format_args!("{kind}{name}")).map_err(|_| invalid())?;
+        Ok(td_fs::replace_cache(root, file.as_ref(), said.as_bytes())?)
+    })
+}
+
+/// Visits the text of each builder's note of this `kind`, and its age.
+fn notes(
+    path: &Path,
+    kind: &str,
+    limit: u64,
+    mut visit: impl FnMut(&str, &str, Duration) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(name) = file.to_str().and_then(|file| file.strip_prefix(kind)) else {
+            continue;
+        };
+        let time = entry.metadata().and_then(|meta| meta.modified());
+        let Some(time) = time.ok().filter(|_| mirror::check_name(name).is_ok()) else {
+            continue;
+        };
+        if let Ok(text) = td_fs::read_bounded_real_file(&entry.path(), "builder note", limit) {
+            let text = std::str::from_utf8(&text).unwrap_or_default();
+            visit(name, text, time.elapsed().unwrap_or_default())?;
+        }
+    }
+    Ok(())
+}
+
+/// Visits what each builder's last clean check found.
+pub(super) fn cleaned(
+    path: &Path,
+    mut visit: impl FnMut(&str, ready::Finding<'_>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let limit = ready::FINDING_LIMIT as u64;
+    notes(path, CLEAN, limit, |name, text, age| {
+        let found = ready::Finding::parse(text).filter(|found| fresh(found, age));
+        found.map_or(Ok(()), |found| visit(name, found))
     })
 }
 
@@ -123,31 +204,14 @@ pub(super) fn short_of_room(
     path: &Path,
     mut visit: impl FnMut(&str, u16, u16) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let file = entry.file_name();
-        let Some(name) = file.to_str().and_then(|file| file.strip_prefix(FULL)) else {
-            continue;
-        };
-        let fresh = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|time| time.elapsed().unwrap_or_default() <= FULL_FRESH);
-        if !fresh || mirror::check_name(name).is_err() {
-            continue;
-        }
-        let Ok(text) = td_fs::read_bounded_real_file(&entry.path(), "builder note", 16) else {
-            continue;
-        };
-        let sizes = std::str::from_utf8(&text)
-            .ok()
-            .and_then(|text| text.strip_suffix('\n')?.split_once(' '))
+    notes(path, FULL, 16, |name, text, age| {
+        let sizes = text
+            .strip_suffix('\n')
+            .and_then(|text| text.split_once(' '))
             .and_then(|(free, needed)| Some((free.parse().ok()?, needed.parse().ok()?)));
-        if let Some((free, needed)) = sizes {
-            visit(name, free, needed)?;
-        }
-    }
-    Ok(())
+        let sizes = sizes.filter(|_| age <= FULL_FRESH);
+        sizes.map_or(Ok(()), |(free, needed)| visit(name, free, needed))
+    })
 }
 
 fn small(root: &File, ordinal: u64, index: u64) -> io::Result<bool> {
@@ -439,6 +503,10 @@ impl<'a> Slot<'a> {
                 if text(&r, 0)? == self.name && free {
                     version = Some(number(&r, 2)?);
                 }
+                return Ok(());
+            }
+            // A clean check has it to itself, so another takes the job.
+            if alone(root, text(&r, 0)?) {
                 return Ok(());
             }
             let rank = (number(&r, 3)?, std::cmp::Reverse(turn));

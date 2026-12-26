@@ -487,6 +487,9 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     if job.prior.is_some() {
         cmd.arg("--record-only");
     }
+    if job.clean() {
+        cmd.arg("--all");
+    }
     match cmd.status()?.code() {
         Some(0) => Ok(std::process::ExitCode::SUCCESS),
         Some(1) => Ok(std::process::ExitCode::from(REJECTED)),

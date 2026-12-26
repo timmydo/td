@@ -1128,6 +1128,7 @@ capacity on the forge with `builder-status`.
 | `transport` | Idle connection lost. The slot retries with backoff. Check the SSH route and timeouts. |
 | `protocol` | The idle exchange failed validation. Check the SSH alias, service and suite. |
 | `local` | Check tools, directories, permissions and local service logs. |
+| `clean` | Nothing is wrong. The slot runs every check on main by itself, since none has passed for 14 days, and takes no job until it ends. The queue page says so. |
 | `assignment` | An offer failed after its job was named. After a broken transport the slot asks the forge about the job and resumes once the forge has ended it, at most twice in a row; after a local fault, or a third break, it stays stopped until disable or service restart. Inspect the service log, then reconcile the forge job log and local slot markers. |
 | `interrupted` | A marker the forge could not settle (an `unknown` ID, or a job it does not know for this builder) blocks this slot until reconciliation. |
 | `check` | The forge acknowledged a failing verdict. Inspect the check report. |

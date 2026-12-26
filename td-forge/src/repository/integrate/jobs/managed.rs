@@ -125,6 +125,14 @@ impl Mode {
         }
     }
 
+    /// Whether no slot of this machine has a job, by their markers.
+    pub(super) fn alone(self) -> bool {
+        self.slot().is_none()
+            || (1..=LIMIT).all(|slot| {
+                marker(slot, &mut [0; 32]).is_ok_and(|path| matches!(path.try_exists(), Ok(false)))
+            })
+    }
+
     /// Stops any guest the marked job left; the marker stays.
     pub(super) fn reclaim(self, id: Id) -> io::Result<()> {
         if let Some(slot) = self.slot() {
