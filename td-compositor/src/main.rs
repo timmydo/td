@@ -188,6 +188,7 @@ mod text;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-civil/src/tzif.rs")]
 mod timezone;
 mod ui;
+mod update_status;
 mod vm_bridge;
 mod vm_wire;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-widgets/src/wire.rs")]
@@ -1632,6 +1633,7 @@ mod confinement {
         ("text.rs", include_str!("text.rs")),
         ("timezone.rs", include_str!("../../td-civil/src/tzif.rs")),
         ("ui.rs", include_str!("ui.rs")),
+        ("update_status.rs", include_str!("update_status.rs")),
         ("vm_bridge.rs", include_str!("vm_bridge.rs")),
         ("vm_wire.rs", include_str!("vm_wire.rs")),
         ("wire.rs", include_str!("../../td-widgets/src/wire.rs")),

@@ -1,5 +1,6 @@
 //! Restricted remote administration and durable signed-release/source update jobs.
 
+use crate::bar::{self, Bar, End};
 use crate::{io, Result, O_NOFOLLOW, O_NONBLOCK};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -86,7 +87,7 @@ fn root() -> Result<()> {
     Ok(())
 }
 
-fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
+pub(crate) fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     for parent in path.ancestors().skip(1) {
         let metadata = io(
             fs::symlink_metadata(parent),
@@ -117,7 +118,7 @@ fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn read(path: &Path, limit: u64) -> Result<String> {
+pub(crate) fn read(path: &Path, limit: u64) -> Result<String> {
     let file = io(
         OpenOptions::new()
             .read(true)
@@ -175,9 +176,60 @@ struct Job {
     installing: bool,
     id: u64,
     text: String,
+    /// What the desktop's status bar reads, once the service has it.
+    bar: Option<Bar>,
+    /// The job as that bar shows it.
+    shown: Option<bar::Record>,
+}
+
+impl Job {
+    fn begin(&mut self, rollback: bool, reboot: bool) {
+        self.shown = self
+            .bar
+            .as_ref()
+            .and_then(|bar| bar.begin(rollback, reboot));
+    }
+
+    fn follow(&mut self, phase: &str) {
+        if let (Some(bar), Some(shown)) = (&self.bar, &mut self.shown) {
+            bar.follow(shown, phase);
+        }
+    }
+
+    /// Whether job `id` still runs, its record on the bar renewed if so.
+    fn beat(&mut self, id: u64) -> bool {
+        if !self.active || self.id != id {
+            return false;
+        }
+        if let (Some(bar), Some(shown)) = (&self.bar, &mut self.shown) {
+            bar.beat(shown);
+        }
+        true
+    }
+
+    /// A cancellation is what the job says ended it, not that one was asked
+    /// for: that can come after another failure.
+    fn finish(&mut self, error: Option<&str>) {
+        self.active = false;
+        let end = match error {
+            None => End::Done,
+            Some(error) if matches!(error.lines().next(), Some(CANCELLED | ROLLBACK_CANCELLED)) => {
+                End::Cancelled
+            }
+            Some(_) => End::Failed,
+        };
+        if let Some(bar) = &self.bar {
+            bar.end(self.shown.take(), end);
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Job>>;
+
+/// Why a cancelled job failed, an installation or a rollback: its error's
+/// first line.
+const CANCELLED: &str = "cancelled before installation";
+const ROLLBACK_CANCELLED: &str = "rollback cancelled";
 
 fn record(shared: &Shared, phase: &str, detail: &str) -> Result<()> {
     let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
@@ -197,6 +249,7 @@ fn record(shared: &Shared, phase: &str, detail: &str) -> Result<()> {
     )?;
     publish(&Path::new(STATE).join("status"), &text)?;
     job.text = text;
+    job.follow(phase);
     Ok(())
 }
 
@@ -206,7 +259,7 @@ fn cancelled(shared: &Shared) -> Result<()> {
         .map_err(|_| "admin state lock poisoned")?
         .cancel
     {
-        return Err("cancelled before installation".into());
+        return Err(CANCELLED.into());
     }
     Ok(())
 }
@@ -744,7 +797,7 @@ fn install(
     {
         let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
         if job.cancel {
-            return Err("cancelled before installation".into());
+            return Err(CANCELLED.into());
         }
         job.installing = true;
     }
@@ -766,7 +819,7 @@ fn install(
     Ok(())
 }
 
-fn selector(volume: &Path, slot: &str) -> Result<String> {
+pub(crate) fn selector(volume: &Path, slot: &str) -> Result<String> {
     let target = io(
         fs::read_link(volume.join(crate::protocol::BOOT_DIR).join(slot)),
         "read deployment selector",
@@ -789,7 +842,7 @@ fn rollback(shared: &Shared, reboot: bool) -> Result<()> {
     {
         let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
         if job.cancel {
-            return Err("rollback cancelled".into());
+            return Err(ROLLBACK_CANCELLED.into());
         }
         job.installing = true;
     }
@@ -820,9 +873,7 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
             }
         }
         Request::Logs(id) => {
-            let path = Path::new(STATE)
-                .join("jobs")
-                .join(format!("{}.log", id.unwrap_or(job.id)));
+            let path = job_log(id.unwrap_or(job.id));
             if !crate::present(&path)? {
                 return Ok("No build log yet.\n".into());
             }
@@ -880,8 +931,11 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
         active: true,
         id,
         text: text.clone(),
+        bar: job.bar.take(),
         ..Job::default()
     };
+    job.begin(operation == "rollback", reboot);
+    keep_beating(shared, id);
     let worker = Arc::clone(shared);
     if let Err(error) = std::thread::Builder::new()
         .name("admin-update".into())
@@ -897,26 +951,64 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
                     rollback(&worker, reboot)
                 }
             })();
-            if let Err(error) = result {
+            if let Err(error) = &result {
                 let prior = worker
                     .lock()
                     .map(|job| job.text.clone())
                     .unwrap_or_default();
                 let _ = record(&worker, "failed", &format!("{error}\nPrior state: {prior}"));
+                // `td-admin logs` is where the status bar sends the person.
+                let _ = writeln!(&log, "td-admin: {error}");
                 eprintln!("td-admin: {error}");
             }
             if let Ok(mut job) = worker.lock() {
-                job.active = false;
+                job.finish(result.err().as_deref());
             }
         })
     {
-        job.active = false;
-        drop(job);
         let message = format!("start update worker: {error}");
+        end_log(id, &message);
+        job.finish(Some(&message));
+        drop(job);
         record(shared, "failed", &message)?;
         return Err(message);
     }
     Ok(text)
+}
+
+/// Renews job `id`'s record on the status bar until the job is over.
+fn keep_beating(shared: &Shared, id: u64) {
+    let shared = Arc::downgrade(shared);
+    if let Err(error) = std::thread::Builder::new()
+        .name("admin-beat".into())
+        .spawn(move || loop {
+            std::thread::sleep(bar::BEAT);
+            let runs = shared
+                .upgrade()
+                .is_some_and(|shared| shared.lock().is_ok_and(|mut job| job.beat(id)));
+            if !runs {
+                break;
+            }
+        })
+    {
+        eprintln!("td-admin: start status bar beat: {error}");
+    }
+}
+
+fn job_log(id: u64) -> PathBuf {
+    Path::new(STATE).join("jobs").join(format!("{id}.log"))
+}
+
+/// Gives job `id`'s log its last line where no worker holds it open.
+fn end_log(id: u64, reason: &str) {
+    let written = OpenOptions::new()
+        .append(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(job_log(id))
+        .and_then(|mut log| writeln!(log, "td-admin: {reason}"));
+    if let Err(error) = written {
+        eprintln!("td-admin: end job log: {error}");
+    }
 }
 
 fn allocate_log(directory: &Path, previous: u64) -> Result<(u64, File)> {
@@ -1005,9 +1097,14 @@ fn serve() -> Result<()> {
     } else {
         "No update has been requested.\n".into()
     };
+    let bar = Bar::installed();
+    if bar.as_ref().is_some_and(|bar| bar.recover(&text)) {
+        end_log(id, "the update service restarted and ended this job");
+    }
     let shared = Arc::new(Mutex::new(Job {
         id,
         text,
+        bar,
         ..Job::default()
     }));
     let listener = bind(SOCKET, ADMIN_UID)?;
@@ -1776,6 +1873,70 @@ mod tests {
             String::from_utf8_lossy(&vec![0xff; usize::try_from(LOG_TAIL).unwrap()])
         );
         assert_eq!(u64::try_from(reply.len()).unwrap(), REPLY_BYTES);
+    }
+
+    /// A job without a status bar to tell runs and ends as one with it; a
+    /// beat outlives neither the job nor the next one's start.
+    #[test]
+    fn a_job_beats_on_the_bar_only_while_it_runs() {
+        let mut job = Job {
+            active: true,
+            id: 7,
+            ..Job::default()
+        };
+        job.begin(false, true);
+        job.follow("building");
+        assert!(job.beat(7));
+        assert!(!job.beat(6));
+        job.finish(Some("fetch failed"));
+        assert!(!job.active && !job.beat(7));
+        // The bar follows every job the service runs: one is begun where a
+        // job is made, followed where a phase is recorded, and finished on
+        // both ways out.
+        let source = include_str!("admin.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert_eq!(source.matches("job.begin(").count(), 1);
+        assert_eq!(source.matches("keep_beating(shared, id);").count(), 1);
+        assert_eq!(source.matches("    job.follow(phase);").count(), 1);
+        assert_eq!(source.matches("job.finish(").count(), 2);
+        assert_eq!(source.matches("active = false").count(), 1);
+        assert_eq!(source.matches("bar: job.bar.take(),").count(), 1);
+        assert_eq!(source.matches("Bar::installed()").count(), 1);
+    }
+
+    /// The bar says what the job's own status does: a cancellation asked for
+    /// after another failure does not hide it, and one that ended the job
+    /// leaves nothing, also under what `update` adds to its error.
+    #[test]
+    fn a_late_cancellation_hides_no_failure() {
+        for (error, left) in [
+            ("start helper: broken", Some("failed")),
+            (
+                "helper exited 128\ncancelled before installation",
+                Some("failed"),
+            ),
+            ("cancelled before installation", None),
+            (
+                "cancelled before installation\nNo automatic source fallback.",
+                None,
+            ),
+            ("rollback cancelled", None),
+        ] {
+            let machine = bar::tests::Machine::new();
+            let shared = Arc::new(Mutex::new(Job {
+                active: true,
+                id: 7,
+                bar: Some(machine.bar),
+                ..Job::default()
+            }));
+            shared.lock().unwrap().begin(false, false);
+            // The worker already has its error, and has not yet ended the job.
+            assert!(request(&shared, Request::Cancel).is_ok());
+            shared.lock().unwrap().finish(Some(error));
+            assert_eq!(machine.step().as_deref(), left, "{error}");
+        }
     }
 
     /// The status socket reads; every other request, valid or not, is the

@@ -2845,7 +2845,6 @@ impl Scene {
         self.notice_audio = true;
     }
 
-    #[cfg(test)]
     pub(crate) fn launch(&self) -> Option<&str> {
         self.launch.as_deref()
     }

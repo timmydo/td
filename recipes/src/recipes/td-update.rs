@@ -7,6 +7,7 @@ const RECOVERY_RS: &str = include_str!("../../../td-update/src/publisher_recover
 const PRIMARY_ACCOUNT_RS: &str = include_str!("../../../td-authd/src/primary_account.rs");
 const ALLOCATION_RS: &str = include_str!("../../../td-alloc/src/lib.rs");
 const APPLY_RS: &str = include_str!("../../../td-update/src/apply.rs");
+const BAR_RS: &str = include_str!("../../../td-update/src/bar.rs");
 const UPSTREAM_RS: &str = include_str!("../../../td-update/src/upstream.rs");
 const SHA256_RS: &str = include_str!("../../../engine/src/sha256.rs");
 const PROTOCOL_RS: &str = include_str!("../../../td-boot/src/protocol.rs");
@@ -64,6 +65,11 @@ pub fn recipe() -> Recipe {
         Step::WriteFile {
             path: "{src}/td-update/src/apply.rs".into(),
             content: APPLY_RS.into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/td-update/src/bar.rs".into(),
+            content: BAR_RS.into(),
             exec: false,
         },
         Step::WriteFile {

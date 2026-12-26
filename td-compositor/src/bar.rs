@@ -2,6 +2,7 @@ use crate::allocation::{self, Alloc};
 use crate::clock::Clock;
 use crate::text::{Text, CELL_HEIGHT};
 use crate::ui;
+use crate::update_status::{Files, Update, Watch, Words};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -86,6 +87,11 @@ pub struct Readings {
     /// The output as the audio threads last read it, from the runtime
     /// rather than a file; `None` leaves the field off the line.
     pub audio: Option<crate::audio::Reading>,
+    /// What the service says of a system update, or `None` for nothing.
+    pub update: Option<Update>,
+    /// The pixels the line has, from the runtime; `None` where nobody
+    /// measured them.
+    pub room: Option<usize>,
 }
 
 fn proc_text<'a>(
@@ -145,6 +151,8 @@ impl Readings {
             epoch_secs,
             link: sample_link(admission, bytes, proc_root, sys_root, netd_status),
             audio: None,
+            update: None,
+            room: None,
         }
     }
 }
@@ -567,9 +575,39 @@ pub struct Status {
 /// The gap after each field but the clock.
 const GAP: &str = "  ";
 
+/// What an update's words take the place of when the line would not fit
+/// beside them, in the order it goes: a whole field each time, so the state,
+/// the audio field and the clock are never cut for a reading.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Yield {
+    Nothing,
+    Uptime,
+    Free,
+    Temperature,
+    Load,
+    Memory,
+    Network,
+    /// What follows the update's state.
+    Detail,
+    Battery,
+}
+
+const YIELDS: &[Yield] = &[
+    Yield::Nothing,
+    Yield::Uptime,
+    Yield::Free,
+    Yield::Temperature,
+    Yield::Load,
+    Yield::Memory,
+    Yield::Network,
+    Yield::Detail,
+    Yield::Battery,
+];
+
 /// The line, left to right. A reading that could not be taken shows its
 /// label with `?` rather than vanishing, so a bar with a broken source looks
-/// broken instead of looking like a machine with less to report.
+/// broken instead of looking like a machine with less to report. Only an
+/// update's words make fields give way; without them the line is clipped.
 fn line(
     admission: &Alloc,
     clock: &Clock,
@@ -577,7 +615,19 @@ fn line(
 ) -> Result<Status, allocation::FormatError> {
     let mut buffer = [0; 64];
     let clock = clock.stamp_into(readings.epoch_secs, &mut buffer);
-    let fields = StatusFields { readings, clock };
+    let mut fields = StatusFields {
+        readings,
+        clock,
+        yielded: Yield::Nothing,
+    };
+    if let (Some(_), Some(room)) = (readings.update, readings.room) {
+        for &yielded in YIELDS {
+            fields.yielded = yielded;
+            if displayed_width(&fields) <= room {
+                break;
+            }
+        }
+    }
     let mut text = String::new();
     allocation::reserve_string_in(admission, &mut text, displayed_len(&fields))
         .map_err(|_| allocation::FormatError::Allocation)?;
@@ -597,65 +647,102 @@ fn line(
 struct StatusFields<'a> {
     readings: &'a Readings,
     clock: &'a str,
+    yielded: Yield,
+}
+
+impl StatusFields<'_> {
+    fn keeps(&self, field: Yield) -> bool {
+        self.yielded < field
+    }
 }
 
 impl std::fmt::Display for StatusFields<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let readings = self.readings;
-        f.write_str("NET ")?;
-        match (
-            &readings.link.name,
-            readings.link.up,
-            &readings.link.address,
-        ) {
-            (None, _, _) => f.write_str("?")?,
-            (Some(name), Some(false), _) => write!(f, "{name} DOWN")?,
-            (Some(name), up, address) => {
-                let state = match (address, up) {
-                    (Address::Known(value), _) => value.as_str(),
-                    (Address::Absent, Some(true)) => "UP",
-                    (Address::Unattributable, Some(true)) => "UP ?",
-                    _ => "?",
-                };
-                write!(f, "{name} {state}")?;
+        if let Some(update) = readings.update {
+            let short = !self.keeps(Yield::Detail);
+            write!(f, "{}{GAP}", Words { update, short })?;
+        }
+        if self.keeps(Yield::Network) {
+            f.write_str("NET ")?;
+            match (
+                &readings.link.name,
+                readings.link.up,
+                &readings.link.address,
+            ) {
+                (None, _, _) => f.write_str("?")?,
+                (Some(name), Some(false), _) => write!(f, "{name} DOWN")?,
+                (Some(name), up, address) => {
+                    let state = match (address, up) {
+                        (Address::Known(value), _) => value.as_str(),
+                        (Address::Absent, Some(true)) => "UP",
+                        (Address::Unattributable, Some(true)) => "UP ?",
+                        _ => "?",
+                    };
+                    write!(f, "{name} {state}")?;
+                }
+            }
+            f.write_str(GAP)?;
+        }
+        if self.keeps(Yield::Battery) {
+            match readings.battery {
+                Battery::Absent => (),
+                Battery::Unknown => write!(f, "BAT ?{GAP}")?,
+                Battery::Percent(percent) => write!(f, "BAT {percent}%{GAP}")?,
             }
         }
-        match readings.battery {
-            Battery::Absent => (),
-            Battery::Unknown => f.write_str("  BAT ?")?,
-            Battery::Percent(percent) => write!(f, "  BAT {percent}%")?,
+        if self.keeps(Yield::Load) {
+            match readings.load_centi {
+                Some(load) => write!(f, "LOAD {}.{:02}{GAP}", load / 100, load % 100)?,
+                None => write!(f, "LOAD ?{GAP}")?,
+            }
         }
-        f.write_str("  LOAD ")?;
-        match readings.load_centi {
-            Some(load) => write!(f, "{}.{:02}", load / 100, load % 100)?,
-            None => f.write_str("?")?,
+        if self.keeps(Yield::Temperature) {
+            write!(f, "TEMP {}{GAP}", readings.temperature)?;
         }
-        write!(f, "  TEMP {}  MEM ", readings.temperature)?;
-        match (readings.used_kb, readings.total_kb) {
-            (Some(used), Some(total)) => write!(f, "{}/{}", HumanBytes(used), HumanBytes(total))?,
-            _ => f.write_str("?")?,
+        if self.keeps(Yield::Memory) {
+            match (readings.used_kb, readings.total_kb) {
+                (Some(used), Some(total)) => {
+                    write!(f, "MEM {}/{}{GAP}", HumanBytes(used), HumanBytes(total))?;
+                }
+                _ => write!(f, "MEM ?{GAP}")?,
+            }
         }
-        write!(f, "  FREE {}  UP ", DiskFree(readings.available_disk_kib))?;
-        match readings.uptime_secs {
-            Some(secs) => write!(f, "{}", Uptime(secs))?,
-            None => f.write_str("?")?,
+        if self.keeps(Yield::Free) {
+            write!(f, "FREE {}{GAP}", DiskFree(readings.available_disk_kib))?;
         }
-        write!(f, "  {}{}", AudioField(readings.audio), self.clock)
+        if self.keeps(Yield::Uptime) {
+            match readings.uptime_secs {
+                Some(secs) => write!(f, "UP {}{GAP}", Uptime(secs))?,
+                None => write!(f, "UP ?{GAP}")?,
+            }
+        }
+        write!(f, "{}{}", AudioField(readings.audio), self.clock)
     }
 }
 
-/// How many bytes `shown` displays as, counted without keeping them.
-fn displayed_len(shown: impl std::fmt::Display) -> usize {
-    struct Count(usize);
-    impl std::fmt::Write for Count {
+/// `measure` summed over the pieces `shown` displays, kept nowhere.
+fn displayed(shown: impl std::fmt::Display, measure: fn(&str) -> usize) -> usize {
+    struct Sum(usize, fn(&str) -> usize);
+    impl std::fmt::Write for Sum {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.0 = self.0.saturating_add(text.len());
+            self.0 = self.0.saturating_add((self.1)(text));
             Ok(())
         }
     }
-    let mut count = Count(0);
-    let _ = std::fmt::Write::write_fmt(&mut count, format_args!("{shown}"));
-    count.0
+    let mut sum = Sum(0, measure);
+    let _ = std::fmt::Write::write_fmt(&mut sum, format_args!("{shown}"));
+    sum.0
+}
+
+/// How many bytes `shown` displays as.
+fn displayed_len(shown: impl std::fmt::Display) -> usize {
+    displayed(shown, str::len)
+}
+
+/// How many pixels `shown` takes on the line.
+fn displayed_width(shown: impl std::fmt::Display) -> usize {
+    displayed(shown, Text::width)
 }
 
 /// The audio field and the gap after it, or nothing: just before the
@@ -1038,8 +1125,8 @@ fn tick(
     clock: &Clock,
     reported: &mut Reported,
 ) -> Tick {
-    readings.audio = match runtime.lock() {
-        Ok(runtime) => runtime.audio_shown(),
+    (readings.audio, readings.room) = match runtime.lock() {
+        Ok(runtime) => (runtime.audio_shown(), Some(runtime.bar_room())),
         Err(_) => return Tick::Poisoned,
     };
     let Ok(line) = line(admission, clock, &readings) else {
@@ -1090,6 +1177,7 @@ pub fn start(
             drop(out);
             let mut reported = Reported::default();
             let mut proc_bytes = Vec::new();
+            let mut updates = Watch::default();
             loop {
                 clock.reload_if_changed(
                     &mut timezone_name,
@@ -1100,21 +1188,25 @@ pub fn start(
                 // least important thing on the screen and must not take the
                 // session down with it.
                 let admission = Alloc::UNLIMITED;
-                match tick(
+                let mut readings = Readings::sample(
                     &admission,
-                    &runtime,
-                    Readings::sample(
-                        &admission,
-                        &mut proc_bytes,
-                        &proc_root,
-                        &sys_root,
-                        Path::new("/run/td-netd/status"),
-                        Path::new("/var/home"),
-                        unix_epoch_secs(),
-                    ),
-                    &clock,
-                    &mut reported,
-                ) {
+                    &mut proc_bytes,
+                    &proc_root,
+                    &sys_root,
+                    Path::new("/run/td-netd/status"),
+                    Path::new("/var/home"),
+                    unix_epoch_secs(),
+                );
+                readings.update = updates.sample(
+                    &Files {
+                        job: Path::new("/run/td-update-status/job"),
+                        ready: Path::new("/run/td-update-status/ready"),
+                        selector: Path::new("/run/td-volume/td/boot/current"),
+                    },
+                    readings.uptime_secs,
+                    Instant::now(),
+                );
+                match tick(&admission, &runtime, readings, &clock, &mut reported) {
                     Tick::Continue(report) => {
                         if let Some(report) = report {
                             eprintln!("td-compositor: status bar: {report}");
@@ -2347,6 +2439,8 @@ Local:
                     percent: 100,
                     muted: false,
                 }),
+                update: None,
+                room: None,
             },
         );
         let failed = line(&Clock::Utc, &Readings::default());
@@ -2401,6 +2495,130 @@ Local:
         }
         assert!(full.contains('.') && failed.contains('?') && down.contains("DOWN"));
         assert!(full.contains("VOL 100%") && audio.concat().contains("NO AUDIO"));
+    }
+
+    /// Everything a wide bar shows, as long as it gets on an ordinary laptop.
+    fn full_readings() -> Readings {
+        Readings {
+            load_centi: Some(1_234),
+            temperature: CpuTemperature(Some(55)),
+            battery: Battery::Percent(100),
+            used_kb: Some(12 * 1024 * 1024),
+            total_kb: Some(31 * 1024 * 1024),
+            available_disk_kib: Some(100 * 1024 * 1024),
+            uptime_secs: Some(187_245),
+            epoch_secs: Some(0),
+            link: Link {
+                name: Some("wlan0".to_string()),
+                up: Some(true),
+                address: Address::Known("192.168.100.42".to_string()),
+            },
+            audio: Some(crate::audio::Reading::Level {
+                percent: 45,
+                muted: false,
+            }),
+            update: None,
+            room: None,
+        }
+    }
+
+    /// An update that reboots by itself, building for 41:07.
+    fn building() -> Option<Update> {
+        let records = crate::update_status::tests::Records::new();
+        records.job("building", 1_000, true, 0);
+        records.sample(&mut Watch::default(), Some(3_467), Instant::now())
+    }
+
+    /// Beside an update whole fields give way, one at a time and in one
+    /// order; the state, the volume and the clock are never among them, and
+    /// the volume is found where it is drawn. Without an update no field
+    /// goes, however little room there is.
+    #[test]
+    fn readings_give_way_to_an_update_field_by_field() {
+        let tail = "VOL 45%  1970-01-01 00:00:00 UTC";
+        let net = "NET wlan0 192.168.100.42  BAT 100%  ";
+        let plain =
+            format!("{net}LOAD 12.34  TEMP 55°C  MEM 12.0G/31.0G  FREE 100.0G  UP 2D 04:00  ");
+        let mut readings = full_readings();
+        for room in [None, Some(0), Some(300), Some(5_000)] {
+            readings.room = room;
+            assert_eq!(line(&Clock::Utc, &readings), format!("{plain}{tail}"));
+        }
+        readings.update = building();
+        let update = "UPDATE BUILDING 41:07, WILL REBOOT  ";
+        readings.room = None;
+        assert_eq!(
+            line(&Clock::Utc, &readings),
+            format!("{update}{plain}{tail}")
+        );
+        let steps = [
+            format!("{update}{plain}"),
+            format!("{update}{net}LOAD 12.34  TEMP 55°C  MEM 12.0G/31.0G  FREE 100.0G  "),
+            format!("{update}{net}LOAD 12.34  TEMP 55°C  MEM 12.0G/31.0G  "),
+            format!("{update}{net}LOAD 12.34  MEM 12.0G/31.0G  "),
+            format!("{update}{net}MEM 12.0G/31.0G  "),
+            format!("{update}{net}"),
+            format!("{update}BAT 100%  "),
+            "UPDATE BUILDING 41:07  BAT 100%  ".to_string(),
+            "UPDATE BUILDING 41:07  ".to_string(),
+        ];
+        let mut above = usize::MAX;
+        for step in &steps {
+            let shown = format!("{step}{tail}");
+            let width = Text::width(&shown);
+            // Its own width is enough, and it stays until the next one fits.
+            for room in [width, above.saturating_sub(1)] {
+                readings.room = Some(room);
+                let status = super::line(&UNLIMITED, &Clock::Utc, &readings).unwrap();
+                assert_eq!(status.text, shown, "{room}");
+                assert_eq!(&status.text[status.audio.unwrap()], "VOL 45%");
+            }
+            above = width;
+        }
+        // Less than the least is clipped at the right.
+        readings.room = Some(0);
+        assert_eq!(
+            line(&Clock::Utc, &readings),
+            format!("UPDATE BUILDING 41:07  {tail}")
+        );
+        // An ordinary small output, 1024 pixels beside two workspaces.
+        readings.room = Some(1024 - status_left(&[1, 2], None));
+        assert_eq!(line(&Clock::Utc, &readings), format!("{update}{net}{tail}"));
+    }
+
+    /// The sampler fits the line to the runtime's own output, beside its
+    /// workspaces.
+    #[test]
+    fn the_sampler_fits_an_update_to_the_output() {
+        let dir = crate::temp_dir::TempDir::new("td-bar-room").unwrap();
+        let framebuffer =
+            crate::framebuffer::Framebuffer::test_file(&dir.path().join("fb"), 640, 200, 640 * 4)
+                .unwrap();
+        let runtime = Mutex::new(crate::runtime::Runtime::new(framebuffer));
+        let room = runtime.lock().unwrap().bar_room();
+        assert_eq!(room, 640 - status_left(&[1, 2], None));
+        let mut readings = full_readings();
+        readings.audio = None;
+        readings.update = building();
+        let sent = readings.clone();
+        assert_eq!(
+            tick(
+                &UNLIMITED,
+                &runtime,
+                sent,
+                &Clock::Utc,
+                &mut Reported::default()
+            ),
+            Tick::Continue(None)
+        );
+        readings.room = Some(room);
+        let expected = super::line(&UNLIMITED, &Clock::Utc, &readings).unwrap();
+        assert!(Text::width(&expected.text) <= room);
+        assert!(expected.text.starts_with("UPDATE BUILDING 41:07"));
+        let mut runtime = runtime.lock().unwrap();
+        runtime.fail_next_repaint();
+        // Identical to what the tick published, so no paint is attempted.
+        assert!(runtime.set_bar_status(expected).is_ok());
     }
 
     /// The audio field sits just before the clock, which keeps the right

@@ -278,6 +278,9 @@ fn checkout_status(
 }
 pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -> Result<()> {
     let (kernel, template, deployment) = boot::build_system(runner)?;
+    let logs = runner.scratch_dir().join("admin-update");
+    fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+    let bar = local::Bar::draw(&super::chrome_face(runner)?, &logs)?;
     let (mkfs, btrfs) = boot::build_btrfs_tools(runner)?;
     let owned = boot::release_delivery::fixture_temp::TempDir::new("td-admin-oracle")
         .map_err(|e| e.to_string())?;
@@ -327,8 +330,8 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
             .ok_or("the first boot named no deployment")?
             .to_owned();
         guest.command("mkdir -p /var/home/tester/.td-admin-oracle && chmod 700 /var/home/tester/.td-admin-oracle && cp /run/td-volume/td/admin-fixture/client /var/home/tester/.td-admin-oracle/client && chmod 700 /var/home/tester/.td-admin-oracle/client")?;
-        local::run(&mut guest, work)?;
-        let lines = guest.command(&format!("{CLIENT} exercise"))?;
+        local::run(&mut guest, work, &bar)?;
+        let lines = bar.exercise(&mut guest, CLIENT)?;
         for marker in [
             "TD-ADMIN-EXPIRED-REFUSED",
             "TD-ADMIN-INTERRUPTED",
@@ -364,6 +367,8 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         if super::kernel_id(&cmdline) != Some(first.as_str()) {
             return Err("downloaded candidate did not boot".into());
         }
+        // Its first boot is behind it, so nothing waits.
+        bar.quiet(&mut guest)?;
         guest.send(&format!("{CLIENT} bad"))?;
         guest.until(Duration::from_secs(60), |line| {
             Ok(boot::reports_marker(line, "TD-ADMIN-DEFAULT-REBOOT-SUBMITTED").then_some(()))
@@ -391,13 +396,13 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
             |line| evidence.observe(line, &second, &first, true),
         )?;
         evidence.finish(true)?;
+        // Fallen back to, not updated to.
+        bar.quiet(&mut guest)?;
         local::retired(&mut guest, &initial, [first.as_str(), second.as_str()])?;
         guest.stop()?;
         println!("PASS: native-admin-update: local H approval, status-only primary account and U, guest SSH update, expiry, interrupted HTTP/cache resume, root rotation/rollback refusal, default reboot, health, automatic rollback and removal of the oldest deployment");
         Ok(())
     })();
-    let logs = runner.scratch_dir().join("admin-update");
-    fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     for pass in 1..=6 {
         for prefix in ["serial", "vmm"] {
             let name = format!("{prefix}-{pass}.log");

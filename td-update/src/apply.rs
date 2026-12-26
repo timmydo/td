@@ -28,7 +28,12 @@ pub(crate) fn run(expected: &str) -> Result<()> {
         "retain approved source directory",
     )?);
     let _state = claim_state(Path::new(STATE))?;
-    apply(&source, expected, Path::new(STATE), 1000, &mut execute)
+    let applied = apply(&source, expected, Path::new(STATE), 1000, &mut execute);
+    // No job of the admin service follows this installation.
+    if let Some(bar) = crate::bar::Bar::installed() {
+        bar.refresh();
+    }
+    applied
 }
 
 /// The admin service admits only a verified, stopped private worker's output.

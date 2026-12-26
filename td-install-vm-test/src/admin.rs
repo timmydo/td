@@ -336,6 +336,13 @@ pub(super) fn run(phase: &OsStr) -> Result<()> {
             return Err("old-root release changed selectors".into());
         }
         println!("TD-ADMIN-ROOT-ROLLBACK-REFUSED");
+        // The refusal costs the next update nothing, and that one leaves
+        // the status bar no failure beside what waits.
+        server.select(3);
+        job("update --no-reboot", true, &mut previous)?;
+        if selectors()? != installed {
+            return Err("the installed release was not kept".into());
+        }
         println!("TD-ADMIN-EXERCISE-OK");
     } else if phase == "bad" {
         let _server = Server::start(5)?;

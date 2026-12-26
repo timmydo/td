@@ -6450,6 +6450,13 @@ impl Runtime {
         self.audio_shown
     }
 
+    /// The pixels the status line has, right of the workspaces and any
+    /// pending launch.
+    pub(crate) fn bar_room(&self) -> usize {
+        let left = crate::bar::status_left(&self.scene.desks(), self.scene.launch());
+        self.width().saturating_sub(left)
+    }
+
     pub(crate) fn enable_agent_capture(&mut self) {
         self.agent_serial = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

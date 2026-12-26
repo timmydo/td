@@ -196,6 +196,55 @@ so a password such a key types past a failed exclusion reaches no later
 `u`; only one whose first character is `u`, arriving after the half
 second, could start this job.
 
+## The bar's records
+
+The desktop's status bar says what an update is doing and when one waits
+for a restart (`td-compositor/DESIGN.md`, "UPDATE"). The compositor is
+UID 993 and reaches neither socket. The service keeps two records for it
+in `/run/td-update-status`, root:993 mode 0750, each root:993 mode 0640
+and replaced by rename, as td-netd's status is. GID 993 is the
+compositor's private group: nothing else but root reads them. They
+start, cancel and reboot nothing, and name no commit, log or text of a
+job. Both are exactly 65 bytes, and `/run` is empty after a boot.
+
+- `job` is `STEP START REBOOT BEAT` and a newline: the step padded to 15
+  columns, the machine's uptime in seconds when the job was queued as 20
+  digits, `reboot` or `stay` padded to six, and a 20-digit counter. The
+  steps are `queued`, `fetching`, `downloading`, `verifying`, `building`,
+  `installing`, `rolling-back`, `restarting` and `rolled-back` (a restart
+  requested after an update or a rollback), `failed`, `rollback-failed`
+  and `reboot-failed`. The counter moves every 15 seconds while a job
+  runs and not otherwise. The file goes when a job ends well or is
+  cancelled; a failure stays until the next job or the next boot.
+- `ready` is the ID of an installed deployment that awaits its first
+  boot, and a newline. It is written only when the `current` selector
+  names another deployment than `/run/td-deployment` and td-boot's
+  attempt record for it still has every attempt. A deployment rolled back
+  to has booted well and has no attempt record, so it is never ready.
+  The service works this out when it starts and after every job, and
+  root's `td-update apply-operation` after a locally approved
+  installation. No last job's text enters into it: an update found still
+  waiting after a boot of the older system is ready.
+
+A rollback through the attention menu writes neither, and a newer
+installation moves the selector before `ready` can follow. The reader
+therefore also requires that `current` names the ID.
+
+A service that restarts in the same boot turns the step of a job it cut
+off into `failed` or `rollback-failed`, and says so in the job's log. An
+interrupted installation did install if `ready` names the deployment in
+the job's status, not that of an earlier update still waiting, and then
+leaves no `job`. A job is cancelled only when its status says that this
+ended it: a cancellation asked for after another failure hides nothing.
+A failed job's reason is also the last line of its log.
+A record that cannot be written is reported on the service's stderr and
+costs only the bar's words, never a job, and nothing is written where
+the directory is not as above.
+
+No record counts finished steps, because the service knows no count; if
+the build ever reports one to it as two bounded numbers, `job` can carry
+them as two more fixed fields, never as text taken from the log.
+
 ## Release policy and download boundary
 
 The desktop image bundles the official public root (epoch 2, no expiry,
@@ -420,17 +469,24 @@ must name the first as removed. It also runs the public mode's
 own SSH line once, from the guest's shell. Before that exercise, while
 nothing serves its release, the primary account's own path runs. The
 oracle checks that the status socket and its directory are root:1000 and
-the control socket's directory root:986 mode 0710. As UID 1000,
+the control socket's directory root:986 mode 0710, and the bar's records'
+directory root:993 mode 0750. As UID 1000,
 `td-admin update --no-reboot` waits on the settings intake. `H` presents
 tag 46 for a signed release that does not restart, and Enter approves
 it. The client reports its job started. `td-admin status` follows that
 job to `failed` without an installation, `td-admin logs` answers,
 `td-admin cancel` is refused at the control socket, which UID 1000
-cannot reach, and the selectors are unchanged. Then the menu's `U`,
+cannot reach, and the selectors are unchanged. The status bar shows
+`UPDATE FAILED: TD-ADMIN LOGS`. Then the menu's `U`,
 pressed once the menu has been on glass past the settle, shows `UPDATE
 FROM MAIN STARTED`. Its job is later than the approved one and records
 a source phase: queued, `fetching main` or `building`. The fixture's admin key requests cancellation. The test requires a
-failed job and unchanged selectors. The isolated guest has no public route. The test provisions policy
+failed job and unchanged selectors, and a status bar with no word of an
+update once the job was cancelled, or its failure if that came first.
+During the SSH exercise the bar must show `UPDATE DOWNLOADING` and, once
+the release is installed, `UPDATE READY: REBOOT`; both pictures stay with
+the logs. After the update's first boot and after the automatic rollback
+it must show no update. The isolated guest has no public route. The test provisions policy
 out of band and does not grant an ordinary account a policy-setting command.
 The fixture executable and keys are absent from distribution images.
 

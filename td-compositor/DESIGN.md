@@ -543,6 +543,55 @@ than an oversight, and nothing is lost but pixels — `draw_text_clipped` clips.
 The fix, when it matters, is dropping whole FIELDS rather than clipping a
 glyph, which is also what would keep the clock while the workspaces grow.
 
+The UPDATE field leads the line while a system update has something to
+say, and is absent otherwise. It is the one field about the machine's
+next boot rather than its present state, and leftmost because the line
+gives way from the right. The words are fixed here, and T is the time
+since the job started, as `41:07` or `1:02:03`:
+
+- `UPDATE QUEUED T`, and `FETCHING`, `DOWNLOADING`, `VERIFYING`,
+  `BUILDING` or `INSTALLING` in the same place, each followed by
+  `, WILL REBOOT` when the job restarts the machine by itself, then
+  `UPDATE INSTALLED, REBOOTING`;
+- `UPDATE READY: REBOOT` while an installed update awaits its first boot,
+  also when the restart its job asked for failed,
+  with `(NEXT: BUILDING T)` after it while another job runs,
+  `(NEXT: STATUS UNKNOWN)` or `(ROLLBACK FAILED: TD-ADMIN LOGS)`, and
+  `(NEXT FAILED: TD-ADMIN LOGS)` after one that failed;
+- `UPDATE FAILED: TD-ADMIN LOGS`, until the next job or the next boot. A
+  cancelled job shows nothing;
+- `ROLLING BACK T`, `ROLLED BACK, REBOOTING`,
+  `ROLLBACK FAILED: TD-ADMIN LOGS` and `REBOOT FAILED: TD-ADMIN LOGS`;
+- `UPDATE STATUS UNKNOWN: TD-ADMIN STATUS` once a job this process saw
+  running has a record that is no longer whole, or that has not changed
+  for a minute, four of its beats. The minute is the compositor's own
+  clock, which a suspend does not advance.
+
+It shows no share done and no expected end, since nothing that writes the
+records knows either. The bar offers no way to act on any of it.
+
+They come from the two records in `/run/td-update-status`
+(`td-update/ADMIN.md`, "The bar's records"), which the sampler opens each
+second as it does td-netd's, with `O_NOFOLLOW` and `O_NONBLOCK`, and from
+the link `/run/td-volume/td/boot/current`, read only while `ready` exists.
+A record is taken whole or not at all: 65 bytes, known words, and nothing
+of its text shown. One that is not says nothing unless a job was seen
+running. READY holds only while `current` names the recorded deployment,
+so a rollback or a newer installation takes it down in the same second.
+The compositor opens no socket for this, waits on no service, and reads
+outside the runtime lock, so a silent or dead service delays neither a
+frame nor input. With no update it adds two refused opens to the tick and
+no wakeup.
+
+Beside an UPDATE field the line is not clipped but gives up whole fields,
+as few as make it fit what the output leaves after the workspaces and a
+pending launch: UP first, then FREE, TEMP, LOAD, MEM and NET, then the
+words that follow the update's state (`, WILL REBOOT`, `: TD-ADMIN LOGS`
+or the parenthesis), then BAT. The state, the volume and the clock stay,
+and are clipped only on an output too narrow for those three. The room is
+measured at each tick, so a workspace or a launch that appears between
+two clips the end of the clock for at most a second.
+
 The clock reads the optional persistent `/etc/timezone` setting when
 its worker starts and checks its bounded bytes on each status tick, before
 taking the runtime lock. Changed bytes reload the validated zone immediately. Absence selects UTC.
@@ -6633,6 +6682,14 @@ The landing must prove:
   exchanged, the status line starts after the cells and leaves their pixels
   exactly as no status line would, and the mark is driven through the scene
   across two switches to prove it follows the layout rather than a constant;
+- the UPDATE field is proved from records and a selector as the service and
+  td-boot write them: every job step's words with and without a waiting
+  update, one bar followed across jobs and a compositor restart, a
+  selector that moves before the record does, an empty directory as after
+  a boot, a service silent for a minute against one that is slow, and
+  records cut, overlong or reworded, or a socket in their place; and the
+  line at each width where a field gives way, with the volume's place in
+  it, and unchanged at every width without an update;
 - the audio field's gestures are proved through the runtime's pointer
   reports and both adapters: a press opens the panel only with the
   authority, once, reaching no client, its report's notch spent; a vertical

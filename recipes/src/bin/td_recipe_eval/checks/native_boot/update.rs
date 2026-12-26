@@ -1994,7 +1994,19 @@ const BAR_CELL_HEIGHT: usize = 16;
 const BAR_INK: [u8; 3] = [0xe0, 0xc8, 0xd0];
 const BAR_BACKGROUND: [u8; 3] = [0x20, 0x14, 0x18];
 
-/// A suffix of the status bar's line as the compositor draws it: the band's
+/// The recipe whose face the image's compositor draws its chrome in.
+const FACE_RECIPE: &str = "jetbrains-mono-nerd-font";
+
+/// That recipe's face files, built where they are not yet.
+pub(super) fn chrome_face(runner: &crate::check_runner::RecipeCheckRunner) -> Result<PathBuf> {
+    runner.prepare_recipe_target(FACE_RECIPE)?;
+    let out = runner.build_plan(FACE_RECIPE)?;
+    Ok(runner
+        .ladder_out_from(&out, FACE_RECIPE)?
+        .join(td_recipe::catalog::outline_face::DIR))
+}
+
+/// Part of the status bar's line as the compositor draws it: the band's
 /// rows across `width` columns, and the last column anything marks.
 pub(super) struct BarText {
     width: usize,
@@ -2003,9 +2015,17 @@ pub(super) struct BarText {
 }
 
 impl BarText {
+    /// `text` drawn as the bar draws it, in the regular style of `face`.
+    pub(super) fn installed(face: &Path, text: &str) -> Result<Self> {
+        Self::render(
+            crate::face_file::read(face, crate::face_file::REGULAR)?,
+            text,
+        )
+    }
+
     /// `text` drawn as the bar draws it, in the face whose regular style is
     /// `regular`.
-    pub(super) fn render(regular: Vec<u8>, text: &str) -> Result<Self> {
+    fn render(regular: Vec<u8>, text: &str) -> Result<Self> {
         let mut face = Face::fit(regular.into(), None, BAR_CELL_WIDTH, BAR_CELL_HEIGHT)
             .map_err(|error| format!("bar face: {error}"))?;
         let unifont = crate::font::pinned()?;
@@ -2113,6 +2133,25 @@ impl BarText {
             }
         }
         Ok(true)
+    }
+
+    /// Whether the status bar's line in a 1280x800 RGB capture shows this
+    /// text anywhere, every pixel across the band as drawn here.
+    pub(super) fn shown(&self, pixels: &[u8]) -> Result<bool> {
+        if pixels.len() != 1280 * 800 * 3 {
+            return Err("expected a 1280x800 RGB capture".into());
+        }
+        Ok((0..=1280usize.saturating_sub(self.width)).any(|left| {
+            self.pixels
+                .chunks_exact(self.width)
+                .enumerate()
+                .all(|(y, row)| {
+                    row.iter().enumerate().all(|(x, expected)| {
+                        let at = (y * 1280 + left + x) * 3;
+                        pixels.get(at..at + 3) == Some(&expected[..])
+                    })
+                })
+        }))
     }
 }
 
@@ -2430,9 +2469,11 @@ mod tests {
             .1;
         for label in [
             r#""NET ""#,
-            r#""  LOAD ""#,
-            r#""  TEMP {}  MEM ""#,
-            r#""  FREE {}  UP ""#,
+            r#""LOAD {}."#,
+            r#""TEMP {}{GAP}""#,
+            r#""MEM {}/{}{GAP}""#,
+            r#""FREE {}{GAP}""#,
+            r#""UP {}{GAP}""#,
             "AudioField(readings.audio), self.clock",
         ] {
             fields = fields
@@ -2590,6 +2631,11 @@ mod tests {
             assert!(!other_text.ends(&drawn).unwrap(), "{other}");
         }
         assert!(!zone.ends(&bar("2026-10-02 10:00:00 UTC", 8)).unwrap());
+        // Anywhere on the line is asked for apart.
+        let link = BarText::render(face.clone(), "ETH0 DOWN  ").unwrap();
+        assert!(link.shown(&drawn).unwrap() && !link.ends(&drawn).unwrap());
+        assert!(!link.shown(&bar("NET ETH0 UP  UP 3M", 8)).unwrap());
+        assert!(link.shown(&[]).is_err());
         // Text after it, or a stray pixel beside it, is not this end.
         assert!(!zone.ends(&bar(&format!("{line}0"), 8)).unwrap());
         let mut stray = drawn.clone();

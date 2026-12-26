@@ -220,6 +220,10 @@ const MODULES: &[(&str, &str)] = &[
     ("timezone", include_str!("../../../td-civil/src/tzif.rs")),
     ("ui", include_str!("../../../td-compositor/src/ui.rs")),
     (
+        "update_status",
+        include_str!("../../../td-compositor/src/update_status.rs"),
+    ),
+    (
         "vm_bridge",
         include_str!("../../../td-compositor/src/vm_bridge.rs"),
     ),
@@ -834,6 +838,7 @@ pub fn recipe() -> Recipe {
         Step::run("{root}", &["{root}/session-tests", "timezone::"]),
         Step::run("{root}", &["{root}/session-tests", "clock::"]),
         Step::run("{root}", &["{root}/session-tests", "bar::"]),
+        Step::run("{root}", &["{root}/session-tests", "update_status::"]),
         Step::run("{root}", &["{root}/session-tests", "gpu::"]),
         Step::run("{root}", &["{root}/session-tests", "audio::"]),
         split_target_debug("{out}"),
@@ -976,6 +981,7 @@ mod tests {
             "timezone::",
             "clock::",
             "bar::",
+            "update_status::",
             "gpu::",
         ] {
             assert!(runs

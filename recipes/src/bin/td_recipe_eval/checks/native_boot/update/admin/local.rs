@@ -5,8 +5,8 @@
 //! yet listening, so the approved job installs nothing; the admin key
 //! cancels `U`'s before it can.
 use super::super::{
-    hostname_row, menu_pixels_match, menu_row_matches, prompt_shown, selectors, APPROVAL_WAIT,
-    HOSTNAME_TOP, HOSTNAME_WAITING,
+    hostname_row, menu_pixels_match, menu_row_matches, prompt_shown, selectors, BarText,
+    APPROVAL_WAIT, HOSTNAME_TOP, HOSTNAME_WAITING,
 };
 use super::*;
 use std::thread;
@@ -134,7 +134,79 @@ fn ended(guest: &mut Guest, after: u64, phases: &[&str]) -> Result<u64> {
     }
 }
 
-pub(super) fn run(guest: &mut Guest, work: &Path) -> Result<()> {
+/// What the status bar shows of this check's jobs, in the image's own face.
+pub(super) struct Bar<'a> {
+    downloading: BarText,
+    ready: BarText,
+    failed: BarText,
+    /// How every word about an update begins.
+    any: BarText,
+    /// Where each picture this waited for stays.
+    pictures: &'a Path,
+}
+
+impl<'a> Bar<'a> {
+    pub(super) fn draw(face: &Path, pictures: &'a Path) -> Result<Self> {
+        Ok(Self {
+            downloading: BarText::installed(face, "UPDATE DOWNLOADING ")?,
+            ready: BarText::installed(face, "UPDATE READY: REBOOT  ")?,
+            failed: BarText::installed(face, "UPDATE FAILED: TD-ADMIN LOGS  ")?,
+            any: BarText::installed(face, "UPDATE ")?,
+            pictures,
+        })
+    }
+
+    /// No word of an update, after a cancelled job and after a boot that
+    /// leaves nothing waiting.
+    pub(super) fn quiet(&self, guest: &mut Guest) -> Result<()> {
+        guest.screen_until(
+            &self.pictures.join("bar-quiet.ppm"),
+            Duration::from_secs(20),
+            "the status bar without an update",
+            |pixels| Ok(!self.any.shown(pixels)?),
+        )?;
+        Ok(())
+    }
+
+    /// The SSH exercise as `command` runs it, its first long download and
+    /// what it leaves installed seen on the bar.
+    pub(super) fn exercise(&self, guest: &mut Guest, client: &str) -> Result<Vec<String>> {
+        guest.send(&format!("{client} exercise; echo TD-ADMIN-EXERCISE=$?"))?;
+        let mut lines = Vec::new();
+        let mut reached = |guest: &mut Guest, mark: &str| {
+            guest.until(Duration::from_secs(600), |line| {
+                if lines.len() >= 4096 {
+                    return Err("the SSH exercise wrote over 4096 lines".into());
+                }
+                lines.push(line.to_string());
+                if line.starts_with("TD-ADMIN-EXERCISE=")
+                    && !boot::reports_marker(line, "TD-ADMIN-EXERCISE=0")
+                {
+                    return Err(format!("the SSH exercise failed: {lines:?}"));
+                }
+                Ok(boot::reports_marker(line, mark).then_some(()))
+            })
+        };
+        reached(guest, "TD-ADMIN-INTERRUPTED")?;
+        guest.screen_until(
+            &self.pictures.join("bar-running.ppm"),
+            Duration::from_secs(60),
+            "the download on the status bar",
+            |pixels| self.downloading.shown(pixels),
+        )?;
+        reached(guest, "TD-ADMIN-EXERCISE=0")?;
+        guest.screen_until(
+            &self.pictures.join("bar-ready.ppm"),
+            Duration::from_secs(20),
+            "the installed update on the status bar",
+            |pixels| self.ready.shown(pixels),
+        )?;
+        println!("TD-ADMIN-BAR");
+        Ok(lines)
+    }
+}
+
+pub(super) fn run(guest: &mut Guest, work: &Path, bar: &Bar) -> Result<()> {
     let capture = work.join("admin-local.ppm");
     let uid = guest.scalar("echo TD-ORACLE-UID=$(id -u)", |line| {
         line.starts_with("TD-ORACLE-UID=")
@@ -148,6 +220,7 @@ pub(super) fn run(guest: &mut Guest, work: &Path) -> Result<()> {
         ("/run/td-admin", "drwx--x--- 0:986"),
         ("/run/td-admin-status", "drwxr-x--- 0:1000"),
         ("/run/td-admin-status/status", "srw-rw---- 0:1000"),
+        ("/run/td-update-status", "drwxr-x--- 0:993"),
     ] {
         // The kernel's console shares the serial line and can split a
         // reply, so a mismatch or an unreadable reply is read again
@@ -274,6 +347,12 @@ pub(super) fn run(guest: &mut Guest, work: &Path) -> Result<()> {
     if selectors(guest)? != before {
         return Err("the failed local update changed the selectors".into());
     }
+    guest.screen_until(
+        &capture,
+        Duration::from_secs(20),
+        "the failed update on the status bar",
+        |pixels| bar.failed.shown(pixels),
+    )?;
     println!("TD-ADMIN-LOCAL-STATUS-ONLY");
     // `U` on the menu once it has been on glass past the settle.
     guest.key(&["ctrl", "alt", "esc"])?;
@@ -317,6 +396,23 @@ pub(super) fn run(guest: &mut Guest, work: &Path) -> Result<()> {
     if selectors(guest)? != before {
         return Err("U's cancelled job changed the selectors".into());
     }
+    // Cancelled, it leaves the bar, as does the failure it replaced. With no
+    // route out it can have failed before the cancel came, and says so.
+    let (_, lines) = admin(guest, "status")?;
+    if !lines
+        .iter()
+        .any(|line| line.contains("cancelled before installation"))
+    {
+        guest.screen_until(
+            &capture,
+            Duration::from_secs(20),
+            "U's failed job on the status bar",
+            |pixels| bar.failed.shown(pixels),
+        )?;
+        println!("TD-ADMIN-LOCAL-U");
+        return Ok(());
+    }
+    bar.quiet(guest)?;
     println!("TD-ADMIN-LOCAL-U");
     Ok(())
 }
@@ -344,6 +440,22 @@ mod tests {
             "\"TD-ADMIN STATUS FOLLOWS IT\",",
         ] {
             assert!(attention.contains(row), "{row}");
+        }
+        let words = include_str!("../../../../../../../../td-compositor/src/update_status.rs");
+        assert!(words.contains("=> (\"UPDATE FAILED\", \": TD-ADMIN LOGS\"),"));
+        for text in [
+            "write!(f, \"UPDATE {doing}{}\", Elapsed(seconds))?;",
+            "Self::Downloading => Some(\"DOWNLOADING\"),",
+            "f.write_str(\"UPDATE READY: REBOOT\")?;",
+        ] {
+            assert!(words.contains(text), "{text}");
+        }
+        let records = include_str!("../../../../../../../../td-update/src/bar.rs");
+        for text in [
+            "const DIRECTORY: &str = \"/run/td-update-status\";",
+            "const COMPOSITOR_GID: u32 = 993;",
+        ] {
+            assert!(records.contains(text), "{text}");
         }
         let client = include_str!("../../../../../../../../td-authd/src/set_hostname.rs");
         for line in [

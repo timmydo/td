@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 mod admin;
 mod apply;
+mod bar;
 #[path = "../../engine/src/boot_info.rs"]
 #[allow(dead_code, reason = "the updater writes deployment metadata")]
 mod boot_info;
