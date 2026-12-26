@@ -1,4 +1,4 @@
-store forge version 22;
+store forge version 23;
 
 role forge;
 abort moved = 1;
@@ -151,7 +151,7 @@ table comments {
     message text(256),
     primary key (ticket, ordinal),
     check (ordinal > 0 and ordinal <= 16 and file_num > 0),
-    check (side in ('old', 'new') and line_num > 0 and line_num <= 4096 and message != ''),
+    check (side in ('old', 'new') and line_num > 0 and message != ''),
 }
 
 table feedback {

@@ -1,6 +1,11 @@
 use super::*;
 
 pub(super) fn setup(format: &str) -> (Fixture, String, String, Plan) {
+    changed(format, "line zero\nline two\n")
+}
+
+/// A PR of an assigned task whose second commit leaves `text` in a file.
+fn changed(format: &str, text: &str) -> (Fixture, String, String, Plan) {
     let (f, base) = ssh::fixture(format);
     ssh::assign(&f, &base, "Correct the parser", true);
     f.git(&["checkout", "-b", "work/topic"]);
@@ -8,7 +13,7 @@ pub(super) fn setup(format: &str) -> (Fixture, String, String, Plan) {
     fs::write(&path, "line one\nline two\n").unwrap();
     f.git(&["add", "a&b"]);
     f.git(&["commit", "-m", "one"]);
-    fs::write(&path, "line zero\nline two\n").unwrap();
+    fs::write(&path, text).unwrap();
     f.git(&["commit", "-am", "two"]);
     ssh::git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
     let tip = f.git(&["rev-parse", "HEAD"]);
@@ -28,6 +33,17 @@ fn save(f: &Fixture, p: &Plan, previous: &str, ok: bool) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_line_far_down_a_large_file_takes_a_comment() {
+    let (f, _, _, p) = changed("sha1", &"line\n".repeat(20_000));
+    let file = format!("pr={}&step=0&file=1&from=18000", p.ticket);
+    let add = form(&get(&mut request(&f, &file), 200), "comment");
+    post(&f, &format!("{add}&side=new&line=20001&note=past"), 400);
+    let saved = done(&f, &format!("{add}&side=new&line=20000&note=last"));
+    assert!(follow(&f, &saved).contains("After line 20000<p>last"));
 }
 
 #[test]

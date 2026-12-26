@@ -89,7 +89,7 @@ pub(super) fn form(
     page.markup(format_args!(r#"<h2>Comment on a line</h2><form class="comment" method="post" action="?">
 <input type="hidden" name="comment" value="{key}.{count}.{}.{}">
 <label>Side <select name="side"><option value="new">After (right)</option><option value="old">Before (left)</option></select></label>
-<label>Line <input type="number" name="line" min="1" max="4096" required></label>
+<label>Line <input type="number" name="line" min="1" required></label>
 <label>Comment <input type="text" name="note" required maxlength="{MESSAGE}" autocomplete="off"></label>
 <small>Up to {MESSAGE} UTF-8 bytes. Drafts stay in private history. Send them together from the review page.</small>
 <button>Save draft</button></form>"#,choice.step,choice.file))
@@ -111,11 +111,7 @@ impl Draft<'_> {
         token: &[u8; 32],
         actor: &str,
     ) -> Result<(), Failure> {
-        if self.previous >= MAX
-            || self.file.file == 0
-            || !matches!(self.side, "old" | "new")
-            || self.line > 4096
-        {
+        if self.previous >= MAX || self.file.file == 0 || !matches!(self.side, "old" | "new") {
             return Err(Failure::Usage);
         }
         let (ticket, selected, ()) = Ticket::view(admission, path, token, |db, _, lease| {
