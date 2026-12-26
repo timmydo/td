@@ -1149,12 +1149,11 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
         dkim_available: bool,
     ) -> Result<(), Error> {
         let network = slot.connection()?.network()?;
+        let place = self.admission.work().admission_seconds.max(PLACE_SECONDS);
         let (work, seconds) = match network.session().pending() {
-            Pending::Recipient { .. } => (Work::Recipient, self.admission.work().admission_seconds),
-            Pending::BeginData { .. } => (
-                Work::Begin,
-                self.admission.work().admission_seconds.max(PLACE_SECONDS),
-            ),
+            // Both may have to wait for a delivery that has the store.
+            Pending::Recipient { .. } => (Work::Recipient, place),
+            Pending::BeginData { .. } => (Work::Begin, place),
             Pending::Data(_) => (Work::Write, self.timeouts.execution_seconds()),
             Pending::Commit => (
                 Work::Commit { prepared: false },
