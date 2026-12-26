@@ -105,11 +105,11 @@ builder/src/integration.rs	unchecked-growth-or-clone	1
 builder/src/lock.rs	allocating-conversion	3
 builder/src/lock.rs	allocation-macro	2
 builder/src/lock.rs	unchecked-growth-or-clone	1
-builder/src/main.rs	allocating-constructor	13
-builder/src/main.rs	allocating-conversion	384
-builder/src/main.rs	allocation-macro	464
-builder/src/main.rs	heap-owner	6
-builder/src/main.rs	unchecked-growth-or-clone	309
+builder/src/main.rs	allocating-constructor	12
+builder/src/main.rs	allocating-conversion	379
+builder/src/main.rs	allocation-macro	448
+builder/src/main.rs	heap-owner	4
+builder/src/main.rs	unchecked-growth-or-clone	304
 builder/src/main_integration.rs	allocating-conversion	29
 builder/src/main_integration.rs	allocation-macro	30
 builder/src/main_integration.rs	unchecked-growth-or-clone	5
@@ -117,10 +117,6 @@ builder/src/native_tests.rs	allocating-conversion	5
 builder/src/native_tests.rs	allocation-macro	16
 builder/src/native_tests.rs	heap-owner	1
 builder/src/native_tests.rs	unchecked-growth-or-clone	5
-builder/src/oci.rs	allocating-constructor	1
-builder/src/oci.rs	allocating-conversion	7
-builder/src/oci.rs	allocation-macro	22
-builder/src/oci.rs	unchecked-growth-or-clone	16
 builder/src/ready.rs	allocating-conversion	10
 builder/src/ready.rs	allocation-macro	4
 builder/src/ready.rs	unchecked-growth-or-clone	3

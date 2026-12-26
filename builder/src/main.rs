@@ -64,7 +64,6 @@ mod integration;
 mod lock;
 mod main_integration;
 use td_engine::nar;
-mod oci;
 mod plan;
 mod ready;
 mod repo;
@@ -7703,31 +7702,6 @@ fn nice_self_for_builds() {
     let _ = sys::set_self_priority(parse_build_nice(std::env::var("TD_BUILD_NICE").ok()));
 }
 
-/// Parse an `oci-image`/`oci-image-closure` CONFIG-JSON ({"repoTag","env","entrypoint",
-/// "cmd"}, all optional; repoTag defaults to td:latest) into an `oci::ImageConfig`.
-fn image_config_from_json(cj: &json::Json) -> oci::ImageConfig {
-    let strs = |key: &str| -> Vec<String> {
-        cj.get(key)
-            .and_then(json::Json::as_arr)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    oci::ImageConfig {
-        repo_tag: cj
-            .get("repoTag")
-            .and_then(json::Json::as_str)
-            .unwrap_or("td:latest")
-            .to_string(),
-        env: strs("env"),
-        entrypoint: strs("entrypoint"),
-        cmd: strs("cmd"),
-    }
-}
-
 /// Parsed `host-sandbox` invocation (the loop container). Pure data so the flag
 /// grammar is unit-testable without touching namespaces.
 #[derive(Debug)]
@@ -8131,34 +8105,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
-        // oci-image: pack a PREPARED rootfs directory into a deterministic, uncompressed
-        // docker-archive (OCI image) — td-native, no guix/Guile (system-image-native brick
-        // 1). CONFIG-JSON is {"repoTag","env":[],"entrypoint":[],"cmd":[]} (all optional;
-        // repoTag defaults to td:latest). Usage: oci-image ROOTFS-DIR CONFIG-JSON OUT.tar
-        Some("oci-image") if args.len() == 5 => {
-            let (rootfs, config_file, out_file) = (&args[2], &args[3], &args[4]);
-            let run = || -> Result<(), String> {
-                let cfg_text = std::fs::read_to_string(config_file)
-                    .map_err(|e| format!("read {config_file}: {e}"))?;
-                let cj = json::parse(&cfg_text).map_err(|e| format!("config JSON: {e}"))?;
-                let cfg = image_config_from_json(&cj);
-                let mut w = std::fs::File::create(out_file)
-                    .map_err(|e| format!("create {out_file}: {e}"))?;
-                oci::write_docker_archive(&mut w, Path::new(rootfs), &cfg)
-                    .map_err(|e| format!("write docker-archive: {e}"))?;
-                Ok(())
-            };
-            match run() {
-                Ok(()) => {
-                    println!("{out_file}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: oci-image: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         // mkfs-erofs: pack a staged directory tree into a deterministic, zstd-compressed,
         // read-only **erofs** image (see erofs.rs). Control-plane capability for the
         // read-only-root arc (#548): the read-only `/td/store` real root the two-stage
@@ -8206,131 +8152,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("td-builder: erofs-extract {path} from {image}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // oci-image-closure: the td-native replacement for `guix system image -t docker`.
-        // Compute the store CLOSURE of ROOT… by CONTENT-SCANNING STORE-DIR (no /var/guix/db,
-        // no guix process — scanForReferences == `guix gc -R` for an output root, gate 290),
-        // lay each member at its STORE-DIR location into a single layer, and pack the
-        // docker-archive. TD_STORE (env; the same td-owned-store concept realize_drv threads
-        // as its `td_store` PARAMETER — build-plan passes it programmatically; this subcommand
-        // is the only env reader of the name), when set,
-        // names td's OWN store dir holding td-BUILT trees (the shared daemon cache): its
-        // entries join the candidate index CANONICALIZED at STORE-DIR, are content-scanned
-        // where their bytes lie, and are packed at their canonical names — so a td-built
-        // root packs next to the guix-seed deps physically in STORE-DIR.
-        // Usage: oci-image-closure STORE-DIR CONFIG-JSON OUT.tar ROOT...
-        Some("oci-image-closure") if args.len() >= 6 => {
-            let (store_dir, config_file, out_file) = (&args[2], &args[3], &args[4]);
-            let roots = &args[5..];
-            let run = || -> Result<usize, String> {
-                let mut store_dirs = vec![store_dir.clone()];
-                if let Some(ts) = std::env::var("TD_STORE").ok().filter(|s| !s.is_empty()) {
-                    store_dirs.push(ts);
-                }
-                let (candidates, mut on_disk) = scan_candidate_index(&store_dirs, store_dir)?;
-                let mut scanner = scan::Scanner::new(&candidates).map_err(|e| e.to_string())?;
-                let empty = std::collections::HashMap::new();
-                let mut closure_set: std::collections::BTreeSet<String> =
-                    std::collections::BTreeSet::new();
-                for r in roots {
-                    closure_set.extend(scan_closure_hybrid(
-                        &mut scanner,
-                        &on_disk,
-                        &empty,
-                        std::slice::from_ref(r),
-                    )?);
-                }
-                // Pack each canonical member from where its bytes really live. A member in
-                // NO scanned dir is a hole in the image — fail loud, never ship a
-                // silently-incomplete closure.
-                let mut members: Vec<(String, String)> = Vec::with_capacity(closure_set.len());
-                for c in closure_set {
-                    let od = on_disk.remove(&c).ok_or_else(|| {
-                        format!(
-                            "closure member {c} is on disk in none of the scanned store dir(s) {}",
-                            store_dirs.join(", ")
-                        )
-                    })?;
-                    members.push((c, od));
-                }
-                let n = members.len();
-                let cfg_text = std::fs::read_to_string(config_file)
-                    .map_err(|e| format!("read {config_file}: {e}"))?;
-                let cj = json::parse(&cfg_text).map_err(|e| format!("config JSON: {e}"))?;
-                let cfg = image_config_from_json(&cj);
-                let mut w = std::fs::File::create(out_file)
-                    .map_err(|e| format!("create {out_file}: {e}"))?;
-                oci::write_docker_archive_from_closure(
-                    &mut w,
-                    Path::new(store_dir),
-                    &members,
-                    &cfg,
-                )
-                .map_err(|e| format!("write docker-archive: {e}"))?;
-                Ok(n)
-            };
-            match run() {
-                Ok(n) => {
-                    eprintln!("td-builder: oci-image-closure: packed {n} store paths");
-                    println!("{out_file}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: oci-image-closure: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // oci-image-paths: pack a PRE-RESOLVED store closure into a docker-archive — like
-        // oci-image-closure, but the closure is read from a PATHS FILE (one store path per
-        // line) instead of walking /var/guix/db. Lets a caller keep closure RESOLUTION
-        // wherever it already is (e.g. a guix-resolved input-resolution step, retired last)
-        // while the image CONSTRUCTION is td-native, and td reads no guix private state.
-        // Usage: oci-image-paths PATHS-FILE STORE-DIR CONFIG-JSON OUT.tar
-        Some("oci-image-paths") if args.len() == 6 => {
-            let (paths_file, store_dir, config_file, out_file) =
-                (&args[2], &args[3], &args[4], &args[5]);
-            let run = || -> Result<usize, String> {
-                let text = std::fs::read_to_string(paths_file)
-                    .map_err(|e| format!("read paths {paths_file}: {e}"))?;
-                let mut closure: Vec<String> = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(String::from)
-                    .collect();
-                closure.sort();
-                closure.dedup();
-                if closure.is_empty() {
-                    return Err(format!("no store paths in {paths_file}"));
-                }
-                let n = closure.len();
-                let cfg_text = std::fs::read_to_string(config_file)
-                    .map_err(|e| format!("read {config_file}: {e}"))?;
-                let cj = json::parse(&cfg_text).map_err(|e| format!("config JSON: {e}"))?;
-                let cfg = image_config_from_json(&cj);
-                let mut w = std::fs::File::create(out_file)
-                    .map_err(|e| format!("create {out_file}: {e}"))?;
-                oci::write_docker_archive_from_store_paths(
-                    &mut w,
-                    Path::new(store_dir),
-                    &closure,
-                    &cfg,
-                )
-                .map_err(|e| format!("write docker-archive: {e}"))?;
-                Ok(n)
-            };
-            match run() {
-                Ok(n) => {
-                    eprintln!("td-builder: oci-image-paths: packed {n} store paths");
-                    println!("{out_file}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: oci-image-paths: {e}");
                     ExitCode::FAILURE
                 }
             }

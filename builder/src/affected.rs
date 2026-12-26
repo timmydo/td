@@ -10890,7 +10890,7 @@ mod tests {
     ///
     /// Per line because a plain quote toggle is WRONG about this tree: a
     /// `'"'` char literal opens a string that never closes, and `builder/src`
-    /// is full of them (`drv.rs`, `oci.rs`, `stage0.rs`, `check_loop.rs`,
+    /// is full of them (`drv.rs`, `stage0.rs`, `check_loop.rs`,
     /// `main.rs`). Resetting bounds what one costs to its own line. The price
     /// is that a literal genuinely spanning lines is read as CODE from its
     /// second line on, which callers that can rule those literals out should
