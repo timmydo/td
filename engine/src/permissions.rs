@@ -59,9 +59,17 @@ const MAX_CPU_PERIOD_USEC: u64 = 1_000_000;
 // Linux 7.3.11's MAX_BW with BW_SHIFT=20.
 const MAX_CPU_QUOTA_USEC: u64 = (1_u64 << (64 - 20)) - 1;
 const MAX_MEMORY_SHARE_PERCENT: u64 = 100;
+/// What an application gets that states no limits: the larger of a floor and
+/// a share of the machine's memory. Past the high it is slowed and swapped,
+/// and only at the max ended, whole.
 pub const DEFAULT_MEMORY_HIGH_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_MEMORY_HIGH_SHARE: u8 = 25;
 pub const DEFAULT_MEMORY_MAX_BYTES: u64 = 1280 * 1024 * 1024;
-pub const DEFAULT_PIDS_MAX: u32 = 1024;
+pub const DEFAULT_MEMORY_MAX_SHARE: u8 = 35;
+/// Several times what a browser with many tabs or a build tool holds. A
+/// task's kernel memory counts to the memory limit as well, some 20 KiB of
+/// it, so this many alone take 80 MiB.
+pub const DEFAULT_PIDS_MAX: u32 = 4096;
 pub const DEFAULT_CPU_QUOTA_USEC: u64 = 100_000;
 pub const DEFAULT_CPU_PERIOD_USEC: u64 = 100_000;
 /// Fixed compositor service identity for the stock session.
@@ -406,8 +414,14 @@ impl ResourceLimits {
         }
         let completed = match (memory_high, memory_max, pids_max, cpu_max) {
             (None, None, None, None) => ResourceLimits {
-                memory_high: Some(MemoryLimit::bytes(DEFAULT_MEMORY_HIGH_BYTES)),
-                memory_max: Some(MemoryLimit::bytes(DEFAULT_MEMORY_MAX_BYTES)),
+                memory_high: Some(MemoryLimit::share(
+                    DEFAULT_MEMORY_HIGH_BYTES,
+                    DEFAULT_MEMORY_HIGH_SHARE,
+                )),
+                memory_max: Some(MemoryLimit::share(
+                    DEFAULT_MEMORY_MAX_BYTES,
+                    DEFAULT_MEMORY_MAX_SHARE,
+                )),
                 pids_max: Some(DEFAULT_PIDS_MAX),
                 cpu_max: Some(CpuMax {
                     quota_usec: DEFAULT_CPU_QUOTA_USEC,
@@ -2141,11 +2155,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             defaults.memory_high(),
-            Some(MemoryLimit::bytes(DEFAULT_MEMORY_HIGH_BYTES))
+            Some(MemoryLimit::share(DEFAULT_MEMORY_HIGH_BYTES, 25))
         );
         assert_eq!(
             defaults.memory_max(),
-            Some(MemoryLimit::bytes(DEFAULT_MEMORY_MAX_BYTES))
+            Some(MemoryLimit::share(DEFAULT_MEMORY_MAX_BYTES, 35))
         );
         assert_eq!(defaults.pids_max(), Some(DEFAULT_PIDS_MAX));
         let default_cpu = defaults.cpu_max().unwrap();
@@ -2403,15 +2417,18 @@ mod tests {
             .unwrap_err()
             .contains("physical memory size"));
         assert_eq!(resolve(VALID, None), Ok((GIB, 1_342_177_280)));
-        assert_eq!(resolve(VALID, Some(128 * GIB)), Ok((GIB, 1_342_177_280)));
+        // The defaults: the floors on a small machine, shares on another.
+        let defaults = PermissionPolicy::new()
+            .resources()
+            .complete_or_default()
+            .unwrap();
+        let floors = (DEFAULT_MEMORY_HIGH_BYTES, DEFAULT_MEMORY_MAX_BYTES);
+        assert_eq!(defaults.resolve_memory(Some(2 * GIB)), Ok(floors));
         assert_eq!(
-            PermissionPolicy::new()
-                .resources()
-                .complete_or_default()
-                .unwrap()
-                .resolve_memory(None),
-            Ok((DEFAULT_MEMORY_HIGH_BYTES, DEFAULT_MEMORY_MAX_BYTES))
+            defaults.resolve_memory(Some(20 * GIB)),
+            Ok((5 * GIB, 7 * GIB))
         );
+        assert!(defaults.resolve_memory(None).is_err());
 
         // Distinct shares can still round to one page: refused at launch.
         let close = scaled("4096 10%", "8192 11%");

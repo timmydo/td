@@ -155,7 +155,7 @@ mod tests {
             .to_keyfile();
         assert_eq!(
             policy,
-            "format=3\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\ndevices=dri\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824 25%\nmemory-max=1879048192 35%\npids-max=1024\ncpu-max=400000 100000\n"
+            "format=3\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\ndevices=dri\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824 25%\nmemory-max=1879048192 35%\npids-max=4096\ncpu-max=400000 100000\n"
         );
     }
 

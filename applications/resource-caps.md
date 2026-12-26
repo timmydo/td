@@ -228,8 +228,11 @@ parser proves shape and matching ownership, not that an application
 principal was enrolled.
 
 Per-app values live in the same per-package permission file as the filesystem
-and device grants (decision 9). Omission means 1 GiB high, 1.25 GiB max, 1024
-tasks, and one fair-scheduler CPU rather than unlimited — *unlimited* is the
-setting that produced the complaint.
+and device grants (decision 9). Omission means a quarter of the machine's
+memory high and 35% of it max, with floors of 1 GiB and 1.25 GiB, 4,096
+tasks, and one fair-scheduler CPU rather than unlimited: *unlimited* is
+the setting that produced the complaint. An application the kernel ended
+at its max has that as the first words of td-jail's error, in its unit's
+log, with the MiB it had.
 
 ---

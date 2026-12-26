@@ -7583,10 +7583,16 @@ pub fn launch_application(
     let cgroup_result = application_cgroup.finish();
     match (launch_result, cgroup_result) {
         (Ok(()), Ok(_)) => Ok(()),
-        (Err(error), Ok(Some(report))) => Err(io::Error::other(format!(
-            "{error}; application cgroup diagnostics: {}",
-            report.diagnostic()
-        ))),
+        (Err(error), Ok(Some(report))) => {
+            let reason = report
+                .ended_by_memory(application.resources.memory_max_bytes)
+                .map(|reason| format!("{reason}: "))
+                .unwrap_or_default();
+            Err(io::Error::other(format!(
+                "{reason}{error}; application cgroup diagnostics: {}",
+                report.diagnostic()
+            )))
+        }
         (Err(error), Ok(None)) => Err(error),
         (Ok(()), Err(error)) => Err(io::Error::other(format!(
             "application exited successfully but cgroup cleanup failed: {error}"

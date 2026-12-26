@@ -140,6 +140,18 @@ pub(crate) struct ProcessSandbox {
 }
 
 impl Report {
+    /// Why the kernel ended the application, for the person reading its log:
+    /// it reached `limit`, its memory-max.
+    pub(crate) fn ended_by_memory(self, limit: u64) -> Option<String> {
+        (self.events.oom_group_kill > 0 || self.events.oom_kill > 0).then(|| {
+            format!(
+                "the application was ended because it used all the memory it may, {} MiB; \
+                 keep fewer windows, tabs or documents open in it",
+                limit >> 20
+            )
+        })
+    }
+
     pub(crate) fn diagnostic(self) -> String {
         format!(
             "memory.events high={} max={} oom={} oom_kill={} oom_group_kill={}; memory.peak={}; cpu.stat nr_periods={} nr_throttled={} throttled_usec={}",
@@ -1359,6 +1371,9 @@ mod tests {
         fs::rename(&leaf, owned.path().join("elsewhere")).unwrap();
         let report = instance.report_and_release().unwrap().unwrap();
         assert_eq!(report.events.oom_kill, 3);
+        let why = report.ended_by_memory(1280 << 20).unwrap();
+        assert!(why.contains("all the memory it may, 1280 MiB"), "{why}");
+        assert_eq!(Report::default().ended_by_memory(1280 << 20), None);
         assert_eq!(report.peak, 4096);
         assert!(leaf_is_gone(&io::Error::from_raw_os_error(ENODEV)));
     }

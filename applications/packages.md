@@ -238,7 +238,7 @@ org.mozilla.firefox=own
 [Resources]
 memory-high=1073741824 25%
 memory-max=1879048192 35%
-pids-max=1024
+pids-max=4096
 cpu-max=100000 100000
 ```
 
@@ -337,8 +337,8 @@ that figure it reports a launched leaf's limits as a mismatch rather than
 accepting them.
 
 The spec compiler embeds the immutable authored policy. At launch, omission
-selects the reviewed non-unlimited baseline: `memory-high=1073741824`,
-`memory-max=1342177280`, `pids-max=1024`, and `cpu-max=100000 100000` — one
+selects the reviewed non-unlimited baseline: `memory-high=1073741824 25%`,
+`memory-max=1342177280 35%`, `pids-max=4096` and `cpu-max=100000 100000`, one
 fair-scheduler CPU. An explicit format-1 resource section is atomic over its
 three keys and inherits that CPU baseline; formats 2 and 3 require those
 three plus `cpu-max`. Both memory floors must be aligned to the target's
@@ -648,7 +648,7 @@ of the instance and reaps that survivor, so the replacement cannot
 become the supervised application. Disabling only that automatic restart
 keeps the direct process as lifecycle authority; an explicit safe-mode
 launch remains available. The repeated-volume td-vmm sequence below is the
-regression. Firefox's resource section keeps the baseline's 1,024 tasks,
+regression. Firefox's resource section keeps the baseline's 4,096 tasks,
 scales its memory with the machine (`memory-high=1073741824 25%`,
 `memory-max=1879048192 35%`: a quarter and 35% of physical memory,
 floored at 1 GiB and 1.75 GiB) and raises the CPU bandwidth to four

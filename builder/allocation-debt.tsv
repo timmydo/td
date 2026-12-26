@@ -2017,7 +2017,7 @@ td-jail/src/bus.rs	allocation-macro	20
 td-jail/src/bus.rs	heap-owner	1
 td-jail/src/bus.rs	unchecked-growth-or-clone	11
 td-jail/src/cgroup.rs	allocating-conversion	39
-td-jail/src/cgroup.rs	allocation-macro	68
+td-jail/src/cgroup.rs	allocation-macro	69
 td-jail/src/cgroup.rs	unchecked-growth-or-clone	2
 td-jail/src/firefox.rs	allocating-constructor	2
 td-jail/src/firefox.rs	allocating-conversion	17
@@ -2034,7 +2034,7 @@ td-jail/src/seccomp.rs	unchecked-growth-or-clone	5
 td-jail/src/sys.rs	allocation-macro	4
 td-jail/src/transition.rs	allocating-constructor	2
 td-jail/src/transition.rs	allocating-conversion	86
-td-jail/src/transition.rs	allocation-macro	367
+td-jail/src/transition.rs	allocation-macro	368
 td-jail/src/transition.rs	heap-owner	3
 td-jail/src/transition.rs	unchecked-growth-or-clone	69
 td-jail/src/workspace.rs	allocating-conversion	17

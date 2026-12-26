@@ -6350,17 +6350,27 @@ mod tests {
                 cpu_period_usec: 100_000,
             }
         );
-        assert_eq!(
-            ResolvedResourceLimits::from_policy(parse_spec(text).unwrap().permissions.resources())
-                .unwrap(),
-            ResolvedResourceLimits {
-                memory_high_bytes: crate::permissions::DEFAULT_MEMORY_HIGH_BYTES,
-                memory_max_bytes: crate::permissions::DEFAULT_MEMORY_MAX_BYTES,
-                pids_max: crate::permissions::DEFAULT_PIDS_MAX,
-                cpu_quota_usec: crate::permissions::DEFAULT_CPU_QUOTA_USEC,
-                cpu_period_usec: crate::permissions::DEFAULT_CPU_PERIOD_USEC,
-            }
-        );
+        // The defaults: the floors on a small machine, shares on another.
+        let defaults = parse_spec(text).unwrap().permissions.resources();
+        for (machine, high, max) in [
+            (
+                2 << 30,
+                crate::permissions::DEFAULT_MEMORY_HIGH_BYTES,
+                crate::permissions::DEFAULT_MEMORY_MAX_BYTES,
+            ),
+            (20 << 30, 5 << 30, 7 << 30),
+        ] {
+            assert_eq!(
+                ResolvedResourceLimits::from_policy_on(defaults, || Ok(machine)).unwrap(),
+                ResolvedResourceLimits {
+                    memory_high_bytes: high,
+                    memory_max_bytes: max,
+                    pids_max: crate::permissions::DEFAULT_PIDS_MAX,
+                    cpu_quota_usec: crate::permissions::DEFAULT_CPU_QUOTA_USEC,
+                    cpu_period_usec: crate::permissions::DEFAULT_CPU_PERIOD_USEC,
+                }
+            );
+        }
 
         assert_eq!(
             ResolvedResourceLimits::from_stage2(50_331_648, 67_108_864, 32, 50_000, 100_000)
