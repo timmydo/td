@@ -18,6 +18,7 @@ mod pool;
 mod queue;
 mod repack;
 mod reports;
+mod restart;
 mod review;
 pub(crate) mod reviewer;
 mod schedule;
@@ -263,7 +264,9 @@ pub(crate) fn run(
                 pool::sweep(path);
                 sweep = Some(std::time::Instant::now());
             }
-            issues::close_landed(&mut out)
+            issues::close_landed(&mut out)?;
+            restart::tell(path);
+            Ok(())
         });
     }
     if command == "prepare-queue" {

@@ -1432,8 +1432,49 @@ Such files go after 30 days, when another is written. Where branches cannot
 be checked together for such a reason, each is checked by itself.
 `run-check` reports the reason if it finds no other check to hand out.
 
+While this machine is about to restart, no full check starts ([A restart
+for an update](#a-restart-for-an-update)).
+
 [The small slot](#the-small-slot) of a builder takes the checks that end in
 seconds, in the same order, whatever full check stands before them.
+
+### A restart for an update
+
+`td-admin update-from-source --when-idle` installs an update and then waits
+for the running full checks (td-update/ADMIN.md, "Restart when idle"). Its
+root service says so in the file that `TD_FORGE_RESTART` names, which the
+appliance sets to `/run/td-restart/state`. Without that variable there is no
+such machine, and none of this applies.
+
+While the file says `waiting` or `restarting`, no full check is handed out,
+neither to an endpoint, on an explicit retry nor by the operator's commands,
+and a push that this holds back says so. A claim looks again under the
+builders lock. Result checks go on, and so does [the small
+slot](#the-small-slot): the restart does not wait for these.
+
+While it says `waiting`:
+
+- the queue page and [`checks`](#shared-ready-reports) begin with "Update
+  installed, restarts after the running check, at the latest at" and the
+  time.
+- each pass of `prepare-live` looks under the same lock whether a pool job
+  is held outside a small slot. If none is, it writes `idle JOB`, with the
+  number the file gave, to `idle` in the run directory, and otherwise
+  removes that. So "idle" cannot cross a claim. A check outside the pool
+  is not waited for.
+
+While it says `restarting`, a job that ends for want of its endpoint or its
+worker is no [lost attempt](#lost-jobs): its check starts over. The word is
+read when the job ends, so once td-admin has taken it back, as after a
+reboot that the supervisor refused, a job counts as lost again. An endpoint
+killed with the machine says nothing. So the first recovery after a boot,
+known by the missing `swept` in the run directory, ends the jobs it finds in
+the same way.
+
+The file counts until ten minutes after the time in it. One that cannot be
+read says nothing. A clean check of main is no job of the forge and is not
+waited for: one that has its machine to itself goes on without the
+connection, and another starts again when that machine is next idle.
 
 ### Lost jobs
 
@@ -1459,10 +1500,11 @@ without a verdict and records it in `lost_attempts`:
   before the forge answers a worker's reconcile request ("Desktop
   worker").
 
-A lost attempt reads `canceled` in `check-log` and on the pages, and
-is claimed again automatically like any canceled attempt, unless two
-attempts of its key were lost: a check that keeps losing its worker
-then waits for `retry-check ... canceled` naming the last job, or for
+An attempt that a restart of the forge cuts off is not lost ("A restart
+for an update"). A lost attempt reads `canceled` in `check-log` and on
+the pages, and is claimed again automatically like any canceled attempt,
+unless two attempts of its key were lost: a check that keeps losing its
+worker then waits for `retry-check ... canceled` naming the last job, or for
 an override. Jobs from `claim-check` and `run-check` have no endpoint
 and are never lost. Recovery never reads a worker's local state and
 never infers a verdict.
@@ -2285,7 +2327,9 @@ group's check. PLACE is the branch's number in [the line](#the-line),
 `held` or `-`. BELOW is the branch it [sits on](#stacks) or `-`.
 Where a check of the branch is due and does not run, a line of four spaces
 and [the reason](#the-order-of-checks) follows, such as `Waiting for a
-builder: 2 checks go first`.
+builder: 2 checks go first`. While an installed update waits for the running
+checks, a line before all others says so ([A restart for an
+update](#a-restart-for-an-update)).
 `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
 SHOWN LENGTH`, BRANCH being the last of a group, and then the SHOWN bytes the report retains of the LENGTH
 the check wrote. Printable ASCII, tabs and line feeds are unchanged and

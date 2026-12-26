@@ -743,6 +743,11 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         page.text(r#"<a href="?devboxes">Devboxes</a><a href="?keys">Keys</a>"#)?;
     }
     page.text(r#"<a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;
+    if let Some(waiting) = restart::waiting() {
+        page.markup(format_args!(
+            r#"<div class="overview" id="restart">{waiting}</div>"#
+        ))?;
+    }
     pool::short_of_room(path, |name, free, needed| {
         capacity::full(page, name, free, needed)
     })?;

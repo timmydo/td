@@ -21,6 +21,8 @@ const HOME: &str = "/var/home/td-git";
 const REPO: &str = "/var/home/td-git/repo";
 const AUTHORIZED: &str = "/var/home/td-git/.ssh/authorized_keys";
 const RUN: &str = "/run/td-forge";
+/// Where td-admin says that a restart waits or comes.
+const RESTART: &str = "/run/td-restart/state";
 const IDENTITY: &str = "Forge <forge@td.invalid>";
 const INTERVAL: Duration = Duration::from_secs(5);
 
@@ -29,6 +31,7 @@ fn forge(command: &str) -> Command {
     process
         .current_dir(HOME)
         .env("TD_FORGE_RUN", RUN)
+        .env("TD_FORGE_RESTART", RESTART)
         .args([command, REPO]);
     process
 }

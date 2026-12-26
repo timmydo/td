@@ -116,6 +116,10 @@ impl Job<'_> {
             if let Some(slot) = slot {
                 let root = directory(path)?;
                 root.lock()?;
+                // Under the lock that `restart::tell` looks for jobs under.
+                if self.prerequisite.is_none() && !slot.light() && restart::held() {
+                    return Ok(false);
+                }
                 slot.assign(
                     admission,
                     db,
@@ -252,6 +256,8 @@ fn claim(
     // Only an endpoint asks again, and so can tell when it is enough.
     let settling = plan.settling && matches!(dispatch, Dispatch::Pool(..));
     let settling = patience.waits(settling, queue.main, Instant::now());
+    // It would cut a full check off. Those of a small slot take seconds.
+    let settling = settling || !light && restart::held();
     let mut marks = Some(marks);
     let mut wait = false;
     let (mut formed, mut packed) = (None, None);

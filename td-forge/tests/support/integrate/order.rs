@@ -2,6 +2,8 @@
 use super::*;
 use group::push_on;
 use schedule::pool::{after_poll, live, status, wait_for};
+#[path = "restart.rs"]
+mod restart;
 
 const A: &str = "refs/heads/work/a";
 const B: &str = "refs/heads/work/b";

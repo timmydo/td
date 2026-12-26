@@ -135,6 +135,8 @@ pub(super) struct Plan {
     under_way: bool,
     /// Some of the line land or are prepared now, which takes seconds.
     pub(super) settling: bool,
+    /// An update waits for the running full checks, and no other starts.
+    restart: bool,
 }
 
 /// Since when an endpoint hands out no full check, and on which main.
@@ -159,6 +161,8 @@ impl Patience {
 pub(super) enum Said {
     /// The approved PRs that are checked or land now.
     Line,
+    /// The restart that an installed update waits for.
+    Restart,
     /// A builder, after so many other checks.
     Turn(usize),
     Not(Why),
@@ -168,6 +172,7 @@ impl std::fmt::Display for Said {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Line => "Waiting for approved PRs that are checked or land now",
+            Self::Restart => "Waiting for the forge to restart",
             Self::Turn(0) => "Waiting for a builder: it is next",
             Self::Turn(1) => "Waiting for a builder: 1 check goes first",
             Self::Turn(n) => {
@@ -318,6 +323,7 @@ impl Plan {
             why: Vec::new(),
             under_way: landing && group::under_way(items, marks),
             settling: landing && group::settling(items, marks),
+            restart: restart::held(),
         };
         for (at, (item, (push, found))) in items.iter().zip(&pushes).enumerate() {
             let turn = push.turn();
@@ -379,6 +385,7 @@ impl Plan {
             why: Vec::new(),
             under_way: false,
             settling: false,
+            restart: false,
         })
     }
 
@@ -392,6 +399,9 @@ impl Plan {
         let (before, [own, ..]) = self.steps.split_at_checked(at)? else {
             return None;
         };
+        if self.restart && own.kind != Kind::Record {
+            return Some(Said::Restart);
+        }
         if self.waits(own) {
             return Some(Said::Line);
         }
@@ -710,6 +720,7 @@ mod tests {
         let mut plan = Plan {
             under_way: false,
             settling: false,
+            restart: false,
             steps: vec![
                 step(3, Turn::Result, Kind::Record, Some(0)),
                 step(1, Turn::Ready, Kind::Full, Some(0)),

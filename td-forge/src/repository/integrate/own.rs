@@ -112,6 +112,9 @@ pub(in crate::repository) fn agent<'a>(
             true => None,
             false => Some(order::Look::new(admission, path)?.plan),
         };
+        if let Some(waiting) = restart::waiting() {
+            writeln!(out, "{waiting}")?;
+        }
         for item in &items {
             let mark = line.iter().find(|m| m.consent.topic == item.name);
             let place = mark.map_or(standing::Place::Out, |m| m.place);

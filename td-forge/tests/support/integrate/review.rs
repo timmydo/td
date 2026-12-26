@@ -12,6 +12,7 @@ pub(super) fn request(f: &Fixture, query: &str) -> Command {
     let mut cmd = f.command(&["review-cgi", "repo", HOST, USER]);
     cmd.env_clear()
         .env("TD_FORGE_RUN", f.db.run())
+        .envs(f.restart())
         .env("HTTPS", "on")
         .env("HTTP_HOST", HOST)
         .env("REMOTE_USER", USER)

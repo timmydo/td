@@ -316,54 +316,87 @@ fn busy(root: &File, ordinal: u64, index: u64) -> io::Result<bool> {
     acquired(file.try_lock_shared())
 }
 
-/// Cancels every running pool job whose endpoint is gone, as lost. Only
-/// that endpoint can record a report, so once its slot is no longer
+/// Visits every running pool job, and whether its endpoint still holds it.
+/// Only that endpoint can record a report, so once its slot is no longer
 /// busy, or busy with a later job, the job can never complete. A job
 /// claimed before slots were recorded counts as held while any slot of
 /// its builder is busy. Runs under the builders lock, which every claim
 /// holds until its endpoint locks its slot shared.
+fn running(
+    db: &mut Db<'_>,
+    root: &File,
+    mut visit: impl FnMut(&mut Db<'_>, &Open, bool) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut open = [Open::default(); OPEN];
+    let mut count = 0;
+    db.query("open_pool_jobs", &[], |r| {
+        let entry = open.get_mut(count).ok_or_else(invalid)?;
+        *entry = Open {
+            job: bytes(&r, 0)?,
+            ordinal: number(&r, 1)?,
+            slot: match r.get(2) {
+                Some(Value::Null) => None,
+                _ => Some(number(&r, 2)?),
+            },
+            turn: number(&r, 3)?,
+        };
+        count += 1;
+        Ok(())
+    })?;
+    let open = open.get(..count).ok_or_else(invalid)?;
+    for job in open {
+        let held = match job.slot {
+            Some(slot) => {
+                busy(root, job.ordinal, slot)?
+                    && !open.iter().any(|later| {
+                        later.ordinal == job.ordinal
+                            && later.slot == Some(slot)
+                            && later.turn > job.turn
+                    })
+            }
+            None => {
+                let mut any = false;
+                for index in 0..SLOTS {
+                    any = any || busy(root, job.ordinal, index)?;
+                }
+                any
+            }
+        };
+        visit(db, job, held)?;
+    }
+    Ok(())
+}
+
+/// Cancels every running pool job whose endpoint is gone, as lost, or as
+/// cut off if the machine restarted since.
 pub(super) fn recover(path: &Path) -> Result<(), Failure> {
     builders::locked(path, |db, root| {
-        let mut open = [Open::default(); OPEN];
-        let mut count = 0;
-        db.query("open_pool_jobs", &[], |r| {
-            let entry = open.get_mut(count).ok_or_else(invalid)?;
-            *entry = Open {
-                job: bytes(&r, 0)?,
-                ordinal: number(&r, 1)?,
-                slot: match r.get(2) {
-                    Some(Value::Null) => None,
-                    _ => Some(number(&r, 2)?),
-                },
-                turn: number(&r, 3)?,
-            };
-            count += 1;
-            Ok(())
+        let booted = restart::booted()?;
+        running(db, root, |db, job, held| match held {
+            true => Ok(()),
+            false => end(db, &job.job, booted || restart::cuts_off()),
         })?;
-        let open = open.get(..count).ok_or_else(invalid)?;
-        for job in open {
-            let held = match job.slot {
-                Some(slot) => {
-                    busy(root, job.ordinal, slot)?
-                        && !open.iter().any(|later| {
-                            later.ordinal == job.ordinal
-                                && later.slot == Some(slot)
-                                && later.turn > job.turn
-                        })
-                }
-                None => {
-                    let mut any = false;
-                    for index in 0..SLOTS {
-                        any = any || busy(root, job.ordinal, index)?;
-                    }
-                    any
-                }
-            };
-            if !held {
-                lose(db, &job.job)?;
-            }
+        if booted {
+            restart::swept()?;
         }
         Ok(())
+    })
+}
+
+/// Whether a restart now would cut off no check but those of small slots,
+/// which take seconds.
+pub(super) fn quiet(path: &Path) -> Result<bool, Failure> {
+    builders::locked(path, |db, root| {
+        let mut quiet = true;
+        running(db, root, |_, job, held| {
+            let small = match job.slot {
+                Some(slot) => small(root, job.ordinal, slot)?,
+                None => false,
+            };
+            quiet &= small || !held;
+            Ok(())
+        })?;
+        Ok(quiet)
     })
 }
 
@@ -374,16 +407,22 @@ pub(super) fn sweep(path: &Path) {
     }
 }
 
-/// Cancels a running job as lost. A job that already ended is left.
+/// Cancels a running job as lost, unless a restart of the forge's machine
+/// cuts it off. A job that already ended is left.
 pub(super) fn lose(db: &mut Db<'_>, job: &[u8; 32]) -> Result<(), Failure> {
-    match apply(
-        db,
-        "lose_job",
-        &[
-            Arg::Value(Bytes(job)),
-            Arg::Value(Uint(checks::timestamp_ms())),
-        ],
-    ) {
+    end(db, job, restart::cuts_off())
+}
+
+fn end(db: &mut Db<'_>, job: &[u8; 32], cut: bool) -> Result<(), Failure> {
+    let job = Arg::Value(Bytes(job));
+    let ended = match cut {
+        true => apply(db, "end_exact", &[job]),
+        false => {
+            let now = Arg::Value(Uint(checks::timestamp_ms()));
+            apply(db, "lose_job", &[job, now])
+        }
+    };
+    match ended {
         Err(Failure::Refs(refs::Error::Stale)) => Ok(()),
         result => result,
     }

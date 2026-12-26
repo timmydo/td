@@ -103,11 +103,20 @@ impl Fixture {
         git(self.scratch.path(), args).trim_end().to_owned()
     }
 
+    /// td-admin's file, on a machine that a test has restarted by it.
+    fn restart(&self) -> Option<(&str, std::path::PathBuf)> {
+        let restart = self.scratch.path().join("td-restart");
+        restart
+            .is_dir()
+            .then(|| ("TD_FORGE_RESTART", restart.join("state")))
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(SERVER);
         cmd.env("TD_FORGE_RUN", self.db.run())
             .current_dir(self.scratch.path())
             .args(args);
+        cmd.envs(self.restart());
         cmd
     }
 

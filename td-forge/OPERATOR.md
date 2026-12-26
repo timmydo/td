@@ -310,7 +310,14 @@ printed.
 
 ### Update the forge
 
-Update with `td-admin update-from-source` and reboot. The forge services
+Update with `td-admin update-from-source --when-idle`. Once the new system
+is installed, the forge starts no other full check and restarts when the
+running ones have ended, at the latest two hours later. The queue page says
+so. A check still running then starts over and has lost no attempt.
+`td-admin reboot` restarts at once, and `td-admin cancel` leaves the new
+system for the next boot (`../td-update/ADMIN.md`, "Restart when idle"). The
+forge that runs must know the option already; where it does not, use
+`--no-reboot` and `reboot`. The forge services
 start once the `forge-db` readiness probe reports the store on the
 packaged schema. One update brings a store from any schema version since
 the first deployed one: the probe activates each version in between in
