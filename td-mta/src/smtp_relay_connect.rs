@@ -16,7 +16,7 @@ use crate::{
     tls_io::{TlsWireStorage, TLS_WIRE_BYTES},
     tls_policy::{
         ClientUpgradeProgress, RelayStartTls, RelayStartTlsProgress, SessionRefusal,
-        SessionReservation, TlsConnection, TlsPolicies, UpgradeScratch,
+        SessionReservation, TlsConnection, TlsPolicies, TlsRefused, UpgradeScratch,
     },
     transport::TcpTransport,
 };
@@ -84,6 +84,8 @@ pub(crate) struct SocketFailure<B: TlsWireStorage, F> {
     pub(crate) stage: Stage,
     pub(crate) error: Error<F>,
     pub(crate) auth_rejected: bool,
+    /// The peer and the reason, if TLS did not come about with it.
+    pub(crate) refused: Option<TlsRefused>,
     pub(crate) buffers: Result<(B, B), ports::Error>,
 }
 impl<B: TlsWireStorage, F> SocketFailure<B, F> {
@@ -92,6 +94,7 @@ impl<B: TlsWireStorage, F> SocketFailure<B, F> {
             stage,
             error: Error::Protocol(error),
             auth_rejected: false,
+            refused: None,
             buffers,
         }
     }
@@ -242,6 +245,7 @@ pub(crate) fn setup<B: TlsWireStorage, E: Entropy, P: Plan>(
             stage: Stage::Dial,
             error: Error::Publication(error),
             auth_rejected: false,
+            refused: None,
             buffers: Ok((input, output)),
         });
     }
@@ -412,11 +416,12 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
             Ok(Handshake::Complete(_)) => break,
             Ok(Handshake::Pending) => {}
             Err(error) => {
-                return Err(SocketFailure::local(
-                    Stage::Handshake,
-                    error,
-                    connection.into_buffers(),
-                ))
+                let refused = connection.refusal();
+                let buffers = connection.into_buffers();
+                return Err(SocketFailure {
+                    refused,
+                    ..SocketFailure::local(Stage::Handshake, error, buffers)
+                });
             }
         }
         if let Err(error) = pause(clock.as_ref(), cap) {
@@ -458,6 +463,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
             stage: Stage::Auth,
             error: Error::Publication(error),
             auth_rejected: false,
+            refused: None,
             buffers: session.into_buffers(),
         });
     }
@@ -491,6 +497,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                     stage: Stage::Auth,
                     error: Error::Protocol(failure.error),
                     auth_rejected: failure.peer_rejection() == Some(535),
+                    refused: None,
                     buffers: failure.into_buffers(),
                 })
             }

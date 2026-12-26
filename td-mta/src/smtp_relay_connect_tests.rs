@@ -15,6 +15,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::atomic::AtomicU64,
 };
+use td_crypto::TlsError;
 
 type Wire = Box<[u8; TLS_WIRE_BYTES]>;
 struct Script(AtomicU64);
@@ -254,11 +255,15 @@ fn scripted(material: &Material, mode: Mode, at: At, act: Act) -> Outcome {
         host(plain, held, peer, mode, at, act)
     })
 }
-fn reason(outcome: Outcome) -> (Stage, Option<Failure>) {
+fn reason(outcome: Outcome) -> (Stage, Option<Failure>, Option<TlsError>) {
     let failure = outcome.err().unwrap();
     let route = failure.route(false);
     drop(failure.buffers.unwrap());
-    (failure.stage, route)
+    let refused = failure.refused.map(|refused| {
+        assert!(refused.peer.is_loopback());
+        refused.reason
+    });
+    (failure.stage, route, refused)
 }
 
 #[test]
@@ -294,9 +299,9 @@ fn a_close_or_421_at_any_stage_backs_the_route_off() {
                 if at == At::Handshake && !matches!(act, Act::Close) {
                     continue;
                 }
-                let (_, route) = reason(scripted(&material, mode, at, act));
-                if route != Some(Failure::Network) {
-                    wrong.push(format!("{mode:?} {at:?} {act:?}: {route:?}"));
+                let (_, route, refused) = reason(scripted(&material, mode, at, act));
+                if (route, refused) != (Some(Failure::Network), None) {
+                    wrong.push(format!("{mode:?} {at:?} {act:?}: {route:?}, {refused:?}"));
                 }
             }
         }
@@ -316,22 +321,38 @@ fn a_real_tls_or_identity_failure_still_holds_the_route() {
         let outcome = attempt(&material, clock, mode, false, move |plain, held| {
             host(plain, held, peer, mode, At::Done, Act::Close)
         });
-        assert_eq!(reason(outcome), (Stage::Handshake, Some(Failure::Tls)));
+        assert!(matches!(
+            reason(outcome),
+            (
+                Stage::Handshake,
+                Some(Failure::Tls),
+                Some(TlsError::Verification(_))
+            )
+        ));
     }
     let mode = Mode::RequiredStartTls;
-    for (at, reply) in [
+    for (at, reply, logged) in [
         // STARTTLS is missing from a complete, successful offer.
-        (At::PlainEhlo, b"250-host\r\n250 SIZE 1\r\n".as_slice()),
-        (At::StartTls, b"501 no\r\n"),
+        (
+            At::PlainEhlo,
+            b"250-host\r\n250 SIZE 1\r\n".as_slice(),
+            None,
+        ),
+        (At::StartTls, b"501 no\r\n", None),
         // A complete record that no server may answer the ClientHello with.
-        (At::Handshake, b"\x17\x03\x03\x00\x01x"),
+        (
+            At::Handshake,
+            b"\x17\x03\x03\x00\x01x",
+            Some(TlsError::Protocol),
+        ),
     ] {
-        let (_, route) = reason(scripted(&material, mode, at, Act::Reply(reply)));
-        assert_eq!(route, Some(Failure::Tls), "{at:?}");
+        let (_, route, refused) = reason(scripted(&material, mode, at, Act::Reply(reply)));
+        let expected = (Some(Failure::Tls), logged);
+        assert_eq!((route, refused), expected, "{at:?}");
     }
     let refused = Act::Reply(b"535 5.7.8 wrong\r\n");
     assert_eq!(
         reason(scripted(&material, mode, At::Auth, refused)),
-        (Stage::Auth, Some(Failure::Auth))
+        (Stage::Auth, Some(Failure::Auth), None)
     );
 }

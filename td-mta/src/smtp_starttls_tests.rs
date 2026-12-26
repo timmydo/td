@@ -8,7 +8,7 @@ use crate::{
     },
     smtp_network::{Network, Progress as NetworkProgress},
     smtp_session::{Pending, Settings},
-    smtp_starttls::{Progress, Upgrade},
+    smtp_starttls::{Progress, Stopped, Upgrade},
     smtp_wire::{ReplyReader, LINE_BYTES},
     transport::TcpTransport,
 };
@@ -329,19 +329,21 @@ fn receiving_starttls_failure_cannot_resume_plaintext() {
         let upgrade = ready_reply(upgrade, &mut client);
         send(&mut client, b"NOOP\r\n");
         let mut upgrade = Some(upgrade);
-        let mut refused = false;
+        let mut refused = None;
         for _ in 0..100_000 {
             match upgrade.take().unwrap().advance() {
                 Ok(Progress::Pending(next)) => upgrade = Some(next),
                 Ok(Progress::Established { .. }) => panic!("plaintext authorized TLS"),
-                Err(_) => {
-                    refused = true;
+                Err(stopped) => {
+                    refused = stopped.refused;
                     break;
                 }
             }
             std::thread::yield_now();
         }
-        assert!(refused);
+        let refused = refused.unwrap();
+        assert_eq!(refused.reason, td_crypto::TlsError::Protocol);
+        assert!(refused.peer.is_loopback());
         assert_eq!(pool.available(), 1);
         let mut bytes = [0; 128];
         for _ in 0..100_000 {
@@ -461,11 +463,11 @@ fn receiving_starttls_deadline_regression_and_cancellation_release_the_connectio
                     .store(if mode == 0 { 100 } else { 0 }, Ordering::Relaxed);
                 assert_eq!(
                     upgrade.advance().err(),
-                    Some(if mode == 0 {
+                    Some(Stopped::from(if mode == 0 {
                         Error::Deadline
                     } else {
                         Error::Invalid
-                    })
+                    }))
                 );
             }
             assert_eq!(pool.available(), 1);

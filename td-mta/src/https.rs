@@ -17,7 +17,7 @@ use crate::{
     smtp_receiving::Control,
     tls_admission::HandshakePool,
     tls_io::TLS_WIRE_BYTES,
-    tls_policy::{PolicyRole, TlsConnection, TlsPolicies},
+    tls_policy::{PolicyRole, TlsConnection, TlsPolicies, TlsRefused},
     transport::TcpTransport,
 };
 use std::{
@@ -263,6 +263,12 @@ fn clear_head(client: &mut Client) {
 impl Client {
     fn deadline(&self) -> Deadline {
         self.absolute.min(self.phase_deadline).min(self.idle)
+    }
+    fn refusal(&self) -> Option<TlsRefused> {
+        match self.connection.as_ref()? {
+            Connection::Tls(connection) => connection.refusal(),
+            Connection::Local(_) => None,
+        }
     }
 }
 impl Drop for Client {
@@ -958,7 +964,10 @@ impl Https<'_> {
                     }
                 })();
                 if result.is_err() {
-                    *slot = None;
+                    let failed = slot.take();
+                    if let Some(refused) = failed.and_then(|client| client.refusal()) {
+                        control.log_tls(crate::observability::Protocol::Jmap, refused, None);
+                    }
                 }
                 if slot.as_ref().is_some_and(|c| c.phase == Phase::Tls) {
                     retry = true;

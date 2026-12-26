@@ -36,7 +36,10 @@ distinguish buffered progress from blocked reads or writes. Refused
 construction aborts the connection and returns both buffers. Recovering
 buffers after use also aborts the connection. Owners treat old bytes as
 uninitialized payload. The calling protocol decides authorization from
-the peer evidence and current policy.
+the peer evidence and current policy. After a failure of TLS itself
+`TlsIo::refusal` gives its fixed reason, for the owner's log.
+`refusals::Refusals` bounds such a log: each peer once an hour, 30 a minute,
+in a table of 64.
 
 ## Readiness and resolution
 

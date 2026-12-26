@@ -67,7 +67,7 @@ and `severity`.
 | `connection_opened` | `protocol`, `security` | info | none |
 | `connection_closed` | none | info | none |
 | `tls_established` | `protocol`, `security` (`tls12` or `tls13`) | info | none |
-| `tls_failed` | `protocol` | warning | none |
+| `tls_failed` | `protocol`, `peer_ip`, fixed `reason` | warning | none |
 | `mail_accepted` | unsigned `bytes` | info | none |
 | `admission_refused` | `reason` | warning | mapped below |
 | `metadata_committed` | none | info | none |
@@ -89,7 +89,12 @@ Protocol values are `smtp`, `jmap`, `relay`; listener-ready records accept only
 `connection_opened.security` records transport state at that observation, not
 listener policy. Both implicit TLS and STARTTLS emit `tls_established` after
 a successful handshake; handshake failure emits `tls_failed`, with the same
-connection ID. No peer-supplied handshake error text is logged. Runtime counters
+connection ID. Its `reason` is what the peer did or lacked, as this side judged
+it, and no text of the peer's: `protocol`, `capacity`, `crypto`, `clock`,
+`invalid`, `key_mismatch`, or `certificate` alone or with `_missing`,
+`_untrusted`, `_expired`, `_not_yet_valid`, `_name`, `_usage` or `_signature`.
+A handshake that a socket error, a deadline or a peer that left ended has no
+reason and no event. Runtime counters
 are independent of these lossy events: classify a closed session as TLS if it
 established TLS at any point, otherwise plain. A failed implicit-TLS handshake
 never authorizes plaintext application traffic.
@@ -319,7 +324,9 @@ Producers accept only the typed event vocabulary, honor `minimum_severity`,
 and use a 384-cell nonblocking queue. A fixed bucket admits at most one event
 of each kind per minute; relay outcome classes and listener protocols have
 separate buckets. Submission IDs and other peer-dependent values never allocate
-buckets. Local counters saturate. One cumulative loss summary is attempted per
+buckets. `tls_failed` has a table of 64 peers in their place, an IPv6 /64 being
+one: each is named once an hour, and at most 30 are in a minute, so one peer
+does not hide another. Local counters saturate. One cumulative loss summary is attempted per
 minute. The database serializes a shared limit of 600 events per minute across
 all instances, retained across process restarts. Consequently, sustained traffic
 can shorten the retained history; at the global maximum the ring retains about
@@ -354,8 +361,9 @@ The current service producers cover boot/config activation, listener readiness,
 orderly/failed lifecycle completion, SMTP metadata commit (with committed
 transaction sequence), JMAP authentication/capacity refusals, and relay
 connection/attempt failures (with submission ID and fixed stage/error codes),
-and deferred local delivery notices (fixed error class, without a submission
-ID when the notice producer has not returned one).
+deferred local delivery notices (fixed error class, without a submission
+ID when the notice producer has not returned one), and `tls_failed` for mail
+received, JMAP and the relay.
 DATA rejection groups use `request_id` as described below; other producers
 do not yet emit connection/request correlation. The broader protocol/TLS/outcome event vocabulary above remains available to future
 instrumentation. No arbitrary peer SMTP text, credentials, subjects or message

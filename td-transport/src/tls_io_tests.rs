@@ -338,6 +338,7 @@ fn flush_backpressure_withholds_finished_and_bad_transport_counts_abort() {
         assert_eq!(server.handshake(), Err(expected));
         assert!(link.lock().unwrap().aborted[0]);
         assert_eq!(server.handshake(), Err(expected));
+        assert_eq!(server.refusal(), None);
     }
 }
 
@@ -604,7 +605,9 @@ fn deadlines_and_missing_tls_time_discard_evidence_and_never_revive() {
     with_pair(|client, server, clock| {
         handshakes(client, server);
         clock.utc.store(-1, Ordering::SeqCst);
+        assert_eq!(client.refusal(), None);
         assert_eq!(client.flush(), Err(Error::Tls));
+        assert_eq!(client.refusal(), Some(TlsError::Clock));
         assert_eq!(client.evidence(), None);
         clock.utc.store(1_800_000_000_000, Ordering::SeqCst);
         assert_eq!(client.flush(), Err(Error::Tls));
@@ -618,6 +621,7 @@ fn malformed_records_truncation_and_constructor_refusal_close_the_transport() {
     for (wire, expected) in [
         (vec![], TRUNCATED),
         (vec![22, 3, 3], TRUNCATED),
+        (vec![22, 3, 3, 0, 9, 1], TRUNCATED),
         (vec![22, 3, 3, 0x48, 0], Error::Tls),
         (vec![21, 3, 3, 0, 0], Error::Tls),
     ] {
@@ -647,6 +651,9 @@ fn malformed_records_truncation_and_constructor_refusal_close_the_transport() {
             }
         }
         assert_eq!(failure, Some(expected));
+        // One that only left, at once or within a record, was not refused.
+        let refusal = (expected == Error::Tls).then_some(TlsError::Protocol);
+        assert_eq!(server.refusal(), refusal);
         assert_eq!(server.evidence(), None);
         assert_eq!(server.input_used, 0);
         assert_eq!(server.output_end, 0);

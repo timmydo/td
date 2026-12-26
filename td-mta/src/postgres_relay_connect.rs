@@ -20,7 +20,7 @@ use crate::{
     smtp_relay_connect::{self as connector, setup},
     tls_admission::HandshakePool,
     tls_io::{TlsWireStorage, TLS_WIRE_BYTES},
-    tls_policy::TlsPolicies,
+    tls_policy::{TlsPolicies, TlsRefused},
 };
 pub type Error = connector::Error<dispatch::Error>;
 
@@ -76,6 +76,8 @@ pub struct Refusal<'w, 'a, 'r, B: TlsWireStorage> {
     pub stage: Stage,
     pub error: Error,
     pub closed: Closed<'w, 'a, 'r>,
+    /// The peer and the reason, if TLS did not come about with it.
+    pub refused: Option<TlsRefused>,
     pub buffers: Result<(B, B), ports::Error>,
 }
 /// Only bound MAIL or explicit closure can consume this authenticated owner.
@@ -165,6 +167,7 @@ pub fn connect<'w, 'a, 'r, B: TlsWireStorage, E: Entropy>(
                 stage: Stage::Admission,
                 error: Error::Publication(error),
                 closed: Closed::Interrupted(passive),
+                refused: None,
                 buffers: Ok((input, output)),
             })
         }
@@ -200,6 +203,7 @@ pub fn connect<'w, 'a, 'r, B: TlsWireStorage, E: Entropy>(
                 stage: failure.stage,
                 error: failure.error,
                 closed,
+                refused: failure.refused,
                 buffers: failure.buffers,
             })
         }

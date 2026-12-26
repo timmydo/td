@@ -2,7 +2,7 @@
 //! Policy authorization and pool leases belong to the admitting factory.
 use crate::ports::{Clock, Deadline, Error, FlushProgress, IoProgress, Transport};
 use std::{io::ErrorKind, ops::DerefMut, sync::Arc};
-use td_crypto::{HandshakeInfo, TlsPhase, TlsProgress, TlsSession};
+use td_crypto::{HandshakeInfo, TlsError, TlsPhase, TlsProgress, TlsSession};
 
 pub const TLS_WIRE_BYTES: usize = 18_437;
 const PLAIN_BYTES: usize = 16 * 1024;
@@ -180,6 +180,19 @@ impl<T: Transport, B: TlsWireStorage> TlsIo<T, B> {
             self.output_end,
             self.network_eof,
         )
+    }
+
+    /// Why TLS ended, once an operation has failed with `Error::Tls`. A record
+    /// whose header the session was not shown is the protocol's fault too. A
+    /// peer that only leaves is refused by nobody, and has no reason here.
+    pub fn refusal(&self) -> Option<TlsError> {
+        if self.failure != Some(Error::Tls) {
+            return None;
+        }
+        Some(match self.session.status().error {
+            Some(TlsError::Invalid) | None => TlsError::Protocol,
+            Some(error) => error,
+        })
     }
 
     fn check_deadline(&self, handshaking: bool) -> Result<(), Error> {

@@ -88,7 +88,22 @@ impl<B: TlsWireStorage> SessionReservation<B> {
     }
 }
 
+/// Whom TLS was refused, or who refused it, and why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TlsRefused {
+    pub peer: IpAddr,
+    pub reason: td_crypto::TlsError,
+}
+
 impl<B: TlsWireStorage> TlsConnection<B> {
+    /// For the log, once an operation has failed with `Error::Tls`.
+    pub(crate) fn refusal(&self) -> Option<TlsRefused> {
+        let reason = self.io.refusal()?;
+        Some(TlsRefused {
+            peer: self.peer.to_canonical(),
+            reason,
+        })
+    }
     pub(crate) fn socket(&self) -> Result<crate::readiness_sys::Connected<'_>, Error> {
         self.io.socket()
     }

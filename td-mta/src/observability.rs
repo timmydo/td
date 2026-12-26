@@ -212,6 +212,28 @@ pub enum NoticeError {
     Crypto,
     Indeterminate,
 }
+/// What a TLS peer lacked or did, as this side judged it; nothing it said.
+fn tls_reason(reason: td_crypto::TlsError) -> &'static str {
+    use td_crypto::{TlsError as E, VerificationFailure as V};
+    match reason {
+        E::Capacity => "capacity",
+        E::Invalid => "invalid",
+        E::KeyMismatch => "key_mismatch",
+        E::Protocol => "protocol",
+        E::Clock => "clock",
+        E::Crypto => "crypto",
+        E::Verification(failure) => match failure {
+            V::Missing => "certificate_missing",
+            V::Untrusted => "certificate_untrusted",
+            V::Expired => "certificate_expired",
+            V::NotYetValid => "certificate_not_yet_valid",
+            V::Name => "certificate_name",
+            V::Usage => "certificate_usage",
+            V::Signature => "certificate_signature",
+            V::Other => "certificate",
+        },
+    }
+}
 fn notice_error(error: NoticeError) -> &'static str {
     match error {
         NoticeError::Connection => "connection",
@@ -276,6 +298,8 @@ pub enum Kind {
     },
     TlsFailed {
         protocol: Protocol,
+        peer: std::net::IpAddr,
+        reason: td_crypto::TlsError,
     },
     MailAccepted {
         bytes: u64,
@@ -456,7 +480,17 @@ impl fmt::Display for EventJson<'_> {
                 connect_stage(stage),
                 connect_error(error)
             )?,
-            Kind::TlsFailed { protocol } => write!(f, ",\"protocol\":\"{}\"", protocol.code())?,
+            Kind::TlsFailed {
+                protocol,
+                peer,
+                reason,
+            } => write!(
+                f,
+                ",\"protocol\":\"{}\",\"peer_ip\":\"{}\",\"reason\":\"{}\"",
+                protocol.code(),
+                peer,
+                tls_reason(reason)
+            )?,
             Kind::TlsEstablished { protocol, version } => {
                 let security = match version {
                     TlsVersion::V12 => "tls12",
@@ -801,7 +835,7 @@ mod tests {
             });
         }
         for protocol in [Protocol::Smtp, Protocol::Jmap, Protocol::Relay] {
-            result.push(Kind::TlsFailed { protocol });
+            result.push(tls_failed(protocol));
             for version in [TlsVersion::V12, TlsVersion::V13] {
                 result.push(Kind::TlsEstablished { protocol, version });
             }
@@ -1011,6 +1045,13 @@ mod tests {
         }
         Ok(())
     }
+    fn tls_failed(protocol: Protocol) -> Kind {
+        Kind::TlsFailed {
+            protocol,
+            peer: std::net::IpAddr::V6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 7].into()),
+            reason: td_crypto::TlsError::Verification(td_crypto::VerificationFailure::NotYetValid),
+        }
+    }
     // Independent v1 contract oracle; a new variant requires an explicit policy.
     fn policy(kind: Kind) -> (&'static str, &'static str, &'static str) {
         match kind {
@@ -1134,7 +1175,7 @@ mod tests {
             (Kind::ConnectionOpened { protocol: Protocol::Smtp, security: Security::Plain }, "{\"code\":\"connection_opened\",\"severity\":\"info\",\"protocol\":\"smtp\",\"security\":\"plain\"}"),
             (Kind::TlsEstablished { protocol: Protocol::Smtp, version: TlsVersion::V12 }, "{\"code\":\"tls_established\",\"severity\":\"info\",\"protocol\":\"smtp\",\"security\":\"tls12\"}"),
             (Kind::TlsEstablished { protocol: Protocol::Smtp, version: TlsVersion::V13 }, "{\"code\":\"tls_established\",\"severity\":\"info\",\"protocol\":\"smtp\",\"security\":\"tls13\"}"),
-            (Kind::TlsFailed { protocol: Protocol::Smtp }, "{\"code\":\"tls_failed\",\"severity\":\"warning\",\"protocol\":\"smtp\"}"),
+            (tls_failed(Protocol::Smtp), "{\"code\":\"tls_failed\",\"severity\":\"warning\",\"protocol\":\"smtp\",\"peer_ip\":\"2001:db8::7\",\"reason\":\"certificate_not_yet_valid\"}"),
         ] {
             let mut bytes = [0; MAX_EVENT_BYTES];
             let mut out = TextBuffer::new(&mut bytes);

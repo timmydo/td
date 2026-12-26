@@ -130,6 +130,19 @@ impl Control {
             logging.emit(kind, submission, transaction);
         }
     }
+    pub(crate) fn log_tls(
+        &self,
+        protocol: crate::observability::Protocol,
+        refused: crate::tls_policy::TlsRefused,
+        submission: Option<crate::ids::SubmissionId>,
+    ) {
+        let kind = crate::observability::Kind::TlsFailed {
+            protocol,
+            peer: refused.peer,
+            reason: refused.reason,
+        };
+        self.log(kind, submission, None);
+    }
     pub fn logging(&self) -> Option<&crate::application_log::Producer> {
         self.logging.as_ref()
     }
@@ -1188,7 +1201,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                             slot.queue_retirement();
                         } else {
                             let result = if tls {
-                                self.tls(&mut slot, deadline)
+                                self.tls(&mut slot, deadline, control)
                             } else {
                                 match random.as_mut() {
                                     Some(random) => {
@@ -1514,7 +1527,12 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
         Ok(())
     }
 
-    fn tls(&self, slot: &mut Slot<'s, 'cfg, '_, B>, cap: Deadline) -> Result<(), Error> {
+    fn tls(
+        &self,
+        slot: &mut Slot<'s, 'cfg, '_, B>,
+        cap: Deadline,
+        control: &Control,
+    ) -> Result<(), Error> {
         let now = self.clock.monotonic()?;
         if cap.expired(now) {
             return Err(Error::Deadline);
@@ -1548,7 +1566,13 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
             Connection::Upgrade(upgrade) => upgrade,
             Connection::Tls(..) => return Err(Error::Conflict),
         };
-        match upgrade.advance()? {
+        let turn = upgrade.advance().map_err(|stopped| {
+            if let Some(refused) = stopped.refused {
+                control.log_tls(crate::observability::Protocol::Smtp, refused, None);
+            }
+            stopped.error
+        })?;
+        match turn {
             smtp_starttls::Progress::Pending(upgrade) => {
                 slot.connection = Some(Connection::Upgrade(upgrade));
                 slot.phase = Phase::Retry {

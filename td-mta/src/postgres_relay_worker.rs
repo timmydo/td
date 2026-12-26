@@ -508,6 +508,10 @@ impl Worker<'_, '_> {
                     Some(submission),
                     None,
                 );
+                if let Some(refused) = failure.refused {
+                    let relay = crate::observability::Protocol::Relay;
+                    control.log_tls(relay, refused, Some(submission));
+                }
                 let buffers = failure.buffers?;
                 match failure.closed {
                     connect::Closed::Interrupted(closed) => recover(

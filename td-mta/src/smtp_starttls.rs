@@ -4,7 +4,9 @@ use crate::{
     smtp_network::Network,
     smtp_wire::{LineReader, LINE_BYTES},
     tls_io::TlsWireStorage,
-    tls_policy::{ServerStartTls, ServerUpgradeProgress, SessionReservation, TlsConnection},
+    tls_policy::{
+        ServerStartTls, ServerUpgradeProgress, SessionReservation, TlsConnection, TlsRefused,
+    },
     transport::TcpTransport,
 };
 use std::sync::Arc;
@@ -23,6 +25,22 @@ pub struct Upgrade<'a, B: TlsWireStorage> {
     state: State<B>,
     clock: Arc<dyn Clock>,
     handshake_deadline: Deadline,
+}
+
+/// Why an upgrade ended, and whom TLS was refused if that was why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Stopped {
+    pub error: Error,
+    pub refused: Option<TlsRefused>,
+}
+
+impl From<Error> for Stopped {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            refused: None,
+        }
+    }
 }
 
 #[must_use = "continue the upgrade or schedule the established connection"]
@@ -79,7 +97,7 @@ impl<'a, B: TlsWireStorage> Upgrade<'a, B> {
 
     /// One bounded reply or handshake turn. SMTP state resets only after the
     /// real connection reports a completed, policy-authorized handshake.
-    pub fn advance(mut self) -> Result<Progress<'a, B>, Error> {
+    pub fn advance(mut self) -> Result<Progress<'a, B>, Stopped> {
         self.network.check_starttls(self.clock.as_ref())?;
         match self.state {
             State::Reply(upgrade) => {
@@ -90,7 +108,12 @@ impl<'a, B: TlsWireStorage> Upgrade<'a, B> {
                 Ok(Progress::Pending(self))
             }
             State::Handshake(mut transport) => {
-                match transport.handshake(self.handshake_deadline)? {
+                let turn = transport.handshake(self.handshake_deadline);
+                let turn = turn.map_err(|error| Stopped {
+                    error,
+                    refused: transport.refusal(),
+                })?;
+                match turn {
                     Handshake::Pending => {
                         self.state = State::Handshake(transport);
                         Ok(Progress::Pending(self))

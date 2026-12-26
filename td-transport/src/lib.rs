@@ -6,6 +6,7 @@ pub mod listen;
 pub mod network_wake;
 pub mod ports;
 pub mod readiness_sys;
+pub mod refusals;
 pub mod resolver;
 pub mod tls_io;
 pub mod transport;

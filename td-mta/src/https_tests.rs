@@ -230,7 +230,13 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
     let clock = now();
     let handshakes = HandshakePool::new(2).unwrap();
     let ready = AtomicBool::new(false);
-    let control = Control::default();
+    let (producer, log) = crate::application_log::Producer::new(
+        Arc::new(crate::clock::RuntimeClock::new()),
+        1,
+        crate::observability::Severity::Info,
+    )
+    .unwrap();
+    let control = Control::with_logging(producer);
     resolved
         .candidate()
         .with_graph(|records, graph| {
@@ -341,6 +347,15 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                         }
                         Err(error) => error.kind() != io::ErrorKind::WouldBlock,
                     });
+                    // That waited for the rest of a long record. This one is whole.
+                    plain = TcpStream::connect(address).unwrap();
+                    plain.write_all(&[23, 3, 3, 0, 1, 0]).unwrap();
+                    let refused = crate::observability::Kind::TlsFailed {
+                        protocol: crate::observability::Protocol::Jmap,
+                        peer: address.ip(),
+                        reason: td_crypto::TlsError::Protocol,
+                    };
+                    wait(|| log.kinds().contains(&refused));
                 }
                 wait(|| crate::performance::snapshot(crate::performance::Phase::HttpTls)
                     .is_some_and(|sample| sample.failures > tls_after.failures));

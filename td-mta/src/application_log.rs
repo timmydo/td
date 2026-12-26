@@ -3,16 +3,17 @@ use crate::{
     clock::RuntimeClock,
     ids::{BootId, StoreEpoch, SubmissionId},
     observability::{Context, Event, Kind, Severity},
-    ports::Clock,
+    ports::{Clock, Tick},
     storage::{self, input::Loaded},
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, SyncSender},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use td_crypto::{Entropy, SystemEntropy};
+use td_transport::refusals::Refusals;
 
 const QUEUE: usize = 384;
 const KINDS: usize = 29 + crate::performance::Phase::ALL.len();
@@ -24,6 +25,7 @@ pub struct Producer {
     minimum: Severity,
     next: [AtomicU64; KINDS],
     next_smtp_diagnostic: AtomicU64,
+    refusals: Mutex<Refusals>,
     dropped: AtomicU64,
     failures: AtomicU64,
     degraded: AtomicBool,
@@ -60,6 +62,7 @@ impl Producer {
                 minimum,
                 next: std::array::from_fn(|_| AtomicU64::new(0)),
                 next_smtp_diagnostic: AtomicU64::new(1),
+                refusals: Mutex::new(Refusals::default()),
                 dropped: AtomicU64::new(0),
                 failures: AtomicU64::new(0),
                 degraded: AtomicBool::new(false),
@@ -86,7 +89,8 @@ impl Producer {
             },
         }
     }
-    /// One event per fixed code per minute. Correlation IDs never create buckets.
+    /// One event per fixed code per minute, and for TLS one per peer as
+    /// `Refusals` says. Correlation IDs never create buckets.
     pub fn emit(
         &self,
         kind: Kind,
@@ -106,6 +110,15 @@ impl Producer {
             add(&self.dropped, 1);
             return false;
         };
+        if let Kind::TlsFailed { peer, .. } = kind {
+            // Never waited for: another refusal is being noted.
+            let refusals = self.refusals.try_lock().ok();
+            let named = refusals.and_then(|mut of| of.admit(peer, Tick(now)));
+            if named.is_none() {
+                add(&self.dropped, 1);
+            }
+            return named.is_some();
+        }
         let Some(bucket) = self.next.get(bucket(kind)) else {
             add(&self.dropped, 1);
             return false;
@@ -276,6 +289,12 @@ impl Writer {
             }
         }
         stopping
+    }
+
+    /// What was logged since the last call.
+    #[cfg(test)]
+    pub(crate) fn kinds(&self) -> Vec<Kind> {
+        self.receiver.try_iter().map(|event| event.kind).collect()
     }
 
     /// No SQL or waiting occurs on producers. Failures drop this batch instead
@@ -452,6 +471,25 @@ mod tests {
         let second: Vec<_> = writer.receiver.try_iter().collect();
         assert_eq!(second.len(), 6);
         assert_ne!(second[0].context.request, events[0].context.request);
+    }
+    #[test]
+    fn a_refused_tls_peer_is_named_with_the_reason_and_not_in_anothers_place() {
+        let (producer, writer) =
+            Producer::new(Arc::new(RuntimeClock::new()), 7, Severity::Info).unwrap();
+        let refused = |last, reason| Kind::TlsFailed {
+            protocol: crate::observability::Protocol::Smtp,
+            peer: std::net::IpAddr::V4([192, 0, 2, last].into()),
+            reason,
+        };
+        let first = refused(1, td_crypto::TlsError::Protocol);
+        let second = refused(2, td_crypto::TlsError::Capacity);
+        for _ in 0..3 {
+            producer.emit(first, None, None);
+            producer.emit(second, None, None);
+        }
+        let events: Vec<_> = writer.receiver.try_iter().map(|event| event.kind).collect();
+        assert_eq!(events, [first, second]);
+        assert_eq!(producer.status().dropped, 4);
     }
     #[test]
     fn data_envelope_queue_loss_severity_and_id_exhaustion_remain_observable() {
