@@ -1,7 +1,7 @@
 #!/bin/sh
 # revert-suspect.sh — form the revert of the commit that broke main.
 #
-# The optimistic-merge heal primitive (DESIGN §7.2). Main is NON-strict, so two
+# The optimistic-merge heal primitive. Main is NON-strict, so two
 # independently-green branches can land into a red main (green(A)+green(B) !=
 # green(A∪B)). Healing is an AGENT DUTY, not an automated workflow: when an
 # agent sees a gate red on main, it runs this to revert the suspect onto a

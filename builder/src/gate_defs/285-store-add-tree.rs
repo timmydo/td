@@ -42,7 +42,6 @@ pub fn gate() -> GateDef {
         pools: &[Pool::Heavy],
         needs: &[],
         build_gate: false,
-        specs: &[],
         non_blocking: false,
     }
 }

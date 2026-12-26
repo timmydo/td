@@ -78,9 +78,6 @@ pub struct GateDef {
     pub needs: &'static [&'static str],
     /// Waits on the `build-recipes` phase (the former BUILD_GATES pool).
     pub build_gate: bool,
-    /// Package recipes this gate asserts on — contributed to the build phase
-    /// (the former BUILD_SPECS pool).
-    pub specs: &'static [&'static str],
     /// Non-blocking (allow-failure) tag: when a tagged gate FAILS the runner
     /// TOLERATES it — no fail-fast, and the run is not reded by it (it is reported
     /// as a non-blocking failure). A tagged gate that PASSES is unaffected (still
@@ -105,11 +102,6 @@ struct Gate {
     /// Ordering prerequisites (gate names). All gates are phony, so make's old
     /// normal-vs-order-only (`|`) distinction collapses to "runs before".
     deps: Vec<String>,
-    /// Extra env for the body (the synthetic build-recipes node uses this).
-    extra_env: Vec<(String, String)>,
-    /// The def's own spec list, exported to the body as TD_GATE_SPECS — the
-    /// single source both the build phase and the gate's assertion loop read.
-    specs: Vec<String>,
     /// Allow-failure tag (see GateDef::non_blocking): a failure is tolerated
     /// (no fail-fast, does not red the run).
     non_blocking: bool,
@@ -119,7 +111,6 @@ struct GateSet {
     /// Registration order = sorted src/gate_defs/*.rs stem order (the <NNN> prefix).
     gates: Vec<Gate>,
     index: HashMap<String, usize>,
-    build_specs: Vec<String>,
 }
 
 impl GateSet {
@@ -139,7 +130,7 @@ impl GateSet {
     }
 }
 
-/// A word that may name a gate or build spec.
+/// A word that may name a gate.
 fn valid_word(w: &str) -> bool {
     !w.is_empty()
         && w.chars()
@@ -159,7 +150,6 @@ pub(crate) fn defs() -> Vec<(&'static str, GateDef)> {
 fn load() -> Result<GateSet, String> {
     let mut gates: Vec<Gate> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
-    let mut build_specs: Vec<String> = Vec::new();
     let mut build_gates: Vec<String> = Vec::new();
 
     for (stem, def) in defs() {
@@ -186,7 +176,7 @@ fn load() -> Result<GateSet, String> {
                 def.name
             ));
         }
-        for w in def.needs.iter().chain(def.specs) {
+        for w in def.needs {
             if !valid_word(w) {
                 return Err(format!("gate-run: gate `{}`: invalid word `{w}`", def.name));
             }
@@ -197,24 +187,17 @@ fn load() -> Result<GateSet, String> {
         if def.build_gate {
             build_gates.push(def.name.to_string());
         }
-        build_specs.extend(def.specs.iter().map(|s| s.to_string()));
         index.insert(def.name.to_string(), gates.len());
         gates.push(Gate {
             name: def.name.to_string(),
             pools: def.pools.to_vec(),
             body: String::new(),
             deps: def.needs.iter().map(|d| d.to_string()).collect(),
-            extra_env: Vec::new(),
-            specs: def.specs.iter().map(|s| s.to_string()).collect(),
             non_blocking: def.non_blocking,
         });
     }
 
-    let mut set = GateSet {
-        gates,
-        index,
-        build_specs,
-    };
+    let mut set = GateSet { gates, index };
     derive_graph(&mut set, &build_gates)?;
     Ok(set)
 }
@@ -243,18 +226,11 @@ fn derive_graph(set: &mut GateSet, build_gates: &[String]) -> Result<(), String>
     if set.index.contains_key(BUILD_RECIPES) {
         return Err("gate-run: a fragment defines `build-recipes` — that name is the runner's build-phase node".to_string());
     }
-    for spec in &set.build_specs {
-        if !valid_word(spec) {
-            return Err(format!("gate-run: invalid specs entry `{spec}`"));
-        }
-    }
     let br = Gate {
         name: BUILD_RECIPES.to_string(),
         pools: Vec::new(),
         body: String::new(),
         deps: last_cheap.iter().cloned().collect(),
-        extra_env: vec![("TD_BUILD_SPECS".to_string(), set.build_specs.join(" "))],
-        specs: Vec::new(),
         // The prelude checks the prepared tools. Its SoftFailed still
         // satisfies its BUILD_GATE dependents' readiness.
         non_blocking: true,
@@ -431,51 +407,6 @@ fn explicit_goal_indices(set: &GateSet, goals: &[String]) -> HashSet<usize> {
         }
     }
     out
-}
-
-/// Scope the synthetic build-recipes node's TD_BUILD_SPECS to the specs the
-/// SELECTED gates declare, by FILTERING the static `build_specs` accumulation —
-/// order, duplicates, everything about the surviving entries is identical to
-/// the full list by construction (selecting every spec-carrying gate
-/// reproduces it exactly). The full `check` goal and an explicit
-/// `build-recipes` goal keep the whole pool. The body always runs even with
-/// ZERO scoped specs: build-recipes is also the build-gate PRELUDE (the
-/// stage0 placement + the td-recipe-eval build the build gates rely on) —
-/// only the per-spec pre-build scopes down
-/// (the build-recipes body tolerates an empty list).
-fn scope_build_recipes(set: &mut GateSet, selected: &HashSet<usize>, goals: &[String]) {
-    if goals.iter().any(|g| g == "check" || g == BUILD_RECIPES) {
-        return;
-    }
-    let Some(bi) = set.index.get(BUILD_RECIPES).copied() else {
-        return;
-    };
-    if !selected.contains(&bi) {
-        return;
-    }
-    let specs: String = {
-        let mut wanted: HashSet<&str> = HashSet::new();
-        for (i, g) in set.gates.iter().enumerate() {
-            if selected.contains(&i) {
-                wanted.extend(g.specs.iter().map(String::as_str));
-            }
-        }
-        let kept: Vec<&str> = set
-            .build_specs
-            .iter()
-            .map(String::as_str)
-            .filter(|s| wanted.contains(s))
-            .collect();
-        kept.join(" ")
-    };
-    let Some(br) = set.gates.get_mut(bi) else {
-        return;
-    };
-    for (k, v) in br.extra_env.iter_mut() {
-        if k == "TD_BUILD_SPECS" {
-            *v = specs.clone();
-        }
-    }
 }
 
 /// Gate-disable support (TD_CHECK_DISABLE): from `selected`, drop every index in
@@ -1093,12 +1024,6 @@ fn run_gate(
             )
             .stdout(std::process::Stdio::from(out))
             .stderr(std::process::Stdio::from(err));
-        if !g.specs.is_empty() {
-            cmd.env("TD_GATE_SPECS", g.specs.join(" "));
-        }
-        for (k, v) in &g.extra_env {
-            cmd.env(k, v);
-        }
         // Where the body says what it holds beyond its grant; the watchdog
         // below adds it to the tree budget. Fresh per gate, so a previous
         // body's figure cannot loosen this one's budget.
@@ -2062,7 +1987,7 @@ pub fn cli(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut set = match load() {
+    let set = match load() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -2145,13 +2070,6 @@ pub fn cli(args: &[String]) -> ExitCode {
         eprintln!("gate-run: these goals need host preparation, use td-builder check");
         return ExitCode::FAILURE;
     }
-
-    // Scope the synthetic build-recipes phase to the SELECTED gates' specs:
-    // pre-building the whole 18-package corpus to run one gate was the old
-    // behavior; the phase now builds exactly the specs the selected gates
-    // declare. The full `check` (and an explicit `build-recipes` goal) keeps
-    // the whole pool.
-    scope_build_recipes(&mut set, &selected, &goals);
 
     let timing_log = if std::env::var("TD_GATE_TIMING").ok().as_deref() == Some("0") {
         None
@@ -2556,11 +2474,8 @@ mod tests {
             assert!(heavy.iter().any(|n| n == g), "missing heavy gate {g}");
         }
         assert!(set.names(Pool::Engine).iter().any(|n| n == "cargo-test"));
-        // (The build_specs corpus is empty since the guix-seeded corpus retired —
-        // build-recipes is now a corpus-free stage0 + recipe-eval prelude only.)
         // The derived graph holds: the synthetic build-recipes prelude node is present.
         let br = set.gates.iter().find(|g| g.name == BUILD_RECIPES).unwrap();
-        assert!(br.extra_env.iter().any(|(k, _)| k == "TD_BUILD_SPECS"));
         assert!(takes_slot(br), "build-recipes needs a grant");
         for (_, def) in defs().into_iter().filter(|(_, def)| def.build_gate) {
             let gate = set.gates.iter().find(|gate| gate.name == def.name).unwrap();
@@ -2621,33 +2536,13 @@ mod tests {
     }
 
     #[test]
-    fn build_recipes_specs_scope_to_the_selection() {
-        let br_specs = |set: &GateSet| {
-            set.gates
-                .iter()
-                .find(|g| g.name == BUILD_RECIPES)
-                .and_then(|g| g.extra_env.iter().find(|(k, _)| k == "TD_BUILD_SPECS"))
-                .map(|(_, v)| v.clone())
-                .unwrap()
-        };
-        // The guix-seeded corpus (the only spec-carrying gates) retired, so build_specs
-        // is empty and scoping is a no-op — the point now is that the build-recipes
-        // PRELUDE body (stage0 placement + td-recipe-eval) still runs for a
-        // build_gate selection, never no-op'd.
-        let mut set = load().unwrap();
-        assert!(
-            set.build_specs.is_empty(),
-            "no corpus specs after the guix-corpus retirement"
-        );
-        let goals = vec!["store-verify".to_string()];
-        let sel = expand_goals(&set, &goals).unwrap();
-        scope_build_recipes(&mut set, &sel, &goals);
-        assert_eq!(br_specs(&set), "");
-        let br = set.gates.iter().find(|g| g.name == BUILD_RECIPES).unwrap();
-        assert!(
-            br.body.is_empty() && crate::gate_bodies::is_native(BUILD_RECIPES),
-            "the prelude body must survive scoping"
-        );
+    fn the_build_recipes_prelude_runs_for_a_build_gate() {
+        let set = load().unwrap();
+        let sel = expand_goals(&set, &["store-verify".to_string()]).unwrap();
+        let br = set.index.get(BUILD_RECIPES).copied().unwrap();
+        assert!(sel.contains(&br));
+        let br = set.gates.get(br).unwrap();
+        assert!(br.body.is_empty() && crate::gate_bodies::is_native(BUILD_RECIPES));
     }
 
     fn quoted(dir: &Path) -> String {
@@ -2668,16 +2563,10 @@ mod tests {
                 pools: vec![*pool],
                 body: cmd.replace("{D}", &quoted(dir)),
                 deps: deps.iter().map(|d| d.to_string()).collect(),
-                extra_env: Vec::new(),
-                specs: Vec::new(),
                 non_blocking: false,
             });
         }
-        GateSet {
-            gates,
-            index,
-            build_specs: Vec::new(),
-        }
+        GateSet { gates, index }
     }
 
     fn cfg(dir: &Path, jobs: usize, _slots: Option<(PathBuf, usize)>) -> RunCfg {
@@ -3228,8 +3117,6 @@ mod tests {
             pools: Vec::new(),
             body: format!("sleep 0.1 && touch {}/br.ran", quoted(&d)),
             deps: Vec::new(),
-            extra_env: Vec::new(),
-            specs: Vec::new(),
             non_blocking: false,
         });
         set.index.insert(BUILD_RECIPES.to_string(), idx);

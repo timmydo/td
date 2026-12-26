@@ -4,7 +4,7 @@
 //!
 //! The gate runner (`gates.rs::run_gate`) execs `<current_exe> gate-body
 //! <name>` in a memory-limited wrapper (the pre_exec setrlimit(RLIMIT_DATA),
-//! its own process group, and TD_GATE_SPECS env). `current_exe` is the stage0
+//! its own process group). `current_exe` is the stage0
 //! td-builder in the loop (the prelude execs `<stage0> … gate-run`), so a body
 //! gets `tb` = its own binary for free; a body that needs the placement as the
 //! old shell gates' `load_stage0` resolved it uses `PlacedStage0`.
@@ -3541,16 +3541,12 @@ fn placed_recipe_eval(root: &Path) -> Result<String, String> {
 }
 
 /// The build phase's prelude checks the prepared stage0 and evaluator,
-/// which the build_gate store primitives reuse. There is no corpus to pre-build,
-/// so a spec reaching it is an error.
+/// which the build_gate store primitives reuse.
 fn build_recipes(root: &Path) -> Result<(), String> {
     println!(
         ">> build-recipes: the build_gate PRELUDE — stage0 td-builder (env rust) + \
          td-recipe-eval, GUIX-FREE"
     );
-    let specs = std::env::var("TD_BUILD_SPECS").map_err(|_| {
-        String::from("FAIL: the gate runner passes TD_BUILD_SPECS (empty = prelude only)")
-    })?;
     let s0 = PlacedStage0::prepared(root)?;
     println!(
         ">> builds run on the td-bootstrapped stage0 td-builder ({}) — compiled from source \
@@ -3559,12 +3555,6 @@ fn build_recipes(root: &Path) -> Result<(), String> {
     );
     let eval = placed_recipe_eval(root)?;
     println!(">> recipes EVALUATE with td's OWN Rust td-recipe-eval ({eval})");
-    if specs.split_whitespace().next().is_some() {
-        return Err(format!(
-            "ERROR: build-recipes got specs ({specs}) but the guix-seeded corpus retired — no \
-             spec-carrying gate should remain"
-        ));
-    }
     println!(
         "PASS: build-recipes — guix-free prelude: stage0 td-builder placed (env rust) + \
          td-recipe-eval built; the store primitives build their subjects in-gate."

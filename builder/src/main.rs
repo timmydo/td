@@ -7347,9 +7347,6 @@ struct HostSandboxArgs {
     /// go the host's loopback services and abstract sockets, so only a
     /// command that must reach the network gets it; no check does.
     share_network: bool,
-    /// `--no-daemon`: accepted for compatibility. The loop sandbox no longer binds
-    /// the host daemon state in either mode.
-    no_daemon: bool,
     cmd: String,
     cmd_args: Vec<String>,
 }
@@ -7365,13 +7362,14 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
     let mut store_at: Option<String> = None;
     let mut store_items: Vec<(String, Option<String>, bool)> = Vec::new();
     let mut share_network = false;
-    let mut no_daemon = false;
     while i < args.len() && args[i] != "--" {
         match args[i].as_str() {
             "--expose-cwd" => expose_cwd = true,
             "--job-cwd" => job_cwd = true,
-            "--no-daemon" => no_daemon = true,
             "--share-network" => share_network = true,
+            // main's check loop still passes it to a branch's stage0. It has no
+            // effect; a landing after this one drops it.
+            "--no-daemon" => {}
             "--store-from" => {
                 i += 1;
                 if i >= args.len() || args[i] == "--" {
@@ -7410,7 +7408,7 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
     }
     // args[i] is now "--" (or we ran off the end); the command follows it.
     if (expose_cwd && job_cwd) || i >= args.len() || i + 1 >= args.len() {
-        return Err("usage: td-builder host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--bind-at SRC DEST]... [--share-network] [--no-daemon] -- CMD ARGS...".to_string());
+        return Err("usage: td-builder host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--bind-at SRC DEST]... [--share-network] -- CMD ARGS...".to_string());
     }
     Ok(HostSandboxArgs {
         expose_cwd,
@@ -7419,7 +7417,6 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
         store_at,
         store_items,
         share_network,
-        no_daemon,
         cmd: args[i + 1].clone(),
         cmd_args: args[i + 2..].to_vec(),
     })
@@ -7538,14 +7535,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
     let _run = run_record::record_if_long_run(args.get(1..).unwrap_or(&[]));
     if check_host::should_forward(args.get(1..).unwrap_or(&[])) {
         return check_host::forward(args.get(1..).unwrap_or(&[]));
-    }
-    // Builds run nicer than the loop's other work so a shared desktop stays smooth.
-    // Scope to the build-executing subcommands; their spawned compilers inherit it.
-    if matches!(
-        args.get(1).map(String::as_str),
-        Some("build" | "realize" | "autotools-build")
-    ) {
-        nice_self_for_builds();
     }
     match args.get(1).map(String::as_str) {
         // S1 sentinel — the rung's run leg greps for this exact line.
@@ -8918,6 +8907,8 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 (&args[3], &args[4], &args[5], &args[6], &args[7], &args[8]);
             let local_seed_db = args.get(9).map(String::as_str);
             check_memory::adopt_standalone_budget();
+            // Compilers inherit it, so a build yields to the desktop beside it.
+            nice_self_for_builds();
             let bov = match builder_store_env() {
                 Ok(b) => b,
                 Err(e) => {
@@ -9019,9 +9010,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         //                      sandbox instead of the host /gnu/store, so the loop
         //                      toolchain resolves from the seed and the host store
         //                      is absent — the substrate for a VM with no guix.
-        //   --no-daemon      : accepted for compatibility. /var/guix is never
-        //                      bound; the build path uses td-builder's own build
-        //                      jail.
         //   --store-at DEST  : where --store-from is mounted INSIDE (default:
         //                      store_dir(), the td store /td/store — where a
         //                      td-native unpacked store's items are canonical).
@@ -9039,7 +9027,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         //                      appears at its canonical /td/store path.
         // Without --store-from/--store-item the sandbox binds no host store.
         // Usage:
-        //   host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--bind-at SRC DEST]... [--share-network] [--no-daemon] -- CMD ARGS...
+        //   host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--bind-at SRC DEST]... [--share-network] -- CMD ARGS...
         Some("host-sandbox") if args.len() >= 4 => {
             let parsed = match parse_host_sandbox_args(&args) {
                 Ok(p) => p,
@@ -9055,11 +9043,9 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 store_at,
                 store_items,
                 share_network,
-                no_daemon,
                 cmd,
                 cmd_args,
             } = parsed;
-            let _daemon_bind_compat = no_daemon;
             let run = || -> Result<std::process::ExitStatus, String> {
                 let copy = |s: &str| {
                     td_engine::allocation::string_in(&td_engine::allocation::Alloc::UNLIMITED, s)
@@ -9472,7 +9458,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             eprintln!("       td-builder store-verify DB STORE-ROOT");
             eprintln!("       td-builder store-gc-sweep STORE-DIR DB ROOT");
             eprintln!("       td-builder store-gc-unused STORE-DIR DB --roots FILE [--dry-run]");
-            eprintln!("       td-builder resolve LOCKFILE NAME...");
             eprintln!("       td-builder build-plan --auto TARGET RECIPE-DIR MAP-FILE SEED-STORE SEED-DB SCRATCH");
             eprintln!("       td-builder stage0-place BASEDIR        # compile+place the guix-free stage0 (memoized)");
             eprintln!("       td-builder recipe-eval-place BASEDIR   # build td-recipe-eval (memoized on recipes/)");
@@ -10282,7 +10267,6 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
             "/h/store",
             "--store-at",
             "/td/store",
-            "--no-daemon",
             "--",
             "/td/store/bin/busybox",
             "sh",
@@ -10292,7 +10276,6 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
         .expect("valid");
         assert_eq!(p.store_from.as_deref(), Some("/h/store"));
         assert_eq!(p.store_at.as_deref(), Some("/td/store"));
-        assert!(p.no_daemon, "--no-daemon parsed");
         assert!(!p.expose_cwd);
         assert_eq!(p.cmd, "/td/store/bin/busybox");
         assert_eq!(p.cmd_args, vec!["sh", "-c", "true"]);
@@ -10319,7 +10302,6 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
             "no --store-at -> handler binds at the active store dir"
         );
         assert!(p.expose_cwd);
-        assert!(!p.no_daemon);
         assert_eq!(p.cmd, "make");
         assert_eq!(p.cmd_args, vec!["check"]);
     }

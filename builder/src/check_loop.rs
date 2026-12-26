@@ -9,7 +9,7 @@
 //!   1. the netns-probe discrimination check,
 //!   2. stage0 provisioning (the guix-free loop-container provider, #294),
 //!   3. evaluator placement, selected host checks and source/crate warms,
-//!   4. the sandboxed gate run: TB host-sandbox --expose-cwd --no-daemon
+//!   4. the sandboxed gate run: TB host-sandbox --expose-cwd
 //!      --store-item-at SRC DEST -- TB gate-run. The sandbox mounts NO store
 //!      directory and NO userland: its one store item is the stage0
 //!      td-builder, bound read-only at its /td/store path, and its PATH names
@@ -1145,7 +1145,6 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
         tb.clone(),
         s("host-sandbox"),
         s("--expose-cwd"),
-        s("--no-daemon"),
         s("--store-item-at"),
         stage0_src,
         stage0_dest,
