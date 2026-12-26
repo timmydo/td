@@ -76,7 +76,6 @@ impl Smarthost for SmartHost<'_, '_> {
             Ok(session) => Ok(Connected { session, end }),
             Err(failure) => {
                 let why = stages.failed(failure);
-                eprintln!("DBG {:?}", why.1);
                 Err(why.0)
             }
         }
@@ -119,7 +118,6 @@ impl Process {
             service,
             account: ALICE,
             route: "smarthost",
-            destination: [11; 32],
             boot: self.boot,
             clock: self.clock.clone(),
             guard: &self.guard,
@@ -193,7 +191,7 @@ fn lapse(site: &Site) {
     let release = [
         route[0],
         route[1],
-        Value::Bytes(&[11; 32]),
+        Value::Bytes(&crate::tddb::service::DESTINATION),
         Value::Uint(generation),
         Value::Bytes(&boot),
         Value::Bytes(&operation),
@@ -379,6 +377,46 @@ fn a_relay_that_dies_at_any_step_neither_loses_nor_repeats_a_message() {
             // Only an answer the store never heard of costs a second copy.
             let copies = 1 + usize::from(step == 4);
             assert_eq!(host.taken().len(), copies, "{step}");
+        });
+        assert_eq!(reports(&site), [""; 0]);
+    }
+}
+
+/// The relay dies in the middle of a message, and is started again with
+/// another smart host.
+#[test]
+fn a_message_under_way_when_the_smart_host_changes_goes_to_the_new_one() {
+    // Before the message is announced, before its end is, and before the
+    // answer is recorded.
+    for step in 2..5 {
+        let mut site = Site::new();
+        let (begun, waiting) = (message(&site), message(&site));
+        let run = site.run.clone();
+        let cut = Relay::later(&run, Role::Relay, Cut::Before, step, usize::MAX);
+        std::thread::scope(|scope| {
+            let mut old = SmartHost::new(scope, &polite);
+            site.run = cut.run();
+            let first = Process::new(1);
+            let mut relay = first.relay(site.service());
+            relay.patience = Patience {
+                change: Duration::from_millis(300),
+                answer: Duration::from_secs(1),
+                ..Patience::default()
+            };
+            assert!(relay.step(&mut old).is_err(), "{step}");
+            site.run.clone_from(&run);
+            lapse(&site);
+            select(&site);
+            let mut new = SmartHost::new(scope, &polite);
+            let second = Process::new(2);
+            let relay = second.relay(site.service());
+            for id in [&begun, &waiting] {
+                until(&site, &relay, &mut new, id, |states| states == [4, 4]);
+            }
+            drain(&relay, &mut new);
+            // The old one has a copy if only its answer is missing.
+            let copies = [old.taken().len(), new.taken().len()];
+            assert_eq!(copies, [usize::from(step == 4), 2], "{step}");
         });
         assert_eq!(reports(&site), [""; 0]);
     }

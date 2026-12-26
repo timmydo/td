@@ -4,7 +4,7 @@ use super::{
     change::{Calls, Changes, Id, Plan},
     emails::{memberships, with_capacity, Ids, Pair},
     publish::Content,
-    service::{capacity, id, sequence_within},
+    service::{capacity, id, sequence_within, DESTINATION},
     view::Body,
     RoleSocket,
 };
@@ -42,9 +42,8 @@ pub struct Sending<'a> {
     pub identities: &'a [(IdentityId, &'a str)],
     /// The profile that takes what it hands in.
     pub profile: &'a str,
-    /// The route to the smart host, and the host that name stands for now.
+    /// The route to the smart host.
     pub route: &'a str,
-    pub destination: [u8; 32],
 }
 
 fn refused(error: Error) -> handing::Error {
@@ -111,7 +110,7 @@ impl Plan for Submit<'_> {
                 Value::Text(&self.message.reverse_path),
                 Value::Text(self.sending.profile),
                 Value::Text(self.sending.route),
-                Value::Bytes(&self.sending.destination),
+                Value::Bytes(&DESTINATION),
                 body,
                 count,
                 queue,

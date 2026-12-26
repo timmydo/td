@@ -8,7 +8,7 @@ use crate::{
     queue_clock,
     tddb::{
         change::{Calls, Id, Plan},
-        service::{capacity, id, sequence_within, uint},
+        service::{capacity, id, sequence_within, uint, DESTINATION},
         RoleSocket,
     },
 };
@@ -45,7 +45,7 @@ impl Plan for Expired<'_> {
             &[
                 submission,
                 Value::Text(self.relay.route),
-                Value::Bytes(&self.relay.destination),
+                Value::Bytes(&DESTINATION),
                 cutoff,
                 Value::Null,
             ],
@@ -133,7 +133,7 @@ pub(super) fn first(
     let args = [
         Value::Bytes(relay.account.as_bytes()),
         Value::Text(relay.route),
-        Value::Bytes(&relay.destination),
+        Value::Bytes(&DESTINATION),
         Value::Time(at),
         Value::Time(0),
     ]

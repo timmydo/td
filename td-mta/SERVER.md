@@ -115,6 +115,10 @@ interrupt the message being sent; the next one is sent under the new one. A
 smart host that refuses the password or shows a wrong certificate gets no more
 messages until `route-repair` or another configuration releases it.
 
+A message goes to whichever smart host is set when its turn comes. So after a
+change of the smart host, the messages that still wait go to the new one,
+within an hour if they were tried before.
+
 ## Not supported
 
 - Replicas and a second live copy. Backups are the protection against loss.

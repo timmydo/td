@@ -54,8 +54,10 @@ fn queued(site: &Site, submission: &str) -> Queued {
                     Some(Value::Text(from)),
                     Some(Value::Uint(count)),
                     Some(Value::Text("smarthost")),
-                    Some(Value::Bytes([11, ..])),
-                ) => Ok((blob.to_vec(), from.to_owned(), count)),
+                    Some(Value::Bytes(to)),
+                ) if to == crate::tddb::service::DESTINATION => {
+                    Ok((blob.to_vec(), from.to_owned(), count))
+                }
                 other => panic!("{other:?}"),
             }
         })

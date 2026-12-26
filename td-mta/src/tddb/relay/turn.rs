@@ -11,7 +11,10 @@ use crate::{
     ports::{Clock, Error, Time},
     queue_clock::Status,
     route_health::{Action, Failure, Key, State},
-    tddb::change::{Calls, Id, Plan},
+    tddb::{
+        change::{Calls, Id, Plan},
+        service::DESTINATION,
+    },
 };
 use td_db_types::Value;
 
@@ -38,7 +41,7 @@ impl Plan for Repair<'_> {
     fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
         let values = [
             Value::Text(self.relay.route),
-            Value::Bytes(&self.relay.destination),
+            Value::Bytes(&DESTINATION),
             Value::Bytes(&self.operation),
             Value::Bytes(&self.digest),
             Value::Uint(self.revision),
@@ -149,7 +152,7 @@ impl Worker<'_, '_> {
             epoch: self.service.epoch,
             account: relay.account,
             route: relay.route,
-            destination: &relay.destination,
+            destination: &DESTINATION,
             operation: RouteClaimId::from_bytes(lease.operation),
             boot: relay.boot,
             generation: lease.generation,

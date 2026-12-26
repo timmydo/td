@@ -27,6 +27,11 @@ use td_mta_schema::{
 /// lower limit of its own.
 const SNAPSHOT_MS: u32 = 60_000;
 
+/// The store keeps with a route where it leads. All mail goes to the one
+/// smart host, whichever is set when a message's turn comes, so that is
+/// always the same.
+pub(super) const DESTINATION: [u8; 32] = [1; 32];
+
 /// The configuration a process loaded. The store refuses its reads and
 /// writes once another one is selected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -19,7 +19,7 @@ pub use host::{Failed, Host};
 use super::{
     change::{Calls, Id, Plan},
     publish::{refusal, until, upload, Content, Stop},
-    service::{id, sequence, uint, Service},
+    service::{id, sequence, uint, Service, DESTINATION},
     RoleSocket,
 };
 use crate::{
@@ -85,7 +85,6 @@ pub struct Relay<'a> {
     pub service: Service<'a>,
     pub account: AccountId,
     pub route: &'a str,
-    pub destination: [u8; 32],
     /// What tells this process from every other.
     pub boot: BootId,
     pub clock: Arc<RuntimeClock>,
@@ -294,7 +293,7 @@ impl<'r, 's> Worker<'r, 's> {
             let head = [
                 Value::Bytes(relay.account.as_bytes()),
                 Value::Text(relay.route),
-                Value::Bytes(&relay.destination),
+                Value::Bytes(&DESTINATION),
                 Value::Uint(old),
                 Value::Bytes(relay.boot.as_bytes()),
                 Value::Bytes(&operation),
@@ -329,7 +328,7 @@ impl<'r, 's> Worker<'r, 's> {
         let head = [
             Value::Bytes(relay.account.as_bytes()),
             Value::Text(relay.route),
-            Value::Bytes(&relay.destination),
+            Value::Bytes(&DESTINATION),
             Value::Uint(lease.generation),
             Value::Bytes(relay.boot.as_bytes()),
             Value::Bytes(&lease.operation),
@@ -383,7 +382,7 @@ impl<'r, 's> Worker<'r, 's> {
         let head = [
             Value::Bytes(relay.account.as_bytes()),
             Value::Text(relay.route),
-            Value::Bytes(&relay.destination),
+            Value::Bytes(&DESTINATION),
             Value::Uint(lease.generation),
             Value::Bytes(relay.boot.as_bytes()),
             Value::Bytes(&lease.operation),
@@ -446,7 +445,7 @@ impl<'r, 's> Worker<'r, 's> {
                 Value::Time(now.at),
             ];
             let account = Value::Bytes(relay.account.as_bytes());
-            let route = [Value::Text(relay.route), Value::Bytes(&relay.destination)];
+            let route = [Value::Text(relay.route), Value::Bytes(&DESTINATION)];
             let selected = [Value::Uint(selection.generation), version];
             let reserved = plan.reserved().map_or(Value::Null, |id| Value::Bytes(id));
             // Only a change that is numbered advances the account.
@@ -522,7 +521,7 @@ fn holds(
     now: &Now,
 ) -> Result<bool, snapshot::Error> {
     let operation = RouteClaimId::from_bytes(lease.operation);
-    let (to, generation) = (&relay.destination, lease.generation);
+    let (to, generation) = (&DESTINATION, lease.generation);
     Ok(owner(db, relay)?.is_some_and(|owner| {
         owner
             .current(relay.boot, operation, to, generation, now.at, true)
@@ -538,7 +537,7 @@ fn health(
     let args = [
         Value::Bytes(relay.account.as_bytes()),
         Value::Text(relay.route),
-        Value::Bytes(&relay.destination),
+        Value::Bytes(&DESTINATION),
     ]
     .map(Arg::Value);
     let state = singleton(db, "route_health_state", &args, |row| {

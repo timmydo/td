@@ -8,7 +8,7 @@ use crate::{
     route_health::{Action, Failure, Key},
     tddb::{
         change::{Calls, Id, Plan},
-        service::{capacity, sequence_within, uint},
+        service::{capacity, sequence_within, uint, DESTINATION},
         RoleSocket,
     },
 };
@@ -113,7 +113,6 @@ struct Health {
 
 struct Settlement<'a> {
     route: &'a str,
-    destination: &'a [u8; 32],
     attempt: Attempt,
     next: Vec<Next<'a>>,
     /// The ordinals the end of the message is about to be sent for, or was.
@@ -141,7 +140,7 @@ impl Plan for Settlement<'_> {
         }
         let attempt = Value::Bytes(&self.attempt.id);
         let submission = Value::Bytes(&self.attempt.submission);
-        let [route, destination] = [Value::Text(self.route), Value::Bytes(self.destination)];
+        let [route, destination] = [Value::Text(self.route), Value::Bytes(&DESTINATION)];
         let [generation, boot, operation] = [
             Value::Uint(self.attempt.lease.generation),
             Value::Bytes(self.attempt.boot.as_bytes()),
@@ -278,7 +277,6 @@ impl Worker<'_, '_> {
         let done = self.commit(None, |db, now| {
             let mut settlement = Settlement {
                 route: relay.route,
-                destination: &relay.destination,
                 attempt: *attempt,
                 next: Vec::new(),
                 reserve: Vec::new(),
@@ -393,7 +391,7 @@ fn expires(
         Value::Bytes(relay.account.as_bytes()),
         Value::Bytes(&attempt.submission),
         Value::Text(relay.route),
-        Value::Bytes(&relay.destination),
+        Value::Bytes(&DESTINATION),
     ]
     .map(Arg::Value);
     let expires = singleton(db, "envelope_submission", &args, |row| {
@@ -543,7 +541,7 @@ fn judged(
         epoch: relay.service.epoch,
         account: relay.account,
         route: relay.route,
-        destination: &relay.destination,
+        destination: &DESTINATION,
         operation: RouteClaimId::from_bytes(attempt.lease.operation),
         boot: attempt.boot,
         generation: attempt.lease.generation,

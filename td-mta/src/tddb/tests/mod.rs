@@ -99,7 +99,6 @@ fn sending() -> Sending<'static> {
         identities: &[(IDENTITY, "alice@example.test")],
         profile: "web",
         route: "smarthost",
-        destination: [11; 32],
     }
 }
 
