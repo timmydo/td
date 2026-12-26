@@ -168,6 +168,28 @@ impl<'v, V: History> Cursor<'v, V> {
         self.view.check_history()?;
         Ok(self.complete)
     }
+    /// End at the last complete transaction, leaving the rest for another
+    /// page. That fails if there is none yet.
+    pub fn stop(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        if self.complete {
+            return Ok(());
+        }
+        if self.accepted == self.old_state.sequence {
+            return Err(Error::CannotCalculateChanges);
+        }
+        self.group = None;
+        self.keep_checkpoint();
+        Ok(())
+    }
+    fn keep_checkpoint(&mut self) {
+        self.tentative.clear();
+        self.tentative.extend_from_slice(&self.checkpoint);
+        self.more = true;
+        self.complete = true;
+    }
     fn close_group(&mut self) -> Result<bool, Error> {
         let Some(group) = self.group.take() else {
             return Ok(false);
@@ -176,10 +198,7 @@ impl<'v, V: History> Cursor<'v, V> {
             if self.accepted == self.old_state.sequence {
                 return Err(Error::CannotCalculateChanges);
             }
-            self.tentative.clear();
-            self.tentative.extend_from_slice(&self.checkpoint);
-            self.more = true;
-            self.complete = true;
+            self.keep_checkpoint();
             self.view.check_history()?;
             return Ok(true);
         }
@@ -242,5 +261,103 @@ impl<'v, V: History> Cursor<'v, V> {
             has_more: self.more,
             changes: std::mem::take(&mut self.tentative),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{
+        format::ObjectType,
+        ids::{AccountId, StoreEpoch},
+        ports::ChangeRecord,
+    };
+
+    /// Transactions 1 and on, each of which makes `each` emails.
+    struct Made {
+        each: u32,
+        last: u64,
+    }
+    impl History for Made {
+        fn history_identity(&self) -> ViewIdentity {
+            ViewIdentity {
+                account: AccountId::from_bytes([1; 16]),
+                epoch: StoreEpoch::from_bytes([2; 16]),
+                committed_sequence: Sequence::from_u64(self.last),
+                history_floor: Sequence::from_u64(0),
+            }
+        }
+        fn check_history(&mut self) -> Result<(), ports::Error> {
+            Ok(())
+        }
+        fn read_change(
+            &mut self,
+            after: ChangeCursor,
+            kind: ObjectType,
+        ) -> Result<ChangeStep, ports::Error> {
+            let (sequence, operation) = if after.operation < self.each - 1 {
+                (after.sequence.number(), after.operation + 1)
+            } else {
+                (after.sequence.number() + 1, 0)
+            };
+            if sequence > self.last {
+                return Ok(ChangeStep::Complete);
+            }
+            let id = (u128::from(sequence) << 32) + u128::from(operation);
+            Ok(ChangeStep::Record(ChangeRecord {
+                cursor: ChangeCursor {
+                    sequence: Sequence::from_u64(sequence),
+                    operation,
+                },
+                change: Change {
+                    kind,
+                    id: id.to_be_bytes(),
+                    action: ChangeAction::Created,
+                },
+            }))
+        }
+    }
+
+    fn since(sequence: u64) -> DataState {
+        let identity = Made { each: 1, last: 0 }.history_identity();
+        DataState {
+            account: identity.account,
+            epoch: identity.epoch,
+            kind: DataType::Email,
+            sequence: Sequence::from_u64(sequence),
+        }
+    }
+
+    #[test]
+    fn a_page_stopped_early_ends_between_two_transactions() {
+        let mut history = Made { each: 4, last: 10 };
+        let mut cursor = Cursor::new(&mut history, DataType::Email, since(0), 100).unwrap();
+        for _ in 0..10 {
+            assert_eq!(cursor.poll(), Ok(false));
+        }
+        cursor.stop().unwrap();
+        let page = cursor.finish().unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.changes.len(), 8);
+        assert_eq!(page.new_state, since(2));
+        // The next page goes on from there.
+        let mut cursor = Cursor::new(&mut history, DataType::Email, page.new_state, 100).unwrap();
+        while !cursor.poll().unwrap() {}
+        cursor.stop().unwrap();
+        let page = cursor.finish().unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.changes.len(), 32);
+        assert_eq!(page.new_state, since(10));
+    }
+
+    #[test]
+    fn a_page_stopped_in_its_first_transaction_has_no_end() {
+        let mut history = Made { each: 4, last: 10 };
+        let mut cursor = Cursor::new(&mut history, DataType::Email, since(0), 100).unwrap();
+        for _ in 0..4 {
+            assert_eq!(cursor.poll(), Ok(false));
+        }
+        assert_eq!(cursor.stop(), Err(Error::CannotCalculateChanges));
     }
 }

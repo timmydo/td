@@ -13,7 +13,7 @@ use td_mta_schema::snapshot::{self, rows};
 
 /// The rows after which a page of changes ends.
 const PAGE: usize = 128;
-/// The most records one answer reads. A reader further behind starts over.
+/// The most records one answer reads. A reader further behind asks again.
 const POLLS: usize = 4096;
 
 struct Changes<'v, 'a, 's> {
@@ -48,7 +48,8 @@ impl View<'_, '_> {
                 return cursor.finish();
             }
         }
-        Err(jmap_changes::Error::CannotCalculateChanges)
+        cursor.stop()?;
+        cursor.finish()
     }
 
     fn change_page(
