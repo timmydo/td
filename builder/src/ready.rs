@@ -286,8 +286,10 @@ fn gate(
     let branch = current_branch(&root);
     println!("ready: {} commit(s) over {base} on {branch}", commits.len());
 
+    // The forge asks for every check only of main, which has landed as it is.
+    let landed = forge && all;
     let mut unready = 0usize;
-    for oid in &commits {
+    for oid in commits.iter().filter(|_| !landed) {
         let short = oid.get(..8).unwrap_or(oid);
         // Parents and message in one query, NUL-separated: a body cannot contain
         // a NUL, so nothing a committer writes can move the boundary.
@@ -327,7 +329,7 @@ fn gate(
 
     // Measured against the fork point, not the base tip: a branch answers
     // only for what its own commits did to the file.
-    let over_budget = agents_budget_fails(&root, &base, &commits);
+    let over_budget = !landed && agents_budget_fails(&root, &base, &commits);
     if dirty > 0 {
         println!("  {dirty} uncommitted change(s) to tracked files — in no commit's record");
     }
@@ -595,6 +597,47 @@ mod tests {
         assert_eq!(ran(true), (true, ExitCode::SUCCESS));
         std::fs::write(root.join("code.rs"), "fn main() {  }\n").unwrap();
         assert_eq!(ran(true), (false, ExitCode::FAILURE));
+    }
+
+    /// What landed is checked as it is: only a branch answers for its record,
+    /// for a merge and for AGENTS.md's budget.
+    #[test]
+    fn a_forge_run_of_every_check_judges_no_commit() {
+        let (_root_cleanup, root) = fixture_root("td-ready-landed");
+        let git = |args: &[&str]| fixture_git(&root, args);
+        let every = ["--all".to_string()];
+        let ran = |args: &[String]| {
+            let ran = std::cell::Cell::new(false);
+            let forward = |_: &[String]| {
+                ran.set(true);
+                ExitCode::SUCCESS
+            };
+            let code = gate(&root, args, false, forward, "HEAD^".into(), false, true);
+            (ran.get(), code)
+        };
+        let (checked, refused) = ((true, ExitCode::SUCCESS), (false, ExitCode::FAILURE));
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("code.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "code.rs"]);
+        git(&["commit", "-qm", "seed"]);
+        std::fs::write(root.join("code.rs"), "fn main() { }\n").unwrap();
+        git(&["commit", "-qam", "no record"]);
+        assert_eq!((ran(&[]), ran(&every)), (refused, checked));
+        let words = "w ".repeat(AGENTS_WORD_BUDGET + 1);
+        std::fs::write(root.join("AGENTS.md"), words).unwrap();
+        git(&["add", "AGENTS.md"]);
+        git(&["commit", "-qm", "words\n\nChecks: prose\n"]);
+        assert_eq!((ran(&[]), ran(&every)), (refused, checked));
+        git(&["switch", "-qc", "side", "HEAD^"]);
+        std::fs::write(root.join("side.rs"), "fn side() {}\n").unwrap();
+        git(&["add", "side.rs"]);
+        git(&["commit", "-qm", "side\n\nChecks: none\n"]);
+        git(&["switch", "-q", "main"]);
+        git(&["merge", "-q", "side", "-m", "merge\n\nChecks: none\n"]);
+        assert_eq!((ran(&[]), ran(&every)), (refused, checked));
+        // The checkout is still to be the commit.
+        std::fs::write(root.join("code.rs"), "fn main() {  }\n").unwrap();
+        assert_eq!(ran(&every), refused);
     }
 
     #[test]

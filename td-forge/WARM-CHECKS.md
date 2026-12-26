@@ -172,7 +172,9 @@ would be found again by every later check. Therefore:
 
 Reused passes and kept outputs rest on their keys. A clean check looks
 behind them: it runs every check on main's tip, as if every file had changed
-(`ready --all`), from an empty disk and with an empty list of passes.
+(`ready --all`), from an empty disk and with an empty list of passes. It takes
+main as it is, also where the last commit has no `Checks:` line, is a merge or
+took `AGENTS.md` over its budget.
 
 - It is due six days after one that passed and a day after one that failed.
   A machine starts it once none of its slots has had a job for ten minutes.

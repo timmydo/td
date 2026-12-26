@@ -729,13 +729,15 @@ target directory; it is in the diff under review
 `ready --all` selects every check, as if each tracked file had changed, in
 forge mode or not, also where no commit is over the base, as on main
 itself. The forge worker runs its clean check of main so
-(`td-forge/WARM-CHECKS.md`, "The clean check").
+(`td-forge/WARM-CHECKS.md`, "The clean check"). In forge mode it judges no
+commit: what has landed is checked as it is, whatever its record says and
+however long `AGENTS.md` is.
 
-The run stops before any check when the branch is refused without them:
-a commit whose record is refused, `AGENTS.md` over its budget, or a tree
-that is not clean. The job fails within seconds, and its log names what
-to fix. A `ready` on a workstation runs the checks all the same, so that
-one run shows everything.
+Any other forge run stops before any check when the branch is refused
+without them: a commit whose record is refused, or `AGENTS.md` over its
+budget. A tree that is not clean stops both. The job fails within
+seconds, and its log names what to fix. A `ready` on a workstation runs
+the checks all the same, so that one run shows everything.
 
 Passes are still recorded where the run needs them; they are only never
 read. The preflights' Cargo commands run without `TD_CHECK_FORGE`: the
