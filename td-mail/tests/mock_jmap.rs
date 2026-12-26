@@ -78,7 +78,7 @@ struct MockState {
     mailbox_create_mode: u8,
     omit_filing_field: Option<String>,
     read_refusal: Option<(String, String)>,
-    read_batch_limit: Option<usize>,
+    read_batch_limit: Option<(usize, String)>,
     refuse_stored: bool,
     read_calls: Vec<Value>,
     query_refusal: Option<(String, String)>,
@@ -844,8 +844,8 @@ impl MockJmapServer {
         self.state.lock().unwrap().max_objects_in_get = maximum;
     }
 
-    pub fn limit_read_batch(&self, maximum: usize) {
-        self.state.lock().unwrap().read_batch_limit = Some(maximum);
+    pub fn limit_read_batch(&self, maximum: usize, description: &str) {
+        self.state.lock().unwrap().read_batch_limit = Some((maximum, description.into()));
     }
 
     pub fn refuse_read(&self, id: &str, description: &str) {
@@ -1350,11 +1350,11 @@ impl MockJmapServer {
                     let refused = {
                         let mut guard = state.lock().unwrap();
                         guard.read_calls.push(args.clone());
-                        if guard
-                            .read_batch_limit
-                            .is_some_and(|limit| requested_ids.len() > limit)
+                        let limit = guard.read_batch_limit.as_ref();
+                        if let Some((_, reason)) =
+                            limit.filter(|(limit, _)| requested_ids.len() > *limit)
                         {
-                            Some("storageWorkLimit".into())
+                            Some(reason.clone())
                         } else {
                             guard.read_refusal.as_ref().and_then(|(id, reason)| {
                                 let stored = [
@@ -1385,7 +1385,11 @@ impl MockJmapServer {
                         }
                     };
                     if let Some(reason) = refused {
-                        json!(["error", {"type":"serverFail", "description":reason}, call_id])
+                        let kind = match reason.as_str() {
+                            "executionDeadline" => "serverUnavailable",
+                            _ => "serverFail",
+                        };
+                        json!(["error", {"type":kind, "description":reason}, call_id])
                     } else {
                         let not_found: Vec<&str> = {
                             let guard = state.lock().expect("state lock");

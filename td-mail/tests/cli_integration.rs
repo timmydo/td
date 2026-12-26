@@ -1582,9 +1582,18 @@ fn singleton_work_refusal_remains_an_error_after_bounded_splitting() {
 
 #[test]
 fn aggregate_work_refusal_splits_reads_without_losing_messages() {
+    splits_reads_without_losing_messages("storageWorkLimit");
+}
+
+#[test]
+fn a_page_that_takes_too_long_is_read_in_parts() {
+    splits_reads_without_losing_messages("executionDeadline");
+}
+
+fn splits_reads_without_losing_messages(refusal: &str) {
     let mut h = CliHarness::start();
     h.server().seed_large_thread(50);
-    h.server().limit_read_batch(1);
+    h.server().limit_read_batch(1, refusal);
     assert!(h.send(json!({"command":"connect", "account":"test"}))["ok"].is_true());
     let response = h.send(json!({"command":"get_thread", "thread_id":"large-thread"}));
     assert!(response["ok"].is_true(), "{response}");

@@ -957,8 +957,9 @@ filing and date. Its subject and body remain absent; the window shows an
 unreadable notice and CLI JSON sets `unreadable: true`. Rules, spam annotation
 and automatic triage exclude it, whether they start by themselves or on
 request, and a later online open or run retries its content.
-Authentication, transport and other storage errors remain errors. A
-`serverFail/storageWorkLimit` on a multi-message read splits its ID batch
+Authentication, transport and other storage errors remain errors. A page that
+is refused for its work, `serverFail/storageWorkLimit`, or for its time,
+`serverUnavailable/executionDeadline`, splits its ID batch
 in half, preserving the requested fields and order. Splitting stops at one
 message: a singleton refusal is still an error, never an unreadable placeholder.
 Summary and stored-metadata reads use the advertised `maxObjectsInGet`,

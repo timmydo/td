@@ -1285,11 +1285,13 @@ impl JmapClient {
                 .map(|response| Some(response.list))
                 .map_err(JmapError::Parse);
         }
-        if method.0 == "error"
-            && method.1.get("type").and_then(Json::as_str) == Some("serverFail")
-            && method.1.get("description").and_then(Json::as_str) == Some("storageWorkLimit")
-            && ids.len() > 1
-        {
+        let refused = |kind: &str, description: &str| {
+            let has = |key: &str, value| method.1.get(key).and_then(Json::as_str) == Some(value);
+            method.0 == "error" && has("type", kind) && has("description", description)
+        };
+        let too_much = refused("serverFail", "storageWorkLimit")
+            || refused("serverUnavailable", "executionDeadline");
+        if too_much && ids.len() > 1 {
             let (left, right) = ids
                 .split_at_checked(ids.len() / 2)
                 .ok_or_else(|| JmapError::Api("Invalid read batch split".into()))?;
@@ -1308,10 +1310,7 @@ impl JmapClient {
             emails.append(&mut tail);
             return Ok(Some(emails));
         }
-        if method.0 == "error"
-            && method.1.get("type").and_then(Json::as_str) == Some("serverFail")
-            && method.1.get("description").and_then(Json::as_str) == Some("messageInterpretation")
-        {
+        if refused("serverFail", "messageInterpretation") {
             return Ok(None);
         }
         Err(Self::method_error("Email/get", method))
