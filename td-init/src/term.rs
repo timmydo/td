@@ -386,6 +386,15 @@ pub fn save(line: &mut impl Termios) -> Result<Saved, String> {
     Ok(Saved(before))
 }
 
+/// Turn echo off for as long as the caller keeps the terminal open, and
+/// prove it took. Everything else stays: the caller only writes there.
+pub fn mute(line: &mut impl Termios) -> Result<(), String> {
+    let Saved(mut want) = save(line)?;
+    let flags = read_u32(&want, LFLAG_AT) & !(ECHO | ECHONL);
+    write_u32(&mut want, LFLAG_AT, flags);
+    apply(line, &want)
+}
+
 /// Noncanonical input for the physical boot countdown, preserving baud and
 /// every unnamed kernel setting. Read back before discarding old typeahead.
 pub fn menu(line: &mut impl Termios, saved: &Saved) -> Result<(), String> {

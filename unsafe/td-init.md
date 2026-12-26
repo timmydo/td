@@ -224,6 +224,19 @@ never a terminal path or escape sequence. Its stdout reports only automatic
 selection or one index. The crate scan includes `bootmenu.rs`; confinement
 restricts every termios/flush call to `term.rs`.
 
+`init` mutes the text console through the same two termios requests. A
+job without a terminal of its own prints on `/dev/tty1` where the serial
+console refuses writes, as it does on a machine without a serial port,
+and the supervisor holds that open until power-off. The kernel gives the
+text console every key the compositor reads, and echoes them to whoever
+holds it open, so a PIN typed in the desktop would show there once the
+compositor exits. Before each such job, `term::mute` clears `ECHO` and
+`ECHONL` in the kernel's own bytes, applies them with `TCSETS` and reads
+them back; it saves and restores nothing, since the kernel resets a
+virtual terminal at its last close. `/dev/console` is muted only where
+`console.rs` says it is the VT, so a session on the serial console keeps
+its echo. A failure is logged and the job still starts.
+
 `TCGETS`/`TCSETS` serve the `getty` applet, the tty setup half of the
 login chain. What that applet needs beyond a session is a line a person
 can type on, and `term.rs` is the only module that knows what a

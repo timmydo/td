@@ -478,9 +478,10 @@ succeeds for every axis on a device that has an absinfo table at all,
 zeroed where it has none — its name by `/sys`, and whether it is a
 touchpad by the `properties` and `capabilities/key` bitmaps `/sys`
 prints); and `EVIOCGRAB`, which would take a device away from everything
-else on the machine — td's compositor owns the console outright, so
-there is nothing to take it from, and a grab that outlived a crash would
-leave a keyboard nothing can type on. `td-compositor/DESIGN.md` is the
+else on the machine. The kernel's text console does get the same keys;
+td-init keeps its echo off instead (`unsafe/td-init.md`), since a grab
+that outlived a crash would leave a keyboard nothing can type on.
+`td-compositor/DESIGN.md` is the
 normative UI-stack specification. Its confinement tests pin the allow
 count, assembly body, syscall numbers, callers, and absence of unsafe
 from every other module; adding another syscall or scoped allow is an

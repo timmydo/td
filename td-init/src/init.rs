@@ -22,6 +22,8 @@
 //! selected device reports rejected candidates and their errors. This repairs
 //! stale inherited descriptors and serial consoles that open but return EIO.
 //! Before /dev is mounted, inherited output is retained and the next job retries.
+//! Where that is the text console, its echo is turned off, since the machine's
+//! keyboard types into it whatever the desktop shows.
 //! Stdin and explicitly named terminals retain their existing semantics.
 //!
 //! There is no built-in table. A table that will not open, or yields no jobs,
@@ -31,11 +33,15 @@
 //! console shell in its place would be root's with no login
 //! (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 
+use crate::console::{self, Console};
 use crate::sys;
+use crate::term;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -302,7 +308,8 @@ const O_NOCTTY: i32 = 0o400;
 /// A registered serial console may open successfully but reject writes on
 /// physical hardware. Reopen and test output before giving it to a job; a
 /// successful open alone is not evidence that status messages can be printed.
-const JOB_OUTPUTS: &[&str] = &["/dev/console", "/dev/tty1", "/dev/kmsg"];
+const JOB_OUTPUTS: &[&str] = &["/dev/console", TEXT_CONSOLE, "/dev/kmsg"];
+const TEXT_CONSOLE: &str = "/dev/tty1";
 
 fn select_job_output<W: Write>(
     paths: &[&str],
@@ -331,6 +338,12 @@ fn select_job_output<W: Write>(
     ))
 }
 
+/// Whether `path` is the text console, which the machine's keyboard types
+/// into whoever else reads the keys.
+fn on_text_console(path: &str, console: Console) -> bool {
+    path == TEXT_CONSOLE || (path == "/dev/console" && console == Console::Vt)
+}
+
 fn job_output() -> Result<File, String> {
     select_job_output(JOB_OUTPUTS, |path| {
         let output = OpenOptions::new()
@@ -339,6 +352,14 @@ fn job_output() -> Result<File, String> {
             .open(path)?;
         if !output.metadata()?.file_type().is_char_device() {
             return Err(io::Error::other("not a character device"));
+        }
+        // A job that holds the text console open would have the kernel print
+        // there what is typed into the desktop, PINs included.
+        if on_text_console(path, console::read(Path::new(console::ACTIVE))) {
+            if let Err(error) = term::mute(&mut term::Kernel::new(output.as_raw_fd())) {
+                log("what is typed still shows on the text console:");
+                log(&error);
+            }
         }
         Ok(output)
     })
@@ -1405,6 +1426,7 @@ mod tests {
 
 #[cfg(test)]
 mod output_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1450,6 +1472,59 @@ mod output_tests {
         assert!(printed.contains("init: job output on /dev/tty1"));
         assert!(printed.contains("rejected /dev/console:"));
         assert!(printed.contains("os error 5"));
+    }
+
+    /// A terminal echoes to whoever holds it open, even for writing alone.
+    /// What a job prints still shows once echo is off, and what is typed
+    /// does not.
+    #[test]
+    fn a_muted_terminal_shows_output_and_nothing_typed() {
+        use std::io::Read;
+        let pty = td_pty::Pty::open().unwrap();
+        let mut reader = pty.peer().unwrap();
+        let output = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOCTTY)
+            .open(format!("/proc/self/fd/{}", reader.as_raw_fd()))
+            .unwrap();
+        // The line reaching its reader says that the kernel has taken it.
+        let mut shown = |typed: &[u8], echoed: bool| {
+            let mut master = pty.master();
+            master.write_all(typed).unwrap();
+            let mut line = [0; 16];
+            let read = reader.read(&mut line).unwrap();
+            assert_eq!(line.get(..read), Some(typed));
+            (&output).write_all(b"job!").unwrap();
+            let mut seen = String::new();
+            while !seen.contains("job!") || (echoed && !seen.contains("1357")) {
+                let mut byte = [0];
+                master.read_exact(&mut byte).unwrap();
+                seen.push(char::from(byte[0]));
+            }
+            seen
+        };
+        shown(b"1357\n", true);
+        term::mute(&mut term::Kernel::new(output.as_raw_fd())).unwrap();
+        let seen = shown(b"2468\n", false);
+        assert!(!seen.contains('2'), "{seen:?}");
+    }
+
+    #[test]
+    fn only_the_text_console_is_muted() {
+        for (path, console, text) in [
+            ("/dev/tty1", Console::Other, true),
+            ("/dev/tty1", Console::Unknown, true),
+            ("/dev/console", Console::Vt, true),
+            ("/dev/console", Console::Other, false),
+            ("/dev/console", Console::Unknown, false),
+            ("/dev/kmsg", Console::Vt, false),
+        ] {
+            assert_eq!(on_text_console(path, console), text, "{path} {console:?}");
+        }
+        let code = include_str!("init.rs");
+        let (code, _) = code.split_once("#[cfg(test)]").unwrap();
+        assert!(code.contains("if on_text_console(path, console::read("));
+        assert!(code.contains("term::mute(&mut term::Kernel::new(output.as_raw_fd()))"));
     }
 
     #[test]
