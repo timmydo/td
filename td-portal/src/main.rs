@@ -123,7 +123,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1278,6 +1278,15 @@ fn serve(
                 open_uri::chooser_notice(connection, &mut state, key, notice)?;
                 continue;
             }
+            ServiceEvent::Copied {
+                key,
+                handler,
+                name,
+                result,
+            } => {
+                open_uri::copied(connection, &mut state, key, handler, name, result)?;
+                continue;
+            }
             ServiceEvent::Dialog { path, notice } => {
                 consume_dialog_notice(connection, &mut state, &path, notice)?;
                 continue;
@@ -1301,6 +1310,13 @@ enum ServiceEvent {
     Chooser {
         key: u32,
         notice: chooser::Notice,
+    },
+    /// A worker's copy of an OpenFile file, keyed as `open_uri` keyed it.
+    Copied {
+        key: u32,
+        handler: open_uri::Handler,
+        name: String,
+        result: Result<handoff::Copied, &'static str>,
     },
 }
 
@@ -1372,6 +1388,8 @@ struct ServiceState {
     handoff: handoff::Handoff,
     /// OpenFile's copies for td-pdf-view.
     pdf_handoff: handoff::PdfHandoff,
+    /// The one worker that copies a large file, until its result is taken.
+    copy_worker: Option<open_uri::CopyWorker>,
     handles: Handles,
     pending: BTreeMap<u32, PendingOpen>,
     pending_audits: BTreeMap<u32, String>,

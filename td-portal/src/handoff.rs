@@ -21,11 +21,19 @@ pub(super) const HOST: &str = "/var/td-portal-files/1000/Opened";
 /// guest path in its jail.
 pub(super) const PDF_HOST: &str = "/var/td-portal-files/1000/Opened-pdf";
 const GUEST: &str = "/home/td/Opened";
-/// The largest file copied: a mail attachment or a generated page, not a
-/// disk image.
-pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Copies kept at once; older ones are removed as new ones arrive.
+/// The largest file copied, for the disk's sake: a copy takes its size
+/// again. Long scans and most recordings are well under it.
+pub(super) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const TOO_LARGE: &str = "the file is over 4 GiB, the most copied for another program; \
+     open it from that program instead";
+const GREW: &str = "the file grew while it was copied; open it again";
+/// The largest file copied on the portal's own loop, a fraction of a
+/// second; a worker copies a larger one while the loop goes on.
+pub(super) const LOOP_BYTES: u64 = 64 * 1024 * 1024;
+/// Copies kept at once, and the bytes the older of them may take together;
+/// the oldest are removed as new ones arrive, never the newest.
 const KEPT: usize = 16;
+const KEPT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Entries one removal visits, at most `MAX_DEPTH` deep, so a planted tree
 /// cannot stall startup or a copy's retention; anything past them is left.
 const MAX_CLEARED: usize = 4096;
@@ -37,8 +45,8 @@ const O_NOFOLLOW: i32 = 0x20000;
 
 pub(super) struct Handoff {
     host: PathBuf,
-    /// Subdirectories this run created, oldest first.
-    kept: VecDeque<String>,
+    /// Subdirectories this run created and their bytes, oldest first.
+    kept: VecDeque<(String, u64)>,
     sequence: u64,
 }
 
@@ -59,8 +67,53 @@ impl Default for PdfHandoff {
 }
 
 /// One copy: its subdirectory in the handoff directory, beside its name.
+#[derive(Debug)]
 pub(super) struct Copied {
     pub directory: String,
+    bytes: u64,
+}
+
+/// A copy a worker makes: where it goes, held apart from the `Handoff`,
+/// which the loop keeps and which takes the result with `keep`.
+pub(super) struct Target {
+    host: PathBuf,
+    directory: String,
+}
+
+impl Target {
+    /// Copies `source`, which must be a readable regular file of at most
+    /// `MAX_FILE_BYTES`, as `name` into the target's subdirectory, unless
+    /// `stop` is set first. One that turns out longer than `most` is
+    /// refused. The copy must begin with `head`, the bytes read
+    /// when the request came: a file changed since, while the person chose
+    /// its handler, is refused. A failed copy leaves nothing behind.
+    pub(super) fn fill(
+        self,
+        source: &File,
+        name: &str,
+        head: &[u8],
+        most: u64,
+        stop: &AtomicBool,
+    ) -> Result<Copied, &'static str> {
+        // Checked again at the copy: the caller may have changed its file
+        // while the person chose.
+        admissible(source)?;
+        let root = private_directory(&self.host)?;
+        let directory = self.directory;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(pinned(&root, &directory))
+            .map_err(|_| "the copy's directory cannot be created")?;
+        let made = create(&root, &directory, name)
+            .and_then(|mut target| copy_from_start(source, &mut target, head, most, stop));
+        match made {
+            Ok(bytes) => Ok(Copied { directory, bytes }),
+            Err(why) => {
+                remove(&root, &directory);
+                Err(why)
+            }
+        }
+    }
 }
 
 impl Copied {
@@ -147,9 +200,16 @@ pub(super) fn admissible(source: &File) -> Result<(), &'static str> {
         return Err("OpenFile opens only a regular file");
     }
     if metadata.len() > MAX_FILE_BYTES {
-        return Err("the file is larger than the portal copies");
+        return Err(TOO_LARGE);
     }
     Ok(())
+}
+
+/// Whether `source` is copied on the portal's loop, or by a worker.
+pub(super) fn on_the_loop(source: &File) -> bool {
+    source
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() <= LOOP_BYTES)
 }
 
 /// The name a received descriptor was opened by, as the kernel spells it.
@@ -192,75 +252,98 @@ impl Handoff {
         private_directory(&self.host).is_ok()
     }
 
-    /// Copies `source`, which must be a readable regular file of at most
-    /// `MAX_FILE_BYTES`, as `name` into a fresh subdirectory, and keeps the
-    /// newest `KEPT` copies. The copy must begin with `head`, the bytes
-    /// read when the request came: a file changed since, while the person
-    /// chose its handler, is refused.
+    /// A fresh subdirectory for the next copy, not made yet.
+    pub(super) fn target(&mut self) -> Target {
+        self.sequence = self.sequence.wrapping_add(1);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        Target {
+            host: PathBuf::from(self.host.as_os_str()),
+            directory: format!("{stamp:x}-{:x}", self.sequence),
+        }
+    }
+
+    /// Copies `source` on the portal's loop as `Target::fill` does, and
+    /// keeps it. A failed copy evicts nothing. The caller may still write
+    /// its file, so the loop's bound holds for the bytes read, whatever the
+    /// size was when `on_the_loop` looked.
     pub(super) fn copy(
         &mut self,
         source: &File,
         name: &str,
         head: &[u8],
     ) -> Result<Copied, &'static str> {
-        // Checked again at the copy: the caller may have changed its file
-        // while the person chose.
-        admissible(source)?;
-        let root = private_directory(&self.host)?;
-        self.sequence = self.sequence.wrapping_add(1);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let directory = format!("{stamp:x}-{:x}", self.sequence);
-        DirBuilder::new()
-            .mode(0o700)
-            .create(pinned(&root, &directory))
-            .map_err(|_| "the copy's directory cannot be created")?;
-        // A failed copy leaves nothing behind and evicts nothing.
-        if let Err(why) = fill(&root, &directory, source, name, head) {
-            remove(&root, &directory);
-            return Err(why);
-        }
-        self.kept.push_back(directory.clone());
-        while self.kept.len() > KEPT {
-            if let Some(old) = self.kept.pop_front() {
+        let copied = self
+            .target()
+            .fill(source, name, head, LOOP_BYTES, &AtomicBool::new(false))?;
+        self.keep(&copied);
+        Ok(copied)
+    }
+
+    /// Takes a finished copy, and removes the oldest past `KEPT` of them, or
+    /// while those older than `copied` take more than `KEPT_BYTES`.
+    pub(super) fn keep(&mut self, copied: &Copied) {
+        self.keep_within(copied, KEPT_BYTES);
+    }
+
+    fn keep_within(&mut self, copied: &Copied, most: u64) {
+        let mut older = self
+            .kept
+            .iter()
+            .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
+        if let Ok(root) = private_directory(&self.host) {
+            while self.kept.len() >= KEPT || older > most {
+                let Some((old, size)) = self.kept.pop_front() else {
+                    break;
+                };
                 remove(&root, &old);
+                older = older.saturating_sub(size);
             }
         }
-        Ok(Copied { directory })
+        self.kept
+            .push_back((copied.directory.as_str().into(), copied.bytes));
+    }
+
+    /// Removes a finished copy nobody waits for any more.
+    pub(super) fn discard(&self, copied: &Copied) {
+        if let Ok(root) = private_directory(&self.host) {
+            remove(&root, &copied.directory);
+        }
     }
 }
 
-/// Creates `name` in the new private `directory` and copies `source` into
-/// it, beginning with `head`.
-fn fill(
-    root: &File,
-    directory: &str,
-    source: &File,
-    name: &str,
-    head: &[u8],
-) -> Result<(), &'static str> {
+/// Creates `name` in the new private `directory`.
+fn create(root: &File, directory: &str, name: &str) -> Result<File, &'static str> {
     let parent = private_directory(&pinned(root, directory))?;
-    let mut target = OpenOptions::new()
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(O_NOFOLLOW)
         .open(pinned(&parent, name))
-        .map_err(|_| "the copy cannot be created")?;
-    copy_from_start(source, &mut target, head)
+        .map_err(|_| "the copy cannot be created")
 }
 
 /// Copies `source` from its first byte whatever its offset, refusing one
-/// that grows past `MAX_FILE_BYTES` while it is read, or that no longer
+/// that holds more than `most` bytes when it is read, or that no longer
 /// begins with `head`.
-fn copy_from_start(source: &File, target: &mut File, head: &[u8]) -> Result<(), &'static str> {
+fn copy_from_start(
+    source: &File,
+    target: &mut File,
+    head: &[u8],
+    most: u64,
+    stop: &AtomicBool,
+) -> Result<u64, &'static str> {
     const CHANGED: &str = "the file changed while its handler was chosen";
     let mut buffer = vec![0u8; CHUNK];
     let mut at = 0u64;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("nobody waits for the copy any more");
+        }
         let read = match source.read_at(&mut buffer, at) {
-            Ok(0) if usize::try_from(at).is_ok_and(|at| at >= head.len()) => return Ok(()),
+            Ok(0) if usize::try_from(at).is_ok_and(|at| at >= head.len()) => return Ok(at),
             Ok(0) => return Err(CHANGED),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -277,11 +360,15 @@ fn copy_from_start(source: &File, target: &mut File, head: &[u8]) -> Result<(), 
         }
         at = at
             .checked_add(read as u64)
-            .filter(|at| *at <= MAX_FILE_BYTES)
-            .ok_or("the file is larger than the portal copies")?;
-        target
-            .write_all(part)
-            .map_err(|_| "the copy cannot be written")?;
+            .filter(|at| *at <= most)
+            .ok_or(GREW)?;
+        target.write_all(part).map_err(|error| {
+            if error.kind() == io::ErrorKind::StorageFull {
+                "the disk has no room for the copy"
+            } else {
+                "the copy cannot be written"
+            }
+        })?;
     }
 }
 
@@ -459,6 +546,75 @@ mod tests {
         assert!(fs::symlink_metadata(host.join("planted")).is_err());
         assert!(elsewhere.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// At the size bound a file is admitted, one byte past it refused by
+    /// name; the loop copies up to its own bound.
+    #[test]
+    fn the_size_bounds_admit_at_and_refuse_past() {
+        let dir = crate::temp_dir::TempDir::new("td-portal-handoff-size").unwrap();
+        let path = dir.path().join("f");
+        let file = File::create_new(&path).unwrap();
+        file.set_len(64 << 20).unwrap();
+        assert!(on_the_loop(&file));
+        file.set_len((64 << 20) + 1).unwrap();
+        assert!(!on_the_loop(&file));
+        file.set_len(4 << 30).unwrap();
+        assert_eq!(admissible(&file), Ok(()));
+        file.set_len((4 << 30) + 1).unwrap();
+        assert!(admissible(&file).unwrap_err().contains("over 4 GiB"));
+    }
+
+    /// The older copies share a byte bound, and the newest stays whatever
+    /// its size. A stopped copy leaves nothing.
+    #[test]
+    fn kept_copies_are_bounded_in_bytes_but_for_the_newest() {
+        let dir = crate::temp_dir::TempDir::new("td-portal-handoff-bytes").unwrap();
+        let host = dir.path().join("view");
+        DirBuilder::new().mode(0o700).create(&host).unwrap();
+        let mut handoff = Handoff::at(host.clone());
+        let copy = |handoff: &mut Handoff, bytes: usize| {
+            let path = dir.path().join("f");
+            fs::write(&path, vec![7u8; bytes]).unwrap();
+            let stop = AtomicBool::new(false);
+            let copied = handoff
+                .target()
+                .fill(&File::open(&path).unwrap(), "f", b"\x07", 500, &stop)
+                .unwrap();
+            handoff.keep_within(&copied, 100);
+            fs::read_dir(&host).unwrap().count()
+        };
+        assert_eq!(copy(&mut handoff, 40), 1);
+        // The newest is not counted against the older ones' room.
+        assert_eq!(copy(&mut handoff, 500), 2);
+        // Now it is, and goes with the one before it.
+        assert_eq!(copy(&mut handoff, 60), 1);
+        assert_eq!(copy(&mut handoff, 40), 2);
+        assert_eq!(copy(&mut handoff, 500), 3, "at the bound");
+        assert_eq!(copy(&mut handoff, 1), 1);
+        let source = File::open(dir.path().join("f")).unwrap();
+        let stop = AtomicBool::new(true);
+        let stopped = handoff.target().fill(&source, "f", b"", 500, &stop);
+        assert!(stopped.is_err());
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 1);
+    }
+
+    /// A file its caller lengthens once the loop has begun on it is given
+    /// up at the loop's bound, and leaves nothing.
+    #[test]
+    fn a_file_that_grows_is_not_copied_on_the_loop_past_its_bound() {
+        let dir = crate::temp_dir::TempDir::new("td-portal-handoff-grown").unwrap();
+        let host = dir.path().join("view");
+        DirBuilder::new().mode(0o700).create(&host).unwrap();
+        let mut handoff = Handoff::at(host.clone());
+        let path = dir.path().join("f");
+        let file = File::create_new(&path).unwrap();
+        let source = File::open(&path).unwrap();
+        file.set_len(LOOP_BYTES).unwrap();
+        assert!(handoff.copy(&source, "f", b"").is_ok());
+        file.set_len(LOOP_BYTES + 1).unwrap();
+        assert_eq!(handoff.copy(&source, "f", b"").unwrap_err(), GREW);
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 1);
     }
 
     #[test]

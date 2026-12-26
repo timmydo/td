@@ -41,6 +41,9 @@ const CANCELLED: u32 = 1;
 const CHOOSER_TIMEOUT: Duration = Duration::from_secs(110);
 /// How long a picked handler has to take its name and answer.
 const CHOSEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a worker may take over a file too large for the loop, 4 GiB at
+/// 7 MiB/s, and how long a request may wait for its turn before that.
+const COPY_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long after a caller's card closed without a pick before it may
 /// raise another.
 const CHOOSER_COOLDOWN: Duration = Duration::from_secs(10);
@@ -50,7 +53,7 @@ const HANDLER_OPTION: &str = "td.handler";
 
 /// The handler a link or a file is handed to.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Handler {
+pub(super) enum Handler {
     /// Firefox's remote control: `OpenURL(ay)` with its command line.
     Firefox,
     /// td-web's link intake (td-web/src/links.rs): `OpenURL(s)`.
@@ -112,6 +115,15 @@ enum Stage {
     Browser {
         unique: String,
     },
+    /// The file, too large for the loop, waits for the worker's turn to be
+    /// copied for the handler at `unique`; keyed by a serial never sent.
+    Queued {
+        unique: String,
+    },
+    /// The worker copies it, under the same key.
+    Copying {
+        unique: String,
+    },
     Open {
         unique: String,
     },
@@ -151,7 +163,15 @@ pub(super) struct Pending {
     joined: bool,
     /// The open-with request's connection; its shutdown withdraws the card.
     chooser: Option<UnixStream>,
+    /// Stops the worker copying the file, when one is.
+    copying: Option<Arc<AtomicBool>>,
     deadline: Instant,
+}
+
+/// The worker making a large copy, and the request it makes it for.
+pub(super) struct CopyWorker {
+    key: u32,
+    thread: thread::JoinHandle<()>,
 }
 
 /// A file a request copies once its handler is known.
@@ -179,9 +199,25 @@ impl FileJob {
     }
 }
 
+impl Pending {
+    /// Names the finished copy as the handler is told of it.
+    fn hand(&mut self, copied: &handoff::Copied, name: String) {
+        if self.handler == Handler::Pdf {
+            self.uri = copied.directory.as_str().into();
+            self.copy_name = name;
+        } else {
+            self.uri = copied.url(&name);
+        }
+    }
+}
+
 impl Drop for Pending {
-    /// A request that ends while its card is up withdraws the card.
+    /// A request that ends while its card is up withdraws the card, and one
+    /// that ends while its file is copied stops the copy.
     fn drop(&mut self) {
+        if let Some(stop) = &self.copying {
+            stop.store(true, Ordering::Relaxed);
+        }
         if let Some(chooser) = &self.chooser {
             let _ = chooser.shutdown(std::net::Shutdown::Both);
         }
@@ -721,6 +757,7 @@ fn start(
             copy_name: String::new(),
             joined: false,
             chooser: None,
+            copying: None,
             deadline: Instant::now() + EXCHANGE_TIMEOUT,
         },
     );
@@ -1130,35 +1167,27 @@ pub(super) fn reply(
             if browser_calls(state) >= MAX_BROWSER_CALLS {
                 return finish(connection, state, pending, FAILED, "browser-unresponsive");
             }
-            let serial = connection.next_serial()?;
             // A file is copied only now, its handler found: into the
             // handoff that handler reads, under the name captured at the
             // request, still beginning with the bytes read then.
             if let Some(job) = pending.file.take() {
-                let view = match pending.handler {
-                    Handler::Pdf => &mut state.pdf_handoff.0,
-                    Handler::Firefox | Handler::Web => &mut state.handoff,
-                };
+                if !handoff::on_the_loop(&job.file) {
+                    pending.file = Some(job);
+                    return queue_copy(connection, state, pending, unique);
+                }
+                let view = view_of(state, pending.handler);
                 match view.copy(&job.file, &job.name, job.head()) {
-                    Ok(copied) if pending.handler == Handler::Pdf => {
-                        pending.uri = copied.directory;
-                        pending.copy_name = job.name;
-                    }
-                    Ok(copied) => pending.uri = copied.url(&job.name),
-                    Err(_) => return finish(connection, state, pending, FAILED, "not-copied"),
+                    Ok(copied) => pending.hand(&copied, job.name),
+                    Err(why) => return not_copied(connection, state, pending, why),
                 }
             }
-            let call = open_call(
-                serial,
-                &unique,
-                pending.handler,
-                &pending.uri,
-                &pending.copy_name,
-            )?;
-            (Stage::Open { unique }, (serial, call))
+            return hand_on(connection, state, pending, unique);
         }
-        // No call is sent under a choosing or waiting request's key.
-        stage @ (Stage::Choosing | Stage::Waiting) => {
+        // No call is sent under the key of a request in one of these.
+        stage @ (Stage::Choosing
+        | Stage::Waiting
+        | Stage::Queued { .. }
+        | Stage::Copying { .. }) => {
             pending.stage = stage;
             keep(state, serial, pending);
             return Ok(true);
@@ -1176,6 +1205,194 @@ pub(super) fn reply(
     keep(state, serial, pending);
     connection.write_frame(&frame)?;
     Ok(true)
+}
+
+/// The handoff a file for `handler` is copied into.
+fn view_of(state: &mut ServiceState, handler: Handler) -> &mut handoff::Handoff {
+    match handler {
+        Handler::Pdf => &mut state.pdf_handoff.0,
+        Handler::Firefox | Handler::Web => &mut state.handoff,
+    }
+}
+
+/// Sends the handler at `unique` what `pending` hands it.
+fn hand_on(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    mut pending: Pending,
+    unique: String,
+) -> io::Result<bool> {
+    let serial = connection.next_serial()?;
+    let call = open_call(
+        serial,
+        &unique,
+        pending.handler,
+        &pending.uri,
+        &pending.copy_name,
+    )?;
+    pending.stage = Stage::Open { unique };
+    keep(state, serial, pending);
+    connection.write_frame(&call)?;
+    Ok(true)
+}
+
+fn not_copied(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    pending: Pending,
+    why: &str,
+) -> io::Result<bool> {
+    eprintln!("td-portal: OpenFile: {why}");
+    finish(connection, state, pending, FAILED, "not-copied")
+}
+
+/// Has a file too large for the loop copied by the worker, in its turn. The
+/// request waits with its open file in the portal's own table, which the
+/// request bounds hold and which a closed one leaves at once: there is one
+/// worker and one copy being written, whatever callers open and close.
+fn queue_copy(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    mut pending: Pending,
+    unique: String,
+) -> io::Result<bool> {
+    let key = connection.next_serial()?;
+    let now = Instant::now();
+    pending.deadline = now.checked_add(COPY_TIMEOUT).unwrap_or(now);
+    pending.stage = Stage::Queued { unique };
+    keep(state, key, pending);
+    copy_next(connection, state).map(|()| true)
+}
+
+/// Starts the worker on the copy that has waited longest, unless it still
+/// has one. The loop takes the result as `ServiceEvent::Copied`.
+fn copy_next(connection: &mut Connection, state: &mut ServiceState) -> io::Result<()> {
+    while state
+        .copy_worker
+        .as_ref()
+        .is_none_or(|worker| worker.thread.is_finished())
+    {
+        let first = state
+            .open_uris
+            .iter()
+            .find(|(_, pending)| matches!(pending.stage, Stage::Queued { .. }))
+            .map(|(key, _)| *key);
+        let Some((key, mut pending)) =
+            first.and_then(|key| state.open_uris.remove(&key).map(|pending| (key, pending)))
+        else {
+            return Ok(());
+        };
+        match start_copy(state, key, &mut pending) {
+            Ok(()) => keep(state, key, pending),
+            Err(why) => {
+                not_copied(connection, state, pending, why)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn start_copy(
+    state: &mut ServiceState,
+    key: u32,
+    pending: &mut Pending,
+) -> Result<(), &'static str> {
+    const NO_WORKER: &str = "no worker for the copy";
+    let events = state
+        .chooser_events
+        .as_ref()
+        .map(mpsc::SyncSender::clone)
+        .ok_or(NO_WORKER)?;
+    let job = pending.file.take().ok_or(NO_WORKER)?;
+    let handler = pending.handler;
+    let target = view_of(state, handler).target();
+    let stop = Arc::new(AtomicBool::new(false));
+    pending.copying = Some(Arc::clone(&stop));
+    let thread = thread::Builder::new()
+        .name("td-portal-copy".into())
+        .spawn(move || {
+            let most = handoff::MAX_FILE_BYTES;
+            let result = target.fill(&job.file, &job.name, job.head(), most, &stop);
+            // The service has ended when this fails, and clears the view
+            // when it starts again.
+            let _ = events.send(ServiceEvent::Copied {
+                key,
+                handler,
+                name: job.name,
+                result,
+            });
+        })
+        .map_err(|_| NO_WORKER)?;
+    state.copy_worker = Some(CopyWorker { key, thread });
+    let now = Instant::now();
+    pending.deadline = now.checked_add(COPY_TIMEOUT).unwrap_or(now);
+    if let Stage::Queued { unique } = &mut pending.stage {
+        pending.stage = Stage::Copying {
+            unique: std::mem::take(unique),
+        };
+    }
+    Ok(())
+}
+
+/// Takes the worker's result, and gives it the next copy.
+pub(super) fn copied(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    key: u32,
+    handler: Handler,
+    name: String,
+    result: Result<handoff::Copied, &'static str>,
+) -> io::Result<()> {
+    let ended = |worker: &mut CopyWorker| worker.key == key;
+    if let Some(worker) = state.copy_worker.take_if(ended) {
+        // It has sent its last word, so this waits for no copy.
+        let _ = thread::JoinHandle::join(worker.thread);
+    }
+    take_copy(connection, state, key, handler, name, result)?;
+    copy_next(connection, state)
+}
+
+/// A worker's copy, handed on when its request still waits for it.
+fn take_copy(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    key: u32,
+    handler: Handler,
+    name: String,
+    result: Result<handoff::Copied, &'static str>,
+) -> io::Result<()> {
+    let unique = match state
+        .open_uris
+        .get_mut(&key)
+        .map(|pending| &mut pending.stage)
+    {
+        Some(Stage::Copying { unique }) => std::mem::take(unique),
+        _ => {
+            if let Ok(copied) = result {
+                view_of(state, handler).discard(&copied);
+            }
+            return Ok(());
+        }
+    };
+    let Some(mut pending) = state.open_uris.remove(&key) else {
+        return Ok(());
+    };
+    pending.copying = None;
+    let done = match result {
+        Err(why) => not_copied(connection, state, pending, why),
+        // Not kept, so it takes no older copy's place.
+        Ok(copied) if browser_calls(state) >= MAX_BROWSER_CALLS => {
+            view_of(state, handler).discard(&copied);
+            finish(connection, state, pending, FAILED, "browser-unresponsive")
+        }
+        Ok(copied) => {
+            view_of(state, handler).keep(&copied);
+            pending.hand(&copied, name);
+            pending.deadline = Instant::now() + EXCHANGE_TIMEOUT;
+            hand_on(connection, state, pending, unique)
+        }
+    };
+    done.map(|_| ())
 }
 
 /// Drops every request on `path`, which its caller closed, so none sends
@@ -1311,7 +1528,7 @@ pub(super) fn expire(connection: &mut Connection, state: &mut ServiceState) -> i
             finish(connection, state, pending, FAILED, "timed-out")?;
         }
     }
-    Ok(())
+    copy_next(connection, state)
 }
 
 #[cfg(test)]
@@ -2390,6 +2607,7 @@ mod tests {
             copy_name: String::new(),
             joined: false,
             chooser: None,
+            copying: None,
             deadline: Instant::now(),
         };
         let line = record(&pending, 0, "opened");
@@ -2709,6 +2927,137 @@ mod tests {
         );
     }
 
+    /// Sends a file one byte too large for the loop to a running Firefox.
+    fn ask_large(c: &mut Choosing) {
+        let file = fs::OpenOptions::new().write(true).open(&c.source).unwrap();
+        file.set_len(handoff::LOOP_BYTES + 1).unwrap();
+        send_file(c, &[":1.9", "org.mozilla.firefox.p"]);
+        let owner = c.broker.next();
+        c.broker
+            .answer(&owner, BUS_NAME, false, "s", |writer| writer.string(":1.9"));
+        let identity = c.broker.next();
+        c.broker.answer(
+            &identity,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65536, Some("firefox")),
+        );
+    }
+
+    /// The same, and the worker's result, for the test to deliver.
+    fn send_large(c: &mut Choosing) -> ServiceEvent {
+        ask_large(c);
+        c.events.recv_timeout(Duration::from_secs(120)).unwrap()
+    }
+
+    fn deliver(c: &mut Choosing, event: ServiceEvent) {
+        let ServiceEvent::Copied {
+            key,
+            handler,
+            name,
+            result,
+        } = event
+        else {
+            panic!("the worker sent no copy");
+        };
+        let (connection, state) = (&mut c.broker.connection, &mut c.broker.state);
+        copied(connection, state, key, handler, name, result).unwrap();
+    }
+
+    /// A file past the loop's bound is copied by a worker and handed on when
+    /// it is whole; one whose caller closed the request leaves no copy.
+    #[test]
+    fn a_large_file_is_copied_off_the_loop_and_then_handed_on() {
+        let mut c = choosing();
+        let event = send_large(&mut c);
+        assert!(c
+            .broker
+            .state
+            .open_uris
+            .values()
+            .all(|pending| matches!(pending.stage, Stage::Copying { .. })));
+        deliver(&mut c, event);
+        let call = c.broker.next();
+        assert_eq!(member(&call).0, "OpenURL");
+        let copy = fs::read_dir(&c.view).unwrap().next().unwrap().unwrap();
+        let copy = copy.path().join("report.pdf");
+        assert_eq!(fs::metadata(copy).unwrap().len(), handoff::LOOP_BYTES + 1);
+
+        let mut c = choosing();
+        let event = send_large(&mut c);
+        let path = "/org/freedesktop/portal/desktop/request/1_7/t1";
+        close(&mut c.broker.state, path);
+        deliver(&mut c, event);
+        assert_eq!(fs::read_dir(&c.view).unwrap().count(), 0);
+        assert!(c.broker.state.open_uris.is_empty());
+    }
+
+    /// While one copy is being made, a caller that asks for more and closes
+    /// each leaves nothing behind it, no open file and no worker; one still
+    /// waiting is copied when the worker is free.
+    #[test]
+    fn a_closed_request_leaves_the_copies_waiting_at_once() {
+        const PATH: &str = "/org/freedesktop/portal/desktop/request/1_7/t1";
+        let mut c = choosing();
+        let (release, held) = mpsc::channel::<()>();
+        let thread = thread::spawn(move || held.recv().unwrap());
+        c.broker.state.copy_worker = Some(CopyWorker { key: 0, thread });
+        let source = fs::canonicalize(&c.source).unwrap();
+        let open = || {
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+                .filter(|path| *path == source)
+                .count()
+        };
+        for _ in 0..3 * LIMIT {
+            ask_large(&mut c);
+            assert_eq!(open(), 1);
+            assert!(c.broker.state.handles.retire(PATH));
+            close(&mut c.broker.state, PATH);
+            assert_eq!(open(), 0);
+        }
+        ask_large(&mut c);
+        assert!(c.events.try_recv().is_err(), "one copy at a time");
+        release.send(()).unwrap();
+        let ended = Err("nobody waits for the copy any more");
+        let (connection, state) = (&mut c.broker.connection, &mut c.broker.state);
+        copied(connection, state, 0, Handler::Firefox, "f".into(), ended).unwrap();
+        let event = c.events.recv_timeout(Duration::from_secs(120)).unwrap();
+        deliver(&mut c, event);
+        assert_eq!(member(&c.broker.next()).0, "OpenURL");
+        assert!(c.broker.state.copy_worker.is_none());
+    }
+
+    /// A copy finished while the browser takes no more calls is given up,
+    /// and no older copy goes for it.
+    #[test]
+    fn a_copy_no_browser_can_be_told_of_is_not_kept() {
+        let mut c = choosing();
+        let source = fs::File::open(&c.source).unwrap();
+        for _ in 0..16 {
+            c.broker.state.handoff.copy(&source, "f", b"").unwrap();
+        }
+        let names = |view: &Path| {
+            let mut names: Vec<_> = fs::read_dir(view)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names(&c.view);
+        let event = send_large(&mut c);
+        for serial in 0..MAX_BROWSER_CALLS as u32 {
+            let stale = &mut c.broker.state.open_uri_stale;
+            stale.insert(1_000_000 + serial, ":1.9".into());
+        }
+        deliver(&mut c, event);
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert_eq!(names(&c.view), before);
+    }
+
     /// A request from `app`, for the cooldown's bookkeeping.
     fn pending_of(app: Option<&str>) -> Pending {
         Pending {
@@ -2727,6 +3076,7 @@ mod tests {
             copy_name: String::new(),
             joined: false,
             chooser: None,
+            copying: None,
             deadline: Instant::now(),
         }
     }

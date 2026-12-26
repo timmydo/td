@@ -1166,7 +1166,7 @@ per-caller bound below is keyed on it.
 
 1. **The request.** An application calls `OpenFile` with a descriptor,
    as td-open does. Before anything is shown, the portal requires a
-   readable regular file of at most 64 MiB, captures its name once
+   readable regular file of at most 4 GiB, captures its name once
    from the descriptor, and reads its head with a positioned read: a
    PDF by td-ui's `viewer::is_pdf` rule (`OpenFile` declares no type,
    so its name ending `.pdf` and its signature) has both handlers,
