@@ -96,7 +96,7 @@ fn inventory(manifest: &Json) -> Result<Inventory> {
         let metadata = json!([
             string(record, "body")?,
             integer(email, "size")?,
-            import::utc_ms(string(email, "receivedAt")?)?,
+            utc_ms(string(email, "receivedAt")?)?,
             memberships,
             keywords
         ]);
@@ -107,10 +107,83 @@ fn inventory(manifest: &Json) -> Result<Inventory> {
     Ok(Inventory { folders, messages })
 }
 
+fn utc_ms(value: &str) -> Result<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+        || !value.ends_with('Z')
+    {
+        return Err("migration-unrepresentable-date");
+    }
+    for range in [0..4, 5..7, 8..10, 11..13, 14..16, 17..19] {
+        if !bytes
+            .get(range)
+            .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+        {
+            return Err("migration-unrepresentable-date");
+        }
+    }
+    if bytes.get(17..19).is_none_or(|b| b > b"59".as_slice()) {
+        return Err("migration-unrepresentable-date");
+    }
+    let tail = value.get(19..).ok_or("migration-unrepresentable-date")?;
+    let fraction = if tail == "Z" {
+        ""
+    } else {
+        tail.strip_prefix('.')
+            .and_then(|s| s.strip_suffix('Z'))
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or("migration-unrepresentable-date")?
+    };
+    if fraction.len() > 9 || fraction.bytes().skip(3).any(|b| b != b'0') {
+        return Err("migration-unrepresentable-date");
+    }
+    let mut millis = 0i64;
+    for (index, byte) in fraction.bytes().take(3).enumerate() {
+        millis += i64::from(byte - b'0')
+            * match index {
+                0 => 100,
+                1 => 10,
+                _ => 1,
+            };
+    }
+    td_civil::parse_rfc3339(value)
+        .and_then(|s| s.checked_mul(1000))
+        .and_then(|s| s.checked_add(millis))
+        .ok_or("migration-unrepresentable-date")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_milliseconds_and_strict_utc_dates() {
+        for (text, want) in [
+            ("2024-01-02T03:04:05.123Z", 1704164645123),
+            ("2024-01-02T03:04:05.1Z", 1704164645100),
+            ("2024-01-02T03:04:05.123000000Z", 1704164645123),
+            ("1969-12-31T23:59:59.999Z", -1),
+        ] {
+            assert_eq!(utc_ms(text), Ok(want));
+        }
+        for text in [
+            "2024-01-02T03:04:05.1231Z",
+            "2024-01-02T03:04:60Z",
+            "2024-01-02T03:04Z",
+            "2024-01-02T03:04:05+00:00",
+            "2024-01-02t03:04:05Z",
+            " 2024-01-02T03:04:05Z",
+            "2024-02-31T03:04:05Z",
+            "2024-01-02T03:04:05.Z",
+        ] {
+            assert!(utc_ms(text).is_err(), "{text}");
+        }
+    }
     fn example(prefix: &str, date: &str) -> Json {
         let inbox = format!("{prefix}inbox");
         let child = format!("{prefix}child");

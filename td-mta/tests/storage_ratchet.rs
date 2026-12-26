@@ -40,15 +40,9 @@ fn declared(line: &str) -> Option<&str> {
 }
 
 /// Paths the scan skips: the backend's own modules (`src/postgres_*`),
-/// which keep their paths, the facade, and the `td-mta postgres` operator
-/// CLI (`src/postgres.rs`, `src/postgres/`), which stays until the cutover.
+/// which keep their paths, and the facade.
 fn skipped(relative: &str) -> bool {
-    relative.starts_with("src/postgres_")
-        || relative.starts_with("src/postgres/")
-        || matches!(
-            relative,
-            "src/storage.rs" | "src/postgres.rs" | "src/postgres"
-        )
+    relative.starts_with("src/postgres_") || relative == "src/storage.rs"
 }
 
 /// Each place `source` names one of `modules`, as (module, line): every
@@ -209,13 +203,10 @@ fn list_violations_are_found_on_a_synthetic_list() {
 }
 
 #[test]
-fn only_the_backend_facade_and_operator_cli_are_skipped() {
+fn only_the_backend_and_the_facade_are_skipped() {
     for path in [
         "src/postgres_read.rs",
         "src/postgres_probe/client.rs",
-        "src/postgres.rs",
-        "src/postgres",
-        "src/postgres/verb.rs",
         "src/storage.rs",
     ] {
         assert!(skipped(path), "{path}");

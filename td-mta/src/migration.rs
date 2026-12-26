@@ -1,19 +1,13 @@
-//! Provisional, resumable JMAP export. Archives grant no cutover authority.
+//! Resumable export of an account of another JMAP server into a private
+//! directory. An archive says nothing about whether the server may be left.
 mod archive;
 mod compare;
-mod deletions;
-mod folder_deletions;
-mod folder_reconcile;
-mod import;
 mod inventory;
-mod reconcile;
 mod source;
-mod unmapped;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::{self, Read},
-    path::Path,
     time::{Duration, Instant},
 };
 use td_crypto::{Digest, Sha256};
@@ -93,8 +87,6 @@ pub fn command(args: impl Iterator<Item = OsString>) -> io::Result<std::process:
 }
 struct Options {
     action: String,
-    only_unmapped: bool,
-    mailboxes: bool,
     values: BTreeMap<String, String>,
 }
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
@@ -103,66 +95,26 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
         Some("inventory") => "inventory",
         Some("verify") => "verify",
         Some("compare") => "compare",
-        Some("import") => "import",
-        Some("plan") => "plan",
-        Some("apply") => "apply",
-        Some("deletion-plan") => "deletion-plan",
-        Some("deletion-apply") => "deletion-apply",
         _ => return Err("migration-arguments"),
     };
     let mut values = BTreeMap::new();
-    let mut only_unmapped = false;
-    let mut mailboxes = false;
     while let Some(key) = args.next() {
         let key = key.into_string().map_err(|_| "migration-arguments")?;
-        if key == "--mailboxes" {
-            if !matches!(action, "plan" | "deletion-plan") || mailboxes {
-                return Err("migration-arguments");
-            }
-            mailboxes = true;
-            continue;
-        }
-        if key == "--only-unmapped" {
-            if action != "import" || only_unmapped {
-                return Err("migration-arguments");
-            }
-            only_unmapped = true;
-            continue;
-        }
         if ![
             "--archive",
             "--against-archive",
-            "--previous-archive",
             "--max-bytes",
             "--session",
             "--account",
             "--username",
             "--password-file",
             "--ca-file",
-            "--connection-file",
-            "--epoch",
-            "--plan-file",
         ]
         .contains(&key.as_str())
             || (action == "verify" && !["--archive", "--max-bytes"].contains(&key.as_str()))
-            || (matches!(action, "import" | "plan" | "apply")
-                && ![
-                    "--archive",
-                    "--max-bytes",
-                    "--connection-file",
-                    "--epoch",
-                    "--account",
-                    "--plan-file",
-                ]
-                .contains(&key.as_str()))
             || (key == "--against-archive" && action != "compare")
             || (action == "compare"
                 && !["--archive", "--against-archive", "--max-bytes"].contains(&key.as_str()))
-            || (key == "--plan-file" && !matches!(action, "apply" | "deletion-apply"))
-            || (key == "--previous-archive"
-                && !matches!(action, "deletion-plan" | "deletion-apply"))
-            || (matches!(action, "export" | "inventory")
-                && ["--connection-file", "--epoch"].contains(&key.as_str()))
         {
             return Err("migration-arguments");
         }
@@ -176,8 +128,6 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     }
     Ok(Options {
         action: action.to_owned(),
-        only_unmapped,
-        mailboxes,
         values,
     })
 }
@@ -196,62 +146,12 @@ fn run(options: Options) -> Result<Json> {
         return Err("migration-arguments");
     }
     let mut archive = archive::Archive::open(get("--archive")?, maximum)?;
-    if matches!(options.action.as_str(), "deletion-plan" | "deletion-apply") {
-        let previous = archive::Archive::open(get("--previous-archive")?, maximum)?;
-        let folders = options.mailboxes
-            || (options.action == "deletion-apply"
-                && reconcile::read_plan(get("--plan-file")?)?
-                    .get("format")
-                    .and_then(Json::as_u64)
-                    == Some(4));
-        return if folders {
-            folder_deletions::run(&archive, &previous, &options)
-        } else {
-            deletions::run(&archive, &previous, &options)
-        };
-    }
     if options.action == "compare" {
         let against = archive::Archive::open(get("--against-archive")?, maximum)?;
         return compare::run(&archive, &against);
     }
     if options.action == "verify" {
         return archive.verify();
-    }
-    if matches!(options.action.as_str(), "plan" | "apply") {
-        let retained = if options.action == "apply" {
-            Some(reconcile::read_plan(get("--plan-file")?)?)
-        } else {
-            None
-        };
-        let run = if options.mailboxes
-            || retained
-                .as_ref()
-                .is_some_and(|p| p.get("format").and_then(Json::as_u64) == Some(2))
-        {
-            folder_reconcile::run
-        } else {
-            reconcile::run
-        };
-        return run(
-            &archive,
-            get("--connection-file")?,
-            get("--epoch")?,
-            get("--account")?,
-            retained,
-        );
-    }
-    if options.action == "import" {
-        let run = if options.only_unmapped {
-            unmapped::run
-        } else {
-            import::run
-        };
-        return run(
-            &archive,
-            get("--connection-file")?,
-            get("--epoch")?,
-            get("--account")?,
-        );
     }
     let session = get("--session")?;
     let account = get("--account")?;
@@ -539,56 +439,14 @@ mod tests {
             vec!["export", "--archive"],
             vec!["inventory", "--connection-file", "owner"],
             vec!["inventory", "--epoch", "epoch"],
-            vec!["inventory", "--plan-file", "plan"],
+            vec!["import", "--archive", "one"],
             vec!["inventory", "--password", "secret"],
             vec!["compare", "--password-file", "secret"],
             vec!["compare", "--connection-file", "owner"],
             vec!["compare", "--session", "https://example.test"],
             vec!["export", "--against-archive", "other"],
-            vec!["export", "--previous-archive", "other"],
-            vec!["deletion-plan", "--plan-file", "plan"],
-            vec!["deletion-apply", "--only-unmapped"],
-            vec!["deletion-apply", "--against-archive", "other"],
         ] {
             assert!(arguments(args.into_iter().map(OsString::from)).is_err());
-        }
-    }
-}
-
-#[cfg(test)]
-mod unmapped_arguments {
-    use super::*;
-    #[test]
-    fn only_unmapped_is_an_import_only_single_flag() {
-        let parse = |args: &[&str]| arguments(args.iter().map(OsString::from));
-        assert!(parse(&["import", "--only-unmapped"]).is_ok_and(|v| v.only_unmapped));
-        assert!(parse(&["import"]).is_ok_and(|v| !v.only_unmapped));
-        assert!(parse(&["import", "--only-unmapped", "--only-unmapped"]).is_err());
-        for action in ["export", "inventory", "verify", "compare", "plan", "apply"] {
-            assert!(parse(&[action, "--only-unmapped"]).is_err());
-        }
-    }
-}
-
-#[cfg(test)]
-mod mailbox_plan_arguments {
-    use super::*;
-    #[test]
-    fn mailbox_selector_is_a_plan_only_single_flag() {
-        let parse = |args: &[&str]| arguments(args.iter().map(OsString::from));
-        assert!(parse(&["plan", "--mailboxes"]).is_ok_and(|v| v.mailboxes));
-        assert!(parse(&["deletion-plan", "--mailboxes"]).is_ok_and(|v| v.mailboxes));
-        assert!(parse(&["plan"]).is_ok_and(|v| !v.mailboxes));
-        assert!(parse(&["plan", "--mailboxes", "--mailboxes"]).is_err());
-        for action in [
-            "export",
-            "inventory",
-            "verify",
-            "compare",
-            "import",
-            "apply",
-        ] {
-            assert!(parse(&[action, "--mailboxes"]).is_err());
         }
     }
 }

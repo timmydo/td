@@ -15,8 +15,9 @@ fn help_names_the_services_and_omits_local_store_commands() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("serve receive|web|relay|upkeep|acme"));
-    assert!(help.contains("postgres device-create"));
+    assert!(help.contains("operator COMMAND"));
     for old in [
+        "postgres ",
         "store init",
         "store verify",
         "backup --root",
@@ -30,6 +31,7 @@ fn help_names_the_services_and_omits_local_store_commands() {
 #[test]
 fn obsolete_commands_refuse_without_accessing_a_store() {
     for args in [
+        vec!["postgres", "device-list"],
         vec!["store", "init", "--root", "/absent"],
         vec!["store", "verify", "--root", "/absent", "--all"],
         vec!["backup", "--root", "/absent", "--destination", "/absent"],
