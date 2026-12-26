@@ -3656,9 +3656,10 @@ impl Runtime {
         let Some(service) = self.services.get_mut(index) else {
             return;
         };
-        let brief = service
+        let uptime = service
             .started
-            .is_some_and(|at| at.elapsed() < backoff::MIN_UPTIME);
+            .map_or(backoff::MIN_UPTIME, |at| at.elapsed());
+        let brief = uptime < backoff::MIN_UPTIME;
         let success = code == Some(0);
         let kind = service.unit.kind;
         let restart = service.unit.restart;
@@ -3698,7 +3699,7 @@ impl Runtime {
         }
 
         let outcome = backoff::Outcome::Exited {
-            brief,
+            uptime,
             success,
             reactivate: service.unit.activate_primary && recheck && self.shutdown.is_none(),
         };

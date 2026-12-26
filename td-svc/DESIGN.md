@@ -999,12 +999,17 @@ delay = min(BASE * 2^(consecutive_failures - 1), CAP)
 BASE = 100ms   CAP = 5min   MIN_UPTIME = 1s
 ```
 
-The counter resets only on a run that lasted **and** ended cleanly — both,
-not either. Resetting on any run longer than `MIN_UPTIME` lets a daemon that
-crashes just *above* it restart at the base delay forever: ~50 restarts a
-minute, escalating never and, because the log gate fires only on an
-escalation, saying nothing. Resetting on any clean exit has the mirror
+The counter resets on a run that lasted `MIN_UPTIME` **and** ended cleanly:
+both, not either. Resetting on any run longer than `MIN_UPTIME` lets a
+daemon that crashes just *above* it restart at the base delay forever: ~50
+restarts a minute, escalating never and, because the log gate fires only on
+an escalation, saying nothing. Resetting on any clean exit has the mirror
 problem for a daemon that exits 0 immediately.
+
+A run as long as `CAP` forgives every failure before it, however it ends:
+its own crash counts as the first, restarts at `BASE` and is logged. Such
+restarts are no more frequent than the capped hold's, and a daemon that
+crashes now and then through weeks of uptime never earns that hold.
 
 No jitter: jitter spreads a herd of clients across a shared server, and
 local supervision has no herd. Log the first failure and the transition into

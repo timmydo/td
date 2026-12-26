@@ -35,9 +35,12 @@ pub fn after_failure(previous: u32) -> u32 {
     previous.saturating_add(1)
 }
 
-/// A prolonged crash and a short clean exit both count as failures.
-pub fn next_count(previous: u32, brief: bool, success: bool) -> u32 {
-    if brief || !success {
+/// The count after a run of `uptime`. A crash and a short clean exit both
+/// count. A run as long as `CAP` forgives what came before it: restarting at
+/// once after such runs is no more often than the capped hold itself.
+pub fn next_count(previous: u32, uptime: Duration, success: bool) -> u32 {
+    let previous = if uptime >= CAP { 0 } else { previous };
+    if uptime < MIN_UPTIME || !success {
         after_failure(previous)
     } else {
         0
@@ -83,7 +86,7 @@ use crate::ordering::Phase;
 pub enum Outcome {
     SpawnFailed,
     Exited {
-        brief: bool,
+        uptime: Duration,
         success: bool,
         reactivate: bool,
     },
@@ -119,13 +122,13 @@ pub fn plan(kind: Kind, restart: Restart, previous: u32, outcome: Outcome) -> Pl
             failures
         }
         Outcome::Exited {
-            brief,
+            uptime,
             success,
             reactivate,
         } => {
             if !restart.retries(kind, success) {
                 let daemon = kind == Kind::Daemon;
-                let failures = if daemon && success && !brief {
+                let failures = if daemon && success && uptime >= MIN_UPTIME {
                     0
                 } else {
                     previous
@@ -143,7 +146,7 @@ pub fn plan(kind: Kind, restart: Restart, previous: u32, outcome: Outcome) -> Pl
                     schedule: Schedule::Idle,
                 };
             }
-            next_count(previous, brief, success)
+            next_count(previous, uptime, success)
         }
     };
     let wait = delay(failures);
@@ -247,7 +250,7 @@ mod tests {
         use Outcome::*;
         use Restart::*;
         let fail = Exited {
-            brief: false,
+            uptime: MIN_UPTIME,
             success: false,
             reactivate: true,
         };
@@ -265,7 +268,7 @@ mod tests {
         assert_eq!(plan(Daemon, Never, 6, fail).failures, 6);
         for brief in [true, false] {
             let exit = Exited {
-                brief,
+                uptime: if brief { Duration::ZERO } else { MIN_UPTIME },
                 success: true,
                 reactivate: true,
             };
@@ -292,11 +295,15 @@ mod tests {
     }
 
     #[test]
-    fn only_long_clean_runs_reset_and_only_daemons_retry() {
-        assert_eq!(next_count(8, false, true), 0);
-        assert_eq!(next_count(8, true, true), 9);
-        assert_eq!(next_count(8, false, false), 9);
-        assert_eq!(next_count(u32::MAX, true, false), u32::MAX);
+    fn a_clean_or_a_capped_run_resets_and_only_daemons_retry() {
+        assert_eq!(next_count(8, MIN_UPTIME, true), 0);
+        assert_eq!(next_count(8, Duration::ZERO, true), 9);
+        assert_eq!(next_count(8, MIN_UPTIME, false), 9);
+        assert_eq!(next_count(u32::MAX, Duration::ZERO, false), u32::MAX);
+        let almost = CAP - Duration::from_millis(1);
+        assert_eq!(next_count(8, almost, false), 9);
+        assert_eq!(next_count(u32::MAX, CAP, false), 1);
+        assert_eq!(next_count(8, CAP, true), 0);
         for policy in [Restart::Always, Restart::OnFailure, Restart::Never] {
             for success in [true, false] {
                 assert!(!policy.retries(Kind::Oneshot, success));
