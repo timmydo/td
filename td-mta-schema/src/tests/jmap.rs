@@ -322,7 +322,7 @@ fn read_blob(e: &Eng<'_>, id: &V) -> Vec<u8> {
 /// Every page of one query call, following tokens: the rows, and
 /// whether any page was cut.
 fn pages(m: &mut Mta<'_>, e: &Eng<'_>, name: &str, args: &[A]) -> (Vec<Vec<V>>, bool) {
-    pages_as(m, e, FRONTEND, name, args)
+    pages_as(m, e, OWNER, name, args)
 }
 
 /// The same as `role`.
@@ -565,7 +565,7 @@ fn email_metadata_and_bodies_are_postgres_s() {
             assert_eq!(sha(&bytes), row[6]);
         }
         // The audit's body (4b's audit_blobs): the same read.
-        let audit = m.all(e, FRONTEND, "audit_blobs", &[a(id(3)), a(zeros())]);
+        let audit = m.all(e, OWNER, "audit_blobs", &[a(id(3)), a(zeros())]);
         assert_eq!(audit.len(), 3);
         for (row, body) in audit.iter().zip(bodies) {
             assert_eq!(read_blob(e, &row[5]), body);
@@ -785,7 +785,7 @@ fn derived_rows_are_postgres_s() {
         ));
         let got = m.query(
             e,
-            FRONTEND,
+            OWNER,
             "summary_rows",
             &[a(id(3)), arr(&[nid(0xB2, 18)]), u(9)],
         );
@@ -844,7 +844,7 @@ fn derived_rows_are_postgres_s() {
         ] {
             let got = m.query(
                 e,
-                FRONTEND,
+                OWNER,
                 "summary_rows",
                 &[a(id(3)), arr(asked), u(version)],
             );
@@ -852,13 +852,8 @@ fn derived_rows_are_postgres_s() {
         }
         // 16 blobs of four fields: 64 rows, both limits at their most.
         assert_eq!(
-            m.query(
-                e,
-                FRONTEND,
-                "summary_rows",
-                &[a(id(3)), arr(&sixteen), u(1)]
-            )
-            .len(),
+            m.query(e, OWNER, "summary_rows", &[a(id(3)), arr(&sixteen), u(1)])
+                .len(),
             64
         );
 
@@ -967,7 +962,7 @@ fn derived_rows_are_postgres_s() {
         ] {
             let got = m.query(
                 e,
-                FRONTEND,
+                OWNER,
                 "interpretation",
                 &[a(id(3)), a(blobs[n].clone()), u(version)],
             );
@@ -987,7 +982,7 @@ fn derived_rows_are_postgres_s() {
         }
         let got = m.query(
             e,
-            FRONTEND,
+            OWNER,
             "interpretation",
             &[a(id(3)), a(blobs[0].clone()), u(1)],
         );
@@ -2126,7 +2121,7 @@ fn the_metadata_audit_reads_what_postgres_reads() {
         // the view's ORDER BY ordinal; another email's none.
         let receipts = m.query(
             e,
-            FRONTEND,
+            OWNER,
             "audit_receipt_recipients",
             &[a(id(4)), a(id(0xEF))],
         );
@@ -2138,13 +2133,13 @@ fn the_metadata_audit_reads_what_postgres_reads() {
         assert_eq!(receipts, want);
         let none = m.query(
             e,
-            FRONTEND,
+            OWNER,
             "audit_receipt_recipients",
             &[a(id(4)), a(zeros())],
         );
         assert!(none.is_empty());
         // get: a page from an id whose first row has it.
-        let first = &m.query(e, FRONTEND, "audit_emails", &[a(id(4)), a(nid(0, 7))])[0];
+        let first = &m.query(e, OWNER, "audit_emails", &[a(id(4)), a(nid(0, 7))])[0];
         assert_eq!(first, &emails_all[7]);
     });
 }

@@ -2773,7 +2773,7 @@ fn a_destroy_deletes_what_postgres_deletes() {
         assert_eq!(kw.len(), 3);
         let anchors = m.query(e, FRONTEND, "email_anchors", &[acct(), ids(&[1, 2])]);
         assert_eq!(anchors, [vec![id(1), V::U(5)]]);
-        let members = m.query(e, FRONTEND, "thread_members", &[acct(), ids(&[50, 51, 52])]);
+        let members = m.query(e, OWNER, "thread_members", &[acct(), ids(&[50, 51, 52])]);
         assert_eq!(
             members
                 .iter()
@@ -3981,7 +3981,7 @@ fn change_rows(
     let mut rows = vec![];
     let mut cont: Option<Vec<u8>> = None;
     loop {
-        let (d, page, next) = m.page(e, FRONTEND, name, args, cont.as_deref()).unwrap();
+        let (d, page, next) = m.page(e, OWNER, name, args, cont.as_deref()).unwrap();
         rows.extend(page.iter().map(|r| change(r)));
         if !d.partial {
             return rows;
@@ -4061,7 +4061,7 @@ fn the_change_log_reads_as_postgres_s() {
         assert!(m
             .query(
                 e,
-                FRONTEND,
+                OWNER,
                 "change_history",
                 &[a(id(SECOND_ACCOUNT)), u(0), u(0)]
             )
@@ -4075,10 +4075,10 @@ fn the_change_log_reads_as_postgres_s() {
         // reads. change_rows follows a partial page's token all the
         // same, as td-mta must.
         assert_eq!(cut, 0);
-        for role in ["frontend", "relay", "owner"] {
-            assert!(holds(m, role, "change_page") && holds(m, role, "change_history"));
+        assert!(holds(m, "frontend", "change_page"));
+        for role in ["frontend", "receive", "relay", "acme"] {
+            assert!(!holds(m, role, "change_history"), "{role}");
         }
-        assert!(!holds(m, "receive", "change_page") && !holds(m, "acme", "change_history"));
     });
 }
 

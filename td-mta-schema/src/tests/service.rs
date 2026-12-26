@@ -709,11 +709,11 @@ fn acme_saves_and_publishes_as_postgres_does() {
         // active(): only a published row; generations() every row in
         // profile order.
         assert_eq!(
-            m.query(e, ACME, "acme_active", &[s("mail")]),
+            m.query(e, OWNER, "acme_active", &[s("mail")]),
             Vec::<Vec<V>>::new()
         );
         assert_eq!(
-            m.query(e, ACME, "acme_active", &[s("public")]),
+            m.query(e, OWNER, "acme_active", &[s("public")]),
             [vec![
                 V::U(3),
                 blob_of(chain),
@@ -767,7 +767,7 @@ fn bind_certificates(
 fn a_service_reads_its_own_bindings_as_the_views_did() {
     with_world(32, |m, db, e, _| {
         // Materials 0x91.. each bound to one login at the selected
-        // version 0x70; 0x9F bound to frontend at an old version.
+        // version 0x70; 0x9F bound to relay at an old version.
         let content: &[u8] = b"pem!";
         let tk = upload(db, content);
         let up = [Upload {
@@ -785,10 +785,10 @@ fn a_service_reads_its_own_bindings_as_the_views_did() {
             bind_materials(m, e, login, VERSION, ids(&[n]));
             bound.push((login, VERSION, n));
         }
-        bind_materials(m, e, "td_mta_frontend", VERSION, ids(&[0x95]));
-        bound.push(("td_mta_frontend", VERSION, 0x95));
-        bind_materials(m, e, "td_mta_frontend", OLD_VERSION, ids(&[0x9F]));
-        bound.push(("td_mta_frontend", OLD_VERSION, 0x9F));
+        bind_materials(m, e, "td_mta_relay", VERSION, ids(&[0x95]));
+        bound.push(("td_mta_relay", VERSION, 0x95));
+        bind_materials(m, e, "td_mta_relay", OLD_VERSION, ids(&[0x9F]));
+        bound.push(("td_mta_relay", OLD_VERSION, 0x9F));
         // Certificates: public2 and legacy2 published, staged not;
         // public2 bound to frontend and relay, staged to frontend,
         // legacy2 to frontend at the old version.
@@ -831,7 +831,9 @@ fn a_service_reads_its_own_bindings_as_the_views_did() {
         // The views' model: a login's bindings at the selected version,
         // and for certificates the profile's row with active_generation>0.
         for (role, login) in LOGINS {
-            for n in (0x91..=0x95).chain([0x9F]) {
+            // Only the relay reads materials, and only the others certificates.
+            let materials = (0x91..=0x95).chain([0x9F]);
+            for n in materials.filter(|_| *role == "relay") {
                 let want: Vec<Vec<V>> = if bound.contains(&(login, VERSION, n)) {
                     vec![vec![V::U(2), V::U(4), bytes(0x55, 32), blob_of(content)]]
                 } else {
@@ -842,6 +844,9 @@ fn a_service_reads_its_own_bindings_as_the_views_did() {
                     want,
                     "{role} {n:x}"
                 );
+            }
+            if *role == "relay" {
+                continue;
             }
             let mut listed = vec![];
             for p in ["public2", "staged", "legacy2", "absent"] {
@@ -871,7 +876,8 @@ fn a_service_reads_its_own_bindings_as_the_views_did() {
                 "{role}"
             );
         }
-        // The frontend sees public2 alone; relay too; the others none.
+        // The frontend sees public2 alone. What another login has, receive does
+        // not see.
         assert_eq!(
             m.query(e, "receive", "service_certificate_generations", &[]),
             Vec::<Vec<V>>::new()
@@ -1309,7 +1315,7 @@ fn check_log_pages(m: &mut Mta<'_>, e: &Eng<'_>, logs: &Logs) {
     expected.sort_unstable_by_key(|r| r.0);
     let mut before = u64::MAX;
     while !expected.is_empty() {
-        let page = m.query(e, FRONTEND, "log_page", &[u(before)]);
+        let page = m.query(e, OWNER, "log_page", &[u(before)]);
         assert_eq!(page.len(), expected.len().min(100));
         for row in page {
             let (id, at, profile, event) = expected.pop().unwrap();
@@ -1317,7 +1323,7 @@ fn check_log_pages(m: &mut Mta<'_>, e: &Eng<'_>, logs: &Logs) {
             before = *id;
         }
     }
-    assert!(m.query(e, FRONTEND, "log_page", &[u(before)]).is_empty());
+    assert!(m.query(e, OWNER, "log_page", &[u(before)]).is_empty());
 }
 
 #[test]
@@ -1661,7 +1667,7 @@ fn log_pages_are_postgres_s() {
             }
         }
         // A page holds 100 rows, newest first.
-        let page = m.query(e, FRONTEND, "log_page", &[u(u64::MAX)]);
+        let page = m.query(e, OWNER, "log_page", &[u(u64::MAX)]);
         assert_eq!(page.len(), 100);
         assert_eq!((page[0][0].u(), page[99][0].u()), (260, 161));
     });
@@ -1683,7 +1689,7 @@ fn log_walk(
     let mut from = before;
     let mut queries = 0;
     loop {
-        let page = m.query(e, FRONTEND, "log_page", &[u(from)]);
+        let page = m.query(e, OWNER, "log_page", &[u(from)]);
         queries += 1;
         for r in &page {
             if r[1].t() < cutoff || kept.len() == limit {

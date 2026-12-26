@@ -245,8 +245,6 @@ pub enum Body {
     /// A message of `len` bytes: headers, a text part and, past 16 KiB,
     /// a base64 attachment.
     Message { seed: u64, n: u64, len: u64 },
-    /// A MIME part table.
-    Parts { seed: u64, n: u64 },
     /// A search row's fields.
     Fields { seed: u64, n: u64 },
     /// A search row's candidate text: words, a planted term perhaps.
@@ -344,13 +342,6 @@ impl Body {
                     }
                 }
                 out.truncate(len);
-            }
-            Body::Parts { seed, n } => {
-                let mut r = Rng::new(derive(seed, 3, n));
-                let len = 96 + r.below(416) as usize;
-                for _ in 0..len {
-                    out.push(r.next() as u8);
-                }
             }
             Body::Fields { seed, n } => {
                 let mut r = Rng::new(derive(seed, 4, n));

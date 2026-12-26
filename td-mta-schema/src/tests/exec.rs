@@ -393,12 +393,16 @@ impl<'s> Mta<'s> {
             .code
     }
 
-    /// The server's grant check: `role` holds `st`.
+    /// The server's grant check: `role` holds `st`. A statement that only the
+    /// owner holds is run by no service, and may join any role's transaction.
     fn granted(&self, role: &str, st: u16) {
-        let r = self.s.role(role).unwrap_or_else(|| panic!("role {role}"));
-        let holds = self.s.statements()[usize::from(st)].roles & (1 << r) != 0;
+        let bit = |name: &str| {
+            let r = self.s.role(name).unwrap_or_else(|| panic!("role {name}"));
+            1 << r
+        };
+        let roles = self.s.statements()[usize::from(st)].roles;
         assert!(
-            holds,
+            roles & bit(role) != 0 || roles == bit("owner"),
             "{role} does not hold {}",
             self.s.text(self.s.statements()[usize::from(st)].name)
         );

@@ -1086,10 +1086,8 @@ fn a_delivery_body_is_postgres_s() {
         let mut answers = vec![];
         for (generation, acct, sub, route, dest, maximum) in cases {
             let want = delivery_model(&w, &subs, generation, acct, sub, route, dest, maximum);
-            for role in [RELAY, FRONTEND, OWNER] {
-                let got = delivery_port(m, e, role, generation, acct, sub, route, dest, maximum);
-                assert_eq!(got, want, "{role} {sub:02x?} {route} {maximum}");
-            }
+            let got = delivery_port(m, e, OWNER, generation, acct, sub, route, dest, maximum);
+            assert_eq!(got, want, "{sub:02x?} {route} {maximum}");
             answers.push(match want {
                 Delivery::Ok { length, .. } => format!("ok {length}"),
                 d => format!("{d:?}"),
@@ -1115,7 +1113,7 @@ fn a_delivery_body_is_postgres_s() {
         // The difference from attempt_body: a completed submission.
         let args = |sub: &[u8]| vec![by(&a1), by(sub), s("smtp"), by(&d)];
         assert!(m.query(e, RELAY, "attempt_body", &args(&done)).is_empty());
-        assert_eq!(m.query(e, RELAY, "delivery_body", &args(&done)).len(), 1);
+        assert_eq!(m.query(e, OWNER, "delivery_body", &args(&done)).len(), 1);
     });
 }
 
@@ -2414,7 +2412,7 @@ fn a_free_junk_name_is_postgres_s() {
             |m: &mut Mta<'_>, e: &Eng<'_>, acct: &[u8], folders: &[Folder], want: Option<&str>| {
                 let model = junk_model(folders);
                 assert_eq!(model.as_deref(), want);
-                for role in ["receive", FRONTEND, OWNER] {
+                for role in ["receive", OWNER] {
                     assert_eq!(junk_port(m, e, role, acct, folders), model, "{role}");
                 }
             };
@@ -2541,15 +2539,11 @@ fn a_destroy_s_shared_blobs_are_postgres_s() {
                      want: &[Vec<u8>]| {
             let model = shared_model(emails, &a1, set, old);
             assert_eq!(model, want);
-            let mut cut = 0;
-            for role in [FRONTEND, OWNER] {
-                let args = [by(&a1), arr(set), u(old)];
-                let (rows, cuts) = pages(m, e, role, "destroy_blob_emails", &args);
-                let got: Vec<Vec<u8>> = rows.iter().map(|r| r[0].by().to_vec()).collect();
-                assert_eq!(got, model, "{role}");
-                cut += cuts;
-            }
-            cut
+            let args = [by(&a1), arr(set), u(old)];
+            let (rows, cuts) = pages(m, e, OWNER, "destroy_blob_emails", &args);
+            let got: Vec<Vec<u8>> = rows.iter().map(|r| r[0].by().to_vec()).collect();
+            assert_eq!(got, model);
+            cuts
         };
         // A full batch of 256 bodies, one email each (s9_named's, at 1):
         // 256 entries and their rows and 256 ends, one page.

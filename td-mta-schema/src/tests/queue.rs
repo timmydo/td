@@ -560,7 +560,7 @@ fn a_phase_publication_writes_what_postgres_writes() {
         ];
         ok(m.txn(e, RELAY, &calls));
         assert_eq!(
-            m.query(e, RELAY, "attempt_reservation", &[acct(), a(id(ATT))]),
+            m.query(e, OWNER, "attempt_reservation", &[acct(), a(id(ATT))]),
             [vec![enc(&[0, 1])]]
         );
         // Phase 4 (Accepted): consume, state 4, the data reply; 2 is
@@ -1607,7 +1607,7 @@ fn pages(m: &mut Mta<'_>, e: &Eng<'_>, name: &str, args: &[A]) -> (Vec<Vec<V>>, 
     let mut cuts = 0;
     let mut cont: Option<Vec<u8>> = None;
     loop {
-        let (d, rows, next) = m.page(e, RELAY, name, args, cont.as_deref()).unwrap();
+        let (d, rows, next) = m.page(e, OWNER, name, args, cont.as_deref()).unwrap();
         out.extend(rows);
         if !d.partial {
             return (out, cuts);
@@ -2224,7 +2224,7 @@ fn the_route_owner_s_upkeep_is_postgres_s() {
         let mut after = txt("");
         let mut sizes = vec![];
         loop {
-            let rows = m.all(e, RELAY, "route_owner_page", &[acct(), a(after.clone())]);
+            let rows = m.all(e, OWNER, "route_owner_page", &[acct(), a(after.clone())]);
             let names: Vec<_> = rows.into_iter().map(|r| r[0].clone()).collect();
             let Some(last) = names.last() else { break };
             assert!(*last > after);
@@ -2537,7 +2537,7 @@ fn the_attempt_discovery_reads_are_postgres_s() {
         assert!(!busy(m, e, "r6"));
         // reclaim_abandoned's `a.active AND NOT EXISTS(current owner)`.
         let abandoned = |m: &mut Mta<'_>, e: &Eng<'_>| -> Vec<V> {
-            m.all(e, RELAY, "abandoned_attempts", &[acct(), s("")])
+            m.all(e, OWNER, "abandoned_attempts", &[acct(), s("")])
                 .into_iter()
                 .map(|r| r[0].clone())
                 .collect()
@@ -2548,7 +2548,7 @@ fn the_attempt_discovery_reads_are_postgres_s() {
         // in route order (active_route_attempt's).
         clock.advance_ms(30_000);
         m.expires_ms = (NOW + 30_000) as u64 + 3_600_000;
-        ok(m.txn(e, RELAY, &[("route_reclaim", vec![acct()])]));
+        ok(m.txn(e, OWNER, &[("route_reclaim", vec![acct()])]));
         assert_eq!(abandoned(m, e), [id(0xC3), id(0xC4), id(0xC5), id(ATT)]);
         assert_eq!(
             m.query(e, RELAY, "route_owner", &[acct(), s(ROUTE)])[0][1..3],

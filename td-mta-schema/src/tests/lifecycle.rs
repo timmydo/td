@@ -839,7 +839,7 @@ fn an_expiry_publishes_what_postgres_publishes() {
         // publish()'s recipient SELECT: the pending rows, without a
         // reservation (expiry_subset finds none).
         assert!(m
-            .query(e, RELAY, "expiry_subset", &[acct(), a(sub.clone())])
+            .query(e, OWNER, "expiry_subset", &[acct(), a(sub.clone())])
             .is_empty());
         let want: Vec<Vec<V>> = before
             .iter()
@@ -890,7 +890,7 @@ fn an_expiry_publishes_what_postgres_publishes() {
         );
         // receipt()'s read.
         assert_eq!(
-            m.query(e, RELAY, "expiry_receipt", &[acct(), a(id(0x61))]),
+            m.query(e, OWNER, "expiry_receipt", &[acct(), a(id(0x61))]),
             [vec![
                 digest(0x61),
                 sub.clone(),
@@ -902,9 +902,9 @@ fn an_expiry_publishes_what_postgres_publishes() {
             ]]
         );
         assert!(m
-            .query(e, RELAY, "expiry_receipt", &[acct(), a(id(0x62))])
+            .query(e, OWNER, "expiry_receipt", &[acct(), a(id(0x62))])
             .is_empty());
-        assert_eq!(m.query(e, RELAY, "expiry_progress", &[]), [vec![V::T(NOW)]]);
+        assert_eq!(m.query(e, OWNER, "expiry_progress", &[]), [vec![V::T(NOW)]]);
 
         // 101 queued: LIMIT 100 takes 0 to 99, one stays pending, so the
         // submission stays open and its notification 0.
@@ -972,14 +972,14 @@ fn an_expiry_publishes_what_postgres_publishes() {
             ],
         ));
         assert_eq!(
-            m.query(e, RELAY, "expiry_subset", &[acct(), a(held.clone())]),
+            m.query(e, OWNER, "expiry_subset", &[acct(), a(held.clone())]),
             [vec![id(0xAC), enc(&[0, 1]), V::B(true)]]
         );
         let before = recipients_of(m, e, held.clone());
         assert_eq!(
             m.query(
                 e,
-                RELAY,
+                OWNER,
                 "expiry_reserved",
                 &[acct(), a(held.clone()), a(id(0xAC))]
             ),
@@ -1598,7 +1598,7 @@ fn expiry_shares_one_clock_admission_across_submissions() {
         assert_eq!(submissions[7][1..3], [V::N, V::U(0)]);
         assert_eq!(recipients_of(m, e, id(0x98))[93][1], V::U(1));
         assert_eq!(dump(m, e, "d5_attempts"), [vec![id(0xA9), V::B(false)]]);
-        assert_eq!(m.query(e, RELAY, "expiry_progress", &[]), [vec![V::T(NOW)]]);
+        assert_eq!(m.query(e, OWNER, "expiry_progress", &[]), [vec![V::T(NOW)]]);
         let mut again = expiry_item(18, 0x71, id(0x98), at, &[93]).to_vec();
         again.extend(expiry_item(19, 0x72, id(0x99), at, &[0]));
         again.push(expiry_publish(18, at));
@@ -1683,7 +1683,7 @@ fn expiry_receipts_and_the_token_are_postgres_s() {
         want.extend([id(0x61), id(0x62)]);
         check(m, e, want);
         assert_eq!(
-            m.query(e, RELAY, "expiry_progress", &[]),
+            m.query(e, OWNER, "expiry_progress", &[]),
             [vec![V::T(t0 + 12_000)]]
         );
         let mut now = t0 + 12_000;
@@ -1783,7 +1783,7 @@ fn td_page(
         Some((ce, cid)) => {
             let mut args = route.to_vec();
             args.extend([t(*ce), a(cid.clone())]);
-            let (r, c) = pages(m, e, RELAY, "expiry_candidates_tie", &args);
+            let (r, c) = pages(m, e, OWNER, "expiry_candidates_tie", &args);
             rows.extend(r);
             cuts += c;
             ce.checked_add(1)

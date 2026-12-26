@@ -419,7 +419,7 @@ command memberships_remove(account bytes(16), next u64, mailbox bytes(16),
 -- mailboxes in id order and `first`, the emails' change count.
 command mailboxes_touch(account bytes(16), next u64, first u32,
                         mailboxes [bytes(16); 256])
-        for frontend, receive, owner {
+        for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
     for mailbox, n in $mailboxes {
         require one mailboxes where account = $account and id = mailbox
@@ -448,7 +448,7 @@ query route_owner(account bytes(16), route text(64)) for relay, owner {
 -- expires_at<=$2`. Fence the oldest expired leases first. Another
 -- page is due when this returns true. A claim
 -- also checks its own lease directly, including past this page.
-command route_reclaim(account bytes(16)) for relay, owner {
+command route_reclaim(account bytes(16)) for owner {
     let leases = select route_name from route_owners using route_leases
         where account = $account and owner_boot is not null and expires_at <= now()
         order by key limit 64;
@@ -577,7 +577,7 @@ query submission_source(account bytes(16), email bytes(16)) for frontend, owner 
 
 -- postgres_publication::charge's read.
 query account_usage(account bytes(16))
-        for frontend, receive, relay, owner {
+        for receive, owner {
     select body_bytes, blob_count, upload_bytes, queue_bytes, queue_submissions
     from account_usage where account = $account
 }
@@ -773,7 +773,7 @@ query email_page_desc_tie_in(account bytes(16), mailbox bytes(16), at time,
 -- mailbox order; td-mta groups them. An email with none has no row,
 -- where PostgreSQL's had empty arrays.
 query email_mailbox_prefixes(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for owner {
     select m.email_id, m.mailbox_id, m.changed, b.changed as mailbox_changed
     from emails as e
         join memberships as m limit 9
@@ -787,7 +787,7 @@ query email_mailbox_prefixes(account bytes(16), ids [bytes(16); 16])
 -- COLLATE "C")` over `.. LIMIT 9`; td-db's text order is bytewise, as
 -- COLLATE "C".
 query email_keyword_prefixes(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for owner {
     select k.email_id, k.keyword, k.changed
     from emails as e
         join keywords as k limit 9
@@ -1036,7 +1036,7 @@ query role_mailboxes(account bytes(16), role text(64))
 -- which mailbox_list's sort_order and subscribed are not; relay
 -- selects no name.
 query receive_mailbox_names(account bytes(16))
-        for frontend, receive, owner {
+        for receive, owner {
     select id, name, parent_id, changed from mailboxes
     where account = $account
     order by key limit 256
@@ -1214,7 +1214,7 @@ command receive_deliver(account bytes(16), old u64, generation u64,
 command receive_summaries(accounts [bytes(16); 16], email bytes(16),
                           blob bytes(16), version u32, length u32,
                           digest bytes(32), fields [bytes(..16384); 4])
-        for frontend, receive, owner {
+        for owner {
     for acct in $accounts {
         require one accounts
             where id = acct and exists(select id from emails as e
@@ -1240,7 +1240,7 @@ command receive_interpretations(accounts [bytes(16); 16], email bytes(16),
                                 digest bytes(32), header_bytes u32,
                                 part_table blob, chunk_hashes bytes(..32768),
                                 manifest bytes(32))
-        for frontend, receive, owner {
+        for owner {
     for acct in $accounts {
         require one accounts
             where id = acct and exists(select id from emails as e
@@ -1337,7 +1337,7 @@ command receive_signature(accounts [bytes(16); 16], email bytes(16),
 -- is the observed store clock the scan admits by.
 query submission_due(account bytes(16), route text(64), destination bytes(32),
                      now time, states [u8; 2], lower time, after bytes(16))
-        for frontend, relay, owner {
+        for relay, owner {
     select s.id, p.next_attempt_at as due, s.expires_at
     from submissions as s using submissions_expiry
         join recipients as p using recipients_due limit 1 scan 64
@@ -1365,7 +1365,7 @@ query submission_due(account bytes(16), route text(64), destination bytes(32),
 -- the claim's snapshot at the claim's time; td-mta checks each row as
 -- publish_inner does and claims the ordinals it read.
 query due_recipients(account bytes(16), submission bytes(16), at time,
-                     states [u8; 2]) for frontend, relay, owner {
+                     states [u8; 2]) for relay, owner {
     select ordinal, uncertain, attempt_id, attempt_count, last_attempt_at,
         phase, rcpt_reply, data_reply, reason, changed, state,
         next_attempt_at
@@ -1569,7 +1569,7 @@ query email_anchors(account bytes(16), ids [bytes(16); 256])
 -- first 257 emails, over which td-mta folds survives and valid. More
 -- than 256 always holds one email the batch does not delete.
 query thread_members(account bytes(16), threads [bytes(16); 15])
-        for frontend, owner {
+        for owner {
     select t.id, t.changed, e.id as email, e.changed as email_changed
     from threads as t
         join emails as e using emails_thread limit 257
@@ -1592,7 +1592,7 @@ query thread_members(account bytes(16), threads [bytes(16); 15])
 -- limit stops at the first offender.
 query destroy_blob_emails(account bytes(16), blobs [bytes(16); 256],
                           old u64)
-        for frontend, owner {
+        for owner {
     select blob_id from emails using emails_blob
     where account = $account and blob_id in $blobs and changed > $old
     limit 1 scan 4096
@@ -1870,7 +1870,7 @@ command mailbox_destroy(account bytes(16), next u64, mailbox bytes(16))
 -- (sequence, operation). A page that is not partial but holds 128 rows
 -- is not the end.
 query change_page(account bytes(16), kind u8, sequence u64, operation u32)
-        for frontend, relay, owner {
+        for frontend, owner {
     select sequence, operation, action, object, kind from changes
         using changes_kind
     where account = $account and kind = $kind
@@ -1883,7 +1883,7 @@ query change_page(account bytes(16), kind u8, sequence u64, operation u32)
 -- 128`: from (sequence, operation) inclusive, td-mta passing (0, 0)
 -- for none and the last row's (sequence, operation + 1) to continue.
 query change_history(account bytes(16), sequence u64, operation u32)
-        for frontend, relay, owner {
+        for owner {
     select sequence, operation, action, object, kind from changes
     where account = $account
         and (sequence, operation) >= ($sequence, $operation)
@@ -1966,7 +1966,7 @@ command store_install(epoch bytes(16)) for owner {
 -- `SELECT inbox FROM td_mta.account_bootstraps WHERE account=$1 LIMIT
 -- 2`.
 query account_bootstrap(account bytes(16))
-        for frontend, receive, relay, owner {
+        for owner {
     select inbox from account_bootstraps where account = $account
 }
 
@@ -2213,7 +2213,7 @@ command material_add(id bytes(16), kind u8, length u32, checksum bytes(32),
 -- inclusive (all zeros first): a cut page continues by token, and a
 -- whole page of 4,096 from the successor of its last id.
 query usage_blobs(account bytes(16), after bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select b.id, b.length,
         exists(select blob_id from leases as l
             where l.account = b.account and l.blob_id = b.id) as leased,
@@ -2230,7 +2230,7 @@ query usage_blobs(account bytes(16), after bytes(16))
 -- the ids of those that count in the queue, which td-mta counts, paged as
 -- usage_blobs.
 query usage_submissions(account bytes(16), after bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select id from submissions
     where account = $account and id >= $after and charged
     order by key limit 4096 scan 4096
@@ -2242,7 +2242,7 @@ query usage_submissions(account bytes(16), after bytes(16))
 -- role, in id order from `after` inclusive and paged as usage_blobs,
 -- among which td-mta looks for a role named twice.
 query mailbox_roles(account bytes(16), after bytes(16))
-        for frontend, receive, relay, owner {
+        for owner {
     select id, role from mailboxes
     where account = $account and id >= $after and role is not null
     order by key limit 4096 scan 4096
@@ -2259,7 +2259,7 @@ query mailbox_roles(account bytes(16), after bytes(16))
 -- snapshot; the chunk count and ordinals are the blob's manifest,
 -- which td-db verifies on every read.
 query audit_blobs(account bytes(16), after bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select id, length, digest, created_at, changed, body from blobs
     where account = $account and id >= $after
     order by key limit 256
@@ -2314,7 +2314,7 @@ query email_metadata(account bytes(16), ids [bytes(16); 16])
 -- unexpired at the store clock it observed (PostgreSQL's
 -- clock_timestamp()), else Missing.
 query blob_read(account bytes(16), blob bytes(16))
-        for frontend, relay, owner {
+        for frontend, owner {
     select b.length, b.digest, b.created_at, b.changed, b.body,
         exists(select id from emails as e using emails_blob
             where e.account = b.account and e.blob_id = b.id) as by_email,
@@ -2325,7 +2325,7 @@ query blob_read(account bytes(16), blob bytes(16))
 }
 
 query blob_lease(account bytes(16), blob bytes(16))
-        for frontend, relay, owner {
+        for frontend, owner {
     select device_id, expires_at, uses, changed from leases
     where account = $account and blob_id = $blob
 }
@@ -2341,7 +2341,7 @@ query blob_lease(account bytes(16), blob bytes(16))
 -- 13, rule 1). A field past 4,000 bytes with its key is held in td-db's
 -- overflow pages (td-db DESIGN.md 8).
 query summary_rows(account bytes(16), blobs [bytes(16); 16], version u32)
-        for frontend, owner {
+        for owner {
     select s.blob_id, s.body_length, s.body_digest, f.ordinal, f.field
     from blob_summaries as s
         join blob_summary_fields as f limit 4
@@ -2372,7 +2372,7 @@ query search_descriptors(account bytes(16), blobs [bytes(16); 16],
 -- td_mta.blob_interpretations WHERE account=$1 AND blob_id=$2 AND
 -- version=$3`; the part table is a blob td-mta reads by BlobRead.
 query interpretation(account bytes(16), blob bytes(16), version u32)
-        for frontend, owner {
+        for owner {
     select body_length, body_digest, header_bytes, part_table, chunk_hashes,
         manifest_digest
     from blob_interpretations
@@ -2484,7 +2484,7 @@ query email_total_in(account bytes(16), mailbox bytes(16), lower time,
 -- for none, and the last row's received_at and the successor of its id
 -- after it.
 query thread_state(account bytes(16), thread bytes(16))
-        for frontend, receive, relay, owner {
+        for frontend, owner {
     select changed from threads where account = $account and id = $thread
 }
 
@@ -2500,7 +2500,7 @@ query thread_emails(account bytes(16), thread bytes(16), at time,
 -- identity_id,send_at,changed FROM td_mta.submissions WHERE account=$1
 -- AND id=$2`.
 query submission_row(account bytes(16), submission bytes(16))
-        for frontend, relay, owner {
+        for frontend, owner {
     select email_id, thread_id, identity_id, send_at, changed
     from submissions where account = $account and id = $submission
 }
@@ -2518,7 +2518,7 @@ query submission_row(account bytes(16), submission bytes(16))
 -- pages' rows (gap 5).
 query submission_page_asc(account bytes(16), identity bytes(16), at time,
                           after bytes(16), upper time)
-        for frontend, relay, owner {
+        for frontend, owner {
     select id, send_at, changed from submissions using submissions_sent_asc
     where account = $account and identity_id = $identity
         and (send_at, id) >= ($at, $after) and send_at <= $upper
@@ -2527,7 +2527,7 @@ query submission_page_asc(account bytes(16), identity bytes(16), at time,
 
 query submission_page_desc(account bytes(16), identity bytes(16), upper time,
                            lower time)
-        for frontend, relay, owner {
+        for frontend, owner {
     select id, send_at, changed from submissions using submissions_sent_order
     where account = $account and identity_id = $identity
         and send_at <= $upper and send_at >= $lower
@@ -2536,7 +2536,7 @@ query submission_page_desc(account bytes(16), identity bytes(16), upper time,
 
 query submission_page_desc_tie(account bytes(16), identity bytes(16),
                                at time, after bytes(16))
-        for frontend, relay, owner {
+        for frontend, owner {
     select id, send_at, changed from submissions using submissions_sent_order
     where account = $account and identity_id = $identity and send_at = $at
         and id > $after
@@ -2561,7 +2561,7 @@ query submission_page_desc_tie(account bytes(16), identity bytes(16),
 -- sweep orders what it reads by its own key (the commit message's
 -- decisions).
 
-query audit_emails(account bytes(16), after bytes(16)) for frontend, owner {
+query audit_emails(account bytes(16), after bytes(16)) for owner {
     select id, blob_id, thread_id, received_at, origin, peer_family,
         peer_octets, gateway, tls, ehlo, reverse_path, receipt_count,
         changed
@@ -2574,14 +2574,14 @@ query audit_emails(account bytes(16), after bytes(16)) for frontend, owner {
 -- email it reads; the table's check holds the ordinals under 1,000,
 -- and td-mta holds them to receipt_count and to 0, 1, .. in order.
 query audit_receipt_recipients(account bytes(16), email bytes(16))
-        for frontend, owner {
+        for owner {
     select ordinal, address from smtp_receipt_recipients
     where account = $account and email_id = $email
     order by key limit 1000
 }
 
 query audit_memberships(account bytes(16), email bytes(16),
-                        mailbox bytes(16)) for frontend, owner {
+                        mailbox bytes(16)) for owner {
     select email_id, mailbox_id, changed from memberships
     where account = $account and (email_id, mailbox_id) >= ($email, $mailbox)
     order by key limit 1024
@@ -2592,14 +2592,14 @@ query audit_memberships(account bytes(16), email bytes(16),
 -- the last row's key, since a 255-byte keyword has no successor the
 -- parameter holds.
 query audit_keywords(account bytes(16), email bytes(16), keyword text(255))
-        for frontend, owner {
+        for owner {
     select email_id, keyword, changed from keywords
     where account = $account and (email_id, keyword) > ($email, $keyword)
     order by key limit 1024
 }
 
 query audit_threads(account bytes(16), after bytes(16))
-        for frontend, receive, relay, owner {
+        for owner {
     select id, changed from threads where account = $account and id >= $after
     order by key limit 1024
 }
@@ -2607,7 +2607,7 @@ query audit_threads(account bytes(16), after bytes(16))
 -- Past (message_id, email), exclusive, as audit_keywords: '' and all
 -- zeros first, then the last row's key.
 query audit_anchors(account bytes(16), message_id text(1004),
-                    email bytes(16)) for frontend, receive, owner {
+                    email bytes(16)) for owner {
     select message_id, email_id, changed from thread_anchors
     where account = $account
         and (message_id, email_id) > ($message_id, $email)
@@ -2615,7 +2615,7 @@ query audit_anchors(account bytes(16), message_id text(1004),
 }
 
 query audit_submissions(account bytes(16), after bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select id, email_id, thread_id, identity_id, transmitted_blob_id,
         reverse_path, send_at, expires_at, recipient_count, completed_at,
         notification, notification_email_id, changed
@@ -2624,7 +2624,7 @@ query audit_submissions(account bytes(16), after bytes(16))
 }
 
 query audit_recipients(account bytes(16), submission bytes(16),
-                       ordinal u32) for frontend, relay, owner {
+                       ordinal u32) for owner {
     select submission_id, ordinal, address, state, uncertain, attempt_id,
         attempt_count, last_attempt_at, phase, next_attempt_at, rcpt_reply,
         data_reply, reason, diagnostic, changed
@@ -2635,7 +2635,7 @@ query audit_recipients(account bytes(16), submission bytes(16),
 }
 
 query audit_leases(account bytes(16), after bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select blob_id, device_id, expires_at, uses, changed from leases
     where account = $account and blob_id >= $after
     order by key limit 1024
@@ -2741,7 +2741,7 @@ command mailbox_create(account bytes(16), next u64, ordinal u32,
 -- blobs, only when the draft has any (gap 2).
 command draft_attachments(account bytes(16), next u64, device bytes(16),
                           blobs [bytes(16); 64])
-        for frontend, relay, owner {
+        for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
     for blob in $blobs {
         require one blobs
@@ -2970,7 +2970,7 @@ command relay_begin(account bytes(16), old u64, route text(64),
 -- recipients; a page cut by its frame or reads continues by token.
 query attempt_recipients(account bytes(16), submission bytes(16),
                          attempt bytes(16))
-        for frontend, relay, owner {
+        for relay, owner {
     select ordinal, phase, rcpt_reply, data_reply, reason, changed,
         last_attempt_at, uncertain, attempt_count, next_attempt_at
     from recipients
@@ -2987,7 +2987,7 @@ query attempt_recipients(account bytes(16), submission bytes(16),
 -- account_state's in the same snapshot.
 query envelope_submission(account bytes(16), submission bytes(16),
                           route text(64), destination bytes(32))
-        for frontend, relay, owner {
+        for relay, owner {
     select s.reverse_path, s.recipient_count, s.send_at, s.expires_at,
         s.completed_at, s.changed
     from submissions as s
@@ -3004,7 +3004,7 @@ query envelope_submission(account bytes(16), submission bytes(16),
 -- 100 ordinals.
 query envelope_recipients(account bytes(16), submission bytes(16),
                           ordinals [u32; 100])
-        for frontend, relay, owner {
+        for relay, owner {
     select ordinal, address, state, attempt_id, phase, attempt_count,
         last_attempt_at, next_attempt_at, changed, reason, diagnostic,
         uncertain
@@ -3024,7 +3024,7 @@ query envelope_recipients(account bytes(16), submission bytes(16),
 -- account_state's.
 query attempt_body(account bytes(16), submission bytes(16), route text(64),
                    destination bytes(32))
-        for frontend, relay, owner {
+        for relay, owner {
     select s.transmitted_blob_id, s.changed, b.length, b.digest, b.created_at,
         b.changed as blob_changed, b.body
     from submissions as s
@@ -3037,7 +3037,7 @@ query attempt_body(account bytes(16), submission bytes(16), route text(64),
 
 -- The recipients an attempt's outcome is reserved for.
 query attempt_reservation(account bytes(16), attempt bytes(16))
-        for relay, owner {
+        for owner {
     select ordinals from attempt_final_reservations
     where account = $account and attempt_id = $attempt
 }
@@ -3267,7 +3267,7 @@ command attempts_reclaim(account bytes(16), route text(64)?, ids [bytes(16); 64]
 -- one cannot be read; a destination filter here would hide the attempt
 -- that keeps a route whose destination changed busy.
 query route_active_attempt(account bytes(16), route text(64))
-        for frontend, relay, owner {
+        for relay, owner {
     select attempt_id, generation, destination from submission_attempts
         using active_route_attempt
     where account = $account and route_name = $route and active
@@ -3280,7 +3280,7 @@ query route_active_attempt(account bytes(16), route text(64))
 -- does and names to it one a call. Start after the empty name,
 -- then after the last route returned. Active names are unique.
 query abandoned_attempts(account bytes(16), after text(64))
-        for frontend, relay, owner {
+        for owner {
     select attempt_id, submission_id, route_name, destination, generation
     from submission_attempts as a using active_route_attempt
     where a.account = $account and a.active and a.route_name > $after
@@ -3353,7 +3353,7 @@ query route_health_state(account bytes(16), route text(64),
 }
 
 -- An account's health rows, by which td-mta finds those to retire.
-query route_health_keys(account bytes(16)) for relay, owner {
+query route_health_keys(account bytes(16)) for owner {
     select route_name, destination, revision, next_at, repair_generation
     from route_health where account = $account
     order by key limit 1025
@@ -3509,14 +3509,14 @@ command route_health_repair(account bytes(16), route text(64),
 -- Recheck retire_obsolete's eligibility at the commit clock. A
 -- protected owner cannot hold up a later page of idle owners.
 query route_owner_page(account bytes(16), after text(64))
-        for relay, owner {
+        for owner {
     select route_name from route_owners
         where account = $account and route_name > $after
         order by key limit 64
 }
 
 command route_owners_retire(account bytes(16), route text(64), names [text(64); 64])
-        for relay, owner {
+        for owner {
     for name in $names {
         delete from route_owners
             where account = $account and route_name = name and route_name != $route
@@ -3673,7 +3673,7 @@ command upload_publish(account bytes(16), next u64, device bytes(16),
 -- token.
 query expiry_candidates(account bytes(16), route text(64),
                         destination bytes(32), at time, lower time)
-        for frontend, relay, owner {
+        for relay, owner {
     select s.id, s.expires_at from submissions as s using submissions_expiry
     where s.account = $account and s.expires_at >= $lower
         and s.expires_at <= $at and s.completed_at is null
@@ -3690,7 +3690,7 @@ query expiry_candidates(account bytes(16), route text(64),
 query expiry_candidates_tie(account bytes(16), route text(64),
                             destination bytes(32), expires time,
                             after bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select s.id, s.expires_at from submissions as s using submissions_expiry
     where s.account = $account and s.expires_at = $expires and s.id > $after
         and s.completed_at is null
@@ -3707,7 +3707,7 @@ query expiry_candidates_tie(account bytes(16), route text(64),
 -- publish()'s `SELECT published_at FROM td_mta.queue_expiry_progress
 -- WHERE singleton FOR UPDATE`, read in the snapshot; expiry_batch_publish
 -- holds its rate limit at commit.
-query expiry_progress() for relay, owner {
+query expiry_progress() for owner {
     select published_at from queue_expiry_progress where singleton = true
 }
 
@@ -3731,7 +3731,7 @@ query queue_oldest(account bytes(16)) for owner {
 -- of 1,025 is whole. The join reads `active`, which td-mta requires
 -- (Integrity otherwise); the foreign key holds the attempt.
 query expiry_subset(account bytes(16), submission bytes(16))
-        for relay, owner {
+        for owner {
     select c.attempt_id, c.ordinals, a.active
     from attempt_final_reservations as c
         join submission_attempts as a
@@ -3751,7 +3751,7 @@ query expiry_subset(account bytes(16), submission bytes(16))
 -- LIMIT 100 FOR UPDATE`, by recipients_pending. A page cut by its frame
 -- continues by token.
 query expiry_recipients(account bytes(16), submission bytes(16))
-        for frontend, relay, owner {
+        for relay, owner {
     select ordinal, state, uncertain, attempt_id, attempt_count,
         last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
         reason, changed
@@ -3766,7 +3766,7 @@ query expiry_recipients(account bytes(16), submission bytes(16))
 -- submission holds at most 1,000 recipients.
 query expiry_reserved(account bytes(16), submission bytes(16),
                       attempt bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select ordinal, state, uncertain, attempt_id, attempt_count,
         last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
         reason, changed
@@ -3873,7 +3873,7 @@ command submission_expire(account bytes(16), next u64, submission bytes(16),
 -- new_sequence FROM td_mta.submission_expiry_receipts WHERE account=$1
 -- AND operation=$2`, for inspect's and publish's replay.
 query expiry_receipt(account bytes(16), operation bytes(16))
-        for relay, owner {
+        for owner {
     select request_digest, submission_id, recipient_count, cutoff_at,
         published_at, old_sequence, new_sequence
     from submission_expiry_receipts
@@ -3990,7 +3990,7 @@ command expiry_batch_publish(account bytes(16), old u64, at time)
 -- route's name and destination, which td-mta compares for a claim's
 -- cancel ($5 is the frontend's).
 query cancel_submission(account bytes(16), submission bytes(16))
-        for frontend, relay, owner {
+        for frontend, owner {
     select s.email_id, s.thread_id, s.identity_id, s.transmitted_blob_id,
         s.reverse_path, s.send_at, s.expires_at, s.recipient_count,
         s.completed_at, s.notification, s.notification_email_id, s.changed,
@@ -4008,7 +4008,7 @@ query cancel_submission(account bytes(16), submission bytes(16))
 -- `count(*),COALESCE(sum(octet_length(..)),0)` budget query is td-mta's
 -- over these rows (gap 5). A page cut by its frame continues by token.
 query cancel_recipients(account bytes(16), submission bytes(16))
-        for frontend, relay, owner {
+        for frontend, owner {
     select ordinal, address, state, uncertain, attempt_id, attempt_count,
         last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
         reason, diagnostic, changed
@@ -4166,7 +4166,7 @@ query retention_candidates(account bytes(16), cutoff time, lower time,
 -- attempts_retire. A 65th id means defer this submission, drain
 -- eligible history with attempts_reclaim and replan without it.
 query submission_attempt_ids(account bytes(16), submission bytes(16))
-        for frontend, relay, owner {
+        for relay, owner {
     select attempt_id from submission_attempts
         using submission_attempts_submission
     where account = $account and submission_id = $submission
@@ -4201,7 +4201,7 @@ command attempts_retire(account bytes(16), next u64,
 -- index and replan the other submissions without it. No parent is
 -- removed here.
 command submission_receipts_sweep(account bytes(16), submission bytes(16))
-        for relay, owner {
+        for owner {
     require one submissions
         where account = $account and id = $submission else stale;
     require one submissions
@@ -4309,7 +4309,7 @@ command submission_retire(account bytes(16), next u64, submission bytes(16),
 -- are, so a scan of 10,001 is whole, and a page cut by its reads
 -- continues by token.
 query notice_candidates(account bytes(16), after bytes(16))
-        for frontend, relay, owner {
+        for relay, owner {
     select id, email_id, recipient_count, completed_at from submissions
         using submissions_notice
     where account = $account and id >= $after and notification = 1
@@ -4324,7 +4324,7 @@ query notice_candidates(account bytes(16), after bytes(16))
 -- invalid rows' count, the `GROUP BY state,uncertain` counts and the
 -- first eight failed addresses) are td-mta's over these pages (gap 5).
 query notice_recipients(account bytes(16), submission bytes(16), first u32)
-        for frontend, relay, owner {
+        for relay, owner {
     select ordinal, address, state, uncertain, next_attempt_at, rcpt_reply,
         data_reply, reason, diagnostic, changed
     from recipients
@@ -4576,7 +4576,7 @@ command acme_publish(profile text(64), owner bytes(16), revision u64,
 -- active(), unscoped: `SELECT active_generation,chain,key,settings_hash
 -- FROM td_mta.acme_profiles WHERE profile=$1 AND active_generation>0`;
 -- no row is Conflict.
-query acme_active(profile text(64)) for acme, owner {
+query acme_active(profile text(64)) for owner {
     select active_generation, chain, key, settings_hash
     from acme_profiles using acme_profiles_profile_key
     where profile = $profile and active_generation > 0
@@ -4585,7 +4585,7 @@ query acme_active(profile text(64)) for acme, owner {
 -- generations(), unscoped: `SELECT profile,active_generation FROM
 -- td_mta.acme_profiles ORDER BY profile LIMIT 17`; a 17th row is
 -- td-mta's Capacity.
-query acme_generations() for acme, owner {
+query acme_generations() for owner {
     select profile, active_generation
     from acme_profiles using acme_profiles_profile_key
     order by key limit 17
@@ -4606,7 +4606,7 @@ query acme_generations() for acme, owner {
 -- td_mta_service.active_certificates WHERE profile=$1 AND
 -- active_generation>0`.
 query service_certificate(profile text(64))
-        for frontend, receive, relay {
+        for frontend, receive {
     select a.active_generation, a.chain, a.key, a.settings_hash
     from certificate_bindings as b
         join config_selection as s
@@ -4626,7 +4626,7 @@ query service_certificate(profile text(64))
 -- which counts bindings read (DESIGN.md 13, rule 5), reaches a 17th
 -- only past them.
 query service_certificate_generations()
-        for frontend, receive, relay {
+        for frontend, receive {
     select b.profile, a.active_generation
     from certificate_bindings as b
         join config_selection as s
@@ -4644,7 +4644,7 @@ query service_certificate_generations()
 -- chunk_count FROM td_mta_service.materials WHERE id=$1 LIMIT 2` and
 -- its material_chunks, the chunks now the content blob. td-mta holds
 -- the kind, length and checksum as the owner's read does.
-query service_material(id bytes(16)) for frontend, receive, relay {
+query service_material(id bytes(16)) for relay {
     select m.kind, m.length, m.checksum, m.content
     from material_bindings as b
         join config_selection as s
@@ -4723,8 +4723,7 @@ command certificate_bindings_add(version bytes(16), login text(64),
 
 -- ---- the application log (postgres_logs) -------------------------------------
 --
--- Every service login and the owner may read and write the log
--- (SELECT, INSERT, UPDATE, DELETE on both tables); acme may not, so
+-- Every service login but acme may write the log, and the owner reads it, so
 -- Writer::save's renewal event, which PostgreSQL's acme login could not
 -- write either, is not granted here.
 --
@@ -4753,7 +4752,7 @@ query log_state() for frontend, receive, relay, owner {
 -- otherwise reads on from the last id while a page holds 100 rows and
 -- it has fewer than it asked. A ring whose newest row has expired
 -- takes one query.
-query log_page(before u64) for frontend, receive, relay, owner {
+query log_page(before u64) for owner {
     select id, recorded_ms, profile, event
     from application_logs using application_logs_id_key
     where id < $before
@@ -4892,7 +4891,7 @@ command maintenance_enter(epoch bytes(16)) for owner {
 command blob_summaries_add(account bytes(16), next u64, blob bytes(16),
                            version u32, length u32, digest bytes(32),
                            fields [bytes(..16384); 4])
-        for frontend, relay, owner {
+        for owner {
     require one accounts where id = $account and sequence = $next else stale;
     require one blobs where account = $account and id = $blob
             and changed = $next and digest = $digest
@@ -4915,7 +4914,7 @@ command blob_interpretation_add(account bytes(16), next u64, blob bytes(16),
                                 header_bytes u32, part_table blob,
                                 chunk_hashes bytes(..32768),
                                 manifest bytes(32))
-        for frontend, relay, owner {
+        for owner {
     require one accounts where id = $account and sequence = $next else stale;
     require one blobs where account = $account and id = $blob
             and changed = $next and digest = $digest
@@ -5407,7 +5406,7 @@ query capacity_log_slots(after u16) for owner {
 -- Missing. td-mta keeps the relay role and maximum checks.
 query delivery_body(account bytes(16), submission bytes(16),
                     route text(64), destination bytes(32))
-        for frontend, relay, owner {
+        for owner {
     select s.transmitted_blob_id, s.changed, b.length, b.digest, b.created_at,
         b.changed as blob_changed, b.body
     from submissions as s
@@ -5420,7 +5419,7 @@ query delivery_body(account bytes(16), submission bytes(16),
 
 -- The scrub's and search preparation's upper key: `SELECT account,id
 -- FROM td_mta.blobs ORDER BY account DESC,id DESC LIMIT 1`.
-query blob_last() for frontend, relay, owner {
+query blob_last() for owner {
     select account, id from blobs order by key desc limit 1
 }
 
@@ -5436,7 +5435,7 @@ query blob_last() for frontend, relay, owner {
 -- the page is whole.
 query blob_scrub_page(after_account bytes(16), after_blob bytes(16),
                       through_account bytes(16), through_blob bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select b.account, b.id, a.sequence, a.floor, b.length, b.digest,
         b.created_at, b.changed, b.body
     from blobs as b join accounts as a on a.id = b.account
@@ -5456,7 +5455,7 @@ query blob_scrub_page(after_account bytes(16), after_blob bytes(16),
 -- is a residual: a page cut by its scan, past bodies no email names
 -- (uploads, submissions' and notices' bodies), continues by token.
 query backfill_blobs(account bytes(16), after bytes(16))
-        for frontend, relay, owner {
+        for owner {
     select b.id, b.length, b.digest, b.created_at, b.changed, b.body
     from blobs as b
     where b.account = $account and b.id >= $after
@@ -5475,7 +5474,7 @@ query backfill_blobs(account bytes(16), after bytes(16))
 -- continues by token.
 query search_prepare_blobs(after_account bytes(16), after_blob bytes(16),
                            through_account bytes(16), through_blob bytes(16),
-                           version u32) for frontend, owner {
+                           version u32) for owner {
     select b.account, b.id, a.sequence, a.floor, b.length, b.digest,
         b.created_at, b.changed, b.body
     from blobs as b join accounts as a on a.id = b.account

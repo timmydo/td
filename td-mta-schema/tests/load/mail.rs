@@ -251,23 +251,11 @@ fn message_id(sh: &Shared, n: u64) -> String {
 }
 
 /// A delivery's Txn: receive_deliver and the rows its message decides.
-/// A delivery's uploads: the message, then its part table.
-fn delivery_blobs(sh: &Shared, m: &Message) -> [Body; 2] {
-    [
-        message_body(sh, m),
-        Body::Parts {
-            seed: sh.seed,
-            n: m.n,
-        },
-    ]
-}
-
 fn delivery(sh: &Shared, m: &Message, old: u64, thread: [u8; 16], new_thread: bool) -> Txn {
     let mut txn = Txn::new(Role::Receive);
-    let [body, parts] = delivery_blobs(sh, m);
+    let body = message_body(sh, m);
     let digest = digest_of(&body);
     let body_arg = txn.blob(body);
-    let parts = txn.blob(parts);
     let email = gen::email(m.n);
     let blob = gen::blob(m.n);
     let recipients = A::Arr(
@@ -276,7 +264,6 @@ fn delivery(sh: &Shared, m: &Message, old: u64, thread: [u8; 16], new_thread: bo
             .collect(),
     );
     let accounts = ids(&[ACCOUNT]);
-    let chunks = m.size.div_ceil(64 << 10) as usize;
     txn.call(
         "receive_deliver",
         vec![
@@ -304,37 +291,6 @@ fn delivery(sh: &Shared, m: &Message, old: u64, thread: [u8; 16], new_thread: bo
             s(&message_id(sh, m.n)),
             u(1 << 40),
             u(1 << 32),
-        ],
-    )
-    .call(
-        "receive_summaries",
-        vec![
-            accounts.clone(),
-            by(&email),
-            by(&blob),
-            u(1),
-            u(m.size),
-            by(&digest),
-            A::Arr(
-                (0..4u8)
-                    .map(|i| V::By(format!("field {i} of {}", m.n).into_bytes()))
-                    .collect(),
-            ),
-        ],
-    )
-    .call(
-        "receive_interpretations",
-        vec![
-            accounts.clone(),
-            by(&email),
-            by(&blob),
-            u(1),
-            u(m.size),
-            by(&digest),
-            u(600),
-            parts,
-            by(&vec![0x6c; 32 * chunks.min(1024)]),
-            by(&[0x6d; 32]),
         ],
     )
     .call(
@@ -499,7 +455,7 @@ pub fn generate(
                     let mut c = ctx.conn(Role::Receive)?;
                     for m in msgs.iter().skip(w as usize).step_by(DELIVERERS as usize) {
                         let thread = gen::thread(m.thread);
-                        c.stage(&delivery_blobs(sh, m))?;
+                        c.stage(&[message_body(sh, m)])?;
                         let Some(seq) = wait(m.n) else {
                             return Ok(());
                         };
@@ -695,7 +651,7 @@ pub fn email_query(
     }
 }
 
-/// Email/get of `emails`: metadata, mailboxes and keywords 16 at a
+/// Email/get of `emails`: metadata 16 at a time, mailboxes and keywords one at a
 /// time, and the first `body` bytes of the first one's body, checked
 /// against the bytes it was delivered with.
 pub fn email_get(
@@ -714,8 +670,10 @@ pub fn email_get(
                 _ => None,
             });
         }
-        c.rows("email_mailbox_prefixes", &[acct(), ids(chunk)])?;
-        c.rows("email_keyword_prefixes", &[acct(), ids(chunk)])?;
+        for email in chunk {
+            c.rows("email_mailboxes_after", &[acct(), by(email), by(&[0; 16])])?;
+            c.rows("email_keywords_after", &[acct(), by(email), s("")])?;
+        }
     }
     if let (Some((id, len, h)), true) = (handle, body > 0) {
         let n = u64::from_be_bytes(id[8..].try_into().unwrap_or([0; 8]));
@@ -942,9 +900,9 @@ type Filed = ([u8; 16], Vec<[u8; 16]>);
 /// caller's snapshot.
 fn existing(c: &mut Conn<'_>, emails: &[[u8; 16]]) -> Result<Vec<Filed>, Fail> {
     let mut out: BTreeMap<[u8; 16], Vec<[u8; 16]>> = BTreeMap::new();
-    for chunk in emails.chunks(16) {
-        for r in c.rows("email_mailbox_prefixes", &[acct(), ids(chunk)])? {
-            out.entry(r[0].id()).or_default().push(r[1].id());
+    for email in emails {
+        for r in c.rows("email_mailboxes_after", &[acct(), by(email), by(&[0; 16])])? {
+            out.entry(*email).or_default().push(r[0].id());
         }
     }
     Ok(out.into_iter().collect())
@@ -1633,10 +1591,16 @@ fn recover(
         }
         let now = c.begin()?;
         let seq = account_seq(c)?;
-        let reserved = c.rows("attempt_reservation", &[acct(), by(&attempt)])?;
         c.end()?;
         let next = seq + 1;
-        let reserved = reserved.first().map(|r| r[0].clone());
+        // What td-mta's relay takes from the recipients it reads: those that
+        // may have been accepted hold a reservation.
+        let possible: Vec<u64> = recips
+            .iter()
+            .filter(|r| r[1].u() == 3)
+            .map(|r| r[0].u())
+            .collect();
+        let reserved = (!possible.is_empty()).then(|| encoded(&possible));
         let mut txn = Txn::new(Role::Relay).call(
             "relay_begin",
             relay_begin(seq, g, boot, op, now, reserved.as_ref().map(|_| attempt)),
@@ -1647,7 +1611,7 @@ fn recover(
                 acct(),
                 u(next),
                 by(&attempt),
-                reserved.clone().map_or(null(), A::V),
+                reserved.as_ref().map_or(null(), |ordinals| by(ordinals)),
             ],
         );
         for r in recips {

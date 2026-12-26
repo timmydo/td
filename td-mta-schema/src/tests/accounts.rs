@@ -453,10 +453,7 @@ fn an_account_is_created_as_postgres_creates_it() {
             [vec![V::U(2)]]
         );
         assert_eq!(holders(m, "account_create"), ["owner"]);
-        assert_eq!(
-            holders(m, "account_bootstrap"),
-            ["frontend", "receive", "relay", "owner"]
-        );
+        assert_eq!(holders(m, "account_bootstrap"), ["owner"]);
     });
 }
 
@@ -1821,7 +1818,7 @@ fn the_usage_audit_sums_what_postgres_sums() {
         // Another account reads none.
         assert!(walk(m, e, "usage_blobs", 2, 4096).0.is_empty());
         for st in ["usage_blobs", "usage_submissions", "audit_blobs"] {
-            assert_eq!(holders(m, st), ["frontend", "relay", "owner"], "{st}");
+            assert_eq!(holders(m, st), ["owner"], "{st}");
         }
     });
 }
@@ -1914,9 +1911,6 @@ fn the_account_audit_reads_what_postgres_reads() {
         let (got, cut) = walk(m, e, "mailbox_roles", 4, 4096);
         assert!(cut > 0);
         assert_eq!(got, [vec![last, txt("inbox")]]);
-        assert_eq!(
-            holders(m, "mailbox_roles"),
-            ["frontend", "receive", "relay", "owner"]
-        );
+        assert_eq!(holders(m, "mailbox_roles"), ["owner"]);
     });
 }
