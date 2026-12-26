@@ -374,7 +374,8 @@ One key has the `backup` role. It may run exactly two commands: `backup` and
 `status`. It gets no shell, and every other command and any argument is
 refused.
 
-A machine elsewhere pulls a backup once a day and keeps the last seven. The
+A machine elsewhere pulls a backup once a day. It keeps the last seven, and one
+of each of the last eight weeks, so that a fault noticed late can be undone. The
 backup contains all mail and all credentials, so that machine is trusted as
 the server is. A backup is taken while the server works. It is first written
 whole to the data disk, which therefore needs as much free space as the store
