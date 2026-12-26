@@ -10,6 +10,7 @@ use crate::commit::{
 use crate::configure::{Configure, ConfigureTracker, ToplevelState, ViewStatus};
 use crate::keyboard::{KeyboardEvent, KeyboardSnapshot, XKB_KEYMAP};
 use crate::layout::ViewLayout;
+use crate::limits::{ClientDescriptors, PoolCharge, MAX_CLIENT_DESCRIPTORS};
 use crate::output::OutputDimensions;
 use crate::pointer::{PointerEvent, PointerSnapshot, RoutedPointerFrame};
 use crate::positioner::{Anchor, Gravity, Positioner, Rect as PositionerRect};
@@ -208,14 +209,12 @@ const DECORATION_ERROR_ALREADY_CONSTRUCTED: u32 = 1;
 const DECORATION_ERROR_ORPHANED: u32 = 2;
 /// `configure`, the interface's only event.
 const DECORATION_CONFIGURE: u16 = 0;
-const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CLIENT_SHM_POOLS: usize = 16;
-const MAX_CLIENT_SHM_BYTES: usize = 256 * 1024 * 1024;
+
 const MAX_CLIENT_BUFFER: usize = 256 * 1024;
 const MAX_PENDING_FDS: usize = 64;
 const MAX_OBJECTS: usize = 512;
-const MAX_PUBLIC_CLIENTS: usize = 30;
-const MAX_PORTAL_CLIENTS: usize = 2;
+pub(crate) const MAX_PUBLIC_CLIENTS: usize = 30;
+pub(crate) const MAX_PORTAL_CLIENTS: usize = 2;
 const PORTAL_UID: u32 = 991;
 const PORTAL_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one event may stay unwritten once a public client's socket has
@@ -311,7 +310,7 @@ struct Pool {
     /// Monotonic declared high-water shared with every buffer from this pool.
     /// Destroying the pool object must not refund a later resize while any
     /// older buffer still retains the same resource.
-    charge: Arc<AtomicUsize>,
+    charge: Arc<PoolCharge>,
     size: usize,
 }
 
@@ -319,7 +318,7 @@ struct Pool {
 pub(crate) struct Buffer {
     serial: u64,
     file: Arc<File>,
-    pool_charge: Arc<AtomicUsize>,
+    _pool_charge: Arc<PoolCharge>,
     offset: usize,
     width: usize,
     height: usize,
@@ -1100,6 +1099,8 @@ struct Client {
     /// The dmabuf feedback, when the compositor names a render node: what
     /// advertises `zwp_linux_dmabuf_v1` to this client.
     dmabuf: Option<Arc<crate::dmabuf::Feedback>>,
+    /// Descriptors the client made td hold (`limits.rs`).
+    descriptors: Arc<ClientDescriptors>,
     /// Imports take a regular file for a dma-buf: no host descriptor is
     /// one, and every other check still runs.
     #[cfg(test)]
@@ -2676,94 +2677,6 @@ fn client_surface_total(
     Ok(next)
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct ShmUsage {
-    pools: usize,
-    bytes: usize,
-}
-
-fn retain_shm_reference(pools: &mut BTreeMap<usize, usize>, file: &Arc<File>, size: usize) {
-    let identity = Arc::as_ptr(file) as usize;
-    pools
-        .entry(identity)
-        .and_modify(|retained| *retained = (*retained).max(size))
-        .or_insert(size);
-}
-
-fn retain_pending_buffer(pools: &mut BTreeMap<usize, usize>, pending: &Option<PendingBuffer>) {
-    if let Some(PendingBuffer::Buffer { buffer, .. }) = pending {
-        retain_shm_reference(
-            pools,
-            &buffer.file,
-            buffer.pool_charge.load(Ordering::Relaxed),
-        );
-    }
-}
-
-fn retain_object_shm(pools: &mut BTreeMap<usize, usize>, object: &Object) {
-    match object {
-        Object::Pool(pool) => retain_shm_reference(
-            pools,
-            &pool.file,
-            pool.size.max(pool.charge.load(Ordering::Relaxed)),
-        ),
-        Object::Buffer(buffer) => {
-            retain_shm_reference(
-                pools,
-                &buffer.file,
-                buffer.pool_charge.load(Ordering::Relaxed),
-            );
-        }
-        Object::Surface(surface) => retain_pending_buffer(pools, &surface.pending_buffer),
-        Object::Subsurface { cached, .. } => {
-            retain_pending_buffer(pools, &cached.pending_buffer);
-        }
-        _ => {}
-    }
-}
-
-fn object_retains_shm(object: &Object) -> bool {
-    match object {
-        Object::Pool(_) | Object::Buffer(_) => true,
-        Object::Surface(surface) => {
-            matches!(&surface.pending_buffer, Some(PendingBuffer::Buffer { .. }))
-        }
-        Object::Subsurface { cached, .. } => {
-            matches!(&cached.pending_buffer, Some(PendingBuffer::Buffer { .. }))
-        }
-        _ => false,
-    }
-}
-
-fn shm_usage(pools: BTreeMap<usize, usize>) -> Result<ShmUsage, String> {
-    let mut bytes = 0usize;
-    for size in pools.values() {
-        bytes = bytes
-            .checked_add(*size)
-            .ok_or_else(|| "retained wl_shm byte accounting overflow".to_string())?;
-    }
-    Ok(ShmUsage {
-        pools: pools.len(),
-        bytes,
-    })
-}
-
-fn require_shm_usage(usage: ShmUsage) -> Result<(), String> {
-    if usage.pools > MAX_CLIENT_SHM_POOLS {
-        return Err(format!(
-            "client retains {} wl_shm pools, exceeding {MAX_CLIENT_SHM_POOLS}",
-            usage.pools
-        ));
-    }
-    if usage.bytes > MAX_CLIENT_SHM_BYTES {
-        return Err(format!(
-            "client retains {} declared wl_shm bytes, exceeding {MAX_CLIENT_SHM_BYTES}",
-            usage.bytes
-        ));
-    }
-    Ok(())
-}
-
 fn require_surface_dimensions(
     width: usize,
     height: usize,
@@ -2999,7 +2912,7 @@ impl Client {
         let outbound = Outbound::new(writer, deadline)?;
         let resources = Arc::new(ClientResourceHighWater::default());
         resources.observe_objects(objects.len());
-        let (dmabuf, descriptions) = {
+        let (dmabuf, descriptions, descriptors) = {
             let target = (access == ClientAccess::Public)
                 .then(|| crate::quit_target::Target::capture(&stream))
                 .flatten();
@@ -3013,6 +2926,7 @@ impl Client {
             (
                 runtime.dmabuf_feedback(),
                 !protected && access == ClientAccess::Public && runtime.agent_enabled(),
+                runtime.client_descriptors(),
             )
         };
         Ok(Client {
@@ -3042,6 +2956,7 @@ impl Client {
             #[cfg(test)]
             test_fences: VecDeque::new(),
             dmabuf,
+            descriptors,
             #[cfg(test)]
             test_dmabuf_files: false,
             subsurface_stacks: BTreeMap::new(),
@@ -3079,22 +2994,19 @@ impl Client {
         }
     }
 
-    fn retained_shm_usage_replacing(
+    /// One more shm pool or GPU buffer for td to hold. Refused, the client
+    /// ends, so the log names its programs.
+    fn hold<T>(
         &self,
-        replaced: Option<u32>,
-        candidate: Option<&Object>,
-    ) -> Result<ShmUsage, String> {
-        let mut pools = BTreeMap::new();
-        for (id, object) in &self.objects {
-            if replaced == Some(*id) {
-                continue;
-            }
-            retain_object_shm(&mut pools, object);
-        }
-        if let Some(candidate) = candidate {
-            retain_object_shm(&mut pools, candidate);
-        }
-        shm_usage(pools)
+        admit: impl FnOnce(&Arc<ClientDescriptors>) -> Result<T, crate::limits::Refused>,
+    ) -> Result<T, String> {
+        let error = match admit(&self.descriptors) {
+            Ok(held) => return Ok(held),
+            Err(error) => error,
+        };
+        let runtime = self.runtime.lock().map_err(poisoned("runtime"))?;
+        let apps = AppIds(&runtime, self.id);
+        Err(format!("client of{apps} {error}"))
     }
 
     fn pending_frame_callbacks(&self) -> Result<usize, String> {
@@ -4908,13 +4820,6 @@ impl Client {
         if self.objects.len() >= MAX_OBJECTS {
             return Err(format!("client exceeded the {MAX_OBJECTS}-object limit"));
         }
-        let shm = if object_retains_shm(&object) {
-            let usage = self.retained_shm_usage_replacing(None, Some(&object))?;
-            require_shm_usage(usage)?;
-            Some(usage)
-        } else {
-            None
-        };
         let serial = match &object {
             Object::Buffer(Buffer { serial, .. }) | Object::Dmabuf(DmabufObject { serial, .. }) => {
                 Some(*serial)
@@ -4929,9 +4834,6 @@ impl Client {
         }
         self.objects.insert(id, object);
         self.resources.observe_objects(self.objects.len());
-        if let Some(usage) = shm {
-            self.resources.observe_shm(usage.pools, usage.bytes);
-        }
         Ok(())
     }
 
@@ -5203,7 +5105,7 @@ impl Client {
                         "zwp_linux_buffer_params_v1 plane index past the one plane td's formats have",
                     );
                 }
-                let Some(Object::DmabufParams(state)) = self.objects.get_mut(&params) else {
+                let Some(Object::DmabufParams(state)) = self.objects.get(&params) else {
                     return Err(format!("request for non-params object {params}"));
                 };
                 if state.plane.is_some() {
@@ -5212,9 +5114,11 @@ impl Client {
                         "zwp_linux_buffer_params_v1 plane 0 was already added",
                     );
                 }
-                state.plane = Some(Arc::new(crate::dmabuf::ParamsPlane::new(
-                    fd, offset, stride, modifier,
-                )));
+                let held = self.hold(ClientDescriptors::admit)?;
+                let plane = crate::dmabuf::ParamsPlane::new(fd, offset, stride, modifier, held);
+                if let Some(Object::DmabufParams(state)) = self.objects.get_mut(&params) {
+                    state.plane = Some(Arc::new(plane));
+                }
                 Ok(())
             }
             2 => {
@@ -5326,9 +5230,6 @@ impl Client {
         }
         let size =
             usize::try_from(declared_size).map_err(|_| "wl_shm pool size overflow".to_string())?;
-        if size > MAX_POOL_BYTES {
-            return Err(format!("wl_shm pool size {size} exceeds {MAX_POOL_BYTES}"));
-        }
         let fd = fds
             .pop_front()
             .ok_or_else(|| "wl_shm.create_pool arrived without a descriptor".to_string())?;
@@ -5346,14 +5247,18 @@ impl Client {
                 "wl_shm declared {size} bytes but backing file has {actual}"
             ));
         }
+        let charge = Arc::new(self.hold(|held| held.admit_pool(size))?);
         self.insert(
             id,
             Object::Pool(Pool {
                 file: Arc::new(file),
-                charge: Arc::new(AtomicUsize::new(size)),
+                charge,
                 size,
             }),
-        )
+        )?;
+        let (pools, bytes) = self.descriptors.pools();
+        self.resources.observe_shm(pools, bytes);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5404,20 +5309,14 @@ impl Client {
                 pool.size
             ));
         }
-        let tight = row
-            .checked_mul(height)
+        row.checked_mul(height)
             .ok_or_else(|| "wl_shm copied surface size overflow".to_string())?;
-        if tight > MAX_POOL_BYTES {
-            return Err(format!(
-                "wl_shm copied surface exceeds {MAX_POOL_BYTES} bytes"
-            ));
-        }
         self.insert(
             id,
             Object::Buffer(Buffer {
                 serial: NEXT_BUFFER_SERIAL.fetch_add(1, Ordering::Relaxed),
                 file: pool.file,
-                pool_charge: pool.charge,
+                _pool_charge: pool.charge,
                 offset,
                 width,
                 height,
@@ -7115,24 +7014,17 @@ impl Client {
                             .len(),
                     )
                     .map_err(|_| "resized wl_shm file is too large".to_string())?;
-                    if size < pool.size || size > actual || size > MAX_POOL_BYTES {
+                    if size < pool.size || size > actual {
                         return Err(format!(
-                            "wl_shm pool resize {size} is outside {}..={}",
-                            pool.size,
-                            actual.min(MAX_POOL_BYTES)
+                            "wl_shm pool resize {size} is outside {}..={actual}",
+                            pool.size
                         ));
                     }
-                    let replacement = Object::Pool(Pool {
-                        file: pool.file,
-                        charge: Arc::clone(&pool.charge),
-                        size,
-                    });
-                    let usage = self
-                        .retained_shm_usage_replacing(Some(message.object), Some(&replacement))?;
-                    require_shm_usage(usage)?;
-                    pool.charge.store(size, Ordering::Relaxed);
-                    self.objects.insert(message.object, replacement);
-                    self.resources.observe_shm(usage.pools, usage.bytes);
+                    pool.charge.grow(size);
+                    let resized = Object::Pool(Pool { size, ..pool });
+                    self.objects.insert(message.object, resized);
+                    let (pools, bytes) = self.descriptors.pools();
+                    self.resources.observe_shm(pools, bytes);
                     Ok(())
                 }
                 _ => Err(format!(
@@ -9148,10 +9040,10 @@ fn parse_application_evidence(
     if resources.objects == 0 || resources.objects > MAX_OBJECTS {
         return Err("application evidence object high-water is outside its bound".to_string());
     }
-    if resources.shm_pools == 0 || resources.shm_pools > MAX_CLIENT_SHM_POOLS {
+    if resources.shm_pools == 0 || resources.shm_pools > MAX_CLIENT_DESCRIPTORS {
         return Err("application evidence shm-pool high-water is outside its bound".to_string());
     }
-    if resources.shm_bytes == 0 || resources.shm_bytes > MAX_CLIENT_SHM_BYTES {
+    if resources.shm_bytes == 0 {
         return Err("application evidence shm-byte high-water is outside its bound".to_string());
     }
     if resources.frame_callbacks > MAX_PENDING_FRAME_CALLBACKS
@@ -10133,15 +10025,11 @@ mod tests {
                 ..evidence.resources
             },
             ClientResourceSnapshot {
-                shm_pools: MAX_CLIENT_SHM_POOLS + 1,
+                shm_pools: MAX_CLIENT_DESCRIPTORS + 1,
                 ..evidence.resources
             },
             ClientResourceSnapshot {
                 shm_bytes: 0,
-                ..evidence.resources
-            },
-            ClientResourceSnapshot {
-                shm_bytes: MAX_CLIENT_SHM_BYTES + 1,
                 ..evidence.resources
             },
             ClientResourceSnapshot {
@@ -15614,7 +15502,7 @@ mod tests {
                     Object::Buffer(Buffer {
                         serial: u64::from(object),
                         file: Arc::new(File::open(&pool_path).unwrap()),
-                        pool_charge: Arc::new(AtomicUsize::new(offset.saturating_add(4))),
+                        _pool_charge: PoolCharge::for_test(offset.saturating_add(4)),
                         offset,
                         width: 1,
                         height: 1,
@@ -15705,7 +15593,7 @@ mod tests {
                     Object::Buffer(Buffer {
                         serial: u64::from(object),
                         file: Arc::new(File::open(&pool_path).unwrap()),
-                        pool_charge: Arc::new(AtomicUsize::new(pool.len())),
+                        _pool_charge: PoolCharge::for_test(pool.len()),
                         offset,
                         width,
                         height,
@@ -15933,7 +15821,7 @@ mod tests {
         fs::write(root.path().join("pool"), &pool).unwrap();
         let shm = Pool {
             file: Arc::new(File::open(root.path().join("pool")).unwrap()),
-            charge: Arc::new(AtomicUsize::new(pool.len())),
+            charge: PoolCharge::for_test(pool.len()),
             size: pool.len(),
         };
         for (id, offset) in [(40, 0), (41, 48)] {
@@ -16157,7 +16045,7 @@ mod tests {
             let buffer = Buffer {
                 serial: 1,
                 file,
-                pool_charge: Arc::new(AtomicUsize::new(pool.len())),
+                _pool_charge: PoolCharge::for_test(pool.len()),
                 offset,
                 width,
                 height,
@@ -16256,7 +16144,7 @@ mod tests {
                     Object::Buffer(Buffer {
                         serial: u64::from(object),
                         file: Arc::new(File::open(&pool_path).unwrap()),
-                        pool_charge: Arc::new(AtomicUsize::new(pool.len())),
+                        _pool_charge: PoolCharge::for_test(pool.len()),
                         offset,
                         width,
                         height: 2,
@@ -17181,7 +17069,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: u64::from(object),
                     file: Arc::new(File::open(pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -17261,7 +17149,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 44,
                     file: Arc::new(File::open(&pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(8)),
+                    _pool_charge: PoolCharge::for_test(8),
                     offset: 0,
                     width: 2,
                     height: 1,
@@ -19226,7 +19114,7 @@ mod tests {
             file.set_len(size as u64).unwrap();
             let pool = Pool {
                 file: Arc::new(File::open(dir.path().join("pool")).unwrap()),
-                charge: Arc::new(AtomicUsize::new(size)),
+                charge: PoolCharge::for_test(size),
                 size,
             };
             for (id, width, height) in [(40, tile_width, tile_height), (41, 520, 936)] {
@@ -19507,7 +19395,7 @@ mod tests {
         file.set_len(size as u64).unwrap();
         let pool = Pool {
             file: Arc::new(File::open(dir.path().join("pool")).unwrap()),
-            charge: Arc::new(AtomicUsize::new(size)),
+            charge: PoolCharge::for_test(size),
             size,
         };
         for (id, width, height) in [(40, 1918, 2112), (41, 3158, 544), (42, 3836, 2112)] {
@@ -20307,7 +20195,7 @@ mod tests {
                     buffer: Buffer {
                         serial: 1,
                         file: Arc::new(File::open(&pool_path).unwrap()),
-                        pool_charge: Arc::new(AtomicUsize::new(4)),
+                        _pool_charge: PoolCharge::for_test(4),
                         offset: 0,
                         width: 1,
                         height: 1,
@@ -21140,7 +21028,7 @@ mod tests {
         fs::write(&path, vec![0u8; 64]).unwrap();
         let pool = Pool {
             file: Arc::new(File::open(&path).unwrap()),
-            charge: Arc::new(AtomicUsize::new(64)),
+            charge: PoolCharge::for_test(64),
             size: 64,
         };
         let framebuffer_path = path.with_extension("fb");
@@ -21166,92 +21054,53 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
+    /// A client past the bound is refused with its count, and a pool counts
+    /// until its last buffer goes, whatever sizes the pools declare.
     #[test]
     fn shm_pool_accounting_follows_buffers_and_refunds_the_last_reference() {
-        let stem = format!(
-            "td-wayland-pool-accounting-{}-{}",
-            std::process::id(),
-            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let framebuffer_path = std::env::temp_dir().join(format!("{stem}.fb"));
-        let pool_path = std::env::temp_dir().join(format!("{stem}.pool"));
-        fs::write(&pool_path, [0u8; 4]).unwrap();
-        let framebuffer = Framebuffer::test_file(&framebuffer_path, 4, 4, 16).unwrap();
+        let dir = crate::temp_dir::TempDir::new("td-wayland-pool-accounting").unwrap();
+        let framebuffer = Framebuffer::test_file(&dir.path().join("fb"), 4, 4, 16).unwrap();
         let (server, _peer) = UnixStream::pair().unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
         let mut client = Client::new(1, server, runtime, test_keymap()).unwrap();
-        let mut pools = Vec::new();
-        let first_pool_id = 10_u32;
-        let overflow_pool_id = first_pool_id
-            .checked_add(u32::try_from(MAX_CLIENT_SHM_POOLS).unwrap())
-            .unwrap();
-        let charged_pool_size = MAX_CLIENT_SHM_BYTES / MAX_CLIENT_SHM_POOLS;
-        for id in first_pool_id..=overflow_pool_id {
-            let pool = Pool {
-                file: Arc::new(File::open(&pool_path).unwrap()),
-                charge: Arc::new(AtomicUsize::new(charged_pool_size)),
-                size: charged_pool_size,
-            };
-            pools.push(pool.clone());
-            if id < overflow_pool_id {
-                client.insert(id, Object::Pool(pool)).unwrap();
-            }
+        // A gigabyte declared by each, sparse: no byte of it is td's.
+        let declared = 1usize << 30;
+        let backing = File::create(dir.path().join("pool")).unwrap();
+        backing.set_len(declared as u64).unwrap();
+        let create = |client: &mut Client, id| {
+            let file = File::open(dir.path().join("pool")).unwrap();
+            let raw = std::os::fd::IntoRawFd::into_raw_fd(file);
+            client.create_pool(id, declared as i32, &mut VecDeque::from([raw]))
+        };
+        let most = u32::try_from(MAX_CLIENT_DESCRIPTORS).unwrap();
+        for id in 10..10 + most {
+            create(&mut client, id).unwrap();
         }
-        assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage {
-                pools: MAX_CLIENT_SHM_POOLS,
-                bytes: MAX_CLIENT_SHM_BYTES,
-            }
-        );
-        assert_eq!(client.resources.snapshot().shm_pools, MAX_CLIENT_SHM_POOLS);
-        assert_eq!(client.resources.snapshot().shm_bytes, MAX_CLIENT_SHM_BYTES);
+        let full = (MAX_CLIENT_DESCRIPTORS, MAX_CLIENT_DESCRIPTORS * declared);
+        assert_eq!(client.descriptors.pools(), full);
+        assert_eq!(client.resources.snapshot().shm_pools, full.0);
+        assert_eq!(client.resources.snapshot().shm_bytes, full.1);
 
-        let first = pools.first().unwrap().clone();
-        let buffer_id = overflow_pool_id.checked_add(1).unwrap();
+        let Some(Object::Pool(first)) = client.objects.get(&10).cloned() else {
+            panic!("the first pool is gone");
+        };
         client
-            .create_buffer(first, buffer_id, 0, 1, 1, 4, SHM_XRGB8888)
+            .create_buffer(first, 9, 0, 1, 1, 4, SHM_XRGB8888)
             .unwrap();
-        client.remove_object(first_pool_id).unwrap();
+        client.remove_object(10).unwrap();
         assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage {
-                pools: MAX_CLIENT_SHM_POOLS,
-                bytes: MAX_CLIENT_SHM_BYTES,
-            },
+            client.descriptors.pools(),
+            full,
             "destroying a pool object refunded backing a buffer still retains"
         );
-
-        let overflow = pools.get(MAX_CLIENT_SHM_POOLS).unwrap().clone();
-        let error = client
-            .insert(overflow_pool_id, Object::Pool(overflow.clone()))
-            .unwrap_err();
-        assert!(
-            error.contains(&format!(
-                "{} wl_shm pools",
-                MAX_CLIENT_SHM_POOLS.saturating_add(1)
-            )),
-            "{error}"
-        );
-        client.remove_object(buffer_id).unwrap();
-        client
-            .insert(overflow_pool_id, Object::Pool(overflow))
-            .unwrap();
+        let error = create(&mut client, 10 + most).unwrap_err();
         assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage {
-                pools: MAX_CLIENT_SHM_POOLS,
-                bytes: MAX_CLIENT_SHM_BYTES,
-            }
+            error,
+            "client of none holds 257 shm pools and GPU buffers, exceeding 256"
         );
-        assert!(require_shm_usage(ShmUsage {
-            pools: MAX_CLIENT_SHM_POOLS,
-            bytes: MAX_CLIENT_SHM_BYTES.saturating_add(1),
-        })
-        .is_err());
-
-        fs::remove_file(pool_path).unwrap();
-        fs::remove_file(framebuffer_path).unwrap();
+        client.remove_object(9).unwrap();
+        create(&mut client, 10 + most).unwrap();
+        assert_eq!(client.descriptors.pools(), full);
     }
 
     #[test]
@@ -21270,7 +21119,7 @@ mod tests {
         let mut client = Client::new(1, server, runtime, test_keymap()).unwrap();
         let pool = Pool {
             file: Arc::new(File::open(&pool_path).unwrap()),
-            charge: Arc::new(AtomicUsize::new(8)),
+            charge: Arc::new(client.descriptors.admit_pool(8).unwrap()),
             size: 8,
         };
         client.insert(10, Object::Pool(pool.clone())).unwrap();
@@ -21283,13 +21132,7 @@ mod tests {
         client
             .dispatch(request(10, 2, resize).unwrap(), &mut VecDeque::new())
             .unwrap();
-        assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage {
-                pools: 1,
-                bytes: 32,
-            }
-        );
+        assert_eq!(client.descriptors.pools(), (1, 32));
         let resized = client
             .objects
             .get(&10)
@@ -21304,85 +21147,12 @@ mod tests {
         client.remove_object(10).unwrap();
         client.remove_object(21).unwrap();
         assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage {
-                pools: 1,
-                bytes: 32,
-            },
+            client.descriptors.pools(),
+            (1, 32),
             "a pre-resize buffer partially refunded a live pool resource"
         );
         client.remove_object(20).unwrap();
-        assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage::default()
-        );
-
-        fs::remove_file(pool_path).unwrap();
-        fs::remove_file(framebuffer_path).unwrap();
-    }
-
-    #[test]
-    fn aggregate_shm_ceiling_rejects_resize_before_updating_shared_charge() {
-        let stem = format!(
-            "td-wayland-pool-resize-bound-{}-{}",
-            std::process::id(),
-            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let framebuffer_path = std::env::temp_dir().join(format!("{stem}.fb"));
-        let pool_path = std::env::temp_dir().join(format!("{stem}.pool"));
-        let pool_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&pool_path)
-            .unwrap();
-        pool_file
-            .set_len(u64::try_from(MAX_POOL_BYTES).unwrap())
-            .unwrap();
-        drop(pool_file);
-        let framebuffer = Framebuffer::test_file(&framebuffer_path, 4, 4, 16).unwrap();
-        let (server, _peer) = UnixStream::pair().unwrap();
-        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        let mut client = Client::new(1, server, runtime, test_keymap()).unwrap();
-        let mib = 1024 * 1024;
-        for (id, size) in [
-            (10, 64 * mib),
-            (11, 64 * mib),
-            (12, 64 * mib),
-            (13, 61 * mib),
-            (14, mib),
-        ] {
-            client
-                .insert(
-                    id,
-                    Object::Pool(Pool {
-                        file: Arc::new(File::open(&pool_path).unwrap()),
-                        charge: Arc::new(AtomicUsize::new(size)),
-                        size,
-                    }),
-                )
-                .unwrap();
-        }
-        assert_eq!(
-            client
-                .retained_shm_usage_replacing(None, None)
-                .unwrap()
-                .bytes,
-            254 * mib
-        );
-
-        let mut resize = wire::Builder::new();
-        resize.i32(i32::try_from(4 * mib).unwrap());
-        let error = client
-            .dispatch(request(14, 2, resize).unwrap(), &mut VecDeque::new())
-            .unwrap_err();
-        assert!(error.contains("declared wl_shm bytes"), "{error}");
-        let Some(Object::Pool(pool)) = client.objects.get(&14) else {
-            panic!("pool object disappeared after a refused resize");
-        };
-        assert_eq!(pool.size, mib);
-        assert_eq!(pool.charge.load(Ordering::Relaxed), mib);
+        assert_eq!(client.descriptors.pools(), (0, 0));
 
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
@@ -21411,7 +21181,7 @@ mod tests {
         get_subsurface(&mut client, 30, 6, 5).unwrap();
         let pool = Pool {
             file: Arc::new(File::open(&pool_path).unwrap()),
-            charge: Arc::new(AtomicUsize::new(4)),
+            charge: Arc::new(client.descriptors.admit_pool(4).unwrap()),
             size: 4,
         };
         client.insert(10, Object::Pool(pool.clone())).unwrap();
@@ -21422,8 +21192,8 @@ mod tests {
         client.remove_object(10).unwrap();
         client.remove_object(7).unwrap();
         assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage { pools: 1, bytes: 4 },
+            client.descriptors.pools(),
+            (1, 4),
             "the pending attach lost its pool charge with the protocol objects"
         );
 
@@ -21434,8 +21204,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage { pools: 1, bytes: 4 },
+            client.descriptors.pools(),
+            (1, 4),
             "moving the attach into a synchronized cache lost its charge"
         );
         client
@@ -21444,10 +21214,7 @@ mod tests {
                 &mut VecDeque::new(),
             )
             .unwrap();
-        assert_eq!(
-            client.retained_shm_usage_replacing(None, None).unwrap(),
-            ShmUsage::default()
-        );
+        assert_eq!(client.descriptors.pools(), (0, 0));
 
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
@@ -21470,7 +21237,7 @@ mod tests {
         let buffer = Buffer {
             serial: 1,
             file: Arc::new(File::open(&pool_path).unwrap()),
-            pool_charge: Arc::new(AtomicUsize::new(161usize.saturating_mul(4))),
+            _pool_charge: PoolCharge::for_test(161usize.saturating_mul(4)),
             offset: 0,
             width: 161,
             height: 1,
@@ -21568,7 +21335,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 1,
                     file: Arc::new(File::open(&framebuffer_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -21898,7 +21665,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 99,
                     file: Arc::new(File::open(&pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -22382,7 +22149,7 @@ mod tests {
         let first_buffer = Buffer {
             serial: 2,
             file: Arc::new(File::open(&pool_path).unwrap()),
-            pool_charge: Arc::new(AtomicUsize::new(4)),
+            _pool_charge: PoolCharge::for_test(4),
             offset: 0,
             width: 1,
             height: 1,
@@ -22507,7 +22274,7 @@ mod tests {
         let buffer = Buffer {
             serial: 1,
             file: Arc::new(File::open(&pool_path).unwrap()),
-            pool_charge: Arc::new(AtomicUsize::new(4)),
+            _pool_charge: PoolCharge::for_test(4),
             offset: 0,
             width: 1,
             height: 1,
@@ -22565,7 +22332,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 3,
                     file: Arc::new(File::open(&wide_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(wide * 4)),
+                    _pool_charge: PoolCharge::for_test(wide * 4),
                     offset: 0,
                     width: wide,
                     height: 1,
@@ -22745,7 +22512,7 @@ mod tests {
         let buffer = Buffer {
             serial: 1,
             file: Arc::new(File::open(&pool_path).unwrap()),
-            pool_charge: Arc::new(AtomicUsize::new(over.saturating_mul(4))),
+            _pool_charge: PoolCharge::for_test(over.saturating_mul(4)),
             offset: 0,
             width: over,
             height: 1,
@@ -22783,7 +22550,7 @@ mod tests {
         let small = Buffer {
             serial: 2,
             file: Arc::new(File::open(&pool_path).unwrap()),
-            pool_charge: Arc::new(AtomicUsize::new(4)),
+            _pool_charge: PoolCharge::for_test(4),
             offset: 0,
             width: 1,
             height: 1,
@@ -22841,7 +22608,7 @@ mod tests {
         let taken = Buffer {
             serial: 1,
             file: Arc::new(File::open(&pool_path).unwrap()),
-            pool_charge: Arc::new(AtomicUsize::new(4)),
+            _pool_charge: PoolCharge::for_test(4),
             offset: 0,
             width: 1,
             height: 1,
@@ -22914,7 +22681,7 @@ mod tests {
         let buffer = Buffer {
             serial: 1,
             file: Arc::new(File::open(&pool_path).unwrap()),
-            pool_charge: Arc::new(AtomicUsize::new(4)),
+            _pool_charge: PoolCharge::for_test(4),
             offset: 0,
             width: 1,
             height: 1,
@@ -23071,7 +22838,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 1,
                     file: Arc::new(File::open(&pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(16)),
+                    _pool_charge: PoolCharge::for_test(16),
                     offset: 0,
                     width: 2,
                     height: 2,
@@ -23213,7 +22980,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 99,
                     file: Arc::new(File::open(&pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -23526,7 +23293,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 1,
                     file: Arc::new(File::open(&pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -24580,7 +24347,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 27,
                     file: Arc::new(File::open(&pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -25528,7 +25295,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 63,
                     file: Arc::new(File::open(&pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -25748,7 +25515,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: 4,
                     file: Arc::new(File::open(pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,
@@ -26483,7 +26250,7 @@ mod tests {
                 Object::Buffer(Buffer {
                     serial: u64::from(buffer),
                     file: Arc::new(File::open(pool_path).unwrap()),
-                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    _pool_charge: PoolCharge::for_test(4),
                     offset: 0,
                     width: 1,
                     height: 1,

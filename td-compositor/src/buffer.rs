@@ -28,6 +28,7 @@ use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
+use crate::limits::HeldDescriptor;
 use crate::output::{Fourcc, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
 
 /// wl_shm's `ARGB8888`, whose alpha is honoured when a surface is composited.
@@ -150,6 +151,7 @@ pub struct DmabufPlane {
     offset: u32,
     stride: u32,
     size: u64,
+    _held: Option<HeldDescriptor>,
 }
 
 impl DmabufPlane {
@@ -160,7 +162,14 @@ impl DmabufPlane {
             offset,
             stride,
             size,
+            _held: None,
         }
+    }
+
+    /// Count the descriptor for as long as the plane keeps it open.
+    pub(crate) fn counted(mut self, held: HeldDescriptor) -> DmabufPlane {
+        self._held = Some(held);
+        self
     }
 }
 

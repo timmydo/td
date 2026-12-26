@@ -1036,6 +1036,7 @@ pub struct Runtime {
     /// The dmabuf feedback every client is told, when the compositor names
     /// a render node; with none, `zwp_linux_dmabuf_v1` is not advertised.
     dmabuf_feedback: Option<Arc<crate::dmabuf::Feedback>>,
+    descriptors: Arc<crate::limits::Descriptors>,
     dmabuf_test_mode: bool,
     pub(crate) diagnostic_card: Option<crate::drm::Diagnostic>,
     /// Copy destinations to refuse, as an exhausted host would.
@@ -1296,6 +1297,7 @@ impl Runtime {
             copy_workers: None,
             next_copy_ticket: 0,
             dmabuf_feedback: None,
+            descriptors: crate::limits::Descriptors::within(crate::limits::DEFAULT_OPEN_FILES),
             dmabuf_test_mode: false,
             diagnostic_card: None,
             #[cfg(test)]
@@ -1888,6 +1890,16 @@ impl Runtime {
 
     pub(crate) fn dmabuf_feedback(&self) -> Option<Arc<crate::dmabuf::Feedback>> {
         self.dmabuf_feedback.clone()
+    }
+
+    /// What the machine allows, set once at startup before any client
+    /// connects.
+    pub(crate) fn set_limits(&mut self, limits: &crate::limits::Limits) {
+        self.descriptors = crate::limits::Descriptors::within(limits.open_files);
+    }
+
+    pub(crate) fn client_descriptors(&self) -> Arc<crate::limits::ClientDescriptors> {
+        self.descriptors.client()
     }
 
     /// Whether this is the dmabuf test boot, naming vgem's node: the one

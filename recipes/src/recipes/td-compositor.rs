@@ -146,6 +146,10 @@ const MODULES: &[(&str, &str)] = &[
         "layout",
         include_str!("../../../td-compositor/src/layout.rs"),
     ),
+    (
+        "limits",
+        include_str!("../../../td-compositor/src/limits.rs"),
+    ),
     ("math", include_str!("../../../td-coverage/src/std_math.rs")),
     (
         "open_with",

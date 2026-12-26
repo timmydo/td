@@ -17,6 +17,7 @@ use std::path::Path;
 use crate::buffer::{
     DmabufBuffer, DmabufPlane, DmabufRefusal, DRM_FORMAT_MOD_LINEAR, SHM_BYTES_PER_PIXEL,
 };
+use crate::limits::HeldDescriptor;
 use crate::output::{Fourcc, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
 use crate::{sys, MAX_UI_DIMENSION};
 
@@ -269,15 +270,23 @@ pub(crate) struct ParamsPlane {
     offset: u32,
     stride: u32,
     modifier: u64,
+    held: HeldDescriptor,
 }
 
 impl ParamsPlane {
-    pub(crate) fn new(fd: OwnedFd, offset: u32, stride: u32, modifier: u64) -> ParamsPlane {
+    pub(crate) fn new(
+        fd: OwnedFd,
+        offset: u32,
+        stride: u32,
+        modifier: u64,
+        held: HeldDescriptor,
+    ) -> ParamsPlane {
         ParamsPlane {
             fd,
             offset,
             stride,
             modifier,
+            held,
         }
     }
 }
@@ -338,6 +347,7 @@ pub(crate) fn import(
         offset,
         stride,
         modifier,
+        held,
     } = plane;
     // The size is measured on the dma-buf's own description, whose offset
     // the client shares; td reads nothing through it.
@@ -345,7 +355,7 @@ pub(crate) fn import(
     let size = file
         .seek(SeekFrom::End(0))
         .map_err(|_| ImportRefusal::Failed)?;
-    let plane = DmabufPlane::new(OwnedFd::from(file), offset, stride, size);
+    let plane = DmabufPlane::new(OwnedFd::from(file), offset, stride, size).counted(held);
     DmabufBuffer::new(
         width,
         height,
@@ -600,7 +610,13 @@ mod tests {
         let path = root.path().join("plane");
         fs::write(&path, vec![0u8; bytes]).unwrap();
         let fd = OwnedFd::from(File::open(&path).unwrap());
-        Some(ParamsPlane::new(fd, offset, stride, modifier))
+        Some(ParamsPlane::new(
+            fd,
+            offset,
+            stride,
+            modifier,
+            HeldDescriptor::for_test(),
+        ))
     }
 
     /// Each check refuses on its own, before a buffer exists; a regular
@@ -670,7 +686,13 @@ mod tests {
         }
         // A memfd is no dma-buf either.
         let memfd = OwnedFd::from(crate::copier::destination(2, 2).unwrap());
-        let plane = Some(ParamsPlane::new(memfd, 0, 8, linear));
+        let plane = Some(ParamsPlane::new(
+            memfd,
+            0,
+            8,
+            linear,
+            HeldDescriptor::for_test(),
+        ));
         assert_eq!(
             super::import(plane, 2, 2, xrgb, 0, true).err(),
             Some(ImportRefusal::Failed)

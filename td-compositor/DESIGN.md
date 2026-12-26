@@ -2968,7 +2968,7 @@ own memory, copies and the CPU composition of dmabufs alike; `copies`
 leaves a dmabuf out, composition and all, so it never reads as a copied
 buffer. Ledgers
 over things that are not buffers stay in bytes and should: the `wl_shm`
-pool total against `MAX_CLIENT_SHM_BYTES`, the deferred-event byte ledger,
+pools' declared total in the evidence, the deferred-event byte ledger,
 the fbdev device's own size at open, and a demo client sizing its own
 buffer all count one resource with no kind.
 `Surface::resident_bytes` is deleted rather than kept beside the charge: a
@@ -3063,6 +3063,23 @@ limit is refused as a copy that size is. The memfd goes as soon as the
 surface stops showing a dmabuf (below), so the charge and the memory
 leave together.
 
+**Descriptors.** Each shm pool, params plane and dmabuf keeps one descriptor
+of the client's open in td for as long as anything refers to it
+(`limits::ClientDescriptors`). All clients together have the process's soft
+limit of open files less 256 that td keeps for itself: clients' sockets, input
+and card nodes, logs, workers' pipes, and what is in flight, copy
+destinations, sync files and descriptors a client has sent but not yet used.
+Those last can be 64 a client, so the 256 are sized for ordinary use, not for
+every client sending its most at once. The limit is read at start from
+`/proc/self/limits` and logged; it is the kernel's default, 1024, as nothing
+in td raises it, so all clients share 768. Each of the 32 there may be always
+has 8 of them, a small window's buffers; a larger floor would leave one
+program alone fewer. Of the other 512 a client may have more, up to 256 in
+all, while as many stay free as it then holds of them. A client refused one is
+ended, its app ids in the log. A pool's declared size costs td nothing and is
+not limited beyond the arithmetic checks on sizes and offsets every buffer
+passes.
+
 **A dmabuf is imported.** This is `applications/hardware-rendering.md`'s
 "Accepting GPU buffers", protocol and import (`dmabuf.rs`, `server.rs`).
 
@@ -3140,7 +3157,8 @@ leave together.
   far beyond any client's life.
 - **Bounds.** Params and feedback objects and dmabuf buffers count under
   the client's 512 objects, and each params object or buffer holds one
-  client descriptor. What an attached dmabuf costs is its lease's (below).
+  descriptor of the client's count ("Descriptors"). What an attached dmabuf
+  costs is its lease's (below).
 
 **A dmabuf is leased.** This is `applications/hardware-rendering.md`'s
 leases row. A commit step that will place a client's dmabuf on a tile,
@@ -5600,19 +5618,17 @@ object ID reservation remains held until every earlier keyboard or pointer
 event naming that surface is serialized.
 
 Resource ceilings are part of the protocol boundary: at most 32 clients run
-at once, each has at most 512 objects, sixteen retained shm pool resources,
-256 MiB of aggregate declared shm, 64 queued descriptors, one pending layout
+at once, each has at most 512 objects, 256 shm pools, params planes and
+dmabufs ("Descriptors"), 64 queued descriptors, one pending layout
 wakeup, 256 pending seat deliveries, 128 unapplied synchronized-subsurface
 commits, and 256 pending frame callbacks. The retained surface-pixel budget
 is set from the active output as described below.
 The pool-resource identity stays charged through live buffer objects, pending
 attaches and synchronized caches after its pool object is destroyed; its
-declared charge rises monotonically with a resize across the pool and all
-buffers made from it, then is refunded only when the last such reference
-goes. The first Firefox window lifecycle showed a fifth simultaneous pool
-resource. The physical-input trace reached a legitimate ninth pool while a
-native menu and client cursor were live, leaving bounded headroom below
-sixteen. A pool alone remains capped at 64 MiB.
+declared size, kept for the evidence, rises monotonically with a resize across
+the pool and all buffers made from it, then is refunded only when the last
+such reference goes. Firefox's first window has shown five pool resources at
+once, and nine with a native menu and a client cursor.
 The offline-document boot oracle snapshots the matching connection's
 monotonic high-water counters at the first successfully painted frame with
 the bounded exact content-pixel region and validates every field against

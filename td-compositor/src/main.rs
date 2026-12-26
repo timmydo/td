@@ -155,6 +155,7 @@ mod keymap;
 mod launcher;
 mod launcher_table;
 mod layout;
+mod limits;
 mod open_with;
 mod output;
 mod pointer;
@@ -674,6 +675,9 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
     // it names vgem's node.
     runtime.set_dmabuf_test_mode(dmabuf_test_mode && feedback.is_some());
     runtime.set_dmabuf_feedback(feedback);
+    let limits = limits::Limits::read(Path::new("/proc"));
+    eprintln!("td-compositor: {limits}");
+    runtime.set_limits(&limits);
     runtime.enable_attention(options.terminal_authority);
     runtime.set_text(text::load(
         env::var_os(face_file::SETTING).as_deref(),
@@ -1596,6 +1600,7 @@ mod confinement {
         ("launcher.rs", include_str!("launcher.rs")),
         ("launcher_table.rs", include_str!("launcher_table.rs")),
         ("layout.rs", include_str!("layout.rs")),
+        ("limits.rs", include_str!("limits.rs")),
         ("open_with.rs", include_str!("open_with.rs")),
         ("output.rs", include_str!("output.rs")),
         ("png_encode.rs", include_str!("../../td-png/src/encode.rs")),

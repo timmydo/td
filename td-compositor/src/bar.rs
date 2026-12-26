@@ -94,7 +94,7 @@ pub struct Readings {
     pub room: Option<usize>,
 }
 
-fn proc_text<'a>(
+pub(crate) fn proc_text<'a>(
     admission: &Alloc,
     root: &Path,
     name: &[u8],

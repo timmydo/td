@@ -173,9 +173,11 @@ runtime rebases Mesa and GTK.
 ## Budgets
 
 The browser-scale compositor boundary retains the 512-object cap. One client
-may retain at most sixteen shm pool resources and
-256 MiB of aggregate declared shm, while each pool retains its existing
-64 MiB ceiling. The charge follows each pool resource through live buffer
+may retain at most 256 shm pools, params planes and GPU buffers, each a
+descriptor td keeps open, and all clients together what the process's limit
+of open files leaves (td-compositor/DESIGN.md, "Descriptors"). A pool's
+declared size costs td nothing and has no cap of its own. The charge follows
+each pool resource through live buffer
 objects, pending attaches and synchronized subsurface caches after the pool
 object is destroyed. A resize raises one monotonic declared charge shared by
 the pool and every buffer created from it; an older buffer cannot partially
@@ -207,9 +209,8 @@ declared-shm, callback, synchronized-commit, queued-event, queued-byte,
 copied-byte and copied-buffer high-water marks on every td-vmm boot and rejects
 the record if any compiled ceiling is crossed. Startup requests a fifth
 simultaneous pool resource, and the staged physical-input trace, with a
-native Firefox cursor and context menu, reaches nine retained pools, so
-the count ceiling is sixteen while the independent 256 MiB byte ceiling
-stays fixed. Item 10 adds a five-minute mixed workload, but the
+native Firefox cursor and context menu, reaches nine retained pools, far
+under the 256 a client may hold. Item 10 adds a five-minute mixed workload, but the
 structured resource record is the first-window snapshot rather than a
 post-soak high-water query. A cap change therefore needs explicit
 resource evidence from the broader run.
