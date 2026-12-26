@@ -8,7 +8,8 @@ use crate::launcher::{LaunchBackend, LaunchRequest, LauncherAction};
 use crate::launcher::{LaunchOptions, LaunchProcesses};
 use crate::layout::{Command, Direction, Presentation};
 use crate::pointer::{
-    PointerButtonInput, PointerButtonState, PointerScroll, MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME,
+    PointerAxis, PointerButtonInput, PointerButtonState, PointerScroll,
+    MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME,
 };
 use crate::runtime::Runtime;
 use crate::scene::Fraction;
@@ -53,6 +54,7 @@ const REL_HWHEEL: u16 = 6;
 const REL_WHEEL: u16 = 8;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
 const KEY_ESC: u16 = 1;
 const KEY_TAB: u16 = 15;
 const KEY_BRIGHTNESSDOWN: u16 = 224;
@@ -153,14 +155,8 @@ const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
 const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
 const BTN_TOOL_QUADTAP: u16 = 0x14f;
-/// Two or more fingers: the emulated position may change finger, so these
-/// frames move nothing.
-const MULTI_FINGER_TOOLS: &[u16] = &[
-    BTN_TOOL_DOUBLETAP,
-    BTN_TOOL_TRIPLETAP,
-    BTN_TOOL_QUADTAP,
-    BTN_TOOL_QUINTTAP,
-];
+/// Three or more fingers interrupt both pointing and scrolling.
+const EXTRA_FINGER_TOOLS: &[u16] = &[BTN_TOOL_TRIPLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP];
 const INPUT_PROP_POINTER: usize = 0;
 const INPUT_PROP_DIRECT: usize = 1;
 /// Where a node's `properties` and `capabilities/key` bitmaps live.
@@ -191,6 +187,8 @@ const TOUCHPAD_PX_PER_MM: i64 = 16;
 /// The same gain for a pad whose driver states no resolution: its X span is
 /// taken as 64 mm, and Y is scaled by X's units, assuming square units.
 const TOUCHPAD_SPAN_PX: i64 = 1024;
+/// Three millimetres of pad travel per emulated wheel notch.
+const TOUCHPAD_NOTCH: i32 = 48;
 const MAX_XKB_EVDEV_KEY: u16 = 247;
 const KEY_EQUAL: u16 = 13;
 const KEY_LEFTBRACE: u16 = 26;
@@ -1802,50 +1800,106 @@ impl TouchAxis {
 struct TouchTrack {
     touch: bool,
     finger: bool,
-    /// One bit per `MULTI_FINGER_TOOLS` entry held.
-    multi: u8,
+    double: bool,
+    /// One bit per `EXTRA_FINGER_TOOLS` entry held.
+    extra: u8,
+    scroll: TouchScroll,
     x: TouchAxis,
     y: TouchAxis,
 }
 
+/// Choose one axis once per gesture. Drifting across the other axis
+/// shouldn't pan a page sideways halfway through reading it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TouchScroll {
+    axis: Option<PointerAxis>,
+    x: i32,
+    y: i32,
+}
+
+impl TouchScroll {
+    fn advance(&mut self, dx: i32, dy: i32, wheel: &mut PointerScroll) {
+        self.x = self.x.saturating_add(dx);
+        self.y = self.y.saturating_add(dy);
+        let axis = if self.x.unsigned_abs() > self.y.unsigned_abs() {
+            PointerAxis::Horizontal
+        } else {
+            PointerAxis::Vertical
+        };
+        if self.axis.is_none()
+            && self.x.saturating_abs().max(self.y.saturating_abs()) >= TOUCHPAD_NOTCH
+        {
+            self.axis = Some(axis);
+        }
+        match self.axis {
+            Some(PointerAxis::Vertical) => {
+                // evdev counts upward notches as positive.
+                wheel.vertical = wheel.vertical.saturating_sub(self.y / TOUCHPAD_NOTCH);
+                self.y %= TOUCHPAD_NOTCH;
+                self.x = 0;
+            }
+            Some(PointerAxis::Horizontal) => {
+                wheel.horizontal = wheel.horizontal.saturating_add(self.x / TOUCHPAD_NOTCH);
+                self.x %= TOUCHPAD_NOTCH;
+                self.y = 0;
+            }
+            None => {}
+        }
+    }
+}
+
 impl TouchTrack {
-    fn tracking(&self) -> bool {
-        self.touch && self.finger && self.multi == 0
+    fn release(&mut self) {
+        self.x.release();
+        self.y.release();
+        self.scroll = TouchScroll::default();
     }
 
     fn key(&mut self, code: u16, pressed: bool) {
         match code {
             BTN_TOUCH => self.touch = pressed,
             BTN_TOOL_FINGER => self.finger = pressed,
+            BTN_TOOL_DOUBLETAP => self.double = pressed,
             _ => {
-                if let Some(bit) = MULTI_FINGER_TOOLS
+                if let Some(bit) = EXTRA_FINGER_TOOLS
                     .iter()
                     .position(|tool| *tool == code)
                     .and_then(|index| u32::try_from(index).ok())
                     .and_then(|index| 1u8.checked_shl(index))
                 {
                     if pressed {
-                        self.multi |= bit;
+                        self.extra |= bit;
                     } else {
-                        self.multi &= !bit;
+                        self.extra &= !bit;
                     }
+                } else {
+                    return;
                 }
             }
         }
+        self.release();
     }
 
-    /// The pixels one report moves the pointer: only a single finger in
-    /// contact moves it, from the second named value of each axis on.
-    fn motion(&mut self, axes: AbsoluteAxes, raw_x: Option<i32>, raw_y: Option<i32>) -> (i32, i32) {
+    fn motion(
+        &mut self,
+        axes: AbsoluteAxes,
+        raw_x: Option<i32>,
+        raw_y: Option<i32>,
+        wheel: &mut PointerScroll,
+    ) -> (i32, i32) {
         self.x.reported = raw_x.or(self.x.reported);
         self.y.reported = raw_y.or(self.y.reported);
-        if !self.tracking() {
-            self.x.release();
-            self.y.release();
+        if !self.touch || self.extra != 0 || self.finger == self.double {
             return (0, 0);
         }
         let (scale_x, scale_y) = touch_scales(axes);
-        (self.x.travel(scale_x), self.y.travel(scale_y))
+        let (x, y) = (self.x.travel(scale_x), self.y.travel(scale_y));
+        if self.double {
+            self.scroll.advance(x, y, wheel);
+            (0, 0)
+        } else {
+            (x, y)
+        }
     }
 }
 
@@ -3352,6 +3406,13 @@ impl PointerMotion {
             // since only a declared range turns a value into a place.
             (EV_ABS, ABS_X) => self.abs_x = Some(event.value),
             (EV_ABS, ABS_Y) => self.abs_y = Some(event.value),
+            // A replacement inside one report can switch the emulated
+            // position to another finger without a change of tool count.
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                if let Some(track) = self.touchpad.as_mut() {
+                    track.release();
+                }
+            }
             (EV_KEY, BTN_MOUSE..=BTN_TASK)
                 if event.value == KEY_PRESS || event.value == KEY_RELEASE =>
             {
@@ -3449,17 +3510,16 @@ impl PointerMotion {
     fn frame(&mut self, time: u32, axes: Option<AbsoluteAxes>) -> Option<PointerFrame> {
         let buttons = std::mem::take(&mut self.buttons);
         let (dx, dy) = (std::mem::take(&mut self.dx), std::mem::take(&mut self.dy));
-        let scroll = PointerScroll {
+        let mut scroll = PointerScroll {
             vertical: std::mem::take(&mut self.wheel),
             horizontal: std::mem::take(&mut self.hwheel),
         };
         let (raw_x, raw_y) = (self.abs_x.take(), self.abs_y.take());
         let place = match axes {
             Some(axes) if self.touchpad.is_some() => {
-                let (x, y) = self
-                    .touchpad
-                    .as_mut()
-                    .map_or((0, 0), |track| track.motion(axes, raw_x, raw_y));
+                let (x, y) = self.touchpad.as_mut().map_or((0, 0), |track| {
+                    track.motion(axes, raw_x, raw_y, &mut scroll)
+                });
                 PointerPlace::By {
                     dx: dx.saturating_add(x),
                     dy: dy.saturating_add(y),
@@ -7088,6 +7148,150 @@ mod tests {
             fresh,
             None,
         )
+    }
+
+    #[test]
+    fn two_fingers_scroll_in_wheel_units_without_moving_the_pointer() {
+        let (target, result, _) = drain_touchpad(
+            &[
+                key(BTN_TOUCH, KEY_PRESS),
+                key(BTN_TOOL_FINGER, KEY_PRESS),
+                abs(1, ABS_X, 2000),
+                abs(1, ABS_Y, 1500),
+                syn(1),
+                key(BTN_TOOL_FINGER, KEY_RELEASE),
+                key(BTN_TOOL_DOUBLETAP, KEY_PRESS),
+                abs(2, ABS_Y, 3000),
+                syn(2),
+                // Three mm in several reports, with sideways drift.
+                abs(3, ABS_Y, 3051),
+                abs(3, ABS_X, 2100),
+                syn(3),
+                abs(4, ABS_Y, 3119),
+                syn(4),
+                abs(5, ABS_Y, 3120),
+                syn(5),
+                // Vertical until lift, even if X crosses a notch too.
+                abs(6, ABS_Y, 2880),
+                abs(6, ABS_X, 2400),
+                syn(6),
+                key(BTN_TOOL_DOUBLETAP, KEY_RELEASE),
+                key(BTN_TOOL_FINGER, KEY_PRESS),
+                abs(7, ABS_Y, 2000),
+                syn(7),
+                abs(8, ABS_Y, 2010),
+                syn(8),
+            ],
+            None,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            target.pointer_scrolls,
+            [
+                (
+                    5,
+                    PointerScroll {
+                        vertical: -1,
+                        horizontal: 0
+                    }
+                ),
+                (
+                    6,
+                    PointerScroll {
+                        vertical: 2,
+                        horizontal: 0
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            target.pointer_frames,
+            [
+                (5, 0, 0, Vec::new()),
+                (6, 0, 0, Vec::new()),
+                (8, 0, 4, Vec::new())
+            ]
+        );
+        assert!(target.keys.is_empty());
+    }
+
+    #[test]
+    fn two_fingers_reset_scroll_on_replacement_lift_extra_fingers_and_loss() {
+        let (target, result, asked) = drain_touchpad(
+            &[
+                key(BTN_TOUCH, KEY_PRESS),
+                key(BTN_TOOL_DOUBLETAP, KEY_PRESS),
+                abs(1, ABS_X, 2400),
+                abs(1, ABS_Y, 2100),
+                syn(1),
+                // Both cross the threshold. X leads, with travel left over.
+                abs(2, ABS_X, 2800),
+                abs(2, ABS_Y, 2260),
+                syn(2),
+                abs(3, ABS_X, 2880),
+                syn(3),
+                abs(4, ABS_X, 2650),
+                syn(4),
+                // Same finger count, new contact. No jump, carry or axis lock.
+                abs(5, ABS_MT_TRACKING_ID, 41),
+                abs(5, ABS_X, 3600),
+                syn(5),
+                abs(6, ABS_X, 3550),
+                abs(6, ABS_Y, 2140),
+                syn(6),
+                key(BTN_TOUCH, KEY_RELEASE),
+                abs(7, ABS_Y, 3300),
+                syn(7),
+                key(BTN_TOUCH, KEY_PRESS),
+                abs(8, ABS_X, 4500),
+                syn(8),
+                abs(9, ABS_X, 4260),
+                syn(9),
+                key(BTN_TOOL_TRIPLETAP, KEY_PRESS),
+                abs(10, ABS_X, 2800),
+                syn(10),
+                abs(11, ABS_X, 3500),
+                syn(11),
+                key(BTN_TOOL_TRIPLETAP, KEY_RELEASE),
+                abs(12, ABS_X, 2100),
+                syn(12),
+                dropped(13),
+                syn(14),
+                abs(15, ABS_X, 3500),
+                syn(15),
+                abs(16, ABS_X, 3900),
+                syn(16),
+            ],
+            None,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(asked, 0);
+        let right = PointerScroll {
+            horizontal: 1,
+            vertical: 0,
+        };
+        assert_eq!(
+            target.pointer_scrolls,
+            [
+                (2, right),
+                (3, right),
+                (
+                    6,
+                    PointerScroll {
+                        horizontal: 0,
+                        vertical: 1
+                    }
+                ),
+                (
+                    9,
+                    PointerScroll {
+                        horizontal: -1,
+                        vertical: 0
+                    }
+                ),
+            ]
+        );
+        assert_eq!(target.pointer_frames.len(), 4);
     }
 
     #[test]

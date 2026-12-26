@@ -1568,6 +1568,17 @@ contact only anchors. A lift, a hover (the finger tool without `BTN_TOUCH`)
 or a second finger clears the anchor, so a new touch never jumps and the
 pointer does not leap when the emulated position changes finger.
 
+With `BTN_TOUCH` and only `BTN_TOOL_DOUBLETAP` held, two fingers turn
+the wheel instead. Each 3 mm of travel (48 scaled pixels) gives one
+notch, upward for travel toward the keyboard and rightward for travel
+to the right. The first axis to reach a notch takes the gesture until
+the contact changes. If both cross together the larger distance wins,
+vertical on a tie. Partial travel carries between reports on that axis.
+This emulates a discrete wheel (§3), including over the bar. It uses
+no kinetic scrolling. A contact key transition or an
+`ABS_MT_TRACKING_ID` change clears both anchors, the direction and all
+remaining travel, even for fingers replaced inside a single report.
+
 Each axis is anchored only on a value a report has NAMED since open or the
 last discard. The kernel omits an axis it believes unchanged, so an omitted
 axis is the last named value and adds no travel; one never named since then
@@ -1603,11 +1614,11 @@ NO place for a touchpad and asks the device nothing. A touchpad prints
 `TD-POINTER-TOUCHPAD` with its span and resolution in place of the absolute
 marker.
 
-Deferred: tap-to-click, two-finger and edge scrolling, palm rejection,
-pointer acceleration, and per-slot multitouch tracking — a finger swapped
-for another inside one report, with no contact key changing, is read as
-travel. The td-vmm fixture has no touchpad, so the unit tests in
-`input.rs` and the ThinkPad T430s's Synaptics pad are its only coverage.
+Deferred: tap-to-click, edge scrolling, palm rejection, pointer
+acceleration and per-slot multitouch tracking. A device that changes
+the emulated finger without sending a tool or tracking ID transition
+can still report a jump. The td-vmm fixture has no touchpad. The
+tests in `input.rs` use synthetic touchpad reports.
 
 The rest of the class is still a stated limitation. Any other node whose
 ABS_X and ABS_Y both declare a span is admitted as a tablet. A gamepad's
@@ -5485,7 +5496,8 @@ later commit is adopted without another `set_cursor`. None of the three is
 read as "hide": a client asking for no cursor says so with a null SURFACE,
 which cannot be confused with one between two frames of an animated cursor.
 
-A WHEEL reaches clients as `wl_pointer.axis`. `REL_WHEEL` and `REL_HWHEEL`
+A WHEEL, including the touchpad's emulated wheel (§2), reaches clients
+as `wl_pointer.axis`. `REL_WHEEL` and `REL_HWHEEL`
 accumulate into the same evdev frame the deltas and buttons do, so one report
 is one delivery and one `wl_pointer.frame`: a notch is not a path of its own.
 The high-resolution codes (`REL_WHEEL_HI_RES` and its horizontal twin) are
@@ -6769,8 +6781,9 @@ The landing must prove:
 - a touchpad is classified from sysfs only as POINTER, not DIRECT, with a
   finger tool and no pen, and every missing or garbled bitmap leaves a
   tablet; its single-finger travel is a distance scaled by resolution or
-  span with the remainder carried, a new contact, a second finger and a hover
-  move nothing, a clickpad press is delivered while contact keys are not, and
+  span with the remainder carried. Two fingers scroll on one axis without
+  moving the pointer, a new contact and a hover move nothing, a clickpad
+  press is delivered while contact keys are not, and
   a discard forgets contact keys and named axes so neither a lost key nor a
   newer snapshot moves the pointer;
 - a batch of 32 pointer reports delivers 32 frames and takes one paint, a lone
