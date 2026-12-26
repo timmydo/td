@@ -1042,10 +1042,10 @@ pub fn search_back(history: &[String], pattern: &str, from: usize) -> Option<(us
     None
 }
 
-/// `$HISTFILESIZE`, on ash's exact rule (`size_from_HISTFILESIZE`,
-/// lineedit.c:1403): unset is the built-in maximum, anything above it is
-/// capped, and zero or below asks for ONE line rather than for none — so
-/// `HISTFILESIZE=0` does not turn history off.
+/// `$HISTFILESIZE`, on ash's rule (`size_from_HISTFILESIZE`,
+/// lineedit.c:1403) without its ceiling: unset is the default, and zero or
+/// below asks for ONE line rather than for none — so `HISTFILESIZE=0` does not
+/// turn history off.
 ///
 /// Read with `atoi`'s tolerance, which is what ash uses: leading ASCII blanks
 /// and a sign, then digits up to the first character that is not one, so `50x`
@@ -1053,12 +1053,11 @@ pub fn search_back(history: &[String], pattern: &str, from: usize) -> Option<(us
 ///
 /// One value does NOT match: where C's `atoi` overflows an `int`, glibc's
 /// wraps to a negative and busybox reads `HISTFILESIZE=4000000000` as one
-/// line. This saturates to the ceiling instead, which is the more defensible
-/// reading of a number that large and not worth reproducing signed overflow
-/// for.
-pub fn history_limit(value: Option<&str>, ceiling: NonZeroUsize) -> NonZeroUsize {
+/// line. This saturates instead, which is the more defensible reading of a
+/// number that large and not worth reproducing signed overflow for.
+pub fn history_limit(value: Option<&str>, default: NonZeroUsize) -> NonZeroUsize {
     let Some(v) = value else {
-        return ceiling;
+        return default;
     };
     let s = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (neg, digits) = match s.strip_prefix('-') {
@@ -1073,7 +1072,7 @@ pub fn history_limit(value: Option<&str>, ceiling: NonZeroUsize) -> NonZeroUsize
         n = n.saturating_mul(10).saturating_add(d as usize);
     }
     match (neg, NonZeroUsize::new(n)) {
-        (false, Some(n)) => n.min(ceiling),
+        (false, Some(n)) => n,
         // Zero or below asks for ONE line, not for none.
         _ => NonZeroUsize::MIN,
     }

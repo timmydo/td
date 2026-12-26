@@ -57,7 +57,7 @@ pub enum Input {
 pub struct Editor {
     history: Vec<String>,
     /// How many lines are kept, in memory and in the file. `HISTFILESIZE`
-    /// names it; `HISTORY_MAX` is the ceiling and the default.
+    /// names it, and `HISTORY_DEFAULT` is kept when it does not.
     ///
     /// NON-ZERO in the type, because `remember` drops the oldest line by index
     /// when the list is full and `remove(0)` on an empty one is a panic in a
@@ -153,29 +153,34 @@ const PASTE_MARKS_OFF: &[u8] = b"\x1b[?2004l";
 /// first part of a script is worse than running none of it.
 const PASTE_MAX: usize = 1 << 20;
 
-/// How many lines of history to keep. dash keeps none, bash defaults to 500;
-/// this is a bounded middle that cannot grow a long-lived shell without limit.
-/// It is also the CEILING `HISTFILESIZE` is clamped to, as busybox clamps to
-/// its own `MAX_HISTORY` — 255 there, so a value between the two is honoured
-/// here and capped there.
-const HISTORY_MAX: usize = 500;
+/// How many lines of history to keep when `HISTFILESIZE` does not say: months
+/// of commands, in about a megabyte of an interactive shell's memory. A
+/// default and not a ceiling, where busybox clamps to its `MAX_HISTORY`.
+const HISTORY_DEFAULT: usize = 10_000;
 
-/// How far the file may run past what is kept before it is rewritten. busybox's
-/// number (`max_history * 4`), and the reason is the same: trimming on every
-/// command would turn one append into a whole-file read and rewrite.
-const TRIM_FACTOR: usize = 4;
+/// How far the file may run past what is kept before it is rewritten:
+/// trimming on every command would turn one append into a whole-file read and
+/// rewrite. Three times what is kept, which is busybox's number, and at most
+/// this many lines, past which waiting longer saves nothing.
+const TRIM_SLACK_MAX: usize = 5_000;
 
-/// `HISTORY_MAX` as the type the editor holds it in. `match` rather than
+fn trim_slack(max: usize) -> usize {
+    max.saturating_mul(3).min(TRIM_SLACK_MAX)
+}
+
+/// `HISTORY_DEFAULT` as the type the editor holds it in. `match` rather than
 /// `unwrap_or`, which is not const yet.
-const DEFAULT_MAX: NonZeroUsize = match NonZeroUsize::new(HISTORY_MAX) {
+const DEFAULT_MAX: NonZeroUsize = match NonZeroUsize::new(HISTORY_DEFAULT) {
     Some(n) => n,
     None => NonZeroUsize::MIN,
 };
 
-/// The most of a history file that is ever read into memory. A megabyte is
-/// thousands of commands where hundreds are kept, so it never clips a real
-/// history — it is the bound on a `HISTFILE` that names something else.
-const HISTORY_READ_MAX: u64 = 1 << 20;
+/// The most of a history file that is read into memory, from its end: what a
+/// shell's start can cost when `HISTFILE` names something else. The default
+/// number of lines fits at 1,600 bytes each, where a command has about 50.
+const HISTORY_READ_MAX: u64 = 16 << 20;
+const HISTORY_PARTIAL: &str =
+    "td-sh: HISTFILE is over 16 MiB: only its newest 16 MiB are loaded, the file keeps the rest";
 
 impl Editor {
     pub fn new() -> Self {
@@ -219,19 +224,23 @@ impl Editor {
     /// rather than nothing.
     pub fn open_history(&mut self, sh: &mut Shell) {
         self.max = history_size(sh);
+        let max = self.max.get();
         let Some(path) = history_path(sh) else {
             return;
         };
         // A file that cannot be read is still the file to append to: it may be
         // unreadable this instant and writable the next, and refusing to keep
         // history because of one failed open would be the worse answer.
-        let loaded = read_history(&path, self.max.get());
+        let loaded = read_history(&path, max, HISTORY_READ_MAX);
         if let Some(l) = &loaded {
             self.history.clone_from(&l.kept);
+            if l.partial(max) {
+                let _ = writeln!(std::io::stderr(), "{HISTORY_PARTIAL}");
+            }
         }
         self.hist = Some(HistoryFile {
             path,
-            lines: loaded.as_ref().map_or(0, |l| l.total),
+            lines: loaded.as_ref().map_or(0, |l| l.lines(max)),
             unterminated: loaded.is_some_and(|l| !l.terminated),
         });
     }
@@ -414,8 +423,8 @@ impl Editor {
             return;
         }
         h.lines = h.lines.saturating_add(1);
-        if h.lines > max.saturating_mul(TRIM_FACTOR) {
-            if let Some(n) = rewrite_history(&h.path, max) {
+        if h.lines > max.saturating_add(trim_slack(max)) {
+            if let Some(n) = rewrite_history(&h.path, max, HISTORY_READ_MAX) {
                 h.lines = n;
             }
         }
@@ -884,6 +893,25 @@ struct Loaded {
     /// command onto the fragment, and `betagamma` is a history entry naming a
     /// command nobody typed.
     terminated: bool,
+    /// Whether the file has more in front of what was read.
+    clipped: bool,
+}
+
+impl Loaded {
+    /// Whether lines that were to be kept are in the part that was not read.
+    fn partial(&self, max: usize) -> bool {
+        self.clipped && self.total < max
+    }
+
+    /// What the trim threshold is measured against. The lines in front of the
+    /// window are not counted, so a file with enough inside it is due: counting
+    /// from the window alone, it would grow with every session.
+    fn lines(&self, max: usize) -> usize {
+        match self.clipped && !self.partial(max) {
+            true => usize::MAX,
+            false => self.total,
+        }
+    }
 }
 
 /// Read the file, or `None` if it cannot be read — which is NOT the same as an
@@ -895,7 +923,7 @@ struct Loaded {
 /// rest of this shell already applies to input it did not write: a history
 /// carrying one undecodable byte should not cost the operator every other line
 /// in it. Empty lines are dropped, as busybox drops them on load.
-fn read_history(path: &Path, max: usize) -> Option<Loaded> {
+fn read_history(path: &Path, max: usize, window: u64) -> Option<Loaded> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         // Absent is an empty history, which is what a first session has.
@@ -904,52 +932,53 @@ fn read_history(path: &Path, max: usize) -> Option<Loaded> {
                 kept: Vec::new(),
                 total: 0,
                 terminated: true,
+                clipped: false,
             });
         }
         Err(_) => return None,
     };
-    // BOUNDED, and from the END. `HISTFILE` is a variable, so the file behind
-    // it need not be a history at all: `std::fs::read` on `/dev/zero` returns
-    // when the allocator gives up, which is a shell that dies at its first
-    // prompt because of an assignment. The window is the tail because the tail
-    // is what is kept; `take` is what bounds the device that has no end, since
-    // its length reads as zero and the seek does nothing.
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let clipped = len > HISTORY_READ_MAX;
+    // `HISTFILE` is a variable, so the file behind it need not be a history:
+    // a device has no end to read to, and a trim would put a file in its place.
+    let meta = f.metadata().ok().filter(|m| m.is_file())?;
+    // From the END, since the end is what is kept.
+    let clipped = meta.len() > window;
     if clipped {
-        let _ = f.seek(std::io::SeekFrom::End(-(HISTORY_READ_MAX as i64)));
+        f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(window)))
+            .ok()?;
     }
     let mut bytes = Vec::new();
-    if f.take(HISTORY_READ_MAX).read_to_end(&mut bytes).is_err() {
+    if f.take(window).read_to_end(&mut bytes).is_err() {
         return None;
     }
     let terminated = bytes.last().is_none_or(|b| *b == b'\n');
-    let text = String::from_utf8_lossy(&bytes);
     // The window opened mid-file, so its first line is whatever was left of
     // the line the cut landed in -- half a command, which is not one.
-    let text = match clipped {
-        true => text
-            .split_once('\n')
-            .map_or("", |(_, rest)| rest)
-            .to_string(),
-        false => text.into_owned(),
+    let whole = match clipped {
+        true => bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .and_then(|at| bytes.get(at..))
+            .unwrap_or_default(),
+        false => &bytes,
     };
     // COUNTED first and collected second, so only the lines actually kept are
-    // allocated and none of them is ever moved. Dropping the oldest as it went
-    // would shift the whole vector once per line past the cap, and a file at
-    // the trim threshold is four times the cap by construction -- so that is
-    // the size this function most often runs at, not the exception.
-    let total = text.lines().filter(|l| !l.is_empty()).count();
-    let kept = text
-        .lines()
-        .filter(|l| !l.is_empty())
+    // allocated and none of them is ever moved.
+    let lines = || {
+        whole
+            .split(|b| *b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+            .filter(|l| !l.is_empty())
+    };
+    let total = lines().count();
+    let kept = lines()
         .skip(total.saturating_sub(max))
-        .map(str::to_string)
+        .map(|l| String::from_utf8_lossy(l).into_owned())
         .collect();
     Some(Loaded {
         kept,
         total,
         terminated,
+        clipped,
     })
 }
 
@@ -962,7 +991,7 @@ fn read_history(path: &Path, max: usize) -> Option<Loaded> {
 /// process's pid, as busybox's does, so two shells trimming at the same moment
 /// do not write the same path. Unlike busybox, a failed rename takes the
 /// temporary with it rather than leaving it beside the history for good.
-fn rewrite_history(path: &Path, max: usize) -> Option<usize> {
+fn rewrite_history(path: &Path, max: usize, window: u64) -> Option<usize> {
     // Re-READ rather than writing this session's own memory out: another shell
     // may have appended lines this one has never seen, and they are history
     // too. It is the same read busybox does before its rewrite.
@@ -970,7 +999,11 @@ fn rewrite_history(path: &Path, max: usize) -> Option<usize> {
     // A file that cannot be READ is not one to rewrite. Without this a
     // transient EACCES makes the read answer "empty" and the rewrite put that
     // over the history -- a trim that erases it, and reports success.
-    let loaded = read_history(path, max)?;
+    let loaded = read_history(path, max, window)?;
+    // The lines before the window are still to be kept, so nothing is dropped.
+    if loaded.partial(max) {
+        return Some(loaded.total);
+    }
     let mut body = String::new();
     for line in &loaded.kept {
         body.push_str(line);
@@ -1005,7 +1038,7 @@ fn rewrite_history(path: &Path, max: usize) -> Option<usize> {
     // it, so a crash just after can leave the history naming blocks that were
     // never written -- an empty file where the whole history was. busybox's
     // `fclose` does not do this either, and this is the one place the cost is
-    // affordable: a trim happens once every four times the kept size.
+    // affordable: a trim happens once in thousands of commands.
     // The trim puts a NEW inode in place of the old one, so without this every
     // trim would silently reset whatever mode the operator had set on their
     // history to this function's idea of one. 0600 is the fallback and not the
@@ -2101,10 +2134,10 @@ mod tests {
         );
 
         let mut ed = Editor::new();
-        for i in 0..HISTORY_MAX + 10 {
+        for i in 0..HISTORY_DEFAULT + 10 {
             ed.remember(&format!("line {i}"));
         }
-        assert_eq!(ed.history.len(), HISTORY_MAX);
+        assert_eq!(ed.history.len(), HISTORY_DEFAULT);
         assert_eq!(ed.history.first().map(String::as_str), Some("line 10"));
     }
 
@@ -2636,7 +2669,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The file is trimmed LAZILY -- only once it runs `TRIM_FACTOR` times
+    /// The file is trimmed LAZILY -- only once it runs `trim_slack` lines
     /// past what is kept -- and the trim keeps the newest lines. Rewriting on
     /// every command would turn one append into a whole-file read and write.
     #[test]
@@ -2783,12 +2816,13 @@ mod tests {
         // that come back, and the fragment the cut landed in does not.
         let mut body = String::new();
         let mut n = 0u32;
-        while body.len() < (HISTORY_READ_MAX as usize) + 4096 {
+        let window = 1 << 16;
+        while body.len() < (window as usize) + 4096 {
             body.push_str(&format!("cmd{n}\n"));
             n += 1;
         }
         std::fs::write(&path, &body).unwrap();
-        let kept = read_history(&path, 3).unwrap().kept;
+        let kept = read_history(&path, 3, window).unwrap().kept;
         assert_eq!(
             kept,
             [
@@ -2799,18 +2833,73 @@ mod tests {
         );
         // Every line that came back is whole -- the partial one at the window's
         // edge was dropped rather than offered as a command.
-        let all = read_history(&path, 100_000).unwrap().kept;
+        let all = read_history(&path, 100_000, window).unwrap().kept;
         assert!(
             all.iter().all(|l| l.starts_with("cmd")),
             "a fragment survived: {:?}",
             all.first()
         );
-        // A file with no end at all returns rather than growing without bound.
-        if std::fs::metadata("/dev/zero").is_ok() {
-            let kept = read_history(Path::new("/dev/zero"), 5).unwrap().kept;
-            assert!(kept.len() <= 5);
-        }
+        // A device is no history: nothing is loaded, and no trim replaces it.
+        let window = HISTORY_READ_MAX;
+        assert!(read_history(Path::new("/dev/zero"), 5, window).is_none());
+        assert!(rewrite_history(Path::new("/dev/null"), 5, window).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file larger than the window: with enough lines inside it a trim is
+    /// due at once, and with fewer than are to be kept none ever drops the
+    /// lines that were not read.
+    #[test]
+    fn a_trim_never_drops_a_line_it_was_to_keep() {
+        let dir = td_fs::TempDir::new("td-sh-hist-clipped").unwrap();
+        let path = dir.path().join("h");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\ndddd\n").unwrap();
+        // The window holds two whole lines: the cut lands inside `bbbb`.
+        let window = 12;
+        let l = read_history(&path, 2, window).unwrap();
+        assert_eq!(l.kept, ["cccc", "dddd"]);
+        assert!(!l.partial(2));
+        assert_eq!(l.lines(2), usize::MAX, "a trim is due");
+
+        let l = read_history(&path, 3, window).unwrap();
+        assert!(l.partial(3));
+        assert_eq!(l.lines(3), 2);
+        assert_eq!(rewrite_history(&path, 3, window), Some(2));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "aaaa\nbbbb\ncccc\ndddd\n"
+        );
+        assert_eq!(rewrite_history(&path, 2, window), Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "cccc\ndddd\n");
+    }
+
+    /// `HISTFILESIZE` above the default keeps that many, across a session: at
+    /// the number nothing is lost, and one past it the oldest is.
+    #[test]
+    fn a_large_histfilesize_is_kept_whole() {
+        let dir = td_fs::TempDir::new("td-sh-hist-large").unwrap();
+        let path = dir.path().join("h");
+        let size = HISTORY_DEFAULT + 2_000;
+        let body: String = (0..size).map(|i| format!("cmd{i}\n")).collect();
+        std::fs::write(&path, &body).unwrap();
+        let mut sh = crate::exec::Shell::new_for_test();
+        sh.set_var("HISTFILE", &path.to_string_lossy()).unwrap();
+        sh.set_var("HISTFILESIZE", &size.to_string()).unwrap();
+        let mut ed = Editor::new();
+        ed.open_history(&mut sh);
+        assert_eq!(ed.history.len(), size);
+        assert_eq!(ed.history.first().map(String::as_str), Some("cmd0"));
+        ed.remember("one more");
+        assert_eq!(ed.history.len(), size);
+        assert_eq!(ed.history.first().map(String::as_str), Some("cmd1"));
+        // The file runs on until the slack is used, then holds the newest.
+        for i in 0..TRIM_SLACK_MAX - 1 {
+            ed.remember(&format!("more{i}"));
+        }
+        let lines = || std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines(), size + TRIM_SLACK_MAX);
+        ed.remember("the last");
+        assert_eq!(lines(), size);
     }
 
     /// A relative `HISTFILE` follows the SHELL's directory, not the process's
@@ -2904,11 +2993,11 @@ mod tests {
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(
-            read_history(&path, 2).is_none(),
+            read_history(&path, 2, HISTORY_READ_MAX).is_none(),
             "an unreadable file read as empty"
         );
         assert!(
-            rewrite_history(&path, 2).is_none(),
+            rewrite_history(&path, 2, HISTORY_READ_MAX).is_none(),
             "an unreadable file was rewritten"
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -2940,8 +3029,8 @@ mod tests {
     }
 
     /// `HISTFILE` is resolved once and defaulted INTO the variable, and
-    /// `HISTFILESIZE` follows ash's clamp: capped above, one line below, and
-    /// `atoi`'s tolerance for what is not a number.
+    /// `HISTFILESIZE` follows ash: one line at least, and `atoi`'s tolerance
+    /// for what is not a number, but no ceiling.
     #[test]
     fn the_history_variables_follow_ash() {
         let dir = hist_dir("vars");
@@ -2959,7 +3048,11 @@ mod tests {
         assert_eq!(history_path(&mut sh), None);
 
         let mut s = crate::exec::Shell::new_for_test();
-        assert_eq!(history_size(&s).get(), HISTORY_MAX, "unset is the maximum");
+        assert_eq!(
+            history_size(&s).get(),
+            HISTORY_DEFAULT,
+            "unset is the default"
+        );
         s.set_var("HISTFILESIZE", "10").unwrap();
         assert_eq!(history_size(&s).get(), 10);
         s.set_var("HISTFILESIZE", "0").unwrap();
@@ -2973,8 +3066,8 @@ mod tests {
         s.set_var("HISTFILESIZE", "99999").unwrap();
         assert_eq!(
             history_size(&s).get(),
-            HISTORY_MAX,
-            "capped at the built-in maximum"
+            99_999,
+            "a larger number is honoured"
         );
         s.set_var("HISTFILESIZE", "50x").unwrap();
         assert_eq!(
@@ -2996,19 +3089,22 @@ mod tests {
         let dir = hist_dir("load");
         let path = dir.join("h");
         std::fs::write(&path, "a\n\nb\nc\n\nd\n").unwrap();
-        let l = read_history(&path, 2).unwrap();
+        let l = read_history(&path, 2, HISTORY_READ_MAX).unwrap();
         assert_eq!(l.kept, ["c", "d"]);
         assert_eq!(l.total, 4);
-        assert_eq!(read_history(&path, 99).unwrap().total, 4);
+        assert_eq!(read_history(&path, 99, HISTORY_READ_MAX).unwrap().total, 4);
         // Keeping none is what a cap of none means, not keeping everything.
-        assert!(read_history(&path, 0).unwrap().kept.is_empty());
+        assert!(read_history(&path, 0, HISTORY_READ_MAX)
+            .unwrap()
+            .kept
+            .is_empty());
         // A missing file is an empty history; UNREADABLE is not the same
         // answer, and a trim turns on the difference.
-        let l = read_history(&dir.join("nope"), 9).unwrap();
+        let l = read_history(&dir.join("nope"), 9, HISTORY_READ_MAX).unwrap();
         assert!(l.kept.is_empty() && l.total == 0);
         // Undecodable bytes become U+FFFD; the other lines are still there.
         std::fs::write(&path, b"ok\n\xff\xfe\nlast\n").unwrap();
-        let l = read_history(&path, 9).unwrap();
+        let l = read_history(&path, 9, HISTORY_READ_MAX).unwrap();
         assert_eq!(l.total, 3);
         assert_eq!(l.kept.first().map(String::as_str), Some("ok"));
         assert_eq!(l.kept.last().map(String::as_str), Some("last"));
