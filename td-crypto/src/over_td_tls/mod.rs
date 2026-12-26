@@ -24,11 +24,6 @@ pub use server::ServerConfig;
 pub use session::TlsSession;
 pub use trust::TrustStore;
 
-#[allow(clippy::duplicate_mod)] // Of the facade over Rustls first.
-#[cfg(test)]
-#[path = "../handshake_peer_tests.rs"]
-mod handshake_peer_tests;
-
 use crate::{TlsError, VerificationFailure as V};
 use x509::X509Error;
 

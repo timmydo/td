@@ -128,6 +128,13 @@ mod certificate_fixtures;
 #[cfg(test)]
 mod handshake_peer_tests;
 #[cfg(test)]
+#[path = "tests/independent_signers.rs"]
+mod independent_signers;
+#[cfg(test)]
+#[path = "tests/scripted_peer.rs"]
+mod scripted_peer;
+#[cfg(test)]
+#[path = "tests/tls_peer_tests.rs"]
 mod tls_peer_tests;
 #[cfg(test)]
 mod tls_smoke;

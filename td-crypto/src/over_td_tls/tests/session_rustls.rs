@@ -1,6 +1,9 @@
-//! Sessions over td-tls with the facade over Rustls and with Rustls itself,
-//! for as long as td has either.
+//! Sessions over td-tls with the facade over Rustls and with Rustls itself, for
+//! as long as td has either. The scripted peer is held to Rustls here, so that
+//! it can stand in that one's place afterwards.
+use super::peers::{presented, version, SUITES};
 use super::*;
+use crate::scripted_peer::{Peer, Presented, Suite};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use std::io::{Cursor, Read, Write};
@@ -57,8 +60,8 @@ impl End for rustls::Connection {
 type Versions = &'static [&'static rustls::SupportedProtocolVersion];
 const ONLY_12: Versions = &[&rustls::version::TLS12];
 const ONLY_13: Versions = &[&rustls::version::TLS13];
-
 const EACH: [(Versions, TlsVersion); 2] = [(ONLY_12, TlsVersion::V12), (ONLY_13, TlsVersion::V13)];
+const BOTH: Versions = &[&rustls::version::TLS13, &rustls::version::TLS12];
 
 fn der(pem: &[u8]) -> Vec<CertificateDer<'static>> {
     let mut pem = crate::PemCertificates::chain(pem).unwrap();
@@ -70,53 +73,57 @@ fn der(pem: &[u8]) -> Vec<CertificateDer<'static>> {
     found
 }
 
-fn provider() -> rustls::crypto::CryptoProvider {
-    crate::tls_policy::provider().unwrap()
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(crate::tls_policy::provider().unwrap())
 }
 
 fn time() -> Arc<crate::tls_clock::BackendClock> {
     Arc::new(crate::tls_clock::BackendClock(Clock::new().handle))
 }
 
-/// A certificate and its PKCS#8 key.
-type Presented = (Vec<CertificateDer<'static>>, Vec<u8>);
-
-fn native_client(
-    authority: &Authority,
-    provider: rustls::crypto::CryptoProvider,
-    versions: Versions,
-    presented: Option<Presented>,
-) -> rustls::Connection {
+fn roots(authority: &Authority) -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(authority.root.clone().into()).unwrap();
-    let builder = rustls::ClientConfig::builder_with_details(Arc::new(provider), time())
+    roots
+}
+
+fn native_client(authority: &Authority, versions: Versions) -> rustls::Connection {
+    let config = rustls::ClientConfig::builder_with_details(provider(), time())
         .with_protocol_versions(versions)
         .unwrap()
-        .with_root_certificates(roots);
-    let config = match presented {
-        None => builder.with_no_client_auth(),
-        Some((chain, key)) => builder
-            .with_client_auth_cert(chain, PrivatePkcs8KeyDer::from(key).into())
-            .unwrap(),
-    };
+        .with_root_certificates(roots(authority))
+        .with_no_client_auth();
     let name = "localhost".try_into().unwrap();
     rustls::ClientConnection::new(Arc::new(config), name)
         .unwrap()
         .into()
 }
 
-fn native_server(
-    certified: &Certified,
-    provider: rustls::crypto::CryptoProvider,
-    versions: Versions,
-) -> rustls::Connection {
+/// One that wants a certificate of its client if `mutual`.
+fn server_config(authority: &Authority, versions: Versions, mutual: bool) -> rustls::ServerConfig {
+    let certified = authority.localhost();
     let secret = crate::pem::private_key(&certified.secret, |der| Ok(der.to_vec())).unwrap();
-    serve(server_config(
-        der(&certified.chain),
-        secret,
-        provider,
-        versions,
-    ))
+    let builder = rustls::ServerConfig::builder_with_details(provider(), time())
+        .with_protocol_versions(versions)
+        .unwrap();
+    let builder = if mutual {
+        let roots = Arc::new(roots(authority));
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider());
+        builder.with_client_cert_verifier(verifier.build().unwrap())
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut config = builder
+        .with_single_cert(
+            der(&certified.chain),
+            PrivatePkcs8KeyDer::from(secret).into(),
+        )
+        .unwrap();
+    config.require_ems = true;
+    // Gives a TLS 1.2 session an id.
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(32);
+    config
 }
 
 fn serve(config: rustls::ServerConfig) -> rustls::Connection {
@@ -125,80 +132,70 @@ fn serve(config: rustls::ServerConfig) -> rustls::Connection {
         .into()
 }
 
-fn server_config(
-    chain: Vec<CertificateDer<'static>>,
-    secret: Vec<u8>,
-    provider: rustls::crypto::CryptoProvider,
-    versions: Versions,
-) -> rustls::ServerConfig {
-    let mut config = rustls::ServerConfig::builder_with_details(Arc::new(provider), time())
-        .with_protocol_versions(versions)
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(chain, PrivatePkcs8KeyDer::from(secret).into())
-        .unwrap();
-    config.require_ems = true;
-    // Gives a TLS 1.2 session an id.
-    config.session_storage = rustls::server::ServerSessionMemoryCache::new(32);
-    config
-}
-
 fn td_client(authority: &Authority) -> TlsSession {
     let config = authority.client(&Clock::new(), TlsProtocol::Smtp);
     TlsSession::client(config, "localhost").unwrap()
 }
 
-fn td_server(certified: &Certified) -> TlsSession {
-    TlsSession::server(smtp(certified.identity(), &Clock::new())).unwrap()
-}
-
 #[test]
 fn each_version_is_spoken_with_rustls_in_either_role() {
     let authority = Authority::new();
-    let certified = authority.localhost();
+    let identity = authority.localhost().identity();
     for (versions, version) in EACH {
-        let mut server = native_server(&certified, provider(), versions);
+        let mut server = serve(server_config(&authority, versions, false));
         assert_eq!(exchange(&mut td_client(&authority), &mut server), version);
-        let mut client = native_client(&authority, provider(), versions, None);
-        let mut server = td_server(&certified);
+        let mut client = native_client(&authority, versions);
+        let mut server = TlsSession::server(smtp(identity.clone(), &Clock::new())).unwrap();
         assert_eq!(exchange(&mut client, &mut server), version);
         let info = server.status().handshake.unwrap();
         assert_eq!(info.peer, PeerEvidence::Unauthenticated);
     }
 }
 
-/// Four certificates of nearly 16 KiB, the last its own issuer.
 #[test]
-fn a_chain_of_nearly_64_kib_is_read() {
-    let keys: Vec<_> = (0..4).map(|_| key()).collect();
-    let names: [&[u8]; 4] = [b"leaf", b"first", b"second", b"root"];
-    let chain: Vec<_> = (0..4)
-        .map(|index| {
-            let issuer = (index + 1).min(3);
-            let mut parameters = f::Parameters::new(index != 0);
-            parameters.subject = names[index].to_vec();
-            parameters.issuer = names[issuer].to_vec();
-            let padding = f::extension(120, false, vec![0; 15_800]);
-            parameters.extensions.push(padding);
-            f::make(&keys[index].1, &keys[issuer].1, &parameters).unwrap()
-        })
-        .collect();
-    let total: usize = chain.iter().map(Vec::len).sum();
-    assert!((64_000..=65_000).contains(&total), "{total}");
-    let authority = Authority {
-        key: key().1,
-        root: chain[3].clone(),
-    };
-    for (versions, version) in EACH {
-        let chain = chain.iter().cloned().map(CertificateDer::from).collect();
-        let mut server = serve(server_config(
-            chain,
-            keys[0].0.clone(),
-            provider(),
-            versions,
-        ));
-        assert_eq!(exchange(&mut td_client(&authority), &mut server), version);
+fn the_scripted_peer_speaks_with_rustls() {
+    let authority = Authority::new();
+    let client = || native_client(&authority, BOTH);
+    for suite in SUITES.iter().map(|code| Suite::of(*code)) {
+        let mut server = Peer::server(suite, presented(&authority));
+        assert_eq!(exchange(&mut client(), &mut server), version(suite));
+        let mut server = serve(server_config(&authority, BOTH, false));
+        let mut peer = Peer::client(suite, "localhost", None);
+        assert_eq!(exchange(&mut peer, &mut server), version(suite));
     }
+    let mut server = Peer::server(Suite::TLS13, presented(&authority)).retrying();
+    let mut client = client();
+    exchange(&mut client, &mut server);
+    let kind = rustls::HandshakeKind::FullWithHelloRetryRequest;
+    assert_eq!(client.handshake_kind(), Some(kind));
+}
+
+#[test]
+fn the_scripted_peer_has_a_certificate_and_new_keys_for_rustls() {
+    let authority = Authority::new();
+    let (_, signing) = key();
+    let mut parameters = f::Parameters::new(false);
+    parameters.extensions[3] =
+        f::extension(0x25, false, f::seq(&[f::oid(&[0x2b, 6, 1, 5, 5, 7, 3, 2])]));
+    let leaf = f::make(&signing, &authority.key, &parameters).unwrap();
+    let own = Presented::new(vec![leaf.clone()], signing);
+    let mut client = Peer::client(Suite::TLS13, "localhost", Some(own));
+    let mut server = serve(server_config(&authority, ONLY_13, true));
+    connect(&mut client, &mut server).unwrap();
+    assert_eq!(server.peer_certificates(), Some(&[leaf.into()][..]));
+    client.renew();
+    client.write(b"new keys");
+    for record in records(&mut client) {
+        server.give(&record, false).unwrap();
+    }
+    let mut bytes = [0; 8];
+    assert_eq!(server.read(&mut bytes), Some(8));
+    assert_eq!(&bytes, b"new keys");
+    assert!(server.write(b"new keys"));
+    for record in records(&mut server) {
+        client.give(&record);
+    }
+    assert_eq!((client.updates, client.read(&mut bytes)), (1, Some(8)));
 }
 
 /// Counts the tickets a server makes.
@@ -227,17 +224,14 @@ impl rustls::server::ProducesTickets for Tickets {
 #[test]
 fn a_client_that_never_resumes_is_sent_no_ticket() {
     let authority = Authority::new();
-    let certified = authority.localhost();
-    let secret = crate::pem::private_key(&certified.secret, |der| Ok(der.to_vec())).unwrap();
-    let mut config = server_config(der(&certified.chain), secret, provider(), ONLY_13);
+    let mut config = server_config(&authority, ONLY_13, false);
     let tickets = Arc::new(Tickets::default());
     config.ticketer = tickets.clone();
     config.send_tls13_tickets = 2;
     exchange(&mut td_client(&authority), &mut serve(config.clone()));
     assert_eq!(tickets.0.load(Ordering::SeqCst), 0);
     // One that resumes has them of the same server.
-    let mut client = native_client(&authority, provider(), ONLY_13, None);
-    exchange(&mut client, &mut serve(config));
+    exchange(&mut native_client(&authority, ONLY_13), &mut serve(config));
     assert_eq!(tickets.0.load(Ordering::SeqCst), 2);
 }
 
@@ -271,175 +265,5 @@ fn the_two_facades_speak_with_each_other() {
         let new = ServerConfig::new(&new, protocol, selection, None, handle()).unwrap();
         let mut new = TlsSession::server(Arc::new(new)).unwrap();
         assert_eq!(exchange(&mut old, &mut new), TlsVersion::V13);
-    }
-}
-
-#[test]
-fn a_client_follows_a_retry() {
-    let authority = Authority::new();
-    let certified = authority.localhost();
-    let mut provider = provider();
-    // A client's one share is of X25519.
-    provider
-        .kx_groups
-        .retain(|group| group.name() == rustls::NamedGroup::secp384r1);
-    let mut server = native_server(&certified, provider, ONLY_13);
-    exchange(&mut td_client(&authority), &mut server);
-    assert_eq!(
-        server.handshake_kind(),
-        Some(rustls::HandshakeKind::FullWithHelloRetryRequest)
-    );
-}
-
-#[test]
-fn a_key_update_is_answered_with_the_next_data() {
-    let authority = Authority::new();
-    let certified = authority.localhost();
-    let mut client = td_client(&authority);
-    let mut server = native_server(&certified, provider(), ONLY_13);
-    connect(&mut client, &mut server).unwrap();
-    server.refresh_traffic_keys().unwrap();
-    server.writer().write_all(b"new keys").unwrap();
-    for record in records(&mut server) {
-        assert!(client.give(&record, false).unwrap());
-    }
-    // Unlike Rustls, which sends the answer alone.
-    assert_eq!(client.status().ciphertext_pending, 0);
-    let mut bytes = [0; 8];
-    assert_eq!(client.read(&mut bytes), Some(8));
-    assert_eq!(&bytes, b"new keys");
-    for (text, sent) in [(b"first", 2), (b"again", 1)] {
-        assert!(client.write(text));
-        let wire = records(&mut client);
-        assert_eq!(wire.len(), sent);
-        for record in wire {
-            server.give(&record, false).unwrap();
-        }
-        let mut bytes = [0; 5];
-        assert_eq!(server.read(&mut bytes), Some(5));
-        assert_eq!(&bytes, text);
-    }
-}
-
-#[test]
-fn tls12_answers_a_close_at_once_or_fails() {
-    let authority = Authority::new();
-    let certified = authority.localhost();
-    let open = || {
-        let mut client = td_client(&authority);
-        let mut server = native_server(&certified, provider(), ONLY_12);
-        assert_eq!(connect(&mut client, &mut server), Ok(TlsVersion::V12));
-        (client, server)
-    };
-    let (mut client, mut server) = open();
-    server.send_close_notify();
-    let close = records(&mut server).concat();
-    assert!(client.give(&close, false).unwrap());
-    let status = client.status();
-    assert!(status.read_closed && status.write_closed && status.ciphertext_pending > 0);
-    assert_eq!(client.transport_eof(), Ok(()));
-    for record in records(&mut client) {
-        server.give(&record, false).unwrap();
-    }
-    assert_eq!(server.read(&mut [0; 1]), None);
-    assert_eq!(client.status().phase, TlsPhase::Closed);
-    // The answer would come after what is not yet sent.
-    for tail in [false, true] {
-        let (mut client, mut server) = open();
-        assert!(client.write(b"pending"));
-        if tail {
-            records(&mut client);
-        }
-        server.send_close_notify();
-        let close = records(&mut server).concat();
-        assert_eq!(client.give(&close, tail), Err(TlsError::Protocol));
-        assert_failed(&mut client, TlsError::Protocol);
-    }
-    // A close of its own before, and only one is sent.
-    let (mut client, mut server) = open();
-    client.close().unwrap();
-    assert_eq!(records(&mut client).len(), 1);
-    server.send_close_notify();
-    let close = records(&mut server).concat();
-    assert!(client.give(&close, false).unwrap());
-    assert_eq!(client.status().ciphertext_pending, 0);
-    assert_eq!(client.status().phase, TlsPhase::Closed);
-}
-
-#[test]
-fn a_client_certificate_is_judged_and_its_leaf_reported() {
-    let authority = Authority::new();
-    let certified = authority.localhost();
-    for kind in [
-        "valid",
-        "missing",
-        "foreign",
-        "expired",
-        "wrong-usage",
-        "bad-signature",
-        "too-many",
-        "oversized",
-        "tls12",
-    ] {
-        let (secret, signing) = key();
-        let mut parameters = f::Parameters::new(false);
-        if kind != "wrong-usage" {
-            parameters.extensions[3] =
-                f::extension(0x25, false, f::seq(&[f::oid(&[0x2b, 6, 1, 5, 5, 7, 3, 2])]));
-        }
-        if kind == "expired" {
-            parameters.not_after = b"250201000000Z".to_vec();
-        }
-        if kind == "foreign" {
-            parameters.issuer = b"foreign-root".to_vec();
-        }
-        if kind == "oversized" {
-            // Rustls's facade stops at half of this.
-            let value = vec![0; super::super::super::x509::MAX_CERTIFICATE];
-            parameters.extensions.push(f::extension(120, false, value));
-        }
-        let mut leaf = f::make(&signing, &authority.key, &parameters).unwrap();
-        if kind == "bad-signature" {
-            *leaf.last_mut().unwrap() ^= 1;
-        }
-        let mut expected = Sha256::try_new().unwrap();
-        expected.update(&leaf).unwrap();
-        let expected = expected.finish().unwrap();
-        let root = CertificateDer::from(authority.root.clone());
-        let mut chain = vec![CertificateDer::from(leaf), root.clone()];
-        if kind == "too-many" {
-            chain.extend((0..7).map(|_| root.clone()));
-        }
-        let presented = (kind != "missing").then_some((chain, secret));
-        let versions: Versions = if kind == "tls12" { ONLY_12 } else { ONLY_13 };
-        let mut client = native_client(&authority, provider(), versions, presented);
-        let config = ServerConfig::new(
-            &[certified.identity()],
-            TlsProtocol::Smtp,
-            IdentitySelection::MatchPresentName,
-            Some(&authority.trust()),
-            Clock::new().handle,
-        );
-        let mut server = TlsSession::server(Arc::new(config.unwrap())).unwrap();
-        let result = connect(&mut client, &mut server);
-        let error = match kind {
-            // Rustls's facade refuses more than eight; td-tls reads eight.
-            "valid" | "too-many" => {
-                assert_eq!(result, Ok(TlsVersion::V13), "{kind}");
-                let peer = server.status().handshake.unwrap().peer;
-                assert_eq!(peer, PeerEvidence::VerifiedClientLeaf(expected));
-                assert!(server.write(b"accepted"));
-                continue;
-            }
-            "missing" => TlsError::Verification(V::Missing),
-            "foreign" => TlsError::Verification(V::Untrusted),
-            "expired" => TlsError::Verification(V::Expired),
-            "wrong-usage" => TlsError::Verification(V::Usage),
-            "bad-signature" => TlsError::Verification(V::Signature),
-            "oversized" => TlsError::Capacity,
-            _ => TlsError::Protocol,
-        };
-        assert_eq!(result, Err(error), "{kind}");
-        assert_failed(&mut server, error);
     }
 }

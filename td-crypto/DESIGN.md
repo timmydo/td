@@ -1423,8 +1423,8 @@ key this crate signs with.
 
 `handshake_peer_tests.rs` runs this crate's own sessions, as a client and
 as a server requiring client certificates, against a rustls peer whose
-handshake signatures come from arithmetic in that file sharing no code
-with td-primitives: RSA PKCS#1 v1.5 and PSS, ECDSA on each admitted curve,
+handshake signatures come from arithmetic (`independent_signers.rs`) sharing no
+code with td-primitives: RSA PKCS#1 v1.5 and PSS, ECDSA on each admitted curve,
 Ed25519, SHA-384 and SHA-512. Its keys are `src/fixtures/handshake_keys.txt`,
 written by `handshake_keys.py`. As client, this crate completes every
 admitted scheme under each version and suite kind that allows it; as

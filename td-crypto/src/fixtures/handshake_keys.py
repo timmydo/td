@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes handshake_keys.txt: the private keys handshake_peer_tests.rs signs
+"""Writes handshake_keys.txt: the private keys independent_signers.rs signs
 TLS handshakes with, and their public halves, from Python's big integers and
 hashlib, independent of td-primitives. The test recomputes each public half
 with its own arithmetic and requires these.

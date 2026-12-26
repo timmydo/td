@@ -659,11 +659,21 @@ both crates by path, under `cfg(test)`, since a dependency would change the
 manifest and lock that `crypto_policy.rs` pins. What belongs to no backend is
 shared by the two: the PEM and PKCS#8 readers, the certificates admitted, the
 clock, the errors, and `tls_types.rs`. One set of tests runs over both for
-identities, for trust, and for handshakes signed by arithmetic that is not
-td-primitives' (`handshake_peer_tests.rs`). The new one's sessions also go
-over pipes of seven bytes with each other, with the old facade and with
-Rustls. The cutover switches the names `td-crypto` exports, and deletes the
-old files and every test that needs Rustls.
+identities and for trust. The new one's sessions also go over pipes of seven
+bytes with each other, with the old facade, with Rustls and with a scripted
+peer. The cutover switches the names `td-crypto` exports, and deletes the old
+files and every test that needs Rustls.
+
+The scripted peer (`td-crypto/src/tests/scripted_peer.rs`) stands in Rustls's place
+afterwards. It speaks both versions in both roles with every suite, presents a
+client's certificate, and sends what td-tls does not: a retry, a ticket
+nobody asked for, a request for new keys. It is written from the RFCs apart
+from td-tls and shares no code with it, is held to Rustls while there is one,
+and signs with arithmetic that is not td-primitives' where a test says so
+(`independent_signers.rs`). td-mta's process tests have it at their other end.
+Its limits: td wrote both readings of the RFCs, and its key exchange, AEAD and
+hashes are td-primitives'. What nobody here wrote is in OpenSSL's rows of
+`td-tls-test` and in BoringSSL's suite, which do not go through the facade.
 
 Neither facade sends an alert but `close_notify`: a session that fails is
 dropped with what td-tls sealed for it, and the peer sees a closed socket. So
@@ -721,13 +731,6 @@ td-mta's allocation probe (requested bytes) and its RSS probe (KiB):
   number. They wait for what Rustls does: to gather 64 KiB of a first message
   before refusing it, and to send a large ticket. td-tls refuses that message
   at its first record.
-
-Still missing before the cutover:
-
-- **A peer for TLS 1.2 and for client certificates** that is not Rustls, for
-  the facade's own tests. td-tls's client offers both versions always and no
-  certificate, so those tests are with Rustls now and go with it. td-tls's own
-  tests keep a scripted peer for TLS 1.2.
 
 ### Conditions
 

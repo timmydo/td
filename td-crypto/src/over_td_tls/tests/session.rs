@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 //! Sessions over td-tls with each other. What needs another peer, TLS 1.2 and
-//! client certificates among it, is in `session_rustls`.
+//! client certificates among it, is in `session_peer`.
 use super::super::{ServerIdentity, TlsSession, TrustStore};
 use super::*;
 use crate::{
@@ -12,8 +12,12 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
+#[path = "session_peer.rs"]
+mod peers;
 #[path = "session_rustls.rs"]
 mod rustls_peers;
+#[path = "signatures.rs"]
+mod signatures;
 
 const NOW: u64 = 1_800_000_000;
 /// After the fixtures' short certificates end, and after all do.
