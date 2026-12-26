@@ -22,9 +22,8 @@ use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 432;
 pub const BYTES_PER_PIXEL: usize = 4;
-pub const MAX_DIRECTORY_ENTRIES: usize = 512;
-pub const MAX_DIRECTORY_NAME_BYTES: usize = 64 * 1024;
 pub const MAX_SELECTIONS: usize = 32;
+const SELECTIONS_FULL: &str = "  LIMIT 32";
 pub const MAX_DIRECTORY_DEPTH: usize = 64;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_RESULT_URI_BYTES: usize = 512 * 1024;
@@ -126,9 +125,26 @@ struct Entry {
     name: OsString,
     display: String,
     kind: EntryKind,
-    device: u64,
-    inode: u64,
+    /// A folder's device and inode, which its descent must find again.
+    identity: Option<(u64, u64)>,
 }
+
+/// What one folder's listing may hold: entries, the bytes of their rows,
+/// and the directory items read to find them.
+#[derive(Clone, Copy)]
+struct Bounds {
+    entries: usize,
+    bytes: usize,
+    examined: usize,
+}
+
+/// The finder's bounds for a folder listed whole, and sixteen times its
+/// entries read, a few seconds, for a folder of what is not listed.
+const BOUNDS: Bounds = Bounds {
+    entries: finder::WHOLE_ENTRIES,
+    bytes: finder::WHOLE_BYTES,
+    examined: 16 * finder::WHOLE_ENTRIES,
+};
 
 pub struct Chooser {
     title: String,
@@ -198,7 +214,7 @@ impl Chooser {
                 host_root.display()
             )
         })?;
-        let (entries, directory_truncated) = read_entries(&root, hide_dots)?;
+        let (entries, directory_truncated) = read_entries(&root, hide_dots, BOUNDS)?;
         let chosen = BTreeSet::new();
         let listing = listing_of(
             guest_root,
@@ -418,10 +434,13 @@ impl Chooser {
     fn status_line(&self) -> String {
         let mut line = format!("SELECTED {}", self.chosen.len());
         if self.directory_truncated {
-            line.push_str("  DIRECTORY TRUNCATED");
+            line.push_str(&format!(
+                "  FOLDER TOO LARGE: {} LISTED, USE A SMALLER FOLDER",
+                self.entries.len()
+            ));
         }
         if self.selection_limit_hit {
-            line.push_str(&format!("  LIMIT {MAX_SELECTIONS}"));
+            line.push_str(SELECTIONS_FULL);
         }
         if let Some(filter) = &self.filter {
             line.push_str("  APP FILTER=");
@@ -520,7 +539,7 @@ impl Chooser {
             .directories
             .get(self.directories.len().saturating_sub(2))
             .ok_or_else(|| "file chooser parent descriptor is absent".to_string())?;
-        let (entries, truncated) = read_entries(target, self.hide_dots)?;
+        let (entries, truncated) = read_entries(target, self.hide_dots, BOUNDS)?;
         let mut relative = self.relative.clone();
         let from = relative
             .file_name()
@@ -569,8 +588,8 @@ impl Chooser {
             .directories
             .last()
             .ok_or_else(|| "file chooser current descriptor is absent".to_string())?;
-        let directory = open_child_directory(current, &entry.name, entry.device, entry.inode)?;
-        let (entries, truncated) = read_entries(&directory, self.hide_dots)?;
+        let directory = open_child_directory(current, &entry.name, entry.identity)?;
+        let (entries, truncated) = read_entries(&directory, self.hide_dots, BOUNDS)?;
         let listing = listing_of(
             &self.guest_root,
             &relative,
@@ -679,7 +698,7 @@ fn listing_of(
         let marked = chosen.contains(&selection_key(relative, &entry.name));
         rows.push(row_of(index, entry, mode, marked)?);
     }
-    finder::Listing::new(&path_label(&guest), rows, truncated)
+    finder::Listing::whole(&path_label(&guest), rows, truncated)
         .map_err(|error| format!("file chooser listing: {error}"))
 }
 
@@ -727,8 +746,7 @@ fn descriptor_path(directory: &File) -> PathBuf {
 fn open_child_directory(
     parent: &File,
     name: &OsStr,
-    expected_device: u64,
-    expected_inode: u64,
+    expected: Option<(u64, u64)>,
 ) -> Result<File, String> {
     let path = descriptor_path(parent).join(name);
     let directory =
@@ -736,7 +754,7 @@ fn open_child_directory(
     let metadata = directory
         .metadata()
         .map_err(|error| format!("inspect chooser child {:?}: {error}", name))?;
-    if metadata.dev() != expected_device || metadata.ino() != expected_inode {
+    if Some((metadata.dev(), metadata.ino())) != expected {
         return Err(format!(
             "chooser child {:?} changed after it was listed",
             name
@@ -745,19 +763,61 @@ fn open_child_directory(
     Ok(directory)
 }
 
-fn read_entries(directory: &File, hide_dots: bool) -> Result<(Vec<Entry>, bool), String> {
+/// The bytes an entry's row takes in the listing at most: its display name,
+/// a folder's slash and the ordinal of the last entry.
+fn row_bytes(entry: &Entry) -> usize {
+    entry.display.len().saturating_add(1 + "262143".len())
+}
+
+/// Sorts folders first, each by name, and keeps what `bounds` holds of the
+/// start: whether any was dropped, and the row bytes left.
+fn sort_within(entries: &mut Vec<Entry>, bounds: Bounds) -> (bool, usize) {
+    entries.sort_unstable_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.name.as_bytes().cmp(right.name.as_bytes()))
+    });
+    let mut bytes = 0usize;
+    let mut kept = 0usize;
+    for entry in entries.iter().take(bounds.entries) {
+        let next = bytes.saturating_add(row_bytes(entry));
+        if next > bounds.bytes {
+            break;
+        }
+        bytes = next;
+        kept = kept.saturating_add(1);
+    }
+    let dropped = kept < entries.len();
+    entries.truncate(kept);
+    (dropped, bytes)
+}
+
+/// The folder's entries, sorted whole: past `bounds` what is left out is the
+/// end of the order, never whatever the disk gave last.
+fn read_entries(
+    directory: &File,
+    hide_dots: bool,
+    bounds: Bounds,
+) -> Result<(Vec<Entry>, bool), String> {
     let path = descriptor_path(directory);
     let iterator = fs::read_dir(&path)
         .map_err(|error| format!("read chooser directory descriptor: {error}"))?;
-    let mut entries = Vec::new();
-    let mut seen = 0usize;
-    let mut names = 0usize;
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut bytes = 0usize;
     let mut truncated = false;
-    for result in iterator {
-        seen = seen.saturating_add(1);
-        if seen > MAX_DIRECTORY_ENTRIES {
+    for (seen, result) in iterator.enumerate() {
+        if seen >= bounds.examined {
             truncated = true;
             break;
+        }
+        // At twice a bound the end of the order goes, so an entry is sorted
+        // a few times at most and the memory stays within the two.
+        if entries.len() >= bounds.entries.saturating_mul(2)
+            || bytes >= bounds.bytes.saturating_mul(2)
+        {
+            let (dropped, left) = sort_within(&mut entries, bounds);
+            truncated |= dropped;
+            bytes = left;
         }
         let item = result.map_err(|error| format!("read chooser entry: {error}"))?;
         let name = item.file_name();
@@ -766,14 +826,6 @@ fn read_entries(directory: &File, hide_dots: bool) -> Result<(Vec<Entry>, bool),
         if hide_dots && name.as_bytes().starts_with(b".") {
             continue;
         }
-        let next_names = names
-            .checked_add(name.as_bytes().len())
-            .ok_or_else(|| "file chooser directory name accounting overflow".to_string())?;
-        if next_names > MAX_DIRECTORY_NAME_BYTES {
-            truncated = true;
-            break;
-        }
-        names = next_names;
         let file_type = item
             .file_type()
             .map_err(|error| format!("inspect chooser entry {:?}: {error}", name))?;
@@ -784,23 +836,26 @@ fn read_entries(directory: &File, hide_dots: bool) -> Result<(Vec<Entry>, bool),
         } else {
             continue;
         };
-        let metadata = item
-            .metadata()
-            .map_err(|error| format!("inspect chooser entry {:?}: {error}", name))?;
-        entries.push(Entry {
+        let identity = match kind {
+            EntryKind::File => None,
+            EntryKind::Directory => match item.metadata() {
+                Ok(metadata) => Some((metadata.dev(), metadata.ino())),
+                // Removed since it was listed.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("inspect chooser entry {name:?}: {error}")),
+            },
+        };
+        let entry = Entry {
             display: display_name(&name),
             name,
             kind,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        });
+            identity,
+        };
+        bytes = bytes.saturating_add(row_bytes(&entry));
+        entries.push(entry);
     }
-    entries.sort_by(|left, right| {
-        left.kind
-            .cmp(&right.kind)
-            .then_with(|| left.name.as_bytes().cmp(right.name.as_bytes()))
-    });
-    Ok((entries, truncated))
+    let (dropped, _) = sort_within(&mut entries, bounds);
+    Ok((entries, truncated || dropped))
 }
 
 fn accepted_uris(uris: Vec<String>) -> Result<Outcome, String> {
@@ -1419,36 +1474,71 @@ mod tests {
 
     #[test]
     fn directory_and_selection_bounds_truncate_or_refuse_without_growth() {
+        // A folder far past one screen is listed and sorted whole.
         let root = Temp::new("bounds");
-        for index in 0..=MAX_DIRECTORY_ENTRIES {
+        for index in (0..3000).rev() {
             fs::write(root.0.join(format!("f{index:04}")), b"x").unwrap();
         }
-        let chooser = Chooser::open(
+        fs::create_dir(root.0.join("zz-folder")).unwrap();
+        let mut chooser = Chooser::open(
             "Open",
             &root.0,
             Path::new("/home/td/Downloads"),
             Mode::OpenFile { multiple: true },
         )
         .unwrap();
-        assert_eq!(chooser.entries.len(), MAX_DIRECTORY_ENTRIES);
-        assert!(chooser.directory_truncated);
-        assert!(chooser.status_line().contains("DIRECTORY TRUNCATED"));
-        assert!(chooser.finder.listing().truncated());
+        assert!(!chooser.directory_truncated);
+        let names = chooser.matched_names();
+        assert_eq!(names.len(), 3001);
+        assert_eq!(names.first().unwrap(), &OsStr::new("zz-folder"));
+        assert_eq!(names.last().unwrap(), &OsStr::new("f2999"));
+        chooser.directory_truncated = true;
+        assert!(chooser
+            .status_line()
+            .contains("FOLDER TOO LARGE: 3001 LISTED, USE A SMALLER FOLDER"));
 
-        let names = Temp::new("name-bound");
-        for index in 0..258 {
-            let name = format!("{index:03}{}", "x".repeat(252));
-            fs::write(names.0.join(name), b"x").unwrap();
+        // At each bound the folder is whole; one past it the end of the
+        // order is left out, however late the disk gave what comes first.
+        let directory = open_directory(&root.0).unwrap();
+        let read = |bounds| {
+            let (entries, truncated) = read_entries(&directory, false, bounds).unwrap();
+            let last = entries.last().map(|entry| entry.display.clone());
+            assert_eq!(entries.first().unwrap().display, "zz-folder");
+            (entries.len(), last.unwrap(), truncated)
+        };
+        let bounds = Bounds {
+            entries: 3001,
+            ..BOUNDS
+        };
+        assert_eq!(read(bounds), (3001, "f2999".into(), false));
+        let bounds = Bounds {
+            entries: 3000,
+            ..BOUNDS
+        };
+        assert_eq!(read(bounds), (3000, "f2998".into(), true));
+        let bounds = Bounds {
+            entries: 40,
+            ..BOUNDS
+        };
+        assert_eq!(read(bounds), (40, "f0038".into(), true));
+        // `zz-folder` takes 16 bytes and each file 12.
+        let bounds = Bounds {
+            bytes: 16 + 12 * 3000,
+            ..BOUNDS
+        };
+        assert_eq!(read(bounds), (3001, "f2999".into(), false));
+        let bounds = Bounds {
+            bytes: 16 + 12 * 3000 - 1,
+            ..BOUNDS
+        };
+        assert_eq!(read(bounds), (3000, "f2998".into(), true));
+        for (examined, truncated) in [(3001, false), (3000, true)] {
+            let bounds = Bounds { examined, ..BOUNDS };
+            assert_eq!(
+                read_entries(&directory, false, bounds).unwrap().1,
+                truncated
+            );
         }
-        let chooser = Chooser::open(
-            "Open",
-            &names.0,
-            Path::new("/home/td/Downloads"),
-            Mode::OpenFile { multiple: true },
-        )
-        .unwrap();
-        assert_eq!(chooser.entries.len(), 257);
-        assert!(chooser.directory_truncated);
 
         let selection = Temp::new("selection-bound");
         for index in 0..=MAX_SELECTIONS {
@@ -1661,8 +1751,7 @@ mod tests {
             name: name.to_os_string(),
             display: display_name(name),
             kind: EntryKind::File,
-            device: 1,
-            inode: 1,
+            identity: None,
         };
         let left = entry(&long_left);
         let right = entry(&long_right);

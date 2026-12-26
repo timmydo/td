@@ -3213,10 +3213,10 @@ td-portal/src/dialog.rs	allocating-conversion	9
 td-portal/src/dialog.rs	allocation-macro	11
 td-portal/src/dialog.rs	unchecked-growth-or-clone	2
 td-portal/src/file_chooser.rs	allocating-constructor	6
-td-portal/src/file_chooser.rs	allocating-conversion	27
+td-portal/src/file_chooser.rs	allocating-conversion	26
 td-portal/src/file_chooser.rs	allocation-macro	50
 td-portal/src/file_chooser.rs	heap-owner	1
-td-portal/src/file_chooser.rs	unchecked-growth-or-clone	27
+td-portal/src/file_chooser.rs	unchecked-growth-or-clone	26
 td-portal/src/handles.rs	allocating-conversion	2
 td-portal/src/handles.rs	allocation-macro	3
 td-portal/src/handles.rs	unchecked-growth-or-clone	2

@@ -16,7 +16,8 @@ use td_ui::chrome::{ROW, SELECTED_ROW};
 use td_ui::filter::{insert, Query};
 use td_ui::finder::{
     matches, Choice, Choose, Controller, Entry, Error, Event, Key, Kind, Listing, Outcome, ENTRIES,
-    LISTING_BYTES, META_BYTES, NAME_BYTES, NOTE_BYTES, PATH_BYTES, QUERY_BYTES,
+    LISTING_BYTES, META_BYTES, NAME_BYTES, NOTE_BYTES, PATH_BYTES, QUERY_BYTES, WHOLE_BYTES,
+    WHOLE_ENTRIES,
 };
 use td_ui::raster::{
     Composition, Draw, Primitive, Raster, Rect, Scale, Surface, Weight, BORDER, CHROME, INK,
@@ -202,6 +203,19 @@ fn a_listing_and_its_entries_are_bounded_and_control_free() {
         .map(|_| entry(&"n".repeat(LISTING_BYTES / ENTRIES), Kind::File))
         .collect();
     assert!(Listing::new("/x", exact, false).is_ok());
+    // A folder listed whole has bounds of its own, met at each and refused
+    // one past it.
+    let whole = |count: usize, bytes: usize| {
+        let entries = (0..count)
+            .map(|_| entry(&"n".repeat(bytes), Kind::File))
+            .collect();
+        Listing::whole("/x", entries, false)
+    };
+    assert!(whole(WHOLE_ENTRIES, 1).is_ok());
+    assert_eq!(whole(WHOLE_ENTRIES + 1, 1).unwrap_err(), Error::Limit);
+    let most = WHOLE_BYTES / NAME_BYTES;
+    assert!(whole(most, NAME_BYTES).is_ok());
+    assert_eq!(whole(most + 1, NAME_BYTES).unwrap_err(), Error::Limit);
     let empty = Listing::new("/", Vec::new(), false).unwrap();
     assert_eq!(empty.path(), "/");
     assert!(empty.entries().is_empty());

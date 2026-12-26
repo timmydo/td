@@ -20,6 +20,13 @@ use td_std::{string::String, vec::Vec};
 /// between them.
 pub const ENTRIES: usize = 4096;
 pub const LISTING_BYTES: usize = 1024 * 1024;
+/// The same for a folder listed whole (`Listing::whole`), whose consumer
+/// holds it in its own process: more than twice the largest photo folder
+/// td-photo opens. It protects that process's memory: about 270 bytes an
+/// entry with the consumer's own copy, 70 MiB at the bound, and nothing
+/// for entries a folder does not have.
+pub const WHOLE_ENTRIES: usize = 256 * 1024;
+pub const WHOLE_BYTES: usize = 32 * 1024 * 1024;
 /// One entry's name and right-aligned meta, one listing's path and the
 /// status note, in bytes; the filter query's bound is the launcher's.
 pub const NAME_BYTES: usize = 1024;
@@ -250,18 +257,38 @@ impl Listing {
         truncated: bool,
         admission: &dyn td_alloc::Reservations,
     ) -> Result<Self, Error> {
+        let bounds = (ENTRIES, LISTING_BYTES);
+        Self::bounded(path, entries, truncated, bounds, admission)
+    }
+
+    /// `new` under the bounds of a folder listed whole, `WHOLE_ENTRIES` and
+    /// `WHOLE_BYTES`. The list paints one page whatever the folder holds,
+    /// and a filter change reads each name once.
+    pub fn whole(path: &str, entries: Vec<Entry>, truncated: bool) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let bounds = (WHOLE_ENTRIES, WHOLE_BYTES);
+        Self::bounded(path, entries, truncated, bounds, &admission)
+    }
+
+    fn bounded(
+        path: &str,
+        entries: Vec<Entry>,
+        truncated: bool,
+        (most, most_bytes): (usize, usize),
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         if path.is_empty() {
             return Err(Error::InvalidText);
         }
         let path = copy_text(path, PATH_BYTES, admission)?;
-        if entries.len() > ENTRIES {
+        if entries.len() > most {
             return Err(Error::Limit);
         }
         let bytes = entries
             .iter()
             .try_fold(0usize, |total, entry| total.checked_add(entry.text_bytes()))
             .ok_or(Error::Limit)?;
-        if bytes > LISTING_BYTES {
+        if bytes > most_bytes {
             return Err(Error::Limit);
         }
         Ok(Self {

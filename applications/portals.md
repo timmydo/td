@@ -222,10 +222,13 @@ authorization depend on a shell. Being "just a client" is also what makes
 it testable with the existing socket-pair harness.
 
 `td-portal` owns one bounded directory navigator for open-file and
-open-directory modes: 512 directory entries, 64 KiB of names, a 64-byte ASCII
+open-directory modes: a folder of up to 262,144 entries and 32 MiB of row text
+(about 70 MiB of the portal's memory at that bound, freed with the dialog)
+read and sorted whole and shown a page at a time, a 64-byte ASCII
 query, 32 multiple selections, 64 directory descriptors, 4 KiB paths, and
-512 KiB of aggregate result URIs. It pins the root and every entered directory
-with no-follow descriptors, truncates oversized listings visibly, preserves
+512 KiB of aggregate result URIs. A larger folder leaves out the end of the
+order and says so with the count listed. It pins the root and every entered directory
+with no-follow descriptors, preserves
 and visibly counts cross-directory selections, escapes raw filename bytes,
 gives rows distinct ordinals, and excludes symlink entries. It refuses
 `/` as either grant root: choosing through the complete host or guest namespace

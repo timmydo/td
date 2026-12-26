@@ -3698,7 +3698,10 @@ bounds and trust, as td-portal's chooser, td-editor's directory tabs
 and td-review's repository chooser do, and the widget reads nothing: at
 most 4096 entries, 1024-byte names, 16-byte metas, a 4096-byte path and
 one MiB of name and meta text between the entries, all control-free,
-refused before capture. `storage_bytes` on the listing and the
+refused before capture. `Listing::whole` takes 262,144 entries and 32 MiB
+of text instead, for a consumer that lists a folder whole in its own
+process, as td-portal's chooser does; the list paints one page of either
+and a filter change reads each name once. `storage_bytes` on the listing and the
 controller exposes the retained capacities for consumer accounting.
 The `new_in` constructors admit text copies, note space and shown indices
 through one caller policy. The consumer supplies the entry vector.
