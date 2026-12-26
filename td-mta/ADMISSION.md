@@ -579,7 +579,7 @@ measure database-server memory.
 
 ### Prepared Core Session metadata
 
-`jmap_session::Session::mail_submission` (or `mail_read_only`) prepares one immutable Session document for the
+`jmap_session::Session::mail_submission` prepares one immutable Session document for the
 configured account and HTTPS origin. Its request/upload byte, method and
 object limits come from the validated ResourcePlan. The caller supplies the
 actual upload/API concurrency admission counts as named Concurrency fields,

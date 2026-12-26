@@ -1,5 +1,6 @@
 //! Messages on their way from the queue to a smart host in this process.
 use super::{
+    blobs::download,
     changes::{ask, emails},
     sending::{both, cancel, drafted, hand_in, queue, states},
     *,
@@ -244,11 +245,15 @@ fn lapse(site: &Site) {
 /// The subjects and texts of the reports in Alice's Inbox.
 pub(super) fn reports(site: &Site) -> Vec<String> {
     let args = json!({"ids": emails(site), "fetchTextBodyValues": true,
-        "properties": ["subject", "textBody", "bodyValues"]});
+        "properties": ["subject", "textBody", "bodyValues", "blobId"]});
     let found = ask(site.service(), &site.phone, "Email/get", args);
     let list = found["list"].as_array().unwrap().iter();
     list.filter(|email| email["subject"] == json!("Delivery status report"))
         .map(|email| {
+            // Its reader may send it on through a host without 8BITMIME.
+            let blob = email["blobId"].as_str().unwrap();
+            let whole = download(site, &site.phone, blob).unwrap();
+            assert!(whole.is_ascii(), "{whole:?}");
             let part = email["textBody"][0]["partId"].as_str().unwrap();
             let text = email["bodyValues"][part]["value"].as_str().unwrap();
             text.to_owned()
@@ -298,7 +303,7 @@ fn each_recipient_gets_its_own_answer_and_the_sender_a_report() {
     let id = sent["created"]["s"]["id"].as_str().unwrap();
     let busy = AtomicUsize::new(1);
     let answer = |heard: Heard<'_>| match heard {
-        Heard::Rcpt("carol@sender.test") => Some("550 no such\tuser".to_owned()),
+        Heard::Rcpt("carol@sender.test") => Some("550 no such\tus\u{e9}r".to_owned()),
         Heard::Rcpt("dave@sender.test")
             if busy
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -327,7 +332,7 @@ fn each_recipient_gets_its_own_answer_and_the_sender_a_report() {
     let [report] = reports.as_slice() else {
         panic!("{reports:?}");
     };
-    assert!(report.contains("550 no such?user"), "{report}");
+    assert!(report.contains("550 no such?us??r"), "{report}");
     assert!(report.contains("Recipient: dave@sender.test\nAccepted"));
 }
 
