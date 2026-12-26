@@ -21,14 +21,12 @@ use td_db_server::exec::Upload;
 const SEED4: &str = "
 command s4_blob(account bytes(16), id bytes(16), length u64, digest bytes(32),
                 created time, changed u64, body blob) for owner {
-    insert blob_ids (account, id) values ($account, $id);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $id, $length, $digest, $created, $changed, $body);
 }
 command s4_blobs(account bytes(16), body blob, ids [bytes(16); 1024])
         for owner {
     for x in $ids {
-        insert blob_ids (account, id) values ($account, x);
         insert blobs (account, id, length, digest, created_at, changed, body)
             values ($account, x, 4,
                 x'5555555555555555555555555555555555555555555555555555555555555555',
@@ -1666,7 +1664,6 @@ const STATE: &[&str] = &[
     "dump_changes",
     "d2_emails",
     "d2_blobs",
-    "d2_blob_ids",
     "d2_threads",
     "d2_anchors",
     "d2_usage",
@@ -2177,7 +2174,6 @@ fn drafted_state(before: &State, d: &Draft, thread: &V, fresh: bool) -> State {
     let old = sequence_of(before);
     let next = old + 1;
     let len = d.body.len() as u64;
-    add(&mut st, "d2_blob_ids", 1, vec![d.blob.clone()]);
     add(
         &mut st,
         "d2_blobs",

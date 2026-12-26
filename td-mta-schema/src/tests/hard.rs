@@ -16,7 +16,6 @@ use td_db_server::exec::Upload;
 pub(super) const SEED2: &str = "
 command s2_blob(account bytes(16), id bytes(16), length u64, body blob,
                 changed u64) for owner {
-    insert blob_ids (account, id) values ($account, $id);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $id, $length,
             x'5555555555555555555555555555555555555555555555555555555555555555',
@@ -234,9 +233,6 @@ query d2_blobs(account bytes(16)) for owner {
     select id, length, digest, created_at, changed, body from blobs
     where account = $account order by key limit 4096
 }
-query d2_blob_ids(account bytes(16)) for owner {
-    select id from blob_ids where account = $account order by key limit 4096
-}
 query d2_threads(account bytes(16)) for owner {
     select id, changed from threads where account = $account
     order by key limit 4096
@@ -310,7 +306,6 @@ query d2_owners(account bytes(16)) for owner {
 const SEED_D: &str = "
 command d_email(account bytes(16), id bytes(16), thread bytes(16), body blob)
         for owner {
-    insert blob_ids (account, id) values ($account, $id);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $id, 4,
             x'5555555555555555555555555555555555555555555555555555555555555555',
@@ -1030,7 +1025,6 @@ const DUMPS: &[&str] = &[
     "d2_account",
     "d2_emails",
     "d2_blobs",
-    "d2_blob_ids",
     "d2_threads",
     "d2_mailboxes",
     "d2_anchors",
@@ -1253,7 +1247,6 @@ fn a_delivery_writes_what_postgres_writes() {
             V::U(11),
             V::Blob(td_db::checksum::sha256(BODY)),
         ]));
-        assert!(dump(m, e, "d2_blob_ids", ACCOUNT).contains(&vec![id(0x31)]));
         assert!(dump(m, e, "d2_threads", ACCOUNT).contains(&vec![id(0x51), V::U(11)]));
         assert_eq!(
             dump(m, e, "d2_smtp", ACCOUNT),
@@ -1298,7 +1291,6 @@ fn a_delivery_writes_what_postgres_writes() {
                 "d2_account",
                 "d2_emails",
                 "d2_blobs",
-                "d2_blob_ids",
                 "d2_threads",
                 "d2_mailboxes",
                 "d2_anchors",
@@ -2634,10 +2626,9 @@ fn a_destroy_deletes_what_postgres_deletes() {
         assert!(after[at("d2_auth")].is_empty());
         assert!(after[at("d2_dkim")].is_empty());
         // Blobs 1 and 5 retired, their derived rows by cascade; 2 (email
-        // 7's), 4 (leased) and 6 (a submission's) kept; ids reserved.
+        // 7's), 4 (leased) and 6 (a submission's) kept.
         let blobs: Vec<V> = after[at("d2_blobs")].iter().map(|r| r[0].clone()).collect();
         assert_eq!(blobs, [id(2), id(3), id(4), id(6)]);
-        assert_eq!(after[at("d2_blob_ids")], before[at("d2_blob_ids")]);
         assert!(after[at("d2_search")].is_empty());
         assert_eq!(
             after[at("d2_usage")],

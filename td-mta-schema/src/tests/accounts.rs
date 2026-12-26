@@ -58,7 +58,6 @@ query d3_materials() for owner {
 command s3_blobs(account bytes(16), length u64, changed u64, body blob,
                  ids [bytes(16); 1024]) for owner {
     for x in $ids {
-        insert blob_ids (account, id) values ($account, x);
         insert blobs (account, id, length, digest, created_at, changed, body)
             values ($account, x, $length,
                 x'6666666666666666666666666666666666666666666666666666666666666666',

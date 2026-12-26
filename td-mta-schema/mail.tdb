@@ -50,15 +50,8 @@ table accounts {
     check (floor <= sequence),
 }
 
--- Reserved blob ids: an id outlives its manifest and is never reused.
-table blob_ids {
-    account bytes(16),
-    id bytes(16),
-    primary key (account, id),
-    foreign key (account) references accounts,
-}
-
--- The manifest and its body; PostgreSQL's blob_chunks rows are `body`.
+-- A blob's manifest and its body. An id is 16 random bytes, so none is
+-- used again once its blob is gone.
 table blobs {
     account bytes(16),
     id bytes(16),
@@ -70,7 +63,7 @@ table blobs {
     changed u64,
     body blob,
     primary key (account, id),
-    foreign key (account, id) references blob_ids,
+    foreign key (account) references accounts,
     check (length <= 67108864),
 }
 

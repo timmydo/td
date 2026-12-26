@@ -45,7 +45,6 @@ command seed_mailbox(account bytes(16), id bytes(16), name text(1024),
 command seed_email(account bytes(16), id bytes(16), thread bytes(16),
                    received time, mailbox bytes(16), body blob, changed u64)
         for owner {
-    insert blob_ids (account, id) values ($account, $id);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $id, 4,
             x'5555555555555555555555555555555555555555555555555555555555555555',

@@ -564,7 +564,7 @@ query account_usage(account bytes(16))
 -- publish()'s writes after publish_begin and the recipients_add calls:
 -- the used-id check, the usage charge against td-mta's caps (charge,
 -- admit and Usage::publish, computed by the writer from the stored
--- row), write_blob's blob_ids and blobs rows, the submission with
+-- row), write_blob's blobs row, the submission with
 -- the count of the recipient rows written before it (the foreign key
 -- is checked at commit), its route, its change row, and NOTIFY
 -- td_mta_relay, which a commit sends. `bytes` is the body's length.
@@ -595,8 +595,7 @@ command submission_publish(account bytes(16), next u64, submission bytes(16),
             blob_count = blob_count + 1, queue_bytes = queue_bytes + $bytes,
             queue_submissions = queue_submissions + 1
         where account = $account;
-    require none blob_ids where account = $account and id = $blob else conflict;
-    insert blob_ids (account, id) values ($account, $blob);
+    require none blobs where account = $account and id = $blob else conflict;
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, now(), $next, $body);
     -- The submission's check refuses 0: a publication without recipients.
@@ -968,11 +967,10 @@ query thread_anchor(account bytes(16), message_id text(1004))
 -- (charge's read and admit, Usage::publish); junk::destination's INSERT
 -- when `junk_name` is given, its id unused (the mailbox or a kind 1
 -- change); the used-id EXISTS of the email (kind 3) and of a new thread
--- (kind 2); write_blob's blob_ids (ON CONFLICT DO NOTHING, else
--- Conflict) and blobs rows, created at the store clock; the thread
--- INSERT or UPDATE; the email (receipt_count the recipients
--- counted); the INSERT INTO td_mta.smtp_receipt_recipients .. WITH
--- ORDINALITY; the membership, with the mailbox counts of an unread
+-- (kind 2); write_blob's blobs row (else Conflict), created at the
+-- store clock; the thread INSERT or UPDATE; the email (receipt_count
+-- the recipients counted); the INSERT INTO
+-- td_mta.smtp_receipt_recipients .. WITH ORDINALITY; the membership, with the mailbox counts of an unread
 -- email (mailbox_count_list); the anchor when the message has a
 -- Message-ID; the mailbox's changed unless created; the three change
 -- rows (`VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,$7,$5)`).
@@ -1033,12 +1031,8 @@ command receive_deliver(account bytes(16), old u64, generation u64,
         where account = $account and kind = 2 and object = $thread
             and $new_thread
         else conflict;
-    -- receive holds only INSERT on blob_ids: this probe reads one key's
-    -- existence, which write_blob's INSERT .. ON CONFLICT DO NOTHING
-    -- (else Conflict) reveals as well.
-    require none blob_ids where account = $account and id = $blob
+    require none blobs where account = $account and id = $blob
         else conflict;
-    insert blob_ids (account, id) values ($account, $blob);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, now(), next, $body);
     let fresh = select id from accounts where id = $account and $new_thread;
@@ -1136,9 +1130,7 @@ command receive_authentication(accounts [bytes(16); 16], email bytes(16),
 -- columns, some null, cannot travel as arrays (gaps 2 and 3). The
 -- ordinals run from 0 without a gap, as the unnest's, in call order:
 -- each call's predecessor must exist, and the primary key refuses a
--- repeat. receive may only INSERT email_dkim_signatures; the probe
--- reads one key's existence, which the INSERT's unique check reveals
--- as well, as receive_deliver's blob_ids probe does.
+-- repeat.
 command receive_signature(accounts [bytes(16); 16], email bytes(16),
                           ordinal u32, result text(9), algorithm text(14)?,
                           domain text(253)?, selector text(253)?,
@@ -1355,7 +1347,7 @@ command attempt_claim(account bytes(16), old u64, selection u64,
 -- then deletes in one statement the memberships, keywords and anchors
 -- and the emails (smtp_receipt_recipients, email_authentication and
 -- its email_dkim_signatures by ON DELETE CASCADE), retires the blobs no
--- email, lease or submission reaches (blob_search by cascade; blob_ids stay),
+-- email, lease or submission reaches (blob_search by cascade),
 -- releases their usage, keeps or deletes each thread and writes the
 -- change rows: emails 0 to d-1, the touched mailboxes next, the threads
 -- last. Here: the queries below and 4a's email_memberships and
@@ -2287,16 +2279,14 @@ command draft_attachments(account bytes(16), next u64, device bytes(16),
 -- 2), select_thread's choice held (4a's thread_anchor in the snapshot;
 -- an existing thread must still exist), charge and Usage::publish
 -- ([bytes, 1, 0, 0, 0]: admit's zero-byte exception kept), write_blob's
--- blob_ids (ON CONFLICT DO NOTHING, else Conflict) and blobs rows, the
+-- blobs row (else Conflict), the
 -- thread INSERT or UPDATE, `INSERT INTO td_mta.emails(..) VALUES(..,
 -- $5,2,$6)` received at the admission's clock, the membership with the
 -- mailbox counts of a read email (mailbox_count_list), `$draft`
 -- and `$seen`, the anchor, the mailbox's changed and the three change
 -- rows `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,2,$5)`. The
 -- clock is the store's, one value a Txn, as PostgreSQL's admission time
--- stamped the email. Returns it. The blob_ids probe
--- reads one key's existence, which the INSERT's conflict reveals as
--- well (receive_deliver's).
+-- stamped the email. Returns it.
 command draft_create(account bytes(16), next u64, email bytes(16),
                      thread bytes(16), new_thread bool, mailbox bytes(16),
                      blob bytes(16), body blob, bytes u64, digest bytes(32),
@@ -2326,9 +2316,8 @@ command draft_create(account bytes(16), next u64, email bytes(16),
     update account_usage set body_bytes = body_bytes + $bytes,
             blob_count = blob_count + 1
         where account = $account;
-    require none blob_ids where account = $account and id = $blob
+    require none blobs where account = $account and id = $blob
         else conflict;
-    insert blob_ids (account, id) values ($account, $blob);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, now(), $next, $body);
     let fresh = select id from accounts where id = $account and $new_thread;
@@ -3056,8 +3045,8 @@ command lease_reclaim(account bytes(16), blobs [bytes(16); 16])
 -- snapshot's expired_leases found any, as reclaim ran before the charge
 -- in PostgreSQL's transaction): the charge [bytes, 1, bytes, 0, 0]
 -- against the body, blob and upload caps (admit()'s zero-byte exception
--- kept) and Usage::publish, write_blob's blob_ids (ON CONFLICT DO
--- NOTHING, else Conflict) and blobs rows created at the store clock,
+-- kept) and Usage::publish, write_blob's blobs row (else Conflict)
+-- created at the store clock,
 -- and `INSERT INTO td_mta.leases VALUES($1,$2,$3,$4,3,$5)`: the
 -- device's lease until the clock plus `ttl` (upload_expiry_seconds in
 -- milliseconds), three uses. Returns the creation and expiry times.
@@ -3077,9 +3066,8 @@ command upload_publish(account bytes(16), next u64, device bytes(16),
     update account_usage set body_bytes = body_bytes + $bytes,
             blob_count = blob_count + 1, upload_bytes = upload_bytes + $bytes
         where account = $account;
-    require none blob_ids where account = $account and id = $blob
+    require none blobs where account = $account and id = $blob
         else conflict;
-    insert blob_ids (account, id) values ($account, $blob);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, now(), $next, $body);
     insert leases (account, blob_id, device_id, expires_at, uses, changed)
@@ -3677,7 +3665,7 @@ query notice_recipients(account bytes(16), submission bytes(16), first u32)
 -- td-mta's snapshot chose (role_mailboxes: inbox(), Integrity); the
 -- charge [bytes, 1, 0, 0, 0] against the caps td-mta passes (the full
 -- path's quotas or compact_caps, admit()'s zero-byte exception kept)
--- and Usage::publish; write_blob's blob_ids (Conflict) and blobs rows;
+-- and Usage::publish; write_blob's blobs row (else Conflict);
 -- `INSERT INTO td_mta.threads VALUES($1,$2,$3)`, `INSERT INTO
 -- td_mta.emails(..) VALUES($1,$2,$3,$4,$5,4,$6)`, the membership (an
 -- unread email of a new thread in the mailbox counts, mailbox_count_list),
@@ -3732,9 +3720,8 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
     update account_usage set body_bytes = body_bytes + $bytes,
             blob_count = blob_count + 1
         where account = $account;
-    require none blob_ids where account = $account and id = $blob
+    require none blobs where account = $account and id = $blob
         else conflict;
-    insert blob_ids (account, id) values ($account, $blob);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, $at, $next, $body);
     insert threads (account, id, changed) values ($account, $thread, $next);
@@ -4251,15 +4238,13 @@ command maintenance_enter(epoch bytes(16)) for owner {
 -- used-id EXISTS over emails, threads and kind 3 and 2 changes
 -- (Integrity); the charge [bytes, 1, 0, 0, 0] against incoming_caps
 -- (the quotas plus one compact message, which td-mta passes; admit()'s
--- zero-byte exception kept) and Usage::publish; write_blob's blob_ids
--- (Conflict) and blobs rows; `INSERT INTO td_mta.threads VALUES($1,$2,
+-- zero-byte exception kept) and Usage::publish; write_blob's blobs row
+-- (else Conflict); `INSERT INTO td_mta.threads VALUES($1,$2,
 -- $3)`, the email, the membership (counted as notice_publish
 -- counts it), the anchor, the Inbox's changed and the change rows
 -- `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,1,$4),($1,$2,2,1,2,$5)`, all at
 -- the clock (clock_timestamp()). Returns the new sequence and the
--- clock. receive's guards read
--- only receive's grants: the changes' (account, kind, object), the
--- blob_ids probe as receive_deliver's.
+-- clock.
 command receive_notice(account bytes(16), old u64, generation u64,
                        version bytes(16), email bytes(16), thread bytes(16),
                        mailbox bytes(16), blob bytes(16), body blob,
@@ -4300,9 +4285,8 @@ command receive_notice(account bytes(16), old u64, generation u64,
     update account_usage set body_bytes = body_bytes + $bytes,
             blob_count = blob_count + 1
         where account = $account;
-    require none blob_ids where account = $account and id = $blob
+    require none blobs where account = $account and id = $blob
         else conflict;
-    insert blob_ids (account, id) values ($account, $blob);
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, now(), next, $body);
     insert threads (account, id, changed) values ($account, $thread, next);

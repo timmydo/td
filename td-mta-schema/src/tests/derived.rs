@@ -17,7 +17,6 @@ const SEED9: &str = "
 command s9_blobs(account bytes(16), length u64, digest bytes(32),
                  changed u64, body blob, ids [bytes(16); 1024]) for owner {
     for x in $ids {
-        insert blob_ids (account, id) values ($account, x);
         insert blobs (account, id, length, digest, created_at, changed, body)
             values ($account, x, $length, $digest, 7, $changed, $body);
     }

@@ -16,8 +16,6 @@ command s8_install(epoch bytes(16), blocked bool) for owner {
 }
 command s8_blobs(body blob, accounts [bytes(16); 64]) for owner {
     for x in $accounts {
-        insert blob_ids (account, id)
-            values (x, x'01010101010101010101010101010101');
         insert blobs (account, id, length, digest, created_at, changed, body)
             values (x, x'01010101010101010101010101010101', 1,
                 x'6666666666666666666666666666666666666666666666666666666666666666',

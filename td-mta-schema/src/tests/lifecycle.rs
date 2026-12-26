@@ -22,7 +22,6 @@ command s6_usage(account bytes(16), body u64, blobs u64, upload u64,
 command s6_blobs(account bytes(16), length u64, body blob,
                  ids [bytes(16); 256]) for owner {
     for x in $ids {
-        insert blob_ids (account, id) values ($account, x);
         insert blobs (account, id, length, digest, created_at, changed, body)
             values ($account, x, $length,
                 x'5555555555555555555555555555555555555555555555555555555555555555',
@@ -344,7 +343,6 @@ fn world_state(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
         "d2_account",
         "d2_usage",
         "d2_blobs",
-        "d2_blob_ids",
         "d2_emails",
         "d2_threads",
         "d2_mailboxes",
@@ -489,7 +487,6 @@ fn an_upload_publishes_what_postgres_publishes() {
                 body()
             ]
         );
-        assert!(dump(m, e, "d2_blob_ids").contains(&vec![id(0x60)]));
         assert_eq!(
             dump(m, e, "d6_leases"),
             [vec![
@@ -609,7 +606,7 @@ fn lease_reclamation_is_postgres_s() {
         // reclaim: each lease deleted, its length out of upload_bytes,
         // and retire_blobs/release for the bodies nothing else reaches:
         // 0x70 only, its length and count out of body_bytes and
-        // blob_count; blob_ids keeps every id.
+        // blob_count.
         ok(m.txn(e, OWNER, &[usage(10_000, 20, 400, 100, 1)]));
         ok(m.txn(e, RELAY, &[relay_hold(NOW), reclaim(&[0x70, 0x72, 0x71])]));
         assert_eq!(
@@ -634,7 +631,6 @@ fn lease_reclamation_is_postgres_s() {
         for kept in [0x71, 0x72, 0x73] {
             assert!(held.contains(&id(kept)), "{kept:x}");
         }
-        assert!(dump(m, e, "d2_blob_ids").contains(&vec![id(0x70)]));
     });
 }
 
@@ -2626,13 +2622,13 @@ fn a_retirement_writes_what_postgres_writes() {
         want[0] = vec![vec![V::U(11), V::U(0)]];
         want[1] = vec![vec![V::U(900), V::U(9), V::U(0), V::U(170), V::U(1)]];
         want[2].retain(|r| r[0] != id(x));
-        want[10].retain(|r| !subs.contains(&r[2]));
+        want[9].retain(|r| !subs.contains(&r[2]));
+        want[10].retain(|r| !subs.contains(&r[0]));
         want[11].retain(|r| !subs.contains(&r[0]));
         want[12].retain(|r| !subs.contains(&r[0]));
-        want[13].retain(|r| !subs.contains(&r[0]));
-        want[14].retain(|r| !retired.contains(&r[0]));
+        want[13].retain(|r| !retired.contains(&r[0]));
         for (o, s) in subs.iter().enumerate() {
-            want[16].push(vec![V::U(11), V::U(o as u64), V::U(5), V::U(3), s.clone()]);
+            want[15].push(vec![V::U(11), V::U(o as u64), V::U(5), V::U(3), s.clone()]);
         }
         let after = world_state(m, e);
         for (i, (w, g)) in want.iter().zip(&after).enumerate() {
@@ -3220,10 +3216,10 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
         let mut want = before.clone();
         want[0] = vec![vec![V::U(11), V::U(0)]];
         want[1] = vec![vec![V::U(1_004), V::U(11), V::U(0), V::U(0), V::U(0)]];
-        for r in want[6].iter_mut().filter(|r| r[0] == id(INBOX)) {
+        for r in want[5].iter_mut().filter(|r| r[0] == id(INBOX)) {
             r[6] = V::U(11);
         }
-        for r in want[11].iter_mut().filter(|r| r[0] == id(SUB)) {
+        for r in want[10].iter_mut().filter(|r| r[0] == id(SUB)) {
             r[2] = V::U(2);
             r[3] = email.clone();
             r[4] = V::U(11);
@@ -3240,9 +3236,8 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
                     body(),
                 ]],
             ),
-            (3, vec![vec![blob.clone()]]),
             (
-                4,
+                3,
                 vec![vec![
                     email.clone(),
                     blob.clone(),
@@ -3252,11 +3247,11 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
                     V::U(11),
                 ]],
             ),
-            (5, vec![vec![thread.clone(), V::U(11)]]),
-            (7, vec![vec![txt("<n@x>"), email.clone(), V::U(11)]]),
-            (8, vec![vec![email.clone(), id(INBOX), V::U(11)]]),
+            (4, vec![vec![thread.clone(), V::U(11)]]),
+            (6, vec![vec![txt("<n@x>"), email.clone(), V::U(11)]]),
+            (7, vec![vec![email.clone(), id(INBOX), V::U(11)]]),
             (
-                16,
+                15,
                 vec![
                     vec![V::U(11), V::U(0), V::U(3), V::U(1), email.clone()],
                     vec![V::U(11), V::U(1), V::U(2), V::U(1), thread.clone()],

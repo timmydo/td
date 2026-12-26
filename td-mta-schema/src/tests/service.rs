@@ -1830,7 +1830,6 @@ fn notice_dumps() -> Vec<(&'static str, Vec<A>)> {
         "d2_account",
         "d2_usage",
         "d2_blobs",
-        "d2_blob_ids",
         "d2_emails",
         "d2_threads",
         "d2_mailboxes",
@@ -1982,22 +1981,21 @@ fn receive_s_notice_writes_what_write_notice_writes() {
                 blob_of(BODY),
             ],
         );
-        put(&mut want[3], vec![id(0x82)]);
         put(
-            &mut want[4],
+            &mut want[3],
             vec![id(0x80), id(0x82), id(0x81), V::T(NOW), V::N, V::U(11)],
         );
-        put(&mut want[5], vec![id(0x81), V::U(11)]);
-        for r in want[6].iter_mut() {
+        put(&mut want[4], vec![id(0x81), V::U(11)]);
+        for r in want[5].iter_mut() {
             if r[0] == id(INBOX) {
                 r[6] = V::U(11);
             }
         }
-        put(&mut want[7], vec![txt(MID), id(0x80), V::U(11)]);
-        put(&mut want[8], vec![id(0x80), id(INBOX), V::U(11)]);
+        put(&mut want[6], vec![txt(MID), id(0x80), V::U(11)]);
+        put(&mut want[7], vec![id(0x80), id(INBOX), V::U(11)]);
         for (op, kind, action, object) in [(0, 3, 1, 0x80), (1, 2, 1, 0x81), (2, 1, 2, INBOX)] {
             put(
-                &mut want[9],
+                &mut want[8],
                 vec![V::U(11), V::U(op), V::U(kind), V::U(action), id(object)],
             );
         }
