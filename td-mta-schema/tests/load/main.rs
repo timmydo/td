@@ -1,7 +1,7 @@
 //! td-db at a personal mail server's shape and load, harness-free: a
 //! generated store built through td-mta's statements, a mixed workload over the
 //! server's role sockets, Mailbox/get's counters timed and held to a
-//! recount by paging that ports PostgreSQL's aggregate, commit and sync
+//! recount by paging the rows, commit and sync
 //! latency, and a crash soak that SIGKILLs the serving process under
 //! the workload, verifies the store, holds its state digest to a model
 //! of what committed and its counters to the recount.
@@ -526,8 +526,8 @@ fn account_seq(c: &mut conn::Conn<'_>) -> u64 {
         .map_or(0, |v| v.u())
 }
 
-/// The counters Mailbox/get reads held to the recount by paging that
-/// ports PostgreSQL's aggregate, in one snapshot; the recount.
+/// The counters Mailbox/get reads held to the recount by paging the
+/// rows, in one snapshot; the recount.
 fn counted(c: &mut conn::Conn<'_>, what: &str) -> mail::Tally {
     c.begin().unwrap();
     let seq = account_seq(c);

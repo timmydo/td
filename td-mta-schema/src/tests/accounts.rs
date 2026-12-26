@@ -1,10 +1,9 @@
-//! Landing 4b's statements run in td-db's executor: the install, account
-//! creation, devices, configuration versions, materials and selections,
-//! Each test drives a statement as
-//! td-mta's port would (a snapshot read, td-mta's decision over it, one
-//! guarded Txn, a re-read after `stale`) and holds the outcome and every
-//! row it leaves to a model of the PostgreSQL it replaces, written from
-//! reading that SQL, at boundary inputs.
+//! The statements that install a store and add accounts, devices,
+//! configuration versions, materials and selections, run in td-db's
+//! executor. Each test drives a statement as td-mta does (a snapshot
+//! read, td-mta's decision over it, one guarded Txn, a re-read after
+//! `stale`) and holds the outcome and every row it leaves to a model,
+//! at boundary inputs.
 
 use super::exec::*;
 use super::statements::{a, bytes, null, ok, s, t, u, FRONTEND, OWNER, SEED};
@@ -90,7 +89,7 @@ command s3_mailboxes(account bytes(16), role text(64)?, ids [bytes(16); 256])
 }
 ";
 
-/// The test schema: td-mta's, 4a's seeding statements and these.
+/// The test schema: td-mta's, the shared seeding statements and these.
 fn source() -> String {
     format!("{}{SEED}{SEED3}", crate::SCHEMA)
 }
@@ -166,7 +165,7 @@ fn refused(m: &Mta<'_>, code: &str) -> End {
 // ---- the install --------------------------------------------------------------
 
 #[test]
-fn an_install_writes_what_postgres_s_migrations_insert() {
+fn an_install_writes_the_first_rows() {
     with_install(32, |m, _, e, _| {
         let rows = |m: &mut Mta<'_>, e: &Eng<'_>| {
             [
@@ -180,7 +179,7 @@ fn an_install_writes_what_postgres_s_migrations_insert() {
             .map(|d| m.query(e, OWNER, d, &[]))
             .collect::<Vec<_>>()
         };
-        // The schema_migrations epoch and the four migrations' rows.
+        // The epoch, no selection, the barrier down and an empty log.
         let want = vec![
             vec![vec![V::B(true), id(EPOCH)]],
             vec![vec![V::U(0), V::N]],
@@ -196,7 +195,7 @@ fn an_install_writes_what_postgres_s_migrations_insert() {
             vec![vec![V::B(true), V::N]],
         ];
         assert_eq!(rows(m, e), want);
-        // Every login reads the epoch, as each read schema_migrations.
+        // Every login reads the epoch.
         for role in ROLES {
             assert_eq!(m.query(e, role, "store_epoch", &[]), [vec![id(EPOCH)]]);
         }
@@ -661,7 +660,7 @@ fn the_device_list_pages_over_retained_revocations() {
 
 // ---- configuration versions and materials -----------------------------------------
 
-/// postgres_materials::Kind::max_bytes.
+/// Each kind's most bytes, as the table's checks bound them.
 const KINDS: &[(u64, usize)] = &[
     (1, 1026),
     (2, 65536),
@@ -739,7 +738,7 @@ fn source_publication_rechecks_the_local_epoch() {
 }
 
 #[test]
-fn versions_and_materials_are_stored_as_postgres_stores_them() {
+fn versions_and_materials_are_stored_within_their_bounds() {
     with_install(48, |m, db, e, _| {
         let add_version = |m: &mut Mta<'_>, e: &mut Eng<'_>, n: u8, body: &[u8], length: u64| {
             with_body(m, db, e, body, |content| {

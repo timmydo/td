@@ -1,11 +1,6 @@
-//! Slice 4g: the summary backfill, search preparation and its index
-//! writes, the body scrub and audit, and the relay's route-scoped body
-//! read, each held to a model written from the PostgreSQL code it
-//! replaces (postgres_summary_backfill, postgres_search_prepare,
-//! postgres_search::store, postgres_blob_scrub, postgres_blob_audit,
-//! postgres_delivery_body); and the two reads the completeness sweep's
-//! recheck found without a statement a role may run (junk::destination's
-//! free name, apply_ids's shared-blob check).
+//! Search preparation's pages and its index writes, and the reads that
+//! verify a stored body, each held to a model; and the free name for a
+//! Junk folder, from receive_mailbox_names.
 
 use super::exec::*;
 use super::hard::SEED2;
@@ -73,9 +68,9 @@ fn source() -> String {
 
 const EPOCH: u8 = 0xE0;
 const OTHER_EPOCH: u8 = 0xE1;
-/// postgres_body::MAX_BODY_BYTES.
+/// td-mta's storage::MAX_BODY_BYTES.
 const MAX_BODY: u64 = 64 << 20;
-/// postgres_search::VERSION as these tests store it.
+/// The search version these tests store.
 const SV: u64 = 1;
 
 type Call = (&'static str, Vec<A>);
@@ -349,7 +344,7 @@ fn manifest_of(w: &World, b: &Blob) -> Manifest {
     )
 }
 
-/// The port's manifest of a blob_scrub_page or search_prepare_blobs row.
+/// The manifest of a blob_scrub_page or search_prepare_blobs row.
 fn manifest_row(e: &Eng<'_>, r: &[V]) -> Manifest {
     (
         [r[0].by(), r[1].by()].concat(),
@@ -363,9 +358,8 @@ fn manifest_row(e: &Eng<'_>, r: &[V]) -> Manifest {
     )
 }
 
-/// PostgreSQL's `($1::bytea IS NULL OR (b.account,b.id)>($1,$2)) AND
-/// (b.account,b.id)<=($3,$4) [AND pred] ORDER BY b.account,b.id LIMIT
-/// $5` over the world, $5 the maximum and one.
+/// The model's page: the world's blobs `pred` takes, past `after` and up
+/// to `through`, in key order, `maximum` and one.
 fn pg_page(
     w: &World,
     after: Option<&[u8]>,
@@ -383,8 +377,8 @@ fn pg_page(
         .collect()
 }
 
-/// The port's page: none past an all-ones cursor or one past `through`,
-/// else the statement from the cursor's successor (all zeros for none),
+/// The statement's page: none past an all-ones cursor or one past
+/// `through`, else from the cursor's successor (all zeros for none),
 /// following tokens, the first `maximum` and one rows.
 fn port_page(
     m: &mut Mta<'_>,
@@ -416,8 +410,8 @@ fn port_page(
 }
 
 /// Walk pages of `maximum` from none to the end, the cursor the last
-/// row's key: the model's and the port's pages must be equal. Returns
-/// the cuts the port's pages took.
+/// row's key: the model's and the statement's pages must be equal.
+/// Returns the cuts the statement's pages took.
 #[allow(clippy::too_many_arguments)]
 fn walk_both(
     m: &mut Mta<'_>,
@@ -454,9 +448,8 @@ fn walk_both(
 
 // ---- a body audit -------------------------------------------------------------
 
-/// td-mta's blob_metadata and with_verified_body over a manifest:
-/// Integrity, Capacity, Corrupt (the body not the manifest's), or the
-/// verified length.
+/// A reader's checks of a manifest and its body: Integrity, Capacity,
+/// Corrupt (the body not the manifest's), or the verified length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verified {
     Ok(u64),
@@ -479,8 +472,7 @@ fn verify(r: &Manifest, maximum: u64) -> Verified {
     Verified::Ok(*length)
 }
 
-/// postgres_blob_audit::inspect's answer: the verified manifest, or
-/// Missing, Integrity (blob_metadata's) or Corrupt.
+/// An audit's answer: the verified manifest, Missing, or how it failed.
 #[derive(Debug, PartialEq, Eq)]
 enum Audit {
     Ok(Manifest),
@@ -502,7 +494,7 @@ fn audit_model(w: &World, acct: &[u8], id: &[u8]) -> Audit {
     }
 }
 
-/// The port: account_state and 4c's blob_read in one snapshot.
+/// The audit over account_state and blob_read in one snapshot.
 fn audit_port(m: &mut Mta<'_>, e: &Eng<'_>, acct: &[u8], id: &[u8]) -> Audit {
     let state = m.query(e, OWNER, "account_state", &[by(acct)]);
     let rows = m.query(e, OWNER, "blob_read", &[by(acct), by(id)]);
@@ -526,7 +518,7 @@ fn audit_port(m: &mut Mta<'_>, e: &Eng<'_>, acct: &[u8], id: &[u8]) -> Audit {
 }
 
 #[test]
-fn a_body_audit_is_postgres_s() {
+fn a_body_audit_tells_missing_broken_and_verified() {
     with_world(64, |m, db, e| {
         let mut w = World::default();
         let a1 = bid(1, 0, 0x11);
@@ -606,7 +598,7 @@ fn a_body_audit_is_postgres_s() {
 // ---- search preparation's page -----------------------------------------------
 
 #[test]
-fn the_search_preparation_pages_are_postgres_s() {
+fn search_preparation_pages_every_unprepared_body() {
     with_world(160, |m, db, e| {
         let mut w = World::default();
         let a0 = vec![0u8; 16];
@@ -981,14 +973,14 @@ fn the_widest_search_txn_commits() {
     });
 }
 
-// ---- the sweep's closures: Junk's free name, a destroy's shared blobs ----
+// ---- Junk's free name -----------------------------------------------------
 
 /// One folder: id, parent, name.
 type Folder = (Vec<u8>, Option<Vec<u8>>, String);
 
-/// junk::destination's choice over an account's folders: none at
-/// MAX_MAILBOXES (256), else the first of `Junk`, `Junk (2)` ..
-/// `Junk (256)` no top-level folder names.
+/// The model's choice over an account's folders: none at 256 folders,
+/// else the first of `Junk`, `Junk (2)` .. `Junk (256)` that no
+/// top-level folder has.
 fn junk_name<'a>(folders: impl Iterator<Item = (bool, &'a str)> + Clone) -> Option<String> {
     if folders.clone().take(256).count() >= 256 {
         return None;
@@ -1005,8 +997,8 @@ fn junk_model(folders: &[Folder]) -> Option<String> {
     junk_name(folders.iter().map(|f| (f.1.is_none(), f.2.as_str())))
 }
 
-/// The port: receive_mailbox_names as `role`, its rows the model's
-/// folders in id order, and td-mta's choice over them.
+/// The same choice over receive_mailbox_names as `role`, its rows the
+/// model's folders in id order.
 fn junk_port(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
@@ -1037,7 +1029,7 @@ fn junk_port(
 }
 
 #[test]
-fn a_free_junk_name_is_postgres_s() {
+fn junk_takes_the_first_free_name() {
     with_world(64, |m, _, e| {
         let mut w = World::default();
         let j1 = bid(1, 0, 0x11);

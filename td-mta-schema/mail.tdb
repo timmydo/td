@@ -110,7 +110,7 @@ table emails {
     index emails_blob (account, blob_id),
     index emails_thread (account, thread_id, id),
     index emails_received_order (account, received_at desc, id),
-    -- Ascending email pages in PostgreSQL's (received_at, id) order.
+    -- Ascending email pages, ties by id.
     index emails_received_asc (account, received_at, id),
     -- A thread's emails in Thread/get's (received_at, id) order; the
     -- primary key suffix orders ties by id.
@@ -125,10 +125,10 @@ table smtp_receipt_recipients {
     ordinal u32,
     address text(254),
     primary key (account, email_id, ordinal),
-    -- PostgreSQL cascades from emails. Planned at 1,000 rows an
-    -- email, a cascade would cap a destroy at two emails a call; the
-    -- statements that delete an email delete these first, by bounds of
-    -- their own, and the foreign key's check refuses one that left any.
+    -- No cascade: planned at 1,000 rows an email, one would cap a
+    -- destroy at two emails a call. The statements that delete an email
+    -- delete these first, by bounds of their own, and the foreign key's
+    -- check refuses one that left any.
     foreign key (account, email_id) references emails,
     check (ordinal <= 999),
     check (len(address) >= 1),
@@ -195,9 +195,8 @@ table submissions {
     index submissions_blob (account, transmitted_blob_id),
     -- The bodies that the queue's limits count.
     index submissions_queued (account, transmitted_blob_id) where charged,
-    -- EmailSubmission/query's pages of one identity, ORDER BY send_at
-    -- ASC and DESC, ties by id ascending in both (the primary key
-    -- suffix).
+    -- EmailSubmission/query's pages of one identity by send_at, up and
+    -- down, ties by id ascending in both (the primary key suffix).
     index submissions_sent_asc (account, identity_id, send_at),
     index submissions_sent_order (account, identity_id, send_at desc),
     -- The queue's due and expiry scans in (expires_at, id) order, retention's in
@@ -238,9 +237,9 @@ table recipients {
     -- reads each submission's earliest due recipient from it (the
     -- primary key suffix orders ties by ordinal).
     index recipients_due (account, submission_id, next_attempt_at),
-    -- A submission's pending recipients (PostgreSQL's `state IN (1,2,3)
-    -- OR (state=7 AND next_attempt_at IS NOT NULL)`), which the expiry
-    -- scan's exists and the expiry's recipients read by.
+    -- A submission's pending recipients, those still to be sent or
+    -- settled, which the expiry scan's exists and the expiry's
+    -- recipients read by.
     index recipients_pending (account, submission_id)
         where state in (1, 2, 3) or (state = 7 and next_attempt_at is not null),
     -- Count exactly the rows a batch expired across account sequences.
@@ -269,7 +268,7 @@ table leases {
     primary key (account, blob_id),
     foreign key (account) references accounts,
     foreign key (account, blob_id) references blobs,
-    -- Lease reclamation's oldest first (ORDER BY expires_at,blob_id).
+    -- Lease reclamation's oldest first, ties by blob.
     index leases_expiry (account, expires_at),
     check (uses in (1, 2, 3)),
 }
@@ -308,7 +307,7 @@ table devices {
     check (revoked_at >= 0),
 }
 
--- PostgreSQL's config_version_chunks rows are `content`.
+-- A configuration's text.
 table config_versions {
     id bytes(16),
     length u32,
@@ -387,8 +386,7 @@ table submission_attempts {
     primary key (account, attempt_id),
     foreign key (account) references accounts,
     unique index active_route_attempt (account, route_name) where active,
-    -- reclaim_candidates' oldest first (ORDER BY prepared_at,attempt_id,
-    -- the primary key suffix).
+    -- reclaim_candidates' oldest first, ties by the primary key suffix.
     index submission_attempts_prepared (account, prepared_at),
     -- A submission's attempts: retention's blocking test and deletes.
     index submission_attempts_submission (account, submission_id),
@@ -511,7 +509,7 @@ table services {
 }
 
 -- The chain, up to 64 KiB, is a blob: inline beside the 32 KiB state it
--- would pass the 64 KiB row. An empty PostgreSQL chain is null.
+-- would pass the 64 KiB row. It is null until there is a certificate.
 table acme_profiles {
     slot u8,
     profile text(64),
@@ -606,8 +604,8 @@ table email_dkim_signatures {
     check (key_bits >= 1),
 }
 
--- PostgreSQL's td_mta_service schema: a binding's login is the service
--- login it grants to, at most 63 bytes as a PostgreSQL name.
+-- What each service may read: a login is a service's, as
+-- material_bindings_add names it.
 table material_bindings {
     login text(64),
     version_id bytes(16),
@@ -622,15 +620,12 @@ table certificate_bindings {
     primary key (login, profile),
 }
 
--- ---- Mailbox/get's counts: td-db's own, no PostgreSQL table fills them ----
+-- ---- Mailbox/get's counts -----------------------------------------------
 --
--- PostgreSQL computed a mailbox's counts at each read, aggregating over
--- every membership of the account (postgres_mailboxes.rs MAILBOXES'
--- `counts`): count(*), the unread emails (neither `$seen` nor
--- `$draft`), count(DISTINCT thread_id) and the threads with an unread
--- email in the mailbox. td-db has no aggregate, so the statements that
--- change a membership, either keyword or an email keep these two
--- tables exactly.
+-- A mailbox's emails, its unread emails (neither `$seen` nor `$draft`),
+-- its threads and its threads with an unread email there. td-db has no
+-- aggregate to compute them at a read, so the statements that change a
+-- membership, either keyword or an email keep these two tables exactly.
 
 -- One thread's emails in one mailbox and how many are unread. A row
 -- exists while the mailbox holds an email of the thread: its first

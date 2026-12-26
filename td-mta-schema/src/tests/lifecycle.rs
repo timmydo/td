@@ -1,7 +1,6 @@
-//! Slice 4d's second part: the upload publication and lease
-//! reclamation, queue expiry, EmailSubmission/set's cancel, retention
-//! and failure notices, each held to a model written from the
-//! PostgreSQL code it replaces.
+//! The upload publication and lease reclamation, queue expiry,
+//! EmailSubmission/set's cancel, retention and failure notices, each
+//! held to a model.
 
 use super::exec::*;
 use super::hard::SEED2;
@@ -102,7 +101,7 @@ query d6_all_recipients(account bytes(16)) for owner {
 }
 ";
 
-/// The test schema: td-mta's, 4a's and 4d's seeding statements, these.
+/// The test schema: td-mta's, the shared seeding statements and these.
 fn source() -> String {
     format!("{}{SEED}{SEED2}{SEED5}{SEED6}", crate::SCHEMA)
 }
@@ -191,7 +190,7 @@ fn blobs(length: u64, ids: A) -> Call {
     ("s6_blobs", vec![acct(), u(length), a(body()), ids])
 }
 
-/// 4a's publish_begin for the fixture's device.
+/// publish_begin for the fixture's device.
 fn begin_front(old: u64) -> Call {
     (
         "publish_begin",
@@ -410,20 +409,20 @@ fn upload_call(next: u64, blob: u8, bytes: u64, caps: [u64; 3]) -> Call {
     )
 }
 
-/// publish()'s Txn: publish_begin and upload_publish.
+/// An upload's Txn: publish_begin and upload_publish.
 fn upload_txn(old: u64, blob: u8, bytes: u64, caps: [u64; 3]) -> Vec<Call> {
     vec![begin_front(old), upload_call(old + 1, blob, bytes, caps)]
 }
 
 #[test]
-fn an_upload_publishes_what_postgres_publishes() {
+fn an_upload_writes_its_rows() {
     with_world(48, |m, db, e, _| {
         ok(m.txn(e, OWNER, &[usage(1000, 10, 0, 0, 0)]));
         let q = |m: &Mta<'_>, n: &str| End::Refused(0, m.code(n));
         let at = |m: &Mta<'_>, call: u16, n: &str| End::Refused(call, m.code(n));
         let caps = [1500, 11, 500];
         let cases = vec![
-            // admit(): each cap one short of the charge.
+            // Each cap one short of the charge.
             (
                 "the body cap one byte short",
                 upload_txn(10, 0x60, 500, [1499, 11, 500]),
@@ -439,7 +438,7 @@ fn an_upload_publishes_what_postgres_publishes() {
                 upload_txn(10, 0x60, 500, [1500, 11, 499]),
                 at(m, 1, "quota"),
             ),
-            // write_blob's ON CONFLICT DO NOTHING: an email's blob id.
+            // An email's blob id.
             (
                 "a used blob id",
                 with(
@@ -461,10 +460,9 @@ fn an_upload_publishes_what_postgres_publishes() {
             ),
         ];
         refusals(m, e, db, FRONTEND, cases);
-        // At every cap exactly it commits. PostgreSQL's publish: the
-        // blob created at the admission's clock, the lease for the
-        // device until created_at + ttl with three uses, the usage
-        // [bytes, 1, bytes, 0, 0] and the sequence.
+        // At every cap exactly it commits: the blob created at the store
+        // clock, the lease for the device until created_at + ttl with
+        // three uses, the usage [bytes, 1, bytes, 0, 0] and the sequence.
         let got = ok(txn_up(m, e, db, FRONTEND, &upload_txn(10, 0x60, 500, caps)));
         assert_eq!(got, [vec![V::U(11)], vec![V::T(NOW), V::T(NOW + TTL)]]);
         assert_eq!(dump(m, e, "d2_account"), [vec![V::U(11), V::U(0)]]);
@@ -497,8 +495,8 @@ fn an_upload_publishes_what_postgres_publishes() {
                 V::U(11)
             ]]
         );
-        // admit()'s exception: a charge of 0 bytes passes over full body
-        // and upload caps; the blob count still binds, at its cap.
+        // A charge of 0 bytes passes over full body and upload caps; the
+        // blob count still binds, at its cap.
         assert_eq!(
             txn_up(m, e, db, FRONTEND, &upload_txn(11, 0x64, 0, [0, 11, 0])),
             at(m, 1, "quota")
@@ -520,7 +518,7 @@ fn an_upload_publishes_what_postgres_publishes() {
 // ---- lease reclamation -----------------------------------------------------
 
 #[test]
-fn lease_reclamation_is_postgres_s() {
+fn lease_reclamation_keeps_reachable_blobs() {
     with_world(48, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         // Blobs of 100 bytes: 0x70 nothing else reaches, 0x71 an
@@ -545,8 +543,8 @@ fn lease_reclamation_is_postgres_s() {
                 ("s2_retransmit", vec![acct(), a(id(SUB)), a(id(0x72))]),
             ],
         ));
-        // reclaim's SELECT at the clock: `expires_at<=$2` takes 0x71 at
-        // exactly the clock, ORDER BY expires_at, blob_id.
+        // An expiry at exactly the clock counts (0x71), the oldest
+        // first, ties by blob.
         let leases = m.query(e, RELAY, "expired_leases", &[acct(), t(NOW)]);
         assert_eq!(
             leases,
@@ -576,7 +574,7 @@ fn lease_reclamation_is_postgres_s() {
                 ),
             ],
         );
-        // release()'s guards, the first blob's work undone with them:
+        // The usage's guards, the first blob's work undone with them:
         // upload bytes short of the second's length, and a retirement
         // that would leave body bytes below the queue's.
         ok(m.txn(e, OWNER, &[usage(10_000, 20, 150, 100, 1)]));
@@ -603,10 +601,9 @@ fn lease_reclamation_is_postgres_s() {
                 integrity,
             )],
         );
-        // reclaim: each lease deleted, its length out of upload_bytes,
-        // and retire_blobs/release for the bodies nothing else reaches:
-        // 0x70 only, its length and count out of body_bytes and
-        // blob_count.
+        // Each lease deleted, its length out of upload_bytes; of the
+        // bodies nothing else reaches, 0x70 only, its length and count
+        // out of body_bytes and blob_count.
         ok(m.txn(e, OWNER, &[usage(10_000, 20, 400, 100, 1)]));
         ok(m.txn(e, RELAY, &[relay_hold(NOW), reclaim(&[0x70, 0x72, 0x71])]));
         assert_eq!(
@@ -637,8 +634,8 @@ fn lease_reclamation_is_postgres_s() {
 #[test]
 fn expired_leases_are_the_oldest_64() {
     with_world(48, |m, db, e, _| {
-        // 70 expired leases at 35 times, two a time, and one live:
-        // LIMIT 64 of ORDER BY expires_at, blob_id.
+        // 70 expired leases at 35 times, two a time, and one live: the
+        // oldest 64, ties by blob.
         let all: Vec<V> = (0..71).map(|n| nid(n, 0x75)).collect();
         let mut calls = vec![blobs(7, ids_of(&all))];
         for (n, x) in all.iter().enumerate() {
@@ -755,10 +752,10 @@ fn expiry_txn(old: u64, op: u8, sub: V, at: i64, os: &[u32]) -> Vec<Call> {
     calls
 }
 
-/// The recipient UPDATE of publish(), on a d5_recipients row: `state=CASE
-/// WHEN uncertain=1 OR phase=3 THEN 7 ELSE 5 END, uncertain=CASE .. THEN 1
-/// ELSE 0 END, phase=CASE WHEN attempt_count=0 THEN 0 ELSE 4 END,
-/// next_attempt_at=NULL, reason=6, diagnostic='', changed=$3`.
+/// The model of an expired recipient, on a d5_recipients row: unknown
+/// (7, uncertain) when it was uncertain or at phase 3, else failed (5);
+/// phase 4 once tried, else 0; no retry, reason 6, no diagnostic, and
+/// changed at `next`.
 fn expired(row: &[V], next: u64) -> Vec<V> {
     let mut r = row.to_vec();
     let hold = r[2].b() || r[6].u() == 3;
@@ -772,8 +769,8 @@ fn expired(row: &[V], next: u64) -> Vec<V> {
     r
 }
 
-/// PostgreSQL's pending: `state IN (1,2,3) OR (state=7 AND
-/// next_attempt_at IS NOT NULL)`, on a d5_recipients row.
+/// Whether a d5_recipients row is still pending: queued, in flight or
+/// deferred, or unknown with a retry.
 fn pending(row: &[V]) -> bool {
     matches!(row[1].u(), 1..=3) || (row[1].u() == 7 && row[7] != V::N)
 }
@@ -791,7 +788,7 @@ fn projected(row: &[V]) -> Vec<V> {
 }
 
 #[test]
-fn an_expiry_publishes_what_postgres_publishes() {
+fn an_expiry_writes_its_rows() {
     with_world(48, |m, db, e, clock| {
         seed_owner(m, e, NOW - 10);
         let sub = id(SUB);
@@ -821,8 +818,8 @@ fn an_expiry_publishes_what_postgres_publishes() {
             ],
         ));
         let before = recipients_of(m, e, sub.clone());
-        // publish()'s recipient SELECT: the pending rows, without a
-        // reservation (expiry_subset finds none).
+        // The pending rows, without a reservation (expiry_subset finds
+        // none).
         assert!(m
             .query(e, OWNER, "expiry_subset", &[acct(), a(sub.clone())])
             .is_empty());
@@ -873,7 +870,7 @@ fn an_expiry_publishes_what_postgres_publishes() {
             dump(m, e, "d5_changes"),
             [vec![V::U(11), V::U(0), V::U(5), V::U(2), sub.clone()]]
         );
-        // receipt()'s read.
+        // The receipt's own read.
         assert_eq!(
             m.query(e, OWNER, "expiry_receipt", &[acct(), a(id(0x61))]),
             [vec![
@@ -891,7 +888,7 @@ fn an_expiry_publishes_what_postgres_publishes() {
             .is_empty());
         assert_eq!(m.query(e, OWNER, "expiry_progress", &[]), [vec![V::T(NOW)]]);
 
-        // 101 queued: LIMIT 100 takes 0 to 99, one stays pending, so the
+        // 101 queued: a page of 100 takes 0 to 99, one stays pending, so the
         // submission stays open and its notification 0.
         let wide = id(0x91);
         move_to(m, e, clock, NOW, NOW + 2_000);
@@ -934,7 +931,7 @@ fn an_expiry_publishes_what_postgres_publishes() {
         // AcceptancePossible for the active attempt 0xAC, its reservation
         // consumed, both to state 7 uncertain; the queued third stays
         // pending. A reservation of another submission's attempt, with a
-        // lesser id, does not end expiry_subset's LIMIT 1.
+        // lesser id, is not the one expiry_subset returns.
         let held = id(0x92);
         move_to(m, e, clock, NOW + 2_000, NOW + 4_000);
         let h = |o, st, unc, att, ph, next, rcpt| {
@@ -1177,9 +1174,8 @@ fn an_expiry_s_guards_refuse_and_apply_nothing() {
 
 #[test]
 fn a_reserved_expiry_passes_the_headroom() {
-    // postgres_sequence::next counts the claims the Txn consumes: past
-    // u64::MAX - 1,025, a plain expiry refuses Capacity, and one naming
-    // the attempt whose reservation it consumes advances.
+    // Past u64::MAX - 1,025 a plain expiry is refused `capacity`, and
+    // one naming the attempt whose reservation it consumes advances.
     with_world(48, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         let sub = id(SUB);
@@ -1252,8 +1248,8 @@ fn a_reserved_expiry_passes_the_headroom() {
 
 #[test]
 fn an_expiry_without_its_progress_row_is_refused() {
-    // publish()'s `SELECT published_at .. WHERE singleton FOR UPDATE`
-    // finds no row: Integrity, not an unlimited rate.
+    // Without its row the batch has no last time to compare: integrity,
+    // not an unlimited rate.
     with_world(48, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         ok(m.txn(
@@ -1281,10 +1277,10 @@ fn an_expiry_without_its_progress_row_is_refused() {
 
 #[test]
 fn an_expiry_of_no_recipients_cannot_be_sent() {
-    // publish() refuses NotDue when its recipient read is empty; td-mta
-    // decides that from the snapshot, and td-db's client encodes no
-    // empty array argument (gap 2), so submission_expire never runs with
-    // none: a call of none is no frame, one of one is.
+    // td-mta finds from the snapshot that no recipient is pending, and
+    // td-db's client encodes no empty array argument, so
+    // submission_expire never runs with none: a call of none is no
+    // frame, one of one is.
     with_world(48, |m, _, _, _| {
         let call = |os: &[u32]| expire_call(11, id(SUB), NOW - 5, None, os).1;
         assert_eq!(
@@ -1608,7 +1604,7 @@ fn expiry_shares_one_clock_admission_across_submissions() {
 }
 
 #[test]
-fn expiry_receipts_and_the_token_are_postgres_s() {
+fn expiry_receipts_are_swept_and_batches_spaced() {
     with_world(48, |m, _db, e, clock| {
         // An hour and more on, so that receipts an hour old have a
         // non-negative publication time.
@@ -1736,7 +1732,7 @@ fn in_state(sub: V, ordinal: u64, state: u64, next: Option<i64>) -> Call {
     }
 }
 
-/// PostgreSQL's 65-row page past `cursor`, over the model.
+/// The model's 65-row page past `cursor`.
 fn model_page(all: &[(i64, V)], cursor: Option<&(i64, V)>) -> Vec<(i64, V)> {
     all.iter()
         .filter(|r| cursor.is_none_or(|c| *r > c))
@@ -1745,9 +1741,10 @@ fn model_page(all: &[(i64, V)], cursor: Option<&(i64, V)>) -> Vec<(i64, V)> {
         .collect()
 }
 
-/// The same page from td-db: past a cursor, its expires_at's tie, then
-/// from the next millisecond (checked), up to the cutoff; a page cut by
-/// its scan or reads followed by token. Returns the rows and the cuts.
+/// The same page by the statements: past a cursor, its expires_at's tie,
+/// then from the next millisecond (checked), up to the cutoff; a page
+/// cut by its scan or reads followed by token. Returns the rows and the
+/// cuts.
 fn td_page(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
@@ -1781,7 +1778,7 @@ fn td_page(
 }
 
 #[test]
-fn expiry_candidates_are_postgres_s() {
+fn expiry_candidates_are_in_order() {
     with_world(96, |m, db, e, _| {
         let at = NOW;
         let mut seeds: Vec<Seeded> = vec![];
@@ -1868,7 +1865,8 @@ fn expiry_candidates_are_postgres_s() {
             ));
         }
         let _ = db;
-        // The model: scan's WHERE over the seeds, ORDER BY expires_at, id.
+        // The model: the route's open seeds due by the cutoff with a
+        // pending recipient, by expires_at then id.
         let mut all: Vec<(i64, V)> = seeds
             .iter()
             .filter(|(_, expires, completed, route, rs)| {
@@ -1883,8 +1881,8 @@ fn expiry_candidates_are_postgres_s() {
             .collect();
         all.sort();
         assert!(all.len() > 128, "{}", all.len());
-        // Walk both with PostgreSQL's cursor: 65 rows a page, the first
-        // 64 kept, the 64th the next cursor while a 65th came.
+        // Walk both by cursor: 65 rows a page, the first 64 kept, the
+        // 64th the next cursor while a 65th came.
         let mut cursor: Option<(i64, V)> = None;
         let (mut walked, mut pages_read, mut cut) = (vec![], 0, 0);
         loop {
@@ -1908,9 +1906,9 @@ fn expiry_candidates_are_postgres_s() {
 
 // ---- EmailSubmission/set's cancel ------------------------------------------
 
-/// publish_inner's Txn when its plan changed recipients: the head (the
-/// frontend's publish_begin, or a claim's relay_begin as the owner),
-/// submission_cancel and recipients_cancel from each of `firsts`.
+/// A cancel's Txn: the head (the frontend's publish_begin, or the
+/// owner's relay_begin), submission_cancel and recipients_cancel from
+/// each of `firsts`.
 fn cancel_txn(old: u64, sub: V, frontend: bool, firsts: &[u64]) -> Vec<Call> {
     let next = old + 1;
     let mut calls = vec![
@@ -1933,9 +1931,9 @@ fn cancel_txn(old: u64, sub: V, frontend: bool, firsts: &[u64]) -> Vec<Call> {
     calls
 }
 
-/// snapshot::reserve's planned row, on a d5_recipients row: state 6,
-/// uncertain 0, phase `attempt_count==0 ? 0 : 4`, no retry, reason 7, and
-/// the UPDATE's changed.
+/// The model of a canceled recipient, on a d5_recipients row: state 6,
+/// not uncertain, phase 4 once tried, else 0, no retry, reason 7, and
+/// changed at `next`.
 fn canceled(row: &[V], next: u64) -> Vec<V> {
     let mut r = row.to_vec();
     r[1] = V::U(6);
@@ -2009,7 +2007,7 @@ fn a_shared_body_leaves_the_queue_with_the_last_message() {
 }
 
 #[test]
-fn a_cancel_writes_what_postgres_writes() {
+fn a_cancel_writes_its_rows() {
     with_world(48, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         let sub = id(SUB);
@@ -2090,10 +2088,10 @@ fn a_cancel_writes_what_postgres_writes() {
             dump(m, e, "d5_changes"),
             [vec![V::U(11), V::U(0), V::U(5), V::U(2), sub.clone()]]
         );
-        // The attempt's deactivation, `NOT $3 OR NOT EXISTS(current owner)
-        // OR EXISTS(recipient of the attempt not in flight at Prepared)`:
-        // (submission, attempt, its recipient's phase, generation, the
-        // frontend's, deactivated).
+        // The attempt ends when the frontend does not cancel, no current
+        // owner has the route, or a recipient of the attempt is not in
+        // flight at Prepared: (submission, attempt, its recipient's
+        // phase, generation, the frontend's, deactivated).
         ok(m.txn(
             e,
             OWNER,
@@ -2185,8 +2183,8 @@ fn a_cancel_s_guards_refuse_and_apply_nothing() {
         let call = |m: &Mta<'_>, i: u16, n: &str| End::Refused(i, m.code(n));
         let base = || cancel_txn(10, id(SUB), true, &[0]);
         let cases = vec![
-            // snapshot::reserve's CannotUnsend rows: Accepted, uncertain,
-            // AcceptancePossible.
+            // What cannot be unsent: a recipient accepted, uncertain, or
+            // whose message may have been accepted.
             (
                 "an accepted recipient",
                 cancel_txn(10, id(0x91), true, &[0]),
@@ -2381,7 +2379,7 @@ fn retention_still_excludes_an_active_attempt_after_a_cut() {
 }
 
 #[test]
-fn retention_candidates_are_postgres_s() {
+fn retention_candidates_are_the_oldest_retirable() {
     with_world(64, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         let c = NOW - 100;
@@ -2409,7 +2407,7 @@ fn retention_candidates_are_postgres_s() {
                 ("s5_reservation", vec![acct(), a(id(0xBC)), a(enc(&[0]))]),
             ],
         ));
-        // retire_locked's WHERE and ORDER BY completed_at, id.
+        // The retirable submissions by completed_at, ties by id.
         let row = |n: u8, age| vec![id(n), V::U(1), V::U(4), id(1), V::T(c - age)];
         let small = vec![row(0x8A, 30), row(0x83, 10), row(0x80, 1)];
         let (got, _) = pages(
@@ -2422,8 +2420,8 @@ fn retention_candidates_are_postgres_s() {
         assert_eq!(got, small);
         // 900 submissions pending their notice completed before them all,
         // past the first source's scan of 101, and 70 more candidates:
-        // the page is cut, resumed by token, and LIMIT 65 holds across
-        // the pages.
+        // the page is cut, resumed by token, and the limit of 65 holds
+        // across the pages.
         ok(m.txn(
             e,
             OWNER,
@@ -2520,7 +2518,7 @@ fn retention_skips_a_full_page_of_deferred_submissions() {
 }
 
 #[test]
-fn a_retirement_writes_what_postgres_writes() {
+fn a_retirement_deletes_its_rows() {
     with_world(64, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         let (x, y, z) = (0x70, 0x71, 0x72);
@@ -2811,8 +2809,8 @@ fn a_retirement_s_guards_refuse_and_apply_nothing() {
             ),
         ];
         refusals(m, e, db, RELAY, cases);
-        // release(): no submission counted; then queue bytes 49 short of
-        // y's 50. One submission and 50 bytes release them.
+        // No submission counted; then queue bytes 49 short of y's 50.
+        // One submission and 50 bytes release them.
         let short = || vec![rb(), retire_call(11, id(0x81), 0), blobs_retire(11, &[y])];
         ok(m.txn(e, OWNER, &[usage(1_000, 10, 0, 50, 0)]));
         refusals(
@@ -2910,7 +2908,7 @@ fn succ(v: &V) -> Option<V> {
 }
 
 #[test]
-fn notice_candidates_and_recipients_are_postgres_s() {
+fn notice_candidates_and_recipients_are_in_order() {
     with_world(48, |m, db, e, _| {
         // 950 completed submissions without a notice pending, ahead of
         // the candidates in id order; then candidates among open and
@@ -2967,7 +2965,7 @@ fn notice_candidates_and_recipients_are_postgres_s() {
             walked.extend(rows);
         }
         assert_eq!(walked, model);
-        // RECIPIENT_PAGE over 150 recipients.
+        // Pages of a submission's 150 recipients.
         let sub = id(SUB);
         ok(m.txn(
             e,
@@ -3072,7 +3070,7 @@ fn notice_call(
 }
 
 #[test]
-fn a_failure_notice_publishes_what_postgres_publishes() {
+fn a_failure_notice_writes_its_rows() {
     with_world(48, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         let q = |n: u8, count, completed: Option<i64>, notification| {
@@ -3208,7 +3206,7 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
             ),
         ];
         refusals(m, e, db, RELAY, cases);
-        // write_notice at each cap exactly, its attempt inactive.
+        // At each cap exactly it commits, its attempt inactive.
         let before = world_state(m, e);
         ok(txn_up(m, e, db, RELAY, &base()));
         let after = world_state(m, e);
@@ -3266,8 +3264,8 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
                 None => assert_eq!(g, w, "table {i}"),
             }
         }
-        // admit()'s exception: a notice of 0 bytes passes a full body
-        // cap; the blob count binds.
+        // A notice of 0 bytes passes a full body cap; the blob count
+        // binds.
         let zero = |cap| {
             vec![
                 relay_begin(11, NOW - 3),

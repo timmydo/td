@@ -1,8 +1,7 @@
 //! Mailbox/get's counts (mailbox_count_list), which the statements that
 //! change them keep in mail.tdb's mailbox_threads and mailbox_counts,
-//! held to PostgreSQL's aggregate over the rows (postgres_mailboxes.rs
-//! MAILBOXES' `counts`), recounted by paging the rows: after every step
-//! of random sequences of td-mta's statements, and in the boundary
+//! held to the same counts recounted by paging the rows: after every
+//! step of random sequences of td-mta's statements, and in the boundary
 //! cases one at a time. Other modules hold their own statements' runs
 //! to the same recount ([`assert_counted`]).
 
@@ -84,11 +83,11 @@ fn after(v: &V) -> A {
     a(V::By(successor(v.by()).unwrap()))
 }
 
-/// What the rows say the counters must be: MAILBOXES' aggregates per
-/// mailbox over every membership of the account joined to its email's
-/// thread and its `$seen` and `$draft` rows — count(*), count(*) FILTER
-/// (neither), count(DISTINCT thread_id) with and without the filter —
-/// and the same memberships grouped by (mailbox, thread).
+/// What the rows say the counters must be, per mailbox: over every
+/// membership of the account joined to its email's thread and its `$seen`
+/// and `$draft` rows, the emails, those with neither keyword, the
+/// distinct threads of each, and the same memberships grouped by
+/// (mailbox, thread).
 pub(super) fn recount(m: &mut Mta<'_>, e: &Eng<'_>, account: &V) -> Counted {
     let acct = a(account.clone());
     let members = paged(
@@ -103,7 +102,7 @@ pub(super) fn recount(m: &mut Mta<'_>, e: &Eng<'_>, account: &V) -> Counted {
         let V::S(k) = &l[1] else { panic!() };
         vec![a(l[0].clone()), s(&format!("{k}\u{1}"))]
     });
-    // s.email_id IS NULL AND d.email_id IS NULL.
+    // An email with neither keyword is unread.
     let read: BTreeSet<&V> = words.iter().map(|w| &w[0]).collect();
     #[derive(Default)]
     struct Agg {

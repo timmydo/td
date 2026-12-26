@@ -104,8 +104,8 @@ impl ForeignKeys {
 pub const KEYWORD_CALL_MEMBERSHIPS: u64 = 1_023;
 
 /// One flag publication's counts, read in td-mta's snapshot, the
-/// keyword calls after the membership calls as postgres_email_set.rs
-/// orders them.
+/// keyword calls after the membership calls, so that a moved email has its
+/// target's membership alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlagBatch {
     /// The emails the batch changes (emails_touch).

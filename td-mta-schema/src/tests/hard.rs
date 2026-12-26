@@ -1,8 +1,7 @@
-//! The second part of landing 4a's shapes, run in td-db's executor:
-//! search candidates, the receive publication with fanout, the relay's
-//! due scan and claim, destroy with its dependents, and the change log.
-//! Each test holds the statements to a model of the PostgreSQL they
-//! replace, written from reading that SQL, over boundary inputs.
+//! Search candidates, a delivery with its fanout, the relay's due scan
+//! and claim, a destroy with its dependents, and the change log, run in
+//! td-db's executor. Each test holds the statements to a model over
+//! boundary inputs.
 
 use super::exec::*;
 use super::statements::{
@@ -337,7 +336,7 @@ command d_auth(account bytes(16), email bytes(16)) for owner {
 }
 ";
 
-/// The test schema: td-mta's, 4a's seeding statements and these.
+/// The test schema: td-mta's, the shared seeding statements and these.
 fn source() -> String {
     let mut src = format!("{}{SEED}{SEED2}{SEED_D}", crate::SCHEMA);
     for name in TRIGRAM {
@@ -371,7 +370,7 @@ fn small(name: &str) -> String {
     )
 }
 
-/// Run `f` over a fresh store of `mib` MiB holding 4a's fixture.
+/// Run `f` over a fresh store of `mib` MiB holding the shared fixture.
 fn with_world(
     mib: u64,
     f: impl FnOnce(&mut Mta<'_>, &SDb<'_>, &mut Eng<'_>, &td_db::sim::SimClock),
@@ -467,8 +466,9 @@ impl Row {
     }
 }
 
-/// PostgreSQL's candidates: an email whose blob has a current row with
-/// a candidate text matches by LIKE '%term%'; any other is a candidate.
+/// The emails a search must not miss: one whose blob has a current row
+/// with a candidate text matches when the text holds the term; any
+/// other is a candidate.
 fn pg_candidate(row: Option<&Row>, term: &[u8]) -> bool {
     match row {
         Some(
@@ -480,9 +480,9 @@ fn pg_candidate(row: Option<&Row>, term: &[u8]) -> bool {
     }
 }
 
-/// td-db's: the same, but a current row is a candidate when its text
-/// holds every trigram of the term, or it is overflow (DESIGN.md 14), or
-/// the text is not all of the body's.
+/// The statements' candidates: the same, but a current row is one when
+/// its text holds every trigram of the term, or it is overflow
+/// (td-db/DESIGN.md 14), or the text is not all of the body's.
 fn tdb_candidate(row: Option<&Row>, term: &[u8]) -> bool {
     match row {
         Some(
@@ -686,7 +686,7 @@ fn count_candidates(
     }
 }
 
-/// Every email of [lower, upper] (in `mailbox`), by 4a's ascending email
+/// Every email of [lower, upper] (in `mailbox`), by the ascending email
 /// pages: a full page continues from its last key's successor.
 fn every(
     m: &mut Mta<'_>,
@@ -732,8 +732,8 @@ fn every(
 }
 
 /// A search world: the fixture's six emails (blobs without search
-/// rows), and blobs whose rows cover each case PostgreSQL's union
-/// decides on.
+/// rows), and blobs whose rows cover each case the two branches decide
+/// on.
 struct SearchWorld {
     mails: Vec<Mail>,
     rows: BTreeMap<V, Row>,
@@ -879,7 +879,7 @@ fn model(
 }
 
 #[test]
-fn search_candidates_hold_postgres_s() {
+fn search_candidates_hold_every_match() {
     with_world(64, |m, db, e, _| {
         let mut w = SearchWorld {
             mails: vec![],
@@ -919,8 +919,8 @@ fn search_candidates_hold_postgres_s() {
                 vec![(id(0x22), 600, false), (id(0x23), 600, true)],
             ),
             (0x24, prepared(b"goodbye"), vec![(id(0x24), 700, true)]),
-            // Not current by version, then by digest: PostgreSQL's
-            // second branch takes them whatever their text.
+            // Not current by version, then by digest: the branch without
+            // a current row takes them whatever their text.
             (0x25, stale(1, BODY_DIGEST), vec![(id(0x25), 800, true)]),
             (
                 0x26,
@@ -1217,7 +1217,7 @@ fn second_account(m: &mut Mta<'_>, e: &mut Eng<'_>) {
 }
 
 #[test]
-fn a_delivery_writes_what_postgres_writes() {
+fn a_delivery_writes_its_rows() {
     with_world(48, |m, db, e, _| {
         second_account(m, e);
         let acct = || a(id(ACCOUNT));
@@ -1243,7 +1243,7 @@ fn a_delivery_writes_what_postgres_writes() {
         let got = ok(receive(m, db, e, &[d.call()]));
         assert_eq!(got, [vec![V::U(11), V::T(NOW)]]);
         let after = state(m, e, ACCOUNT);
-        // Each table: the rows PostgreSQL's INSERTs and UPDATEs leave.
+        // Each table: the rows a delivery leaves.
         let email = vec![id(0x31), id(0x31), id(0x51), V::T(5_000), V::U(2), V::U(11)];
         assert!(dump(m, e, "d2_emails", ACCOUNT).contains(&email));
         assert!(dump(m, e, "d2_blobs", ACCOUNT).contains(&vec![
@@ -1348,8 +1348,8 @@ fn a_delivery_writes_what_postgres_writes() {
             ]
         );
 
-        // Junk created for a DMARC-junk delivery: junk::destination's
-        // insert, its change a creation, the new mailbox not updated.
+        // Junk created for a DMARC-junk delivery: a new mailbox, its
+        // change a creation, and not marked changed besides.
         let junk = Delivery {
             email: 0x33,
             blob: 0x33,
@@ -1456,7 +1456,7 @@ fn a_delivery_writes_what_postgres_writes() {
 }
 
 /// Each guard of a delivery refuses its whole Txn, nothing applied, with
-/// the error td-mta's PostgreSQL path returns.
+/// its own code.
 #[test]
 fn a_delivery_s_guards_refuse_and_apply_nothing() {
     with_world(48, |m, db, e, _| {
@@ -1639,9 +1639,9 @@ fn a_delivery_s_guards_refuse_and_apply_nothing() {
                 End::Refused(3, 0),
             ),
             (
-                // publish_body charges every account before it writes
-                // any: one refused by its quota refuses the Txn, and
-                // td-mta starts over with it moved to a failure notice.
+                // Each account's call checks its own quota: one over it
+                // refuses the whole Txn, and td-mta starts over with
+                // that account moved to a failure notice.
                 "a fanout with one account over its quota",
                 vec![
                     d.call(),
@@ -1662,8 +1662,8 @@ fn a_delivery_s_guards_refuse_and_apply_nothing() {
             assert_eq!(state(m, e, ACCOUNT), before, "{what}");
             assert_eq!(state(m, e, SECOND), before2, "{what}");
         }
-        // admit(): a delivery of 0 bytes passes over a full byte cap,
-        // and one exactly reaching the cap passes.
+        // A delivery of 0 bytes passes over a full byte cap, and one
+        // exactly reaching the cap passes.
         ok(receive(
             m,
             db,
@@ -1690,8 +1690,7 @@ fn a_delivery_s_guards_refuse_and_apply_nothing() {
             }
             .call()],
         ));
-        // receive_deliver is receive's and the owner's: no other login's
-        // PostgreSQL grants cover smtp_receipt_recipients' INSERT.
+        // receive_deliver is receive's and the owner's alone.
         for role in ["frontend", "relay", "acme"] {
             assert!(!holds(m, role, "receive_deliver"), "{role}");
             assert!(!holds(m, role, "receive_signature"), "{role}");
@@ -1782,9 +1781,9 @@ struct Sub {
     rcpts: Vec<(u64, Option<i64>)>,
 }
 
-/// PostgreSQL's scan: the GROUP BY's min(next_attempt_at) of each
-/// submission of the route with a recipient in `st` due at `now`,
-/// ordered by (due, id), past the cursor, LIMIT 65.
+/// The model's due scan: each open submission of the route with a
+/// recipient in `st` due at `now`, by its earliest such recipient's
+/// time, then id, past the cursor: 65 at most.
 fn pg_due(subs: &[Sub], now: i64, st: [u64; 2], after: Option<(i64, V)>) -> Vec<(i64, V)> {
     let mut out: Vec<(i64, V)> = subs
         .iter()
@@ -1855,7 +1854,7 @@ fn tdb_due(
 }
 
 #[test]
-fn the_due_scan_is_postgres_s_grouped_query() {
+fn the_due_scan_orders_by_the_earliest_recipient() {
     with_world(64, |m, _, e, _| {
         let now = NOW;
         let mut subs: Vec<Sub> = vec![];
@@ -2041,7 +2040,7 @@ fn the_due_scan_is_postgres_s_grouped_query() {
         for st in [FRESH, RETRY] {
             for at in [now, now - 100, now - 150, now - 151, now + 5] {
                 let mut after = None;
-                // Walk PostgreSQL's pages of 65 by their cursor.
+                // Walk the model's pages of 65 by their cursor.
                 for _ in 0..10 {
                     let want = pg_due(&subs, at, st, after.clone());
                     let (got, c) = tdb_due(m, e, at, st, after.clone());
@@ -2154,7 +2153,7 @@ impl Claim {
 }
 
 #[test]
-fn a_claim_writes_what_postgres_writes() {
+fn a_claim_writes_its_rows() {
     with_world(48, |m, _, e, _| {
         claim_world(m, e);
         let acct = || a(id(ACCOUNT));
@@ -2180,10 +2179,9 @@ fn a_claim_writes_what_postgres_writes() {
         for (b, r) in before.iter().zip(&after) {
             let claimed = b[0] == id(SUB) && b[1].u() < 5;
             if claimed {
-                // `UPDATE td_mta.recipients SET state=2,attempt_id=$3,
-                // attempt_count=attempt_count+1,last_attempt_at=$4,
-                // phase=1,next_attempt_at=NULL,reason=0,diagnostic='',
-                // changed=$5`.
+                // In flight for this attempt, one attempt more, tried at
+                // the claim's time, at phase 1, without a retry, reason
+                // or diagnostic, changed at the new sequence.
                 assert_eq!(
                     r[2..],
                     [
@@ -2228,7 +2226,7 @@ fn a_claim_writes_what_postgres_writes() {
                 V::B(true),
             ]]
         );
-        // The attempt is its own receipt: inspect() reads it by id.
+        // The attempt is its own receipt: attempt_row reads it by id.
         let row = m.query(e, RELAY, "attempt_row", &[acct(), a(id(0xAB))]);
         assert_eq!(row[0][4..6], [V::U(10), V::U(11)]);
         assert_eq!(row[0][6], V::B(true));
@@ -2417,8 +2415,8 @@ fn a_claim_s_guards_refuse_and_apply_nothing() {
             );
             assert_eq!(state(m, e, ACCOUNT), before);
         }
-        // The commit's clock past the lease: check_locked_observed's
-        // final read.
+        // The commit's clock past the lease, though the snapshot's was
+        // within it.
         clock.advance_ms(30_000);
         assert_eq!(
             m.txn(e, RELAY, &[c.call()]),
@@ -2448,8 +2446,7 @@ fn a_claim_s_guards_refuse_and_apply_nothing() {
             ok(m.txn(e, RELAY, &[Claim::new().call()])),
             [vec![V::U(11)]]
         );
-        // The claim is the relay's: the frontend's PostgreSQL grants
-        // lack submission_attempts' INSERT; it reads the due rows.
+        // The claim is the relay's and the owner's alone.
         assert!(!holds(m, "frontend", "attempt_claim"));
         assert!(!holds(m, "receive", "due_recipients"));
         assert!(holds(m, "relay", "attempt_claim"));
@@ -2579,11 +2576,11 @@ fn destroy_calls(
 }
 
 #[test]
-fn a_destroy_deletes_what_postgres_deletes() {
+fn a_destroy_deletes_its_dependents() {
     with_world(48, |m, db, e, _| {
         destroy_world(m, db, e);
         let acct = || a(id(ACCOUNT));
-        // The snapshot: the rows apply_ids reads.
+        // The rows td-mta reads in its snapshot.
         let rows = m.query(
             e,
             FRONTEND,
@@ -2609,7 +2606,8 @@ fn a_destroy_deletes_what_postgres_deletes() {
         );
         assert_eq!(ok(m.txn(e, FRONTEND, &calls)), [vec![V::U(11)]]);
         let after = state(m, e, ACCOUNT);
-        // The model: PostgreSQL's deletes and their cascades.
+        // The model: the emails, their dependents and what they leave
+        // unreachable.
         let gone = [id(1), id(2), id(4), id(5), id(6)];
         let keep = |rows: &Vec<Vec<V>>, col: usize| -> Vec<Vec<V>> {
             rows.iter()
@@ -2880,7 +2878,7 @@ struct DestroyPlan {
     fit: crate::fit::DestroyBatch,
 }
 
-/// td-mta's port of apply_ids's plan over one snapshot: destroy_rows,
+/// td-mta's plan of a destroy over one snapshot: destroy_rows,
 /// email_memberships, email_keywords and email_anchors read; then
 /// publish_begin, email_destroy 16 narrow emails a call and
 /// email_destroy_wide a wide one, the change ordinals in call order,
@@ -2987,9 +2985,9 @@ fn plan_destroy(m: &mut Mta<'_>, e: &Eng<'_>, emails: &[V]) -> DestroyPlan {
 
 /// `n` emails of their own threads and blobs, filed as `boxes` says
 /// (a mailbox and the indexes of its emails), and, when `derived`, each
-/// with an authentication row and four DKIM rows and its blob with all
-/// seven derived rows: what a destroy's delete cascades to at most. The
-/// usage counts the blobs.
+/// with an authentication row and four DKIM rows and its blob with a
+/// search row: what a destroy's delete cascades to at most. The usage
+/// counts the blobs.
 fn seed_destroy(
     m: &mut Mta<'_>,
     db: &SDb<'_>,
@@ -3462,7 +3460,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
 }
 
 #[test]
-fn a_mailbox_destroy_is_postgres_s() {
+fn a_mailbox_destroy_needs_an_empty_mailbox() {
     with_world(48, |m, _, e, _| {
         let acct = || a(id(ACCOUNT));
         ok(m.txn(
@@ -3485,7 +3483,7 @@ fn a_mailbox_destroy_is_postgres_s() {
         let st = |m: &mut Mta<'_>, e: &Eng<'_>, b: u8| {
             m.query(e, FRONTEND, "mailbox_destroy_state", &[acct(), a(id(b))])
         };
-        // apply_delete's reads: Forbidden, HasChild, HasEmail, NotFound.
+        // What td-mta decides by: the role, a child, an email, no row.
         assert_eq!(
             st(m, e, INBOX),
             [vec![txt("inbox"), V::U(1), V::B(false), V::B(true)]]
@@ -3620,7 +3618,7 @@ fn change_rows(
 }
 
 #[test]
-fn the_change_log_reads_as_postgres_s() {
+fn the_change_log_reads_in_order_and_trims() {
     with_world(48, |m, _, e, _| {
         let log = change_world(m, e);
         let mut cut = 0;

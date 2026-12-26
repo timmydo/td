@@ -1,7 +1,5 @@
-//! Slice 4e's first part: ACME, service materials and their bindings,
-//! the application log, maintenance entry, write_blob's derived rows
-//! for publications without an email, and receive's notice, each held
-//! to a model written from the PostgreSQL code it replaces.
+//! ACME, service materials and their bindings, the application log,
+//! maintenance entry and receive's notice, each held to a model.
 
 use super::exec::*;
 use super::hard::SEED2;
@@ -186,7 +184,7 @@ const A_OWNER: u8 = 0xA1;
 const B_OWNER: u8 = 0xB1;
 const LEASE: i64 = 180_000;
 
-/// An acme_profiles row as PostgreSQL holds it.
+/// An acme_profiles row.
 #[derive(Clone, Debug)]
 struct Acme {
     slot: u64,
@@ -224,10 +222,10 @@ fn acme_rows(rows: &[Acme]) -> Vec<Vec<V>> {
     out
 }
 
-/// claim(): the INSERT into the first free slot unless the profile
-/// exists (ON CONFLICT(profile) DO NOTHING), then the UPDATE .. WHERE
-/// settings_hash=$3 AND (owner=$2 OR lease_until<now) RETURNING
-/// revision; no row is Conflict.
+/// The model of a claim: a profile without a row takes the first free
+/// slot; then the row is claimed when its settings are the caller's and
+/// its lease the caller's or over. Returns the new revision, none for a
+/// conflict.
 fn claim_model(
     rows: &mut Vec<Acme>,
     profile: &str,
@@ -282,8 +280,8 @@ fn claim_call(
     )
 }
 
-/// The port of claim(): the snapshot's acme_profile and acme_slots
-/// decide the slot or the revision, then one acme_claim.
+/// td-mta's claim: the snapshot's acme_profile and acme_slots decide the
+/// slot or the revision, then one acme_claim.
 fn claim_port(
     m: &mut Mta<'_>,
     e: &mut Eng<'_>,
@@ -360,7 +358,7 @@ fn seed_acme(
 }
 
 #[test]
-fn acme_claims_are_postgres_s() {
+fn acme_claims_are_exclusive() {
     with_world(32, |m, db, e, clock| {
         let mut rows = vec![];
         seed_acme(m, e, &mut rows, 0, "alpha", A_OWNER, NOW + 1000);
@@ -415,8 +413,8 @@ fn acme_claims_are_postgres_s() {
         // Another owner while the lease lives, and other settings.
         step(m, e, &mut rows, now, "alpha", SETTINGS, B_OWNER, None);
         step(m, e, &mut rows, now, "alpha", OTHER_SETTINGS, A_OWNER, None);
-        // `lease_until<clock_timestamp()`: at the lease's end still
-        // refused, a millisecond past it taken over.
+        // At the lease's end still refused, a millisecond past it taken
+        // over.
         now = NOW + 1000;
         set_clock(m, clock, now);
         step(m, e, &mut rows, now, "alpha", SETTINGS, B_OWNER, None);
@@ -536,8 +534,8 @@ fn publish_call(
     )
 }
 
-/// Writer::save's UPDATE .. WHERE profile=$1 AND owner=$2 AND
-/// revision=$3 AND lease_until>now: Some on a row changed.
+/// The model of a save: it needs the caller's claim, unexpired, at the
+/// revision it last wrote; none when it has not.
 fn save_model(
     rows: &mut [Acme],
     profile: &str,
@@ -561,7 +559,7 @@ fn save_model(
 }
 
 #[test]
-fn acme_saves_and_publishes_as_postgres_does() {
+fn acme_saves_and_publishes_under_a_claim() {
     with_world(32, |m, db, e, clock| {
         let mut rows = vec![];
         seed_acme(m, e, &mut rows, 0, "public", A_OWNER, NOW + 10);
@@ -670,8 +668,7 @@ fn acme_saves_and_publishes_as_postgres_does() {
             Some((blob_of(chain), key.clone())),
         );
         assert_eq!((rows[0].revision, rows[0].state.len()), (10, 32_768));
-        // `lease_until>clock_timestamp()`: a millisecond before its end
-        // saved, at it refused.
+        // A millisecond before the lease's end saved, at it refused.
         set_clock(m, clock, NOW + 9);
         run(
             m,
@@ -713,8 +710,8 @@ fn acme_saves_and_publishes_as_postgres_does() {
             End::Refused(0, 0)
         );
         assert_eq!(m.query(e, OWNER, "d7_acme", &[]), before);
-        // active(): only a published row; generations() every row in
-        // profile order.
+        // acme_active: only a published row; acme_generations: every row
+        // in profile order.
         assert_eq!(
             m.query(e, OWNER, "acme_active", &[s("mail")]),
             Vec::<Vec<V>>::new()
@@ -771,7 +768,7 @@ fn bind_certificates(
 }
 
 #[test]
-fn a_service_reads_its_own_bindings_as_the_views_did() {
+fn a_service_reads_only_its_own_bindings() {
     with_world(32, |m, db, e, _| {
         // Materials 0x91.. each bound to one login at the selected
         // version 0x70; 0x9F bound to relay at an old version.
@@ -835,8 +832,8 @@ fn a_service_reads_its_own_bindings_as_the_views_did() {
             .collect();
         assert_eq!(gens["public2"], 1);
         assert_eq!(gens["staged"], 0);
-        // The views' model: a login's bindings at the selected version,
-        // and for certificates the profile's row with active_generation>0.
+        // The model: a login's bindings at the selected version, and for
+        // certificates only a profile with a published certificate.
         for (role, login) in LOGINS {
             // Only the relay reads materials, and only the others certificates.
             let materials = (0x91..=0x95).chain([0x9F]);
@@ -961,7 +958,7 @@ fn a_secret_goes_with_its_last_binding() {
 }
 
 #[test]
-fn bindings_are_replaced_as_publish_bindings_replaces_them() {
+fn bindings_are_replaced_whole() {
     with_world(48, |m, db, e, _| {
         // At the bounds: 179 materials and 16 certificates a login.
         for (_, login) in LOGINS {
@@ -1071,9 +1068,9 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
             m.all(e, OWNER, "d7_certificate_bindings", &[]),
             [vec![txt("td_mta_relay"), v.clone(), txt("public")]]
         );
-        // replace_if_installed in selection_publish's Txn: the clear
-        // names the generation the publication made, the old one is
-        // Conflict and undoes the publication.
+        // In selection_publish's Txn the clear names the generation the
+        // publication made; the old one is a conflict and undoes the
+        // publication.
         ok(txn_with(
             m,
             e,
@@ -1219,10 +1216,9 @@ fn service(role: &str) -> &str {
     }
 }
 
-/// postgres_logs::write over the model (the 96 MiB pause has no
-/// counterpart, gap 26): the window, the count, retention, the
-/// replaced slots, the upsert and the state. Written's stored and
-/// suppressed.
+/// The model of an append: the window, the count, retention, the
+/// replaced slots, the new rows and the state. Returns how many events
+/// it stored and how many it suppressed.
 fn write_model(
     st: &mut LogState,
     logs: &mut Logs,
@@ -1273,7 +1269,7 @@ fn outcome(stored: u64, suppressed: u64) -> End {
     End::Committed(rows)
 }
 
-/// td-mta's Written from the commit: the records that returned true
+/// The two counts from the commit: the records that returned true
 /// stored, the rest suppressed.
 fn written(end: &End) -> (u64, u64) {
     match end {
@@ -1285,9 +1281,9 @@ fn written(end: &End) -> (u64, u64) {
     }
 }
 
-/// The port of append(): log_state in the snapshot, then log_sweep and
-/// a log_record an event, each id the snapshot's next_id plus its
-/// position and its slot that id modulo 65,536.
+/// An append as td-mta makes it: log_state in the snapshot, then
+/// log_sweep and a log_record an event, each id the snapshot's next_id
+/// plus its position and its slot that id modulo 65,536.
 fn append_calls(next: u64, events: &[String]) -> Vec<Call> {
     let mut calls: Vec<Call> = vec![("log_sweep", vec![])];
     for (n, event) in events.iter().enumerate() {
@@ -1410,7 +1406,7 @@ fn sustained_logs_cross_the_ring_and_drain() {
 }
 
 #[test]
-fn log_appends_write_what_postgres_writes() {
+fn log_appends_write_their_rows() {
     with_world(48, |m, _db, e, clock| {
         set_clock(m, clock, LATER);
         let mut st = LogState {
@@ -1627,7 +1623,7 @@ fn log_appends_write_what_postgres_writes() {
 }
 
 #[test]
-fn log_retention_is_postgres_s() {
+fn log_retention_deletes_the_oldest() {
     with_world(64, |m, _db, e, clock| {
         set_clock(m, clock, LATER);
         let mut st = LogState {
@@ -1639,10 +1635,9 @@ fn log_retention_is_postgres_s() {
         };
         set_log_state(m, e, &st);
         let mut logs = Logs::new();
-        // `recorded_ms<$1`: one a millisecond older than the retention,
-        // one exactly at it; then 1,030 older ones whose (recorded_ms,
-        // slot) order is not their slot order, past the 1,024 a sweep
-        // takes.
+        // One a millisecond older than the retention, one exactly at it;
+        // then 1,030 older ones whose (recorded_ms, slot) order is not
+        // their slot order, past the 1,024 a sweep takes.
         let cutoff = LATER - RETENTION;
         let mut rows = vec![(10, 10, cutoff - 1), (11, 11, cutoff)];
         for i in 0..1030u64 {
@@ -1666,7 +1661,7 @@ fn log_retention_is_postgres_s() {
 }
 
 #[test]
-fn log_pages_are_postgres_s() {
+fn log_pages_are_newest_first() {
     with_world(48, |m, _db, e, clock| {
         set_clock(m, clock, LATER);
         let mut logs = Logs::new();
@@ -1676,8 +1671,8 @@ fn log_pages_are_postgres_s() {
             .map(|i| (i, i, cutoff - 40 + i as i64))
             .collect();
         seed_logs(m, e, &mut logs, &rows);
-        // read(): `id<$1 AND recorded_ms>=now-RETENTION_MS ORDER BY id
-        // DESC LIMIT $3`.
+        // The model: ids below `before` within the retention, newest
+        // first, `limit` at most.
         let model = |before: u64, limit: usize| -> Vec<u64> {
             let mut ids: Vec<u64> = logs
                 .values()
@@ -1704,10 +1699,10 @@ fn log_pages_are_postgres_s() {
     });
 }
 
-/// The port of read(): pages of 100 by id, newest first, from
-/// `before`; td-mta keeps rows within the retention, up to `limit`, and
-/// stops at a page short of 100, at `limit`, or at the first row past
-/// the retention (ids and times rise together). The ids kept and the
+/// A reader's walk: pages of 100 by id, newest first, from `before`,
+/// keeping rows within the retention, up to `limit`, and stopping at a
+/// page short of 100, at `limit`, or at the first row past the
+/// retention (ids and times rise together). The ids kept and the
 /// queries spent.
 fn log_walk(
     m: &mut Mta<'_>,
@@ -1754,7 +1749,7 @@ fn an_expired_ring_reads_in_one_page() {
 // ---- maintenance -----------------------------------------------------------
 
 #[test]
-fn maintenance_entry_is_postgres_s() {
+fn maintenance_entry_raises_the_barrier() {
     with_world(32, |m, _db, e, _| {
         for role in ["frontend", "receive", "relay", "acme", "owner"] {
             assert_eq!(
@@ -1848,7 +1843,7 @@ fn put(rows: &mut Vec<Vec<V>>, row: Vec<V>) {
 }
 
 #[test]
-fn receive_s_notice_writes_what_write_notice_writes() {
+fn receive_s_notice_writes_its_rows() {
     with_world(32, |m, db, e, _| {
         ok(m.txn(
             e,
@@ -1965,9 +1960,9 @@ fn receive_s_notice_writes_what_write_notice_writes() {
         let mut want: Vec<Vec<Vec<V>>> = dumps.iter().map(|(n, a)| m.all(e, OWNER, n, a)).collect();
         let got = ok(txn_with(m, e, db, "receive", &[BODY], &[ok_call()]));
         assert_eq!(got, [vec![V::U(11), V::T(NOW)]]);
-        // write_notice's model: the sequence, usage, blob, email
-        // (unread), fresh thread, membership, anchor, the
-        // Inbox's changed and the three change rows.
+        // The model: the sequence, usage, blob, email (unread), fresh
+        // thread, membership, anchor, the Inbox's changed and the three
+        // change rows.
         want[0] = vec![vec![V::U(11), V::U(0)]];
         want[1] = vec![vec![V::U(104), V::U(7), V::U(0), V::U(0), V::U(0)]];
         put(
@@ -2014,8 +2009,8 @@ fn receive_s_notice_keeps_the_headroom() {
             &[("seed_usage", vec![acct(), u(100), u(6), u(0), u(0)])],
         ));
         let dumps = notice_dumps();
-        // postgres_sequence::next's headroom (gap 19): u64::MAX - 1,025
-        // advances, one past it refuses Capacity.
+        // The headroom: u64::MAX - 1,025 advances, one past it is
+        // refused `capacity`.
         let edge = u64::MAX - 1025;
         ok(m.txn(e, OWNER, &[("s7_sequence", vec![acct(), u(edge + 1)])]));
         let dumps2 = dumps.clone();

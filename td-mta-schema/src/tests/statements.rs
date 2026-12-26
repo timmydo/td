@@ -1,8 +1,7 @@
 //! statements.tdb run in td-db's executor against td-db alone. Each
-//! test loads rows, runs the statements as td-mta's port would (a
-//! snapshot read, td-mta's own checks, one guarded Txn) and holds the
-//! results to what the PostgreSQL statement each replaces returns on
-//! the same rows, written by hand from reading that SQL.
+//! test loads rows, runs the statements as td-mta does (a snapshot
+//! read, td-mta's own checks, one guarded Txn) and holds the results to
+//! what they should be on those rows, written by hand.
 
 use super::exec::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,13 +150,12 @@ command seed_owners(account bytes(16), routes [text(64); 1024]) for owner {
                 1, 0);
     }
 }
--- MAILBOXES' `counts` CTE without its aggregates, which the tests
--- fold into PostgreSQL's counts to hold mailbox_count_list to: two
--- streams in email order, one row a membership of the account with its
--- email's thread, and the account's `$seen` and `$draft` keyword rows,
--- each paged by key from (`after_email`, the second column's
--- successor). Emails and threads are inner joins: their foreign keys
--- hold, so PostgreSQL's LEFT JOINs find them too.
+-- The rows of a mailbox count, which the tests fold into the counts to
+-- hold mailbox_count_list to: two streams in email order, one row a
+-- membership of the account with its email's thread, and the account's
+-- `$seen` and `$draft` keyword rows, each paged by key from
+-- (`after_email`, the second column's successor). Emails and threads are
+-- inner joins: their foreign keys hold.
 query mailbox_tally(account bytes(16), seq u64, after_email bytes(16),
                     after_mailbox bytes(16))
         for frontend, owner {
@@ -518,8 +516,8 @@ fn with_fixture(f: impl FnOnce(&mut Mta<'_>, &SDb<'_>, &mut Eng<'_>, &td_db::sim
 
 // ---- mailbox counts ----------------------------------------------------
 
-/// A mailbox's counts as MAILBOXES returns them: total, unread,
-/// threads, unread threads, valid.
+/// A mailbox's counts by the tally: total, unread, threads, unread
+/// threads, valid.
 type Counts = (u64, u64, u64, u64, bool);
 
 /// An account's two tally streams, whole: mailbox_tally's membership
@@ -529,15 +527,14 @@ struct Tally {
     words: Vec<Vec<V>>,
 }
 
-/// One membership's part in MAILBOXES' aggregates: its mailbox, thread,
-/// whether it is unread (neither $seen nor $draft) and valid.
+/// One membership's part in the counts: its mailbox, thread, whether it
+/// is unread (neither $seen nor $draft) and valid.
 type Member = (V, V, bool, bool);
 
-/// td-mta's fold of membership rows into MAILBOXES' aggregates:
-/// count(*), count(*) FILTER (unseen and not a draft), count(DISTINCT
-/// thread_id) with and without that filter, and bool_and(valid); a
-/// mailbox with no memberships gets the coalesce defaults, and one
-/// past the 257 listed is not counted.
+/// The counts from the membership rows: the emails, the unread ones, the
+/// distinct threads of each, and whether every row is valid; a mailbox
+/// with no memberships has zeros and is valid, and one past the 257
+/// listed is not counted.
 fn fold_members(mailboxes: &[V], members: impl Iterator<Item = Member>) -> BTreeMap<V, Counts> {
     #[derive(Default)]
     struct Acc {
@@ -584,8 +581,7 @@ fn fold_members(mailboxes: &[V], members: impl Iterator<Item = Member>) -> BTree
 }
 
 /// The fold over the two streams: an email's keyword rows say whether
-/// it is seen or a draft (MAILBOXES' LEFT JOINs s and d) and are valid
-/// with changed at most `seq`.
+/// it is seen or a draft, and are valid with changed at most `seq`.
 fn fold(mailboxes: &[V], t: &Tally, seq: u64) -> BTreeMap<V, Counts> {
     // Per email: (seen, draft, its keyword rows valid).
     let mut words: BTreeMap<&V, (bool, bool, bool)> = BTreeMap::new();
@@ -680,7 +676,7 @@ pub(super) fn successor(b: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn mailbox_counts_equal_postgres_aggregates() {
+fn mailbox_counts_equal_the_rows_tally() {
     with_fixture(|m, _, e, _| {
         let state = m.query(e, FRONTEND, "account_state", &[a(id(ACCOUNT))]);
         assert_eq!(state, [vec![V::U(10), V::U(0)]]);
@@ -699,11 +695,10 @@ fn mailbox_counts_equal_postgres_aggregates() {
         assert_eq!(list[1][3], V::N);
         let ids: Vec<V> = list.iter().map(|r| r[0].clone()).collect();
 
-        // MAILBOXES on the fixture, by hand: Inbox holds 1, 2, 3 (2
-        // unread, threads 50 and 51, unread thread 50); Archive 3, 4, 6
-        // (4 and 6 unread: 6 is only $flagged; threads 51 and 52, both
-        // unread); Drafts 5 (a draft is never unread); Empty nothing,
-        // so coalesce's zeros and true.
+        // The fixture's counts by hand: Inbox holds 1, 2, 3 (2 unread,
+        // threads 50 and 51, unread thread 50); Archive 3, 4, 6 (4 and 6
+        // unread: 6 is only $flagged; threads 51 and 52, both unread);
+        // Drafts 5 (a draft is never unread); Empty nothing.
         let want: BTreeMap<V, Counts> = [
             (id(INBOX), (3, 1, 2, 1, true)),
             (id(ARCHIVE), (3, 2, 2, 2, true)),
@@ -736,10 +731,10 @@ fn mailbox_counts_equal_postgres_aggregates() {
         let rest = m.all(e, FRONTEND, "keyword_tally", &args);
         assert_eq!(rest, [vec![id(5), txt("$draft"), V::U(8)]]);
 
-        // bool_and(.. s.changed<=$2 ..): a $draft newer than the
-        // account's sequence invalidates Inbox and Archive (email 3); a
-        // newer $flagged, which MAILBOXES does not join, invalidates
-        // nothing; a newer membership invalidates its own mailbox.
+        // A $draft newer than the account's sequence invalidates Inbox
+        // and Archive (email 3); a newer $flagged, which the counts do
+        // not read, invalidates nothing; a newer membership invalidates
+        // its own mailbox.
         let kw = |email: u8, k: &str| {
             let args = vec![a(id(ACCOUNT)), a(id(email)), s(k), u(11)];
             ("seed_keyword", args)
@@ -767,7 +762,7 @@ fn mailbox_counts_equal_postgres_aggregates() {
         ok(m.txn(e, OWNER, &[kw(4, "$draft")]));
         want.insert(id(ARCHIVE), (3, 1, 2, 1, false));
         assert_eq!(fold(&ids, &tally(m, e, 10), 10), want);
-        // t.changed<=$2: thread 52 newer invalidates Drafts (email 5).
+        // Thread 52 newer invalidates Drafts (email 5).
         let thread = vec![a(id(ACCOUNT)), a(id(52)), u(11)];
         ok(m.txn(e, OWNER, &[("seed_thread_changed", thread)]));
         want.insert(id(DRAFTS), (1, 0, 1, 0, false));
@@ -780,8 +775,7 @@ fn mailbox_counts_equal_postgres_aggregates() {
 /// One Email/set update: (email, seen, flagged, mailbox).
 type Update = (u8, Option<bool>, Option<bool>, Option<u8>);
 
-/// What postgres_email_set::publish_record returns, and the Txn that
-/// writes it.
+/// What td-mta answers for each update, and the Txn that writes them.
 struct Planned {
     results: Vec<u8>,
     calls: Vec<(&'static str, Vec<A>)>,
@@ -790,9 +784,7 @@ struct Planned {
     fit: crate::fit::FlagBatch,
 }
 
-/// td-mta's port of publish_record's checks and plan, over one
-/// snapshot: the queries here stand for its unnest .. LEFT JOIN
-/// LATERAL query and its affected-mailbox query.
+/// td-mta's checks and plan of a flag batch, over one snapshot.
 fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, updates: &[Update]) -> Planned {
     let acct = || a(id(ACCOUNT));
     let state = m.query(e, FRONTEND, "account_state", &[acct()]);
@@ -895,8 +887,8 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, updates: &[Update]) -> P
             vec![acct(), u(old), u(generation), a(version), a(id(device))],
         ));
         calls.push(("emails_touch", vec![acct(), u(next), ids(&changed)]));
-        // The membership calls, then the keyword calls, as
-        // publish_record orders its statements.
+        // The membership calls, then the keyword calls, as the fit
+        // counts them.
         for (b, emails) in &removes {
             calls.push((
                 "memberships_remove",
@@ -966,10 +958,10 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, updates: &[Update]) -> P
     }
 }
 
-/// The batch of the flag tests, and what publish_record answers it on
-/// the fixture: email 1 unseen and flagged, 2 seen and moved Inbox to
-/// Archive, 99 missing, 3 moved from Inbox and Archive to Empty, 4 to
-/// a mailbox that does not exist, 5 seen.
+/// The batch of the flag tests, on the fixture: email 1 unseen and
+/// flagged, 2 seen and moved Inbox to Archive, 99 missing, 3 moved from
+/// Inbox and Archive to Empty, 4 to a mailbox that does not exist, 5
+/// seen.
 const BATCH: &[Update] = &[
     (1, Some(false), Some(true), None),
     (2, Some(true), None, Some(ARCHIVE)),
@@ -992,11 +984,10 @@ fn dumps(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
 }
 
 #[test]
-fn flag_publication_writes_what_postgres_writes() {
+fn a_flag_publication_writes_its_rows() {
     with_fixture(|m, _, e, _| {
         let p = plan_flags(m, e, DEVICE, BATCH);
-        // publish_record's results bytes: Updated 1, NotFound 2,
-        // InvalidMailbox 3.
+        // Updated 1, not found 2, an invalid mailbox 3.
         assert_eq!(p.results, [1, 1, 2, 1, 3, 1]);
         let rows = ok(m.txn(e, FRONTEND, &p.calls));
         assert_eq!(rows, [vec![V::U(11)]], "the new sequence");
@@ -1072,8 +1063,7 @@ fn flag_publication_writes_what_postgres_writes() {
     });
 }
 
-/// td-mta's largest flag batch, MAX_UPDATES 256 updates over
-/// MAX_MAILBOXES 256 affected mailboxes (postgres_email_set.rs:594-597),
+/// td-mta's largest flag batch, 256 updates over 256 affected mailboxes,
 /// as one Txn with one sequence advance: each update moves its email
 /// from one of 256 mailboxes to the next, so that every mailbox loses
 /// an email and gains one, and sets or clears `$seen` or `$flagged`.
@@ -1157,9 +1147,8 @@ fn the_largest_flag_batch_is_one_txn() {
                 vec![acct(), u(next), A::Arr((0..N).map(mail).collect())],
             ),
         ];
-        // The membership calls, then the keyword calls, as
-        // publish_record orders its statements: a moved email's `$seen`
-        // turns it in its target alone.
+        // The membership calls, then the keyword calls: a moved email's
+        // `$seen` turns it in its target alone.
         for i in 0..N {
             calls.push((
                 "memberships_remove",
@@ -1666,9 +1655,8 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
     with_fixture(|m, _, e, _| {
         let stale = m.code("stale");
         let before = dumps(m, e);
-        // Two publishers read one snapshot; the first commits, the
-        // second's sequence guard refuses it, PostgreSQL's FOR UPDATE
-        // wait and state compare.
+        // Two publishers read one snapshot; the first commits, and the
+        // second's sequence guard refuses it.
         let first = plan_flags(m, e, DEVICE, &[(1, Some(false), None, None)]);
         let second = plan_flags(m, e, DEVICE, BATCH);
         ok(m.txn(e, FRONTEND, &first.calls));
@@ -1683,7 +1671,7 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
     with_fixture(|m, _, e, _| {
         let before = dumps(m, e);
         let p = plan_flags(m, e, DEVICE, BATCH);
-        // A revoked device: postgres_devices::authenticate's active test.
+        // A revoked device.
         let revoked = plan_flags(m, e, REVOKED, BATCH);
         assert_eq!(
             m.txn(e, FRONTEND, &revoked.calls),
@@ -1708,8 +1696,7 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
             End::Refused(0, m.code("stale"))
         );
         assert_eq!(dumps(m, e), before);
-        // A selection changed since the snapshot: the FOR SHARE policy
-        // compare.
+        // A selection changed since the snapshot.
         ok(m.txn(e, OWNER, &[("seed_select", vec![u(2)])]));
         assert_eq!(
             m.txn(e, FRONTEND, &p.calls),
@@ -1721,9 +1708,9 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
     // account's current sequence, without publish_begin, commits rows at
     // an already published state, the sequence not advancing. No state a
     // later call reads tells a publish_begin of its own Txn from an
-    // earlier one's, so td-mta's facade must begin every write Txn with
+    // earlier one's, so td-mta must begin every write Txn with
     // publish_begin and pass its result as `next`. A td-db change that
-    // closes this (td-db gaps, the commit message) turns this red.
+    // closes this turns this red.
     with_fixture(|m, _, e, _| {
         let acct = || a(id(ACCOUNT));
         let touch = [("emails_touch", vec![acct(), u(10), ids(&[1])])];
@@ -2015,12 +2002,11 @@ fn route_claims_serialize_two_claimants() {
             ok(m.txn(e, RELAY, &renew(1, A_))),
             [vec![V::T(NOW + 40_000)]]
         );
-        // The lease runs out at expires_at exactly (PostgreSQL's busy
-        // test is expiry > timestamp): B takes over with the next
-        // generation.
+        // The lease runs out at expires_at exactly: B takes over with
+        // the next generation.
         clock.advance_ms(30_000);
         let at = NOW + 40_000;
-        // An expired lease does not renew: current(.., unexpired).
+        // An expired lease does not renew.
         assert_eq!(m.txn(e, RELAY, &renew(1, A_)), End::Refused(0, stale));
         assert_eq!(old_generation(m, e, ROUTE), 1);
         assert_eq!(ok(m.txn(e, RELAY, &claim(ROUTE, 1, B_))), grant(2, at));
@@ -2082,7 +2068,7 @@ fn route_claims_check_the_clock_and_the_policy() {
             )
         };
         ok(m.txn(e, OWNER, &[owner("skew", NOW + 60_000, None)]));
-        // current()'s clock test: now < last_clock.
+        // The store clock is behind the owner's last_clock.
         assert_eq!(
             m.txn(e, RELAY, &claim("skew", 4, B_)),
             End::Refused(0, m.code("clock"))
@@ -2174,7 +2160,7 @@ fn recipients_call(
     )
 }
 
-/// publish()'s Txn: publish_begin, recipients_add 256 a call, and
+/// A submission's Txn: publish_begin, recipients_add 256 a call, and
 /// submission_publish.
 fn submit(
     old: u64,
@@ -2225,7 +2211,7 @@ fn a_submission_publishes_its_rows_and_wakes_the_relay() {
             end,
             End::Committed(vec![vec![V::U(11)], vec![V::T(NOW), V::T(NOW + LIFETIME)]])
         );
-        // publish()'s INSERTs, as PostgreSQL makes them.
+        // The rows a submission writes.
         let sub = [acct(), a(id(SUBMISSION))];
         assert_eq!(
             m.query(e, OWNER, "dump_submission", &sub),
@@ -2302,7 +2288,7 @@ fn a_submission_publishes_its_rows_and_wakes_the_relay() {
             m.txn_op(e, FRONTEND, [0; 16], &again, &up),
             End::Refused(1, m.code("conflict"))
         );
-        // A body past the cap: admit()'s Quota.
+        // A body past the cap.
         let over = submit(11, 0x45, 0x46, body, 100 + 2 * len - 1, &["a@x.org"]);
         assert_eq!(
             m.txn_op(e, FRONTEND, [0; 16], &over, &up),
@@ -2317,8 +2303,7 @@ fn a_submission_publishes_its_rows_and_wakes_the_relay() {
 }
 
 /// A submission's recipients are its publication's alone, and its
-/// recipient_count is their rows: ordinals 0 to count - 1, as
-/// publish()'s unnest .. WITH ORDINALITY wrote them.
+/// recipient_count is their rows: ordinals 0 to count - 1.
 #[test]
 fn recipients_are_their_publication_s_and_counted() {
     with_fixture(|m, db, e, _| {
@@ -2457,12 +2442,12 @@ fn seed_paged(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, account: u8, rows:
     seed_emails(m, db, e, &rows);
 }
 
-/// The rows each page holds: PostgreSQL's LIMIT 2.
+/// The rows each page holds.
 const PAGE: usize = 2;
 
-/// postgres_email_page_{asc,desc}.sql over `rows`, by hand: the
-/// mailbox, `$5 <= received_at < $6`, ORDER BY received_at ASC or DESC
-/// then id ASC, LIMIT 2 OFFSET 0, 2, 4 ..: each page's ids.
+/// The model's pages over `rows`: the mailbox, received_at at or past
+/// `since` and before `until`, ascending or descending, ties by
+/// ascending id: each page's ids.
 fn limit_offset(
     rows: &[Paged],
     desc: bool,
@@ -2566,17 +2551,17 @@ fn keyset_pages_equal_limit_offset_pages() {
                 .collect()
         };
         let (a_, b, c, d, e_, f) = (0x21, 0x22, 0x23, 0x24, 0x25, 0x26);
-        // The oracle itself. ORDER BY received_at ASC, id ASC: f a b c d
-        // e; DESC, id ASC: e b c d a f; the mailbox 0x40: b d f.
+        // The model itself: ascending f a b c d e; descending e b c d a
+        // f; the mailbox 0x40: b d f.
         let all = limit_offset(&rows, false, None, None, None);
         assert_eq!(all, pages(&[&[f, a_], &[b, c], &[d, e_]]));
         let all = limit_offset(&rows, true, None, None, None);
         assert_eq!(all, pages(&[&[e_, b], &[c, d], &[a_, f]]));
         let inbox = limit_offset(&rows, true, Some(0x40), Some(51), Some(201));
         assert_eq!(inbox, pages(&[&[b, d]]));
-        // Every filter the SQL takes: no mailbox, each mailbox and one
-        // with none; $5 and $6 absent, and at and either side of each
-        // received_at, $5 inclusive and $6 not.
+        // Every filter: no mailbox, each mailbox and one with none;
+        // `since` and `until` absent, and at and either side of each
+        // received_at.
         let ends = [
             None,
             Some(50),
@@ -2599,7 +2584,8 @@ fn keyset_pages_equal_limit_offset_pages() {
                 }
             }
         }
-        // A row's columns: e.id, e.received_at, e.changed, m.changed.
+        // A row's columns: id, received_at, and the email's and the
+        // membership's changed.
         let row = m.query(
             e,
             FRONTEND,
@@ -2705,7 +2691,7 @@ fn a_cut_mailbox_page_resumes_by_token() {
     });
 }
 
-// ---- array_agg and LATERAL prefixes -------------------------------------
+// ---- which roles hold which statement -----------------------------------
 
 const STATEMENTS: &[(&str, &str)] = &[
     ("account_state", "frontend receive relay owner"),
@@ -2799,7 +2785,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("mailbox_create", "frontend owner"),
     ("draft_attachments", "frontend owner"),
     ("draft_create", "frontend owner"),
-    // 4d: the outbound queue.
+    // The outbound queue.
     ("relay_hold", "relay owner"),
     ("relay_begin", "relay owner"),
     ("attempt_recipients", "relay owner"),
@@ -2915,7 +2901,7 @@ fn the_statements_and_their_roles_are_pinned() {
     }
 }
 
-// ---- the aggregate decision, measured --------------------------------------
+// ---- the mailbox counts, measured -----------------------------------------
 
 /// Mailbox counts at a personal mail server's scale (about 33,000
 /// stored messages): 33,000 emails in 20,000 threads, an Inbox of

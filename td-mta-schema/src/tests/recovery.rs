@@ -1,6 +1,4 @@
-//! Slice 4e's second part: the recovery release and the capacity
-//! report, each held to a model written from the PostgreSQL code it
-//! replaces.
+//! The recovery release, held to a model.
 
 use super::exec::*;
 use super::queue::SEED5;
@@ -330,9 +328,10 @@ fn pending(m: &mut Mta<'_>, e: &Eng<'_>, account: &V) -> (Vec<Vec<V>>, usize) {
     }
 }
 
-/// The port of release(): the snapshot's checks, a quarantine a
+/// A whole release: checks over the snapshot, a quarantine a
 /// submission, the per-account rewrites, a snapshot finding nothing
-/// pending, the release. The report's two counts, or the refusal.
+/// pending, the release. Returns how many recipients and submissions it
+/// quarantined, or the refusal.
 fn release_port(
     m: &mut Mta<'_>,
     e: &mut Eng<'_>,
@@ -482,7 +481,7 @@ fn seed_queues(m: &mut Mta<'_>, e: &mut Eng<'_>, db: &SDb<'_>) {
     ));
 }
 
-/// Everything release() reads or writes, for the model and "nothing
+/// Everything a release reads or writes, for the model and "nothing
 /// applied".
 fn world(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
     let mut out = vec![
@@ -509,9 +508,9 @@ fn is_pending(state: u64, next: &V) -> bool {
     matches!(state, 1..=3) || (state == 7 && *next != V::N)
 }
 
-/// release()'s writes over `world`'s dumps: the quarantine's UPDATE and
-/// its submissions', the attempts, owners, reservations, floors,
-/// progress, epoch and barrier. Its report's two counts.
+/// The model of a release over `world`'s dumps: the recipients and
+/// submissions quarantined, the attempts, owners, reservations, floors,
+/// progress, epoch and barrier. Returns the two counts.
 fn release_model(w: &mut [Vec<Vec<V>>], new: u8) -> (u64, u64) {
     w[0] = vec![vec![id(new)]];
     w[1] = vec![vec![V::B(false)]];
@@ -555,7 +554,7 @@ fn release_model(w: &mut [Vec<Vec<V>>], new: u8) -> (u64, u64) {
 }
 
 #[test]
-fn the_release_rewrites_what_postgres_rewrites() {
+fn the_release_clears_what_relays_held() {
     with_world(32, |m, db, e, _| {
         seed_queues(m, e, db);
         let mut want = world(m, e);
@@ -628,9 +627,8 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
             assert_eq!(m.txn(e, OWNER, &calls), want, "{what}");
             assert_eq!(world(m, e), before, "{what}");
         }
-        // The barrier lowered: every step refuses BarrierRequired, and
-        // under another epoch Epoch first, as release() compares the
-        // epoch before blocked().
+        // The barrier lowered: every step refuses `barrier`, and under
+        // another epoch `epoch` first.
         ok(m.txn(e, OWNER, &[("s8_barrier", vec![a(V::B(false))])]));
         let steps = |epoch: u8| {
             [
@@ -651,8 +649,7 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
                 assert_eq!(world(m, e), before, "{what} {code}");
             }
         }
-        // No barrier row: Integrity, as blocked() reads it; Epoch still
-        // first.
+        // No barrier row: integrity; `epoch` still first.
         ok(m.txn(e, OWNER, &[("s8_unbarrier", vec![])]));
         let before = world(m, e);
         for (epoch, code) in [(OLD_EPOCH, "integrity"), (NEW_EPOCH, "epoch")] {
@@ -940,7 +937,7 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
 }
 
 #[test]
-fn the_release_s_snapshot_refuses_as_postgres_s_checks() {
+fn the_release_s_snapshot_refuses_an_unfit_store() {
     with_world(32, |m, db, e, _| {
         seed_queues(m, e, db);
         // An active device anywhere: ActiveCredentials.

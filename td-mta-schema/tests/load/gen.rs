@@ -54,7 +54,8 @@ pub fn derive(seed: u64, tag: u64, n: u64) -> u64 {
 
 pub const KIB: u64 = 1 << 10;
 pub const MIB: u64 = 1 << 20;
-/// td-mta's message ceiling (`postgres_mail.sql`), which no draw passes.
+/// td-mta's message ceiling (`limits::MAX_MESSAGE_BYTES`), which no draw
+/// passes.
 pub const MESSAGE_MAX: u64 = 32 * MIB;
 
 /// A message size: mostly 4 to 100 KiB, a tenth to 1 MiB, one in a

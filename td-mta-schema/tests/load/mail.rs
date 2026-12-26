@@ -729,7 +729,7 @@ pub struct Tally {
     pub pages: u64,
 }
 
-/// The counts recounted as PostgreSQL's aggregate counts them, the
+/// The counts recounted from the rows, the
 /// model the counters are held to (the harness's mailbox_tally and
 /// keyword_tally): in the caller's snapshot, the mailbox list, then
 /// every membership of the account with its email's thread and the

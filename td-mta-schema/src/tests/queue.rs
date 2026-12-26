@@ -1,6 +1,5 @@
-//! Slice 4d's first part: an attempt's publications, its reads, the
-//! reclamation, route health and the route owner's upkeep, each held to
-//! a model written from the PostgreSQL code it replaces.
+//! An attempt's publications, its reads, the reclamation, route health
+//! and the route owner's upkeep, each held to a model.
 
 use super::exec::*;
 use super::hard::SEED2;
@@ -187,7 +186,7 @@ query d5_changes(account bytes(16)) for owner {
 }
 ";
 
-/// The test schema: td-mta's, 4a's seeding statements and these.
+/// The test schema: td-mta's, the shared seeding statements and these.
 fn source() -> String {
     format!("{}{SEED}{SEED2}{SEED5}", crate::SCHEMA)
 }
@@ -328,7 +327,7 @@ fn seed_owner(m: &mut Mta<'_>, e: &mut Eng<'_>) {
 }
 
 /// A submission SUB of `count` recipients claimed by attempt ATT at
-/// sequence 11, by 4a's attempt_claim, as the relay leaves it.
+/// sequence 11, by attempt_claim, as the relay leaves it.
 fn claimed(m: &mut Mta<'_>, e: &mut Eng<'_>, count: u32) {
     seed_owner(m, e);
     ok(m.txn(
@@ -510,12 +509,11 @@ const DATA250: &str = "250 2.0.0 queued";
 const NO550: &str = "550 5.1.1 no such user";
 
 #[test]
-fn a_phase_publication_writes_what_postgres_writes() {
+fn a_phase_publication_writes_its_rows() {
     with_world(48, |m, _, e, _| {
         claimed(m, e, 3);
-        // Phase 2 (Body) for 0 and 1: `UPDATE .. SET phase=2,
-        // rcpt_reply=u.reply,data_reply=NULL,changed=$5`, the submission's
-        // changed and its change row.
+        // Phase 2 (Body) for 0 and 1: the phase and the RCPT reply, the
+        // submission's changed and its change row.
         let calls = vec![
             begin(11, NOW),
             settle(12, 0, 1, 2, false, 2, Some(OK250), None, None, 0),
@@ -547,8 +545,9 @@ fn a_phase_publication_writes_what_postgres_writes() {
             m.query(e, OWNER, "attempt_reservation", &[acct(), a(id(ATT))]),
             [vec![enc(&[0, 1])]]
         );
-        // Phase 4 (Accepted): consume, state 4, the data reply; 2 is
-        // still in flight, so neither completion nor deactivation.
+        // Phase 4 (Accepted): the reservation consumed, state 4, the
+        // data reply; 2 is still in flight, so neither completion nor
+        // deactivation.
         let calls = vec![
             begin(13, NOW),
             (
@@ -593,7 +592,7 @@ fn a_phase_publication_writes_what_postgres_writes() {
 }
 
 #[test]
-fn completion_and_notification_are_postgres_s() {
+fn completion_and_notification_follow_the_recipients() {
     // (states of the other recipients, completes, notification after) for
     // the last in-flight recipient accepted (state 4). Pending is a state
     // of 1 to 3, and 7 with a time for the next attempt; a report is due
@@ -980,8 +979,8 @@ fn a_reservation_sweeps_old_receipts_and_is_consumed_as_it_was_made() {
             assert_eq!(rows, want);
         });
     }
-    // consume: none reserved with null, exactly the reserved ordinals
-    // otherwise; Integrity each other way, nothing applied.
+    // attempt_consume: none reserved with null, exactly the reserved
+    // ordinals otherwise; integrity each other way, nothing applied.
     with_world(64, |m, _, e, _| {
         claimed(m, e, 2);
         let consume = |o: Option<&[u32]>| {
@@ -1015,10 +1014,9 @@ fn a_reservation_sweeps_old_receipts_and_is_consumed_as_it_was_made() {
 
 #[test]
 fn the_sequence_keeps_headroom_for_final_claims() {
-    // postgres_sequence::next refuses Capacity when sequence + claims +
-    // 1 overflows. td-db holds the most claims an account may have
-    // (1,024), so it refuses from u64::MAX - 1,024 whatever the claims
-    // (gap 19): MAX - 1,025 advances, MAX - 1,024 does not.
+    // A write that consumes no reservation is held to u64::MAX - 1,025,
+    // whatever the claims, since an account may have 1,024 and each is
+    // owed an increment: MAX - 1,025 advances, MAX - 1,024 does not.
     for (start, admitted) in [(MAX - 1025, true), (MAX - 1024, false)] {
         with_world(48, |m, db, e, _| {
             claimed(m, e, 1);
@@ -1146,7 +1144,7 @@ fn the_sequence_keeps_headroom_for_final_claims() {
 }
 
 #[test]
-fn recovery_settles_as_postgres_recovers() {
+fn recovery_settles_every_phase() {
     with_world(48, |m, _, e, clock| {
         claimed(m, e, 3);
         // Recipient 1 reached Body (phase 2) and 2 AcceptancePossible
@@ -1174,12 +1172,12 @@ fn recovery_settles_as_postgres_recovers() {
                 finish(13, NOW, 0, true),
             ],
         ));
-        // Recovery: each recipient `state=CASE uncertain THEN 7 ELSE 3`,
-        // uncertain = (uncertain OR phase=3), phase 4, retry min(at +
-        // delay, expires), reason 9 for phase 3 else 3, diagnostic ''.
-        // A positive RCPT reply for a Prepared recipient (0) is written
-        // with data_reply NULL. The possible subset is consumed, the
-        // attempt deactivated.
+        // Recovery: a recipient at phase 3 becomes unknown (7,
+        // uncertain, reason 9), the others deferred (3, reason 3), all
+        // at phase 4 with a retry that is not past the expiry and no
+        // diagnostic. A positive RCPT reply for a Prepared recipient (0)
+        // is written without a data reply. The reservation is consumed,
+        // the attempt deactivated.
         clock.advance_ms(7);
         let at = NOW + 7;
         let calls = vec![
@@ -1590,7 +1588,7 @@ fn pages(m: &mut Mta<'_>, e: &Eng<'_>, name: &str, args: &[A]) -> (Vec<Vec<V>>, 
 }
 
 #[test]
-fn the_attempt_s_reads_return_postgres_s_rows() {
+fn the_attempt_s_reads_return_its_rows() {
     with_world(64, |m, _, e, _| {
         seed_owner(m, e);
         ok(m.txn(
@@ -1637,8 +1635,7 @@ fn the_attempt_s_reads_return_postgres_s_rows() {
                 ),
             ],
         ));
-        // `.. WHERE account=$1 AND submission_id=$2 AND attempt_id=$3 AND
-        // state=2 ORDER BY ordinal`.
+        // The recipients in flight for this attempt, by ordinal.
         let model: Vec<Vec<V>> = (900..950)
             .chain(975..1000)
             .map(|o: u64| {
@@ -1663,7 +1660,8 @@ fn the_attempt_s_reads_return_postgres_s_rows() {
         // and a walk with no probe reads its leaves in far fewer than
         // a query's 4,096 storage reads: the 900 ahead are one page.
         assert_eq!(cuts, 0);
-        // envelope_recipients: `ordinal=ANY($3) ORDER BY ordinal`.
+        // envelope_recipients: those of the ordinals that exist, in
+        // order.
         let want: Vec<u64> = vec![3, 899, 900, 999];
         let got = m.query(
             e,
@@ -1734,7 +1732,7 @@ fn the_attempt_s_reads_return_postgres_s_rows() {
 }
 
 #[test]
-fn release_canceled_releases_what_postgres_releases() {
+fn release_canceled_releases_only_canceled_attempts() {
     // (what, route argument, completed, other recipient state, the
     // attempt's recipient state, reserved, owner current, released)
     let cases: &[ReleaseCase] = &[
@@ -1867,7 +1865,7 @@ fn release_canceled_releases_what_postgres_releases() {
 }
 
 #[test]
-fn route_health_is_written_as_postgres_writes_it() {
+fn route_health_counts_failures_and_resets() {
     with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
         let fail = |att: u8, old: u64, reason: u64, next: i64, repair: Option<u64>| {
@@ -2107,7 +2105,7 @@ fn route_health_is_written_as_postgres_writes_it() {
 fn route_reads_return_their_rows() {
     with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
-        // route_health_keys reads the account's whole set.
+        // route_health_keys reads the whole of an account's set.
         let names: Vec<V> = (0..1024).map(|n| txt(&format!("h{n:04}"))).collect();
         ok(m.txn(
             e,
@@ -2189,9 +2187,9 @@ fn begin_reserved(old: u64, at: i64, reserved: u8) -> Call {
 
 #[test]
 fn a_reservation_settles_past_the_headroom() {
-    // postgres_sequence::next keeps sequence + claims + 1 <= u64::MAX:
-    // each reservation is owed its own increment. A phase 3 at the
-    // ceiling (MAX - 1,025) reserves; its acceptance must still publish.
+    // Each reservation is owed its own increment: a phase 3 at the
+    // ceiling (MAX - 1,025) reserves, and its acceptance must still
+    // publish.
     with_world(48, |m, _, e, _| {
         claimed(m, e, 1);
         ok(m.txn(e, OWNER, &[("s5_sequence", vec![acct(), u(MAX - 1025)])]));
@@ -2277,7 +2275,7 @@ fn a_reserved_increment_is_one_and_never_overflows() {
 
 #[test]
 fn a_failure_names_one_of_td_mta_s_reasons() {
-    // postgres_route_health::Failure's codes: 3, 4, 5, 8.
+    // td-mta's route_health::Failure codes: 3, 4, 5, 8.
     for (reason, repair, admitted) in [
         (0u64, None, false),
         (1, None, false),
@@ -2315,7 +2313,7 @@ fn a_failure_names_one_of_td_mta_s_reasons() {
 }
 
 #[test]
-fn the_attempt_discovery_reads_are_postgres_s() {
+fn the_attempt_discovery_reads_find_active_attempts() {
     with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
         // The route's one active attempt.

@@ -3,12 +3,12 @@
 Every fixed number on td-mta's storage path through td-db has a row
 here: every number of `statements.tdb`'s queries and commands, the
 constants of `src/fit.rs` and `src/write.rs`, the operation expiry, the
-td-db and td-db-server limits a td-mta request can reach, and the
-PostgreSQL-era td-mta caps the port copies. A number not listed is a
-defect in this document. `src/tests/limits.rs` checks each statement
-holding a number, each constant of fit.rs and write.rs, the operation
-expiry and each td-db limit it knows. Each must have exactly one row
-stating its values. Every name a row gives must be one of them.
+td-db and td-db-server limits a td-mta request can reach, and td-mta's
+own caps on what it sends. A number not listed is a defect in this
+document. `src/tests/limits.rs` checks each statement holding a number,
+each constant of fit.rs and write.rs, the operation expiry and each
+td-db limit it knows. Each must have exactly one row stating its values.
+Every name a row gives must be one of them.
 
 ## How to read a row
 
@@ -39,8 +39,7 @@ Each limit is one of three categories:
 2. **A limit on accumulating state or a rate over time.** It can
    refuse future, unrelated work. Each must drain itself, with a test
    that drives sustained traffic past it and shows it draining, or be
-   removed. A boundary test alone does not meet this bar: the
-   receiving-receipt outage (commits 30d83e610, 26fce5b9c) had one.
+   removed. A boundary test alone does not meet this bar.
 3. **A limit that hangs or retries forever instead of refusing.**
    None is acceptable; each is listed under "Category 3" with what
    would turn it into a refusal.
@@ -74,20 +73,16 @@ window's length.
 "Test" names a test only where mutation shows that it drives the number.
 In a scratch copy, every occurrence of the number in the statement that
 bounds something (after `limit`, `scan`, a comparison or `+ - *`, as an
-array's length, or before a comparison) became one more and, separately,
-one less, and the cited test ran on the mutated schema each time. A
-direction counted only if the schema still parsed and planned, and the
-cite stands if the test failed in either; the cell lists the numbers
-that stood. A constant's cite was checked the same way on its definition
-in a scratch copy of its crate, a direction counting only if it still
-built (`CALLS_MAX` and `MAX_STATEMENTS` are asserted equal at compile
-time, so neither can move alone). The cites tried were the earlier hand
-reading's, the review's, and every test that calls a statement and
-spells one of its numbers or one off: of 447 statement cites, 184 stood;
-of 81 constant cites, 29. A row whose cites all fell says "none", a gap.
-The PostgreSQL-era rows have no mutation citations for td-mta's
-own constants. For category 2 a row says separately whether any
-test shows draining under sustained traffic on td-db.
+array's length, or before a comparison) becomes one more and, separately,
+one less, and the cited test runs on the mutated schema each time. A
+direction counts only if the schema still parses and plans, and the cite
+stands if the test fails in either; the cell lists the numbers that
+stand. A constant's cite is checked the same way on its definition in a
+scratch copy of its crate, a direction counting only if it still builds
+(`CALLS_MAX` and `MAX_STATEMENTS` are asserted equal at compile time, so
+neither can move alone). A row without a cite that stands says "none", a
+gap. td-mta's own caps have no mutation citations. For category 2 a row
+says separately whether any test shows draining under sustained traffic.
 
 ## The statements' numbers
 
@@ -121,7 +116,7 @@ second. These sequence limits are exempt from sustained drain tests.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `publish_begin` | 16 / 16 / 16 / 18,446,744,073,709,550,590 | the sequence before an advance, u64::MAX less 1,025; PostgreSQL's `postgres_sequence::next` headroom | 2 | Capacity/JMAP on every write of the account | nothing | `queue::the_sequence_keeps_headroom_for_final_claims` (18,446,744,073,709,550,590); sustained: n/a |
+| `publish_begin` | 16 / 16 / 16 / 18,446,744,073,709,550,590 | the sequence before an advance, u64::MAX less 1,025: the headroom | 2 | Capacity/JMAP on every write of the account | nothing | `queue::the_sequence_keeps_headroom_for_final_claims` (18,446,744,073,709,550,590); sustained: n/a |
 | `receive_deliver` | 16 / 16 / 16 / 16 / 16 / 1,024 / 16 / 32 / 254 / 1,000 / 1,004 / 18,446,744,073,709,550,590 / 3 / 2 / 3 / 2 / 2 / 2 / 2 | a delivery's 1,000 recipients (`MAX_RECIPIENTS`); the headroom as above | 2 | Capacity/SMTP for the account | nothing | `queue::the_sequence_keeps_headroom_for_final_claims` (18,446,744,073,709,550,590); sustained: n/a |
 | `receive_notice` | 16 / 16 / 16 / 16 / 16 / 16 / 32 / 1,004 / 18,446,744,073,709,550,590 / 3 / 2 / 3 / 2 / 2 / 2 | the headroom as above | 2 | Capacity/SMTP: the receiving fanout stores a quota notice in this Txn | nothing | `service::receive_s_notice_keeps_the_headroom` (18,446,744,073,709,550,590); sustained: n/a |
 | `relay_begin` | 16 / 64 / 16 / 16 / 16 / 16 / 18,446,744,073,709,550,590 / 18,446,744,073,709,551,615 | the headroom as above, or below u64::MAX for a write consuming its own reservation | 2 | Capacity/relay | nothing | `lifecycle::a_reserved_expiry_passes_the_headroom` (18,446,744,073,709,550,590); `queue::a_reservation_settles_past_the_headroom` (18,446,744,073,709,550,590); `queue::a_reserved_increment_is_one_and_never_overflows` (18,446,744,073,709,551,615); `queue::the_sequence_keeps_headroom_for_final_claims` (18,446,744,073,709,550,590); sustained: n/a |
@@ -162,10 +157,10 @@ writer rechecks each named id.
 | `attempt_claim` | 16 / 16 / 64 / 16 / 16 / 16 / 16 / 32 / 2 / 100 / 400 / 18,446,744,073,709,550,590 / 2 / 5 / 2 | 100 ordinals, sequence headroom as publish_begin | 2 | further recipients need another claim, Capacity/relay at sequence exhaustion | nothing for sequence exhaustion | `hard::a_claim_s_guards_refuse_and_apply_nothing` (2); `queue::the_sequence_keeps_headroom_for_final_claims` (2, 18,446,744,073,709,550,590); sustained: n/a |
 | `attempt_reserve` | 16 / 16 / 400 / 3,600,000 / 64 | expiry receipt retention in ms and sweep page | 1 | an expiry backlog drains without blocking | n/a | `queue::a_reservation_sweeps_old_receipts_and_is_consumed_as_it_was_made` (3,600,000, 64) |
 | `expiry_receipt_stage` | 16 / 16 / 32 / 16 / 10,000 / 5 / 2 / 6 / 101 | cutoff token life in ms, submission update, expiry reason and recipient count plus one | 1 | Clock requires a fresh cutoff | a new cutoff | `lifecycle::an_expiry_s_guards_refuse_and_apply_nothing` (10,000) |
-| `expiry_batch_publish` | 16 / 1,000 / 8 / 9 / 9 / 8 / 8 / 17 / 17 / 17 / 6 / 101 / 100 / 3,600,000 / 64 | ms between batches store-wide, account sequences, receipts and changes plus one, receipt cap, batch and three scans of eight index entries and their rows plus end, expiry reason, recipients plus one and cap, retention in ms and sweep page | 2 | rate_limited until the next second, Integrity on excess | next admission for the rest | `lifecycle::an_expiry_s_guards_refuse_and_apply_nothing` (1,000), `lifecycle::expiry_shares_one_clock_admission_across_submissions` (8, 9, 17, 100, 101), `lifecycle::expiry_receipts_and_the_token_are_postgres_s` (3,600,000, 64); sustained: `lifecycle::sustained_expiry_batches_sweep_while_publishing` (8, 64, 1,000) |
+| `expiry_batch_publish` | 16 / 1,000 / 8 / 9 / 9 / 8 / 8 / 17 / 17 / 17 / 6 / 101 / 100 / 3,600,000 / 64 | ms between batches store-wide, account sequences, receipts and changes plus one, receipt cap, batch and three scans of eight index entries and their rows plus end, expiry reason, recipients plus one and cap, retention in ms and sweep page | 2 | rate_limited until the next second, Integrity on excess | next admission for the rest | `lifecycle::an_expiry_s_guards_refuse_and_apply_nothing` (1,000), `lifecycle::expiry_shares_one_clock_admission_across_submissions` (8, 9, 17, 100, 101), `lifecycle::expiry_receipts_are_swept_and_batches_spaced` (3,600,000, 64); sustained: `lifecycle::sustained_expiry_batches_sweep_while_publishing` (8, 64, 1,000) |
 | `attempts_reclaim` | 16 / 64 / 16 / 64 / 3,600,000 / 64 / 128 | 64 snapshot ids checked against the hour window and reservations, two visits per primary probe | 1 | the page ends | replan after each full page | `queue::reclamation_deletes_the_oldest_eligible` (64, 3,600,000); `queue::reclamation_rechecks_a_stale_page` (64, 128, 3,600,000) |
 | `attempts_retire` | 16 / 16 / 64 | 64 attempts a call | 1 | td-mta calls again | n/a | `lifecycle::retention_passes_a_submission_with_excess_attempt_history` (64) |
-| `recovery_account` | 16 / 16 / 64 / 64 / 1,024 | active attempts, remaining leases and reservations, checked after each write | 1 | recovery refuses a partial rewrite | drain active attempts and leases first; a route has one reservation at most | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64, 1,024) |
+| `recovery_account` | 16 / 16 / 64 / 64 / 1,024 | active attempts, remaining leases and reservations, checked after each write | 1 | recovery refuses a partial rewrite | nothing: a route holds one lease and one active attempt, and an account has the routes its configurations named | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64, 1,024) |
 
 ### Routes
 
@@ -183,22 +178,22 @@ expiry. There is no per-account claim receipt ledger.
 | `route_claim` | 16 / 64 / 16 / 16 / 16 / 30,000 / 30,000 | lease length in ms, inserted and updated | - | an expired lease can be claimed | renewal | none |
 | `route_renew` | 16 / 64 / 16 / 16 / 16 / 30,000 | the lease's length in ms | - | refuses nothing: a lease not renewed within it lapses and the route may be claimed | renewal | none |
 | `route_health_fail` | 16 / 64 / 16 / 16 / 16 / 3 / 4 / 5 / 8 / 4 / 5 | the reasons a route fails for, and the two that shut it | - | n/a | n/a | `queue::a_failure_names_one_of_td_mta_s_reasons` (3, 4, 5, 8) |
-| `route_health_reset` | 16 / 64 / 16 / 16 / 16 / 4 / 1,001 | an accepted recipient, and the walk of a submission's 1,000 | - | n/a | n/a | `queue::route_health_is_written_as_postgres_writes_it` (4) |
+| `route_health_reset` | 16 / 64 / 16 / 16 / 16 / 4 / 1,001 | an accepted recipient, and the walk of a submission's 1,000 | - | n/a | n/a | `queue::route_health_counts_failures_and_resets` (4) |
 | `route_health_repair` | 16 / 64 | the arguments' lengths | - | n/a | n/a | none |
 
 ### Accounts, devices, configuration, folders, keywords and logs
 
-The td-db commands return `quota` at 256 active devices or 256
-mailboxes. Device management is an owner operation. The JMAP facade
-must map a quota refusal to `overQuota` at cutover. Mailbox id
-collisions remain `capacity`. Revocations leave an active slot
+The commands return `quota` at 256 active devices or 256 mailboxes.
+Device management is an owner operation. For folders td-mta decides
+`overQuota` in its snapshot, and the guard holds the count at commit.
+Mailbox id collisions are `capacity`. Revocations leave an active slot
 immediately. Their rows carry receipts for 30 days and are listed
 with active devices, with no limit across pages.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | `device_create` | 16 / 16 / 32 / 32 / 128 / 16 / 256 / 256 / 2,592,000,000 / 64 | active count and quota, revoked devices retained in ms (30 days), expiry page | 2 | Quota/owner on a new device | revoke an active device | `accounts::device_creation_counts_only_active_devices` (2,592,000,000, 64, 256); sustained: `accounts::revoked_devices_never_consume_active_slots` (2,592,000,000, 64, 256) |
-| `mailbox_create` | 16 / 16 / 1,024 / 256 / 256 | mailboxes counted, the cap; `postgres_mailboxes::MAX_MAILBOXES` | 2 | Quota on Mailbox/set create, receiving still files Junk into the Inbox | the user destroying a mailbox | `jmap::a_folder_creation_s_guards_refuse_and_apply_nothing` (256); sustained: n/a, the user's own folders |
+| `mailbox_create` | 16 / 16 / 1,024 / 256 / 256 | mailboxes counted, the cap; `storage::MAX_MAILBOXES` | 2 | Quota on Mailbox/set create, receiving still files Junk into the Inbox | the user destroying a mailbox | `jmap::a_folder_creation_s_guards_refuse_and_apply_nothing` (256); sustained: n/a, the user's own folders |
 | `keywords_add`, `keywords_remove` | 16 / 255 / 16 / 256 / 1,024 / 1,024 / 1,024 / 1,280; 16 / 255 / 16 / 256 / 1,024 / 1,024 / 1,024 / 1,280 | 256 emails a call (`MAX_UPDATES`); the memberships of a `$seen` or `$draft` call's emails counted (a let's 1,024 rows) and the cap; the walk of those turning unread or read, its limit and scan (256 emails' 1,023 memberships and 256 probe ends); td-mta fills a call to `fit::KEYWORD_CALL_MEMBERSHIPS` | 1 | none while td-mta fills calls as fit.rs says; otherwise Capacity/JMAP | a smaller call | `counters::a_keyword_call_of_256_emails_walks_within_its_scan` (keywords_add 256, 1,024; keywords_remove 256, 1,024); `counters::a_keyword_call_s_memberships_are_bounded` (keywords_add 1,024; keywords_remove 1,024) |
 | `emails_touch`, `memberships_add`, `memberships_remove` | 16 / 16 / 256 / 3 / 2; 16 / 16 / 16 / 256; 16 / 16 / 16 / 256 | 256 emails a call (`MAX_UPDATES`) | 1 | none: td-mta's batches hold at most 256 | n/a | `statements::the_largest_flag_batch_is_one_txn` (emails_touch 256) |
 | `account_folder` | 16 / 16 / 1,024 / 64 / 5 / 257 | the number of a folder, at most 5; the walk over the folders that a new account has so far, for the role: five at most, as the statement makes four beside the Inbox | 1 | none | n/a | none |
@@ -210,13 +205,13 @@ with active devices, with no limit across pages.
 | `email_destroy` | 16 / 16 / 16 / 16 / 16 / 16 / 3 / 3 | 16 emails a call; an email's memberships, keywords and receipt recipients deleted, 16 each; td-mta takes `email_destroy_wide` past them (`fit::DESTROY_*`), and a row left fails the email's delete on its foreign key | 1 | none while td-mta chooses the call as fit.rs says | n/a | `hard::a_destroy_s_bounds_and_guards_refuse_and_apply_nothing` (16); `hard::destroy_fit_sizes_are_the_planner_s` (16); `hard::td_mta_s_largest_destroy_is_one_txn` (16) |
 | `email_destroy_wide` | 16 / 16 / 256 / 1,024 / 1,000 / 3 / 3 | memberships, keywords including both flags and receipt recipients deleted per email | 2 | Capacity/JMAP for an oversized email. A leftover row blocks the delete on its foreign key ("Category 3") | Oversized imported data needs repair | `hard::a_destroy_counts_and_removes_all_keywords_after_both_flags` (1,024); `hard::destroy_fit_sizes_are_the_planner_s` (256, 1,024, 1,000); sustained: n/a |
 | `material_bindings_add`, `certificate_bindings_add` | 16 / 64 / 16 / 179; 16 / 64 / 64 / 16 | a login's 179 materials (`inputs::MAX_SLOTS`); its 16 certificates | 1 | none: the configuration holds no more | n/a | none |
-| `bindings_clear` | 16 / 16 / 537 / 48 | material and certificate bindings deleted: three logins of 179 materials and 16 certificates; a row left is `integrity` | 1 | Capacity/owner: the configuration's publication fails while more bindings exist | n/a: bindings come only from publish_bindings within those bounds | `service::bindings_are_replaced_as_publish_bindings_replaces_them` (537, 48) |
+| `bindings_clear` | 16 / 16 / 537 / 48 | material and certificate bindings deleted: three logins of 179 materials and 16 certificates; a row left is `integrity` | 1 | Capacity/owner: the configuration's publication fails while more bindings exist | n/a: a configuration holds no more bindings | `service::bindings_are_replaced_whole` (537, 48) |
 | `materials_prune` | 64 / 1,024 | secrets deleted at once and secrets read: a store holds the selected configuration's two and those of commands that did not finish | 1 | the rest goes with the next selection | n/a | `service::a_secret_goes_with_its_last_binding`; sustained: none |
-| `acme_claim` | 64 / 32 / 16 / 32,768 / 180,000 / 180,000 | the ACME lease's length in ms, on insert and on a claim | - | refuses nothing: a lease lapsed past it may be claimed by another owner | n/a | `service::acme_claims_are_postgres_s` (180,000) |
-| `log_sweep` | 60,000 / 60,000 / 2,592,000,000 / 1,024 | the log's minute window in ms, for its restart and its count; retention in ms (30 days, `RETENTION_MS`); rows past it deleted a sweep | - | refuses nothing: the rest go at the next append | n/a | `service::log_appends_write_what_postgres_writes` (60,000); `service::log_retention_is_postgres_s` (1,024); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 2,592,000,000, 1,024) |
-| `log_record` | 1,024 / 60,000 / 60,000 / 600 / 18,446,744,073,709,551,615 / 600 / 18,446,744,073,709,551,615 / 600 | the minute's window in ms twice; events stored a minute (`PER_MINUTE`); `evicted`'s saturation; the 600 again for `suppressed`, and its saturation; the 600 again for the result; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the window restarts each minute | `service::log_appends_write_what_postgres_writes` (60,000, 600, 18,446,744,073,709,551,615); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 600) |
+| `acme_claim` | 64 / 32 / 16 / 32,768 / 180,000 / 180,000 | the ACME lease's length in ms, on insert and on a claim | - | refuses nothing: a lease lapsed past it may be claimed by another owner | n/a | `service::acme_claims_are_exclusive` (180,000) |
+| `log_sweep` | 60,000 / 60,000 / 2,592,000,000 / 1,024 | the log's minute window in ms, for its restart and its count; retention in ms (30 days); rows past it deleted a sweep | - | refuses nothing: the rest go at the next append | n/a | `service::log_appends_write_their_rows` (60,000); `service::log_retention_deletes_the_oldest` (1,024); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 2,592,000,000, 1,024) |
+| `log_record` | 1,024 / 60,000 / 60,000 / 600 / 18,446,744,073,709,551,615 / 600 / 18,446,744,073,709,551,615 / 600 | the minute's window in ms twice; events stored a minute; `evicted`'s saturation; the 600 again for `suppressed`, and its saturation; the 600 again for the result | 2 | events past 600 a minute are counted in `suppressed`, not stored | the window restarts each minute | `service::log_appends_write_their_rows` (60,000, 600, 18,446,744,073,709,551,615); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 600) |
 | `service_seen` | 32 / 600,000 / 5 / 5 | the width of what a service says; the ms between two starts that are counted together, and how many are | 1 | cannot be longer: td-mta's own words; more starts say nothing new, and refuse nothing | a start ten minutes after the last one | `service::a_service_says_what_it_does`; `service::starts_soon_after_one_another_are_counted` (600,000, 5) |
-| `receive_authentication`, `receive_signature` | 16 / 16 / 16 / 9 / 253 / 9 / 253 / 253 / 10 / 4; 16 / 16 / 16 / 9 / 14 / 253 / 253 | 16 accounts a delivery's call | 1 | the fanout makes a further call | n/a | none |
+| `receive_authentication`, `receive_signature` | 16 / 16 / 16 / 9 / 253 / 9 / 253 / 253 / 10 / 4; 16 / 16 / 16 / 9 / 14 / 253 / 253 | 16 accounts a delivery's call | 1 | none: a configuration holds at most 16 accounts | n/a | none |
 
 ### Statements whose numbers are widths and codes
 
@@ -244,21 +239,21 @@ short or partial.
 | `email_memberships`, `email_keywords` | 16 / 16 / 15 / 257 / 15; 16 / 16 / 3 / 1,025 / 3 | memberships of 15 emails, keywords of three emails or members of 15 threads, each to one past its bound (256, 1,024 or 256) | 1 | td-mta sees a set past its cap | n/a | `hard::a_destroy_detects_an_oversized_import_before_deletion` (email_keywords 1,025) |
 | `email_anchors` | 16 / 16 / 256 / 2 / 256 | 256 emails a call; an email's anchors to two, so td-mta sees a second (Integrity) | 1 | as above | n/a | none |
 | `email_page_asc`, `email_page_asc_in`, `email_page_desc`, `email_page_desc_tie`, `email_page_desc_in`, `email_page_desc_tie_in` | 16 / 16 / 256 / 4,096; 16 / 16 / 16 / 256 / 4,096; 16 / 256 / 4,096; 16 / 16 / 256 / 4,096; 16 / 16 / 256 / 4,096; 16 / 16 / 16 / 256 / 4,096 | an Email/query page and its walk | 1 | the page ends | n/a | none |
-| `email_mailboxes_after`, `email_keywords_after`, `thread_emails` | 16 / 16 / 16 / 257; 16 / 16 / 255 / 257; 16 / 16 / 16 / 257 | a page of 256 values and one more (`MAX_VALUES`, `MAX_THREAD_EMAILS`) | 1 | the page ends | n/a | `jmap::email_values_continue_as_postgres_s` (email_mailboxes_after 257; email_keywords_after 257); `jmap::thread_pages_are_postgres_s` (thread_emails 257) |
+| `email_mailboxes_after`, `email_keywords_after`, `thread_emails` | 16 / 16 / 16 / 257; 16 / 16 / 255 / 257; 16 / 16 / 16 / 257 | a page of 256 values and one more (a thread's, `MAX_THREAD_EMAILS`) | 1 | the page ends | n/a | `jmap::email_values_continue_past_a_page` (email_mailboxes_after 257; email_keywords_after 257); `jmap::thread_pages_are_in_order` (thread_emails 257) |
 | `search_candidate_blobs` | 16 / 4,096 / 4,096 / 4,096 | candidate blobs a page and its walk | 1 | the page ends | n/a | none |
 | `search_candidates`, `search_candidates_in` | 16 / 4,096 / 16 / 64 / 4,096 / 256; 16 / 16 / 4,096 / 16 / 64 / 4,096 / 256 | 16 emails a candidate blob and their walk, then candidates a page and the page's walk | 1 | a blob with 16 emails continues by `search_blob_emails` | n/a | none |
 | `search_blob_emails`, `search_blob_emails_in`, `search_unprepared`, `search_unprepared_in` | 16 / 16 / 16 / 256 / 4,096; 16 / 16 / 16 / 16 / 256 / 4,096; 16 / 16 / 256 / 4,096; 16 / 16 / 16 / 256 / 4,096 | a page of 256 and its walk | 1 | the page ends | n/a | none |
 | `role_mailboxes` | 16 / 64 / 2 / 257 | an Inbox or Junk and a second one, which td-mta refuses; the walk over 256 mailboxes | 1 | the page ends | n/a | none |
 | `submission_due` | 16 / 64 / 2 / 16 / 64 / 64 / 256 / 256 | the claimable states; a submission's due recipient and its walk, the same in the exists, then 256 submissions a page and their walk, over those under way | 1 | the page ends | n/a | none |
-| `due_recipients`, `envelope_recipients`, `expiry_recipients`, `notice_recipients` | 16 / 16 / 2 / 100 / 1,001; 16 / 16 / 100 / 100; 16 / 16 / 2 / 3 / 7 / 100; 16 / 16 / 100 | 100 recipients a claim: the first's states, limit and walk over 1,000; the others' 100 ordinals or limit | 1 | a further attempt or call | n/a | `hard::a_claim_writes_what_postgres_writes` (due_recipients 2); `lifecycle::an_expiry_publishes_what_postgres_publishes` (expiry_recipients 100); `lifecycle::notice_candidates_and_recipients_are_postgres_s` (notice_recipients 100) |
-| `attempt_recipients` | 16 / 16 / 16 / 2 / 101 / 1,001 | 100 recipients and one more, and the walk over 1,000 | 1 | the page ends | n/a | `queue::the_attempt_s_reads_return_postgres_s_rows` (attempt_recipients 1,001) |
-| `change_page` | 16 / 128 | a page of 128 changes | 1 | the page ends | n/a | `hard::the_change_log_reads_as_postgres_s` (change_page 128) |
+| `due_recipients`, `envelope_recipients`, `expiry_recipients`, `notice_recipients` | 16 / 16 / 2 / 100 / 1,001; 16 / 16 / 100 / 100; 16 / 16 / 2 / 3 / 7 / 100; 16 / 16 / 100 | 100 recipients a claim: the first's states, limit and walk over 1,000; the others' 100 ordinals or limit | 1 | a further attempt or call | n/a | `hard::a_claim_writes_its_rows` (due_recipients 2); `lifecycle::an_expiry_writes_its_rows` (expiry_recipients 100); `lifecycle::notice_candidates_and_recipients_are_in_order` (notice_recipients 100) |
+| `attempt_recipients` | 16 / 16 / 16 / 2 / 101 / 1,001 | 100 recipients and one more, and the walk over 1,000 | 1 | the page ends | n/a | `queue::the_attempt_s_reads_return_its_rows` (attempt_recipients 1,001) |
+| `change_page` | 16 / 128 | a page of 128 changes | 1 | the page ends | n/a | `hard::the_change_log_reads_in_order_and_trims` (change_page 128) |
 | `history_excess` | 1,024 | one account whose history is to be cut, and the walk over the accounts | 1 | the page ends | n/a | none |
 | `history_cut` | 16 / 1,024 | rows of changes a Txn deletes, each with its three index entries | 1 | the rest stays below the floor for the next cut | n/a | `hard::a_cut_history_keeps_what_lies_past_its_floor` (1,024) |
 | `device_list` | 16 / 16 / 257 | 256 devices and the next page's first id | 1 | resume at the extra row in the same snapshot | n/a | `accounts::the_device_list_pages_over_retained_revocations` (257) |
 | `email_total`, `email_total_in` | 16 / 16 / 4,096; 16 / 16 / 16 / 4,096 / 4,096 | an audit's or a total's page of 4,096, and its walk | 1 | the page ends | n/a | none |
-| `email_metadata`, `email_authentications` | 16 / 16 / 16 / 16; 16 / 16 / 16 / 16 | 16 emails a call, and their rows | 1 | the call is whole | n/a | `jmap::authentication_reads_are_postgres_s` (email_authentications 16); `jmap::email_metadata_and_bodies_are_postgres_s` (email_metadata 16) |
-| `email_signatures` | 16 / 16 / 16 / 64 | 16 emails a call, and four signatures each | 1 | the call is whole | n/a | `jmap::authentication_reads_are_postgres_s` (16, 64) |
+| `email_metadata`, `email_authentications` | 16 / 16 / 16 / 16; 16 / 16 / 16 / 16 | 16 emails a call, and their rows | 1 | the call is whole | n/a | `jmap::authentication_reads_group_by_email` (email_authentications 16); `jmap::email_metadata_and_bodies_are_the_stored_ones` (email_metadata 16) |
+| `email_signatures` | 16 / 16 / 16 / 64 | 16 emails a call, and four signatures each | 1 | the call is whole | n/a | `jmap::authentication_reads_group_by_email` (16, 64) |
 | `search_descriptors` | 16 / 16 / 16 / 16 / 32 | 16 blobs a call; 16 descriptors and their walk | 1 | the call is whole | n/a | `jmap::search_descriptors_are_of_the_asked_version` (16) |
 | `submission_page_asc`, `submission_page_desc`, `submission_page_desc_tie` | 16 / 16 / 16 / 1,025; 16 / 16 / 1,025; 16 / 16 / 16 / 1,025 | a page of `MAX_SUBMISSION_PAGE` 1,024 and one more | 1 | the page ends | n/a | none |
 | `filing_keywords` | 16 / 16 / 2 | two keywords | 1 | the call is whole | n/a | none |
@@ -268,11 +263,11 @@ short or partial.
 | `expiry_candidates` | 16 / 64 / 2 / 3 / 7 / 65 / 16,384 | 64 submissions and one more, and the walk | 1 | the page ends | n/a | none |
 | `queue_oldest` | 16 / 10,001 | one row, and the walk over 10,000 queued submissions | 1 | the page is whole | n/a | none |
 | `cancel_recipients` | 16 / 16 / 1,001 | a submission's 1,000 recipients and one more | 1 | the page is whole | n/a | none |
-| `retention_candidates` | 16 / 16 / 129 / 65 / 101 | attempt scan, 64 candidates plus one and the source scan | 1 | resume partial pages by token, then use the extra row's completion time and id even if all 64 were deferred | n/a | `lifecycle::retention_candidates_are_postgres_s` (65) |
+| `retention_candidates` | 16 / 16 / 129 / 65 / 101 | attempt scan, 64 candidates plus one and the source scan | 1 | resume partial pages by token, then use the extra row's completion time and id even if all 64 were deferred | n/a | `lifecycle::retention_candidates_are_the_oldest_retirable` (65) |
 | `submission_attempt_ids` | 16 / 16 / 65 | 64 attempts and a lookahead | 1 | the page ends; at 65 defer just this submission | replan after attempts_reclaim | `lifecycle::retention_passes_a_submission_with_excess_attempt_history` (65), including reclamation |
-| `notice_candidates` | 16 / 16 / 64 / 10,001 | 64 candidates a page, and the walk over 10,000 queued submissions | 1 | the page ends | n/a | `lifecycle::notice_candidates_and_recipients_are_postgres_s` (64) |
-| `acme_slots`, `service_certificate_generations` | 16; 17 | 16 ACME slots, and 16 generations and one more | 1 | the page is whole | n/a | `service::acme_claims_are_postgres_s` (acme_slots 16) |
-| `log_page` | 100 | a page of 100 events | 1 | the page ends | n/a | `service::log_pages_are_postgres_s` (100) |
+| `notice_candidates` | 16 / 16 / 64 / 10,001 | 64 candidates a page, and the walk over 10,000 queued submissions | 1 | the page ends | n/a | `lifecycle::notice_candidates_and_recipients_are_in_order` (64) |
+| `acme_slots`, `service_certificate_generations` | 16; 17 | 16 ACME slots, and 16 generations and one more | 1 | the page is whole | n/a | `service::acme_claims_are_exclusive` (acme_slots 16) |
+| `log_page` | 100 | a page of 100 events | 1 | the page ends | n/a | `service::log_pages_are_newest_first` (100) |
 | `services` | 5 | the five services | 1 | the page is whole | n/a | `service::a_service_says_what_it_does` |
 | `recovery_accounts`, `recovery_pending` | 16 / 4,096; 16 / 16 / 2 / 3 / 7 / 4,096 | a recovery page of 4,096 | 1 | the page ends | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (recovery_pending 4,096) |
 | `search_prepare_blobs` | 16 / 16 / 16 / 16 / 17 / 4,096 | 16 blobs and one more, and the walk | 1 | the page ends | n/a | `derived::search_preparation_pages_every_unprepared_body` (17) |
@@ -294,8 +289,8 @@ key bytes before deduplication, reserving inserts at full width.
 | `fit::TXN_BLOB_CHANGES` | 1,024 | td-db's blob changes a Txn | 1 | as above | a smaller destroy | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::TXN_TREE_OPS` | 32,768 | td-db's tree operations a Txn | 1 | as above | a smaller destroy | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::KEYWORD_CALL_MEMBERSHIPS` | 1,023 | memberships a `$seen`/`$draft` call, under `keywords_add`'s 1,024 | 1 | a further call, no refusal | n/a | none |
-| `fit::DESTROY_EMAILS` | 256 | Email/destroy's ids (`postgres_email_set::MAX_UPDATES`, advertised as `maxObjectsInSet`) | 1 | `requestTooLarge` before storage | a smaller batch | `hard::destroy_fit_sizes_are_the_planner_s` |
-| `fit::DESTROY_MAILBOXES` | 256 | mailboxes an account (`postgres_mailboxes::MAX_MAILBOXES`) | 1 | an input to the fit; the cap itself is `mailbox_create`'s | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
+| `fit::DESTROY_EMAILS` | 256 | Email/destroy's ids (`email_mutation::MAX_UPDATES`, advertised as `maxObjectsInSet`) | 1 | `requestTooLarge` before storage | a smaller batch | `hard::destroy_fit_sizes_are_the_planner_s` |
+| `fit::DESTROY_MAILBOXES` | 256 | mailboxes an account (`storage::MAX_MAILBOXES`) | 1 | an input to the fit; the cap itself is `mailbox_create`'s | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::DESTROY_CALL_EMAILS`, `fit::DESTROY_MEMBERSHIPS`, `fit::DESTROY_KEYWORDS`, `fit::DESTROY_RECIPIENTS` | 16; 16; 16; 16 | an `email_destroy` call's emails, and an email's rows past which it takes an `email_destroy_wide` call | 1 | shapes calls, no refusal | n/a | `hard::destroy_fit_sizes_are_the_planner_s` (`DESTROY_CALL_EMAILS`, `DESTROY_MEMBERSHIPS`, `DESTROY_KEYWORDS`, `DESTROY_RECIPIENTS`) |
 | `fit::TOUCH_CALL_MAILBOXES` | 256 | mailboxes a `mailboxes_touch` call | 1 | shapes calls | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::SETTLE_CALL_THREADS` | 64 | threads a `threads_settle` call | 1 | shapes calls | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
@@ -315,7 +310,7 @@ statements above cap ("Category 3").
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | `td_db_client::wire::CALLS_MAX`, `td_db::receipt::MAX_STATEMENTS` | 520; 520 | calls a Txn, statements its receipt lists | 1 | the client does not encode the Txn | fit.rs keeps td-mta under it | none |
-| `td_db_types::KEY_MAX`, `td_db_types::ROW_MAX` | 1,120; 64 KiB | an encoded key's bytes, and a row value's | 1 | the schema does not plan a table whose key or row could pass them; mail.tdb's widths are chosen under them (`thread_anchors`' Message-ID, hashed `imports`, split `blob_summary_fields`) | n/a | none |
+| `td_db_types::KEY_MAX`, `td_db_types::ROW_MAX` | 1,120; 64 KiB | an encoded key's bytes, and a row value's | 1 | the schema does not plan a table whose key or row could pass them; mail.tdb's widths are chosen under them (`thread_anchors`' Message-ID) | n/a | none |
 | `td_db::txn::MAX_ROW_WRITES` | 8,192 | row writes a Txn | 1 | Budget, nothing applied | fit.rs keeps flag batches and destroys under it | td-db `every_program_bound_holds_at_and_one_past`; `hard::the_largest_fitting_destroy_commits` |
 | `td_db_plan::ROW_WRITES_MAX` | 4,096 | row writes a statement | 1 | the schema does not plan | n/a | none |
 | `td_db::txn::MAX_VISITS`, `td_db_plan::VISITS_MAX` | 65,536; 65,536 | row visits a Txn and a statement | 1 | Budget | a smaller batch | none |
@@ -347,7 +342,7 @@ statements above cap ("Category 3").
 | `write::READ_RETRIES` | 16 | further tries of a Txn aborted because it read pages that were not in memory: the store keeps the 256 pages each try loads, so these cover the 4,096 a Txn may read | 1 | Busy: a mail server gets 451 and sends again, a mail program tries again | the next request; the pages loaded stay while nothing evicts them | `write::tests::cold_retries_end_even_if_busy_intervenes` |
 | `td_mta_schema::OPERATION_EXPIRY_MS` | 180,000 | a new mail operation's lifetime in ms on the store clock | 1 | Expired past the operation expiry without a receipt. Resends and Resolve keep the original expiry | a new operation | `statements::a_short_operation_expiry_preserves_the_original_receipt` |
 | `td_db::receipt::DAY_MS`, `td_db::receipt::GRACE_MS`, `td_db::receipt::MAINTENANCE_RECEIPTS` | 86,400,000; 3,600,000; 1,024 | maximum expiry ahead of the store clock and lifetime of a Resolve fence in ms, grace in ms after expiry, maximum receipts deleted per step | 2 | committed mail receipts become due three minutes plus one hour after issue, Resolve fences 25 hours after fencing. A full store can refuse writes with Space | maintenance in expiry order, a step a second or back to back while more remain | `statements::a_short_expiry_does_not_shorten_a_resolve_fence` (`DAY_MS`, `GRACE_MS`), `statements::short_receipts_drain_while_new_operations_commit` (`GRACE_MS`, `MAINTENANCE_RECEIPTS`); sustained: `statements::short_receipts_drain_while_new_operations_commit` (`GRACE_MS`, `MAINTENANCE_RECEIPTS`) |
-| `td_db_plan::TRIGRAM_MERGE_ABOVE`, `td_db_plan::TRIGRAM_PENDING_CAP` | 256; 1,024 | pending trigram rows past which merges run, and at which inserts refuse | 2 | Busy for `search_put`, search preparation and its backfill; new mail is not found by search until merges catch up ("Category 3") | merge steps between client groups | td-db-server `the_cap_refuses_at_1024_until_a_merge` (`TRIGRAM_MERGE_ABOVE`, `TRIGRAM_PENDING_CAP`), `a_stuck_merge_keeps_a_full_index_busy` (`TRIGRAM_PENDING_CAP`); sustained: `sustained_inserts_cross_the_pending_cap_and_drain` (`TRIGRAM_PENDING_CAP`) |
+| `td_db_plan::TRIGRAM_MERGE_ABOVE`, `td_db_plan::TRIGRAM_PENDING_CAP` | 256; 1,024 | pending trigram rows past which merges run, and at which inserts refuse | 2 | Busy for `search_put`; mail without a search row stays a candidate that td-mta reads itself until merges catch up ("Category 3") | merge steps between client groups | td-db-server `the_cap_refuses_at_1024_until_a_merge` (`TRIGRAM_MERGE_ABOVE`, `TRIGRAM_PENDING_CAP`), `a_stuck_merge_keeps_a_full_index_busy` (`TRIGRAM_PENDING_CAP`); sustained: `sustained_inserts_cross_the_pending_cap_and_drain` (`TRIGRAM_PENDING_CAP`) |
 | `td_db_server::exec::write::TRIGRAMS_MAX` | 65,536 | trigrams indexed a row | 1 | the row is `overflow`, found by scan rather than its postings | n/a | td-db-server `an_empty_body_a_full_set_and_an_overflow` |
 | `td_db_server::config::Config.statement_deadline_ms`, `td_db_client::wire::STATEMENT_DEADLINE_MAX_MS`, `td_db_client::wire::TXN_DEADLINE_MAX_MS`, `td_db_client::wire::WAIT_MAX_MS` | 5,000; 30,000; 10,000; 30,000 | a statement's deadline by default and at most, a Txn's at most, a `Wait`'s at most, in ms | 1 | a page or Txn ends Deadline (a Txn's is unknown, resolved by its receipt) | a retry | none |
 | `td_db::db::DEFAULT_SNAPSHOT_MAX_MS`, `td_db_server::config::Config.snapshot_max_ms`, `td_db_client::wire::SNAPSHOT_AGE_MAX_MS`, `td_db_server::server::SNAPSHOT_IDLE` | 30,000; 30,000; 300,000; 30,000 | a snapshot's age in ms, by default and at most; ms a connection may idle inside one | 1 | past its age Busy `snapshot expired`; idle past 30 s the server closes the connection. td-mta reads the limit when it connects, and a JMAP request goes on in a new snapshot at two thirds of it | a new snapshot, or a new connection | td-mta `a_reading_goes_on_past_the_age_of_a_snapshot` (`snapshot_max_ms`) |
@@ -359,66 +354,56 @@ statements above cap ("Category 3").
 | `td_db::cache::MIN_FRAMES`, `td_db::cache::DEFAULT_FRAMES`, `td_db_server::config::Config.cache_frames` | 1,024; 8,192; 8,192 | minimum and default frames, half for reads and half for unsealed writes | 2 | Footprint for excessive reads or a transaction alone exceeding the write limit, Busy for write pressure after other group members | a larger cache or a smaller transaction, fresh group for Busy | none; sustained: none |
 | `td_db::layout::DEFAULT_STORE`, `td_db_server::config::MAX_SIZE_DEFAULT`, `td_db_server::config::GROW_STEP_DEFAULT`, `td_db::layout::MAX_STORE`, `td_db::layout::DEFAULT_LOG` | 8 GiB; 64 GiB; 1 GiB; 1,024 GiB; 256 MiB | a store file's size by default, grown to `max-size` in steps, never past 1 TiB however `max-size` is raised; its log area, the ring half of it | 2 | Space, or a full log refusing a Txn unrun | checkpoints free the ring; growth or an operator frees space | none; sustained: none |
 
-## PostgreSQL-era td-mta caps the port carries
+## td-mta's own caps
 
-PostgreSQL's `deletion::apply_ids` still refuses more than 256
-keywords on one email. The td-db port counts up to 1,025 to detect
-an overflow and deletes up to 1,024 in `email_destroy_wide`.
-
-The caps above name their PostgreSQL source. These others bound what
-td-mta sends, outside any statement. Their numbers are td-mta's own
-constants, which this ratchet does not read and the mutation check did
-not change. Sustained coverage refers to the td-db port.
+These bound what td-mta sends, outside any statement. Their numbers are
+td-mta's own constants, which this ratchet does not read and the
+mutation check does not change.
 
 | Cap | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| Email/set and Email/destroy objects | 256 | `postgres_email_set::MAX_UPDATES`; advertised `maxObjectsInSet` | 1 | the method refuses before storage | a smaller request | not mutated here |
+| Email/set and Email/destroy objects | 256 | `email_mutation::MAX_UPDATES`; advertised `maxObjectsInSet` | 1 | the method refuses before storage | a smaller request | not mutated here |
 | Recipients a submission | 1,000 | `format::row::MAX_RECIPIENTS`; `receive_deliver` takes 1,000 a delivery | 1 | `tooManyRecipients` with `maxRecipients` | fewer recipients | not mutated here |
-| Recipients a claim | 100 | publish_inner's; `attempt_claim`'s `ordinals` | 1 | a further attempt, no refusal | n/a | not mutated here |
-| Retention batch | 64 / 2,048 / 64 MiB | submissions, recipients and bytes a pass; `postgres_submission_retention` | 1 | a later retention pass takes the rest | n/a | not mutated here |
+| Recipients a claim | 100 | `attempt_claim`'s `ordinals` | 1 | a further attempt, no refusal | n/a | not mutated here |
 | Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `notice_candidates`' `scan 10001` relies on | 2 | `overQuota` on EmailSubmission/set create | the end of a queued message: delivery, a stored report or cancellation | not mutated here |
-| Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` on td-db |
+| Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` |
 
 ## Category 3
 
-- **Budget at every send, fixed.** A Txn whose program read more
-  distinct pages than the cache held aborted Budget on its 256
-  storage reads at every send: the clock evicted its first pages to
-  load its last. td-db now pins every page a run reaches and refuses
-  the page past half the frames `Aborted(Footprint, call)` (td-db
-  DESIGN.md §12, the resend contract), so a Txn commits within
+- **Pages evicted between sends.** td-db pins every page a run reaches
+  and refuses the page past half the frames `Aborted(Footprint, call)`
+  (td-db DESIGN.md §12, the resend contract), so a Txn commits within
   ceil(P/256) sends or is refused deterministically, 16 sends at most
   at the default cache. What remains is load: pages are unpinned
   between sends, and a Txn whose pages other work evicts faster than
   256 a send does not progress; td-db does not pin across sends.
-  `Writer::publish` sends such a Txn at most `write::READ_RETRIES`
-  more times and treats Footprint as final.
+  `Writer::publish` sends such a Txn at most `write::READ_RETRIES` more
+  times and takes Footprint as final.
 - **Budget that is not about reads.** Visits, row writes, tree
   operations, log payload, a result past 16 KiB (`MAX_RESULT`), cursors,
   blob changes and queued foreign key checks (16,384 checks or 512 KiB)
   past their bounds answer `Aborted(Budget, call)`,
-  deterministically. These are final for that request. The load
-  harness resends only `ReadBudget` to warm the cache.
+  deterministically. These are final for that request.
 - **Trigram merges that cannot finish.** Search-row inserts answer Busy
   while 1,024 rows pend and only merge steps drain them; a merge step
   that cannot commit leaves search preparation Busy. Even a one-unit
   merge cannot pass a damaged pending part. A checkpoint leaves it
   blocked. `Writer::publish` asks a busy store again until its caller's
   time is over, not a number of times.
-- **Silent handle loss, fixed.**
-  `search_descriptors` can return more than 1,024 distinct blob ids
-  across pages. `Handles` ends the page. The facade must discard the
-  incomplete page and recheck account state in a new snapshot before
-  continuing. An operation requiring one snapshot must refuse if it
-  cannot stay within the limit.
-- **Scans whose bound rests on a cap.** A command walking past its
-  `scan` aborts Budget at every send, so no command's scan may rest on
-  a cap the configuration sets or on how many rows an account happens
-  to keep: what a scan walks is held by a key's own check, by the
-  length of an argument, or by the same transaction.
-
-  A capped delete with a check or a foreign key after it fails the
-  same way when rows pass its `limit`: `bindings_clear`'s 537 and 48
+- **A snapshot's blob handles.** `search_descriptors` can return more
+  than 1,024 distinct blob ids across calls. `Handles` ends the page.
+  td-mta must discard the incomplete page and recheck account state in a
+  new snapshot before continuing. An operation requiring one snapshot
+  must refuse if it cannot stay within the limit.
+- **Scans.** A command walking past its `scan` aborts Budget at every
+  send, so no command's scan may rest on a cap the configuration sets or
+  on how many rows an account happens to keep: what a scan walks is held
+  by a key's own check, by the length of an argument, or by the same
+  transaction.
+- **Deletes whose bound rests on a cap.** A capped delete with a check
+  or a foreign key after it fails when rows pass its `limit`, from an
+  import, a restore or a raised configuration ceiling, and then at every
+  publication of its kind: `bindings_clear`'s 537 and 48
   (on three logins' slots, `require none`); and the deletes before
   `delete from emails` in `email_destroy_wide` (256 memberships,
   1,024 keywords, one anchor, 1,000 receipt recipients), whose
@@ -441,3 +426,5 @@ not change. Sustained coverage refers to the td-db port.
 
 Each capped receipt delete that retires a parent checks for remaining
 rows in the same transaction. `submission_retire` returns Capacity so
+the caller can retire it once its receipts have aged an hour and been
+swept.

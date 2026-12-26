@@ -1,11 +1,9 @@
-//! Landing 4c's statements run in td-db's executor: Email/get's
-//! metadata, bodies, values and search descriptors, Thread/get,
-//! EmailSubmission/get and /query, calculateTotal,
-//! then folder creation, draft creation and filing. Each test
-//! drives a statement as td-mta's port would (a snapshot read, td-mta's
-//! decision over it, one guarded Txn) and holds its rows and outcomes to
-//! a model of the PostgreSQL it replaces, written from that SQL, at
-//! boundary inputs.
+//! Email/get's metadata, bodies, values and search descriptors,
+//! Thread/get, EmailSubmission/get and /query, calculateTotal, then
+//! folder creation, draft creation and filing, run in td-db's executor.
+//! Each test drives a statement as td-mta does (a snapshot read,
+//! td-mta's decision over it, one guarded Txn) and holds its rows and
+//! outcomes to a model, at boundary inputs.
 
 use super::exec::*;
 use super::hard::SEED2;
@@ -220,7 +218,7 @@ fn source() -> String {
     src
 }
 
-/// Run `f` over a fresh store of `mib` MiB holding 4a's fixture.
+/// Run `f` over a fresh store of `mib` MiB holding the shared fixture.
 fn with_world(mib: u64, f: impl FnOnce(&mut Mta<'_>, &SDb<'_>, &mut Eng<'_>)) {
     with_clock(mib, |m, db, e, _| f(m, db, e));
 }
@@ -369,8 +367,7 @@ fn plain_blob(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, acct: u8, x: &V, b
 
 // ---- Email/get: metadata and bodies ------------------------------------------
 
-/// One email of the metadata model, with its blob and thread as
-/// PostgreSQL's join reads them.
+/// One email of the metadata model, with its blob and thread.
 #[derive(Clone)]
 struct Meta {
     id: V,
@@ -386,8 +383,8 @@ struct Meta {
     body: Vec<u8>,
 }
 
-/// email_metadata_batch's query over `world` for `ids`: the rows of
-/// the account's emails among them, ORDER BY e.id.
+/// The model's email_metadata over `world` for `ids`: the rows of the
+/// account's emails among them, by id.
 fn pg_metadata(world: &[Meta], ids: &[V]) -> Vec<Vec<V>> {
     let mut rows: Vec<&Meta> = world.iter().filter(|x| ids.contains(&x.id)).collect();
     rows.sort_by(|x, y| x.id.cmp(&y.id));
@@ -411,7 +408,7 @@ fn pg_metadata(world: &[Meta], ids: &[V]) -> Vec<Vec<V>> {
 }
 
 #[test]
-fn email_metadata_and_bodies_are_postgres_s() {
+fn email_metadata_and_bodies_are_the_stored_ones() {
     with_world(96, |m, db, e| {
         account(m, e, 3);
         account(m, e, 4);
@@ -556,10 +553,10 @@ struct Observe {
     lease: Option<(V, i64)>,
 }
 
-/// observe_blob over its query's row: no row is Missing; a referenced
-/// blob is found with no expiry; otherwise the lease must be the
-/// presenting device's and unexpired at the clock (`expiry <= now` is
-/// Missing).
+/// The model of a device's read of a blob: no row is missing; a blob an
+/// email or a submission has is found with no expiry; otherwise the
+/// lease must be the presenting device's and unexpired at the clock (at
+/// its expiry it is missing).
 fn pg_observe(world: &[Observe], x: &V, device: &V, now: i64) -> Observed {
     let Some(b) = world.iter().find(|b| &b.id == x) else {
         return Observed::Missing;
@@ -762,7 +759,7 @@ fn vbox(n: u16) -> V {
 }
 
 #[test]
-fn email_values_continue_as_postgres_s() {
+fn email_values_continue_past_a_page() {
     with_world(64, |m, db, e| {
         account(m, e, 3);
         let body: &[u8] = b"values";
@@ -791,8 +788,8 @@ fn email_values_continue_as_postgres_s() {
                 ),
             ],
         ));
-        // Snapshot::mailboxes' query: mailbox_id > after, ORDER BY
-        // mailbox_id LIMIT `limit`, each with both changed.
+        // The model: the mailboxes past `after` in id order, `limit` at
+        // most, each with both changed.
         let pg_boxes = |after: Option<&V>, limit: usize| -> Vec<Vec<V>> {
             let mut ids: Vec<&V> = xs.iter().filter(|b| after.is_none_or(|w| *b > w)).collect();
             ids.sort();
@@ -801,8 +798,9 @@ fn email_values_continue_as_postgres_s() {
                 .map(|b| vec![(*b).clone(), V::U(7), V::U(1)])
                 .collect()
         };
-        // The port: from the successor of `after` (all zeros for none),
-        // the first `limit` rows; past the all-ones id there is none.
+        // The statement: from the successor of `after` (all zeros for
+        // none), the first `limit` rows; past the all-ones id there is
+        // none.
         let tdb_boxes = |m: &mut Mta<'_>, after: Option<&V>, limit: usize| -> Vec<Vec<V>> {
             let start = match after {
                 None => zeros(),
@@ -838,7 +836,7 @@ fn email_values_continue_as_postgres_s() {
                 );
             }
         }
-        // A whole walk at MAX_VALUES 256: has_more from the 257th row.
+        // A whole walk in pages of 256: the 257th row says there is more.
         let mut after: Option<V> = None;
         let mut seen = vec![];
         loop {
@@ -924,8 +922,8 @@ fn email_values_continue_as_postgres_s() {
 
 // ---- sender authentication ----------------------------------------------------
 
-/// One email's results as AUTHENTICATION's group gives them: the
-/// recorded row's columns and its signatures, or none.
+/// One email's results: the recorded row's columns and its signatures,
+/// or none.
 type Results = Option<(Vec<V>, Vec<Vec<V>>)>;
 
 /// The columns `s4_auth` stores, in email_authentications' order after
@@ -976,7 +974,7 @@ fn sig_row(n: u64, result: &str) -> Vec<V> {
 }
 
 #[test]
-fn authentication_reads_are_postgres_s() {
+fn authentication_reads_group_by_email() {
     with_world(48, |m, db, e| {
         account(m, e, 3);
         account(m, e, 4);
@@ -1009,14 +1007,14 @@ fn authentication_reads_are_postgres_s() {
         }
         calls.push(("s4_auth", vec![a(id(4)), a(nid(0xE5, 38)), a(V::B(true))]));
         ok(m.txn(e, OWNER, &calls));
-        // AUTHENTICATION over `asked`: each distinct id's group.
+        // The model over `asked`: each distinct id's group.
         let pg = |asked: &[V]| -> BTreeMap<V, Results> {
             asked
                 .iter()
                 .map(|x| (x.clone(), world.get(x).cloned()))
                 .collect()
         };
-        // The port: the two queries, grouped by td-mta.
+        // The statements: the two queries, grouped as td-mta does.
         let tdb = |m: &mut Mta<'_>, asked: &[V]| -> BTreeMap<V, Results> {
             let auths = m.query(
                 e,
@@ -1085,10 +1083,9 @@ struct Counted {
     boxes: Vec<V>,
 }
 
-/// postgres_read.rs' `SELECT count(*) FROM td_mta.emails e WHERE
-/// e.account=$1 AND ($2 IS NULL OR EXISTS (.. m.mailbox_id=$2)) AND ($3
-/// IS NULL OR e.received_at >= $3) AND ($4 IS NULL OR e.received_at <
-/// $4)`, after query_emails_filtered's `after >= before` answer of 0.
+/// The model's count: the emails, in `mailbox` when one is given, whose
+/// received_at is at or past `since` and before `until`; 0 when the
+/// range is empty.
 fn pg_total(world: &[Counted], mailbox: Option<&V>, since: Option<i64>, until: Option<i64>) -> u64 {
     if matches!((since, until), (Some(s), Some(u)) if s >= u) {
         return 0;
@@ -1172,7 +1169,7 @@ fn tdb_total(
 }
 
 #[test]
-fn totals_count_what_postgres_counts() {
+fn totals_count_every_match() {
     with_world(128, |m, db, e| {
         account(m, e, 3);
         account(m, e, 4);
@@ -1323,9 +1320,8 @@ fn totals_count_what_postgres_counts() {
 
 // ---- Thread/get ---------------------------------------------------------------
 
-/// Snapshot::thread_emails' query: `(received_at, id) > after` ORDER
-/// BY received_at, id LIMIT `limit`, each row's id, received_at and
-/// changed.
+/// The model's thread page: the emails past `after` by received_at then
+/// id, `limit` at most, each row's id, received_at and changed.
 fn pg_thread(world: &[(i64, V)], after: Option<&(i64, V)>, limit: usize) -> Vec<Vec<V>> {
     let mut rows: Vec<&(i64, V)> = world
         .iter()
@@ -1339,7 +1335,7 @@ fn pg_thread(world: &[(i64, V)], after: Option<&(i64, V)>, limit: usize) -> Vec<
 }
 
 #[test]
-fn thread_pages_are_postgres_s() {
+fn thread_pages_are_in_order() {
     with_world(64, |m, db, e| {
         account(m, e, 4);
         plain_blob(m, db, e, 4, &id(0xB7), b"thread");
@@ -1369,9 +1365,9 @@ fn thread_pages_are_postgres_s() {
                 vec![a(id(4)), u(9), arr(std::slice::from_ref(&empty))],
             )],
         ));
-        // The port: from the successor of `after`'s id (the least time
-        // and all zeros for none), the first `limit` rows.
-        // Past the greatest key there is nothing to read.
+        // The statement: from the successor of `after`'s id (the least
+        // time and all zeros for none), the first `limit` rows. Past the
+        // greatest key there is nothing to read.
         let tdb = |m: &mut Mta<'_>, after: Option<&(i64, V)>, limit: usize| -> Vec<Vec<V>> {
             let (at, start) = match after {
                 None => (i64::MIN, zeros()),
@@ -1439,9 +1435,9 @@ fn thread_pages_are_postgres_s() {
 
 // ---- EmailSubmission/get and /query ----------------------------------------------
 
-/// query_submissions' `.. send_at >= $3 AND send_at < $4 ORDER BY
-/// send_at ASC|DESC, id ASC LIMIT p OFFSET 0, p, 2p ..`: each page's
-/// ids.
+/// The model's submission pages: send_at at or past `since` and before
+/// `until`, ascending or descending, ties by ascending id, `page` ids
+/// each.
 fn pg_submissions(
     world: &[(i64, V)],
     desc: bool,
@@ -1526,7 +1522,7 @@ fn tdb_submissions(
 }
 
 #[test]
-fn submission_reads_are_postgres_s() {
+fn submission_pages_are_in_order() {
     with_world(96, |m, db, e| {
         account(m, e, 4);
         plain_blob(m, db, e, 4, &id(0xB8), b"sent");
@@ -1565,8 +1561,8 @@ fn submission_reads_are_postgres_s() {
         for c in calls.chunks(128) {
             ok(m.txn(e, OWNER, c));
         }
-        // PostgreSQL's pages of 1,025, the most query_submissions asks:
-        // the whole identity in two, both ways.
+        // Pages of 1,025, the most a query returns: the whole identity
+        // in two, both ways.
         for desc in [false, true] {
             let want = pg_submissions(&world, desc, i64::MIN, i64::MAX, 1025);
             assert_eq!(want.len(), 2);
@@ -1633,7 +1629,7 @@ fn submission_reads_are_postgres_s() {
 
 // ---- writes: the shared harness ---------------------------------------------------
 
-/// Run `f` over a fresh store holding 4a's fixture, its clock too.
+/// Run `f` over a fresh store holding the shared fixture, its clock too.
 fn with_clock(
     mib: u64,
     f: impl FnOnce(&mut Mta<'_>, &SDb<'_>, &mut Eng<'_>, &td_db::sim::SimClock),
@@ -1719,7 +1715,7 @@ fn refused_at(m: &Mta<'_>, call: u16, code: &str) -> End {
 
 // ---- Mailbox/set: folder creation -----------------------------------------------
 
-/// One result of a creation, as apply_create gives it.
+/// One result of a creation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Made {
     Created(V),
@@ -1727,10 +1723,9 @@ enum Made {
     Exists,
 }
 
-/// apply_create's results: a name the account holds at top level
-/// (`SELECT name .. parent_id IS NULL AND name=ANY($2)`) or earlier in
-/// the batch is AlreadyExists, an empty one (prepare's invalid name)
-/// InvalidName; the rest are created in order.
+/// td-mta's decision over the folders: a name the account holds at top
+/// level or earlier in the batch exists already, an empty one is
+/// invalid; the rest are created in order.
 fn pg_create(boxes: &[(V, String, Option<V>)], entries: &[(String, V)]) -> Vec<Made> {
     let mut names: Vec<&str> = vec![];
     entries
@@ -1766,9 +1761,9 @@ fn listed(m: &mut Mta<'_>, e: &Eng<'_>, acct: u8) -> Vec<(V, String, Option<V>)>
         .collect()
 }
 
-/// td-mta's port of a creation: the sequence and mailbox_list in one
-/// snapshot decide the results as apply_create did; then the Txn of
-/// publish_begin and a mailbox_create a created folder.
+/// td-mta's plan of a creation: the sequence and mailbox_list in one
+/// snapshot decide the results; then the Txn of publish_begin and a
+/// mailbox_create a created folder.
 fn plan_create(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
@@ -1798,8 +1793,8 @@ fn plan_create(
     (results, next, calls)
 }
 
-/// The model's state after PostgreSQL's publish of `results` at
-/// `next` from `before`.
+/// The model's state after the creation of `results` at `next` from
+/// `before`.
 fn created_state(before: &State, entries: &[(String, V)], results: &[Made], next: u64) -> State {
     let mut st = before.clone();
     let mut n = 0;
@@ -1852,7 +1847,7 @@ fn folder_account(m: &mut Mta<'_>, e: &mut Eng<'_>, acct: u8, boxes: u16) {
 }
 
 #[test]
-fn folders_are_created_as_postgres_creates_them() {
+fn folders_are_created_in_order() {
     with_clock(64, |m, _, e, _| {
         // A child named "Child" under Archive: not a top-level name.
         ok(m.txn(
@@ -1902,7 +1897,7 @@ fn folders_are_created_as_postgres_creates_them() {
         assert_eq!(results, [Made::Invalid, Made::Exists]);
         assert_eq!(next, 11);
         assert!(calls.is_empty());
-        // A deletion's Txn: 4a's mailbox_destroy.
+        // A deletion's Txn: mailbox_destroy.
         let before = state(m, e, ACCOUNT);
         ok(m.txn(
             e,
@@ -2089,7 +2084,7 @@ fn the_largest_folder_creation_is_one_txn() {
 
 // ---- Email/set create: drafts ---------------------------------------------------
 
-/// A draft as postgres_drafts::prepare leaves it.
+/// A draft as td-mta prepares it.
 #[derive(Clone)]
 struct Draft {
     email: V,
@@ -2118,10 +2113,10 @@ fn draft(n: u8) -> Draft {
 const BODY_CAP: u64 = 10_000;
 const BLOB_CAP: u64 = 100;
 
-/// td-mta's port of publish: select_thread by 4a's thread_anchor in
-/// the snapshot (the first requested Message-ID found), then the Txn of
-/// publish_begin, draft_attachments when there are sources,
-/// draft_create and the interpretation's receive_interpretations.
+/// td-mta's plan of a draft: thread_anchor in the snapshot (the first
+/// requested Message-ID found names the thread), then the Txn of
+/// publish_begin, draft_attachments when there are sources, and
+/// draft_create.
 fn plan_draft(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
@@ -2168,7 +2163,7 @@ fn plan_draft(
     (thread, fresh, calls)
 }
 
-/// The model's state after PostgreSQL's publish of `d` into `thread`.
+/// The model's state after the creation of `d` in `thread`.
 fn drafted_state(before: &State, d: &Draft, thread: &V, fresh: bool) -> State {
     let mut st = before.clone();
     let old = sequence_of(before);
@@ -2274,7 +2269,7 @@ fn draft_world(m: &mut Mta<'_>, e: &mut Eng<'_>) {
 }
 
 #[test]
-fn a_draft_is_created_as_postgres_creates_it() {
+fn a_draft_writes_its_rows() {
     with_clock(64, |m, db, e, _| {
         draft_world(m, e);
         // A reply: its In-Reply-To names email 1's anchor, so the draft
@@ -2432,7 +2427,7 @@ fn a_draft_s_guards_refuse_and_apply_nothing() {
         // cap, commit.
         let (_, _, calls) = plan_draft(m, e, &draft(1), (100 + len, 7));
         ok(send_draft(m, db, e, &draft(1), &calls));
-        // admit()'s exception: a charge of 0 bytes passes over its cap.
+        // A charge of 0 bytes passes over its cap.
         let mut empty = draft(4);
         empty.body = vec![];
         let (_, _, calls) = plan_draft(m, e, &empty, (0, BLOB_CAP));
@@ -2440,11 +2435,10 @@ fn a_draft_s_guards_refuse_and_apply_nothing() {
     });
 }
 
-/// publish's attachment check: a source blob is the draft's when an
-/// email or a submission references it, or the presenting device's
-/// lease of it is unexpired at the clock.
+/// A source blob is the draft's when an email or a submission has it, or
+/// the presenting device's lease of it is unexpired at the clock.
 #[test]
-fn a_draft_s_attachments_are_authorized_as_postgres_authorizes_them() {
+fn a_draft_s_attachments_are_authorized() {
     with_clock(64, |m, db, e, _| {
         draft_world(m, e);
         let body: &[u8] = b"attachment";
@@ -2545,10 +2539,9 @@ fn a_draft_s_attachments_are_authorized_as_postgres_authorizes_them() {
 
 // ---- Email/set filing ----------------------------------------------------------
 
-/// filing::apply over the account's rows: (the results byte, whether
-/// the sequence advances), and the rows it writes into `st` at
-/// old + 1. 1 is Updated, 2 NotFound, 3 InvalidMailbox, as
-/// publish_record's.
+/// The model of a filing over the account's rows: (the result, whether
+/// the sequence advances), and the rows it writes into `st` at old + 1.
+/// 1 is updated, 2 not found, 3 an invalid mailbox.
 fn pg_filing(st: &mut State, email: &V, movement: Option<(&V, &V)>) -> (u8, bool) {
     let old = sequence_of(st);
     let next = old + 1;
@@ -2610,7 +2603,7 @@ fn pg_filing(st: &mut State, email: &V, movement: Option<(&V, &V)>) -> (u8, bool
         2,
         vec![V::U(next), V::U(0), V::U(3), V::U(2), email.clone()],
     );
-    // row_number() OVER (ORDER BY id) of the updated mailboxes.
+    // The updated mailboxes' changes follow the email's, in id order.
     mailboxes.sort();
     for (n, b) in mailboxes.iter().enumerate() {
         set(st, "d2_mailboxes", b, 6, V::U(next));
@@ -2625,8 +2618,8 @@ fn pg_filing(st: &mut State, email: &V, movement: Option<(&V, &V)>) -> (u8, bool
     (1, true)
 }
 
-/// td-mta's port: the reads in one snapshot decide as apply does,
-/// then one Txn of 4a's statements when there is something to write.
+/// td-mta's plan of a filing: the reads in one snapshot decide, then one
+/// Txn when there is something to write.
 fn plan_filing(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
@@ -2704,7 +2697,7 @@ fn plan_filing(
 }
 
 #[test]
-fn filing_is_postgres_s_from_4a_s_statements() {
+fn filing_moves_and_clears_the_draft() {
     with_clock(64, |m, _, e, _| {
         // Email 4: a draft already read; email 6: an unread draft whose
         // 300 other keywords sort before `$draft`, past a page of 257.
