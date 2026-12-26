@@ -244,6 +244,25 @@ fn delete_keeps_the_starting_parent_open() {
     assert!(!dir.join("moved/tree").exists());
 }
 
+/// A file replaced or gone since the walk met it leaves its batch; the
+/// command still runs for the others, and not at all when none is left.
+#[test]
+fn a_batch_runs_without_the_files_that_changed_since_the_walk() {
+    let dir = td_fs::TempDir::new("td-util-find-batch").unwrap();
+    for name in ["f1", "f2", "f3"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    for (change, printed) in [
+        ("rm f1; echo new > new; mv new f2", "batch ./f3\n"),
+        ("rm f2 f3", ""),
+    ] {
+        let batch = [".", "-name", "f?", "-exec", "echo", "batch", "{}", "+"];
+        let action = ["-name", "f3", "-exec", "sh", "-c", change, ";"];
+        let (status, out) = find(&dir, &[&batch[..], &action[..]].concat());
+        assert_eq!((status, out.as_str()), (1, printed), "{change}");
+    }
+}
+
 #[test]
 fn exec_rejects_a_path_replaced_during_the_walk() {
     for (policy, end) in [("-P", ";"), ("-P", "+"), ("-L", ";"), ("-L", "+")] {

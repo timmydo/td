@@ -464,11 +464,8 @@ impl<'a> Walk<'a> {
         }
         let argv = batch.argv;
         let mut paths = std::mem::take(&mut batch.paths);
-        if paths
-            .iter()
-            .all(|(name, identity)| self.unchanged(Path::new(name), *identity))
-            && self.run(argv, &paths) != Some(0)
-        {
+        paths.retain(|(name, identity)| self.unchanged(Path::new(name), *identity));
+        if !paths.is_empty() && self.run(argv, &paths) != Some(0) {
             self.status = 1;
         }
         paths.clear();
