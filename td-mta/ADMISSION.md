@@ -155,8 +155,16 @@ database session's sixteen transactions (POSTGRES.md), so a peer that
 repeats MAIL/RCPT/RSET makes the worker renew that session once per
 sixteen checks. On rate exhaustion, the
 receiver replies to MAIL with 421 4.7.0 and closes (DESIGN.md section 9).
-A paused DATA sender consumes one permit,
-and exhaustion waits before 354 without allocating another incoming body.
+A paused DATA sender consumes one permit, and exhaustion waits before 354
+without allocating another incoming body, for 15 seconds or the configured
+admission time if that is longer. While one waits because all four permits
+are taken, the sender furthest behind `minimum_rate` loses its connection and
+its permit; nothing of its message is kept, and it can try again. A sender is
+behind once what it sent since its 354 arrived ten seconds later than at that
+rate, and what it sent faster counts for ten seconds at most. So one that
+pauses is safe for ten seconds, and one that waits outlasts it. With a permit
+free a slow sender keeps the whole DATA time. Waiting for the peer's own
+second permit ends nobody's DATA.
 
 For an HTTP transfer of admitted maximum B bytes, use
 `max(120 seconds, 30 seconds + ceil(B / minimum_rate))`. The default minimum

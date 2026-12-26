@@ -36,6 +36,9 @@ pub enum Recipient {
 pub enum Failure {
     /// No publication or new work was consumed; retain the original deadline.
     Retry,
+    /// As `Retry`, from `begin` only: every place for DATA is taken, and this
+    /// peer may have another.
+    Full,
     HeaderLimit,
     Refused(Error),
 }

@@ -7,7 +7,7 @@ use crate::{
     },
     clock::RuntimeClock,
     ids::AccountId,
-    ports::{Clock, Error},
+    ports::{Clock, Error, Tick},
     smtp_rate::PeerKey,
     smtp_session::{Envelope, Settings},
     smtp_storage::{Begin, Failure},
@@ -19,6 +19,41 @@ use std::{
         Arc, Mutex, TryLockError,
     },
 };
+
+/// How far a sender of DATA may fall behind the minimum rate, and how long
+/// one that sends nothing is therefore safe.
+const PACE_MS: u64 = 10_000;
+/// How long one that waits for a place does so. It is longer than the slowest
+/// sender is safe.
+pub(crate) const PLACE_SECONDS: u64 = 15;
+
+/// Whether a sender of DATA keeps to a minimum rate. What it sent faster
+/// does not count for longer than [`PACE_MS`].
+pub(crate) struct Pace {
+    /// Until when it does if it sends nothing more, in microseconds.
+    until: u64,
+    /// Bytes a second.
+    rate: u64,
+}
+impl Pace {
+    pub(crate) fn new(now: Tick, rate: u64) -> Self {
+        Self {
+            until: Self::latest(now),
+            rate: rate.max(1),
+        }
+    }
+    fn latest(now: Tick) -> u64 {
+        now.0.saturating_add(PACE_MS).saturating_mul(1000)
+    }
+    pub(crate) fn received(&mut self, bytes: usize, now: Tick) {
+        let time = (bytes as u64).saturating_mul(1_000_000) / self.rate;
+        self.until = self.until.saturating_add(time).min(Self::latest(now));
+    }
+    /// For how many microseconds it has been too slow, if it is.
+    pub(crate) fn behind(&self, now: Tick) -> Option<u64> {
+        now.0.saturating_mul(1000).checked_sub(self.until)
+    }
+}
 
 pub(crate) struct Admissions {
     occupied: [AtomicBool; crate::limits::SMTP_DATA_JOBS],
@@ -56,7 +91,7 @@ impl Admissions {
                 return Ok(Permit(occupied));
             }
         }
-        Err(Failure::Retry)
+        Err(Failure::Full)
     }
 }
 pub(crate) struct Permit<'a>(&'a AtomicBool);
@@ -240,7 +275,7 @@ mod tests {
         let d = slots.acquire(sibling).unwrap();
         assert!(matches!(
             slots.acquire(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            Err(Failure::Retry)
+            Err(Failure::Full)
         ));
         let lock = slots.peers.lock().unwrap();
         std::thread::scope(|scope| scope.spawn(|| drop(a)).join().unwrap());
@@ -254,6 +289,34 @@ mod tests {
         let fresh2 = slots.acquire(second).unwrap();
         assert!(matches!(slots.acquire(second), Err(Failure::Retry)));
         drop((fresh, fresh2));
+    }
+
+    #[test]
+    fn a_sender_keeps_its_place_as_long_as_it_keeps_the_minimum_rate() {
+        const SECOND: u64 = 1000;
+        let behind = |pace: &Pace, second| pace.behind(Tick(second * SECOND)).is_some();
+        // One that sends nothing.
+        let pace = Pace::new(Tick(0), 1000);
+        assert!(!behind(&pace, 9) && behind(&pace, 10));
+        // One that sends as fast as it must, and one half as fast.
+        let (mut enough, mut half) = (Pace::new(Tick(0), 1000), Pace::new(Tick(0), 1000));
+        for tenth in 1..=6000 {
+            let now = Tick(tenth * SECOND / 10);
+            enough.received(100, now);
+            half.received(50, now);
+            assert_eq!(enough.behind(now), None);
+            assert_eq!(half.behind(now).is_some(), tenth >= 200, "{tenth}");
+        }
+        // One that sent much at first is not safe for longer.
+        let mut early = Pace::new(Tick(0), 1000);
+        early.received(1_000_000, Tick(SECOND));
+        assert!(!behind(&early, 10) && behind(&early, 11));
+        // The longer one is behind, the slower it is.
+        let mut other = Pace::new(Tick(0), 1000);
+        other.received(500, Tick(SECOND));
+        let late = Tick(60 * SECOND);
+        assert!(pace.behind(late) > other.behind(late));
+        const { assert!(PLACE_SECONDS * SECOND > PACE_MS) };
     }
 
     #[test]

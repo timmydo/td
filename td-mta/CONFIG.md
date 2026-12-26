@@ -236,7 +236,8 @@ SMTP DATA residency has separate fixed bounds: four jobs total, at most two
 per peer. Session limits and DATA admission group by IPv4 address (including
 IPv4-mapped addresses) or IPv6 /64. Raising
 `smtp_sessions` or `smtp_per_peer` does not raise those DATA bounds. Saturation
-waits before 354 within the existing admission deadline and then temporarily
+waits before 354 for at least 15 seconds, in which a sender slower than
+`minimum_rate` gives up its place (ADMISSION.md), and then temporarily
 refuses; it does not allocate an extra message buffer. The per-peer accepted-mail
 rate (DESIGN.md section 9) is likewise fixed and has no operator key.
 

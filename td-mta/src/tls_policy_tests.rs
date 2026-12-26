@@ -40,7 +40,7 @@ use crate::{
 };
 use std::{
     io::{self, Cursor},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use td_crypto::{Crypto, Provider, TlsPhase, P256_PKCS8_CAPACITY};
 
@@ -975,7 +975,7 @@ mod receiving_startup {
         tls_admission::HandshakePool,
     };
     use std::{
-        io::{BufRead, BufReader},
+        io::{BufRead, BufReader, Write as _},
         net::{TcpListener, TcpStream},
         sync::mpsc,
         time::Duration,
@@ -1126,6 +1126,204 @@ mod receiving_startup {
                         }
                     });
                 }
+            })
+            .unwrap();
+    }
+
+    /// Has two places for DATA, and says how much came in all.
+    #[derive(Default)]
+    struct Two {
+        taken: AtomicUsize,
+        bytes: AtomicUsize,
+    }
+    struct Place<'a>(&'a Two);
+    impl Drop for Place<'_> {
+        fn drop(&mut self) {
+            self.0.taken.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl Job for Place<'_> {
+        fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+            self.0.bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+            Ok(())
+        }
+        fn prepare(&mut self, _: Deadline) -> Result<(), Failure> {
+            Ok(())
+        }
+        fn commit(&mut self) -> Result<Completion, Failure> {
+            Err(Failure::Refused(Error::Invalid))
+        }
+    }
+    impl Storage for Two {
+        type Job<'a> = Place<'a>;
+        fn capacity(&self) -> u64 {
+            u64::MAX
+        }
+        fn ready(&self, _: AccountId, _: Deadline) -> Result<(), Error> {
+            Ok(())
+        }
+        fn recipient(
+            &self,
+            _: AccountId,
+            _: Option<u64>,
+            _: Deadline,
+        ) -> Result<Recipient, Failure> {
+            Ok(Recipient::Accepted)
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn begin(
+            &self,
+            _: Begin<'_, '_>,
+            _: &mut td_crypto::SystemEntropy,
+        ) -> Result<Place<'_>, Failure> {
+            // Only the storage worker takes places.
+            if self.taken.load(Ordering::SeqCst) == 2 {
+                return Err(Failure::Full);
+            }
+            self.taken.fetch_add(1, Ordering::SeqCst);
+            Ok(Place(self))
+        }
+    }
+
+    /// Real time, and what a test adds to it.
+    struct Ahead(std::time::Instant, AtomicU64);
+    impl Clock for Ahead {
+        fn sample(&self) -> Result<Time, Error> {
+            let passed = self.0.elapsed().as_millis() as u64;
+            Ok(Time {
+                utc_ms: 1_800_000_000_000,
+                monotonic: Tick(passed + self.1.load(Ordering::SeqCst)),
+            })
+        }
+    }
+
+    /// Send a command, if any, and read the reply to it.
+    fn reply(client: &mut BufReader<TcpStream>, command: &str) -> String {
+        client.get_mut().write_all(command.as_bytes()).unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(client.read_line(&mut line).unwrap(), 0, "{command}");
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return line;
+            }
+        }
+    }
+
+    #[test]
+    fn a_sender_that_is_too_slow_gives_its_place_to_one_that_waits() {
+        let _guard = serial();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let source = source(false)
+            .replace("127.0.0.1:25", &address.to_string())
+            .replace(
+                "session_limit = 1\nper_peer_limit = 1",
+                "session_limit = 3\nper_peer_limit = 3",
+            )
+            + "[limits]\nsmtp_sessions = 8\nsmtp_per_peer = 4\n";
+        let material = Material::new();
+        let mut set = GenerationSet::at_startup();
+        let configuration = resolved(&source);
+        let prepared = TlsPolicies::prepare(
+            set.reserve().unwrap(),
+            &configuration,
+            material.clock.clone(),
+            |request| material.open(request),
+        )
+        .unwrap();
+        drop(set.publish(prepared).unwrap());
+        let policies = set.current().unwrap();
+        let candidate = configuration.candidate();
+        let validated = candidate.resources();
+        let pool = HandshakePool::new(validated.resources().limits().tls_handshakes).unwrap();
+        let clock = Arc::new(Ahead(std::time::Instant::now(), AtomicU64::new(0)));
+        let allocation = td_alloc::Alloc::UNLIMITED;
+        let storage = Two::default();
+        let come = |bytes: usize| {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while storage.bytes.load(Ordering::SeqCst) < bytes {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        candidate
+            .with_graph(|records, graph| {
+                let view = records.view(graph).unwrap();
+                let listeners = view.listeners().unwrap();
+                let row = (0..listeners.len())
+                    .find_map(|i| {
+                        listeners
+                            .listener(i)
+                            .unwrap()
+                            .filter(|row| row.name == "smtp")
+                    })
+                    .unwrap();
+                let bound = [BoundListener::new(socket, row, &policies).unwrap()];
+                let receiving = Receiving {
+                    allocation: &allocation,
+                    storage: &storage,
+                    routes: records.routes(),
+                    resources: validated.resources(),
+                    admission: validated.admission(),
+                    timeouts: validated.timeouts(),
+                    policies: &policies,
+                    handshakes: &pool,
+                    listeners: &bound,
+                    clock: clock.clone(),
+                    rates: crate::smtp_rate::Policy::DEFAULT,
+                };
+                let control = Control::default();
+                std::thread::scope(|scope| {
+                    let (ready, rx) = mpsc::channel();
+                    let server = scope.spawn(|| {
+                        let ready = move || ready.send(()).map_err(|_| Error::Conflict);
+                        receiving.run_with_resolvers(&control, ready, &[])
+                    });
+                    let stop = Stop(&control);
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let sender = || {
+                        let stream = TcpStream::connect(address).unwrap();
+                        let timeout = Some(Duration::from_secs(5));
+                        stream.set_read_timeout(timeout).unwrap();
+                        let mut sender = BufReader::new(stream);
+                        assert!(reply(&mut sender, "").starts_with("220 "));
+                        for command in [
+                            "EHLO sender.test\r\n",
+                            "MAIL FROM:<carol@sender.test>\r\n",
+                            "RCPT TO:<main@example.test>\r\n",
+                        ] {
+                            let line = reply(&mut sender, command);
+                            assert!(line.starts_with("250 "), "{line}");
+                        }
+                        sender
+                    };
+                    let [mut quick, mut slow, mut third] = [(); 3].map(|()| sender());
+                    for sender in [&mut quick, &mut slow] {
+                        assert!(reply(sender, "DATA\r\n").starts_with("354 "));
+                    }
+                    slow.get_mut().write_all(b"Subject: Slow\r\n").unwrap();
+                    clock.1.fetch_add(6000, Ordering::SeqCst);
+                    let text = "x".repeat(70) + "\r\n";
+                    let text = text.repeat(600 * 1024 / text.len());
+                    quick.get_mut().write_all(text.as_bytes()).unwrap();
+                    come(text.len() + 15);
+                    third.get_mut().write_all(b"DATA\r\n").unwrap();
+                    // Nobody is too slow yet.
+                    std::thread::sleep(Duration::from_millis(300));
+                    assert_eq!(storage.taken.load(Ordering::SeqCst), 2);
+                    assert!(third.buffer().is_empty());
+                    clock.1.fetch_add(5000, Ordering::SeqCst);
+                    let line = reply(&mut third, "");
+                    assert!(line.starts_with("354 "), "{line}");
+                    assert!(matches!(slow.read_line(&mut String::new()), Ok(0) | Err(_)));
+                    // The other one goes on.
+                    quick.get_mut().write_all(b"more\r\n").unwrap();
+                    come(text.len() + 15 + 6);
+                    drop(stop);
+                    server.join().unwrap().unwrap();
+                });
             })
             .unwrap();
     }
