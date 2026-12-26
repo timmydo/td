@@ -21,6 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
+use td_db::{
+    cache::{Cache, MIN_FRAMES},
+    db::{Db, DbConfig},
+    engine::Engine,
+    io::{Clock, FileStorage, SystemClock},
+    store::CreateOptions,
+};
 use td_db_client::client::{
     Client, Continuation, Error, Outcome, Refusal, Resolved, Transport, TransportError,
 };
@@ -1056,6 +1063,49 @@ fn a_store_without_a_schema_takes_its_first_online() {
     let mut c = connect(&f, "app", &s, &b);
     let e = c.hello(&digest(V1.as_bytes()), "c").unwrap().store_epoch;
     put(&mut c, e, 1, 1).unwrap();
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
+/// A clock that was two hours ahead when it made a store.
+struct Ahead(SystemClock);
+impl Clock for Ahead {
+    fn wall_ms(&self) -> i64 {
+        self.0.wall_ms() + 7_200_000
+    }
+    fn monotonic_ns(&self) -> u64 {
+        self.0.monotonic_ns()
+    }
+}
+
+#[test]
+fn a_store_whose_clock_is_ahead_is_still_maintained() {
+    let f = Fixture::new(None, &config(""));
+    {
+        // Over the file `create` made, which has the flag btrfs needs.
+        let mut open = std::fs::OpenOptions::new();
+        let file = open.read(true).write(true).open(&f.store).unwrap();
+        let storage = FileStorage::with_size(file, 0).unwrap();
+        let clock = Ahead(SystemClock::new());
+        let opts = CreateOptions {
+            size: 64 * MIB,
+            log_bytes: 16 * MIB,
+            store_id: [1; 16],
+            store_epoch: [2; 16],
+            now_ms: clock.wall_ms(),
+        };
+        let cache = Cache::new(&budget(), &storage, MIN_FRAMES).unwrap();
+        let db = Db::new(cache, clock, &DbConfig::default()).unwrap();
+        Engine::create(&db, &opts).unwrap().checkpoint().unwrap();
+    }
+    let child = f.start();
+    let mut a = f.admin();
+    prepare(&mut a, V1.as_bytes(), 4096).unwrap();
+    activate(&mut a, adm::ACTIVATE).unwrap();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    c.hello(&digest(V1.as_bytes()), "c").unwrap();
     drop(c);
     assert!(f.stop(child).success());
 }

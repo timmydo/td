@@ -1639,7 +1639,7 @@ fn run_admin(
     op_id: [u8; 16],
     request: &[u8],
 ) -> Result<Outcome, Error> {
-    let now = u64::try_from(hub.db.clock().wall_ms()).unwrap_or(0);
+    let now = u64::try_from(hub.db.store_now_ms()?).unwrap_or(0);
     let r = TxnRequest {
         role: ADMIN_ROLE,
         op_id,
