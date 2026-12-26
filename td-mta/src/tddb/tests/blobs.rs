@@ -189,7 +189,8 @@ pub(super) fn with_a_photo(bytes: usize) -> String {
 #[test]
 fn a_message_with_a_large_attachment_is_kept_whole() {
     let mail = with_a_photo(10_000_000);
-    let store = Server::sized(td_mta_schema::SCHEMA, "256M", "max-size 256M\n");
+    // The store grows for it while the sender waits.
+    let store = Server::sized(td_mta_schema::SCHEMA, "18M", "max-size 1G\ngrow-below 0\n");
     let mut site = Site::on(td_mta_schema::SCHEMA, store);
     site.quotas.body_bytes = 1 << 30;
     let reply = send(
@@ -200,6 +201,7 @@ fn a_message_with_a_large_attachment_is_kept_whole() {
         300_000,
     );
     assert!(reply.starts_with("250 "), "{reply}");
+    assert!(site.store.stat("grows ") > 0);
     let ids = [local(all(&site, EmailScope::All, true, 1).0[0])];
     let args = json!({"ids": ids, "properties": ["blobId"]});
     let shown = super::changes::ask(site.service(), &site.password, "Email/get", args);

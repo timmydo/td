@@ -326,8 +326,9 @@ The store is created at 256 MiB and grows as mail comes, up to 256 GiB, so its
 disk is what ends it. Give the data disk at least twice the room of the mail:
 a backup is first written whole beside the store, and the archive of an account
 being moved in needs its room as well. 100 GiB is enough for 45 GiB of mail.
-When the store is full or its disk is, incoming mail is refused with a
-temporary error and nothing is lost at the sender. The store admits 64
+While the store grows, a message that has no room yet waits up to 20 seconds.
+When the store is full or its disk is, incoming mail is refused after that with
+a temporary error and nothing is lost at the sender. The store admits 64
 connections and caches 64 MiB.
 
 Each service process plans its buffers against its own 704 MiB budget

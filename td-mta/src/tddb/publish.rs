@@ -19,6 +19,11 @@ const PAUSE: Duration = Duration::from_millis(3);
 /// The same after having asked it many times.
 const PAUSE_MAX: Duration = Duration::from_millis(250);
 
+/// How long an upload waits for the store to grow, but no more than half of
+/// its job's time. A growth takes a few seconds; a sender told to come back
+/// takes minutes.
+const ROOM: Duration = Duration::from_secs(20);
+
 /// Why an attempt stored nothing, as far as is known.
 pub(super) enum Stop {
     /// It certainly stored nothing, and may be made again.
@@ -75,8 +80,9 @@ fn wait(pause: &mut Duration, job: Instant) -> bool {
 ///
 /// The store refuses an upload as busy while a commit or other uploads hold
 /// the room for it, or the role has as many as it may. That passes, so this
-/// asks again until `job`. A connection that keeps one it has not used yet
-/// calls [`upload_second`].
+/// asks again until `job`. One that has no room at all grows, which it gets
+/// [`ROOM`] for. A connection that keeps one it has not used yet calls
+/// [`upload_second`].
 pub(super) fn upload<T: Transport>(
     db: &mut Writer<'_, T>,
     content: (&[u8], &[u8; 32]),
@@ -108,11 +114,15 @@ fn upload_until<T: Transport>(
     mut before: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<[u8; 32], Error> {
     let mut pause = PAUSE;
+    let now = Instant::now();
+    let room = ROOM.min(job.saturating_duration_since(now) / 2);
+    let room = now.checked_add(room).map_or(busy, |end| end.min(busy));
     loop {
         let timeout = left(job).clamp(1, UPLOAD_TIMEOUT_MAX_MS);
         match db.blob_begin(bytes.len() as u64, digest, timeout) {
             Ok(()) => break,
             Err(client::Error::Refused(Refusal::Busy)) if wait(&mut pause, busy) => {}
+            Err(client::Error::Aborted(AbortReason::Space)) if wait(&mut pause, room) => {}
             Err(error) => return Err(client_error(error)),
         }
     }
