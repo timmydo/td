@@ -10,7 +10,7 @@ use td_mux_core::Grid;
 
 pub const CAP: usize = 4096;
 pub const REASON: usize = 96;
-// The renderer emits neither of these C0 bytes. An unmarked EOF is an error.
+// The renderer emits none of these three C0 bytes. An unmarked EOF is an error.
 pub const DONE: u8 = 0;
 pub const FAILED: u8 = 1;
 /// The session went to another terminal.

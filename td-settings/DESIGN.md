@@ -73,7 +73,8 @@ Give **Trust and prepare** a separate target from **Review setup**
 and **Next page**, including in compact layouts. Run `worker setup-new`
 on a background thread with literal arguments. Closing Settings waits
 for the launch attempt to finish. A launched child continues on its own.
-The transport is fixed to `/bin/ssh -T -oBatchMode=yes ALIAS ready`.
+The transport is fixed to `/bin/ssh -T -oBatchMode=yes
+-oRemoteCommand=none ALIAS ready`.
 The worker checks for a prior profile under its enrollment lock, builds
 the trusted tools and saves the disabled profile. Closing the window
 does not cancel preparation. On failure, retain editable input only

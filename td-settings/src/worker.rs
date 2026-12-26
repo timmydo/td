@@ -312,6 +312,8 @@ pub(super) fn prepare(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<C
         "/bin/ssh",
         "-T",
         "-oBatchMode=yes",
+        // The person's configuration may give this host a command for logins.
+        "-oRemoteCommand=none",
         host,
         "ready",
     ]);
@@ -372,6 +374,7 @@ mod tests {
                 "/bin/ssh",
                 "-T",
                 "-oBatchMode=yes",
+                "-oRemoteCommand=none",
                 host,
                 "ready"
             ])));

@@ -1394,6 +1394,7 @@ mod tests {
                 "/bin/ssh",
                 "-T",
                 "-oBatchMode=yes",
+                "-oRemoteCommand=none",
                 "my-builder",
                 "ready"
             ]));
@@ -1572,6 +1573,7 @@ mod tests {
                 "/bin/ssh",
                 "-T",
                 "-oBatchMode=yes",
+                "-oRemoteCommand=none",
                 "my-builder",
                 "ready"
             ]));
