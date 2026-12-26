@@ -328,6 +328,9 @@ pub struct Mixer {
     out_frames_mixed: u64,
     /// Frames the sink has accepted, ever.
     out_frames_written: u64,
+    /// Where the device epoch began: `out_frames_written` when the ring was
+    /// last emptied.
+    epoch_base: u64,
     /// The device's own delay, as of the last pump.
     device_delay: u64,
     /// A removed stream contributed frames that remain in the stopped ring.
@@ -369,6 +372,7 @@ impl Mixer {
             pending_at: 0,
             out_frames_mixed: 0,
             out_frames_written: 0,
+            epoch_base: 0,
             device_delay: 0,
             retired_priming_contributed: false,
             resuming: false,
@@ -911,7 +915,12 @@ impl Mixer {
     /// audio. The server does this before applying commands from the same poll
     /// wake so CORK and DRAIN cannot retroactively change a crossed endpoint.
     pub fn observe_playhead<S: AudioSink>(&mut self, sink: &mut S) -> io::Result<()> {
-        self.device_delay = sink.device_delay()?;
+        // Frames accepted since the ring was last emptied bound what it can
+        // hold. DELAY can say more: HD-audio adds its FIFO to a running PCM and
+        // the kernel keeps that figure across `PREPARE`, so a stopped, empty
+        // ring would hold the last frames of a DRAIN forever.
+        let accepted = self.out_frames_written.saturating_sub(self.epoch_base);
+        self.device_delay = sink.device_delay()?.min(accepted);
         // Settle first: a due candidate retains its run reservation until its
         // exact event replaces that record. Retiring first would let the
         // candidate escape the shared run/event ceiling.
@@ -1388,6 +1397,7 @@ impl Mixer {
 
     fn rebase_forgiving(&mut self, forgiven: bool) {
         self.device_delay = 0;
+        self.epoch_base = self.out_frames_written;
         self.reset_priming_contributions();
         self.settle_underflows(forgiven);
         // The ring's contents are GONE — `PREPARE` discards them — so frames

@@ -6234,6 +6234,55 @@ pub(crate) mod tests {
         server.shutdown();
     }
 
+    /// An underrun during a DRAIN, on a device whose DELAY keeps its FIFO
+    /// across PREPARE: the ring runs dry as the tail ends, and the drain is
+    /// answered from the epoch that ended rather than held on frames the
+    /// stopped device will never play.
+    #[test]
+    fn an_underrun_during_a_drain_answers_it() {
+        let path = socket_path("drain-underrun");
+        let _ = std::fs::remove_file(&path);
+        let mut sink = MemorySink::new(crate::sink::Spec::fixed(), 8_192, 1_024);
+        sink.fifo_frames = 64;
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            Policy::for_uid(own_uid()),
+        )
+        .unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(&auth_packet()).unwrap();
+        passes(&mut server, 2);
+        client.write_all(&create_request(2, false)).unwrap();
+        passes(&mut server, 2);
+        client.write_all(&audio(0, 9_600, 900)).unwrap();
+        client
+            .write_all(&build(command::DRAIN_PLAYBACK_STREAM, 3, |writer| {
+                writer.u32(0);
+            }))
+            .unwrap();
+        passes(&mut server, 10);
+        assert!(server.sink.is_running());
+        assert!(reply_packet(&drain_socket(&mut client), 3).is_none());
+
+        // The whole tail plays and the ring runs dry.
+        for _ in 0..20 {
+            server.sink.advance(1_024);
+            passes(&mut server, 1);
+        }
+        assert!(server.sink.underruns > 0);
+        assert_eq!(server.sink.frames_written(), 9_600);
+        assert!(!server.sink.is_running());
+        assert!(
+            reply_packet(&drain_socket(&mut client), 3).is_some(),
+            "the drain waits on a stopped, empty ring"
+        );
+        assert_eq!(server.mixer.ring_frames(), 0);
+        assert!(!server.mixer.sink_is_running(), "an empty sink runs");
+        server.shutdown();
+    }
+
     /// A stream's last periods, still queued when a switch takes the old
     /// ring, are not stranded in a new one that never starts: once nothing
     /// more has come from the stream for `SWITCH_SETTLE`, device-0 starts

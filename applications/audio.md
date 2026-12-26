@@ -344,6 +344,9 @@ the application-visible ring through the device output. The `fifo_size` in
 `snd_pcm_hw_params` is the configured FIFO capacity, not its current
 occupancy; adding it to `DELAY` double-counts hardware latency, makes the
 client clock late, and can prevent a bounded drain from ever reaching zero.
+Nor is `DELAY` taken as more than the frames accepted since the ring was last
+emptied: a card may still add its FIFO after `PREPARE`, and a stopped, empty
+ring holds nothing, whatever it reports.
 The read-back ring is admitted only through one second at its exact negotiated
 rate. Device shutdown gives that ring one absolute monotonic 1.28-second
 deadline, sampling no faster than every 20 ms even when the PCM remains

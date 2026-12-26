@@ -222,6 +222,10 @@ pub struct MemorySink {
     period_offset: u64,
     write_limit: Option<usize>,
     delay_error: Option<i32>,
+    /// Frames DELAY adds for the hardware FIFO from the first `start` on,
+    /// `recover` included, as HD-audio does on an AMD controller.
+    pub fifo_frames: u64,
+    fifo_reported: u64,
     /// Each mute the device's own output stage was told to follow, in
     /// order, and how many there were.
     followed: [bool; 8],
@@ -249,6 +253,8 @@ impl MemorySink {
             period_offset: 0,
             write_limit: None,
             delay_error: None,
+            fifo_frames: 0,
+            fifo_reported: 0,
             followed: [false; 8],
             follows: 0,
             follow_fails: false,
@@ -351,7 +357,7 @@ impl AudioSink for MemorySink {
         if let Some(error) = self.delay_error {
             return Err(io::Error::from_raw_os_error(error));
         }
-        Ok(self.queued)
+        Ok(self.queued.saturating_add(self.fifo_reported))
     }
 
     fn wait(&mut self, _timeout_ms: i32) -> io::Result<Wait> {
@@ -394,6 +400,7 @@ impl AudioSink for MemorySink {
 
     fn start(&mut self) -> io::Result<()> {
         self.running = true;
+        self.fifo_reported = self.fifo_frames;
         Ok(())
     }
 
