@@ -73,6 +73,11 @@ pub const HOST_ONLY: &[&str] = &[
     "verdict_journal.rs",
 ];
 
+/// The engine sources that decide only when a build runs and with how many
+/// jobs, by the memory it is granted. They name nothing host-only, as all
+/// engine code, but no verdict rests on them, so the fingerprint skips them.
+pub const SCHEDULES: &[&str] = &["check_memory.rs"];
+
 /// What the engine sources, the builder's and the engine crate's, compile
 /// in from outside those two trees, relative to the repo root. The
 /// fingerprint holds each; `every_builder_embed_is_fingerprinted` holds
@@ -145,6 +150,11 @@ pub fn is_host_only(rel: &str) -> bool {
     })
 }
 
+/// Whether the fingerprint holds the file `rel` under `builder/src`.
+pub fn is_fingerprinted(rel: &str) -> bool {
+    !is_host_only(rel) && !SCHEDULES.contains(&rel)
+}
+
 /// Whether `rel` is one of the directories above, so a walk need not enter
 /// it: the entry itself, not a file under it (`is_host_only` answers that).
 pub fn is_host_only_dir(rel: &str) -> bool {
@@ -167,6 +177,22 @@ mod tests {
             !is_host_only_dir("affected.rs"),
             "a file is not a directory entry"
         );
+    }
+
+    #[test]
+    fn the_fingerprint_holds_what_decides_a_verdict() {
+        for rel in [
+            "build.rs",
+            "main.rs",
+            "sandbox.rs",
+            "check_host.rs",
+            "sys.rs",
+        ] {
+            assert!(is_fingerprinted(rel), "{rel}");
+        }
+        assert!(!is_fingerprinted("check_memory.rs"));
+        assert!(!is_host_only("check_memory.rs"));
+        assert!(!is_fingerprinted("affected.rs"));
     }
 
     #[test]
@@ -196,7 +222,7 @@ mod tests {
     #[test]
     fn every_host_only_entry_exists() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in HOST_ONLY {
+        for entry in HOST_ONLY.iter().chain(SCHEDULES) {
             let path = src.join(entry.trim_end_matches('/'));
             match entry.strip_suffix('/') {
                 Some(_) => assert!(path.is_dir(), "{entry} is not a directory"),

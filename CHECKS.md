@@ -365,7 +365,8 @@ tests through).
   the line it runs, names no builder, and whose crate is not
   builder-coupled. Its key holds both builders' engine fingerprints
   (`td-builder engine-fingerprint`): the digest of every builder source
-  outside `engine_set::HOST_ONLY`, plus the engine's and the files it
+  outside `engine_set::HOST_ONLY` and `engine_set::SCHEDULES`, plus the
+  engine's and the files it
   includes. A runner is asked for its own; one that cannot answer is
   keyed by its loaded segments. The key also holds
   `PREFLIGHT_RECORDER_DIGEST`, the digest of the host-only code that
@@ -577,7 +578,8 @@ builder's engine sources — what a build can execute, with the seed digest
 table AND the local-source roster it compiles in, and not its routing,
 check loop, gates, isolated crypto-crate build or host commands
 (`install-apps`, `install-fonts`), which no check runs
-(`engine_set::HOST_ONLY`) — and the evaluator's own
+(`engine_set::HOST_ONLY`), nor the code that grants a build its memory and
+its count of jobs (`engine_set::SCHEDULES`) — and the evaluator's own
 sources, with the script that builds it for the gate and the crate files
 its shared modules compile in (`catalog::shared_embeds`), each as
 fingerprinted when its binary was built (`td-builder engine-fingerprint`

@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// sha256 over the builder's ENGINE sources — every file under `src/` but
-/// the host-only ones `engine_set` names, this script, this crate's manifest,
+/// those `engine_set` leaves out, this script, this crate's manifest,
 /// the engine crate's `src/` and manifest, the workspace manifest and lock,
 /// the repo's cargo config where present, since it shapes the binary as the
 /// manifests do, and the files those sources include from elsewhere
@@ -163,11 +163,11 @@ fn engine_source_fingerprint(manifest_dir: &Path) -> Result<String, Box<dyn Erro
         }
     }
     let src = manifest_dir.join("src");
-    let host_only = |rel: &str, is_dir: bool| match is_dir {
+    let skipped = |rel: &str, is_dir: bool| match is_dir {
         true => engine_set::is_host_only_dir(rel),
-        false => engine_set::is_host_only(rel),
+        false => !engine_set::is_fingerprinted(rel),
     };
-    walk_sources(&src, &src, &host_only, &mut files)?;
+    walk_sources(&src, &src, &skipped, &mut files)?;
     let engine_src = root.join("engine/src");
     walk_sources(&engine_src, &engine_src, &|_, _| false, &mut files)?;
     files.sort();
