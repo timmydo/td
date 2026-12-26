@@ -59,8 +59,8 @@ pub(crate) fn boot_render(
     if provisioned != ssh_policy::Provisioned::No {
         check_provisioned_keys(root, owner, ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS)?;
     }
-    if provisioned == ssh_policy::Provisioned::Forge {
-        forge_enrolled(root, owner)?;
+    if let Some((_, keys)) = provisioned.role_account() {
+        check_provisioned_keys(root, owner, keys)?;
     }
     if provisioned == ssh_policy::Provisioned::Devbox {
         check_provisioned_keys(root, owner, ssh_policy::SSHD_DEVBOX_AUTHORIZED_KEYS)?;

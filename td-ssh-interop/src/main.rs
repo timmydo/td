@@ -1325,8 +1325,9 @@ fn wanted_policy_lines(
 ) -> Vec<String> {
     use ssh_policy::{Form, Provisioned};
     let desktop = provisioned == Provisioned::No;
-    let forge = provisioned == Provisioned::Forge;
-    let primary_keys;
+    let role = provisioned.role_account();
+    let own = role.filter(|(name, _)| *name == user);
+    let listed;
     let keys: &str = if user == POLICY_PRIMARY {
         let mut keys = ssh_policy::SSHD_SELFTEST_AUTHORIZED_KEYS.to_string();
         let (space, kept) = if provisioned == Provisioned::Devbox {
@@ -1344,10 +1345,11 @@ fn wanted_policy_lines(
         if desktop || form == Form::Ordinary {
             keys.push_str(&format!(" {}", ssh_policy::SSHD_USER_AUTHORIZED_KEYS));
         }
-        primary_keys = keys;
-        &primary_keys
-    } else if forge && user == "td-git" {
-        "/var/lib/td/forge-key .ssh/authorized_keys"
+        listed = keys;
+        &listed
+    } else if let Some((_, keys)) = own {
+        listed = format!("{keys} {}", ssh_policy::SSHD_USER_AUTHORIZED_KEYS);
+        &listed
     } else if user == "td-admin" {
         "/var/lib/td-admin/authorized_keys"
     } else {
@@ -1358,20 +1360,17 @@ fn wanted_policy_lines(
         "permitrootlogin no".to_string(),
         format!("authorizedkeysfile {keys}"),
     ];
-    if desktop || forge || form == Form::Enforced {
+    if desktop || role.is_some() || form == Form::Enforced {
         lines.push(format!("allowusers {POLICY_PRIMARY}"));
-        for line in
-            std::iter::once("allowusers td-admin").chain(forge.then_some("allowusers td-git"))
-        {
-            lines.push(line.to_string());
-        }
+        lines.push("allowusers td-admin".to_string());
+        lines.extend(role.map(|(name, _)| format!("allowusers {name}")));
     } else {
         lines.push("allowusers none".to_string());
     }
     if user == "td-admin" {
         lines.push("forcecommand /bin/td-admin ssh".to_string());
     }
-    if user == "td-admin" || (forge && user == "td-git") {
+    if user == "td-admin" || own.is_some() {
         lines.push("permittty no".to_string());
         lines.push("maxsessions 1".to_string());
     }
@@ -1397,13 +1396,22 @@ fn image_policy_in_td_sshd(
         ("server enforced", Form::Enforced, Provisioned::Server),
         ("forge ordinary", Form::Ordinary, Provisioned::Forge),
         ("forge enforced", Form::Enforced, Provisioned::Forge),
+        ("mail ordinary", Form::Ordinary, Provisioned::Mail),
+        ("mail enforced", Form::Enforced, Provisioned::Mail),
         ("devbox ordinary", Form::Ordinary, Provisioned::Devbox),
         ("devbox enforced", Form::Enforced, Provisioned::Devbox),
     ] {
         let policy = ssh_policy::config(POLICY_PRIMARY, form, provisioned);
         let file = work.join("image_policy");
         fs::write(&file, &policy).map_err(|error| error.to_string())?;
-        for account in [POLICY_PRIMARY, "tester", "root", "td-admin", "td-git"] {
+        for account in [
+            POLICY_PRIMARY,
+            "tester",
+            "root",
+            "td-admin",
+            "td-git",
+            "td-mta",
+        ] {
             let output = run(Command::new(&tools.td_sshd)
                 .arg("-T")
                 .arg("-f")

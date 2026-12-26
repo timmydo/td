@@ -43,8 +43,23 @@ pub enum Provisioned {
     Server,
     /// The server plus a Git-only account with per-key forced commands.
     Forge,
+    /// The server plus the mail server's account, whose keys each force the
+    /// commands of one role.
+    Mail,
     /// The server plus the seed keys a devbox kept, in both forms.
     Devbox,
+}
+
+impl Provisioned {
+    /// The service account that takes SSH requests, and its root-owned keys.
+    /// Each key forces one role.
+    pub const fn role_account(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Forge => Some(("td-git", "/var/lib/td/forge-key")),
+            Self::Mail => Some(("td-mta", "/var/lib/td/mail-key")),
+            Self::No | Self::Server | Self::Devbox => None,
+        }
+    }
 }
 
 /// `td-sshd -f`'s file, in exactly td-ssh/DESIGN.md §5's subset: td-sshd refuses
@@ -54,35 +69,29 @@ pub enum Provisioned {
 pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> String {
     let (space, kept) = match provisioned {
         Provisioned::Devbox => (" ", SSHD_DEVBOX_AUTHORIZED_KEYS),
-        Provisioned::No | Provisioned::Server | Provisioned::Forge => ("", ""),
+        _ => ("", ""),
     };
     let provisioned_keys = match provisioned {
         Provisioned::No => String::new(),
-        Provisioned::Server | Provisioned::Forge | Provisioned::Devbox => format!(
+        _ => format!(
             " {SSHD_PROVISIONED_AUTHORIZED_KEYS} {SSHD_METADATA_AUTHORIZED_KEYS}{space}{kept}"
         ),
     };
-    let allow = match (provisioned, form) {
-        (Provisioned::Forge, _) => format!("AllowUsers {primary_name} td-admin td-git\n"),
-        (Provisioned::No, _) | (Provisioned::Server | Provisioned::Devbox, Form::Enforced) => {
+    let role_account = provisioned.role_account();
+    let allow = match (role_account, provisioned, form) {
+        (Some((name, _)), ..) => format!("AllowUsers {primary_name} td-admin {name}\n"),
+        (None, Provisioned::No, _) | (None, _, Form::Enforced) => {
             format!("AllowUsers {primary_name} td-admin\n")
         }
-        (Provisioned::Server | Provisioned::Devbox, Form::Ordinary) => String::new(),
+        (None, _, Form::Ordinary) => String::new(),
     };
-    let git = if provisioned == Provisioned::Forge {
-        "Match User td-git\n\tAuthorizedKeysFile /var/lib/td/forge-key .ssh/authorized_keys\n\tPermitTTY no\n\tMaxSessions 1\n"
-    } else {
-        ""
-    };
+    let roles = role_account.map_or(String::new(), |(name, keys)| {
+        format!("Match User {name}\n\tAuthorizedKeysFile {keys} .ssh/authorized_keys\n\tPermitTTY no\n\tMaxSessions 1\n")
+    });
     let admin = "Match User td-admin\n\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n";
     let remote_keys = match (provisioned, form) {
-        (Provisioned::No, _)
-        | (Provisioned::Server | Provisioned::Forge | Provisioned::Devbox, Form::Ordinary) => {
-            format!(" {SSHD_USER_AUTHORIZED_KEYS}")
-        }
-        (Provisioned::Server | Provisioned::Forge | Provisioned::Devbox, Form::Enforced) => {
-            String::new()
-        }
+        (Provisioned::No, _) | (_, Form::Ordinary) => format!(" {SSHD_USER_AUTHORIZED_KEYS}"),
+        (_, Form::Enforced) => String::new(),
     };
     format!(
         "Port 22\n\
@@ -94,7 +103,7 @@ pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> Strin
          LoginGraceTime 30\n\
          MaxAuthTries 3\n\
          MaxSessions 4\n\
-         {admin}{git}\
+         {admin}{roles}\
          Match User {primary_name}\n\
          \tAuthorizedKeysFile {SSHD_SELFTEST_AUTHORIZED_KEYS}{provisioned_keys}{remote_keys}\n"
     )

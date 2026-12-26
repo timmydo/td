@@ -1845,7 +1845,7 @@ td-firstboot/src/principals_tests.rs	unchecked-growth-or-clone	2
 td-firstboot/src/saved.rs	allocating-conversion	1
 td-firstboot/src/saved.rs	allocation-macro	11
 td-firstboot/src/saved.rs	unchecked-growth-or-clone	1
-td-firstboot/src/ssh_policy.rs	allocation-macro	5
+td-firstboot/src/ssh_policy.rs	allocation-macro	6
 td-firstboot/src/ssh_render.rs	allocating-conversion	5
 td-firstboot/src/ssh_render.rs	allocation-macro	5
 td-firstboot/src/ssh_render.rs	unchecked-growth-or-clone	1
@@ -3705,9 +3705,9 @@ td-source-scan/src/lib.rs	allocation-macro	2
 td-source-scan/src/lib.rs	unchecked-growth-or-clone	21
 td-ssh-interop/src/main.rs	allocating-constructor	1
 td-ssh-interop/src/main.rs	allocating-conversion	133
-td-ssh-interop/src/main.rs	allocation-macro	106
+td-ssh-interop/src/main.rs	allocation-macro	108
 td-ssh-interop/src/main.rs	heap-owner	2
-td-ssh-interop/src/main.rs	unchecked-growth-or-clone	31
+td-ssh-interop/src/main.rs	unchecked-growth-or-clone	32
 td-ssh/src/bin/td-ssh-keygen.rs	allocating-conversion	2
 td-ssh/src/bin/td-ssh.rs	allocating-conversion	2
 td-ssh/src/bin/td-sshd.rs	allocating-conversion	3

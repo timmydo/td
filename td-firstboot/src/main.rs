@@ -374,7 +374,7 @@ fn usage() -> String {
          td-firstboot stage-primary-name ROOT NAME OUT prepares new account tables without activating them\n  \
          td-firstboot ensure-login-directory ROOT creates an absent ROOT/var/lib/td/login, refuses an invalid one, and removes its tmp- entries\n  \
          td-firstboot check-login-directory ROOT checks ROOT/var/lib/td/login without writing\n  \
-         td-firstboot render-primary-sshd [--provisioned-keys|--forge] ROOT publishes ROOT/{policy} for the validated primary account, then ROOT/{record} naming the console login state. Both flags admit provisioned server keys. --forge adds the dedicated Git account.\n  \
+         td-firstboot render-primary-sshd [--provisioned-keys|--forge|--mail] ROOT publishes ROOT/{policy} for the validated primary account, then ROOT/{record} naming the console login state. The flags admit provisioned server keys. --forge adds the dedicated Git account and --mail the mail server's.\n  \
          td-firstboot console-login-state prints the current console login state for the greeter cutover\n  \
          td-firstboot prepare-primary-profile ROOT publishes the selected primary account and prepares its home before users start\n  \
          td-firstboot check-launch-session USER UID COMPOSITOR_UID verifies live reservations\n  \
@@ -891,19 +891,26 @@ fn parse_in(admission: &allocation::Alloc, args: &[String]) -> Result<Invocation
         .is_some_and(|verb| verb == "render-primary-sshd")
     {
         return match args {
+            [_, flag, root] if flag == "--mail" => Ok(Invocation::RenderPrimarySshd(
+                PathBuf::from(root),
+                ssh_policy::Provisioned::Mail,
+            )),
             [_, flag, root] if flag == "--forge" => Ok(Invocation::RenderPrimarySshd(
                 PathBuf::from(root),
                 ssh_policy::Provisioned::Forge,
             )),
-            [_, root] if root != PROVISIONED_KEYS_FLAG && root != "--forge" => Ok(
-                Invocation::RenderPrimarySshd(PathBuf::from(root), ssh_policy::Provisioned::No),
-            ),
+            [_, root] if ![PROVISIONED_KEYS_FLAG, "--forge", "--mail"].contains(&root.as_str()) => {
+                Ok(Invocation::RenderPrimarySshd(
+                    PathBuf::from(root),
+                    ssh_policy::Provisioned::No,
+                ))
+            }
             [_, flag, root] if flag == PROVISIONED_KEYS_FLAG => Ok(Invocation::RenderPrimarySshd(
                 PathBuf::from(root),
                 ssh_policy::Provisioned::Server,
             )),
             _ => Err(Failure::Usage(format!(
-                "render-primary-sshd requires [{PROVISIONED_KEYS_FLAG}|--forge] ROOT"
+                "render-primary-sshd requires [{PROVISIONED_KEYS_FLAG}|--forge|--mail] ROOT"
             ))),
         };
     }
@@ -3585,6 +3592,11 @@ mod principal_arguments {
             matches!(parse(&args), Ok(Invocation::RenderPrimarySshd(root, ssh_policy::Provisioned::Server))
             if root == Path::new("/sysroot"))
         );
+        let args = ["render-primary-sshd", "--mail", "/sysroot"].map(str::to_owned);
+        assert!(
+            matches!(parse(&args), Ok(Invocation::RenderPrimarySshd(root, ssh_policy::Provisioned::Mail))
+            if root == Path::new("/sysroot"))
+        );
         let args = ["render-primary-sshd", "--forge", "/sysroot"].map(str::to_owned);
         assert!(
             matches!(parse(&args), Ok(Invocation::RenderPrimarySshd(root, ssh_policy::Provisioned::Forge))
@@ -3593,6 +3605,7 @@ mod principal_arguments {
         for args in [
             vec!["render-primary-sshd"],
             vec!["render-primary-sshd", "--forge"],
+            vec!["render-primary-sshd", "--mail"],
             vec!["render-primary-sshd", "--provisioned-keys"],
             vec!["render-primary-sshd", "/sysroot", "root"],
             vec!["render-primary-sshd", "/sysroot", "--provisioned-keys"],
