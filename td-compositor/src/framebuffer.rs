@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const MAX_FRAMEBUFFER_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_FRAMEBUFFER_BYTES: usize = 2 * MAX_UI_FRAME_BYTES;
 
 /// `open` refuses anything but 32 bits per pixel and writes XRGB rows, so
 /// this backend can scan out exactly one format.
@@ -657,15 +657,18 @@ mod tests {
         assert!(validate_geometry(10, 1, 39).is_err());
         assert!(validate_geometry(usize::MAX, 2, usize::MAX).is_err());
         assert!(validate_geometry(MAX_UI_DIMENSION + 1, 1, (MAX_UI_DIMENSION + 1) * 4).is_err());
+        for (width, height) in [(3840, 2160), (5120, 2880), (7680, 4320)] {
+            assert!(validate_geometry(width, height, width * 4).is_ok());
+        }
         assert_eq!(
-            validate_geometry(4096, 2048, 4096 * 4),
+            validate_geometry(8192, 4096, 8192 * 4),
             Ok(MAX_UI_FRAME_BYTES)
         );
         assert_eq!(
-            validate_geometry(4096, 2048, 4096 * 4 + 256),
-            Ok(MAX_UI_FRAME_BYTES + 2048 * 256)
+            validate_geometry(8192, 4096, 8192 * 4 + 256),
+            Ok(MAX_UI_FRAME_BYTES + 4096 * 256)
         );
-        assert!(validate_geometry(4096, 2049, 4096 * 4).is_err());
+        assert!(validate_geometry(8192, 4097, 8192 * 4).is_err());
         assert!(validate_geometry(1, 1, MAX_FRAMEBUFFER_BYTES + 1).is_err());
     }
 }

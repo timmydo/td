@@ -836,7 +836,7 @@ callback, synchronized-commit, deferred-event, deferred-byte, copied-byte and
 copied-buffer high-water marks. Its probe rejects a malformed, over-limit or
 identity-mismatched record.
 The comparison uses one fallibly allocated, reusable output-sized frame under
-the compositor's 64 MiB stride-padded framebuffer ceiling; allocation failure
+the compositor's 256 MiB stride-padded framebuffer ceiling; allocation failure
 withholds evidence rather than weakening attribution.
 
 A root-owned evidence unit independently requires that latched compositor

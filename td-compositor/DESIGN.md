@@ -4454,7 +4454,7 @@ publishes. A hidden, clipped, unstacked, occluded, failed or superseded
 observation therefore leaves readiness unpublished. Unrelated surfaces with
 the same colors cannot contribute to those counts. The comparison frame is
 allocated fallibly on first qualifying evidence, reused thereafter and bounded
-by the framebuffer's separate 64 MiB stride-padded ceiling.
+by the framebuffer's separate 256 MiB stride-padded ceiling.
 
 Firefox can commit a child before the synchronized commit that activates its
 subsurface edge. Until publication, the observer therefore retains the latest
@@ -5730,7 +5730,12 @@ Each XDG surface has at most 32 current-generation configures. During remap it
 may additionally retain the previous generation's bounded set while the one
 new initial serial is pending, for at most 33 serials total; the tracker
 enforces the retained-generation bound itself. Output pixels and the bundled
-demo's generated buffer each have a 32 MiB ceiling. What clients' pictures
+demo's generated buffer each have a 128 MiB ceiling, an 8K screen's. A card's
+mode also stays within 1/32 of the machine's memory, and never under 32 MiB,
+a 3840x2160 screen's (`Limits::output_bytes`): where the preferred mode takes
+more, the largest that does not is lit instead, or where a screen has no such
+mode the preferred one all the same, and the log says which. What
+clients' pictures
 and GPU buffers may make td hold is bounded for all of them together
 ("Picture budgets", above), and so are the descriptors behind them. Cursor-role
 pixels
@@ -5741,13 +5746,13 @@ client rather than one shared ledger, for the reason the tile path is: a
 single first-come total lets one client that pointed with a few full-size
 cursors deny every other client a cursor for as long as it stays connected,
 and the denial is silent — the others simply show td's cross. A framebuffer's
-render and device-shadow allocations each have a separate 64 MiB
+render and device-shadow allocations each have a separate 256 MiB
 stride-padded ceiling. The application oracle may lazily allocate one
 same-sized comparison frame; it fails rather than publishing if that bounded
 allocation cannot be made, and reuses it across later attempts. Framebuffer and
 client buffer dimensions share a 16,384-pixel ceiling. The separate output
-area limit is 8,388,608 pixels at four bytes per pixel. It admits a tight
-3840x2160 output and rejects a 4096x2160 output. A non-cursor client buffer
+area limit is 33,554,432 pixels at four bytes per pixel. It admits a tight
+7680x4320 output. A non-cursor client buffer
 that is more than twice the current scale-1 output on a side is not read: its
 surface is a plain window ("Picture budgets") and the buffer goes back. Exact
 output dimensions
@@ -10194,7 +10199,7 @@ The private renderer rasterizes every human-relevant operation argument once wit
 pinned case-sensitive font and retains the exact immutable request beside
 those pixels. The nonce is retained but not displayed. Every glyph must exist. It wraps bounded ASCII text with indented continuation rows without
 case folding, and refuses an output too small to contain every row; clipped
-arguments never produce a receipt. The raster is bounded to 64 MiB and one
+arguments never produce a receipt. The raster is bounded to 256 MiB and one
 exact output geometry. A mismatched render target fails before backend submission. Public scene rendering excludes these pixels.
 
 `present_attention_request` requires the physical-input origin witness,

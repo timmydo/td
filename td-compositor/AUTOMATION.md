@@ -59,8 +59,8 @@ The same-UID caller and parent directory are trusted; inode checks prevent
 accidental replacement deletion, not adversarial same-UID pathname races.
 
 The output is tightly packed XRGB8888, scale 1, normal transform, with
-explicit nonzero dimensions up to 16,384 per axis and 32 MiB of frame bytes
-(8,388,608 four-byte pixels).
+explicit nonzero dimensions up to 16,384 per axis and 128 MiB of frame bytes
+(33,554,432 four-byte pixels).
 Other scales, output hotplug and resizing are not implemented. Its ordinary
 file backing is unlinked before publication. The same production Framebuffer,
 Runtime, Scene, public Wayland dispatch, configure and seat workers, shared
@@ -224,8 +224,8 @@ alpha, trailing bytes or newline. Header line endings are single LF bytes;
 the notation above spells them explicitly. Errors retain the ordinary
 `error ...\n` or `unavailable ...\n` framing and CLI exit codes 2 or 1.
 The CLI validates framing, dimensions and exact byte count before publishing
-any stdout bytes. It accepts at most 24 MiB of pixels plus 128 framing bytes,
-derived from the existing 32 MiB XRGB frame ceiling, and uses fallible buffer
+any stdout bytes. It accepts at most 96 MiB of pixels plus 128 framing bytes,
+derived from the existing 128 MiB XRGB frame ceiling, and uses fallible buffer
 reservation. Its capture exchange has one five-second read/write deadline
 after connection, not a fresh budget per read; connect retains the existing
 Unix control client's blocking behavior. Server conversation deadlines also

@@ -217,7 +217,10 @@ use std::process;
 use std::sync::{Arc, Mutex};
 
 const MAX_UI_DIMENSION: usize = 16_384;
-const MAX_UI_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// One picture at most: an 8K screen's, 7680 by 4320, is 127 MiB. A card's
+/// mode also stays within what the machine's memory allows it
+/// (`limits::Limits::output_bytes`).
+const MAX_UI_FRAME_BYTES: usize = 128 * 1024 * 1024;
 /// The most keys a `wl_keyboard.enter` may report as already held. One
 /// spelling for every client, for the reason `verify_keymap` is one function:
 /// a bound copied is a bound that stays agreed until exactly one copy moves.
@@ -634,6 +637,7 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
         Backend::Card(path) => Some(*path),
         Backend::Framebuffer(_) => None,
     };
+    let limits = limits::Limits::read(Path::new("/proc"));
     let (mut runtime, flips, described) = match backend {
         Backend::Framebuffer(path) => {
             let framebuffer = Framebuffer::open(path)?;
@@ -641,7 +645,7 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
             (Runtime::new(framebuffer), None, described)
         }
         Backend::Card(path) => {
-            let (kms, flips, lit) = drm::open_kms(path)?;
+            let (kms, flips, lit) = drm::open_kms(path, limits.output_bytes)?;
             // Logged rather than fatal, as the flip marker is: the display
             // works whether or not the console took the line.
             if let Err(error) = announce_kms_ready(&mut std::io::stdout().lock(), &lit, &kms) {
@@ -676,7 +680,6 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
     // it names vgem's node.
     runtime.set_dmabuf_test_mode(dmabuf_test_mode && feedback.is_some());
     runtime.set_dmabuf_feedback(feedback);
-    let limits = limits::Limits::read(Path::new("/proc"));
     eprintln!("td-compositor: {limits}");
     runtime.set_limits(&limits);
     runtime.enable_attention(options.terminal_authority);

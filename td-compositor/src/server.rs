@@ -18672,6 +18672,7 @@ mod tests {
             runtime.set_limits(&crate::limits::Limits {
                 open_files: 1024,
                 picture_bytes: budget,
+                output_bytes: crate::MAX_UI_FRAME_BYTES,
             });
             Desk {
                 dir,

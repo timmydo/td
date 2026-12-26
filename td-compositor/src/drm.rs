@@ -1231,12 +1231,12 @@ fn open_card(path: &Path) -> Result<File, String> {
 /// whether the right node was even opened — a render node answers its name
 /// happily and then refuses every modeset request with `EACCES`, which is the
 /// most likely way this is pointed at the wrong file.
-fn discover(card: &File) -> Result<Discovery, String> {
+fn discover(card: &File, most: usize) -> Result<Discovery, String> {
     let driver = sys::drm_driver_name(card)?;
     let resources =
         sys::drm_resources(card).map_err(|error| format!("{error} (driver {driver})"))?;
-    let scanout =
-        select_scanout(card, &resources).map_err(|error| format!("{error} (driver {driver})"))?;
+    let scanout = select_scanout(card, &resources, most)
+        .map_err(|error| format!("{error} (driver {driver})"))?;
     let crtc_index = resources
         .crtcs
         .iter()
@@ -1257,14 +1257,18 @@ fn discover(card: &File) -> Result<Discovery, String> {
 /// earlier connector, which is the only stable answer available — connector
 /// order is the kernel's, and nothing here should invent a preference between
 /// two equally connected sinks.
-fn select_scanout(card: &File, resources: &sys::DrmResources) -> Result<Scanout, String> {
+fn select_scanout(
+    card: &File,
+    resources: &sys::DrmResources,
+    most: usize,
+) -> Result<Scanout, String> {
     if resources.crtcs.is_empty() {
         return Err(
             "the DRM device reports no CRTCs, so it has nothing that could scan a frame out"
                 .to_string(),
         );
     }
-    let mut best: Option<(Confidence, Scanout)> = None;
+    let mut best: Option<(Confidence, Scanout, sys::DrmModeInfo)> = None;
     let mut disconnected = 0usize;
     let mut without_modes = 0usize;
     let mut without_crtc = 0usize;
@@ -1299,7 +1303,7 @@ fn select_scanout(card: &File, resources: &sys::DrmResources) -> Result<Scanout,
                 continue;
             }
         };
-        let Some(mode) = preferred_mode(&connector.modes) else {
+        let Some((mode, preferred)) = fitting_mode(&connector.modes, most) else {
             without_modes += 1;
             continue;
         };
@@ -1318,12 +1322,25 @@ fn select_scanout(card: &File, resources: &sys::DrmResources) -> Result<Scanout,
             mm_width: connector.mm_width,
             mm_height: connector.mm_height,
         };
-        if best.as_ref().is_none_or(|(seen, _)| confidence > *seen) {
-            best = Some((confidence, candidate));
+        if best.as_ref().is_none_or(|(seen, ..)| confidence > *seen) {
+            best = Some((confidence, candidate, preferred));
         }
     }
 
-    best.map(|(_, scanout)| scanout).ok_or_else(|| {
+    // Said of the screen that is lit alone.
+    if let Some((_, scanout, preferred)) = &best {
+        let bytes = mode_bytes(preferred);
+        if bytes > most {
+            eprintln!(
+                "td-compositor: a picture of mode {} takes {bytes} bytes and this machine's memory \
+                 allows {most}: showing {}, {}",
+                preferred.name(),
+                scanout.mode.name(),
+                why_shown(&scanout.mode, most)
+            );
+        }
+    }
+    best.map(|(_, scanout, _)| scanout).ok_or_else(|| {
         format!(
             "no connector on this DRM device can be scanned out: {} connector(s) examined, \
              {disconnected} disconnected, {without_modes} with no mode, {without_crtc} with no \
@@ -1346,6 +1363,43 @@ fn preferred_mode(modes: &[sys::DrmModeInfo]) -> Option<sys::DrmModeInfo> {
         .find(|mode| mode.is_preferred())
         .or_else(|| modes.first())
         .copied()
+}
+
+fn mode_bytes(mode: &sys::DrmModeInfo) -> usize {
+    usize::from(mode.hdisplay)
+        .saturating_mul(usize::from(mode.vdisplay))
+        .saturating_mul(4)
+}
+
+/// The mode to light, and the preferred one: the same, or where a picture of
+/// that takes more than `most` bytes the largest mode that does not, the
+/// earliest of its size, a smaller picture rather than no desktop. Where
+/// every mode takes more the preferred one is lit all the same: memory runs
+/// short later, if at all, and `validate_geometry` bounds what td can draw.
+fn fitting_mode(
+    modes: &[sys::DrmModeInfo],
+    most: usize,
+) -> Option<(sys::DrmModeInfo, sys::DrmModeInfo)> {
+    let preferred = preferred_mode(modes)?;
+    if mode_bytes(&preferred) <= most {
+        return Some((preferred, preferred));
+    }
+    let smaller = modes
+        .iter()
+        .rev()
+        .filter(|mode| (1..=most).contains(&mode_bytes(mode)))
+        .max_by_key(|mode| mode_bytes(mode))
+        .copied();
+    Some((smaller.unwrap_or(preferred), preferred))
+}
+
+/// Why `mode` is lit where the preferred one takes more than `most` bytes.
+fn why_shown(mode: &sys::DrmModeInfo, most: usize) -> &'static str {
+    if mode_bytes(mode) > most {
+        "as the screen has no smaller one"
+    } else {
+        "the largest that fits"
+    }
 }
 
 /// The encoder and CRTC that can drive this connector, if any can.
@@ -3704,7 +3758,9 @@ fn take_completion(pending: &mut Vec<u8>) -> Option<sys::DrmFlipCompletion> {
 /// the card to the compositor account relies on. Held from here to the
 /// backend's drop; an error before `CardCrtc` exists needs no guard, because
 /// nothing has been changed yet and closing the only descriptor gives it back.
-pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
+///
+/// `most` is the bytes one picture may take (`Limits::output_bytes`).
+pub fn open_kms(path: &Path, most: usize) -> Result<(Kms, FlipEvents, String), String> {
     let card = open_card(path)?;
     sys::drm_set_master(&card).map_err(|error| {
         format!(
@@ -3723,7 +3779,7 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
     // at boot); it never forces a probe, which "can be slow, might cause
     // flickering and the ioctl will block" (drm_mode.h). A sink that changed
     // since is followed only once hotplug is.
-    let discovery = discover(&card)?;
+    let discovery = discover(&card, most)?;
     let reset_context = reset_context(&discovery.driver, |op| sys::drm_amdgpu_ctx(&card, op))
         .map_err(|failure| refused("start the GPU reset monitor", failure))?;
     let scanout = discovery.scanout;
@@ -7300,6 +7356,34 @@ mod tests {
     #[test]
     fn a_connector_offering_nothing_selects_no_mode() {
         assert!(preferred_mode(&[]).is_none());
+        assert!(fitting_mode(&[], usize::MAX).is_none());
+    }
+
+    /// A 5K screen on the machines td runs on, and one whose picture the
+    /// machine has no memory for.
+    #[test]
+    fn a_mode_too_large_for_the_machine_falls_back_to_a_smaller_one() {
+        let modes = [
+            mode(5120, 2880, true, "5120x2880"),
+            mode(5120, 2160, false, "5120x2160"),
+            mode(2560, 1440, false, "first"),
+            mode(3840, 2160, false, "3840x2160"),
+            mode(3840, 2160, false, "second"),
+        ];
+        let whole = 5120 * 2880 * 4;
+        let name = |most| {
+            let (mode, preferred) = fitting_mode(&modes, most).expect("a mode is offered");
+            assert_eq!(preferred.name(), "5120x2880");
+            mode.name().to_string()
+        };
+        assert_eq!(name(crate::MAX_UI_FRAME_BYTES), "5120x2880");
+        assert_eq!(name(whole), "5120x2880");
+        assert_eq!(name(whole - 1), "5120x2160");
+        assert_eq!(name(32 << 20), "3840x2160");
+        assert_eq!(why_shown(&modes[3], 32 << 20), "the largest that fits");
+        // Nothing fits: a desktop on the preferred one, which is said.
+        assert_eq!(name(0), "5120x2880");
+        assert_eq!(why_shown(&modes[0], 0), "as the screen has no smaller one");
     }
 
     /// The mask indexes the CRTC LIST. A mask of 0b10 must select the second

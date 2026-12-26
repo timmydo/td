@@ -223,7 +223,7 @@ impl Prepared {
         if width < 320
             || height < 200
             || stride < width.saturating_mul(4)
-            || length > 64 * 1024 * 1024
+            || length > crate::framebuffer::MAX_FRAMEBUFFER_BYTES
         {
             return Err("output cannot hold a complete trusted prompt".into());
         }
@@ -994,6 +994,8 @@ mod tests {
         assert!(Prepared::new(request("main"), 200, 200, 800).is_err());
         assert!(Prepared::new(request("main"), 800, 600, 1).is_err());
         assert!(Prepared::new(request("main"), 800, usize::MAX, 3200).is_err());
+        assert!(Prepared::new(request("main"), 7680, 4320, 7680 * 4).is_ok());
+        assert!(Prepared::new(request("main"), 8192, 8193, 8192 * 4).is_err());
         let mut display = vec![0; 800 * 600 * 4];
         assert!(upper.paint(&mut display, 800, 600, 3200));
         assert_eq!(display, upper.pixels);

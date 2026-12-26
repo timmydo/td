@@ -387,12 +387,12 @@ mod tests {
     fn dimensions_are_explicit_and_bounded_before_startup() {
         let options = Options::parse(&args("800", "600")).unwrap();
         assert_eq!((options.width, options.height), (800, 600));
-        assert!(Options::parse(&args("3840", "2160")).is_ok());
+        assert!(Options::parse(&args("7680", "4320")).is_ok());
         for (width, height) in [
             ("0", "1"),
             ("1", "0"),
             ("16385", "1"),
-            ("4096", "2160"),
+            ("8192", "4320"),
             ("x", "1"),
             ("18446744073709551616", "1"),
         ] {

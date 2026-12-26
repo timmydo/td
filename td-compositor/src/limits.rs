@@ -31,6 +31,13 @@ const PICTURE_SHARE: usize = 8;
 const MIN_PICTURE_BYTES: usize = 128 << 20;
 pub(crate) const MAX_PICTURE_BYTES: usize = 2 << 30;
 
+/// Of the machine's memory, the share one whole-screen picture may take. A
+/// display holds five or so: two on the card, the one being drawn, the one
+/// last written and what a full-screen window shows.
+const OUTPUT_SHARE: usize = 32;
+/// The least that is, a 3840 by 2160 screen's.
+const MIN_OUTPUT_BYTES: usize = 32 << 20;
+
 /// The descriptors every client together may have td hold: each its floor,
 /// and beyond that what they share.
 pub(crate) struct Descriptors {
@@ -208,10 +215,17 @@ fn picture_bytes(total_kb: usize) -> usize {
     (total_kb.saturating_mul(1024) / PICTURE_SHARE).clamp(MIN_PICTURE_BYTES, MAX_PICTURE_BYTES)
 }
 
+/// What one picture of the whole screen may take on such a machine.
+fn output_bytes(total_kb: usize) -> usize {
+    (total_kb.saturating_mul(1024) / OUTPUT_SHARE)
+        .clamp(MIN_OUTPUT_BYTES, crate::MAX_UI_FRAME_BYTES)
+}
+
 /// The machine's limits as `proc_root` states them.
 pub(crate) struct Limits {
     pub(crate) open_files: usize,
     pub(crate) picture_bytes: usize,
+    pub(crate) output_bytes: usize,
 }
 
 impl Limits {
@@ -227,6 +241,7 @@ impl Limits {
         Limits {
             open_files,
             picture_bytes: picture_bytes(total_kb.unwrap_or(0)),
+            output_bytes: output_bytes(total_kb.unwrap_or(0)),
         }
     }
 }
@@ -294,6 +309,18 @@ mod tests {
         assert_eq!(picture_bytes(0), MIN_PICTURE_BYTES);
         let here = Limits::read(Path::new("/proc")).picture_bytes;
         assert!((MIN_PICTURE_BYTES..=MAX_PICTURE_BYTES).contains(&here));
+    }
+
+    /// A 4K screen on any machine, a 5K one from 2 GB, an 8K one from 8 GB.
+    #[test]
+    fn the_largest_screen_follows_the_machine() {
+        let picture = |width: usize, height: usize| width * height * 4;
+        assert!(picture(3840, 2160) <= output_bytes(0));
+        assert!(picture(5120, 2880) > output_bytes(1_000_000));
+        assert!(picture(5120, 2880) <= output_bytes(2_005_000));
+        assert!(picture(7680, 4320) > output_bytes(3_900_000));
+        assert!(picture(7680, 4320) <= output_bytes(8_000_000));
+        assert_eq!(output_bytes(usize::MAX), crate::MAX_UI_FRAME_BYTES);
     }
 
     /// Clients that each ask without end leave room: the first is stopped
