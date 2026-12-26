@@ -50,19 +50,21 @@ impl Relay<'_> {
                     Err(_) => failed = true,
                 }
             }
-            if !done && retained.is_none_or(|at| at.elapsed() >= RETAIN) {
+            if retained.is_none_or(|at| at.elapsed() >= RETAIN) {
+                let mut more = false;
                 for relay in relays {
                     match relay.retain() {
-                        Ok(turn) => done |= turn == Turn::Done,
+                        Ok(turn) => more |= turn == Turn::Done,
                         Err(_) => {
                             let stage = RelayStep::Retention;
                             control.log(Kind::RelayStepFailed { stage }, None, None);
                         }
                     }
                 }
-                if !done {
+                if !more {
                     retained = Some(Instant::now());
                 }
+                done |= more;
             }
             if !done {
                 control.pause(if failed { FAILED } else { POLL });

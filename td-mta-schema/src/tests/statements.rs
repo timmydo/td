@@ -1812,7 +1812,8 @@ fn repeated_route_claims_need_no_mail_receipt_slots() {
 fn short_receipts_drain_while_new_operations_commit() {
     with_fixture(|m, _, e, clock| {
         let role = m.cat.roles()[usize::from(m.s.role(OWNER).unwrap())];
-        let calls = [("route_receipts_expire", vec![a(id(ACCOUNT)), s(ROUTE)])];
+        let none = A::Arr(vec![id(0xEE)]);
+        let calls = [("attempts_reclaim", vec![a(id(ACCOUNT)), s(ROUTE), none])];
         let op = |n: u128| n.to_be_bytes();
         let mut now = NOW as u64;
         m.expires_ms = crate::receipt_expiry_ms(now).unwrap();
@@ -3073,26 +3074,19 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("envelope_submission", "frontend relay owner"),
     ("envelope_recipients", "frontend relay owner"),
     ("attempt_body", "frontend relay owner"),
-    ("attempt_acceptance_receipt", "relay owner"),
     ("attempt_reservation", "relay owner"),
     ("attempt_reserve", "relay owner"),
     ("attempt_consume", "relay owner"),
     ("recipient_settle", "relay owner"),
     ("attempt_settle", "relay owner"),
-    ("attempt_acceptance_receipt_add", "relay owner"),
     ("reclaim_candidates", "relay owner"),
     ("attempts_reclaim", "relay owner"),
     ("route_active_attempt", "frontend relay owner"),
     ("abandoned_attempts", "frontend relay owner"),
     ("release_canceled", "relay owner"),
     ("route_health_state", "relay owner"),
-    ("route_health_receipt", "relay owner"),
     ("route_health_keys", "relay owner"),
-    ("route_reserved", "relay owner"),
-    ("route_receipt_operations", "relay owner"),
     ("route_health_hold", "relay owner"),
-    ("route_receipts_expire", "relay owner"),
-    ("route_repair_receipt_expire", "relay owner"),
     ("route_health_fail", "relay owner"),
     ("route_health_reset", "relay owner"),
     ("route_health_repair", "relay owner"),
@@ -3160,7 +3154,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("capacity_attempts", "owner"),
     ("capacity_route_owners", "owner"),
     ("capacity_reservations", "owner"),
-    ("capacity_acceptance_receipts", "owner"),
     ("capacity_expiry_receipts", "owner"),
     ("capacity_selection_receipts", "owner"),
     ("capacity_log_slots", "owner"),

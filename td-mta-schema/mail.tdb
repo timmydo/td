@@ -481,21 +481,6 @@ table submission_attempts {
     check (new_sequence > old_sequence),
 }
 
-table attempt_acceptance_receipts {
-    account bytes(16),
-    attempt_id bytes(16),
-    phase u8,
-    request_digest bytes(32),
-    recipient_count u8,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, attempt_id, phase),
-    foreign key (account) references accounts,
-    check (phase = 4),
-    check (recipient_count >= 1 and recipient_count <= 100),
-    check (new_sequence > old_sequence),
-}
-
 table submission_expiry_receipts {
     account bytes(16),
     operation bytes(16),
@@ -539,40 +524,6 @@ table route_health {
     foreign key (account) references accounts,
     check (len(route_name) >= 1),
     check (revision > 0),
-    check (reason in (0, 3, 4, 5, 8)),
-    check (failed_at >= 0),
-    check (repair_generation is null or repair_generation > 0),
-    check ((failure_count = 0) = (failed_at is null)
-        and (failure_count = 0) = (next_at is null)),
-    check (failure_count != 0 or (reason = 0 and repair_generation is null)),
-    check (failure_count = 0 or (next_at >= failed_at
-        and next_at - failed_at >= 1000 and next_at - failed_at <= 3600000)),
-    check (repair_generation is null or reason in (4, 5)),
-}
-
-table route_health_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    route_name text(64),
-    destination bytes(32),
-    action u8,
-    old_revision u64,
-    new_revision u64,
-    failure_count u32,
-    reason u8,
-    failed_at time?,
-    next_at time?,
-    repair_generation u64?,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    -- A route's repair receipts by revision: route_receipts_expire keeps
-    -- the newest four, route_health_retire deletes a retired row's.
-    index route_health_receipts_route
-        (account, route_name, destination, action, new_revision),
-    check (len(route_name) >= 1),
-    check (action >= 1 and action <= 3),
-    check (new_revision > old_revision),
     check (reason in (0, 3, 4, 5, 8)),
     check (failed_at >= 0),
     check (repair_generation is null or repair_generation > 0),

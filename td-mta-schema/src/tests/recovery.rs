@@ -157,15 +157,6 @@ command s8_settle(account bytes(16), submission bytes(16)) for owner {
         where account = $account and submission_id = $submission
         limit 8;
 }
-command s8_acceptance_receipts(account bytes(16), ids [bytes(16); 1024]) for owner {
-    for x in $ids {
-        insert attempt_acceptance_receipts (account, attempt_id, phase, request_digest,
-                recipient_count, old_sequence, new_sequence)
-            values ($account, x, 4,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 1, 2);
-    }
-}
 query d8_expiry_scan(account bytes(16), cutoff time) for owner {
     select count(*) from submission_expiry_receipts
     where account = $account and published_at >= $cutoff
@@ -1330,11 +1321,6 @@ fn the_account_counts_are_postgres_s() {
         let plain: &[(&str, &str, u64)] = &[
             ("s8_mailboxes", "capacity_mailboxes", 256),
             ("s8_attempts_active", "capacity_attempts", 1024),
-            (
-                "s8_acceptance_receipts",
-                "capacity_acceptance_receipts",
-                1024,
-            ),
         ];
         // The fixture's four mailboxes count too.
         let mut have: BTreeMap<&str, u64> = BTreeMap::new();

@@ -62,6 +62,7 @@ use td_mta_schema::write::{Failure, Role, Writer};
 mod blobs;
 mod changes;
 mod drafts;
+mod lasting;
 mod relay;
 mod relaying;
 mod search;

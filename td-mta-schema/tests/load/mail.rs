@@ -1601,21 +1601,7 @@ fn advance(
                     b(phase == 3),
                 ],
             );
-            if phase == 3 {
-                return Ok(Some(txn));
-            }
-            Ok(Some(txn.call(
-                "attempt_acceptance_receipt_add",
-                vec![
-                    acct(),
-                    u(next),
-                    by(&attempt),
-                    u(phase),
-                    by(&[phase as u8; 32]),
-                    u(ords.len() as u64),
-                    u(seq),
-                ],
-            )))
+            Ok(Some(txn))
         })?;
         if done.is_none() {
             return Ok(false);

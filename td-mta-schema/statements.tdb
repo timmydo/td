@@ -3035,58 +3035,34 @@ query attempt_body(account bytes(16), submission bytes(16), route text(64),
     where s.account = $account and s.id = $submission and s.completed_at is null
 }
 
--- postgres_attempt_phases::receipt for phase 4: `SELECT request_digest,
--- recipient_count,old_sequence,new_sequence FROM
--- td_mta.attempt_acceptance_receipts WHERE account=$1 AND attempt_id=$2
--- AND phase=$3`. route_success's EXISTS and the reclamation read the
--- rows too, so this receipt stays a table; what the other phases did is
--- in the recipients and settled by the engine's receipt (Resolve).
-query attempt_acceptance_receipt(account bytes(16), attempt bytes(16),
-                                 phase u8)
-        for relay, owner {
-    select request_digest, recipient_count, old_sequence, new_sequence
-    from attempt_acceptance_receipts
-    where account = $account and attempt_id = $attempt and phase = $phase
-}
-
--- postgres_final_capacity::check's and consume's `SELECT ordinals FROM
--- td_mta.attempt_final_reservations WHERE account=$1 AND
--- attempt_id=$2`.
+-- The recipients an attempt's outcome is reserved for.
 query attempt_reservation(account bytes(16), attempt bytes(16))
         for relay, owner {
     select ordinals from attempt_final_reservations
     where account = $account and attempt_id = $attempt
 }
 
--- ---- an attempt's publications ---------------------------------------------
+-- ---- an attempt's publications ------------------------------------------
 --
--- postgres_attempt_phases::publish_inner (phases 2 to 8) and
--- postgres_attempt_recovery::publish become: relay_begin; for phase 3
--- attempt_reserve; for phases 4 and 5 and a recovery attempt_consume;
--- one recipient_settle a recipient (a recipient and its reply pair only
--- as a call, gap 3: at most 100, so 103 calls); attempt_settle; and for
--- phase 4 its receipt last. td-mta decides from the snapshot
--- (attempt_row, attempt_recipients, attempt_reservation)
--- as publish_inner decided under its locks: Missing, Conflict, the
--- phase-7 count, the phase 2/8 exclusion, each recipient's prior phase
--- and reply, and the new states, replies, reasons and retries.
+-- What an attempt reached is one Txn: relay_begin; attempt_reserve
+-- before the end of the message may be sent, or attempt_consume once its
+-- fate is known; the route's failure (route_health_fail), while the
+-- attempt is still active; one recipient_settle a recipient (a recipient
+-- and its reply pair only as a call: at most 100); attempt_settle; and
+-- for an acceptance the route's reset, once the attempt is over. td-mta
+-- decides from the snapshot (attempt_row, attempt_recipients) each
+-- recipient's new state, phase, replies, reason and retry.
 
--- final_capacity::reserve, phase 3 (AcceptancePossible): admit_receipt
--- for Accepted, used + claims < 1024, and sweep a page of expiry
--- receipts older than an hour,
--- then `INSERT INTO td_mta.attempt_final_reservations VALUES($1,$2,$3)`.
+-- Before the end of a message may be sent (phase 3), reserves the
+-- recipients its outcome will be recorded for. An attempt has one
+-- reservation at most and a route one active attempt, so there are few.
+-- It also sweeps a page of expiry receipts older than an hour.
 -- `ordinals` are the reserved ordinals as attempt_claim's `encoded`:
 -- td-mta holds them sorted, distinct and the attempt's.
 command attempt_reserve(account bytes(16), next u64, attempt bytes(16),
                         ordinals bytes(..400))
         for relay, owner {
     require one accounts where id = $account and sequence = $next else stale;
-    let claims = select count(*) from attempt_final_reservations
-        where account = $account limit 1024;
-    let accepted = select count(*) from attempt_acceptance_receipts
-        where account = $account limit 1024;
-    require one accounts
-        where id = $account and accepted + claims < 1024 else capacity;
     delete from submission_expiry_receipts using submission_expiry_receipts_age
         where account = $account and published_at < now() - 3600000
         limit 64;
@@ -3241,65 +3217,24 @@ command attempt_settle(account bytes(16), next u64, submission bytes(16),
         values ($account, $next, 0, 5, 2, $submission);
 }
 
--- Phase 4: final_capacity::admit_receipt for Accepted
--- after attempt_consume (`used + claims >= 1024` Capacity, the claims
--- counted with the consumed one gone) and the receipt's INSERT.
-command attempt_acceptance_receipt_add(account bytes(16), next u64,
-                                       attempt bytes(16), phase u8,
-                                       digest bytes(32), recipients u8,
-                                       old u64)
-        for relay, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    let claims = select count(*) from attempt_final_reservations
-        where account = $account limit 1024;
-    let used = select count(*) from attempt_acceptance_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and used + claims < 1024
-        else capacity;
-    insert attempt_acceptance_receipts (account, attempt_id, phase,
-            request_digest, recipient_count, old_sequence, new_sequence)
-        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
-}
+-- ---- reclamation --------------------------------------------------------
 
--- ---- reclamation -----------------------------------------------------------
-
--- postgres_attempt_reclamation::reclaim's CTE, after relay_hold (or in
--- maintenance's Txn with `route` null): the oldest 64 retired attempts
--- (ORDER BY prepared_at,attempt_id, by submission_attempts_prepared)
--- on the publishing route at any age, elsewhere once prepared before
--- the commit's clock less RECEIPT_RETENTION_MS 3,600,000, with no final
--- reservation and no pending route reset
--- (postgres_pending_route_reset.sql: a phase-4 acceptance receipt, the
--- attempt's owner still current, no action-3 health receipt for it),
--- then every receipt keyed by them (acceptance, and health receipts of
--- action 1 and 3) and the attempts. Returns the attempts reclaimed.
--- Plan in a snapshot, following continuation tokens until the 64
--- oldest eligible attempts or the end. Recheck the named rows under
--- the writer. Two sweepers may race, so plan again from the start
--- while the snapshot filled its page. The returned ids are a set.
--- `before` is an hour before the store's clock: in a snapshot now() is
--- the time of the last change, which is long ago on a quiet store.
+-- The attempts that may go, oldest first: inactive, on `route` at any
+-- age, elsewhere (or with `route` null) once prepared before `before`, an
+-- hour before the store's clock (in a snapshot now() is the time of the
+-- last change, which is long ago on a quiet store), with no final
+-- reservation. Plan in a snapshot, following continuation tokens until
+-- the 64 oldest eligible attempts or the end.
+-- attempts_reclaim checks the named rows again and deletes those that
+-- still qualify, after relay_hold; it returns the ids it took, a set.
+-- Two sweepers may race, so plan again from the start while the snapshot
+-- filled its page.
 query reclaim_candidates(account bytes(16), route text(64)?, before time)
         for relay, owner {
     select attempt_id from submission_attempts as a
             using submission_attempts_prepared
         where a.account = $account and not a.active
             and (a.route_name = $route or a.prepared_at < $before)
-            and not exists(select phase from attempt_acceptance_receipts as c
-                where c.account = $account and c.attempt_id = a.attempt_id
-                    and c.phase = 4
-                    and exists(select generation from route_owners as o
-                        where o.account = $account
-                            and o.route_name = a.route_name
-                            and o.destination = a.destination
-                            and o.generation = a.generation
-                            and o.owner_boot = a.owner_boot
-                            and o.operation = a.owner_operation)
-                    and not exists(select action from route_health_receipts as k
-                        where k.account = $account and k.operation = a.attempt_id
-                            and k.action = 3))
             and not exists(select ordinals from attempt_final_reservations as f
                 where f.account = $account and f.attempt_id = a.attempt_id)
         order by key limit 64 scan 2049
@@ -3310,28 +3245,10 @@ command attempts_reclaim(account bytes(16), route text(64)?, ids [bytes(16); 64]
     let reclaimed = select attempt_id from submission_attempts as a
         where a.account = $account and a.attempt_id in $ids and not a.active
             and (a.route_name = $route or a.prepared_at < now() - 3600000)
-            and not exists(select phase from attempt_acceptance_receipts as c
-                where c.account = $account and c.attempt_id = a.attempt_id
-                    and c.phase = 4
-                    and exists(select generation from route_owners as o
-                        where o.account = $account
-                            and o.route_name = a.route_name
-                            and o.destination = a.destination
-                            and o.generation = a.generation
-                            and o.owner_boot = a.owner_boot
-                            and o.operation = a.owner_operation)
-                    and not exists(select action from route_health_receipts as k
-                        where k.account = $account and k.operation = a.attempt_id
-                            and k.action = 3))
             and not exists(select ordinals from attempt_final_reservations as f
                 where f.account = $account and f.attempt_id = a.attempt_id)
         limit 64 scan 128;
     for r in reclaimed {
-        delete from attempt_acceptance_receipts
-            where account = $account and attempt_id = r.attempt_id and phase = 4;
-        delete from route_health_receipts
-            where account = $account and operation = r.attempt_id
-                and action in (1, 3);
         delete from submission_attempts
             where account = $account and attempt_id = r.attempt_id;
     }
@@ -3435,51 +3352,10 @@ query route_health_state(account bytes(16), route text(64),
         and destination = $destination
 }
 
--- The health, success and repair receipt(): `SELECT request_digest,
--- route_name,destination,action,old_revision,new_revision,failure_count,
--- reason,failed_at,next_at,repair_generation FROM
--- td_mta.route_health_receipts WHERE account=$1 AND operation=$2`.
-query route_health_receipt(account bytes(16), operation bytes(16))
-        for relay, owner {
-    select request_digest, route_name, destination, action, old_revision,
-        new_revision, failure_count, reason, failed_at, next_at,
-        repair_generation
-    from route_health_receipts
-    where account = $account and operation = $operation
-}
-
--- occupancy()'s three sets, read in the snapshot: the account's health
--- rows (also retire_obsolete's candidates), its reserved attempts
--- (active or with a phase-4 acceptance receipt, joined to their current
--- owner) and its health receipts' operations, with the route,
--- destination, action and revision by which td-mta names the receipts
--- route_repair_receipt_expire deletes.
--- td-mta takes the UNIONs' counts (gap 5) and decides reserve_write's
--- Capacity; gap 20 says what the commit does not hold.
+-- An account's health rows, by which td-mta finds those to retire.
 query route_health_keys(account bytes(16)) for relay, owner {
     select route_name, destination, revision, next_at, repair_generation
     from route_health where account = $account
-    order by key limit 1025
-}
-
-query route_reserved(account bytes(16)) for relay, owner {
-    select attempt_id, route_name, destination from submission_attempts as a
-    where a.account = $account
-        and exists(select generation from route_owners as o
-            where o.account = $account and o.route_name = a.route_name
-                and o.destination = a.destination
-                and o.generation = a.generation
-                and o.owner_boot = a.owner_boot
-                and o.operation = a.owner_operation)
-        and (a.active or exists(select phase from attempt_acceptance_receipts as f
-            where f.account = $account and f.attempt_id = a.attempt_id
-                and f.phase = 4))
-    order by key limit 1025 scan 1025
-}
-
-query route_receipt_operations(account bytes(16)) for relay, owner {
-    select operation, route_name, destination, action, new_revision
-    from route_health_receipts where account = $account
     order by key limit 1025
 }
 
@@ -3501,98 +3377,20 @@ command route_health_hold(account bytes(16), route text(64),
         else stale;
 }
 
--- expire_receipts' `DELETE FROM td_mta.route_health_receipts r WHERE
--- r.account=$1 AND ((r.action IN (1,3) AND NOT EXISTS(final
--- reservation) AND NOT EXISTS(attempt .. AND (a.active OR r.action=3 OR
--- (r.route_name<>$2 AND a.prepared_at>=$3)))) OR (r.action=2 AND ..))`,
--- $3 the commit's clock less 3,600,000: the first disjunct, at most
--- 1,024 receipts an account (the writers' cap).
-command route_receipts_expire(account bytes(16), route text(64))
-        for relay, owner {
-    delete from route_health_receipts
-        where account = $account
-            and action in (1, 3)
-            and not exists(select ordinals from attempt_final_reservations as f
-                where f.account = $account
-                    and f.attempt_id = route_health_receipts.operation)
-            and not exists(select attempt_id from submission_attempts as a
-                where a.account = $account
-                    and a.attempt_id = route_health_receipts.operation
-                    and (a.active or route_health_receipts.action = 3
-                        or (route_health_receipts.route_name != $route
-                            and a.prepared_at >= now() - 3600000)))
-        limit 1024 scan 1025;
-}
-
--- Its second disjunct, `r.action=2 AND r.operation NOT IN (SELECT
--- k.operation .. WHERE k.route_name=r.route_name AND
--- k.destination=r.destination AND k.action=2 ORDER BY k.new_revision
--- DESC LIMIT 4)`, one receipt a call: td-mta names the repair receipts
--- its snapshot finds past their route's newest four (a planned bulk
--- delete would pass its own deletes in the index each probe reads, gap
--- 13). A receipt is past the newest four when four newer exist on its
--- own route and destination: an exists over a join of the next newer
--- three times by route_health_receipts_route, each join's first row.
--- The row's route, destination and revision fix and bound its first
--- source's walk as parameters would, which reads at most 3 rows: the
--- first newer row's chain is whole when any is, and when none is, at
--- most three newer rows exist: by the index, two visits each and the
--- cursor's end, 7. A route's repair receipts have distinct
--- revisions, each its row's revision plus one, so no tie falls inside
--- LIMIT 4.
-command route_repair_receipt_expire(account bytes(16), operation bytes(16))
-        for relay, owner {
-    delete from route_health_receipts
-        where account = $account and operation = $operation and action = 2
-            and exists(select k1.operation
-                from route_health_receipts as k1 using route_health_receipts_route
-                    join route_health_receipts as k2
-                        using route_health_receipts_route limit 1
-                        on k2.account = k1.account
-                            and k2.route_name = k1.route_name
-                            and k2.destination = k1.destination
-                            and k2.action = 2
-                            and k2.new_revision > k1.new_revision
-                    join route_health_receipts as k3
-                        using route_health_receipts_route limit 1
-                        on k3.account = k2.account
-                            and k3.route_name = k2.route_name
-                            and k3.destination = k2.destination
-                            and k3.action = 2
-                            and k3.new_revision > k2.new_revision
-                    join route_health_receipts as k4
-                        using route_health_receipts_route limit 1
-                        on k4.account = k3.account
-                            and k4.route_name = k3.route_name
-                            and k4.destination = k3.destination
-                            and k4.action = 2
-                            and k4.new_revision > k3.new_revision
-                where k1.account = $account
-                    and k1.route_name = route_health_receipts.route_name
-                    and k1.destination = route_health_receipts.destination
-                    and k1.action = 2
-                    and k1.new_revision > route_health_receipts.new_revision
-                scan 7);
-}
-
--- postgres_route_health::publish after relay_hold and
--- route_receipts_expire: the attempt on the route (Missing), active and
--- of this owner (Conflict), prepared at or before `at` and not
--- negative (Clock); the prior row as the snapshot read it (`old` its
--- revision, 0 for none: stale otherwise), from which td-mta decided
--- RepairRequired and Conflict; the capacity test `(prior none and
--- count(route_health) >= 1024) or count(receipts) >= 1024`; then `INSERT
--- INTO td_mta.route_health .. ON CONFLICT DO UPDATE` with revision old
--- + 1 and failure_count the prior's plus one, and the action-1 receipt.
--- `next` is `at` plus td-mta's retry_delay for that count (the table's
--- check bounds it); `reason` one of Failure's codes, and `repair` the
--- selection's generation for Tls (4) and Auth (5), null for Network (3)
--- and Protocol (8).
+-- Records an attempt's failure in its route's health, after relay_hold
+-- or relay_begin: the attempt on the route (missing), active and of this
+-- owner (conflict), prepared at or before `at` (clock); the prior row as
+-- the snapshot read it (`old` its revision, 0 for none: stale
+-- otherwise). It counts one more failure in a row. `next` is `at` plus
+-- td-mta's retry delay for that count (the table's check bounds it).
+-- `reason` is a Failure's code; `repair` is the selection's generation
+-- for Tls (4) and Auth (5), which keep the route shut until the
+-- configuration changes, null for Network (3) and Protocol (8).
 command route_health_fail(account bytes(16), route text(64),
                           destination bytes(32), generation u64,
                           boot bytes(16), operation bytes(16),
-                          attempt bytes(16), digest bytes(32), old u64,
-                          reason u8, at time, next time, repair u64?)
+                          attempt bytes(16), old u64, reason u8, at time,
+                          next time, repair u64?)
         for relay, owner {
     require one submission_attempts
         where account = $account and attempt_id = $attempt
@@ -3622,14 +3420,6 @@ command route_health_fail(account bytes(16), route text(64),
             where h.account = $account and h.route_name = $route
                 and h.destination = $destination))
         else stale;
-    let health = select count(*) from route_health where account = $account
-        limit 1024;
-    let receipts = select count(*) from route_health_receipts
-        where account = $account limit 1024;
-    require one accounts
-        where id = $account and ($old != 0 or health < 1024)
-            and receipts < 1024
-        else capacity;
     let row = insert route_health (account, route_name, destination,
             revision, failure_count, reason, failed_at, next_at,
             repair_generation)
@@ -3639,26 +3429,17 @@ command route_health_fail(account bytes(16), route text(64),
             failure_count = failure_count + 1, reason = $reason,
             failed_at = $at, next_at = $next, repair_generation = $repair
         returning failure_count;
-    insert route_health_receipts (account, operation, request_digest,
-            route_name, destination, action, old_revision, new_revision,
-            failure_count, reason, failed_at, next_at, repair_generation)
-        values ($account, $attempt, $digest, $route, $destination, 1, $old,
-            $old + 1, row, $reason, $at, $next, $repair);
     return row;
 }
 
--- postgres_route_success::publish after relay_hold and
--- route_receipts_expire: the attempt on the route (Missing), inactive,
--- accepted (a phase-4 acceptance receipt) and of this owner
--- (Conflict), prepared at or before `at` (Clock); the prior row as read
--- (stale); the same capacity test; then the upsert to a clean state
--- (revision old + 1, failure_count 0, reason 0, the rest null) and the
--- action-3 receipt.
+-- Records that a route is well again: the attempt on the route
+-- (missing), inactive, of this owner and accepted for a recipient
+-- (conflict), prepared at or before `at` (clock); the prior row as read
+-- (stale). It clears the row.
 command route_health_reset(account bytes(16), route text(64),
                            destination bytes(32), generation u64,
                            boot bytes(16), operation bytes(16),
-                           attempt bytes(16), digest bytes(32), old u64,
-                           at time)
+                           attempt bytes(16), old u64, at time)
         for relay, owner {
     require one submission_attempts
         where account = $account and attempt_id = $attempt
@@ -3668,9 +3449,11 @@ command route_health_reset(account bytes(16), route text(64),
         where account = $account and attempt_id = $attempt and not active
             and generation = $generation and owner_boot = $boot
             and owner_operation = $operation
-            and exists(select phase from attempt_acceptance_receipts as c
-                where c.account = $account and c.attempt_id = $attempt
-                    and c.phase = 4)
+            and exists(select ordinal from recipients as r
+                where r.account = $account
+                    and r.submission_id = submission_attempts.submission_id
+                    and r.attempt_id = $attempt and r.state = 4
+                scan 1001)
         else conflict;
     require one submission_attempts
         where account = $account and attempt_id = $attempt
@@ -3686,14 +3469,6 @@ command route_health_reset(account bytes(16), route text(64),
             where h.account = $account and h.route_name = $route
                 and h.destination = $destination))
         else stale;
-    let health = select count(*) from route_health where account = $account
-        limit 1024;
-    let receipts = select count(*) from route_health_receipts
-        where account = $account limit 1024;
-    require one accounts
-        where id = $account and ($old != 0 or health < 1024)
-            and receipts < 1024
-        else capacity;
     insert route_health (account, route_name, destination, revision,
             failure_count, reason, failed_at, next_at, repair_generation)
         values ($account, $route, $destination, $old + 1, 0, 0, null, null,
@@ -3701,24 +3476,15 @@ command route_health_reset(account bytes(16), route text(64),
         on conflict update set revision = $old + 1, failure_count = 0,
             reason = 0, failed_at = null, next_at = null,
             repair_generation = null;
-    insert route_health_receipts (account, operation, request_digest,
-            route_name, destination, action, old_revision, new_revision,
-            failure_count, reason, failed_at, next_at, repair_generation)
-        values ($account, $attempt, $digest, $route, $destination, 3, $old,
-            $old + 1, 0, 0, null, null, null);
 }
 
--- postgres_route_repair::publish after relay_hold: the row as read
--- (`old`; stale), latched (Conflict otherwise) and failed at or before
--- `at` (Clock); td-mta decided the selection past the latch
--- (RepairRequired) and reserve_write's occupancy from the snapshot
--- (gap 20), the receipts' own `count < 1024` held here as
--- route_health_fail holds it (Capacity). Then `UPDATE td_mta.route_health
--- SET revision=$4, repair_generation=NULL` and the action-2 receipt with
--- the row's failure state.
+-- Opens a route that waits for another configuration, after relay_hold:
+-- the row as read (`old`; stale), waiting (else conflict) and failed at
+-- or before `at` (clock). td-mta decides from the snapshot that the
+-- selection has moved on, or that it is time to try again. It keeps the
+-- row's failures.
 command route_health_repair(account bytes(16), route text(64),
-                            destination bytes(32), operation bytes(16),
-                            digest bytes(32), old u64, at time)
+                            destination bytes(32), old u64, at time)
         for relay, owner {
     require one route_health
         where account = $account and route_name = $route
@@ -3732,23 +3498,9 @@ command route_health_repair(account bytes(16), route text(64),
         where account = $account and route_name = $route
             and destination = $destination and failed_at <= $at
         else clock;
-    let receipts = select count(*) from route_health_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and receipts < 1024
-        else capacity;
-    let row = update route_health set revision = $old + 1,
-            repair_generation = null
+    update route_health set revision = $old + 1, repair_generation = null
         where account = $account and route_name = $route
-            and destination = $destination
-        returning failure_count, reason, failed_at, next_at;
-    for r in row {
-        insert route_health_receipts (account, operation, request_digest,
-                route_name, destination, action, old_revision, new_revision,
-                failure_count, reason, failed_at, next_at, repair_generation)
-            values ($account, $operation, $digest, $route, $destination, 2,
-                $old, $old + 1, r.failure_count, r.reason, r.failed_at,
-                r.next_at, null);
-    }
+            and destination = $destination;
 }
 
 -- ---- the route owner's upkeep (postgres_route_owners) ----------------------
@@ -3782,19 +3534,16 @@ command route_owners_retire(account bytes(16), route text(64), names [text(64); 
 -- (h.next_at IS NULL OR h.next_at<=$4) AND NOT (h.route_name=$2 AND
 -- h.destination=$3) AND NOT EXISTS(owner of that route and destination,
 -- another route name than $2) AND NOT EXISTS(active attempt) AND NOT
--- EXISTS(uncompleted submission routed there)`, then the repair
--- receipts of the row deleted (PostgreSQL's third DELETE, those whose
--- row no longer exists: no other path deletes a health row, and this
--- one never deletes the claimant's own, so every such receipt is a row
--- deleted here). An account holds at most 10,000 submissions (its
--- queue_submissions cap's ceiling, limits.rs), so a route's scan of
+-- EXISTS(uncompleted submission routed there)`. An account holds at most
+-- 10,000 submissions (its queue_submissions cap's ceiling, limits.rs), so
+-- a route's scan of
 -- 20,001 is whole: by submission_routes_destination, an index entry and
 -- its row are two visits, and the cursor's end.
 command route_health_retire(account bytes(16), route text(64),
                             destination bytes(32), name text(64),
                             target bytes(32))
         for relay, owner {
-    let gone = delete from route_health
+    delete from route_health
         where account = $account and route_name = $name
             and destination = $target and repair_generation is null
             and (next_at is null or next_at <= now())
@@ -3813,18 +3562,7 @@ command route_health_retire(account bytes(16), route text(64),
                     and exists(select id from submissions as s
                         where s.account = $account and s.id = r.submission_id
                             and s.completed_at is null)
-                scan 20001)
-        returning revision;
-    for g in gone {
-        delete from route_health_receipts using route_health_receipts_route
-            where account = $account and route_name = $name
-                and destination = $target and action = 2
-            limit 1024;
-        require none route_health_receipts using route_health_receipts_route
-            where account = $account and route_name = $name
-                and destination = $target and action = 2
-            else integrity;
-    }
+                scan 20001);
 }
 
 -- ---- the queue's lifecycle and uploads (slice 4d, second part) ------------
@@ -4417,25 +4155,14 @@ command recipients_cancel(account bytes(16), next u64, submission bytes(16),
 
 -- ---- retention (postgres_submission_retention) -----------------------------
 
--- retire_locked's candidates: `SELECT s.id,s.recipient_count,b.length
--- FROM td_mta.submissions s JOIN td_mta.blobs b .. WHERE s.account=$1
--- AND s.completed_at<$2 AND s.notification<>1 AND NOT EXISTS(SELECT 1
--- FROM td_mta.submission_attempts a WHERE .. AND (a.active OR EXISTS(..
--- postgres_pending_route_reset.sql ..) OR EXISTS(.. final reservation
--- ..))) ORDER BY s.completed_at,s.id LIMIT $3`, MAX_SUBMISSIONS 64,
--- with the transmitted blob td-mta passes to blobs_retire (PostgreSQL
--- took it from the DELETE's RETURNING), by
--- the new submissions_completed (a range on it starts past the open
--- submissions' nulls) and the attempts by the new
--- submission_attempts_submission. The blob join always matches (the
--- foreign key). A page cut by a scan (the attempts' 129, a
--- submission's 64 attempts, at five visits each with their exists, and
--- the first source's 101, which with them is within the plan's
--- 65,536) or by its reads continues by token; the limit holds across
--- pages. Start at the minimum time and zero id. Process up to 64,
--- then resume at the extra row's (completed_at, id) inclusively,
--- even if every earlier candidate must wait for receipts to expire.
--- The lower time bounds the index range. The id filters only ties.
+-- The submissions completed before `cutoff` that may go, oldest first:
+-- no notice owed, and no attempt that is active or has a final
+-- reservation. The transmitted blob is for blobs_retire. A page cut by a
+-- scan (the attempts' 129 and the first source's 101) or by its reads
+-- continues by token; the limit holds across pages. Start at the minimum
+-- time and zero id. To pass 64 that must all wait, resume at the extra
+-- row's (completed_at, id) inclusively. The lower time bounds the index
+-- range. The id filters only ties.
 query retention_candidates(account bytes(16), cutoff time, lower time,
                            first bytes(16))
         for relay, owner {
@@ -4451,21 +4178,6 @@ query retention_candidates(account bytes(16), cutoff time, lower time,
                 using submission_attempts_submission
             where a.account = $account and a.submission_id = s.id
                 and (a.active
-                    or exists(select phase from attempt_acceptance_receipts as c
-                        where c.account = $account
-                            and c.attempt_id = a.attempt_id and c.phase = 4
-                            and exists(select generation from route_owners as o
-                                where o.account = $account
-                                    and o.route_name = a.route_name
-                                    and o.destination = a.destination
-                                    and o.generation = a.generation
-                                    and o.owner_boot = a.owner_boot
-                                    and o.operation = a.owner_operation)
-                            and not exists(select action
-                                from route_health_receipts as k
-                                where k.account = $account
-                                    and k.operation = a.attempt_id
-                                    and k.action = 3))
                     or exists(select ordinals from attempt_final_reservations as f
                         where f.account = $account
                             and f.attempt_id = a.attempt_id))
@@ -4487,10 +4199,8 @@ query submission_attempt_ids(account bytes(16), submission bytes(16))
     order by key limit 65
 }
 
--- That statement's receipt deletes and `DELETE FROM
--- td_mta.submission_attempts WHERE .. submission_id=ANY($2)`, for the
--- attempts td-mta's snapshot read of the retired submissions, 64 a
--- call, after relay_begin: none of them active (Integrity; a final
+-- Deletes a retired submission's attempts, after relay_begin: none of
+-- them active (integrity; a final
 -- reservation's foreign key refuses its delete). One gone since the
 -- snapshot passes: attempts_reclaim runs after relay_hold, which does
 -- not advance the sequence, and takes the same inactive attempts; the
@@ -4505,10 +4215,6 @@ command attempts_retire(account bytes(16), next u64,
         require none submission_attempts
             where account = $account and attempt_id = x and active
             else integrity;
-        delete from attempt_acceptance_receipts
-            where account = $account and attempt_id = x and phase = 4;
-        delete from route_health_receipts
-            where account = $account and operation = x and action in (1, 3);
         delete from submission_attempts
             where account = $account and attempt_id = x;
     }
@@ -5598,7 +5304,7 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 -- store clock and the table's retention. The queue expiry ledger seeks
 -- the cutoff by index. A count cut by scan or storage reads continues
 -- by token with its running count. The route health tables use 4d's occupancy
--- reads (route_health_keys, route_reserved, route_receipt_operations).
+-- read (route_health_keys).
 -- The relation size and connection metrics (`pg_total_relation_size`,
 -- `pg_stat_activity`, `max_connections`) have no counterpart a role
 -- may read (gap 26).
@@ -5635,11 +5341,6 @@ query capacity_route_owners(account bytes(16)) for owner {
 -- The claims every reserved ledger adds.
 query capacity_reservations(account bytes(16)) for owner {
     select count(*) from attempt_final_reservations
-    where account = $account limit 1025
-}
-
-query capacity_acceptance_receipts(account bytes(16)) for owner {
-    select count(*) from attempt_acceptance_receipts
     where account = $account limit 1025
 }
 

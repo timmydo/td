@@ -3,10 +3,10 @@
 use super::{health, wire::Reply, Halt, Lease, Now, Relay, Step, Worker};
 use crate::{
     format::row::MAX_SMTP_REPLY,
-    ids::{AttemptId, BootId, RouteClaimId},
+    ids::BootId,
     ports::Error,
     queue_clock::retry::retry_delay,
-    route_health::{Action, Failure, Key},
+    route_health::Failure,
     tddb::{
         change::{Calls, Id, Plan},
         service::{capacity, sequence_within, uint, DESTINATION},
@@ -109,7 +109,6 @@ struct Next<'a> {
 
 struct Health {
     failure: Option<Failure>,
-    digest: [u8; 32],
     revision: u64,
     next: i64,
     repair: Option<u64>,
@@ -123,7 +122,6 @@ struct Settlement<'a> {
     reserve: Vec<u8>,
     consume: Vec<u8>,
     health: Option<Health>,
-    last: u64,
     at: i64,
     /// Nothing is left to settle: it was canceled, or somebody did it.
     gone: bool,
@@ -161,7 +159,6 @@ impl Plan for Settlement<'_> {
             .as_ref()
             .and_then(|health| Some((health, health.failure?)));
         if let Some((health, failure)) = failed {
-            calls.add_unnumbered("route_receipts_expire", &[route])?;
             let reason = Value::Uint(failure.code().unsigned_abs());
             let repair = health.repair.map_or(Value::Null, Value::Uint);
             calls.add_unnumbered(
@@ -173,7 +170,6 @@ impl Plan for Settlement<'_> {
                     boot,
                     operation,
                     attempt,
-                    Value::Bytes(&health.digest),
                     Value::Uint(health.revision),
                     reason,
                     Value::Time(self.at),
@@ -228,17 +224,6 @@ impl Plan for Settlement<'_> {
             .as_ref()
             .filter(|health| health.failure.is_none())
         {
-            calls.add(
-                "attempt_acceptance_receipt_add",
-                &[
-                    attempt,
-                    Value::Uint(FINAL),
-                    Value::Bytes(&health.digest),
-                    Value::Uint(self.next.len() as u64),
-                    Value::Uint(self.last),
-                ],
-            )?;
-            calls.add_unnumbered("route_receipts_expire", &[route])?;
             calls.add_unnumbered(
                 "route_health_reset",
                 &[
@@ -248,7 +233,6 @@ impl Plan for Settlement<'_> {
                     boot,
                     operation,
                     attempt,
-                    Value::Bytes(&health.digest),
                     Value::Uint(health.revision),
                     Value::Time(self.at),
                 ],
@@ -293,7 +277,6 @@ impl Worker<'_, '_> {
                 reserve: Vec::new(),
                 consume: Vec::new(),
                 health: None,
-                last: now.last,
                 at: now.at,
                 open: false,
                 gone: false,
@@ -343,7 +326,7 @@ impl Worker<'_, '_> {
                     _ => None,
                 };
                 if let Some(failure) = verdict {
-                    settlement.health = judged(db, relay, attempt, failure, |failures| {
+                    settlement.health = judged(db, relay, failure, |failures| {
                         let delay = retry_delay(&mut entropy, failures, relay.retry)
                             .map_err(|_| snapshot::Error::Integrity)?;
                         Ok((now.at.saturating_add(delay), selection))
@@ -530,36 +513,24 @@ fn next<'a>(
 fn judged(
     db: &mut Writer<'_, RoleSocket>,
     relay: &Relay<'_>,
-    attempt: &Attempt,
     failure: Option<Failure>,
     next: impl FnOnce(u32) -> Result<(i64, u64), snapshot::Error>,
 ) -> Result<Option<Health>, snapshot::Error> {
     let state = health(db, relay)?;
     let failures = state.map_or(0, |state| state.failure_count);
-    let id = AttemptId::from_bytes(attempt.id);
-    let (action, next, repair) = match failure {
+    let (next, repair) = match failure {
         // One that is well stays so.
         None if failures == 0 => return Ok(None),
-        None => (Action::Success(id), 0, None),
+        None => (0, None),
         Some(failure) => {
             let failures = failures.checked_add(1).ok_or(snapshot::Error::Capacity)?;
             let (next, generation) = next(failures)?;
             let repair = matches!(failure, Failure::Tls | Failure::Auth).then_some(generation);
-            (Action::Failure(id, failure), next, repair)
+            (next, repair)
         }
-    };
-    let key = Key {
-        epoch: relay.service.epoch,
-        account: relay.account,
-        route: relay.route,
-        destination: &DESTINATION,
-        operation: RouteClaimId::from_bytes(attempt.lease.operation),
-        boot: attempt.boot,
-        generation: attempt.lease.generation,
     };
     Ok(Some(Health {
         failure,
-        digest: key.digest(action).ok_or(snapshot::Error::Capacity)?,
         revision: state.map_or(0, |state| state.revision),
         next,
         repair,

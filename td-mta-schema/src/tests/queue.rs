@@ -91,16 +91,6 @@ command s5_reservation(account bytes(16), attempt bytes(16),
     insert attempt_final_reservations (account, attempt_id, ordinals)
         values ($account, $attempt, $ordinals);
 }
-command s5_acceptance_receipts(account bytes(16), ids [bytes(16); 1024])
-        for owner {
-    for x in $ids {
-        insert attempt_acceptance_receipts (account, attempt_id, phase,
-                request_digest, recipient_count, old_sequence, new_sequence)
-            values ($account, x, 4,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 1, 2);
-    }
-}
 command s5_expiry_receipts(account bytes(16), published time,
                            ids [bytes(16); 1024]) for owner {
     for x in $ids {
@@ -127,29 +117,6 @@ command s5_healths(account bytes(16), routes [text(64); 1024]) for owner {
             values ($account, r,
                 x'6666666666666666666666666666666666666666666666666666666666666666',
                 1, 0, 0);
-    }
-}
-command s5_health_receipt(account bytes(16), operation bytes(16),
-                          route text(64), destination bytes(32), action u8,
-                          new u64) for owner {
-    insert route_health_receipts (account, operation, request_digest,
-            route_name, destination, action, old_revision, new_revision,
-            failure_count, reason)
-        values ($account, $operation,
-            x'8888888888888888888888888888888888888888888888888888888888888888',
-            $route, $destination, $action, $new - 1, $new, 0, 0);
-}
-command s5_health_receipts(account bytes(16), ids [bytes(16); 1024])
-        for owner {
-    for x, n in $ids {
-        insert route_health_receipts (account, operation, request_digest,
-                route_name, destination, action, old_revision, new_revision,
-                failure_count, reason)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                'other',
-                x'6666666666666666666666666666666666666666666666666666666666666666',
-                2, 0, 1, 0, 0);
     }
 }
 command s5_active(account bytes(16), attempt bytes(16), active bool)
@@ -179,16 +146,6 @@ command s5_routed(account bytes(16), route text(64), destination bytes(32),
                 route_name, destination)
             values ($account, x, 'default', $route, $destination);
     }
-}
-command s5_repair_receipt(account bytes(16), operation bytes(16),
-                          route text(64), destination bytes(32), new u64)
-        for owner {
-    insert route_health_receipts (account, operation, request_digest,
-            route_name, destination, action, old_revision, new_revision,
-            failure_count, reason, failed_at, next_at, repair_generation)
-        values ($account, $operation,
-            x'8888888888888888888888888888888888888888888888888888888888888888',
-            $route, $destination, 2, $new - 1, $new, 1, 4, 0, 1000, null);
 }
 query d5_owners(account bytes(16)) for owner {
     select route_name from route_owners where account = $account
@@ -221,12 +178,6 @@ query d5_reservations(account bytes(16)) for owner {
     select attempt_id, ordinals from attempt_final_reservations
     where account = $account order by key limit 4096
 }
-query d5_acceptance_receipts(account bytes(16)) for owner {
-    select attempt_id, phase, request_digest, recipient_count, old_sequence,
-        new_sequence
-    from attempt_acceptance_receipts where account = $account
-    order by key limit 4096
-}
 query d5_expiry_receipts(account bytes(16)) for owner {
     select operation from submission_expiry_receipts where account = $account
     order by key limit 4096
@@ -235,12 +186,6 @@ query d5_health(account bytes(16)) for owner {
     select route_name, destination, revision, failure_count, reason,
         failed_at, next_at, repair_generation
     from route_health where account = $account order by key limit 4096
-}
-query d5_health_receipts(account bytes(16)) for owner {
-    select operation, request_digest, route_name, destination, action,
-        old_revision, new_revision, failure_count, reason, failed_at, next_at,
-        repair_generation
-    from route_health_receipts where account = $account order by key limit 4096
 }
 query d5_changes(account bytes(16)) for owner {
     select sequence, operation, kind, action, object from changes
@@ -337,10 +282,8 @@ fn world_state(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
         "d2_submissions",
         "d2_recipients",
         "d5_reservations",
-        "d5_acceptance_receipts",
         "d5_expiry_receipts",
         "d5_health",
-        "d5_health_receipts",
         "d2_owners",
         "d5_changes",
     ]
@@ -548,21 +491,6 @@ fn finish(next: u64, at: i64, mode: u64, hold: bool) -> (&'static str, Vec<A>) {
     )
 }
 
-fn receipt(name: &'static str, next: u64, phase: u64, n: u64) -> (&'static str, Vec<A>) {
-    (
-        name,
-        vec![
-            acct(),
-            u(next),
-            a(id(ATT)),
-            u(phase),
-            a(digest(phase as u8)),
-            u(n),
-            u(next - 1),
-        ],
-    )
-}
-
 /// A recipient row as d5_recipients reads it.
 #[allow(clippy::too_many_arguments)]
 fn row(
@@ -646,7 +574,6 @@ fn a_phase_publication_writes_what_postgres_writes() {
             settle(14, 0, 3, 4, false, 4, Some(OK250), Some(DATA250), None, 0),
             settle(14, 1, 3, 4, false, 4, Some(OK250), Some(DATA250), None, 0),
             finish(14, NOW, 1, false),
-            receipt("attempt_acceptance_receipt_add", 14, 4, 2),
         ];
         ok(m.txn(e, RELAY, &calls));
         assert!(dump(m, e, "d5_reservations").is_empty());
@@ -678,26 +605,6 @@ fn a_phase_publication_writes_what_postgres_writes() {
             .map(|q| vec![V::U(q), V::U(0), V::U(5), V::U(2), id(SUB)])
             .collect();
         assert_eq!(dump(m, e, "d5_changes"), changes);
-        assert_eq!(
-            dump(m, e, "d5_acceptance_receipts"),
-            [vec![
-                id(ATT),
-                V::U(4),
-                digest(4),
-                V::U(2),
-                V::U(13),
-                V::U(14)
-            ]]
-        );
-        assert_eq!(
-            m.query(
-                e,
-                RELAY,
-                "attempt_acceptance_receipt",
-                &[acct(), a(id(ATT)), u(4)]
-            ),
-            [vec![digest(4), V::U(2), V::U(13), V::U(14)]]
-        );
     });
 }
 
@@ -1010,17 +917,6 @@ fn a_phase_publication_s_guards_refuse_and_apply_nothing() {
                 with(base(11, NOW), 2, other_settle(0xB4, 0x94, 0, false, NOW)),
                 End::Refused(2, code(m, "missing")),
             ),
-            (
-                "a receipt's sequence tie",
-                {
-                    let mut c = base(11, NOW);
-                    let mut r = receipt("attempt_acceptance_receipt_add", 12, 4, 1);
-                    r.1[6] = u(10);
-                    c.push(r);
-                    c
-                },
-                End::Refused(3, code(m, "integrity")),
-            ),
         ];
         // The expiry hold: at `at` past expiry, and at the commit's clock
         // past it while `at` is not.
@@ -1067,65 +963,7 @@ fn a_phase_publication_s_guards_refuse_and_apply_nothing() {
 }
 
 #[test]
-fn final_reservations_are_admitted_as_postgres_admits_them() {
-    with_world(64, |m, _, e, _| {
-        claimed(m, e, 2);
-        let reserve = |next: u64| {
-            vec![
-                begin(next - 1, NOW),
-                (
-                    "attempt_reserve",
-                    vec![acct(), u(next), a(id(ATT)), a(enc(&[0, 1]))],
-                ),
-            ]
-        };
-        let code = |m: &Mta<'_>, n: &str| m.code(n);
-        // admit_receipt: `used + claims >= 1024` is Capacity. 1,023
-        // accepted and no claim admit; one claim more refuses.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s5_acceptance_receipts", vec![acct(), nids(0..1023, 0x41)])],
-        ));
-        let before = world_state(m, e);
-        ok(m.txn(e, RELAY, &reserve(12)));
-        ok(m.txn(
-            e,
-            RELAY,
-            &[(
-                "attempt_consume",
-                vec![acct(), u(12), a(id(ATT)), a(enc(&[0, 1]))],
-            )],
-        ));
-        assert!(dump(m, e, "d5_reservations").is_empty());
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                (
-                    "s5_attempt",
-                    vec![
-                        acct(),
-                        a(id(0xC1)),
-                        a(id(SUB)),
-                        s("r2"),
-                        u(1),
-                        t(NOW),
-                        a(enc(&[0])),
-                        a(V::B(false)),
-                    ],
-                ),
-                ("s5_reservation", vec![acct(), a(id(0xC1)), a(enc(&[0]))]),
-            ],
-        ));
-        let before2 = world_state(m, e);
-        assert_eq!(
-            m.txn(e, RELAY, &reserve(13)),
-            End::Refused(1, code(m, "capacity"))
-        );
-        assert_eq!(world_state(m, e), before2);
-        drop(before);
-    });
+fn a_reservation_sweeps_old_receipts_and_is_consumed_as_it_was_made() {
     // The reservation sweeps just the oldest page of expiry receipts.
     // A second page and live receipts at the boundary do not gate it.
     for expired in [1, 1024] {
@@ -1193,77 +1031,6 @@ fn final_reservations_are_admitted_as_postgres_admits_them() {
         c[1].1[3] = a(enc(&[0, 1]));
         ok(m.txn(e, RELAY, &c));
         assert!(dump(m, e, "d5_reservations").is_empty());
-    });
-}
-
-#[test]
-fn acceptance_receipts_are_capped_as_postgres_caps_them() {
-    for (n, admitted) in [(1023, true), (1024, false)] {
-        with_world(64, |m, _, e, _| {
-            claimed(m, e, 1);
-            ok(m.txn(
-                e,
-                OWNER,
-                &[("s5_acceptance_receipts", vec![acct(), nids(0..n, 0x54)])],
-            ));
-            let before = world_state(m, e);
-            let calls = [
-                begin(11, NOW),
-                receipt("attempt_acceptance_receipt_add", 12, 4, 1),
-            ];
-            let got = m.txn(e, RELAY, &calls);
-            if admitted {
-                ok(got);
-            } else {
-                assert_eq!(got, End::Refused(1, m.code("capacity")), "{n}");
-                assert_eq!(world_state(m, e), before);
-            }
-        });
-    }
-    // The acceptance receipt counts the claims left after its consume.
-    with_world(64, |m, _, e, _| {
-        claimed(m, e, 1);
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                ("s5_acceptance_receipts", vec![acct(), nids(0..1022, 0x55)]),
-                (
-                    "s5_attempt",
-                    vec![
-                        acct(),
-                        a(id(0xC1)),
-                        a(id(SUB)),
-                        s("r2"),
-                        u(1),
-                        t(NOW),
-                        a(enc(&[0])),
-                        a(V::B(false)),
-                    ],
-                ),
-                ("s5_reservation", vec![acct(), a(id(0xC1)), a(enc(&[0]))]),
-                ("s5_reservation", vec![acct(), a(id(ATT)), a(enc(&[0]))]),
-            ],
-        ));
-        let calls = |consume: bool| {
-            let mut c = vec![begin(11, NOW)];
-            if consume {
-                c.push((
-                    "attempt_consume",
-                    vec![acct(), u(12), a(id(ATT)), a(enc(&[0]))],
-                ));
-            }
-            c.push(receipt("attempt_acceptance_receipt_add", 12, 4, 1));
-            c
-        };
-        // 1,022 + 2 claims: Capacity; with ATT's consumed, 1,022 + 1.
-        let before = world_state(m, e);
-        assert_eq!(
-            m.txn(e, RELAY, &calls(false)),
-            End::Refused(1, m.code("capacity"))
-        );
-        assert_eq!(world_state(m, e), before);
-        ok(m.txn(e, RELAY, &calls(true)));
     });
 }
 
@@ -1578,78 +1345,7 @@ fn reclaim_page(m: &mut Mta<'_>, e: &mut Eng<'_>, relay: bool, now: i64) -> Vec<
 }
 
 #[test]
-fn sustained_acceptance_receipts_drain_as_history_turns_over() {
-    with_world(96, |m, _, e, _| {
-        // s5_attempts uses generation 9, not this owner's 1.
-        // Accepted attempts therefore need no current route reset.
-        seed_owner(m, e);
-        let held = nid(1023, 0x33);
-        let reservation = || vec![acct(), u(10), a(held.clone()), a(enc(&[0]))];
-        let add = |x: V| {
-            let mut call = receipt("attempt_acceptance_receipt_add", 10, 4, 1);
-            call.1[2] = a(x);
-            call
-        };
-        // Alternate one oldest-first reclaim with 64 more arrivals.
-        // Use the ordinary admission command for each last arrival.
-        for batch in 0..32u16 {
-            let start = batch * 64;
-            let last = nid(start + 63, 0x33);
-            ok(m.txn(
-                e,
-                OWNER,
-                &[(
-                    "s5_attempts",
-                    vec![
-                        acct(),
-                        s(ROUTE),
-                        t(NOW - 1000 + i64::from(batch)),
-                        nids(start..start + 64, 0x33),
-                    ],
-                )],
-            ));
-            if batch >= 16 {
-                // No free slot yet.
-                assert_eq!(
-                    m.txn(e, RELAY, &[add(last.clone())]),
-                    End::Refused(0, m.code("capacity"))
-                );
-                assert_eq!(reclaim_page(m, e, true, NOW).len(), 64);
-            }
-            ok(m.txn(
-                e,
-                OWNER,
-                &[(
-                    "s5_acceptance_receipts",
-                    vec![acct(), nids(start..start + 63, 0x33)],
-                )],
-            ));
-            // Fill the last slot with a claim. Hold it until
-            // reclamation has walked past this attempt.
-            let call = if last == held {
-                ("attempt_reserve", reservation())
-            } else {
-                add(last)
-            };
-            ok(m.txn(e, RELAY, &[call]));
-        }
-        assert_eq!(
-            dump(m, e, "d5_reservations"),
-            [vec![held.clone(), enc(&[0])]]
-        );
-        let calls = [("attempt_consume", reservation()), add(held.clone())];
-        ok(m.txn(e, RELAY, &calls));
-        assert!(dump(m, e, "d5_reservations").is_empty());
-        for _ in 0..16 {
-            assert_eq!(reclaim_page(m, e, true, NOW).len(), 64);
-        }
-        assert!(reclaim_page(m, e, true, NOW).is_empty());
-        assert!(dump(m, e, "d5_acceptance_receipts").is_empty());
-    });
-}
-
-#[test]
-fn reclamation_deletes_what_postgres_deletes() {
+fn reclamation_deletes_the_oldest_eligible() {
     with_world(64, |m, _, e, clock| {
         seed_owner(m, e);
         clock.advance_ms(4_000_000);
@@ -1672,17 +1368,12 @@ fn reclamation_deletes_what_postgres_deletes() {
             )],
         ));
         let cutoff = now - 3_600_000;
-        // (attempt, route, prepared, active, reserved, accepted, reset,
-        // owner current)
         struct At {
             id: V,
             route: &'static str,
             prepared: i64,
             active: bool,
             reserved: bool,
-            accepted: bool,
-            reset: bool,
-            current: bool,
         }
         let mut world = vec![];
         let base = |n: u16| At {
@@ -1691,9 +1382,6 @@ fn reclamation_deletes_what_postgres_deletes() {
             prepared: cutoff - 10_000 + n as i64,
             active: false,
             reserved: false,
-            accepted: false,
-            reset: false,
-            current: true,
         };
         // 70 reclaimable elsewhere and old, more than the 64 a call.
         for n in 0..70 {
@@ -1723,21 +1411,6 @@ fn reclamation_deletes_what_postgres_deletes() {
             reserved: true,
             ..base(104)
         });
-        world.push(At {
-            accepted: true,
-            ..base(105)
-        });
-        world.push(At {
-            accepted: true,
-            reset: true,
-            ..base(106)
-        });
-        world.push(At {
-            accepted: true,
-            current: false,
-            ..base(107)
-        });
-        // Seeds: each attempt with generation 1 (current) or 9.
         for at in &world {
             let mut calls = vec![(
                 "s5_attempt",
@@ -1746,7 +1419,7 @@ fn reclamation_deletes_what_postgres_deletes() {
                     a(at.id.clone()),
                     a(at.id.clone()),
                     s(at.route),
-                    u(if at.current { 1 } else { 9 }),
+                    u(1),
                     t(at.prepared),
                     a(enc(&[0])),
                     a(V::B(at.active)),
@@ -1758,69 +1431,13 @@ fn reclamation_deletes_what_postgres_deletes() {
                     vec![acct(), a(at.id.clone()), a(enc(&[0]))],
                 ));
             }
-            if at.accepted {
-                calls.push((
-                    "s5_acceptance_receipts",
-                    vec![acct(), A::Arr(vec![at.id.clone()])],
-                ));
-            }
-            if at.reset {
-                calls.push((
-                    "s5_health_receipt",
-                    vec![
-                        acct(),
-                        a(at.id.clone()),
-                        s(ROUTE),
-                        a(dest(DEST)),
-                        u(3),
-                        u(2),
-                    ],
-                ));
-            }
-            if !at.reset {
-                calls.push((
-                    "s5_health_receipt",
-                    vec![
-                        acct(),
-                        a(at.id.clone()),
-                        s(ROUTE),
-                        a(dest(DEST)),
-                        u(1),
-                        u(2),
-                    ],
-                ));
-            }
             ok(m.txn(e, OWNER, &calls));
         }
-        // Only the route owners seeded generation 1 match: the "other"
-        // routes have no owner row, so the pending-reset owner join needs
-        // one. Give route "other" a current owner of generation 1.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "seed_owner",
-                vec![
-                    acct(),
-                    s("other"),
-                    a(dest(DEST)),
-                    u(1),
-                    a(id(BOOT)),
-                    a(id(OPER)),
-                    t(now - 10),
-                    t(now + 30_000),
-                ],
-            )],
-        ));
-        // PostgreSQL's selection: retired, on the route or prepared
-        // before the cutoff, no pending reset, no reservation, ORDER BY
-        // prepared_at, attempt_id LIMIT 64. Maintenance's pass names no
-        // route.
+        // The model: inactive, on the route or prepared before the
+        // cutoff, no reservation, the oldest 64 by prepared_at then attempt.
+        // Maintenance names no route.
         let eligible = |x: &At, route: Option<&str>| {
-            !x.active
-                && (route == Some(x.route) || x.prepared < cutoff)
-                && !(x.accepted && x.current && !x.reset)
-                && !x.reserved
+            !x.active && (route == Some(x.route) || x.prepared < cutoff) && !x.reserved
         };
         let mut model: Vec<&At> = world.iter().filter(|x| eligible(x, None)).collect();
         model.sort_by(|x, y| (x.prepared, &x.id).cmp(&(y.prepared, &y.id)));
@@ -1842,8 +1459,6 @@ fn reclamation_deletes_what_postgres_deletes() {
             .map(|x| x.id.clone())
             .collect();
         assert_eq!(left(dump(m, e, "d5_attempts")), survivors);
-        let health: Vec<V> = left(dump(m, e, "d5_health_receipts"));
-        assert_eq!(health, survivors);
         // A publication on the route: the old rest and the route's
         // since the cutoff (102), oldest first. The cutoff boundary
         // (100, prepared at it, on another route) stays, one before it
@@ -1856,7 +1471,7 @@ fn reclamation_deletes_what_postgres_deletes() {
         let rest: Vec<Vec<V>> = rest.iter().map(|x| vec![x.id.clone()]).collect();
         let got = reclaim_page(m, e, true, now);
         assert_eq!(got, rest);
-        assert_eq!(got.len(), 10);
+        assert_eq!(got.len(), 8);
         assert_eq!(got.last(), Some(&vec![nid(102, 0x70)]));
         assert!(reclaim_page(m, e, true, now).is_empty());
         let ids: Vec<V> = left(dump(m, e, "d5_attempts"));
@@ -1869,7 +1484,7 @@ fn reclamation_rechecks_a_stale_page() {
     with_world(64, |m, _, e, _| {
         seed_owner(m, e);
         // Every probe hits, none may delete. Include an active
-        // attempt, one awaiting a route reset and 62 on another
+        // attempt, one with a reservation and 62 on another
         // route just at the one-hour cutoff.
         let cutoff = NOW - 3_600_000;
         let others: Vec<u8> = (3..=64).collect();
@@ -1879,7 +1494,7 @@ fn reclamation_rechecks_a_stale_page() {
             &[
                 attempt(id(1), ROUTE, 1, NOW, true),
                 attempt(id(2), ROUTE, 1, NOW, false),
-                ("s5_acceptance_receipts", vec![acct(), ids(&[2])]),
+                ("s5_reservation", vec![acct(), a(id(2)), a(enc(&[0]))]),
                 (
                     "s5_attempts",
                     vec![acct(), s("other"), t(cutoff), ids(&others)],
@@ -1925,10 +1540,10 @@ fn reclamation_walks_an_account_s_every_attempt() {
             OWNER,
             &[(
                 "s5_attempts",
-                vec![acct(), s("other"), t(old - 9), nids(0..400, 0x72)],
+                vec![acct(), s("other"), t(old - 9), nids(0..800, 0x72)],
             )],
         ));
-        for c in 0..2u16 {
+        for c in 0..4u16 {
             let calls: Vec<(&'static str, Vec<A>)> = (c * 200..(c + 1) * 200)
                 .map(|n| {
                     (
@@ -1943,24 +1558,6 @@ fn reclamation_walks_an_account_s_every_attempt() {
             e,
             OWNER,
             &[
-                (
-                    "s5_attempts",
-                    vec![acct(), s("other"), t(old - 5), nids(0..400, 0x73)],
-                ),
-                ("s5_acceptance_receipts", vec![acct(), nids(0..400, 0x73)]),
-                (
-                    "seed_owner",
-                    vec![
-                        acct(),
-                        s("other"),
-                        a(dest(DEST)),
-                        u(9),
-                        a(id(BOOT)),
-                        a(id(OPER)),
-                        t(now - 10),
-                        t(now + 30_000),
-                    ],
-                ),
                 (
                     "s5_attempts",
                     vec![acct(), s("r9"), t(now - 9), nids(0..224, 0x75)],
@@ -2323,7 +1920,6 @@ fn route_health_is_written_as_postgres_writes_it() {
                     a(id(BOOT)),
                     a(id(OPER)),
                     a(id(att)),
-                    a(digest(att)),
                     u(old),
                     u(reason),
                     t(NOW),
@@ -2333,7 +1929,7 @@ fn route_health_is_written_as_postgres_writes_it() {
             )
         };
         let code = |m: &Mta<'_>, n: &str| m.code(n);
-        // The first failure: revision 1, failure_count 1, its receipt.
+        // The first failure: revision 1, failure_count 1.
         let got = ok(m.txn(e, RELAY, &[hold(NOW), fail(ATT, 0, 3, NOW + 1000, None)]));
         assert_eq!(got, [vec![V::U(1)]]);
         assert_eq!(
@@ -2341,23 +1937,6 @@ fn route_health_is_written_as_postgres_writes_it() {
             [vec![
                 txt(ROUTE),
                 dest(DEST),
-                V::U(1),
-                V::U(1),
-                V::U(3),
-                V::T(NOW),
-                V::T(NOW + 1000),
-                V::N
-            ]]
-        );
-        let receipt = m.query(e, RELAY, "route_health_receipt", &[acct(), a(id(ATT))]);
-        assert_eq!(
-            receipt,
-            [vec![
-                digest(ATT),
-                txt(ROUTE),
-                dest(DEST),
-                V::U(1),
-                V::U(0),
                 V::U(1),
                 V::U(1),
                 V::U(3),
@@ -2375,8 +1954,23 @@ fn route_health_is_written_as_postgres_writes_it() {
                 attempt(id(0xAC), ROUTE, 1, NOW, true),
                 attempt(id(0xAD), ROUTE, 1, NOW, false),
                 (
-                    "s5_acceptance_receipts",
-                    vec![acct(), A::Arr(vec![id(0xAD)])],
+                    "s5_submission",
+                    vec![acct(), a(id(0xAD)), u(1), t(LATE), null(), u(0)],
+                ),
+                (
+                    "s5_recipient",
+                    vec![
+                        acct(),
+                        a(id(0xAD)),
+                        u(0),
+                        u(4),
+                        a(V::B(false)),
+                        a(id(0xAD)),
+                        u(4),
+                        null(),
+                        s(OK250),
+                        u(0),
+                    ],
                 ),
             ],
         ));
@@ -2424,8 +2018,8 @@ fn route_health_is_written_as_postgres_writes_it() {
         }
         // Prepared after `at`: Clock.
         let mut early = fail(0xAC, 1, 3, NOW + 1000, None);
-        early.1[10] = t(NOW - 1);
-        early.1[11] = t(NOW + 999);
+        early.1[9] = t(NOW - 1);
+        early.1[10] = t(NOW + 999);
         assert_eq!(
             m.txn(e, RELAY, &[hold(NOW), early]),
             End::Refused(1, code(m, "clock"))
@@ -2449,39 +2043,26 @@ fn route_health_is_written_as_postgres_writes_it() {
                 V::U(1)
             ]]
         );
-        // A repair: revision + 1, the latch cleared, the receipt keeps
-        // the failure state.
-        let repair = |op: u8, old: u64, at: i64| {
+        // A repair: revision + 1, the latch cleared, the failures kept.
+        let repair = |old: u64, at: i64| {
             (
                 "route_health_repair",
-                vec![
-                    acct(),
-                    s(ROUTE),
-                    a(dest(DEST)),
-                    a(id(op)),
-                    a(digest(op)),
-                    u(old),
-                    t(at),
-                ],
+                vec![acct(), s(ROUTE), a(dest(DEST)), u(old), t(at)],
             )
         };
         let before = world_state(m, e);
         for (what, call, want) in [
-            (
-                "stale",
-                repair(0xCE, 1, NOW),
-                End::Refused(1, code(m, "stale")),
-            ),
+            ("stale", repair(1, NOW), End::Refused(1, code(m, "stale"))),
             (
                 "failed after `at`",
-                repair(0xCE, 2, NOW - 1),
+                repair(2, NOW - 1),
                 End::Refused(1, code(m, "clock")),
             ),
         ] {
             assert_eq!(m.txn(e, RELAY, &[hold(NOW), call]), want, "{what}");
             assert_eq!(world_state(m, e), before, "{what}");
         }
-        ok(m.txn(e, RELAY, &[hold(NOW), repair(0xCE, 2, NOW)]));
+        ok(m.txn(e, RELAY, &[hold(NOW), repair(2, NOW)]));
         assert_eq!(
             dump(m, e, "d5_health"),
             [vec![
@@ -2495,26 +2076,10 @@ fn route_health_is_written_as_postgres_writes_it() {
                 V::N
             ]]
         );
-        assert_eq!(
-            m.query(e, RELAY, "route_health_receipt", &[acct(), a(id(0xCE))]),
-            [vec![
-                digest(0xCE),
-                txt(ROUTE),
-                dest(DEST),
-                V::U(2),
-                V::U(2),
-                V::U(3),
-                V::U(2),
-                V::U(4),
-                V::T(NOW),
-                V::T(NOW + 2000),
-                V::N
-            ]]
-        );
         // Unlatched now: Conflict.
         let before = world_state(m, e);
         assert_eq!(
-            m.txn(e, RELAY, &[hold(NOW), repair(0xCF, 3, NOW)]),
+            m.txn(e, RELAY, &[hold(NOW), repair(3, NOW)]),
             End::Refused(1, code(m, "conflict"))
         );
         assert_eq!(world_state(m, e), before);
@@ -2530,7 +2095,6 @@ fn route_health_is_written_as_postgres_writes_it() {
                     a(id(BOOT)),
                     a(id(OPER)),
                     a(id(att)),
-                    a(digest(att)),
                     u(old),
                     t(NOW),
                 ],
@@ -2571,10 +2135,6 @@ fn route_health_is_written_as_postgres_writes_it() {
                 V::N
             ]]
         );
-        assert_eq!(
-            m.query(e, RELAY, "route_health_receipt", &[acct(), a(id(0xAD))])[0][3..8],
-            [V::U(3), V::U(3), V::U(4), V::U(0), V::U(0)]
-        );
         // route_health_hold: the revision as read.
         let hold_rev = |rev: u64, d: u8| {
             (
@@ -2604,372 +2164,20 @@ fn route_health_is_written_as_postgres_writes_it() {
 }
 
 #[test]
-fn route_health_capacity_is_postgres_s() {
-    // `(prior none and count(route_health) >= 1024) or count(receipts) >=
-    // 1024`: (health rows, receipts, prior, admitted).
-    let cases: &[(u16, u16, bool, bool)] = &[
-        (1023, 0, false, true),
-        (1024, 0, false, false),
-        (1024, 0, true, true),
-        (0, 1023, false, true),
-        (0, 1024, false, false),
-        (0, 1024, true, false),
-    ];
-    for &(health, receipts, prior, admitted) in cases {
-        with_world(64, |m, _, e, _| {
-            claimed(m, e, 1);
-            let mut seeds = vec![];
-            let names: Vec<V> = (0..health).map(|n| txt(&format!("h{n}"))).collect();
-            if prior {
-                // One of the rows is the route's own.
-                seeds.push((
-                    "s5_health",
-                    vec![
-                        acct(),
-                        s(ROUTE),
-                        a(dest(DEST)),
-                        u(1),
-                        u(0),
-                        u(0),
-                        null(),
-                        null(),
-                        null(),
-                    ],
-                ));
-                if health > 0 {
-                    seeds.push(("s5_healths", vec![acct(), A::Arr(names[1..].to_vec())]));
-                }
-            } else if health > 0 {
-                seeds.push(("s5_healths", vec![acct(), A::Arr(names)]));
-            }
-            if receipts > 0 {
-                seeds.push(("s5_health_receipts", vec![acct(), nids(0..receipts, 0x61)]));
-            }
-            if !seeds.is_empty() {
-                ok(m.txn(e, OWNER, &seeds));
-            }
-            let call = (
-                "route_health_fail",
-                vec![
-                    acct(),
-                    s(ROUTE),
-                    a(dest(DEST)),
-                    u(1),
-                    a(id(BOOT)),
-                    a(id(OPER)),
-                    a(id(ATT)),
-                    a(digest(1)),
-                    u(u64::from(prior)),
-                    u(3),
-                    t(NOW),
-                    t(NOW + 1000),
-                    null(),
-                ],
-            );
-            let before = world_state(m, e);
-            let got = m.txn(e, RELAY, &[hold(NOW), call]);
-            if admitted {
-                ok(got);
-            } else {
-                assert_eq!(
-                    got,
-                    End::Refused(1, m.code("capacity")),
-                    "{health} {receipts} {prior}"
-                );
-                assert_eq!(world_state(m, e), before);
-            }
-        });
-    }
-}
-
-#[test]
-fn route_receipt_expiry_deletes_what_postgres_deletes() {
-    with_world(64, |m, _, e, clock| {
-        claimed(m, e, 1);
-        let now = later(m, e, clock, 4_000_000);
-        let cutoff = now - 3_600_000;
-        struct Rc {
-            n: u8,
-            action: u64,
-            route: &'static str,
-            // (active, prepared)
-            attempt: Option<(bool, i64)>,
-            reserved: bool,
-        }
-        let rc = |n, action, route, attempt, reserved| Rc {
-            n,
-            action,
-            route,
-            attempt,
-            reserved,
-        };
-        let world = [
-            rc(0x01, 1, "r1", None, false),
-            rc(0x02, 3, "r1", None, false),
-            rc(0x03, 1, "r3", Some((true, cutoff - 5)), false),
-            rc(0x04, 3, "r4", Some((false, cutoff - 5)), false),
-            rc(0x05, 1, "r1", Some((false, cutoff)), false),
-            rc(0x06, 1, "r1", Some((false, cutoff - 1)), false),
-            rc(0x07, 1, ROUTE, Some((false, now)), false),
-            rc(0x08, 1, ROUTE, Some((false, now)), true),
-            rc(0x09, 2, "r1", None, false),
-        ];
-        for r in &world {
-            let mut seeds = vec![];
-            if let Some((active, prepared)) = r.attempt {
-                seeds.push(attempt(id(r.n), &format!("x{}", r.n), 1, prepared, active));
-            }
-            if r.reserved {
-                seeds.push(("s5_reservation", vec![acct(), a(id(r.n)), a(enc(&[0]))]));
-            }
-            seeds.push((
-                "s5_health_receipt",
-                vec![
-                    acct(),
-                    a(id(r.n)),
-                    s(r.route),
-                    a(dest(DEST)),
-                    u(r.action),
-                    u(1),
-                ],
-            ));
-            ok(m.txn(e, OWNER, &seeds));
-        }
-        let before: Vec<V> = dump(m, e, "d5_health_receipts")
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect();
-        // `r.action IN (1,3) AND NOT EXISTS(reservation) AND NOT
-        // EXISTS(attempt .. AND (a.active OR r.action=3 OR (r.route_name<>$2
-        // AND a.prepared_at>=$3)))`.
-        let kept: Vec<V> = world
-            .iter()
-            .filter(|r| {
-                let gone = (r.action == 1 || r.action == 3)
-                    && !r.reserved
-                    && !r.attempt.is_some_and(|(active, prepared)| {
-                        active || r.action == 3 || (r.route != ROUTE && prepared >= cutoff)
-                    });
-                !gone
-            })
-            .map(|r| id(r.n))
-            .collect();
-        assert!(kept.len() > 2 && kept.len() < before.len());
-        ok(m.txn(
-            e,
-            RELAY,
-            &[hold(now), ("route_receipts_expire", vec![acct(), s(ROUTE)])],
-        ));
-        let after: Vec<V> = dump(m, e, "d5_health_receipts")
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect();
-        assert_eq!(after, kept);
-    });
-    // The repair receipts past a route's newest four, one a call.
-    with_world(48, |m, _, e, _| {
-        let mut seeds = vec![];
-        for rev in 1..=7u8 {
-            seeds.push((
-                "s5_repair_receipt",
-                vec![acct(), a(id(rev)), s(ROUTE), a(dest(DEST)), u(rev.into())],
-            ));
-        }
-        for rev in 1..=4u8 {
-            seeds.push((
-                "s5_repair_receipt",
-                vec![
-                    acct(),
-                    a(id(0x10 + rev)),
-                    s(ROUTE),
-                    a(dest(0xD1)),
-                    u(rev.into()),
-                ],
-            ));
-        }
-        // Another route's four at DEST, newer than all of ROUTE's.
-        for rev in 8..=11u8 {
-            seeds.push((
-                "s5_repair_receipt",
-                vec![
-                    acct(),
-                    a(id(0x39 + rev)),
-                    s("r2"),
-                    a(dest(DEST)),
-                    u(rev.into()),
-                ],
-            ));
-        }
-        seeds.push((
-            "s5_health_receipt",
-            vec![acct(), a(id(0x20)), s(ROUTE), a(dest(DEST)), u(1), u(1)],
-        ));
-        ok(m.txn(e, OWNER, &seeds));
-        let expire = |n: u8| ("route_repair_receipt_expire", vec![acct(), a(id(n))]);
-        // Kept: a failure receipt, though six repair receipts of its
-        // route and destination are newer; two of ROUTE's newest four
-        // at DEST, though r2's four there are newer still; 0xD1's
-        // oldest, three newer at 0xD1 though six of the route's at DEST
-        // are; r2's oldest; and an operation of no receipt.
-        let before = world_state(m, e);
-        for n in [0x20, 7, 4, 0x11, 0x41, 0x30] {
-            ok(m.txn(e, RELAY, &[expire(n)]));
-            assert_eq!(world_state(m, e), before, "{n:#x}");
-        }
-        // Newest first, as a snapshot's later receipts may be: each
-        // judged by the row's own route, destination and revision.
-        for rev in (1..=7u8).rev() {
-            ok(m.txn(e, RELAY, &[expire(rev)]));
-        }
-        for rev in 1..=4u8 {
-            ok(m.txn(e, RELAY, &[expire(0x10 + rev)]));
-            ok(m.txn(e, RELAY, &[expire(0x40 + rev)]));
-        }
-        // `r.operation NOT IN (.. ORDER BY k.new_revision DESC LIMIT 4)`:
-        // revisions 1 to 3 of ROUTE's at DEST go; 0xD1's four, r2's and
-        // the failure stay.
-        let after: Vec<V> = dump(m, e, "d5_health_receipts")
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect();
-        let want: Vec<V> = (4..=7)
-            .chain(0x11..=0x14)
-            .chain([0x20])
-            .chain(0x41..=0x44)
-            .map(id)
-            .collect();
-        assert_eq!(after, want);
-    });
-}
-
-#[test]
-fn route_reads_return_postgres_s_rows() {
+fn route_reads_return_their_rows() {
     with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
-        // 1,020 attempts of no current owner ahead, then four more.
-        // The scan of 1,025 holds all 1,024 plus the end probe.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s5_attempts",
-                vec![acct(), s("other"), t(NOW), nids(0..1020, 0x70)],
-            )],
-        ));
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                attempt(id(0xF1), ROUTE, 1, NOW, false),
-                (
-                    "s5_acceptance_receipts",
-                    vec![acct(), A::Arr(vec![id(0xF1)])],
-                ),
-                attempt(id(0xF2), ROUTE, 1, NOW, false),
-                attempt(id(0xF4), ROUTE, 2, NOW, false),
-                (
-                    "s5_acceptance_receipts",
-                    vec![acct(), A::Arr(vec![id(0xF4)])],
-                ),
-                ("s5_acceptance_receipts", vec![acct(), nids(0..1, 0x70)]),
-            ],
-        ));
-        // occupancy()'s reserved: an owner's current attempts, active or
-        // accepted.
-        let (rows, cuts) = pages(m, e, "route_reserved", &[acct()]);
-        assert_eq!(
-            rows,
-            [
-                vec![id(ATT), txt(ROUTE), dest(DEST)],
-                vec![id(0xF1), txt(ROUTE), dest(DEST)]
-            ]
-        );
-        assert_eq!(dump(m, e, "d5_attempts").len(), 1024);
-        assert_eq!(cuts, 0);
-        // More history forces a cut before the second result.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s5_attempts",
-                vec![acct(), s("other"), t(NOW), nids(1020..1024, 0x70)],
-            )],
-        ));
-        let (resumed, cuts) = pages(m, e, "route_reserved", &[acct()]);
-        assert!(cuts > 0);
-        assert_eq!(resumed, rows);
-        // route_health_keys and route_receipt_operations read the
-        // account's whole sets, 1,024 and one more.
+        // route_health_keys reads the account's whole set.
         let names: Vec<V> = (0..1024).map(|n| txt(&format!("h{n:04}"))).collect();
         ok(m.txn(
             e,
             OWNER,
             &[("s5_healths", vec![acct(), A::Arr(names.clone())])],
         ));
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s5_health_receipts", vec![acct(), nids(0..1024, 0x61)])],
-        ));
         let (keys, _) = pages(m, e, "route_health_keys", &[acct()]);
         let got: Vec<V> = keys.iter().map(|r| r[0].clone()).collect();
         assert_eq!(got, names);
-        let (ops, _) = pages(m, e, "route_receipt_operations", &[acct()]);
-        assert_eq!(ops.len(), 1024);
     });
-}
-
-#[test]
-fn excess_repair_receipts_block_health_retirement() {
-    for n in [1024u16, 1025] {
-        with_world(64, |m, _, e, _| {
-            ok(m.txn(
-                e,
-                OWNER,
-                &[(
-                    "s5_health",
-                    vec![
-                        acct(),
-                        s("old"),
-                        a(dest(1)),
-                        u(n.into()),
-                        u(0),
-                        u(0),
-                        null(),
-                        null(),
-                        null(),
-                    ],
-                )],
-            ));
-            let seed: Vec<_> = (1..=n)
-                .map(|n| {
-                    (
-                        "s5_repair_receipt",
-                        vec![acct(), a(nid(n, 0x31)), s("old"), a(dest(1)), u(n.into())],
-                    )
-                })
-                .collect();
-            for chunk in seed.chunks(256) {
-                ok(m.txn(e, OWNER, chunk));
-            }
-            let before = world_state(m, e);
-            let call = (
-                "route_health_retire",
-                vec![acct(), s(ROUTE), a(dest(DEST)), s("old"), a(dest(1))],
-            );
-            if n == 1024 {
-                ok(m.txn(e, OWNER, &[call]));
-                assert!(dump(m, e, "d5_health").is_empty());
-                assert!(dump(m, e, "d5_health_receipts").is_empty());
-                return;
-            }
-            assert_eq!(
-                m.txn(e, OWNER, &[call]),
-                End::Refused(0, m.code("integrity"))
-            );
-            assert_eq!(world_state(m, e), before);
-        });
-    }
 }
 
 #[test]
@@ -3106,22 +2314,6 @@ fn the_route_owner_s_upkeep_is_postgres_s() {
                     ],
                 ),
                 attempt(id(0x57), "h7", 1, now, true),
-                (
-                    "s5_repair_receipt",
-                    vec![acct(), a(id(0x31)), s("h1"), a(dest(1)), u(1)],
-                ),
-                (
-                    "s5_repair_receipt",
-                    vec![acct(), a(id(0x32)), s("h1"), a(dest(1)), u(2)],
-                ),
-                (
-                    "s5_repair_receipt",
-                    vec![acct(), a(id(0x33)), s("h9"), a(dest(1)), u(1)],
-                ),
-                (
-                    "s5_health_receipt",
-                    vec![acct(), a(id(0x34)), s("h1"), a(dest(1)), u(1), u(1)],
-                ),
             ],
         ));
         // h8: 1,000 completed submissions routed there ahead of one
@@ -3198,13 +2390,6 @@ fn the_route_owner_s_upkeep_is_postgres_s() {
         let mut want = want;
         want.sort();
         assert_eq!(got, want);
-        // The retired rows' repair receipts go with them; the failure
-        // receipt stays.
-        let ops: Vec<V> = dump(m, e, "d5_health_receipts")
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect();
-        assert_eq!(ops, [id(0x34)]);
     });
 }
 
@@ -3323,7 +2508,6 @@ fn a_reservation_settles_past_the_headroom() {
                     0,
                 ),
                 finish(s1 + 1, NOW, 1, false),
-                receipt("attempt_acceptance_receipt_add", s1 + 1, 4, 1),
             ]
         };
         // An ordinary write is held to the ceiling here.
@@ -3370,61 +2554,6 @@ fn a_reserved_increment_is_one_and_never_overflows() {
 }
 
 #[test]
-fn a_repair_is_held_to_the_receipt_cap() {
-    // reserve_write: `receipts < 1024`, as route_health_fail and _reset.
-    for (receipts, admitted) in [(1022u16, true), (1023, false)] {
-        with_world(64, |m, _, e, _| {
-            claimed(m, e, 1);
-            ok(m.txn(
-                e,
-                OWNER,
-                &[
-                    (
-                        "s5_health",
-                        vec![
-                            acct(),
-                            s(ROUTE),
-                            a(dest(DEST)),
-                            u(1),
-                            u(1),
-                            u(4),
-                            t(NOW - 5000),
-                            t(NOW - 4000),
-                            u(1),
-                        ],
-                    ),
-                    ("s5_health_receipts", vec![acct(), nids(0..receipts, 0x61)]),
-                    (
-                        "s5_health_receipt",
-                        vec![acct(), a(id(0x62)), s(ROUTE), a(dest(DEST)), u(1), u(1)],
-                    ),
-                ],
-            ));
-            let repair = (
-                "route_health_repair",
-                vec![
-                    acct(),
-                    s(ROUTE),
-                    a(dest(DEST)),
-                    a(id(0xCE)),
-                    a(digest(0xCE)),
-                    u(1),
-                    t(NOW),
-                ],
-            );
-            let before = world_state(m, e);
-            let got = m.txn(e, RELAY, &[hold(NOW), repair]);
-            if admitted {
-                ok(got);
-            } else {
-                assert_eq!(got, End::Refused(1, m.code("capacity")), "{receipts}");
-                assert_eq!(world_state(m, e), before);
-            }
-        });
-    }
-}
-
-#[test]
 fn a_failure_names_one_of_td_mta_s_reasons() {
     // postgres_route_health::Failure's codes: 3, 4, 5, 8.
     for (reason, repair, admitted) in [
@@ -3447,7 +2576,6 @@ fn a_failure_names_one_of_td_mta_s_reasons() {
                     a(id(BOOT)),
                     a(id(OPER)),
                     a(id(ATT)),
-                    a(digest(1)),
                     u(0),
                     u(reason),
                     t(NOW),
@@ -3558,33 +2686,6 @@ fn the_attempt_discovery_reads_are_postgres_s() {
         assert_eq!(
             m.query(e, RELAY, "route_owner", &[acct(), s(ROUTE)])[0][1..3],
             [V::N, V::N]
-        );
-    });
-}
-
-#[test]
-fn route_receipt_operations_carry_each_receipt_s_route_and_revision() {
-    with_world(48, |m, _, e, _| {
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                (
-                    "s5_repair_receipt",
-                    vec![acct(), a(id(1)), s(ROUTE), a(dest(DEST)), u(3)],
-                ),
-                (
-                    "s5_health_receipt",
-                    vec![acct(), a(id(2)), s("r2"), a(dest(0xD1)), u(1), u(5)],
-                ),
-            ],
-        ));
-        assert_eq!(
-            m.query(e, RELAY, "route_receipt_operations", &[acct()]),
-            [
-                vec![id(1), txt(ROUTE), dest(DEST), V::U(2), V::U(3)],
-                vec![id(2), txt("r2"), dest(0xD1), V::U(1), V::U(5)],
-            ]
         );
     });
 }

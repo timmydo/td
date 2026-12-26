@@ -28,7 +28,7 @@ use std::sync::{
 
 const TO: [&str; 2] = ["carol@sender.test", "dave@sender.test"];
 /// The shortest time between two attempts.
-const FLOOR: Duration = Duration::from_secs(1);
+pub(super) const FLOOR: Duration = Duration::from_secs(1);
 
 impl Smarthost for SmartHost<'_, '_> {
     type Wire<'w>
@@ -86,7 +86,7 @@ impl Smarthost for SmartHost<'_, '_> {
 }
 
 /// A smart host nobody can log in to.
-struct Closed(Failure);
+pub(super) struct Closed(pub(super) Failure);
 impl Smarthost for Closed {
     type Wire<'w> = Box<[u8; TLS_WIRE_BYTES]>;
     fn connect<'w>(
@@ -115,13 +115,13 @@ impl Smarthost for Replaced<'_> {
 }
 
 /// What a relay process keeps between its turns.
-struct Process {
+pub(super) struct Process {
     clock: Arc<RuntimeClock>,
     boot: BootId,
 }
 
 impl Process {
-    fn new(boot: u8) -> Self {
+    pub(super) fn new(boot: u8) -> Self {
         let clock = Arc::new(RuntimeClock::new());
         Self {
             clock,
@@ -129,7 +129,7 @@ impl Process {
         }
     }
 
-    fn relay<'a>(&'a self, service: Service<'a>) -> Outgoing<'a> {
+    pub(super) fn relay<'a>(&'a self, service: Service<'a>) -> Outgoing<'a> {
         Outgoing {
             service,
             account: ALICE,
@@ -154,7 +154,7 @@ fn earlier() -> Option<i64> {
 }
 
 /// Take turns until there is nothing to do right now.
-fn drain<H: Smarthost>(relay: &Outgoing<'_>, host: &mut H) {
+pub(super) fn drain<H: Smarthost>(relay: &Outgoing<'_>, host: &mut H) {
     for _ in 0..50 {
         if relay.step(host).unwrap() == Turn::Idle {
             return;
@@ -164,7 +164,7 @@ fn drain<H: Smarthost>(relay: &Outgoing<'_>, host: &mut H) {
 }
 
 /// Take turns until every recipient of `submission` is in one of `states`.
-fn until<H: Smarthost>(
+pub(super) fn until<H: Smarthost>(
     site: &Site,
     relay: &Outgoing<'_>,
     host: &mut H,
@@ -182,7 +182,7 @@ fn until<H: Smarthost>(
 }
 
 /// Alice's new message to Carol and, unseen by her, to Dave.
-fn message(site: &Site) -> String {
+pub(super) fn message(site: &Site) -> String {
     let email = drafted(site, json!({}));
     let sent = hand_in(site.service(), &site.password, &email, json!({}));
     sent["created"]["s"]["id"].as_str().unwrap().to_owned()

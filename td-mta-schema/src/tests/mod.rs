@@ -41,7 +41,7 @@ fn schema_parses_and_plans() {
     assert_eq!(s.store(), "mail");
     assert_eq!(s.version(), 1);
     assert!(s.table("route_owner_receipts").is_none());
-    assert_eq!(s.tables().len(), 46);
+    assert_eq!(s.tables().len(), 44);
 }
 
 fn widest(s: &Schema<'_>) -> Vec<(String, u32)> {

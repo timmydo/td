@@ -146,27 +146,24 @@ the check stands.
 
 ### The outbound queue
 
-An account's attempts and every receipt keyed by one go together:
 `attempts_reclaim` takes 64 inactive attempts a call (on the claiming
 route at any age, elsewhere an hour after they were prepared; none
-with a final reservation or a pending route reset) and
-`attempts_retire` those of a retired submission. Each receipt table
-holds at most a row or two an attempt. Receipt caps are independent
-of attempt admission. Use reclaim_candidates in a snapshot before
-sending attempts_reclaim. The writer rechecks each named id.
+with a final reservation) and `attempts_retire` those of a retired
+submission. Nothing limits how many an account has. Use
+reclaim_candidates in a snapshot before sending attempts_reclaim. The
+writer rechecks each named id.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | `attempt_claim` | 16 / 16 / 64 / 32 / 16 / 16 / 16 / 16 / 32 / 2 / 100 / 400 / 18,446,744,073,709,550,590 / 2 / 5 / 2 | 100 ordinals, sequence headroom as publish_begin | 2 | further recipients need another claim, Capacity/relay at sequence exhaustion | nothing for sequence exhaustion | `hard::a_claim_s_guards_refuse_and_apply_nothing` (2); `queue::the_sequence_keeps_headroom_for_final_claims` (2, 18,446,744,073,709,550,590); sustained: n/a |
-| `attempt_reserve` | 16 / 16 / 400 / 1,024 / 1,024 / 1,024 / 3,600,000 / 64 | acceptance receipts plus final claims, expiry receipt retention in ms and sweep page | 2 | Capacity/relay at phase 3 for a full final ledger, expiry backlog drains without blocking | reclaimed attempts' receipts | `queue::final_reservations_are_admitted_as_postgres_admits_them` (3,600,000, 64, 1,024); sustained: none |
-| `attempt_acceptance_receipt_add` | 16 / 16 / 32 / 1,024 / 1,024 / 1,024 | the receipts counted, the final reservations counted, the cap on the two; `postgres_final_capacity` | 2 | Capacity/relay | reclaimed attempts' receipts | `queue::acceptance_receipts_are_capped_as_postgres_caps_them` (1,024); sustained: `queue::sustained_acceptance_receipts_drain_as_history_turns_over` (1,024) |
+| `attempt_reserve` | 16 / 16 / 400 / 3,600,000 / 64 | expiry receipt retention in ms and sweep page | 1 | an expiry backlog drains without blocking | n/a | `queue::a_reservation_sweeps_old_receipts_and_is_consumed_as_it_was_made` (3,600,000, 64) |
 | `expiry_receipt_stage` | 16 / 16 / 32 / 16 / 10,000 / 5 / 2 / 6 / 101 | cutoff token life in ms, submission update, expiry reason and recipient count plus one | 1 | Clock requires a fresh cutoff | a new cutoff | `lifecycle::an_expiry_s_guards_refuse_and_apply_nothing` (10,000) |
 | `expiry_batch_publish` | 16 / 1,000 / 8 / 9 / 9 / 8 / 8 / 17 / 17 / 17 / 6 / 101 / 100 / 3,600,000 / 64 | ms between batches store-wide, account sequences, receipts and changes plus one, receipt cap, batch and three scans of eight index entries and their rows plus end, expiry reason, recipients plus one and cap, retention in ms and sweep page | 2 | rate_limited until the next second, Integrity on excess | next admission for the rest | `lifecycle::an_expiry_s_guards_refuse_and_apply_nothing` (1,000), `lifecycle::expiry_shares_one_clock_admission_across_submissions` (8, 9, 17, 100, 101), `lifecycle::expiry_receipts_and_the_token_are_postgres_s` (3,600,000, 64); sustained: `lifecycle::sustained_expiry_batches_sweep_while_publishing` (8, 64, 1,000) |
-| `attempts_reclaim` | 16 / 64 / 16 / 64 / 3,600,000 / 4 / 3 / 64 / 128 / 4 / 3 | 64 snapshot ids checked against the hour window and receipt state, two visits per primary probe | 1 | the page ends | replan after each full page | `queue::reclamation_deletes_what_postgres_deletes` (64, 3,600,000); `queue::reclamation_rechecks_a_stale_page` (64, 128, 3,600,000) |
-| `attempts_retire` | 16 / 16 / 64 / 4 / 3 | 64 attempts a call | 1 | td-mta calls again | n/a | `lifecycle::retention_passes_a_submission_with_excess_attempt_history` (64) |
+| `attempts_reclaim` | 16 / 64 / 16 / 64 / 3,600,000 / 64 / 128 | 64 snapshot ids checked against the hour window and reservations, two visits per primary probe | 1 | the page ends | replan after each full page | `queue::reclamation_deletes_the_oldest_eligible` (64, 3,600,000); `queue::reclamation_rechecks_a_stale_page` (64, 128, 3,600,000) |
+| `attempts_retire` | 16 / 16 / 64 | 64 attempts a call | 1 | td-mta calls again | n/a | `lifecycle::retention_passes_a_submission_with_excess_attempt_history` (64) |
 | `recovery_attempts` | 16 / 16 / 64 | 64 active attempts a page under the release barrier | 1 | more pages | repeat until false | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64) |
 | `recovery_owners` | 16 / 16 / 64 | 64 leases a page behind the release barrier, checking for another | 1 | another page remains | repeat until false | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64) |
-| `recovery_account` | 16 / 16 / 64 / 64 / 1,024 | active attempts, remaining leases and reservations, checked after each write | 1 | recovery refuses a partial rewrite | drain active attempts and leases first, check the reservation cap | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64, 1,024) |
+| `recovery_account` | 16 / 16 / 64 / 64 / 1,024 | active attempts, remaining leases and reservations, checked after each write | 1 | recovery refuses a partial rewrite | drain active attempts and leases first; a route has one reservation at most | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64, 1,024) |
 
 ### Routes
 
@@ -185,12 +182,10 @@ expiry. There is no per-account claim receipt ledger.
 | `route_renew` | 16 / 64 / 32 / 16 / 16 / 16 / 30,000 | the lease's length in ms | - | refuses nothing: a lease not renewed within it lapses and the route may be claimed | renewal | none |
 | `route_reclaim` | 16 / 64 | oldest expired leases fenced before a claim | 1 | true if expired leases remain | repeat until false | `statements::route_claims_reclaim_fence_and_count` (64) |
 | `route_owners_retire` | 16 / 64 / 64 / 64 / 604,800,000 | 64 names per call, idle for over seven days | 1 | the page ends | next names | `queue::the_route_owner_s_upkeep_is_postgres_s` (64, 604,800,000) |
-| `route_health_fail` | 16 / 64 / 32 / 16 / 16 / 16 / 32 / 3 / 4 / 5 / 8 / 4 / 5 / 1,024 / 1,024 / 1,024 / 1,024 | health rows counted for a new route and destination, receipts counted, the two caps; `postgres_route_health` | 2 | Capacity/relay: the failure is not recorded | `route_health_retire`; receipts by `route_receipts_expire`, `route_repair_receipt_expire` and with their attempts | `queue::route_health_capacity_is_postgres_s` (1,024); sustained: none |
-| `route_health_reset` | 16 / 64 / 32 / 16 / 16 / 16 / 32 / 4 / 1,024 / 1,024 / 1,024 / 1,024 / 3 | as route_health_fail's | 2 | Capacity/relay: the reset is not recorded, and the accepted attempt it would free is kept | as above | none; sustained: none |
-| `route_health_repair` | 16 / 64 / 32 / 16 / 32 / 1,024 / 1,024 / 2 | health receipts counted, the cap | 2 | Capacity/owner: an explicit route repair fails | as above | `queue::a_repair_is_held_to_the_receipt_cap` (1,024); sustained: none |
-| `route_receipts_expire` | 16 / 64 / 3 / 3 / 3,600,000 / 1,024 / 1,025 | the age in ms past which another route's attempt's receipts go; the sweep's limit and scan over an account's 1,024 health receipts | 1 | the drain of the health receipt cap | n/a | `queue::route_receipt_expiry_deletes_what_postgres_deletes` (3,600,000) |
-| `route_repair_receipt_expire` | 16 / 16 / 2 / 2 / 2 / 2 / 2 / 7 | the scan of a repair receipt's newer chain: three rows by the index, two visits each, and the cursor's end | 1 | none: the walk is whole | n/a | `queue::route_receipt_expiry_deletes_what_postgres_deletes` (7) |
-| `route_health_retire` | 16 / 64 / 32 / 64 / 32 / 20,001 / 2 / 1,024 / 2 | the scan of the route's open submissions, whole at 10,000 queued (`queue_submissions`' ceiling); a retired row's repair receipts deleted | 1 | past the queue ceiling Budget at every retirement, Integrity on excess repair receipts | n/a | `queue::excess_repair_receipts_block_health_retirement` (1,024) |
+| `route_health_fail` | 16 / 64 / 32 / 16 / 16 / 16 / 3 / 4 / 5 / 8 / 4 / 5 | the reasons a route fails for, and the two that shut it | - | n/a | n/a | `queue::a_failure_names_one_of_td_mta_s_reasons` (3, 4, 5, 8) |
+| `route_health_reset` | 16 / 64 / 32 / 16 / 16 / 16 / 4 / 1,001 | an accepted recipient, and the walk of a submission's 1,000 | - | n/a | n/a | `queue::route_health_is_written_as_postgres_writes_it` (4) |
+| `route_health_repair` | 16 / 64 / 32 | the arguments' lengths | - | n/a | n/a | none |
+| `route_health_retire` | 16 / 64 / 32 / 64 / 32 / 20,001 | the scan of the route's open submissions, whole at 10,000 queued (`queue_submissions`' ceiling) | 1 | past the queue ceiling Budget at every retirement | n/a | `queue::the_route_owner_s_upkeep_is_postgres_s` |
 
 ### Accounts, devices, configuration, folders, keywords and logs
 
@@ -232,7 +227,7 @@ write. Each argument is capped by its type's width.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `account_state`, `device_credential`, `route_owner`, `submission_source`, `account_usage`, `attempt_row`, `mailbox_destroy_state`, `account_bootstrap`, `device_creation`, `device_revocation`, `config_version`, `material`, `blob_read`, `blob_lease`, `interpretation`, `thread_state`, `submission_row`, `envelope_submission`, `attempt_body`, `attempt_acceptance_receipt`, `attempt_reservation`, `route_active_attempt`, `route_health_state`, `route_health_receipt`, `expiry_receipt`, `cancel_submission`, `acme_profile`, `acme_active`, `service_certificate`, `service_material`, `delivery_body` | 16; 16 / 16; 16 / 64; 16 / 16; 16; 16 / 16; 16 / 16; 16; 16 / 16; 16 / 16; 16; 16; 16 / 16; 16 / 16; 16 / 16; 16 / 16; 16 / 16; 16 / 16 / 64 / 32; 16 / 16 / 64 / 32; 16 / 16; 16 / 16; 16 / 64; 16 / 64 / 32; 16 / 16; 16 / 16; 16 / 16; 64; 64; 64; 16; 16 / 16 / 64 / 32 | reads by key: widths only | 1 | an argument past its width is refused before sending | n/a | none |
+| `account_state`, `device_credential`, `route_owner`, `submission_source`, `account_usage`, `attempt_row`, `mailbox_destroy_state`, `account_bootstrap`, `device_creation`, `device_revocation`, `config_version`, `material`, `blob_read`, `blob_lease`, `interpretation`, `thread_state`, `submission_row`, `envelope_submission`, `attempt_body`, `attempt_reservation`, `route_active_attempt`, `route_health_state`, `expiry_receipt`, `cancel_submission`, `acme_profile`, `acme_active`, `service_certificate`, `service_material`, `delivery_body` | 16; 16 / 16; 16 / 64; 16 / 16; 16; 16 / 16; 16 / 16; 16; 16 / 16; 16 / 16; 16; 16; 16 / 16; 16 / 16; 16 / 16; 16 / 16; 16 / 16; 16 / 16 / 64 / 32; 16 / 16 / 64 / 32; 16 / 16; 16 / 64; 16 / 64 / 32; 16 / 16; 16 / 16; 64; 64; 64; 16; 16 / 16 / 64 / 32 | reads by key: widths only | 1 | an argument past its width is refused before sending | n/a | none |
 | `thread_anchor` | 16 / 1,004 | a Message-ID's 1,004 bytes (`text(1004)`), which keeps the anchor key under `td_db_types::KEY_MAX` | 1 | an argument past its width is refused before sending | n/a | none |
 | `route_release`, `mailbox_destroy`, `store_install`, `account_create`, `device_revoke`, `config_version_add`, `material_add`, `draft_create`, `relay_hold`, `attempt_consume`, `recipient_settle`, `route_health_hold`, `upload_publish`, `notice_publish`, `acme_save`, `acme_publish`, `maintenance_enter`, `blob_interpretation_add`, `recovery_release`, `interpretation_put`, `search_put`, `search_drop` | 16 / 64 / 32 / 16 / 16; 16 / 16 / 3; 16; 16 / 16 / 1,024 / 16 / 64 / 16; 16 / 16 / 16 / 32 / 16; 16 / 32 / 16; 16 / 32 / 16; 16 / 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 2 / 3 / 2 / 2 / 2 / 2; 16 / 64 / 32 / 16 / 16 / 16; 16 / 16 / 400; 16 / 16 / 16 / 4,096 / 4,096 / 2; 16 / 64 / 32; 16 / 16 / 16 / 32 / 3; 16 / 16 / 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 4 / 3 / 2 / 2 / 2 / 2 / 4 / 3 / 5 / 2; 64 / 16 / 32,768; 64 / 16 / 32,768 / 1,024; 16; 16 / 16 / 32 / 32,768 / 32; 16 / 16 / 2 / 3 / 7; 16 / 16 / 16 / 32 / 32,768 / 32; 16 / 16 / 16 / 32 / 32; 16 / 16 / 16 | one row's write: widths, and codes compared or written | 1 | an argument past its width is refused before sending | n/a | none |
 
@@ -276,14 +271,14 @@ short or partial.
 | `search_descriptors` | 16 / 16 / 16 / 16 / 32 | 16 blobs a call; 16 descriptors and their walk | 1 | the call is whole | n/a | `jmap::derived_rows_are_postgres_s` (16, 32) |
 | `submission_page_asc`, `submission_page_desc`, `submission_page_desc_tie` | 16 / 16 / 16 / 1,025; 16 / 16 / 1,025; 16 / 16 / 16 / 1,025 | a page of `MAX_SUBMISSION_PAGE` 1,024 and one more | 1 | the page ends | n/a | none |
 | `filing_keywords` | 16 / 16 / 2 | two keywords | 1 | the call is whole | n/a | none |
-| `reclaim_candidates` | 16 / 64 / 4 / 3 / 64 / 2,049 | oldest 64 reclaimable attempts, unprotected and older than a given time or on this route | 1 | a scan can cut a page | resume by token | `queue::reclamation_deletes_what_postgres_deletes` (64) |
+| `reclaim_candidates` | 16 / 64 / 64 / 2,049 | oldest 64 reclaimable attempts, unprotected and older than a given time or on this route | 1 | a scan can cut a page | resume by token | `queue::reclamation_deletes_the_oldest_eligible` (64) |
 | `abandoned_attempts` | 16 / 64 / 1,024 / 2,049 | 1,024 attempts and the walk over them | 1 | the page ends | resume scans by token and full pages after the last route name | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (1,024) |
-| `route_health_keys`, `route_reserved`, `route_receipt_operations` | 16 / 1,025; 16 / 4 / 1,025 / 1,025; 16 / 1,025 | 1,024 health keys or receipts and one more; reservations through the first proof of overflow | 1 | the page ends | resume route_reserved scans by token | `queue::route_reads_return_postgres_s_rows` (route_reserved 1,025) |
+| `route_health_keys` | 16 / 1,025 | an account's first 1,025 routes that ever failed | 1 | the page ends | n/a | `queue::route_reads_return_their_rows` (1,025) |
 | `expired_leases` | 16 / 64 | the oldest 64 expired leases | 1 | a later call takes the rest | n/a | `lifecycle::expired_leases_are_the_oldest_64` (64) |
 | `expiry_candidates`, `expiry_candidates_tie` | 16 / 64 / 32 / 2 / 3 / 7 / 65 / 16,384; 16 / 64 / 32 / 16 / 2 / 3 / 7 / 65 / 16,384 | 64 submissions and one more, and the walk | 1 | the page ends | n/a | none |
-| `expiry_subset` | 16 / 16 / 1,025 | the walk over the account's final reservations, 1,024 at most (`attempt_reserve`'s cap), for the first of the submission's | 1 | the page ends | n/a | none |
+| `expiry_subset` | 16 / 16 / 1,025 | the walk over the account's final reservations, one a route, for the first of the submission's | 1 | the page ends | n/a | none |
 | `cancel_recipients` | 16 / 16 / 1,001 | a submission's 1,000 recipients and one more | 1 | the page is whole | n/a | none |
-| `retention_candidates` | 16 / 16 / 4 / 3 / 129 / 65 / 101 | attempt scan, 64 candidates plus one and the source scan | 1 | resume partial pages by token, then use the extra row's completion time and id even if all 64 were deferred | n/a | `lifecycle::retention_candidates_are_postgres_s` (65) |
+| `retention_candidates` | 16 / 16 / 129 / 65 / 101 | attempt scan, 64 candidates plus one and the source scan | 1 | resume partial pages by token, then use the extra row's completion time and id even if all 64 were deferred | n/a | `lifecycle::retention_candidates_are_postgres_s` (65) |
 | `submission_attempt_ids` | 16 / 16 / 65 | 64 attempts and a lookahead | 1 | the page ends; at 65 defer just this submission | replan after attempts_reclaim | `lifecycle::retention_passes_a_submission_with_excess_attempt_history` (65), including reclamation |
 | `notice_candidates` | 16 / 16 / 64 / 10,001 | 64 candidates a page, and the walk over 10,000 queued submissions | 1 | the page ends | n/a | `lifecycle::notice_candidates_and_recipients_are_postgres_s` (64) |
 | `route_open_submission` | 16 / 64 / 32 / 20,001 | the walk over 10,000 queued submissions | 1 | the page ends partial and continues | n/a | none |
@@ -292,7 +287,7 @@ short or partial.
 | `recovery_accounts`, `recovery_pending` | 16 / 4,096; 16 / 16 / 2 / 3 / 7 / 4,096 | a recovery page of 4,096 | 1 | the page ends | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (recovery_pending 4,096) |
 | `capacity_accounts` | 17 | 16 accounts and one more | 1 | the page ends | n/a | `recovery::the_store_counts_are_postgres_s` (17) |
 | `capacity_expiry_receipts` | 16 / 1,025 | live receipts sampled by age | 1 | 1,025 means at least that many | n/a | `recovery::the_expiry_ledger_s_live_count_is_postgres_s` (1,025) |
-| `capacity_mailboxes`, `capacity_attempts`, `capacity_route_owners`, `capacity_reservations`, `capacity_acceptance_receipts` | 16 / 257; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 | an account's rows counted to their cap and one more, or a diagnostic sample for attempts and route owners | 1 | as above | n/a | `recovery::the_account_counts_are_postgres_s` (capacity_mailboxes 257; capacity_attempts 1,025; capacity_route_owners 1,025; capacity_reservations 1,025; capacity_acceptance_receipts 1,025) |
+| `capacity_mailboxes`, `capacity_attempts`, `capacity_route_owners`, `capacity_reservations` | 16 / 257; 16 / 1,025; 16 / 1,025; 16 / 1,025 | an account's rows counted to their cap and one more, or a diagnostic sample for attempts and route owners | 1 | as above | n/a | `recovery::the_account_counts_are_postgres_s` (capacity_mailboxes 257; capacity_attempts 1,025; capacity_route_owners 1,025; capacity_reservations 1,025) |
 | `capacity_active_devices` | 16 / 257 | active devices counted to the quota and one more | 1 | the count stops | n/a | `recovery::the_active_count_stops_one_past_quota` (257) |
 | `capacity_selection_receipts`, `capacity_log_slots` | 65; 4,096 | selection receipts to 64 and one more; the log's slots a page | 1 | as above | n/a | `recovery::the_store_counts_are_postgres_s` (capacity_selection_receipts 65; capacity_log_slots 4,096) |
 | `blob_scrub_page` | 16 / 16 / 16 / 16 / 257 | 256 blobs and one more | 1 | the page ends | n/a | `derived::the_scrub_pages_are_postgres_s` (257) |
@@ -434,7 +429,6 @@ not change. Sustained coverage refers to the td-db port.
   under them holds; rows past it, from an import, a restore or a
   raised configuration ceiling, make the statement fail at every
   publication of its kind:
-  - `route_receipts_expire` (1,025), on 1,024 health receipts;
   - `route_health_retire` (20,001), on 10,000 queued submissions.
 
   A capped delete with a check or a foreign key after it fails the
@@ -461,7 +455,4 @@ not change. Sustained coverage refers to the td-db port.
 
 Each capped receipt delete that retires a parent checks for remaining
 rows in the same transaction. `submission_retire` returns Capacity so
-the caller can sweep in batches. `route_health_retire` can remove up
-to the entire account limit of 1,024 repair receipts for the retiring
-key. Excess rows violate the writer invariants and roll back the
-transaction with Integrity.
+the caller can sweep in batches.

@@ -4,12 +4,11 @@ use super::{
     expire, health,
     notice::{owed, Owed},
     settle::{Attempt, Report, Settled},
-    Halt, Relay, Step, Turn, Worker,
+    Relay, Step, Turn, Worker,
 };
 use crate::{
-    ids::{RouteClaimId, RouteRepairId},
     ports::Error,
-    route_health::{Action, Failure, Key, State},
+    route_health::{Failure, State},
     tddb::{
         change::{Calls, Id, Plan},
         service::DESTINATION,
@@ -30,8 +29,6 @@ enum Work {
 
 struct Repair<'a> {
     relay: &'a Relay<'a>,
-    operation: Id,
-    digest: [u8; 32],
     revision: u64,
     at: i64,
 }
@@ -41,8 +38,6 @@ impl Plan for Repair<'_> {
         let values = [
             Value::Text(self.relay.route),
             Value::Bytes(&DESTINATION),
-            Value::Bytes(&self.operation),
-            Value::Bytes(&self.digest),
             Value::Uint(self.revision),
             Value::Time(self.at),
         ];
@@ -130,25 +125,9 @@ impl Worker<'_, '_> {
     /// refused before, or the smart host a certificate that is right.
     fn repair(&mut self, state: State) -> Result<Turn, Error> {
         let relay = self.relay;
-        let lease = self.lease.ok_or(Halt::Lost)?;
-        let operation = self.random()?;
-        let key = Key {
-            epoch: self.service.epoch,
-            account: relay.account,
-            route: relay.route,
-            destination: &DESTINATION,
-            operation: RouteClaimId::from_bytes(lease.operation),
-            boot: relay.boot,
-            generation: lease.generation,
-        };
-        let id = RouteRepairId::from_bytes(operation);
-        let action = Action::Repair(id, self.service.selection.generation);
-        let digest = key.digest(action).ok_or(Error::Crypto)?;
         self.commit(None, |_, now| {
             Ok(Repair {
                 relay,
-                operation,
-                digest,
                 revision: state.revision,
                 at: now.at,
             })

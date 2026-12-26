@@ -367,8 +367,6 @@ fn world_state(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
         "d6_all_recipients",
         "d5_attempts",
         "d5_reservations",
-        "d5_acceptance_receipts",
-        "d5_health_receipts",
         "d5_changes",
     ]
     .iter()
@@ -2434,7 +2432,6 @@ fn retention_candidates_are_postgres_s() {
         let c = NOW - 100;
         let done =
             |n: u8, at: Option<i64>, notification| submission(id(n), 1, LATE, at, notification);
-        let accepted = |n: u8| ("s5_acceptance_receipts", vec![acct(), ids(&[n])]);
         ok(m.txn(
             e,
             OWNER,
@@ -2446,23 +2443,6 @@ fn retention_candidates_are_postgres_s() {
                 done(0x84, None, 0),
                 done(0x85, Some(c - 20), 0),
                 attempt(0xB5, id(0x85), 1, true),
-                // A pending route reset: an accepted attempt of the
-                // current owner, no reset receipt.
-                done(0x86, Some(c - 20), 0),
-                attempt(0xB6, id(0x86), 1, false),
-                accepted(0xB6),
-                // Its reset receipted.
-                done(0x87, Some(c - 20), 0),
-                attempt(0xB7, id(0x87), 1, false),
-                accepted(0xB7),
-                (
-                    "s5_health_receipt",
-                    vec![acct(), a(id(0xB7)), s(ROUTE), a(dest(DEST)), u(3), u(1)],
-                ),
-                // An owner since replaced.
-                done(0x88, Some(c - 20), 0),
-                attempt(0xB8, id(0x88), 2, false),
-                accepted(0xB8),
                 done(0x89, Some(c - 20), 0),
                 attempt(0xB9, id(0x89), 1, false),
                 ("s5_reservation", vec![acct(), a(id(0xB9)), a(enc(&[0]))]),
@@ -2476,13 +2456,7 @@ fn retention_candidates_are_postgres_s() {
         ));
         // retire_locked's WHERE and ORDER BY completed_at, id.
         let row = |n: u8, age| vec![id(n), V::U(1), V::U(4), id(1), V::T(c - age)];
-        let small = vec![
-            row(0x8A, 30),
-            row(0x87, 20),
-            row(0x88, 20),
-            row(0x83, 10),
-            row(0x80, 1),
-        ];
+        let small = vec![row(0x8A, 30), row(0x83, 10), row(0x80, 1)];
         let (got, _) = pages(
             m,
             e,
@@ -2706,7 +2680,6 @@ fn a_retirement_writes_what_postgres_writes() {
             v.extend(rest);
             (name, v)
         };
-        let both = ids(&[0xA5, 0xA6, 0xA7, 0xA9]);
         ok(txn_up(
             m,
             e,
@@ -2733,25 +2706,6 @@ fn a_retirement_writes_what_postgres_writes() {
                 attempt(0xA6, id(0x80), 2, false),
                 attempt(0xA7, id(0x80), 2, false),
                 attempt(0xA9, id(0x83), 2, false),
-                each("s5_acceptance_receipts", vec![both.clone()]),
-                // Health receipts of action 3, 1 and 2 under the retired
-                // attempts' ids, and of 3 under the kept one's.
-                each(
-                    "s5_health_receipt",
-                    vec![a(id(0xA5)), s(ROUTE), a(dest(DEST)), u(3), u(1)],
-                ),
-                each(
-                    "s5_health_receipt",
-                    vec![a(id(0xA6)), s(ROUTE), a(dest(DEST)), u(1), u(2)],
-                ),
-                each(
-                    "s5_health_receipt",
-                    vec![a(id(0xA7)), s(ROUTE), a(dest(DEST)), u(2), u(3)],
-                ),
-                each(
-                    "s5_health_receipt",
-                    vec![a(id(0xA9)), s(ROUTE), a(dest(DEST)), u(3), u(4)],
-                ),
                 each("s6_expiry_receipt", vec![a(id(0xD3)), a(id(0x80)), t(0)]),
                 each("s6_expiry_receipt", vec![a(id(0xD6)), a(id(0x83)), t(0)]),
             ],
@@ -2793,11 +2747,11 @@ fn a_retirement_writes_what_postgres_writes() {
                 ("blobs_retire", vec![acct(), u(11), ids_of(&retiring)]),
             ],
         ));
-        // retire_locked over the model: the retired attempts and their
-        // receipts (health of action 1 and 3), the submissions' expiry
-        // receipts, recipients, routes and rows; retire_blobs takes x,
-        // which nothing reaches now, and keeps z, an email's; release()
-        // [100, 1, 0, 100 + 30 (x once, z), 3]; the changes in order.
+        // The model: the retired attempts, the submissions' receipts, recipients,
+        // routes and rows gone; x, which nothing reaches now, gone, and
+        // z, an email's, kept; the usage less one count and x's bytes,
+        // and less 3 submissions and 100 + 30 queue bytes (x once, z);
+        // the changes in order.
         let retired = [id(0xA5), id(0xA6), id(0xA7)];
         let subs = [id(0x80), id(0x81), id(0x82)];
         let mut want = before.clone();
@@ -2808,18 +2762,14 @@ fn a_retirement_writes_what_postgres_writes() {
         want[11].retain(|r| !subs.contains(&r[0]));
         want[12].retain(|r| !subs.contains(&r[0]));
         want[13].retain(|r| !subs.contains(&r[0]));
-        for i in [14, 16] {
-            want[i].retain(|r| !retired.contains(&r[0]));
-        }
-        want[17].retain(|r| !(retired.contains(&r[0]) && matches!(r[4].u(), 1 | 3)));
+        want[14].retain(|r| !retired.contains(&r[0]));
         for (o, s) in subs.iter().enumerate() {
-            want[18].push(vec![V::U(11), V::U(o as u64), V::U(5), V::U(3), s.clone()]);
+            want[16].push(vec![V::U(11), V::U(o as u64), V::U(5), V::U(3), s.clone()]);
         }
         let after = world_state(m, e);
         for (i, (w, g)) in want.iter().zip(&after).enumerate() {
             assert_eq!(g, w, "table {i}");
         }
-        assert_eq!(after[17].len(), 2);
     });
 }
 
@@ -3457,7 +3407,7 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
             (7, vec![vec![txt("<n@x>"), email.clone(), V::U(11)]]),
             (8, vec![vec![email.clone(), id(INBOX), V::U(11)]]),
             (
-                18,
+                16,
                 vec![
                     vec![V::U(11), V::U(0), V::U(3), V::U(1), email.clone()],
                     vec![V::U(11), V::U(1), V::U(2), V::U(1), thread.clone()],
