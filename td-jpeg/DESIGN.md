@@ -5,9 +5,9 @@ A bounded baseline and progressive JPEG decoder, `no_std`
 a tolerance, and the baseline encoder that shares its basis and zigzag
 order. td-photo decodes its camera's embedded previews with it
 (`td-photo/DESIGN.md`, "Embedded previews") and exports through the
-encoder; td-agent shows the pictures a conversation holds with the
-decoder. Nothing here reads a file, the environment or a clock, or
-starts a thread.
+encoder. td-agent displays pictures from conversations and td-video
+decodes individual frames of Motion JPEG AVI files. Nothing here reads
+a file, the environment or a clock, or starts a thread.
 
 ## Public surface
 
@@ -70,6 +70,22 @@ to the luma grid, not interpolated; and the JFIF constants (1.402,
 0.344136, 0.714136, 1.772) are applied with `floor(x + 0.5)`.
 Adding the half before a saturating cast to `u8` implements this rule
 with core arithmetic.
+
+The inverse transform accumulates independent output positions together
+while preserving the order of every sum. In baseline scans an EOB just
+after DC gives a constant block. It still reaches the coefficient sink.
+Its sample uses both floating-point multiplications by the literal DC
+weight, since collapsing them to a division by eight would move some
+half-steps.
+
+The renderer takes row slices from the padded planes. It rounds the JFIF
+chroma offsets with integer arithmetic in thousandths for red and blue
+and millionths for green. At a green half-step it replays the floating-
+point subtractions in order, since their rounding can depend on luma.
+With horizontal chroma subsampling each pair shares the offsets. A run
+of eight pixels needs only one conversion when the samples of each
+component are constant over that run. The work uses stack storage and
+the same admitted planes and output as the general conversion.
 
 It is strict where leniency would hide corruption, and the oracle refuses
 the same streams: a Huffman table with an over-full tree or a code of all
@@ -178,6 +194,10 @@ ones, which is what the decoder refuses; the clamp is pinned by a unit
 test over `forward`.
 
 ## Test contract
+
+Unit tests compare all 16,777,216 YCbCr inputs with the literal
+floating-point conversion and check the constant-block shortcut against
+both transform passes at every scale, including clipping and half-steps.
 
 `tests/decode.rs` carries a synthetic baseline JPEG writer (fixed
 complete DC and incomplete AC tables, byte stuffing, restart markers, 8-

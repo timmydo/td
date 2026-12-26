@@ -956,7 +956,7 @@ const ZIGZAG: [u8; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// One block's dequantised coefficients in natural order.
+/// Fill one block in natural order. True means EOB immediately after DC.
 fn decode_block(
     bits: &mut Bits<'_>,
     dc: &Lut,
@@ -964,7 +964,7 @@ fn decode_block(
     quant: &[u16; 64],
     pred: &mut i32,
     block: &mut [i32; 64],
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     block.fill(0);
     let t = dc.decode(bits)?;
     // Baseline categories: DC 0..=11, AC 1..=10, so a coefficient times a
@@ -1012,7 +1012,7 @@ fn decode_block(
         }
         k += 1;
     }
-    Ok(())
+    Ok(k == 1)
 }
 
 // ------------------------------------------------------------------- idct
@@ -1143,30 +1143,37 @@ fn sample_byte(value: f64) -> u8 {
 /// The N-point reduced inverse DCT of the block's first N x N
 /// coefficients into `out` (N * N samples, row-major).
 fn transform<const N: usize>(coef: &[i32; 64], table: &[[f64; N]; N], out: &mut [u8]) {
-    // tmp[x][v]: the row transform of coefficient row v.
+    // Accumulate across independent output positions while keeping
+    // each sum in ascending frequency order.
     let mut tmp = [[0.0f64; N]; N];
-    for (v, row) in coef.as_chunks::<8>().0.iter().take(N).enumerate() {
-        for (tx, tmp_x) in table.iter().zip(tmp.iter_mut()) {
-            let mut sum = 0.0f64;
-            for (t, c) in tx.iter().zip(row.iter()) {
-                sum += t * f64::from(*c);
-            }
-            if let Some(slot) = tmp_x.get_mut(v) {
-                *slot = sum;
+    for (row, dest) in coef.as_chunks::<8>().0.iter().zip(&mut tmp) {
+        for (u, &c) in row.iter().take(N).enumerate() {
+            for (value, tx) in dest.iter_mut().zip(table) {
+                if let Some(weight) = tx.get(u) {
+                    *value += weight * f64::from(c);
+                }
             }
         }
     }
-    for (y, ty) in table.iter().enumerate() {
-        for (x, tmp_x) in tmp.iter().enumerate() {
-            let mut sum = 0.0f64;
-            for (t, m) in ty.iter().zip(tmp_x.iter()) {
-                sum += t * m;
-            }
-            if let Some(slot) = out.get_mut(y * N + x) {
-                *slot = sample_byte(sum + 128.0);
+    for (ty, row) in table.iter().zip(out.as_chunks_mut::<N>().0) {
+        let mut sums = [0.0; N];
+        for (&weight, values) in ty.iter().zip(&tmp) {
+            for (sum, &v) in sums.iter_mut().zip(values) {
+                *sum += weight * v;
             }
         }
+        for (px, value) in row.iter_mut().zip(sums) {
+            *px = sample_byte(value + 128.0);
+        }
     }
+}
+
+// Every basis has this same DC column. Dividing by eight instead
+// would change which side of a half-step the rounded value lands on.
+fn dc_sample(dc: i32) -> u8 {
+    let [[weight]] = T1;
+    let row = weight * f64::from(dc);
+    sample_byte(weight * row + 128.0)
 }
 
 fn idct(coef: &[i32; 64], scale: Scale, out: &mut [u8]) {
@@ -1180,9 +1187,24 @@ fn idct(coef: &[i32; 64], scale: Scale, out: &mut [u8]) {
 
 // ----------------------------------------------------------------- decode
 
+fn copy_rows<const N: usize>(
+    samples: &mut [u8],
+    start: usize,
+    stride: usize,
+    pixels: &[u8; 64],
+) -> Result<(), Error> {
+    for (i, src) in pixels.as_chunks::<N>().0.iter().take(N).enumerate() {
+        let pos = start + i * stride;
+        samples
+            .get_mut(pos..pos + N)
+            .ok_or(Error::Scan)?
+            .copy_from_slice(src);
+    }
+    Ok(())
+}
+
 struct Plane<'t> {
     width: usize,
-    height: usize,
     samples: Vec<u8>,
     /// Blocks per MCU along each axis.
     bh: usize,
@@ -1245,7 +1267,6 @@ fn decode_as(
             .ok_or(Error::Table)?;
         planes.push(Plane {
             width,
-            height,
             samples: filled(admission, width * height, 0u8)?,
             bh,
             bv,
@@ -1265,6 +1286,12 @@ fn decode_as(
             pred: 0,
         });
     }
+    let copy = match scale {
+        Scale::Full => copy_rows::<8>,
+        Scale::Half => copy_rows::<4>,
+        Scale::Quarter => copy_rows::<2>,
+        Scale::Eighth => copy_rows::<1>,
+    };
     let mut bits = Bits::new(data, parsed.data_start);
     let mut block = [0i32; 64];
     let mut out_block = [0u8; 64];
@@ -1288,7 +1315,7 @@ fn decode_as(
             for plane in &mut planes {
                 for by in 0..plane.bv {
                     for bx in 0..plane.bh {
-                        decode_block(
+                        let dc_only = decode_block(
                             &mut bits,
                             plane.dc,
                             plane.ac,
@@ -1297,30 +1324,101 @@ fn decode_as(
                             &mut block,
                         )?;
                         sink(&block);
-                        idct(&block, scale, &mut out_block);
+                        if dc_only {
+                            out_block.fill(dc_sample(block[0]));
+                        } else {
+                            idct(&block, scale, &mut out_block);
+                        }
                         let ox = (mx * plane.bh + bx) * n;
                         let oy = (my * plane.bv + by) * n;
-                        for (yy, src) in out_block.chunks_exact(n).take(n).enumerate() {
-                            let start = (oy + yy) * plane.width + ox;
-                            if let Some(dst) = plane.samples.get_mut(start..start + n) {
-                                dst.copy_from_slice(src);
-                            }
-                        }
+                        let start = oy * plane.width + ox;
+                        copy(&mut plane.samples, start, plane.width, &out_block)?;
                     }
                 }
             }
         }
     }
     bits.finish()?;
-    render(admission, frame, scale, colour, &planes, |plane, x, y| {
-        let px = (x >> plane.xshift).min(plane.width.saturating_sub(1));
-        let py = (y >> plane.yshift).min(plane.height.saturating_sub(1));
-        plane
-            .samples
-            .get(py * plane.width + px)
-            .copied()
-            .unwrap_or(0)
+    render(admission, frame, scale, colour, &planes, |p, y| {
+        Row::new(&p.samples, p.width, y >> p.yshift, p.xshift)
     })
+}
+
+struct Row<'a> {
+    values: &'a [u8],
+    xshift: u32,
+}
+
+impl<'a> Row<'a> {
+    fn new(samples: &'a [u8], width: usize, y: usize, xshift: u32) -> Result<Self, Error> {
+        let start = y * width;
+        Ok(Self {
+            values: samples.get(start..start + width).ok_or(Error::Scan)?,
+            xshift,
+        })
+    }
+
+    fn sample(&self, x: usize) -> u8 {
+        self.values.get(x >> self.xshift).copied().unwrap_or(0)
+    }
+}
+
+// Round the chroma terms once for all luma samples they cover.
+// The bias makes the divisions floor, even at the lowest chroma.
+fn chroma(cb: u8, cr: u8) -> impl Fn(u8) -> [u8; 3] {
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    let r = (256_500 + 1402 * cr) / 1000 - 256;
+    let b = (256_500 + 1772 * cb) / 1000 - 256;
+    let green = 256_500_000 - 344136 * cb - 714136 * cr;
+    let g = green / 1_000_000 - 256;
+    move |luma| {
+        let y = i32::from(luma);
+        let add = |d: i32| (y + d).clamp(0, 255) as u8;
+        // A half-step can fall just below the tie after the two
+        // subtractions. Preserve the oracle's order at those points.
+        let green = if green % 1_000_000 == 0 {
+            sample_byte(f64::from(y) - 0.344136 * f64::from(cb) - 0.714136 * f64::from(cr))
+        } else {
+            add(g)
+        };
+        [add(r), green, add(b)]
+    }
+}
+
+// Eight luma samples share four chroma pairs in 4:2:0 and 4:2:2.
+// Test the decoded samples: neither chroma nor luma alone proves
+// that a strip is constant.
+fn colour_strip(dst: &mut [[u8; 3]; 8], src: &[u8; 8], b: &[u8; 4], r: &[u8; 4]) {
+    let &[y, ..] = src;
+    let &[blue, ..] = b;
+    let &[red, ..] = r;
+    if *src == [y; 8] && *b == [blue; 4] && *r == [red; 4] {
+        dst.fill(chroma(blue, red)(y));
+    } else {
+        let pairs = dst.as_chunks_mut::<2>().0;
+        let samples = src.as_chunks::<2>().0;
+        for ((px, yy), (&cb, &cr)) in pairs.iter_mut().zip(samples).zip(b.iter().zip(r)) {
+            *px = yy.map(chroma(cb, cr));
+        }
+    }
+}
+
+fn colour_row(pixels: &mut [[u8; 3]], y: Row<'_>, cb: Row<'_>, cr: Row<'_>) {
+    let mut start = 0;
+    if (y.xshift, cb.xshift, cr.xshift) == (0, 1, 1) {
+        let luma = y.values.as_chunks::<8>().0;
+        let blue = cb.values.as_chunks::<4>().0;
+        let red = cr.values.as_chunks::<4>().0;
+        let groups = pixels.as_chunks_mut::<8>().0;
+        for ((dst, src), (b, r)) in groups.iter_mut().zip(luma).zip(blue.iter().zip(red)) {
+            colour_strip(dst, src, b, r);
+            start += 8;
+        }
+    }
+    for (x, px) in pixels.iter_mut().enumerate().skip(start) {
+        *px = chroma(cb.sample(x), cr.sample(x))(y.sample(x));
+    }
 }
 
 fn render<T>(
@@ -1329,7 +1427,7 @@ fn render<T>(
     scale: Scale,
     colour: Colour,
     planes: &[T],
-    sample: impl Fn(&T, usize, usize) -> u8,
+    sample_row: impl Fn(&T, usize) -> Result<Row<'_>, Error>,
 ) -> Result<Rgb8, Error> {
     let (ow, oh) = (scaled(frame.width, scale), scaled(frame.height, scale));
     let mut image = Rgb8 {
@@ -1337,41 +1435,29 @@ fn render<T>(
         height: oh,
         data: filled(admission, ow * oh * 3, 0)?,
     };
-    match planes {
-        [grey] => {
-            for (y, row) in image.data.chunks_exact_mut(ow * 3).enumerate() {
-                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let v = sample(grey, x, y);
-                    *px = [v, v, v];
+    for (y, row) in image.data.chunks_exact_mut(ow * 3).enumerate() {
+        let pixels = row.as_chunks_mut::<3>().0;
+        match planes {
+            [grey] => {
+                let grey = sample_row(grey, y)?;
+                for (x, px) in pixels.iter_mut().enumerate() {
+                    *px = [grey.sample(x); 3];
                 }
             }
-        }
-        [first, second, third] if colour == Colour::Untransformed => {
-            for (y, row) in image.data.chunks_exact_mut(ow * 3).enumerate() {
-                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    *px = [
-                        sample(first, x, y),
-                        sample(second, x, y),
-                        sample(third, x, y),
-                    ];
+            [first, second, third] => {
+                let first = sample_row(first, y)?;
+                let second = sample_row(second, y)?;
+                let third = sample_row(third, y)?;
+                if colour == Colour::Untransformed {
+                    for (x, px) in pixels.iter_mut().enumerate() {
+                        *px = [first.sample(x), second.sample(x), third.sample(x)];
+                    }
+                } else {
+                    colour_row(pixels, first, second, third);
                 }
             }
+            _ => return Err(Error::Components(planes.len() as u8)),
         }
-        [py, pb, pr] => {
-            for (y, row) in image.data.chunks_exact_mut(ow * 3).enumerate() {
-                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let yy = f64::from(sample(py, x, y));
-                    let cb = f64::from(sample(pb, x, y)) - 128.0;
-                    let cr = f64::from(sample(pr, x, y)) - 128.0;
-                    *px = [
-                        sample_byte(yy + 1.402 * cr),
-                        sample_byte(yy - 0.344136 * cb - 0.714136 * cr),
-                        sample_byte(yy + 1.772 * cb),
-                    ];
-                }
-            }
-        }
-        _ => return Err(Error::Components(planes.len() as u8)),
     }
     Ok(image)
 }
@@ -1963,6 +2049,73 @@ fn forward(basis: &[[f32; 8]; 8], samples: &[[f32; 8]; 8], table: &[u16; 64], ou
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    #[test]
+    fn dc_shortcut_matches_both_transform_passes_at_every_scale() {
+        let mut block = [0; 64];
+        for scale in [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth] {
+            for dc in
+                (-1050..=1050).chain([i32::from(i16::MIN) * 65535, i32::from(i16::MAX) * 65535])
+            {
+                block[0] = dc;
+                let mut expected = [0; 64];
+                idct(&block, scale, &mut expected);
+                let n = scale.n();
+                assert!(expected[..n * n].iter().all(|&v| v == dc_sample(dc)));
+            }
+        }
+    }
+
+    #[test]
+    fn constant_strips_consider_every_component_and_keep_the_tail() {
+        for channel in 0..=3 {
+            let mut y = [94; 17];
+            let mut b = [128; 9];
+            let mut r = [128; 9];
+            match channel {
+                0 => y[7] += 5,
+                1 => b[3] += 5,
+                2 => r[3] += 5,
+                _ => {}
+            }
+            y[16] = 115;
+            b[8] = 78;
+            r[8] = 178;
+            let mut pixels = [[0; 3]; 17];
+            colour_row(
+                &mut pixels,
+                Row::new(&y, 17, 0, 0).unwrap(),
+                Row::new(&b, 9, 0, 1).unwrap(),
+                Row::new(&r, 9, 0, 1).unwrap(),
+            );
+            for (i, pixel) in pixels.iter().enumerate() {
+                assert_eq!(*pixel, chroma(b[i / 2], r[i / 2])(y[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn every_colour_matches_the_floating_point_contract() {
+        for b in 0..=u8::MAX {
+            for r in 0..=u8::MAX {
+                let pixel = chroma(b, r);
+                let cb = f64::from(b) - 128.0;
+                let cr = f64::from(r) - 128.0;
+                for y in 0..=u8::MAX {
+                    let yy = f64::from(y);
+                    assert_eq!(
+                        pixel(y),
+                        [
+                            sample_byte(yy + 1.402 * cr),
+                            sample_byte(yy - 0.344136 * cb - 0.714136 * cr),
+                            sample_byte(yy + 1.772 * cb),
+                        ],
+                        "Y={y} Cb={b} Cr={r}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn buffer_capacity_failure_is_an_allocation_error() {

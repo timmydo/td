@@ -515,10 +515,7 @@ fn finish(
     for p in &mut planes {
         p.blocks = Vec::new();
     }
-    render(admission, frame, scale, colour, &planes, |p, x, y| {
-        p.samples
-            .get((y >> p.yshift) * p.stride * n + (x >> p.xshift))
-            .copied()
-            .unwrap_or(0)
+    render(admission, frame, scale, colour, &planes, |p, y| {
+        Row::new(&p.samples, p.stride * n, y >> p.yshift, p.xshift)
     })
 }
