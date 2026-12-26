@@ -1781,16 +1781,18 @@ fn recovery_settles_as_postgres_recovers() {
     });
 }
 
-fn reclaim_page(m: &mut Mta<'_>, e: &mut Eng<'_>, at: Option<i64>) -> Vec<Vec<V>> {
-    let (role, route) = if at.is_some() {
+/// The relay on its route, or the owner on none, at `now`.
+fn reclaim_page(m: &mut Mta<'_>, e: &mut Eng<'_>, relay: bool, now: i64) -> Vec<Vec<V>> {
+    let (role, route) = if relay {
         (RELAY, s(ROUTE))
     } else {
         (OWNER, null())
     };
-    let page = m.all(e, role, "reclaim_candidates", &[acct(), route.clone()]);
+    let args = [acct(), route.clone(), t(now - 3_600_000)];
+    let page = m.all(e, role, "reclaim_candidates", &args);
     if !page.is_empty() {
         let mut calls = vec![];
-        if let Some(now) = at {
+        if relay {
             calls.push(hold(now));
         }
         let ids = A::Arr(page.iter().map(|r| r[0].clone()).collect());
@@ -1872,7 +1874,7 @@ fn sustained_attempt_receipts_drain_as_history_turns_over() {
                             End::Refused(0, m.code("capacity"))
                         );
                     }
-                    assert_eq!(reclaim_page(m, e, Some(NOW)).len(), 64);
+                    assert_eq!(reclaim_page(m, e, true, NOW).len(), 64);
                 }
                 let mut seeds = vec![
                     ("s5_phase_receipts", vec![acct(), u(2), group()]),
@@ -1913,9 +1915,9 @@ fn sustained_attempt_receipts_drain_as_history_turns_over() {
             ok(m.txn(e, RELAY, &[("attempt_consume", reservation()), final_call]));
             assert!(dump(m, e, "d5_reservations").is_empty());
             for _ in 0..16 {
-                assert_eq!(reclaim_page(m, e, Some(NOW)).len(), 64);
+                assert_eq!(reclaim_page(m, e, true, NOW).len(), 64);
             }
-            assert!(reclaim_page(m, e, Some(NOW)).is_empty());
+            assert!(reclaim_page(m, e, true, NOW).is_empty());
             for table in [
                 "d5_phase_receipts",
                 "d5_rcpt_receipts",
@@ -2136,7 +2138,7 @@ fn reclamation_deletes_what_postgres_deletes() {
         model.sort_by(|x, y| (x.prepared, &x.id).cmp(&(y.prepared, &y.id)));
         model.truncate(64);
         let want: Vec<Vec<V>> = model.iter().map(|x| vec![x.id.clone()]).collect();
-        let got = reclaim_page(m, e, None);
+        let got = reclaim_page(m, e, false, now);
         // Oldest first, by submission_attempts_prepared.
         assert_eq!(got, want);
         assert_eq!(got.len(), 64);
@@ -2177,11 +2179,11 @@ fn reclamation_deletes_what_postgres_deletes() {
             .collect();
         rest.sort_by(|x, y| (x.prepared, &x.id).cmp(&(y.prepared, &y.id)));
         let rest: Vec<Vec<V>> = rest.iter().map(|x| vec![x.id.clone()]).collect();
-        let got = reclaim_page(m, e, Some(now));
+        let got = reclaim_page(m, e, true, now);
         assert_eq!(got, rest);
         assert_eq!(got.len(), 10);
         assert_eq!(got.last(), Some(&vec![nid(102, 0x70)]));
-        assert!(reclaim_page(m, e, Some(now)).is_empty());
+        assert!(reclaim_page(m, e, true, now).is_empty());
         let ids: Vec<V> = left(dump(m, e, "d5_attempts"));
         assert!(ids.contains(&nid(100, 0x70)) && !ids.contains(&nid(101, 0x70)));
     });
@@ -2221,7 +2223,8 @@ fn reclamation_rechecks_a_stale_page() {
             OWNER,
             &[("s5_attempts", vec![acct(), s(ROUTE), t(NOW), ids(&[1, 2])])],
         ));
-        let page = m.all(e, OWNER, "reclaim_candidates", &[acct(), s(ROUTE)]);
+        let args = [acct(), s(ROUTE), t(NOW - 3_600_000)];
+        let page = m.all(e, OWNER, "reclaim_candidates", &args);
         assert_eq!(page, [vec![id(1)], vec![id(2)]]);
         ok(m.txn(
             e,
@@ -2294,10 +2297,11 @@ fn reclamation_walks_an_account_s_every_attempt() {
             ],
         ));
         assert_eq!(dump(m, e, "d5_attempts").len(), 1025);
-        let (plan, cuts) = pages(m, e, "reclaim_candidates", &[acct(), s(ROUTE)]);
+        let args = [acct(), s(ROUTE), t(now - 3_600_000)];
+        let (plan, cuts) = pages(m, e, "reclaim_candidates", &args);
         assert!(cuts > 0);
         assert_eq!(plan, [vec![nid(0, 0x74)]]);
-        assert_eq!(reclaim_page(m, e, Some(now)), plan);
+        assert_eq!(reclaim_page(m, e, true, now), plan);
         assert_eq!(dump(m, e, "d5_attempts").len(), 1024);
     });
 }

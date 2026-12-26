@@ -297,7 +297,7 @@ short or partial.
 | `search_descriptors` | 16 / 16 / 16 / 16 / 32 | 16 blobs a call; 16 descriptors and their walk | 1 | the call is whole | n/a | `jmap::derived_rows_are_postgres_s` (16, 32) |
 | `submission_page_asc`, `submission_page_desc`, `submission_page_desc_tie` | 16 / 16 / 16 / 1,025; 16 / 16 / 1,025; 16 / 16 / 16 / 1,025 | a page of `MAX_SUBMISSION_PAGE` 1,024 and one more | 1 | the page ends | n/a | none |
 | `filing_keywords` | 16 / 16 / 2 | two keywords | 1 | the call is whole | n/a | none |
-| `reclaim_candidates` | 16 / 64 / 3,600,000 / 4 / 3 / 64 / 2,049 | oldest 64 reclaimable attempts, unprotected for one hour or on this route | 1 | a scan can cut a page | resume by token | `queue::reclamation_deletes_what_postgres_deletes` (64, 3,600,000) |
+| `reclaim_candidates` | 16 / 64 / 4 / 3 / 64 / 2,049 | oldest 64 reclaimable attempts, unprotected and older than a given time or on this route | 1 | a scan can cut a page | resume by token | `queue::reclamation_deletes_what_postgres_deletes` (64) |
 | `abandoned_attempts` | 16 / 64 / 1,024 / 2,049 | 1,024 attempts and the walk over them | 1 | the page ends | resume scans by token and full pages after the last route name | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (1,024) |
 | `route_health_keys`, `route_reserved`, `route_receipt_operations` | 16 / 1,025; 16 / 4 / 1,025 / 1,025; 16 / 1,025 | 1,024 health keys or receipts and one more; reservations through the first proof of overflow | 1 | the page ends | resume route_reserved scans by token | `queue::route_reads_return_postgres_s_rows` (route_reserved 1,025) |
 | `expired_leases` | 16 / 64 | the oldest 64 expired leases | 1 | a later call takes the rest | n/a | `lifecycle::expired_leases_are_the_oldest_64` (64) |

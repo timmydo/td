@@ -226,14 +226,13 @@ impl Changes<'_> {
     ) -> Result<Output, handing::Error> {
         let budget = self.service.budget;
         let maximum = blobs::MAX_BYTES.min(self.limits.message_bytes as u64);
-        let now = self.clock.sample()?.utc_ms;
         let bytes = self.read(|db, last| {
             let Some(source) = self.source(db, last, email)? else {
                 return Ok(Err(missing()));
             };
             let reader = (self.account, self.device);
-            let found: Found = blobs::find(db, reader, last, source.blob, now)?
-                .ok_or(snapshot::Error::Integrity)?;
+            let found: Found =
+                blobs::find(db, reader, last, source.blob)?.ok_or(snapshot::Error::Integrity)?;
             let length = found.row.length;
             if length > maximum {
                 return Ok(Err(unfit(InputError::Capacity)));

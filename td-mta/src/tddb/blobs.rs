@@ -49,13 +49,12 @@ pub(super) struct Found {
 }
 
 /// The body `blob` of `account`, if one of its emails or submissions has it
-/// or `device` uploaded it and it is not expired at `now`.
+/// or `device` uploaded it and its time is not over.
 pub(super) fn find(
     db: &mut Writer<'_, RoleSocket>,
     (account, device): (AccountId, DeviceId),
     last: u64,
     blob: BlobId,
-    now: i64,
 ) -> Result<Option<Found>, snapshot::Error> {
     let args = [
         Value::Bytes(account.as_bytes()),
@@ -81,6 +80,8 @@ pub(super) fn find(
     let Some((found, used)) = found else {
         return Ok(None);
     };
+    // The store's clock decides, which the upload got its time from.
+    let now = db.now().map_err(snapshot::Error::Client)?;
     let own = used
         || singleton(db, "blob_lease", &args, |row| {
             Ok(id(row, 0)? == *device.as_bytes() && time(row, 1)? > now)
@@ -184,7 +185,7 @@ impl Service<'_> {
         &self,
         account: AccountId,
         device: &Presented,
-        (blob, now): (BlobId, i64),
+        blob: BlobId,
         end: Instant,
     ) -> Result<(BlobRow, Buffer<u8>), Error> {
         let mut entropy = SystemEntropy::try_new()?;
@@ -194,7 +195,7 @@ impl Service<'_> {
             if !admitted(db, account, device)? {
                 return Ok(Err(Error::Forbidden));
             }
-            let Some(found) = find(db, (account, device.id()), last, blob, now)? else {
+            let Some(found) = find(db, (account, device.id()), last, blob)? else {
                 return Ok(Err(Error::NotFound));
             };
             if found.row.length > MAX_BYTES {
@@ -282,7 +283,7 @@ impl Api<'_, '_, '_> {
         // The store has less time than the client, who may be slow.
         let until = Deadline::after(started, READ_MS)?.min(request.deadline);
         let end = self.clock.deadline_instant(until)?;
-        let blob = (target.blob(), self.clock.sample()?.utc_ms);
+        let blob = target.blob();
         let (row, bytes) = self.service.download(self.account, &device, blob, end)?;
         let until = request.deadline;
         let end = self.clock.deadline_instant(until)?;

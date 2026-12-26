@@ -7,6 +7,7 @@ use crate::{
     tddb::{
         change::{Calls, Id, Plan},
         service::{capacity, id},
+        view::{successor, time},
         RoleSocket,
     },
 };
@@ -14,17 +15,23 @@ use td_alloc::Budget;
 use td_db_client::wire::Arg;
 use td_db_types::Value;
 use td_mta_schema::{
-    snapshot::{self, rows},
+    snapshot::{self, Extent},
     write::Writer,
 };
 
+/// How long attempts_reclaim keeps an attempt.
+const ATTEMPT_MS: i64 = 3_600_000;
 /// The most attempts, and the most uploads, one call removes.
 const ATTEMPTS: usize = 64;
 const UPLOADS: usize = 16;
 
 /// What one change removes.
-enum Old {
-    Attempts(Vec<Id>),
+enum Old<'r> {
+    /// Those of `route`, which is held, need not be old.
+    Attempts {
+        route: &'r str,
+        ids: Vec<Id>,
+    },
     Uploads(Vec<Id>),
     /// A message that is no longer under way, its body and its attempts.
     Submission {
@@ -35,16 +42,16 @@ enum Old {
     Nothing,
 }
 
-impl Step for Old {}
-impl Plan for Old {
+impl Step for Old<'_> {}
+impl Plan for Old<'_> {
     fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
         let list =
             |calls: &mut Calls<'a>, ids: &'a [Id]| ids.iter().try_for_each(|id| calls.id(id));
         match self {
             Self::Nothing => Ok(()),
-            Self::Attempts(ids) => {
+            Self::Attempts { route, ids } => {
                 list(calls, ids)?;
-                calls.add_unnumbered("attempts_reclaim", &[Value::Null])
+                calls.add_unnumbered("attempts_reclaim", &[Value::Text(route)])
             }
             Self::Uploads(ids) => {
                 list(calls, ids)?;
@@ -97,12 +104,12 @@ impl Relay<'_> {
     }
 }
 
-fn oldest(
+fn oldest<'r>(
     db: &mut Writer<'_, RoleSocket>,
-    relay: &Relay<'_>,
+    relay: &Relay<'r>,
     budget: &Budget,
     at: i64,
-) -> Result<Old, snapshot::Error> {
+) -> Result<Old<'r>, snapshot::Error> {
     let account = Arg::Value(Value::Bytes(relay.account.as_bytes()));
     let mut list = |name: &str, args: &[Arg<'_>], most: usize| {
         let mut ids = Vec::new();
@@ -115,13 +122,21 @@ fn oldest(
         })?;
         Ok::<_, snapshot::Error>(ids)
     };
+    let before = Value::Time(at.saturating_sub(ATTEMPT_MS));
     let attempts = list(
         "reclaim_candidates",
-        &[account, Arg::Value(Value::Null)],
+        &[
+            account,
+            Arg::Value(Value::Text(relay.route)),
+            Arg::Value(before),
+        ],
         ATTEMPTS,
     )?;
     if !attempts.is_empty() {
-        return Ok(Old::Attempts(attempts));
+        return Ok(Old::Attempts {
+            route: relay.route,
+            ids: attempts,
+        });
     }
     let uploads = list(
         "expired_leases",
@@ -131,28 +146,39 @@ fn oldest(
     if !uploads.is_empty() {
         return Ok(Old::Uploads(uploads));
     }
-    let args = [
-        Value::Bytes(relay.account.as_bytes()),
-        Value::Time(at.saturating_sub(RETENTION_MS)),
-        Value::Time(0),
-        Value::Bytes(&[0; 16]),
-    ]
-    .map(Arg::Value);
-    let first = snapshot::first(db, "retention_candidates", &args, |row| {
-        Ok((id(row, 0)?, id(row, 3)?))
-    })?;
-    let Some((submission, blob)) = first else {
-        return Ok(Old::Nothing);
-    };
-    let mut attempts = Vec::new();
-    let args = [account, Arg::Value(Value::Bytes(&submission))];
-    // Older ones were removed above, and later ones are fewer than its limit.
-    rows(db, "submission_attempt_ids", &args, |row| {
-        td_alloc::push_in(budget, &mut attempts, id(row, 0)?).map_err(capacity)
-    })?;
-    Ok(Old::Submission {
-        id: submission,
-        blob,
-        attempts,
-    })
+    // A message with more attempts than one change removes waits until they
+    // are old. Those after it do not wait for that.
+    let (mut since, mut first) = (i64::MIN, [0; 16]);
+    loop {
+        let args = [
+            Value::Bytes(relay.account.as_bytes()),
+            Value::Time(at.saturating_sub(RETENTION_MS)),
+            Value::Time(since),
+            Value::Bytes(&first),
+        ]
+        .map(Arg::Value);
+        let (mut found, mut last) = (Vec::new(), (since, first));
+        let extent = snapshot::page(db, "retention_candidates", &args, |row| {
+            last = (time(row, 4)?, id(row, 0)?);
+            td_alloc::push_in(budget, &mut found, (last.1, id(row, 3)?)).map_err(capacity)
+        })?;
+        for (submission, blob) in found {
+            let args = [account, Arg::Value(Value::Bytes(&submission))];
+            let mut attempts = Vec::new();
+            let extent = snapshot::page(db, "submission_attempt_ids", &args, |row| {
+                td_alloc::push_in(budget, &mut attempts, id(row, 0)?).map_err(capacity)
+            })?;
+            if extent == Extent::Whole {
+                return Ok(Old::Submission {
+                    id: submission,
+                    blob,
+                    attempts,
+                });
+            }
+        }
+        match (extent, successor(last.1)) {
+            (Extent::Cut, Some(next)) => (since, first) = (last.0, next),
+            _ => return Ok(Old::Nothing),
+        }
+    }
 }

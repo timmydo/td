@@ -2874,7 +2874,8 @@ fn retention_passes_a_submission_with_excess_attempt_history() {
                 m.all(e, RELAY, "submission_attempt_ids", &history).len(),
                 65
             );
-            let page = m.all(e, RELAY, "reclaim_candidates", &[acct(), s(ROUTE)]);
+            let args = [acct(), s(ROUTE), t(NOW - 3_600_000)];
+            let page = m.all(e, RELAY, "reclaim_candidates", &args);
             let ids = A::Arr(page.into_iter().take(take).map(|r| r[0].clone()).collect());
             let got = ok(m.txn(
                 e,

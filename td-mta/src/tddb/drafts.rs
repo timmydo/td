@@ -190,13 +190,12 @@ impl Changes<'_> {
         if attached.is_empty() {
             return Ok(Vec::new());
         }
-        let now = self.clock.sample().map_err(store)?.utc_ms;
         let budget = self.service.budget;
         let reader = (self.account, self.device);
         self.read(|db, last| {
             let mut found = with_capacity::<Found>(budget, attached.len())?;
             for part in attached {
-                match blobs::find(db, reader, last, part.blob, now)? {
+                match blobs::find(db, reader, last, part.blob)? {
                     Some(body) => found.push(body),
                     None => return Ok(Err(ATTACHMENTS)),
                 }

@@ -3497,12 +3497,14 @@ command attempt_recovery_receipt_add(account bytes(16), next u64,
 -- oldest eligible attempts or the end. Recheck the named rows under
 -- the writer. Two sweepers may race, so plan again from the start
 -- while the snapshot filled its page. The returned ids are a set.
-query reclaim_candidates(account bytes(16), route text(64)?)
+-- `before` is an hour before the store's clock: in a snapshot now() is
+-- the time of the last change, which is long ago on a quiet store.
+query reclaim_candidates(account bytes(16), route text(64)?, before time)
         for relay, owner {
     select attempt_id from submission_attempts as a
             using submission_attempts_prepared
         where a.account = $account and not a.active
-            and (a.route_name = $route or a.prepared_at < now() - 3600000)
+            and (a.route_name = $route or a.prepared_at < $before)
             and not exists(select phase from attempt_acceptance_receipts as c
                 where c.account = $account and c.attempt_id = a.attempt_id
                     and c.phase = 4

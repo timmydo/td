@@ -135,7 +135,7 @@ pub(super) fn first(
         Value::Text(relay.route),
         Value::Bytes(&DESTINATION),
         Value::Time(at),
-        Value::Time(0),
+        Value::Time(i64::MIN),
     ]
     .map(Arg::Value);
     snapshot::first(db, "expiry_candidates", &args, |row| id(row, 0))

@@ -734,9 +734,12 @@ fn another_configuration_lets_the_message_being_sent_finish() {
 
 /// The schema with `from` in it replaced by `to`.
 fn altered(from: &str, to: &str) -> &'static str {
-    let schema = td_mta_schema::SCHEMA;
+    replaced(td_mta_schema::SCHEMA, from, to).leak()
+}
+
+fn replaced(schema: &str, from: &str, to: &str) -> String {
     assert_eq!(schema.matches(from).count(), 1, "{from}");
-    schema.replace(from, to).leak()
+    schema.replace(from, to)
 }
 
 #[test]
@@ -810,6 +813,8 @@ fn what_was_sent_long_ago_is_forgotten() {
     });
     assert_eq!(queue(&site)[0], 1);
     let [bytes, messages, ..] = holdings(&site);
+    // The attempt, and then the message.
+    assert_eq!(relay.retain(), Ok(Turn::Done));
     assert_eq!(relay.retain(), Ok(Turn::Done));
     assert_eq!(relay.retain(), Ok(Turn::Idle));
     assert_eq!(queue(&site), [0, 0]);
@@ -821,6 +826,102 @@ fn what_was_sent_long_ago_is_forgotten() {
     assert_eq!(found["notFound"], json!([id]));
     // The draft it was made from stays.
     assert_eq!(emails(&site).len(), 1);
+}
+
+/// Attempts of one submission, made at `prepared`.
+const TRIED: &str = "
+command attempts_made(account bytes(16), submission bytes(16), prepared time,
+                      ids [bytes(16); 64]) for owner {
+    for x in $ids {
+        insert submission_attempts (account, attempt_id, request_digest,
+                submission_id, route_name, destination, owner_boot,
+                owner_operation, generation, prepared_at, ordinals,
+                old_sequence, new_sequence, active)
+            values ($account, x,
+                x'9999999999999999999999999999999999999999999999999999999999999999',
+                $submission, 'before',
+                x'0101010101010101010101010101010101010101010101010101010101010101',
+                x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
+                x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 9, $prepared,
+                x'00000000', 1, 2, false);
+    }
+}
+";
+
+/// Make 128 attempts of `submission`, prepared `before` now, on a route that
+/// is no longer in use.
+fn tried(site: &Site, submission: &str, before: i64) {
+    let submission: crate::ids::SubmissionId =
+        wire::Id::parse(submission).unwrap().local().unwrap();
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let statement = db.statement("attempts_made").unwrap();
+    let prepared = db.now().unwrap() - before;
+    for part in 0..2u8 {
+        let ids: Vec<_> = (0..64u8)
+            .map(|id| [id, part, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            .collect();
+        let ids: Vec<_> = ids.iter().map(|id| Value::Bytes(id)).collect();
+        let args = &[
+            Arg::Value(Value::Bytes(ALICE.as_bytes())),
+            Arg::Value(Value::Bytes(submission.as_bytes())),
+            Arg::Value(Value::Time(prepared)),
+            Arg::Array(&ids),
+        ];
+        db.publish(&[CallIn { statement, args }], |_| 5000, |_, _| ())
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_message_tried_very_often_is_forgotten_on_a_store_nobody_writes_to() {
+    let past = "update submissions set completed_at = $at - 2678400000,";
+    let schema = altered("update submissions set completed_at = $at,", past);
+    let site = Site::with([schema, TRIED].concat().leak());
+    let process = Process::new(1);
+    let id = message(&site);
+    let relay = process.relay(site.service());
+    std::thread::scope(|scope| {
+        drain(&relay, &mut SmartHost::new(scope, &polite));
+    });
+    process.confirm();
+    // They are an hour old two seconds from now, and nothing changes the
+    // store until then.
+    tried(&site, &id, 3_600_000 - 2000);
+    std::thread::sleep(Duration::from_secs(3));
+    let mut turns = 0;
+    while relay.retain().unwrap() == Turn::Done {
+        turns += 1;
+    }
+    assert!(turns >= 3, "{turns}");
+    assert_eq!(kept(&site, &[&id]), [false]);
+}
+
+#[test]
+fn a_message_that_has_to_stay_holds_up_no_other() {
+    let past = "update submissions set completed_at = $at - 2678400000,";
+    let schema = altered("update submissions set completed_at = $at,", past);
+    let site = Site::with([schema, TRIED].concat().leak());
+    let process = Process::new(1);
+    let relay = process.relay(site.service());
+    let ids = [(); 2].map(|()| {
+        let id = message(&site);
+        std::thread::scope(|scope| {
+            drain(&relay, &mut SmartHost::new(scope, &polite));
+        });
+        id
+    });
+    process.confirm();
+    tried(&site, &ids[0], 0);
+    while relay.retain().unwrap() == Turn::Done {}
+    assert_eq!(kept(&site, &[&ids[0], &ids[1]]), [true, false]);
+}
+
+/// Which of Alice's submissions the store still has.
+fn kept(site: &Site, ids: &[&str]) -> Vec<bool> {
+    let args = json!({"ids": ids, "properties": ["id"]});
+    let found = ask(site.service(), &site.password, "EmailSubmission/get", args);
+    let gone = found["notFound"].as_array().unwrap();
+    ids.iter().map(|id| !gone.contains(&json!(id))).collect()
 }
 
 /// Tells `control` to stop at the end, also of a test that fails.
