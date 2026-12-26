@@ -3743,6 +3743,9 @@ fn settle_lost_send(
     };
     let asking = |e: JmapError| format!("asking the server whether the last send went: {e}");
     const SLACK: i64 = 24 * 3600;
+    /// How long a server may work on a request whose client is gone, in
+    /// seconds. td-mta takes 10.
+    const WORKING: i64 = 30;
     let since = td_civil::format_rfc3339_utc(lost.since.saturating_sub(SLACK));
     let until = td_civil::format_rfc3339_utc(lost.since.saturating_add(SLACK));
     let identity_id = lost.identity_id.as_str();
@@ -3767,28 +3770,29 @@ fn settle_lost_send(
         }
     };
 
-    let submissions = client
-        .submissions_between(identity_id, &since, &until)
+    let submissions = || {
+        client
+            .submissions_between(identity_id, &since, &until)
+            .map_err(asking)
+    };
+    let known = submissions()?;
+    let ids: Vec<String> = known.iter().map(|(_, id)| id.clone()).collect();
+    let (emails, deleted) = client
+        .get_known_filing(&ids, &lost.message_id)
         .map_err(asking)?;
-    if !submissions.is_empty() {
-        let ids: Vec<String> = submissions.iter().map(|(_, id)| id.clone()).collect();
-        let emails = client
-            .get_email_filing(&ids, &lost.message_id)
-            .map_err(asking)?;
-        if let Some(email) = emails.first() {
-            let submission_id = submissions
-                .iter()
-                .find(|(_, id)| *id == email.id)
-                .map(|(submission_id, _)| submission_id.clone())
-                .ok_or_else(|| {
-                    "asking the server whether the last send went: a submission's message is not its own".to_string()
-                })?;
-            return Ok(Some(SentDraft {
-                email_id: email.id.clone(),
-                submission_id,
-                kept_in: filing(email),
-            }));
-        }
+    if let Some(email) = emails.first() {
+        let submission_id = known
+            .iter()
+            .find(|(_, id)| *id == email.id)
+            .map(|(submission_id, _)| submission_id.clone())
+            .ok_or_else(|| {
+                "asking the server whether the last send went: a submission's message is not its own".to_string()
+            })?;
+        return Ok(Some(SentDraft {
+            email_id: email.id.clone(),
+            submission_id,
+            kept_in: filing(email),
+        }));
     }
 
     let create_in = lost.create_in.as_deref().ok_or_else(|| {
@@ -3841,7 +3845,27 @@ fn settle_lost_send(
                 ids.join(", ")
             )
         })?;
-        return Ok(None);
+        // The earlier request may have been at work until now. It cannot
+        // send a copy that is gone, so this answer is final.
+        let went = submissions()?.into_iter().find(|(_, id)| ids.contains(id));
+        return Ok(went.map(|(submission_id, email_id)| SentDraft {
+            email_id,
+            submission_id,
+            kept_in: "no mailbox: the copy was removed".to_string(),
+        }));
+    }
+    if deleted > 0 {
+        return Err(manual(
+            "a message sent within a day of the earlier send was deleted since, and may be that one",
+        ));
+    }
+    // Perhaps no copy was made yet. A clock set back does not count.
+    let age = td_civil_std::now_unix().saturating_sub(lost.since);
+    if (0..WORKING).contains(&age) {
+        return Err(format!(
+            "the server may still be at work on the earlier send; send again in {} seconds",
+            WORKING - age
+        ));
     }
     Ok(None)
 }

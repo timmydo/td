@@ -1421,6 +1421,59 @@ fn test_send_draft_submits_through_jmap_and_retires_the_draft() {
     );
     assert!(!loose_record.exists(), "and keeps no record");
 
+    // Lost, and the message deleted before the next send: the server only
+    // knows that some message of that day is gone, so nothing is sent.
+    let gone = drafts.join("td-mail-draft-9-14.eml");
+    let gone_record = drafts.join("td-mail-draft-9-14.eml.lost");
+    std::fs::write(
+        &gone,
+        "From: test@example.com\nTo: bob@example.com\nSubject: [lose] deleted\n--text follows this line--\nhi\n",
+    )
+    .expect("draft");
+    let resp = h.send(json!({"command": "send_draft", "path": gone.to_string_lossy()}));
+    assert!(text(&resp["error"]).contains("the answer was lost"));
+    let created = h.server().created_emails();
+    h.server().delete_email(&created.last().expect("created").0);
+    let sent_before = h.server().submissions().len();
+    let resp = h.send(json!({"command": "send_draft", "path": gone.to_string_lossy()}));
+    assert!(
+        text(&resp["error"]).contains("was deleted since, and may be that one"),
+        "{resp}"
+    );
+    assert_eq!(h.server().submissions().len(), sent_before);
+    assert!(gone.exists() && gone_record.exists(), "the person decides");
+    std::fs::remove_file(&gone_record).expect("record gone");
+
+    // Lost, and the server has nothing of it yet: it may still be at work,
+    // so the draft is sent afresh only after a while.
+    let early = drafts.join("td-mail-draft-9-15.eml");
+    let early_record = drafts.join("td-mail-draft-9-15.eml.lost");
+    std::fs::write(
+        &early,
+        "From: test@example.com\nTo: bob@example.com\nSubject: Early\n--text follows this line--\nhi\n",
+    )
+    .expect("draft");
+    let attempt = |since: i64| {
+        let record = format!(
+            "message-id <early@example.com>\nsince {since}\nidentity ident-001\ncreate-in mbox-drafts\nsent mbox-sent\n"
+        );
+        std::fs::write(&early_record, record).expect("record");
+    };
+    let sent_before = h.server().submissions().len();
+    h.server().forget_submissions();
+    attempt(td_civil_std::now_unix());
+    let resp = h.send(json!({"command": "send_draft", "path": early.to_string_lossy()}));
+    assert!(
+        text(&resp["error"]).starts_with("the server may still be at work"),
+        "{resp}"
+    );
+    assert_eq!(h.server().submissions().len(), sent_before);
+    assert!(early.exists() && early_record.exists());
+    attempt(td_civil_std::now_unix() - 60);
+    let resp = h.send(json!({"command": "send_draft", "path": early.to_string_lossy()}));
+    assert!(resp["ok"].is_true(), "{resp}");
+    assert_eq!(h.server().submissions().len(), sent_before + 1);
+
     // A draft that is not one says which line.
     std::fs::write(
         &other,

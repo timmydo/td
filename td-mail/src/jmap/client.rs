@@ -2174,19 +2174,28 @@ impl JmapClient {
         self.get_email_filing(&ids, message_id)
     }
 
+    /// `get_known_filing`, where all of the messages must answer.
+    fn get_email_filing(&self, ids: &[String], message_id: &str) -> Result<Vec<Email>, JmapError> {
+        match self.get_known_filing(ids, message_id)? {
+            (emails, 0) => Ok(emails),
+            _ => Err(reconciliation_incomplete()),
+        }
+    }
+
     /// The filing, keywords, mailboxes and Message-IDs, of those of the
-    /// messages whose Message-ID is `message_id`; all of them must answer.
-    pub fn get_email_filing(
+    /// messages whose Message-ID is `message_id`, and how many of all of
+    /// them the server says it has not.
+    pub fn get_known_filing(
         &self,
         ids: &[String],
         message_id: &str,
-    ) -> Result<Vec<Email>, JmapError> {
+    ) -> Result<(Vec<Email>, usize), JmapError> {
         if ids.iter().any(|id| !valid_id(id)) {
             return Err(reconciliation_incomplete());
         }
         let ids: BTreeSet<&String> = ids.iter().collect();
         let ids: Vec<&String> = ids.into_iter().collect();
-        let mut emails = Vec::new();
+        let (mut emails, mut missing) = (Vec::new(), 0);
         for batch in ids.chunks(self.max_objects_in_get.min(50)) {
             let response = self.call(JmapRequest {
                 using: vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
@@ -2203,7 +2212,9 @@ impl JmapClient {
             reconciliation_filing_fields(body)?;
             let result = EmailGetResponse::from_json(body).map_err(JmapError::Parse)?;
             let mut remaining: BTreeSet<&str> = batch.iter().map(|id| id.as_str()).collect();
-            if !result.not_found.is_empty() || result.list.len() != batch.len() {
+            let mut gone = result.not_found.iter().map(String::as_str);
+            missing += result.not_found.len();
+            if !gone.all(|id| remaining.remove(id)) {
                 return Err(reconciliation_incomplete());
             }
             for email in result.list {
@@ -2218,8 +2229,11 @@ impl JmapClient {
                     emails.push(email);
                 }
             }
+            if !remaining.is_empty() {
+                return Err(reconciliation_incomplete());
+            }
         }
-        Ok(emails)
+        Ok((emails, missing))
     }
 
     fn reconciliation_response<'a>(

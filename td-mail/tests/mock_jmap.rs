@@ -969,6 +969,19 @@ impl MockJmapServer {
         id
     }
 
+    /// The submissions kept so far, as after the server's time for them.
+    #[allow(dead_code)]
+    pub fn forget_submissions(&self) {
+        let mut state = self.state.lock().expect("state lock");
+        state.submission_emails.clear();
+    }
+
+    /// A stored message deleted, as by another client.
+    #[allow(dead_code)]
+    pub fn delete_email(&self, id: &str) {
+        self.state.lock().expect("state lock").emails.remove(id);
+    }
+
     /// A stored message's mailbox and keywords, for what a send left.
     #[allow(dead_code)]
     pub fn email_state(&self, id: &str) -> Option<(String, bool, bool)> {
@@ -1374,6 +1387,11 @@ impl MockJmapServer {
                     if let Some(reason) = refused {
                         json!(["error", {"type":"serverFail", "description":reason}, call_id])
                     } else {
+                        let not_found: Vec<&str> = {
+                            let guard = state.lock().expect("state lock");
+                            let known = |id: &&str| !guard.emails.contains_key(*id);
+                            requested_ids.iter().copied().filter(known).collect()
+                        };
                         let mut list = {
                             let guard = state.lock().expect("state lock");
                             if requested_ids.is_empty() {
@@ -1414,7 +1432,7 @@ impl MockJmapServer {
                                 "accountId": "account-001",
                                 "state": "estate-001",
                                 "list": list,
-                                "notFound": []
+                                "notFound": not_found
                             },
                             call_id
                         ])
