@@ -1409,7 +1409,7 @@ fn a_deletion_and_a_launch_of_one_sandbox_exclude_each_other() {
         .unwrap();
     assert_eq!(
         exchange(b"delete default\n", &active, &fake),
-        b"refused a shell, command or instance of sandbox default is running; end it first\n"
+        b"refused no file deleted: a shell, command or instance of sandbox default is running; end it first\n"
     );
     assert!(fake.asked.borrow().is_empty());
     drop(running);
@@ -1514,7 +1514,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
         |_| panic!("marked after a refused clear"),
     )
     .unwrap_err();
-    assert_eq!(refused, workload_grants::BUSY);
+    assert_eq!(refused, format!("{UNTOUCHED}{}", workload_grants::BUSY));
     assert!(!emptied.get());
     let failed = delete(
         Kind::Sandbox,
@@ -1582,6 +1582,51 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
     )
     .unwrap_err();
     assert!(failed.contains("too deep"), "{failed}");
+}
+
+/// A deletion's refusal says that no file went if, and only if, the
+/// account had not begun to empty its home.
+#[test]
+fn a_deletion_says_that_no_file_went_only_before_the_emptying() {
+    const STEPS: &[&str] = &["account", "stop", "clear", "prepare", "empty", "mark"];
+    for (at, failing) in STEPS.iter().enumerate() {
+        let step = |name: &str| {
+            if name == *failing {
+                Err(format!("{name} failed"))
+            } else {
+                Ok(())
+            }
+        };
+        let refused = delete(
+            Kind::Workspace,
+            "agent-1",
+            &UNLIMITED,
+            || step("account").map(|()| Some(98304)),
+            |_| step("stop"),
+            |_| {
+                step("clear")
+                    .map(|()| Written::Cleared(0))
+                    .map_err(Failed::Refused)
+            },
+            || step("prepare").map(|()| 98304),
+            |_| step("empty"),
+            |_| step("mark"),
+        )
+        .unwrap_err();
+        let line = refusal(&refused, &mut [0; REFUSAL_BYTES]).unwrap().to_vec();
+        let expected = if *failing == "clear" {
+            // The writer's own refusal, which stays so.
+            "refused no file deleted: final: clear failed\n".into()
+        } else if at < 4 {
+            format!("refused no file deleted: {failing} failed\n")
+        } else {
+            format!("refused {failing} failed\n")
+        };
+        assert_eq!(String::from_utf8(line).unwrap(), expected);
+    }
+    // Without memory for the word it is left out, and the reason with it.
+    assert_eq!(untouched(&allocation::Alloc::new(0), "why"), "");
+    assert_eq!(untouched(&UNLIMITED, ""), "");
 }
 
 /// A creation never goes over a sandbox that holds files or grants: that

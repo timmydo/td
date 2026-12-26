@@ -1941,9 +1941,11 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(
         at("let account = account()?;") < at("stop(uid)?;")
             && at("stop(uid)?;") < at("match clear(&request) {")
-            && at("match clear(&request) {") < at("let Some(uid) = account else {")
-            && at("let Some(uid) = account else {") < at("if prepare()? != uid {")
-            && at("prepare()?") < at("empty(uid)")
+            && at("match clear(&request) {") < at("if prepare()? != uid {")
+            && at("if prepare()? != uid {")
+                < at("before().map_err(|why| untouched(admission, &why))?")
+            && at("before().map_err(") < at("empty(uid)?;")
+            && at("empty(uid)?;") < at("mark(uid)\n}")
     );
     assert!(
         workspace.contains(".args([\"/bin/td-authd\", \"workspace-empty\", &uid.to_string()]);")
@@ -2025,7 +2027,7 @@ const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x0c6cc0d41586ab6f;
 const HELD_LOCK_FINGERPRINT: u64 = 0x7dd04e869b68ccb7;
-const WORKSPACE_FINGERPRINT: u64 = 0xb8110cb77dfe1271;
+const WORKSPACE_FINGERPRINT: u64 = 0xb80eb82b8edbd9e1;
 const APPLICATION_FINGERPRINT: u64 = 0xa1df555757624398;
 
 fn fingerprint(source: &str) -> u64 {

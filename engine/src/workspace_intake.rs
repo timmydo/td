@@ -77,15 +77,27 @@ pub const DELETED: &str = "deleted";
 /// refusal of the request itself. Any other may pass.
 const FINAL: &str = "final: ";
 
+/// Before a deletion's refusal that came before the account began to empty
+/// its home: every file is there. An answer without it, and none at all,
+/// says files may be gone.
+const UNTOUCHED: &str = "no file deleted: ";
+
+/// The reason of a refused deletion that left every file, by root's own
+/// word.
+pub fn untouched(reason: &str) -> Option<&str> {
+    reason.strip_prefix(UNTOUCHED)
+}
+
 /// The reason of a refusal that asking again cannot change, none for one
 /// that may pass.
 pub fn lasting(reason: &str) -> Option<&str> {
-    reason.strip_prefix(FINAL)
+    untouched(reason).unwrap_or(reason).strip_prefix(FINAL)
 }
 
 /// A refusal's reason as the human reads it.
 pub fn shown(reason: &str) -> &str {
-    lasting(reason).unwrap_or(reason)
+    let reason = untouched(reason).unwrap_or(reason);
+    reason.strip_prefix(FINAL).unwrap_or(reason)
 }
 
 /// An answer: `ok` and what follows it, or the reason root refused.
@@ -105,7 +117,7 @@ pub fn accepted<'a>(
     }
 }
 
-fn refusal(admission: &impl td_alloc::Reservations, reason: &str) -> io::Error {
+pub(crate) fn refusal(admission: &impl td_alloc::Reservations, reason: &str) -> io::Error {
     match shown(reason) {
         DELETED => io::Error::other(IntakeError::Deleted),
         EXISTS => io::Error::other(IntakeError::Exists),
@@ -519,7 +531,11 @@ mod tests {
     #[test]
     fn known_refusals_survive_an_exhausted_reply_allowance() -> io::Result<()> {
         let denied = td_alloc::Alloc::new(0);
-        for (wire, expected) in [("deleted", DELETED), ("final: exists", EXISTS)] {
+        for (wire, expected) in [
+            ("deleted", DELETED),
+            ("final: exists", EXISTS),
+            ("no file deleted: final: exists", EXISTS),
+        ] {
             let error = accepted(&denied, Answer::Refused(wire))
                 .err()
                 .ok_or_else(amiss)?;

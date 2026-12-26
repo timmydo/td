@@ -543,7 +543,9 @@ enum Section {
 /// lines and `#` comments skipped.
 pub fn parse_policy(text: &str) -> Result<Policy, String> {
     if text.len() > MAX_HUMAN_FILE {
-        return Err(format!("past {MAX_HUMAN_FILE} bytes"));
+        return Err(format!(
+            "past {MAX_HUMAN_FILE} bytes; remove rules you no longer need from the rules file"
+        ));
     }
     let mut section = None;
     let mut rules = Vec::new();
@@ -574,7 +576,9 @@ pub fn parse_policy(text: &str) -> Result<Policy, String> {
         if rules.len() + crossings.len() + modes.len() + trusts.len() + all_allowed.len()
             == MAX_HUMAN_RULES
         {
-            return Err(format!("more than {MAX_HUMAN_RULES} rules"));
+            return Err(format!(
+                "more than {MAX_HUMAN_RULES} rules; remove ones you no longer need from the rules file"
+            ));
         }
         let scope = match section.clone() {
             None => {
@@ -1027,9 +1031,92 @@ pub fn add_crossing(text: &str, crossing: &Crossing) -> Result<String, String> {
     append(text, &format!("[{CROSSINGS}]"), &[crossing.text()])
 }
 
+/// Whether `wide`, a rule of the same scope, makes `narrow` say nothing
+/// more: the same rule, or for a shell command the start of its words
+/// (`starts`).
+fn covers(wide: &Rule, narrow: &Rule) -> bool {
+    wide == narrow
+        || (wide.effect == narrow.effect
+            && wide.tool == "shell"
+            && narrow.tool == "shell"
+            && narrow.prefix.starts_with(&wide.prefix))
+}
+
+/// `text` saying the same in less: each header once, where it first
+/// stood, over all its lines, without the rules another of the scope
+/// covers and the lines it holds twice. Comments stay under their header.
+fn compacted(text: &str) -> Result<String, td_alloc::Error> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    // The first holds what stands above every header.
+    let mut sections: Vec<(&str, Vec<&str>)> = Vec::new();
+    td_alloc::push_in(&admission, &mut sections, ("", Vec::new()))?;
+    let mut at = 0;
+    for line in text.lines() {
+        let line = line.trim_matches([' ', '\t']);
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            at = sections
+                .iter()
+                .position(|(header, _)| *header == line)
+                .unwrap_or(sections.len());
+            if at == sections.len() {
+                td_alloc::push_in(&admission, &mut sections, (line, Vec::new()))?;
+            }
+        } else if let Some((_, lines)) = sections.get_mut(at) {
+            td_alloc::push_in(&admission, lines, line)?;
+        }
+    }
+    let mut out = String::new();
+    for (header, lines) in &sections {
+        let mut rules = Vec::new();
+        for line in lines {
+            td_alloc::push_in(&admission, &mut rules, Rule::parse(line).ok())?;
+        }
+        let stays = |at: usize| {
+            let twice = |line: &&str| {
+                #[cfg(test)]
+                tests::LOOKS.set(tests::LOOKS.get() + 1);
+                lines.get(at) == Some(line)
+            };
+            if lines.get(at).is_some_and(|line| line.starts_with('#')) {
+                return true;
+            }
+            match rules.get(at) {
+                Some(Some(rule)) => !rules.iter().enumerate().any(|(other, wide)| {
+                    // Of two that cover each other, the first stays.
+                    wide.as_ref()
+                        .is_some_and(|wide| covers(wide, rule) && (other < at || wide != rule))
+                        && other != at
+                }),
+                // A mode or trust mark that comes last is the one that
+                // counts (`Policy::mode`).
+                _ => !lines.iter().skip(at + 1).any(twice),
+            }
+        };
+        let mut headed = false;
+        for (_, line) in lines.iter().enumerate().filter(|(at, _)| stays(*at)) {
+            if !headed {
+                headed = true;
+                if !out.is_empty() {
+                    td_alloc::push_str_in(&admission, &mut out, "\n")?;
+                }
+                if !header.is_empty() {
+                    td_alloc::push_str_in(&admission, &mut out, header)?;
+                    td_alloc::push_str_in(&admission, &mut out, "\n")?;
+                }
+            }
+            td_alloc::push_str_in(&admission, &mut out, line)?;
+            td_alloc::push_str_in(&admission, &mut out, "\n")?;
+        }
+    }
+    Ok(out)
+}
+
 /// `text` with `lines` below the file's last header when that is
-/// `header`, else under a new `header` at its end; refused when the
-/// result is.
+/// `header`, else under a new `header` at its end, and `compacted` when
+/// that would pass the file's bound; refused when the result is.
 fn append(text: &str, header: &str, lines: &[String]) -> Result<String, String> {
     let mut out = text.to_string();
     if !out.is_empty() && !out.ends_with('\n') {
@@ -1053,8 +1140,15 @@ fn append(text: &str, header: &str, lines: &[String]) -> Result<String, String> 
         out.push_str(line);
         out.push('\n');
     }
-    parse_policy(&out)?;
-    Ok(out)
+    let Err(why) = parse_policy(&out) else {
+        return Ok(out);
+    };
+    // At the file's bound it is rewritten to say the same in less.
+    let Ok(less) = compacted(&out) else {
+        return Err(why);
+    };
+    parse_policy(&less).map_err(|_| why)?;
+    Ok(less)
 }
 
 /// A word of a command as the shell would pass it, or none when an
@@ -2879,6 +2973,77 @@ mod tests {
         // Never an allow for every workspace, nor into a file refused.
         assert!(add("", &Scope::Everywhere, Effect::Allow, &cargo).is_err());
         assert!(add("[x]\n", &here, Effect::Deny, &cargo).is_err());
+    }
+
+    std::thread_local! {
+        /// How many lines this thread's `compacted` compared with another.
+        pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_file_of_comments_is_rewritten_in_one_pass() {
+        LOOKS.set(0);
+        let text = "#\n".repeat(1000);
+        assert_eq!(compacted(&text).unwrap(), text);
+        assert_eq!(LOOKS.get(), 0, "a comment is compared with no other line");
+        // Other lines are, or the count would tell nothing.
+        compacted("mode x\nmode y\n").unwrap();
+        assert_eq!(LOOKS.get(), 1);
+    }
+
+    #[test]
+    fn a_full_rules_file_is_rewritten_to_say_the_same_in_less() {
+        // Answers in two workspaces by turns, each under a header of its
+        // own, as `add` writes them.
+        let keys = [
+            "workspace one",
+            "directory /home/x/src/a-longer-name-for-the-second",
+        ];
+        let key = |at: usize| *keys.get(at).unwrap();
+        let mut text = String::from("# mine\n[everywhere]\ndeny shell rm\n");
+        for n in 0.. {
+            let line = format!("[{}]\n# why {n}\nallow shell cargo t{n}\n", key(n % 2));
+            if text.len() + line.len() > MAX_HUMAN_FILE {
+                break;
+            }
+            text.push_str(&line);
+        }
+        let rest = MAX_HUMAN_FILE - text.len() - 2;
+        text.push_str(&format!("#{}\n", "-".repeat(rest)));
+        let scope = |at: usize| Scope::Workspace(key(at).into());
+        let before = parse_policy(&text).unwrap();
+        let body = |words: &str| [format!("shell {words}")];
+        let added = add(&text, &scope(0), Effect::Allow, &body("make all")).unwrap();
+        assert!(added.len() < MAX_HUMAN_FILE * 2 / 3, "{}", added.len());
+        assert_eq!(added.matches("\n[").count(), 3);
+        assert!(added.starts_with("# mine\n") && added.contains("# why 7\n"));
+        let after = parse_policy(&added).unwrap();
+        assert_eq!(after.rules.len(), before.rules.len() + 1);
+        assert!(before.rules.iter().all(|rule| after.rules.contains(rule)));
+
+        // At the count, a wider answer takes the place of what it covers.
+        let mut full = String::from("[workspace one]\nmode ask\nmode auto\nmode ask\n");
+        for n in 0..MAX_HUMAN_RULES - 5 {
+            full.push_str(&format!("allow shell cargo t{n}\n"));
+        }
+        full.push_str("deny shell cargo publish\nallow shell cargo t0\n");
+        assert_eq!(
+            add(&full, &scope(1), Effect::Allow, &[]).unwrap(),
+            full,
+            "a full file stays as it is"
+        );
+        let wide = add(&full, &scope(0), Effect::Allow, &body("cargo")).unwrap();
+        assert_eq!(
+            wide,
+            "[workspace one]\nmode auto\nmode ask\ndeny shell cargo publish\nallow shell cargo\n"
+        );
+        // Nothing covers anything: refused, with the way out.
+        let mut distinct = String::from("[workspace one]\n");
+        for n in 0..MAX_HUMAN_RULES {
+            distinct.push_str(&format!("allow shell p{n}\n"));
+        }
+        let why = add(&distinct, &scope(0), Effect::Allow, &body("q")).unwrap_err();
+        assert!(why.contains("4096") && why.contains("remove"), "{why}");
     }
 
     #[test]

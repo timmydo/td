@@ -117,6 +117,11 @@ const DELETED: &str = "deleted";
 /// table's bounds. Every other refusal, a claim's, a busy table's, a
 /// failed writer's or a failed allocation's, may pass.
 const FINAL: &str = "final: ";
+/// Before a deletion's refusal that came before the account began to empty
+/// its home: every file is there. td-agent believes only this word of it,
+/// so what leaves it out, and an answer that never came, says files may be
+/// gone.
+const UNTOUCHED: &str = "no file deleted: ";
 /// The first pause after a failed accept, doubled for each failure in a
 /// row up to `ACCEPT_PAUSE_MAX`: a descriptor or memory shortage passes,
 /// and leaving would end every shell the service launched.
@@ -680,6 +685,15 @@ fn refuse(stream: &mut UnixStream, why: &str) {
 
 fn request_message(admission: &dyn allocation::Reservations, reason: impl fmt::Display) -> String {
     allocation::format_in(admission, format_args!("{reason}")).unwrap_or_default()
+}
+
+/// `why` a deletion ended before the emptying, said as that (`UNTOUCHED`);
+/// without memory for the word, without it.
+fn untouched(admission: &dyn allocation::Reservations, why: &str) -> String {
+    if why.is_empty() {
+        return String::new();
+    }
+    request_message(admission, format_args!("{UNTOUCHED}{why}"))
 }
 
 fn request_io(admission: &dyn allocation::Reservations, error: io::Error) -> String {
@@ -2659,7 +2673,8 @@ fn create(
 /// delegation, the account itself empties its home and scratch tree
 /// (`empty`), and root marks the emptied home deleted (`mark`), which
 /// refuses its launches and grant changes until it is created again. The
-/// ledger row stays, and so does the uid.
+/// ledger row stays, and so does the uid. A refusal that came before
+/// `empty` says so (`UNTOUCHED`).
 #[allow(clippy::too_many_arguments)]
 fn delete(
     kind: Kind,
@@ -2672,37 +2687,42 @@ fn delete(
     empty: impl FnOnce(u32) -> Result<(), String>,
     mark: impl FnOnce(u32) -> Result<(), String>,
 ) -> Result<(), String> {
-    let account = account()?;
-    let request = grant_requests::Request {
-        verb: grant_requests::Verb::Clear,
-        kind,
-        name: allocation::string_in(admission, name).map_err(refused)?,
-    };
-    if let Some(uid) = account {
-        stop(uid)?;
-    }
-    match clear(&request) {
-        Ok(Written::Cleared(count)) => log(format_args!(
-            "{} {name}: deleting; {count} grant rows revoked",
-            kind.as_str()
-        )),
-        Ok(_) => {
-            return Err(request_message(
-                admission,
-                "the grant table's writer answered a clear amiss",
-            ))
+    let before = || {
+        let account = account()?;
+        let request = grant_requests::Request {
+            verb: grant_requests::Verb::Clear,
+            kind,
+            name: allocation::string_in(admission, name).map_err(refused)?,
+        };
+        if let Some(uid) = account {
+            stop(uid)?;
         }
-        Err(failed) => return Err(failure(admission, failed)),
-    }
-    let Some(uid) = account else {
+        match clear(&request) {
+            Ok(Written::Cleared(count)) => log(format_args!(
+                "{} {name}: deleting; {count} grant rows revoked",
+                kind.as_str()
+            )),
+            Ok(_) => {
+                return Err(request_message(
+                    admission,
+                    "the grant table's writer answered a clear amiss",
+                ))
+            }
+            Err(failed) => return Err(failure(admission, failed)),
+        }
+        if let Some(uid) = account {
+            if prepare()? != uid {
+                return Err(request_message(
+                    admission,
+                    "the account is not the ledger's",
+                ));
+            }
+        }
+        Ok(account)
+    };
+    let Some(uid) = before().map_err(|why| untouched(admission, &why))? else {
         return Ok(());
     };
-    if prepare()? != uid {
-        return Err(request_message(
-            admission,
-            "the account is not the ledger's",
-        ));
-    }
     empty(uid)?;
     mark(uid)
 }
@@ -3139,6 +3159,11 @@ fn handle(
     let _claim = match active.claim(admission, kind, name, &request.verb) {
         Ok(claim) => claim,
         Err(why) => {
+            // A refused deletion's took no file.
+            let why = match &request.verb {
+                Verb::Delete => Cow::Owned(untouched(admission, &why)),
+                _ => why,
+            };
             log(format_args!("{}", reason(&why)));
             refuse(&mut stream, &why);
             return;

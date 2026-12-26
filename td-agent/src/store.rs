@@ -44,7 +44,13 @@ pub const MAX_PREFIX: u64 = 1024 * 1024;
 const DEFAULT_MODEL: &str = "default-model";
 const DESKTOP_MODEL: &str = "desktop-model";
 /// The name a conversation's directory takes while it is deleted.
-const DELETING: &str = ".deleting-";
+pub(crate) const DELETING: &str = ".deleting-";
+/// The mark, in a conversation's directory, that its workspace account was
+/// given to another conversation, and what its log then says (DESIGN.md §8).
+pub(crate) const CLEARED: &str = "workspace-cleared";
+const CLEARED_NEWS: &str = "this conversation was unused for a week or more while every workspace account was in use, so its account went to a newer conversation: files its tools kept in their home directory, /tmp, /var/tmp, /dev/shm or /run may be gone, installed tools and build caches among them. The conversation, its worktrees and shared directories were not touched";
+// Its line fits wherever the shortest message would (`has_room`).
+const _: () = assert!(CLEARED_NEWS.len() < 900);
 /// The longest log loaded; a longer one is refused rather than read.
 pub const MAX_LOG: u64 = 256 * 1024 * 1024;
 
@@ -109,7 +115,7 @@ impl Id {
     pub fn parse(text: &str) -> Option<Self> {
         Self::valid(text).then(|| Self(text.to_string()))
     }
-    fn valid(text: &str) -> bool {
+    pub(crate) fn valid(text: &str) -> bool {
         text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
     pub(crate) fn parse_in(
@@ -2852,6 +2858,7 @@ impl Conversation {
             })?;
             load.torn = Some(dropped);
         }
+        conversation.say_cleared()?;
         // A user message logged without its turn's start, the process
         // having died between the two lines: its turn is started here so
         // that, like every other, it is recorded as interrupted.
@@ -2937,6 +2944,29 @@ impl Conversation {
         Ok((conversation, load))
     }
 
+    /// Says in the log, to the person and the model, that its workspace
+    /// account went to a newer conversation, if a mark says it did. The
+    /// mark goes once the log holds it. A log too full for any message opens
+    /// all the same and keeps the mark, since nobody works on in that
+    /// workspace.
+    fn say_cleared(&mut self) -> Result<(), String> {
+        let cleared = self.dir.join(CLEARED);
+        match std::fs::symlink_metadata(&cleared) {
+            Ok(_) if !self.has_room(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", cleared.display())),
+        }
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        self.append(Kind::Notification {
+            text: td_alloc::string_in(&unlimited, CLEARED_NEWS)
+                .map_err(|_| "no memory to say that the workspace was cleared")?,
+            mcp: false,
+        })?;
+        self.sync()?;
+        std::fs::remove_file(&cleared).map_err(|e| format!("{}: {e}", cleared.display()))
+    }
+
     pub fn meta(&self) -> &Meta {
         &self.meta
     }
@@ -2981,6 +3011,26 @@ impl Conversation {
                 _ => 0,
             })
             .sum()
+    }
+
+    /// What the log says once, as a turn starts, when it has passed seven
+    /// eighths of what an open reads: the last eighth, 32 MiB, is time to
+    /// move the work to a conversation that can read this one.
+    pub fn filling(&self) -> Option<String> {
+        const FILLING: &str = "this conversation's log is nearly full";
+        let said = |event: &Event| {
+            matches!(&event.kind, Kind::Notification { text, mcp: false }
+                if text.starts_with(FILLING))
+        };
+        if self.length <= MAX_LOG / 8 * 7 || self.events.iter().any(said) {
+            return None;
+        }
+        Some(format!(
+            "{FILLING}: it holds {} of the {} MiB it may, and takes no message once full. Go on in another conversation, which can find and read what this one holds by its id, {}",
+            self.length >> 20,
+            MAX_LOG >> 20,
+            self.meta.id
+        ))
     }
 
     /// Whether the log has room for `bytes` more of records and the
@@ -3344,7 +3394,7 @@ impl Conversation {
 /// Takes the conversation directory's lock, retrying while it is held
 /// until `wait` has passed. It is released with `LOCK_UN` when dropped
 /// (`HeldLock`), not left with a child another thread forked meanwhile.
-fn lock_conversation(dir: &Path, wait: Duration) -> Result<HeldLock, String> {
+pub(crate) fn lock_conversation(dir: &Path, wait: Duration) -> Result<HeldLock, String> {
     let path = dir.join("lock");
     let file = open_lock(&path)?;
     let deadline = Instant::now() + wait;
@@ -4089,8 +4139,64 @@ pub mod tests {
         conversation.length = MAX_LOG - 10;
         assert!(conversation.append(user("past it")).is_err());
         assert_eq!(conversation.events().len(), 1);
+        // Nor is it said before seven eighths, and then once.
+        conversation.length = MAX_LOG / 8 * 7;
+        assert_eq!(conversation.filling(), None);
+        conversation.length += 1;
+        let text = conversation.filling().unwrap();
+        assert!(text.contains("224 of the 256 MiB") && text.ends_with(id.as_str()));
+        conversation
+            .append(Kind::Notification { text, mcp: false })
+            .unwrap();
+        assert_eq!(conversation.filling(), None);
     }
 
+    #[test]
+    fn a_conversation_whose_workspace_was_cleared_says_so_once() {
+        let scratch = Scratch::new("cleared");
+        let state = scratch.state();
+        let id = Id::random().unwrap();
+        drop(Conversation::open(&state, &id, Some(Role::Conversation), LOCK_WAIT).unwrap());
+        let mark = state.conversation(&id).join(CLEARED);
+        std::fs::write(&mark, "").unwrap();
+        for _ in 0..2 {
+            let (conversation, _) = Conversation::open(&state, &id, None, LOCK_WAIT).unwrap();
+            assert!(!mark.exists());
+            let [event] = conversation.events() else {
+                panic!("{:?}", conversation.events());
+            };
+            assert!(
+                matches!(&event.kind, Kind::Notification { text, mcp: false }
+                    if text.contains("its account went to a newer conversation")),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_log_too_full_for_word_of_its_workspace_opens() {
+        let scratch = Scratch::new("cleared-full");
+        let state = scratch.state();
+        let id = Id::random().unwrap();
+        let (mut conversation, _) =
+            Conversation::open(&state, &id, Some(Role::Conversation), LOCK_WAIT).unwrap();
+        let mark = state.conversation(&id).join(CLEARED);
+        std::fs::write(&mark, "").unwrap();
+        // With room for no message, down to none for a byte.
+        for length in [MAX_LOG, MAX_LOG - LOG_RESERVE - 1023] {
+            conversation.length = length;
+            assert!(!conversation.has_room(0));
+            conversation.say_cleared().unwrap();
+            assert!(mark.exists() && conversation.events().is_empty());
+        }
+        // Where the shortest message fits, so does the word.
+        conversation.length = MAX_LOG - LOG_RESERVE - 1024;
+        assert!(conversation.has_room(0));
+        conversation.say_cleared().unwrap();
+        assert!(!mark.exists());
+        assert!(conversation.length <= MAX_LOG - LOG_RESERVE);
+        assert_eq!(conversation.events().len(), 1);
+    }
     #[test]
     fn a_torn_final_line_is_dropped_reported_and_appended_after() {
         let scratch = Scratch::new("torn");

@@ -636,9 +636,9 @@ trees. A write failure stops the invocation; it does not
 remove earlier diagnostic records.
 
 `td-agent review-logs [DIRECTORY] [--day YYYY-MM-DD] [--key-fingerprint
-SHA256] [--billed-cost USD]` inventories up to 4096 direct `.jsonl` files,
-including failed and interrupted runs. The default is the review trace
-directory. It reports model, revision, agent binary, key fingerprint,
+SHA256] [--billed-cost USD]` inventories every direct `.jsonl` file, one
+by one, including failed and interrupted runs. The default is the review
+trace directory. It reports model, revision, agent binary, key fingerprint,
 completion state and reported/accounted cost per run; malformed traces remain
 listed errors. `--day` selects the UTC start day. Billed cost requires that
 day and reports unexplained excess in either direction, in pico-dollars,
@@ -3788,6 +3788,10 @@ effect started and not finished gets one interruption record. A log
 longer than 256 MiB is refused rather than read, so a message is
 accepted only while the log has room for it at its longest and 64 KiB
 more for the records that follow it, and refused by name past that.
+Conversation and window each hold a log whole, which is what the bound is
+for. A turn that starts past seven eighths of it says so once, as a
+notification: how full the log is, and that another conversation can read
+this one by its id.
 Files are opened without following a final symbolic link, and
 directories are created mode 0700. The human's unacknowledged messages
 are kept in the broker's memory (§2), not the state directory. A broker
@@ -5372,8 +5376,34 @@ reservations and deletions. Reads refuse linked, shared, nonregular, oversized o
 finds its existing reservation; otherwise it skips reserved slots and root's
 held slots, durably records ownership before creation, and keeps that record
 on failure so a retry resumes it. A restarted conversation reuses its own
-held account. Unclaimed held accounts are never inherited or emptied. Pool
-exhaustion refuses; no directory's absence silently frees a reservation.
+held account. Unclaimed held accounts are never inherited or emptied.
+
+A claim is kept while a free slot remains, whatever became of its
+directory. When all 960 are claimed, an allocation takes one back: that
+of a conversation certainly deleted (its state directory is there, and
+neither the conversation nor its tombstone is) first, then that of the
+conversation unused longest, by its log's and its claim's times, and none
+used in the last seven days, which is looked at again once the
+conversation's own lock is held. So one that is open or was used
+meanwhile is passed over, and root refuses one whose programs still
+run, which is passed over too. In order: root says what the slot holds, a
+mark in the conversation's directory if it holds anything, root's
+deletion of the account, the receipt, the claim. Only a refusal in which
+root itself says that no file went (td-authd/DESIGN.md, "Creation,
+deletion and grants") takes the mark away again. After every other end of
+the deletion it stays: a refusal without that word, a broken or missing
+answer, a wait that ran out. A mark too many says of files still there
+that they may be gone; a missing one would hide a loss. Such an end also
+ends the attempt, with its reason, so that one attempt costs at most one
+conversation its files; the next attempt begins with conversations that
+have no mark. A mark that already stood stays. The
+conversation itself, its log and the human's granted directories stay.
+When it is next opened, the mark becomes a notification the person and
+the model both see: the workspace's own files may be gone, and a new
+one is made. A log too full to take a message opens without it. With no
+slot to take back, the refusal says that all 960
+are in use and that deleting conversations frees them, or, when root
+refused one, which and why.
 
 The pool uses its operation's allocation policy for names, lock paths,
 owner paths and receipts. A scan reuses one pathname for all 960 claims.
@@ -6559,7 +6589,11 @@ interpreter or build tool, that an allow for it is broad. The window
 adds an "always" answer to the file itself, the workspace's key taken
 from the conversation's record rather than its process: below the file's
 last header when that is the scope's, else under a new one at its end,
-every other line kept, a rule the scope holds not added again. It sends
+every other line kept, a rule the scope holds not added again. Only when
+the file would pass its bounds (256 KiB, 4,096 rules) is it rewritten to
+say the same in less: equal headers merged, a repeated rule and a shell
+rule that a wider one of the same scope and effect covers left out,
+comments kept. The window sends
 the decision with what it remembered, which the approval's reason names
 (`always: …`), and then the file to every conversation, so the card's
 own call is decided by the human. One it cannot add, the file unread

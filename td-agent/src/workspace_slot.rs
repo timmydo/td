@@ -7,11 +7,11 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use td_fs::HeldLock;
 
-use crate::intake::{Created, Root, Slot, Status};
+use crate::intake::{Created, Refusal, Root, Slot, Status};
 use crate::store::{Id, StateDir};
 
 const COUNT: u16 = 960;
@@ -88,7 +88,8 @@ impl Account {
     }
 
     pub(crate) fn delete(&self, admission: &impl td_alloc::Reservations) -> io::Result<()> {
-        Root::default().delete(admission, Slot::parse(&self.name)?, &mut Vec::new())
+        Root::default().delete(admission, Slot::parse(&self.name)?, &mut Vec::new())??;
+        Ok(())
     }
 
     pub(crate) fn describe(
@@ -137,7 +138,7 @@ trait Service {
         admission: &impl td_alloc::Reservations,
         slot: Slot<'_>,
         reply: &mut Vec<u8>,
-    ) -> io::Result<Status>;
+    ) -> io::Result<Result<Status, Refusal>>;
     fn create(
         &self,
         admission: &impl td_alloc::Reservations,
@@ -149,7 +150,7 @@ trait Service {
         admission: &impl td_alloc::Reservations,
         slot: Slot<'_>,
         reply: &mut Vec<u8>,
-    ) -> io::Result<()>;
+    ) -> io::Result<Result<(), Refusal>>;
 }
 impl Service for Root<'_> {
     fn status(
@@ -157,7 +158,7 @@ impl Service for Root<'_> {
         admission: &impl td_alloc::Reservations,
         slot: Slot<'_>,
         reply: &mut Vec<u8>,
-    ) -> io::Result<Status> {
+    ) -> io::Result<Result<Status, Refusal>> {
         self.status(admission, slot, reply)
     }
     fn create(
@@ -173,7 +174,7 @@ impl Service for Root<'_> {
         admission: &impl td_alloc::Reservations,
         slot: Slot<'_>,
         reply: &mut Vec<u8>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Result<(), Refusal>> {
         self.delete(admission, slot, reply)
     }
 }
@@ -315,7 +316,7 @@ fn review_in<'a>(
         };
         let root = joined_in(admission, &runs, &name)?;
         let slot = Slot::parse(&name)?;
-        service.delete(admission, slot, &mut reply)?;
+        service.delete(admission, slot, &mut reply)??;
         crate::workspace::remove_tree(&root)?;
         td_fs::private_dir(&root)?;
         if service.create(admission, slot, &mut reply)? == Created::Held {
@@ -328,9 +329,16 @@ fn review_in<'a>(
     Err(io::Error::other("all 64 review slots are in use"))
 }
 
-/// `None` is absent; `Some(false)` belongs to another conversation. A
-/// malformed record refuses the pool, never silently frees an account.
-fn claim(path: &Path, owner: &Path) -> io::Result<Option<bool>> {
+/// A reservation record's largest size and one byte to tell a longer one.
+const CLAIM: usize = 4097;
+
+/// The owner and the time of the reservation record at `path`; none when
+/// it is absent. A malformed record refuses the pool, never silently frees
+/// an account.
+fn record<'a>(
+    path: &Path,
+    storage: &'a mut [u8; CLAIM],
+) -> io::Result<Option<(&'a [u8], SystemTime)>> {
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -348,20 +356,24 @@ fn claim(path: &Path, owner: &Path) -> io::Result<Option<bool>> {
     {
         return Err(io::Error::other("invalid workspace slot reservation"));
     }
-    let mut bytes = [0; 4097];
     let mut len = 0;
-    while len < bytes.len() {
-        let read = file.read(bytes.get_mut(len..).unwrap_or_default())?;
+    while len < storage.len() {
+        let read = file.read(storage.get_mut(len..).unwrap_or_default())?;
         if read == 0 {
             break;
         }
         len += read;
     }
-    let bytes = bytes.get(..len).unwrap_or_default();
-    if bytes.is_empty() || len > 4096 || bytes.first() != Some(&b'/') || bytes.contains(&0) {
+    let bytes = storage.get(..len).unwrap_or_default();
+    if bytes.is_empty() || len >= CLAIM || bytes.first() != Some(&b'/') || bytes.contains(&0) {
         return Err(io::Error::other("malformed workspace slot reservation"));
     }
-    Ok(Some(bytes == owner.as_os_str().as_bytes()))
+    Ok(Some((bytes, metadata.modified()?)))
+}
+
+/// `None` is absent; `Some(false)` belongs to another conversation.
+fn claim(path: &Path, owner: &Path) -> io::Result<Option<bool>> {
+    Ok(record(path, &mut [0; CLAIM])?.map(|(bytes, _)| bytes == owner.as_os_str().as_bytes()))
 }
 
 fn owner(
@@ -374,6 +386,184 @@ fn owner(
         &fs::canonicalize(state.root())?,
         format_args!("conversations/{}", id.as_str()),
     )
+}
+
+/// How long a conversation keeps its slot after its last use when the pool
+/// is full. No work of the past week gives way, and 960 slots over a week
+/// still leave 137 new conversations a day.
+const IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// When a conversation last used its slot; one deleted sorts first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LastUse {
+    Deleted,
+    At(SystemTime),
+}
+
+impl LastUse {
+    /// Whether its slot may go to another conversation now.
+    fn gives_way(self) -> bool {
+        match self {
+            Self::Deleted => true,
+            Self::At(used) => SystemTime::now()
+                .duration_since(used)
+                .is_ok_and(|unused| unused >= IDLE),
+        }
+    }
+}
+
+/// When conversation slot `entry` was last used, and its owner's directory:
+/// none for an absent record or an owner that is no conversation (the
+/// desktop worker), or one that cannot be inspected. A conversation is
+/// deleted only if surely gone, its state directory still being there.
+fn last_used(
+    admission: &impl td_alloc::Reservations,
+    entry: &Path,
+) -> io::Result<Option<(LastUse, PathBuf)>> {
+    let mut storage = [0; CLAIM];
+    let Some((bytes, claimed)) = record(entry, &mut storage)? else {
+        return Ok(None);
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let path = Path::new(text);
+    let (Some(id), Some(parent)) = (path.file_name().and_then(|id| id.to_str()), path.parent())
+    else {
+        return Ok(None);
+    };
+    if !Id::valid(id) || !parent.ends_with("conversations") {
+        return Ok(None);
+    }
+    let owned = PathBuf::from(td_alloc::string_in(admission, text).map_err(refused)?);
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // A deletion that root refused keeps its slot and retries.
+            let tombstone = joined_in(
+                admission,
+                parent,
+                format_args!("{}{id}", crate::store::DELETING),
+            )?;
+            let gone = parent.is_dir()
+                && fs::symlink_metadata(tombstone)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            return Ok(gone.then_some((LastUse::Deleted, owned)));
+        }
+        _ => return Ok(None),
+    }
+    let used = match fs::symlink_metadata(joined_in(admission, path, "log")?) {
+        Ok(log) => log.modified()?.max(claimed),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => claimed,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some((LastUse::At(used), owned)))
+}
+
+/// Gives `owner` the slot of the conversation unused the longest, once
+/// every slot is reserved: a deleted one's, or one unused for `IDLE` that
+/// no process has open. Its next opening says what it lost. A slot root
+/// refuses to empty, a program still running in it, is passed over for
+/// the next. An answer that leaves open whether files went ends the
+/// attempt, so that one attempt costs at most one conversation its files;
+/// the next begins with those it has not marked.
+fn take_back(
+    admission: &impl td_alloc::Reservations,
+    pool: &Path,
+    path: &mut ClaimPath,
+    owner: &[u8],
+    service: &impl Service,
+    reply: &mut Vec<u8>,
+) -> io::Result<String> {
+    let mut idle = Vec::new();
+    for n in 1..=COUNT {
+        let (entry, _) = path.select(admission, n)?;
+        if let Some((used, conversation)) = last_used(admission, entry)? {
+            if used.gives_way() {
+                let mark = joined_in(admission, &conversation, crate::store::CLEARED)?;
+                let marked = fs::exists(mark).unwrap_or(true);
+                td_alloc::push_in(admission, &mut idle, (marked, used, n)).map_err(refused)?;
+            }
+        }
+    }
+    idle.sort_unstable();
+    let mut refusal = None;
+    for (_, _, n) in idle {
+        let (entry, name) = path.select(admission, n)?;
+        let Some((used, conversation)) = last_used(admission, entry)? else {
+            continue;
+        };
+        let name = td_alloc::string_in(admission, name).map_err(refused)?;
+        let receipt = ready(admission, pool, &name)?;
+        let slot = Slot::parse(&name)?;
+        let mut mark = None;
+        let _open = if used == LastUse::Deleted {
+            None
+        } else {
+            let Ok(held) = crate::store::lock_conversation(&conversation, Duration::ZERO) else {
+                continue;
+            };
+            // Another process may have used it until the lock was ours.
+            if !matches!(last_used(admission, entry)?,
+                Some((used @ LastUse::At(_), _)) if used.gives_way())
+            {
+                continue;
+            }
+            // Asked first, so that a root out of reach marks nothing. An
+            // account with nothing in it loses nothing.
+            let holds = match service.status(admission, slot, reply)? {
+                Ok(status) => matches!(status, Status::Held(_)),
+                Err(e) => {
+                    refusal = Some((n, e.why));
+                    continue;
+                }
+            };
+            let path = joined_in(admission, &conversation, crate::store::CLEARED)?;
+            // One that stands tells of an earlier loss, and stays.
+            if holds && !fs::exists(&path)? {
+                // Before anything goes, so that no crash leaves it unsaid.
+                td_fs::replace(&path, b"", 0o600)?;
+                mark = Some(path);
+            }
+            Some(held)
+        };
+        // Whatever else ends this leaves the mark: only root knows that
+        // it took nothing.
+        if let Err(e) = service.delete(admission, slot, reply)? {
+            match mark {
+                Some(mark) if e.untouched => fs::remove_file(mark)?,
+                Some(_) => return Err(e.why),
+                None => {}
+            }
+            refusal = Some((n, e.why));
+            continue;
+        }
+        match fs::remove_file(receipt) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        td_fs::replace(entry, owner, 0o600)?;
+        return match service.create(admission, slot, reply)? {
+            Created::Ready(_) => Ok(name),
+            Created::Held => Err(io::Error::other(
+                "workspace slot changed while it was taken back",
+            )),
+        };
+    }
+    let Some((n, why)) = refusal else {
+        return Err(io::Error::other(
+            "all 960 conversation workspaces are in use, each by a conversation used in the last \
+             7 days or open now: delete conversations you no longer need, then try again",
+        ));
+    };
+    Err(td_alloc::format_in(
+        admission,
+        format_args!(
+            "no conversation workspace is free, and root did not empty agent-{n}: {why}. End what \
+             runs in it or delete conversations you no longer need, then try again"
+        ),
+    )
+    .map_or(why, io::Error::other))
 }
 
 fn acquire(
@@ -406,7 +596,7 @@ fn acquire(
         let (_, name) = path.select(admission, n)?;
         let name = td_alloc::string_in(admission, name).map_err(refused)?;
         let slot = Slot::parse(&name)?;
-        match service.status(admission, slot, &mut reply)? {
+        match service.status(admission, slot, &mut reply)?? {
             Status::Held(_) => {} // Its own persistent home and scratch.
             Status::Absent | Status::Free(_) => {
                 service.create(admission, slot, &mut reply)?;
@@ -421,7 +611,7 @@ fn acquire(
         }
         let slot = Slot::parse(name)?;
         if matches!(
-            service.status(admission, slot, &mut reply)?,
+            service.status(admission, slot, &mut reply)??,
             Status::Held(_)
         ) {
             continue;
@@ -440,9 +630,7 @@ fn acquire(
             }
         }
     }
-    Err(io::Error::other(
-        "all 960 conversation workspace slots are in use",
-    ))
+    take_back(admission, pool, &mut path, bytes, service, &mut reply)
 }
 
 pub(crate) fn desktop(admission: &td_alloc::Alloc) -> io::Result<(Account, crate::jail::Policy)> {
@@ -530,7 +718,7 @@ fn initialize(
     let slot = Slot::parse(name)?;
     let mut reply = Vec::new();
     // Only a slot without its owner's ready receipt may be reset.
-    service.delete(admission, slot, &mut reply)?;
+    service.delete(admission, slot, &mut reply)??;
     if service.create(admission, slot, &mut reply)? == Created::Held {
         return Err(io::Error::other(
             "workspace account was occupied during initialization",
@@ -557,7 +745,7 @@ fn release(
             // Retain the reservation on refusal or a crash. A deleted
             // conversation's tombstone retries this before removing it.
             let receipt = ready(admission, pool, name)?;
-            service.delete(admission, Slot::parse(name)?, &mut reply)?;
+            service.delete(admission, Slot::parse(name)?, &mut reply)??;
             match fs::remove_file(receipt) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -606,11 +794,49 @@ mod tests {
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use std::cell::RefCell;
+    /// What root's intake answers a request about a slot with, or how
+    /// asking it fails.
+    #[derive(Clone, Copy, Debug)]
+    enum Says {
+        Line(&'static [u8]),
+        Fails(io::ErrorKind),
+    }
+    /// Root's refusal while an instance runs in the slot, and one after the
+    /// account began to empty its home.
+    const RUNNING: Says = Says::Line(
+        b"refused no file deleted: a shell, command or instance of workspace agent-2 is running; \
+          end it first\n",
+    );
+    const HALFWAY: Says =
+        Says::Line(b"refused the account could not empty its home: exit status: 1\n");
+    impl Says {
+        /// As `intake::Root` reads it, by its own code.
+        fn read(&self) -> io::Result<crate::workspace_intake::Answer<'static>> {
+            match *self {
+                Self::Line(line) => crate::workspace_intake::fields(line),
+                Self::Fails(kind) => Err(kind.into()),
+            }
+        }
+    }
     #[derive(Default)]
     struct Fake {
         held: RefCell<Vec<String>>,
         deleted: RefCell<Vec<String>>,
         fail: std::cell::Cell<bool>,
+        /// What root says of a slot's state and deletion in place of its
+        /// own answer, and root out of reach.
+        states: RefCell<Vec<(u16, Says)>>,
+        ends: RefCell<Vec<(u16, Says)>>,
+        away: std::cell::Cell<bool>,
+        /// Run once, as root refuses a deletion.
+        meanwhile: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+    fn said(of: &RefCell<Vec<(u16, Says)>>, slot: Slot<'_>) -> Option<Says> {
+        let of = of.borrow();
+        let found = of
+            .iter()
+            .find(|(n, _)| slot.name() == format!("agent-{n}"))?;
+        Some(found.1)
     }
     impl Service for Fake {
         fn status(
@@ -618,13 +844,20 @@ mod tests {
             admission: &impl td_alloc::Reservations,
             slot: Slot<'_>,
             reply: &mut Vec<u8>,
-        ) -> io::Result<Status> {
+        ) -> io::Result<Result<Status, Refusal>> {
             crate::workspace_intake::reserve_reply(admission, reply)?;
-            Ok(if self.held.borrow().iter().any(|n| n == slot.name()) {
+            if self.away.get() {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            if let Some(says) = said(&self.states, slot) {
+                return crate::intake::state(admission, says.read()?);
+            }
+            let held = self.held.borrow().iter().any(|n| n == slot.name());
+            Ok(Ok(if held {
                 Status::Held(98304)
             } else {
                 Status::Free(98304)
-            })
+            }))
         }
         fn create(
             &self,
@@ -644,14 +877,26 @@ mod tests {
             admission: &impl td_alloc::Reservations,
             slot: Slot<'_>,
             reply: &mut Vec<u8>,
-        ) -> io::Result<()> {
+        ) -> io::Result<Result<(), Refusal>> {
             crate::workspace_intake::reserve_reply(admission, reply)?;
             if self.fail.get() {
-                return Err(io::Error::other("still running"));
+                return crate::intake::deleted(admission, RUNNING.read()?);
+            }
+            if self.away.get() {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            if let Some(says) = said(&self.ends, slot) {
+                if let Some(then) = self.meanwhile.take() {
+                    then();
+                }
+                let answer = says.read()?;
+                if answer != crate::workspace_intake::Answer::Ok("") {
+                    return crate::intake::deleted(admission, answer);
+                }
             }
             self.deleted.borrow_mut().push(slot.name().into());
             self.held.borrow_mut().retain(|n| n != slot.name());
-            Ok(())
+            Ok(Ok(()))
         }
     }
     #[test]
@@ -927,6 +1172,402 @@ mod tests {
             "agent-2"
         );
         assert_eq!(*service.deleted.borrow(), ["agent-2"]);
+    }
+    /// A reservation record, without the syncs a pool of them would wait for.
+    fn unsynced(path: &Path, owner: &Path) -> io::Result<()> {
+        use std::io::Write;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        options.open(path)?.write_all(owner.as_os_str().as_bytes())
+    }
+    /// A pool whose every slot belongs to a conversation of `state`, each
+    /// last used `age` ago.
+    fn full_pool(state: &Path, pool: &Path, service: &Fake, age: Duration) -> io::Result<()> {
+        td_fs::private_dir(pool)?;
+        for n in 1..=COUNT {
+            let owner = conversation(state, n)?;
+            for name in [format!("agent-{n}"), format!("ready-agent-{n}")] {
+                unsynced(&pool.join(name), &owner)?;
+            }
+            service.held.borrow_mut().push(format!("agent-{n}"));
+            used(pool, &owner, n, age)?;
+        }
+        Ok(())
+    }
+    fn id(n: u16) -> String {
+        format!("{n:032x}")
+    }
+    fn conversation(state: &Path, n: u16) -> io::Result<PathBuf> {
+        let owner = state.join("conversations").join(id(n));
+        fs::create_dir_all(&owner)?;
+        fs::write(owner.join("log"), "")?;
+        Ok(owner)
+    }
+    fn used(pool: &Path, owner: &Path, n: u16, age: Duration) -> io::Result<()> {
+        let then = SystemTime::now() - age;
+        for path in [pool.join(format!("agent-{n}")), owner.join("log")] {
+            File::options().write(true).open(path)?.set_modified(then)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_pool_gives_up_the_longest_unused_slot_and_leaves_word() -> io::Result<()> {
+        assert!(Id::valid(&id(1)));
+        let dir = td_fs::TempDir::new("agent-slots-full")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        let next = conversation(&state, COUNT + 1)?;
+
+        // One free slot is taken before any is taken back.
+        let last = conversation(&state, COUNT)?;
+        release(&UNLIMITED, &pool, &last, &service)?;
+        service.deleted.borrow_mut().clear();
+        assert_eq!(acquire(&UNLIMITED, &pool, &last, &service)?, "agent-960");
+        assert!(service.deleted.borrow().is_empty());
+
+        // Every conversation was used this week: none gives way.
+        used(
+            &pool,
+            &conversation(&state, 5)?,
+            5,
+            IDLE - Duration::from_secs(60),
+        )?;
+        let full = acquire(&UNLIMITED, &pool, &next, &service).unwrap_err();
+        assert!(full.to_string().contains("delete conversations"), "{full}");
+        assert!(service.deleted.borrow().is_empty());
+
+        // A recent event or a recent reservation each keeps a slot.
+        for (n, days) in [(7, 8), (300, 30), (301, 90), (302, 20)] {
+            used(&pool, &conversation(&state, n)?, n, IDLE / 7 * days)?;
+        }
+        fs::write(state.join("conversations").join(id(301)).join("log"), "new")?;
+        let old = conversation_path(&state, 300);
+        assert_eq!(acquire(&UNLIMITED, &pool, &next, &service)?, "agent-300");
+        assert_eq!(*service.deleted.borrow(), ["agent-300"]);
+        assert_eq!(claim(&pool.join("agent-300"), &next)?, Some(true));
+        // Without a receipt its new owner starts it empty.
+        assert!(!pool.join("ready-agent-300").exists());
+        assert!(old.join(crate::store::CLEARED).exists());
+        assert!(!next.join(crate::store::CLEARED).exists());
+
+        // The old conversation takes the next one when it comes back.
+        assert_eq!(acquire(&UNLIMITED, &pool, &old, &service)?, "agent-302");
+        Ok(())
+    }
+    fn conversation_path(state: &Path, n: u16) -> PathBuf {
+        state.join("conversations").join(id(n))
+    }
+
+    #[test]
+    fn a_slot_in_use_is_passed_over_and_a_deleted_conversations_goes_first() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-slots-passed")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        for (n, days) in [(1, 40), (2, 30), (3, 20)] {
+            used(&pool, &conversation_path(&state, n), n, IDLE / 7 * days)?;
+        }
+        // The desktop worker's slot belongs to no conversation, however old.
+        let desktop = pool.join("desktop");
+        td_fs::replace(&pool.join("agent-4"), desktop.as_os_str().as_bytes(), 0o600)?;
+        File::options()
+            .write(true)
+            .open(pool.join("agent-4"))?
+            .set_modified(SystemTime::UNIX_EPOCH)?;
+        // One is open, and in one a program still runs.
+        let held = crate::store::lock_conversation(&conversation_path(&state, 1), Duration::ZERO)
+            .map_err(io::Error::other)?;
+        service.ends.borrow_mut().push((2, RUNNING));
+        let next = conversation(&state, COUNT + 1)?;
+        assert_eq!(acquire(&UNLIMITED, &pool, &next, &service)?, "agent-3");
+        assert_eq!(*service.deleted.borrow(), ["agent-3"]);
+        assert_eq!(
+            claim(&pool.join("agent-1"), &conversation_path(&state, 1))?,
+            Some(true)
+        );
+        assert_eq!(
+            claim(&pool.join("agent-2"), &conversation_path(&state, 2))?,
+            Some(true)
+        );
+        assert!(pool.join("ready-agent-2").exists());
+
+        // Used a minute ago, but gone; one whose deletion is unfinished
+        // keeps its slot for that.
+        fs::remove_dir_all(conversation_path(&state, 9))?;
+        fs::rename(
+            conversation_path(&state, 8),
+            state
+                .join("conversations")
+                .join(format!("{}{}", crate::store::DELETING, id(8))),
+        )?;
+        let another = conversation(&state, COUNT + 2)?;
+        assert_eq!(acquire(&UNLIMITED, &pool, &another, &service)?, "agent-9");
+        let last = conversation(&state, COUNT + 3)?;
+        assert!(acquire(&UNLIMITED, &pool, &last, &service).is_err());
+        drop(held);
+        assert_eq!(acquire(&UNLIMITED, &pool, &last, &service)?, "agent-1");
+
+        assert!(acquire(&UNLIMITED, &pool, &next, &service).is_ok());
+        // A root that cannot be reached ends the attempt.
+        service.away.set(true);
+        used(&pool, &conversation_path(&state, 5), 5, IDLE * 2)?;
+        used(&pool, &conversation_path(&state, 6), 6, IDLE * 3)?;
+        let more = conversation(&state, COUNT + 4)?;
+        assert_eq!(
+            acquire(&UNLIMITED, &pool, &more, &service)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert!(!conversation_path(&state, 5)
+            .join(crate::store::CLEARED)
+            .exists());
+        Ok(())
+    }
+
+    fn word(state: &Path, n: u16) -> bool {
+        conversation_path(state, n)
+            .join(crate::store::CLEARED)
+            .exists()
+    }
+
+    #[test]
+    fn a_slot_root_left_whole_leaves_no_word() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-slots-word")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        for (n, weeks) in [(2, 9), (3, 8), (4, 7), (5, 6)] {
+            used(&pool, &conversation_path(&state, n), n, IDLE * weeks)?;
+        }
+        *service.ends.borrow_mut() = vec![(2, RUNNING), (3, HALFWAY)];
+        let next = conversation(&state, COUNT + 1)?;
+        let halfway = acquire(&UNLIMITED, &pool, &next, &service).unwrap_err();
+        assert!(halfway.to_string().contains("could not empty"), "{halfway}");
+        let words = || [2, 3, 4, 5].map(|n| word(&state, n));
+        assert_eq!(
+            words(),
+            [false, true, false, false],
+            "one attempt costs one conversation its files, and it says so"
+        );
+        // The next attempt is not held up by it.
+        assert_eq!(acquire(&UNLIMITED, &pool, &next, &service)?, "agent-4");
+        assert_eq!(words(), [false, true, true, false]);
+        // An earlier loss is not taken back by a later refusal.
+        *service.ends.borrow_mut() = vec![(2, RUNNING), (3, RUNNING), (5, RUNNING)];
+        let next = conversation(&state, COUNT + 2)?;
+        let refused = acquire(&UNLIMITED, &pool, &next, &service)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("did not empty agent-3: a shell"),
+            "{refused}"
+        );
+        assert_eq!(words(), [false, true, true, false]);
+        service.ends.borrow_mut().retain(|(n, _)| *n != 3);
+        assert_eq!(acquire(&UNLIMITED, &pool, &next, &service)?, "agent-3");
+        Ok(())
+    }
+
+    /// Every way root's deletion of a slot can end, in the order it takes:
+    /// whether the word of lost files stands after it, and whether the
+    /// attempt goes on to the next slot, ends with the slot, or fails.
+    #[test]
+    fn a_deletion_leaves_word_unless_root_says_that_no_file_went() -> io::Result<()> {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Taken,
+            /// Root took nothing: no word, and the next slot.
+            PassedOver,
+            /// Files may be gone: the word stands, and the attempt ends.
+            Doubt,
+        }
+        use Says::{Fails, Line};
+        use Then::{Doubt, PassedOver, Taken};
+        let table: &[(&str, Says, Then)] = &[
+            ("root's service is not up", Fails(io::ErrorKind::NotFound), Doubt),
+            ("nor listens", Fails(io::ErrorKind::ConnectionRefused), Doubt),
+            ("the request is not taken", Fails(io::ErrorKind::BrokenPipe), Doubt),
+            ("no thread is free", Line(b"refused too many workspace intake requests are running\n"), Doubt),
+            ("the request is not read", Line(b"refused out of memory\n"), Doubt),
+            ("another holds the slot", Line(b"refused no file deleted: workspace agent-1 is being created or deleted\n"), PassedOver),
+            ("a program runs in it", RUNNING, PassedOver),
+            ("its grants are in use", Line(b"refused no file deleted: workspace agent-1's grants are being read or changed; try again\n"), PassedOver),
+            ("no memory for the claim", Line(b"refused no file deleted: out of memory\n"), PassedOver),
+            ("no ledger", Line(b"refused no file deleted: read the account ledger: Input/output error\n"), PassedOver),
+            ("its programs do not end", Line(b"refused no file deleted: the account's processes did not end\n"), PassedOver),
+            ("the grants are busy", Line(b"refused no file deleted: another change of the table is running\n"), PassedOver),
+            ("the grants refuse for good", Line(b"refused no file deleted: final: the table is full\n"), PassedOver),
+            ("the writer answers amiss", Line(b"refused no file deleted: the grant table's writer answered a clear amiss\n"), PassedOver),
+            ("the account is not prepared", Line(b"refused no file deleted: prepare the account: exit status: 1\n"), PassedOver),
+            ("it is another's", Line(b"refused no file deleted: the account is not the ledger's\n"), PassedOver),
+            ("a refusal of an older root", Line(b"refused a shell, command or instance of workspace agent-1 is running; end it first\n"), Doubt),
+            ("no memory for its word", Line(b"refused out of memory\n"), Doubt),
+            ("the emptying does not start", Line(b"refused start the account's emptying of its home: Resource temporarily unavailable\n"), Doubt),
+            ("the emptying fails half way", HALFWAY, Doubt),
+            ("the home is not marked", Line(b"refused mark the home deleted: No space left on device\n"), Doubt),
+            ("words nobody knows", Line(b"refused something else: no file deleted: yes\n"), Doubt),
+            ("the connection ends without an answer", Line(b""), Doubt),
+            ("or in the middle of root's word", Line(b"refused no file del"), Doubt),
+            ("or after it", Line(b"refused no file deleted: a shell, com"), Doubt),
+            ("a refusal without a reason", Line(b"refused \n"), Doubt),
+            ("a refusal of two lines", Line(b"refused no file deleted: a\nb\n"), Doubt),
+            ("an answer that is no text", Line(b"refused no file deleted: \xff\n"), Doubt),
+            ("an answer to something else", Line(b"ok 98304\n"), Doubt),
+            ("one that is too long", Fails(io::ErrorKind::Other), Doubt),
+            ("the connection is reset", Fails(io::ErrorKind::ConnectionReset), Doubt),
+            ("root takes longer than is waited", Fails(io::ErrorKind::TimedOut), Doubt),
+            ("or says nothing for as long", Fails(io::ErrorKind::WouldBlock), Doubt),
+            ("no memory to read the answer", Fails(io::ErrorKind::OutOfMemory), Doubt),
+            ("it is done", Line(b"ok\n"), Taken),
+        ];
+        let dir = td_fs::TempDir::new("agent-slots-ends")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        for (n, (way, says, then)) in (1..).step_by(2).zip(table) {
+            for (n, weeks) in [(n, 9), (n + 1, 8)] {
+                used(&pool, &conversation_path(&state, n), n, IDLE * weeks)?;
+            }
+            *service.ends.borrow_mut() = vec![(n, *says)];
+            let next = conversation(&state, COUNT + n)?;
+            let got = acquire(&UNLIMITED, &pool, &next, &service);
+            let found = match &got {
+                Ok(name) if *name == format!("agent-{n}") => Taken,
+                Ok(name) if *name == format!("agent-{}", n + 1) => PassedOver,
+                Ok(name) => return Err(io::Error::other(format!("{way}: {name}"))),
+                Err(e) => {
+                    assert!(!e.to_string().contains("in use"), "{way}: {e}");
+                    Doubt
+                }
+            };
+            assert_eq!(found, *then, "{way}: {got:?}");
+            assert_eq!(
+                [n, n + 1].map(|n| word(&state, n)),
+                [*then != PassedOver, *then == PassedOver],
+                "{way}"
+            );
+            for n in [n, n + 1] {
+                used(
+                    &pool,
+                    &conversation_path(&state, n),
+                    n,
+                    Duration::from_secs(60),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Root is asked what the slot holds before anything is marked.
+    #[test]
+    fn a_slot_root_cannot_tell_of_is_not_marked() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-slots-state")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        for (n, weeks) in [(2, 9), (3, 8)] {
+            used(&pool, &conversation_path(&state, n), n, IDLE * weeks)?;
+        }
+        let next = conversation(&state, COUNT + 1)?;
+        // An intake that does not work is not a pool in use.
+        for says in [
+            Says::Line(b""),
+            Says::Line(b"ok held\n"),
+            Says::Fails(io::ErrorKind::ConnectionRefused),
+            Says::Fails(io::ErrorKind::TimedOut),
+        ] {
+            *service.states.borrow_mut() = vec![(2, says)];
+            let failed = acquire(&UNLIMITED, &pool, &next, &service)
+                .unwrap_err()
+                .to_string();
+            assert!(!failed.contains("in use"), "{says:?}: {failed}");
+            assert_eq!([2, 3].map(|n| word(&state, n)), [false, false], "{says:?}");
+        }
+        let broken = Says::Line(b"refused read the home: Input/output error\n");
+        *service.states.borrow_mut() = vec![(2, broken)];
+        assert_eq!(acquire(&UNLIMITED, &pool, &next, &service)?, "agent-3");
+        assert_eq!([2, 3].map(|n| word(&state, n)), [false, true]);
+        let next = conversation(&state, COUNT + 2)?;
+        let refused = acquire(&UNLIMITED, &pool, &next, &service)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("agent-2: read the home"), "{refused}");
+        assert!(service
+            .deleted
+            .borrow()
+            .iter()
+            .all(|name| name == "agent-3"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_used_while_another_was_asked_for_is_kept() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-slots-meanwhile")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        for (n, weeks) in [(2, 9), (3, 8), (4, 7)] {
+            used(&pool, &conversation_path(&state, n), n, IDLE * weeks)?;
+        }
+        service.ends.borrow_mut().push((2, RUNNING));
+        let log = conversation_path(&state, 3).join("log");
+        *service.meanwhile.borrow_mut() =
+            Some(Box::new(move || fs::write(log, "just now").unwrap()));
+        let next = conversation(&state, COUNT + 1)?;
+        assert_eq!(acquire(&UNLIMITED, &pool, &next, &service)?, "agent-4");
+        assert_eq!(*service.deleted.borrow(), ["agent-4"]);
+        assert!(!word(&state, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn a_conversation_dated_1970_is_not_a_deleted_one() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-slots-1970")?;
+        let (state, pool) = (dir.join("state"), dir.join("pool"));
+        let service = Fake::default();
+        full_pool(&state, &pool, &service, Duration::from_secs(60))?;
+        let old = conversation_path(&state, 2);
+        for path in [pool.join("agent-2"), old.join("log")] {
+            File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(SystemTime::UNIX_EPOCH)?;
+        }
+        let next = conversation(&state, COUNT + 1)?;
+        let held =
+            crate::store::lock_conversation(&old, Duration::ZERO).map_err(io::Error::other)?;
+        assert!(acquire(&UNLIMITED, &pool, &next, &service).is_err());
+        assert!(service.deleted.borrow().is_empty());
+        drop(held);
+        assert_eq!(acquire(&UNLIMITED, &pool, &next, &service)?, "agent-2");
+        assert!(word(&state, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn root_says_that_no_file_went_only_before_the_emptying() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../td-authd/src/workspace.rs");
+        let text = fs::read_to_string(root).unwrap();
+        let word = "no file deleted: ";
+        assert_eq!(
+            crate::workspace_intake::untouched(&format!("{word}why")),
+            Some("why")
+        );
+        assert!(text.contains(&format!("const UNTOUCHED: &str = \"{word}\";")));
+        // One place writes it, and two refusals go through that: the
+        // claim's, and the deletion's before its emptying.
+        assert_eq!(text.matches("{UNTOUCHED}").count(), 1);
+        assert_eq!(text.matches("untouched(admission, &why)").count(), 2);
+        let (_, delete) = text.split_once("\nfn delete(").unwrap();
+        let (delete, _) = delete.split_once("\n}\n").unwrap();
+        let (before, after) = delete
+            .split_once("before().map_err(|why| untouched(admission, &why))?")
+            .unwrap();
+        assert!(!before.contains("empty(uid)") && !before.contains("mark(uid)"));
+        assert!(after.contains("empty(uid)?;\n    mark(uid)"), "{after}");
     }
     #[test]
     fn malformed_and_linked_reservations_refuse_without_reclaiming() {

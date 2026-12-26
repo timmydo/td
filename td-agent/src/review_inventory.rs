@@ -103,9 +103,6 @@ fn inventory(directory: &Path, options: &Options) -> Result<Json, String> {
         {
             paths.push(entry.path());
         }
-        if paths.len() > 4096 {
-            return Err("review inventory exceeds 4096 traces; select a smaller directory".into());
-        }
     }
     paths.sort();
     let mut rows = Vec::new();
@@ -300,6 +297,16 @@ mod tests {
         assert!(!valid_day("2025-13-01"));
         assert!(options(&["--billed-cost".into(), "1".into()]).is_err());
         assert_eq!(day(0), "1970-01-01");
+    }
+    #[test]
+    fn a_directory_of_many_traces_is_read_one_by_one() {
+        let root = td_fs::TempDir::new("review-inventory-many").unwrap();
+        for n in 0..4100 {
+            fs::write(root.join(format!("{n:04}.jsonl")), "").unwrap();
+        }
+        let report = inventory(root.path(), &Options::default()).unwrap();
+        let count = |name: &str| report.get(name).and_then(Json::as_arr).unwrap().len();
+        assert_eq!(count("runs") + count("errors"), 4100);
     }
     #[test]
     fn inventory_keeps_failed_and_interrupted_runs_and_unknown_keys() {

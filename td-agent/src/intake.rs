@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::jail::Policy;
 use crate::workload_accounts as accounts;
 use crate::workload_grants::{self as grants, Role};
-use crate::workspace_intake::{accepted, query_name, Answer};
+use crate::workspace_intake::{accepted, query_name, refusal, untouched, Answer};
 
 pub use crate::workspace_intake::LOG;
 
@@ -47,6 +47,57 @@ pub enum Status {
 pub enum Created {
     Ready(u32),
     Held,
+}
+
+/// Root's refusal of a request about one slot. Any other failure is the
+/// intake's: no answer, or one that is none.
+#[derive(Debug)]
+pub struct Refusal {
+    pub why: io::Error,
+    /// Root says that the slot's files are all there.
+    pub untouched: bool,
+}
+
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        refusal.why
+    }
+}
+
+fn taken<'a>(
+    admission: &impl td_alloc::Reservations,
+    answer: Answer<'a>,
+) -> Result<&'a str, Refusal> {
+    match answer {
+        Answer::Ok(rest) => Ok(rest),
+        Answer::Refused(reason) => Err(Refusal {
+            why: refusal(admission, reason),
+            untouched: untouched(reason).is_some(),
+        }),
+    }
+}
+
+/// What the answer to a status request says of the slot.
+pub fn state(
+    admission: &impl td_alloc::Reservations,
+    answer: Answer<'_>,
+) -> io::Result<Result<Status, Refusal>> {
+    match taken(admission, answer) {
+        Ok(text) => status(text).map(Ok),
+        Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+/// What the answer to a deletion says of it.
+pub fn deleted(
+    admission: &impl td_alloc::Reservations,
+    answer: Answer<'_>,
+) -> io::Result<Result<(), Refusal>> {
+    match taken(admission, answer) {
+        Ok("") => Ok(Ok(())),
+        Ok(_) => Err(amiss()),
+        Err(refusal) => Ok(Err(refusal)),
+    }
 }
 
 /// Connects only to td's root intake. No launch or slot operation falls
@@ -92,7 +143,7 @@ impl Root<'_> {
         admission: &impl td_alloc::Reservations,
         slot: Slot<'_>,
         reply: &mut Vec<u8>,
-    ) -> io::Result<Status> {
+    ) -> io::Result<Result<Status, Refusal>> {
         let answer = query_name(
             admission,
             &self.transport,
@@ -100,7 +151,7 @@ impl Root<'_> {
             slot.name(),
             reply,
         )?;
-        status(accepted(admission, answer)?)
+        state(admission, answer)
     }
 
     pub fn delete(
@@ -108,7 +159,7 @@ impl Root<'_> {
         admission: &impl td_alloc::Reservations,
         slot: Slot<'_>,
         reply: &mut Vec<u8>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Result<(), Refusal>> {
         let answer = query_name(
             admission,
             &self.transport,
@@ -116,11 +167,7 @@ impl Root<'_> {
             slot.name(),
             reply,
         )?;
-        if accepted(admission, answer)?.is_empty() {
-            Ok(())
-        } else {
-            Err(amiss())
-        }
+        deleted(admission, answer)
     }
 
     /// `home` is the human's canonical home, not the account's private
@@ -489,10 +536,11 @@ mod tests {
             );
             assert_eq!(root.create(&allowance, slot, &mut reply)?, Created::Held);
             assert_eq!(
-                root.status(&allowance, slot, &mut reply)?,
+                root.status(&allowance, slot, &mut reply)??,
                 Status::Held(98304)
             );
-            root.delete(&allowance, slot, &mut reply)
+            root.delete(&allowance, slot, &mut reply)??;
+            Ok(())
         })()?;
         let mut host = root.launch(
             &td_alloc::Alloc::new(1),

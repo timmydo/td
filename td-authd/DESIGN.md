@@ -2704,7 +2704,11 @@ Root then marks the home deleted: a new file of root's, `.td-deleted`,
 made through the home's descriptor and never through a link. It answers
 `ok`. A refused clear stops the deletion before the home, and a home not
 emptied is not marked; a name without a ledger row has nothing to end
-or empty. The ledger row stays, since rows are permanent. A marked
+or empty. A deletion's refusal that came before the emptying began, the
+order above's among them, is `no file deleted: ` and the reason. Every
+other refusal of a deletion, and an answer that never comes, leaves open
+whether files went: td-agent then tells the person that they may be gone
+(td-agent/DESIGN.md). The ledger row stays, since rows are permanent. A marked
 sandbox or slot takes no launch or instance and no `grant`, `revoke` or
 `network`, each refused `deleted`, until it is created again; its
 listing and `status` still answer. Views an earlier launch published

@@ -419,9 +419,11 @@ struct Beside {
     /// The pictures an MCP tool returned, kept already.
     pictures: Vec<crate::picture::Reference>,
 }
+/// Why a full conversation goes no further, and the way on.
+const LOG_FULL: &str = "the conversation's log is full; go on in another conversation, which can read this one by its id";
 /// What a call the log has no room to run is answered with.
 const CALL_NO_ROOM: &str =
-    "not run: the conversation's log is full; tell the person to start another conversation";
+    "not run: the conversation's log is full; tell the person to go on in another conversation, which can read this one by its id";
 /// What a call is answered with whose reply ended at its output limit
 /// before the call did.
 const CALL_CUT: &str = "not run: your reply reached its output limit before this call was complete. Send less in one reply; write a long file in parts, for example";
@@ -1381,7 +1383,7 @@ impl Session {
             text.len()
                 .saturating_add(pictures.len().saturating_mul(512)),
         ) {
-            Some("the conversation's log is full; start another conversation".to_string())
+            Some(LOG_FULL.to_string())
         } else {
             None
         }
@@ -1489,6 +1491,9 @@ impl Session {
     /// Runs turn `turn` to its end in the log.
     fn turn(&mut self, turn: u64) -> Result<(), String> {
         self.interrupt = false;
+        if let Some(text) = self.conversation.filling() {
+            self.log(Kind::Notification { text, mcp: false })?;
+        }
         let outcome = self.steps(turn)?;
         if outcome.replied && self.first_reply(turn) {
             self.title(turn)?;
@@ -2174,9 +2179,7 @@ impl Session {
                 .saturating_add(client::MAX_REPLY.saturating_mul(2))
                 .saturating_add(calls);
             if !self.conversation.has_room_for(room) {
-                return Ok(Outcome::stop(
-                    "the conversation's log is full; start another conversation",
-                ));
+                return Ok(Outcome::stop(LOG_FULL));
             }
             // The last request fits, the day's limit included, which only
             // the window can say, and its grant is held: its notice is
