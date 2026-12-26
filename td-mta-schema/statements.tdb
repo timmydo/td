@@ -76,11 +76,12 @@ query device_credential(account bytes(16), device bytes(16))
 
 -- ---- mailbox counts -----------------------------------------------------
 
--- An account has at most 256 mailboxes; a 257th row shows td-mta more.
-query mailbox_list(account bytes(16)) for frontend, owner {
+-- An account's folders after one, by id. td-mta reads on from the last
+-- of a full page, so it lists as many as there are.
+query mailbox_list(account bytes(16), after bytes(16)) for frontend, owner {
     select id, name, parent_id, role, sort_order, subscribed, changed
-    from mailboxes where account = $account
-    order by key limit 257
+    from mailboxes where account = $account and id > $after
+    order by key limit 1024
 }
 
 -- Each mailbox's emails, its unread emails (those with neither `$seen`
@@ -100,11 +101,11 @@ query mailbox_list(account bytes(16)) for frontend, owner {
 -- deletes only empty threads. Every decrement requires its
 -- mailbox_counts row (else integrity) and finds its mailbox_threads row
 -- (else it aborts), so lost counter rows stop the Txn rather than drift.
-query mailbox_count_list(account bytes(16))
+query mailbox_count_list(account bytes(16), after bytes(16))
         for frontend, owner {
     select mailbox_id, total, unread, threads, unread_threads
-    from mailbox_counts where account = $account
-    order by key limit 257
+    from mailbox_counts where account = $account and mailbox_id > $after
+    order by key limit 1024
 }
 
 -- ---- Email/set flags and filing -----------------------------------------
@@ -290,9 +291,9 @@ command keywords_remove(account bytes(16), next u64, keyword text(255),
 -- so a flag publication takes one call a mailbox gained and one a
 -- mailbox left beside publish_begin, emails_touch, mailboxes_touch and
 -- its keyword calls: four of those, one a keyword and direction, when no
--- `$seen` call is split, and then 256 mailboxes each way make 519, under
--- a Txn's 520. The whole batch publishes as one Txn: td-mta refuses
--- Capacity a batch whose calls or row writes do not fit (fit.rs
+-- `$seen` call is split. 256 mailboxes each way, touched in two calls,
+-- then make 520, all a Txn holds. The whole batch is one Txn: td-mta
+-- refuses Capacity a batch whose calls or row writes do not fit (fit.rs
 -- FlagBatch), never splitting it over Txns.
 command memberships_add(account bytes(16), next u64, mailbox bytes(16),
                         emails [bytes(16); 256]) for frontend, owner {
@@ -834,24 +835,23 @@ query search_unprepared_in(account bytes(16), mailbox bytes(16),
 -- receive_deliver carries its own guards instead of publish_begin.
 
 -- An account's folder of one role, as the Inbox or Junk: a second row
--- shows td-mta two, which it refuses. An account holds at most 256
--- mailboxes; a page cut by its scan continues by token.
+-- shows td-mta two, which it refuses.
 query role_mailboxes(account bytes(16), role text(64))
         for receive, relay, owner {
-    select id, changed from mailboxes
+    select id, changed from mailboxes using mailboxes_role
     where account = $account and role = $role
-    order by key limit 2 scan 257
+    order by key limit 2
 }
 
--- The account's folders, from which td-mta counts them (256 is full: the
--- Inbox takes the message) and takes the first of `Junk`, `Junk (2)` ..
--- `Junk (256)` no top-level folder names. An account holds at most 256
--- mailboxes, so the walk is whole.
-query receive_mailbox_names(account bytes(16))
+-- The account's folders after one, as mailbox_list pages them, from which
+-- td-mta counts them (at its limit the Inbox takes the message) and takes
+-- the first of `Junk`, `Junk (2)` .. `Junk (256)` no top-level folder
+-- names.
+query receive_mailbox_names(account bytes(16), after bytes(16))
         for receive, owner {
     select id, name, parent_id, changed from mailboxes
-    where account = $account
-    order by key limit 256
+    where account = $account and id > $after
+    order by key limit 1024
 }
 
 -- The thread of one message id a message refers to. td-mta asks its ids
@@ -1947,19 +1947,16 @@ query filing_keywords(account bytes(16), email bytes(16))
 
 -- Creates one top-level folder, a call each, since an id and a name pair
 -- only as a call; after publish_begin, or after account_create with the
--- new account's folders. The folders are counted in every call over
--- those the Txn has created so far, so the call that would write the
--- 257th refuses Quota and the batch with it (the counts of a 256-folder
--- Txn visit at most 32,768 rows of its 65,536). An id in use, by a
--- mailbox or a mailbox's change, is `capacity`. The ordinals run on
--- without a gap: each call's predecessor must have created a folder at
--- this sequence, and the primary key refuses a repeat.
+-- new account's folders. An id in use, by a mailbox or a mailbox's
+-- change, is `capacity`. The ordinals run on without a gap: each call's
+-- predecessor must have created a folder at this sequence, and the
+-- primary key refuses a repeat.
 --
--- No guard here holds the name. td-mta decides it in the snapshot from
--- mailbox_list (InvalidName, or AlreadyExists for a top-level name there
--- or earlier in the batch); the sequence holds that list at commit,
--- since every mailbox write advances it. receive creates no folder here:
--- receive_deliver's Junk is its own.
+-- No guard here holds the name or the number of folders. td-mta decides
+-- both in the snapshot from mailbox_list (InvalidName, AlreadyExists for
+-- a top-level name there or earlier in the batch, OverQuota); the
+-- sequence holds that list at commit, since every mailbox write advances
+-- it. receive creates no folder here: receive_deliver's Junk is its own.
 command mailbox_create(account bytes(16), next u64, ordinal u32,
                        mailbox bytes(16), name text(1024))
         for frontend, owner {
@@ -1971,9 +1968,6 @@ command mailbox_create(account bytes(16), next u64, ordinal u32,
                     and c.sequence = $next and c.operation = $ordinal - 1
                     and c.kind = 1 and c.action = 1))
         else integrity;
-    let have = select count(*) from mailboxes where account = $account
-        limit 256;
-    require one accounts where id = $account and have < 256 else quota;
     require none mailboxes where account = $account and id = $mailbox
         else capacity;
     require none changes using changes_identity

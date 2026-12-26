@@ -155,16 +155,18 @@ impl FlagBatch {
             .try_fold(0u64, |sum, t| t.and_then(|t| sum.checked_add(t)))
     }
 
-    /// The publication's calls: publish_begin, emails_touch and
-    /// mailboxes_touch, and the keyword and membership calls.
+    /// The publication's calls: publish_begin, emails_touch, a
+    /// mailboxes_touch every [`TOUCH_CALL_MAILBOXES`], and the keyword
+    /// and membership calls.
     pub fn calls(&self) -> Option<u64> {
         [
             self.keyword_calls,
             self.mailboxes_left,
             self.mailboxes_gained,
+            self.mailboxes.div_ceil(TOUCH_CALL_MAILBOXES),
         ]
         .iter()
-        .try_fold(3u64, |sum, t| sum.checked_add(*t))
+        .try_fold(2u64, |sum, t| sum.checked_add(*t))
     }
 
     /// Reserve every keyword as an insert of its full key (two ids
@@ -194,10 +196,8 @@ pub const TXN_BLOB_CHANGES: u64 = 1_024;
 /// `engine::MAX_TXN_OPS`).
 pub const TXN_TREE_OPS: u64 = 32_768;
 
-/// The emails one Email/destroy names at most (td-mta's MAX_UPDATES),
-/// and the mailboxes an account holds (MAX_MAILBOXES).
+/// The emails one Email/destroy names at most (td-mta's MAX_UPDATES).
 pub const DESTROY_EMAILS: u64 = 256;
-pub const DESTROY_MAILBOXES: u64 = 256;
 
 /// email_destroy's emails a call.
 pub const DESTROY_CALL_EMAILS: u64 = 16;
@@ -350,12 +350,11 @@ impl DestroyBatch {
     }
 
     /// Whether the counts are a snapshot's: at most [`DESTROY_EMAILS`]
-    /// emails and [`DESTROY_MAILBOXES`] mailboxes, an email's thread,
-    /// blob and anchor at most one each, its pairs its memberships at
-    /// most.
+    /// emails, an email's thread, blob and anchor at most one each, its
+    /// pairs and mailboxes its memberships at most.
     pub fn shaped(&self) -> bool {
         self.emails <= DESTROY_EMAILS
-            && self.mailboxes <= DESTROY_MAILBOXES
+            && self.mailboxes <= self.memberships
             && self.wide <= self.emails
             && self.threads <= self.emails
             && self.blobs <= self.emails

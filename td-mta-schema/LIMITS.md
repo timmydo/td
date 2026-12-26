@@ -183,7 +183,7 @@ expiry. There is no per-account claim receipt ledger.
 
 ### Accounts, devices, configuration, folders, keywords and logs
 
-The commands return `quota` at 256 active devices or 256 mailboxes.
+The commands return `quota` at 256 active devices.
 Device management is an owner operation. For folders td-mta decides
 `overQuota` in its snapshot, and the guard holds the count at commit.
 Mailbox id collisions are `capacity`. Revocations leave an active slot
@@ -193,7 +193,7 @@ with active devices, with no limit across pages.
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | `device_create` | 16 / 16 / 32 / 32 / 128 / 16 / 256 / 256 / 2,592,000,000 / 64 | active count and quota, revoked devices retained in ms (30 days), expiry page | 2 | Quota/owner on a new device | revoke an active device | `accounts::device_creation_counts_only_active_devices` (2,592,000,000, 64, 256); sustained: `accounts::revoked_devices_never_consume_active_slots` (2,592,000,000, 64, 256) |
-| `mailbox_create` | 16 / 16 / 1,024 / 256 / 256 | mailboxes counted, the cap; `storage::MAX_MAILBOXES` | 2 | Quota on Mailbox/set create, receiving still files Junk into the Inbox | the user destroying a mailbox | `jmap::a_folder_creation_s_guards_refuse_and_apply_nothing` (256); sustained: n/a, the user's own folders |
+| `mailbox_create` | 16 / 16 / 1,024 | ids and a name (JMAP's `maxSizeMailboxName`); td-mta counts the folders, `storage::MAX_MAILBOXES` | 1 | n/a | n/a | `jmap::a_folder_creation_s_guards_refuse_and_apply_nothing` (1,280 folders); td-mta's `an_account_may_have_thousands_of_folders` (10,000) |
 | `keywords_add`, `keywords_remove` | 16 / 255 / 16 / 256 / 1,024 / 1,024 / 1,024 / 1,280; 16 / 255 / 16 / 256 / 1,024 / 1,024 / 1,024 / 1,280 | 256 emails a call (`MAX_UPDATES`); the memberships of a `$seen` or `$draft` call's emails counted (a let's 1,024 rows) and the cap; the walk of those turning unread or read, its limit and scan (256 emails' 1,023 memberships and 256 probe ends); td-mta fills a call to `fit::KEYWORD_CALL_MEMBERSHIPS` | 1 | none while td-mta fills calls as fit.rs says; otherwise Capacity/JMAP | a smaller call | `counters::a_keyword_call_of_256_emails_walks_within_its_scan` (keywords_add 256, 1,024; keywords_remove 256, 1,024); `counters::a_keyword_call_s_memberships_are_bounded` (keywords_add 1,024; keywords_remove 1,024) |
 | `emails_touch`, `memberships_add`, `memberships_remove` | 16 / 16 / 256 / 3 / 2; 16 / 16 / 16 / 256; 16 / 16 / 16 / 256 | 256 emails a call (`MAX_UPDATES`) | 1 | none: td-mta's batches hold at most 256 | n/a | `statements::the_largest_flag_batch_is_one_txn` (emails_touch 256) |
 | `account_folder` | 16 / 16 / 1,024 / 64 / 5 / 257 | the number of a folder, at most 5; the walk over the folders that a new account has so far, for the role: five at most, as the statement makes four beside the Inbox | 1 | none | n/a | none |
@@ -233,7 +233,7 @@ short or partial.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `mailbox_list`, `mailbox_count_list`, `receive_mailbox_names` | 16 / 257; 16 / 257; 16 / 256 | an account's 256 mailboxes (`MAX_MAILBOXES`) and, for the first two, a 257th that shows more | 1 | the page ends | n/a | none |
+| `mailbox_list`, `mailbox_count_list`, `receive_mailbox_names` | 16 / 16 / 1,024; 16 / 16 / 1,024; 16 / 16 / 1,024 | a page of folders (td-mta's `FOLDER_PAGE`) | 1 | td-mta reads on from the last | n/a | `jmap::a_folder_creation_s_guards_refuse_and_apply_nothing` (1,280) |
 | `emails_changed`, `mailbox_rows`, `destroy_rows` | 16 / 16 / 256 / 256; 16 / 16 / 256 / 256; 16 / 16 / 256 / 256 | a batch's 256 emails (`MAX_UPDATES`) or mailboxes, as the key array and the limit | 1 | the batch is whole | n/a | none |
 | `flag_keywords` | 16 / 16 / 256 / 512 | a batch's 256 emails, and their `$seen` and `$flagged` rows, two each | 1 | the batch is whole | n/a | none |
 | `email_memberships`, `email_keywords` | 16 / 16 / 15 / 257 / 15; 16 / 16 / 3 / 1,025 / 3 | memberships of 15 emails, keywords of three emails or members of 15 threads, each to one past its bound (256, 1,024 or 256) | 1 | td-mta sees a set past its cap | n/a | `hard::a_destroy_detects_an_oversized_import_before_deletion` (email_keywords 1,025) |
@@ -243,7 +243,7 @@ short or partial.
 | `search_candidate_blobs` | 16 / 4,096 / 4,096 / 4,096 | candidate blobs a page and its walk | 1 | the page ends | n/a | none |
 | `search_candidates`, `search_candidates_in` | 16 / 4,096 / 16 / 64 / 4,096 / 256; 16 / 16 / 4,096 / 16 / 64 / 4,096 / 256 | 16 emails a candidate blob and their walk, then candidates a page and the page's walk | 1 | a blob with 16 emails continues by `search_blob_emails` | n/a | none |
 | `search_blob_emails`, `search_blob_emails_in`, `search_unprepared`, `search_unprepared_in` | 16 / 16 / 16 / 256 / 4,096; 16 / 16 / 16 / 16 / 256 / 4,096; 16 / 16 / 256 / 4,096; 16 / 16 / 16 / 256 / 4,096 | a page of 256 and its walk | 1 | the page ends | n/a | none |
-| `role_mailboxes` | 16 / 64 / 2 / 257 | an Inbox or Junk and a second one, which td-mta refuses; the walk over 256 mailboxes | 1 | the page ends | n/a | none |
+| `role_mailboxes` | 16 / 64 / 2 | an Inbox or Junk and a second one, which td-mta refuses | 1 | the page ends | n/a | none |
 | `submission_due` | 16 / 64 / 2 / 16 / 64 / 64 / 256 / 256 | the claimable states; a submission's due recipient and its walk, the same in the exists, then 256 submissions a page and their walk, over those under way | 1 | the page ends | n/a | none |
 | `due_recipients`, `envelope_recipients`, `expiry_recipients`, `notice_recipients` | 16 / 16 / 2 / 100 / 1,001; 16 / 16 / 100 / 100; 16 / 16 / 2 / 3 / 7 / 100; 16 / 16 / 100 | 100 recipients a claim: the first's states, limit and walk over 1,000; the others' 100 ordinals or limit | 1 | a further attempt or call | n/a | `hard::a_claim_writes_its_rows` (due_recipients 2); `lifecycle::an_expiry_writes_its_rows` (expiry_recipients 100); `lifecycle::notice_candidates_and_recipients_are_in_order` (notice_recipients 100) |
 | `attempt_recipients` | 16 / 16 / 16 / 2 / 101 / 1,001 | 100 recipients and one more, and the walk over 1,000 | 1 | the page ends | n/a | `queue::the_attempt_s_reads_return_its_rows` (attempt_recipients 1,001) |
@@ -290,7 +290,6 @@ key bytes before deduplication, reserving inserts at full width.
 | `fit::TXN_TREE_OPS` | 32,768 | td-db's tree operations a Txn | 1 | as above | a smaller destroy | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::KEYWORD_CALL_MEMBERSHIPS` | 1,023 | memberships a `$seen`/`$draft` call, under `keywords_add`'s 1,024 | 1 | a further call, no refusal | n/a | none |
 | `fit::DESTROY_EMAILS` | 256 | Email/destroy's ids (`email_mutation::MAX_UPDATES`, advertised as `maxObjectsInSet`) | 1 | `requestTooLarge` before storage | a smaller batch | `hard::destroy_fit_sizes_are_the_planner_s` |
-| `fit::DESTROY_MAILBOXES` | 256 | mailboxes an account (`storage::MAX_MAILBOXES`) | 1 | an input to the fit; the cap itself is `mailbox_create`'s | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::DESTROY_CALL_EMAILS`, `fit::DESTROY_MEMBERSHIPS`, `fit::DESTROY_KEYWORDS`, `fit::DESTROY_RECIPIENTS` | 16; 16; 16; 16 | an `email_destroy` call's emails, and an email's rows past which it takes an `email_destroy_wide` call | 1 | shapes calls, no refusal | n/a | `hard::destroy_fit_sizes_are_the_planner_s` (`DESTROY_CALL_EMAILS`, `DESTROY_MEMBERSHIPS`, `DESTROY_KEYWORDS`, `DESTROY_RECIPIENTS`) |
 | `fit::TOUCH_CALL_MAILBOXES` | 256 | mailboxes a `mailboxes_touch` call | 1 | shapes calls | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::SETTLE_CALL_THREADS` | 64 | threads a `threads_settle` call | 1 | shapes calls | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |

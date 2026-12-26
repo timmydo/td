@@ -1,7 +1,7 @@
 //! Making and removing folders.
 use super::{
     change::{Calls, Changes, Id, Plan},
-    service::{capacity, sequence_within},
+    service::{capacity, folders, sequence_within},
 };
 use crate::{
     admission::work::Meter,
@@ -10,7 +10,6 @@ use crate::{
     mailbox_mutation::{ResultEntry, MAX_CREATES},
     mailbox_name,
     ports::{Clock, Error},
-    storage::MAX_MAILBOXES,
     store_fs::{
         MailboxCreateCompletion, MailboxCreateRequest, MailboxDeleteCompletion,
         MailboxDeleteRequest, MailboxDeleteResult, MailboxResults, UploadError,
@@ -18,7 +17,7 @@ use crate::{
 };
 use td_db_client::wire::Arg;
 use td_db_types::Value;
-use td_mta_schema::snapshot::{self, rows, singleton};
+use td_mta_schema::snapshot::{self, singleton};
 
 /// A folder to make; no name if it asks for one that is not allowed.
 struct Entry<'a> {
@@ -68,8 +67,7 @@ impl MailboxMutator for Changes<'_> {
                 None => ResultEntry::InvalidName,
             }));
             let mut count = 0usize;
-            let args = [Arg::Value(Value::Bytes(self.account.as_bytes()))];
-            rows(db, "mailbox_list", &args, |row| {
+            folders(db, "mailbox_list", self.account, |row| {
                 sequence_within(row, 6, last)?;
                 count += 1;
                 if !matches!(row.get(2), Some(Value::Null)) {
@@ -96,7 +94,7 @@ impl MailboxMutator for Changes<'_> {
                     _ => {}
                 }
             }
-            if count > MAX_MAILBOXES {
+            if count > self.service.schema.folders {
                 for result in &mut results {
                     if matches!(result, ResultEntry::Created(_)) {
                         *result = ResultEntry::OverQuota;

@@ -4,7 +4,7 @@ use super::{
     service::{capacity, id, sequence_within},
     RoleSocket,
 };
-use crate::{ids::AccountId, storage::MAX_MAILBOXES};
+use crate::ids::AccountId;
 use td_alloc::{Budget, BudgetVec};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
@@ -61,6 +61,8 @@ pub(super) fn with_capacity<T>(budget: &Budget, count: usize) -> Result<Vec<T>, 
 
 /// The most emails one query for their folders takes.
 pub(super) const FILED: usize = 15;
+/// The most folders one email is in.
+const FOLDERS_EACH: usize = 256;
 
 /// Each of at most [`FILED`] emails with each folder it is in, in order.
 pub(super) fn memberships(
@@ -72,7 +74,7 @@ pub(super) fn memberships(
 ) -> Result<(), snapshot::Error> {
     held.clear();
     // One more than an email may have.
-    let each = (1, MAX_MAILBOXES + 1);
+    let each = (1, FOLDERS_EACH + 1);
     emails.query(db, "email_memberships", account, each, |row| {
         sequence_within(row, 2, last)?;
         sequence_within(row, 3, last)?;
@@ -87,6 +89,6 @@ pub(super) fn of<'a>(held: &'a [Pair], email: &Id) -> Result<&'a [Pair], snapsho
     let start = held.partition_point(|(id, _)| id < email);
     let end = held.partition_point(|(id, _)| id <= email);
     held.get(start..end)
-        .filter(|own| own.len() <= MAX_MAILBOXES)
+        .filter(|own| own.len() <= FOLDERS_EACH)
         .ok_or(snapshot::Error::Integrity)
 }

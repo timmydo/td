@@ -15,7 +15,7 @@ use td_db_types::Value;
 use td_mta_schema::{
     fit::{
         destroys_wide, DestroyBatch, DESTROY_CALL_EMAILS, RETIRE_CALL_BLOBS, SETTLE_CALL_THREADS,
-        TXN_ROW_WRITES,
+        TOUCH_CALL_MAILBOXES, TXN_ROW_WRITES,
     },
     snapshot,
     write::Writer,
@@ -216,7 +216,13 @@ impl Plan for Deletions {
         let narrow = narrow.map(|item| &item.email);
         first = in_parts(calls, "email_destroy", first, DESTROY_CALL_EMAILS, narrow)?;
         let folders = self.folders.iter();
-        first = in_parts(calls, "mailboxes_touch", first, u64::MAX, folders)?;
+        first = in_parts(
+            calls,
+            "mailboxes_touch",
+            first,
+            TOUCH_CALL_MAILBOXES,
+            folders,
+        )?;
         let threads = self.threads.iter();
         in_parts(calls, "threads_settle", first, SETTLE_CALL_THREADS, threads)?;
         for blobs in self.blobs.chunks(RETIRE_CALL_BLOBS as usize) {
@@ -231,7 +237,7 @@ impl Plan for Deletions {
 
 /// As many calls as `ids` need with `most` each, and the number of the
 /// change after theirs.
-fn in_parts<'a>(
+pub(super) fn in_parts<'a>(
     calls: &mut Calls<'a>,
     name: &'static str,
     mut first: u64,

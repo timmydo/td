@@ -58,8 +58,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         }
         self.check()?;
         if let Some(view) = self.read.take() {
-            let result =
-                self.mailbox_rows(view, &account, &mut requested, all, maximum, projection);
+            let result = self.mailbox_rows(view, &account, &mut requested, all, projection);
             self.read = Some(view);
             return result;
         }
@@ -72,7 +71,6 @@ impl Worker<'_, '_, '_, '_, '_> {
         account: &super::push::Name,
         requested: &mut td_alloc::BudgetVec<Requested<MailboxId>>,
         all: bool,
-        maximum: usize,
         projection: Projection,
     ) -> Result<Range<u64>, Error> {
         view.check()?;
@@ -81,21 +79,6 @@ impl Worker<'_, '_, '_, '_, '_> {
             return Err(Error::State);
         }
         let rows = view.mailboxes()?;
-        if all {
-            if rows.len() > maximum {
-                return Err(Error::RequestTooLarge);
-            }
-            for row in &rows {
-                self.check()?;
-                requested
-                    .try_push(Requested {
-                        name: None,
-                        id: Some(row.id),
-                        found: false,
-                    })
-                    .map_err(|_| Error::ResponseCapacity)?;
-            }
-        }
         let mut state_bytes = [0; DataState::WIRE_BYTES];
         let state = DataState {
             account: identity.account,
@@ -115,26 +98,22 @@ impl Worker<'_, '_, '_, '_, '_> {
             td_alloc::Buffer::filled(self.budget, mailbox_response::MAX_OBJECT_BYTES, 0u8)
                 .map_err(|_| Error::ResponseCapacity)?;
         let mut first = true;
-        for item in requested.iter_mut() {
+        let count = if all { rows.len() } else { requested.len() };
+        for index in 0..count {
             self.check()?;
-            let Some(id) = item.id else {
-                continue;
+            let place = if all {
+                Some(index)
+            } else {
+                let id = requested.get(index).and_then(|item| item.id);
+                id.and_then(|id| rows.binary_search_by_key(&id, |row| row.id).ok())
             };
-            let mut found = None;
-            for row in &rows {
-                self.check()?;
-                if row.id == id {
-                    found = Some(row);
-                    break;
-                }
-            }
-            let Some(row) = found else {
+            let Some(row) = place.and_then(|place| rows.get(place)) else {
                 continue;
             };
             let length = mailbox_response::encode_object(
                 mailbox_response::Object {
                     identity,
-                    id,
+                    id: row.id,
                     row: row.row(),
                     counts: Some(&row.counts),
                 },
@@ -158,7 +137,9 @@ impl Worker<'_, '_, '_, '_, '_> {
             }
             first = false;
             self.append(output.get(..length).ok_or(Error::State)?)?;
-            item.found = true;
+            if let Some(item) = requested.get_mut(index) {
+                item.found = true;
+            }
         }
         self.append(br#"],"notFound":["#)?;
         self.get_not_found(requested)?;

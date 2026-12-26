@@ -3424,13 +3424,13 @@ fn destroy_fit_sizes_are_the_planner_s() {
     assert!(DestroyBatch::default().fits());
     assert_eq!(filed(0, 0, 0).rows(), Some(1));
     assert!(filed(0, 0, 0).rows() < Some(TXN_ROW_WRITES));
-    // Counts no snapshot reads are no fit: past td-mta's 256 emails or
-    // mailboxes, or more threads, blobs or anchors than emails, or
-    // more pairs than memberships.
+    // Counts no snapshot reads are no fit: past td-mta's 256 emails, or
+    // more threads, blobs or anchors than emails, or more mailboxes or
+    // pairs than memberships.
     assert!(filed(256, 1, 0).shaped() && !filed(257, 1, 0).shaped());
     let shapes = [
         DestroyBatch {
-            mailboxes: 257,
+            mailboxes: 2,
             ..filed(1, 1, 0)
         },
         DestroyBatch {

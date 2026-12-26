@@ -19,7 +19,7 @@ use td_db_client::{
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
-    snapshot::{self, singleton},
+    snapshot::{self, singleton, Extent},
     write::{Role, Writer},
 };
 
@@ -279,6 +279,29 @@ pub(super) fn sequence<T: Transport>(
         uint(row, 0)
     })?
     .ok_or(snapshot::Error::Integrity)
+}
+
+/// Every row of a query that lists an account's folders by id, a page at a
+/// time.
+pub(super) fn folders<T: Transport>(
+    db: &mut Writer<'_, T>,
+    name: &str,
+    account: AccountId,
+    mut take: impl FnMut(Row<'_>) -> Result<(), snapshot::Error>,
+) -> Result<(), snapshot::Error> {
+    let mut after = [0; 16];
+    loop {
+        let mut last = after;
+        let args = [Value::Bytes(account.as_bytes()), Value::Bytes(&after)].map(Arg::Value);
+        let extent = snapshot::page(db, name, &args, |row| {
+            last = id(row, 0)?;
+            take(row)
+        })?;
+        if extent == Extent::Whole {
+            return Ok(());
+        }
+        after = last;
+    }
 }
 
 /// The folder with `role`, changed no later than `sequence`.

@@ -9,9 +9,9 @@ use super::{
 };
 use std::{ffi::OsStr, path::Path};
 
-/// As many folders as there may be beside the Inbox, and the messages moved to each but the
-/// first, which gets a tenth of all.
-const FOLDERS: usize = crate::storage::MAX_MAILBOXES - 1;
+/// The folders beside the Inbox, and the messages moved to each but the first, which gets a tenth
+/// of all.
+const FOLDERS: usize = 1000;
 const EACH: usize = 10;
 
 fn time<V>(what: &str, run: impl FnOnce() -> V) -> V {
@@ -67,8 +67,17 @@ fn a_large_account() {
 
     let empty = state();
     time(&format!("{messages} messages arrive"), || {
+        let mut began = Instant::now();
         for number in 0..messages {
             deliver(site.service(), TO, &mail(number));
+            if number % 10_000 == 9_999 {
+                println!(
+                    "{:>9.3} s  up to {}",
+                    began.elapsed().as_secs_f64(),
+                    number + 1
+                );
+                began = Instant::now();
+            }
         }
     });
     let recent = state();
@@ -106,18 +115,21 @@ fn a_large_account() {
             .map(|id| id.as_str().unwrap().to_owned())
             .collect()
     };
-    let all_ids = all(&site, EmailScope::All, true, 1024).0;
     let moves = messages / 10 + (FOLDERS - 1) * EACH;
+    let filed: Vec<String> = (0..moves)
+        .step_by(256)
+        .flat_map(|position| ids(&page(position, 256, json!(null))))
+        .collect();
     time(&format!("{moves} messages moved, 256 at once"), || {
         let to = |index: usize| match index.checked_sub(messages / 10) {
             None => &folders[0],
             Some(rest) => &folders[1 + rest / EACH],
         };
-        let moved: Vec<_> = all_ids.iter().take(moves).enumerate().collect();
+        let moved: Vec<_> = filed.iter().take(moves).enumerate().collect();
         for some in moved.chunks(256) {
-            let update = |(index, id): &(usize, &EmailId)| {
+            let update = |(index, id): &(usize, &String)| {
                 let folder = to(*index).as_str();
-                (local(**id), json!({"mailboxIds": {folder: true}}))
+                ((*id).clone(), json!({"mailboxIds": {folder: true}}))
             };
             let update = Json::from(some.iter().map(update).collect::<Vec<_>>());
             let done = set(&site, &site.password, json!({"update": update}));

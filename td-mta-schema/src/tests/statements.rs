@@ -680,7 +680,7 @@ fn mailbox_counts_equal_the_rows_tally() {
     with_fixture(|m, _, e, _| {
         let state = m.query(e, FRONTEND, "account_state", &[a(id(ACCOUNT))]);
         assert_eq!(state, [vec![V::U(10), V::U(0)]]);
-        let list = m.query(e, FRONTEND, "mailbox_list", &[a(id(ACCOUNT))]);
+        let list = m.query(e, FRONTEND, "mailbox_list", &[a(id(ACCOUNT)), a(id(0))]);
         let names: Vec<&V> = list.iter().map(|r| &r[1]).collect();
         assert_eq!(
             names,
@@ -979,7 +979,7 @@ fn dumps(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
         m.query(e, OWNER, "dump_memberships", &acct),
         m.query(e, OWNER, "dump_keywords", &acct),
         m.query(e, OWNER, "dump_emails", &acct),
-        m.query(e, OWNER, "mailbox_list", &acct),
+        m.query(e, OWNER, "mailbox_list", &[acct[0].clone(), a(id(0))]),
     ]
 }
 
@@ -1050,7 +1050,7 @@ fn a_flag_publication_writes_its_rows() {
             ]
         );
         let changed: Vec<V> = m
-            .query(e, OWNER, "mailbox_list", &acct)
+            .query(e, OWNER, "mailbox_list", &[acct[0].clone(), a(id(0))])
             .into_iter()
             .map(|r| r[6].clone())
             .collect();
@@ -1419,6 +1419,7 @@ fn queued_foreign_keys_fit_both_server_limits() {
     assert!(flags.fits());
     let destroy = DestroyBatch {
         emails: 256,
+        memberships: 256,
         mailboxes: 256,
         threads: 256,
         blobs: 256,
@@ -1633,14 +1634,16 @@ fn flag_fit_sizes_are_fit_rs_s() {
     };
     assert_eq!(moved.rows(), Some(4_865));
     assert!(moved.fits());
-    // Calls: four keyword and 513 membership calls fit, 514 not.
+    // Calls: four keyword, 512 membership and two mailboxes_touch calls
+    // fit, one more does not.
     let calls = |left| FlagBatch {
         keyword_calls: 4,
+        mailboxes: 512,
         mailboxes_left: left,
         mailboxes_gained: 256,
         ..Default::default()
     };
-    assert!(calls(257).fits() && !calls(258).fits());
+    assert!(calls(256).fits() && !calls(257).fits());
     // Nothing overflows.
     let huge = FlagBatch {
         removed: u64::MAX,
@@ -3022,7 +3025,7 @@ fn mailbox_counts_at_scale() {
         flush(m, &mut calls, e);
         eprintln!("load: {EMAILS} emails in {:?}", start.elapsed());
 
-        let list = m.query(e, FRONTEND, "mailbox_list", &[a(id(ACCOUNT))]);
+        let list = m.query(e, FRONTEND, "mailbox_list", &[a(id(ACCOUNT)), a(id(0))]);
         let boxes: Vec<V> = list.iter().map(|r| r[0].clone()).collect();
         let seq = 1_000_000;
         let zero = || a(V::By(vec![0; 16]));

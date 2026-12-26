@@ -736,10 +736,10 @@ const FOLDERS: [(&str, Option<&str>); 6] = [
 fn drafts_changed(store: Store<'_>, account: AccountId) -> u64 {
     let mut db = connect(store.schema, store.run, Role::Owner, store.budget);
     let epoch = super::super::service::epoch(&mut db).unwrap().unwrap();
-    let account = [Arg::Value(Value::Bytes(account.as_bytes()))];
+    let args = [account.as_bytes(), &[0; 16]].map(|id| Arg::Value(Value::Bytes(id)));
     let mut changed = 0;
     let read = snapshot::service(&mut db, 5000, epoch.as_bytes(), |db| {
-        snapshot::rows(db, "mailbox_list", &account, |row| {
+        snapshot::rows(db, "mailbox_list", &args, |row| {
             if let (Some(Value::Text("Drafts")), Some(Value::Uint(at))) = (row.get(1), row.get(6)) {
                 changed = at;
             }

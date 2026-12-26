@@ -2437,7 +2437,7 @@ td-mail emits. The creation transaction
 owns validation, uniqueness, IDs, authorization and commit outcomes. The
 adapter prepays the entire response before calling it, preserves
 per-object refusals and exposes mayCreateTopLevelMailbox.
-When the batch would exceed 256 mailboxes, report
+When the batch would exceed 10,000 mailboxes, report
 `overQuota` in `notCreated` for each otherwise valid creation. Keep
 the old state and all name errors. Singleton deletion uses the same kind of
 transaction and deletes only empty roleless

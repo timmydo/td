@@ -705,11 +705,11 @@ pub struct Counts {
 /// never held an email and counts zeros.
 pub fn mailbox_get(c: &mut Conn<'_>) -> Result<BTreeMap<[u8; 16], Counts>, Fail> {
     let mut counts: BTreeMap<[u8; 16], Counts> = c
-        .rows("mailbox_list", &[acct()])?
+        .rows("mailbox_list", &[acct(), by(&[0; 16])])?
         .iter()
         .map(|r| (r[0].id(), Counts::default()))
         .collect();
-    for r in c.rows("mailbox_count_list", &[acct()])? {
+    for r in c.rows("mailbox_count_list", &[acct(), by(&[0; 16])])? {
         let row = Counts {
             total: r[1].u(),
             unread: r[2].u(),
@@ -736,7 +736,7 @@ pub struct Tally {
 /// `$seen` and `$draft` keyword rows, both in email order, paged by
 /// key, folded here.
 pub fn mailbox_recount(c: &mut Conn<'_>, seq: u64) -> Result<Tally, Fail> {
-    let list = c.rows("mailbox_list", &[acct()])?;
+    let list = c.rows("mailbox_list", &[acct(), by(&[0; 16])])?;
     let mut pages = 1u64;
     // Keyword rows first: (email, seen-or-draft), in email order.
     let mut read: Vec<[u8; 16]> = Vec::new();

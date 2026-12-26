@@ -1,7 +1,7 @@
 //! Marking emails and moving them between folders.
 use super::{
     change::{Calls, Changes, Id, Plan},
-    destroy::Deletions,
+    destroy::{in_parts, Deletions},
     emails::{memberships, of, with_capacity, Ids, Pair, FILED},
     service::{capacity, id, sequence_within, Service},
     RoleSocket,
@@ -20,7 +20,7 @@ use crate::{
 use td_alloc::{Budget, BudgetVec};
 use td_db_types::Value;
 use td_mta_schema::{
-    fit::{FlagBatch, KEYWORD_CALL_MEMBERSHIPS, TXN_ROW_WRITES},
+    fit::{FlagBatch, KEYWORD_CALL_MEMBERSHIPS, TOUCH_CALL_MAILBOXES, TXN_ROW_WRITES},
     snapshot,
     write::Writer,
 };
@@ -296,10 +296,14 @@ impl Plan for Updates {
         if !batch.fits() {
             return Err(Error::Capacity);
         }
-        for folder in &self.folders {
-            calls.id(folder)?;
-        }
-        calls.add_ids("mailboxes_touch", Some(Value::Uint(batch.changed)))?;
+        let folders = self.folders.iter();
+        in_parts(
+            calls,
+            "mailboxes_touch",
+            batch.changed,
+            TOUCH_CALL_MAILBOXES,
+            folders,
+        )?;
         Ok(())
     }
 }

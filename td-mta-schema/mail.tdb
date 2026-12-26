@@ -80,6 +80,7 @@ table mailboxes {
     foreign key (account) references accounts,
     foreign key (account, parent_id) references mailboxes,
     index mailboxes_parent (account, parent_id),
+    index mailboxes_role (account, role),
     check (len(name) >= 1),
     check (role is null or len(role) >= 1),
     check (sort_order <= 2147483647),

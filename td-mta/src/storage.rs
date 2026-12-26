@@ -16,7 +16,9 @@ pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_METADATA_IDS: usize = 16;
 pub const MAX_EMAIL_PAGE: usize = 1024;
 pub const MAX_SUBMISSION_PAGE: usize = 1024;
-pub const MAX_MAILBOXES: usize = 256;
+/// The most folders an account has: a request reads and answers them whole,
+/// about 5 MB for this many.
+pub const MAX_MAILBOXES: usize = 10_000;
 
 /// The folder filters of td-mail's Email/query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

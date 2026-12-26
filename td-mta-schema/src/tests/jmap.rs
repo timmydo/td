@@ -1747,7 +1747,7 @@ fn pg_create(boxes: &[(V, String, Option<V>)], entries: &[(String, V)]) -> Vec<M
 /// The account's mailboxes as mailbox_list reads them in the snapshot:
 /// (id, name, parent).
 fn listed(m: &mut Mta<'_>, e: &Eng<'_>, acct: u8) -> Vec<(V, String, Option<V>)> {
-    m.query(e, FRONTEND, "mailbox_list", &[a(id(acct))])
+    m.query(e, FRONTEND, "mailbox_list", &[a(id(acct)), a(id(0))])
         .into_iter()
         .map(|r| {
             let V::S(name) = &r[1] else { panic!() };
@@ -2017,41 +2017,26 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
             &[begin(ACCOUNT, 10), create(11, 0, id(0x6B), "Kept")],
         ));
 
-        // MAX_MAILBOXES: 250 mailboxes and six created commit; a seventh
-        // after them, or seven at once, is Quota with nothing written,
-        // refused by the call that would write the 257th.
-        for acct in [3, 4, 5] {
-            folder_account(m, e, acct, 250);
+        // No number of folders is too many for the statement: td-mta
+        // counts them. The list is read a page of 1,024 at a time.
+        folder_account(m, e, 3, 0);
+        for first in (0..1_280u16).step_by(256) {
+            let new = |n| (format!("folder {n}"), nid(0x93, n));
+            let batch: Vec<(String, V)> = (first..first + 256).map(new).collect();
+            let old = m.query(e, FRONTEND, "account_state", &[a(id(3))])[0][0].u();
+            let mut calls = vec![begin(3, old)];
+            for (n, (name, x)) in batch.iter().enumerate() {
+                let args = vec![a(id(3)), u(old + 1), u(n as u64), a(x.clone()), s(name)];
+                calls.push(("mailbox_create", args));
+            }
+            ok(m.txn(e, FRONTEND, &calls));
         }
-        let batch = |acct: u8, k: u16| -> Vec<(String, V)> {
-            (0..k)
-                .map(|n| (format!("new {n}"), nid(0x90 + acct, n)))
-                .collect()
-        };
-        let (_, _, calls) = plan_create(m, e, 3, &batch(3, 6));
-        ok(m.txn(e, FRONTEND, &calls));
-        assert_eq!(listed(m, e, 3).len(), 256);
-        let before = state(m, e, 3);
-        let mut one_more = batch(3, 7);
-        one_more.drain(..6);
-        let (_, _, calls) = plan_create(m, e, 3, &one_more);
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 1, "quota"));
-        assert_eq!(state(m, e, 3), before);
-        let before = state(m, e, 4);
-        let (_, _, calls) = plan_create(m, e, 4, &batch(4, 7));
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 7, "quota"));
-        assert_eq!(state(m, e, 4), before);
-        // A batch's creations split across calls are counted all the
-        // same: at 255, two creations refuse at the second.
-        let (_, _, calls) = plan_create(m, e, 5, &batch(5, 5));
-        ok(m.txn(e, FRONTEND, &calls));
-        assert_eq!(listed(m, e, 5).len(), 255);
-        let before = state(m, e, 5);
-        let mut two = batch(5, 7);
-        two.drain(..5);
-        let (_, _, calls) = plan_create(m, e, 5, &two);
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 2, "quota"));
-        assert_eq!(state(m, e, 5), before);
+        let page = listed(m, e, 3);
+        assert_eq!(page.len(), 1_024);
+        let rest = [a(id(3)), a(page[1_023].0.clone())];
+        let rest = m.query(e, FRONTEND, "mailbox_list", &rest);
+        assert_eq!(rest.len(), 256);
+        assert!(rest.iter().all(|row| row[0].by() > page[1_023].0.by()));
     });
 }
 

@@ -145,8 +145,8 @@ pub(super) fn recount(m: &mut Mta<'_>, e: &Eng<'_>, account: &V) -> Counted {
 }
 
 /// The counters as stored: every mailbox_counts row, of which
-/// mailbox_count_list returns the first 257 as Mailbox/get reads them
-/// (an account holds at most 256 mailboxes; some tests hold more), and
+/// mailbox_count_list returns the first 1,024 as Mailbox/get reads them,
+/// and
 /// every mailbox_threads row.
 pub(super) fn stored(m: &mut Mta<'_>, e: &Eng<'_>, account: &V) -> Counted {
     let acct = a(account.clone());
@@ -158,17 +158,9 @@ pub(super) fn stored(m: &mut Mta<'_>, e: &Eng<'_>, account: &V) -> Counted {
         vec![zero()],
         |l| vec![after(&l[0])],
     );
-    let listed = m.query(
-        e,
-        FRONTEND,
-        "mailbox_count_list",
-        std::slice::from_ref(&acct),
-    );
-    assert_eq!(
-        listed[..],
-        rows[..rows.len().min(257)],
-        "mailbox_count_list"
-    );
+    let args = [acct.clone(), zero()];
+    let listed = m.query(e, FRONTEND, "mailbox_count_list", &args);
+    assert_eq!(listed[..], rows[..rows.len().min(1024)]);
     let boxes = rows
         .into_iter()
         .map(|r| (r[0].clone(), [r[1].u(), r[2].u(), r[3].u(), r[4].u()]))
@@ -421,7 +413,7 @@ struct Rows {
 impl Rows {
     fn read(m: &mut Mta<'_>, e: &Eng<'_>) -> Rows {
         let mailboxes = m
-            .query(e, FRONTEND, "mailbox_list", &[acct()])
+            .query(e, FRONTEND, "mailbox_list", &[acct(), a(id(0))])
             .into_iter()
             .map(|r| (r[0].clone(), r[3] != V::N))
             .collect();
@@ -817,7 +809,7 @@ fn a_thread_counts_while_one_of_its_emails_is_in_the_mailbox() {
                 &[id(1), id(2), id(3)],
             )],
         ));
-        let listed = m.query(e, FRONTEND, "mailbox_count_list", &[acct()]);
+        let listed = m.query(e, FRONTEND, "mailbox_count_list", &[acct(), a(id(0))]);
         assert!(listed.contains(&vec![id(INBOX), V::U(0), V::U(0), V::U(0), V::U(0)]));
         assert_counted(m, e, &id(ACCOUNT), "emptied");
     });
@@ -922,14 +914,14 @@ fn a_mailbox_s_counts_go_with_it() {
                 std::slice::from_ref(&x),
             )],
         ));
-        let listed = m.query(e, FRONTEND, "mailbox_count_list", &[acct()]);
+        let listed = m.query(e, FRONTEND, "mailbox_count_list", &[acct(), a(id(0))]);
         assert!(listed.iter().any(|r| r[0] == id(EMPTY)));
         ok(publish(
             m,
             e,
             vec![("mailbox_destroy", vec![acct(), a(id(EMPTY))])],
         ));
-        let listed = m.query(e, FRONTEND, "mailbox_count_list", &[acct()]);
+        let listed = m.query(e, FRONTEND, "mailbox_count_list", &[acct(), a(id(0))]);
         assert!(listed.iter().all(|r| r[0] != id(EMPTY)));
         assert_counted(m, e, &id(ACCOUNT), "destroyed");
     });

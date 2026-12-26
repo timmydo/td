@@ -8,7 +8,7 @@ struct Entry {
     key: Name,
     value: Name,
 }
-pub(super) const MAX_CREATED: usize = 64;
+pub(super) const MAX_CREATED: usize = 256;
 pub(super) struct CreationIds {
     entries: td_alloc::BudgetVec<Entry>,
     sorted: [usize; MAX_CREATED],
@@ -163,7 +163,7 @@ mod tests {
     }
     #[test]
     fn failed_replacements_leave_latest_success_and_empty_slots_stay_private() {
-        let mut map = CreationIds::new(&td_alloc::Budget::new(128 * 1024).unwrap()).unwrap();
+        let mut map = CreationIds::new(&td_alloc::Budget::new(512 * 1024).unwrap()).unwrap();
         let mut budget = 10000;
         let first = map.prepare(b"draft", &mut budget, || Ok(())).unwrap();
         assert!(encoded(&map).is_empty());
@@ -182,7 +182,7 @@ mod tests {
     }
     #[test]
     fn capacity_and_deadline_refuse_before_reserving_and_ids_are_validated() {
-        let mut map = CreationIds::new(&td_alloc::Budget::new(128 * 1024).unwrap()).unwrap();
+        let mut map = CreationIds::new(&td_alloc::Budget::new(512 * 1024).unwrap()).unwrap();
         assert_eq!(
             map.prepare(b"draft", &mut 0, || Ok(())),
             Err(Error::ResponseCapacity)
@@ -210,8 +210,8 @@ mod allocation_tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn aggregate_bound_and_binary_lookup_preserve_prepared_slots() {
-        let mut map = CreationIds::new(&td_alloc::Budget::new(128 * 1024).unwrap()).unwrap();
-        let mut budget = 100000;
+        let mut map = CreationIds::new(&td_alloc::Budget::new(512 * 1024).unwrap()).unwrap();
+        let mut budget = 400_000;
         let mut steps = 0;
         for index in (0..MAX_CREATED).rev() {
             let key = format!("key{index:02}");
@@ -224,7 +224,7 @@ mod allocation_tests {
             map.created(slot, crate::ids::EmailId::from_bytes([index as u8; 16]))
                 .unwrap();
         }
-        assert!(steps < MAX_CREATED * 8);
+        assert!(steps < MAX_CREATED * 10);
         assert_eq!(
             map.prepare(b"extra", &mut budget, || Ok(())),
             Err(Error::ResponseCapacity)
@@ -246,10 +246,10 @@ mod allocation_tests {
     fn allocation_refusal_leaves_prepared_slots_and_returns_budget_on_drop() {
         let mut refused = false;
         let mut succeeded = false;
-        for allowance in 0..8 {
-            let budget = td_alloc::Budget::with_reservation_limit(128 * 1024, allowance).unwrap();
+        for allowance in 0..12 {
+            let budget = td_alloc::Budget::with_reservation_limit(512 * 1024, allowance).unwrap();
             let mut map = CreationIds::new(&budget).unwrap();
-            let mut remaining = 100000;
+            let mut remaining = 400_000;
             let result = (|| {
                 for index in 0..MAX_CREATED {
                     let key = format!("key{index:02}");

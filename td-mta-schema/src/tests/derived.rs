@@ -978,13 +978,10 @@ fn the_widest_search_txn_commits() {
 /// One folder: id, parent, name.
 type Folder = (Vec<u8>, Option<Vec<u8>>, String);
 
-/// The model's choice over an account's folders: none at 256 folders,
-/// else the first of `Junk`, `Junk (2)` .. `Junk (256)` that no
+/// The model's choice over an account's folders:
+/// the first of `Junk`, `Junk (2)` .. `Junk (256)` that no
 /// top-level folder has.
 fn junk_name<'a>(folders: impl Iterator<Item = (bool, &'a str)> + Clone) -> Option<String> {
-    if folders.clone().take(256).count() >= 256 {
-        return None;
-    }
     (1..=256u32)
         .map(|n| match n {
             1 => "Junk".to_string(),
@@ -1006,7 +1003,7 @@ fn junk_port(
     acct: &[u8],
     folders: &[Folder],
 ) -> Option<String> {
-    let rows = m.query(e, role, "receive_mailbox_names", &[by(acct)]);
+    let rows = m.query(e, role, "receive_mailbox_names", &[by(acct), by(&[0; 16])]);
     let mut want: Vec<Vec<V>> = folders
         .iter()
         .map(|(id, parent, name)| {
@@ -1105,8 +1102,8 @@ fn junk_takes_the_first_free_name() {
         add(m, e, &j2, &mut f2, &new);
         check(m, e, &j2, &f2, Some("Junk (256)"));
         check(m, e, &j1, &f1, Some("Junk (3)"));
-        // The 256th folder fills the account: none, the Inbox takes it.
-        add(m, e, &j2, &mut f2, &[("Spam", Some(0))]);
+        // Every name taken: none, the Inbox takes the message.
+        add(m, e, &j2, &mut f2, &[("Junk (256)", None)]);
         check(m, e, &j2, &f2, None);
     });
 }

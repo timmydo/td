@@ -85,8 +85,27 @@ fn folders_are_made_and_removed() {
 }
 
 #[test]
-fn an_account_has_at_most_256_folders() {
-    let site = Site::new();
+fn an_account_may_have_more_folders_than_one_page_lists() {
+    let mut site = Site::with(limited(&[
+        ("mailbox_list", "limit 1024", "limit 100"),
+        ("mailbox_count_list", "limit 1024", "limit 100"),
+    ]));
+    site.mail.folders = 350;
+    have_folders(&site);
+}
+
+/// With the limits there are. It is to be run by hand after a change of what
+/// folders are made or listed with, and takes one to two minutes.
+#[test]
+#[ignore = "takes minutes"]
+fn an_account_may_have_thousands_of_folders() {
+    have_folders(&Site::new());
+}
+
+/// Make as many folders as there may be, and use the last of them.
+fn have_folders(site: &Site) {
+    const MOVED: usize = 150;
+    let most = site.mail.folders;
     let make = |range: std::ops::Range<usize>| {
         let name = |number| {
             (
@@ -102,15 +121,45 @@ fn an_account_has_at_most_256_folders() {
             json!({"create": create}),
         )
     };
-    for start in [0, 50, 100, 150, 200] {
-        assert_eq!(make(start..start + 50)["notCreated"], json!(null));
+    for start in (0..most - 1).step_by(250) {
+        let made = make(start..(start + 250).min(most - 1));
+        assert_eq!(made["notCreated"], json!(null));
     }
-    // With the Inbox there is room for five. One too many makes none.
-    let refused = make(250..256);
+    // With the Inbox that is as many as there may be.
+    let refused = make(most - 1..most);
     assert_eq!(refused["created"], json!(null));
-    assert_eq!(refused["notCreated"]["f250"]["type"], json!("overQuota"));
-    assert_eq!(make(250..255)["notCreated"], json!(null));
-    assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 256);
+    let error = &refused["notCreated"][format!("f{}", most - 1).as_str()];
+    assert_eq!(error["type"], json!("overQuota"));
+
+    let list = folders(site);
+    let list = list["list"].as_array().unwrap();
+    assert_eq!(list.len(), most);
+    // Mail comes and is moved from folders to others, more of them at once
+    // than one call of the store takes.
+    let ids: Vec<_> = list.iter().map(|folder| folder["id"].as_str()).collect();
+    for number in 0..MOVED {
+        deliver(
+            site.service(),
+            TO,
+            &format!("Subject: {number}\r\n\r\nhello\r\n"),
+        );
+    }
+    let emails = all(site, EmailScope::All, true, 256).0;
+    assert_eq!(emails.len(), MOVED);
+    let last = most - 2 * MOVED;
+    for first in [last, last + MOVED] {
+        let update = |(index, email): (usize, &EmailId)| {
+            let to = ids[first + index].unwrap();
+            (local(*email), json!({"mailboxIds": {to: true}}))
+        };
+        let update: Vec<_> = emails.iter().enumerate().map(update).collect();
+        let args = json!({"update": Json::from(update)});
+        assert_eq!(set(site, &site.password, args)["notUpdated"], json!(null));
+    }
+    let args = json!({"ids": [ids[last], ids[last + MOVED]]});
+    let two = ask(site.service(), &site.password, "Mailbox/get", args);
+    let count = |index: usize| two["list"][index]["totalEmails"].as_u64();
+    assert_eq!([count(0), count(1)], [Some(0), Some(1)]);
 }
 
 #[test]
@@ -351,7 +400,18 @@ fn an_id_that_is_no_id_names_no_folder() {
     let args = json!({"destroy": ["nothing"]});
     let answer = ask(site.service(), &site.password, "Mailbox/set", args);
     assert_eq!(answer["notDestroyed"]["nothing"]["type"], json!("notFound"));
-    assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 2);
+    // No list shows it, for no folder that is made has this id.
+    let (ids, mut kept) = ([Value::Bytes(&[0; 16])], 0);
+    let args = [Arg::Value(Value::Bytes(ALICE.as_bytes())), Arg::Array(&ids)];
+    let mut db = connect(&site.mail, &site.run, Role::Frontend, &site.budget);
+    snapshot::service(&mut db, 5000, &EPOCH, |db| {
+        snapshot::rows(db, "mailbox_rows", &args, |_| {
+            kept += 1;
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(kept, 1);
 }
 
 /// Alice's emails in the order they came.
@@ -369,7 +429,7 @@ fn a_list_that_the_store_may_have_cut_is_never_taken_for_the_whole() {
     use snapshot::{known, page, Extent};
     let three = |name| (name, "limit 257", "limit 3");
     let lists = [
-        three("mailbox_list"),
+        ("mailbox_list", "limit 1024", "limit 3"),
         three("thread_emails"),
         ("email_mailboxes_after", "limit 257", "limit 1"),
         ("email_keywords_after", "limit 257", "limit 2"),
@@ -377,9 +437,9 @@ fn a_list_that_the_store_may_have_cut_is_never_taken_for_the_whole() {
     let site = Site::with(limited(&lists));
     let count = |read: &mut dyn FnMut(&mut Writer<'_, RoleSocket>, &[Arg<'_>])| {
         let mut db = connect(&site.mail, &site.run, Role::Frontend, &site.budget);
-        let account = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
+        let args = [Value::Bytes(ALICE.as_bytes()), Value::Bytes(&[0; 16])].map(Arg::Value);
         snapshot::service(&mut db, 5000, &EPOCH, |db| {
-            read(db, &account);
+            read(db, &args);
             Ok(())
         })
         .unwrap();
@@ -421,6 +481,7 @@ fn a_list_that_the_store_may_have_cut_is_never_taken_for_the_whole() {
         assert_eq!((folders.len(), more), (1, true));
         let (words, more) = view.email_keywords(first, None, 256).unwrap();
         assert_eq!((words.len(), more), (2, true));
+        assert_eq!(view.mailboxes().unwrap().len(), 3);
     });
     // The last page of a conversation may be empty.
     for reply in ["fifth@", "sixth@"] {

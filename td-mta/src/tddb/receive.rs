@@ -2,7 +2,7 @@
 //! its accounts, before the sender is told so.
 use super::{
     publish::{refusal, until, upload, upload_second, Stop},
-    service::{role_mailbox, sequence, sequence_within, thread, uint, Service},
+    service::{folders, role_mailbox, sequence, sequence_within, thread, uint, Service},
     RoleSocket,
 };
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     smtp_admission::{charge, Admissions, Window},
     smtp_ingress::{Ingress, Publication},
     smtp_storage::{Begin, Commits, Completion, Failure, Job, Recipient, Storage},
+    storage::MAX_MAILBOXES,
 };
 use std::{sync::Arc, time::Instant};
 use td_alloc::Alloc;
@@ -33,12 +34,12 @@ use td_db_client::{
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
-    snapshot::{self, known, singleton},
+    snapshot::{self, singleton},
     write::{Failure as Refused, Role, Writer},
 };
 
-/// The most folders an account has.
-const MAX_MAILBOXES: usize = 256;
+/// The names a new Junk folder may take.
+const JUNK_NAMES: usize = 256;
 
 /// What one message may bring and use.
 #[derive(Clone, Copy)]
@@ -515,9 +516,7 @@ impl Delivery<'_> {
             return Ok((junk, None));
         }
         let mut names = JunkNames::default();
-        let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
-        let most = (MAX_MAILBOXES, 1);
-        known(db, "receive_mailbox_names", &args, most, |row| {
+        folders(db, "receive_mailbox_names", account, |row| {
             sequence_within(row, 3, old)?;
             match (row.get(1), row.get(2)) {
                 (Some(Value::Text(name)), Some(parent)) => {
@@ -704,13 +703,13 @@ fn room<T: Transport>(
 /// Which of `Junk`, `Junk (2)` and so on an account's top folders use.
 struct JunkNames {
     folders: usize,
-    used: [bool; MAX_MAILBOXES],
+    used: [bool; JUNK_NAMES],
 }
 impl Default for JunkNames {
     fn default() -> Self {
         Self {
             folders: 0,
-            used: [false; MAX_MAILBOXES],
+            used: [false; JUNK_NAMES],
         }
     }
 }
@@ -762,7 +761,7 @@ mod tests {
     #[test]
     fn a_new_junk_folder_takes_the_first_free_name() {
         let admission = Alloc::UNLIMITED;
-        for number in [1, 2, 10, MAX_MAILBOXES] {
+        for number in [1, 2, 10, JUNK_NAMES] {
             let name = junk_name(&admission, number).unwrap();
             assert_eq!(junk_number(&name), Some(number));
         }

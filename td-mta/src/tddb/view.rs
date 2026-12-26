@@ -1,6 +1,6 @@
 //! One account's mail, as one snapshot of the store shows it.
 use super::{
-    service::{capacity, id, read_error, sequence_within, transient, uint, Service},
+    service::{capacity, folders, id, read_error, sequence_within, transient, uint, Service},
     RoleSocket,
 };
 use crate::{
@@ -22,7 +22,7 @@ use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mta_schema::{
-    snapshot::{self, known, rows, singleton, Extent},
+    snapshot::{self, known, singleton, Extent},
     write::{Role, Writer},
 };
 
@@ -398,16 +398,14 @@ impl View<'_, '_> {
 
     fn read_mailboxes(&mut self) -> Result<Vec<Mailbox>, snapshot::Error> {
         let (identity, budget) = (self.identity, self.budget);
-        let args = [Arg::Value(Value::Bytes(identity.account.as_bytes()))];
-        let mut list: Vec<Mailbox> =
-            td_alloc::with_capacity_in(budget, MAX_MAILBOXES).map_err(capacity)?;
-        rows(self.db, "mailbox_list", &args, |row| {
+        let mut list: Vec<Mailbox> = Vec::new();
+        folders(self.db, "mailbox_list", identity.account, |row| {
             if list.len() == MAX_MAILBOXES {
                 return Err(snapshot::Error::Capacity);
             }
             let copy = |text| td_alloc::string_in(budget, text).map_err(capacity);
             let mailbox = MailboxId::from_bytes(id(row, 0)?);
-            list.push(Mailbox {
+            let mailbox = Mailbox {
                 id: mailbox,
                 name: copy(text(row, 1)?.ok_or(snapshot::Error::Integrity)?)?,
                 parent: match row.get(2) {
@@ -426,16 +424,15 @@ impl View<'_, '_> {
                     total_threads: 0,
                     unread_threads: 0,
                 },
-            });
-            Ok(())
+            };
+            td_alloc::push_in(budget, &mut list, mailbox).map_err(capacity)
         })?;
-        rows(self.db, "mailbox_count_list", &args, |row| {
+        folders(self.db, "mailbox_count_list", identity.account, |row| {
             let mailbox = MailboxId::from_bytes(id(row, 0)?);
-            let counts = list
-                .iter_mut()
-                .find(|row| row.id == mailbox)
-                .map(|row| &mut row.counts)
-                .ok_or(snapshot::Error::Integrity)?;
+            let at = list
+                .binary_search_by_key(&mailbox, |row| row.id)
+                .map_err(|_| snapshot::Error::Integrity)?;
+            let counts = &mut list.get_mut(at).ok_or(snapshot::Error::Integrity)?.counts;
             counts.total_emails = uint(row, 1)?;
             counts.unread_emails = uint(row, 2)?;
             counts.total_threads = uint(row, 3)?;

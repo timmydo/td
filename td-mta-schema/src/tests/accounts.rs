@@ -219,7 +219,7 @@ fn account_rows(m: &mut Mta<'_>, e: &Eng<'_>, account: u8) -> Vec<Vec<Vec<V>>> {
     vec![
         m.query(e, OWNER, "d3_account", &acct),
         m.query(e, OWNER, "account_usage", &acct),
-        m.query(e, OWNER, "mailbox_list", &acct),
+        m.query(e, OWNER, "mailbox_list", &[acct[0].clone(), a(id(0))]),
         m.query(e, OWNER, "dump_changes", &acct),
     ]
 }
