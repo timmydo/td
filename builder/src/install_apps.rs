@@ -3,7 +3,7 @@
 //! The repository-root `./install-apps` entry script execs this.
 //!
 //! td-desktop, td-dua, td-editor, td-pass, td-photo, td-pinentry, td-review,
-//! td-ssh, td-ssh-keygen, td-taskmgr and td-term are installed in `~/.local/bin`.
+//! td-ssh, td-ssh-keygen, td-taskmgr, td-term and td-video are installed in `~/.local/bin`.
 //! td-news, td-mail, td-web and td-agent fetch only through td's fetch service, which a host
 //! session does not run, so they are installed with td-net in
 //! `~/.local/lib/td`, and their names in `~/.local/bin` are links to
@@ -48,6 +48,7 @@ const APPS: &[(&str, &str)] = &[
     ("td-ssh", "td-ssh-keygen"),
     ("td-taskmgr", "td-taskmgr"),
     ("td-term", "td-term"),
+    ("td-video", "td-video"),
     ("td-web", "td-web"),
 ];
 /// The fetch service and launcher, the checkout's `net` crate.
@@ -605,15 +606,15 @@ mod tests {
     }
 
     #[test]
-    fn the_ssh_crate_supplies_the_two_client_tools() {
+    fn ssh_tools_and_the_video_player_install_as_direct_executables() {
         let unique: std::collections::BTreeSet<_> = APPS.iter().map(|(_, bin)| bin).collect();
         assert_eq!(unique.len(), APPS.len());
-        let ssh: Vec<_> = APPS
+        let direct: Vec<_> = APPS
             .iter()
             .copied()
-            .filter(|(dir, _)| *dir == "td-ssh")
+            .filter(|(dir, _)| matches!(*dir, "td-ssh" | "td-video"))
             .collect();
-        let built = build_all(&ssh, &mut |dir, bin| Ok(Path::new(dir).join(bin))).unwrap();
+        let built = build_all(&direct, &mut |dir, bin| Ok(Path::new(dir).join(bin))).unwrap();
         let local = Path::new("/h/.local");
         let bin = local.join("bin");
         assert_eq!(
@@ -621,6 +622,7 @@ mod tests {
             [
                 file(&bin, "td-ssh", Path::new("td-ssh/td-ssh")),
                 file(&bin, "td-ssh-keygen", Path::new("td-ssh/td-ssh-keygen")),
+                file(&bin, "td-video", Path::new("td-video/td-video")),
             ]
         );
     }

@@ -332,8 +332,11 @@ direct use. The native desktop viewer installs in `~/.local/bin`. Run
 `td-desktop [user@]host` to connect over SSH from the host Wayland
 session (REMOTE-DESKTOP.md). The SSH client `td-ssh` and key tool
 `td-ssh-keygen` install directly in `~/.local/bin` for terminal use.
+The [video player](../td-video/DESIGN.md) installs directly there too.
+Run `td-video FILE` to play a local YUV4MPEG2 or Motion JPEG AVI file
+without audio.
 
-Run by one of those names, td-net is `td-net launch` of the program of
+Run through one of the launcher links, td-net is `td-net launch` of the program of
 that name beside the binary the link resolves to, refusing one that is
 td-net itself by its device and inode; `launch` itself takes a path,
 never a name to look up on `PATH`. For td-agent the launch also names

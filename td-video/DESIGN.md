@@ -1,9 +1,10 @@
 # td-video
 
-A standalone native Wayland player for local progressive video. Build and
-run it from the checkout on a Linux desktop. It is outside the image and
-`install-apps`. It runs as the invoking user. Open only trusted local
-files. No audio is played.
+A standalone native Wayland player for local progressive video. On Linux,
+`./install-apps` installs `~/.local/bin/td-video`. Run `td-video FILE` or
+build just the player from the checkout as below. It runs as the invoking
+user and is outside the td image. Open only trusted local files. No audio
+is played.
 
 ```text
 cargo build --release --frozen --manifest-path td-video/Cargo.toml
