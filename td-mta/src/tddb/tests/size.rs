@@ -50,7 +50,7 @@ fn a_large_account() {
     let server = Server::sized(
         td_mta_schema::SCHEMA,
         "256M",
-        "connections 64\ncache-frames 8192\nmax-size 32G\n",
+        "connections 64\ncache-frames 8192\nmax-size 256G\n",
     );
     let mut site = Site::on(td_mta_schema::SCHEMA, server);
     site.quotas.blob_count = 1_000_000;

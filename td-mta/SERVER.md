@@ -206,6 +206,9 @@ again what they could not deliver.
 - IMAP, POP and SMTP submission. td-mail over JMAP is the only client.
 - Delivering straight to other mail servers. Outgoing mail always goes
   through a smart host, which also signs it.
+- A second address for an account. The configuration has a place for more
+  (`alias`), which would receive mail and not send it, but no command writes
+  one yet. Mail to an address that no account has is refused at once.
 - Filters, forwarding, catch-all addresses and vacation replies.
 - A gateway in front of the server, and MTA-STS.
 - Deleting an account.
@@ -319,16 +322,52 @@ filesystem and refused otherwise, never formatted. Without its data disk the
 server starts no mail service, so it cannot take mail into an empty store on
 the system disk.
 
-The store is created at 256 MiB and grows to at most 32 GiB. The data disk must
-hold the store at its limit, one backup being streamed and the archive of an
-account being moved in: 100 GiB is enough for all three. When the store is
-full, incoming mail is refused with a temporary error and nothing is lost at
-the sender. The store admits 64 connections and caches 64 MiB.
+The store is created at 256 MiB and grows as mail comes, up to 256 GiB, so its
+disk is what ends it. Give the data disk at least twice the room of the mail:
+a backup is first written whole beside the store, and the archive of an account
+being moved in needs its room as well. 100 GiB is enough for 45 GiB of mail.
+When the store is full or its disk is, incoming mail is refused with a
+temporary error and nothing is lost at the sender. The store admits 64
+connections and caches 64 MiB.
 
 Each service process plans its buffers against its own 704 MiB budget
 ([RESOURCES.md](RESOURCES.md)), most of it for messages of the largest size.
 Give the machine 4 GiB. The units' `memory-max` values are set from a
 measured run before the first domain moves.
+
+### How much it takes
+
+No limit here loses a message. What another server cannot deliver now, it is
+told to bring again; what td-mail asks beyond a limit is refused and nothing of
+it is done. The numbers are fixed in the image: a larger one takes a new image,
+and where it says so more memory or disk.
+
+| What | At most | It protects | Beyond it | Seen before |
+| --- | --- | --- | --- | --- |
+| The whole store | its disk, and 256 GiB | | new mail waits at its senders, for days if need be; reading, deleting and searching go on | `store-nearly-full`, when the disk has no room for a backup or four fifths are used |
+| One account | the whole store | | as above | as above |
+| Folders of an account | 10,000 | the size of one answer | `overQuota`; mail comes as before | |
+| One message, in or out | 50 MiB as it is sent, so about 36 MB of attachments | memory: four arrive at once | the sender gets it back at once; td-mail is told `maxSizeUpload` before it tries | the limit is announced to senders and to td-mail |
+| Attachments uploaded in a day | 1 GiB an account; td-mail takes files of at most 32 MiB | the disk | refused (HTTP 507) until the oldest is a day old | |
+| Recipients of a message going out | 1,000 | one answer | `tooManyRecipients` | |
+| Recipients of a message coming in | 100 at a time | memory | the sender brings it again for the others | |
+| Messages that wait to be sent | 10,000, or 4 GiB, an account | the disk | `overQuota` until some are sent | `unsent-mail` |
+| Messages from one address on the Internet | 1,000 at once, then 1,200 an hour; 2 GiB at once, then 10 GiB a day | the store, against a flood | the sender is told to come again | |
+| Senders connected at once | 32, and 6 from one address | memory | the sender is told to come again | |
+| td-mail's connections | 32, and 32 that wait for news; one household 31 | memory | td-mail tries again after a second | |
+| One request of td-mail | 256 messages or folders, 16 methods, 1 MiB; a change also what one transaction holds | the time of one answer | refused; td-mail knows the first three and asks in parts. `requestTooLarge` says that fewer at once will do | |
+| Changes remembered for a device that was away | the last 50,000 | the store | the device reads its list again from the start | |
+| Words of a message that can be searched | the first 8 MiB of its text | the index | the rest is not found, and the answer to a search says that it was not complete | |
+| Accounts | 16 | memory | the command says so | |
+| Devices of an account | 256 that are not revoked | | the command says so | `device-list` |
+
+A mailbox of ten years with 500,000 messages, 1,000 folders and 50 GB meets
+none of these on a disk of 128 GiB. A backup, its check and a restore read or
+write the whole store, so they grow with it. More than 256 GiB takes one line
+of the image, `max-size` of the mail database, up to 1 TiB: the store server
+keeps 96 KiB of memory for every GiB it may grow to. The search index of one
+store counts up to four thousand million word parts, about three to four
+million messages; beyond that mail still comes, but searching it grows slow.
 
 ### Configuration
 
@@ -504,7 +543,8 @@ running and is never written to.
    Mail for the domain still goes to the old server.
 2. Run `account-copy` with the source's address, account and user, and its
    password on standard input. It copies folders and messages in the
-   background and can be interrupted and repeated.
+   background and can be interrupted and repeated. It has to manage 500,000
+   messages, and to go on where it was interrupted.
 3. Check the account in td-mail beside the old one.
 4. Lower the DNS lifetime a day ahead, run `account-copy` again, then point
    the domain's MX at this server and td-mail at the new account.

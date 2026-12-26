@@ -2331,7 +2331,7 @@ log=/var/log/svc/mta-upkeep.log
 const MAIL_DATABASE: &str = "\
 connections 64
 cache-frames 8192
-max-size 32G
+max-size 256G
 clock-jump-ms 300000
 role owner group 970 reserve 6 uploads 4
 role receive group 971 reserve 8 uploads 4
