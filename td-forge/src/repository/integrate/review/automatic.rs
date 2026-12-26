@@ -760,23 +760,18 @@ pub(super) fn history(
         page.text("<li>By ")?;
         page.escape(text(&r, 0)?.as_bytes(), false)?;
         page.markup(format_args!(", {}. ", overrides::Utc(number(&r, 1)?)))?;
-        match text(&r, 2)? {
-            "canceled" => {
-                page.text("Canceled by ")?;
-                page.escape(text(&r, 3)?.as_bytes(), false)?;
-                page.markup(format_args!(", {}.", overrides::Utc(number(&r, 4)?)))?;
+        let word = text(&r, 2)?;
+        match standing::ended(word, bytes::<16>(&r, 5)? == epoch)? {
+            None => page.text("Active.")?,
+            Some(why) => {
+                page.text(why)?;
+                if word == "canceled" {
+                    page.text(" by ")?;
+                    page.escape(text(&r, 3)?.as_bytes(), false)?;
+                    page.markup(format_args!(", {}", overrides::Utc(number(&r, 4)?)))?;
+                }
+                page.text(".")?;
             }
-            "replaced" => page.text("Replaced by a later approval.")?,
-            "decision" => page.text("Ended by a later decision.")?,
-            "landed" => page.text("Ended by a landing.")?,
-            "removed" => page.text("Ended when the branch was removed or replaced.")?,
-            "main-set" => page.text("Ended when the branch became main.")?,
-            "waits" => {
-                page.text("Ended when reviews of two pushes in a row had asked for a fix.")?
-            }
-            "-" if bytes::<16>(&r, 5)? != epoch => page.text("Ended by a restore.")?,
-            "-" => page.text("Active.")?,
-            _ => return Err(invalid().into()),
         }
         Ok(page.text("</li>")?)
     })?;

@@ -10,6 +10,8 @@ mod line;
 mod opinion;
 #[path = "order.rs"]
 pub(super) mod order;
+#[path = "reads.rs"]
+mod reads;
 #[path = "says.rs"]
 mod says;
 #[path = "stack.rs"]

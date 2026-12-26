@@ -1342,12 +1342,18 @@ can also mean the builder was missing a tool or cached input.
 "$forge" check-report "$repo" "$job" > "$out/report"
 ```
 
-An agent finds out by itself why a check of its own branch failed, with
-the key it pushes with ([DESIGN.md](DESIGN.md#shared-ready-reports)):
+An agent finds out by itself why a check failed, what is approved, what the
+builders do and how far an update of the forge is, with the key it pushes
+with. What such a key can read, and so whoever takes it, is in
+[DESIGN.md](DESIGN.md#what-an-agent-may-read):
 
 ```sh
 ssh agent checks td.git
 ssh agent check-output td.git "$job"
+ssh agent status td.git
+ssh agent approvals td.git
+ssh agent builders td.git
+ssh agent landing-log td.git
 ```
 
 ### Standalone polling
@@ -1887,7 +1893,8 @@ ssh operator landing-log
 The branch must already exist on the forge, usually pushed by an
 agent. Main becomes its exact tip, and the
 branch is retired as after a full landing. The reason is required,
-with the same rule as an override, and stays in `landing-log`, in
+with the same rule as an override, and stays in `landing-log`, which every
+agent can read, in
 `review-audit` given the entry's ID, and on the review site's
 repository details with your actor and the time. Open candidates go
 stale; the queue prepares them again from the new main. Agents fetch

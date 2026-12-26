@@ -1029,6 +1029,28 @@ fn warm_clone_and_review_pages_are_bounded() {
     assert!(html.contains("5 other approved PRs then need the full check"));
     // One that waits takes the queue once, for its place and the reason.
     limits.at_most("waiting PR on a moved main", "queries", w.queries, 133); // 131
+                                                                             // The same state as an agent reads it. `status` and the lists are of
+                                                                             // the whole queue, once: none adds a query for each PR but `approvals`,
+                                                                             // which looks up the push that each approval was given on.
+    let grant = "refs/heads/elsewhere/";
+    f.run(&["set-agent", "repo", "reader", "0", grant, "trusted-sha1"]);
+    for (request, queries, rows) in [
+        ("status td.git", 93, 89),
+        ("approvals td.git", 86, 87),
+        ("builders td.git", 9, 6),
+        ("checks td.git all", 79, 80),
+        ("landing-log td.git", 6, 7),
+    ] {
+        let mut ask = f.command(&["ssh", "repo", "td.git", "reader"]);
+        ask.env("SSH_ORIGINAL_COMMAND", request);
+        let out = ask.env("TD_FORGE_WORK", "1").output().unwrap();
+        assert!(out.status.success(), "{request}: {out:?}");
+        let w = Work::parse(&out.stderr);
+        limits.at_most(request, "queries", w.queries, queries);
+        limits.at_most(request, "rows", w.rows, rows);
+        limits.at_most(request, "transactions", w.transactions, 0);
+        limits.warm_read(request, w);
+    }
     limits.finish();
 }
 

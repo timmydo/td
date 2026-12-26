@@ -215,7 +215,7 @@ pub(crate) fn run(
         return overrides::run(path, args);
     }
     if command == "set-main" {
-        return set_main::run(admission, path, args);
+        return set_main::run(admission, path, args, out);
     }
     if command == "main-size" {
         return size::run(admission, path, args, out);

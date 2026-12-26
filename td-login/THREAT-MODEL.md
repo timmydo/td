@@ -58,6 +58,10 @@ neither elevation nor authentication, changes no Unix credential and
 needs no root, so it is not a principle 7 exception. HTTP-01 confines
 issuance to names routed to the machine. Only the handler running
 as the Git account can create the owner-only pairing control socket.
+An agent's forge key writes the branches of its grant and reads the state of
+the project and what its checks printed; what a stolen one learns is in
+[td-forge](../td-forge/DESIGN.md#what-an-agent-may-read). It approves, lands
+and restarts nothing.
 See [forge deployment](../td-forge/DESIGN.md#td-server-profile).
 
 The native desktop connection extends primary-account SSH authority to

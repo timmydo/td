@@ -10,7 +10,7 @@ fn set_main(f: &Fixture, branch: &str, old: &str) -> String {
     let mut args = vec!["set-main", "repo", branch, old];
     args.extend(WHY.split(' '));
     let out = f.run(&args);
-    assert_eq!(out, "");
+    assert_eq!(out, "Agents can read this reason in the landing log\n");
     // The newest landing-log line is this move; return its ID.
     let log = f.run(&["landing-log", "repo"]);
     let last = log.lines().last().unwrap();

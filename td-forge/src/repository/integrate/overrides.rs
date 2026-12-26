@@ -99,7 +99,7 @@ pub(super) fn run(path: &Path, mut args: impl Iterator<Item = OsString>) -> Resu
     })
 }
 
-/// A forge wall time in milliseconds as UTC, for display.
+/// A forge wall time in milliseconds as UTC, for display. `{:#}` is one word.
 pub(super) struct Utc(pub(super) u64);
 
 impl std::fmt::Display for Utc {
@@ -116,9 +116,15 @@ impl std::fmt::Display for Utc {
         let day = doy - (153 * mp + 2) / 5 + 1;
         let month = if mp < 10 { mp + 3 } else { mp - 9 };
         let year = yoe + era * 400 + u64::from(month <= 2);
+        // In one word for a program, `{:#}`.
+        let (gap, zone) = if f.alternate() {
+            ("T", "Z")
+        } else {
+            (" ", " UTC")
+        };
         write!(
             f,
-            "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+            "{year:04}-{month:02}-{day:02}{gap}{:02}:{:02}{zone}",
             rest / 3600,
             rest % 3600 / 60
         )

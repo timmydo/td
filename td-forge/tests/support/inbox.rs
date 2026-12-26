@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 const TOPIC: &str = "refs/heads/work/topic";
 const MAIN: &str = "refs/heads/main";
@@ -68,7 +70,30 @@ struct Fixture {
     scratch: TempDir,
 }
 
+/// Every file under `dir`, by name, with its bytes.
+fn files(dir: &Path, all: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = path.symlink_metadata().unwrap().file_type();
+        if kind.is_dir() {
+            files(&path, all);
+        } else if kind.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            all.insert(path, bytes);
+        }
+    }
+}
+
 impl Fixture {
+    /// The store and the repository, as their files hold them.
+    fn held(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut all = BTreeMap::new();
+        files(self.db.store(), &mut all);
+        files(&self.scratch.join("repo"), &mut all);
+        assert!(all.values().any(|bytes| !bytes.is_empty()));
+        all
+    }
+
     fn race(&self, args: &[&str]) {
         use std::process::Stdio;
         let spawn = || {

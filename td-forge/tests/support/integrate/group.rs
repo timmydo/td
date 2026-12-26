@@ -896,7 +896,7 @@ fn a_builder_checks_a_group_as_one_change() {
     assert_eq!(line.land(), [TOPIC, OTHER]);
     let log = line.f.run(&["landing-log", "repo"]);
     assert_eq!(log.matches(&digest).count(), 4, "{log}");
-    // Whoever may write one of the branches reads what the check said.
+    // Every agent reads what the check said, of its branches or not.
     let ask = |name: &str, grant: &str| {
         let f = &line.f;
         f.run(&["set-agent", "repo", name, "0", grant, "trusted-sha1"]);
@@ -905,11 +905,10 @@ fn a_builder_checks_a_group_as_one_change() {
         let out = ask.output().unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
-    for (n, topic) in [TOPIC, OTHER].iter().enumerate() {
+    for (n, topic) in [TOPIC, OTHER, THIRD].iter().enumerate() {
         let said = ask(&format!("agent{n}"), topic);
         assert!(said.starts_with(&format!("pass full {} ", OTHER)), "{said}");
     }
-    assert_eq!(ask("another", THIRD), "");
 }
 
 #[test]

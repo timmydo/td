@@ -12,7 +12,7 @@ fn page(line: &Line, topic: &str) -> String {
 }
 
 /// Three pushed and prepared branches, and a key that may write them.
-fn three(scope: &str) -> Line {
+pub(super) fn three(scope: &str) -> Line {
     let line = Line::on(world(scope, RULES));
     for (topic, file) in [(TOPIC, "c/one"), (OTHER, "c/two"), (THIRD, "c/three")] {
         line.push(topic, file, "new\n");

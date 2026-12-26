@@ -381,6 +381,10 @@ impl Database {
         ));
     }
 
+    pub fn store(&self) -> &Path {
+        self.store.path()
+    }
+
     pub fn run(&self) -> &Path {
         self.run.path()
     }

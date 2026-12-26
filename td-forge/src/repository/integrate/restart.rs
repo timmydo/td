@@ -85,14 +85,165 @@ pub(super) fn waiting() -> Option<Waiting> {
     })
 }
 
+impl Waiting {
+    fn latest_ms(self) -> u64 {
+        checks::timestamp_ms().saturating_add(self.left.saturating_mul(1000))
+    }
+}
+
 impl std::fmt::Display for Waiting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let latest = checks::timestamp_ms().saturating_add(self.left.saturating_mul(1000));
         write!(
             f,
             "Update installed, restarts after the running check, at the latest at {}",
-            overrides::Utc(latest)
+            overrides::Utc(self.latest_ms())
         )
+    }
+}
+
+/// What td-admin says of its last update, beside the state file.
+const UPDATE: &str = "update";
+const UPDATE_LIMIT: u64 = 128;
+/// Its words for it (td-update/ADMIN.md, "Restart when idle").
+const WORDS: &[&str] = &[
+    "queued",
+    "fetching",
+    "building",
+    "installing",
+    "installed",
+    "waiting",
+    "restarting",
+    "rolling-back",
+    "rolled-back",
+    "failed",
+    "restart-failed",
+    "interrupted",
+    "unknown",
+];
+
+fn commit(id: &str) -> Option<Id> {
+    Id::from_hex(Format::Sha1, id).or_else(|| Id::from_hex(Format::Sha256, id))
+}
+
+/// The commit of the system that runs, as its image names it.
+pub(super) struct System(Option<Id>);
+
+pub(super) fn running() -> System {
+    let path = Path::new("/etc/os-release");
+    let text = td_fs::read_bounded_real_file(path, "system release", 4096).ok();
+    let text = text.as_deref().and_then(|t| std::str::from_utf8(t).ok());
+    System(text.and_then(built))
+}
+
+fn built(release: &str) -> Option<Id> {
+    let mut lines = release.lines();
+    let id = lines.find_map(|line| line.strip_prefix("BUILD_ID="))?;
+    commit(id.trim_matches('"'))
+}
+
+impl std::fmt::Display for System {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(id) => write!(f, "{id}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
+/// How far the last update of this machine is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Told {
+    job: u64,
+    word: &'static str,
+    commit: Option<Id>,
+}
+
+/// Exactly what td-admin writes, or nothing.
+fn told(text: &str) -> Option<Told> {
+    let mut words = text.strip_suffix('\n')?.split(' ');
+    let job = previous_number(words.next()?).ok()?;
+    let word = words.next()?;
+    let word = WORDS.iter().find(|w| **w == word)?;
+    let commit = match words.next()? {
+        "-" => None,
+        id => Some(commit(id)?),
+    };
+    words.next().is_none().then_some(Told { job, word, commit })
+}
+
+/// One line on the last update, for `status`.
+pub(super) enum Update {
+    /// This machine has none, or its td-admin tells nothing.
+    None,
+    Unknown,
+    Is {
+        told: Told,
+        since_ms: u64,
+        /// The system that it installed runs.
+        runs: bool,
+        /// When a restart that waits comes at the latest.
+        latest_ms: Option<u64>,
+    },
+}
+
+pub(super) fn update() -> Update {
+    let Some(state) = std::env::var_os(STATE) else {
+        return Update::None;
+    };
+    match update_beside(Path::new(&state)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Update::None,
+        Err(_) | Ok(None) => Update::Unknown,
+        Ok(Some((told, since_ms))) => Update::Is {
+            told,
+            since_ms,
+            runs: matches!(told.word, "installed" | "waiting" | "restarting")
+                && told.commit.is_some()
+                && told.commit == running().0,
+            latest_ms: waiting()
+                .filter(|w| w.job == told.job)
+                .map(|w| w.latest_ms()),
+        },
+    }
+}
+
+fn update_beside(state: &Path) -> io::Result<Option<(Told, u64)>> {
+    let mut buf = [0; 4096];
+    let parent = state.parent().ok_or_else(invalid)?;
+    let path = ready::child_path(parent, UPDATE, &mut buf)?;
+    let since = path.symlink_metadata()?.modified()?;
+    let text = td_fs::read_bounded_real_file(path, "update state", UPDATE_LIMIT)?;
+    let since = since.duration_since(std::time::SystemTime::UNIX_EPOCH);
+    let since = since.map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(0));
+    Ok(std::str::from_utf8(&text)
+        .ok()
+        .and_then(told)
+        .map(|told| (told, since)))
+}
+
+impl std::fmt::Display for Update {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::Is {
+            told,
+            since_ms,
+            runs,
+            latest_ms,
+        } = self
+        else {
+            return f.write_str(match self {
+                Self::None => "none",
+                _ => "unknown",
+            });
+        };
+        f.write_str(if *runs { "runs" } else { told.word })?;
+        match told.commit {
+            Some(id) => write!(f, " {id}")?,
+            None => f.write_str(" -")?,
+        }
+        write!(f, " job {} since {:#}", told.job, overrides::Utc(*since_ms))?;
+        match latest_ms {
+            Some(ms) => write!(f, " restarts-by {:#}", overrides::Utc(*ms)),
+            None => Ok(()),
+        }
     }
 }
 

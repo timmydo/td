@@ -326,6 +326,9 @@ pub(super) fn run(
 }
 
 /// Landings and the owner's moves of main, merged in generation order.
+///
+/// `landing-log REPO [AFTER]`, a page at a time: nothing is sent while a
+/// snapshot is held, as a slow reader would pin it.
 pub(super) fn history(
     admission: &impl Reservations,
     path: &Path,
@@ -338,11 +341,11 @@ pub(super) fn history(
         td_alloc::push_in(admission, lines, (g, text)).map_err(|_| refs::Error::Allocation)?;
         Ok::<_, Failure>(())
     };
-    connect(|db| {
-        Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| {
-            current(db)?;
-            loop {
+    loop {
+        let (mut lines, bound) = connect(|db| {
+            Objects::open(path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                current(db)?;
                 let mut lines = Vec::new();
                 landings(db, after, |g, text| line(&mut lines, g, text))?;
                 let landed = lines.len();
@@ -373,21 +376,21 @@ pub(super) fn history(
                     .into_iter()
                     .filter_map(|(n, last)| last.filter(|_| n == PAGE))
                     .min();
-                lines.sort_unstable_by_key(|(g, _)| *g);
-                for (g, text) in &lines {
-                    if bound.is_none_or(|end| *g <= end) {
-                        writeln!(out, "{text}")?;
-                    }
-                }
-                match bound {
-                    Some(end) if end > after => after = end,
-                    Some(_) => return Err(invalid().into()),
-                    None => return Ok(()),
-                }
+                Ok((lines, bound))
+            })
+        })?;
+        lines.sort_unstable_by_key(|(g, _)| *g);
+        for (g, text) in &lines {
+            if bound.is_none_or(|end| *g <= end) {
+                writeln!(out, "{text}")?;
             }
-        })
-    })?;
-    Ok(out.flush()?)
+        }
+        match bound {
+            Some(end) if end > after => after = end,
+            Some(_) => return Err(invalid().into()),
+            None => return Ok(out.flush()?),
+        }
+    }
 }
 
 fn landings(

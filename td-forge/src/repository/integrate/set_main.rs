@@ -7,6 +7,7 @@ pub(super) fn run(
     admission: &(impl Reservations + Sync),
     path: &Path,
     mut args: impl Iterator<Item = OsString>,
+    mut out: impl Write,
 ) -> Result<(), Failure> {
     let (Some(name), Some(expected)) = (args.next(), args.next()) else {
         return Err(Failure::Usage);
@@ -30,7 +31,10 @@ pub(super) fn run(
         expected,
         overrides::CLI_ACTOR,
         reason,
-    )
+    )?;
+    // Whoever types it means it for themselves.
+    writeln!(out, "Agents can read this reason in the landing log")?;
+    Ok(out.flush()?)
 }
 
 fn set(

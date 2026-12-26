@@ -1,11 +1,21 @@
-//! What an agent's key may read about the checks and reviews of the
-//! branches it writes.
+//! What an agent's key may read about the forge: DESIGN.md, "What an agent
+//! may read".
 use super::*;
 use standing::{Mark, Place};
+use td_alloc::SmallText;
+mod state;
 
 /// The requests, with the project as the first argument.
-pub(in crate::repository) const AGENT: &[&str] =
-    &["checks", "check-output", "reviews", "review-request"];
+pub(in crate::repository) const AGENT: &[&str] = &[
+    "status",
+    "approvals",
+    "builders",
+    "checks",
+    "check-output",
+    "landing-log",
+    "reviews",
+    "review-request",
+];
 
 /// Printable ASCII, tabs and line feeds stay. Submitted code chose the rest.
 fn plain(byte: u8) -> bool {
@@ -38,19 +48,17 @@ fn place(mark: Option<&Mark>, line: &[Mark], out: &mut impl Write) -> io::Result
     }
 }
 
-/// What an approved branch waits for. It names no other branch, which the
-/// key's grant may not cover.
-fn approved(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> io::Result<()> {
-    out.write_all(b"    approved: ")?;
+/// What an approved branch waits for, as the end of a line.
+fn waits(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> io::Result<()> {
     match &mark.group {
         _ if matches!(state, "approved" | "overridden") => {
-            writeln!(out, "The owner lands this version by hand")
+            write!(out, "The owner lands this version by hand")
         }
-        _ if mark.consent.held => writeln!(out, "On hold until the owner releases it"),
-        _ if look.paused => writeln!(out, "Automatic landing is paused"),
-        _ if !look.allowed => writeln!(out, "Automatic landing is off"),
+        _ if mark.consent.held => write!(out, "On hold until the owner releases it"),
+        _ if look.paused => write!(out, "Automatic landing is paused"),
+        _ if !look.allowed => write!(out, "Automatic landing is off"),
         _ if mark.wanting(state) == standing::PART => {
-            writeln!(out, "The owner lands its first commits by hand")
+            write!(out, "The owner lands its first commits by hand")
         }
         Some(group) if mark.gate.allowed && !mark.gate.wait => {
             let others = group.more.saturating_add(1);
@@ -59,12 +67,12 @@ fn approved(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) 
                 _ => ("Checked", ""),
             };
             let s = if others == 1 { "" } else { "s" };
-            writeln!(
+            write!(
                 out,
                 "{did} together with {others} other approved PR{s}{then}"
             )
         }
-        _ => writeln!(out, "{}", mark.wanting(state)),
+        _ => write!(out, "{}", mark.wanting(state)),
     }
 }
 
@@ -103,14 +111,16 @@ fn show(item: &queue::Item, look: &order::Look, out: &mut impl Write) -> io::Res
     if let Some(told) = look.plan.tell(item.revision) {
         writeln!(out, "    {told}")?;
     }
-    match mark {
-        Some(mark) => approved(look, mark, review::status_of(item, Some(mark)).1, out),
-        None => Ok(()),
+    if let Some(mark) = mark {
+        out.write_all(b"    approved: ")?;
+        waits(look, mark, review::status_of(item, Some(mark)).1, out)?;
+        writeln!(out)?;
     }
+    Ok(())
 }
 
-/// Run an agent's request. It needs the access a push needs, and covers
-/// the branches that access lets it write.
+/// Run an agent's request. It needs the access a push needs. What it reads
+/// is the project's, as the branches are that the key may fetch.
 pub(in crate::repository) fn agent<'a>(
     admission: &impl Reservations,
     path: &Path,
@@ -119,10 +129,25 @@ pub(in crate::repository) fn agent<'a>(
     mut args: impl Iterator<Item = &'a str>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    enum Ask {
+        Status,
+        Approvals,
+        Builders,
+        /// All branches, or those that the key may write.
+        Checks(bool),
+        Output([u8; 32]),
+        Landed(u64),
+    }
     check_name(actor)?;
-    let job = match (op, args.next(), args.next()) {
-        ("checks", None, None) => None,
-        ("check-output", Some(job), None) => Some(checks::digest(job)?),
+    let ask = match (op, args.next(), args.next()) {
+        ("status", None, None) => Ask::Status,
+        ("approvals", None, None) => Ask::Approvals,
+        ("builders", None, None) => Ask::Builders,
+        ("checks", None, None) => Ask::Checks(false),
+        ("checks", Some("all"), None) => Ask::Checks(true),
+        ("check-output", Some(job), None) => Ask::Output(checks::digest(job)?),
+        ("landing-log", None, None) => Ask::Landed(0),
+        ("landing-log", Some(after), None) => Ask::Landed(previous_number(after)?),
         ("reviews", Some(topic), None) => {
             return opinion::show(admission, path, Some(actor), topic, out);
         }
@@ -131,39 +156,57 @@ pub(in crate::repository) fn agent<'a>(
         }
         _ => return Err(Failure::Usage),
     };
-    // Nothing is sent while the snapshot is held: a slow reader would pin it.
-    // A job that is unknown, unfinished or another branch's gets one answer.
+    // Nothing is sent while a snapshot is held: a slow reader would pin it.
+    // A job that is unknown or unfinished gets one answer.
     let (grant, report) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
             let (grant, _) = ssh::authorized(db, admission, actor, format)?;
-            let Some(job) = job else {
+            let Ask::Output(job) = ask else {
                 return Ok((grant, None));
             };
             let digest = ready::report_digest(db, &job)?.ok_or(Failure::MissingReport)?;
-            let group = group::of_job(admission, db, &job)?;
-            Ok((grant, Some((objects, job, digest, group))))
+            Ok((grant, Some((objects, job, digest))))
         })
     })?;
-    let Some((objects, job, digest, group)) = report else {
-        let look = order::Look::new(admission, path)?;
-        if let Some(waiting) = restart::waiting() {
-            writeln!(out, "{waiting}")?;
+    match ask {
+        Ask::Status => return state::status(admission, path, out),
+        Ask::Approvals => return state::approvals(admission, path, out),
+        Ask::Builders => return state::builders(admission, path, out),
+        Ask::Landed(after) => {
+            writeln!(
+                out,
+                "# generation ticket branch push:tip source-base through against result \
+                 tree context attempt evidence [result-attempt result-evidence] review"
+            )?;
+            writeln!(
+                out,
+                "# generation id branch set-main forward|rewrite by against result at-ms reason"
+            )?;
+            return land::history(admission, path, after, out);
         }
-        let own = |item: &&queue::Item| receive::covers(&grant, &item.name);
-        for item in look.queue.items.iter().filter(own) {
-            show(item, &look, &mut out)?;
+        Ask::Checks(all) => {
+            let look = order::Look::new(admission, path)?;
+            if let Some(waiting) = restart::waiting() {
+                writeln!(out, "{waiting}")?;
+            }
+            writeln!(
+                out,
+                "# branch push:tip state full full-job result result-job place after"
+            )?;
+            let shown = |item: &&queue::Item| all || receive::covers(&grant, &item.name);
+            for item in look.queue.items.iter().filter(shown) {
+                show(item, &look, &mut out)?;
+            }
+            return Ok(out.flush()?);
         }
-        return Ok(out.flush()?);
-    };
+        Ask::Output(_) => {}
+    }
+    let (objects, job, digest) = report.ok_or_else(invalid)?;
     let data = ready::load_report(admission, &objects, &job, &digest)?;
     let record = ready::Record::parse(&data)?;
     let [branch, pin, ..] = record.request.selection;
-    let mut names = std::iter::once(branch).chain(group.iter().map(|m| m.topic.as_str()));
-    if !names.any(|name| receive::covers(&grant, name)) {
-        return Err(Failure::MissingReport);
-    }
     let stage = match record.request.prior {
         Some(_) => "record",
         None => "full",

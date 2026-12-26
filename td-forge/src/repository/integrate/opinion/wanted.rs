@@ -175,6 +175,51 @@ impl Reviewers {
     }
 }
 
+/// A reviewer of the project and what it does.
+pub(in super::super) struct Reviewer {
+    pub(in super::super) name: SmallText<64>,
+    /// When it last asked for work.
+    pub(in super::super) asked_ms: u64,
+    /// The pushes it reads now; the rest are zero.
+    reads: [u64; RUNS + 1],
+}
+
+impl Reviewer {
+    pub(in super::super) fn reading(&self) -> impl Iterator<Item = u64> + '_ {
+        self.reads.iter().copied().filter(|push| *push != 0)
+    }
+
+    /// As `Reviewers::load` judges it.
+    pub(in super::super) fn online(&self, now: u64) -> bool {
+        self.reading().next().is_some() || now.saturating_sub(self.asked_ms) < ONLINE_MS
+    }
+}
+
+pub(in super::super) fn reviewers(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+) -> Result<Vec<Reviewer>, Failure> {
+    let now = checks::timestamp_ms();
+    let mut all: Vec<Reviewer> = Vec::new();
+    db.query("reviewers", &[], |r| {
+        let reviewer = Reviewer {
+            name: SmallText::copy(text(&r, 1)?).ok_or_else(invalid)?,
+            asked_ms: number(&r, 5)?,
+            reads: [0; RUNS + 1],
+        };
+        td_alloc::push_in(admission, &mut all, reviewer).map_err(|_| refs::Error::Allocation.into())
+    })?;
+    runs(db, |run| {
+        let mut named = all.iter_mut();
+        if let Some(r) = named.find(|r| r.name.as_str() == run.reviewer && run.until_ms > now) {
+            let free = r.reads.iter_mut().find(|push| **push == 0);
+            *free.ok_or(refs::Error::Limit)? = run.revision;
+        }
+        Ok(())
+    })?;
+    Ok(all)
+}
+
 fn ask_of(db: &mut Db<'_>, revision: u64) -> Result<Option<Ask>, Failure> {
     let mut ask = None;
     db.query("review_request", &[Arg::Value(Uint(revision))], |r| {

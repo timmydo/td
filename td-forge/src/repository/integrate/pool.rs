@@ -14,6 +14,7 @@ const SLOTS: u64 = 16;
 const LAST: u64 = SLOTS - 1;
 const SMALL: &str = ".small";
 pub(super) const FRESH: Duration = Duration::from_secs(15);
+pub(super) const FRESH_MS: u64 = 15_000;
 
 pub(super) fn eligible(retry: bool, prepared: u64, prerequisite: Option<u64>) -> u64 {
     // An explicit retry has no queue interval. An automatic claim, also
@@ -67,6 +68,28 @@ fn marker(
         }
         Err(e) => Err(e),
     }
+}
+
+/// When a connection of builder `ordinal` last gave a sign of life, in
+/// milliseconds, 0 for never. It locks nothing: an endpoint that finds its
+/// mark locked, or a sweep that does, would take that for another's.
+pub(super) fn seen(root: &File, ordinal: u64) -> io::Result<u64> {
+    let mut last = 0;
+    for index in 0..SLOTS {
+        let mut buf = [0; 96];
+        let root = root.as_raw_fd();
+        let name = format_args!("/proc/self/fd/{root}/builder-{ordinal}-{index}");
+        let path = format_into(&mut buf, name).map_err(|_| invalid())?;
+        match Path::new(path).symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            meta => {
+                let at = meta?.modified()?.duration_since(SystemTime::UNIX_EPOCH);
+                let ms = at.map_err(|_| invalid())?.as_millis();
+                last = last.max(u64::try_from(ms).map_err(|_| invalid())?);
+            }
+        }
+    }
+    Ok(last)
 }
 
 fn acquired(result: Result<(), TryLockError>) -> io::Result<bool> {

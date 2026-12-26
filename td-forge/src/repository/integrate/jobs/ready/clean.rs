@@ -44,7 +44,7 @@ impl Verdict {
         ("run", Self::Run),
     ];
 
-    fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         let found = Self::WORDS.iter().find(|(_, verdict)| *verdict == self);
         found.map_or("", |(word, _)| word)
     }

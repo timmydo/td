@@ -1566,6 +1566,12 @@ read says nothing. A clean check of main is no job of the forge and is not
 waited for: one that has its machine to itself goes on without the
 connection, and another starts again when that machine is next idle.
 
+Beside that file td-admin keeps `update`, which says how far its last update
+is; [`status`](#what-an-agent-may-read) reads it and nothing else does. The
+forge takes it only from a regular file of at most 128 bytes, following no
+link, that holds exactly a job's number, one of the words of
+td-update/ADMIN.md and a commit or `-`. Anything else is `unknown`.
+
 ### Lost jobs
 
 Only the endpoint that offered a job (`serve-builder`, `serve-ready`
@@ -2400,16 +2406,9 @@ mismatches. On uncertain delivery inspect the logs before retrying.
 for a registered job. Never interpret raw output on a terminal.
 Protect backups like the private review service.
 
-An agent reads the checks of its own branches with the SSH key it pushes
-with, naming its project:
-
-```text
-checks PROJECT
-check-output PROJECT JOB
-```
-
-`checks` prints one line for each queued branch the key's grant lets it
-write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB PLACE BELOW`. STATE is the
+`checks`, which an agent asks for, prints one line for each queued branch
+that the key's grant lets it write, and `checks PROJECT all` for every one:
+`BRANCH REVISION:TIP STATE FULL JOB RECORD JOB PLACE BELOW`. STATE is the
 [queue's](#integration-queue). FULL and RECORD are the latest attempts of
 the full and the result check, `-` where there is none, each followed by
 its job or `-`; for a branch of the open [group](#a-group) FULL is the
@@ -2420,21 +2419,96 @@ a review alone would put it there, or `out`. BELOW is the branch it
 Lines of four spaces say more. Where a check of the branch is due and does
 not run, one has [the reason](#the-order-of-checks), such as `Waiting for a
 builder: 2 checks go first`. For an approved branch one starts `approved: `
-and says what its landing waits for, as the PR page does, but names no other
-branch.
-While an installed update waits for the running checks, a line before all
-others says so ([A restart for an update](#a-restart-for-an-update)).
+and says what its landing waits for, as the PR page does.
+While an installed update waits for the running checks, a line before the
+header says so ([A restart for an update](#a-restart-for-an-update)).
 `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
 SHOWN LENGTH`, BRANCH being the last of a group, and then the SHOWN bytes the report retains of the LENGTH
 the check wrote. Printable ASCII, tabs and line feeds are unchanged and
 every other byte is `\xNN`, so the reply is safe on a terminal. It is
 still text that submitted code chose: a reader treats it as data.
 
-Both need the access a push needs, checked when the request arrives, and
-change nothing. A job that is unknown, unfinished, without a report or of
-a branch outside the grant, or a group of none in it, gets the same refusal, which tells an agent
-nothing about another's checks. An agent has no request to start or retry
-a check, approve or land.
+A job that is unknown, unfinished or without a report gets one refusal. An
+agent has no request to start or retry a check, approve or land.
+
+### What an agent may read
+
+An agent reads the state of the whole project with the SSH key it pushes
+with, so that it need not guess it or ask the owner. These requests name the
+project and change nothing:
+
+| Request | Says |
+| --- | --- |
+| `status PROJECT` | a summary: main and its policy, the update, and counts of the rest |
+| `approvals PROJECT` | which pull requests are approved, for which push, and what each waits for |
+| `builders PROJECT` | the builders, what each checks now, the last check of main from an empty disk, and the reviewers |
+| `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all |
+| `check-output PROJECT JOB` | what a finished check wrote |
+| `landing-log PROJECT [AFTER]` | the landing record ("Local landing"), after a generation |
+
+A line that starts with `#` names the columns or says something to a person;
+a program skips it. Columns are separated by one space and `-` is an empty
+one. The last column of `approvals` is a sentence. A line of four spaces
+belongs to the line before it. Times are UTC, as in `2026-12-26T21:10Z`.
+
+`status` prints one line for each of these words:
+
+- `main COMMIT`, and `main-moved by landing|set-main of BRANCH to COMMIT
+  generation N at TIME`, where a landing by hand has no time;
+- `check-policy VERSION SCOPE SUITE`;
+- `landing on|off`, or `landing paused by NAME at TIME`. It is off while main
+  has no valid [landing policy](#landing-policy);
+- `update WORD COMMIT job N since TIME`, and `restarts-by TIME` while a
+  restart waits. WORD is that of root's update service (`../td-update/ADMIN.md`,
+  "Restart when idle"), or `runs` once the system it installed is the running
+  one. `update none` is a machine that had no update, or one
+  without that service; `update unknown` one whose file says nothing the
+  forge knows;
+- `runs COMMIT store N`: the commit of the running system, `unknown` for an
+  image that names none, and the store's version;
+- `branches open N approved N in-line N`, `checks running N waiting N`,
+  `builders idle N busy N away N` and `reviewers online N away N reading N`.
+
+`approvals` prints `BRANCH in-force|ended CURRENT-PUSH APPROVED-PUSH BY AT
+PLACE WAITS-FOR`. A [standing approval](#standing-approval) lasts through
+pushes, so one is `in-force` though the two numbers differ. PLACE is as in
+`checks`. `ended` is a push that was approved itself, and why that is over;
+of an approval given on an earlier push only that it is not listed. A last
+line says that a branch not listed as `in-force` has no approval in force.
+
+`builders` prints `builder NAME idle|busy|away LAST-SEEN CAPACITY RUNNING`,
+`check BUILDER STAGE SINCE JOB BRANCH[,BRANCH...]` for each check that a
+builder took and did not end, `no-room BUILDER FREE NEEDED` for one that
+takes none for want of disk space, `main-check BUILDER VERDICT COMMIT
+CONTRADICTED on|off` for its [clean check](#the-clean-check), and `reviewer
+NAME online|away LAST-ASKED BRANCH[,BRANCH...]`. A builder that prepares a
+candidate for long can show as `away`.
+
+Each request needs the access a push needs, checked when it arrives: an
+enabled grant of the current epoch for this project. The branches of the
+grant do not matter, as every agent may fetch every branch. The keys of
+reviewers, builders and readers reach none of these requests. None takes a
+lock: the state of a builder is read from the times of its marks and not
+from their locks, so that no landing, claim or push waits. None sends
+anything while it holds a database snapshot, so a slow reader pins none.
+
+What a stolen agent key therefore reads, besides every commit: who approved
+what and when, the reasons the owner gave for [setting main](#set-main),
+the names and load of builders and reviewers, which commit the forge runs
+and when it restarts, and what every check wrote. No request shows a key,
+a fingerprint, an address, a session, an identifier that approves or cancels
+anything, a path of the forge, or an update's log or error.
+
+The output of a check is what the program of the branch printed, and that
+program sees no secret to print. In a [disposable
+guest](#disposable-td-guests) it can show the guest: the host name
+`td-ready`, the account `builder`, paths below `/job`, the processor's model
+and the memory's size, the guest's own system, main's commits, the branch's,
+the pinned sources, and which steps passed before. The worker's SSH key,
+settings, paths, name and network are not in the guest. On a worker without
+`--kvm` it can also show the machine's host name, its kernel and mounts and
+the programs under `/usr`, which is one more reason to use such a worker
+only for trusted branches.
 
 ### Live check logs
 
@@ -3667,7 +3741,8 @@ existing branch other than main. EXPECTED is main's current tip, a
 lease: if main has moved the command fails with "main is not at the
 expected commit" and changes nothing. A branch already at main's tip
 is refused. REASON follows the [check override](#check-override)
-rule, and the CLI records the actor `operator`.
+rule, and the CLI records the actor `operator`. Agents read it in the landing
+log, which the command says when it is done.
 
 Main becomes the branch's tip with the branch's snapshot as stored,
 adopted as a fork adopts it: the root and up to 64 increments copy
@@ -5773,6 +5848,9 @@ format. The scenarios and what each limit allows:
 - The queue, PR, commit, history, builders, publication and log pages:
   each under a pinned count of queries and rows for a queue of six PRs,
   a little above today's, and the warm read bounds.
+- What [an agent reads](#what-an-agent-may-read) of six approved PRs on a
+  moved main: each request under a pinned count of queries and rows, no
+  transaction and the warm read bounds.
 - The issue pages with 1,024 open issues of the longest text: each under
   a pinned count of queries and rows, a search included.
 - The pages of a PR that changes two lines of a file of over 2 MiB:

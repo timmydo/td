@@ -504,6 +504,23 @@ impl<A: Reservations> compare::Contents for Closures<'_, '_, '_, '_, A> {
     }
 }
 
+/// Why an approval ended, by the store's word for it; none is in force.
+/// `current` says that the store was not restored since.
+pub(super) fn ended(word: &str, current: bool) -> Result<Option<&'static str>, Failure> {
+    Ok(Some(match word {
+        "canceled" => "Canceled",
+        "replaced" => "Replaced by a later approval",
+        "decision" => "Ended by a later decision",
+        "landed" => "Ended by a landing",
+        "removed" => "Ended when the branch was removed or replaced",
+        "main-set" => "Ended when the branch became main",
+        "waits" => "Ended when reviews of two pushes in a row had asked for a fix",
+        "-" if !current => "Ended by a restore",
+        "-" => return Ok(None),
+        _ => return Err(invalid().into()),
+    }))
+}
+
 /// Whether a landing of the branch ended this approval, given on `ticket`.
 pub(super) fn ended_by_landing(
     path: &Path,

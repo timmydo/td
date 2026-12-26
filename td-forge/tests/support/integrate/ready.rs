@@ -137,6 +137,9 @@ fn isolated_ready_and_record() {
     }
 }
 
+/// What an agent's list of checks begins with.
+const CHECKS: &str = "# branch push:tip state full full-job result result-job place after\n";
+
 fn as_agent(f: &Fixture, actor: &str, line: &str) -> std::process::Output {
     f.command(&["ssh", "repo", "td.git", actor])
         .env("SSH_ORIGINAL_COMMAND", line)
@@ -165,7 +168,8 @@ fn agent_reads_its_checks(f: &Fixture, format: &str, pass: bool, tip: &str) {
         assert!(error.contains(why), "{line}: {error}");
     };
     let list = ask("alpha", "checks td.git");
-    let fields: Vec<_> = list.trim_end_matches('\n').split(' ').collect();
+    let row = list.strip_prefix(CHECKS).unwrap().trim_end_matches('\n');
+    let fields: Vec<_> = row.split(' ').collect();
     let [branch, pin, state, full, full_job, record, record_job, place, below]: [&str; 9] =
         fields.try_into().unwrap();
     assert_eq!((branch, pin), (TOPIC, format!("3:{tip}").as_str()));
@@ -182,7 +186,9 @@ fn agent_reads_its_checks(f: &Fixture, format: &str, pass: bool, tip: &str) {
     let missing = "no check output for this job";
     for (job, stage, words) in jobs {
         let line = format!("check-output td.git {job}");
+        let held = f.held();
         let output = ask("alpha", &line);
+        assert!(f.held() == held, "{line} changed a file");
         let head = format!("{verdict} {stage} {TOPIC} 3:{tip} ");
         assert!(output.starts_with(&head), "{output}");
         assert!(output.contains(words), "{output}");
@@ -195,10 +201,12 @@ fn agent_reads_its_checks(f: &Fixture, format: &str, pass: bool, tip: &str) {
         assert!(output
             .bytes()
             .all(|b| matches!(b, b'\t' | b'\n' | b' '..=b'~')));
-        refuse("beta", &line, missing);
+        // So does a key that may not write the branch.
+        assert_eq!(ask("beta", &line), output);
         refuse("gamma", &line, "access denied");
     }
-    assert_eq!(ask("beta", "checks td.git"), "");
+    assert_eq!(ask("beta", "checks td.git"), CHECKS);
+    assert_eq!(ask("beta", "checks td.git all"), list);
     refuse("gamma", "checks td.git", "access denied");
     let unknown = format!("check-output td.git {EVIDENCE}");
     refuse("alpha", &unknown, missing);
@@ -1026,15 +1034,16 @@ fn agents_list_unprepared_and_running_checks() {
         assert!(r.status.success(), "{r:?}");
         String::from_utf8(r.stdout).unwrap()
     };
-    assert_eq!(list(), format!("{TOPIC} {pin} unprepared - - - - - -\n"));
+    let none = format!("{CHECKS}{TOPIC} {pin} unprepared - - - - - -\n");
+    assert_eq!(list(), none);
     prepare(&f, &pin, &base, &tip, "0");
     let idle = format!(
-        "{TOPIC} {pin} unchecked unchecked - unchecked - - -\n    Waiting for a builder: it is next\n"
+        "{CHECKS}{TOPIC} {pin} unchecked unchecked - unchecked - - -\n    Waiting for a builder: it is next\n"
     );
     assert_eq!(list(), idle);
     let line = f.run(&["claim-check", "repo", SUITE]);
     let job = line.split(' ').next().unwrap();
-    let running = format!("{TOPIC} {pin} running running {job} unchecked - - -\n");
+    let running = format!("{CHECKS}{TOPIC} {pin} running running {job} unchecked - - -\n");
     assert_eq!(list(), running);
     let output = format!("check-output td.git {job}");
     let r = as_agent(&f, "alpha", &output);
