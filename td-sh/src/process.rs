@@ -1385,17 +1385,17 @@ pub(crate) struct InterruptibleChild {
 }
 
 /// The process group a command runs in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lead {
+#[derive(Clone, Copy)]
+enum Lead<'a> {
     /// The shell's.
     Shared,
     /// One of its own, as a prompt's foreground job.
     Own,
-    /// The same, for one started in the background: it does not wait to be given
-    /// the terminal.
+    /// The same, for the prompt's own `&`: it does not wait to be given the
+    /// terminal.
     Behind,
     /// That of the job it is a part of.
-    Join(u32),
+    Join(&'a crate::group::Program),
 }
 
 /// Spawn a child that does NOT inherit the interrupt guard's ignore.
@@ -1459,14 +1459,14 @@ enum Lead {
 fn spawn_uninherited(
     sh: &mut Shell,
     cmd: &mut Command,
-    lead: Lead,
+    lead: Lead<'_>,
     gate: Option<&Gate>,
 ) -> std::io::Result<crate::fd_exec::Child> {
-    let controlled = lead != Lead::Shared;
+    let controlled = !matches!(lead, Lead::Shared);
     match lead {
         Lead::Shared => {}
         Lead::Own | Lead::Behind => drop(cmd.process_group(0)),
-        Lead::Join(group) => drop(i32::try_from(group).map(|group| cmd.process_group(group))),
+        Lead::Join(place) => place.enlist(cmd)?,
     }
     // What THIS shell wants its child to have, which is POSIX's rule: a signal
     // it ignores is inherited ignored, and everything else is default -- a
@@ -2591,10 +2591,10 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
             let id = word.strip_prefix('-').unwrap_or(word).parse().ok();
             id.and_then(|id| sh.jobs.led_by(id))
         };
-        match at.map(|at| (at, sh.jobs.leader(at))) {
-            Some((at, Some(id))) => {
+        match at.map(|at| (at, sh.jobs.target(at))) {
+            Some((at, Some((id, pause)))) => {
                 add(format_args!("-{id}"))?;
-                let job = (at, sh.jobs.pause(at));
+                let job = (at, pause);
                 crate::allocation::push_in(&sh.allowance, &mut named, job).map_err(exec::oom)?;
             }
             None if !word.starts_with('%') => add(format_args!("{word}"))?,
@@ -2649,9 +2649,10 @@ fn launch(
     file: &OsStr,
     word: &str,
     args: &[&OsStr],
-    lead: Lead,
+    lead: Lead<'_>,
 ) -> R<(std::io::Result<crate::fd_exec::Child>, Option<Gate>)> {
-    let gated = lead == Lead::Own && !cfg!(test) && launchable(sh, std::path::Path::new(file));
+    let gated =
+        matches!(lead, Lead::Own) && !cfg!(test) && launchable(sh, std::path::Path::new(file));
     let file = sh.cwd.program(&sh.allowance, file);
     let file = file.map_err(|_| Sig::Allocation)?;
     if gated {
@@ -2864,12 +2865,7 @@ fn run_external(
     let word = arg0.unwrap_or(program);
     let args: Vec<&OsStr> = argv.iter().skip(1).map(OsStr::new).collect();
     let controlled = sh.prompts() && !replacing && crate::sys::owns_terminal();
-    let lead = match &sh.group {
-        _ if controlled => Lead::Own,
-        Some(_) if sh.offer.as_ref().is_some_and(crate::jobs::Offer::stands) => Lead::Behind,
-        Some(member) => Lead::Join(member.group().id()),
-        None => Lead::Shared,
-    };
+    let alone = sh.offer.as_ref().is_some_and(crate::jobs::Offer::leads);
     let text = if controlled {
         sh.job_text(argv)?
     } else {
@@ -2882,12 +2878,18 @@ fn run_external(
     }
     // One that has already come would not reach the child.
     exec::interrupt_pending(sh)?;
-    let place = match (lead, &sh.group) {
-        (Lead::Join(_), Some(member)) => match member.group().enter() {
-            Ok(place) => Some(place),
-            Err(signal) => return Err(Sig::Interrupt(128 + signal)),
+    let place = match &sh.group {
+        Some(member) if !controlled && !alone => match member.enter() {
+            Some(place) => Some(place),
+            None => return Err(crate::group::KILLED),
         },
         _ => None,
+    };
+    let lead = match &place {
+        _ if controlled => Lead::Own,
+        Some(place) => Lead::Join(place),
+        None if alone => Lead::Behind,
+        None => Lead::Shared,
     };
     let (mut spawned, mut gate) = launch(sh, program, resolved.as_os_str(), word, &args, lead)?;
     // A file the kernel will not execute -- no `#!`, not an ELF -- is a
@@ -2924,13 +2926,17 @@ fn run_external(
         }
     };
 
+    let mut place = place;
+    if let Some(place) = &mut place {
+        place.joined(&child);
+    }
     if let Some(offer) = sh.offer.take().filter(|_| !child.is_captured()) {
-        match offer.accept(child) {
+        match offer.accept((child, place)) {
             Ok(()) => {
                 sh.set_status(0);
                 return Ok(());
             }
-            Err(kept) => child = kept,
+            Err(kept) => (child, place) = kept,
         }
     }
 
@@ -2956,15 +2962,11 @@ fn run_external(
         }
         result
     } else {
-        let mut place = place;
-        if let Some(place) = &mut place {
-            place.joined(child.id());
-        }
         // One that came before the child did not reach it, and stays pending. One
         // that came as it started may have: it did if the child lives through it.
         let unanswered = who.pending() && !lives_through_interrupts(sh, child.id());
         let ended = match place {
-            Some(place) => place.wait(child.id()),
+            Some(place) => place.wait(&mut child),
             None => child.wait(),
         };
         ended

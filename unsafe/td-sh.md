@@ -32,10 +32,14 @@ caller and restores the prior eight-byte mask. The exact-child
 (WUNTRACED | WCONTINUED, 10) or poll background changes
 (WUNTRACED | WNOHANG | WCONTINUED, 11). A stopped child stays waitable.
 `fg` restores its terminal modes and foreground ownership before resuming
-it. `bg` resumes it in place. Two signals can be sent: SIGCONT (18) to the
-negative group ID of an owned unreaped child whose PID exceeds one, and
-SIGTSTP (20) to one owned unreaped child. A program started with `&` at a
-prompt leads a group in the same way.
+it. `bg` resumes it in place. Three signals can be sent: SIGCONT (18) and
+SIGTTIN (21) to the negative group ID of an owned unreaped child whose PID
+exceeds one, and SIGTSTP (20) to one owned unreaped child. A program
+started with `&` at a prompt leads a group in the same way.
+
+`wait4`, `kill` and a handover of the terminal to a child take no PID. They
+are methods of `sys::OwnChild`, which only a spawn makes, and once its own
+`wait4` has seen the child end they signal nothing and hand nothing over.
 
 A prompt's pipeline, subshell or other asynchronous list runs on interpreter
 threads, and has no one process that lives as long as it does. The shell
@@ -53,8 +57,11 @@ back, as a `trap` of the job's own shell says. `TIOCGPGRP` answers on the
 session's own terminal alone, which tells it from any other that the thread
 may read. The job's programs join the group with
 `CommandExt::process_group`. A program that joined after a Ctrl-Z was typed
-is sent the SIGTSTP it missed. The terminal goes to the holder's group until
-the job stops or ends. Where no holder can be started, and in every script,
+is sent the SIGTSTP it missed. A thread that reads the terminal while the job
+is in the background has the group sent SIGTTIN, as the kernel does where a
+program reads. The terminal goes to the holder's group until the job stops or
+ends. The holder is waited for once no program can join its group any more, or
+a signal has ended it. Where no holder can be started, and in every script,
 these lists share the shell's group.
 
 An interactive shell that owns its terminal ignores SIGTSTP and SIGTTOU:
@@ -404,11 +411,11 @@ the holder's reports advance, and its programs get SIGINT and SIGQUIT at
 their defaults: the terminal sends the keys to the foreground group alone.
 A program counts as having had the key once it is in the group. A key that
 came while it was joining is taken for its own if `/proc/PID/status` says
-that it catches or ignores SIGINT, and for the list's otherwise. While a
-thread of the job reads the terminal the keys go to the shell's group, and
-the shell passes on what its handler counts; a prompt under `trap '' INT`
-has the handler for as long as the job is in front, and then the ignore
-back. The next paragraph is about a shell that has no job control.
+that it catches or ignores SIGINT, and for the list's otherwise. The keys go
+to the job's group also while a thread of the job reads the terminal, since
+the holder reads it for the thread. What the prompt does with a signal does
+not change meanwhile, an ignore of `trap '' INT` included. The next paragraph
+is about a shell that has no job control, and about `&` within a job.
 
 A background job of an interactive shell has no count, and SIGINT and
 SIGQUIT are ignored in what it starts, as POSIX has it for an

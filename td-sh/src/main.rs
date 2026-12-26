@@ -1686,7 +1686,7 @@ mod confinement {
         let name = concat!("syscall", "4");
         assert_eq!(
             code.matches(name).count(),
-            21,
+            22,
             "unexpected raw syscall site"
         );
         assert_eq!(
@@ -1712,8 +1712,9 @@ mod confinement {
             "SYS_FCNTL,fdasusize,F_GETFD,0,0)",
             "SYS_FCNTL,fdasusize,F_SETFD,FD_CLOEXEC,0)",
             "SYS_DUP3,src.as_raw_fd()asusize,destasusize,0,0,",
-            "SYS_WAIT4,pidasusize,(&mutstatusas*muti32)asusize,options,0,",
+            "SYS_WAIT4,self.pidasusize,(&mutstatusas*muti32)asusize,options,0,",
             "SYS_KILL,(-group)asusize,18,0,0)",
+            "SYS_KILL,(-group)asusize,21,0,0)",
             "SYS_KILL,pidasusize,20,0,0)",
             "SYS_RT_SIGPROCMASK,0,(&moreas*constu64)asusize,(&mutpreviousas*mutu64)asusize,SIGSETSIZE,",
             "SYS_RT_SIGPROCMASK,2,(&previousas*constu64)asusize,0,SIGSETSIZE,",
@@ -1740,11 +1741,29 @@ mod confinement {
             "letend=u32::MAXasusize;",
             "letmutstatus=0i32;",
             "letoptions=matchhow{Wait::Exit=>0,Wait::Job=>2,Wait::PollJob=>1|2|8,Wait::Change=>2|8,};",
-            "letgroup=positive_pid(pid)?;ifgroup<=1{returnErr(std::io::ErrorKind::InvalidInput.into());}",
+            // Whom a signal or the terminal can go to: a child that a spawn made,
+            // until its end has been seen.
+            "letchild=command.spawn()?;letpid=i32::try_from(child.id())",
+            "End::Unseen=>Ok(self.pid),_=>Err(",
+            "self.unreaped().and_then(|pid|matchpid{..=1=>Err(",
+            "letpid=self.unreaped()?;",
+            "hand_terminal(self.group()?)}",
+            "letown=i32::try_from(std::process::id())",
+            "hand_terminal(own)}",
             "block(Mask(1<<(22-1)))?;",
             "block(Mask(1<<(2-1)|1<<(3-1)|1<<(20-1)))}",
         ] {
             assert_eq!(squeezed.matches(pin).count(), 1, "{pin}");
+        }
+        for (name, count) in [
+            ("letgroup=self.group()?;", 2),
+            ("Self{pid,end:End::Unseen,}", 1),
+            ("OwnChild{", 2),
+            ("hand_terminal(", 3),
+            ("self.pid", 3),
+            ("self.end=", 2),
+        ] {
+            assert_eq!(squeezed.matches(name).count(), count, "{name}");
         }
         // No other set of signals is blocked: these are the two above, `block`
         // and `restore_mask` themselves, the type and what `block` returns.

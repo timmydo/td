@@ -360,52 +360,121 @@ pub(super) enum Wait {
     Change,
 }
 
-pub(super) fn wait_child(pid: u32, how: Wait) -> std::io::Result<Option<std::process::ExitStatus>> {
-    use std::os::unix::process::ExitStatusExt;
-    let pid = positive_pid(pid)?;
-    let options = match how {
-        Wait::Exit => 0,
-        Wait::Job => 2,             // WUNTRACED
-        Wait::PollJob => 1 | 2 | 8, // WNOHANG | WUNTRACED | WCONTINUED
-        Wait::Change => 2 | 8,      // WUNTRACED | WCONTINUED
-    };
-    let mut status = 0i32;
-    loop {
-        let ret = syscall4(
-            SYS_WAIT4,
-            pid as usize,
-            (&mut status as *mut i32) as usize,
-            options,
-            0,
-        );
-        if ret != -4 {
-            return fd_result(ret)
-                .map(|got| (got != 0).then(|| std::process::ExitStatus::from_raw(status)));
+/// Whether a child's PID is still its own.
+enum End {
+    Unseen,
+    Seen(std::process::ExitStatus),
+    /// The kernel knows no such child of this process.
+    Unknown,
+}
+
+/// A child of this process and, for the kernel, the holder of its PID until
+/// `wait` has seen it end: nothing else waits for it. A signal and the terminal
+/// go nowhere but to one of these, and to none that has been seen to end, so
+/// neither reaches a process that has come by the number since.
+pub(super) struct OwnChild {
+    pid: i32,
+    end: End,
+}
+
+impl OwnChild {
+    pub(super) fn spawn(command: &mut std::process::Command) -> std::io::Result<Self> {
+        let child = command.spawn()?;
+        let pid = i32::try_from(child.id()).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        Ok(Self {
+            pid,
+            end: End::Unseen,
+        })
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.pid.unsigned_abs()
+    }
+
+    /// `None` where there is nothing to report yet. An end is reported each time.
+    pub(super) fn wait(&mut self, how: Wait) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        const ECHILD: i32 = 10;
+        match self.end {
+            End::Unseen => {}
+            End::Seen(status) => return Ok(Some(status)),
+            End::Unknown => return Err(std::io::Error::from_raw_os_error(ECHILD)),
+        }
+        let options = match how {
+            Wait::Exit => 0,
+            Wait::Job => 2,             // WUNTRACED
+            Wait::PollJob => 1 | 2 | 8, // WNOHANG | WUNTRACED | WCONTINUED
+            Wait::Change => 2 | 8,      // WUNTRACED | WCONTINUED
+        };
+        let mut status = 0i32;
+        let ret = loop {
+            let ret = syscall4(
+                SYS_WAIT4,
+                self.pid as usize,
+                (&mut status as *mut i32) as usize,
+                options,
+                0,
+            );
+            if ret != -4 {
+                break ret;
+            }
+        };
+        let got = fd_result(ret).inspect_err(|e| {
+            if e.raw_os_error() == Some(ECHILD) {
+                self.end = End::Unknown;
+            }
+        })?;
+        if got == 0 {
+            return Ok(None);
+        }
+        let status = std::process::ExitStatus::from_raw(status);
+        if status.stopped_signal().is_none() && !status.continued() {
+            self.end = End::Seen(status);
+        }
+        Ok(Some(status))
+    }
+
+    /// The PID, while it is this child's.
+    fn unreaped(&self) -> std::io::Result<i32> {
+        const ESRCH: i32 = 3;
+        match self.end {
+            End::Unseen => Ok(self.pid),
+            _ => Err(std::io::Error::from_raw_os_error(ESRCH)),
         }
     }
-}
 
-fn positive_pid(pid: u32) -> std::io::Result<i32> {
-    i32::try_from(pid)
-        .ok()
-        .filter(|p| *p > 0)
-        .ok_or(std::io::ErrorKind::InvalidInput.into())
-}
-
-/// kill(-1, ...) denotes every accessible process. A job group is always
-/// led by an unreaped child with a PID greater than one.
-pub(super) fn continue_job(pid: u32) -> std::io::Result<()> {
-    let group = positive_pid(pid)?;
-    if group <= 1 {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+    /// The group this child leads. kill(-1, ...) denotes every accessible process,
+    /// so none is led by a PID that is not greater than one.
+    fn group(&self) -> std::io::Result<i32> {
+        self.unreaped().and_then(|pid| match pid {
+            ..=1 => Err(std::io::ErrorKind::InvalidInput.into()),
+            pid => Ok(pid),
+        })
     }
-    fd_result(syscall4(SYS_KILL, (-group) as usize, 18, 0, 0)).map(drop)
-}
 
-/// SIGTSTP for one child, which is this process's and unreaped.
-pub(super) fn suspend_child(pid: u32) -> std::io::Result<()> {
-    let pid = positive_pid(pid)?;
-    fd_result(syscall4(SYS_KILL, pid as usize, 20, 0, 0)).map(drop)
+    /// SIGCONT for the group this child leads.
+    pub(super) fn resume_group(&self) -> std::io::Result<()> {
+        let group = self.group()?;
+        fd_result(syscall4(SYS_KILL, (-group) as usize, 18, 0, 0)).map(drop)
+    }
+
+    /// SIGTTIN for it, as the kernel sends where one of the group reads the
+    /// terminal from the background.
+    pub(super) fn stop_group_for_input(&self) -> std::io::Result<()> {
+        let group = self.group()?;
+        fd_result(syscall4(SYS_KILL, (-group) as usize, 21, 0, 0)).map(drop)
+    }
+
+    /// SIGTSTP for this child alone.
+    pub(super) fn suspend(&self) -> std::io::Result<()> {
+        let pid = self.unreaped()?;
+        fd_result(syscall4(SYS_KILL, pid as usize, 20, 0, 0)).map(drop)
+    }
+
+    /// Give the terminal to the group this child leads.
+    pub(super) fn bring_forward(&self) -> std::io::Result<()> {
+        hand_terminal(self.group()?)
+    }
 }
 
 /// A kernel refusal, as the negative errno the raw ABI returns in place of
@@ -605,10 +674,15 @@ pub(super) fn block_keys() -> std::io::Result<Mask> {
     block(Mask(1 << (2 - 1) | 1 << (3 - 1) | 1 << (20 - 1)))
 }
 
+/// Take the terminal back for this process's own group.
+pub(super) fn take_terminal() -> std::io::Result<()> {
+    let own = i32::try_from(std::process::id()).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    hand_terminal(own)
+}
+
 /// Linux sends SIGTTOU when a background group reclaims the terminal.
 /// Block it only on this thread for the ioctl, restoring the exact prior mask.
-pub(super) fn foreground(pid: u32) -> std::io::Result<()> {
-    let group = positive_pid(pid)?;
+fn hand_terminal(group: i32) -> std::io::Result<()> {
     let previous = block(Mask(1 << (22 - 1)))?;
     let result = ioctl(0, TIOCSPGRP, (&group as *const i32) as usize);
     restore_mask(previous)?;
@@ -902,6 +976,39 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The PID of a child is signalled, and its group given the terminal, until its
+    /// end has been collected. From then on the number is anybody's.
+    #[test]
+    fn a_collected_child_is_out_of_reach() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        const ESRCH: Option<i32> = Some(3);
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "exit 7"]).process_group(0);
+        let mut child = OwnChild::spawn(&mut command).unwrap();
+        // It keeps its PID when it has ended, which nobody has seen yet.
+        child.resume_group().unwrap();
+        child.suspend().unwrap();
+        child.resume_group().unwrap();
+        let ended = loop {
+            let status = child.wait(Wait::Change).unwrap().unwrap();
+            if status.stopped_signal().is_none() && !status.continued() {
+                break status;
+            }
+        };
+        assert_eq!(ended.code(), Some(7));
+        for refused in [
+            child.resume_group(),
+            child.stop_group_for_input(),
+            child.suspend(),
+            child.bring_forward(),
+        ] {
+            assert_eq!(refused.unwrap_err().raw_os_error(), ESRCH);
+        }
+        for how in [Wait::Exit, Wait::PollJob] {
+            assert_eq!(child.wait(how).unwrap(), Some(ended));
+        }
     }
 
     /// `poll_readable` ISSUES the syscall and gets the kernel's answer.

@@ -301,32 +301,32 @@ impl<'a> Io<'a> {
     }
 }
 
-enum Process {
-    Native(std::process::Child),
-    Pid(u32),
-}
-
 pub(super) struct Child {
-    process: Process,
+    process: sys::OwnChild,
     drains: Vec<Drain>,
 }
 
 impl Child {
     /// Wait for the process, but not for what it wrote: `finish_drains` does.
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
-        match &mut self.process {
-            Process::Native(c) => c.wait(),
-            Process::Pid(pid) => {
-                sys::wait_child(*pid, sys::Wait::Exit)?.ok_or(io::ErrorKind::Other.into())
-            }
-        }
+        let ended = self.process.wait(sys::Wait::Exit)?;
+        ended.ok_or(io::ErrorKind::Other.into())
     }
 
     /// The status if the process has ended. Stopping is not ending.
     pub(super) fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         use std::os::unix::process::ExitStatusExt;
-        let seen = sys::wait_child(self.id(), sys::Wait::PollJob)?;
+        let seen = self.watch(sys::Wait::PollJob)?;
         Ok(seen.filter(|status| status.stopped_signal().is_none() && !status.continued()))
+    }
+
+    pub(super) fn watch(&mut self, how: sys::Wait) -> io::Result<Option<ExitStatus>> {
+        self.process.wait(how)
+    }
+
+    /// Ctrl-Z for it alone.
+    pub(super) fn suspend(&self) -> io::Result<()> {
+        self.process.suspend()
     }
 
     /// Whether a thread of this shell has to copy what the process writes.
@@ -355,10 +355,7 @@ impl Child {
     }
 
     pub(super) fn id(&self) -> u32 {
-        match &self.process {
-            Process::Native(child) => child.id(),
-            Process::Pid(pid) => *pid,
-        }
+        self.process.id()
     }
 }
 
@@ -408,7 +405,7 @@ impl TerminalJob {
         } else {
             sys::Wait::Job
         };
-        let status = sys::wait_child(self.child.id(), how)?;
+        let status = self.child.watch(how)?;
         if let Some(status) = status {
             self.stopped = status.stopped_signal();
             if self.stopped.is_none() && !status.continued() {
@@ -422,7 +419,7 @@ impl TerminalJob {
 
     pub fn resume(&mut self) -> io::Result<()> {
         if self.stopped.is_some() {
-            sys::continue_job(self.child.id())?;
+            self.child.process.resume_group()?;
             self.stopped = None;
         }
         Ok(())
@@ -435,14 +432,14 @@ impl TerminalJob {
         if let Some(modes) = self.modes.as_ref().filter(|_| resume) {
             modes.set()?;
         }
-        if let Err(error) = sys::foreground(self.child.id()) {
+        if let Err(error) = self.child.process.bring_forward() {
             shell_modes.set()?;
             return Err(error);
         }
         // An interrupt from before the handover went to the shell's group. A job
         // brought forward is left as it was for it.
         if resume && who.pending() {
-            sys::foreground(std::process::id())?;
+            sys::take_terminal()?;
             shell_modes.set()?;
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -463,7 +460,7 @@ impl TerminalJob {
             }
             Ok(status)
         })();
-        sys::foreground(std::process::id())?;
+        sys::take_terminal()?;
         if result
             .as_ref()
             .is_ok_and(|status| status.stopped_signal().is_some())
@@ -500,9 +497,9 @@ pub(super) fn spawn(
                 .map_err(oom)?;
         }
         if io.mappings.is_empty() {
-            cmd.spawn().map(Process::Native)
+            sys::OwnChild::spawn(cmd)
         } else {
-            io.private(|| cmd.spawn().map(|child| Process::Pid(child.id())))
+            io.private(|| sys::OwnChild::spawn(cmd))
         }
     })();
     drop(io);

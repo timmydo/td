@@ -1939,8 +1939,9 @@ pub fn run_command(sh: &mut Shell, cmd: &Cmd) -> R<()> {
 /// Abandon the command list once an interactive shell has counted an interrupt.
 /// Asked at the same choke point, which every turn of a loop passes.
 pub(crate) fn interrupt_pending(sh: &Shell) -> R<()> {
-    if let Some(signal) = sh.group.as_ref().and_then(|job| job.group().checkpoint()) {
-        return Err(Sig::Interrupt(128 + signal));
+    let job = sh.group.as_ref();
+    if job.is_some_and(|job| !job.group().checkpoint()) {
+        return Err(group::KILLED);
     }
     if sh.listening().pending() {
         return Err(Interrupted.into());

@@ -65,6 +65,18 @@ impl<'a> Case<'a> {
             "first" => format!("{{ {body}; }} | cat"),
             "last" => format!(": | {{ {body}; }}"),
             "subst" => format!("echo \"$( {body} )\""),
+            "own-amp" => "echo \"$( ./child body & )\"".to_owned(),
+            "sub-amp" => "( ./child body & wait )".to_owned(),
+            "sub-amps" => format!("( {{ {body}; }} & wait )"),
+            "first-amp" => "{ ./child body & wait; } | cat".to_owned(),
+            "last-amp" => ": | { ./child body & wait; }".to_owned(),
+            "subst-amp" => "( echo \"$( ./child body & )\" )".to_owned(),
+            "amp-amp" => "( ( ./child body & wait ) & wait )".to_owned(),
+            "sub-sub" => format!("( ( {body} ) )"),
+            "sub-pipe" => "( ./child body | cat )".to_owned(),
+            "sub-subst" => format!("( echo \"$( {body} )\" )"),
+            "sub-proc" => "( cat <( ./child body ) )".to_owned(),
+            "proc" => "cat <( ./child body )".to_owned(),
             other => return Err(other.into()),
         };
         Ok(match self.front {
@@ -188,7 +200,9 @@ impl Run<'_> {
             }
             match event {
                 "^C" => self.shell.terminal.master().write_all(INTERRUPT)?,
-                "^Z-fg" | "^Z-bg" => self.shell.terminal.master().write_all(SUSPEND)?,
+                "^Z-fg" | "^Z-bg" | "^Z-kill" | "^Z-exit" => {
+                    self.shell.terminal.master().write_all(SUSPEND)?;
+                }
                 "TERM" | "KILL" => {
                     let group = self.shell.leader()?;
                     let sent = std::process::Command::new("/bin/sh")
@@ -211,6 +225,10 @@ impl Run<'_> {
             if !self.state()? {
                 break;
             }
+            if matches!(event, "^Z-kill" | "^Z-exit") {
+                self.end()?;
+                break;
+            }
             self.said.push(format!("/{resume}"));
             let prompts = self.paste(&format!("{resume}; echo re''st=$?"))?;
             if !prompts || resume == "bg" && doing != "reads" {
@@ -218,11 +236,60 @@ impl Run<'_> {
             }
         }
         self.settle()?;
-        let left = self.shell.others()?;
+        let left = self.left()?;
         if !left.is_empty() {
             self.said.push(format!("left={left}"));
+            // It is to end with the case.
+            if doing != "reads" {
+                let_on(&self.hold)?;
+                self.settle()?;
+                if !self.left()?.is_empty() {
+                    self.said.push("stuck".to_owned());
+                }
+            }
         }
         Ok(self.said.join(" "))
+    }
+
+    /// The states of the processes that are still there. The leader of a group is
+    /// td-sh's own affair as long as anything else is in it.
+    fn left(&self) -> Outcome<String> {
+        let all = self.shell.session()?;
+        let leads = |pid: &str| {
+            let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            words.starts_with(b"td-sh-holder\0")
+        };
+        let alone = |it: &(String, String, String)| {
+            !all.iter().any(|other| other.0 != it.0 && other.2 == it.2)
+        };
+        let left = all.iter().filter(|it| !leads(&it.0) || alone(it));
+        let mut left: Vec<&str> = left.map(|it| it.1.as_str()).collect();
+        left.sort_unstable();
+        Ok(left.concat())
+    }
+
+    /// End the stopped job with `kill`, or leave it.
+    fn end(&mut self) -> Outcome<()> {
+        if self.case.event == "^Z-kill" {
+            self.said.push("/kill".to_owned());
+            self.prompt("kill %1")?;
+            self.state()?;
+            return Ok(());
+        }
+        self.said.push("/exit".to_owned());
+        // The first one may only warn.
+        if self.paste("exit")? {
+            self.shell.say("exit")?;
+        }
+        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        self.prompts = false;
+        while self.shell.session.0.try_wait()?.is_none() {
+            if std::time::Instant::now() > limit {
+                return Err("the shell does not leave".into());
+            }
+            std::thread::yield_now();
+        }
+        Ok(())
     }
 }
 

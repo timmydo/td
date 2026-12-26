@@ -10,6 +10,19 @@
 #           first     { BODY; } | cat
 #           last      : | { BODY; }
 #           subst     echo "$( BODY )"
+#         and, for what is nested in a job:
+#           sub-amp    ( ./child FILE & wait )
+#           sub-amps   ( { BODY; } & wait )
+#           first-amp  { ./child FILE & wait; } | cat
+#           last-amp   : | { ./child FILE & wait; }
+#           subst-amp  ( echo "$( ./child FILE & )" )
+#           amp-amp    ( ( ./child FILE & wait ) & wait )
+#           sub-sub    ( ( BODY ) )
+#           sub-pipe   ( ./child FILE | cat )
+#           sub-subst  ( echo "$( BODY )" )
+#           sub-proc   ( cat <( ./child FILE ) )
+#           proc       cat <( ./child FILE )
+#           own-amp    echo "$( ./child FILE & )"
 # front   how it comes to the front: `here` as it is, `&fg` as `… & fg`, `later`
 #         as `… &` and a line with `fg`; `back` is `… &` left in the background
 # prompt  the trap of the prompt, and
@@ -17,15 +30,17 @@
 #         - for the default
 # doing   `reads` a line of the terminal, `waits` in a read of a fifo, or `runs`
 #         a program that does
-# event   Ctrl-C, Ctrl-Z and then `fg` or `bg`, a signal to its group, or the end
+# event   Ctrl-C, Ctrl-Z and then `fg`, `bg`, `kill %1` or `exit`, a signal to its
+#         group, or the end
 #
 # The job is pasted as `JOB; echo rest=$?` and a line `echo more`. The answer has
 # in order what is shown: got= what it read, `ran` by its program, its end=, the
 # rest= of its line, `more`, and ?STATUS at the next prompt. `on` says that the
 # event neither ended nor stopped the job, which then gets what it waits for.
-# Stopped and Running are what `jobs` says, /fg and /bg what is done about it,
-# `no-terminal` a prompt whose group is not in front, and left= the states of
-# processes that are still there at the end.
+# Stopped and Running are what `jobs` says, /fg, /bg, /kill and /exit what is
+# done about it, `no-terminal` a prompt whose group is not in front, and left=
+# the states of processes that are still there at the end. They then get what
+# they wait for, and `stuck` says that one stays nevertheless.
 #
 # The answers are those of bash 5.2. Where td-sh means to differ, its own comes
 # first, then a word and what bash says:
@@ -36,8 +51,14 @@
 #   trap    the command of a trap for a signal is not run, and the signal does
 #           what it would without one
 #   shared  a `$( )` is no process of its own, and where it ignores Ctrl-C the
-#           line it is part of does not get one
-#   whole   a job is one: a stage's or a `$( )`'s trap speaks for all of it
+#           line it is part of does not get one. Nor is a nested `( )`, which then is
+#           not left either
+#   whole   a job is one: a stage's or a `$( )`'s trap speaks for all of it, that of a
+#           subshell nested in it for none, and it is stopped or over when
+#           every program of it is
+#   async   a command with `&` that is no job of its own ignores Ctrl-C, in a `$( )`
+#           of the prompt too
+#   kill    a stopped job is over, and bash leaves it stopped
 
 program here none none reads KILL = rest=137 more ?0
 program here none none reads TERM = rest=143 more ?0
@@ -337,3 +358,215 @@ subst &fg none none reads end = got=typed end=0 rest=0 more ?0
 
 subst back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
 subst back none none waits end = got=on end=0 ?0
+amp-amp &fg none none waits KILL = rest=137 more ?0
+amp-amp &fg none none waits ^C = ?130 left=S got=on end=0 ! shared: more ?0 left=SS got=on end=0
+amp-amp &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+amp-amp back none none waits end = got=on end=0 ?0
+amp-amp here none none waits KILL = rest=137 more ?0
+amp-amp here none none waits TERM = rest=143 more ?0
+amp-amp here none none waits ^C = ?130 left=S got=on end=0 ! shared: more ?0 left=SS got=on end=0
+amp-amp here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+amp-amp here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+amp-amp here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+amp-amp here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+amp-amp here none none waits end = got=on end=0 rest=0 more ?0
+amp-amp later none none waits ^C = ?130 left=S got=on end=0 ! shared: more ?0 left=SS got=on end=0
+amp-amp later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-amp &fg none none waits KILL = rest=137 more ?0
+first-amp &fg none none waits ^C = ?130 left=S ! paste: more ?0 left=S
+first-amp &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+first-amp back none none waits end = got=on end=0 ?0
+first-amp here none none waits KILL = rest=137 more ?0
+first-amp here none none waits TERM = rest=143 more ?0
+first-amp here none none waits ^C = ?130 left=S ! paste: more ?0 left=S
+first-amp here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+first-amp here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+first-amp here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-amp here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+first-amp here none none waits end = got=on end=0 rest=0 more ?0
+first-amp later none none waits ^C = ?130 left=S ! paste: more ?0 left=S
+first-amp later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last-amp &fg none none waits KILL = rest=137 more ?0
+last-amp &fg none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+last-amp &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=128 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+last-amp back none none waits end = got=on end=0 ?0
+last-amp here none none waits KILL = rest=137 more ?0
+last-amp here none none waits TERM = rest=143 more ?0
+last-amp here none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+last-amp here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=128 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+last-amp here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=128 more ?0 Stopped /exit
+last-amp here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last-amp here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=128 more ?0 Stopped /kill ?0
+last-amp here none none waits end = got=on end=0 rest=0 more ?0
+last-amp later none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+last-amp later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+own-amp &fg none none waits KILL = rest=137 more ?0
+own-amp &fg none none waits ^C = ?130 left=S ! async: rest=130 more ?0
+own-amp &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+own-amp here none none waits KILL = no job
+own-amp here none none waits TERM = no job
+own-amp here none none waits ^C = ?130 left=S ! async: more ?0
+own-amp here none none waits ^Z-bg = on got=on end=0 rest=0 more ?0
+own-amp here none none waits ^Z-exit = on got=on end=0 rest=0 more ?0
+own-amp here none none waits ^Z-fg = on got=on end=0 rest=0 more ?0
+own-amp here none none waits ^Z-kill = on got=on end=0 rest=0 more ?0
+own-amp here none none waits end = got=on end=0 rest=0 more ?0
+proc &fg none none waits KILL = rest=137 more ?0
+proc &fg none none waits ^C = ?130 ! paste: more ?0
+proc &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+proc back none none waits end = got=on end=0 ?0
+proc here none none waits KILL = rest=137 more ?0 left=S
+proc here none none waits TERM = rest=143 more ?0 left=S
+proc here none none waits ^C = ?130 left=S ! paste: more ?0 left=S
+proc here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+proc here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+proc here none none waits ^Z-kill = ?148 Stopped /kill ?0 left=S ! paste: rest=148 more ?0 Stopped /kill ?0 left=S
+proc here none none waits end = got=on end=0 rest=0 more ?0
+proc later none none waits ^C = ?130 ! paste: more ?0
+proc later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-amp &fg none none waits KILL = rest=137 more ?0
+sub-amp &fg none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amp &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-amp back none none waits end = got=on end=0 ?0
+sub-amp here int0 none waits ^C = on got=on end=0 rest=0 more ?0
+sub-amp here none int0 waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amp here none none waits KILL = rest=137 more ?0
+sub-amp here none none waits TERM = rest=143 more ?0
+sub-amp here none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amp here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-amp here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-amp here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-amp here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-amp here none none waits end = got=on end=0 rest=0 more ?0
+sub-amp here none term0 waits TERM = rest=143 more ?0 left=S got=on end=0
+sub-amp here none tstp0 waits ^Z-fg = on got=on end=0 ?148 Stopped /fg rest=0 ?0 ! whole: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-amp here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+sub-amp here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
+sub-amp later none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amp later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-amps &fg none none waits KILL = rest=137 more ?0
+sub-amps &fg none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amps &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-amps back none none waits end = got=on end=0 ?0
+sub-amps here int0 none waits ^C = on got=on end=0 rest=0 more ?0
+sub-amps here none int0 waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amps here none none waits KILL = rest=137 more ?0
+sub-amps here none none waits TERM = rest=143 more ?0
+sub-amps here none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amps here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-amps here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-amps here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-amps here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-amps here none none waits end = got=on end=0 rest=0 more ?0
+sub-amps here none term0 waits TERM = rest=143 more ?0 ! whole: rest=143 more ?0 left=S got=on end=0
+sub-amps here none tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-amps here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+sub-amps here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
+sub-amps later none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
+sub-amps later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-pipe &fg none none waits KILL = rest=137 more ?0
+sub-pipe &fg none none waits ^C = ?130 ! paste: more ?0
+sub-pipe &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-pipe back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+sub-pipe back none none waits end = got=on end=0 ?0
+sub-pipe here int0 none waits ^C = on got=on end=0 rest=0 more ?0
+sub-pipe here none int0 waits ^C = on ?130 ! paste: on rest=130 more ?0
+sub-pipe here none none reads TERM = rest=143 more ?0
+sub-pipe here none none reads ^C = ?130 ! paste: more ?0
+sub-pipe here none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+sub-pipe here none none reads ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-pipe here none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+sub-pipe here none none reads ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-pipe here none none reads end = got=typed end=0 rest=0 more ?0
+sub-pipe here none none waits KILL = rest=137 more ?0
+sub-pipe here none none waits TERM = rest=143 more ?0
+sub-pipe here none none waits ^C = ?130 ! paste: more ?0
+sub-pipe here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-pipe here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-pipe here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-pipe here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-pipe here none none waits end = got=on end=0 rest=0 more ?0
+sub-pipe here none term0 waits TERM = on rest=143 more ?0 ! whole: rest=143 more ?0 left=S
+sub-pipe here none tstp0 waits ^Z-fg = on ?148 Stopped /fg got=on end=0 rest=0 ?0 ! whole: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-pipe here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+sub-pipe here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
+sub-pipe later none none waits ^C = ?130 ! paste: more ?0
+sub-pipe later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-proc &fg none none waits KILL = rest=137 more ?0
+sub-proc &fg none none waits ^C = ?130 ! paste: more ?0
+sub-proc &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-proc back none none waits end = got=on end=0 ?0
+sub-proc here none none waits KILL = rest=137 more ?0
+sub-proc here none none waits TERM = rest=143 more ?0
+sub-proc here none none waits ^C = ?130 ! paste: more ?0
+sub-proc here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-proc here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-proc here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-proc here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-proc here none none waits end = got=on end=0 rest=0 more ?0
+sub-proc later none none waits ^C = ?130 ! paste: more ?0
+sub-proc later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-sub &fg none none waits KILL = rest=137 more ?0
+sub-sub &fg none none waits ^C = ?130 ! paste: more ?0
+sub-sub &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-sub back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+sub-sub back none none waits end = got=on end=0 ?0
+sub-sub here int0 none waits ^C = on got=on end=0 rest=0 more ?0
+sub-sub here none int0 waits ^C = on got=on end=0 rest=0 more ?0
+sub-sub here none none reads TERM = rest=143 more ?0
+sub-sub here none none reads ^C = ?130 ! paste: more ?0
+sub-sub here none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+sub-sub here none none reads ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-sub here none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+sub-sub here none none reads ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-sub here none none reads end = got=typed end=0 rest=0 more ?0
+sub-sub here none none waits KILL = rest=137 more ?0
+sub-sub here none none waits TERM = rest=143 more ?0
+sub-sub here none none waits ^C = ?130 ! paste: more ?0
+sub-sub here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-sub here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-sub here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-sub here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-sub here none none waits end = got=on end=0 rest=0 more ?0
+sub-sub here none term0 waits TERM = rest=143 more ?0 ! whole: on got=on end=0 rest=0 more ?0
+sub-sub here none tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! whole: on got=on end=0 rest=0 more ?0
+sub-sub here term0 none waits TERM = on got=on end=0 rest=0 more ?0
+sub-sub here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
+sub-sub later none none waits ^C = ?130 ! paste: more ?0
+sub-sub later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-subst &fg none none waits KILL = rest=137 more ?0
+sub-subst &fg none none waits ^C = ?130 ! paste: more ?0
+sub-subst &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-subst back none none reads end = ?0 Stopped /fg got=typed end=0 rest=0 ?0
+sub-subst back none none waits end = got=on end=0 ?0
+sub-subst here none none reads TERM = rest=143 more ?0
+sub-subst here none none reads ^C = ?130 ! paste: more ?0
+sub-subst here none none reads ^Z-bg = ?148 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0 ! paste: rest=148 more ?0 Stopped /bg rest=0 ?0 Stopped /fg got=typed end=0 rest=0
+sub-subst here none none reads ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-subst here none none reads ^Z-fg = ?148 Stopped /fg got=typed end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=typed end=0 rest=0 ?0
+sub-subst here none none reads ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+sub-subst here none none reads end = got=typed end=0 rest=0 more ?0
+sub-subst here none none waits KILL = rest=137 more ?0
+sub-subst here none none waits TERM = rest=143 more ?0
+sub-subst here none none waits ^C = ?130 ! paste: more ?0
+sub-subst here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+sub-subst here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+sub-subst here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-subst here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! kill: rest=148 more ?0 Stopped /kill ?0 Stopped left=Z stuck
+sub-subst here none none waits end = got=on end=0 rest=0 more ?0
+sub-subst later none none waits ^C = ?130 ! paste: more ?0
+sub-subst later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subst-amp &fg none none waits KILL = rest=137 more ?0
+subst-amp &fg none none waits ^C = ?130 left=S ! async: on more ?0
+subst-amp &fg none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+subst-amp back none none waits end = got=on end=0 ?0
+subst-amp here none none waits KILL = rest=137 more ?0
+subst-amp here none none waits TERM = rest=143 more ?0
+subst-amp here none none waits ^C = ?130 left=S ! async: on more ?0
+subst-amp here none none waits ^Z-bg = ?148 Stopped /bg rest=0 got=on end=0 ?0 ! paste: rest=148 more ?0 Stopped /bg rest=0 got=on end=0 ?0
+subst-amp here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more ?0 Stopped /exit
+subst-amp here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subst-amp here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
+subst-amp here none none waits end = got=on end=0 rest=0 more ?0
+subst-amp later none none waits ^C = ?130 left=S ! async: on more ?0
+subst-amp later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0

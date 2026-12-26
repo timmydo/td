@@ -61,6 +61,12 @@
 //! the shell up when it leaves: the kernel hangs it up, and the first try to leave
 //! only warns.
 //!
+//! WITHIN SUCH A JOB there is no job control: a program that `( … & )` starts is
+//! in the group of the whole, ignores Ctrl-C, stops and dies with the rest, and
+//! may go on once the rest is over. Its thread stays to wait for it, since the
+//! job is stopped only when each of its programs is. Nothing waits for that
+//! thread but `wait`.
+//!
 //! A JOB'S STDIN IS `/dev/null`, which POSIX 2.9.3 requires of an asynchronous
 //! list wherever job control is disabled, which is all but at a prompt. It reads as a nicety
 //! and is the opposite: the script's own stdin is one descriptor with one
@@ -83,7 +89,7 @@ use crate::allocation::{self, FormatError, Reservations};
 use crate::ast::{AndOr, Cmd};
 use crate::exec::{self, Sig, R};
 use crate::fd_exec::{Child, TerminalJob};
-use crate::group::{GroupJob, Pause, Step};
+use crate::group::{GroupJob, Pause, Program, Step};
 use crate::interrupt::{Interrupted, Interrupts, Worker};
 use crate::process::{self, Subshell};
 use std::io::ErrorKind;
@@ -109,25 +115,34 @@ pub(super) enum Resumed {
     Group(Step),
 }
 
+/// A program that a job became, and its place in the job of a prompt that the
+/// `&` is a part of.
+type Offered = (Child, Option<Program>);
+
 /// Where a job's thread hands over the process its command became.
-pub struct Offer(Mutex<Option<std::sync::mpsc::SyncSender<Child>>>);
+pub struct Offer {
+    shell: Mutex<Option<std::sync::mpsc::SyncSender<Offered>>>,
+    /// The `&` is a prompt's own, so the program leads a job.
+    leads: bool,
+}
 
 impl Offer {
     /// Have `&` wait no longer: the job stays with its thread.
     pub fn withdraw(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.shell.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Whether `&` still waits for it.
-    pub fn stands(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    /// Whether a prompt still waits for it, to have it as a job.
+    pub fn leads(&self) -> bool {
+        let shell = self.shell.lock().unwrap_or_else(|e| e.into_inner());
+        self.leads && shell.is_some()
     }
 
-    /// Hand `child` over, or have it back where `&` has gone on without it.
-    pub fn accept(self, child: Child) -> Result<(), Child> {
-        match self.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(shell) => shell.send(child).map_err(|refused| refused.0),
-            None => Err(child),
+    /// Hand `program` over, or have it back where `&` has gone on without it.
+    pub fn accept(self, program: Offered) -> Result<(), Offered> {
+        match self.shell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(shell) => shell.send(program).map_err(|refused| refused.0),
+            None => Err(program),
         }
     }
 }
@@ -135,6 +150,8 @@ impl Offer {
 pub enum Started {
     Thread(Worker<i32>),
     Process(Child),
+    /// The program of this PID, which the thread does nothing but wait for.
+    Watched(u32, Worker<i32>),
 }
 
 enum Task {
@@ -142,6 +159,9 @@ enum Task {
     /// Shares the shell's process group, so it cannot be brought to the
     /// foreground.
     Process(Child),
+    /// A program in the group of the job that this shell is a part of. The thread
+    /// waits for it, so that the job knows when it stops, and may outlive the shell.
+    Watched(Worker<i32>),
     Terminal(TerminalJob),
     Group(GroupJob),
     Done(i32),
@@ -156,14 +176,16 @@ impl Task {
             Self::Group(job) => job.stopped(),
             Self::Terminal(job) => job.stopped,
             Self::Seen(stopped) => *stopped,
-            Self::Thread(_) | Self::Process(_) | Self::Done(_) => None,
+            Self::Thread(_) | Self::Watched(_) | Self::Process(_) | Self::Done(_) => None,
         }
     }
 
     /// Collect a thread, which has ended or is about to.
     fn settle(&mut self) {
         match std::mem::replace(self, Self::Done(128)) {
-            Self::Thread(worker) => *self = Self::Done(worker.finish().unwrap_or(128)),
+            Self::Thread(worker) | Self::Watched(worker) => {
+                *self = Self::Done(worker.finish().unwrap_or(128));
+            }
             other => *self = other,
         }
     }
@@ -238,7 +260,7 @@ impl Job {
     fn rank(&self, stopped: Option<i32>) -> u8 {
         match &self.task {
             Task::Terminal(_) | Task::Group(_) | Task::Seen(_) => u8::from(stopped.is_none()),
-            Task::Thread(_) | Task::Process(_) | Task::Done(_) => 2,
+            Task::Thread(_) | Task::Watched(_) | Task::Process(_) | Task::Done(_) => 2,
         }
     }
 }
@@ -358,7 +380,9 @@ impl Jobs {
             .retain_mut(|child| matches!(child.poll(), Ok(None)));
         for job in &mut self.jobs {
             match &mut job.task {
-                Task::Thread(handle) if handle.is_finished() => job.task.settle(),
+                Task::Thread(handle) | Task::Watched(handle) if handle.is_finished() => {
+                    job.task.settle();
+                }
                 Task::Process(child) => {
                     if let Ok(Some(status)) = child.poll() {
                         job.task = Task::Done(status_code(status));
@@ -420,6 +444,10 @@ impl Jobs {
             Started::Process(child) => {
                 let pid = child.id();
                 self.remember(pid, Task::Process(child), text);
+                return Some(pid);
+            }
+            Started::Watched(pid, watcher) => {
+                self.remember(pid, Task::Watched(watcher), text);
                 return Some(pid);
             }
         };
@@ -678,7 +706,11 @@ impl Jobs {
         self.jobs.iter().any(|job| match &job.task {
             Task::Thread(_) => true,
             Task::Group(group) => group.stopped().is_none(),
-            Task::Process(_) | Task::Terminal(_) | Task::Done(_) | Task::Seen(_) => false,
+            Task::Watched(_)
+            | Task::Process(_)
+            | Task::Terminal(_)
+            | Task::Done(_)
+            | Task::Seen(_) => false,
         })
     }
 
@@ -712,14 +744,14 @@ impl Jobs {
                 Some(Step::Stopped(signal)) => return Ok(Some(128 + signal)),
                 None => return Ok(None),
             },
-            Task::Thread(worker) => worker.wait(who)?,
+            Task::Thread(worker) | Task::Watched(worker) => worker.wait(who)?,
             Task::Done(_) | Task::Seen(_) => {}
         }
         let job = self.jobs.remove(at);
         self.release(job.number);
         Ok(match job.task {
             Task::Done(code) => Some(code),
-            Task::Thread(worker) => Some(worker.finish().unwrap_or(128)),
+            Task::Thread(worker) | Task::Watched(worker) => Some(worker.finish().unwrap_or(128)),
             Task::Process(_) | Task::Terminal(_) | Task::Group(_) | Task::Seen(_) => None,
         })
     }
@@ -727,20 +759,17 @@ impl Jobs {
     /// The job with a process group of its own that `id` leads.
     pub fn led_by(&self, id: u32) -> Option<usize> {
         let at = self.jobs.iter().position(|job| job.id == Some(id))?;
-        self.leader(at).map(|_| at)
-    }
-
-    /// The process that leads the job's group, where it has one.
-    pub fn leader(&self, at: usize) -> Option<u32> {
         let job = self.jobs.get(at)?;
-        job.id
-            .filter(|_| matches!(job.task, Task::Terminal(_) | Task::Group(_)))
+        matches!(job.task, Task::Terminal(_) | Task::Group(_)).then_some(at)
     }
 
-    /// No program joins the job's group until the answer is dropped.
-    pub fn pause(&self, at: usize) -> Option<Pause> {
+    /// The process that leads the job's group, where it has one, and what lets no
+    /// program join that group until it is dropped. The table is not to be reaped
+    /// before the group has been signalled.
+    pub fn target(&self, at: usize) -> Option<(u32, Option<Pause>)> {
         match &self.jobs.get(at)?.task {
-            Task::Group(group) => Some(group.pause()),
+            Task::Terminal(task) if task.exited.is_none() => Some((task.child.id(), None)),
+            Task::Group(group) => group.target().map(|(id, pause)| (id, Some(pause))),
             _ => None,
         }
     }
@@ -967,7 +996,7 @@ fn orphan(mut child: Child) {
 /// Until the process has ended, whatever stops it meanwhile. One that cannot be
 /// asked is no child of this shell.
 fn wait_process(child: &mut Child, who: Interrupts) -> Result<i32, Interrupted> {
-    if !matches!(who, Interrupts::Abandon(_)) {
+    if !who.abandons() {
         return Ok(child.wait().map_or(127, status_code));
     }
     loop {
@@ -1017,7 +1046,11 @@ impl Drop for Jobs {
                 Task::Group(mut group) if group.stopped().is_none() => {
                     let _ = group.wait(Interrupts::Fatal);
                 }
-                Task::Group(_) | Task::Terminal(_) | Task::Done(_) | Task::Seen(_) => {}
+                Task::Watched(_)
+                | Task::Group(_)
+                | Task::Terminal(_)
+                | Task::Done(_)
+                | Task::Seen(_) => {}
             }
         }
     }
@@ -1468,10 +1501,12 @@ mod tests {
     }
 }
 
-/// Both ends of an offer, the first only where there is one to make.
-pub fn offer(and_or: &AndOr) -> (Option<Offer>, std::sync::mpsc::Receiver<Child>) {
+/// Both ends of an offer, the first only where there is one to make. The program
+/// `leads` a job where the `&` is a prompt's own.
+pub fn offer(and_or: &AndOr, leads: bool) -> (Option<Offer>, std::sync::mpsc::Receiver<Offered>) {
     let (offer, offered) = std::sync::mpsc::sync_channel(1);
-    let offer = is_one_command(and_or).then(|| Offer(Mutex::new(Some(offer))));
+    let shell = Mutex::new(Some(offer));
+    let offer = is_one_command(and_or).then_some(Offer { shell, leads });
     (offer, offered)
 }
 
@@ -1491,7 +1526,7 @@ fn is_one_command(and_or: &AndOr) -> bool {
 /// changed, and what joins any job the job itself started. Not the signal
 /// dispositions: a job is `concurrent`, so it never installed one to put back.
 pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
-    let (offer, offered) = offer(and_or);
+    let (offer, offered) = offer(and_or, false);
     child.offer = offer;
     // Marked HERE rather than by the caller, since this is the only way to make
     // a job and forgetting it is not a thing a call site should be able to do.
@@ -1523,20 +1558,37 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
     // PANICS when the OS cannot make a thread, and how many jobs a script
     // starts is whatever the operator wrote. This crate does not panic on an
     // error path.
+    let (watch, watched) = std::sync::mpsc::sync_channel::<(Child, Program)>(1);
     let worker = Worker::start(
         std::thread::Builder::new().stack_size(process::SHELL_THREAD_STACK),
-        move || match run(&mut child, &and_or) {
-            Err(Sig::Interrupt(code)) => code,
-            _ => child.status,
+        move || {
+            let status = match run(&mut child, &and_or) {
+                Err(Sig::Interrupt(code)) => code,
+                _ => child.status,
+            };
+            // With the descriptors it has open: a pipe among them ends with the
+            // program.
+            drop(child);
+            match watched.recv() {
+                Ok((mut program, place)) => place.wait(&mut program).map_or(127, status_code),
+                Err(_) => status,
+            }
         },
     )
     .map_err(|e| e.to_string())?;
     Ok(match offered.recv() {
-        Ok(process) => {
+        Ok((process, Some(place))) => {
+            let id = process.id();
+            // The thread takes it: it has nothing left to do that could fail.
+            let _ = watch.send((process, place));
+            Started::Watched(id, worker)
+        }
+        Ok((process, None)) => {
+            drop(watch);
             let _ = worker.finish();
             Started::Process(process)
         }
-        // The offer was let go of.
+        // The offer was let go of. The thread ends once `watch` is dropped.
         Err(_) => Started::Thread(worker),
     })
 }

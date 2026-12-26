@@ -1910,6 +1910,117 @@ fn two_readers_of_a_job_share_the_terminal() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Where a thread of a background job reaches for the terminal, all of the job
+/// stops, and none of it outlives the shell.
+#[test]
+fn a_read_from_the_background_stops_the_whole_job() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.fifo("begun")?;
+    shell.shown("exec 8<> begun 9<> hold")?;
+    let nested = "( ./child -c 'read x <&9; echo go\"\"t=$x' & read y; echo ty''ped=$y; wait )";
+    // The other program is there before the first reads.
+    let stage =
+        "{ read x <&8; read y; echo ty''ped=$y; ./child -c 'read x <&9; echo go\"\"t=$x'; } | \
+                 ./child -c 'echo >&8; while read z; do echo $z; done'";
+    for job in [nested, stage] {
+        let shown = shell.shown(&format!("{job} &"))?;
+        shell.told(shown, "[1]+  Stopped ")?;
+        shell.at_rest()?;
+        // The other one is the leader.
+        let mut states: Vec<char> = shell.others()?.chars().collect();
+        states.sort_unstable();
+        assert_eq!(states, ['S', 'T'], "{job}");
+        shell.say("fg")?;
+        shell.job_group()?;
+        shell.at_rest()?;
+        shell.say("line")?;
+        shell.transcript.until(b"typed=line\r\n");
+        let_on(&hold)?;
+        shell.transcript.until(b"got=on\r\n");
+        shell.prompt();
+    }
+    let shown = shell.shown(&format!("{nested} &"))?;
+    shell.told(shown, "[1]+  Stopped ")?;
+    // The first one warns.
+    shell.shown("exit")?;
+    shell.leaves()?;
+    shell.gone()
+}
+
+/// A program that `( … & )` leaves behind is no part of the pipeline that the
+/// subshell was, and holds nothing of it but what it was given.
+#[test]
+fn a_program_left_behind_holds_no_pipe() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    let shown = shell.shown(
+        "( ./child -c 'read x <&9; echo go\"\"t=$x >&2' > /dev/null & echo pid=$! ) | cat; \
+         echo sta''tus=$?",
+    )?;
+    assert!(shown.contains("status=0\r\n"), "{shown:?}");
+    let left = shell.session()?;
+    let named = |it: &(String, String, String)| shown.contains(&format!("pid={}\r\n", it.0));
+    assert!(left.iter().any(named), "{shown:?} {left:?}");
+    assert_eq!(shell.shown("jobs")?.trim(), "");
+    let_on(&hold)?;
+    shell.transcript.until(b"got=on\r\n");
+    // The leader of the group goes with the last program of it.
+    shell.gone()
+}
+
+impl Fixture {
+    /// Wait until nothing is left of the session but the shell.
+    fn gone(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.others()?.is_empty() {
+            assert!(Instant::now() < deadline, "{:?}", self.session()?);
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+}
+
+/// `$!` in a job is the program itself, which `wait` there answers for.
+#[test]
+fn a_program_within_a_job_is_waited_for_by_its_pid() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    for line in [
+        "( ./child -c 'exit 7' & wait $!; echo sta''tus=$? )",
+        "( ./child -c 'exit 7' & wait %1; echo sta''tus=$? )",
+        "( ./child -c 'while :; do :; done' & kill -TERM $!; wait $!; echo sta''tus=$(($? - 136)) )",
+        "( ./child -c 'exit 7' & : & wait; echo sta''tus=$(($? + 7)) )",
+    ] {
+        let shown = shell.shown(line)?;
+        assert!(shown.contains("status=7\r\n"), "{line}: {shown:?}");
+    }
+    Ok(())
+}
+
+/// A stage that ends takes back its own trap, and none that another stage has set
+/// since.
+#[test]
+fn a_stage_that_ends_leaves_the_others_their_traps() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let first = shell.fifo("first")?;
+    let second = shell.fifo("second")?;
+    shell.shown("exec 8<> first 9<> second")?;
+    shell.shown(
+        "{ trap '' TERM; echo on; read x <&8; } | \
+         { read y; trap '' HUP; read x <&9; echo go''t=$x; } &",
+    )?;
+    shell.at_rest()?;
+    let_on(&first)?;
+    shell.at_rest()?;
+    let shown = shell.shown("kill -HUP %1; jobs")?;
+    assert!(shown.contains("Running"), "{shown:?}");
+    let_on(&second)?;
+    shell.transcript.until(b"got=on\r\n");
+    shell.told(String::new(), "Done")?;
+    Ok(())
+}
+
 /// What shares the group of a prompt goes on ignoring Ctrl-Z after `trap -`. The
 /// prompt is a job itself: in the group of a session's leader the kernel stops
 /// nothing.
