@@ -3298,7 +3298,7 @@ closes it after one `Busy` frame. A role holds at most its quota, and
 past its reserve only while the slots no role reserves are not all
 taken, so that one role's pool cannot exhaust another's; the admin
 role always has two slots of its own. A connection idle inside a
-snapshot past 10 s, or outside one past its role's idle limit, both
+snapshot past 30 s, or outside one past its role's idle limit, both
 counted from its last answer or byte read, is closed; so is one whose
 frame does not decode.
 
@@ -5089,7 +5089,7 @@ before it was set keep their binding.
 | Executors | a pool of default min(connections, 16), and the writer's; 8 MiB each at most; a role's share by default all but the others' reserves, its reserve one when the pool has one a role |
 | Roles a configuration names | 16 |
 | A slot's buffers | 3 frames and 1,024 blob handles; an admin slot's source 1 MiB |
-| Idle | 10 s inside a snapshot; a role's default 60 s, the admin's 600 s |
+| Idle | 30 s inside a snapshot; a role's default 60 s, the admin's 600 s |
 | Snapshot age | default 30 s, ceiling 300 s |
 | Reader slots | 1 – 1,024; as served, two a connection slot and four more |
 | Space reserve | max(2%, min(1,024 blocks, 1/16), min(68 blocks, 1/4)) of the grid, 335,544 blocks (2.56 GiB) at most |

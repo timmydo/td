@@ -568,7 +568,7 @@ A `role` line is
 | `group` | required | 1 to 4,294,967,294 | The numeric group that owns the role's socket; its members may connect. |
 | `reserve` | 0 | 0 to 508 | Connection slots held for this role whatever others use. |
 | `quota` | every slot | 1 to 508 | The most slots the role may hold. |
-| `idle-ms` | 60000 | 1 to 86,400,000 | How long a connection may idle outside a snapshot (inside one the limit is 10 s). |
+| `idle-ms` | 60000 | 1 to 86,400,000 | How long a connection may idle outside a snapshot (inside one the limit is 30 s). |
 | `uploads` | 4 | 0 to 16 | Uploads and unused tickets the role's connections may hold together. |
 | `executors` | the pool less the other roles' reserves | 1 to 508 | The most executors the role's queries hold at once. |
 | `executor-reserve` | 1 when the pool has one per role, else 0 | 0 to 508 | Executors held for this role. |
@@ -929,7 +929,7 @@ A query outside `begin` reads its own fresh snapshot, so successive
 pages may see commits in between. `begin(max_age_ms)` pins one
 snapshot for every following query and blob read until `end()`; its
 age is limited to `snapshot-max-ms`, and a connection idle more than
-10 s inside one is closed. Once the snapshot is too old (or the server
+30 s inside one is closed. Once the snapshot is too old (or the server
 revoked it), the next query or blob read is answered `Busy` with the
 message `snapshot expired`, and the server has already ended the
 snapshot; start the `begin` block again rather than resending the

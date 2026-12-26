@@ -72,7 +72,7 @@ pub(crate) type STicket<'d> = Ticket<'d, &'d FileStorage, SystemClock>;
 /// How often a blocked thread looks at the server's state.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
 /// A connection idle inside a snapshot past this is closed.
-pub(crate) const SNAPSHOT_IDLE: Duration = Duration::from_secs(10);
+pub(crate) const SNAPSHOT_IDLE: Duration = Duration::from_secs(30);
 /// Blob handles a connection's snapshot remembers for `BlobRead`.
 pub(crate) const HANDLES: usize = 1024;
 /// What one slot's buffers take: a request, an answer and a scratch of
