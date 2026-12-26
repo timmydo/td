@@ -8474,6 +8474,13 @@ form lacks. td-seatd stays `#![forbid(unsafe_code)]`: `read_dir`,
 `symlink_metadata`, `lchown` and `set_permissions` are `std`, so no
 syscall joins `UNSAFE.md`.
 
+The watcher also looks at the 256 `/dev/hidrawN` names each tick. A
+physical USB device that presents the FIDO report profile is given to the
+browser key group, mode 0660, by descriptor (WORKLOADS.md, "Browser
+hardware security keys"). It tries a new node for two seconds, since one
+can appear before its sysfs entries, then leaves it alone until another
+inode has its name. Every other hidraw node stays root's.
+
 Input assignment makes no per-device distinction: every evdev node is the
 compositor's, as at boot, and it reads no sysfs. Classification stays in
 the compositor. Removal needs nothing from root: devtmpfs deletes the
@@ -8698,8 +8705,8 @@ trusted. Latency is best effort, about two poll periods. No claim is
 made that a keyboard is attached, or that the chord is reachable, at any
 moment; hotplug makes no authentication-readiness claim. The
 security-key exclusion keeps every startup residual, plus the 5 s bound
-above. The input hotplug watcher handles evdev. The separate Firefox
-launch grant governs hidraw
+above. hidraw nodes never reach the compositor: the same root watcher
+gives a FIDO one to the browsers
 (`applications/private-home-frontend.md#using-a-website-passkey-in-firefox`).
 
 **Evidence owed.** td-seatd host tests over scratch trees: a late node

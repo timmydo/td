@@ -1,11 +1,12 @@
-//! A pinned physical USB FIDO attachment shared by td-authd and td-jail.
+//! A physical USB FIDO attachment, shared by td-seatd and td-jail.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{fchown, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+use crate::hid_descriptor::{descriptor, key_mode, BROWSER_KEY_GROUP, MAX_DESCRIPTOR};
 
 type Attachment = (File, File, PathBuf);
 
@@ -25,15 +26,22 @@ fn sysfs_device(storage: &mut [u8; 64], major: u64, minor: u64) -> io::Result<&s
     text(storage, format_args!("/sys/dev/char/{major}:{minor}"))
 }
 
-fn report_descriptor(storage: &mut [u8; 64], fd: std::os::fd::RawFd) -> io::Result<&str> {
-    text(
-        storage,
-        format_args!("/proc/self/fd/{fd}/device/report_descriptor"),
-    )
+fn report_descriptor<'a>(storage: &'a mut [u8; 96], device: &str) -> io::Result<&'a str> {
+    text(storage, format_args!("{device}/device/report_descriptor"))
 }
 
-pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
-    use crate::hid_descriptor::{descriptor, key_mode, MAX_DESCRIPTOR};
+/// Owned by root and either untouched or already a browser's.
+pub(crate) fn root_owned(node: &Metadata) -> bool {
+    node.uid() == 0 && key_mode(node.gid(), node.mode())
+}
+
+/// Opens the node at `index` when it is a FIDO device whose metadata
+/// `admitted` accepts. It uses /dev and /sys only, so a caller whose root
+/// holds nothing else can ask.
+pub(crate) fn open(
+    index: u8,
+    admitted: impl Fn(&Metadata) -> bool,
+) -> io::Result<Option<Attachment>> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut node_storage = [0; 14];
@@ -43,10 +51,9 @@ pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
     };
     let (major, minor) = crate::device::device_numbers(expected.rdev());
     if !expected.file_type().is_char_device()
-        || expected.uid() != 0
         || expected.nlink() != 1
         || minor != u64::from(index)
-        || !key_mode(expected.gid(), expected.mode())
+        || !admitted(&expected)
     {
         return Ok(None);
     }
@@ -59,12 +66,14 @@ pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
     if !physical_leaf(&syspath, name) {
         return Ok(None);
     }
-    let Ok(sysfs) = fs::File::open(&syspath) else {
+    let Ok(sysfs) = File::open(&syspath) else {
         return Ok(None);
     };
-    let mut descriptor_storage = [0; 64]; // A decimal fd and two fixed components.
-    let descriptor_path = report_descriptor(&mut descriptor_storage, sysfs.as_raw_fd())?;
-    let Ok(mut raw) = fs::File::open(descriptor_path) else {
+    // Read by number: the last check below refuses a number that has not
+    // named the pinned leaf throughout, since a removed leaf never returns.
+    let mut descriptor_storage = [0; 96];
+    let descriptor_path = report_descriptor(&mut descriptor_storage, char_path)?;
+    let Ok(mut raw) = File::open(descriptor_path) else {
         return Ok(None);
     };
     let mut bytes = [0; MAX_DESCRIPTOR + 1];
@@ -106,6 +115,27 @@ pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
     Ok(Some((node, sysfs, syspath)))
 }
 
+/// Gives the browser key group read and write access to the FIDO device at
+/// `index`, as root. Any other device keeps its permissions.
+pub(crate) fn grant(index: u8) -> io::Result<bool> {
+    let Some((node, _, _)) = open(index, root_owned)? else {
+        return Ok(false);
+    };
+    let meta = node.metadata()?;
+    if meta.gid() != BROWSER_KEY_GROUP {
+        fchown(&node, None, Some(BROWSER_KEY_GROUP))?;
+    }
+    if meta.mode() & 0o7777 != 0o660 {
+        node.set_permissions(Permissions::from_mode(0o660))?;
+    }
+    // If unplug raced the update, restore the unlinked node's mode.
+    if node.metadata()?.nlink() == 0 {
+        node.set_permissions(Permissions::from_mode(0o000))?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub(crate) fn physical_leaf(path: &Path, name: &str) -> bool {
     path.starts_with("/sys/devices")
         && !path.starts_with("/sys/devices/virtual")
@@ -135,8 +165,11 @@ mod tests {
             "/sys/dev/char/18446744073709551615:18446744073709551615"
         );
         assert_eq!(
-            report_descriptor(&mut [0; 64], i32::MIN)?,
-            "/proc/self/fd/-2147483648/device/report_descriptor"
+            report_descriptor(
+                &mut [0; 96],
+                "/sys/dev/char/18446744073709551615:18446744073709551615"
+            )?,
+            "/sys/dev/char/18446744073709551615:18446744073709551615/device/report_descriptor"
         );
         assert!(
             text(&mut [], format_args!("x")).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
@@ -145,7 +178,7 @@ mod tests {
         if fs::symlink_metadata("/dev/hidraw255")
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         {
-            assert!(open(u8::MAX)?.is_none());
+            assert!(open(u8::MAX, root_owned)?.is_none());
         }
         Ok(())
     }

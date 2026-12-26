@@ -27,7 +27,7 @@ sysfs leaf using td-jail's mount boundary. Stage 1 checks the report
 descriptor against td-fido's shared CTAP HID profile, verifies both bind
 identities, and holds the opened nodes until the instance ends. The
 kernel retains each minor while its open file is held, even after
-unplug. td-authd uses the standard library's descriptor-based ownership
+unplug. td-seatd uses the standard library's descriptor-based ownership
 and permissions operations for the reserved browser key group. Stage 2
 checks the exact device and sysfs name sets and the mount restrictions.
 Stage 1's device descriptors do not cross exec.

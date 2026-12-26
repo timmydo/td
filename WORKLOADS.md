@@ -416,9 +416,10 @@ any page input (`td-web-content/DESIGN.md`).
 
 On td, the installed Firefox and td-web workloads have read and write access
 to each admitted physical USB FIDO hidraw node present at launch. Each
-node stays owned by root. Before launching either, td-authd assigns
-mode 0660 with the reserved browser key group (978) until unplug.
-Only their final wrappers get that supplementary group. This shares
+node stays owned by root. `td-seatd watch` gives a node that passes the
+FIDO check mode 0660 with the reserved browser key group (978) whenever
+one is plugged in, and changes no other hidraw node.
+Only the browsers' final wrappers get that supplementary group. This shares
 no primary group or application state. Scripts run with the device
 restrictions above. A compromised browser can issue raw key commands. td-jail verifies and pins the nodes
 and their read-only sysfs leaves before mounting them into the instance.

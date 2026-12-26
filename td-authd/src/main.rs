@@ -27,12 +27,6 @@ mod channel;
     reason = "immutable trusted-prompt contract; authority consumer follows"
 )]
 mod consent;
-#[path = "../../td-fs/src/device.rs"]
-mod device;
-#[path = "../../td-fido/src/hid_descriptor.rs"]
-mod hid_descriptor;
-#[path = "../../td-fido/shared/security_key.rs"]
-mod security_key;
 // The cutover record's bytes and the root-only publication firstboot's
 // renders share: one reviewed copy (amendment 7).
 #[path = "../../td-firstboot/src/cutover.rs"]

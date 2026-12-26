@@ -3,6 +3,11 @@
 #[allow(dead_code, reason = "render discovery formats paths in caller storage")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-alloc/src/lib.rs")]
 mod allocation;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-fido/src/hid_descriptor.rs"
+)]
+mod hid_descriptor;
 mod power;
 #[allow(dead_code, reason = "the jail also needs the PCI path and minor")]
 #[cfg_attr(
@@ -10,6 +15,11 @@ mod power;
     path = "../../engine/src/render_node.rs"
 )]
 mod render_node;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-fido/shared/security_key.rs"
+)]
+mod security_key;
 #[allow(
     dead_code,
     reason = "the seat needs only the reserved group and open flag"
@@ -32,6 +42,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{Duration, Instant};
+// The name the shared key check reads device numbers under.
+use td_fs as device;
 
 const FRAMEBUFFER: &str = "/dev/fb0";
 /// Where the DRM cards are. Optional: a machine whose only display is a legacy
@@ -780,9 +792,66 @@ fn settled(path: &Path, class: NodeClass, account: Account, require_char: bool) 
     }
 }
 
+/// Ticks a node is tried for before it is left alone until it is replaced.
+const KEY_TRIES: u8 = 8;
+
+/// What `KeyWatch` reads of a node that is there.
+#[derive(Clone, Copy)]
+struct KeyNode {
+    inode: u64,
+    granted: bool,
+}
+
+/// `td-seatd watch`'s security keys: each FIDO node gets the browser key
+/// group whenever it is plugged in (WORKLOADS.md, "Browser hardware
+/// security keys"). Each number holds the inode last tried and how often.
+struct KeyWatch([(u64, u8); 256]);
+
+impl KeyWatch {
+    fn tick(
+        &mut self,
+        node: impl Fn(u8) -> Option<KeyNode>,
+        mut grant: impl FnMut(u8) -> io::Result<bool>,
+        mut say: impl FnMut(std::fmt::Arguments<'_>),
+    ) {
+        for (index, seen) in (0..=u8::MAX).zip(self.0.iter_mut()) {
+            let Some(now) = node(index) else {
+                *seen = (0, 0);
+                continue;
+            };
+            if seen.0 != now.inode {
+                *seen = (now.inode, 0);
+            }
+            if now.granted || seen.1 >= KEY_TRIES {
+                continue;
+            }
+            seen.1 += 1;
+            match grant(index) {
+                Ok(true) => say(format_args!("/dev/hidraw{index} is a browser's key")),
+                Ok(false) => {}
+                Err(error) if seen.1 == KEY_TRIES => {
+                    say(format_args!("grant /dev/hidraw{index}: {error}"));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+fn key_node(index: u8) -> Option<KeyNode> {
+    let mut storage = [0; 16];
+    let path = allocation::format_into(&mut storage, format_args!("/dev/hidraw{index}")).ok()?;
+    let node = fs::symlink_metadata(path).ok()?;
+    Some(KeyNode {
+        inode: node.ino(),
+        granted: node.gid() == hid_descriptor::BROWSER_KEY_GROUP && node.mode() & 0o7777 == 0o660,
+    })
+}
+
 /// `td-seatd watch` (td-compositor/DESIGN.md, "Input hotplug";
 /// applications/audio.md#the-daemon-and-its-account): every 250 ms, the boot node assignment for
 /// each event node, playback node and card control node that appears after the `[seat]` oneshot.
+/// It also gives each security key to the browser key group.
 /// Nothing it meets ends it.
 fn watch(assignment: Assignment) -> Result<(), String> {
     power::start();
@@ -790,6 +859,7 @@ fn watch(assignment: Assignment) -> Result<(), String> {
     let mut playback = NodeWatch::default();
     let mut capture = NodeWatch::default();
     let mut control = NodeWatch::default();
+    let mut keys = KeyWatch([(0, 0); 256]);
     loop {
         let (assigned, said) = input.tick(
             Path::new(INPUT_DIR),
@@ -815,6 +885,9 @@ fn watch(assignment: Assignment) -> Result<(), String> {
         {
             let _ = writeln!(std::io::stderr().lock(), "td-seatd: watch: {line}");
         }
+        keys.tick(key_node, security_key::grant, |line| {
+            let _ = writeln!(std::io::stderr().lock(), "td-seatd: watch: {line}");
+        });
         std::thread::sleep(WATCH_PERIOD);
     }
 }
@@ -3092,5 +3165,86 @@ mod tests {
         let program = exec.find("Command::new(options.program)").unwrap();
         assert!(playback < voice && voice < state && state < program);
         assert_eq!(exec.matches("prepare_audio_state(").count(), 1);
+    }
+
+    /// A key gets the group when it is first plugged in and again under each
+    /// new node; another device never does, also under a number a key had.
+    #[test]
+    fn the_watch_gives_each_plugged_key_to_the_browsers_and_no_other_device() {
+        use std::cell::RefCell;
+        #[derive(Clone, Copy)]
+        struct Fake {
+            inode: u64,
+            fido: bool,
+            granted: bool,
+        }
+        let nodes = RefCell::new([None::<Fake>; 256]);
+        let tries = RefCell::new(0);
+        let mut watch = KeyWatch([(0, 0); 256]);
+        let mut tick = || {
+            let mut said = Vec::new();
+            watch.tick(
+                |index| {
+                    nodes.borrow()[usize::from(index)].map(|node| KeyNode {
+                        inode: node.inode,
+                        granted: node.granted,
+                    })
+                },
+                |index| {
+                    *tries.borrow_mut() += 1;
+                    let mut nodes = nodes.borrow_mut();
+                    let node = nodes[usize::from(index)].as_mut().unwrap();
+                    node.granted = node.fido;
+                    Ok(node.fido)
+                },
+                |line| said.push(line.to_string()),
+            );
+            said
+        };
+        let plug = |index: usize, inode, fido| {
+            nodes.borrow_mut()[index] = Some(Fake {
+                inode,
+                fido,
+                granted: false,
+            });
+        };
+        assert!(tick().is_empty());
+        plug(3, 10, true);
+        assert_eq!(tick(), ["/dev/hidraw3 is a browser's key"]);
+        assert!(tick().is_empty());
+        // Unplugged and replaced between two ticks, then by a keyboard.
+        plug(3, 11, true);
+        plug(255, 12, true);
+        assert_eq!(tick().len(), 2);
+        plug(3, 13, false);
+        *tries.borrow_mut() = 0;
+        for _ in 0..3 * KEY_TRIES {
+            assert!(tick().is_empty());
+        }
+        assert!(!nodes.borrow()[3].unwrap().granted);
+        assert_eq!(*tries.borrow(), u32::from(KEY_TRIES));
+        nodes.borrow_mut()[3] = None;
+        tick();
+        plug(3, 13, true);
+        assert_eq!(tick().len(), 1);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_granted_is_said_once() {
+        let mut watch = KeyWatch([(0, 0); 256]);
+        let mut said = Vec::new();
+        for _ in 0..3 * KEY_TRIES {
+            watch.tick(
+                |index| {
+                    (index == 1).then_some(KeyNode {
+                        inode: 1,
+                        granted: false,
+                    })
+                },
+                |_| Err(io::ErrorKind::PermissionDenied.into()),
+                |line| said.push(line.to_string()),
+            );
+        }
+        assert_eq!(said, ["grant /dev/hidraw1: permission denied"]);
     }
 }

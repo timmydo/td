@@ -388,7 +388,7 @@ The prompted parents are explicitly enabled after
 allnoconfig; derived USB_XHCI_PCI is checked after olddefconfig without
 a fictitious direct pin. Besides EHCI, built in for the ThinkPad T430s's
 USB 2.0 port, the profile adds no legacy USB host controller drivers.
-Firefox's launch grants direct access to the attached USB FIDO interfaces
+The installed browsers have direct access to the attached USB FIDO interfaces
 (`applications/private-home-frontend.md#using-a-website-passkey-in-firefox`).
 Raw token nodes are outside the compositor's input-device delegation.
 Separate USB keyboard/pointer interfaces enter the compositor's

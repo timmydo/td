@@ -1792,11 +1792,9 @@ the validator. Trusted root must not change the account database, deployment
 or mount hierarchy during launch. The check creates no state and does not
 substitute for successful firstboot dependency ordering.
 
-After validation, the reserved Firefox and web launches grant the
-browser key group read and write access on each attached USB FIDO node
-that presents the shared CTAP HID descriptor profile. The grant
-changes the confirmed device inode by descriptor before credentials
-are dropped (WORKLOADS.md, "Browser hardware security keys").
+td-authd changes no device. `td-seatd watch` gives a browser's security
+keys to the browser key group (WORKLOADS.md, "Browser hardware security
+keys").
 
 For Firefox alone, the authority first runs `td-login exec-service-as
 tdaUID -- /bin/td-jail --probe-firefox-gl` without the render group.

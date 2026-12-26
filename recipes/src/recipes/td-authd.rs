@@ -313,8 +313,6 @@ pub fn recipe() -> Recipe {
         "{src}/td-busd/src",
         "{src}/td-alloc/src",
         "{src}/td-alloc-std/src",
-        "{src}/td-fido/src",
-        "{src}/td-fido/shared",
     ] {
         steps.push(Step::MkDir {
             path: directory.into(),
@@ -328,18 +326,6 @@ pub fn recipe() -> Recipe {
         (
             "{src}/td-fs/src/held_lock.rs",
             include_str!("../../../td-fs/src/held_lock.rs"),
-        ),
-        (
-            "{src}/td-fido/src/hid_descriptor.rs",
-            include_str!("../../../td-fido/src/hid_descriptor.rs"),
-        ),
-        (
-            "{src}/td-fs/src/device.rs",
-            include_str!("../../../td-fs/src/device.rs"),
-        ),
-        (
-            "{src}/td-fido/shared/security_key.rs",
-            include_str!("../../../td-fido/shared/security_key.rs"),
         ),
         (
             "{src}/td-alloc-std/src/hash_map.rs",

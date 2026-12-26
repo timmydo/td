@@ -270,12 +270,14 @@ claims, so the no-PIN probe's refusal is testable. The vectors and
 their optional host generators live under `tests/`.
 
 Root and desktop admission verify the unnumbered CTAP HID report
-profile with the descriptor parser shared with td-jail. The physical
-attachment probe in `shared/security_key.rs` is shared by td-authd and
-td-jail for Firefox launches. The probe formats the numbered node, sysfs
-and descriptor names into fixed stack buffers sized for the numeric fields.
-Root accepts
-root-owned private nodes and nodes assigned to Firefox's reserved
+profile with the descriptor parser shared with td-jail and td-seatd. The
+physical attachment probe in `shared/security_key.rs` is theirs alone:
+td-seatd gives the node it admits to the browsers' group, and td-jail
+shows it to a browser. The caller says which node metadata it admits. The
+probe reads /dev and /sys only, by device number, and refuses a number
+that did not name one sysfs leaf throughout. It formats the names into
+fixed stack buffers sized for the numeric fields.
+Root accepts root-owned private nodes and nodes given to the browsers'
 group. The advisory lock coordinates td workers. Direct application
 access can operate concurrently
 (`applications/private-home-frontend.md#using-a-website-passkey-in-firefox`).

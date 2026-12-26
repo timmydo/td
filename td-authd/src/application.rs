@@ -504,10 +504,6 @@ pub(crate) fn start(
     launch::require_launch_startup()
         .map_err(|e| message_in(admission, format_args!("application startup: {e}")))?;
     let uid = admit(admission, &LAUNCH, request.owner, request.name)?;
-    if workload_accounts::browser_keys(request.name, uid) {
-        grant_security_keys()
-            .map_err(|e| message_in(admission, format_args!("grant USB security keys: {e}")))?;
-    }
     // Publish only this application's explicit grants before its first process.
     crate::grant_views::publish(admission, Kind::Application, request.name, uid)?;
     if request.name == "firefox" {
@@ -535,32 +531,6 @@ pub(crate) fn start(
         admission,
         format_args!("exec application credential helper: {error}"),
     ))
-}
-
-/// Only the two admitted browser launches get the fixed group's device grant.
-fn grant_security_keys() -> std::io::Result<()> {
-    use crate::hid_descriptor::BROWSER_KEY_GROUP;
-    const _: () = assert!(workload_accounts::BROWSER_KEY_GID == BROWSER_KEY_GROUP);
-    use std::fs::Permissions;
-    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
-
-    for index in 0..=u8::MAX {
-        let Some((node, _, _)) = crate::security_key::open(index)? else {
-            continue;
-        };
-        let meta = node.metadata()?;
-        if MetadataExt::gid(&meta) != BROWSER_KEY_GROUP {
-            fchown(&node, None, Some(BROWSER_KEY_GROUP))?;
-        }
-        if meta.mode() & 0o7777 != 0o660 {
-            node.set_permissions(Permissions::from_mode(0o660))?;
-        }
-        // If unplug raced the update, restore the unlinked node's mode.
-        if node.metadata()?.nlink() == 0 {
-            node.set_permissions(Permissions::from_mode(0o000))?;
-        }
-    }
-    Ok(())
 }
 
 fn process_record<'a>(

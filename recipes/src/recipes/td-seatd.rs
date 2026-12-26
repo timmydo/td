@@ -45,6 +45,16 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
+            path: "{src}/hid_descriptor.rs".into(),
+            content: include_str!("../../../td-fido/src/hid_descriptor.rs").into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/security_key.rs".into(),
+            content: include_str!("../../../td-fido/shared/security_key.rs").into(),
+            exec: false,
+        },
+        Step::WriteFile {
             path: "{src}/render_node.rs".into(),
             content: include_str!("../../../engine/src/render_node.rs").into(),
             exec: false,
@@ -162,7 +172,14 @@ mod tests {
                 && argv.windows(2).any(|pair| pair == ["--extern", "td_std={root}/libtd_std.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--cfg", "feature=\"target-recipe\""])
         )));
-        for name in ["allocation", "power", "render_node", "workload_accounts"] {
+        for name in [
+            "allocation",
+            "hid_descriptor",
+            "power",
+            "render_node",
+            "security_key",
+            "workload_accounts",
+        ] {
             assert!(production.contains(&format!("mod {name};")));
         }
         for (file, source) in [
@@ -173,6 +190,14 @@ mod tests {
             (
                 "{src}/allocation.rs",
                 include_str!("../../../td-alloc/src/lib.rs"),
+            ),
+            (
+                "{src}/hid_descriptor.rs",
+                include_str!("../../../td-fido/src/hid_descriptor.rs"),
+            ),
+            (
+                "{src}/security_key.rs",
+                include_str!("../../../td-fido/shared/security_key.rs"),
             ),
             (
                 "{src}/render_node.rs",

@@ -1,8 +1,8 @@
-//! The unnumbered CTAP HID report profile shared with td-jail.
+//! The unnumbered CTAP HID report profile, shared with td-jail and td-seatd.
 
 pub const MAX_DESCRIPTOR: usize = 4096;
 
-/// The launch-only browser security key group.
+/// The group td-seatd gives a browser's security key while it is plugged in.
 pub const BROWSER_KEY_GROUP: u32 = 978;
 
 pub fn key_mode(gid: u32, mode: u32) -> bool {

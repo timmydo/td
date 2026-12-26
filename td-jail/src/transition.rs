@@ -3057,7 +3057,9 @@ impl SecurityKey {
     }
 
     fn open(index: u8) -> io::Result<Option<Self>> {
-        let Some((node, sysfs, syspath)) = crate::security_key::open(index)? else {
+        let Some((node, sysfs, syspath)) =
+            crate::security_key::open(index, crate::security_key::root_owned)?
+        else {
             return Ok(None);
         };
         let meta = node.metadata()?;

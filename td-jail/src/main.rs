@@ -74,6 +74,7 @@ mod render_node;
 )]
 mod sandbox_layout;
 mod seccomp;
+#[allow(dead_code, reason = "td-seatd's half gives the node to the browsers")]
 #[cfg_attr(
     not(feature = "target-recipe"),
     path = "../../td-fido/shared/security_key.rs"

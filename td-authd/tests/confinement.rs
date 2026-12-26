@@ -1184,7 +1184,6 @@ fn the_production_source_and_raw_boundary_are_closed() {
     for step in [
         "Request::parse(admission,arguments)?",
         "admit(admission,&LAUNCH,request.owner,request.name)?",
-        "ifworkload_accounts::browser_keys(request.name,uid){grant_security_keys()",
         "grant_views::publish(",
         "ifrequest.name==\"firefox\"{matchfirefox_probe(admission,uid,&mutstorage)",
         "Ok(probe)=>request.probe=Some(probe)",
@@ -1777,13 +1776,6 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "td-fs held_lock.rs changed"
     );
     assert!(!held_lock.contains("unsafe"));
-    let device = include_str!("../../td-fs/src/device.rs");
-    assert_eq!(
-        fingerprint(device),
-        DEVICE_FINGERPRINT,
-        "td-fs device.rs changed"
-    );
-    assert!(!device.contains("unsafe"));
     // A workspace's views come from its running instances' plans, under
     // its account's lock, and never from the grant table; every view is
     // admitted for its account's kind, td-agent's own trees for a
@@ -2032,10 +2024,9 @@ fn the_production_source_and_raw_boundary_are_closed() {
 const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x0c6cc0d41586ab6f;
-const DEVICE_FINGERPRINT: u64 = 0x7c010afb6e61c450;
 const HELD_LOCK_FINGERPRINT: u64 = 0x7dd04e869b68ccb7;
 const WORKSPACE_FINGERPRINT: u64 = 0xb8110cb77dfe1271;
-const APPLICATION_FINGERPRINT: u64 = 0xf1ef5409a3eb641d;
+const APPLICATION_FINGERPRINT: u64 = 0xa1df555757624398;
 
 fn fingerprint(source: &str) -> u64 {
     source.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
@@ -2050,7 +2041,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
 const LAUNCH_FINGERPRINT: u64 = 0x0b4c273170a276de;
-const MAIN_FINGERPRINT: u64 = 0x08d0bef724b4de92;
+const MAIN_FINGERPRINT: u64 = 0xfc97ba66bcb875e8;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 
