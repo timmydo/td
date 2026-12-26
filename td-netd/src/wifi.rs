@@ -139,13 +139,31 @@ fn save(networks: &[Saved]) -> io::Result<()> {
         _ => {}
     }
     fs::set_permissions(CONFIG_DIR, fs::Permissions::from_mode(0o700))?;
+    store(
+        Path::new(CONFIG_DIR),
+        Path::new(CONFIG_PATH),
+        networks,
+        fs::File::sync_all,
+    )
+}
+
+/// Replace or remove `path` in `directory`, then sync the directory: only
+/// that keeps a join or a forget over a power cut.
+fn store(
+    directory: &Path,
+    path: &Path,
+    networks: &[Saved],
+    sync: impl Fn(&fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let held = fs::File::open(directory)?;
     if networks.is_empty() {
-        return match fs::remove_file(CONFIG_PATH) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        return sync(&held);
     }
-    let temporary = format!("{CONFIG_PATH}.new");
+    let temporary = path.with_extension("new");
     match fs::remove_file(&temporary) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -159,8 +177,9 @@ fn save(networks: &[Saved]) -> io::Result<()> {
     for saved in networks {
         writeln!(file, "{}", encode_network(&saved.network))?;
     }
-    file.sync_all()?;
-    fs::rename(&temporary, CONFIG_PATH)
+    sync(&file)?;
+    fs::rename(&temporary, path)?;
+    sync(&held)
 }
 
 /// A saved network and how its recent attempts went: one that failed sits
@@ -1572,6 +1591,35 @@ const WRONG_PASSPHRASE: &str =
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// The directory is synced last, over a file already in its place or
+    /// already gone, so neither a join nor a forget is undone by a power cut.
+    #[test]
+    fn a_stored_list_and_its_removal_reach_the_disk() {
+        let dir = td_fs::TempDir::new("td-netd-store").unwrap();
+        let path = dir.join("wifi");
+        let networks = [Saved::new(Network {
+            ssid: b"home".to_vec(),
+            pmk: None,
+        })];
+        for (networks, steps) in [
+            (&networks[..], &[(false, false), (true, true)][..]),
+            (&[], &[(true, false)]),
+            (&[], &[(true, false)]),
+        ] {
+            let synced = std::cell::RefCell::new(Vec::new());
+            store(&dir, &path, networks, |file| {
+                let directory = file.metadata()?.is_dir();
+                synced.borrow_mut().push((directory, path.exists()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(synced.into_inner(), steps);
+        }
+        store(&dir, &path, &networks, fs::File::sync_all).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"686f6d65 open\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
 
     #[test]
     fn network_round_trips_and_bounds() {

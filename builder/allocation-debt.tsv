@@ -3022,7 +3022,7 @@ td-netd/src/privilege.rs	unchecked-growth-or-clone	1
 td-netd/src/sha1.rs	unchecked-growth-or-clone	2
 td-netd/src/sys.rs	allocation-macro	1
 td-netd/src/wifi.rs	allocating-conversion	30
-td-netd/src/wifi.rs	allocation-macro	43
+td-netd/src/wifi.rs	allocation-macro	42
 td-netd/src/wifi.rs	heap-owner	1
 td-netd/src/wifi.rs	unchecked-growth-or-clone	22
 td-netd/src/wpa.rs	allocating-constructor	2
