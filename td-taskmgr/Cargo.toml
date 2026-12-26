@@ -22,9 +22,11 @@ unimplemented = "deny"
 indexing_slicing = "deny"
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
+td-fs = { path = "../td-fs" }
+td-json = { path = "../td-json" }
 td-ui = { path = "../td-ui" }
 td-taskmgr-model = { path = "../td-taskmgr-model" }
 
 [dev-dependencies]
-td-fs = { path = "../td-fs" }
 td-test-compositor = { path = "../td-test-compositor" }

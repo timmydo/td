@@ -75,6 +75,7 @@ impl Coverage {
 pub struct Batch {
     pub started_ns: u64,
     pub ended_ns: u64,
+    wall: Option<u64>,
     pub cpu: Option<CpuUsage>,
     pub memory: Option<Memory>,
     pub cpus: MemoryVec<LogicalCpu>,
@@ -90,6 +91,10 @@ impl Batch {
         Ok(Self {
             started_ns,
             ended_ns: started_ns,
+            wall: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|t| t.as_secs()),
             cpu: None,
             memory: None,
             cpus: MemoryVec::new(budget, 4096).map_err(io::Error::other)?,
@@ -110,6 +115,7 @@ impl Batch {
     pub(crate) fn finish(self, processes: Snapshot) -> Sample {
         Sample {
             previous: None,
+            wall: self.wall,
             processes,
             cpu: self.cpu,
             memory: self.memory,
@@ -426,6 +432,7 @@ impl Collector {
 
 #[derive(Debug)]
 pub struct Sample {
+    pub wall: Option<u64>,
     pub(crate) previous: Option<crate::history::SampleId>,
     pub processes: Snapshot,
     pub cpu: Option<CpuUsage>,

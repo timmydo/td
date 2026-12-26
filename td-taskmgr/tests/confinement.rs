@@ -16,6 +16,8 @@ fn source_inventory_and_parser_boundary_are_closed() {
         "worker.rs",
         "view.rs",
         "plots.rs",
+        "profile.rs",
+        "profile_view.rs",
         "ui.rs",
         "window.rs",
         "control.rs",

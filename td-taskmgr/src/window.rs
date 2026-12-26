@@ -37,6 +37,7 @@ struct Window {
     /// The key list `keys::CHORD` shows over the frame.
     key_list: Overlay,
     state: State,
+    profile: crate::profile_view::Panel,
     worker: Option<Worker>,
     actions: Option<td_taskmgr::action_worker::Worker>,
     origin: Instant,
@@ -84,6 +85,7 @@ impl Window {
             repaint: false,
             key_list: Overlay::default(),
             state,
+            profile: crate::profile_view::Panel::new(budget),
             worker,
             actions,
             origin: Instant::now(),
@@ -139,11 +141,49 @@ impl Window {
             // Only the live pointer's Help button answers this: the
             // control socket's `Remote` keeps it from the window.
             Outcome::ShowKeys => self.show_keys(),
+            Outcome::ShowProfile => {
+                self.state.cancel_gesture();
+                self.client.cancel_repeat();
+                let at = if self.state.model.historical() {
+                    let Some(wall) = self
+                        .state
+                        .model
+                        .history()
+                        .selected()
+                        .and_then(|s| s.value.wall)
+                    else {
+                        self.state
+                            .note("Observation has no wall timestamp for profiler lookup.");
+                        return Ok(());
+                    };
+                    Some(wall)
+                } else {
+                    None
+                };
+                self.profile.open(crate::profile::Target {
+                    at,
+                    directory: None,
+                });
+                self.repaint = true;
+            }
             _ => {}
         }
         Ok(())
     }
     fn key(&mut self, chord: &str, repeated: bool) -> Result<Outcome> {
+        if self.profile.visible() {
+            if chord == "C-q" && !repeated {
+                self.client.close();
+                return Ok(Outcome::Quit);
+            }
+            let reading = self.profile.key(self.state.surface(), chord, repeated);
+            self.repaint = true;
+            return Ok(if reading {
+                Outcome::Changed
+            } else {
+                Outcome::Ignored
+            });
+        }
         let outcome = self.state.key(chord, repeated);
         self.apply(outcome)?;
         Ok(outcome)
@@ -196,7 +236,7 @@ impl Window {
             // which opening ended.
             pointer::Event::Enter { x, y, .. } | pointer::Event::Motion(x, y) => {
                 self.pointer = (i64::from(x).div_euclid(256), i64::from(y).div_euclid(256));
-                if self.key_list.is_open() {
+                if self.key_list.is_open() || self.profile.visible() {
                     return Ok(());
                 }
                 let outcome = self
@@ -206,6 +246,7 @@ impl Window {
             }
             pointer::Event::Leave(_) => {
                 self.list_press = false;
+                self.profile.cancel();
                 self.state.cancel_gesture();
             }
             pointer::Event::Button {
@@ -213,6 +254,13 @@ impl Window {
                 pressed,
                 ..
             } => {
+                if self.profile.visible() {
+                    self.client.cancel_repeat();
+                    self.profile
+                        .pointer(self.state.surface(), self.pointer, pressed);
+                    self.repaint = true;
+                    return Ok(());
+                }
                 let phase = if pressed {
                     Phase::Press
                 } else {
@@ -225,11 +273,16 @@ impl Window {
                 button: 273,
                 pressed: true,
                 ..
-            } => self.state.context_menu(self.pointer),
+            } if !self.profile.visible() => self.state.context_menu(self.pointer),
             pointer::Event::Button { .. } => {}
             pointer::Event::Frame => {
                 let (rows, cols) = self.wheel.frame();
-                if self.key_list.is_open() {
+                if self.profile.visible() {
+                    if rows != 0 {
+                        self.profile.scroll(rows as i64);
+                    }
+                    self.repaint |= rows != 0;
+                } else if self.key_list.is_open() {
                     // Rows scroll the list; columns are dropped.
                     if rows != 0 {
                         self.key_list.wheel(rows, self.state.surface());
@@ -280,6 +333,7 @@ impl App for Window {
                 }
                 match Surface::new(self.size.0, self.size.1, Scale::default()) {
                     Ok(surface) => {
+                        self.profile.cancel();
                         self.state.resize(surface)?;
                         self.key_list.lay_out(surface);
                     }
@@ -313,7 +367,9 @@ impl App for Window {
                     }
                 }
                 // `keys::CHORD` opens it, arming no repeat.
-                KeyboardEvent::Key { stroke, .. } if stroke.chord == keys::CHORD => {
+                KeyboardEvent::Key { stroke, .. }
+                    if stroke.chord == keys::CHORD && !self.profile.visible() =>
+                {
                     self.show_keys()
                 }
                 KeyboardEvent::Key { key, stroke, .. } => {
@@ -325,7 +381,10 @@ impl App for Window {
                         self.client.arm(key, self.clock);
                     }
                 }
-                KeyboardEvent::Focus(false) => self.state.cancel(),
+                KeyboardEvent::Focus(false) => {
+                    self.profile.cancel();
+                    self.state.cancel()
+                }
                 KeyboardEvent::Focus(true) => self.state.restore_focus(),
                 KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {
                     let _ = writeln!(io::stderr().lock(), "td-taskmgr: {why}");
@@ -334,11 +393,13 @@ impl App for Window {
             },
             Handled::Pointer(event) => self.pointer(event)?,
             Handled::SeatRemoved => {
+                self.profile.cancel();
                 self.list_press = false;
                 self.state.cancel();
             }
             Handled::Capabilities { keyboard, pointer } => {
                 if !pointer {
+                    self.profile.cancel();
                     self.list_press = false;
                     self.state.cancel_gesture();
                 }
@@ -394,6 +455,7 @@ impl App for Window {
                 );
             }
         }
+        self.repaint |= self.profile.poll();
         self.process_actions();
         if self.quit_at.is_some_and(|at| now >= at) {
             self.client.close();
@@ -443,6 +505,7 @@ impl App for Window {
         }
         let surface = self.state.surface();
         let state = &self.state;
+        let profile = &self.profile;
         let key_list = &mut self.key_list;
         let font = &self.font;
         let typeface = &mut self.typeface;
@@ -454,6 +517,10 @@ impl App for Window {
                     .map_err(error)?
                     .with_typeface(typeface.as_mut())
                     .with_theme(theme);
+                if profile.visible() {
+                    profile.emit(surface, &mut |draw| raster.draw(draw));
+                    return Ok(());
+                }
                 state.emit(surface.bounds(), &mut |draw| raster.draw(draw));
                 // The key list, when open, is the last thing painted.
                 key_list.emit(surface, surface.bounds(), &mut |draw| raster.draw(draw));
@@ -467,7 +534,10 @@ impl App for Window {
         Ok(())
     }
 }
-pub fn open(control_path: Option<PathBuf>) -> io::Result<()> {
+pub fn open(
+    control_path: Option<PathBuf>,
+    directory: Option<td_taskmgr::format::Text<4096>>,
+) -> io::Result<()> {
     let work = || -> Result<()> {
         let control = control_path
             .as_deref()
@@ -484,6 +554,12 @@ pub fn open(control_path: Option<PathBuf>) -> io::Result<()> {
         )?;
         let stream = td_ui::wayland::connect(endpoint)?;
         let mut window = Window::new(stream, std::env::temp_dir(), control)?;
+        if directory.is_some() {
+            window.profile.open(crate::profile::Target {
+                at: None,
+                directory,
+            });
+        }
         window.typeface = td_ui::pinned_face::load_or_note(
             "td-taskmgr",
             std::env::var_os(td_ui::pinned_face::SETTING).as_deref(),

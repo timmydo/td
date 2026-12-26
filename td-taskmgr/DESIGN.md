@@ -21,7 +21,7 @@ section records the completed delivery and the scope of its evidence.
 
 Version 1 is one self-contained Rust executable for Linux x86-64
 Wayland, on td and other distributions, including Guix. It uses std and
-the sibling td-ui and td-taskmgr-model crates, with a standalone Cargo.lock and no registry or
+the sibling td-ui, td-taskmgr-model, td-json, td-fs and td-alloc crates, with a standalone Cargo.lock and no registry or
 git crates. The bitmap font and toolkit are compiled in. Its runtime
 assets are optional. The live window reads td-ui's pinned outline face
 from `/etc/fonts/jetbrains-mono-nerd` or, on a distribution that does
@@ -66,7 +66,8 @@ without redesigning the application model.
 
 Version 1 excludes elevation, remote monitoring, per-process network and
 disk attribution, application/service grouping, thread rows, priority and
-affinity editing, persistent recordings, and a profiler integration.
+affinity editing and recording new profiles. The profiler browser reads
+captures published by td-profiler.
 
 ## Window and navigation
 
@@ -104,11 +105,15 @@ the list took. A resize lays it out again; it is
 painted last, in the theme, and never in `--preview`. The control
 socket's input still reaches the state while it is open.
 
-The toolbar under the tabs holds Live (C-l), Refresh, Compare all
-(C-a), Details (Return) or Back (Escape), and Help (F1): each button its
-widest caption and a cell either side wide, so the five end at 688
-pixels, before the four 176-pixel buttons they replace did, and the
-native fixture's tile in its 800-pixel output shows them all. Help is the
+The toolbar groups Live and refresh cadence, Compare and Details,
+Help and Profiler, then Tree, Top CPU and Top RAM. They all fit at
+800 logical pixels. Wider windows get extra spacing between groups.
+Live (C-l) becomes Go live while inspecting. Compare (C-a outside
+search) clears the selected process filter. Details changes to Back
+(Escape) inside a process. Tree (C-0) restores the PID hierarchy.
+Top CPU (C-1) and Top RAM (C-2) select the descending flat rankings
+and return to the first row. Clicking the active column heading still
+reverses that order. Help is the
 pointer's way to the key list (td-ui's `keys::BUTTON`): a press and
 release on it answer `Outcome::ShowKeys`, which changes nothing in the
 state and which the window answers by opening the list as F1 does. The
@@ -124,7 +129,7 @@ pointer or the physical keyboard.
 | Live / inspected time           contributor legend or device list |
 +===================== draggable divider ==========================+
 | Search processes...             Process actions                   |
-| Process  PID  UID  State  CPU %  CPU time  RSS  Tree CPU %  Tree RSS |
+| Process  PID  UID  State  CPU %  RSS  CPU time  Tree CPU %  Tree RSS |
 | v parent                                                          |
 |   > child                                                         |
 |   > child                                                         |
@@ -134,7 +139,9 @@ pointer or the physical keyboard.
 +------------------------------------------------------------------+
 ```
 
-Overview shows four compact graphs in a two-by-two layout. Dedicated tabs
+Overview uses two columns from 768 logical pixels and a second row
+when it fits. Each plot uses a titled td-ui chart with its selected
+value on the right and the series underlined in the legend. Dedicated tabs
 give one resource more room and expose its legend or device selector.
 CPU includes total and per-logical-CPU detail; Memory includes RAM and
 swap; Network and Disk show separate directions. These are resource tabs,
@@ -146,6 +153,8 @@ keyboard adjustable. Dedicated resource tabs keep one row of cards as
 the divider moves, so
 adding height enlarges their graphs rather than adding rows and shrinking
 them. More cards remain reachable with PageUp/PageDown or the wheel.
+The range above the plots counts all visible cards including the
+device list. It disappears when all cards fit.
 Overview uses up to two rows. Both panes retain useful minimum extents.
 Narrow windows reflow Overview and scroll graph content; the lower pane
 retains its search, column headings and at least one process row when
@@ -229,8 +238,12 @@ row by key. While a pointer gesture or menu is active, freeze row
 geometry; actions bind to the captured target, never a later row at the
 same index.
 
-The columns are name, PID, numeric UID, state, own CPU %, lifetime CPU
-time, own RSS, subtree CPU %, and subtree RSS. Command-line detail is
+The columns are name, PID, numeric UID, state, own CPU %, own RSS,
+lifetime CPU time, subtree CPU %, and subtree RSS. Common Linux state
+codes appear before the corresponding word, with a badge for Running and a warning for
+Blocked and Stopped. Thin bars beneath CPU and RSS show fractions of
+one CPU and total RAM, capped at a full bar. Numeric values keep
+their full range. A missing reading or denominator draws no bar. Command-line detail is
 available on demand with a bounded read and clear truncation. Escape
 control bytes and display invalid UTF-8 safely; process-controlled text
 never supplies menu syntax, markup, commands, or authority. An
@@ -273,6 +286,57 @@ monotonic timestamps and logical coordinates. Keys, scrolling, resize,
 focus loss, nonrow clicks and canceled row releases retire the pair. The
 shared tree still captures the exact row identity for each press/release;
 a completed pair opens a view, never bypasses process-action confirmation.
+
+## CPU profiler
+
+Profiler (C-p) reads the newest available capture on this boot in
+Live. After inspecting a graph, it looks for a capture near that
+observation. The collector saves its wall second at the start of the
+scan for this lookup only. The report's wall start and rounded-up
+monotonic duration give an approximate half-open interval in seconds.
+A wall clock step or sleep can shift the match. No match, multiple
+matches, unavailable data and unreadable directories have explicit
+messages. A capture in progress may become available after rotation.
+F5 reloads. A read never enables collection, grants access, sends
+data elsewhere or regenerates a report.
+
+The reader uses ordinary file permissions. On td an analyst needs
+access to the profiler-read group as described in
+[td-profiler](../td-profiler/DESIGN.md#6-retention-and-confidentiality).
+An authorized local copy can also be opened directly with
+`td-taskmgr --profile ABSOLUTE-CAPTURE-DIRECTORY`. It opens the given
+directory independently of the current boot or graph, in a separate
+window without a control socket. The live window handles profiler
+input and painting locally. Driven clicks and keys cannot open it
+and driven composition never includes profiler data.
+
+Processes and Functions show up to 32 entries each from the schema-2
+overview, with sample counts and shares of all CPU samples for the
+whole capture. The header reports loss, corruption, unresolved and
+truncated stacks, and omitted errors. Tab switches lists, arrows and
+the wheel move the selection. Return or a click on a process with a
+known start filters the displayed top functions by PID, start kind,
+start value and exec generation. Escape backs out of this filter,
+then returns to the manager. Capture rows are never live signal
+targets. Missing entries can simply lie outside the top 32.
+
+One background read can run at a time. Closing discards its result
+without waiting for I/O. Automatic discovery looks at up to 64
+entries beneath `/var/lib/td-profiler/captures`, considering completed
+names for this boot only. Partial and quarantined trees are excluded.
+A published manifest marked incomplete is skipped even when it has
+an overview. Stack totals must sum to the sample count. The overview
+must agree with the manifest on stack counts and omitted errors.
+The reader uses td-fs to check regular files across open and requires
+EOF after the advertised length.
+The reader bounds each of `manifest.json` and `overview.jsonl` at
+2 MiB. A reusable td-json arena limits the manifest and each of the
+129 overview lines to 65,536 tokens and nesting depth eight. The
+reader charges buffers and retained rows to the shared model budget.
+Names are display labels with control and non-ASCII characters
+replaced and long labels truncated. The reader checks the schema,
+identity fields, ranks, displayed totals and quality counts it uses.
+It does not authenticate an imported report.
 
 ## Measurements
 
@@ -602,7 +666,7 @@ the visible tree or flat ranking projection. Process controls use a separate bou
 
 The affected-check mapping runs the discovered standalone crate and
 workspace lock/test/Clippy preflight. The target recipe stages td-taskmgr, td-taskmgr-model,
-td-ui and td-compositor, and the tests' dev-dependencies td-fs and
+td-ui, td-json, td-fs, td-alloc and their dependencies, and the tests' dev-dependency
 td-test-compositor that cargo reads to resolve the lock, builds offline
 with td's Rust toolchain, and installs a static binary with
 the standard frame-pointer/debug-companion policy. Its companion check executes the realized binary's help and two
@@ -701,8 +765,7 @@ holds Down through the 600 ms repeat delay while the list scrolls, closes
 it with a click, and finds the selection unmoved after the repeats a live
 repeat would have sent, the rest of the state unchanged, and Down then
 reaching the state. Unit tests pin Help's `ShowKeys` with the state
-unchanged, the captions fitting their buttons and the toolbar ending where
-the four did, `keys::check` over every focus, an open menu and a preparing
+unchanged, the captions fitting their buttons at 800 pixels, `keys::check` over every focus, an open menu and a preparing
 request, and the control socket answering a click on Help as ignored with
 no effect; a unit test pins the sections' order for each focus, an open
 menu and a preparing request, and the derived rows equal

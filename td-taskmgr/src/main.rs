@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod profile;
+mod profile_view;
 mod window;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -18,7 +20,7 @@ fn run() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next();
     if command.is_none() {
-        return window::open(None);
+        return window::open(None, None);
     }
     if command.as_deref() == Some("--deliver-workload-signal") {
         let signal = args.next().ok_or(io::ErrorKind::InvalidInput)?;
@@ -37,6 +39,15 @@ fn run() -> io::Result<()> {
         };
         return td_taskmgr::force_quit_peer(pid, inode);
     }
+    if command.as_deref() == Some("--profile") {
+        let dir = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+        if !std::path::Path::new(&dir).is_absolute() || dir.len() > 4096 || args.next().is_some() {
+            return Err(io::Error::other(
+                "--profile requires one absolute capture directory",
+            ));
+        }
+        return window::open(None, Some(td_taskmgr::format::Text::new(&dir)));
+    }
     if command.as_deref() == Some("--control-socket") {
         let path = args
             .next()
@@ -44,7 +55,7 @@ fn run() -> io::Result<()> {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected argument"));
         }
-        return window::open(Some(std::path::PathBuf::from(path)));
+        return window::open(Some(std::path::PathBuf::from(path)), None);
     }
     if command.as_deref() == Some("--font-license") {
         if args.next().is_some() {
@@ -77,7 +88,7 @@ fn run() -> io::Result<()> {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected argument"));
         }
-        return writeln!(io::stdout().lock(), "td-taskmgr [--control-socket ABSOLUTE-PATH]\n  Open the Wayland task manager with confirmed process signal actions.\n\ntd-taskmgr --sample [COUNT] [--interval 0.5|1|2|5]\n  Print bounded resource snapshots; COUNT defaults to 2, maximum 240.\ntd-taskmgr --preview [WIDTHxHEIGHT]\n  Write a PPM preview of live observations (default 1280x960).\ntd-taskmgr --font-license\n  Print embedded font notices.\n\nTab/S-Tab: focus controls. Arrows: navigate. C-f: search.\nC-l: return to Live. C-i: interval. C-q: quit.\nSelect a process to filter its CPU/RSS plot; C-a outside search compares all.\nCPU/RSS headings rank all processes; Process restores the tree.\nGraphs: arrows inspect; C-Tab changes plot; PageUp/PageDown scroll.\nDevice list: Space toggles a member. Tree: Left/Right collapse/expand.\nDouble-click a process or press Return for CPU/RSS history and its subtree.\nIn details: Escape returns; M-Up opens the parent. CPU time is lifetime user+kernel time.\nF10/S-F10: process actions. Right-click: selected row context menu.\nF1 or the Help button: every key, over the window. F12: the next colour theme, kept.\nEvery signal requires confirmation; Cancel is initially focused.\nFor a sandbox target, press Ctrl+Alt+Delete, then H to review the pending signal.\nThe optional local socket uses the td-ui driven protocol.");
+        return writeln!(io::stdout().lock(), "td-taskmgr [--control-socket ABSOLUTE-PATH]\n  Open the Wayland task manager with confirmed process signal actions.\n\ntd-taskmgr --profile ABSOLUTE-CAPTURE-DIRECTORY\n  Open an existing td-profiler report read-only.\ntd-taskmgr --sample [COUNT] [--interval 0.5|1|2|5]\n  Print bounded resource snapshots; COUNT defaults to 2, maximum 240.\ntd-taskmgr --preview [WIDTHxHEIGHT]\n  Write a PPM preview of live observations (default 1280x960).\ntd-taskmgr --font-license\n  Print embedded font notices.\n\nTab/S-Tab: focus controls. Arrows: navigate. C-f: search.\nC-l: return to Live. C-i: interval. C-q: quit.\nSelect a process to filter its CPU/RSS plot; C-a outside search compares all.\nTop CPU (C-1), Top RAM (C-2) rank all processes. Tree (C-0) restores the hierarchy.\nProfiler (C-p) reads the latest capture or finds the inspected second approximately.\nIn Profiler: Tab switches reports, Enter filters by image, Escape goes back, F5 reloads.\nGraphs: arrows inspect; C-Tab changes plot; PageUp/PageDown scroll.\nDevice list: Space toggles a member. Tree: Left/Right collapse/expand.\nDouble-click a process or press Return for CPU/RSS history and its subtree.\nIn details: Escape returns; M-Up opens the parent. CPU time is lifetime user+kernel time.\nF10/S-F10: process actions. Right-click: selected row context menu.\nF1 or the Help button: every key, over the window. F12: the next colour theme, kept.\nEvery signal requires confirmation; Cancel is initially focused.\nFor a sandbox target, press Ctrl+Alt+Delete, then H to review the pending signal.\nThe optional local socket uses the td-ui driven protocol.");
     }
     if command.as_deref() != Some("--sample") {
         return Err(io::Error::new(

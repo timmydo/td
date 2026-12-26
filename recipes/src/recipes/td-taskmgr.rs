@@ -5,6 +5,7 @@ pub fn recipe() -> Recipe {
         .local_source("td-taskmgr")
         .local_source_trees(&[
             "td-alloc",
+            "td-json",
             "td-taskmgr-model",
             "td-draw",
             "td-vt",

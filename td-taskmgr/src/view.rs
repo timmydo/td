@@ -13,31 +13,37 @@ const COLUMNS: [Column<'static>; 9] = [
     Column {
         title: "Process",
         minimum: 160,
-        preferred: 280,
+        preferred: 256,
         numeric: false,
     },
     Column {
         title: "PID",
         minimum: 64,
-        preferred: 80,
+        preferred: 72,
         numeric: true,
     },
     Column {
         title: "UID",
         minimum: 64,
-        preferred: 80,
+        preferred: 72,
         numeric: true,
     },
     Column {
         title: "State",
-        minimum: 64,
-        preferred: 72,
+        minimum: 96,
+        preferred: 96,
         numeric: false,
     },
     Column {
         title: "CPU % / core",
         minimum: 120,
-        preferred: 128,
+        preferred: 120,
+        numeric: true,
+    },
+    Column {
+        title: "RSS",
+        minimum: 112,
+        preferred: 112,
         numeric: true,
     },
     Column {
@@ -47,21 +53,15 @@ const COLUMNS: [Column<'static>; 9] = [
         numeric: true,
     },
     Column {
-        title: "RSS",
-        minimum: 112,
-        preferred: 128,
-        numeric: true,
-    },
-    Column {
         title: "Tree % / core",
         minimum: 128,
-        preferred: 136,
+        preferred: 128,
         numeric: true,
     },
     Column {
         title: "RSS sum (shared)",
         minimum: 152,
-        preferred: 160,
+        preferred: 152,
         numeric: true,
     },
 ];
@@ -177,6 +177,7 @@ impl View {
     pub fn paint(
         &self,
         snapshot: &Snapshot,
+        ram: Option<u64>,
         sort: Sort,
         damage: Rect,
         sink: &mut dyn FnMut(Draw),
@@ -213,7 +214,9 @@ impl View {
         values.sort_unstable_by_key(|(id, _, _)| *id);
         self.table.emit(
             Some(tree::Sort {
-                column: sort.column as usize,
+                column: (0..COLUMNS.len())
+                    .find(|i| column(*i) == Some(sort.column))
+                    .unwrap_or(0),
                 direction: if sort.descending {
                     tree::Direction::Descending
                 } else {
@@ -221,7 +224,10 @@ impl View {
                 },
             }),
             damage,
-            &mut |key, column| {
+            &mut |key, position| {
+                let Some(column) = column(position).map(|key| key as usize) else {
+                    return Cell::empty();
+                };
                 let row = values
                     .binary_search_by_key(&key, |(id, _, _)| *id)
                     .ok()
@@ -233,10 +239,77 @@ impl View {
                         .map(Text::as_str)
                         .unwrap_or("")
                 };
+                if column == 3 {
+                    let (state, lead) = match text {
+                        "R" => ("R Running", tree::Lead::Badge),
+                        "S" => ("S Sleeping", tree::Lead::Quiet),
+                        "I" => ("I Idle", tree::Lead::Quiet),
+                        "D" => ("D Blocked", tree::Lead::Warning),
+                        "T" => ("T Stopped", tree::Lead::Warning),
+                        "t" => ("t Tracing", tree::Lead::Warning),
+                        "Z" => ("Z Zombie", tree::Lead::Alert),
+                        _ => (text, tree::Lead::Quiet),
+                    };
+                    return Cell::new(state)
+                        .unwrap_or_else(|_| Cell::empty())
+                        .with_lead(lead);
+                }
                 Cell::new(text).unwrap_or_else(|_| Cell::empty())
             },
             sink,
         );
+        // Thin meters stay in the lower inset, clear of the numerals.
+        let scale = self.table.surface().scale.value() as u32;
+        for (i, row) in self
+            .projection
+            .rows()
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(geometry.visible())
+        {
+            let Some(p) = row.process.and_then(|i| snapshot.processes().get(i)) else {
+                continue;
+            };
+            for (column, value, max, color) in [
+                (4, p.cpu, Some(10000), 0xff3b6e82),
+                (5, p.rss, ram, 0xff955284),
+            ] {
+                let (Some(cell), Some(value), Some(max)) = (geometry.cell(i, column), value, max)
+                else {
+                    continue;
+                };
+                if max == 0 || value == 0 {
+                    continue;
+                }
+                let width = cell.rect.width.saturating_sub(16 * scale);
+                let used =
+                    (u128::from(width) * u128::from(value.min(max)) / u128::from(max)) as u32;
+                if used < scale {
+                    continue;
+                }
+                let bar = Rect {
+                    x: cell.rect.x + i64::from(8 * scale),
+                    y: cell.rect.y + i64::from(cell.rect.height.saturating_sub(3 * scale)),
+                    width: used,
+                    height: 2 * scale,
+                };
+                if let Some(rect) = bar.intersection(cell.clip) {
+                    let selected = self.table.selected() == Some(row.key)
+                        && self.table.focus() == tree::Focus::Rows;
+                    td_ui::raster::fill(
+                        rect,
+                        if selected {
+                            td_ui::raster::PAPER
+                        } else {
+                            color
+                        },
+                        damage,
+                        sink,
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -247,8 +320,8 @@ pub fn column(index: usize) -> Option<projection::Column> {
         projection::Column::Uid,
         projection::Column::State,
         projection::Column::Cpu,
-        projection::Column::CpuTime,
         projection::Column::Rss,
+        projection::Column::CpuTime,
         projection::Column::TreeCpu,
         projection::Column::TreeRss,
     ]

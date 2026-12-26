@@ -50,6 +50,14 @@ name = "td-fs"
 version = "0.1.0"
 
 [[package]]
+name = "td-json"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-keyboard"
 version = "0.1.0"
 dependencies = [
@@ -78,7 +86,9 @@ version = "0.1.0"
 name = "td-taskmgr"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-fs",
+ "td-json",
  "td-taskmgr-model",
  "td-test-compositor",
  "td-ui",

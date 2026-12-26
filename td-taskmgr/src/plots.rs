@@ -17,7 +17,7 @@ pub enum Id {
     Process(ProcessKey),
     Other,
 }
-const PALETTE: [u32; 8] = [
+const PALETTE: &[u32] = &[
     0xff3b6e82, 0xff98763c, 0xff677d46, 0xff975f67, 0xff77609b, 0xff528d83, 0xffa76443, 0xff5e76a0,
 ];
 #[derive(Debug)]
@@ -140,7 +140,13 @@ impl Plot {
                 add(
                     Id::System(index as u8),
                     Text::new(label),
-                    PALETTE.get(index).copied().unwrap_or(0xff333333),
+                    match (kind, index) {
+                        (Kind::Memory | Kind::Swap, 0) => 0xff955284,
+                        (Kind::Network, 0) => 0xff38775a,
+                        (Kind::Disk, 0) => 0xffbb5c40,
+                        (Kind::Disk, 1) => 0xff426c9a,
+                        _ => PALETTE.get(index).copied().unwrap_or(0xff333333),
+                    },
                 )?;
             }
         }
@@ -284,6 +290,7 @@ impl Plot {
         &self,
         surface: Surface,
         rect: Rect,
+        title: &str,
         run: impl FnOnce(&Chart<'_, Id>) -> T,
     ) -> Result<T, charts::Error> {
         let mut times = [Time { at: 0, label: "" }; 2 * crate::history::SAMPLES];
@@ -325,7 +332,7 @@ impl Plot {
             times.get(..self.times.len()).ok_or(charts::Error::Limit)?,
             series.get(..self.lines.len()).ok_or(charts::Error::Limit)?,
         )?;
-        Ok(run(&chart))
+        Ok(run(&chart.with_title(title)?))
     }
 }
 
@@ -403,8 +410,12 @@ mod tests {
             .all(|line| line.values.get(1) == Some(&None)));
         assert_eq!(rss.lines.first().unwrap().values.first(), Some(&Some(10)));
         let surface = Surface::new(800, 600, Default::default()).unwrap();
-        assert!(cpu.with_chart(surface, surface.bounds(), |_| ()).is_ok());
-        assert!(rss.with_chart(surface, surface.bounds(), |_| ()).is_ok());
+        assert!(cpu
+            .with_chart(surface, surface.bounds(), "Test", |_| ())
+            .is_ok());
+        assert!(rss
+            .with_chart(surface, surface.bounds(), "Test", |_| ())
+            .is_ok());
     }
     #[test]
     fn unrelated_unknown_process_does_not_blank_known_history() {
@@ -476,7 +487,7 @@ mod tests {
         assert_eq!(compared_again.lines[0].color, plot.lines[0].color);
         let surface = Surface::new(400, 500, Default::default()).unwrap();
         assert!(selected
-            .with_chart(surface, surface.bounds(), |_| ())
+            .with_chart(surface, surface.bounds(), "Test", |_| ())
             .is_ok());
         assert_eq!(selected.lines.len(), 1);
         assert_eq!(selected.lines[0].id, Id::Process(rows[0].input.key));

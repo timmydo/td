@@ -17,20 +17,29 @@ use td_ui::keys::{self, Section};
 use td_ui::raster::{self, fill, Draw, GlyphStyle, Rect, Surface, CHROME, INK, PAPER, SELECTED};
 use td_ui::{charts, chrome, split, tree_table as tree, CELL_WIDTH};
 const TABS: &[&str] = &["Overview", "CPU", "Memory", "Network", "Disk"];
-const LIVE: &str = "Live (C-l)";
-const RETURN_TO_LIVE: &str = "Return to Live (C-l)";
-const COMPARE_ALL: &str = "Compare all (C-a)";
-const DETAILS: &str = "Details (Return)";
+const LIVE: &str = "Live";
+const PROFILE: &str = "Profiler";
+const RETURN_TO_LIVE: &str = "Go live";
+const COMPARE_ALL: &str = "Compare";
+const DETAILS: &str = "Details";
 const BACK: &str = "Back (Escape)";
 /// `keys::BUTTON` and `keys::CHORD`: the button opens the window's key
 /// list.
 const HELP: &str = "Help (F1)";
-/// The toolbar's buttons in order, each by its widest caption: Live,
-/// Refresh, Compare all, Details or Back, and Help. A button is that
-/// caption and a cell either side wide.
-const TOOLBAR: &[&str] = &[RETURN_TO_LIVE, "Refresh: 0.5 s", COMPARE_ALL, DETAILS, HELP];
-/// Help's place in `TOOLBAR`, the last.
-const HELP_BUTTON: usize = TOOLBAR.len() - 1;
+const TOOLBAR: &[&str] = &[
+    RETURN_TO_LIVE,
+    "Every 0.5 s",
+    COMPARE_ALL,
+    BACK,
+    HELP,
+    PROFILE,
+    "Tree",
+    "Top CPU",
+    "Top RAM",
+];
+const HELP_BUTTON: usize = 4;
+const PROFILER_BUTTON: usize = 5;
+const FIRST_RANKING: usize = 6;
 /// What `State::key` does with each key, for the window's key list: in
 /// every focus after `control::BINDINGS`' chords, then in each focus, and
 /// in the process actions' menus and confirmation, which take keys first.
@@ -42,6 +51,14 @@ const EVERYWHERE_KEYS: &[(&str, &str)] = &[
     (
         "Escape",
         "Leave the contributors; otherwise close a process's detail and focus the tree.",
+    ),
+    (
+        "C-p",
+        "Open the profiler for this time or the latest capture in Live.",
+    ),
+    (
+        "C-0/C-1/C-2",
+        "Show the process tree, highest CPU or largest RSS.",
     ),
     ("F10/S-F10", "Open the Process menu for the selected row."),
     ("M-Up", "In a process's detail, show its parent's."),
@@ -156,6 +173,7 @@ pub enum Outcome {
     /// The Help button was clicked: the live window shows its key list.
     /// The state changes nothing for it.
     ShowKeys,
+    ShowProfile,
 }
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -218,25 +236,41 @@ fn error(e: impl std::fmt::Display) -> String {
 pub fn toolbar(surface: Surface, index: usize) -> Rect {
     let s = surface.scale.value();
     let wide = |caption: &&str| (caption.chars().count() + 2) * CELL_WIDTH * s;
+    let groups = [2, 4, FIRST_RANKING]
+        .iter()
+        .filter(|&&group| index >= group)
+        .count();
+    let spacing = if surface.width >= 960 * s { 24 } else { 12 };
+    let margin = 8 * s;
     let x = TOOLBAR
         .iter()
         .take(index)
         .map(wide)
         .sum::<usize>()
+        .saturating_add(margin + groups * spacing * s)
         .min(surface.width);
     let width = TOOLBAR.get(index).map_or(0, wide);
+    let y = (24 * s + toolbar_padding(surface)).min(surface.height) as u32;
     let s = s as u32;
     Rect {
         x: x as i64,
-        y: i64::from((24 * s).min(surface.height as u32)),
+        y: i64::from(y),
         width: width.min(surface.width - x) as u32,
-        height: (24 * s).min((surface.height as u32).saturating_sub(24 * s)),
+        height: (24 * s).min((surface.height as u32).saturating_sub(y)),
+    }
+}
+fn toolbar_padding(surface: Surface) -> usize {
+    let s = surface.scale.value();
+    if surface.width >= 960 * s && surface.height >= 700 * s {
+        8 * s
+    } else {
+        0
     }
 }
 fn region(surface: Surface) -> Rect {
     let s = surface.scale.value() as u32;
     let height = surface.height as u32;
-    let y = (48 * s).min(height);
+    let y = (48 * s + toolbar_padding(surface) as u32).min(height);
     Rect {
         x: 0,
         y: i64::from(y),
@@ -633,6 +667,13 @@ impl State {
             _ => None,
         }
     }
+    fn visible_range(&self) -> Option<(usize, usize)> {
+        // Layout includes device lists and aligns the first card to its row.
+        let mut visible = self.slots().into_iter().flatten();
+        let first = visible.next()?.index;
+        let last = visible.next_back().map_or(first, |s| s.index);
+        (first > 0 || last + 1 < self.card_count()).then_some((first + 1, last + 1))
+    }
     fn slots(&self) -> [Option<Slot>; 32] {
         let mut slots = [None; 32];
         let Some(layout) = self.split.layout() else {
@@ -647,9 +688,9 @@ impl State {
                 24 * s
             },
         );
-        let columns = if area.width >= 1024 * s { 2 } else { 1 };
+        let columns = self.graph_columns();
         let rows = if self.tab == 0 && self.detail.is_none() {
-            (area.height / (176 * s)).clamp(1, 2)
+            (area.height / (160 * s)).clamp(1, 2)
         } else {
             1
         };
@@ -676,7 +717,7 @@ impl State {
                         width: right - left,
                         height: bottom - top,
                     },
-                    4 * s,
+                    if area.width >= 960 * s { 8 * s } else { 4 * s },
                 ),
             });
         }
@@ -817,7 +858,9 @@ impl State {
         if let Some(ranking) = &mut self.ranking {
             ranking.reserve_paint(ranking_rows).map_err(error)?;
         }
-        self.graph_focus = self.graph_focus.min(self.graphs.len().saturating_sub(1));
+        if self.graph_focus >= self.graphs.len() {
+            self.graph_focus = 0;
+        }
         self.reveal_device();
         Ok(())
     }
@@ -1394,6 +1437,25 @@ impl State {
         });
     }
 
+    fn rank(&mut self, index: usize) {
+        use crate::projection::Column;
+        let Some(column) = [Column::Pid, Column::Cpu, Column::Rss].get(index).copied() else {
+            return;
+        };
+        self.close_detail();
+        self.sort = Sort {
+            column,
+            descending: index != 0,
+        };
+        self.refresh(true);
+        if let Some(view) = &mut self.view {
+            view.table.event(tree::Event::Scroll {
+                rows: i64::MIN + 1,
+                columns: i64::MIN + 1,
+            });
+        }
+        self.set_focus(Focus::Tree);
+    }
     fn toolbar(&self, index: usize) -> Rect {
         toolbar(self.surface, index)
     }
@@ -1416,6 +1478,15 @@ impl State {
         if key == "C-q" && !repeated {
             self.actions.cancel();
             return Outcome::Quit;
+        }
+        if !repeated {
+            if key == "C-p" {
+                return Outcome::ShowProfile;
+            }
+            if let Some(index) = ["C-0", "C-1", "C-2"].iter().position(|chord| *chord == key) {
+                self.rank(index);
+                return Outcome::Changed;
+            }
         }
         if key == "M-Up" && self.detail.is_some() && !repeated {
             if let Some(parent) = self.detail_parent() {
@@ -1562,7 +1633,8 @@ impl State {
                         let kind = graph.plot.kind;
                         let outcome = graph.plot.with_chart(
                             self.surface,
-                            below(graph.slot.rect, 24 * self.surface.scale.value() as u32),
+                            graph.slot.rect,
+                            graph.plot.kind.title(),
                             |chart| {
                                 graph.state.event(
                                     chart,
@@ -1667,20 +1739,25 @@ impl State {
         }
         sections
     }
-    fn graph_scroll(&mut self, delta: i64) {
-        let columns = if self
-            .split
-            .layout()
-            .is_some_and(|l| l.first.width >= 1024 * self.surface.scale.value() as u32)
-        {
+    fn graph_columns(&self) -> u32 {
+        let threshold = if self.tab == 0 && self.detail.is_none() {
+            768
+        } else {
+            1024
+        };
+        if self.surface.width >= threshold * self.surface.scale.value() {
             2
         } else {
             1
-        };
-        self.graph_first = self
-            .graph_first
+        }
+    }
+    fn graph_scroll(&mut self, delta: i64) {
+        let columns = i64::from(self.graph_columns());
+        let count = self.card_count();
+        let last = (count.saturating_sub(1) / columns as usize) * columns as usize;
+        self.graph_first = (self.graph_first / columns as usize * columns as usize)
             .saturating_add_signed((delta * columns).clamp(-4096, 4096) as isize)
-            .min(self.card_count().saturating_sub(1));
+            .min(last);
         self.graph_focus = 0;
         self.refresh(false);
         self.dirty = true;
@@ -1878,6 +1955,13 @@ impl State {
                         if index == HELP_BUTTON {
                             return Outcome::ShowKeys;
                         }
+                        if index == PROFILER_BUTTON {
+                            return Outcome::ShowProfile;
+                        }
+                        if index >= FIRST_RANKING {
+                            self.rank(index - FIRST_RANKING);
+                            return Outcome::Changed;
+                        }
                         if index == 0 {
                             self.live();
                             return Outcome::Changed;
@@ -1984,7 +2068,9 @@ impl State {
                 graph.slot = *slot;
             }
         }
-        self.graph_focus = self.graph_focus.min(self.graphs.len().saturating_sub(1));
+        if self.graph_focus >= self.graphs.len() {
+            self.graph_focus = 0;
+        }
         if let Some(layout) = self.split.layout() {
             if let Some(view) = &mut self.view {
                 let _ = view.table.resize(
@@ -2011,7 +2097,8 @@ impl State {
             };
             let result = graph.plot.with_chart(
                 self.surface,
-                below(graph.slot.rect, 24 * self.surface.scale.value() as u32),
+                graph.slot.rect,
+                graph.plot.kind.title(),
                 |chart| graph.state.event(chart, revision, event),
             );
             if let Ok(outcome) = result {
@@ -2030,9 +2117,30 @@ impl State {
         let s = surface.scale.value() as u32;
         fill(surface.bounds(), CHROME, damage, sink);
         if let Some(strip) = chrome::Strip::new(surface, 0, self.tab, TABS.len()) {
-            strip
-                .with_close_buttons(false)
-                .emit(TABS.iter().map(|s| (*s, false)), damage, sink);
+            for (index, title) in TABS.iter().enumerate() {
+                if let Some(rect) = strip.tab(index) {
+                    let active = index == self.tab;
+                    let (ink, bg) = if active {
+                        (PAPER, SELECTED)
+                    } else {
+                        (INK, PAPER)
+                    };
+                    fill(rect, bg, damage, sink);
+                    let inset = rect
+                        .width
+                        .saturating_sub((title.len() * CELL_WIDTH) as u32 * s)
+                        / 2;
+                    raster::text_run(
+                        surface.scale,
+                        title.chars(),
+                        (rect.x + i64::from(inset), rect.y + i64::from(4 * s)),
+                        rect,
+                        GlyphStyle::medium(ink, bg),
+                        damage,
+                        sink,
+                    )
+                }
+            }
         }
         if self.keyboard_focus && self.focus == Focus::Tabs {
             fill(
@@ -2065,7 +2173,7 @@ impl State {
             Interval::TwoSeconds => "2 s",
             Interval::FiveSeconds => "5 s",
         };
-        let mut cadence = Text::<32>::new("Refresh: ");
+        let mut cadence = Text::<32>::new("Every ");
         let _ = cadence.write_str(interval);
         button(
             surface,
@@ -2075,14 +2183,7 @@ impl State {
             damage,
             sink,
         );
-        button(
-            surface,
-            self.toolbar(2),
-            COMPARE_ALL,
-            self.model.selected().is_none(),
-            damage,
-            sink,
-        );
+        button(surface, self.toolbar(2), COMPARE_ALL, false, damage, sink);
         if let Some(action) = chrome::Button::new(surface, self.toolbar(3)) {
             action.emit(
                 if self.detail.is_some() { BACK } else { DETAILS },
@@ -2100,12 +2201,53 @@ impl State {
             damage,
             sink,
         );
+        button(
+            surface,
+            self.toolbar(PROFILER_BUTTON),
+            PROFILE,
+            false,
+            damage,
+            sink,
+        );
+        for (index, caption) in TOOLBAR.iter().skip(FIRST_RANKING).enumerate() {
+            use crate::projection::Column;
+            let sort = self.view_sort();
+            let selected = match index {
+                0 => !sort.flat() && self.detail.is_none(),
+                1 => sort.column == Column::Cpu && sort.descending,
+                _ => sort.column == Column::Rss && sort.descending,
+            };
+            button(
+                surface,
+                self.toolbar(FIRST_RANKING + index),
+                caption,
+                selected,
+                damage,
+                sink,
+            );
+        }
         if let Some(layout) = self.split.layout() {
-            let title = crate::format::history_heading(
+            let mut title = crate::format::history_heading(
                 self.graph_first,
                 self.card_count(),
                 self.detail.map(|key| (key, self.detail_name.as_str())),
             );
+            if self.detail.is_none() && self.ranking.is_none() {
+                title.clear();
+                if let Some((first, last)) = self.visible_range() {
+                    let _ = write!(
+                        title,
+                        "{first}-{last} of {}   PgUp/PgDn    ",
+                        self.card_count()
+                    );
+                }
+                let hint = if self.model.historical() {
+                    "Inspecting    Open Profiler for this time or Go live to resume."
+                } else {
+                    "Select a point to inspect the graph. Open Profiler for CPU samples."
+                };
+                let _ = title.write_str(hint);
+            }
             if self.detail.is_some() {
                 self.emit_detail_summary(layout.first, damage, sink);
             }
@@ -2124,7 +2266,12 @@ impl State {
                 self.emit_ranking(layout.first, damage, sink);
             }
             for graph in self.graphs.iter().filter(|_| self.ranking.is_none()) {
-                let mut title = Text::<128>::new(graph.plot.kind.title());
+                let mut title = Text::<128>::new(match graph.plot.kind {
+                    Kind::Cpu => "System CPU",
+                    Kind::Network => "Network (this namespace)",
+                    Kind::Disk => "Disk",
+                    other => other.title(),
+                });
                 if matches!(graph.plot.kind, Kind::ProcessCpu | Kind::ProcessRss) {
                     let _ = title.write_str(if self.detail.is_some() {
                         " | Detail process"
@@ -2163,20 +2310,9 @@ impl State {
                         }
                     }
                 }
-                label(
-                    surface,
-                    Rect {
-                        height: 24 * s,
-                        ..graph.slot.rect
-                    },
-                    title.as_str(),
-                    false,
-                    damage,
-                    sink,
-                );
                 if graph
                     .plot
-                    .with_chart(surface, below(graph.slot.rect, 24 * s), |chart| {
+                    .with_chart(surface, graph.slot.rect, title.as_str(), |chart| {
                         chart.emit(
                             graph.state.selection(),
                             self.keyboard_focus
@@ -2193,7 +2329,7 @@ impl State {
                 {
                     label(
                         surface,
-                        below(graph.slot.rect, 24 * s),
+                        graph.slot.rect,
                         "Resize to show graph",
                         false,
                         damage,
@@ -2257,7 +2393,13 @@ impl State {
                     .find(|sample| sample.id == view.sample)
                 {
                     if view
-                        .paint(&sample.value.processes, self.view_sort(), damage, sink)
+                        .paint(
+                            &sample.value.processes,
+                            sample.value.memory.and_then(|m| m.total),
+                            self.view_sort(),
+                            damage,
+                            sink,
+                        )
                         .is_err()
                     {
                         label(
@@ -2316,7 +2458,9 @@ impl State {
                     coverage.omitted_cpus,
                     if coverage.enumeration_failed { "; enumeration failed" } else { "" });
             }
-            let _ = write!(status, " | {}", self.notice.as_str());
+            if !self.notice.as_str().is_empty() {
+                let _ = write!(status, " | {}", self.notice.as_str());
+            }
         } else {
             let _ = write!(
                 status,
@@ -2919,7 +3063,8 @@ mod tests {
             .plot
             .with_chart(
                 state.surface,
-                below(state.graphs.first().unwrap().slot.rect, 24),
+                state.graphs.first().unwrap().slot.rect,
+                "Test",
                 |chart| chart.plot(),
             )
             .unwrap();
@@ -3019,6 +3164,27 @@ mod tests {
         state.scroll(100, 100, 1, 0);
         state.pointer(Phase::Release, button.x + 2, button.y + 2);
         assert_eq!(state.model.history().interval(), interval);
+    }
+    #[test]
+    fn graph_range_counts_device_lists_and_snaps_after_resize() {
+        let budget = Budget::new(crate::budget::LIMIT).unwrap();
+        let wide = Surface::new(1280, 960, Default::default()).unwrap();
+        let mut state = State::new(&budget, wide).unwrap();
+        observation(&mut state, &budget, 1_000_000_000);
+        for tab in [3, 4] {
+            state.choose_tab(tab);
+            assert_eq!(state.visible_range(), None);
+        }
+        state.choose_tab(2);
+        state
+            .resize(Surface::new(800, 600, Default::default()).unwrap())
+            .unwrap();
+        state.graph_scroll(1);
+        assert_eq!(state.visible_range(), Some((2, 2)));
+        state.resize(wide).unwrap();
+        assert_eq!(state.visible_range(), Some((1, 2)));
+        state.graph_scroll(1);
+        assert_eq!(state.visible_range(), Some((3, 3)));
     }
     #[test]
     fn dragging_down_keeps_dedicated_graphs_growing() {
@@ -3243,6 +3409,7 @@ mod tests {
             .unwrap()
             .paint(
                 &sample.value.processes,
+                sample.value.memory.and_then(|m| m.total),
                 state.sort,
                 state.surface.bounds(),
                 &mut |_| {},
@@ -3599,7 +3766,7 @@ mod tests {
         assert_eq!(report.to_string(), before);
     }
     #[test]
-    fn the_help_button_asks_for_the_key_list_and_the_toolbar_fits_where_four_did() {
+    fn help_asks_for_the_key_list_and_the_grouped_toolbar_fits_800_pixels() {
         let budget = Budget::new(crate::budget::LIMIT).unwrap();
         let mut state = State::new(
             &budget,
@@ -3624,9 +3791,6 @@ mod tests {
         state.pointer(Phase::Press, rect.x + 5, rect.y + 5);
         let away = state.pointer(Phase::Release, rect.x + 5, rect.y + 200);
         assert_ne!(away, Outcome::ShowKeys);
-        // Each button holds its widest caption; the five end before the
-        // old four 176-pixel buttons did, so no window narrower than
-        // that loses a button it showed before.
         for (slot, caption) in [
             (0, LIVE),
             (0, RETURN_TO_LIVE),
@@ -3642,13 +3806,58 @@ mod tests {
             );
         }
         for interval in ["0.5 s", "1 s", "2 s", "5 s"] {
-            assert!(("Refresh: ".len() + interval.len() + 2) * CELL_WIDTH <= 128);
+            assert!(("Every ".len() + interval.len() + 2) * CELL_WIDTH <= 104);
         }
-        assert_eq!(state.toolbar(1).width, 128);
-        let last = state.toolbar(4);
-        assert!(last.x + i64::from(last.width) <= 4 * 176);
-        let narrow = Surface::new(4 * 176, 600, Default::default()).unwrap();
-        assert_eq!(toolbar(narrow, 4), last);
-        assert_eq!(toolbar(narrow, 5).width, 0);
+        assert_eq!(state.toolbar(1).width, 104);
+        let narrow = Surface::new(800, 600, Default::default()).unwrap();
+        for (slot, caption) in TOOLBAR.iter().enumerate() {
+            assert_eq!(
+                toolbar(narrow, slot).width as usize,
+                (caption.len() + 2) * CELL_WIDTH
+            );
+        }
+        assert_eq!(toolbar(narrow, TOOLBAR.len()).width, 0);
+    }
+    #[test]
+    fn toolbar_switches_rankings_and_profile_preserves_the_inspected_time() {
+        let budget = Budget::new(crate::budget::LIMIT).unwrap();
+        let mut state =
+            State::new(&budget, Surface::new(800, 600, Default::default()).unwrap()).unwrap();
+        observation(&mut state, &budget, 1_000_000_000);
+        observation(&mut state, &budget, 2_000_000_000);
+        state.model.inspect(1_000_000_000);
+        for (slot, column) in [
+            (FIRST_RANKING + 1, crate::projection::Column::Cpu),
+            (FIRST_RANKING + 2, crate::projection::Column::Rss),
+            (FIRST_RANKING, crate::projection::Column::Pid),
+        ] {
+            let r = state.toolbar(slot);
+            state.pointer(Phase::Press, r.x + 4, r.y + 4);
+            state.pointer(Phase::Release, r.x + 4, r.y + 4);
+            assert_eq!(state.sort.column, column);
+            assert_eq!(
+                state.sort.descending,
+                column != crate::projection::Column::Pid
+            );
+            assert!(state.model.historical());
+        }
+        assert_eq!(crate::view::column(5), Some(crate::projection::Column::Rss));
+        assert_eq!(state.key("C-p", false), Outcome::ShowProfile);
+        assert_eq!(
+            state.model.history().selected().unwrap().time_ns,
+            1_000_000_000
+        );
+        let r = state.toolbar(PROFILER_BUTTON);
+        state.pointer(Phase::Press, r.x + 2, r.y + 2);
+        assert_eq!(
+            state.pointer(Phase::Release, r.x + 2, r.y + 2),
+            Outcome::ShowProfile
+        );
+        state.key("C-1", false);
+        assert_eq!(state.sort.column, crate::projection::Column::Cpu);
+        state.key("C-2", false);
+        assert_eq!(state.sort.column, crate::projection::Column::Rss);
+        state.key("C-0", false);
+        assert!(!state.sort.flat());
     }
 }
