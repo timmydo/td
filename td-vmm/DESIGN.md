@@ -1010,6 +1010,8 @@ then select the exact previous deployment. The complete disk digest must
 match before and after this boot. On the same copy a writable healthy
 candidate must consume one attempt, report steady health and boot again as
 current with the same host key and no attempt consumption or exhaustion.
+Booted once more with failing health, it must stay up with that key and
+report `TD-SERVER-HEALTH-KEPT`.
 On the original disk each failed boot
 must report the exact remaining attempt count, healthwatch’s reboot decision
 and completed shutdown, then reset the machine. After exhaustion the selector
