@@ -90,6 +90,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-pulse"
+version = "0.1.0"
+dependencies = [
+ "td-pulse-protocol",
+]
+
+[[package]]
+name = "td-pulse-protocol"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-std"
 version = "0.1.0"
 
@@ -119,6 +133,7 @@ dependencies = [
  "td-fs",
  "td-gpu-linux",
  "td-jpeg",
+ "td-pulse",
  "td-test-compositor",
  "td-ui",
 ]

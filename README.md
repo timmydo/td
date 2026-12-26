@@ -71,7 +71,7 @@ cd td
 Applications are installed into `~/.local/bin`; add it to your `PATH` if
 needed, then run `td-editor`, `td-term` or another installed program.
 Run `td-video FILE` to play [local video](td-video/DESIGN.md) in
-YUV4MPEG2 or Motion JPEG AVI format without audio.
+YUV4MPEG2 or Motion JPEG AVI format. AVI playback supports PCM sound.
 The `td-ssh` client and `td-ssh-keygen` key tool run in a terminal on
 x86-64 Linux. Connect with `td-ssh user@host`. If your OpenSSH config
 uses directives such as `Include` or `Match`, use `td-ssh -F FILE user@host`

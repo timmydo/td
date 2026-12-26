@@ -20,6 +20,7 @@ const MUTED: u32 = 0xa5b1c1;
 pub struct Player {
     pub surface: Surface,
     info: Info,
+    pub sound: Option<crate::audio::Output>,
     pub picture: Fitted,
     pub shown: Option<Target>,
     // One frame is denominator * 1000 ticks. Never round an interval to ms.
@@ -36,6 +37,7 @@ impl Player {
         Self {
             surface,
             info,
+            sound: None,
             picture: empty(),
             shown: None,
             position: 0,
@@ -45,6 +47,16 @@ impl Player {
             dirty: true,
             error: None,
         }
+    }
+
+    pub fn attach(
+        &mut self,
+        track: crate::audio::Pcm,
+        file: &std::fs::File,
+        budget: &td_alloc::Budget,
+    ) {
+        let end = (u128::from(self.end()) * 48).div_ceil(u128::from(self.info.numerator)) as u64;
+        self.sound = Some(crate::audio::Output::start(track, file, budget, end));
     }
 
     fn frame_len(&self) -> u64 {
@@ -66,16 +78,27 @@ impl Player {
             self.last = None;
             return;
         }
-        if let Some(previous) = Option::replace(&mut self.last, now) {
+        let rate = u128::from(self.info.numerator);
+        let audio = self.sound.as_mut().and_then(|sound| {
+            let label = sound.label();
+            let sample = sound.clock((u128::from(self.position) * 48 / rate) as u64);
+            self.dirty |= label != sound.label();
+            sample
+        });
+        let previous = Option::replace(&mut self.last, now);
+        if let Some(sample) = audio {
+            let ticks = (u128::from(sample) * rate).div_ceil(48) as u64;
+            self.position = ticks.max(self.position).min(self.end());
+        } else if let Some(previous) = previous {
             let elapsed = now.saturating_sub(previous);
             self.position = self
                 .position
                 .saturating_add(elapsed.saturating_mul(self.info.numerator))
                 .min(self.end());
-            if self.position == self.end() {
-                self.playing = false;
-                self.dirty = true;
-            }
+        }
+        if self.position == self.end() {
+            self.playing = false;
+            self.dirty = true;
         }
     }
 
@@ -89,7 +112,13 @@ impl Player {
         if !self.advancing() {
             return 1000;
         }
-        (self.frame_len() - self.position % self.frame_len()).div_ceil(self.info.numerator)
+        let wait =
+            (self.frame_len() - self.position % self.frame_len()).div_ceil(self.info.numerator);
+        if self.sound.is_some() {
+            wait.min(8)
+        } else {
+            wait
+        }
     }
 
     pub fn pause_at(&mut self, frame: u64) {
@@ -131,6 +160,17 @@ impl Player {
             Input::Resize(surface) => {
                 self.surface = surface;
                 self.dragging = false;
+                self.dirty = true;
+                return true;
+            }
+            Input::Key {
+                chord: "m",
+                repeat: false,
+            } => {
+                let Some(sound) = self.sound.as_mut() else {
+                    return false;
+                };
+                sound.toggle();
             }
             Input::Key {
                 chord: " " | "k",
@@ -178,6 +218,9 @@ impl Player {
             }
             Input::CancelPointer | Input::Focus(false) if self.dragging => self.dragging = false,
             _ => return false,
+        }
+        if let Some(sound) = self.sound.as_ref() {
+            sound.reset();
         }
         self.dirty = true;
         true
@@ -328,17 +371,24 @@ impl Composition for Player {
         let detail = td_alloc::format_into(
             &mut buf,
             format_args!(
-                "{}   {}x{}   {:.2} fps    F1 Keys",
+                "{}   {}x{}   {:.2} fps   {}   F1 Keys",
                 info.format,
                 info.width,
                 info.height,
-                info.numerator as f64 / info.denominator as f64
+                info.numerator as f64 / info.denominator as f64,
+                self.sound.as_ref().map_or("Silent", |s| s.label())
             ),
         )
         .unwrap_or("");
         let x = surface.width as i64 - (16 + detail.len() as i64 * 8) * s;
         if x >= 352 * s {
             text(detail, x, MUTED, PANEL);
+        } else if let Some(sound) = &self.sound {
+            let label = sound.label();
+            let x = surface.width as i64 - (16 + label.len() as i64 * 8) * s;
+            if x >= 352 * s {
+                text(label, x, MUTED, PANEL);
+            }
         }
     }
 }

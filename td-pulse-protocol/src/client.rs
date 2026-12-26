@@ -138,6 +138,18 @@ pub struct PlaybackReport {
     pub overflows: u32,
 }
 
+/// Server snapshot in the stream's byte coordinates. The sink still
+/// holds part of what has reached the mixer's read index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackTiming {
+    pub read_index: i64,
+    pub write_index: i64,
+    pub sink_usec: u64,
+    pub running: bool,
+    /// Bytes available to write from grants received through this reply.
+    pub writable: u64,
+}
+
 /// The stream a connection plays: its channel and its frame's bytes.
 #[derive(Debug, Clone, Copy)]
 struct Stream {
@@ -710,6 +722,30 @@ impl<T: Transport> Client<T> {
         Err(Error::Transport(error))
     }
 
+    /// Release the prebuffer, including for a short final write.
+    pub fn trigger(&mut self, playback: &Playback) -> Result<(), T::Error> {
+        let stream = self.stream(playback)?;
+        self.acknowledged(command::TRIGGER_PLAYBACK_STREAM, |writer| {
+            writer.u32(stream.channel);
+        })
+    }
+
+    /// Ask for the stream's playback clock. The server echoes the client
+    /// timestamp. A caller measuring no transport delay can send zero.
+    pub fn playback_timing(
+        &mut self,
+        playback: &Playback,
+        timestamp: (u32, u32),
+    ) -> Result<PlaybackTiming, T::Error> {
+        let stream = self.stream(playback)?;
+        let response = self.call(command::GET_PLAYBACK_LATENCY, |writer| {
+            writer.u32(stream.channel).timeval(timestamp.0, timestamp.1);
+        })?;
+        let outcome = parse_timing(&response, self.owed);
+        self.note(&outcome);
+        outcome
+    }
+
     /// Wait until the server has played everything written.
     pub fn drain(&mut self, playback: &Playback) -> Result<(), T::Error> {
         let stream = self.stream(playback)?;
@@ -911,6 +947,27 @@ fn body<E>(packet: &[u8]) -> Result<Reader<'_>, E> {
     reader.u32()?;
     reader.u32()?;
     Ok(reader)
+}
+
+fn parse_timing<E>(packet: &[u8], writable: u64) -> Result<PlaybackTiming, E> {
+    let mut reader = body(packet)?;
+    let sink_usec = reader.usec()?;
+    reader.usec()?; // source latency
+    let running = reader.boolean()?;
+    reader.timeval()?;
+    reader.timeval()?;
+    let write_index = reader.s64()?;
+    let read_index = reader.s64()?;
+    reader.u64()?;
+    reader.u64()?;
+    reader.finish()?;
+    Ok(PlaybackTiming {
+        read_index,
+        write_index,
+        sink_usec,
+        running,
+        writable,
+    })
 }
 
 fn parse_event(reader: &mut Reader<'_>) -> tag::Result<Event> {
@@ -1896,6 +1953,56 @@ mod tests {
         let playback = client.create_playback(stereo(), &[1, 2], &[]).unwrap();
         client.write_all(&playback, &[0; 12]).unwrap();
         assert_eq!(data_lengths(&client), [4, 8]);
+    }
+
+    #[test]
+    fn trigger_and_timing_match_captured_packets_and_observe_grants() {
+        let mut script = created(2, 0, 12);
+        script.extend(reply(13, |_| {}));
+        script.extend(told(command::REQUEST, 0, |w| {
+            w.u32(4);
+        }));
+        script.extend(reply(14, |w| {
+            w.usec(1200)
+                .usec(0)
+                .boolean(true)
+                .timeval(0, 0)
+                .timeval(2, 4)
+                .s64(4096)
+                .s64(2048)
+                .u64(0)
+                .u64(0);
+        }));
+        script.extend(reply(15, |w| {
+            w.usec(1);
+        }));
+        let mut client = connected(script);
+        let playback = client.create_playback(stereo(), &[1, 2], &[]).unwrap();
+        client.set_next_tag(13);
+        client.trigger(&playback).unwrap();
+        assert_eq!(
+            client
+                .playback_timing(&playback, (0x6a986546, 0x000c2970))
+                .unwrap(),
+            PlaybackTiming {
+                read_index: 2048,
+                write_index: 4096,
+                sink_usec: 1200,
+                running: true,
+                writable: 16
+            }
+        );
+        let sent = sent_after_handshake(&client);
+        assert_eq!(
+            sent[1],
+            unhex(proto::tests::captured::TRIGGER_PLAYBACK_STREAM)
+        );
+        assert_eq!(sent[2], unhex(proto::tests::captured::GET_PLAYBACK_LATENCY));
+        assert!(matches!(
+            client.playback_timing(&playback, (0, 0)),
+            Err(Error::Malformed(_))
+        ));
+        assert!(matches!(client.server_info(), Err(Error::Broken)));
     }
 
     /// Grants that arrive while a request waits are kept, not dropped: a

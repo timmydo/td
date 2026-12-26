@@ -334,7 +334,7 @@ session (REMOTE-DESKTOP.md). The SSH client `td-ssh` and key tool
 `td-ssh-keygen` install directly in `~/.local/bin` for terminal use.
 The [video player](../td-video/DESIGN.md) installs directly there too.
 Run `td-video FILE` to play a local YUV4MPEG2 or Motion JPEG AVI file
-without audio.
+with optional PCM sound on AVI.
 
 Run through one of the launcher links, td-net is `td-net launch` of the program of
 that name beside the binary the link resolves to, refusing one that is

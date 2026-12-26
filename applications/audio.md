@@ -790,7 +790,11 @@ and the captured command table, lives in the safe `no_std`
 rlib before the `td-pulse` socket adapter, which re-exports the protocol.
 The syscall surface stays in td-audio. The protocol also holds the blocking control
 client the personalities, the compositor and the mixer panel are built
-on, and the one playback stream a connection of it may play. Its `apps`
+on, and the one playback stream a connection of it may play. The
+[video player](../td-video/DESIGN.md) uses its playback timing reply
+and outstanding byte grants to follow the audible stream position
+and refill the queue. It triggers the last buffer before draining
+so a short clip can start below the prebuffer threshold. The protocol’s `apps`
 module is what a controller shows and groups of a stream listing, the
 same for the CLI and the panel: `shown`, the characters a name may show
 to a controller, which the daemon also filters its replies with; the

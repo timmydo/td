@@ -1,5 +1,6 @@
 //! A single RIFF with a flat movi list. Ignore idx1 offsets and index
-//! only stream zero, using the byte extents observed in the list.
+//! video and optional PCM using the byte extents observed in the list.
+use crate::audio::Pcm;
 use crate::media::{Info, Target};
 use std::io::{Read, Seek, SeekFrom};
 use td_alloc::{Budget, BudgetVec};
@@ -80,10 +81,40 @@ impl Chunk {
     }
 }
 
+fn audio_header(header: &[u8], format: &[u8], budget: &Budget) -> Result<Option<Pcm>> {
+    if header.get(..4) != Some(b"auds")
+        || header.get(28..32) != Some(&[0; 4])
+        || format.get(..2) != Some(&[1, 0])
+        || format.get(14..16) != Some(&[16, 0])
+    {
+        return Ok(None);
+    }
+    let channels = u16::from_le_bytes(
+        *format
+            .get(2..)
+            .and_then(|b| b.first_chunk())
+            .ok_or(INVALID)?,
+    );
+    let rate = word(format, 4)?;
+    if !matches!(channels, 1 | 2) || !(8000..=96000).contains(&rate) {
+        return Ok(None);
+    }
+    if format.get(12..14) != Some(&(channels * 2).to_le_bytes())
+        || word(format, 8)? != rate * u32::from(channels) * 2
+    {
+        return Err(INVALID);
+    }
+    Ok(Some(Pcm::new(rate, channels, budget)?))
+}
+
 pub struct Avi(BudgetVec<(u64, usize)>);
 
 impl Avi {
-    pub fn open(file: &mut (impl Read + Seek), end: u64, budget: &Budget) -> Result<(Info, Self)> {
+    pub fn open(
+        file: &mut (impl Read + Seek),
+        end: u64,
+        budget: &Budget,
+    ) -> Result<(Info, Self, Option<Pcm>)> {
         let mut riff = Chunk {
             id: *b"RIFF",
             start: 0,
@@ -95,13 +126,25 @@ impl Avi {
         }
         riff.start = 12;
         let mut left = 1_000_000;
-        let mut stream = riff
-            .find(file, &mut left, b"hdrl")?
-            .find(file, &mut left, b"strl")?;
+        let mut hdrl = riff.find(file, &mut left, b"hdrl")?;
+        let mut stream = hdrl.find(file, &mut left, b"strl")?;
         let h = stream.find(file, &mut left, b"strh")?.read::<48>(file)?;
         let f = stream.find(file, &mut left, b"strf")?.read::<40>(file)?;
         if h.get(..4) != Some(b"vids") || f.get(16..20) != Some(b"MJPG") {
             return Err(CODEC);
+        }
+        let mut audio = None;
+        while let Some(mut child) = hdrl.next(file, &mut left)? {
+            if &child.id != b"LIST" || &child.read::<4>(file)? != b"strl" {
+                continue;
+            }
+            child.start += 4;
+            let header = child.find(file, &mut left, b"strh")?.read::<48>(file)?;
+            if header.get(..4) == Some(b"auds") && word(&h, 28)? == 0 {
+                let fmt = child.find(file, &mut left, b"strf")?.read::<16>(file)?;
+                audio = audio_header(&header, &fmt, budget)?;
+            }
+            break;
         }
         let info = Info {
             width: word(&f, 4)? as usize,
@@ -122,6 +165,11 @@ impl Avi {
             if &frame.id == b"LIST" {
                 return Err(INVALID);
             }
+            if &frame.id == b"01wb" {
+                if let Some(audio) = &mut audio {
+                    audio.append_chunk(frame.start, (frame.end - frame.start) as usize)?;
+                }
+            }
             if matches!(&frame.id, b"00dc" | b"00db") {
                 let size = (frame.end - frame.start) as usize;
                 if !(1..=16 << 20).contains(&size) {
@@ -135,7 +183,11 @@ impl Avi {
         if entries.len() != info.frames as usize {
             return Err(INVALID);
         }
-        Ok((info, Self(entries)))
+        Ok((
+            info,
+            Self(entries),
+            audio.filter(|track| track.length() != 0),
+        ))
     }
 
     pub fn span(&self, frame: u64) -> Result<(u64, usize)> {

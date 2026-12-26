@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod audio;
 mod avi;
 mod media;
 mod player;
@@ -16,7 +17,7 @@ use td_ui::raster::{Raster, Surface};
 use td_ui::window::{Clipboard, Flow, Handler, Input};
 
 const USAGE: &str = "td-video FILE
-  Play a local YUV4MPEG2 file or Motion JPEG AVI, video only.
+  Play a local YUV4MPEG2 file or Motion JPEG AVI with optional PCM sound.
   Click the picture or press Space to pause or resume.
   Drag the timeline, use the arrows to seek or , and . to step.
   F1 lists the keys. Press q to close.
@@ -27,6 +28,7 @@ td-video --font-license
 
 const KEYS: &[(&str, &str)] = &[
     ("Space/k", "pause, resume or replay"),
+    ("m", "mute or unmute the soundtrack"),
     ("Left/Right", "seek five seconds"),
     ("Home/End", "go to the first or last frame"),
     (",/.", "pause and step one frame"),
@@ -127,6 +129,7 @@ impl Handler for Window<'_> {
                 if !self.interrupted || target == want {
                     if let Err(error) = result {
                         p.error = Some(error);
+                        p.sound = None;
                     } else {
                         std::mem::swap(&mut p.picture, &mut buffer);
                         p.shown = Some(target);
@@ -214,7 +217,7 @@ fn run() -> Result<(), Error> {
     if args.next().is_some() {
         return Err(USAGE.into());
     }
-    let budget = Budget::new(24 << 20).map_err(|_| "Cannot allocate video index")?;
+    let budget = Budget::new(40 << 20).map_err(|_| "Cannot allocate video index")?;
     const O_NONBLOCK: i32 = 0o4000;
     if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
         return Err("Expected a local regular video file".into());
@@ -227,7 +230,7 @@ fn run() -> Result<(), Error> {
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err("Expected a regular video file".into());
     }
-    let movie = Movie::open(&mut file, &budget)?;
+    let mut movie = Movie::open(&mut file, &budget)?;
     let surface = Surface::new(800, 600, Default::default()).map_err(|_| "Invalid window size")?;
     let mut player = Player::new(surface, movie.info);
     if let Some(frame) = preview {
@@ -250,6 +253,9 @@ fn run() -> Result<(), Error> {
         return std::io::stdout().lock().write_all(&ppm).map_err(write);
     }
 
+    if let Some(track) = movie.audio.take() {
+        player.attach(track, &file, &budget);
+    }
     let endpoint = td_ui::wayland::endpoint(
         std::env::var_os("WAYLAND_SOCKET"),
         std::env::var_os("WAYLAND_DISPLAY"),

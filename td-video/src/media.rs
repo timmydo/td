@@ -40,6 +40,7 @@ impl Info {
 
 pub struct Movie {
     pub info: Info,
+    pub audio: Option<crate::audio::Pcm>,
     source: Source,
 }
 
@@ -68,9 +69,10 @@ impl Movie {
         let bytes = buf.get_mut(..end.min(1024) as usize).ok_or(HEADER)?;
         file.read_exact(bytes).map_err(|_| HEADER)?;
         if bytes.starts_with(b"RIFF") {
-            let (info, avi) = Avi::open(file, end, budget)?;
+            let (info, avi, audio) = Avi::open(file, end, budget)?;
             return Ok(Self {
                 info,
+                audio,
                 source: Source::Avi(avi),
             });
         }
@@ -139,6 +141,7 @@ impl Movie {
         }
         Ok(Self {
             info: Info { frames, ..info }.checked()?,
+            audio: None,
             source: Source::Y4m(Planar {
                 start,
                 stride,
@@ -330,7 +333,25 @@ mod tests {
             ]
             .concat(),
         );
-        let hdrl = chunk(b"LIST", [b"hdrl".to_vec(), stream].concat());
+        let mut audio = [0u8; 56];
+        audio[..4].copy_from_slice(b"auds");
+        audio[20] = 2;
+        audio[24..28].copy_from_slice(&96000u32.to_le_bytes());
+        audio[32] = 4;
+        audio[44] = 2;
+        let sound = chunk(
+            b"LIST",
+            [
+                b"strl".to_vec(),
+                chunk(b"strh", audio.to_vec()),
+                chunk(
+                    b"strf",
+                    vec![1, 0, 1, 0, 128, 187, 0, 0, 0, 119, 1, 0, 2, 0, 16, 0],
+                ),
+            ]
+            .concat(),
+        );
+        let hdrl = chunk(b"LIST", [b"hdrl".to_vec(), stream, sound].concat());
         let jpeg = |colour| {
             let mut encoder = td_jpeg::Encoder::new(8, 8, 92).unwrap();
             encoder
@@ -353,6 +374,20 @@ mod tests {
             b"RIFF",
             [b"AVI ".to_vec(), hdrl, movi, chunk(b"idx1", vec![0xff; 32])].concat(),
         )
+    }
+
+    #[test]
+    fn avi_audio_format_and_alignment() {
+        let budget = Budget::new(4096).unwrap();
+        let mut file = Cursor::new(avi());
+        let movie = Movie::open(&mut file, &budget).unwrap();
+        assert_eq!(movie.audio.unwrap().length(), 4);
+        let bytes = file.get_mut();
+        let at = bytes.windows(4).rposition(|w| w == b"strf").unwrap() + 8;
+        bytes[at + 12] = 1;
+        assert!(Movie::open(&mut file, &budget).is_err());
+        file.get_mut()[at] = 85; // compressed audio
+        assert!(Movie::open(&mut file, &budget).unwrap().audio.is_none());
     }
 
     #[test]
