@@ -712,8 +712,7 @@ itself wrote:
 - `--resume` is ignored, so no gate answers from the gate verdict
   journal and the cold leg takes nothing from the cold-compile slot;
 - no recipe check answers from its verdict memo, a deferral or the
-  build-run memo; the shell proof cache is emptied unless this very
-  engine filled it (`BUILD-CACHE.md`, "Shell proof cache");
+  build-run memo;
 - the stage0 and evaluator placements a check uses take nothing from
   the checkout's placement memos or the shared tool slots;
 - the Cargo groups take no library compiled before the run

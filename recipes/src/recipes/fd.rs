@@ -2,9 +2,8 @@ use crate::types::Recipe;
 
 // Select features explicitly: fd's optional jemalloc (`use-jemalloc`,
 // `base`) compiles C and must stay out whatever upstream defaults. The
-// committed lock and declared native inputs let `td shell` and
-// `build-plan --auto` share the same offline crate closure and toolchain,
-// in the build root.
+// committed lock and declared native inputs give `build-plan --auto` its
+// offline crate closure and toolchain, in the build root.
 pub fn recipe() -> Recipe {
     Recipe::rust("fd", "10.5.2")
         .source_input("fd-source")

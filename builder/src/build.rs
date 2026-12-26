@@ -2546,7 +2546,7 @@ fn cargo_selection(cargo_dir: &Path, pin_target: bool) -> Result<(Vec<String>, P
 /// way `run`'s set-paths phase does (PATH / C_INCLUDE_PATH / CPLUS_INCLUDE_PATH /
 /// LIBRARY_PATH from the inputs' bin/include/lib dirs).
 ///
-/// Inputs (env, set by `build-recipe` via system td-build's derivation):
+/// Inputs (env, set by `build-plan` via system td-build's derivation):
 ///   out                output prefix (the daemon sets this).
 ///   TD_SRC             the source (a source tarball, or a store DIRECTORY).
 ///   TD_INPUTS          ':'-joined store paths of the build inputs (cmake,

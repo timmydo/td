@@ -74,8 +74,6 @@
 //!                         warmed pins and print the seed store, the seed
 //!                         db and the ladder lock (td-crypto's portable kit
 //!                         reads them and holds that lock shared)
-//!   source-pin STEM       print the fixed-output source pin(s) owned by STEM
-//!                         in the same tab-separated form
 //!   install-fonts-plan    print what `td-builder install-fonts` installs:
 //!                         each face recipe's directory, its archive pin
 //!                         and members or its file pins, and its notice
@@ -247,23 +245,6 @@ fn print_build_root_pins() {
     }
 }
 
-fn print_recipe_source_pins(stem: &str) {
-    let recipe = lookup_or_die(stem);
-    let Some(pins) = recipe.source_pins else {
-        die(&format!(
-            "recipe `{stem}' declares no fixed-output source pin"
-        ));
-    };
-    if pins.is_empty() {
-        die(&format!(
-            "recipe `{stem}' declares no fixed-output source pin"
-        ));
-    }
-    for pin in pins {
-        println!("{}\t{}\t{}\t{}", pin.key, pin.url, pin.sha256, pin.file);
-    }
-}
-
 fn check_index(arg: Option<&String>) -> Option<usize> {
     let s = arg?;
     let n = s
@@ -286,9 +267,6 @@ fn main() {
         }
         Some("emit") => {
             let stem = args.get(2).unwrap_or_else(|| die("usage: emit STEM"));
-            if let Err(e) = check_runner::ensure_emit_allowed(stem) {
-                die(&e);
-            }
             println!("{}", lookup_or_die(stem).to_json().to_canonical());
         }
         Some("check-list") => {
@@ -506,13 +484,6 @@ fn main() {
                 die_runner(&e);
             }
         }
-        Some("source-pin") => {
-            let stem = args.get(2).unwrap_or_else(|| die("usage: source-pin STEM"));
-            if args.get(3).is_some() {
-                die("usage: source-pin STEM");
-            }
-            print_recipe_source_pins(stem);
-        }
         Some("install-fonts-plan") => {
             if args.get(2).is_some() {
                 die("usage: install-fonts-plan");
@@ -548,7 +519,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|gc-seeds|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|vm-template|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|gc-seeds|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|vm-template|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|seed-digests|local-source-roster"),
     }
 }
 

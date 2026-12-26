@@ -532,10 +532,10 @@ impl CheckRunner {
     /// a runner gains without declaring it fails rather than escaping both.
     pub fn extra_builds(self) -> &'static [&'static str] {
         match self {
-            // The product proof `td shell`-builds the Rust userland with the
-            // toolchain it just made, then runs it under td-sh with td-util's
-            // mkdir and td-txt's grep, none of which a Cargo recipe's closure
-            // holds (checks/rust_toolchain.rs).
+            // The product proof builds the Rust userland with the toolchain
+            // it just made, then runs it under td-sh with td-util's mkdir
+            // and td-txt's grep, none of which the toolchain's closure holds
+            // (checks/rust_toolchain.rs).
             CheckRunner::RustToolchain => {
                 &["ripgrep", "fd", "uutils", "td-sh", "td-util", "td-txt"]
             }

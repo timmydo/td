@@ -1,8 +1,8 @@
 use crate::types::Recipe;
 
 // The package source and Cargo.lock-selected registry closure are fixed,
-// checksum-verified inputs. The declared native inputs make `td shell` and
-// `build-plan --auto` use the same toolchain, in the build root.
+// checksum-verified inputs. The declared native inputs name the
+// toolchain; it builds in the build root.
 pub fn recipe() -> Recipe {
     Recipe::rust("ripgrep", "16.0.0")
         .source_input("ripgrep-source")

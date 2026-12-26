@@ -738,7 +738,7 @@ fn remove_store_path(path: &Path) -> Result<(), String> {
 /// client-side ladder lock used to serialize recipe-check builds; it is held SHARED since
 /// checks stopped queueing on it, so concurrent committers are the ordinary case rather
 /// than the exception this was written for. Those exceptions still hold too — a
-/// parent-death-orphaned builder child, or a direct `store-commit`/`build-recipe` with
+/// parent-death-orphaned builder child, or a direct `store-commit`/`build-plan` with
 /// TD_PERSIST_* at the cache — and since recovery DELETES a torn orphan, an unlocked second
 /// writer racing the snapshot could clobber a just-registered path. Different stores use
 /// different lock files, so unrelated builds never contend. Blocks until free; the guard
@@ -2272,7 +2272,7 @@ fn registration_text(regs: &[OutputReg]) -> String {
 /// Intern a finished build SCRATCH (its `registration` + `newstore/<base>` trees) into a
 /// PERSISTENT store and MERGE its registration into the accumulating DB — the build-into
 /// half of an incremental store. Idempotent (a content path already present is a no-op).
-/// Shared by the `store-commit` subcommand and build-recipe's persistent-store build-into.
+/// Shared by the `store-commit` subcommand and build-plan's persistent-store build-into.
 fn commit_scratch_to_store(
     scratch: &Path,
     store_dir: &str,
@@ -2407,72 +2407,12 @@ fn store_verify_paths(db_path: &str, store_root: &str) -> Result<Vec<String>, St
 /// The receipt SIDECAR of a persistent store db: `<db>.receipts/<drv-basename>.receipt`,
 /// written by `commit_scratch_to_store` from the receipt the engine issued at build
 /// time, keyed by the producing drv's store basename (content-addressed, so one
-/// receipt per distinct derivation). The `.receipt` suffix is LOAD-BEARING:
-/// `authenticate_recipe_output_db` reads only `*.receipt` files, so a bare
-/// `<drv-basename>` name (the round-9 P1) made every engine-produced db fail
-/// `--recipe-output-db` intake — written and read paths must stay this one fn.
-/// A warm `/td/store` cache whose receipts predate this suffix simply MISSes
-/// once (the bare-named sidecar is no longer found) and rebuilds — safe and
-/// self-healing under content addressing, not a regression to chase.
+/// receipt per distinct derivation).
 fn persist_receipt_path(persist_db: &Path, deriver: &str) -> Option<std::path::PathBuf> {
     let base = deriver.rsplit('/').next().filter(|b| !b.is_empty())?;
     let mut dir = persist_db.as_os_str().to_owned();
     dir.push(".receipts");
     Some(Path::new(&dir).join(format!("{base}.receipt")))
-}
-
-/// The sidecar of a STEP's scratch `td.db`: exactly ONE receipt, fixed name.
-///
-/// Shares the LAYOUT `authenticate_recipe_output_db` reads — the `.receipts` dir
-/// suffix and the `.receipt` extension, both load-bearing — but deliberately NOT
-/// `persist_receipt_path`'s drv-basename key. That key exists because one
-/// PERSISTENT db accumulates many derivations' receipts and each must stay
-/// separately addressable. A step's scratch db holds exactly one drv's outputs and
-/// is rewritten whole on every build, so keying there only lets SUPERSEDED receipts
-/// pile up in a scratch reused across recipe edits, widening the backing set from
-/// "this build's receipt" to "any receipt this scratch has ever held". The reader
-/// unions every `*.receipt` in the dir and never inspects a filename, so one fixed
-/// name is strictly tighter and indistinguishable to it.
-fn step_receipt_path(db: &Path) -> std::path::PathBuf {
-    let mut dir = db.as_os_str().to_owned();
-    dir.push(".receipts");
-    Path::new(&dir).join("step.receipt")
-}
-
-/// Write the engine-issued receipt sidecar beside a STEP's scratch `td.db`.
-///
-/// `commit_scratch_to_store` writes this beside the PERSISTENT db; nothing wrote
-/// it beside a scratch db, so `authenticate_recipe_output_db` — which reads only
-/// this layout — could never type a per-step db `RecipeOutput`. That is the whole
-/// `--recipe-output-db` channel, i.e. the `td shell` product proof, refused on a
-/// sidecar the engine simply never placed.
-///
-/// The dir is CLEARED first, so what backs the db is this build's receipt and
-/// nothing else: `write_output_db` clobbers `td.db` from the current outputs, and
-/// the provenance beside it must be replaced on exactly the same terms. It also
-/// self-heals a warm scratch still holding keyed receipts from an earlier build.
-///
-/// Best-effort by DESIGN, not by neglect: a scratch that cannot hold the sidecar
-/// still holds a valid db for the downstream closure resolution that motivated
-/// writing it, and only the `--recipe-output-db` intake — which fails CLOSED,
-/// naming the missing sidecar — depends on it. Failing the build here would turn
-/// an unused channel's absence into a hard stop. The failure is REPORTED, though:
-/// silence would surface later as a refusal whose stated cause (a missing file) is
-/// not its real one (this write, and why it failed).
-fn write_step_receipt_sidecar(scratch: &Path, expect: &ReceiptExpect, regs: &[OutputReg]) {
-    if regs.is_empty() {
-        return;
-    }
-    let rp = step_receipt_path(&scratch.join("td.db"));
-    let Some(dir) = rp.parent() else { return };
-    let _ = std::fs::remove_dir_all(dir);
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        eprintln!("td-builder: receipt sidecar {}: {e}", dir.display());
-        return;
-    }
-    if let Err(e) = write_atomic(&rp, receipt_text(expect, regs).as_bytes()) {
-        eprintln!("td-builder: receipt sidecar {}: {e}", rp.display());
-    }
 }
 
 /// The parsed, PATH-INDEXED view of a persistent store db a warm hit needs: fully-registered
@@ -2852,7 +2792,7 @@ fn drv_declared_inputs(parsed: &drv::Derivation) -> Result<Vec<String>, String> 
 /// BOTH the identity and the output path. This covers the CHECK-LADDER, whose `build_recipe`
 /// reuse cache is ONLY ever reached with a builder override (`TD_BUILDER_PATH`) — the reuse
 /// cache that used to bust on every recompile. SCOPE NOTE: the in-process / SELF_TREE case (a
-/// daemon started with no `TD_BUILDER_*` serving a bare drv, or a manual `build-recipe`) is NOT
+/// daemon started with no `TD_BUILDER_*` serving a bare drv) is NOT
 /// stabilized by this — there the builder is `self_store_path()`, content-scanned and vouched as
 /// `AuditedSeed`, NOT `ControlPlaneBuilder`, so the origin gate does not
 /// exclude it and an in-process recompile still moves the key, exactly as before this change.
@@ -3026,97 +2966,6 @@ fn receipt_outputs(
     }
 }
 
-/// AUTHENTICATE a `--recipe-output-db DB` before its rows can be typed
-/// `RecipeOutput` (re #469 round-8): the db path is a public argv, so presence
-/// of a registration row is not authority — every hashed row must be backed by
-/// an ENGINE-ISSUED receipt in `<DB>.receipts/` (written by
-/// `commit_scratch_to_store` after a real local build) whose `output` line
-/// records exactly that (path, NAR hash) and whose producer is `local-build`.
-/// A db `store-register`'d over arbitrary bytes has no receipts and refuses
-/// intake; a receipt disagreeing with the row refuses intake. Same honest
-/// limit as the receipt layer: a same-user writer can forge both files —
-/// the daemon-owned provenance db is the follow-on (re #472); what this
-/// removes is the cheaper forgery the review named, a raw db path minting a
-/// typed origin.
-fn authenticate_recipe_output_db(dbp: &str) -> Result<(), String> {
-    let receipts_dir = format!("{dbp}.receipts");
-    let mut backed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    match std::fs::read_dir(&receipts_dir) {
-        Err(e) => {
-            return Err(format!(
-                "recipe-output db {dbp}: provenance rejected: no engine-issued receipts at \
-                 {receipts_dir} ({e}) — a registration db alone cannot be typed RecipeOutput; \
-                 rebuild through the receipt-writing path (re #469 round-8)"
-            ))
-        }
-        Ok(rd) => {
-            for ent in rd {
-                let ent = ent.map_err(|e| format!("read {receipts_dir}: {e}"))?;
-                let p = ent.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("receipt") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("read receipt {}: {e}", p.display()))?;
-                let mut lines = text.lines();
-                if lines.next() != Some("td-receipt v1") {
-                    return Err(format!(
-                        "recipe-output db {dbp}: malformed receipt {} (bad header)",
-                        p.display()
-                    ));
-                }
-                let mut producer_ok = false;
-                let mut outs: Vec<(String, String)> = Vec::new();
-                for l in lines {
-                    if let Some(v) = l.strip_prefix("producer ") {
-                        producer_ok = v == "local-build";
-                    } else if let Some(v) = l.strip_prefix("output ") {
-                        let mut f = v.split_whitespace();
-                        if let (Some(pth), Some(h)) = (f.next(), f.next()) {
-                            outs.push((pth.to_string(), h.to_string()));
-                        }
-                    }
-                }
-                if !producer_ok {
-                    continue; // a receipt that is not a local build backs nothing
-                }
-                for (pth, h) in outs {
-                    if let Some(prev) = backed.get(&pth) {
-                        if prev != &h {
-                            return Err(format!(
-                                "recipe-output db {dbp}: receipts disagree on {pth} \
-                                 ({prev} vs {h}) — refusing a contradictory record"
-                            ));
-                        }
-                    }
-                    backed.insert(pth, h);
-                }
-            }
-        }
-    }
-    let data = std::fs::read(dbp).map_err(|e| format!("read recipe-output db {dbp}: {e}"))?;
-    let db = store_db_read::Db::open(data)?;
-    for (path, hash) in db.hashes_by_path()? {
-        match backed.get(&path) {
-            Some(h) if *h == hash => {}
-            Some(h) => {
-                return Err(format!(
-                    "recipe-output db {dbp}: provenance rejected: `{path}' is registered with \
-                     hash {hash} but its receipt records {h} (re #469 round-8)"
-                ))
-            }
-            None => {
-                return Err(format!(
-                    "recipe-output db {dbp}: provenance rejected: no engine-issued receipt \
-                     vouches for `{path}' — a registration row alone cannot be typed \
-                     RecipeOutput (re #469 round-8)"
-                ))
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Content-addressed build cache, RECEIPT-GATED (re #469 round-7). The assembled
 /// `.drv` path is deterministic (its hash covers the inputs + builder + env), so
 /// if every output of PARSED is already present under SCRATCH/newstore, recorded
@@ -3128,7 +2977,7 @@ fn authenticate_recipe_output_db(dbp: &str) -> Result<(), String> {
 /// A registration without a matching receipt is a MISS: a record beside the
 /// bytes is not its own authority. Re-hashing the cached output (cheap vs a
 /// rebuild) guards a corrupted / partially-deleted entry. Consulted only by
-/// `build-recipe` and the daemon build verb — AFTER manifest assembly, so the
+/// `build-plan` and the daemon build verb — AFTER manifest assembly, so the
 /// reuse decision is bound to the same typed authority a fresh build would
 /// stage from; the reproducibility `check` force-rebuilds, so reuse here never
 /// weakens the repro proof.
@@ -3182,7 +3031,7 @@ fn cached_realization(
     Ok(Some(out))
 }
 
-/// A td-OWNED source store handed to `realize`/`build-recipe`: the `canonical`
+/// A td-OWNED source tree handed to `realize_drv`: the `canonical`
 /// source path is NOT in the daemon DB (td interned it itself, gate 285's
 /// store-add-recursive), so its no-reference closure is read from the td `db`, and
 /// it is staged by binding from `on_disk` (the td store dir) rather than its
@@ -3194,7 +3043,7 @@ struct SrcOverride {
     db: String,
 }
 
-/// A td-OWNED builder handed to `build-recipe` (bootstrap brick 2): the `canonical`
+/// A td-OWNED builder handed to `realize_drv` (bootstrap brick 2): the `canonical`
 /// builder path is NOT in the daemon DB — td placed a stage0 td-builder there itself
 /// (store-add-builder), a binary guix NEVER produced. Unlike `SrcOverride` the builder
 /// HAS references (the glibc/gcc-lib it links), so its closure spans two DBs: its
@@ -3324,7 +3173,7 @@ impl Drop for DaemonKeyUse {
 /// `stage0_place` — the one code path that compiles the builder from this
 /// repo's builder/ source — wrote at the DERIVED registry. Absent → fail
 /// closed. Called at BOTH `BuilderOverride` intake sites (the TD_BUILDER_* env
-/// read and build-recipe's argv triple), so no public channel mints the origin.
+/// read and `build_recipe`), so no public channel mints the origin.
 fn verify_builder_lineage(ov: &BuilderOverride) -> Result<(), String> {
     let data = std::fs::read(&ov.db).map_err(|e| format!("read builder db {}: {e}", ov.db))?;
     let rows = store_db_read::Db::open(data)?.hashes_by_path()?;
@@ -4102,7 +3951,7 @@ fn assemble_input_manifest(
 
 /// The staging-boundary input policy (re #469 round-10 — the host-tool
 /// mandate): the builder accepts NO host tools. Enforced HERE at the one
-/// choke point every realize path goes through (build-plan, build-recipe, the
+/// choke point every realize path goes through (build-plan, the
 /// daemon children) — not in any planner, because the daemon realizes drvs a
 /// planner never saw (a crafted drv could name host bash as its builder).
 ///
@@ -4499,7 +4348,7 @@ fn stage_input_closure(
 /// CONTENT-SCANNING the seed store dir(s) (the daemon's scanForReferences / `guix gc -R`,
 /// gate 290) — no `/var/guix/db` read — build it in the userns sandbox (build_and_register),
 /// and register the output(s) into a td store-db at SCRATCH/td.db. Returns the per-output
-/// records. Shared by `realize`, `build-recipe` and the build daemon. SRC_OVERRIDE, when set,
+/// records. Shared by `build-plan` and the build daemon. SRC_OVERRIDE, when set,
 /// supplies the recipe source from a td-owned store instead of the daemon store (no `guix
 /// repl` interning). SEED_STORE_DIRS is the set of store DIRECTORIES the seed/toolchain
 /// closure is content-scanned over (`/gnu/store`, or the unpacked seed store); EXTRA_DBS is
@@ -4679,10 +4528,6 @@ fn realize_drv(
     };
     std::fs::write(scratch.join("receipt"), receipt_text(&expect, &regs))
         .map_err(|e| e.to_string())?;
-    // ...and beside the db it just wrote, where the `--recipe-output-db` reader
-    // looks. Both copies, because they answer different questions: `receipt` is
-    // keyed to this scratch for cache reuse, the sidecar to the db for intake.
-    write_step_receipt_sidecar(scratch, &expect, &regs);
     eprintln!(
         "td-builder: {disp}: built {} output(s), registered in {}",
         regs.len(),
@@ -4711,23 +4556,11 @@ fn timing_on() -> bool {
     *ON.get_or_init(|| matches!(std::env::var("TD_TIMING"), Ok(v) if v != "0" && !v.is_empty()))
 }
 
-/// build-recipe: build a TS-authored recipe with NO Guile and NO guix-daemon in the
-/// path. Reads the recipe JSON (produced Guile-free by ts-eval), resolves EVERY input
-/// from LOCK (`NAME <path>`, no specification->package) — the source is keyed
-/// `<name>-source`, the td-builder builder is the running binary, every other lock
-/// entry is a build input — assembles the `.drv` itself (store::assemble_drv, the
-/// inputs as input-SOURCES), and realizes it (realize_drv over STORE-DB). The
-/// toolchain + lock are the guix-built SEED (§5, retired last); nothing in the
-/// build path is guix/Guile. The recipe's `buildSystem` selects the phase runner —
-/// `"gnu"` → `autotools-build` (configureFlags/phases), `"rust"` → `rust-build`
-/// (cargo; installs the recipe's `bins`). Usage: build-recipe RECIPE-JSON LOCK
-/// SCRATCH STORE-DB [SRC-STORE-DIR SRC-DB]
-///
-/// SRC-STORE-DIR + SRC-DB (optional) make the `<name>-source` a td-OWNED source: td
-/// interned the tree ITSELF (store-add-recursive) into SRC-STORE-DIR + SRC-DB, so the
-/// source is staged from there and its closure read from SRC-DB — no `guix repl …
-/// lower-object` daemon interning in the source PREP (move-off-Guile §5). Omitted →
-/// the source is a daemon-resident store path, exactly as before.
+/// Build one planned recipe. Resolves EVERY input from LOCK (`NAME <path>`) — the
+/// source is keyed `<name>-source`, every other lock entry is a build input —
+/// assembles the `.drv` itself (`assemble_recipe_drv`), and realizes it unless a
+/// receipt-verified realization of the same plan exists. The recipe's `buildSystem`
+/// selects the phase runner.
 ///
 /// BUILDER_STORE (optional, `(canonical, store_dir, db)`) makes the drv's `builder` a
 /// td-OWNED stage0 td-builder (store-add-builder placed it at `canonical`, restored
@@ -4745,7 +4578,6 @@ fn build_recipe(
     seed_store_dirs: &[String],
     seed_canonical_prefix: &str,
     extra_dbs: &[(String, sandbox::InputOrigin)],
-    src_store: Option<(&str, &str)>,
     vendor_store: Option<(&str, &str, &str)>,
     builder_store: Option<(&str, &str, &str)>,
     td_store: Option<&Path>,
@@ -4779,7 +4611,7 @@ fn build_recipe(
     // override, or the running binary) is resolved + bound at realize.
     let t_recipe = std::time::Instant::now();
     let t = std::time::Instant::now();
-    let (drv_path, drv_file, parsed, source) = assemble_recipe_drv(
+    let (drv_path, drv_file, parsed, _) = assemble_recipe_drv(
         recipe_json,
         lock_file,
         scratch,
@@ -4787,21 +4619,9 @@ fn build_recipe(
     )?;
     let t_assemble = t.elapsed();
     let rname: String = drv_path.rsplit('/').next().unwrap_or(&drv_path).to_string();
-    // A td-OWNED source store (optional): the `<name>-source` path was interned by td
-    // itself into SRC-STORE-DIR + SRC-DB, so realize stages it from there + reads its
-    // closure from SRC-DB — no daemon interning. The on-disk tree is the canonical
-    // basename under SRC-STORE-DIR (store-add-recursive restored it there).
-    let src_override = src_store.map(|(store_dir, db)| {
-        let base = source.rsplit('/').next().unwrap_or(&source);
-        SrcOverride {
-            canonical: source.clone(),
-            on_disk: format!("{store_dir}/{base}"),
-            db: db.to_string(),
-        }
-    });
     // A td-OWNED vendored-crate tree (optional, the guix-free crate path): td interned the
     // crate SET itself (store-add-recursive) into VENDOR-STORE-DIR + VENDOR-DB — a no-ref
-    // content-addressed tree, staged + its closure read from there exactly like the source,
+    // content-addressed tree, staged + its closure read from there,
     // with NO daemon and NO `/gnu/store` crate path. run_rust vendors from it (TD_VENDOR_DIR).
     let vendor_override = vendor_store.map(|(canonical, store_dir, db)| {
         let base = canonical.rsplit('/').next().unwrap_or(canonical);
@@ -4811,8 +4631,7 @@ fn build_recipe(
             db: db.to_string(),
         }
     });
-    // Both no-ref td-interned trees go to realize_drv as src-overrides.
-    let src_overrides: Vec<SrcOverride> = src_override.into_iter().chain(vendor_override).collect();
+    let src_overrides: Vec<SrcOverride> = vendor_override.into_iter().collect();
     // The reuse identity, derived from the CURRENT plan BEFORE any cache is read
     // (re #469 round-7): the typed staging manifest is assembled FIRST — the same
     // assembly realize_drv enforces at the bind boundary — so a reuse decision is
@@ -4886,7 +4705,7 @@ fn build_recipe(
     if let Some(regs) = mem_hit {
         emit("hit=mem", t_mem, std::time::Duration::ZERO);
         eprintln!(
-            "td-builder: build-recipe CACHE HIT for {drv_path} — {} output(s) already realized + NAR-verified under {}; skipping the build",
+            "td-builder: build-plan CACHE HIT for {drv_path} — {} output(s) already realized + NAR-verified under {}; skipping the build",
             regs.len(),
             scratch.display()
         );
@@ -4897,23 +4716,6 @@ fn build_recipe(
         // downstream build-plan step reads this step's td.db to resolve the closure
         // of a td-built dependency, so it must exist whether or not we rebuilt.
         write_output_db(&regs, &scratch.join("td.db"))?;
-        // The db is rewritten on a hit, so its sidecar must be too — a db whose
-        // provenance depended on having been built THIS run would make intake a
-        // function of cache state rather than of what produced the bytes.
-        write_step_receipt_sidecar(scratch, &expect, &regs);
-        // And a persistent store that lacks the output gets what a build would
-        // have committed: a caller whose SCRATCH outlives its store (the
-        // rust-toolchain check's `td shell`, re-run into a fresh store) reads
-        // the output from there. One that already registers it (a ladder
-        // rung this run built) is left alone rather than re-hashed.
-        if let Some((ps, pd)) = persist {
-            let registered = read_registered_paths(Path::new(pd))?;
-            if !regs.iter().all(|r| registered.contains(&r.store_path)) {
-                std::fs::write(scratch.join("registration"), registration_text(&regs))
-                    .map_err(|e| e.to_string())?;
-                commit_scratch_to_store(scratch, ps, Path::new(pd))?;
-            }
-        }
         println!("CACHE=hit");
         return Ok(plan::Build::Ready(regs));
     }
@@ -4942,7 +4744,7 @@ fn build_recipe(
                 let regs = hit.stage()?;
                 emit("hit=persist", t_mem, tp.elapsed());
                 eprintln!(
-                    "td-builder: build-recipe PERSISTENT-STORE HIT for {drv_path} — \
+                    "td-builder: build-plan PERSISTENT-STORE HIT for {drv_path} — \
                      {} output(s) already valid under {ps}; skipping the build",
                     regs.len()
                 );
@@ -4954,10 +4756,6 @@ fn build_recipe(
                 std::fs::write(scratch.join("registration"), registration_text(&regs))
                     .map_err(|e| e.to_string())?;
                 write_output_db(&regs, &scratch.join("td.db"))?;
-                // Same rule on the persist path, and this is the one that mattered in
-                // practice: a warm ladder resolves nearly every rung here, so without
-                // it the sidecar was absent for almost every step of a real climb.
-                write_step_receipt_sidecar(scratch, &expect, &regs);
                 println!("CACHE=persist");
                 return Ok(plan::Build::Ready(regs));
             }
@@ -4967,10 +4765,10 @@ fn build_recipe(
     };
     emit("miss", t_mem, t_persist);
     let realize = || {
-        eprintln!("td-builder: build-recipe: assembled {drv_path}");
+        eprintln!("td-builder: build-plan: assembled {drv_path}");
         // A miss builds from its declared inputs alone. The build namespace mounts
-        // all of SCRATCH/newstore, and a SCRATCH kept across runs (`td shell`'s
-        // cache) still holds the realization this one replaces, which would be
+        // all of SCRATCH/newstore, and a SCRATCH used before
+        // still holds the realization this one replaces, which would be
         // there to use undeclared.
         // Through the scratch remover: a build may leave a directory without
         // owner write, which a plain recursive remove cannot empty.
@@ -4997,7 +4795,7 @@ fn build_recipe(
         if let Some((ps, pd)) = persist {
             commit_scratch_to_store(scratch, ps, Path::new(pd))?;
             eprintln!(
-                "td-builder: build-recipe: committed {} output(s) into the persistent store {ps}",
+                "td-builder: build-plan: committed {} output(s) into the persistent store {ps}",
                 regs.len()
             );
         }
@@ -5652,7 +5450,7 @@ fn push_drv_env_line(spec: &mut String, name: &str, value: &str) -> Result<(), S
     Ok(())
 }
 
-/// Shared by `build-recipe` (which then realizes it daemon-free) and `assemble-recipe`
+/// Shared by `build-plan` (which then realizes it daemon-free) and `assemble-recipe`
 /// (assemble-only, so a SEPARATE process — the build daemon — realizes the td-assembled
 /// drv). Splitting assembly from realization is what lets td's own daemon, not a `guix
 /// repl`-emitted drv, be the build's input (own-builder-daemon §5).
@@ -6473,7 +6271,7 @@ pub(crate) fn stage_locked_crates(
 }
 
 /// build-plan `--auto` crate vendoring: a `rust` recipe's dependency closure rides the
-/// same typed content-addressed vendor channel `td shell` uses (interned tree ->
+/// typed content-addressed vendor channel (interned tree ->
 /// TD_VENDOR_DIR), NOT a lock-line ingress — so the #469 crate-class reject in
 /// `build_plan` stays intact. The crates are the ones `td-feed warm crate` fetched into
 /// `.td-build-cache/crate-vendor/<name>/vendor`; they are staged into a private tree and
@@ -6774,7 +6572,6 @@ fn build_plan(
             &seed_dirs,
             &seed_canonical, // interned seeds are canonically /td/store (store-add-recursive)
             &td_dbs,
-            None,           // src_store: build-plan locks carry resolved paths
             vendor_arg, // vendor_store: a rust step's committed-lock-verified crate tree, else None
             builder_store, // builder_store: the td-placed stage0 (TD_BUILDER_*), or None → self
             Some(&tdstore), // td_store: stage td-built deps from the shared td-store
@@ -7847,278 +7644,6 @@ fn build_plan_auto(
     )
 }
 
-/// Emit PKG's recipe JSON from td's Rust catalog via `td-recipe-eval emit` — the
-/// dependency-free evaluator (recipes/), set in TD_RECIPE_EVAL by the caller (placed,
-/// td-built). This REPLACES the old `tsgo`+`td-ts-eval` `.ts` emit (the TypeScript
-/// recipe surface was deleted in rust-recipe-surface, #224). td-recipe-eval `die`s
-/// with a non-zero exit on an unknown stem, which we surface as the loud "no td
-/// recipe for PKG" error — td shell resolves PKG to a td recipe or fails; it never
-/// falls back to guix.
-fn emit_recipe_json(pkg: &str) -> Result<String, String> {
-    let eval = std::env::var("TD_RECIPE_EVAL").map_err(|_| {
-        "TD_RECIPE_EVAL must point at td's td-recipe-eval binary (the Rust recipe catalog evaluator)"
-            .to_string()
-    })?;
-    let mut cmd = Command::new(&eval);
-    cmd.args(["emit", pkg]);
-    let out = crate::spawn::past_a_busy_program(|| cmd.output())
-        .map_err(|e| format!("spawn td-recipe-eval ({eval}): {e}"))?;
-    if !out.status.success() {
-        // Unknown stem (or any emit failure) ⇒ loud error, NOT a guix fallback. Keep the
-        // "no td recipe for" phrasing the td-shell gate's load-bearing leg asserts on.
-        return Err(format!(
-            "no td recipe for `{pkg}' — td shell builds td packages (the recipes/ catalog via td-recipe-eval), it does not fall back to guix: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    String::from_utf8(out.stdout).map_err(|e| format!("td-recipe-eval output not UTF-8: {e}"))
-}
-
-/// The pre-provisioned NATIVE `/td/store` toolchain `td shell` builds the Rust userland with,
-/// handed in via the `TD_SHELL_NATIVE_*` environment (its provisioning gate `td-shell-userland`
-/// is staged by the rust-toolchain recipe's product proof. When present, a vendored rust build (ripgrep,
-/// fd, …) links this toolchain — never a host compiler. Its lock is assembled
-/// from the interned package source plus these recipe outputs, whose physical store and databases
-/// ride the typed `--recipe-output-store` / `--recipe-output-db` argv channels. Every such build
-/// runs in the Debian build root, admitted from the seed store it was assembled into
-/// (`--build-root-db` / `--build-root-store`). A package build with no native toolchain
-/// provisioned is a hard error.
-struct NativeToolchain {
-    /// Physical store containing the Rust toolchain and native build platform.
-    /// Its canonical location is `/td/store`; `--recipe-output-store` carries the
-    /// physical/canonical split explicitly to the build engine.
-    store: String,
-    /// The native toolchain's own td store db(s) (its `/td/store` outputs + refs), colon-
-    /// separated → passed to build-recipe as `--recipe-output-db` argv (typed, re #469).
-    extra_dbs: String,
-    /// The Debian build root's db and the seed store holding the root.
-    build_root_db: String,
-    build_root_store: String,
-    /// Recipe-output lock lines for rust-toolchain, td-link and glibc:
-    /// what a Rust package declares.
-    lock_lines: String,
-}
-
-impl NativeToolchain {
-    /// Read the `TD_SHELL_NATIVE_*` env. `Ok(None)` when unset (no native toolchain provisioned);
-    /// `Err` when partially set (a provisioning bug we surface loudly rather than silently
-    /// falling back to a host compiler). `TD_SHELL_NATIVE_LOCK` names a file with
-    /// the recipe-output lock lines.
-    fn from_env() -> Result<Option<NativeToolchain>, String> {
-        let store = match std::env::var("TD_SHELL_NATIVE_STORE") {
-            Ok(s) if !s.is_empty() => s,
-            _ => return Ok(None),
-        };
-        let get = |k: &str| -> Result<String, String> {
-            std::env::var(k)
-                .ok()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("TD_SHELL_NATIVE_STORE is set but {k} is not (native-toolchain provisioning is incomplete)"))
-        };
-        let extra_dbs = get("TD_SHELL_NATIVE_EXTRA_DBS")?;
-        // The root's db sits beside the seed db, named by the compiled lock.
-        let seed_db = get("TD_SHELL_NATIVE_BUILD_ROOT_SEED_DB")?;
-        let build_root_db = build_root::db_path(Path::new(&seed_db), &build_root::lock()?)?
-            .to_str()
-            .ok_or("non-UTF-8 build root db path")?
-            .to_string();
-        let build_root_store = get("TD_SHELL_NATIVE_BUILD_ROOT_STORE")?;
-        let lock_file = get("TD_SHELL_NATIVE_LOCK")?;
-        let lock_lines = std::fs::read_to_string(&lock_file)
-            .map_err(|e| format!("read TD_SHELL_NATIVE_LOCK {lock_file}: {e}"))?;
-        Ok(Some(NativeToolchain {
-            store,
-            extra_dbs,
-            build_root_db,
-            build_root_store,
-            lock_lines,
-        }))
-    }
-}
-
-/// td-builder shell — run a command with td-BUILT packages on PATH. td's own
-/// `guix shell`, but with NO guix anywhere: each PKG is resolved to a td RECIPE and
-/// BUILT by td-builder itself (the recipe → `td-builder build-recipe`, whose
-/// content-addressed cache makes this build-on-demand + cached), then td composes
-/// the command's PATH from the td store OUTPUT and execs. There is no `guix`
-/// process in the resolve/build/exec path; an unknown package errors ("no td recipe
-/// for PKG"), it does NOT fall back to guix. The package that lands on PATH is td's
-/// own build at td's own store path. A vendored rust build (ripgrep, fd, …) links the
-/// NATIVE `/td/store` toolchain provisioned via `TD_SHELL_NATIVE_*` (see `NativeToolchain`),
-/// never a host compiler.
-///
-/// Config (env): TD_RECIPE_EVAL (td's Rust recipe-catalog evaluator, to emit the
-/// recipe),
-/// TD_SHELL_NATIVE_* (the pre-provisioned native `/td/store` toolchain for vendored rust builds —
-/// `NativeToolchain::from_env`), TD_SHELL_REPO_ROOT (the checkout containing each recipe's
-/// committed `cargoLock`), TD_SHELL_CACHE (build cache root, default `$HOME/.cache/td-shell`),
-/// TD_BUILDER_PATH/STORE/DB (optional stage0 builder override, so the build's builder
-/// is td-placed too).
-///
-/// Usage: shell PKG... [-- CMD ARGS...]
-///   PKG...      td package names (a recipe must exist; no guix fallback)
-///   -- CMD...   the command to run in the composed env; omitted → interactive $SHELL
-fn run_shell(rest: &[String]) -> Result<std::process::ExitStatus, String> {
-    // Everything before the first `--` is a package name; after it, the command.
-    let sep = rest.iter().position(|a| a == "--");
-    let (pkgs, cmd): (&[String], &[String]) = match sep {
-        Some(i) => rest.get(..i).zip(rest.get(i + 1..)).ok_or_else(|| {
-            format!(
-                "internal: shell's `--` at {i} is outside its {} arguments",
-                rest.len()
-            )
-        })?,
-        None => (rest, &[]),
-    };
-
-    let cache = match std::env::var("TD_SHELL_CACHE") {
-        Ok(c) => c,
-        Err(_) => format!(
-            "{}/.cache/td-shell",
-            std::env::var("HOME").map_err(|_| "set TD_SHELL_CACHE or HOME".to_string())?
-        ),
-    };
-    let self_exe = std::env::current_exe()
-        .map_err(|e| format!("locate td-builder: {e}"))?
-        .to_string_lossy()
-        .into_owned();
-    // The pre-provisioned NATIVE /td/store toolchain (TD_SHELL_NATIVE_*), if any. When present, a
-    // vendored rust build links it instead of a host compiler.
-    let native = NativeToolchain::from_env()?;
-
-    // Build each named package with td-builder itself — no guix — and collect the
-    // td store output's bin/sbin dirs to put on PATH.
-    let mut prefix_dirs: Vec<String> = Vec::new();
-    for pkg in pkgs {
-        // Resolve PKG to a td recipe via the Rust catalog (td-recipe-eval) and emit its
-        // JSON FIRST — an unknown PKG ⇒ loud "no td recipe" error, NOT a guix fallback.
-        // (Resolve before the lock check so an unknown package reports "no td recipe", the
-        // load-bearing leg the td-shell gate asserts; a known pkg then needs its lock.)
-        let recipe_json = emit_recipe_json(pkg)?;
-        // Stage the recipe JSON in the per-package cache dir that build-recipe also keys
-        // its build cache on.
-        let sd = format!("{cache}/{pkg}");
-        std::fs::create_dir_all(&sd).map_err(|e| e.to_string())?;
-        let json_file = format!("{sd}/recipe.json");
-        std::fs::write(&json_file, &recipe_json).map_err(|e| e.to_string())?;
-        // Assemble the build-recipe argv. A rust userland recipe (ripgrep/fd/…) needs its
-        // whole crate closure provisioned GUIX-FREE: td interns the warmed source + crate
-        // set and feeds build-recipe's 11-arg form (TD_VENDOR_DIR), exactly as the
-        // crate-free corpus gates do — but here from the real `td shell` product command,
-        // not a bespoke harness.
-        let mut bargs: Vec<String> = vec!["build-recipe".into(), json_file.clone()];
-        // A vendored rust build links the native /td/store toolchain when it is provisioned; a
-        // package without warmed inputs cannot use the retired legacy shell path. The
-        // build-recipe subprocess gets the recipe-output store/db and build-root argv.
-        match provision_rust_inputs(pkg, &recipe_json, &sd, &self_exe)? {
-            Some((seedlock, source_lock, extra)) => {
-                let Some(nt) = &native else {
-                    return Err(format!(
-                        "build `{pkg}': a vendored rust build needs the native /td/store toolchain, \
-                         but TD_SHELL_NATIVE_STORE is not set. The rust-toolchain recipe check \
-                         must stage td-link and glibc plus the recipe-graph rust-toolchain \
-                         output, and name the build root. Host compiler fallbacks are forbidden \
-                         for `td shell'."
-                    ));
-                };
-                // Add only the explicitly provisioned recipe outputs to the
-                // interned package source lock. No host or stage0 compiler line
-                // is inherited from a legacy package lock.
-                let retargeted = recipe_toolchain_lock_body(&source_lock, &nt.lock_lines)?;
-                std::fs::write(&seedlock, &retargeted)
-                    .map_err(|e| format!("write seed lock {seedlock}: {e}"))?;
-                bargs.push(seedlock);
-                bargs.push(sd.clone());
-                bargs.push(nt.store.clone());
-                bargs.extend(extra);
-                bargs.push("--recipe-output-store".into());
-                bargs.push(nt.store.clone());
-                // The native toolchain's own store db(s): prior td recipe outputs,
-                // passed as the TYPED `--recipe-output-db` argv channel (the
-                // TD_EXTRA_DBS env authority channel is deleted, re #469).
-                for db in nt.extra_dbs.split(':').filter(|s| !s.is_empty()) {
-                    bargs.push("--recipe-output-db".into());
-                    bargs.push(db.to_string());
-                }
-                // Every Cargo recipe builds in the Debian build root.
-                bargs.push("--build-root-db".into());
-                bargs.push(nt.build_root_db.clone());
-                bargs.push("--build-root-store".into());
-                bargs.push(nt.build_root_store.clone());
-            }
-            None => {
-                return Err(format!(
-                    "build `{pkg}': no warmed vendored source/crate closure found under \
-                     TD_SHELL_VENDOR_ROOT; the legacy shell build path is retired"
-                ));
-            }
-        }
-        // BUILD it via the build-recipe subcommand (its content-addressed cache makes
-        // an unchanged recipe a HIT — build-on-demand + cached). A subprocess keeps the
-        // build's chatter off the command's stdout, and rides the inherited
-        // TD_BUILDER_* override so the builder is the td-placed stage0 too.
-        let mut build = Command::new(&self_exe);
-        build.args(&bargs);
-        let out = crate::spawn::past_a_busy_program(|| build.output())
-            .map_err(|e| format!("build `{pkg}': spawn td-builder build-recipe: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "build `{pkg}' failed:\n{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        // build-recipe prints `OUT=out <canonical-store-path>`; the realized tree is
-        // staged at <sd>/newstore/<basename> (a td path distinct from guix's).
-        let outline = String::from_utf8_lossy(&out.stdout);
-        let canonical = outline
-            .lines()
-            .find_map(|l| l.strip_prefix("OUT=out "))
-            .ok_or_else(|| format!("build `{pkg}': build-recipe reported no `out' output"))?
-            .trim();
-        let base = canonical.rsplit('/').next().unwrap_or(canonical);
-        let outdir = format!("{sd}/newstore/{base}");
-        let mut any = false;
-        for sub in ["bin", "sbin"] {
-            let dir = format!("{outdir}/{sub}");
-            if Path::new(&dir).is_dir() {
-                prefix_dirs.push(dir);
-                any = true;
-            }
-        }
-        if !any {
-            return Err(format!("build `{pkg}': td output {outdir} has no bin/sbin"));
-        }
-    }
-
-    // Compose the child PATH ourselves: the td package bins FIRST (so the
-    // package's binary wins — the package is load-bearing), then the inherited
-    // PATH (guix shell's non-pure default). td builds this string; no guix
-    // process is between us and the command.
-    let inherited = std::env::var("PATH").unwrap_or_default();
-    let mut path = prefix_dirs.join(":");
-    if !inherited.is_empty() {
-        if !path.is_empty() {
-            path.push(':');
-        }
-        path.push_str(&inherited);
-    }
-
-    // Explicit `-- CMD…`, else drop into an interactive $SHELL (fallback /bin/sh).
-    let shell;
-    let (prog, prog_args): (&str, &[String]) = if let Some((first, args)) = cmd.split_first() {
-        (first.as_str(), args)
-    } else {
-        shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        (shell.as_str(), &[])
-    };
-
-    Command::new(prog)
-        .args(prog_args)
-        .env("PATH", &path)
-        .status()
-        .map_err(|e| format!("run `{prog}': {e}"))
-}
-
 /// Intern a source path into a td-OWNED store with td's OWN recursive add-to-store
 /// (`store-add-recursive`) — no `guix repl`, no guix-daemon. Returns the
 /// content-addressed `source` store path td computed from the path's recursive
@@ -8152,322 +7677,6 @@ fn run_store_add(
         return Err(format!("store-add-recursive {name} produced no path"));
     }
     Ok(path)
-}
-
-/// The package build lock begins with only its content-addressed source. Registry
-/// crates ride the separately interned vendor tree and the build platform is
-/// appended from authenticated recipe outputs below; no retired package lock or
-/// host-tool line is carried forward.
-fn source_lock_body(sourcekey: &str, src_canonical: &str) -> String {
-    format!("{sourcekey} {src_canonical} source\n")
-}
-
-#[derive(Clone)]
-struct ShellSourcePin {
-    key: String,
-    sha256: String,
-    file: String,
-}
-
-/// Resolve a package's recipe-owned fixed-output source pin. Keeping this
-/// lookup in td-recipe-eval means the builder does not duplicate package URLs
-/// or hashes, and final-userland pins do not enter the bootstrap seed table.
-fn shell_recipe_source_pins(pkg: &str) -> Result<Vec<ShellSourcePin>, String> {
-    let eval = std::env::var("TD_RECIPE_EVAL").map_err(|_| {
-        "TD_RECIPE_EVAL must point at td's td-recipe-eval binary (source pin lookup)".to_string()
-    })?;
-    let mut cmd = Command::new(&eval);
-    cmd.args(["source-pin", pkg]);
-    let out = crate::spawn::past_a_busy_program(|| cmd.output())
-        .map_err(|e| format!("spawn td-recipe-eval ({eval}) for `{pkg}' source pin: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "td-recipe-eval source-pin `{pkg}' failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let pins = String::from_utf8(out.stdout)
-        .map_err(|e| format!("td-recipe-eval source pins are not UTF-8: {e}"))?;
-    parse_shell_source_pins(&pins)
-}
-
-fn parse_shell_source_pins(pins: &str) -> Result<Vec<ShellSourcePin>, String> {
-    let mut found = Vec::new();
-    let mut keys = std::collections::BTreeSet::new();
-    for line in pins.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [pin_key, url, sha256, file] = fields.as_slice() else {
-            return Err(format!("malformed td shell recipe source pin: {line}"));
-        };
-        let key = *pin_key;
-        if key.is_empty() {
-            return Err("td shell recipe source pin has an empty key".into());
-        }
-        if url.is_empty() {
-            return Err(format!("recipe source pin `{key}' has an empty URL"));
-        }
-        if sha256.len() != 64
-            || !sha256
-                .as_bytes()
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-        {
-            return Err(format!(
-                "recipe source pin `{key}' has a non-canonical sha256"
-            ));
-        }
-        if file.is_empty()
-            || Path::new(file).file_name().and_then(|name| name.to_str()) != Some(file)
-        {
-            return Err(format!(
-                "recipe source pin `{key}' has a non-basename file `{file}'"
-            ));
-        }
-        if !keys.insert(key.to_string()) {
-            return Err(format!("td shell recipe source pins duplicate key `{key}'"));
-        }
-        found.push(ShellSourcePin {
-            key: key.to_string(),
-            sha256: (*sha256).to_string(),
-            file: (*file).to_string(),
-        });
-    }
-    if found.is_empty() {
-        return Err("td shell Rust recipe declares no fixed-output source pin".into());
-    }
-    Ok(found)
-}
-
-fn verify_shell_source_archive(path: &Path, pin: &ShellSourcePin) -> Result<(), String> {
-    let got = sha256::sha256_file(path)
-        .map_err(|e| format!("read pinned source archive {}: {e}", path.display()))?;
-    if got != pin.sha256 {
-        return Err(format!(
-            "warmed source archive {} sha256 {got} != recipe source pin {} for `{}`",
-            path.display(),
-            pin.sha256,
-            pin.key
-        ));
-    }
-    Ok(())
-}
-
-/// Copy one mutable warm-cache archive into package-private scratch, then
-/// authenticate that exact copy. The following store-add opens the private
-/// path, so a concurrent cache replacement cannot change the bytes between
-/// verification and interning.
-fn stage_verified_shell_source_archive(
-    source: &Path,
-    pin: &ShellSourcePin,
-    private_dir: &Path,
-) -> Result<PathBuf, String> {
-    let metadata = std::fs::symlink_metadata(source)
-        .map_err(|e| format!("inspect pinned source archive {}: {e}", source.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!(
-            "pinned source archive is not a regular file: {}",
-            source.display()
-        ));
-    }
-    std::fs::create_dir_all(private_dir)
-        .map_err(|e| format!("mkdir {}: {e}", private_dir.display()))?;
-    let staged = private_dir.join(&pin.file);
-    std::fs::copy(source, &staged).map_err(|e| {
-        format!(
-            "copy pinned source archive {} -> {}: {e}",
-            source.display(),
-            staged.display()
-        )
-    })?;
-    verify_shell_source_archive(&staged, pin)?;
-    Ok(staged)
-}
-
-/// Add the authenticated `/td/store` recipe-output build platform to an
-/// interned-source lock. This replaces the old mixed Guix/native retargeting:
-/// any `/gnu/store` line is a hard error, not something filtered heuristically.
-fn recipe_toolchain_lock_body(seed_body: &str, native_lines: &str) -> Result<String, String> {
-    let mut source_lines = seed_body.lines().filter(|line| !line.trim().is_empty());
-    let (Some(source_line), None) = (source_lines.next(), source_lines.next()) else {
-        return Err("td shell package source lock must contain exactly one source line".into());
-    };
-    let source_fields: Vec<&str> = source_line.split_whitespace().collect();
-    if source_fields.len() != 3
-        || source_fields
-            .get(1)
-            .is_none_or(|path| !path.starts_with("/td/store/"))
-        || source_fields.get(2).copied() != Some("source")
-    {
-        return Err(format!(
-            "td shell package source lock is not one canonical /td/store source: {source_line}"
-        ));
-    }
-    let native = native_lines.trim_end_matches('\n');
-    if native.is_empty() {
-        return Err("td shell native recipe-output lock is empty".into());
-    }
-    for line in native.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() != 3
-            || fields
-                .get(1)
-                .is_none_or(|path| !path.starts_with("/td/store/"))
-            || fields.get(2).copied() != Some("td-recipe-output")
-        {
-            return Err(format!(
-                "td shell native lock line is not one canonical /td/store recipe output: {line}"
-            ));
-        }
-    }
-    let mut out = source_line.to_string();
-    out.push('\n');
-    out.push_str(native);
-    out.push('\n');
-    Ok(out)
-}
-
-/// Provision a rust recipe's crate closure for `td shell`, GUIX-FREE, so
-/// `td shell ripgrep -- rg …` builds the real shipped userland through the
-/// product command rather than a bespoke gate harness.
-///
-/// Source of the crates: a warmed tree at `$TD_SHELL_VENDOR_ROOT/<pkg>/{work,vendor}`
-/// (host PREP via `td-feed warm crate`). The package source archive is verified again
-/// here against the recipe catalog's committed fixed-output SHA-256 before interning;
-/// dependency archives are staged through the same committed-lock set/checksum gate as
-/// `build-plan --auto` before that private verified tree is interned.
-/// This:
-///   - verifies and interns the immutable package source with `store-add-recursive`,
-///   - resolves the recipe's `cargoLock` beneath `$TD_SHELL_REPO_ROOT`, stages its exact
-///     bytes plus exactly the checksum-verified crate set, and interns that private tree,
-///   - writes a lock containing the package source; Cargo.lock inside that source
-///     selects the separately interned crates,
-///
-/// and returns `(seed-lock-path, seed-lock-body, [src-store, src-db, vendor-canonical, vendor-store,
-/// vendor-db])` — the extra positional args build-recipe's 11-arg form takes.
-///
-/// Returns `Ok(None)` when no warmed closure exists for PKG
-/// (`TD_SHELL_VENDOR_ROOT` unset, or no registry vendor directory); the caller
-/// fails closed because the legacy shell fallback was retired with the corpus.
-fn provision_rust_inputs(
-    pkg: &str,
-    recipe_json: &str,
-    sd: &str,
-    self_exe: &str,
-) -> Result<Option<(String, String, [String; 5])>, String> {
-    let vendor_root = match std::env::var("TD_SHELL_VENDOR_ROOT") {
-        Ok(v) if !v.is_empty() => v,
-        _ => return Ok(None),
-    };
-    let pkg_root = Path::new(&vendor_root).join(pkg);
-    let vendor = pkg_root.join("vendor");
-    let alist = json::parse(recipe_json)
-        .map_err(|e| format!("td shell rust `{pkg}': parse emitted recipe JSON: {e}"))?;
-    let lock_rel = alist
-        .get("cargoLock")
-        .and_then(json::Json::as_str)
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| {
-            format!("td shell rust `{pkg}': warmed crate closure has no committed cargoLock")
-        })?;
-    let repo_root = std::env::var("TD_SHELL_REPO_ROOT")
-        .ok()
-        .filter(|root| !root.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "td shell rust `{pkg}': declares cargoLock `{lock_rel}' but \
-                 TD_SHELL_REPO_ROOT is unset — cannot resolve or gate the committed crate closure"
-            )
-        })?;
-    let (_committed, lock_text) = read_confined_repo_file(Path::new(&repo_root), lock_rel)
-        .map_err(|e| format!("td shell rust `{pkg}': {e}"))?;
-    if !vendor.is_dir() {
-        return Ok(None);
-    }
-    let lock_sources = build::validate_cargo_lock_sources(&lock_text)
-        .map_err(|e| format!("td shell rust `{pkg}': {e}"))?;
-    let pins = shell_recipe_source_pins(pkg)?;
-    let source_input = alist
-        .get("sourceInput")
-        .and_then(json::Json::as_str)
-        .ok_or_else(|| format!("td shell rust `{pkg}': recipe has no sourceInput"))?;
-    let pin = pins
-        .iter()
-        .find(|pin| pin.key == source_input)
-        .ok_or_else(|| {
-            format!(
-                "td shell rust `{pkg}': sourceInput `{source_input}' has no recipe-owned source pin"
-            )
-        })?;
-    let source_archive = pkg_root.join("work").join(&pin.file);
-    let ncrate = std::fs::read_dir(&vendor)
-        .map_err(|error| format!("read {}: {error}", vendor.display()))?
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "crate"))
-        .count();
-    if ncrate == 0 {
-        return Err(format!(
-            "no registry `.crate' files for {} — re-run `td-feed warm crate'",
-            vendor.display()
-        ));
-    }
-
-    let work = Path::new(sd);
-    let verified_sources = work.join("sources-verified");
-    clear_dir(&verified_sources)?;
-    let staged_source =
-        stage_verified_shell_source_archive(&source_archive, pin, &verified_sources)?;
-    // --- intern the recipe-authenticated source archive ---
-    let src_store = work.join("srcstore");
-    let src_db = work.join("src.db");
-    let _ = std::fs::remove_dir_all(&src_store);
-    let _ = std::fs::remove_file(&src_db);
-    let src_canonical = run_store_add(
-        self_exe,
-        &format!("{pkg}-src"),
-        &staged_source,
-        &src_store,
-        &src_db,
-    )?;
-
-    let source_lock = source_lock_body(&pin.key, &src_canonical);
-    // --- verify, privately stage, and intern the crate set + exact lock ---
-    let staged_vendor = work.join("vendor-verified");
-    stage_verified_vendor(
-        &vendor,
-        &lock_text,
-        &staged_vendor,
-        lock_sources.registry == 0,
-    )
-    .map_err(|e| format!("td shell rust `{pkg}': {e}"))?;
-    let vendor_store = work.join("vendorstore");
-    let vendor_db = work.join("vendor.db");
-    let _ = std::fs::remove_dir_all(&vendor_store);
-    let _ = std::fs::remove_file(&vendor_db);
-    let vendor_canonical = run_store_add(
-        self_exe,
-        &format!("{pkg}-vendor"),
-        &staged_vendor,
-        &vendor_store,
-        &vendor_db,
-    )?;
-
-    // --- source lock: exact interned package source only ---------------------
-    let seedlock = work.join("seed.lock");
-
-    Ok(Some((
-        seedlock.to_string_lossy().into_owned(),
-        source_lock,
-        [
-            src_store.to_string_lossy().into_owned(),
-            src_db.to_string_lossy().into_owned(),
-            vendor_canonical,
-            vendor_store.to_string_lossy().into_owned(),
-            vendor_db.to_string_lossy().into_owned(),
-        ],
-    )))
 }
 
 /// td-builder profile — build a PROFILE: a symlink tree unioning the `bin`/`sbin` of a
@@ -8755,109 +7964,6 @@ fn applet_exit(name: &str, result: Result<i32, String>) -> ExitCode {
     }
 }
 
-struct RecipeOutputOptions {
-    positional_len: usize,
-    dbs: Vec<(String, sandbox::InputOrigin)>,
-    store: Option<String>,
-    /// The seed store the Debian build root was assembled into, beside its
-    /// `--build-root-db`.
-    build_root_store: Option<String>,
-}
-
-/// Select the physical byte stores and their canonical prefix for a
-/// `build-recipe` invocation. Recipe-output DBs remain the authority that
-/// admits prior outputs; the recipe-output store is also a candidate byte
-/// directory so closure staging can materialize those authenticated rows.
-fn build_recipe_store_layout<'a>(
-    recipe_output_store: Option<&'a str>,
-    legacy_store: &'a str,
-) -> Result<(Vec<String>, String, Option<&'a Path>), String> {
-    match recipe_output_store {
-        Some(recipe_store) => Ok((
-            vec![recipe_store.to_string()],
-            store::store_dir(),
-            Some(Path::new(recipe_store)),
-        )),
-        // Legacy callers without the explicit option still use STORE-DIR
-        // as both physical and canonical input space.
-        None => Ok((
-            vec![legacy_store.to_string()],
-            legacy_store.to_string(),
-            None,
-        )),
-    }
-}
-
-/// Peel build-recipe's typed recipe-output options from the argv tail. They
-/// may be interleaved, DBs are repeatable in caller order, and the physical
-/// store may be supplied once.
-fn parse_recipe_output_options(args: &[String]) -> Result<RecipeOutputOptions, String> {
-    let mut positional_len = args.len();
-    let mut dbs = Vec::new();
-    let mut store = None;
-    let mut build_root_store = None;
-    while positional_len >= 8 {
-        match args
-            .get(positional_len.saturating_sub(2))
-            .map(String::as_str)
-        {
-            Some("--recipe-output-db") => {
-                let db = args
-                    .get(positional_len.saturating_sub(1))
-                    .ok_or("--recipe-output-db has no value")?;
-                dbs.push((db.clone(), sandbox::InputOrigin::RecipeOutput));
-                positional_len = positional_len.saturating_sub(2);
-            }
-            Some("--recipe-output-store") => {
-                if store.is_some() {
-                    return Err("--recipe-output-store may be passed only once".into());
-                }
-                store = args.get(positional_len.saturating_sub(1)).cloned();
-                positional_len = positional_len.saturating_sub(2);
-            }
-            // The Debian build root's db, admitted against the compiled lock
-            // in the store `--build-root-store` names, as build-plan admits it.
-            Some("--build-root-db") => {
-                if dbs
-                    .iter()
-                    .any(|(_, origin)| *origin == sandbox::InputOrigin::BuildRoot)
-                {
-                    return Err("--build-root-db may be passed only once".into());
-                }
-                let db = args
-                    .get(positional_len.saturating_sub(1))
-                    .ok_or("--build-root-db has no value")?;
-                dbs.push((db.clone(), sandbox::InputOrigin::BuildRoot));
-                positional_len = positional_len.saturating_sub(2);
-            }
-            Some("--build-root-store") => {
-                if build_root_store.is_some() {
-                    return Err("--build-root-store may be passed only once".into());
-                }
-                build_root_store = args.get(positional_len.saturating_sub(1)).cloned();
-                positional_len = positional_len.saturating_sub(2);
-            }
-            _ => break,
-        }
-    }
-    dbs.reverse();
-    let has_root_db = dbs
-        .iter()
-        .any(|(_, origin)| *origin == sandbox::InputOrigin::BuildRoot);
-    if has_root_db != build_root_store.is_some() {
-        return Err("--build-root-db and --build-root-store go together".into());
-    }
-    Ok(RecipeOutputOptions {
-        positional_len,
-        dbs,
-        store,
-        build_root_store,
-    })
-}
-
-/// Why this invocation may not run on this host: on a td system with a
-/// `/usr`, a Flathub runtime's (`stage0::HostFacts::runtime_refusal`), every
-/// verb but the few that build nothing, and every argv0 applet. A verb or
 /// applet added later is refused there until it is listed.
 fn runtime_host_refusal(args: &[String], host: stage0::HostFacts) -> Option<String> {
     let why = host.runtime_refusal()?;
@@ -10303,7 +9409,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // external-ref shape). An ABSENT seed dir contributes no candidates: a guix-less
         // host's rustup/system-cc stage0 embeds no store paths, so the cold start records
         // an empty reference set. This lets the loop use a td-BOOTSTRAPPED builder (stage0,
-        // NEVER produced by guix) as a recipe's builder-of-record: build-recipe reads its
+        // NEVER produced by guix) as a recipe's builder-of-record: build-plan reads its
         // closure as OUT-DB.closure(path) (the builder + its DIRECT refs) ∪ the seed
         // content-scan (those refs' transitive closures). No daemon, no guix.
         // PLACEMENT ONLY — this verb mints NO authority (re #469 round-10 P0 #2):
@@ -10566,7 +9672,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // build-into half of an accumulating store+DB that survives across separate
         // `td-builder` invocations (vs the per-build scratch a one-shot build leaves).
         // Given a build SCRATCH (its `registration` + `newstore/<base>` trees, as
-        // `build-recipe`/`realize` write), INTERN each output tree into STORE-DIR at
+        // `build-plan` writes), INTERN each output tree into STORE-DIR at
         // its basename (idempotent — a content path already present is a no-op) and
         // MERGE its registration into DB (the accumulating `ValidPaths`/`Refs`, via
         // `merge_output_db`) instead of clobbering. A later, SEPARATE invocation then
@@ -10710,8 +9816,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // manifest from the caller-writable TD_EXTRA_DBS env — self-issued authority
         // the reviewer's finding named — and no gate, test, or tool invoked either.
         // Every production realize path is a TYPED planner site now: `build-plan
-        // --auto` (compiled-digest-gated seed db + step td.dbs), `build-recipe`
-        // (seed db + `--recipe-output-db` argv), and the daemon children (no
+        // --auto` (compiled-digest-gated seed db + step td.dbs), and the daemon children (no
         // seed-store manifest authority — every closure item vouched by a typed
         // td-owned db, the guix seed bless db retired).
         // td-builder daemon — td's OWN persistent build daemon: a long-running
@@ -10725,7 +9830,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // The response carries the realized output's canonical store path + its
         // host-side path under that scratch.
         //
-        // Optional td-OWNED builder (same convention as build-recipe, bootstrap brick 2):
+        // Optional td-OWNED builder (same convention as build-plan, bootstrap brick 2):
         // with TD_BUILDER_PATH/TD_BUILDER_STORE/TD_BUILDER_DB set together, a drv whose
         // builder is td's stage0 td-builder (a binary guix never produced) is realized by
         // staging that builder from TD_BUILDER_STORE with its direct refs from
@@ -11232,140 +10337,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
-        // td-builder build-recipe — build a TS recipe with NO Guile and NO
-        // guix-daemon in the path: read the recipe JSON (ts-eval produced it,
-        // Guile-free), resolve every input from the pinned LOCK (no
-        // specification->package), assemble the .drv itself, and realize it. The
-        // toolchain + lock are the guix-built SEED (§5, retired last). The optional
-        // trailing SRC-STORE-DIR + SRC-DB make the `<name>-source` a td-OWNED source
-        // (interned by td's store-add-recursive, no `guix repl`); omitted → a
-        // daemon-resident source path, as before. STORE-DIR is the seed store DIRECTORY
-        // whose bytes the input closure is CONTENT-SCANNED over (no /var/guix/db). Usage:
-        //   build-recipe RECIPE-JSON-FILE LOCK SCRATCH STORE-DIR [SRC-STORE-DIR SRC-DB]
-        //     [--recipe-output-store STORE] [--recipe-output-db DB]...
-        Some("build-recipe") if args.len() >= 6 => {
-            // Trailing repeatable `--recipe-output-db DB` pairs: ADDITIONAL td-OWNED
-            // store DBs of PRIOR td recipe outputs (e.g. the /td/store native
-            // toolchain's own db, brick 8) — an explicit, typed argv channel; their
-            // rows join the staging manifest as `RecipeOutput`. This replaces the
-            // deleted TD_EXTRA_DBS env channel: manifest authority arrives only as a
-            // declared argument, never ambiently (re #469 typed origins).
-            let options = match parse_recipe_output_options(&args) {
-                Ok(options) => options,
-                Err(e) => {
-                    eprintln!("td-builder: build-recipe: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let pos_len = options.positional_len;
-            let recipe_output_dbs = options.dbs;
-            let recipe_output_store = options.store;
-            let build_root_store = options.build_root_store;
-            if !(pos_len == 6 || pos_len == 8 || pos_len == 11) {
-                eprintln!(
-                    "td-builder: build-recipe: usage: build-recipe RECIPE-JSON-FILE LOCK \
-                     SCRATCH STORE-DIR [SRC-STORE-DIR SRC-DB [VENDOR-CANONICAL VENDOR-STORE \
-                     VENDOR-DB]] [--recipe-output-store STORE] [--recipe-output-db DB]... \
-                     [--build-root-db DB --build-root-store DIR]"
-                );
-                return ExitCode::FAILURE;
-            }
-            let (recipe_file, lock, scratch, store_dir) = (&args[2], &args[3], &args[4], &args[5]);
-            let src_store = if pos_len >= 8 {
-                Some((args[6].as_str(), args[7].as_str()))
-            } else {
-                None
-            };
-            // Optional td-OWNED vendored-crate tree (the guix-free crate path): td interned
-            // the crate SET itself (store-add-recursive). VENDOR-CANONICAL is its store path,
-            // VENDOR-STORE the td store dir, VENDOR-DB its db. run_rust vendors from it
-            // (TD_VENDOR_DIR) — no `/gnu/store` crate, no guix-daemon FOD.
-            //   build-recipe RECIPE LOCK SCRATCH STORE-DB [SRC-STORE SRC-DB [VENDOR-CANONICAL VENDOR-STORE VENDOR-DB]]
-            let vendor_store = if pos_len == 11 {
-                Some((args[8].as_str(), args[9].as_str(), args[10].as_str()))
-            } else {
-                None
-            };
-            // Optional td-OWNED builder (bootstrap brick 2): all three env vars set
-            // together → the drv's builder is a td-placed stage0 (store-add-builder),
-            // not the running guix-built binary. TD_BUILDER_PATH is its canonical store
-            // path, TD_BUILDER_STORE the td store dir it was restored under, and
-            // TD_BUILDER_DB the db registering it + its direct refs.
-            let bp = std::env::var("TD_BUILDER_PATH").ok();
-            let bs = std::env::var("TD_BUILDER_STORE").ok();
-            let bd = std::env::var("TD_BUILDER_DB").ok();
-            // Optional PERSISTENT store (the incremental /td/store the loop builds into):
-            // set TD_PERSIST_STORE + TD_PERSIST_DB together and the build reads an
-            // already-built output back from there (skip) or, on a miss, commits its fresh
-            // output into it (build-into) — build-into / read-back across invocations.
-            let run = || -> Result<(), String> {
-                // Parsed by the shared persist_store_env helper (same set-together
-                // convention as the build-plan dispatch); `?` defers the partial-set
-                // error into run() exactly as the prior inline match did.
-                let pov = persist_store_env()?;
-                let persist = pov.as_ref().map(|(s, d)| (s.as_str(), d.as_str()));
-                let builder_store =
-                    match (&bp, &bs, &bd) {
-                        (Some(p), Some(s), Some(d)) => Some((p.as_str(), s.as_str(), d.as_str())),
-                        (None, None, None) => None,
-                        _ => return Err(
-                            "TD_BUILDER_PATH/TD_BUILDER_STORE/TD_BUILDER_DB must be set together"
-                                .into(),
-                        ),
-                    };
-                // The scanned dir IS the live store, canonical where it sits (or the
-                // `--recipe-output-store` when one is given); td-built copies are
-                // restored to their /td/store canonicals from the roots + the typed
-                // recipe-output dbs.
-                let (mut seed_store_dirs, seed_prefix, td_store) =
-                    build_recipe_store_layout(recipe_output_store.as_deref(), store_dir)?;
-                // The typed db set: the argv `--recipe-output-db` entries (prior td
-                // recipe outputs whose bytes live OUTSIDE the scanned dir — their refs
-                // come from the db they wrote; the FILES stage from td_store/<base>).
-                // AUTHENTICATED at intake (round-8): recipe-output rows must be
-                // engine-receipt-backed — a raw path/env value cannot mint a typed origin.
-                for (dbp, origin) in &recipe_output_dbs {
-                    match origin {
-                        // The root binds from the store it was assembled into.
-                        sandbox::InputOrigin::BuildRoot => {
-                            let root_store = build_root_store
-                                .as_deref()
-                                .ok_or("--build-root-db needs --build-root-store")?;
-                            build_root::authenticate_db(Path::new(dbp), Path::new(root_store))?;
-                            seed_store_dirs.push(root_store.to_string());
-                        }
-                        _ => authenticate_recipe_output_db(dbp)?,
-                    }
-                }
-                let extra_dbs: Vec<(String, sandbox::InputOrigin)> = recipe_output_dbs.clone();
-                let recipe_json =
-                    std::fs::read_to_string(recipe_file).map_err(|e| e.to_string())?;
-                build_recipe(
-                    &recipe_json,
-                    lock,
-                    Path::new(scratch),
-                    &seed_store_dirs,
-                    &seed_prefix,
-                    &extra_dbs,
-                    src_store,
-                    vendor_store,
-                    builder_store,
-                    td_store,
-                    persist,
-                    None,
-                )
-                .map(|_| ())
-            };
-            match run() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("td-builder: build-recipe {recipe_file}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // The raw `build-plan PLAN STORE SCRATCH` arm is DELETED (re #469): a
-        // hand-written plan/lock pair was an untyped ingress channel that could
+        // A hand-written plan/lock pair would be an untyped ingress channel that could
         // stage arbitrary host paths as `seed` entries. The only plan entrance is
         // `--auto` below — locks synthesized from the recipe graph, seed paths
         // provenance-gated at synthesis AND per-entry in build_plan, every staged
@@ -11448,19 +10420,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        // td-builder shell — td's own package shell (NOT a container): resolve
-        // the named recipes, build them with td, compose the command's PATH from
-        // their outputs, and run it. The durable assertion is behavioral — the
-        // command actually runs with the package on PATH. Usage:
-        //   shell PKG... [-- CMD ARGS...]
-        Some("shell") => match run_shell(&args[2..]) {
-            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
-            Err(e) => {
-                eprintln!("td-builder: shell: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        // td-builder profile — build a profile symlink tree (the user-package-manager
         // profile layer): union the bin/sbin of the given package outputs into PROFILE-DIR.
         // See build_profile. Usage: profile PROFILE-DIR PKG-OUT...
         // profile [--store-native] PROFILE-DIR PKG-OUT… — union the packages' bin/sbin into a
@@ -12045,7 +11004,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             eprintln!("       td-builder store-gc-sweep STORE-DIR DB ROOT");
             eprintln!("       td-builder store-gc-unused STORE-DIR DB --roots FILE [--dry-run]");
             eprintln!("       td-builder resolve LOCKFILE NAME...");
-            eprintln!("       td-builder build-recipe RECIPE-JSON LOCK SCRATCH-DIR STORE-DIR [SRC-STORE-DIR SRC-DB] [--recipe-output-store STORE] [--recipe-output-db DB]...");
             eprintln!("       td-builder build-plan --auto TARGET RECIPE-DIR MAP-FILE SEED-STORE SEED-DB SCRATCH");
             eprintln!("       td-builder stage0-place BASEDIR        # compile+place the guix-free stage0 (memoized)");
             eprintln!("       td-builder recipe-eval-place BASEDIR   # build td-recipe-eval (memoized on recipes/)");
@@ -12379,225 +11337,6 @@ mod tests {
             "all outputs present must be reusable"
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // `td shell` starts a Rust package lock from the one content-addressed
-    // source it just interned. Cargo.lock and the separately interned vendor
-    // tree carry the dependency closure; no legacy external package lock leaks
-    // a build tool into this boundary.
-    #[test]
-    fn source_lock_body_contains_only_the_interned_source() {
-        let lock = source_lock_body("ripgrep-source", "/td/store/zzz-ripgrep-src");
-        assert_eq!(lock, "ripgrep-source /td/store/zzz-ripgrep-src source\n");
-    }
-
-    // A warmed extraction is mutable cache state, so td shell consumes only the
-    // archived bytes whose digest the recipe catalog commits. The second leg is
-    // the verified-red control: changing one source byte must reject the cache.
-    #[test]
-    fn shell_source_archive_must_match_the_recipe_pin() {
-        let pins = "ripgrep-source\thttps://example.invalid/ripgrep.crate\tba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\tripgrep.crate\n";
-        let parsed = parse_shell_source_pins(pins).unwrap();
-        let pin = parsed.first().unwrap();
-        assert_eq!(pin.key, "ripgrep-source");
-        assert_eq!(pin.file, "ripgrep.crate");
-        let second = format!(
-            "{pins}extra-source\thttps://example.invalid/extra.tar.gz\tba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\textra.tar.gz\n"
-        );
-        assert_eq!(parse_shell_source_pins(&second).unwrap().len(), 2);
-        let malformed_second = format!("{pins}not-a-tab-separated-pin\n");
-        let err = parse_shell_source_pins(&malformed_second).err().unwrap();
-        assert!(
-            err.contains("malformed td shell recipe source pin"),
-            "{err}"
-        );
-
-        let _dir_cleanup = crate::test_temp::TempDir::new("td-shell-source-pin").unwrap();
-        let dir = _dir_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join("ripgrep.crate");
-        std::fs::write(&archive, b"abc").unwrap();
-        verify_shell_source_archive(&archive, &pin).unwrap();
-        let private = dir.join("private");
-        let staged = stage_verified_shell_source_archive(&archive, &pin, &private).unwrap();
-        std::fs::write(&archive, b"abd").unwrap();
-        verify_shell_source_archive(&staged, &pin).unwrap();
-        let err = verify_shell_source_archive(&archive, &pin).unwrap_err();
-        assert!(err.contains("!= recipe source pin"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // The product shell may add only current `/td/store` recipe outputs to
-    // that source lock. Guix paths are rejected rather than silently removed.
-    #[test]
-    fn recipe_toolchain_lock_accepts_only_td_recipe_outputs() {
-        let source = "ripgrep-source /td/store/src-ripgrep source\n";
-        let native = "\
-rust-toolchain /td/store/qnkl-rust-toolchain td-recipe-output
-td-link /td/store/tl-td-link td-recipe-output
-glibc-x86-64 /td/store/gl-glibc td-recipe-output
-";
-        let out = recipe_toolchain_lock_body(source, native).unwrap();
-        assert!(out.starts_with(source));
-        for nl in native.lines() {
-            assert_eq!(out.matches(nl).count(), 1);
-        }
-        assert!(!out.contains("/gnu/store"));
-        let padded = format!("\n{source}\n");
-        assert_eq!(recipe_toolchain_lock_body(&padded, native).unwrap(), out);
-        let with_seed = format!("{source}extra-source /td/store/extra seed\n");
-        assert!(recipe_toolchain_lock_body(&with_seed, native).is_err());
-    }
-
-    #[test]
-    fn recipe_toolchain_lock_rejects_guix_and_stage0() {
-        let source = "ripgrep-source /td/store/src-ripgrep source\n";
-        assert!(recipe_toolchain_lock_body(
-            "ripgrep-source /gnu/store/src-ripgrep source\n",
-            "rust-toolchain /td/store/final td-recipe-output\n"
-        )
-        .is_err());
-        assert!(recipe_toolchain_lock_body(
-            source,
-            "rust-toolchain /gnu/store/final td-recipe-output\n"
-        )
-        .is_err());
-        assert!(
-            recipe_toolchain_lock_body(source, "rust-toolchain /td/store/final seed\n").is_err()
-        );
-        assert!(recipe_toolchain_lock_body(
-            "ripgrep-source /td/store/src-ripgrep source\nextra /td/store/extra source\n",
-            "rust-toolchain /td/store/final td-recipe-output\n"
-        )
-        .is_err());
-        assert!(recipe_toolchain_lock_body(
-            "ripgrep-source /td/store/src-ripgrep source\nextra /td/store/extra crate\n",
-            "rust-toolchain /td/store/final td-recipe-output\n"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn recipe_toolchain_lock_requires_a_build_platform() {
-        assert!(
-            recipe_toolchain_lock_body("ripgrep-source /td/store/src-ripgrep source\n", "")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn recipe_output_options_preserve_dbs_and_allow_one_store() {
-        let args: Vec<String> = [
-            "td-builder",
-            "build-recipe",
-            "recipe.json",
-            "recipe.lock",
-            "scratch",
-            "store",
-            "--recipe-output-db",
-            "one.db",
-            "--recipe-output-store",
-            "physical-store",
-            "--recipe-output-db",
-            "two.db",
-        ]
-        .iter()
-        .map(|arg| (*arg).to_string())
-        .collect();
-        let parsed = parse_recipe_output_options(&args).unwrap();
-        assert_eq!(parsed.positional_len, 6);
-        assert_eq!(parsed.store.as_deref(), Some("physical-store"));
-        let dbs: Vec<&str> = parsed.dbs.iter().map(|(db, _)| db.as_str()).collect();
-        assert_eq!(dbs, ["one.db", "two.db"]);
-    }
-
-    /// `td shell`'s Cargo builds run in the root: its db is typed BuildRoot
-    /// and travels with the store it was assembled into, once.
-    #[test]
-    fn a_build_root_db_is_typed_and_needs_its_store() {
-        let args = |tail: &[&str]| -> Vec<String> {
-            [
-                "td-builder",
-                "build-recipe",
-                "recipe.json",
-                "lock",
-                "scratch",
-                "store",
-            ]
-            .iter()
-            .chain(tail)
-            .map(|s| s.to_string())
-            .collect()
-        };
-        let parsed = parse_recipe_output_options(&args(&[
-            "--build-root-db",
-            "root.db",
-            "--recipe-output-db",
-            "one.db",
-            "--build-root-store",
-            "seed-store",
-        ]))
-        .unwrap();
-        assert_eq!(parsed.positional_len, 6);
-        assert_eq!(parsed.build_root_store.as_deref(), Some("seed-store"));
-        assert_eq!(
-            parsed.dbs,
-            [
-                ("root.db".to_string(), sandbox::InputOrigin::BuildRoot),
-                ("one.db".to_string(), sandbox::InputOrigin::RecipeOutput),
-            ]
-        );
-        for (tail, why) in [
-            (&["--build-root-db", "root.db"][..], "go together"),
-            (&["--build-root-store", "seed-store"][..], "go together"),
-            (
-                &[
-                    "--build-root-db",
-                    "a.db",
-                    "--build-root-db",
-                    "b.db",
-                    "--build-root-store",
-                    "s",
-                ][..],
-                "only once",
-            ),
-        ] {
-            let error = parse_recipe_output_options(&args(tail))
-                .err()
-                .unwrap_or_default();
-            assert!(error.contains(why), "{tail:?}: {error}");
-        }
-    }
-
-    #[test]
-    fn recipe_output_options_reject_a_second_store() {
-        let args: Vec<String> = [
-            "td-builder",
-            "build-recipe",
-            "recipe.json",
-            "recipe.lock",
-            "scratch",
-            "store",
-            "--recipe-output-store",
-            "one",
-            "--recipe-output-store",
-            "two",
-        ]
-        .iter()
-        .map(|arg| (*arg).to_string())
-        .collect();
-        assert!(parse_recipe_output_options(&args).is_err());
-    }
-
-    #[test]
-    fn recipe_output_only_store_is_a_closure_staging_candidate() {
-        let physical = "/tmp/td-recipe-output-store";
-        let (dirs, prefix, td_store) =
-            build_recipe_store_layout(Some(physical), "/legacy/store").unwrap();
-        assert_eq!(dirs, [physical]);
-        assert_eq!(prefix, store::store_dir());
-        assert_eq!(td_store, Some(Path::new(physical)));
     }
 
     #[test]
@@ -14150,164 +12889,16 @@ daemon build START (2/2 active)
         std::fs::remove_dir_all(&tmp).ok();
     }
 
-    // authenticate_recipe_output_db (re #469 round-8): `--recipe-output-db` is
-    // public argv, so a registration db types RecipeOutput only when every row
-    // is backed by an engine-issued `producer local-build` receipt recording
-    // exactly that (path, hash). Red: no receipts dir (a store-register'd db);
-    // an unbacked row; a receipt disagreeing with the row; a non-local
-    // producer. Green: the receipt commit_scratch_to_store writes.
+    /// A miss in a SCRATCH that held a build realizes on an empty newstore,
+    /// which the build namespace mounts whole, and under its claim. Pinned in
+    /// the source, since nothing here can drive `build_recipe`.
     #[test]
-    fn authenticate_recipe_output_db_requires_receipt_backing() {
-        let _d_cleanup = crate::test_temp::TempDir::new("td-auth-ro").unwrap();
-        let d = _d_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let out_path = format!("/td/store/{}-out-1.0", "a".repeat(32));
-        let db = d.join("ro.db");
-        write_output_db(
-            std::slice::from_ref(&OutputReg {
-                store_path: out_path.clone(),
-                nar_hash: "sha256:deadbeef".to_string(),
-                nar_size: 7,
-                refs: vec![],
-                deriver: "/td/store/x.drv".to_string(),
-            }),
-            &db,
-        )
-        .unwrap();
-        let dbp = db.to_string_lossy().into_owned();
-        // Red: no receipts at all — the exact store-register forgery shape.
-        let err = authenticate_recipe_output_db(&dbp).unwrap_err();
-        assert!(err.contains("no engine-issued receipts"), "{err}");
-        // Red: receipts dir exists but nothing vouches for the row.
-        let rdir = d.join("ro.db.receipts");
-        std::fs::create_dir_all(&rdir).unwrap();
-        let err = authenticate_recipe_output_db(&dbp).unwrap_err();
-        assert!(err.contains("no engine-issued receipt vouches"), "{err}");
-        // Red: a receipt exists but records a different hash for the path.
-        let receipt = rdir.join("x.receipt");
-        let body = |hash: &str, producer: &str| {
-            format!(
-                "td-receipt v1\ndrv-sha256 d\nmanifest-sha256 m\nbuilder b\n\
-                 producer {producer}\noutput {out_path} {hash} 7\n"
-            )
-        };
-        std::fs::write(&receipt, body("sha256:beefdead", "local-build")).unwrap();
-        let err = authenticate_recipe_output_db(&dbp).unwrap_err();
-        assert!(err.contains("but its receipt records"), "{err}");
-        // Red: right hash, wrong producer — a non-local record backs nothing.
-        std::fs::write(&receipt, body("sha256:deadbeef", "substitute")).unwrap();
-        let err = authenticate_recipe_output_db(&dbp).unwrap_err();
-        assert!(err.contains("no engine-issued receipt vouches"), "{err}");
-        // Green: the engine-issued local-build receipt backing the row.
-        std::fs::write(&receipt, body("sha256:deadbeef", "local-build")).unwrap();
-        authenticate_recipe_output_db(&dbp).unwrap();
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    // Round-9 P1 regression: the sidecar the ENGINE writes (persist_receipt_path)
-    // must be the very file authenticate_recipe_output_db reads — the reader
-    // accepts only `*.receipt`, and the pre-fix writer used the bare drv
-    // basename, so every engine-produced db failed `--recipe-output-db` intake.
-    #[test]
-    fn engine_written_receipts_pass_recipe_output_db_intake() {
-        let _d_cleanup = crate::test_temp::TempDir::new("td-receipt-roundtrip").unwrap();
-        let d = _d_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let out_path = format!("/td/store/{}-out-1.0", "b".repeat(32));
-        let deriver = format!("/td/store/{}-out-1.0.drv", "c".repeat(32));
-        let reg = OutputReg {
-            store_path: out_path.clone(),
-            nar_hash: "sha256:deadbeef".to_string(),
-            nar_size: 7,
-            refs: vec![],
-            deriver: deriver.clone(),
-        };
-        let db = d.join("ro.db");
-        write_output_db(std::slice::from_ref(&reg), &db).unwrap();
-        let expect = ReceiptExpect {
-            drv_sha256: "11".repeat(32),
-            manifest_sha256: "22".repeat(32),
-            builder: "b".to_string(),
-        };
-        let rp = persist_receipt_path(&db, &deriver).unwrap();
-        assert_eq!(
-            rp.extension().and_then(|e| e.to_str()),
-            Some("receipt"),
-            "the engine sidecar must carry the .receipt suffix the intake reader requires"
-        );
-        std::fs::create_dir_all(rp.parent().unwrap()).unwrap();
-        std::fs::write(&rp, receipt_text(&expect, std::slice::from_ref(&reg))).unwrap();
-        authenticate_recipe_output_db(&db.to_string_lossy()).unwrap();
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    /// ...and something actually WRITES that sidecar beside a step's scratch db.
-    ///
-    /// The test above proves the engine's layout is the one intake reads, which is
-    /// a statement about `persist_receipt_path` — it hand-writes the sidecar, so it
-    /// held while NOTHING placed one next to a scratch `td.db`. That was the defect:
-    /// `commit_scratch_to_store` wrote it beside the PERSISTENT db only, so every
-    /// per-step db handed to `--recipe-output-db` was refused for a sidecar the
-    /// engine never placed, and the `td shell` product proof could not run at all.
-    /// This asserts the WRITER the three build paths call, which is the half that
-    /// was missing.
-    #[test]
-    fn a_step_scratch_db_authenticates_through_its_written_sidecar() {
-        let _d_cleanup = crate::test_temp::TempDir::new("td-step-sidecar").unwrap();
-        let d = _d_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let out_path = format!("/td/store/{}-out-1.0", "d".repeat(32));
-        let deriver = format!("/td/store/{}-out-1.0.drv", "e".repeat(32));
-        let reg = OutputReg {
-            store_path: out_path.clone(),
-            nar_hash: "sha256:feedface".to_string(),
-            nar_size: 11,
-            refs: vec![],
-            deriver,
-        };
-        let expect = ReceiptExpect {
-            drv_sha256: "44".repeat(32),
-            manifest_sha256: "55".repeat(32),
-            builder: "b".to_string(),
-        };
-        // Exactly what a build path does: the db, then the sidecar beside it.
-        write_output_db(std::slice::from_ref(&reg), &d.join("td.db")).unwrap();
-        let dbp = d.join("td.db").to_string_lossy().into_owned();
-        // Red first, so the assertion below is known to be load-bearing rather
-        // than passing on a sidecar some earlier test left behind.
-        let err = authenticate_recipe_output_db(&dbp).unwrap_err();
-        assert!(
-            err.contains("no engine-issued receipts"),
-            "a step db with no sidecar must be refused, not typed RecipeOutput: {err}"
-        );
-        write_step_receipt_sidecar(&d, &expect, std::slice::from_ref(&reg));
-        authenticate_recipe_output_db(&dbp).unwrap();
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    /// A scratch cache HIT commits to the persistent store as a build does.
-    /// The rust-toolchain check keeps `td shell`'s scratch across runs but
-    /// gives each run a fresh store, so a hit that committed nothing would
-    /// leave the product proof without its binaries. Counted in the source,
-    /// as the pin below is, since nothing here can drive `build_recipe`.
-    #[test]
-    fn a_cache_hit_commits_to_the_persistent_store_as_a_build_does() {
+    fn a_miss_builds_on_an_empty_newstore_under_its_claim() {
         let src = include_str!("main.rs");
         let body = src
             .split_once("mod tests {")
             .map(|(before, _)| before)
             .unwrap_or(src);
-        assert_eq!(
-            body.matches("commit_scratch_to_store(scratch, ps, Path::new(pd))?")
-                .count(),
-            2,
-            "expected the build and the cache hit to commit into the persistent store"
-        );
-        // And a miss in a kept SCRATCH builds on an empty newstore, which the
-        // build namespace mounts whole: cleared before the one realization.
         let clear = body
             .find("crate::sandbox::remove_scratch_tree(&scratch.join(\"newstore\"))")
             .expect("build_recipe clears newstore before a miss realizes");
@@ -14325,108 +12916,6 @@ daemon build START (2/2 active)
         assert!(lookup.contains("lookup_or_claim("));
         assert!(lookup.contains("Some(guard)"));
         assert!(build.contains("commit_scratch_to_store(scratch, ps, Path::new(pd))?"));
-    }
-
-    /// Every scratch `td.db` writer is PAIRED with a sidecar writer.
-    ///
-    /// The test above exercises `write_step_receipt_sidecar` directly, which is
-    /// what the reader needs — and is exactly what the pre-fix tree would have
-    /// passed too, because the defect was never in the writer. It was that NO
-    /// BUILD PATH CALLED ONE. Delete all three calls and the suite stayed green
-    /// while every warm ladder rung silently lost its provenance again.
-    ///
-    /// Nothing here can drive `build_recipe`/`realize_drv` — they build — so this
-    /// counts the two writes in the source instead, the same way `td-init` and
-    /// `td-svc` pin what no compiler checks. The db write is the anchor: it is the
-    /// act that creates something needing provenance, so a fourth one appearing
-    /// without its sidecar reds here rather than in a multi-hour recipe check.
-    #[test]
-    fn every_scratch_db_write_is_paired_with_its_receipt_sidecar() {
-        let src = include_str!("main.rs");
-        let body = src
-            .split_once("mod tests {")
-            .map(|(before, _)| before)
-            .unwrap_or(src);
-        let dbs = body
-            .matches("write_output_db(&regs, &scratch.join(\"td.db\"))")
-            .count();
-        let sidecars = body
-            .matches("write_step_receipt_sidecar(scratch, &expect, &regs)")
-            .count();
-        assert_eq!(
-            dbs, 3,
-            "expected the three scratch td.db writes (build, cache hit, persist hit)"
-        );
-        assert_eq!(
-            sidecars, dbs,
-            "{dbs} scratch db write(s) but {sidecars} sidecar write(s) — a db written \
-             without its receipt cannot be typed RecipeOutput, and the only thing that \
-             notices is the td shell product proof"
-        );
-    }
-
-    /// A scratch reused across builds is backed by THIS build's receipt only.
-    ///
-    /// The sidecar dir is unioned by the reader, so a keyed filename would let a
-    /// superseded receipt from an earlier drv keep vouching in a warm scratch —
-    /// the backing set drifting from "what produced these bytes" to "whatever this
-    /// directory has ever held". Fixed name plus a cleared dir is what keeps the
-    /// two equal.
-    #[test]
-    fn a_reused_scratch_keeps_only_the_current_receipt() {
-        let _d_cleanup = crate::test_temp::TempDir::new("td-step-sidecar-reuse").unwrap();
-        let d = _d_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let mk = |tag: &str, hash: &str| OutputReg {
-            store_path: format!("/td/store/{}-out-1.0", tag.repeat(32)),
-            nar_hash: hash.to_string(),
-            nar_size: 11,
-            refs: vec![],
-            deriver: format!("/td/store/{}-out-1.0.drv", tag.repeat(32)),
-        };
-        let expect = ReceiptExpect {
-            drv_sha256: "44".repeat(32),
-            manifest_sha256: "55".repeat(32),
-            builder: "b".to_string(),
-        };
-        // First build in this scratch.
-        let first = mk("d", "sha256:feedface");
-        write_output_db(std::slice::from_ref(&first), &d.join("td.db")).unwrap();
-        write_step_receipt_sidecar(&d, &expect, std::slice::from_ref(&first));
-        authenticate_recipe_output_db(&d.join("td.db").to_string_lossy()).unwrap();
-        // A receipt left by the KEYED writer this replaced — what a warm scratch
-        // on a machine that ran the earlier code actually holds. The fixed name
-        // alone does not displace it (different filename), and the reader unions
-        // the directory, so without the clear it would vouch forever.
-        let stale = d.join("td.db.receipts").join("aaaa-out-1.0.drv.receipt");
-        std::fs::write(&stale, receipt_text(&expect, std::slice::from_ref(&first))).unwrap();
-        // The recipe changes: a different drv, different output, same scratch.
-        let second = mk("f", "sha256:0badcafe");
-        write_output_db(std::slice::from_ref(&second), &d.join("td.db")).unwrap();
-        write_step_receipt_sidecar(&d, &expect, std::slice::from_ref(&second));
-        authenticate_recipe_output_db(&d.join("td.db").to_string_lossy()).unwrap();
-        let receipts: Vec<_> = std::fs::read_dir(d.join("td.db.receipts"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("receipt"))
-            .collect();
-        assert_eq!(
-            receipts.len(),
-            1,
-            "a reused scratch accumulated {} receipts; the superseded one still vouches",
-            receipts.len()
-        );
-        let text = std::fs::read_to_string(d.join("td.db.receipts").join("step.receipt")).unwrap();
-        assert!(
-            text.contains(&second.store_path) && !text.contains(&first.store_path),
-            "the surviving receipt must be the current build's"
-        );
-        assert!(
-            !stale.exists(),
-            "a keyed receipt from the earlier writer survived and still vouches"
-        );
-        std::fs::remove_dir_all(&d).ok();
     }
 
     // re #469 round-10: builder-identity leg of the policy. A host tool named as
@@ -16582,7 +15071,7 @@ daemon build START (2/2 active)
     // substitutes it for the lock's guix gcc-toolchain when it assembles the .drv — the code the corpus
     // build path runs (not just the helper). Asserts the produced drv's TD_INPUTS + input-srcs reflect the
     // swap, and that the default (env unset) is unchanged. This is the reusable-mechanism analog of the
-    // per-gate lock-rewrite: a build-recipe with TD_GCC_TOOLCHAIN set compiles with td's /td/store toolchain.
+    // per-gate lock-rewrite: a build with TD_GCC_TOOLCHAIN set compiles with td's /td/store toolchain.
     /// The SPEC half of "landing this rebuilds nothing"; the recipe-JSON half is
     /// `the_payload_channel_is_its_own_key_and_costs_nothing_unset` in the recipes
     /// crate. A regression HERE rebuilds the whole distribution, so it is pinned

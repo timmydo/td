@@ -2718,7 +2718,7 @@ fn is_plain_basename(b: &str) -> bool {
 }
 
 /// Carries a check's build confinement (`RecipeCheckRunner::allowed_builds`)
-/// into a nested evaluator: `emit` refuses any other stem while it is set.
+/// into a nested evaluator, whose runner refuses any other stem while it is set.
 pub(crate) const CHECK_BUILDS_ENV: &str = "TD_CHECK_BUILDS";
 
 fn undeclared_build(target: &str) -> String {
@@ -2728,19 +2728,6 @@ fn undeclared_build(target: &str) -> String {
          a host oracle to its native recipe targets, so the build and its reach \
          read it"
     )
-}
-
-/// `emit`'s side of the confinement: Err for a stem outside `TD_CHECK_BUILDS`
-/// when that is set.
-pub(crate) fn ensure_emit_allowed(stem: &str) -> Result<(), String> {
-    emit_allowed(stem, env::var(CHECK_BUILDS_ENV).ok().as_deref())
-}
-
-fn emit_allowed(stem: &str, allowed: Option<&str>) -> Result<(), String> {
-    match allowed {
-        Some(allowed) if !allowed.split(' ').any(|s| s == stem) => Err(undeclared_build(stem)),
-        _ => Ok(()),
-    }
 }
 
 /// The recipes check `index` of `stem` builds from: the owner, then what its
@@ -3176,7 +3163,7 @@ impl<'a> RecipeCheckRunner<'a> {
     }
 
     /// The confinement as `TD_CHECK_BUILDS` carries it to a nested evaluator
-    /// (`emit`, asked by `td-builder shell`): space-separated stems, or None
+    /// (a `build-run` or `check-run`): space-separated stems, or None
     /// when unconfined.
     pub(crate) fn allowed_builds_env(&self) -> Option<String> {
         self.allowed_builds
@@ -3907,7 +3894,7 @@ impl<'a> RecipeCheckRunner<'a> {
     }
 
     /// The seed store holding the placed build root and the seed db its own
-    /// db sits beside: what `td shell` admits the root from.
+    /// db sits beside.
     pub(crate) fn build_root_seed(&self) -> Result<(&Path, &Path), String> {
         self.ensure_build_root()?;
         Ok((&self.store, &self.db))
@@ -4425,51 +4412,6 @@ impl<'a> RecipeCheckRunner<'a> {
             &store_paths,
             &payloads,
         )
-    }
-
-    /// Typed provenance databases written by every recipe step in BUILD_OUT.
-    /// A product-level follow-up build (the `td shell` Rust-userland proof)
-    /// consumes the already-built platform through these exact databases rather
-    /// than reclassifying its store trees as seeds.
-    pub(crate) fn recipe_output_dbs(&self, build_out: &Path) -> Result<Vec<PathBuf>, String> {
-        let contents = fs::read_to_string(build_out)
-            .map_err(|e| format!("read {}: {e}", build_out.display()))?;
-        let mut dbs = Vec::new();
-        let mut seen = HashSet::new();
-        for line in contents.lines() {
-            let Some(rest) = line.strip_prefix("STEP ") else {
-                continue;
-            };
-            let name = rest
-                .split_whitespace()
-                .next()
-                .ok_or_else(|| format!("malformed STEP line in {}: {line}", build_out.display()))?;
-            let db = self.scratch.join(name).join("td.db");
-            if !db.is_file() {
-                return Err(format!(
-                    "recipe step `{name}' has no output database at {}",
-                    db.display()
-                ));
-            }
-            if seen.insert(name.to_string()) {
-                dbs.push(db);
-            }
-        }
-        if dbs.is_empty() {
-            return Err(format!(
-                "build log {} recorded no recipe STEP outputs",
-                build_out.display()
-            ));
-        }
-        Ok(dbs)
-    }
-
-    pub(crate) fn tdstore_path(&self) -> PathBuf {
-        self.scratch.join("tdstore")
-    }
-
-    pub(crate) fn product_scratch(&self, name: &str) -> PathBuf {
-        self.scratch.join(name)
     }
 
     /// Physical control-plane builder used to enter `store-ns`. It executes
@@ -5186,7 +5128,7 @@ impl<'a> RecipeCheckRunner<'a> {
     }
 
     /// Hand a confined runner's builds to the builder it spawns, whose own
-    /// evaluator calls (`emit`, a nested runner) then hold to them too.
+    /// evaluator calls (a nested runner) then hold to them too.
     fn forward_allowed_builds(&self, cmd: &mut Command) {
         if let Some(allowed) = self.allowed_builds_env() {
             cmd.env(CHECK_BUILDS_ENV, allowed);
@@ -10634,7 +10576,7 @@ chmod 755 '{}'
 
     /// A check builds within the closure of its owner and its runner's
     /// declared builds; the key's recipes and locks and the reach read that
-    /// same set, and a confined run refuses, in process and through `emit`,
+    /// same set, and a confined run refuses
     /// to build anything else.
     #[test]
     fn a_runner_declared_build_joins_the_check_and_nothing_else_is_built() {
@@ -10708,9 +10650,6 @@ chmod 755 '{}'
             .with_allowed_builds(set(&["fd", "uutils"]))
             .with_allowed_builds(set(&["uutils", "hello"]));
         assert_eq!(nested.allowed_builds_env().as_deref(), Some("uutils"));
-        assert!(emit_allowed("uutils", Some(&env)).is_ok());
-        assert!(emit_allowed("system-x86-64", Some(&env)).is_err());
-        assert!(emit_allowed("system-x86-64", None).is_ok());
         let _ = fs::remove_dir_all(&lw);
     }
 

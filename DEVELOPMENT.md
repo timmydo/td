@@ -21,7 +21,7 @@ of every design document (`AGENTS.md`, "What to read").
 - `INTEGRATION.md`: the post-landing KVM oracles
   (`td-builder check integration`) and main's integration runner.
 - `BUILD-CACHE.md`: reclaiming the shared build cache and landed
-  worktrees, the compiled library, shell proof and Cargo archive caches,
+  worktrees, the compiled library and Cargo archive caches,
   and local-source identity and staging.
 
 # Branches and rolling workstreams: land on green

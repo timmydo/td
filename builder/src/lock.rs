@@ -1,4 +1,4 @@
-//! The td recipe lock format. A lock pins every input a `build-recipe` needs to
+//! The td recipe lock format. A lock pins every input a recipe build needs to
 //! a store path with NO guix `specification->package`. Each non-comment line is
 //!
 //!   NAME PATH [CLASS]
@@ -15,7 +15,7 @@
 //! lock is consumed standalone (e.g. by `recipe-checks`) its recorded PATH is the
 //! guix oracle for that dep; `build-plan` rewrites it to td's own output before
 //! the build, which is how a downstream `.drv` comes to reference td's dep, not
-//! guix's. To `build-recipe` a `td-recipe-output` is just another build input
+//! guix's. To `build_recipe` a `td-recipe-output` is just another build input
 //! (an input-src) — only its PATH (oracle vs td) changes.
 
 /// How a lock entry is consumed.

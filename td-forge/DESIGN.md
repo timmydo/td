@@ -1946,11 +1946,11 @@ fits the job starts from an empty one. The rules that keep a disk correct:
 
 A disk carries outputs, never verdicts. Before a job and after it, PID 1
 removes from the disk all but `build-cache`, `seed-db`, `seed-store`,
-`td-shell-cache` (`BUILD-CACHE.md`, "Shell proof cache") and `gc-roots`,
-and so every verdict memo; forge mode reads none in any case
-(`CHECKS.md`, "Forge mode"). After it the adapter's PID 1 also runs the
-trusted builder's `store-gc-unused` with the outputs that the last build of
-each target recorded in `gc-roots` (`BUILD-CACHE.md`, "Reclaiming the
+`gc-roots` and `td-shell-cache`, which only the rust-toolchain check of an
+older branch fills, and so every verdict memo; forge mode reads none in
+any case (`CHECKS.md`, "Forge mode"). After it the adapter's PID 1 also
+runs the trusted builder's `store-gc-unused` with the outputs that the
+last build of each target recorded in `gc-roots` (`BUILD-CACHE.md`, "Reclaiming the
 shared build cache"), so an output that a newer one replaced goes. A disk
 that takes more than 32 GiB on the host is not kept. Whatever goes wrong
 with keeping one is a line in the worker's log, never the check's verdict.

@@ -17,7 +17,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // loader, carry a debug companion with the runtime's Build ID, a runtime
 // with no .symtab and a companion with .symtab and no DWARF, the
 // assembly-exception marker naming glibc, gcc-runtime and the prebuilt std,
-// and no /gnu/store bytes. The rust-toolchain check's `td shell` proof
+// and no /gnu/store bytes. The rust-toolchain check's userland proof
 // runs them; this recipe holds their ELF.
 //
 // Every step runs the root's bash with PATH the root's /usr/bin alone, and
