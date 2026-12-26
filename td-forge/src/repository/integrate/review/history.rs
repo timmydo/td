@@ -147,7 +147,7 @@ pub(super) fn show(
     let (objects, list) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
-            render(db, page, &token, through)?;
+            render(db, page, path, &token, through)?;
             let revision = stack::lease(db, &token)?.revision;
             Ok((objects, opinion::read(page.admission, db, revision)?))
         })
@@ -158,6 +158,7 @@ pub(super) fn show(
 fn render(
     db: &mut Db<'_>,
     page: &mut Page<'_, impl Reservations>,
+    path: &Path,
     token: &[u8; 32],
     through: u64,
 ) -> Result<(), Failure> {
@@ -260,7 +261,9 @@ fn render(
             Id::Sha256(*token)
         ))?;
         let candidate = policy(db)?.is_some_and(|p| matches!(p.scope, Scope::Candidate));
-        badge(page, state, candidate, Some(token), Some(&checks))?;
+        let (mark, landing) = marked(page.admission, db, path, lease.topic.as_str(), token)?;
+        let mark = (mark.as_ref(), landing);
+        landing_badge(page, state, candidate, Some(token), Some(&checks), mark)?;
     }
     waiver(db, page, token)?;
     let stood = automatic::history(db, page, token)?;

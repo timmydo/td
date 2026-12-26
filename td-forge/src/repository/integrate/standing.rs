@@ -5,6 +5,7 @@ use super::*;
 mod compare;
 mod line;
 mod policy;
+mod waits;
 pub(super) use compare::{Contents, Delta, Fresh};
 pub(super) use line::{awaited, front, hold, line, release, Place};
 use opinion::wanted::Progress;
@@ -14,6 +15,7 @@ pub(super) use policy::{
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
 use td_git::pack::{Error, Revision};
+pub(super) use waits::PART;
 
 /// One active standing approval.
 pub(super) struct Consent {
@@ -117,6 +119,19 @@ fn all(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Vec<Consent>, F
     Ok(list)
 }
 
+/// How many other branches the owner approved and does not hold.
+pub(super) fn others(db: &mut Db<'_>, topic: &str) -> Result<u64, Failure> {
+    let epoch = db.ready.store_epoch;
+    let mut count = 0;
+    db.query("standing", &[], |r| {
+        let held = stack::flag(&r, 8)? || stack::flag(&r, 13)?;
+        let stands = !held && bytes::<16>(&r, 3)? == epoch;
+        count += u64::from(stands && text(&r, 2)? != topic);
+        Ok(())
+    })?;
+    Ok(count)
+}
+
 /// A branch's standing approval as it bears on its current candidate.
 pub(super) struct Mark {
     pub(super) consent: Consent,
@@ -131,6 +146,8 @@ pub(super) struct Mark {
     pub(super) below: Option<[u8; 32]>,
     /// The full check on the current main, while its other checks pass.
     pub(super) waits: Option<Main>,
+    /// That check follows the result check, which has not passed.
+    pub(super) later: bool,
     /// What agents' reviews say of the candidate.
     pub(super) gate: opinion::Gate,
     pub(super) review: Progress,
@@ -192,6 +209,7 @@ impl Mark {
         if mark.state == "pass" {
             mark.waits = on_main(db, ticket, checks)?;
         }
+        mark.later = mark.state == "await-record" && on_main(db, ticket, checks)?.is_some();
         Ok(mark)
     }
 
@@ -229,6 +247,7 @@ impl Mark {
             same: false,
             below: None,
             waits: None,
+            later: false,
             gate: opinion::Gate::default(),
             review: Progress::None,
             part: false,

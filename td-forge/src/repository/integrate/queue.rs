@@ -406,17 +406,6 @@ pub(super) fn select(
     })
 }
 
-/// The queue's items whose branch `wanted` names, as the queue has them.
-pub(super) fn read(
-    admission: &impl Reservations,
-    db: &mut Db<'_>,
-    wanted: impl Fn(&str) -> bool,
-) -> Result<Vec<Item>, Failure> {
-    let mut items = load(admission, db, View::Plain)?.items;
-    items.retain(|item| wanted(&item.name));
-    Ok(items)
-}
-
 fn load(admission: &impl Reservations, db: &mut Db<'_>, view: View<'_>) -> Result<Queue, Failure> {
     let (format, _) = current(db)?;
     let policy = policy(db)?.ok_or(refs::Error::Stale)?;

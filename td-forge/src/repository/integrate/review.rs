@@ -642,6 +642,70 @@ fn badge(
     page.text(lead.close())
 }
 
+/// The badge of a PR that may be approved to land when ready: the check its
+/// landing waits for, if that is not one of its own. `landing` says that
+/// branches may land by themselves now.
+fn landing_badge(
+    page: &mut Page<'_, impl Reservations>,
+    state: &str,
+    candidate: bool,
+    ticket: Option<&[u8; 32]>,
+    checks: Option<&Checks>,
+    (mark, landing): (Option<&Mark>, bool),
+) -> Render {
+    let group = mark.and_then(|m| m.group.as_ref()).map(|g| &g.check);
+    let (check, style, words) = match (group, mark, mark.and_then(|m| m.unmet(state))) {
+        (Some(check), ..) => {
+            let style = match check.state {
+                "pass" => "badge good",
+                "fail" => "badge del",
+                _ => "badge",
+            };
+            (check, style, label(check.state))
+        }
+        (_, Some(mark), Some(check)) => match check.state {
+            _ if check.failed() => (check, "badge del", "Failed on the current main"),
+            "running" => (check, "badge", "Check running on the current main"),
+            _ if landing && mark.may() && !mark.part => {
+                (check, "badge", "Check on the current main waiting")
+            }
+            _ => {
+                let own = checks.map_or(check, |c| &c.full);
+                (own, "badge", "Passed on an older main")
+            }
+        },
+        _ => return badge(page, state, candidate, ticket, checks),
+    };
+    let lead = Lead::check(check, ticket);
+    lead.open(page)?;
+    page.markup(format_args!(" class=\"{style}\">{words}"))?;
+    page.text(lead.close())
+}
+
+/// A PR's standing approval for its badge, with what its group does, and
+/// whether branches may land by themselves, where the badge depends on it.
+fn marked(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    path: &Path,
+    topic: &str,
+    token: &[u8; 32],
+) -> Result<(Option<Mark>, bool), Failure> {
+    let gate = opinion::gate(db, token)?;
+    let mut mark = standing::mark(admission, db, topic, token, gate)?;
+    if mark.is_some() {
+        group::tell(admission, db, mark.as_mut_slice())?;
+    }
+    if !mark.as_ref().is_some_and(|m| m.waits.is_some()) {
+        return Ok((mark, true));
+    }
+    let objects = Objects::open(path, &db.ready.store_id, false)?;
+    let on = !standing::pause(db)?.paused
+        && standing::MainTip::read(admission, db, objects)?.policy(admission)?
+            == standing::Policy::Valid;
+    Ok((mark, on))
+}
+
 const GROUPS: &[(&str, &str)] = &[
     ("standing", "Landing when ready"),
     ("land", "Ready to land"),
@@ -657,7 +721,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("held", "Prior decisions"),
 ];
 
-fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static str) {
+pub(super) fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static str) {
     if is_draft(&item.name) {
         return ("draft", "draft");
     }
@@ -856,14 +920,14 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 branch(page, below)?;
             }
             // An approved branch's own line may say how its review stands.
-            let news = |said: &order::Said| said.news(mark(item).is_some());
-            let said = plan.say(item.revision).filter(news);
+            let news = |told: &order::Told| told.said.news(mark(item).is_some());
+            let said = plan.tell(item.revision).filter(news);
             let mut told = false;
             if let Some(mark) = mark(item) {
                 told = automatic::note(page, mark, &switch, state)?;
-            } else if let Some(wants) = opinions::wants(item.gate)
-                .filter(|_| link.is_some() && said != Some(order::Said::Not(order::Why::Fix)))
-            {
+            } else if let Some(wants) = opinions::wants(item.gate).filter(|_| {
+                link.is_some() && said.map(|t| t.said) != Some(order::Said::Not(order::Why::Fix))
+            }) {
                 page.markup(format_args!("<br>{wants}"))?;
             } else if switch.policy == standing::Policy::Valid && automatic::early(item) {
                 page.text("<br>You can approve it once it is prepared.")?;
@@ -877,34 +941,14 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             }
             page.text("</small></div>")?;
             // The badge is the row's one status, leading to its step.
-            let failed = mark(item).and_then(|m| m.waits.as_ref());
-            if let Some(group) = mark(item).and_then(|m| m.group.as_ref()) {
-                let lead = Lead::check(&group.check, prepared.map(|p| &p.ticket));
-                lead.open(page)?;
-                page.markup(format_args!(
-                    " class=\"badge{}\">{}",
-                    match group.check.state {
-                        "pass" => " good",
-                        "fail" => " del",
-                        _ => "",
-                    },
-                    label(group.check.state)
-                ))?;
-                page.text(lead.close())?;
-            } else if let Some(main) = failed.filter(|m| m.failed()) {
-                let lead = Lead::check(&main.check, prepared.map(|p| &p.ticket));
-                lead.open(page)?;
-                page.text(" class=\"badge del\">Failed on the current main")?;
-                page.text(lead.close())?;
-            } else {
-                badge(
-                    page,
-                    state,
-                    matches!(queue.policy.scope, Scope::Candidate),
-                    prepared.map(|p| &p.ticket),
-                    prepared.map(|p| &p.checks),
-                )?;
-            }
+            landing_badge(
+                page,
+                state,
+                matches!(queue.policy.scope, Scope::Candidate),
+                prepared.map(|p| &p.ticket),
+                prepared.map(|p| &p.checks),
+                (mark(item), landing),
+            )?;
             automatic::act(page, item, mark(item), &switch)?;
             page.text("</article>")?;
         }
@@ -1227,13 +1271,79 @@ fn detail<W: Write>(
             Ok((context, checks, state, policy, full, record))
         })?;
     let key = Id::Sha256(*token);
+    let part = Some(ticket.through) != Id::from_hex(ticket.format, &ticket.tip);
+    // The required checks passed on another main only.
+    let older = main.is_some();
+    let mut named = Page {
+        admission: page.admission,
+        body: Vec::new(),
+    };
+    let mut mark = None;
+    let mut pause = standing::Pause::default();
+    let mut rules = standing::Policy::Valid;
+    let landing;
+    let mut look = None;
+    // What landing it by hand costs the others.
+    let mut cost = automatic::Cost::default();
+    if matches!(view, diff::View::Pr) {
+        let by_hand = state != "stacked";
+        connect(|db| {
+            db.snapshot(|db| {
+                if paired {
+                    issues::named(&mut named, db, token)?;
+                }
+                mark = standing::mark(page.admission, db, &ticket.topic, token, gate)?;
+                let told = group::tell(page.admission, db, mark.as_mut_slice())?;
+                if let Some(mark) = &mut mark {
+                    mark.part = part;
+                }
+                let next = mark.as_ref().and_then(|m| m.group.as_ref());
+                let next = next.is_some_and(|g| g.next);
+                if by_hand {
+                    let with = told
+                        .as_ref()
+                        .filter(|_| next)
+                        .map_or(0, |open| open.after());
+                    cost.need = standing::others(db, &ticket.topic)?.saturating_sub(with);
+                }
+                cost.open = told.filter(|_| by_hand && !next);
+                pause = standing::pause(db)?;
+                Ok(())
+            })
+        })?;
+        if mark.is_some() {
+            rules = standing::policy(page.admission, path)?;
+        }
+        landing = !pause.paused && rules == standing::Policy::Valid;
+        let on_main = main.as_ref().map(|(m, _)| m.check.state);
+        let due = on_main.or(Some(state).filter(|s| *s != "pass"));
+        let waits = matches!(due, Some("unchecked" | "canceled" | "await-record"));
+        if waits {
+            let seen = order::Look::new(page.admission, path)?;
+            if let Some(mark) = &mut mark {
+                let mut marks = seen.marks.iter();
+                let own = marks.find(|m| m.consent.id == mark.consent.id);
+                mark.place = own.map_or(mark.place, |m| m.place);
+            }
+            look = Some(seen);
+        }
+    } else {
+        (mark, landing) =
+            connect(|db| db.snapshot(|db| marked(page.admission, db, path, &ticket.topic, token)))?;
+    }
     page.text(r#"<div class="row"><h1>"#)?;
     branch(page, &ticket.topic)?;
     page.text("</h1>")?;
     let candidate = matches!(policy.scope, Scope::Candidate);
-    badge(page, state, candidate, Some(token), Some(&checks))?;
+    landing_badge(
+        page,
+        state,
+        candidate,
+        Some(token),
+        Some(&checks),
+        (mark.as_ref(), landing),
+    )?;
     page.text("</div>")?;
-    let part = Some(ticket.through) != Id::from_hex(ticket.format, &ticket.tip);
     let selection = if !part {
         "Full submission"
     } else {
@@ -1262,47 +1372,30 @@ fn detail<W: Write>(
         let own = Some(ticket.source) == stack.floor;
         sits(page, stack, lower.as_ref(), (&taken, &ticket.topic), own)?;
     }
-    // The required checks passed on another main only.
-    let older = main.is_some();
     // Whether landing is paused, where the PR offers to land when ready.
     let mut offered = None;
-    // The group whose check a landing by hand starts over.
-    let mut open = None;
     if matches!(view, diff::View::Pr) {
-        let (mark, pause) = connect(|db| {
-            db.snapshot(|db| {
-                if paired {
-                    issues::named(page, db, token)?;
-                }
-                let mut mark = standing::mark(page.admission, db, &ticket.topic, token, gate)?;
-                let told = group::tell(page.admission, db, mark.as_mut_slice())?;
-                if let Some(mark) = &mut mark {
-                    mark.part = part;
-                }
-                let next = mark.as_ref().and_then(|m| m.group.as_ref());
-                let by_hand = state != "stacked";
-                open = told.filter(|_| by_hand && next.is_none_or(|g| !g.next));
-                Ok((mark, standing::pause(db)?))
-            })
-        })?;
+        page.add(&named.body)?;
         match &mark {
             Some(mark) => {
                 let switch = automatic::Switch {
                     pause: &pause,
-                    policy: standing::policy(page.admission, path)?,
+                    policy: rules,
                 };
                 automatic::panel(page, token, mark, &switch, state)?;
             }
             None => opinions::waits(page, state, gate)?,
         }
-        let mut waits = main.as_ref().map(|(m, _)| m.check.state);
-        waits = waits.or(Some(state).filter(|s| *s != "pass"));
-        if matches!(waits, Some("unchecked" | "canceled" | "await-record")) {
-            let look = order::Look::new(page.admission, path)?;
-            let news = |said: &order::Said| said.news(mark.is_some());
-            if let Some(said) = look.plan.say(revision).filter(news) {
-                page.markup(format_args!(r#"<p id="turn">{said}.</p>"#))?;
+        let news = |told: &order::Told| told.said.news(mark.is_some());
+        let told = look.as_ref().and_then(|look| look.plan.tell(revision));
+        if let Some(told) = told.filter(news) {
+            page.markup(format_args!(r#"<p id="turn">{told}."#))?;
+            // Which steps a builder has passes for, only that one knows.
+            let runs = !matches!(told.said, order::Said::Not(_));
+            if runs && main.as_ref().is_some_and(|(m, _)| m.check.attempt == 0) {
+                page.text(" It can be shorter than the first check: a step whose inputs did not change may keep its result.")?;
             }
+            page.text("</p>")?;
         }
         // Unless it ran, only an automatic landing makes it due.
         let due = mark.as_ref().is_some_and(|m| m.waits.is_some());
@@ -1350,7 +1443,10 @@ fn detail<W: Write>(
                 |tail, onto, merged| {
                     let held = state == "pass" && gate.holds();
                     let stacked = state == "stacked";
-                    let needed = merged || held || stacked || actions::OVERRIDABLE.contains(&state);
+                    let needed = merged.is_some()
+                        || held
+                        || stacked
+                        || actions::OVERRIDABLE.contains(&state);
                     let offer = match offered.filter(|_| needed) {
                         None => automatic::Offer::No,
                         Some(paused) => {
@@ -1372,8 +1468,8 @@ fn detail<W: Write>(
                         &notes.body,
                         drafts,
                         &offer,
-                        merged.then_some(older),
-                        open.as_ref(),
+                        merged.as_deref().map(|files| (files, older)),
+                        &cost,
                     )
                 },
             );
@@ -1407,8 +1503,8 @@ fn decision(
     notes: &[u8],
     drafts: Option<u64>,
     offer: &automatic::Offer,
-    merged: Option<bool>,
-    open: Option<&group::Open>,
+    merged: Option<(&[u8], bool)>,
+    cost: &automatic::Cost,
 ) -> Result<(), Failure> {
     page.text("<h2 id=\"checks\">Checks</h2>")?;
     let (name, passed) = if matches!(policy.scope, Scope::Candidate) {
@@ -1478,12 +1574,15 @@ fn decision(
             r##"<p id="failed-on-main"><strong>The {passed} passed on an older main, but {but} on the current one.</strong> <a href="#checks">See the checks</a> before you land this.</p>"##
         ))?;
     }
-    if merged.is_some() {
-        page.text("<p id=\"merged\">Main changed some of the same files. The forge combined both sides' edits, which touch different lines.</p>")?;
+    if let Some((files, _)) = merged {
+        page.text(r#"<p id="merged">Main changed "#)?;
+        page.add(files)?;
+        page.text(" too. The forge combined both sides' edits, which touch different lines.</p>")?;
     }
-    let unchecked = merged == Some(true);
-    if let Some(open) = open {
-        automatic::cost(page, open)?;
+    let unchecked = merged.is_some_and(|(_, older)| older);
+    // Without a button to land it now, nothing is lost.
+    if !unchecked {
+        cost.show(page)?;
     }
     actions::buttons(
         page,

@@ -2104,6 +2104,8 @@ a disposable repository first.
    on your own machine.
 3. Choose **Approve and land on main** to accept the displayed commits
    and advance main together. For a prefix, later commits stay queued.
+   The page says beforehand how many other approved PRs then need the full
+   check on the new main. Without the button it says why there is none.
    If the PR already has an approval, choose **Land on main**.
    The browser then opens the PR's decision history, which says it
    landed and names the commit. Publication to mirrors is separate.
@@ -2113,7 +2115,8 @@ a disposable repository first.
    [whatever is pushed](#land-when-ready) meanwhile. Both pages say what
    it waits for, such as **Lands when checks pass and an agent's review
    allows it**, **Waiting for a fix: a review asks for one** or **Waiting
-   for checks on the current main**. **What changed since you approved**
+   for the full check on the current main**, which is due again whenever
+   main moved after the PR's checks passed. **What changed since you approved**
    shows only that difference and the commits you have not approved; it
    holds nothing up. If the full check failed on the current main, the PR
    is under **Failed checks** and warns you beside **Approve and land on

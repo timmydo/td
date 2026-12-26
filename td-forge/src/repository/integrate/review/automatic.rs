@@ -1,7 +1,6 @@
 //! Landing when ready: the owner's standing approval, what a candidate
 //! changes beyond it, and the pause (DESIGN.md, "Standing approval").
 use super::*;
-use opinion::wanted::Progress;
 use standing::{Beyond, Consent, Mark, Pause, Place};
 
 /// What keeps every approved branch from landing by itself.
@@ -57,13 +56,32 @@ fn together(page: &mut Page<'_, impl Reservations>, group: &group::Together) -> 
     page.text(then)
 }
 
-/// What landing a PR by hand does to the open group.
-pub(super) fn cost(page: &mut Page<'_, impl Reservations>, open: &group::Open) -> Render {
-    let minutes = checks::timestamp_ms().saturating_sub(open.at_ms) / 60_000;
-    page.markup(format_args!(
-        r#"<p id="group">{} PRs have been checked together for {minutes} min. Landing this one starts that check over.</p>"#,
-        open.size
-    ))
+/// What landing a PR by hand costs the other approved ones.
+#[derive(Default)]
+pub(super) struct Cost {
+    /// The group whose check starts over.
+    pub(super) open: Option<group::Open>,
+    /// How many others then need the full check on the new main.
+    pub(super) need: u64,
+}
+
+impl Cost {
+    pub(super) fn show(&self, page: &mut Page<'_, impl Reservations>) -> Render {
+        if let Some(open) = &self.open {
+            let minutes = checks::timestamp_ms().saturating_sub(open.at_ms) / 60_000;
+            page.markup(format_args!(
+                r#"<p id="group">{} PRs have been checked together for {minutes} min. Landing this one starts that check over.</p>"#,
+                open.size
+            ))?;
+        }
+        match self.need {
+            0 => Ok(()),
+            1 => page.text(r#"<p id="after">Landing this one moves main: 1 other approved PR then needs the full check on the new main.</p>"#),
+            n => page.markup(format_args!(
+                r#"<p id="after">Landing this one moves main: {n} other approved PRs then need the full check on the new main.</p>"#
+            )),
+        }
+    }
 }
 
 /// Why main lets nothing land by itself.
@@ -116,63 +134,12 @@ fn words(
     } else if let (true, Some(group)) = (mark.gate.allowed && !mark.gate.wait, &mark.group) {
         together(page, group)?;
     } else {
-        let review = review(mark);
-        let says = alone(mark, state, review);
-        page.text(says)?;
-        return Ok(review == Some(says));
+        let waits = mark.wanting(state);
+        page.markup(format_args!("{waits}"))?;
+        return Ok(waits.review);
     }
     Ok(false)
 }
-
-/// How the review stands that the candidate lacks.
-fn review(mark: &Mark) -> Option<&'static str> {
-    match mark.review {
-        _ if !mark.gate.missing() => None,
-        Progress::Reviewing => Some("Waiting for its review: an agent reads it now"),
-        Progress::Offline => Some("Waiting for an agent's review: no reviewer is connected"),
-        Progress::Failed => Some("Waiting for an agent's review: it failed twice, ask for another"),
-        Progress::None | Progress::Wanted => Some("Waiting for an agent's review"),
-    }
-}
-
-fn alone(mark: &Mark, state: &str, review: Option<&'static str>) -> &'static str {
-    let failed = "Check failed: lands once a new push or a retry passes";
-    let after = "Approved to land when ready, after the PR below";
-    match (state, mark.waits.as_ref().map(|w| &w.check)) {
-        ("conflict", _) => "Conflicts with main: lands once a push resolves that",
-        ("clash", _) => "Conflicts with the PR below: lands once a push resolves that",
-        ("waits", _) => after,
-        ("nonlinear" | "headers" | "empty", _) => {
-            "Its commits cannot be put on main: lands once a push changes that"
-        }
-        ("stale" | "landed" | "unprepared", _) => "Approved to land when ready: being prepared",
-        _ if mark.part => "Only its first commits are selected: yours to land",
-        _ if mark.gate.wait => "Waiting for a fix: a review asks for one",
-        (_, Some(check)) if check.given_up() => GIVEN_UP,
-        _ if mark.given_up => GIVEN_UP,
-        ("fail", _) => failed,
-        (_, Some(check)) if check.failed() => {
-            "Check failed on the current main: lands once a new push or a retry passes"
-        }
-        ("stacked", _) => after,
-        ("pass", waits) => match (review, waits) {
-            (Some(review), _) => review,
-            _ if mark.reviewing() => "Waiting for another review",
-            _ if mark.consent.alone && waits.is_some() => ALONE,
-            (_, Some(_)) => "Waiting for checks on the current main",
-            _ => "Checks passed: lands in its turn",
-        },
-        _ => match review {
-            Some(_) => "Lands when checks pass and an agent's review allows it",
-            _ if mark.consent.alone => ALONE,
-            _ => "Lands when checks pass",
-        },
-    }
-}
-
-const GIVEN_UP: &str =
-    "Check ended twice without a result: lands once a new push or a retry passes";
-const ALONE: &str = "Failed together with others; it is now checked by itself";
 
 /// One change of a standing approval. It names the PR, whose branch says
 /// what stands if this approval has ended meanwhile.
@@ -347,13 +314,11 @@ impl Offer {
         why: Why,
     ) -> Render {
         match self {
-            Self::No if why != Why::Unpassed => Ok(()),
-            Self::No => page.text("<p>Approval requires passing checks.</p>"),
+            Self::No => Ok(()),
             Self::Off(policy) => {
                 page.text(match why {
                     Why::Merged => "<p>Rebase the branch onto main to have the result checked. Automatic landing is off: ",
-                    Why::Unpassed => "<p>Approval requires passing checks. Automatic landing is off: ",
-                    Why::Reviews => "<p>Automatic landing is off: ",
+                    Why::Unpassed | Why::Reviews => "<p>Automatic landing is off: ",
                 })?;
                 off(page, *policy)?;
                 page.text(".</p>")

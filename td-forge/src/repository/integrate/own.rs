@@ -1,6 +1,7 @@
 //! What an agent's key may read about the checks and reviews of the
 //! branches it writes.
 use super::*;
+use standing::{Mark, Place};
 
 /// The requests, with the project as the first argument.
 pub(in crate::repository) const AGENT: &[&str] =
@@ -24,15 +25,54 @@ fn escaped(text: &[u8], out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+/// Where a branch stands: its number in the line or, if the owner's standing
+/// approval does not put it there, a word. `-` is a branch without one.
+fn place(mark: Option<&Mark>, line: &[Mark], out: &mut impl Write) -> io::Result<()> {
+    let nth = |m: &Mark| matches!(m.place, Place::Nth(_));
+    let stands = |b| line.iter().any(|m| m.ticket == Some(b) && nth(m));
+    match mark {
+        None => out.write_all(b" -"),
+        Some(m) if m.place != Place::Out => write!(out, " {}", m.place),
+        Some(m) if m.lacking() && m.below.is_none_or(stands) => out.write_all(b" review"),
+        Some(_) => out.write_all(b" out"),
+    }
+}
+
+/// What an approved branch waits for. It names no other branch, which the
+/// key's grant may not cover.
+fn approved(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> io::Result<()> {
+    out.write_all(b"    approved: ")?;
+    match &mark.group {
+        _ if matches!(state, "approved" | "overridden") => {
+            writeln!(out, "The owner lands this version by hand")
+        }
+        _ if mark.consent.held => writeln!(out, "On hold until the owner releases it"),
+        _ if look.paused => writeln!(out, "Automatic landing is paused"),
+        _ if !look.allowed => writeln!(out, "Automatic landing is off"),
+        _ if mark.wanting(state) == standing::PART => {
+            writeln!(out, "The owner lands its first commits by hand")
+        }
+        Some(group) if mark.gate.allowed && !mark.gate.wait => {
+            let others = group.more.saturating_add(1);
+            let (did, then) = match group.check.state {
+                "pass" => ("Passed", "; landing"),
+                _ => ("Checked", ""),
+            };
+            let s = if others == 1 { "" } else { "s" };
+            writeln!(
+                out,
+                "{did} together with {others} other approved PR{s}{then}"
+            )
+        }
+        _ => writeln!(out, "{}", mark.wanting(state)),
+    }
+}
+
 /// A branch that waits on a group has that check in place of its full one.
-/// Why no check of it runs is a line of its own.
-fn show(
-    item: &queue::Item,
-    place: standing::Place,
-    group: Option<&Check>,
-    said: Option<order::Said>,
-    out: &mut impl Write,
-) -> io::Result<()> {
+/// Why no check of it runs is a line of its own, as is what its landing
+/// waits for once it is approved.
+fn show(item: &queue::Item, look: &order::Look, out: &mut impl Write) -> io::Result<()> {
+    let mark = look.marks.iter().find(|m| m.consent.topic == item.name);
     write!(
         out,
         "{} {}:{} {}",
@@ -42,8 +82,9 @@ fn show(
         item.state()
     )?;
     let checks = item.prepared.as_ref().map(|p| &p.checks);
+    let group = mark.and_then(|m| m.group.as_ref());
     for check in [
-        group.or(checks.map(|c| &c.full)),
+        group.map(|g| &g.check).or(checks.map(|c| &c.full)),
         checks.and_then(|c| c.record.as_ref()),
     ] {
         match check {
@@ -57,9 +98,13 @@ fn show(
             }
         }
     }
-    writeln!(out, " {place} {}", item.below().unwrap_or("-"))?;
-    match said {
-        Some(said) => writeln!(out, "    {said}"),
+    place(mark, &look.marks, out)?;
+    writeln!(out, " {}", item.below().unwrap_or("-"))?;
+    if let Some(told) = look.plan.tell(item.revision) {
+        writeln!(out, "    {told}")?;
+    }
+    match mark {
+        Some(mark) => approved(look, mark, review::status_of(item, Some(mark)).1, out),
         None => Ok(()),
     }
 }
@@ -86,7 +131,6 @@ pub(in crate::repository) fn agent<'a>(
         }
         _ => return Err(Failure::Usage),
     };
-    let (mut items, mut line) = (Vec::new(), Vec::new());
     // Nothing is sent while the snapshot is held: a slow reader would pin it.
     // A job that is unknown, unfinished or another branch's gets one answer.
     let (grant, report) = connect(|db| {
@@ -95,11 +139,6 @@ pub(in crate::repository) fn agent<'a>(
             let (format, _) = current(db)?;
             let (grant, _) = ssh::authorized(db, admission, actor, format)?;
             let Some(job) = job else {
-                items = queue::read(admission, db, |name| receive::covers(&grant, name))?;
-                if !items.is_empty() {
-                    line = standing::line(admission, db)?;
-                    group::tell(admission, db, &mut line)?;
-                }
                 return Ok((grant, None));
             };
             let digest = ready::report_digest(db, &job)?.ok_or(Failure::MissingReport)?;
@@ -108,19 +147,13 @@ pub(in crate::repository) fn agent<'a>(
         })
     })?;
     let Some((objects, job, digest, group)) = report else {
-        let plan = match items.is_empty() {
-            true => None,
-            false => Some(order::Look::new(admission, path)?.plan),
-        };
+        let look = order::Look::new(admission, path)?;
         if let Some(waiting) = restart::waiting() {
             writeln!(out, "{waiting}")?;
         }
-        for item in &items {
-            let mark = line.iter().find(|m| m.consent.topic == item.name);
-            let place = mark.map_or(standing::Place::Out, |m| m.place);
-            let group = mark.and_then(|m| m.group.as_ref());
-            let said = plan.as_ref().and_then(|p| p.say(item.revision));
-            show(item, place, group.map(|g| &g.check), said, &mut out)?;
+        let own = |item: &&queue::Item| receive::covers(&grant, &item.name);
+        for item in look.queue.items.iter().filter(own) {
+            show(item, &look, &mut out)?;
         }
         return Ok(out.flush()?);
     };

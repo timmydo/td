@@ -131,6 +131,9 @@ pub(super) struct Plan {
     pub(super) steps: Vec<Step>,
     /// Each push and why it has none, in the order of the queue.
     why: Vec<(u64, Option<Why>)>,
+    /// Those of the line on another PR have no step. The one below takes them
+    /// into its group: its number, once for each.
+    above: Vec<u64>,
     /// The line waits for those of it that are checked or land now.
     under_way: bool,
     /// Some of the line land or are prepared now, which takes seconds.
@@ -198,6 +201,26 @@ impl Said {
             Self::Not(Why::Owner | Why::Below) => false,
             Self::Not(Why::Lost) => !approved,
             _ => true,
+        }
+    }
+}
+
+/// Said of a push, and how many approved ones its check may cover too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Told {
+    pub(super) said: Said,
+    /// Only for a full check of one in the line that may go with others.
+    with: Option<usize>,
+}
+
+impl std::fmt::Display for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.said)?;
+        match self.with {
+            None => Ok(()),
+            Some(0) => f.write_str(". It is checked by itself"),
+            Some(1) => f.write_str(". Checked together with up to 1 other approved PR"),
+            Some(n) => write!(f, ". Checked together with up to {n} other approved PRs"),
         }
     }
 }
@@ -321,6 +344,7 @@ impl Plan {
         let mut plan = Self {
             steps: Vec::new(),
             why: Vec::new(),
+            above: Vec::new(),
             under_way: landing && group::under_way(items, marks),
             settling: landing && group::settling(items, marks),
             restart: restart::held(),
@@ -329,19 +353,11 @@ impl Plan {
             let turn = push.turn();
             td_alloc::push_in(admission, &mut plan.why, (item.revision, turn.err()))
                 .map_err(short)?;
-            let (Ok(turn), Some(found)) = (turn, found) else {
-                continue;
-            };
             let mark = mark(item);
             let nth = mark.and_then(|m| match m.place {
                 Place::Nth(n) => Some(n),
                 _ => None,
             });
-            // Only turn 2 keeps the line's order.
-            let since = match nth {
-                Some(n) if turn == Turn::Ready => oldest(marks, n),
-                _ => item.revision,
-            };
             // A group ends before a branch that is checked alone.
             let alone = |m: &&Mark| {
                 m.consent.alone && matches!((m.place, nth), (Place::Nth(m), Some(n)) if m < n)
@@ -349,6 +365,17 @@ impl Plan {
             let shares = landing && mark.is_some_and(|m| !m.consent.alone);
             let run = nth.filter(|_| shares);
             let run = run.map(|_| marks.iter().filter(alone).count() as u64);
+            if let (Err(Why::Below), false, Some(run)) = (turn, push.large, run) {
+                td_alloc::push_in(admission, &mut plan.above, run).map_err(short)?;
+            }
+            let (Ok(turn), Some(found)) = (turn, found) else {
+                continue;
+            };
+            // Only turn 2 keeps the line's order.
+            let since = match nth {
+                Some(n) if turn == Turn::Ready => oldest(marks, n),
+                _ => item.revision,
+            };
             let step = Step {
                 turn,
                 since,
@@ -383,14 +410,33 @@ impl Plan {
         Ok(Self {
             steps,
             why: Vec::new(),
+            above: Vec::new(),
             under_way: false,
             settling: false,
             restart: false,
         })
     }
 
+    pub(super) fn tell(&self, revision: u64) -> Option<Told> {
+        let said = self.say(revision)?;
+        let run = |s: &Step| s.together.filter(|_| s.kind != Kind::Record);
+        let item = self.why.iter().position(|(r, _)| *r == revision);
+        let own = self.steps.iter().find(|s| Some(s.item) == item);
+        // Which checks go first after a restart is not known yet.
+        let own = own.filter(|_| said != Said::Restart);
+        let with = own.and_then(run).map(|own| {
+            let steps = self.steps.iter().filter_map(run);
+            let all = steps.chain(self.above.iter().copied());
+            all.filter(|n| *n == own)
+                .count()
+                .min(group::MOST)
+                .saturating_sub(1)
+        });
+        Some(Told { said, with })
+    }
+
     /// What a push waits for, by its number, if a check of it is due.
-    pub(super) fn say(&self, revision: u64) -> Option<Said> {
+    fn say(&self, revision: u64) -> Option<Said> {
         let item = self.why.iter().position(|(r, _)| *r == revision)?;
         if let Some((_, Some(why))) = self.why.get(item).copied() {
             return (why != Why::Nothing).then_some(Said::Not(why));
@@ -451,6 +497,8 @@ pub(super) struct Look {
     /// Whether main's policy lets anything land by itself, if any may.
     pub(super) allowed: bool,
     pub(super) plan: Plan,
+    /// The owner paused automatic landing.
+    pub(super) paused: bool,
 }
 
 impl Look {
@@ -480,6 +528,7 @@ impl Look {
             marks,
             allowed,
             plan,
+            paused,
         })
     }
 
@@ -507,6 +556,7 @@ impl Look {
             },
             queue,
             marks,
+            paused: false,
         })
     }
 }
@@ -713,11 +763,15 @@ mod tests {
             _ => usize::MAX,
         });
         assert_eq!(said, [0, 1, 2, 2, 3]);
+        // Only those of the same group are promised a shared check.
+        let with = [0, 1, 2, 3, 4].map(|n| plan.tell(n).and_then(|told| told.with));
+        assert_eq!(with, [Some(0), None, Some(1), Some(1), None]);
     }
 
     #[test]
     fn a_waiting_push_says_how_many_checks_go_first() {
         let mut plan = Plan {
+            above: Vec::new(),
             under_way: false,
             settling: false,
             restart: false,

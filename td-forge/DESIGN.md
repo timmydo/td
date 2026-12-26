@@ -2323,13 +2323,17 @@ write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB PLACE BELOW`. STATE is the
 [queue's](#integration-queue). FULL and RECORD are the latest attempts of
 the full and the result check, `-` where there is none, each followed by
 its job or `-`; for a branch of the open [group](#a-group) FULL is the
-group's check. PLACE is the branch's number in [the line](#the-line),
-`held` or `-`. BELOW is the branch it [sits on](#stacks) or `-`.
-Where a check of the branch is due and does not run, a line of four spaces
-and [the reason](#the-order-of-checks) follows, such as `Waiting for a
-builder: 2 checks go first`. While an installed update waits for the running
-checks, a line before all others says so ([A restart for an
-update](#a-restart-for-an-update)).
+group's check. PLACE is `-` for a branch without a standing approval. An
+approved one has its number in [the line](#the-line), `held`, `review` while
+a review alone would put it there, or `out`. BELOW is the branch it
+[sits on](#stacks) or `-`.
+Lines of four spaces say more. Where a check of the branch is due and does
+not run, one has [the reason](#the-order-of-checks), such as `Waiting for a
+builder: 2 checks go first`. For an approved branch one starts `approved: `
+and says what its landing waits for, as the PR page does, but names no other
+branch.
+While an installed update waits for the running checks, a line before all
+others says so ([A restart for an update](#a-restart-for-an-update)).
 `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
 SHOWN LENGTH`, BRANCH being the last of a group, and then the SHOWN bytes the report retains of the LENGTH
 the check wrote. Printable ASCII, tabs and line feeds are unchanged and
@@ -4305,12 +4309,23 @@ and "Land when ready" beside it only while it lacks the agent's
 [review](#agents-reviews) that landing by itself needs. A PR of a branch's
 first commits offers no "Land when ready".
 
-The PR page then says what the approval waits for, in plain words: its
-checks, also on the current main, or a failed one and that a push or a
-retry lands it; an agent's review, and whether one reads it now, no
+The PR page then says what the approval waits for, in plain words, after
+its place in the line: its checks; the full check on the current main, which
+other checks of the same PR do not stand for; a failed one and that a push or
+a retry lands it; an agent's review, and whether one reads it now, no
 reviewer is connected or it failed twice; a fix that a review asks for; a
 conflict with main, which a push resolves; its turn; "On hold"; or that
-automatic landing is paused or off, and why. An approved or overridden PR
+automatic landing is paused or off, and why. Where a review or the result
+check comes first, it says too that the full check on the current main
+follows. "Checks passed" is only said of an approved PR that needs no check
+more: until then its badge, on every page, is that of the check it
+waits for, "Check on the current main waiting", "Check running on the current
+main" or "Failed on the current main", and "Passed on an older main" while no
+landing by itself is in sight. Below that is why a due check does not run yet
+and with how many other approved PRs it may be checked. For the check on the
+current main the page adds that steps whose inputs did not change may keep
+their results; the forge does not know which, as only a builder has that list
+([Reused passes](#reused-passes)). An approved or overridden PR
 says "Yours to land; later pushes still land when ready". The page names
 who approved and when, says that the approval lasts whatever is pushed,
 links what changed since, and offers "Cancel automatic landing". No page
@@ -4342,11 +4357,19 @@ starts that check over." The next PR of the group has no such line. After
 a failure each says "Failed together with others; it is now checked by
 itself", and a landed one's history names those it was checked with.
 
+Landing any PR by hand moves main, so the decision also says how many other
+approved PRs then need the full check on the new one: all that are not on
+hold, but for the rest of a group whose next one it is. Where the PR page has no "Approve and land on main" one sentence says why: a check has
+failed or not passed yet, the PR is on [another](#stacks), or the replay
+merged files by lines after the checks passed. Then the page names the first
+three of those files.
+
 "Move to front", "Hold" and, on hold, "Release" are on the PR page and on
 the queue row of an approved PR. The row of the first in the line has no
 "Move to front".
-The PR page does not name the place: that takes a look at every other
-approved branch.
+The place in the line and the reason take a look at the whole queue, as the
+queue page does. So the PR page has them only while a check of the PR waits;
+what any other PR page asks the store for does not grow with the queue.
 
 Where the required checks passed on another main, the Checks section also
 shows the full check on the current one, under the name of the one that

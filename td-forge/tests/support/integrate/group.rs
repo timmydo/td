@@ -2,7 +2,7 @@
 use super::*;
 use line::act;
 
-const THIRD: &str = "refs/heads/work/third";
+pub(super) const THIRD: &str = "refs/heads/work/third";
 const NAMES: &[&str] = &[TOPIC, OTHER, THIRD];
 
 /// A forge with approved, reviewed and prepared branches, oldest first.
@@ -64,7 +64,7 @@ impl Line {
         line
     }
 
-    fn push(&self, topic: &str, file: &str, text: &str) {
+    pub(super) fn push(&self, topic: &str, file: &str, text: &str) {
         push_on(&self.f, &self.base, topic, file, text);
     }
 
@@ -74,7 +74,7 @@ impl Line {
         opinion::review_on(&self.f, topic, "approve", "");
     }
 
-    fn plan(&self, topic: &str) -> Plan {
+    pub(super) fn plan(&self, topic: &str) -> Plan {
         schedule::latest_on(&self.f, topic, &pin_on(&self.f, topic))
     }
 

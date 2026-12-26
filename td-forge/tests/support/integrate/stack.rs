@@ -1708,3 +1708,84 @@ fn a_pr_sent_back_holds_up_the_one_on_top_only_while_it_is_there() {
         assert_eq!(last.as_deref(), Some(UPPER), "{end}");
     }
 }
+
+/// Those above a PR share its check, so it is not checked by itself.
+#[test]
+#[ignore = "requires host Git"]
+fn a_stack_counts_as_checked_together() {
+    let pile = Pile::two("branch");
+    approved(&pile, &[LOWER, UPPER]);
+    let ticket = pile.row(LOWER).get(1).cloned().unwrap();
+    let html = view(&pile.f, &format!("pr={ticket}"));
+    let with = "it is next. Checked together with up to 1 other approved PR.";
+    assert!(html.contains(with), "{html}");
+}
+
+/// `review` is the PLACE of one that a review alone keeps out of the line.
+#[test]
+#[ignore = "requires host Git"]
+fn the_place_of_one_on_a_pr_outside_the_line_is_out() {
+    let pile = Pile::two("branch");
+    pile.prepare();
+    stands(&pile, UPPER);
+    pile.f.run(&[
+        "set-agent",
+        "repo",
+        "beta",
+        "0",
+        "refs/heads/",
+        "trusted-sha1",
+    ]);
+    let place = || {
+        let mut ask = pile.f.command(&["ssh", "repo", "td.git", "beta"]);
+        let out = ask.env("SSH_ORIGINAL_COMMAND", "checks td.git").output();
+        let said = String::from_utf8(out.unwrap().stdout).unwrap();
+        let line = said.lines().find(|l| l.starts_with(UPPER)).unwrap();
+        line.split(' ').nth(7).unwrap().to_owned()
+    };
+    assert_eq!(place(), "out");
+    allowed(&pile, LOWER);
+    assert_eq!(place(), "review");
+}
+
+/// Selected commits that main has overtaken are prepared again by the forge.
+#[test]
+#[ignore = "requires host Git"]
+fn a_stale_part_is_said_to_be_prepared() {
+    let pile = Pile::new("branch");
+    for (topic, file) in [(LOWER, "a/lower.rs"), (OTHER, "a/other.rs")] {
+        pile.start(topic, &pile.base);
+        pile.push(topic, file, "one\n");
+    }
+    let first = pile.tip(LOWER);
+    pile.push(LOWER, "a/more.rs", "two\n");
+    pile.prepare();
+    pile.select(LOWER, &first);
+    pile.f.run(&[
+        "set-agent",
+        "repo",
+        "beta",
+        "0",
+        "refs/heads/",
+        "trusted-sha1",
+    ]);
+    let ticket = pile.row(LOWER).get(1).cloned().unwrap();
+    let result = pile.row(LOWER).get(3).cloned().unwrap();
+    pile.f.run(&["land-when-ready", "repo", &ticket, &result]);
+    let said = || {
+        let mut ask = pile.f.command(&["ssh", "repo", "td.git", "beta"]);
+        let out = ask.env("SSH_ORIGINAL_COMMAND", "checks td.git").output();
+        let said = String::from_utf8(out.unwrap().stdout).unwrap();
+        let mut lines = said.lines().skip_while(|l| !l.starts_with(LOWER));
+        let own = lines.find_map(|l| l.strip_prefix("    approved: "));
+        own.unwrap().to_owned()
+    };
+    assert_eq!(said(), "The owner lands its first commits by hand");
+    let other = pile.row(OTHER);
+    let (ticket, result) = (other.get(1).unwrap(), other.get(3).unwrap());
+    pile.f
+        .run(&["override-checks", "repo", ticket, result, "why"]);
+    pile.f.run(&["approve", "repo", ticket, result, "0", "-"]);
+    pile.f.run(&["land", "repo", ticket, result]);
+    assert_eq!(said(), "Approved to land when ready: being prepared");
+}

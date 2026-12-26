@@ -10,6 +10,8 @@ mod line;
 mod opinion;
 #[path = "order.rs"]
 pub(super) mod order;
+#[path = "says.rs"]
+mod says;
 #[path = "stack.rs"]
 mod stack;
 
@@ -1797,7 +1799,7 @@ fn the_site_says_what_an_approval_waits_for() {
     land_other(&f, &base, "b/y.rs", "other\n");
     let p = ready(&f);
     f.run(LAND);
-    let wait = "Waiting for checks on the current main";
+    let wait = "Waiting for the full check on the current main";
     let page = pr(&f, &p);
     assert!(page.contains(wait) && page.contains("Approve and land on main"));
     assert!(view(&f, "").contains(wait));
@@ -2248,7 +2250,7 @@ fn the_site_cancels_and_pauses() {
     assert_eq!(done(&f, &pause), "");
     let queue = view(&f, "");
     assert!(queue.contains("<strong>Automatic landing is paused</strong> (by alex, "));
-    assert!(pr(&f, &p).contains("<strong>Automatic landing is paused</strong>"));
+    assert!(pr(&f, &p).contains("Automatic landing is paused</strong>"));
     f.run(LAND);
     assert_eq!(main_id(&f), base);
     let resume = form(&queue, "resume");

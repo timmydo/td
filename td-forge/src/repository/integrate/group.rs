@@ -4,7 +4,7 @@ use standing::{Mark, Place, Wanted};
 use td_git::object::Committer;
 
 /// The most branches in one group, as `group_members` reads.
-const MOST: usize = 8;
+pub(super) const MOST: usize = 8;
 
 /// A branch as its group checks it, with the tree main then has.
 pub(super) struct Member {
@@ -393,6 +393,11 @@ pub(super) fn id(hex: &str) -> Result<Id, Failure> {
 }
 
 impl Open {
+    /// How many go on once the next of them lands.
+    pub(super) fn after(&self) -> u64 {
+        self.size.saturating_sub(self.landed).saturating_sub(1)
+    }
+
     fn check(&self, db: &mut Db<'_>) -> Result<Check, Failure> {
         Check::read(db, self.revision, &self.key)
     }

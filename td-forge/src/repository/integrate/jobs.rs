@@ -239,6 +239,7 @@ fn claim(
         marks,
         allowed,
         plan,
+        paused: _,
     } = match retry {
         None => order::Look::new(admission, path)?,
         Some(retry) => order::Look::again(admission, path, &retry.ticket)?,

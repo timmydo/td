@@ -160,10 +160,15 @@ pub(super) fn buttons(
         page.markup(format_args!(r#"<p>Share all {count} drafts with the original task. This closes review for the entire submission and withdraws approval.</p><form method="post" action="?"><button name="share" value="{count}.{value}">Send comments ({count}) and request changes</button></form>"#))?;
     }
     if state == "stacked" {
-        page.text("<p>It lands after the PR below. Approved now, it lands by itself once that one has. By hand it can only land then.</p>")?;
+        page.text("<p>It lands after the PR below. Approved now, it lands by itself once that one has. \"Approve and land on main\" comes only then.</p>")?;
         offer.show(page, token, result, Why::Reviews)?;
     }
     if OVERRIDABLE.contains(&state) {
+        page.text(if state == "fail" {
+            "<p>There is no \"Approve and land on main\" yet: a check failed, so a new push or a retry has to pass first.</p>"
+        } else {
+            "<p>There is no \"Approve and land on main\" yet: it comes once the checks have passed.</p>"
+        })?;
         offer.show(page, token, result, Why::Unpassed)?;
         page.markup(format_args!(
             r#"<details><summary>Land without checks</summary><p>Your exception to the check requirement applies to these exact commits only. It cancels their running checks, approves them and lands them on main now. The reason stays in the decision history.</p><form method="post" action="?" class="comment"><input type="hidden" name="override" value="{value}"><label>Reason<input name="reason" required maxlength="{}"></label><button>Land without checks</button></form></details>"#,
@@ -171,7 +176,7 @@ pub(super) fn buttons(
         ))?;
     }
     if unchecked {
-        page.text("<p>Its checks passed before that, so they run again on this result before it lands.</p>")?;
+        page.text("<p>There is no \"Approve and land on main\" here: its checks passed before that, so they run again on this result before it lands.</p>")?;
         offer.show(page, token, result, Why::Merged)?;
     } else if state == "pass" && gate.holds() {
         offer.show(page, token, result, Why::Reviews)?;

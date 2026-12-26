@@ -35,6 +35,7 @@ fn said(f: &Fixture, topic: &str) -> String {
     let mut lines = text.lines().skip_while(|l| !l.starts_with(topic));
     lines.next().unwrap();
     let why = lines.next().and_then(|l| l.strip_prefix("    "));
+    let why = why.filter(|l| !l.starts_with("approved: "));
     why.unwrap_or_default().to_owned()
 }
 
@@ -63,7 +64,10 @@ fn approval_goes_before_a_review_and_both_before_age() {
         opinion::review_on(&f, topic, "approve", "");
     }
     let words = [
-        (both, "Waiting for a builder: it is next"),
+        (
+            both,
+            "Waiting for a builder: it is next. It is checked by itself",
+        ),
         (approved, "Waiting for a builder: 1 check goes first"),
         (reviewed, "Waiting for a builder: 2 checks go first"),
         (none, "Waiting for a builder: 3 checks go first"),
@@ -353,7 +357,12 @@ fn a_push_says_that_two_groups_take_two_checks() {
         n => format!("Waiting for a builder: {n} checks go first"),
     };
     for (n, topic) in [D, A, B, C].iter().enumerate() {
-        assert_eq!(said(&line.f, topic), first(n), "{topic}");
+        // A group of one so far; the other two are checked alone for good.
+        let with = match *topic {
+            C | D => ". It is checked by itself",
+            _ => "",
+        };
+        assert_eq!(said(&line.f, topic), first(n) + with, "{topic}");
     }
 }
 

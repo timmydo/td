@@ -367,6 +367,11 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         !self.merged.is_empty()
     }
 
+    /// Whether that replay merged this blob.
+    pub fn merged_blob(&self, id: Id) -> bool {
+        self.merged_body(id).is_some()
+    }
+
     fn merged_body(&self, id: Id) -> Option<&[u8]> {
         let i = self.merged.binary_search_by_key(&id, |v| v.0).ok()?;
         self.merged.get(i).map(|v| v.1.as_slice())

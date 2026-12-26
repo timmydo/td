@@ -750,11 +750,11 @@ fn warm_clone_and_review_pages_are_bounded() {
     // queries each PR's state, and reads what each sits on.
     for (name, query, status, queries, rows) in [
         ("queue", String::new(), 200, 53, 40),   // (52, 38)
-        ("PR", format!("pr={pr}"), 200, 33, 19), // (33, 17)
+        ("PR", format!("pr={pr}"), 200, 34, 19), // (34, 17)
         // To say what goes before a PR that waits takes the whole queue.
-        ("waiting PR", format!("pr={waiting}"), 200, 78, 51), // (77, 49)
-        ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
-        ("history", format!("history={pr}"), 200, 27, 14),    // (25, 11)
+        ("waiting PR", format!("pr={waiting}"), 200, 78, 51), // (78, 49)
+        ("commit", format!("pr={pr}&commit=1"), 200, 21, 16), // (20, 15)
+        ("history", format!("history={pr}"), 200, 27, 14),    // (27, 12)
         ("builders", "builders".to_owned(), 200, 6, 4),       // (4, 2)
         ("publication", "mirrors=".to_owned(), 200, 5, 4),    // (3, 2)
         // A claimed job with no output yet: the page says so.
@@ -817,7 +817,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     end(&line, "fail");
     let (html, w) = page(&f, "", 200);
     assert_eq!(
-        html.matches("Waiting for checks on the current main")
+        html.matches("Waiting for the full check on the current main")
             .count(),
         5
     );
@@ -825,7 +825,14 @@ fn warm_clone_and_review_pages_are_bounded() {
     limits.at_most("queue on a moved main", "queries", w.queries, 79); // 78
     let (html, w) = page(&f, &format!("pr={failed}"), 200);
     assert!(html.contains("id=\"failed-on-main\""));
-    limits.at_most("PR on a moved main", "queries", w.queries, 61); // 60
+    // It waits for no check, so it asks for no other PR's state.
+    assert!(html.contains("5 other approved PRs then need the full check"));
+    limits.at_most("PR on a moved main", "queries", w.queries, 62); // 60
+    let waits = prs.iter().find(|p| **p != failed).unwrap();
+    let (html, w) = page(&f, &format!("pr={waits}"), 200);
+    assert!(html.contains("5 other approved PRs then need the full check"));
+    // One that waits takes the queue once, for its place and the reason.
+    limits.at_most("waiting PR on a moved main", "queries", w.queries, 133); // 131
     limits.finish();
 }
 
@@ -944,7 +951,16 @@ fn stacks_are_found_once() {
         limits.at_most(name, "transactions", w.transactions, 0);
         limits.at_most(name, "queries", w.queries, 60);
     }
-    // One lands: those above need no other preparation.
+    // Nor does an approved one of a stack.
+    for line in queue.lines().skip(1) {
+        let fields: Vec<_> = line.split(' ').collect();
+        let (ticket, result) = (fields.get(6).unwrap(), fields.get(8).unwrap());
+        f.run(&["land-when-ready", "repo", ticket, result]);
+    }
+    let (html, w) = page(&f, &format!("pr={ticket}"), 200);
+    assert!(html.contains("after the PR below"));
+    limits.at_most("approved PR of a stack", "queries", w.queries, 55); // 53
+                                                                        // One lands: those above need no other preparation.
     let line = queue.lines().find(|l| l.contains("work/a ")).unwrap();
     let (ticket, result) = (
         line.split(' ').nth(6).unwrap(),

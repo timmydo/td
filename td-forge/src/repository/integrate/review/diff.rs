@@ -1111,6 +1111,49 @@ pub(super) fn file<A: Reservations>(
     })
 }
 
+/// Which listed files the replay merged by lines, in words; none if it merged
+/// no file.
+fn combined<A: Reservations>(
+    admission: &A,
+    format: Format,
+    listing: &Listing<'_>,
+    topic: &Reader<'_, A>,
+) -> Result<Option<Vec<u8>>, Error> {
+    const NAMED: usize = 3;
+    if !topic.merged_text() {
+        return Ok(None);
+    }
+    let merged = |c: &&Change<'_>| {
+        let id = c.new.blob(format).ok().flatten();
+        id.is_some_and(|id| topic.merged_blob(id))
+    };
+    let files = || listing.records.iter().filter(merged);
+    let count = files().count();
+    let mut words = Page {
+        admission,
+        body: Vec::new(),
+    };
+    if count == 0 {
+        words.text("some of the same files")?;
+    }
+    for (at, change) in files().take(NAMED).enumerate() {
+        words.text(match at {
+            0 => "",
+            _ if at + 1 == count => " and ",
+            _ => ", ",
+        })?;
+        words.text("<bdi>")?;
+        words.review_text(change.path, false)?;
+        words.text("</bdi>")?;
+    }
+    match count.saturating_sub(NAMED) {
+        0 => (),
+        1 => words.text(" and 1 more file")?,
+        n => words.markup(format_args!(" and {n} more files"))?,
+    }
+    Ok(Some(words.body))
+}
+
 /// The PR page from its change summary on: the commit list, the diff
 /// stat and every file's changes against main, sent as they are
 /// rendered, then the replay's source base and `tail`.
@@ -1120,7 +1163,7 @@ pub(super) fn pr<A: Reservations, W: Write>(
     selected: Selected,
     key: Id,
     stream: &mut Stream<W>,
-    tail: impl FnOnce(&mut Page<'_, A>, &mut Reader<'_, A>, bool) -> Result<(), Failure>,
+    tail: impl FnOnce(&mut Page<'_, A>, &mut Reader<'_, A>, Option<Vec<u8>>) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let pair = ticket.pair(selected)?;
     let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
@@ -1158,7 +1201,7 @@ pub(super) fn pr<A: Reservations, W: Write>(
         ending.markup(format_args!(
             "<details><summary>Source base and result tree</summary><dl><dt>Source base</dt><dd><code>{base}</code></dd><dt>Result tree</dt><dd><code>{tree}</code></dd></dl></details>"
         ))?;
-        let merged = counter.source.topic.merged_text();
+        let merged = combined(admission, ticket.format, &listing, counter.source.topic)?;
         tail(&mut ending, counter.source.onto, merged)?;
         full(
             page,
