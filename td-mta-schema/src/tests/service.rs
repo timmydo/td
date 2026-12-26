@@ -1093,14 +1093,7 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
         ));
         let publish: Call = (
             "selection_publish",
-            vec![
-                a(id(0x51)),
-                a(bytes(0xD5, 32)),
-                u(1),
-                a(id(OLD_VERSION)),
-                a(bytes(0xC2, 32)),
-                a(id(EPOCH)),
-            ],
+            vec![u(1), a(id(OLD_VERSION)), a(bytes(0xC2, 32)), a(id(EPOCH))],
         );
         let mut with_selection = dumps.to_vec();
         with_selection.push(("d7_selection", vec![]));
@@ -1797,220 +1790,7 @@ fn maintenance_entry_is_postgres_s() {
     });
 }
 
-// ---- derived rows of a blob without an email -------------------------------
-
 const BODY: &[u8] = b"body";
-const PART: &[u8] = b"part table";
-const TTL: i64 = 86_400_000;
-
-fn begin_front(old: u64) -> Call {
-    (
-        "publish_begin",
-        vec![acct(), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
-    )
-}
-
-fn upload_call(next: u64, blob: u8) -> Call {
-    (
-        "upload_publish",
-        vec![
-            acct(),
-            u(next),
-            a(id(DEVICE)),
-            a(id(blob)),
-            a(blob_of(BODY)),
-            u(BODY.len() as u64),
-            a(bytes(0x77, 32)),
-            t(TTL),
-            u(1 << 30),
-            u(1000),
-            u(1 << 30),
-        ],
-    )
-}
-
-fn summaries_call(next: u64, blob: u8, fields: usize) -> Call {
-    (
-        "blob_summaries_add",
-        vec![
-            acct(),
-            u(next),
-            a(id(blob)),
-            u(1),
-            u(BODY.len() as u64),
-            a(bytes(0x77, 32)),
-            A::Arr(
-                (0..fields)
-                    .map(|n| V::By(vec![b'a' + n as u8; 3 + n]))
-                    .collect(),
-            ),
-        ],
-    )
-}
-
-fn interpretation_call(next: u64, blob: u8) -> Call {
-    (
-        "blob_interpretation_add",
-        vec![
-            acct(),
-            u(next),
-            a(id(blob)),
-            u(2),
-            u(BODY.len() as u64),
-            a(bytes(0x77, 32)),
-            u(23),
-            a(blob_of(PART)),
-            a(V::By(vec![0xAB; 32])),
-            a(bytes(0x78, 32)),
-        ],
-    )
-}
-
-#[test]
-fn an_upload_s_derived_rows_are_write_blob_s() {
-    with_world(32, |m, db, e, _| {
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("seed_usage", vec![acct(), u(100), u(6), u(0), u(0)])],
-        ));
-        let txn = |blob: u8| -> Vec<Call> {
-            vec![
-                begin_front(10),
-                upload_call(11, blob),
-                summaries_call(11, blob, 4),
-                interpretation_call(11, blob),
-            ]
-        };
-        let dumps: Vec<(&str, Vec<A>)> = [
-            "d2_account",
-            "d2_blobs",
-            "d2_summaries",
-            "d2_fields",
-            "d2_interpretations",
-        ]
-        .iter()
-        .map(|d| (*d, vec![acct()]))
-        .collect();
-        let with = |mut c: Vec<Call>, i: usize, x: Call| {
-            c[i] = x;
-            c
-        };
-        let cases = vec![
-            (
-                "a summary of a blob this Txn did not write",
-                with(txn(0x60), 2, summaries_call(11, 5, 4)),
-                refused(m, 2, "integrity"),
-            ),
-            (
-                "three fields",
-                with(txn(0x60), 2, summaries_call(11, 0x60, 3)),
-                refused(m, 2, "integrity"),
-            ),
-            (
-                "a summary at another sequence",
-                with(txn(0x60), 2, summaries_call(12, 0x60, 4)),
-                refused(m, 2, "stale"),
-            ),
-            (
-                "a summary of another digest",
-                with(txn(0x60), 2, {
-                    let mut c = summaries_call(11, 0x60, 4);
-                    c.1[5] = a(bytes(0x78, 32));
-                    c
-                }),
-                refused(m, 2, "integrity"),
-            ),
-            (
-                "an interpretation of another digest",
-                with(txn(0x60), 3, {
-                    let mut c = interpretation_call(11, 0x60);
-                    c.1[5] = a(bytes(0x78, 32));
-                    c
-                }),
-                refused(m, 3, "integrity"),
-            ),
-            (
-                "an interpretation of another blob",
-                with(txn(0x60), 3, interpretation_call(11, 5)),
-                refused(m, 3, "integrity"),
-            ),
-            (
-                "an interpretation at another sequence",
-                with(txn(0x60), 3, interpretation_call(10, 0x60)),
-                refused(m, 3, "stale"),
-            ),
-        ];
-        refusals(m, e, db, FRONTEND, &[BODY, PART], &dumps, cases);
-        // write_blob's INSERTs: the summary and its four fields, the
-        // interpretation.
-        ok(txn_with(m, e, db, FRONTEND, &[BODY, PART], &txn(0x60)));
-        assert_eq!(
-            m.query(e, OWNER, "d2_summaries", &[acct()]),
-            [vec![id(0x60), V::U(1), V::U(4), bytes(0x77, 32)]]
-        );
-        let fields: Vec<Vec<V>> = (0..4)
-            .map(|n| {
-                vec![
-                    id(0x60),
-                    V::U(n),
-                    V::By(vec![b'a' + n as u8; 3 + n as usize]),
-                ]
-            })
-            .collect();
-        assert_eq!(m.query(e, OWNER, "d2_fields", &[acct()]), fields);
-        assert_eq!(
-            m.query(e, OWNER, "d2_interpretations", &[acct()]),
-            [vec![
-                id(0x60),
-                V::U(2),
-                V::U(4),
-                bytes(0x77, 32),
-                V::U(23),
-                blob_of(PART),
-                V::By(vec![0xAB; 32]),
-                bytes(0x78, 32)
-            ]]
-        );
-        // The relay's notice blob: a blob at the account's sequence,
-        // here an upload without its derived rows, takes them as relay.
-        ok(txn_with(
-            m,
-            e,
-            db,
-            FRONTEND,
-            &[BODY],
-            &[begin_front(11), upload_call(12, 0x61)],
-        ));
-        // Its fields at 16,384 bytes and chunk hashes at 32,768, the
-        // widest: rows in td-db's overflow pages.
-        let wide = |n: u8, len: usize| V::By((0..len).map(|i| n ^ (i % 253) as u8).collect());
-        let mut summaries = summaries_call(12, 0x61, 4);
-        summaries.1[6] = A::Arr((0..4).map(|n| wide(n, 16_384)).collect());
-        let mut interpretation = interpretation_call(12, 0x61);
-        interpretation.1[8] = a(wide(9, 32_768));
-        ok(txn_with(
-            m,
-            e,
-            db,
-            RELAY,
-            &[PART],
-            &[summaries, interpretation],
-        ));
-        assert_eq!(m.query(e, OWNER, "d2_summaries", &[acct()]).len(), 2);
-        let fields: Vec<V> = m
-            .all(e, OWNER, "d2_fields", &[acct()])
-            .into_iter()
-            .filter(|r| r[0] == id(0x61))
-            .map(|r| r[2].clone())
-            .collect();
-        assert_eq!(fields, (0..4).map(|n| wide(n, 16_384)).collect::<Vec<V>>());
-        let interpretations = m.query(e, OWNER, "d2_interpretations", &[acct()]);
-        assert_eq!(interpretations.len(), 2);
-        assert_eq!(interpretations[1][6], wide(9, 32_768));
-    });
-}
-
 // ---- receive's notice ------------------------------------------------------
 
 const MID: &str = "notice-1@localhost.invalid";
@@ -2057,9 +1837,6 @@ fn notice_dumps() -> Vec<(&'static str, Vec<A>)> {
         "d2_anchors",
         "dump_memberships",
         "dump_changes",
-        "d2_interpretations",
-        "d2_summaries",
-        "d2_fields",
     ]
     .iter()
     .map(|d| (*d, vec![acct()]))
@@ -2185,50 +1962,12 @@ fn receive_s_notice_writes_what_write_notice_writes() {
             OWNER,
             &[("s7_mailbox_changed", vec![acct(), a(id(INBOX)), u(10)])],
         ));
-        // At both caps exactly it commits, with its summary and
-        // interpretation (write_blob's, 4a's receive_summaries and
-        // receive_interpretations with the one account).
+        // At both caps exactly it commits.
         let mut want: Vec<Vec<Vec<V>>> = dumps.iter().map(|(n, a)| m.all(e, OWNER, n, a)).collect();
-        let got = ok(txn_with(
-            m,
-            e,
-            db,
-            "receive",
-            &[BODY, PART],
-            &[
-                ok_call(),
-                (
-                    "receive_summaries",
-                    vec![
-                        A::Arr(vec![id(ACCOUNT)]),
-                        a(id(0x80)),
-                        a(id(0x82)),
-                        u(1),
-                        u(4),
-                        a(bytes(0x77, 32)),
-                        A::Arr((0..4).map(|n| V::By(vec![b'n' + n; 2])).collect()),
-                    ],
-                ),
-                (
-                    "receive_interpretations",
-                    vec![
-                        A::Arr(vec![id(ACCOUNT)]),
-                        a(id(0x80)),
-                        a(id(0x82)),
-                        u(2),
-                        u(4),
-                        a(bytes(0x77, 32)),
-                        u(23),
-                        a(blob_of(PART)),
-                        a(V::By(vec![0xAB; 32])),
-                        a(bytes(0x78, 32)),
-                    ],
-                ),
-            ],
-        ));
+        let got = ok(txn_with(m, e, db, "receive", &[BODY], &[ok_call()]));
         assert_eq!(got, [vec![V::U(11), V::T(NOW)]]);
         // write_notice's model: the sequence, usage, blob, email
-        // (origin 4, unread), fresh thread, membership, anchor, the
+        // (unread), fresh thread, membership, anchor, the
         // Inbox's changed and the three change rows.
         want[0] = vec![vec![V::U(11), V::U(0)]];
         want[1] = vec![vec![V::U(104), V::U(7), V::U(0), V::U(0), V::U(0)]];
@@ -2244,9 +1983,10 @@ fn receive_s_notice_writes_what_write_notice_writes() {
             ],
         );
         put(&mut want[3], vec![id(0x82)]);
-        let mut email = vec![id(0x80), id(0x82), id(0x81), V::T(NOW), V::U(4)];
-        email.extend([V::N, V::N, V::N, V::N, V::N, V::N, V::N, V::U(11)]);
-        put(&mut want[4], email);
+        put(
+            &mut want[4],
+            vec![id(0x80), id(0x82), id(0x81), V::T(NOW), V::N, V::U(11)],
+        );
         put(&mut want[5], vec![id(0x81), V::U(11)]);
         for r in want[6].iter_mut() {
             if r[0] == id(INBOX) {
@@ -2259,29 +1999,6 @@ fn receive_s_notice_writes_what_write_notice_writes() {
             put(
                 &mut want[9],
                 vec![V::U(11), V::U(op), V::U(kind), V::U(action), id(object)],
-            );
-        }
-        put(
-            &mut want[10],
-            vec![
-                id(0x82),
-                V::U(2),
-                V::U(4),
-                bytes(0x77, 32),
-                V::U(23),
-                blob_of(PART),
-                V::By(vec![0xAB; 32]),
-                bytes(0x78, 32),
-            ],
-        );
-        put(
-            &mut want[11],
-            vec![id(0x82), V::U(1), V::U(4), bytes(0x77, 32)],
-        );
-        for n in 0..4u8 {
-            put(
-                &mut want[12],
-                vec![id(0x82), V::U(u64::from(n)), V::By(vec![b'n' + n; 2])],
             );
         }
         let after: Vec<Vec<Vec<V>>> = dumps.iter().map(|(n, a)| m.all(e, OWNER, n, a)).collect();

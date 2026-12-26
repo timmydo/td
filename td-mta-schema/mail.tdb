@@ -14,14 +14,13 @@
 -- before it writes and refuses what it reads otherwise: profile and
 -- route names match [a-z][a-z0-9_-]{0,63}; attempt and reserved
 -- ordinals are 4-byte entries and an active certificate chain is 1
--- to 65,536 bytes; an interpretation's part table is 56-byte records and
--- its hashes one of 32 bytes for each 64 KiB of the body; search fields
--- and candidate text stay within their maxima.
+-- to 65,536 bytes; search fields and candidate text stay within their
+-- maxima.
 
 store mail version 1;
 
--- td-mta's store epoch: the
--- stored configuration and device creation digests are bound to it.
+-- td-mta's store epoch: a restored store gets a new one, which no
+-- request prepared for the old one passes.
 table store_identity {
     singleton bool,
     epoch bytes(16),
@@ -108,14 +107,7 @@ table emails {
     blob_id bytes(16),
     thread_id bytes(16),
     received_at time,
-    origin u8,
-    peer_family u8?,
-    peer_octets bytes(..16)?,
-    gateway text(64)?,
-    tls u8?,
-    ehlo text(255)?,
-    reverse_path text(254)?,
-    -- u32: receive_deliver stores its recipients' len() into it.
+    -- How many smtp_receipt_recipients a received message has.
     receipt_count u32?,
     changed u64,
     primary key (account, id),
@@ -130,19 +122,8 @@ table emails {
     -- A thread's emails in Thread/get's (received_at, id) order; the
     -- primary key suffix orders ties by id.
     index emails_thread_received (account, thread_id, received_at),
-    check (origin >= 1 and origin <= 4),
-    check (gateway is null or len(gateway) >= 1),
-    check ((origin = 1 and peer_family is not null and peer_family in (4, 6)
-            and peer_octets is not null
-            and len(peer_octets) = case when peer_family = 4 then 4 else 16 end
-            and tls is not null and tls in (0, 1, 2)
-            and ehlo is not null and len(ehlo) >= 1
-            and reverse_path is not null
-            and receipt_count is not null and receipt_count >= 1
-            and receipt_count <= 1000)
-        or (origin != 1 and peer_family is null and peer_octets is null
-            and gateway is null and tls is null and ehlo is null
-            and reverse_path is null and receipt_count is null)),
+    check (receipt_count is null
+        or (receipt_count >= 1 and receipt_count <= 1000)),
 }
 
 table smtp_receipt_recipients {
@@ -300,31 +281,6 @@ table leases {
     check (uses in (1, 2, 3)),
 }
 
--- Keyed by source_ref, the SHA-256 of the length-prefixed pair
--- (source_account, source_object), which stays in the row: the pair
--- reaches 1,998 key bytes, past the 1,120 a key may take.
-table imports {
-    account bytes(16),
-    source_instance bytes(16),
-    source_kind u8,
-    source_ref bytes(32),
-    source_account bytes(..998),
-    source_object bytes(..998),
-    local_object bytes(16),
-    historical_blob bytes(16)?,
-    source_digest bytes(32),
-    changed u64,
-    primary key (account, source_instance, source_kind, source_ref),
-    foreign key (account) references accounts,
-    -- The lookups by local object the hashed key no longer orders.
-    index imports_local (account, source_kind, local_object),
-    check (source_kind in (1, 3)),
-    check (len(source_account) >= 1),
-    check (len(source_object) >= 1),
-    check (len(source_account) + len(source_object) <= 999),
-    check ((source_kind = 3) = (historical_blob is not null)),
-}
-
 table changes {
     account bytes(16),
     sequence u64,
@@ -349,20 +305,14 @@ table devices {
     verifier bytes(32),
     label text(128),
     created_at time,
-    creation_digest bytes(32),
     revoked_at time?,
-    revocation_id bytes(16)?,
-    revocation_digest bytes(32)?,
     primary key (account, id),
     foreign key (account) references accounts,
     index devices_active (account, id) where revoked_at is null,
     index devices_revoked (account, revoked_at) where revoked_at is not null,
-    unique index devices_account_revocation_id_key (account, revocation_id),
     check (len(label) >= 1),
     check (created_at >= 0),
     check (revoked_at >= 0),
-    check ((revoked_at is null) = (revocation_id is null)
-        and (revoked_at is null) = (revocation_digest is null)),
 }
 
 -- PostgreSQL's config_version_chunks rows are `content`.
@@ -375,13 +325,6 @@ table config_versions {
     check (length >= 1 and length <= 2098176),
 }
 
-table account_bootstraps {
-    account bytes(16),
-    inbox bytes(16),
-    primary key (account),
-    foreign key (account) references accounts,
-}
-
 table config_selection {
     singleton bool,
     generation u64,
@@ -391,18 +334,6 @@ table config_selection {
     index config_selection_version_id_fk (version_id),
     check (singleton),
     check ((generation = 0) = (version_id is null)),
-}
-
-table config_selection_receipts {
-    operation bytes(16),
-    request_digest bytes(32),
-    generation u64,
-    version_id bytes(16),
-    primary key (operation),
-    foreign key (version_id) references config_versions,
-    unique index config_selection_receipts_generation_key (generation),
-    index config_selection_receipts_version_id_fk (version_id),
-    check (generation != 0),
 }
 
 table account_usage {
@@ -421,13 +352,11 @@ table account_usage {
 table submission_routes {
     account bytes(16),
     submission_id bytes(16),
-    submitting_profile text(64),
     route_name text(64),
     destination bytes(32),
     primary key (account, submission_id),
     foreign key (account, submission_id) references submissions
         on delete cascade(1),
-    check (len(submitting_profile) >= 1),
     check (len(route_name) >= 1),
 }
 
@@ -613,51 +542,6 @@ table acme_profiles {
     check (len(state) >= 1),
     check ((active_generation = 0 and chain is null and len(key) = 0)
         or (active_generation > 0 and chain is not null and len(key) > 0)),
-}
-
--- PostgreSQL's four-element `fields` array is four blob_summary_fields
--- rows: inline, four 16 KiB fields pass the 64 KiB row by 51 bytes.
-table blob_summaries {
-    account bytes(16),
-    blob_id bytes(16),
-    version u32,
-    body_length u32,
-    body_digest bytes(32),
-    primary key (account, blob_id),
-    foreign key (account, blob_id) references blobs on delete cascade(1),
-    check (version > 0),
-    check (body_length <= 67108864),
-}
-
-table blob_summary_fields {
-    account bytes(16),
-    blob_id bytes(16),
-    ordinal u32,
-    field bytes(..16384),
-    primary key (account, blob_id, ordinal),
-    foreign key (account, blob_id) references blob_summaries
-        on delete cascade(4),
-    check (ordinal <= 3),
-    check (len(field) >= 1),
-}
-
--- The part table, up to 56 KiB, is a blob: inline beside 32 KiB of chunk
--- hashes it would pass the 64 KiB row.
-table blob_interpretations {
-    account bytes(16),
-    blob_id bytes(16),
-    version u32,
-    body_length u32,
-    body_digest bytes(32),
-    header_bytes u32,
-    part_table blob,
-    chunk_hashes bytes(..32768),
-    manifest_digest bytes(32),
-    primary key (account, blob_id),
-    foreign key (account, blob_id) references blobs on delete cascade(1),
-    check (version > 0),
-    check (body_length <= 67108864),
-    check (header_bytes <= 262144),
 }
 
 -- Both search texts, up to 8 MiB each, are blobs.

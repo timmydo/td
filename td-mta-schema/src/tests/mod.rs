@@ -41,7 +41,7 @@ fn schema_parses_and_plans() {
     assert_eq!(s.store(), "mail");
     assert_eq!(s.version(), 1);
     assert!(s.table("route_owner_receipts").is_none());
-    assert_eq!(s.tables().len(), 45);
+    assert_eq!(s.tables().len(), 39);
 }
 
 fn widest(s: &Schema<'_>) -> Vec<(String, u32)> {
@@ -88,8 +88,8 @@ fn keys_and_rows_are_within_limits() {
     rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let want = [
         ("acme_profiles".to_string(), 33_970),
-        ("blob_interpretations".to_string(), 32_881),
-        ("blob_summary_fields".to_string(), 16_389),
+        ("recipients".to_string(), 9_018),
+        ("mailboxes".to_string(), 1_124),
     ];
     assert_eq!(
         rows[..3],
@@ -97,19 +97,4 @@ fn keys_and_rows_are_within_limits() {
         "the widest rows, margin {}",
         ROW_MAX - 33_970
     );
-}
-
-#[test]
-fn source_ref_preimage_is_length_prefixed() {
-    let mut out = [0u8; 16];
-    let n = source_ref_preimage(b"ab", b"c", &mut out).unwrap();
-    assert_eq!(&out[..n], b"\0\x02ab\0\x01c");
-    // The pairs ("ab", "c") and ("a", "bc") differ.
-    let mut other = [0u8; 16];
-    let m = source_ref_preimage(b"a", b"bc", &mut other).unwrap();
-    assert_ne!(out[..n], other[..m]);
-    assert_eq!(source_ref_preimage(b"ab", b"c", &mut [0u8; 6]), None);
-    let worst = [0u8; 998];
-    let mut big = [0u8; 2 * (2 + 998)];
-    assert_eq!(source_ref_preimage(&worst, &worst, &mut big), Some(2000));
 }

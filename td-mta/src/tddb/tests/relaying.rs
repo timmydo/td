@@ -197,13 +197,12 @@ pub(super) fn message(site: &Site) -> String {
 /// How far the message to its first recipient got (`Reached`).
 fn phase(site: &Site, submission: &str) -> u64 {
     let ids = both(submission);
-    let [account, submission] = [&ids[0], &ids[1]].map(|id| Arg::Value(Value::Bytes(id)));
-    let args = [account, submission, Arg::Value(Value::Uint(0))];
+    let args = [&ids[0], &ids[1]].map(|id| Arg::Value(Value::Bytes(id)));
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let found = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
         let mut found = Vec::new();
-        td_mta_schema::snapshot::rows(db, "audit_recipients", &args, |row| {
-            found.push(row.get(8).and_then(|phase| match phase {
+        td_mta_schema::snapshot::rows(db, "cancel_recipients", &args, |row| {
+            found.push(row.get(7).and_then(|phase| match phase {
                 Value::Uint(phase) => Some(phase),
                 _ => None,
             }));
@@ -784,11 +783,7 @@ pub(super) fn select(site: &Site) {
     let old = site.selected.fetch_add(1, Ordering::SeqCst);
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let source = Content::of(CONFIGURATION).unwrap();
-    let mut operation = [0; 16];
-    operation[..8].copy_from_slice(&old.to_be_bytes());
     let select = [
-        Value::Bytes(&operation),
-        Value::Bytes(&[4; 32]),
         Value::Uint(old),
         Value::Bytes(&VERSION),
         Value::Bytes(&source.digest),

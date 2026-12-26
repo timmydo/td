@@ -162,14 +162,7 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
         owner,
         Txn::new(Role::Owner).call(
             "selection_publish",
-            vec![
-                by(&sh.op()),
-                by(&[0x11; 32]),
-                u(0),
-                by(&VERSION),
-                by(&sum),
-                epoch(sh),
-            ],
+            vec![u(0), by(&VERSION), by(&sum), epoch(sh)],
         ),
         "selection_publish",
     )?;
@@ -202,7 +195,6 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
                 by(&[0x33; 32]),
                 s("phone"),
                 t(1_000),
-                by(&[0x44; 32]),
                 epoch(sh),
             ],
         ),
@@ -281,12 +273,6 @@ fn delivery(sh: &Shared, m: &Message, old: u64, thread: [u8; 16], new_thread: bo
             u(m.size),
             by(&digest),
             t(m.received_ms),
-            u(4),
-            by(&[192, 0, 2, (m.n % 250) as u8]),
-            null(),
-            u(2),
-            s("mx.example.org"),
-            s(&format!("sender{}@example.org", m.n)),
             recipients,
             s(&message_id(sh, m.n)),
             u(1 << 40),
@@ -1156,9 +1142,9 @@ pub fn receive(
         End::Committed(_) => stats.time("search prepare", start.elapsed()),
         End::Refused(call, STALE) => {
             owner.begin()?;
-            let rows = owner.rows("usage_blobs", &[acct(), by(&gen::blob(m.n))])?;
+            let rows = owner.rows("blob_read", &[acct(), by(&gen::blob(m.n))])?;
             owner.end()?;
-            if rows.first().is_some_and(|r| r[0].id() == gen::blob(m.n)) {
+            if !rows.is_empty() {
                 return Err(Fail::Wrong(format!(
                     "search prepare of message {} refused stale at call {call}, its blob present",
                     m.n
@@ -1225,7 +1211,6 @@ pub fn send(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result
                     u(size),
                     by(&digest),
                     s("me@example.net"),
-                    s("default"),
                     s(ROUTE),
                     by(&destination()),
                     u(1 << 40),

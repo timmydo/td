@@ -74,7 +74,6 @@ object_ids!(
     AttemptId,
     IdentityId,
     DeviceId,
-    DeviceOperationId,
     EmailOperationId,
     UploadOperationId,
     DraftOperationId,

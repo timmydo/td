@@ -11,7 +11,7 @@ use super::{
 use crate::{
     account_configuration::has,
     config::{material, materialize::ResolvedProfile, profile::Roles, storage::BuildError},
-    device_credentials::operation::{prepare_creation, prepare_revocation, Creation},
+    device_credentials::operation::{prepare_creation, Creation},
     format::row::INITIAL_INBOX,
     ids::{AccountId, DeviceId, MaterialVersion, StoreEpoch},
     machine::Machine,
@@ -442,7 +442,7 @@ impl<'a> Owner<'a> {
         let secrets = secrets.each_ref().map(|secret| Value::Bytes(secret));
         let secrets = secrets.get(..used).ok_or(Error::Capacity)?;
 
-        let (version, operation) = (self.random()?, self.random()?);
+        let version = self.random()?;
         let own = Content::of(text)?;
         let content = self.upload(own)?;
         let epoch = self.epoch;
@@ -469,15 +469,7 @@ impl<'a> Owner<'a> {
             ]
         };
         let old = Value::Uint(old.generation);
-        let publish = [
-            Value::Bytes(&operation),
-            digest,
-            old,
-            version,
-            digest,
-            epoch,
-        ];
-        let publish = publish.map(Arg::Value);
+        let publish = [old, version, digest, epoch].map(Arg::Value);
         let clear = [new, version, epoch].map(Arg::Value);
         let (web, receive) = (shown("td_mta_frontend"), shown("td_mta_receive"));
         let sends = [
@@ -508,7 +500,8 @@ impl<'a> Owner<'a> {
         let now = self.db()?.now().map_err(super::service::client_error);
         let now = self.kept(now)?;
         let now = u64::try_from(now).map_err(|_| Error::Invalid)?;
-        let new = prepare_creation(self.epoch, account, label, now).map_err(|_| Error::Invalid)?;
+        let new = prepare_creation(account, label, now).map_err(|_| Error::Invalid)?;
+        let epoch = self.epoch;
         self.change(&[(
             "device_create",
             &[
@@ -518,8 +511,7 @@ impl<'a> Owner<'a> {
                 Value::Bytes(&new.credential.verifier),
                 Value::Text(new.label.as_str()),
                 Value::Time(new.created),
-                Value::Bytes(&new.digest),
-                Value::Bytes(new.epoch.as_bytes()),
+                Value::Bytes(epoch.as_bytes()),
             ]
             .map(Arg::Value),
         )])?;
@@ -574,15 +566,13 @@ impl<'a> Owner<'a> {
         {
             return Ok(false);
         }
-        let end = prepare_revocation(self.epoch, account, device, 0).map_err(|_| Error::Invalid)?;
+        let epoch = self.epoch;
         self.change(&[(
             "device_revoke",
             &[
                 Value::Bytes(account.as_bytes()),
                 Value::Bytes(device.as_bytes()),
-                Value::Bytes(end.id.as_bytes()),
-                Value::Bytes(&end.digest),
-                Value::Bytes(end.epoch.as_bytes()),
+                Value::Bytes(epoch.as_bytes()),
             ]
             .map(Arg::Value),
         )])?;

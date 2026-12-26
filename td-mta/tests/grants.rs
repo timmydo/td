@@ -139,7 +139,7 @@ fn named(file: &str, grants: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<St
 #[test]
 fn a_service_may_run_only_what_its_code_names() {
     let grants = grants();
-    assert!(grants.len() > 200, "{}", grants.len());
+    assert!(grants.len() > 100, "{}", grants.len());
     // What the code of each role names, statement by statement.
     let mut runs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (role, files) in SERVICES {

@@ -26,17 +26,14 @@ command seed_select(generation u64) for owner {
     update config_selection set generation = $generation where singleton = true;
 }
 command seed_device(account bytes(16), id bytes(16)) for owner {
-    insert devices (account, id, salt, verifier, label, created_at,
-            creation_digest)
+    insert devices (account, id, salt, verifier, label, created_at)
         values ($account, $id,
             x'1111111111111111111111111111111111111111111111111111111111111111',
             x'2222222222222222222222222222222222222222222222222222222222222222',
-            'phone', 1,
-            x'3333333333333333333333333333333333333333333333333333333333333333');
+            'phone', 1);
 }
 command seed_revoke(account bytes(16), id bytes(16), at time) for owner {
-    update devices set revoked_at = $at, revocation_id = $id,
-            revocation_digest = x'4444444444444444444444444444444444444444444444444444444444444444'
+    update devices set revoked_at = $at
         where account = $account and id = $id;
 }
 command seed_mailbox(account bytes(16), id bytes(16), name text(1024),
@@ -55,8 +52,8 @@ command seed_email(account bytes(16), id bytes(16), thread bytes(16),
             0, $changed, $body);
     insert threads (account, id, changed) values ($account, $thread, $changed)
         on conflict ignore;
-    insert emails (account, id, blob_id, thread_id, received_at, origin, changed)
-        values ($account, $id, $id, $thread, $received, 2, $changed);
+    insert emails (account, id, blob_id, thread_id, received_at, changed)
+        values ($account, $id, $id, $thread, $received, $changed);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $id, $mailbox, $changed);
     let joined = insert mailbox_threads (account, mailbox_id, thread_id,
@@ -156,16 +153,6 @@ command seed_owners(account bytes(16), routes [text(64); 1024]) for owner {
                 1, 0);
     }
 }
-command seed_import(account bytes(16), instance bytes(16), kind u8,
-                    ref bytes(32), source_account bytes(..998),
-                    source_object bytes(..998), local bytes(16),
-                    historical bytes(16)?, digest bytes(32)) for owner {
-    insert imports (account, source_instance, source_kind, source_ref,
-            source_account, source_object, local_object, historical_blob,
-            source_digest, changed)
-        values ($account, $instance, $kind, $ref, $source_account,
-            $source_object, $local, $historical, $digest, 1);
-}
 -- MAILBOXES' `counts` CTE without its aggregates, which the tests
 -- fold into PostgreSQL's counts to hold mailbox_count_list to: two
 -- streams in email order, one row a membership of the account with its
@@ -259,7 +246,7 @@ query dump_submission(account bytes(16), id bytes(16)) for owner {
     from submissions where account = $account and id = $id
 }
 query dump_route(account bytes(16), id bytes(16)) for owner {
-    select submitting_profile, route_name, destination from submission_routes
+    select route_name, destination from submission_routes
     where account = $account and submission_id = $id
 }
 query dump_recipients(account bytes(16), id bytes(16)) for owner {
@@ -271,6 +258,75 @@ query dump_recipients(account bytes(16), id bytes(16)) for owner {
 query dump_blob(account bytes(16), id bytes(16)) for owner {
     select length, created_at, changed, body from blobs
     where account = $account and id = $id
+}
+query acme_active(profile text(64)) for owner {
+    select active_generation, chain, key, settings_hash
+    from acme_profiles using acme_profiles_profile_key
+    where profile = $profile and active_generation > 0
+}
+query acme_generations() for owner {
+    select profile, active_generation
+    from acme_profiles using acme_profiles_profile_key
+    order by key limit 17
+}
+query attempt_reservation(account bytes(16), attempt bytes(16))
+        for owner {
+    select ordinals from attempt_final_reservations
+    where account = $account and attempt_id = $attempt
+}
+query expiry_candidates_tie(account bytes(16), route text(64),
+                            destination bytes(32), expires time,
+                            after bytes(16))
+        for owner {
+    select s.id, s.expires_at from submissions as s using submissions_expiry
+    where s.account = $account and s.expires_at = $expires and s.id > $after
+        and s.completed_at is null
+        and exists(select submission_id from submission_routes as r
+            where r.account = $account and r.submission_id = s.id
+                and r.route_name = $route and r.destination = $destination)
+        and exists(select ordinal from recipients as p using recipients_pending
+            where p.account = $account and p.submission_id = s.id
+                and (state in (1, 2, 3)
+                    or (state = 7 and next_attempt_at is not null)))
+    order by key limit 65 scan 16384
+}
+query expiry_progress() for owner {
+    select published_at from queue_expiry_progress where singleton = true
+}
+query expiry_receipt(account bytes(16), operation bytes(16))
+        for owner {
+    select request_digest, submission_id, recipient_count, cutoff_at,
+        published_at, old_sequence, new_sequence
+    from submission_expiry_receipts
+    where account = $account and operation = $operation
+}
+query expiry_reserved(account bytes(16), submission bytes(16),
+                      attempt bytes(16))
+        for owner {
+    select ordinal, state, uncertain, attempt_id, attempt_count,
+        last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
+        reason, changed
+    from recipients
+    where account = $account and submission_id = $submission
+        and attempt_id = $attempt and state = 2 and phase = 3
+    order by key limit 101 scan 1001
+}
+query expiry_subset(account bytes(16), submission bytes(16))
+        for owner {
+    select c.attempt_id, c.ordinals, a.active
+    from attempt_final_reservations as c
+        join submission_attempts as a
+            on a.account = c.account and a.attempt_id = c.attempt_id
+    where c.account = $account
+        and exists(select attempt_id from submission_attempts as x
+            where x.account = $account and x.attempt_id = c.attempt_id
+                and x.submission_id = $submission)
+    order by key limit 1 scan 1025
+}
+query recovery_active_devices() for owner {
+    select account, id from devices using devices_active
+    where revoked_at is null
+    limit 1
 }
 ";
 
@@ -1717,22 +1773,19 @@ fn old_generation(m: &mut Mta<'_>, e: &Eng<'_>, route: &str) -> u64 {
 }
 
 fn claim(route: &str, old: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
-    vec![
-        ("route_reclaim", vec![a(id(ACCOUNT))]),
-        (
-            "route_claim",
-            vec![
-                a(id(ACCOUNT)),
-                s(route),
-                a(dest()),
-                u(old),
-                a(id(c.boot)),
-                a(id(c.op)),
-                u(1),
-                a(id(VERSION)),
-            ],
-        ),
-    ]
+    vec![(
+        "route_claim",
+        vec![
+            a(id(ACCOUNT)),
+            s(route),
+            a(dest()),
+            u(old),
+            a(id(c.boot)),
+            a(id(c.op)),
+            u(1),
+            a(id(VERSION)),
+        ],
+    )]
 }
 
 fn renew(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
@@ -1766,10 +1819,7 @@ fn release(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
 }
 
 fn grant(generation: u64, at: i64) -> Vec<Vec<V>> {
-    vec![
-        vec![V::B(false)],
-        vec![V::U(generation), V::T(at), V::T(at + 30_000)],
-    ]
+    vec![vec![V::U(generation), V::T(at), V::T(at + 30_000)]]
 }
 
 fn receipt_op(n: u16) -> V {
@@ -1783,7 +1833,7 @@ fn repeated_route_claims_need_no_mail_receipt_slots() {
         let request = |generation: u64| {
             let mut calls = claim(ROUTE, generation - 1, A_);
             let operation = receipt_op(generation as u16);
-            calls[1].1[5] = a(operation.clone());
+            calls[0].1[5] = a(operation.clone());
             let op: [u8; 16] = operation.by().try_into().unwrap();
             (op, calls)
         };
@@ -1898,7 +1948,7 @@ fn a_short_operation_expiry_preserves_the_original_receipt() {
         // At expiry the claim still runs and sees a stale generation.
         assert_eq!(
             m.txn_op(e, RELAY, [0xAB; 16], &calls, &[]),
-            End::Refused(1, m.code("stale"))
+            End::Refused(0, m.code("stale"))
         );
         clock.advance_ms(1);
         // A new operation cannot use the old expiry. The original
@@ -1951,14 +2001,14 @@ fn route_claims_serialize_two_claimants() {
         // B's claim from the same snapshot: the row it saw absent exists.
         assert_eq!(
             m.txn(e, RELAY, &claim(ROUTE, old_b, B_)),
-            End::Refused(1, stale)
+            End::Refused(0, stale)
         );
         // B reads again: A's lease is live (expires_at > now): busy.
         let seen = old_generation(m, e, ROUTE);
         assert_eq!(seen, 1);
         assert_eq!(
             m.txn(e, RELAY, &claim(ROUTE, seen, B_)),
-            End::Refused(1, busy)
+            End::Refused(0, busy)
         );
         // A resends its claim, say after a lost answer: the engine's
         // receipt answers the original grant and writes nothing.
@@ -2021,11 +2071,10 @@ fn route_claims_serialize_two_claimants() {
 }
 
 #[test]
-fn route_claims_reclaim_fence_and_count() {
+fn route_claims_check_the_clock_and_the_policy() {
     with_fixture(|m, _, e, clock| {
         let acct = a(id(ACCOUNT));
-        // An expired owner of another route, and one whose clock is ahead
-        // of the store's (a row converted from a faster clock).
+        // An owner whose clock is ahead of the store's.
         let owner = |route: &str, last: i64, expires: Option<i64>| {
             let lease = |b: u8| expires.map_or(null(), |_| a(id(b)));
             (
@@ -2042,31 +2091,17 @@ fn route_claims_reclaim_fence_and_count() {
                 ],
             )
         };
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                owner("old", NOW - 50_000, Some(NOW - 1)),
-                owner("skew", NOW + 60_000, None),
-            ],
-        ));
-        // reclaim_abandoned fences the expired lease in the claim's Txn.
-        assert_eq!(ok(m.txn(e, RELAY, &claim(ROUTE, 0, A_))), grant(1, NOW));
-        let rows = m.query(e, OWNER, "dump_owners", std::slice::from_ref(&acct));
-        assert_eq!(
-            rows[0],
-            vec![txt("old"), V::U(4), V::N, V::N, V::T(NOW - 50_000), V::N]
-        );
+        ok(m.txn(e, OWNER, &[owner("skew", NOW + 60_000, None)]));
         // current()'s clock test: now < last_clock.
         assert_eq!(
             m.txn(e, RELAY, &claim("skew", 4, B_)),
-            End::Refused(1, m.code("clock"))
+            End::Refused(0, m.code("clock"))
         );
         // A policy changed since the claim was prepared.
         ok(m.txn(e, OWNER, &[("seed_select", vec![u(2)])]));
         assert_eq!(
             m.txn(e, RELAY, &claim("new", 0, B_)),
-            End::Refused(1, m.code("policy"))
+            End::Refused(0, m.code("policy"))
         );
         ok(m.txn(e, OWNER, &[("seed_select", vec![u(1)])]));
         // Old configurations leave idle owner rows. They must not
@@ -2080,7 +2115,7 @@ fn route_claims_reclaim_fence_and_count() {
         assert_eq!(
             m.query(e, OWNER, "dump_owners", std::slice::from_ref(&acct))
                 .len(),
-            1024
+            1022
         );
         assert_eq!(ok(m.txn(e, RELAY, &claim("new", 0, B_))), grant(1, NOW));
         clock.advance_ms(1);
@@ -2088,36 +2123,6 @@ fn route_claims_reclaim_fence_and_count() {
             ok(m.txn(e, RELAY, &claim("r0007", 1, B_))),
             grant(2, NOW + 1)
         );
-        // The partial index has more than a page of expired leases.
-        let leases: Vec<_> = (0..1024)
-            .map(|n| owner(&format!("z{n:04}"), NOW, Some(NOW + 1)))
-            .collect();
-        for chunk in leases.chunks(256) {
-            ok(m.txn(e, OWNER, chunk));
-        }
-        clock.advance_ms(30_001);
-        // The first 64 expired leases do not include r0007. Take it
-        // over anyway. The next 15 pages must leave the two later
-        // expiries and the new live lease untouched.
-        let mut expected = grant(3, NOW + 30_002);
-        expected[0] = vec![V::B(true)];
-        assert_eq!(ok(m.txn(e, RELAY, &claim("r0007", 2, A_))), expected);
-        let reclaim = [("route_reclaim", vec![acct.clone()])];
-        for _ in 0..15 {
-            assert_eq!(ok(m.txn(e, RELAY, &reclaim)), [vec![V::B(true)]]);
-        }
-        let held = |m: &mut Mta<'_>, e: &Eng<'_>| {
-            m.all(e, OWNER, "dump_owners", std::slice::from_ref(&acct))
-                .into_iter()
-                .filter(|row| row[2] != V::N)
-                .map(|row| row[0].clone())
-                .collect::<BTreeSet<_>>()
-        };
-        assert_eq!(held(m, e), [txt(ROUTE), txt("new"), txt("r0007")].into());
-        for _ in 0..2 {
-            assert_eq!(ok(m.txn(e, RELAY, &reclaim)), [vec![V::B(false)]]);
-            assert_eq!(held(m, e), [txt("r0007")].into());
-        }
     });
 }
 
@@ -2151,7 +2156,6 @@ fn publish_call(
             u(len),
             a(bytes(0x77, 32)),
             s("me@example.org"),
-            s("default"),
             s(ROUTE),
             a(dest()),
             u(body_cap),
@@ -2252,7 +2256,7 @@ fn a_submission_publishes_its_rows_and_wakes_the_relay() {
         );
         assert_eq!(
             m.query(e, OWNER, "dump_route", &sub),
-            [vec![txt("default"), txt(ROUTE), dest()]]
+            [vec![txt(ROUTE), dest()]]
         );
         let rcpt = |n: u64, addr: &str| {
             vec![
@@ -2717,231 +2721,6 @@ fn a_cut_mailbox_page_resumes_by_token() {
 
 // ---- array_agg and LATERAL prefixes -------------------------------------
 
-#[test]
-fn value_prefixes_equal_array_agg() {
-    with_fixture(|m, db, e, _| {
-        let acct = || a(id(ACCOUNT));
-        for b in 14..20u8 {
-            let args = vec![acct(), a(id(b)), s("more"), null(), null(), u(1)];
-            ok(m.txn(e, OWNER, &[("seed_mailbox", args)]));
-        }
-        seed_emails(m, db, e, &[(ACCOUNT, id(7), 53, 500, INBOX, 9)]);
-        let calls: Vec<(&str, Vec<A>)> = (11..20u8)
-            .map(|b| ("seed_membership", vec![acct(), a(id(7)), a(id(b)), u(9)]))
-            .collect();
-        ok(m.txn(e, OWNER, &calls));
-        let words = [
-            "e", "d", "c", "b", "alpha", "a", "Zeta", "Beta", "$junk", "$flagged",
-        ];
-        let calls: Vec<(&str, Vec<A>)> = words
-            .iter()
-            .map(|k| ("seed_keyword", vec![acct(), a(id(1)), s(k), u(9)]))
-            .collect();
-        ok(m.txn(e, OWNER, &calls));
-
-        // Window::read's mailboxes for (7, 2, 99): ORDER BY i.id, each
-        // the first nine by mailbox id, 99 empty.
-        let rows = m.query(
-            e,
-            OWNER,
-            "email_mailbox_prefixes",
-            &[acct(), ids(&[7, 2, 99])],
-        );
-        let mut grouped: BTreeMap<u8, Vec<(u8, u64, u64)>> =
-            [(2, vec![]), (7, vec![]), (99, vec![])]
-                .into_iter()
-                .collect();
-        for r in &rows {
-            grouped
-                .get_mut(&r[0].by()[0])
-                .unwrap()
-                .push((r[1].by()[0], r[2].u(), r[3].u()));
-        }
-        let mut want: BTreeMap<u8, Vec<(u8, u64, u64)>> = BTreeMap::new();
-        want.insert(2, vec![(INBOX, 3, 1)]);
-        want.insert(7, (10..19u8).map(|b| (b, 9, 1)).collect());
-        want.insert(99, vec![]);
-        assert_eq!(grouped, want);
-        // An email's rows come in email order, as ORDER BY i.id.
-        let order: Vec<u8> = rows.iter().map(|r| r[0].by()[0]).collect();
-        assert!(order.windows(2).all(|w| w[0] <= w[1]));
-
-        // Keywords: the first nine of eleven by COLLATE "C".
-        let rows = m.query(e, OWNER, "email_keyword_prefixes", &[acct(), ids(&[1, 4])]);
-        let got: Vec<(u8, String)> = rows
-            .iter()
-            .map(|r| {
-                (
-                    r[0].by()[0],
-                    match &r[1] {
-                        V::S(k) => k.clone(),
-                        v => panic!("{v:?}"),
-                    },
-                )
-            })
-            .collect();
-        let want: Vec<(u8, String)> = [
-            "$flagged", "$junk", "$seen", "Beta", "Zeta", "a", "alpha", "b", "c",
-        ]
-        .iter()
-        .map(|k| (1, k.to_string()))
-        .collect();
-        assert_eq!(got, want);
-    });
-}
-
-// ---- imports by local object ----------------------------------------------
-
-fn source_ref(account: &[u8], object: &[u8]) -> V {
-    let mut buf = [0u8; 2 * (2 + 998)];
-    let n = crate::source_ref_preimage(account, object, &mut buf).unwrap();
-    V::By(td_db::checksum::sha256(&buf[..n]).to_vec())
-}
-
-#[test]
-fn imports_are_found_by_digest_and_by_local_object() {
-    with_fixture(|m, _, e, _| {
-        let (i1, i2) = (0x50u8, 0x51u8);
-        let sa = b"me@source.example";
-        let row = |inst: u8, kind: u64, obj: &str, local: u8, hist: Option<u8>| {
-            (
-                "seed_import",
-                vec![
-                    a(id(ACCOUNT)),
-                    a(id(inst)),
-                    u(kind),
-                    a(source_ref(sa, obj.as_bytes())),
-                    a(V::By(sa.to_vec())),
-                    a(V::By(obj.as_bytes().to_vec())),
-                    a(id(local)),
-                    hist.map_or(null(), |h| a(id(h))),
-                    a(bytes(0x99, 32)),
-                ],
-            )
-        };
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                row(i1, 1, "INBOX", INBOX, None),
-                row(i1, 1, "INBOX/Sub", DRAFTS, None),
-                row(i1, 1, "Other", ARCHIVE, None),
-                row(i2, 1, "X", INBOX, None),
-                row(i1, 3, "msg-1", 1, Some(0x60)),
-            ],
-        ));
-        // postgres_imports' lookup by the pair, now by its digest, the
-        // pair rechecked; a missing pair has no row. td-mta sorts by
-        // source_object, folders.rs's ORDER BY.
-        let refs = A::Arr(
-            ["INBOX", "INBOX/Sub", "Missing"]
-                .iter()
-                .map(|o| source_ref(sa, o.as_bytes()))
-                .collect(),
-        );
-        let mut rows = m.query(
-            e,
-            OWNER,
-            "import_rows",
-            &[a(id(ACCOUNT)), a(id(i1)), u(1), refs],
-        );
-        rows.sort_by(|x, y| x[2].cmp(&y[2]));
-        let objs: Vec<(V, V, V, V)> = rows
-            .iter()
-            .map(|r| (r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone()))
-            .collect();
-        assert_eq!(
-            objs,
-            [
-                (
-                    V::By(sa.to_vec()),
-                    V::By(b"INBOX".to_vec()),
-                    id(INBOX),
-                    V::N
-                ),
-                (
-                    V::By(sa.to_vec()),
-                    V::By(b"INBOX/Sub".to_vec()),
-                    id(DRAFTS),
-                    V::N
-                ),
-            ]
-        );
-        // Every claim of Inbox and Drafts, in (local, instance) order.
-        let claims = m.query(
-            e,
-            OWNER,
-            "import_claims",
-            &[a(id(ACCOUNT)), u(1), ids(&[INBOX, DRAFTS])],
-        );
-        let got: Vec<(u8, u8, Vec<u8>)> = claims
-            .iter()
-            .map(|r| (r[0].by()[0], r[1].by()[0], r[3].by().to_vec()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                (INBOX, i1, b"INBOX".to_vec()),
-                (INBOX, i2, b"X".to_vec()),
-                (DRAFTS, i1, b"INBOX/Sub".to_vec()),
-            ]
-        );
-        // folders.rs: NOT EXISTS(a .. same instance and source account,
-        // a.local_object = i.local_object, another source_object) for
-        // INBOX: true, I2's claim being another instance's.
-        let other_object = claims.iter().any(|r| {
-            r[0] == id(INBOX)
-                && r[1] == id(i1)
-                && r[2] == V::By(sa.to_vec())
-                && r[3] != V::By(b"INBOX".to_vec())
-        });
-        assert!(!other_object);
-        // mailbox_reconcile.rs: NOT EXISTS(.. local_object = m.id AND
-        // (instance <> $3 OR account <> $4 OR object <> $5)) for Inbox
-        // as (I1, INBOX): false, I2 claims it.
-        let foreign = claims.iter().any(|r| {
-            r[0] == id(INBOX)
-                && (r[1] != id(i1)
-                    || r[2] != V::By(sa.to_vec())
-                    || r[3] != V::By(b"INBOX".to_vec()))
-        });
-        assert!(foreign);
-        // mailbox.rs: EXISTS(.. I1, the account, local_object = Archive).
-        let claimed = m.query(
-            e,
-            OWNER,
-            "import_claims",
-            &[a(id(ACCOUNT)), u(1), ids(&[ARCHIVE])],
-        );
-        assert!(claimed
-            .iter()
-            .any(|r| r[1] == id(i1) && r[2] == V::By(sa.to_vec())));
-        // The kind is part of the path: an email import is not a folder's.
-        assert!(m
-            .query(
-                e,
-                OWNER,
-                "import_claims",
-                &[a(id(ACCOUNT)), u(1), ids(&[1])]
-            )
-            .is_empty());
-        assert_eq!(
-            m.query(
-                e,
-                OWNER,
-                "import_claims",
-                &[a(id(ACCOUNT)), u(3), ids(&[1])]
-            )
-            .len(),
-            1
-        );
-    });
-}
-
-// ---- the statements and their grants --------------------------------------
-
-/// statements.tdb's statements in order, each with its roles: the
-/// landing's list, which a later landing extends.
 const STATEMENTS: &[(&str, &str)] = &[
     ("account_state", "frontend receive relay owner"),
     ("selection_state", "frontend receive relay owner"),
@@ -2960,7 +2739,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("memberships_remove", "frontend owner"),
     ("mailboxes_touch", "frontend owner"),
     ("route_owner", "relay owner"),
-    ("route_reclaim", "owner"),
     ("route_claim", "relay owner"),
     ("route_renew", "relay owner"),
     ("route_release", "relay owner"),
@@ -2974,10 +2752,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("email_page_desc_tie", "frontend owner"),
     ("email_page_desc_in", "frontend owner"),
     ("email_page_desc_tie_in", "frontend owner"),
-    ("email_mailbox_prefixes", "owner"),
-    ("email_keyword_prefixes", "owner"),
-    ("import_rows", "owner"),
-    ("import_claims", "owner"),
     ("search_candidate_blobs", "frontend owner"),
     ("search_candidates", "frontend owner"),
     ("search_candidates_in", "frontend owner"),
@@ -2989,8 +2763,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("receive_mailbox_names", "receive owner"),
     ("thread_anchor", "frontend receive owner"),
     ("receive_deliver", "receive owner"),
-    ("receive_summaries", "owner"),
-    ("receive_interpretations", "owner"),
     ("receive_authentication", "receive owner"),
     ("receive_signature", "receive owner"),
     ("submission_due", "relay owner"),
@@ -3000,8 +2772,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("destroy_rows", "frontend owner"),
     ("email_keywords", "frontend owner"),
     ("email_anchors", "frontend owner"),
-    ("thread_members", "owner"),
-    ("destroy_blob_emails", "owner"),
     ("email_destroy", "frontend owner"),
     ("email_destroy_wide", "frontend owner"),
     ("blobs_retire", "frontend relay owner"),
@@ -3009,34 +2779,22 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("mailbox_destroy_state", "frontend owner"),
     ("mailbox_destroy", "frontend owner"),
     ("change_page", "frontend owner"),
-    ("change_history", "owner"),
-    ("history_retire", "owner"),
     ("store_epoch", "frontend receive relay acme owner"),
     ("store_install", "owner"),
-    ("account_bootstrap", "owner"),
     ("account_create", "owner"),
     ("account_folder", "owner"),
-    ("device_creation", "owner"),
     ("device_create", "owner"),
-    ("device_revocation", "owner"),
     ("device_revoke", "owner"),
     ("device_list", "owner"),
     ("config_version", "frontend receive relay owner"),
     ("config_version_add", "owner"),
-    ("selection_receipt", "owner"),
     ("selection_publish", "owner"),
     ("material", "owner"),
     ("material_add", "owner"),
-    ("usage_blobs", "owner"),
-    ("usage_submissions", "owner"),
-    ("mailbox_roles", "owner"),
-    ("audit_blobs", "owner"),
     ("email_metadata", "frontend owner"),
     ("blob_read", "frontend owner"),
     ("blob_lease", "frontend owner"),
-    ("summary_rows", "owner"),
     ("search_descriptors", "frontend owner"),
-    ("interpretation", "owner"),
     ("email_mailboxes_after", "frontend owner"),
     ("email_keywords_after", "frontend owner"),
     ("email_authentications", "frontend owner"),
@@ -3049,16 +2807,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("submission_page_asc", "frontend owner"),
     ("submission_page_desc", "frontend owner"),
     ("submission_page_desc_tie", "frontend owner"),
-    ("audit_emails", "owner"),
-    ("audit_receipt_recipients", "owner"),
-    ("audit_memberships", "owner"),
-    ("audit_keywords", "owner"),
-    ("audit_threads", "owner"),
-    ("audit_anchors", "owner"),
-    ("audit_submissions", "owner"),
-    ("audit_recipients", "owner"),
-    ("audit_leases", "owner"),
-    ("audit_imports", "owner"),
     ("filing_keywords", "frontend owner"),
     ("mailbox_create", "frontend owner"),
     ("draft_attachments", "frontend owner"),
@@ -3070,7 +2818,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("envelope_submission", "relay owner"),
     ("envelope_recipients", "relay owner"),
     ("attempt_body", "relay owner"),
-    ("attempt_reservation", "owner"),
     ("attempt_reserve", "relay owner"),
     ("attempt_consume", "relay owner"),
     ("recipient_settle", "relay owner"),
@@ -3078,7 +2825,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("reclaim_candidates", "relay owner"),
     ("attempts_reclaim", "relay owner"),
     ("route_active_attempt", "relay owner"),
-    ("abandoned_attempts", "owner"),
     ("release_canceled", "relay owner"),
     ("route_health_state", "relay owner"),
     ("route_health_keys", "owner"),
@@ -3086,20 +2832,13 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("route_health_fail", "relay owner"),
     ("route_health_reset", "relay owner"),
     ("route_health_repair", "relay owner"),
-    ("route_owner_page", "owner"),
-    ("route_owners_retire", "owner"),
     ("expired_leases", "frontend relay owner"),
     ("lease_reclaim", "frontend relay owner"),
     ("upload_publish", "frontend owner"),
     ("expiry_candidates", "relay owner"),
-    ("expiry_candidates_tie", "owner"),
-    ("expiry_progress", "owner"),
     ("queue_oldest", "owner"),
-    ("expiry_subset", "owner"),
     ("expiry_recipients", "relay owner"),
-    ("expiry_reserved", "owner"),
     ("submission_expire", "relay owner"),
-    ("expiry_receipt", "owner"),
     ("expiry_receipt_stage", "relay owner"),
     ("expiry_batch_publish", "relay owner"),
     ("cancel_submission", "frontend owner"),
@@ -3109,7 +2848,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("retention_candidates", "relay owner"),
     ("submission_attempt_ids", "relay owner"),
     ("attempts_retire", "relay owner"),
-    ("submission_receipts_sweep", "owner"),
     ("submission_retire", "relay owner"),
     ("notice_candidates", "relay owner"),
     ("notice_recipients", "relay owner"),
@@ -3119,8 +2857,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("acme_claim", "acme owner"),
     ("acme_save", "acme owner"),
     ("acme_publish", "acme owner"),
-    ("acme_active", "owner"),
-    ("acme_generations", "owner"),
     ("service_certificate", "frontend receive"),
     ("service_certificate_generations", "frontend receive"),
     ("service_material", "relay"),
@@ -3136,35 +2872,14 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("services", "owner"),
     ("runtime_admission", "frontend receive relay acme owner"),
     ("maintenance_enter", "owner"),
-    ("blob_summaries_add", "owner"),
-    ("blob_interpretation_add", "owner"),
     ("receive_notice", "receive owner"),
-    ("recovery_active_devices", "owner"),
     ("recovery_accounts", "owner"),
     ("recovery_pending", "owner"),
     ("recovery_quarantine", "owner"),
-    ("recovery_owners", "owner"),
-    ("recovery_attempts", "owner"),
     ("recovery_account", "owner"),
     ("recovery_release", "owner"),
-    ("capacity_accounts", "owner"),
-    ("capacity_mailboxes", "owner"),
-    ("capacity_active_devices", "owner"),
-    ("capacity_attempts", "owner"),
-    ("capacity_route_owners", "owner"),
-    ("capacity_reservations", "owner"),
-    ("capacity_expiry_receipts", "owner"),
-    ("capacity_selection_receipts", "owner"),
-    ("capacity_log_slots", "owner"),
-    ("delivery_body", "owner"),
-    ("blob_last", "owner"),
-    ("blob_scrub_page", "owner"),
-    ("backfill_blobs", "owner"),
     ("search_prepare_blobs", "owner"),
-    ("summary_put", "owner"),
-    ("interpretation_put", "owner"),
     ("search_put", "owner"),
-    ("search_drop", "owner"),
 ];
 
 #[test]
@@ -3202,7 +2917,6 @@ fn the_statements_and_their_roles_are_pinned() {
         ("recipients", "ordinal"),
         ("smtp_receipt_recipients", "ordinal"),
         ("email_dkim_signatures", "ordinal"),
-        ("blob_summary_fields", "ordinal"),
     ] {
         let t = &sch.tables()[sch.table(table).unwrap() as usize];
         let c = sch.columns()[t.columns.range()]

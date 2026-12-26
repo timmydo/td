@@ -54,24 +54,6 @@ pub const SCHEMA: &str = concat!(
     include_str!("../statements.tdb")
 );
 
-/// The bytes whose SHA-256 is `imports.source_ref`, into `out`: each of
-/// `account` and `object` as a big-endian `u16` length and its bytes.
-/// Its length, or `None` if a part is over `u16::MAX` bytes or `out`
-/// is short.
-pub fn source_ref_preimage(account: &[u8], object: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut at = 0usize;
-    for part in [account, object] {
-        let len = u16::try_from(part.len()).ok()?.to_be_bytes();
-        let end = at.checked_add(2)?.checked_add(part.len())?;
-        let dst = out.get_mut(at..end)?;
-        let (head, tail) = dst.split_at_mut(2);
-        head.copy_from_slice(&len);
-        tail.copy_from_slice(part);
-        at = end;
-    }
-    Some(at)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests;

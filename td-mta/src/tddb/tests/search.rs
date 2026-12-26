@@ -583,8 +583,7 @@ fn a_long_reading_goes_on_as_long_as_the_account_is_the_same() {
     let read = service.view(ALICE, &device, end, &mut entropy, |view| {
         let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
         let id = device.id();
-        let revoke: [&[u8]; 5] = [ALICE.as_bytes(), id.as_bytes(), &[3; 16], &[4; 32], &EPOCH];
-        let revoke = revoke.map(Value::Bytes);
+        let revoke = [ALICE.as_bytes(), id.as_bytes(), &EPOCH].map(|id| Value::Bytes(id));
         call(&mut db, "device_revoke", &revoke).unwrap();
         let failed = (0..1025).find_map(|_| view.body(email, whole).err());
         assert_eq!(failed, Some(Error::Forbidden));

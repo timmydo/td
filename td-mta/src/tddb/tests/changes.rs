@@ -231,8 +231,6 @@ fn revoked_meanwhile(site: &Site, cut: Option<Cut>) -> Relay {
         let revoke = [
             Value::Bytes(ALICE.as_bytes()),
             Value::Bytes(device.as_bytes()),
-            Value::Bytes(&[3; 16]),
-            Value::Bytes(&[4; 32]),
             Value::Bytes(&EPOCH),
         ];
         call(&mut db, "device_revoke", &revoke).unwrap();
@@ -338,8 +336,8 @@ fn a_device_revoked_before_a_change_is_not_told_that_there_is_none() {
     assert_eq!(nothing(old), Err(Error::Conflict));
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let id = device.id();
-    let revoke: [&[u8]; 5] = [ALICE.as_bytes(), id.as_bytes(), &[3; 16], &[4; 32], &EPOCH];
-    call(&mut db, "device_revoke", &revoke.map(Value::Bytes)).unwrap();
+    let revoke = [ALICE.as_bytes(), id.as_bytes(), &EPOCH].map(|id| Value::Bytes(id));
+    call(&mut db, "device_revoke", &revoke).unwrap();
     assert_eq!(nothing(None), Err(Error::Forbidden));
     assert_eq!(nothing(old), Err(Error::Forbidden));
 }

@@ -5,7 +5,6 @@
 use super::exec::*;
 use super::queue::SEED5;
 use super::statements::*;
-use std::collections::BTreeMap;
 use td_db_server::exec::Upload;
 
 const SEED8: &str = "
@@ -64,17 +63,11 @@ command s8_devices(account bytes(16), revoked time?, ids [bytes(16); 320])
         for owner {
     for x in $ids {
         insert devices (account, id, salt, verifier, label, created_at,
-                creation_digest, revoked_at, revocation_id,
-                revocation_digest)
+                revoked_at)
             values ($account, x,
                 x'1111111111111111111111111111111111111111111111111111111111111111',
                 x'2222222222222222222222222222222222222222222222222222222222222222',
-                'phone', 1,
-                x'3333333333333333333333333333333333333333333333333333333333333333',
-                $revoked, case when $revoked is null then null else x end,
-                case when $revoked is null then null else
-                    x'4444444444444444444444444444444444444444444444444444444444444444'
-                end);
+                'phone', 1, $revoked);
     }
 }
 command s8_recipients(account bytes(16), submission bytes(16), state u8,
@@ -144,13 +137,6 @@ command s8_mailboxes(account bytes(16), ids [bytes(16); 1024]) for owner {
 command s8_log(slot u16, id u64) for owner {
     insert application_logs (slot, id, recorded_ms, profile, event)
         values ($slot, $id, 1, 'p', 'e');
-}
-command s8_selection_receipt(operation bytes(16), generation u64) for owner {
-    insert config_selection_receipts (operation, request_digest, generation,
-            version_id)
-        values ($operation,
-            x'8888888888888888888888888888888888888888888888888888888888888888',
-            $generation, x'70707070707070707070707070707070');
 }
 command s8_settle(account bytes(16), submission bytes(16)) for owner {
     update recipients set state = 4, next_attempt_at = null
@@ -313,14 +299,6 @@ fn quarantine_from(epoch: u8, account: u8, submission: V, first: u64) -> Call {
     )
 }
 
-fn clear_attempts(epoch: u8, account: u8) -> Call {
-    ("recovery_attempts", vec![a(id(epoch)), a(id(account))])
-}
-
-fn clear_owners(epoch: u8, account: u8) -> Call {
-    ("recovery_owners", vec![a(id(epoch)), a(id(account))])
-}
-
 fn per_account(epoch: u8, account: u8) -> Call {
     ("recovery_account", vec![a(id(epoch)), a(id(account))])
 }
@@ -408,8 +386,6 @@ fn release_port(
             quarantined += ords.len() as u64;
             completed += 1;
         }
-        while ok(m.txn(e, OWNER, &[clear_attempts(old, account)])) == [vec![V::B(true)]] {}
-        while ok(m.txn(e, OWNER, &[clear_owners(old, account)])) == [vec![V::B(true)]] {}
         ok(m.txn(e, OWNER, &[per_account(old, account)]));
     }
     for r in &accounts {
@@ -663,8 +639,6 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
         let steps = |epoch: u8| {
             [
                 quarantine(epoch, ACCOUNT, id(SUB_A)),
-                clear_attempts(epoch, ACCOUNT),
-                clear_owners(epoch, ACCOUNT),
                 per_account(epoch, ACCOUNT),
                 release(epoch, id(0xE2)),
             ]
@@ -740,10 +714,7 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
             )],
         ));
         refuse_release(m, e, "a route lease");
-        assert_eq!(
-            ok(m.txn(e, OWNER, &[clear_owners(OLD_EPOCH, OTHER)])),
-            [vec![V::B(false)]]
-        );
+        ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, OTHER)]));
         ok(m.txn(e, OWNER, &[release(OLD_EPOCH, id(NEW_EPOCH))]));
         assert_eq!(m.query(e, OWNER, "d8_identity", &[]), [vec![id(NEW_EPOCH)]]);
     });
@@ -850,7 +821,7 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
                 over_reservations,
             ],
         );
-        for (acct, n) in [(at_attempts, 64u16), (over_attempts, 1025)] {
+        for (acct, n) in [(at_attempts, 64u16), (over_attempts, 65)] {
             let calls: Vec<Call> = (0..n)
                 .map(|i| {
                     (
@@ -868,23 +839,7 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
                 ok(m.txn(e, OWNER, chunk));
             }
         }
-        let page = m.all(
-            e,
-            OWNER,
-            "abandoned_attempts",
-            &[a(id(over_attempts)), s("")],
-        );
-        assert_eq!(page.len(), 1024);
-        let after = page.last().unwrap()[2].clone();
-        let rest = m.all(
-            e,
-            OWNER,
-            "abandoned_attempts",
-            &[a(id(over_attempts)), a(after.clone())],
-        );
-        assert_eq!(rest.len(), 1);
-        assert!(rest[0][2] > after);
-        for (acct, n) in [(at_owners, 64u16), (over_owners, 1025)] {
+        for (acct, n) in [(at_owners, 64u16), (over_owners, 65)] {
             let routes: Vec<V> = (0..n).map(|i| txt(&format!("o{i}"))).collect();
             for chunk in routes.chunks(1024) {
                 ok(m.txn(
@@ -968,50 +923,6 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
             );
             assert_eq!(dump(m, e, acct), before, "{acct:x}");
         }
-        assert_eq!(
-            m.txn(e, OWNER, &[clear_attempts(NEW_EPOCH, over_attempts)]),
-            refused(m, 0, "epoch")
-        );
-        for left in (0..16).rev().map(|n| n * 64 + 1).chain([0usize, 0]) {
-            let pending = ok(m.txn(e, OWNER, &[clear_attempts(OLD_EPOCH, over_attempts)]));
-            assert_eq!(pending, [vec![V::B(left > 0)]]);
-            assert_eq!(
-                dump(m, e, over_attempts)[0]
-                    .iter()
-                    .filter(|r| r[1] == V::B(true))
-                    .count(),
-                left
-            );
-            if left == 65 {
-                assert_eq!(
-                    m.txn(e, OWNER, &[per_account(OLD_EPOCH, over_attempts)]),
-                    refused(m, 0, "integrity")
-                );
-            }
-        }
-        ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, over_attempts)]));
-        assert_eq!(
-            m.txn(e, OWNER, &[clear_owners(NEW_EPOCH, over_owners)]),
-            refused(m, 0, "epoch")
-        );
-        for left in (0..16).rev().map(|n| n * 64 + 1).chain([0usize, 0]) {
-            let pending = ok(m.txn(e, OWNER, &[clear_owners(OLD_EPOCH, over_owners)]));
-            assert_eq!(pending, [vec![V::B(left > 0)]]);
-            assert_eq!(
-                dump(m, e, over_owners)[1]
-                    .iter()
-                    .filter(|r| r[1] != V::N)
-                    .count(),
-                left
-            );
-            if left == 65 {
-                assert_eq!(
-                    m.txn(e, OWNER, &[per_account(OLD_EPOCH, over_owners)]),
-                    refused(m, 0, "integrity")
-                );
-            }
-        }
-        ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, over_owners)]));
         for acct in [at_attempts, at_owners, at_reservations] {
             ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, acct)]));
             let after = dump(m, e, acct);
@@ -1023,16 +934,6 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
         // Integrity.
         ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(0), ids(&[0x47])])]));
         for acct in [0x48u8, 0x47] {
-            assert_eq!(
-                m.txn(e, OWNER, &[clear_attempts(OLD_EPOCH, acct)]),
-                refused(m, 0, "integrity"),
-                "{acct:x}"
-            );
-            assert_eq!(
-                m.txn(e, OWNER, &[clear_owners(OLD_EPOCH, acct)]),
-                refused(m, 0, "integrity"),
-                "{acct:x}"
-            );
             assert_eq!(
                 m.txn(e, OWNER, &[per_account(OLD_EPOCH, acct)]),
                 refused(m, 0, "integrity"),
@@ -1100,32 +1001,10 @@ fn the_release_s_snapshot_refuses_as_postgres_s_checks() {
 #[test]
 fn the_release_s_reads_continue_past_their_pages() {
     with_world(64, |m, db, e, _| {
-        // 4,200 revoked devices across 14 accounts ahead of an active
-        // one. The active index skips the entire revoked set.
+        // Accounts ahead of the one the reads start from.
         let many: Vec<u8> = (0x30..0x3E).collect();
         ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&many)])]));
-        for acct in &many {
-            ok(m.txn(
-                e,
-                OWNER,
-                &[(
-                    "s8_devices",
-                    vec![a(id(*acct)), t(NOW - 1), nids(0..300, 0x0D)],
-                )],
-            ));
-        }
-        let (rows, cuts) = pages(m, e, "recovery_active_devices", &[]);
-        assert_eq!(rows, Vec::<Vec<V>>::new());
-        assert_eq!(cuts, 0);
         accounts(m, e, db, &[0x3F]);
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![a(id(0x3F)), null(), ids(&[0x22])])],
-        ));
-        let (rows, cuts) = pages(m, e, "recovery_active_devices", &[]);
-        assert_eq!(rows, [vec![id(0x3F), id(0x22)]]);
-        assert_eq!(cuts, 0);
         // Six submissions' recipients, 4,396 of them pending: 0x95's
         // ordinals 900 on (900 delivered ahead), 0x96 to 0x98's 1,000
         // each, 0x99's from 4 (four delivered ahead), 0x9a's 300. The
@@ -1238,214 +1117,5 @@ fn the_release_s_reads_continue_past_their_pages() {
             );
         }
         assert_eq!(pending(m, e, &id(o)).0.len(), 4396 - 1100 - 256);
-    });
-}
-
-// ---- the capacity report ---------------------------------------------------
-
-const CUTOFF: i64 = NOW;
-
-/// A count's one row.
-fn count(m: &mut Mta<'_>, e: &Eng<'_>, name: &str, args: &[A]) -> (u64, usize) {
-    let (rows, cuts) = pages(m, e, name, args);
-    assert_eq!(rows.len(), 1, "{name}");
-    (rows[0][0].u(), cuts)
-}
-
-/// `count(*) FROM (SELECT 1 .. LIMIT cap+1)`: the matching rows, at
-/// most cap + 1.
-fn bounded(matching: u64, cap: u64) -> u64 {
-    matching.min(cap + 1)
-}
-
-/// The ids `first..first + n` under `tag`, at most 512 a call.
-fn seed_ids(
-    m: &mut Mta<'_>,
-    e: &mut Eng<'_>,
-    first: u16,
-    n: u16,
-    tag: u8,
-    call: impl Fn(A) -> Call,
-) {
-    let mut at = first;
-    while at < first + n {
-        let end = (at + 512).min(first + n);
-        ok(m.txn(e, OWNER, &[call(nids(at..end, tag))]));
-        at = end;
-    }
-}
-
-#[test]
-fn the_expiry_ledger_s_live_count_is_postgres_s() {
-    with_world(64, |m, _db, e, _| {
-        let acct = || a(id(ACCOUNT));
-        // Three rows a millisecond past the cutoff never counted, then
-        // 1,024, 1,025 and 1,026 at the cutoff counted to the cap + 1
-        // of 1,025.
-        seed_ids(m, e, 0, 3, 0xEE, |ids| {
-            ("s8_expiry_receipts", vec![acct(), t(CUTOFF - 1), ids])
-        });
-        let mut live = 0;
-        for n in [1024, 1, 1] {
-            seed_ids(m, e, live, n, 0x01, |ids| {
-                ("s8_expiry_receipts", vec![acct(), t(CUTOFF), ids])
-            });
-            live += n;
-            let got = count(m, e, "capacity_expiry_receipts", &[acct(), t(CUTOFF)]).0;
-            assert_eq!(got, bounded(u64::from(live), 1024), "at {live}");
-        }
-        // The age index skips 4,200 expired rows between live ones.
-        let big = || a(id(OTHER));
-        ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&[OTHER])])]));
-        for (start, n, at) in [(0, 10, CUTOFF), (10, 4200, CUTOFF - 1), (4210, 20, CUTOFF)] {
-            seed_ids(m, e, start, n, 0x03, |ids| {
-                ("s8_expiry_receipts", vec![big(), t(at), ids])
-            });
-        }
-        let (got, cuts) = count(m, e, "capacity_expiry_receipts", &[big(), t(CUTOFF)]);
-        assert_eq!(got, 30);
-        assert_eq!(cuts, 0);
-        // A residual count must still carry its partial result over
-        // scan cuts.
-        let (scanned, cuts) = count(m, e, "d8_expiry_scan", &[big(), t(CUTOFF)]);
-        assert_eq!(scanned, got);
-        assert!(cuts > 0);
-    });
-}
-
-#[test]
-fn the_account_counts_are_postgres_s() {
-    with_world(64, |m, _db, e, _| {
-        let acct = || a(id(ACCOUNT));
-        // Plain counts at the cap, one past and two past.
-        let plain: &[(&str, &str, u64)] = &[
-            ("s8_mailboxes", "capacity_mailboxes", 256),
-            ("s8_attempts_active", "capacity_attempts", 1024),
-        ];
-        // The fixture's four mailboxes count too.
-        let mut have: BTreeMap<&str, u64> = BTreeMap::new();
-        have.insert("capacity_mailboxes", 4);
-        for (seed, name, cap) in plain {
-            let base = have.get(name).copied().unwrap_or(0);
-            let mut n = 0u16;
-            for step in [*cap - base, 1, 1] {
-                let step = step as u16;
-                seed_ids(m, e, n, step, 0x03, |ids| {
-                    if *seed == "s8_attempts_active" {
-                        ("s8_attempts", vec![acct(), a(V::B(false)), s("r"), ids])
-                    } else {
-                        (seed, vec![acct(), ids])
-                    }
-                });
-                n += step;
-                let got = count(m, e, name, &[acct()]).0;
-                assert_eq!(got, bounded(base + u64::from(n), *cap), "{name} at {n}");
-            }
-        }
-        // Reservations, one an attempt (1,026 attempts above).
-        let mut n = 0u16;
-        for step in [1024u16, 1, 1] {
-            seed_ids(m, e, n, step, 0x03, |ids| {
-                ("s8_reservations", vec![acct(), ids])
-            });
-            n += step;
-            assert_eq!(
-                count(m, e, "capacity_reservations", &[acct()]).0,
-                bounded(u64::from(n), 1024)
-            );
-        }
-        // Route owners.
-        let mut n = 0u16;
-        for step in [1024u16, 1, 1] {
-            let routes = A::Arr((n..n + step).map(|i| txt(&format!("route{i}"))).collect());
-            ok(m.txn(e, OWNER, &[("seed_owners", vec![acct(), routes])]));
-            n += step;
-            assert_eq!(
-                count(m, e, "capacity_route_owners", &[acct()]).0,
-                bounded(u64::from(n), 1024)
-            );
-        }
-    });
-}
-
-#[test]
-fn the_active_count_stops_one_past_quota() {
-    with_world(32, |m, _db, e, _| {
-        // Active ones to DEVICE_CAPACITY 256 + 1.
-        ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&[0x03])])]));
-        let p = || a(id(0x03));
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![p(), t(CUTOFF), nids(0..40, 0x08)])],
-        ));
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![p(), null(), nids(0..256, 0x09)])],
-        ));
-        assert_eq!(count(m, e, "capacity_active_devices", &[p()]), (256, 0));
-        for (k, want) in [(256u16, 257), (257, 257)] {
-            ok(m.txn(
-                e,
-                OWNER,
-                &[("s8_devices", vec![p(), null(), nids(k..k + 1, 0x09)])],
-            ));
-            assert_eq!(count(m, e, "capacity_active_devices", &[p()]), (want, 0));
-        }
-    });
-}
-
-#[test]
-fn the_store_counts_are_postgres_s() {
-    with_world(48, |m, _db, e, _| {
-        // capacity_accounts: LIMIT 17 over 18 accounts.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s8_accounts",
-                vec![u(4), ids(&(0x40..0x50).collect::<Vec<u8>>())],
-            )],
-        ));
-        assert_eq!(m.query(e, OWNER, "capacity_accounts", &[]).len(), 17);
-        ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&[0x50])])]));
-        let rows = m.query(e, OWNER, "capacity_accounts", &[]);
-        assert_eq!(rows.len(), 17);
-        assert_eq!(rows[0], vec![id(ACCOUNT)]);
-        // Selection receipts to 64 + 1.
-        let mut n = 0u64;
-        for step in [64u64, 1, 1] {
-            let calls: Vec<Call> = (n..n + step)
-                .map(|g| {
-                    (
-                        "s8_selection_receipt",
-                        vec![a(nid(g as u16, 0x0A)), u(g + 1)],
-                    )
-                })
-                .collect();
-            for chunk in calls.chunks(500) {
-                ok(m.txn(e, OWNER, chunk));
-            }
-            n += step;
-            assert_eq!(
-                count(m, e, "capacity_selection_receipts", &[]).0,
-                bounded(n, 64)
-            );
-        }
-        // The log's slots in pages of 4,096 from `after`: 4,100 rows,
-        // a whole page then four.
-        let calls: Vec<Call> = (0..4100u64)
-            .map(|s| ("s8_log", vec![u(s), u(s + 1)]))
-            .collect();
-        for chunk in calls.chunks(500) {
-            ok(m.txn(e, OWNER, chunk));
-        }
-        let first = m.query(e, OWNER, "capacity_log_slots", &[u(0)]);
-        assert_eq!(first.len(), 4096);
-        let next = first.last().unwrap()[0].u().checked_add(1).unwrap();
-        let second = m.query(e, OWNER, "capacity_log_slots", &[u(next)]);
-        let slots: Vec<u64> = first.iter().chain(&second).map(|r| r[0].u()).collect();
-        assert_eq!(slots, (0..4100).collect::<Vec<u64>>());
     });
 }

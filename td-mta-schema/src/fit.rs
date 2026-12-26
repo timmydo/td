@@ -19,26 +19,24 @@
 //! A destroyed membership writes up to four rows (its delete, its
 //! thread's and its mailbox's counter rows, and the thread's counter
 //! row deleted at total 0), and an email of its own thread and blob
-//! 18, reserving the authentication and derived rows their deletes
+//! 12, reserving the authentication and search rows their deletes
 //! cascade to, which the snapshot does not read. 256 emails each in
-//! one mailbox, of their own threads and blobs, fit with nine keyword,
-//! anchor or receipt recipient rows each (7,939 rows); in two
-//! mailboxes 256 fit with five each (7,941), and 240 with eight (8,165).
-//! 256 emails each in seven mailboxes are 11,791 rows by the fit and
-//! do not fit; 177 of them do.
+//! one mailbox, of their own threads and blobs, fit with fifteen
+//! keyword, anchor or receipt recipient rows each (7,939 rows); in two
+//! mailboxes 256 fit with eleven each (7,941), and 240 with fourteen
+//! (8,165). 256 emails each in seven mailboxes are 10,255 rows by the
+//! fit and do not fit; 204 of them do.
 //!
-//! td-db's other bounds do not bind a destroy that fits first, but
-//! tree operations come close. Blob changes are four a blob, 1,024 for
-//! 256 emails, which the fit holds too; calls are 278 at most (256 wide
-//! emails). A retired blob whose search row is still pending in its
-//! trigram index deletes up to 69 parts: 81 tree operations for its 9
-//! rows, and at most 6 visits for the index, which reads two of the
-//! parts however many there are, three in a merge's slice under way
-//! (td-db-plan `TRIGRAM_DELETE_VISITS`).
-//! With 256 blobs, anchors and mailboxes, the planner bounds the
-//! tree operations of a fitting destroy at 32,682 of a Txn's 32,768.
-//! src/tests/hard.rs checks this bound given [`DestroyBatch::shaped`]'s
-//! caps. The planner's visit and log bounds are too coarse for the fit.
+//! td-db's other bounds: blob changes are three a blob, 768 for 256
+//! emails, and calls are 278 at most (256 wide emails). A retired blob
+//! whose search row is still pending in its trigram index deletes up to
+//! 69 parts: 75 tree operations for its 3 rows, and at most 6 visits for
+//! the index, which reads two of the parts however many there are,
+//! three in a merge's slice under way (td-db-plan
+//! `TRIGRAM_DELETE_VISITS`). So a destroy of 256 emails with as many
+//! blobs, threads, anchors and mailboxes can pass a Txn's 32,768 tree
+//! operations within its row writes, and the fit counts both. The
+//! planner's visit and log bounds are too coarse for the fit.
 //!
 //! Storage reads are the cache's, not the fit's. Deleting a pending
 //! search row reads two leaves however many parts it has (three in a
@@ -192,9 +190,12 @@ impl FlagBatch {
 /// `blob::MAX_BLOB_CHANGES`).
 pub const TXN_BLOB_CHANGES: u64 = 1_024;
 
+/// Tree operations a td-db transaction makes at most (td-db
+/// `engine::MAX_TXN_OPS`).
+pub const TXN_TREE_OPS: u64 = 32_768;
+
 /// The emails one Email/destroy names at most (td-mta's MAX_UPDATES),
-/// and the mailboxes an account holds (MAX_MAILBOXES): the tree
-/// operation margin in the module comment rests on both.
+/// and the mailboxes an account holds (MAX_MAILBOXES).
 pub const DESTROY_EMAILS: u64 = 256;
 pub const DESTROY_MAILBOXES: u64 = 256;
 
@@ -221,14 +222,12 @@ pub const RETIRE_CALL_BLOBS: u64 = 16;
 pub const EMAIL_CASCADE_ROWS: u64 = 1 + 4;
 
 /// A retired blob's rows its delete cascades to, which the snapshot
-/// does not read: blob_summaries' cascade(1) and that row's
-/// blob_summary_fields' cascade(4), blob_interpretations' cascade(1)
-/// and blob_search's cascade(1) (mail.tdb).
-pub const BLOB_CASCADE_ROWS: u64 = 1 + 4 + 1 + 1;
+/// does not read: blob_search's cascade(1) (mail.tdb).
+pub const BLOB_CASCADE_ROWS: u64 = 1;
 
-/// A retired blob's blob changes: its body, and its cascades' part
-/// table, search fields and candidate text.
-pub const BLOB_CHANGES: u64 = 4;
+/// A retired blob's blob changes: its body, and its search row's
+/// fields and candidate text.
+pub const BLOB_CHANGES: u64 = 3;
 
 /// Whether td-mta destroys an email by an email_destroy_wide call of
 /// its own: its memberships, keywords or receipt recipients, read in
@@ -323,6 +322,28 @@ impl DestroyBatch {
         terms.iter().try_fold(1u64, |sum, t| sum.checked_add(*t))
     }
 
+    /// The tree operations of [`Self::rows`]: a row put or deleted and
+    /// each of its index entries, 72 for a search row's trigram index,
+    /// and one an update, as the planner counts them. threads_settle's
+    /// are counted for both its branches, of which one runs.
+    pub fn tree_ops(&self) -> Option<u64> {
+        let terms = [
+            Some(1),
+            self.memberships.checked_mul(4),
+            Some(self.mailbox_threads),
+            Some(self.keywords),
+            self.anchors.checked_mul(2),
+            Some(self.recipients),
+            self.emails.checked_mul(15),
+            self.mailboxes.checked_mul(5),
+            self.threads.checked_mul(10),
+            self.blobs.checked_mul(75),
+        ];
+        terms
+            .iter()
+            .try_fold(0u64, |sum, t| t.and_then(|t| sum.checked_add(t)))
+    }
+
     /// The blob changes: [`BLOB_CHANGES`] a blob, each taken to retire.
     pub fn blob_changes(&self) -> Option<u64> {
         self.blobs.checked_mul(BLOB_CHANGES)
@@ -361,6 +382,7 @@ impl DestroyBatch {
             && matches!(self.rows(), Some(r) if r <= TXN_ROW_WRITES)
             && matches!(self.calls(), Some(c) if c <= TXN_CALLS)
             && self.foreign_keys().is_some_and(|keys| keys.fits())
+            && matches!(self.tree_ops(), Some(t) if t <= TXN_TREE_OPS)
             && matches!(self.blob_changes(), Some(b) if b <= TXN_BLOB_CHANGES)
     }
 }

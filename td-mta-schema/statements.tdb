@@ -443,25 +443,6 @@ query route_owner(account bytes(16), route text(64)) for relay, owner {
     from route_owners where account = $account and route_name = $route
 }
 
--- reclaim_abandoned's fence: `UPDATE td_mta.route_owners SET
--- owner_boot=NULL,operation=NULL,expires_at=NULL WHERE account=$1 AND
--- expires_at<=$2`. Fence the oldest expired leases first. Another
--- page is due when this returns true. A claim
--- also checks its own lease directly, including past this page.
-command route_reclaim(account bytes(16)) for owner {
-    let leases = select route_name from route_owners using route_leases
-        where account = $account and owner_boot is not null and expires_at <= now()
-        order by key limit 64;
-    for lease in leases {
-        update route_owners set owner_boot = null, operation = null, expires_at = null
-            where account = $account and route_name = lease.route_name;
-    }
-    let pending = select count(*) from route_owners using route_leases
-        where account = $account and owner_boot is not null and expires_at <= now()
-        limit 1;
-    return pending = 1;
-}
-
 -- acquire(), after reclaim_abandoned: the clock and lease checks
 -- against the owner row as the snapshot read it (`old` its generation,
 -- 0 when there was none) and the INSERT ..
@@ -585,8 +566,7 @@ query account_usage(account bytes(16))
 -- publish()'s writes after publish_begin and the recipients_add calls:
 -- the used-id check, the usage charge against td-mta's caps (charge,
 -- admit and Usage::publish, computed by the writer from the stored
--- row), write_blob's blob_ids and blobs rows (summaries and
--- interpretations are the blob landing's calls), the submission with
+-- row), write_blob's blob_ids and blobs rows, the submission with
 -- the count of the recipient rows written before it (the foreign key
 -- is checked at commit), its route, its change row, and NOTIFY
 -- td_mta_relay, which a commit sends. `bytes` is the body's length.
@@ -595,7 +575,7 @@ command submission_publish(account bytes(16), next u64, submission bytes(16),
                            email bytes(16), thread bytes(16),
                            identity bytes(16), blob bytes(16), body blob,
                            bytes u64, digest bytes(32),
-                           reverse_path text(254), profile text(64),
+                           reverse_path text(254),
                            route text(64), destination bytes(32),
                            body_cap u64, blob_cap u64, queue_cap u64,
                            submission_cap u64)
@@ -630,9 +610,8 @@ command submission_publish(account bytes(16), next u64, submission bytes(16),
             recipient_count, notification, changed)
         values ($account, $submission, $email, $thread, $identity, $blob,
             $reverse_path, now(), now() + 432000000, count, 0, $next);
-    insert submission_routes (account, submission_id, submitting_profile,
-            route_name, destination)
-        values ($account, $submission, $profile, $route, $destination);
+    insert submission_routes (account, submission_id, route_name, destination)
+        values ($account, $submission, $route, $destination);
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 0, 5, 1, $submission);
     let sent = select send_at, expires_at from submissions
@@ -761,78 +740,6 @@ query email_page_desc_tie_in(account bytes(16), mailbox bytes(16), at time,
             where x.account = e.account and x.email_id = e.id
                 and x.mailbox_id = $mailbox)
     order by key limit 256 scan 4096
-}
-
--- ---- array_agg and LATERAL (postgres_read_values::Window::read) --------
-
--- `unnest($2) i(id) CROSS JOIN LATERAL (SELECT array_agg(x.mailbox_id
--- ORDER BY x.mailbox_id), array_agg(x.changed ..), array_agg(
--- x.mailbox_changed ..) FROM (.. td_mta.memberships m LEFT JOIN
--- td_mta.mailboxes b .. ORDER BY m.mailbox_id LIMIT 9) x) v ORDER BY
--- i.id LIMIT 17`: one row a value, nine at most an email, in email then
--- mailbox order; td-mta groups them. An email with none has no row,
--- where PostgreSQL's had empty arrays.
-query email_mailbox_prefixes(account bytes(16), ids [bytes(16); 16])
-        for owner {
-    select m.email_id, m.mailbox_id, m.changed, b.changed as mailbox_changed
-    from emails as e
-        join memberships as m limit 9
-            on m.account = e.account and m.email_id = e.id
-        join mailboxes as b on b.account = m.account and b.id = m.mailbox_id
-    where e.account = $account and e.id in $ids
-    limit 16
-}
-
--- The same for keywords: `array_agg(x.keyword ORDER BY x.keyword
--- COLLATE "C")` over `.. LIMIT 9`; td-db's text order is bytewise, as
--- COLLATE "C".
-query email_keyword_prefixes(account bytes(16), ids [bytes(16); 16])
-        for owner {
-    select k.email_id, k.keyword, k.changed
-    from emails as e
-        join keywords as k limit 9
-            on k.account = e.account and k.email_id = e.id
-    where e.account = $account and e.id in $ids
-    limit 16
-}
-
--- ---- imports (postgres_imports) -----------------------------------------
-
--- The lookups by (account, source_instance, source_kind,
--- source_account, source_object): postgres_imports.rs's
--- `SELECT local_object,historical_blob,source_digest,changed ..` and
--- the unnest .. LEFT JOIN td_mta.imports i of folders.rs, email.rs and
--- read(). td-mta passes each pair's source_ref and rechecks the pair.
-query import_rows(account bytes(16), instance bytes(16), kind u8,
-                  refs [bytes(32); 256]) for owner {
-    select source_ref, source_account, source_object, local_object,
-        historical_blob, source_digest, changed
-    from imports
-    where account = $account and source_instance = $instance
-        and source_kind = $kind and source_ref in $refs
-    limit 256
-}
-
--- The claims of the local objects named, which the hashed key no
--- longer orders: folders.rs's NOT EXISTS(.. a.local_object=
--- i.local_object AND a.source_object<>i.source_object) and its LEFT
--- JOIN td_mta.imports p ON p.local_object=m.parent_id,
--- mailbox_reconcile.rs's NOT EXISTS(.. a.local_object=m.id AND
--- (a.source_instance<>$3 OR ..)) and LEFT JOIN p, mailbox.rs's
--- EXISTS(.. local_object=$4), reconcile.rs's LEFT JOIN td_mta.imports
--- i ON i.local_object=m.mailbox_id and reconcile/deletion.rs's NOT
--- EXISTS(.. source_kind=3 AND local_object=$2 AND (source_instance<>$3
--- OR ..)). td-mta applies their instance, account and object tests to
--- the rows. At most 1,024 claims are read: a 1,025th row says the set
--- was cut, and td-mta refuses it (Capacity) rather than decide on part.
-query import_claims(account bytes(16), kind u8, locals [bytes(16); 256])
-        for owner {
-    select local_object, source_instance, source_account, source_object,
-        changed
-    from imports using imports_local
-    where account = $account and source_kind = $kind
-        and local_object in $locals
-    limit 1025
 }
 
 -- ---- search candidates (postgres_search_candidates_{asc,desc}.sql) ------
@@ -1003,8 +910,7 @@ query search_unprepared_in(account bytes(16), mailbox bytes(16),
 -- receive_mailbox_names (Junk's free name) in a snapshot and sends one
 -- Txn: a receive_deliver call an account, then, once for every account
 -- the message reached, the calls its optional rows need
--- (receive_summaries, receive_interpretations, receive_authentication,
--- a receive_signature a DKIM signature). A fanout of 16 accounts takes
+-- (receive_authentication, a receive_signature a DKIM signature). A fanout of 16 accounts takes
 -- at most 23 calls. A quota refusal aborts the Txn, and td-mta starts
 -- over from a new snapshot, moving the refused account to its failure
 -- notice (postgres_failure_notice, not here), as publish_body decides
@@ -1067,7 +973,7 @@ query thread_anchor(account bytes(16), message_id text(1004))
 -- change); the used-id EXISTS of the email (kind 3) and of a new thread
 -- (kind 2); write_blob's blob_ids (ON CONFLICT DO NOTHING, else
 -- Conflict) and blobs rows, created at the store clock; the thread
--- INSERT or UPDATE; the email (origin 1, receipt_count the recipients
+-- INSERT or UPDATE; the email (receipt_count the recipients
 -- counted); the INSERT INTO td_mta.smtp_receipt_recipients .. WITH
 -- ORDINALITY; the membership, with the mailbox counts of an unread
 -- email (mailbox_count_list); the anchor when the message has a
@@ -1081,9 +987,6 @@ command receive_deliver(account bytes(16), old u64, generation u64,
                         new_thread bool, mailbox bytes(16),
                         junk_name text(1024)?, blob bytes(16), body blob,
                         bytes u64, digest bytes(32), received time,
-                        peer_family u8, peer_octets bytes(..16),
-                        gateway text(64)?, tls u8, ehlo text(255),
-                        reverse_path text(254),
                         recipients [text(254); 1000],
                         message_id text(1004)?, body_cap u64, blob_cap u64)
         for receive, owner {
@@ -1149,12 +1052,10 @@ command receive_deliver(account bytes(16), old u64, generation u64,
         else integrity;
     update threads set changed = next
         where account = $account and id = $thread and not $new_thread;
-    insert emails (account, id, blob_id, thread_id, received_at, origin,
-            peer_family, peer_octets, gateway, tls, ehlo, reverse_path,
+    insert emails (account, id, blob_id, thread_id, received_at,
             receipt_count, changed)
-        values ($account, $email, $blob, $thread, $received, 1, $peer_family,
-            $peer_octets, $gateway, $tls, $ehlo, $reverse_path,
-            len($recipients), next);
+        values ($account, $email, $blob, $thread, $received, len($recipients),
+            next);
     for address, n in $recipients {
         insert smtp_receipt_recipients (account, email_id, ordinal, address)
             values ($account, $email, n, address);
@@ -1203,57 +1104,8 @@ command receive_deliver(account bytes(16), old u64, generation u64,
 -- earlier Txn published as its account's last write passes too (gap
 -- 11's boundary); td-mta's facade sends them only after
 -- receive_deliver.
--- The guards read only what receive's PostgreSQL grants let it select:
--- an email's (account, id, changed), never its blob_id, so the blob a
--- summary or interpretation names is the caller's, as write_blob's
--- INSERT took it, and its foreign key holds that the blob exists.
-
--- write_blob's `INSERT INTO td_mta.blob_summaries(..) VALUES(..)` when
--- postgres_summaries::derive gives fields: four, each 1 to 16,384
--- bytes, as PostgreSQL's array check, one blob_summary_fields row each.
-command receive_summaries(accounts [bytes(16); 16], email bytes(16),
-                          blob bytes(16), version u32, length u32,
-                          digest bytes(32), fields [bytes(..16384); 4])
-        for owner {
-    for acct in $accounts {
-        require one accounts
-            where id = acct and exists(select id from emails as e
-                where e.account = acct and e.id = $email
-                    and e.changed = accounts.sequence)
-            else stale;
-        require one accounts where id = acct and len($fields) = 4
-            else integrity;
-        insert blob_summaries (account, blob_id, version, body_length,
-                body_digest)
-            values (acct, $blob, $version, $length, $digest);
-        for field, n in $fields {
-            insert blob_summary_fields (account, blob_id, ordinal, field)
-                values (acct, $blob, n, field);
-        }
-    }
-}
-
--- write_blob's `INSERT INTO td_mta.blob_interpretations(..)` when the
--- delivery carries a MIME interpretation; the part table is an upload.
-command receive_interpretations(accounts [bytes(16); 16], email bytes(16),
-                                blob bytes(16), version u32, length u32,
-                                digest bytes(32), header_bytes u32,
-                                part_table blob, chunk_hashes bytes(..32768),
-                                manifest bytes(32))
-        for owner {
-    for acct in $accounts {
-        require one accounts
-            where id = acct and exists(select id from emails as e
-                where e.account = acct and e.id = $email
-                    and e.changed = accounts.sequence)
-            else stale;
-        insert blob_interpretations (account, blob_id, version, body_length,
-                body_digest, header_bytes, part_table, chunk_hashes,
-                manifest_digest)
-            values (acct, $blob, $version, $length, $digest, $header_bytes,
-                $part_table, $chunk_hashes, $manifest);
-    }
-}
+-- The guards read only what receive's grants let it select: an email's
+-- (account, id, changed), never its blob_id.
 
 -- postgres_receiving/authentication.rs's `INSERT INTO
 -- td_mta.email_authentication(..)`, a direct-MX delivery's.
@@ -1506,8 +1358,7 @@ command attempt_claim(account bytes(16), old u64, selection u64,
 -- then deletes in one statement the memberships, keywords and anchors
 -- and the emails (smtp_receipt_recipients, email_authentication and
 -- its email_dkim_signatures by ON DELETE CASCADE), retires the blobs no
--- email, lease or submission reaches (blob_summaries and their fields,
--- blob_interpretations and blob_search by cascade; blob_ids stay),
+-- email, lease or submission reaches (blob_search by cascade; blob_ids stay),
 -- releases their usage, keeps or deletes each thread and writes the
 -- change rows: emails 0 to d-1, the touched mailboxes next, the threads
 -- last. Here: the queries below and 4a's email_memberships and
@@ -1560,42 +1411,6 @@ query email_anchors(account bytes(16), ids [bytes(16); 256])
             on a.account = e.account and a.email_id = e.id
     where e.account = $account and e.id in $ids
     limit 256
-}
-
--- The thread query's `LEFT JOIN td_mta.threads t .. CROSS JOIN LATERAL
--- (SELECT .. bool_or(NOT(id=ANY($3))) survives,.. bool_and(changed<=$4)
--- .. FROM (SELECT id,changed FROM td_mta.emails WHERE account=$1 AND
--- thread_id=q.id LIMIT 257) owners)`: each thread's changed and its
--- first 257 emails, over which td-mta folds survives and valid. More
--- than 256 always holds one email the batch does not delete.
-query thread_members(account bytes(16), threads [bytes(16); 15])
-        for owner {
-    select t.id, t.changed, e.id as email, e.changed as email_changed
-    from threads as t
-        join emails as e using emails_thread limit 257
-            on e.account = t.account and e.thread_id = t.id
-    where t.account = $account and t.id in $threads
-    limit 15
-}
-
--- apply_ids's `SELECT NOT EXISTS(SELECT 1 FROM td_mta.emails WHERE
--- account=$1 AND blob_id=ANY($2::bytea[]) AND changed>$3)`, $2 the
--- destroyed emails' blobs, $3 the old sequence: the first email, in
--- emails_blob order, that names one of them and changed past it, any
--- of which is Integrity. In the snapshot no row is past its sequence,
--- so a row here is corruption, as under PostgreSQL's lock. One query
--- takes a batch's 256 blobs as 256 probes of emails_blob. Its visits
--- are an entry and its row for each email of those blobs and an end
--- for each probe (rule 4's 2N + P): a healthy batch of one email a
--- blob is 768, one page; nothing bounds the emails sharing a blob, so
--- a page cut at 4,096 continues by token across the probes, and the
--- limit stops at the first offender.
-query destroy_blob_emails(account bytes(16), blobs [bytes(16); 256],
-                          old u64)
-        for owner {
-    select blob_id from emails using emails_blob
-    where account = $account and blob_id in $blobs and changed > $old
-    limit 1 scan 4096
 }
 
 -- The `WITH removed_memberships AS (DELETE ..), removed_keywords AS
@@ -1857,7 +1672,7 @@ command mailbox_destroy(account bytes(16), next u64, mailbox bytes(16))
         values ($account, $next, 0, 1, 3, $mailbox);
 }
 
--- ---- the change log (postgres_changes, postgres_history_audit) ----------
+-- ---- the change log (postgres_changes) ------------------------------------
 
 -- postgres_changes::View::read_change's `SELECT sequence,operation,
 -- action,object,kind FROM td_mta.changes WHERE account=$1 AND
@@ -1876,33 +1691,6 @@ query change_page(account bytes(16), kind u8, sequence u64, operation u32)
     where account = $account and kind = $kind
         and (sequence, operation) > ($sequence, $operation)
     order by key limit 128
-}
-
--- postgres_history_audit's `.. WHERE account=$1 AND ($2::bytea IS NULL
--- OR (sequence,operation)>($2,$3)) ORDER BY sequence,operation LIMIT
--- 128`: from (sequence, operation) inclusive, td-mta passing (0, 0)
--- for none and the last row's (sequence, operation + 1) to continue.
-query change_history(account bytes(16), sequence u64, operation u32)
-        for owner {
-    select sequence, operation, action, object, kind from changes
-    where account = $account
-        and (sequence, operation) >= ($sequence, $operation)
-    order by key limit 128
-}
-
--- postgres_recovery's `UPDATE td_mta.accounts SET floor=sequence`, the
--- only retirement of history td-mta does: changes at or below the floor
--- answer cannotCalculateChanges and the history audit counts them as
--- retired, but no row is deleted. They cannot be: a change row is
--- also the tombstone of a destroyed id, which every used-id check
--- (kinds 1, 2, 3 and 5 by changes_identity) reads so that no id is
--- reused. 256 accounts a call, from `after` inclusive (all zeros
--- first, then the successor of the last id raised); recovery holds the
--- maintenance barrier, so its calls need no one Txn.
-command history_retire(after bytes(16)) for owner {
-    let raised = update accounts set floor = sequence
-        where id >= $after limit 256 returning id;
-    return raised;
 }
 
 -- ---- accounts, devices and configuration (landing 4b) -------------------
@@ -1962,14 +1750,6 @@ command store_install(epoch bytes(16)) for owner {
         values (true, null);
 }
 
--- postgres_accounts::publish's existing-account branch and inspect:
--- `SELECT inbox FROM td_mta.account_bootstraps WHERE account=$1 LIMIT
--- 2`.
-query account_bootstrap(account bytes(16))
-        for owner {
-    select inbox from account_bootstraps where account = $account
-}
-
 -- postgres_accounts::publish: `INSERT INTO td_mta.accounts (id,
 -- sequence,floor) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING` at
 -- sequence 1 and floor 0, `INSERT INTO td_mta.account_usage
@@ -1977,12 +1757,8 @@ query account_bootstrap(account bytes(16))
 -- VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, format::row::INITIAL_INBOX's
 -- values, changed 1), its change (`INSERT INTO td_mta.changes ..
 -- VALUES ($1,$2,1,$3,1,$4)`: sequence 1, operation 1, kind 1 Mailbox,
--- action 1 Created) and `INSERT INTO td_mta.account_bootstraps
--- (account,inbox) VALUES ($1,$2)`. The conflict branch (an account
--- there already: Ok with this Inbox's bootstrap, Conflict with
--- another's, Exists with none) is td-mta's over account_state and
--- account_bootstrap in the snapshot; an account created since is
--- `stale`. The epoch and the barrier are checked again here, since a
+-- action 1 Created). An account created since the snapshot is `stale`.
+-- The epoch and the barrier are checked again here, since a
 -- restore can be released between that snapshot and this write.
 command account_create(account bytes(16), inbox bytes(16), name text(1024),
                        parent bytes(16)?, role text(64)?, sort_order u32,
@@ -2003,7 +1779,6 @@ command account_create(account bytes(16), inbox bytes(16), name text(1024),
             $subscribed, 1);
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, 1, 1, 1, 1, $inbox);
-    insert account_bootstraps (account, inbox) values ($account, $inbox);
 }
 
 -- A folder that a new account begins with beside its Inbox, with its JMAP
@@ -2033,24 +1808,14 @@ command account_folder(account bytes(16), ordinal u32, mailbox bytes(16),
         values ($account, 1, $ordinal, 1, 1, $mailbox);
 }
 
--- postgres_devices::create's `SELECT creation_digest FROM
--- td_mta.devices WHERE account=$1 AND id=$2 LIMIT 2`: a device's row
--- is its creation's receipt, Recorded when the digest matches and
--- Conflict when not. With none, td-mta refuses a Creation past
--- CREATION_LIFETIME (Stale) and otherwise sends device_create.
-query device_creation(account bytes(16), device bytes(16)) for owner {
-    select creation_digest from devices
-    where account = $account and id = $device
-}
-
--- Both device writes check the store's epoch: a release of a restored
--- store can renew it after the owner read the operation's receipt.
--- Keep revocation receipts for 30 days and age out up to 64 older
--- rows per creation. Only active devices consume quota. Both indexes
--- skip the other population, regardless of past revocation traffic.
+-- Both device writes check the store's epoch, which a release of a
+-- restored store renews. A revoked device stays listed for 30 days,
+-- and each creation ages out up to 64 older rows. Only active devices
+-- consume quota. Both indexes skip the other population, regardless of
+-- past revocation traffic.
 command device_create(account bytes(16), device bytes(16), salt bytes(32),
                       verifier bytes(32), label text(128), created time,
-                      digest bytes(32), epoch bytes(16)) for owner {
+                      epoch bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one accounts where id = $account else missing;
@@ -2065,45 +1830,22 @@ command device_create(account bytes(16), device bytes(16), salt bytes(32),
         where account = $account and revoked_at is not null
             and revoked_at < now() - 2592000000
         limit 64;
-    insert devices (account, id, salt, verifier, label, created_at,
-            creation_digest)
-        values ($account, $device, $salt, $verifier, $label, $created,
-            $digest);
+    insert devices (account, id, salt, verifier, label, created_at)
+        values ($account, $device, $salt, $verifier, $label, $created);
 }
 
--- postgres_devices::revoke's `SELECT id,revocation_digest FROM
--- td_mta.devices WHERE account=$1 AND revocation_id=$2 LIMIT 2` by its
--- unique index: the revocation's receipt, Recorded when the device and
--- digest match and Conflict when not. With none, td-mta reads the
--- device's revoked_at through device_credential (`SELECT revoked_at ..
--- WHERE account=$1 AND id=$2 LIMIT 2`): no row is Missing, a revoked
--- device AlreadyRevoked, an active one revoked by device_revoke.
-query device_revocation(account bytes(16), operation bytes(16)) for owner {
-    select id, revocation_digest from devices
-        using devices_account_revocation_id_key
-    where account = $account and revocation_id = $operation
-}
-
--- revoke's `UPDATE td_mta.devices SET revoked_at=(extract(epoch FROM
--- clock_timestamp())*1000)::bigint,revocation_id=$3,
--- revocation_digest=$4 WHERE account=$1 AND id=$2 AND revoked_at IS
--- NULL` under the account's FOR UPDATE: the device still active and
--- the operation id unused, as the snapshot found them, else `stale`.
+-- The device is still active, as the snapshot found it, else `stale`.
 -- The store's clock dates the revocation, which retention counts from;
 -- publish_begin refuses the device from this commit on.
-command device_revoke(account bytes(16), device bytes(16),
-                      operation bytes(16), digest bytes(32), epoch bytes(16)) for owner {
+command device_revoke(account bytes(16), device bytes(16), epoch bytes(16))
+        for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one accounts where id = $account else missing;
-    require none devices using devices_account_revocation_id_key
-        where account = $account and revocation_id = $operation
-        else stale;
     require one devices
         where account = $account and id = $device and revoked_at is null
         else stale;
-    update devices set revoked_at = now(), revocation_id = $operation,
-            revocation_digest = $digest
+    update devices set revoked_at = now()
         where account = $account and id = $device;
 }
 
@@ -2147,67 +1889,27 @@ command config_version_add(id bytes(16), length u32, checksum bytes(32),
         values ($id, $length, $checksum, $content);
 }
 
--- postgres_selection::receipt: `SELECT generation,version_id,
--- request_digest FROM td_mta.config_selection_receipts WHERE
--- operation=$1 LIMIT 2`. td-mta compares the digest (Conflict), the
--- generation and version (Integrity), and with selection_state decides
--- Expired as inspect does. Hide receipts outside the current 64
--- generations even when the physical sweep has yet to reach them.
-query selection_receipt(operation bytes(16)) for owner {
-    select generation, version_id, request_digest
-    from config_selection_receipts as r where operation = $operation
-        and exists(select generation from config_selection as c
-            where c.singleton = true and r.generation <= c.generation
-                and c.generation - r.generation < 64)
-}
-
--- Each successful publication advances one generation and inserts
--- its unique receipt. Keep 64 generations including the new one.
--- Subtract from the current generation with saturation, so the sweep
--- can seek the oldest rows even near u64::MAX. One expired row is
--- usual, a larger restored backlog drains in pages. Future receipts
--- contradict the current selection and must not block a later insert.
--- The service bindings are replaced by a later call of the same Txn.
-command selection_publish(operation bytes(16), digest bytes(32),
-                          expected u64, version bytes(16), source bytes(32),
+-- Each publication advances the selection by one generation. The
+-- service bindings are replaced by a later call of the same Txn.
+command selection_publish(expected u64, version bytes(16), source bytes(32),
                           epoch bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one config_selection
         where singleton = true and generation = $expected
         else stale;
-    require none config_selection_receipts
-        using config_selection_receipts_generation_key
-        where generation > $expected else integrity;
-    let floor = select case when generation > 63 then generation - 63
-            else 0 end as cutoff from config_selection where singleton = true;
-    -- The oldest visible receipt still answers until this publication.
-    -- An already expired operation may be reused even beyond the page.
-    delete from config_selection_receipts
-        where operation = $operation and generation < floor;
-    require none config_selection_receipts where operation = $operation
-        else stale;
-    delete from config_selection_receipts
-        using config_selection_receipts_generation_key
-        where generation <= floor limit 64;
     require one config_versions where id = $version and checksum = $source
         else conflict;
     let selected = update config_selection
         set generation = $expected + 1, version_id = $version
         where singleton = true returning generation;
-    insert config_selection_receipts (operation, request_digest, generation,
-            version_id)
-        values ($operation, $digest, $expected + 1, $version);
     return selected;
 }
 
--- postgres_materials::read, the owner's: `SELECT kind,length,checksum,
--- chunk_count FROM td_mta.config_materials WHERE id=$1 LIMIT 2` and
--- `SELECT ordinal,bytes FROM td_mta.config_material_chunks WHERE
--- material_id=$1 ORDER BY ordinal LIMIT 3`, the chunks now the content
--- blob. td-mta holds the kind (Kind), length and checksum (Integrity)
--- as it did. A service's read, through the td_mta_service views over
--- its bindings, is the service-material landing's.
+-- A stored secret by its id, for the owner: a configuration is selected
+-- only if every service can load what it names. td-mta holds the content
+-- to its kind, length and checksum. A service reads what it is bound to
+-- with service_material.
 query material(id bytes(16)) for owner {
     select kind, length, checksum, content from config_materials
     where id = $id
@@ -2228,68 +1930,6 @@ command material_add(id bytes(16), kind u8, length u32, checksum bytes(32),
         else epoch;
     insert config_materials (id, kind, length, checksum, content)
         values ($id, $kind, $length, $checksum, $content);
-}
-
--- postgres_usage_audit::audit's aggregate over the account's blobs:
--- `coalesce(sum(b.length),0)`, `count(*)` and the lengths summed
--- `FILTER (WHERE EXISTS (.. td_mta.leases ..))` and `FILTER (WHERE
--- EXISTS (.. td_mta.submissions s .. s.transmitted_blob_id=b.id))`, of
--- those that count in the queue (PostgreSQL counts all that it keeps), as
--- a row a blob that td-mta sums, in the snapshot that read
--- account_state and account_usage. Pages run in id order from `after`
--- inclusive (all zeros first): a cut page continues by token, and a
--- whole page of 4,096 from the successor of its last id.
-query usage_blobs(account bytes(16), after bytes(16))
-        for owner {
-    select b.id, b.length,
-        exists(select blob_id from leases as l
-            where l.account = b.account and l.blob_id = b.id) as leased,
-        exists(select id from submissions as s using submissions_queued
-            where s.account = b.account and s.transmitted_blob_id = b.id
-                and s.charged)
-            as queued
-    from blobs as b
-    where b.account = $account and b.id >= $after
-    order by key limit 4096
-}
-
--- Its `(SELECT count(*) FROM td_mta.submissions s WHERE s.account=$1)`:
--- the ids of those that count in the queue, which td-mta counts, paged as
--- usage_blobs.
-query usage_submissions(account bytes(16), after bytes(16))
-        for owner {
-    select id from submissions
-    where account = $account and id >= $after and charged
-    order by key limit 4096 scan 4096
-}
-
--- postgres_account_audit::inspect's `SELECT EXISTS (SELECT 1 FROM
--- td_mta.mailboxes WHERE account=$1 AND role IS NOT NULL GROUP BY role
--- COLLATE "C" HAVING count(*)>1)`: the account's mailboxes with a
--- role, in id order from `after` inclusive and paged as usage_blobs,
--- among which td-mta looks for a role named twice.
-query mailbox_roles(account bytes(16), after bytes(16))
-        for owner {
-    select id, role from mailboxes
-    where account = $account and id >= $after and role is not null
-    order by key limit 4096 scan 4096
-}
-
--- postgres_account_audit::bodies: `SELECT a.sequence,a.floor,b.length,
--- b.digest,b.created_at,b.chunk_count,b.changed,(SELECT count(*) FROM
--- td_mta.blob_chunks c ..),b.id FROM td_mta.accounts a JOIN
--- td_mta.blobs b ON b.account=a.id WHERE a.id=$1 AND ($2::bytea IS
--- NULL OR b.id>$2) ORDER BY b.id LIMIT 1`, a blob a round trip; here a
--- page of them from `after` inclusive, paged as usage_blobs, each with
--- its body, which td-mta reads by BlobRead as with_verified_body read
--- the chunks. The sequence and floor are account_state's in the same
--- snapshot; the chunk count and ordinals are the blob's manifest,
--- which td-db verifies on every read.
-query audit_blobs(account bytes(16), after bytes(16))
-        for owner {
-    select id, length, digest, created_at, changed, body from blobs
-    where account = $account and id >= $after
-    order by key limit 256
 }
 
 -- ---- the rest of JMAP's reads (landing 4c) ------------------------------
@@ -2357,34 +1997,13 @@ query blob_lease(account bytes(16), blob bytes(16))
     where account = $account and blob_id = $blob
 }
 
--- Snapshot::summary: `SELECT blob_id,body_length,body_digest,fields FROM
--- td_mta.blob_summaries WHERE account=$1 AND blob_id=ANY($2) AND
--- version=$3 ORDER BY blob_id LIMIT 16`, the four-element array as its
--- four blob_summary_fields rows, one row a field in blob then ordinal
--- order. td-mta compares length and digest with the email's blob as
--- before. The version is a residual; its scan is the 16 probes' rows
--- and their 16 cursor ends: when a row is at another version the limit
--- is never reached, so the last probe's end is visited too (DESIGN.md
--- 13, rule 1). A field past 4,000 bytes with its key is held in td-db's
--- overflow pages (td-db DESIGN.md 8).
-query summary_rows(account bytes(16), blobs [bytes(16); 16], version u32)
-        for owner {
-    select s.blob_id, s.body_length, s.body_digest, f.ordinal, f.field
-    from blob_summaries as s
-        join blob_summary_fields as f limit 4
-            on f.account = s.account and f.blob_id = s.blob_id
-    where s.account = $account and s.blob_id in $blobs
-        and s.version = $version
-    limit 16 scan 32
-}
-
 -- postgres_read_search's descriptor read, `SELECT blob_id,body_length,
 -- body_digest,octet_length(fields),fields_digest FROM td_mta.blob_search
 -- WHERE account=$1 AND blob_id=ANY($2) AND version=$3 ORDER BY blob_id
 -- LIMIT 16`, and Snapshot::search_fields' `substring(s.fields FROM
 -- n*65536+1 FOR 65536) .. generate_series` chunk read, which is a
 -- BlobRead of `fields`: the blob's length is its octet_length, as no
--- statement reads a blob's length (gap 17). Its scan is summary_rows'.
+-- statement reads a blob's length (gap 17).
 query search_descriptors(account bytes(16), blobs [bytes(16); 16],
                          version u32) for frontend, owner {
     select blob_id, body_length, body_digest, fields, fields_digest,
@@ -2392,18 +2011,6 @@ query search_descriptors(account bytes(16), blobs [bytes(16); 16],
     from blob_search
     where account = $account and blob_id in $blobs and version = $version
     limit 16 scan 32
-}
-
--- Snapshot::mime_evidence: `SELECT body_length,body_digest,header_bytes,
--- part_table,chunk_hashes,manifest_digest FROM
--- td_mta.blob_interpretations WHERE account=$1 AND blob_id=$2 AND
--- version=$3`; the part table is a blob td-mta reads by BlobRead.
-query interpretation(account bytes(16), blob bytes(16), version u32)
-        for owner {
-    select body_length, body_digest, header_bytes, part_table, chunk_hashes,
-        manifest_digest
-    from blob_interpretations
-    where account = $account and blob_id = $blob and version = $version
 }
 
 -- Snapshot::mailboxes, an email's mailboxes past 4a's prefix: `SELECT
@@ -2570,115 +2177,6 @@ query submission_page_desc_tie(account bytes(16), identity bytes(16),
     order by key limit 1025
 }
 
--- ---- the metadata audit (postgres_metadata_audit, its view) -------------
---
--- postgres_metadata_view::View::query: `SELECT * FROM td_mta.{name}
--- WHERE account=$1 [AND ({columns})=|>({key})] ORDER BY {columns} LIMIT
--- 1`, a row a round trip over the canonical tables, as one query a
--- table here that returns a page of rows in key order: next is the
--- rows past a key, and get, which the sweep asks only of rows keyed by
--- one id (an email's blob and thread, a membership's mailbox), is a
--- page from that id whose first row has it. The account's sequence and
--- floor (`SELECT sequence,floor .. LIMIT 2`) are account_state's in the
--- same snapshot.
--- 4b's audit_blobs reads blobs and 4a's mailbox_list mailboxes (at
--- most 256 an account). Imports are keyed by source_ref here, so their
--- pages run in (instance, kind, source_ref) order, not the (instance,
--- kind, source_account, source_object) order of td-mta's key: the
--- sweep orders what it reads by its own key (the commit message's
--- decisions).
-
-query audit_emails(account bytes(16), after bytes(16)) for owner {
-    select id, blob_id, thread_id, received_at, origin, peer_family,
-        peer_octets, gateway, tls, ehlo, reverse_path, receipt_count,
-        changed
-    from emails where account = $account and id >= $after
-    order by key limit 256
-}
-
--- The view's `SELECT ordinal,address FROM td_mta.smtp_receipt_recipients
--- WHERE account=$1 AND email_id=$2 ORDER BY ordinal LIMIT 1001` for an
--- email it reads; the table's check holds the ordinals under 1,000,
--- and td-mta holds them to receipt_count and to 0, 1, .. in order.
-query audit_receipt_recipients(account bytes(16), email bytes(16))
-        for owner {
-    select ordinal, address from smtp_receipt_recipients
-    where account = $account and email_id = $email
-    order by key limit 1000
-}
-
-query audit_memberships(account bytes(16), email bytes(16),
-                        mailbox bytes(16)) for owner {
-    select email_id, mailbox_id, changed from memberships
-    where account = $account and (email_id, mailbox_id) >= ($email, $mailbox)
-    order by key limit 1024
-}
-
--- Past (email, keyword), exclusive as the view's `>`: td-mta passes all
--- zeros and '' first, below every key (a keyword holds a byte), then
--- the last row's key, since a 255-byte keyword has no successor the
--- parameter holds.
-query audit_keywords(account bytes(16), email bytes(16), keyword text(255))
-        for owner {
-    select email_id, keyword, changed from keywords
-    where account = $account and (email_id, keyword) > ($email, $keyword)
-    order by key limit 1024
-}
-
-query audit_threads(account bytes(16), after bytes(16))
-        for owner {
-    select id, changed from threads where account = $account and id >= $after
-    order by key limit 1024
-}
-
--- Past (message_id, email), exclusive, as audit_keywords: '' and all
--- zeros first, then the last row's key.
-query audit_anchors(account bytes(16), message_id text(1004),
-                    email bytes(16)) for owner {
-    select message_id, email_id, changed from thread_anchors
-    where account = $account
-        and (message_id, email_id) > ($message_id, $email)
-    order by key limit 256
-}
-
-query audit_submissions(account bytes(16), after bytes(16))
-        for owner {
-    select id, email_id, thread_id, identity_id, transmitted_blob_id,
-        reverse_path, send_at, expires_at, recipient_count, completed_at,
-        notification, notification_email_id, changed
-    from submissions where account = $account and id >= $after
-    order by key limit 256
-}
-
-query audit_recipients(account bytes(16), submission bytes(16),
-                       ordinal u32) for owner {
-    select submission_id, ordinal, address, state, uncertain, attempt_id,
-        attempt_count, last_attempt_at, phase, next_attempt_at, rcpt_reply,
-        data_reply, reason, diagnostic, changed
-    from recipients
-    where account = $account
-        and (submission_id, ordinal) >= ($submission, $ordinal)
-    order by key limit 256
-}
-
-query audit_leases(account bytes(16), after bytes(16))
-        for owner {
-    select blob_id, device_id, expires_at, uses, changed from leases
-    where account = $account and blob_id >= $after
-    order by key limit 1024
-}
-
-query audit_imports(account bytes(16), instance bytes(16), kind u8,
-                    ref bytes(32)) for owner {
-    select source_instance, source_kind, source_ref, source_account,
-        source_object, local_object, historical_blob, source_digest, changed
-    from imports
-    where account = $account
-        and (source_instance, source_kind, source_ref)
-            >= ($instance, $kind, $ref)
-    order by key limit 256
-}
-
 -- ---- Mailbox/set and Email/set's rest (landing 4c) ----------------------
 --
 -- postgres_mailbox_set (folder creation; its deletion is 4a's
@@ -2799,12 +2297,7 @@ command draft_attachments(account bytes(16), next u64, device bytes(16),
 -- and `$seen`, the anchor, the mailbox's changed and the three change
 -- rows `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,2,$5)`. The
 -- clock is the store's, one value a Txn, as PostgreSQL's admission time
--- stamped the email. Returns it. write_blob's summaries and
--- interpretation are
--- 4a's receive_summaries and receive_interpretations, called after this
--- with the one account; an interpretation whose chunk_hashes
--- (bytes(..32768): 16,384 bytes for a 32 MiB draft) puts its row past
--- 4,000 bytes is held in td-db's overflow pages. The blob_ids probe
+-- stamped the email. Returns it. The blob_ids probe
 -- reads one key's existence, which the INSERT's conflict reveals as
 -- well (receive_deliver's).
 command draft_create(account bytes(16), next u64, email bytes(16),
@@ -2849,9 +2342,8 @@ command draft_create(account bytes(16), next u64, email bytes(16),
         else integrity;
     update threads set changed = $next
         where account = $account and id = $thread and not $new_thread;
-    insert emails (account, id, blob_id, thread_id, received_at, origin,
-            changed)
-        values ($account, $email, $blob, $thread, now(), 2, $next);
+    insert emails (account, id, blob_id, thread_id, received_at, changed)
+        values ($account, $email, $blob, $thread, now(), $next);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, $next);
     let joined = insert mailbox_threads (account, mailbox_id, thread_id,
@@ -3060,13 +2552,6 @@ query attempt_body(account bytes(16), submission bytes(16), route text(64),
                 and r.route_name = $route and r.destination = $destination
         join blobs as b on b.account = s.account and b.id = s.transmitted_blob_id
     where s.account = $account and s.id = $submission and s.completed_at is null
-}
-
--- The recipients an attempt's outcome is reserved for.
-query attempt_reservation(account bytes(16), attempt bytes(16))
-        for owner {
-    select ordinals from attempt_final_reservations
-    where account = $account and attempt_id = $attempt
 }
 
 -- ---- an attempt's publications ------------------------------------------
@@ -3300,26 +2785,6 @@ query route_active_attempt(account bytes(16), route text(64))
     where account = $account and route_name = $route and active
 }
 
--- reclaim_abandoned's release_canceled candidates, `.. a.active AND
--- NOT EXISTS(SELECT 1 FROM td_mta.route_owners o ..)`: the active
--- attempts of no current owner (after 4a's route_reclaim clears the
--- lapsed owners' fences), which td-mta then tests as release_canceled
--- does and names to it one a call. Start after the empty name,
--- then after the last route returned. Active names are unique.
-query abandoned_attempts(account bytes(16), after text(64))
-        for owner {
-    select attempt_id, submission_id, route_name, destination, generation
-    from submission_attempts as a using active_route_attempt
-    where a.account = $account and a.active and a.route_name > $after
-        and not exists(select generation from route_owners as o
-            where o.account = $account and o.route_name = a.route_name
-                and o.destination = a.destination
-                and o.generation = a.generation
-                and o.owner_boot = a.owner_boot
-                and o.operation = a.owner_operation)
-    order by key limit 1024 scan 2049
-}
-
 -- postgres_route_owners::release_canceled, one active attempt a call
 -- (td-mta names those its snapshot finds canceled: the route's one for
 -- recovery, which requires exactly one, or with `route` null the
@@ -3530,31 +2995,6 @@ command route_health_repair(account bytes(16), route text(64),
             and destination = $destination;
 }
 
--- ---- the route owner's upkeep (postgres_route_owners) ----------------------
-
--- Page all names in key order, starting with the empty string.
--- Recheck retire_obsolete's eligibility at the commit clock. A
--- protected owner cannot hold up a later page of idle owners.
-query route_owner_page(account bytes(16), after text(64))
-        for owner {
-    select route_name from route_owners
-        where account = $account and route_name > $after
-        order by key limit 64
-}
-
-command route_owners_retire(account bytes(16), route text(64), names [text(64); 64])
-        for owner {
-    for name in $names {
-        delete from route_owners
-            where account = $account and route_name = name and route_name != $route
-                and (expires_at is null or expires_at <= now())
-                and last_clock < now() - 604800000
-                and not exists(select attempt_id from submission_attempts as a
-                    using active_route_attempt
-                    where a.account = $account and a.route_name = name and a.active);
-    }
-}
-
 -- ---- the queue's lifecycle and uploads (slice 4d, second part) ------------
 --
 -- postgres_uploads' publication and lease reclamation,
@@ -3647,10 +3087,6 @@ command lease_reclaim(account bytes(16), blobs [bytes(16); 16])
 -- and `INSERT INTO td_mta.leases VALUES($1,$2,$3,$4,3,$5)`: the
 -- device's lease until the clock plus `ttl` (upload_expiry_seconds in
 -- milliseconds), three uses. Returns the creation and expiry times.
--- write_blob's summaries and interpretation are not here: 4a's
--- receive_summaries and receive_interpretations guard on an email,
--- which an upload has not (the blob landing's calls, as
--- submission_publish's).
 command upload_publish(account bytes(16), next u64, device bytes(16),
                        blob bytes(16), body blob, bytes u64,
                        digest bytes(32), ttl time, body_cap u64,
@@ -3687,8 +3123,7 @@ command upload_publish(account bytes(16), next u64, device bytes(16),
 -- p.next_attempt_at IS NOT NULL))) AND ($5::bytea IS NULL OR
 -- (s.expires_at,s.id)>($6,$5)) ORDER BY s.expires_at,s.id LIMIT 65`, by
 -- the new submissions_expiry (ties by id, the primary key suffix), from
--- `lower` inclusive; expiry_candidates_tie continues a cursor's
--- expires_at past its id, and this then from the next millisecond. The
+-- `lower` inclusive. The
 -- route is an exists, not a join, which would filter after the limit
 -- (DESIGN.md 13, rule 5). The pending exists reads the new partial
 -- index recipients_pending, whose predicate is PostgreSQL's: an entry
@@ -3714,30 +3149,6 @@ query expiry_candidates(account bytes(16), route text(64),
     order by key limit 65 scan 16384
 }
 
-query expiry_candidates_tie(account bytes(16), route text(64),
-                            destination bytes(32), expires time,
-                            after bytes(16))
-        for owner {
-    select s.id, s.expires_at from submissions as s using submissions_expiry
-    where s.account = $account and s.expires_at = $expires and s.id > $after
-        and s.completed_at is null
-        and exists(select submission_id from submission_routes as r
-            where r.account = $account and r.submission_id = s.id
-                and r.route_name = $route and r.destination = $destination)
-        and exists(select ordinal from recipients as p using recipients_pending
-            where p.account = $account and p.submission_id = s.id
-                and (state in (1, 2, 3)
-                    or (state = 7 and next_attempt_at is not null)))
-    order by key limit 65 scan 16384
-}
-
--- publish()'s `SELECT published_at FROM td_mta.queue_expiry_progress
--- WHERE singleton FOR UPDATE`, read in the snapshot; expiry_batch_publish
--- holds its rate limit at commit.
-query expiry_progress() for owner {
-    select published_at from queue_expiry_progress where singleton = true
-}
-
 -- The account's message that has waited longest to be sent, for the
 -- operator's `status`: every submission expires equally long after it was
 -- handed in, so the first to expire is the first that was handed in. An
@@ -3747,27 +3158,6 @@ query queue_oldest(account bytes(16)) for owner {
     select s.send_at from submissions as s using submissions_expiry
     where s.account = $account and s.completed_at is null
     order by key limit 1 scan 10001
-}
-
--- postgres_final_capacity::expiry_subset: `SELECT c.attempt_id,
--- c.ordinals,a.active FROM td_mta.attempt_final_reservations c JOIN
--- td_mta.submission_attempts a USING(account,attempt_id) WHERE
--- c.account=$1 AND a.submission_id=$2 ORDER BY c.attempt_id LIMIT 1`.
--- The submission's test is an exists, so it filters before the limit;
--- an account holds at most 1,024 reservations, each a visit, so a scan
--- of 1,025 is whole. The join reads `active`, which td-mta requires
--- (Integrity otherwise); the foreign key holds the attempt.
-query expiry_subset(account bytes(16), submission bytes(16))
-        for owner {
-    select c.attempt_id, c.ordinals, a.active
-    from attempt_final_reservations as c
-        join submission_attempts as a
-            on a.account = c.account and a.attempt_id = c.attempt_id
-    where c.account = $account
-        and exists(select attempt_id from submission_attempts as x
-            where x.account = $account and x.attempt_id = c.attempt_id
-                and x.submission_id = $submission)
-    order by key limit 1 scan 1025
 }
 
 -- publish()'s recipients without a reserved subset: `SELECT ordinal,
@@ -3786,21 +3176,6 @@ query expiry_recipients(account bytes(16), submission bytes(16))
     where account = $account and submission_id = $submission
         and (state in (1, 2, 3) or (state = 7 and next_attempt_at is not null))
     order by key limit 100
-}
-
--- With one: `.. WHERE account=$1 AND submission_id=$2 AND attempt_id=$3
--- AND state=2 AND phase=3 ORDER BY ordinal LIMIT 101 FOR UPDATE`; a
--- submission holds at most 1,000 recipients.
-query expiry_reserved(account bytes(16), submission bytes(16),
-                      attempt bytes(16))
-        for owner {
-    select ordinal, state, uncertain, attempt_id, attempt_count,
-        last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
-        reason, changed
-    from recipients
-    where account = $account and submission_id = $submission
-        and attempt_id = $attempt and state = 2 and phase = 3
-    order by key limit 101 scan 1001
 }
 
 -- publish()'s writes after relay_begin, and for a reserved subset after
@@ -3893,18 +3268,6 @@ command submission_expire(account bytes(16), next u64, submission bytes(16),
     }
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 0, 5, 2, $submission);
-}
-
--- postgres_queue_expiry::receipt: `SELECT request_digest,
--- submission_id,recipient_count,cutoff_at,published_at,old_sequence,
--- new_sequence FROM td_mta.submission_expiry_receipts WHERE account=$1
--- AND operation=$2`, for inspect's and publish's replay.
-query expiry_receipt(account bytes(16), operation bytes(16))
-        for owner {
-    select request_digest, submission_id, recipient_count, cutoff_at,
-        published_at, old_sequence, new_sequence
-    from submission_expiry_receipts
-    where account = $account and operation = $operation
 }
 
 -- Each submission keeps its own digest, receipt and adjacent
@@ -4219,32 +3582,6 @@ command attempts_retire(account bytes(16), next u64,
     }
 }
 
--- On capacity from submission_retire, commit a sweep separately.
--- Another worker can retire the submission between sweeps, so absence is stale.
--- Says whether more expired rows remain.
--- Repeat while any do, then retry retirement. If excess rows are
--- still live, defer until they age out. Isolate the refused call by
--- index and replan the other submissions without it. No parent is
--- removed here.
-command submission_receipts_sweep(account bytes(16), submission bytes(16))
-        for owner {
-    require one submissions
-        where account = $account and id = $submission else stale;
-    require one submissions
-        where account = $account and id = $submission
-            and completed_at is not null and notification != 1
-        else integrity;
-    delete from submission_expiry_receipts
-            using submission_expiry_receipts_submission
-        where account = $account and submission_id = $submission
-            and published_at < now() - 3600000 limit 64;
-    let expired = select count(*) from submission_expiry_receipts
-            using submission_expiry_receipts_submission
-        where account = $account and submission_id = $submission
-            and published_at < now() - 3600000 limit 1;
-    return expired = 1;
-}
-
 -- The rest of retire_locked for one submission td-mta's snapshot took
 -- (retention_candidates in order, the MAX_RECIPIENTS 2,048 and
 -- MAX_BYTES fit applied), after its attempts_retire calls: none of its
@@ -4377,8 +3714,7 @@ query notice_recipients(account bytes(16), submission bytes(16), first u32)
 -- td_mta.submissions SET notification=2,notification_email_id=$3,
 -- changed=$4` and `INSERT INTO td_mta.changes VALUES($1,$2,3,5,2,$3)`.
 -- The email and blob are stamped `at`, the locked time (check_locked's
--- sample). write_blob's summaries and interpretation are not here: 4a's
--- calls guard on an email's changed, which relay may not select.
+-- sample).
 command notice_publish(account bytes(16), next u64, submission bytes(16),
                        email bytes(16), thread bytes(16), mailbox bytes(16),
                        blob bytes(16), body blob, bytes u64, digest bytes(32),
@@ -4430,9 +3766,8 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, $at, $next, $body);
     insert threads (account, id, changed) values ($account, $thread, $next);
-    insert emails (account, id, blob_id, thread_id, received_at, origin,
-            changed)
-        values ($account, $email, $blob, $thread, $at, 4, $next);
+    insert emails (account, id, blob_id, thread_id, received_at, changed)
+        values ($account, $email, $blob, $thread, $at, $next);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, $next);
     insert mailbox_threads (account, mailbox_id, thread_id, total, unread)
@@ -4486,13 +3821,11 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
 --
 -- postgres_acme, postgres_service_materials' bindings and views,
 -- postgres_materials' service read, postgres_logs, postgres_maintenance
--- and runtime_barrier, write_blob's summaries and interpretation for the
--- publications that carry no email td-mta's guard may read, and
--- postgres_failure_notice::store_refused, receive's notice. ACME's
--- writes guard on the row's revision, as PostgreSQL's WHERE did; the
--- log's on its next_id; the owner's on the selection. The derived-row
--- calls and receive_notice keep the guarded-Txn model: they follow the
--- head of their Txn (gap 11's facade rule).
+-- and runtime_barrier, and postgres_failure_notice::store_refused,
+-- receive's notice. ACME's writes guard on the row's revision, as
+-- PostgreSQL's WHERE did; the log's on its next_id; the owner's on the
+-- selection. receive_notice keeps the guarded-Txn model: it follows the
+-- head of its Txn (gap 11's facade rule).
 
 -- ---- ACME (postgres_acme): the acme login's, and the owner's -----------------
 
@@ -4601,31 +3934,13 @@ command acme_publish(profile text(64), owner bytes(16), revision u64,
         where profile = $profile;
 }
 
--- active(), unscoped: `SELECT active_generation,chain,key,settings_hash
--- FROM td_mta.acme_profiles WHERE profile=$1 AND active_generation>0`;
--- no row is Conflict.
-query acme_active(profile text(64)) for owner {
-    select active_generation, chain, key, settings_hash
-    from acme_profiles using acme_profiles_profile_key
-    where profile = $profile and active_generation > 0
-}
-
--- generations(), unscoped: `SELECT profile,active_generation FROM
--- td_mta.acme_profiles ORDER BY profile LIMIT 17`; a 17th row is
--- td-mta's Capacity.
-query acme_generations() for owner {
-    select profile, active_generation
-    from acme_profiles using acme_profiles_profile_key
-    order by key limit 17
-}
-
 -- ---- service materials (postgres_service_materials, the views) --------------
 --
 -- PostgreSQL's td_mta_service views filtered the bindings on
 -- `b.login = SESSION_USER`, a service login td_mta_ROLE. Here the login
 -- is the caller's role, by caller(), mapped to the login the bindings
 -- store, so each service reads its own bindings and no other; the
--- owner and acme read the tables (4b's material, acme_active).
+-- owner and acme read the tables.
 -- PostgreSQL's view joined the selection, so a binding of a version no
 -- longer selected reads as no row.
 
@@ -4954,63 +4269,6 @@ command maintenance_enter(epoch bytes(16)) for owner {
     update runtime_barrier set blocked = true where singleton = true;
 }
 
--- ---- derived rows of a blob without an email (write_blob) --------------------
---
--- write_blob's `INSERT INTO td_mta.blob_summaries(..)` and `INSERT INTO
--- td_mta.blob_interpretations(..)` for upload_publish,
--- submission_publish and notice_publish: their blob has no email to
--- guard on, and relay may not select an email's changed (4a's
--- receive_summaries and receive_interpretations). Each follows its
--- publication in the same Txn and requires the blob it names to be the
--- one that publication wrote, at the account's current sequence, with
--- the digest write_blob gives its derived rows, the blob's own
--- (Integrity); the guard reads the blob by its full key, so the digest
--- costs no visit. The length is not compared: blobs.length is a u64
--- and body_length a u32, and td-db compares no two types. Grants:
--- frontend and relay insert both tables and select blobs;
--- receive selects no blob and keeps 4a's calls.
-
--- The summary, when postgres_summaries::derive gives its four fields,
--- each 1 to 16,384 bytes, a row of its own; one past the inline limit
--- is held in td-db's overflow pages (td-db DESIGN.md 8).
-command blob_summaries_add(account bytes(16), next u64, blob bytes(16),
-                           version u32, length u32, digest bytes(32),
-                           fields [bytes(..16384); 4])
-        for owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one blobs where account = $account and id = $blob
-            and changed = $next and digest = $digest
-        else integrity;
-    require one accounts where id = $account and len($fields) = 4
-        else integrity;
-    insert blob_summaries (account, blob_id, version, body_length,
-            body_digest)
-        values ($account, $blob, $version, $length, $digest);
-    for field, n in $fields {
-        insert blob_summary_fields (account, blob_id, ordinal, field)
-            values ($account, $blob, n, field);
-    }
-}
-
--- The MIME interpretation, when the publication carries one; the part
--- table is an upload.
-command blob_interpretation_add(account bytes(16), next u64, blob bytes(16),
-                                version u32, length u32, digest bytes(32),
-                                header_bytes u32, part_table blob,
-                                chunk_hashes bytes(..32768),
-                                manifest bytes(32))
-        for owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one blobs where account = $account and id = $blob
-            and changed = $next and digest = $digest
-        else integrity;
-    insert blob_interpretations (account, blob_id, version, body_length,
-            body_digest, header_bytes, part_table, chunk_hashes,
-            manifest_digest)
-        values ($account, $blob, $version, $length, $digest, $header_bytes,
-            $part_table, $chunk_hashes, $manifest);
-}
-
 -- ---- receive's notice (postgres_failure_notice::store_refused) ---------------
 
 -- store_refused, in the fanout's Txn for each account whose quota
@@ -5023,13 +4281,11 @@ command blob_interpretation_add(account bytes(16), next u64, blob bytes(16),
 -- (the quotas plus one compact message, which td-mta passes; admit()'s
 -- zero-byte exception kept) and Usage::publish; write_blob's blob_ids
 -- (Conflict) and blobs rows; `INSERT INTO td_mta.threads VALUES($1,$2,
--- $3)`, the email (origin 4), the membership (counted as notice_publish
+-- $3)`, the email, the membership (counted as notice_publish
 -- counts it), the anchor, the Inbox's changed and the change rows
 -- `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,1,$4),($1,$2,2,1,2,$5)`, all at
 -- the clock (clock_timestamp()). Returns the new sequence and the
--- clock. write_blob's summary and interpretation are 4a's
--- receive_summaries and receive_interpretations with the one account,
--- as receive may select the email's changed. receive's guards read
+-- clock. receive's guards read
 -- only receive's grants: the changes' (account, kind, object), the
 -- blob_ids probe as receive_deliver's.
 command receive_notice(account bytes(16), old u64, generation u64,
@@ -5078,9 +4334,8 @@ command receive_notice(account bytes(16), old u64, generation u64,
     insert blobs (account, id, length, digest, created_at, changed, body)
         values ($account, $blob, $bytes, $digest, now(), next, $body);
     insert threads (account, id, changed) values ($account, $thread, next);
-    insert emails (account, id, blob_id, thread_id, received_at, origin,
-            changed)
-        values ($account, $email, $blob, $thread, now(), 4, next);
+    insert emails (account, id, blob_id, thread_id, received_at, changed)
+        values ($account, $email, $blob, $thread, now(), next);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, next);
     insert mailbox_threads (account, mailbox_id, thread_id, total, unread)
@@ -5113,13 +4368,13 @@ command receive_notice(account bytes(16), old u64, generation u64,
 -- raised (Barrier, a new abort). No service writes while it is raised,
 -- as each refuses at its runtime admission (runtime_admission), so the
 -- owner's snapshot holds across them. td-mta reads in a snapshot: no
--- active device (recovery_active_devices, ActiveCredentials); every
+-- active device (ActiveCredentials); every
 -- account's sequence above 0 (recovery_accounts; floor <= sequence is
 -- the table's check); every pending recipient's submission open and
 -- unnotified (recovery_pending, Integrity). Then recovery_quarantine
 -- calls for each submission with pending recipients, 256 of them a
--- call. Drain each account's recovery_attempts and recovery_owners
--- pages before recovery_account. Finish with recovery_release,
+-- call, and recovery_account for each account. Finish with
+-- recovery_release,
 -- which renews the epoch and lowers the barrier only once nothing is
 -- left to clean. A release cut short leaves the barrier raised, the
 -- old epoch and every submission it had not finished open; run again,
@@ -5128,14 +4383,6 @@ command receive_notice(account bytes(16), old u64, generation u64,
 -- mutation (`count(*) .. LIMIT maximum_rows+1`, Capacity) bounded its
 -- one transaction; each Txn here is bounded by its plan, so the bound
 -- has no counterpart and maximum_rows is not read.
-
--- `SELECT EXISTS(SELECT 1 FROM td_mta.devices WHERE revoked_at IS NULL)`,
--- across every account by the active index. A row is ActiveCredentials.
-query recovery_active_devices() for owner {
-    select account, id from devices using devices_active
-    where revoked_at is null
-    limit 1
-}
 
 -- The invalid test's `EXISTS(SELECT 1 FROM td_mta.accounts WHERE
 -- sequence=decode(repeat('00',8),'hex') OR floor>sequence)`, and the
@@ -5227,54 +4474,12 @@ command recovery_quarantine(epoch bytes(16), account bytes(16),
     return quarantined;
 }
 
--- While blocked, repeat until no leases remain, then finish with
--- recovery_account. Clearing leases is idempotent across restarts.
-command recovery_owners(epoch bytes(16), account bytes(16)) for owner {
-    require one store_identity where singleton = true and epoch = $epoch
-        else epoch;
-    require one runtime_barrier where singleton = true else integrity;
-    require one runtime_barrier where singleton = true and blocked
-        else barrier;
-    require one accounts where id = $account and sequence > 0
-        else integrity;
-    let leases = select route_name from route_owners using route_leases
-        where account = $account and owner_boot is not null
-        order by key limit 64;
-    for lease in leases {
-        update route_owners set owner_boot = null, operation = null, expires_at = null
-            where account = $account and route_name = lease.route_name;
-    }
-    let pending = select count(*) from route_owners using route_leases
-        where account = $account and owner_boot is not null limit 1;
-    return pending = 1;
-}
-
--- Drain active attempts under the same barrier as leases. Inactive
--- attempts never enter the scan. Repeat while the result is true.
-command recovery_attempts(epoch bytes(16), account bytes(16)) for owner {
-    require one store_identity where singleton = true and epoch = $epoch
-        else epoch;
-    require one runtime_barrier where singleton = true else integrity;
-    require one runtime_barrier where singleton = true and blocked
-        else barrier;
-    require one accounts where id = $account and sequence > 0
-        else integrity;
-    let held = select attempt_id from submission_attempts using active_route_attempt
-        where account = $account and active order by key limit 64;
-    for x in held {
-        update submission_attempts set active = false
-            where account = $account and attempt_id = x.attempt_id;
-    }
-    let pending = select count(*) from submission_attempts using active_route_attempt
-        where account = $account and active limit 1;
-    return pending = 1;
-}
-
 -- The release's per-account rewrites: `UPDATE td_mta.submission_attempts
--- SET active=false WHERE active` (one remaining page at most);
--- `UPDATE td_mta.route_owners SET owner_boot=NULL,
--- operation=NULL,expires_at=NULL WHERE owner_boot IS NOT NULL` (the
--- last recovery_owners page at most); `DELETE FROM
+-- SET active=false WHERE active` and `UPDATE td_mta.route_owners SET
+-- owner_boot=NULL,operation=NULL,expires_at=NULL WHERE owner_boot IS
+-- NOT NULL` (one page of 64 each: a route holds one active attempt and
+-- one lease, and an account has the few routes its configurations
+-- named); `DELETE FROM
 -- td_mta.attempt_final_reservations` (one an attempt); `UPDATE
 -- td_mta.accounts SET floor=sequence`. The account must exist at a
 -- sequence above 0 (Integrity). Each capped write is followed by a
@@ -5349,214 +4554,27 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
     update runtime_barrier set blocked = false where singleton = true;
 }
 
--- ---- the capacity report (postgres_capacity::database) -----------------------
+-- ---- search preparation (postgres_search_prepare) --------------------------
 --
--- inspect()'s bounded counts, the owner's, read in one snapshot:
--- `SELECT count(*) FROM (SELECT 1 FROM td_mta.T WHERE account=$1 LIMIT
--- cap+1) bounded`, as a count with the same limit (DESIGN.md 13, rule
--- 7), so cap+1 still tells exhausted from over the cap; a swept table's
--- live rows (postgres_receipt_expiry::live and its siblings: `.. AND
--- created_at>=now-retention`) take the cutoff td-mta computes from the
--- store clock and the table's retention. The queue expiry ledger seeks
--- the cutoff by index. A count cut by scan or storage reads continues
--- by token with its running count. The route health tables use 4d's occupancy
--- read (route_health_keys).
--- The relation size and connection metrics (`pg_total_relation_size`,
--- `pg_stat_activity`, `max_connections`) have no counterpart a role
--- may read (gap 26).
-
--- `SELECT a.id,u.body_bytes,.. FROM td_mta.accounts a LEFT JOIN
--- td_mta.account_usage u .. ORDER BY a.id LIMIT 17`, its usage 4a's
--- account_usage a row (an account without one failed PostgreSQL's
--- read of a null as well); a 17th row is td-mta's refusal.
-query capacity_accounts() for owner {
-    select id from accounts order by key limit 17
-}
-
--- MAX_MAILBOXES 256.
-query capacity_mailboxes(account bytes(16)) for owner {
-    select count(*) from mailboxes where account = $account limit 257
-}
-
--- One past the active quota.
-query capacity_active_devices(account bytes(16)) for owner {
-    select count(*) from devices using devices_active
-    where account = $account and revoked_at is null
-    limit 257
-}
-
-query capacity_attempts(account bytes(16)) for owner {
-    select count(*) from submission_attempts where account = $account
-    limit 1025
-}
-
-query capacity_route_owners(account bytes(16)) for owner {
-    select count(*) from route_owners where account = $account limit 1025
-}
-
--- The claims every reserved ledger adds.
-query capacity_reservations(account bytes(16)) for owner {
-    select count(*) from attempt_final_reservations
-    where account = $account limit 1025
-}
-
--- postgres_queue_expiry::RECEIPT_RETENTION_MS on `published_at`.
-query capacity_expiry_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from submission_expiry_receipts using submission_expiry_receipts_age
-    where account = $account and published_at >= $cutoff limit 1025
-}
-
--- A 65th row indicates a backlog outside the generation window.
-query capacity_selection_receipts() for owner {
-    select count(*) from config_selection_receipts limit 65
-}
-
--- `count(.., "application_logs", None, 65536)`: past a count's 4,096
--- (DESIGN.md 13, rule 3), the slots in pages of 4,096 from `after`
--- inclusive, which td-mta counts. slot is the table's u16 key, so it
--- holds at most 65,536 rows and never passes PostgreSQL's cap.
-query capacity_log_slots(after u16) for owner {
-    select slot from application_logs where slot >= $after
-    order by key limit 4096
-}
-
--- ---- derived rows, body verification and delivery bodies (landing 4g) -----
+-- The owner reads a page of bodies in a snapshot, verifies each by its
+-- digest, derives its search text and stores it with search_put. A Txn
+-- uploads at most 16 new blobs, so it holds eight bodies. Each call
+-- guards itself: the store epoch, and the blob the snapshot read,
+-- present (stale: retired since, which the next page no longer finds)
+-- with its digest and length (integrity). A search row is a function of
+-- the immutable body and its version, so an upsert over a row written
+-- since writes what that writer did, and none advances a sequence.
 --
--- The owner's maintenance over immutable bodies: the summary backfill
--- (postgres_summary_backfill), search preparation
--- (postgres_search_prepare, postgres_search::store), the body scrub
--- (postgres_blob_scrub) and one body's audit (postgres_blob_audit); and
--- the relay's route-scoped body read (postgres_delivery_body). Each
--- read a page in a REPEATABLE READ snapshot and verified each body by
--- its chunks (postgres_body::with_verified_body, blob_metadata); here
--- the body is the blob column, read by BlobRead with each chunk
--- verified against the blob's SHA-256, and blob_metadata's checks
--- (floor <= sequence, changed <= sequence, length <= MAX_BODY_BYTES)
--- are td-mta's over the row and account_state read in the same
--- snapshot. Its chunk count, `(SELECT count(*) FROM td_mta.blob_chunks
--- ..)` against `chunk_count`, has no counterpart: the chunks are the
--- blob, whose length is the writer's word (gap 17).
---
--- postgres_blob_audit::inspect's `SELECT a.sequence,a.floor,b.length,
--- b.digest,b.created_at,b.chunk_count,b.changed,(chunks) FROM
--- td_mta.accounts a JOIN td_mta.blobs b ON b.account=a.id WHERE a.id=$1
--- AND b.id=$2 LIMIT 2` is 4c's blob_read with account_state, both the
--- owner's, in one snapshot; an absent row is its Missing. The summary
--- backfill's `SELECT id FROM td_mta.accounts WHERE id=$1` (Invalid when
--- absent) is 4a's account_state.
---
--- The writes are one call a derived row (summary_put,
--- interpretation_put, then search_put or search_drop), owner only,
--- under the Preparation mode's owner check (the grant). PostgreSQL
--- wrote a page of up to 16 blobs in one transaction; td-db holds 16
--- uploads at once and a Txn's frame is 256 KiB, so td-mta splits a page
--- into Txns that each upload at most 16 new blobs (the part table, the
--- search fields and text: five blobs of every kind, eight of search
--- alone) and encode in the frame (three blobs of four 16,384-byte
--- fields), keeping a blob's calls together and its cursor at the last
--- blob of a committed Txn (the commit's gaps 33 and 34). Each call
--- guards itself, so no head is needed and gap 11 asks nothing of these:
--- the store epoch td-mta compared (lock_and_inspect, whose shared
--- migration lock PostgreSQL held for the transaction; Epoch), and the
--- blob the snapshot read, present (stale: retired since, which td-mta's
--- next page no longer finds) with its digest (Integrity: an id is never
--- reused, so another digest is not the body td-mta derived from). A
--- derived row is a function of the immutable body and its version, so
--- an upsert over a row written since writes what that writer did, and
--- none advances a sequence, as PostgreSQL's did not.
---
--- Search's trigram index. PostgreSQL's GIN index blob_search_candidates
--- (pg_trgm) is mail.tdb's trigram index on candidate_text, a blob: its
--- trigram set is extracted by the connection that uploads the text and
--- stored by the upsert (td-db DESIGN.md 14); the delete drops the row's
--- numbers, which vacuum later reclaims. No statement maintains the
--- index, and search_put and search_drop are the row writes the GIN
--- index followed. An upsert finding 1,024 rows pending is Busy, which
+-- mail.tdb's trigram index on candidate_text, a blob, takes the trigram
+-- set the uploading connection extracted, stored by the upsert (td-db
+-- DESIGN.md 14). An upsert finding 1,024 rows pending is Busy, which
 -- td-mta retries; a text of more than 65,536 distinct trigrams is
 -- stored overflow, always a candidate, which search_page verifies.
---
--- Roles are 4a's rule, every role whose service.rs grants cover the
--- statement's tables.
 
--- postgres_delivery_body::with_submission's `SELECT a.sequence,a.floor,
--- s.transmitted_blob_id,s.changed,b.length,b.digest,b.created_at,
--- b.chunk_count,b.changed,(chunks) FROM td_mta.accounts a JOIN
--- td_mta.submissions s .. JOIN td_mta.submission_routes r .. LEFT JOIN
--- td_mta.blobs b .. WHERE a.id=$1 AND s.id=$2 AND r.route_name=$3 AND
--- r.destination=$4 LIMIT 2`: 4d's attempt_body without its
--- `completed_at IS NULL`, a read that grants no SMTP ownership. The
--- body is the blob (submissions' foreign key holds it, so the LEFT
--- JOIN always finds it); the account's columns are account_state's and
--- the selection's selection_state's, all in one snapshot; no row is its
--- Missing. td-mta keeps the relay role and maximum checks.
-query delivery_body(account bytes(16), submission bytes(16),
-                    route text(64), destination bytes(32))
-        for owner {
-    select s.transmitted_blob_id, s.changed, b.length, b.digest, b.created_at,
-        b.changed as blob_changed, b.body
-    from submissions as s
-        join submission_routes as r
-            on r.account = s.account and r.submission_id = s.id
-                and r.route_name = $route and r.destination = $destination
-        join blobs as b on b.account = s.account and b.id = s.transmitted_blob_id
-    where s.account = $account and s.id = $submission
-}
-
--- The scrub's and search preparation's upper key: `SELECT account,id
--- FROM td_mta.blobs ORDER BY account DESC,id DESC LIMIT 1`.
-query blob_last() for owner {
-    select account, id from blobs order by key desc limit 1
-}
-
--- postgres_blob_scrub::inspect's page: `SELECT a.sequence,a.floor,
--- b.length,b.digest,b.created_at,b.chunk_count,b.changed,(chunks),
--- b.account,b.id FROM td_mta.blobs b JOIN td_mta.accounts a ON
--- a.id=b.account WHERE ($1::bytea IS NULL OR (b.account,b.id)>($1,$2))
--- AND (b.account,b.id)<=($3,$4) ORDER BY b.account,b.id LIMIT $5`, $5
--- the maximum (1 to 256) and one. The cursor is inclusive: td-mta
--- passes all zeros for none and otherwise the successor of the 32-byte
--- key (account, id), and a cursor of all ones, or past `through`, is
--- the end with no query. td-mta takes the first $5 rows. No residual:
--- the page is whole.
-query blob_scrub_page(after_account bytes(16), after_blob bytes(16),
-                      through_account bytes(16), through_blob bytes(16))
-        for owner {
-    select b.account, b.id, a.sequence, a.floor, b.length, b.digest,
-        b.created_at, b.changed, b.body
-    from blobs as b join accounts as a on a.id = b.account
-    where (b.account, b.id) >= ($after_account, $after_blob)
-        and (b.account, b.id) <= ($through_account, $through_blob)
-    order by key limit 257
-}
-
--- postgres_summary_backfill::run_with_options's page: `SELECT
--- a.sequence,a.floor,b.length,b.digest,b.created_at,b.chunk_count,
--- b.changed,(chunks),b.id FROM td_mta.accounts a JOIN td_mta.blobs b ON
--- b.account=a.id WHERE a.id=$1 AND ($2::bytea IS NULL OR b.id>$2) AND
--- EXISTS(SELECT 1 FROM td_mta.emails e WHERE e.account=b.account AND
--- e.blob_id=b.id) ORDER BY b.id LIMIT $3`, $3 the maximum (1 to 16) and
--- one. `after` is inclusive, all zeros for none and the successor of
--- the last id; sequence and floor are account_state's. The email test
--- is a residual: a page cut by its scan, past bodies no email names
--- (uploads, submissions' and notices' bodies), continues by token.
-query backfill_blobs(account bytes(16), after bytes(16))
-        for owner {
-    select b.id, b.length, b.digest, b.created_at, b.changed, b.body
-    from blobs as b
-    where b.account = $account and b.id >= $after
-        and exists(select id from emails as e using emails_blob
-            where e.account = b.account and e.blob_id = b.id)
-    order by key limit 17 scan 4096
-}
-
--- postgres_search_prepare::run's page: blob_scrub_page's, with `AND
--- EXISTS(SELECT 1 FROM td_mta.emails e ..) AND NOT EXISTS(SELECT 1 FROM
--- td_mta.blob_search s WHERE s.account=b.account AND s.blob_id=b.id AND
--- s.version=$5 AND s.body_length=b.length AND s.body_digest=b.digest
--- AND s.candidate_text IS NOT NULL)` and LIMIT $6, the maximum (1 to
--- 16) and one. The cursor is blob_scrub_page's. Both tests are
--- residuals: a page cut by its scan, past prepared or unnamed bodies,
--- continues by token.
+-- Bodies after a cursor, up to a last key, that an email names and that
+-- have no search row of the version and body with a candidate text: 16
+-- and one more. The tests are residuals: a page cut by its scan, past
+-- prepared or unnamed bodies, continues by token.
 query search_prepare_blobs(after_account bytes(16), after_blob bytes(16),
                            through_account bytes(16), through_blob bytes(16),
                            version u32) for owner {
@@ -5573,64 +4591,6 @@ query search_prepare_blobs(after_account bytes(16), after_blob bytes(16),
                 and s.body_digest = b.digest
                 and s.candidate_text is not null)
     order by key limit 17 scan 4096
-}
-
--- The backfill's `INSERT INTO td_mta.blob_summaries(account,blob_id,
--- version,body_length,body_digest,fields) VALUES(..) ON CONFLICT(account,
--- blob_id) DO UPDATE SET version=EXCLUDED.version,..`, when
--- postgres_summaries::derive gives fields: the row, and its four fields
--- as blob_summary_fields rows by ordinal, each replaced. A blob td-mta
--- derives no fields for (skipped) is not written, as PostgreSQL wrote
--- nothing.
-command summary_put(epoch bytes(16), account bytes(16), blob bytes(16),
-                    version u32, length u32, digest bytes(32),
-                    fields [bytes(..16384); 4]) for owner {
-    require one store_identity where singleton = true and epoch = $epoch
-        else epoch;
-    require one blobs where account = $account and id = $blob else stale;
-    require one blobs where account = $account and id = $blob
-            and digest = $digest
-        else integrity;
-    require one store_identity where singleton = true and len($fields) = 4
-        else integrity;
-    insert blob_summaries (account, blob_id, version, body_length,
-            body_digest)
-        values ($account, $blob, $version, $length, $digest)
-        on conflict update set version = $version, body_length = $length,
-            body_digest = $digest;
-    for x, n in $fields {
-        insert blob_summary_fields (account, blob_id, ordinal, field)
-            values ($account, $blob, n, x)
-            on conflict update set field = x;
-    }
-}
-
--- The backfill's `INSERT INTO td_mta.blob_interpretations(account,
--- blob_id,version,body_length,body_digest,header_bytes,part_table,
--- chunk_hashes,manifest_digest) VALUES(..) ON CONFLICT(account,blob_id)
--- DO UPDATE SET ..=EXCLUDED..`, when the structure is asked for and
--- postgres_mime_evidence::prepare_verified gives one; the part table is
--- an upload.
-command interpretation_put(epoch bytes(16), account bytes(16),
-                           blob bytes(16), version u32, length u32,
-                           digest bytes(32), header_bytes u32,
-                           part_table blob, chunk_hashes bytes(..32768),
-                           manifest bytes(32)) for owner {
-    require one store_identity where singleton = true and epoch = $epoch
-        else epoch;
-    require one blobs where account = $account and id = $blob else stale;
-    require one blobs where account = $account and id = $blob
-            and digest = $digest
-        else integrity;
-    insert blob_interpretations (account, blob_id, version, body_length,
-            body_digest, header_bytes, part_table, chunk_hashes,
-            manifest_digest)
-        values ($account, $blob, $version, $length, $digest, $header_bytes,
-            $part_table, $chunk_hashes, $manifest)
-        on conflict update set version = $version, body_length = $length,
-            body_digest = $digest, header_bytes = $header_bytes,
-            part_table = $part_table, chunk_hashes = $chunk_hashes,
-            manifest_digest = $manifest;
 }
 
 -- postgres_search::store with a prepared value: `INSERT INTO
@@ -5660,13 +4620,3 @@ command search_put(epoch bytes(16), account bytes(16), blob bytes(16),
             incomplete = $incomplete;
 }
 
--- postgres_search::store's refusal: `DELETE FROM td_mta.blob_search
--- WHERE account=$1 AND blob_id=$2`, so a refused rebuild keeps no
--- earlier, incompatible evidence. No row, or no blob, deletes nothing,
--- as PostgreSQL's did.
-command search_drop(epoch bytes(16), account bytes(16), blob bytes(16))
-        for owner {
-    require one store_identity where singleton = true and epoch = $epoch
-        else epoch;
-    delete from blob_search where account = $account and blob_id = $blob;
-}

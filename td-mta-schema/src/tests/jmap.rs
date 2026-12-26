@@ -1,7 +1,7 @@
 //! Landing 4c's statements run in td-db's executor: Email/get's
-//! metadata, bodies, values and derived rows, Thread/get,
-//! EmailSubmission/get and /query, calculateTotal and the metadata
-//! audit, then folder creation, draft creation and filing. Each test
+//! metadata, bodies, values and search descriptors, Thread/get,
+//! EmailSubmission/get and /query, calculateTotal,
+//! then folder creation, draft creation and filing. Each test
 //! drives a statement as td-mta's port would (a snapshot read, td-mta's
 //! decision over it, one guarded Txn) and holds its rows and outcomes to
 //! a model of the PostgreSQL it replaces, written from that SQL, at
@@ -137,27 +137,6 @@ command s4_signatures(account bytes(16), email bytes(16),
                 'example.org', 's1', case when n = 1 then null else 256 end);
     }
 }
-command s4_summary(account bytes(16), blob bytes(16), version u32,
-                   length u32, fields [bytes(..16384); 4]) for owner {
-    insert blob_summaries (account, blob_id, version, body_length,
-            body_digest)
-        values ($account, $blob, $version, $length,
-            x'5555555555555555555555555555555555555555555555555555555555555555');
-    for f, n in $fields {
-        insert blob_summary_fields (account, blob_id, ordinal, field)
-            values ($account, $blob, n, f);
-    }
-}
-command s4_interpretation(account bytes(16), blob bytes(16), version u32,
-                          part blob) for owner {
-    insert blob_interpretations (account, blob_id, version, body_length,
-            body_digest, header_bytes, part_table, chunk_hashes,
-            manifest_digest)
-        values ($account, $blob, $version, 4,
-            x'5555555555555555555555555555555555555555555555555555555555555555',
-            7, $part, x'0102',
-            x'7777777777777777777777777777777777777777777777777777777777777777');
-}
 command s4_leases(account bytes(16), device bytes(16), expires time,
                   ids [bytes(16); 1024]) for owner {
     for x in $ids {
@@ -185,11 +164,9 @@ command s4_smtp_email(account bytes(16), id bytes(16), blob bytes(16),
                       thread bytes(16), count u32) for owner {
     insert threads (account, id, changed) values ($account, $thread, 3)
         on conflict ignore;
-    insert emails (account, id, blob_id, thread_id, received_at, origin,
-            peer_family, peer_octets, gateway, tls, ehlo, reverse_path,
+    insert emails (account, id, blob_id, thread_id, received_at,
             receipt_count, changed)
-        values ($account, $id, $blob, $thread, 9, 1, 4, x'7f000001', null, 1,
-            'mx.example', 'a@example.net', $count, 3);
+        values ($account, $id, $blob, $thread, 9, $count, 3);
 }
 command s4_anchors(account bytes(16), email bytes(16),
                    ids [text(1004); 256]) for owner {
@@ -213,11 +190,6 @@ query d4_recipients(account bytes(16)) for owner {
 query d4_leases(account bytes(16)) for owner {
     select blob_id, device_id, expires_at, uses, changed from leases
     where account = $account order by key limit 4096
-}
-query d4_imports(account bytes(16)) for owner {
-    select source_instance, source_kind, source_ref, source_account,
-        source_object, local_object, historical_blob, source_digest, changed
-    from imports where account = $account order by key limit 4096
 }
 ";
 
@@ -564,13 +536,6 @@ fn email_metadata_and_bodies_are_postgres_s() {
             assert_eq!(V::U(bytes.len() as u64), row[5]);
             assert_eq!(sha(&bytes), row[6]);
         }
-        // The audit's body (4b's audit_blobs): the same read.
-        let audit = m.all(e, OWNER, "audit_blobs", &[a(id(3)), a(zeros())]);
-        assert_eq!(audit.len(), 3);
-        for (row, body) in audit.iter().zip(bodies) {
-            assert_eq!(read_blob(e, &row[5]), body);
-            assert_eq!(row[2], sha(body));
-        }
     });
 }
 
@@ -733,260 +698,61 @@ fn a_blob_read_decides_as_observe_blob() {
     });
 }
 
-// ---- derived rows: summaries, search descriptors, interpretations -------------
-
-/// Summary field `k` of blob `n`: distinct bytes, the first of blob 0
-/// 3,900 bytes, a row near td-db's 4,000-byte inline limit.
-fn field(n: u16, k: u16) -> Vec<u8> {
-    if n == 0 && k == 0 {
-        return vec![0xF5; 3900];
-    }
-    format!("field {n} {k}").into_bytes()
-}
+// ---- search descriptors ---------------------------------------------------------
 
 #[test]
-fn derived_rows_are_postgres_s() {
+fn search_descriptors_are_of_the_asked_version() {
     with_world(64, |m, db, e| {
         account(m, e, 3);
-        account(m, e, 4);
-        let body: &[u8] = b"derived";
-        let blobs: Vec<V> = (0..19).map(|n| nid(0xB2, n)).collect();
+        // Blobs 0 to 15 at version 2, each with fields of its own
+        // length, 16 at version 3, 17 without a search row.
+        let blobs: Vec<V> = (0..18).map(|n| nid(0xB2, n)).collect();
         for x in &blobs {
-            plain_blob(m, db, e, 3, x, body);
+            plain_blob(m, db, e, 3, x, b"derived");
         }
-        plain_blob(m, db, e, 4, &blobs[0], body);
-        // Summaries: blobs 0 to 15 at version 1, 16 at version 2, 17
-        // none, 18 the wide one below at version 9; account 4's blob 0
-        // at version 1.
-        let summary = |acct: u8, n: u16, version: u64| {
-            let fields: Vec<V> = (0..4).map(|k| V::By(field(n, k))).collect();
-            (
-                "s4_summary",
-                vec![a(id(acct)), a(nid(0xB2, n)), u(version), u(4), arr(&fields)],
-            )
+        let version = |n: usize| if n == 16 { 3 } else { 2 };
+        let fields = |n: usize| -> Vec<u8> { vec![n as u8; 100 + 70_000 * (n % 3)] };
+        for (n, x) in blobs[..17].iter().enumerate() {
+            let body = fields(n);
+            let row = vec![
+                a(id(3)),
+                a(x.clone()),
+                u(version(n)),
+                u(4),
+                a(bytes(0x55, 32)),
+                a(blob(&body)),
+                null(),
+                a(V::B(n % 2 == 1)),
+            ];
+            ok(with_bodies(m, db, e, &[&body], &[("s2_search", row)]));
+        }
+        let ask = |m: &mut Mta<'_>, asked: &[V], v: u64| -> Vec<Vec<V>> {
+            let args = [a(id(3)), arr(asked), u(v)];
+            m.query(e, FRONTEND, "search_descriptors", &args)
         };
-        let mut calls: Vec<(&str, Vec<A>)> = (0..16).map(|n| summary(3, n, 1)).collect();
-        calls.push(summary(3, 16, 2));
-        calls.push(summary(4, 0, 1));
-        ok(m.txn(e, OWNER, &calls));
-        // A field of 16,384 bytes, which the column's bound and
-        // PostgreSQL's check admit, is stored in td-db's overflow pages
-        // and read back whole; on blob 18, which no query below asks.
-        let wide: Vec<V> = (0..4)
-            .map(|k| V::By(if k == 0 { vec![0xF6; 16384] } else { vec![1] }))
-            .collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s4_summary",
-                vec![a(id(3)), a(nid(0xB2, 18)), u(9), u(4), arr(&wide)],
-            )],
-        ));
-        let got = m.query(
-            e,
-            OWNER,
-            "summary_rows",
-            &[a(id(3)), arr(&[nid(0xB2, 18)]), u(9)],
-        );
-        let want: Vec<Vec<V>> = (0..4u16)
-            .map(|k| {
-                vec![
-                    nid(0xB2, 18),
-                    V::U(4),
-                    bytes(0x55, 32),
-                    V::U(u64::from(k)),
-                    wide[usize::from(k)].clone(),
-                ]
-            })
-            .collect();
-        assert_eq!(got, want);
-        // PostgreSQL's rows: blob_id, body_length, body_digest and the
-        // array, here a row a field, ORDER BY blob_id.
-        let pg_summaries = |asked: &[V], version: u64| -> Vec<Vec<V>> {
-            let mut ns: Vec<u16> = (0..17u16)
-                .filter(|n| asked.contains(&nid(0xB2, *n)))
-                .filter(|n| if *n == 16 { version == 2 } else { version == 1 })
-                .collect();
-            ns.sort_unstable();
-            ns.iter()
-                .flat_map(|&n| {
-                    (0..4u16).map(move |k| {
-                        vec![
-                            nid(0xB2, n),
-                            V::U(4),
-                            bytes(0x55, 32),
-                            V::U(u64::from(k)),
-                            V::By(field(n, k)),
-                        ]
-                    })
-                })
-                .collect()
-        };
-        let sixteen: Vec<V> = blobs[..16].to_vec();
-        let mixed = vec![
-            blobs[17].clone(),
-            blobs[16].clone(),
-            blobs[15].clone(),
-            nid(0xB2, 40),
-            blobs[0].clone(),
-        ];
-        // 16 blobs one or all at another version: every probe's row and
-        // cursor end visited, the limit never reached.
-        let off_one: Vec<V> = blobs[1..17].to_vec();
-        for (asked, version) in [
-            (&sixteen, 1),
-            (&off_one, 1),
-            (&sixteen, 2),
-            (&mixed, 1),
-            (&mixed, 2),
-            (&mixed, 3),
+        let mixed: Vec<V> = [17, 16, 15, 0].iter().map(|&n| blobs[n].clone()).collect();
+        for (asked, v, found) in [
+            (&blobs[..16], 2, (0..16).collect::<Vec<usize>>()),
+            (&blobs[1..17], 2, (1..16).collect()),
+            (&blobs[..16], 1, vec![]),
+            (&mixed, 2, vec![0, 15]),
+            (&mixed, 3, vec![16]),
         ] {
-            let got = m.query(
-                e,
-                OWNER,
-                "summary_rows",
-                &[a(id(3)), arr(asked), u(version)],
-            );
-            assert_eq!(got, pg_summaries(asked, version), "version {version}");
-        }
-        // 16 blobs of four fields: 64 rows, both limits at their most.
-        assert_eq!(
-            m.query(e, OWNER, "summary_rows", &[a(id(3)), arr(&sixteen), u(1)])
-                .len(),
-            64
-        );
-
-        // Search descriptors: blobs 0 to 15 at version 2, each with a
-        // fields blob of its own length, 16 at version 3, 17 none.
-        let fields = |n: u16| -> Vec<u8> { vec![n as u8; 100 + 70_000 * usize::from(n % 3)] };
-        let bodies: Vec<Vec<u8>> = (0..17).map(fields).collect();
-        for n in 0..17u16 {
-            let version = if n == 16 { 3 } else { 2 };
-            ok(with_bodies(
-                m,
-                db,
-                e,
-                &[&bodies[usize::from(n)]],
-                &[(
-                    "s2_search",
-                    vec![
-                        a(id(3)),
-                        a(nid(0xB2, n)),
-                        u(version),
-                        u(4),
-                        a(bytes(0x55, 32)),
-                        a(blob(&bodies[usize::from(n)])),
-                        null(),
-                        a(V::B(n % 2 == 1)),
-                    ],
-                )],
-            ));
-        }
-        // PostgreSQL's row: blob_id, body_length, body_digest,
-        // octet_length(fields), fields_digest; the port's fields blob
-        // read by BlobRead gives the length and the bytes.
-        let pg_search = |asked: &[V], version: u64| -> Vec<Vec<V>> {
-            (0..17u16)
-                .filter(|n| asked.contains(&nid(0xB2, *n)))
-                .filter(|n| if *n == 16 { version == 3 } else { version == 2 })
-                .map(|n| {
-                    vec![
-                        nid(0xB2, n),
-                        V::U(4),
-                        bytes(0x55, 32),
-                        V::U(fields(n).len() as u64),
-                        bytes(0x66, 32),
-                        V::B(n % 2 == 1),
-                    ]
-                })
-                .collect()
-        };
-        for (asked, version) in [
-            (&sixteen, 2),
-            (&off_one, 2),
-            (&sixteen, 1),
-            (&mixed, 2),
-            (&mixed, 3),
-            (&mixed, 1),
-        ] {
-            let got = m.query(
-                e,
-                FRONTEND,
-                "search_descriptors",
-                &[a(id(3)), arr(asked), u(version)],
-            );
-            let port: Vec<Vec<V>> = got
+            let got = ask(m, asked, v);
+            let want: Vec<Vec<V>> = found
                 .iter()
-                .map(|r| {
-                    let bytes = read_blob(e, &r[3]);
-                    let n = u16::from_be_bytes([r[0].by()[14], r[0].by()[15]]);
-                    assert_eq!(bytes, fields(n));
-                    vec![
-                        r[0].clone(),
-                        r[1].clone(),
-                        r[2].clone(),
-                        V::U(bytes.len() as u64),
-                        r[4].clone(),
-                        r[5].clone(),
-                    ]
+                .map(|&n| {
+                    let parts = [blobs[n].clone(), V::U(4), bytes(0x55, 32)];
+                    let mut row = parts.to_vec();
+                    row.extend([blob(&fields(n)), bytes(0x66, 32), V::B(n % 2 == 1)]);
+                    row
                 })
                 .collect();
-            assert_eq!(port, pg_search(asked, version), "version {version}");
+            assert_eq!(got, want, "version {v}");
+            for (row, &n) in got.iter().zip(&found) {
+                assert_eq!(read_blob(e, &row[3]), fields(n));
+            }
         }
-
-        // Interpretations: blob 0 at version 1, blob 1 at version 2.
-        let part: &[u8] = b"the part table";
-        ok(with_bodies(
-            m,
-            db,
-            e,
-            &[part],
-            &[
-                (
-                    "s4_interpretation",
-                    vec![a(id(3)), a(blobs[0].clone()), u(1), a(blob(part))],
-                ),
-                (
-                    "s4_interpretation",
-                    vec![a(id(3)), a(blobs[1].clone()), u(2), a(blob(part))],
-                ),
-            ],
-        ));
-        for (n, version, found) in [
-            (0, 1, true),
-            (0, 2, false),
-            (1, 2, true),
-            (1, 1, false),
-            (2, 1, false),
-        ] {
-            let got = m.query(
-                e,
-                OWNER,
-                "interpretation",
-                &[a(id(3)), a(blobs[n].clone()), u(version)],
-            );
-            let want: Vec<Vec<V>> = if found {
-                vec![vec![
-                    V::U(4),
-                    bytes(0x55, 32),
-                    V::U(7),
-                    blob(part),
-                    V::By(vec![1, 2]),
-                    bytes(0x77, 32),
-                ]]
-            } else {
-                vec![]
-            };
-            assert_eq!(got, want, "blob {n} version {version}");
-        }
-        let got = m.query(
-            e,
-            OWNER,
-            "interpretation",
-            &[a(id(3)), a(blobs[0].clone()), u(1)],
-        );
-        assert_eq!(read_blob(e, &got[0][3]), part);
     });
 }
 
@@ -1867,283 +1633,6 @@ fn submission_reads_are_postgres_s() {
     });
 }
 
-// ---- the metadata audit -------------------------------------------------------
-
-/// A keyset walk of one audit query: `first` the arguments after the
-/// account, `next` those continuing past a whole page's last row.
-fn audit_walk(
-    m: &mut Mta<'_>,
-    e: &Eng<'_>,
-    name: &str,
-    limit: usize,
-    first: Vec<A>,
-    next: impl Fn(&[V]) -> Option<Vec<A>>,
-) -> Vec<Vec<V>> {
-    let mut out = vec![];
-    let mut position = first;
-    loop {
-        let mut args = vec![a(id(4))];
-        args.extend(position);
-        let (rows, _) = pages_as(m, e, OWNER, name, &args);
-        assert!(rows.len() <= limit);
-        let whole = rows.len() == limit;
-        out.extend(rows);
-        if !whole {
-            return out;
-        }
-        match next(out.last().unwrap()) {
-            Some(p) => position = p,
-            None => return out,
-        }
-    }
-}
-
-/// The successor of a 16-byte id as an argument.
-fn succ(v: &V) -> Option<A> {
-    successor(v.by()).map(|b| a(V::By(b)))
-}
-
-#[test]
-fn the_metadata_audit_reads_what_postgres_reads() {
-    with_world(128, |m, db, e| {
-        account(m, e, 4);
-        account(m, e, 5);
-        let body: &[u8] = b"audited";
-        plain_blob(m, db, e, 4, &id(0xB9), body);
-        plain_blob(m, db, e, 5, &id(0xB9), body);
-        // Account 4: 300 emails from the all-zero id in four mailboxes,
-        // each with four keywords, one of 255 bytes and one above it;
-        // an SMTP email with 1,000 receipt recipients; 1,030 threads;
-        // 300 anchors; 300 submissions and 300 recipients; 1,030 leases;
-        // 300 imports. Account 5 has one of each, which must not show.
-        let mails: Vec<V> = (0..300).map(|n| nid(0, n)).collect();
-        emails(m, e, 4, &id(0xB9), &id(0x79), 5, 2, &mails);
-        emails(m, e, 5, &id(0xB9), &id(0x79), 5, 2, &mails[..1]);
-        let boxes: Vec<V> = (0..4).map(|n| nid(0x40, n)).collect();
-        ok(m.txn(e, OWNER, &[("s4_mailboxes", vec![a(id(4)), arr(&boxes)])]));
-        for c in mails.chunks(100) {
-            let calls: Vec<(&str, Vec<A>)> = boxes
-                .iter()
-                .map(|b| ("s4_members", vec![a(id(4)), a(b.clone()), arr(c)]))
-                .collect();
-            ok(m.txn(e, OWNER, &calls));
-        }
-        let words = [txt("$seen"), txt("a"), V::S("z".repeat(255)), txt("{")];
-        for c in mails.chunks(128) {
-            let calls: Vec<(&str, Vec<A>)> = c
-                .iter()
-                .map(|x| ("s2_keywords", vec![a(id(4)), a(x.clone()), arr(&words)]))
-                .collect();
-            ok(m.txn(e, OWNER, &calls));
-        }
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s4_smtp_email",
-                vec![a(id(4)), a(id(0xEF)), a(id(0xB9)), a(id(0x79)), u(1000)],
-            )],
-        ));
-        let addresses: Vec<V> = (0..1000)
-            .map(|n| txt(&format!("r{n}@example.org")))
-            .collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s2_smtp", vec![a(id(4)), a(id(0xEF)), arr(&addresses)])],
-        ));
-        let threads: Vec<V> = (0..1030).map(|n| nid(0x80, n)).collect();
-        for c in threads.chunks(1024) {
-            ok(m.txn(e, OWNER, &[("s4_threads", vec![a(id(4)), u(3), arr(c)])]));
-        }
-        let mut anchors: Vec<V> = (0..299).map(|n| txt(&format!("<m{n:03}@x>"))).collect();
-        anchors.push(V::S("w".repeat(1004)));
-        for c in anchors.chunks(256) {
-            ok(m.txn(
-                e,
-                OWNER,
-                &[("s4_anchors", vec![a(id(4)), a(zeros()), arr(c)])],
-            ));
-        }
-        let subs: Vec<V> = (0..300).map(|n| nid(0x50, n)).collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s4_submissions",
-                vec![a(id(4)), a(id(0x1D)), a(id(0xB9)), t(7), arr(&subs)],
-            )],
-        ));
-        let ordinals: Vec<V> = (0..256).map(V::U).collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                (
-                    "s2_ordinals",
-                    vec![a(id(4)), a(subs[0].clone()), u(1), null(), arr(&ordinals)],
-                ),
-                (
-                    "s2_ordinals",
-                    vec![
-                        a(id(4)),
-                        a(subs[1].clone()),
-                        u(1),
-                        t(9),
-                        arr(&ordinals[..44]),
-                    ],
-                ),
-            ],
-        ));
-        let leased: Vec<V> = (0..1030).map(|n| nid(0xA0, n)).collect();
-        for c in leased.chunks(1024) {
-            ok(with_bodies(
-                m,
-                db,
-                e,
-                &[body],
-                &[("s4_blobs", vec![a(id(4)), a(blob(body)), arr(c)])],
-            ));
-            ok(m.txn(
-                e,
-                OWNER,
-                &[("s4_leases", vec![a(id(4)), a(id(DEVICE)), t(8), arr(c)])],
-            ));
-        }
-        let mut calls: Vec<(&str, Vec<A>)> = vec![];
-        for n in 0..300u16 {
-            let object = format!("object {}", 299 - n);
-            calls.push((
-                "seed_import",
-                vec![
-                    a(id(4)),
-                    a(id(if n < 150 { 0x11 } else { 0x12 })),
-                    u(if n % 2 == 0 { 1 } else { 3 }),
-                    a(V::By(td_db::checksum::sha256(object.as_bytes()).to_vec())),
-                    a(V::By(b"source".to_vec())),
-                    a(V::By(object.into_bytes())),
-                    a(nid(0x60, n)),
-                    if n % 2 == 0 { null() } else { a(id(0xB9)) },
-                    a(bytes(0x33, 32)),
-                ],
-            ));
-        }
-        for c in calls.chunks(128) {
-            ok(m.txn(e, OWNER, c));
-        }
-        // The model: PostgreSQL's view reads each table's rows of the
-        // account in key order, every column; the dumps here are those
-        // rows, one page of all of them.
-        let dump = |m: &mut Mta<'_>, name: &str| m.query(e, OWNER, name, &[a(id(4))]);
-        let emails_all = dump(m, "d2_emails");
-        assert_eq!(emails_all.len(), 301);
-        let got = audit_walk(m, e, "audit_emails", 256, vec![a(zeros())], |r| {
-            succ(&r[0]).map(|x| vec![x])
-        });
-        assert_eq!(got, emails_all);
-        let members = dump(m, "dump_memberships");
-        assert_eq!(members.len(), 1200);
-        let got = audit_walk(
-            m,
-            e,
-            "audit_memberships",
-            1024,
-            vec![a(zeros()), a(zeros())],
-            |r| match successor(r[1].by()) {
-                Some(b) => Some(vec![a(r[0].clone()), a(V::By(b))]),
-                None => succ(&r[0]).map(|x| vec![x, a(zeros())]),
-            },
-        );
-        assert_eq!(got, members);
-        let keywords = dump(m, "dump_keywords");
-        assert_eq!(keywords.len(), 1200);
-        let got = audit_walk(m, e, "audit_keywords", 1024, vec![a(zeros()), s("")], |r| {
-            Some(vec![a(r[0].clone()), a(r[1].clone())])
-        });
-        assert_eq!(got, keywords);
-        let threads_all = dump(m, "d2_threads");
-        assert_eq!(threads_all.len(), 1031);
-        let got = audit_walk(m, e, "audit_threads", 1024, vec![a(zeros())], |r| {
-            succ(&r[0]).map(|x| vec![x])
-        });
-        assert_eq!(got, threads_all);
-        let anchors_all = dump(m, "d2_anchors");
-        assert_eq!(anchors_all.len(), 300);
-        let got = audit_walk(m, e, "audit_anchors", 256, vec![s(""), a(zeros())], |r| {
-            Some(vec![a(r[0].clone()), a(r[1].clone())])
-        });
-        assert_eq!(got, anchors_all);
-        let subs_all = dump(m, "d4_submissions");
-        assert_eq!(subs_all.len(), 300);
-        let got = audit_walk(m, e, "audit_submissions", 256, vec![a(zeros())], |r| {
-            succ(&r[0]).map(|x| vec![x])
-        });
-        assert_eq!(got, subs_all);
-        let recipients = dump(m, "d4_recipients");
-        assert_eq!(recipients.len(), 300);
-        let got = audit_walk(m, e, "audit_recipients", 256, vec![a(zeros()), u(0)], |r| {
-            Some(vec![a(r[0].clone()), u(r[1].u() + 1)])
-        });
-        assert_eq!(got, recipients);
-        let leases = dump(m, "d4_leases");
-        assert_eq!(leases.len(), 1030);
-        let got = audit_walk(m, e, "audit_leases", 1024, vec![a(zeros())], |r| {
-            succ(&r[0]).map(|x| vec![x])
-        });
-        assert_eq!(got, leases);
-        let imports = dump(m, "d4_imports");
-        assert_eq!(imports.len(), 300);
-        let got = audit_walk(
-            m,
-            e,
-            "audit_imports",
-            256,
-            vec![a(V::By(vec![0; 16])), u(0), a(V::By(vec![0; 32]))],
-            |r| match successor(r[2].by()) {
-                Some(next) => Some(vec![a(r[0].clone()), a(r[1].clone()), a(V::By(next))]),
-                None => Some(vec![
-                    a(r[0].clone()),
-                    u(r[1].u() + 1),
-                    a(V::By(vec![0; 32])),
-                ]),
-            },
-        );
-        assert_eq!(got, imports);
-        // The view's own order, (instance, kind, source_account,
-        // source_object): td-mta's sort of what it read.
-        let mut pg = imports.clone();
-        pg.sort_by(|x, y| (&x[0], &x[1], &x[3], &x[4]).cmp(&(&y[0], &y[1], &y[3], &y[4])));
-        let mut port = got.clone();
-        port.sort_by(|x, y| (&x[0], &x[1], &x[3], &x[4]).cmp(&(&y[0], &y[1], &y[3], &y[4])));
-        assert_eq!(port, pg);
-        assert_ne!(got, pg, "source_ref's order is the view's");
-        // An SMTP email's receipt recipients: 1,000, the limit's most, as
-        // the view's ORDER BY ordinal; another email's none.
-        let receipts = m.query(
-            e,
-            OWNER,
-            "audit_receipt_recipients",
-            &[a(id(4)), a(id(0xEF))],
-        );
-        let want: Vec<Vec<V>> = dump(m, "d2_smtp")
-            .into_iter()
-            .map(|r| vec![r[1].clone(), r[2].clone()])
-            .collect();
-        assert_eq!(receipts.len(), 1000);
-        assert_eq!(receipts, want);
-        let none = m.query(
-            e,
-            OWNER,
-            "audit_receipt_recipients",
-            &[a(id(4)), a(zeros())],
-        );
-        assert!(none.is_empty());
-        // get: a page from an id whose first row has it.
-        let first = &m.query(e, OWNER, "audit_emails", &[a(id(4)), a(nid(0, 7))])[0];
-        assert_eq!(first, &emails_all[7]);
-    });
-}
-
 // ---- writes: the shared harness ---------------------------------------------------
 
 /// Run `f` over a fresh store holding 4a's fixture, its clock too.
@@ -2181,7 +1670,6 @@ const STATE: &[&str] = &[
     "d2_threads",
     "d2_anchors",
     "d2_usage",
-    "d2_interpretations",
     "dump_memberships",
     "dump_keywords",
 ];
@@ -2680,21 +2168,6 @@ fn plan_draft(
             u(caps.1),
         ],
     ));
-    calls.push((
-        "receive_interpretations",
-        vec![
-            arr(&[id(ACCOUNT)]),
-            a(d.email.clone()),
-            a(d.blob.clone()),
-            u(1),
-            u(d.body.len() as u64),
-            a(sha(&d.body)),
-            u(20),
-            a(blob(b"draft parts")),
-            a(V::By(vec![9; 32])),
-            a(bytes(0x7A, 32)),
-        ],
-    ));
     (thread, fresh, calls)
 }
 
@@ -2723,14 +2196,14 @@ fn drafted_state(before: &State, d: &Draft, thread: &V, fresh: bool) -> State {
     } else {
         set(&mut st, "d2_threads", thread, 1, V::U(next));
     }
-    let mut email = vec![
+    let email = vec![
         d.email.clone(),
         d.blob.clone(),
         thread.clone(),
         V::T(NOW),
-        V::U(2),
+        V::N,
+        V::U(next),
     ];
-    email.extend([V::N, V::N, V::N, V::N, V::N, V::N, V::N, V::U(next)]);
     add(&mut st, "d2_emails", 1, email);
     add(
         &mut st,
@@ -2770,21 +2243,6 @@ fn drafted_state(before: &State, d: &Draft, thread: &V, fresh: bool) -> State {
     usage[0] = V::U(usage[0].u() + len);
     usage[1] = V::U(usage[1].u() + 1);
     st.get_mut("d2_account").unwrap()[0][0] = V::U(next);
-    add(
-        &mut st,
-        "d2_interpretations",
-        1,
-        vec![
-            d.blob.clone(),
-            V::U(1),
-            V::U(len),
-            sha(&d.body),
-            V::U(20),
-            blob(b"draft parts"),
-            V::By(vec![9; 32]),
-            bytes(0x7A, 32),
-        ],
-    );
     st
 }
 
@@ -3149,7 +2607,7 @@ fn pg_filing(st: &mut State, email: &V, movement: Option<(&V, &V)>) -> (u8, bool
             .unwrap()
             .retain(|r| !(&r[0] == email && r[1] == txt("$draft")));
     }
-    set(st, "d2_emails", email, 12, V::U(next));
+    set(st, "d2_emails", email, 5, V::U(next));
     add(
         st,
         "dump_changes",

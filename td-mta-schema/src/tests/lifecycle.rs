@@ -62,9 +62,8 @@ command s6_noticed(account bytes(16), completed time?, notification u8,
                 'me@example.org', 0, 99999999999, 1, $completed,
                 $notification,
                 case when $notification = 2 then x else null end, 5);
-        insert submission_routes (account, submission_id, submitting_profile,
-                route_name, destination)
-            values ($account, x, 'default', 'smtp',
+        insert submission_routes (account, submission_id, route_name, destination)
+            values ($account, x, 'smtp',
                 x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0');
     }
 }
@@ -2561,96 +2560,6 @@ fn retention_skips_a_full_page_of_deferred_submissions() {
                 retire_call(11, rest[1][0].clone(), 1),
             ],
         ));
-        // Another worker may have retired a submission between sweeps.
-        let sweep = [
-            relay_hold(NOW),
-            (
-                "submission_receipts_sweep",
-                vec![acct(), a(next[0].clone())],
-            ),
-        ];
-        assert_eq!(m.txn(e, RELAY, &sweep), End::Refused(1, m.code("stale")));
-    });
-}
-
-#[test]
-fn retirement_drains_receipts_without_orphans() {
-    with_world(64, |m, db, e, clock| {
-        seed_owner(m, e, NOW - 10);
-        ok(txn_up(
-            m,
-            e,
-            db,
-            OWNER,
-            &[
-                blobs(100, ids(&[0x70])),
-                usage(1_000, 10, 0, 100, 1),
-                (
-                    "s2_submissions",
-                    vec![
-                        acct(),
-                        a(id(0x70)),
-                        t(0),
-                        t(LATE),
-                        t(NOW - 5),
-                        s(ROUTE),
-                        a(dest(DEST)),
-                        ids(&[0x80]),
-                    ],
-                ),
-            ],
-        ));
-        let sub = || a(id(0x80));
-        let now = 3_600_000;
-        move_to(m, e, clock, NOW, now);
-        let count =
-            |m: &mut Mta<'_>, e: &Eng<'_>| m.all(e, OWNER, "d6_expiry_receipts", &[acct()]).len();
-        for (range, at) in [(0..128, 0), (128..129, 1), (129..193, 2)] {
-            let calls: Vec<Call> = range
-                .map(|n| {
-                    (
-                        "s6_expiry_receipt",
-                        vec![acct(), a(nid(n, 0x34)), sub(), t(at)],
-                    )
-                })
-                .collect();
-            ok(m.txn(e, OWNER, &calls));
-        }
-        let retire = |at| [relay_begin(10, at), retire_call(11, id(0x80), 0)];
-        assert_eq!(count(m, e), 193);
-        assert_eq!(
-            m.txn(e, RELAY, &retire(now)),
-            End::Refused(1, m.code("capacity"))
-        );
-        assert_eq!(count(m, e), 193);
-        let sweep = |at| {
-            [
-                relay_hold(at),
-                ("submission_receipts_sweep", vec![acct(), sub()]),
-            ]
-        };
-        let (none, more) = ([vec![V::B(false)]], [vec![V::B(true)]]);
-        assert_eq!(ok(m.txn(e, RELAY, &sweep(now))), none);
-        assert_eq!(count(m, e), 193);
-        move_to(m, e, clock, now, now + 1);
-        assert_eq!(ok(m.txn(e, RELAY, &sweep(now + 1))), more);
-        assert_eq!(count(m, e), 129);
-        assert_eq!(ok(m.txn(e, RELAY, &sweep(now + 1))), none);
-        assert_eq!(count(m, e), 65);
-        assert_eq!(
-            m.txn(e, RELAY, &retire(now + 1)),
-            End::Refused(1, m.code("capacity"))
-        );
-        assert_eq!(count(m, e), 65);
-        move_to(m, e, clock, now + 1, now + 2);
-        assert_eq!(ok(m.txn(e, RELAY, &sweep(now + 2))), none);
-        let kept = m.all(e, OWNER, "d6_expiry_receipts", &[acct()]);
-        assert_eq!(kept.len(), 64);
-        for (row, n) in kept.iter().zip(129..193) {
-            assert_eq!(row[0], nid(n, 0x34));
-        }
-        ok(m.txn(e, RELAY, &retire(now + 2)));
-        assert_eq!(count(m, e), 0);
     });
 }
 
@@ -2874,16 +2783,6 @@ fn a_retirement_s_guards_refuse_and_apply_nothing() {
                 submission(id(0x89), 1, LATE, Some(NOW - 5), 1),
             ],
         ));
-        for sub in [0xEE, 0x88, 0x89] {
-            let sweep = [
-                relay_hold(NOW),
-                ("submission_receipts_sweep", vec![acct(), a(id(sub))]),
-            ];
-            assert_eq!(
-                m.txn(e, RELAY, &sweep),
-                End::Refused(1, m.code(if sub == 0xEE { "stale" } else { "integrity" }))
-            );
-        }
         let rb = || relay_begin(10, NOW);
         let call = |m: &Mta<'_>, i: u16, n: &str| End::Refused(i, m.code(n));
         let cases = vec![
@@ -3392,13 +3291,6 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
                     blob.clone(),
                     thread.clone(),
                     V::T(NOW - 3),
-                    V::U(4),
-                    V::N,
-                    V::N,
-                    V::N,
-                    V::N,
-                    V::N,
-                    V::N,
                     V::N,
                     V::U(11),
                 ]],

@@ -27,9 +27,8 @@ command s5_submission(account bytes(16), id bytes(16), count u32,
         values ($account, $id, $id, $id, $id, x'01010101010101010101010101010101',
             'me@example.org', 0, $expires, $count, $completed, $notification,
             case when $notification = 2 then $id else null end, false, 5);
-    insert submission_routes (account, submission_id, submitting_profile,
-            route_name, destination)
-        values ($account, $id, 'default', 'smtp',
+    insert submission_routes (account, submission_id, route_name, destination)
+        values ($account, $id, 'smtp',
             x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0');
 }
 command s5_charge(account bytes(16), submission bytes(16)) for owner {
@@ -142,9 +141,8 @@ command s5_routed(account bytes(16), route text(64), destination bytes(32),
                 recipient_count, completed_at, notification, changed)
             values ($account, x, x, x, x, x'01010101010101010101010101010101',
                 'me@example.org', 0, 99999999999, 1, $completed, 0, 5);
-        insert submission_routes (account, submission_id, submitting_profile,
-                route_name, destination)
-            values ($account, x, 'default', $route, $destination);
+        insert submission_routes (account, submission_id, route_name, destination)
+            values ($account, x, $route, $destination);
     }
 }
 query d5_owners(account bytes(16)) for owner {
@@ -1091,12 +1089,6 @@ fn the_sequence_keeps_headroom_for_final_claims() {
                     u(body.len() as u64),
                     a(digest(0x64)),
                     t(NOW),
-                    u(4),
-                    a(V::By(vec![127, 0, 0, 1])),
-                    null(),
-                    u(0),
-                    s("mx.example.net"),
-                    s("a@example.net"),
                     A::Arr(vec![txt("me@example.org")]),
                     null(),
                     u(1 << 40),
@@ -2181,86 +2173,6 @@ fn route_reads_return_their_rows() {
 }
 
 #[test]
-fn the_route_owner_s_upkeep_is_postgres_s() {
-    const IDLE: i64 = 604_800_000;
-    with_world(64, |m, _, e, clock| {
-        claimed(m, e, 1);
-        let now = later(m, e, clock, IDLE + 1_000_000);
-        // (route, last_clock, expires, an active attempt)
-        let owners: &[(&str, i64, Option<i64>, bool)] = &[
-            ("o1", now - IDLE - 1, None, false),
-            ("o2", now - IDLE, None, false),
-            ("o3", now - IDLE - 1, Some(now), false),
-            ("o4", now - IDLE - 1, Some(now + 1), false),
-            ("o5", now - IDLE - 1, None, true),
-        ];
-        for &(route, last, expires, active) in owners {
-            let (boot, op) = if expires.is_some() {
-                (a(id(1)), a(id(2)))
-            } else {
-                (null(), null())
-            };
-            let mut seeds = vec![(
-                "seed_owner",
-                vec![
-                    acct(),
-                    s(route),
-                    a(dest(DEST)),
-                    u(1),
-                    boot,
-                    op,
-                    t(last),
-                    optt(expires),
-                ],
-            )];
-            if active {
-                seeds.push(attempt(id(0x55), route, 1, now, true));
-            }
-            ok(m.txn(e, OWNER, &seeds));
-        }
-        // Cross the former cap and pass over protected leases.
-        let old: Vec<V> = (0..1024).map(|i| txt(&format!("x{i}"))).collect();
-        ok(m.txn(e, OWNER, &[("seed_owners", vec![acct(), A::Arr(old)])]));
-        let mut after = txt("");
-        let mut sizes = vec![];
-        loop {
-            let rows = m.all(e, OWNER, "route_owner_page", &[acct(), a(after.clone())]);
-            let names: Vec<_> = rows.into_iter().map(|r| r[0].clone()).collect();
-            let Some(last) = names.last() else { break };
-            assert!(*last > after);
-            after = last.clone();
-            sizes.push(names.len());
-            ok(m.txn(
-                e,
-                RELAY,
-                &[
-                    hold(now),
-                    ("route_owners_retire", vec![acct(), s(ROUTE), A::Arr(names)]),
-                ],
-            ));
-        }
-        assert_eq!(sizes, [vec![64; 16], vec![6]].concat());
-        // `o.route_name<>$2 AND (o.expires_at IS NULL OR o.expires_at<=$3)
-        // AND o.last_clock<$3-$4 AND NOT EXISTS(active attempt)`.
-        let mut want: Vec<V> = owners
-            .iter()
-            .filter(|(_, last, expires, active)| {
-                !(expires.is_none_or(|x| x <= now) && *last < now - IDLE && !active)
-            })
-            .map(|(r, ..)| txt(r))
-            .collect();
-        want.push(txt(ROUTE));
-        want.sort();
-        let got: Vec<V> = dump(m, e, "d5_owners")
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect();
-        assert_eq!(got, want);
-        assert_eq!(got.len(), 4);
-    });
-}
-
-#[test]
 fn relay_hold_holds_what_relay_begin_does() {
     with_world(48, |m, _, e, clock| {
         claimed(m, e, 1);
@@ -2462,7 +2374,7 @@ fn a_failure_names_one_of_td_mta_s_reasons() {
 
 #[test]
 fn the_attempt_discovery_reads_are_postgres_s() {
-    with_world(64, |m, _, e, clock| {
+    with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
         // The route's one active attempt, whatever its destination.
         let route = |m: &mut Mta<'_>, e: &Eng<'_>, route: &str| {
@@ -2535,24 +2447,5 @@ fn the_attempt_discovery_reads_are_postgres_s() {
         assert!(active(m, e, "r3", 0xD1).is_empty());
         assert_eq!(active(m, e, "r3", DEST), [vec![id(0xC3), V::U(1)]]);
         assert!(!busy(m, e, "r6"));
-        // reclaim_abandoned's `a.active AND NOT EXISTS(current owner)`.
-        let abandoned = |m: &mut Mta<'_>, e: &Eng<'_>| -> Vec<V> {
-            m.all(e, OWNER, "abandoned_attempts", &[acct(), s("")])
-                .into_iter()
-                .map(|r| r[0].clone())
-                .collect()
-        };
-        assert_eq!(abandoned(m, e), [id(0xC4), id(0xC5)]);
-        // 4a's route_reclaim past the lease clears every fence (a lease
-        // at the clock included): ATT and r3's are then abandoned too,
-        // in route order (active_route_attempt's).
-        clock.advance_ms(30_000);
-        m.expires_ms = (NOW + 30_000) as u64 + 3_600_000;
-        ok(m.txn(e, OWNER, &[("route_reclaim", vec![acct()])]));
-        assert_eq!(abandoned(m, e), [id(0xC3), id(0xC4), id(0xC5), id(ATT)]);
-        assert_eq!(
-            m.query(e, RELAY, "route_owner", &[acct(), s(ROUTE)])[0][1..3],
-            [V::N, V::N]
-        );
     });
 }

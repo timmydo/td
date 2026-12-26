@@ -11,8 +11,6 @@ fn revoke(site: &Site, password: &DevicePassword) {
     let args = [
         Value::Bytes(ALICE.as_bytes()),
         Value::Bytes(device.as_bytes()),
-        Value::Bytes(&[3; 16]),
-        Value::Bytes(&[4; 32]),
         Value::Bytes(&EPOCH),
     ];
     call(&mut db, "device_revoke", &args).unwrap();

@@ -38,8 +38,6 @@ pub struct Sending<'a> {
     pub catalog: &'a Catalog,
     /// The address of each identity it may send as.
     pub identities: &'a [(IdentityId, &'a str)],
-    /// The profile that takes what it hands in.
-    pub profile: &'a str,
     /// The route to the smart host.
     pub route: &'a str,
 }
@@ -89,7 +87,6 @@ impl Plan for Submit<'_> {
                 Value::Uint(self.content.bytes.len() as u64),
                 Value::Bytes(&self.content.digest),
                 Value::Text(&self.message.reverse_path),
-                Value::Text(self.sending.profile),
                 Value::Text(self.sending.route),
                 Value::Bytes(&DESTINATION),
                 body,

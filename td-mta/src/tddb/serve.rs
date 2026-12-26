@@ -317,7 +317,6 @@ impl Process<'_> {
                 let sending = Sending {
                     catalog: &person.catalog,
                     identities: &person.addresses,
-                    profile: "web",
                     route: route.name(),
                 };
                 push_in(budget, &mut sendings, sending).map_err(capacity)?;

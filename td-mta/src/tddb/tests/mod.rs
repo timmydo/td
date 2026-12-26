@@ -109,7 +109,6 @@ fn sending() -> Sending<'static> {
     Sending {
         catalog,
         identities: &[(IDENTITY, "alice@example.test")],
-        profile: "web",
         route: "smarthost",
     }
 }
@@ -214,14 +213,7 @@ impl Site {
             Bytes(&EPOCH),
         ];
         call(&mut db, "config_version_add", &version).unwrap();
-        let select = [
-            Bytes(&[3; 16]),
-            Bytes(&[4; 32]),
-            Uint(0),
-            Bytes(&VERSION),
-            Bytes(&sum),
-            Bytes(&EPOCH),
-        ];
+        let select = [Uint(0), Bytes(&VERSION), Bytes(&sum), Bytes(&EPOCH)];
         call(&mut db, "selection_publish", &select).unwrap();
         for account in [ALICE, BOB] {
             let create = [
@@ -244,7 +236,6 @@ impl Site {
                 Bytes(&device.verifier),
                 Text("laptop"),
                 Time(0),
-                Bytes(&[6; 32]),
                 Bytes(&EPOCH),
             ];
             call(&mut db, "device_create", &create).unwrap();

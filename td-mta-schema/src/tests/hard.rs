@@ -28,9 +28,8 @@ command s2_emails(account bytes(16), blob bytes(16), thread bytes(16),
     insert threads (account, id, changed) values ($account, $thread, $changed)
         on conflict ignore;
     for x in $ids {
-        insert emails (account, id, blob_id, thread_id, received_at, origin,
-                changed)
-            values ($account, x, $blob, $thread, $received, 2, $changed);
+        insert emails (account, id, blob_id, thread_id, received_at, changed)
+            values ($account, x, $blob, $thread, $received, $changed);
     }
 }
 -- The membership and keyword seeds keep the mailbox counts as
@@ -93,9 +92,8 @@ command s2_submissions(account bytes(16), blob bytes(16), send time,
                 recipient_count, completed_at, notification, changed)
             values ($account, x, x, x, x, $blob, 'me@example.org', $send,
                 $expires, 1, $completed, 0, 5);
-        insert submission_routes (account, submission_id, submitting_profile,
-                route_name, destination)
-            values ($account, x, 'default', $route, $destination);
+        insert submission_routes (account, submission_id, route_name, destination)
+            values ($account, x, $route, $destination);
     }
 }
 command s2_recipient(account bytes(16), submission bytes(16), ordinal u32,
@@ -169,27 +167,6 @@ command s2_anchor(account bytes(16), message_id text(1004), email bytes(16))
     insert thread_anchors (account, message_id, email_id, changed)
         values ($account, $message_id, $email, 5);
 }
-command s2_derived(account bytes(16), blob bytes(16), part blob) for owner {
-    insert blob_summaries (account, blob_id, version, body_length,
-            body_digest)
-        values ($account, $blob, 1, 4,
-            x'5555555555555555555555555555555555555555555555555555555555555555');
-    insert blob_summary_fields (account, blob_id, ordinal, field)
-        values ($account, $blob, 0, x'01');
-    insert blob_summary_fields (account, blob_id, ordinal, field)
-        values ($account, $blob, 1, x'02');
-    insert blob_summary_fields (account, blob_id, ordinal, field)
-        values ($account, $blob, 2, x'03');
-    insert blob_summary_fields (account, blob_id, ordinal, field)
-        values ($account, $blob, 3, x'04');
-    insert blob_interpretations (account, blob_id, version, body_length,
-            body_digest, header_bytes, part_table, chunk_hashes,
-            manifest_digest)
-        values ($account, $blob, 1, 4,
-            x'5555555555555555555555555555555555555555555555555555555555555555',
-            2, $part, x'',
-            x'7777777777777777777777777777777777777777777777777777777777777777');
-}
 command s2_lease(account bytes(16), blob bytes(16), device bytes(16))
         for owner {
     insert leases (account, blob_id, device_id, expires_at, uses, changed)
@@ -251,8 +228,7 @@ query d2_accounts() for owner {
     select id, sequence, floor from accounts order by key limit 4096
 }
 query d2_emails(account bytes(16)) for owner {
-    select id, blob_id, thread_id, received_at, origin, peer_family,
-        peer_octets, gateway, tls, ehlo, reverse_path, receipt_count, changed
+    select id, blob_id, thread_id, received_at, receipt_count, changed
     from emails where account = $account order by key limit 4096
 }
 query d2_blobs(account bytes(16)) for owner {
@@ -296,20 +272,6 @@ query d2_auth(account bytes(16)) for owner {
 query d2_dkim(account bytes(16)) for owner {
     select email_id, ordinal, result, algorithm, domain, selector, key_bits
     from email_dkim_signatures where account = $account
-    order by key limit 4096
-}
-query d2_summaries(account bytes(16)) for owner {
-    select blob_id, version, body_length, body_digest from blob_summaries
-    where account = $account order by key limit 4096
-}
-query d2_fields(account bytes(16)) for owner {
-    select blob_id, ordinal, field from blob_summary_fields
-    where account = $account order by key limit 4096
-}
-query d2_interpretations(account bytes(16)) for owner {
-    select blob_id, version, body_length, body_digest, header_bytes,
-        part_table, chunk_hashes, manifest_digest
-    from blob_interpretations where account = $account
     order by key limit 4096
 }
 query d2_search(account bytes(16)) for owner {
@@ -356,9 +318,8 @@ command d_email(account bytes(16), id bytes(16), thread bytes(16), body blob)
             0, 5, $body);
     insert threads (account, id, changed) values ($account, $thread, 5)
         on conflict ignore;
-    insert emails (account, id, blob_id, thread_id, received_at, origin,
-            changed)
-        values ($account, $id, $id, $thread, 1000, 2, 5);
+    insert emails (account, id, blob_id, thread_id, received_at, changed)
+        values ($account, $id, $id, $thread, 1000, 5);
 }
 command d_auth(account bytes(16), email bytes(16)) for owner {
     insert email_authentication (account, email_id, spf_result, spf_helo,
@@ -1078,9 +1039,6 @@ const DUMPS: &[&str] = &[
     "d2_usage",
     "d2_auth",
     "d2_dkim",
-    "d2_summaries",
-    "d2_fields",
-    "d2_interpretations",
     "d2_search",
     "d2_leases",
     "d2_submissions",
@@ -1167,12 +1125,6 @@ impl Delivery {
                 u(self.bytes),
                 a(digest(0x77)),
                 t(5_000),
-                u(4),
-                a(V::By(vec![192, 0, 2, 7])),
-                null(),
-                u(2),
-                s("mx.example.net"),
-                s("a@example.net"),
                 A::Arr(self.recipients.iter().map(|r| txt(r)).collect()),
                 self.message_id.map_or(null(), s),
                 u(self.body_cap),
@@ -1182,23 +1134,14 @@ impl Delivery {
     }
 }
 
-const PART: &[u8] = b"part table";
-
-/// Run a Txn as receive with fresh uploads of the body and the part
-/// table: a ticket is spent by the Txn that claims it.
+/// Run a Txn as receive with a fresh upload of the body: a ticket is
+/// spent by the Txn that claims it.
 fn receive(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, calls: &[(&str, Vec<A>)]) -> End {
     let tk = upload(db, BODY);
-    let pt = upload(db, PART);
-    let up = [
-        Upload {
-            add: tk.add(),
-            trigrams: None,
-        },
-        Upload {
-            add: pt.add(),
-            trigrams: None,
-        },
-    ];
+    let up = [Upload {
+        add: tk.add(),
+        trigrams: None,
+    }];
     m.txn_op(e, "receive", [0; 16], calls, &up)
 }
 
@@ -1206,15 +1149,9 @@ fn accounts(xs: &[u8]) -> A {
     A::Arr(xs.iter().map(|&x| id(x)).collect())
 }
 
-/// receive_summaries, receive_interpretations, receive_authentication
-/// and two receive_signature calls for `email` in `accts`.
-fn derived(accts: &[u8], email: u8, blob: u8, part: &[u8]) -> Vec<(&'static str, Vec<A>)> {
-    let fields = A::Arr(vec![
-        V::By(b"subject".to_vec()),
-        V::By(b"from".to_vec()),
-        V::By(b"to".to_vec()),
-        V::By(b"date".to_vec()),
-    ]);
+/// receive_authentication and two receive_signature calls for `email`
+/// in `accts`.
+fn checked(accts: &[u8], email: u8) -> Vec<(&'static str, Vec<A>)> {
     let sig = |ordinal: u64, result: &str, algorithm: Option<&str>| {
         (
             "receive_signature",
@@ -1231,33 +1168,6 @@ fn derived(accts: &[u8], email: u8, blob: u8, part: &[u8]) -> Vec<(&'static str,
         )
     };
     vec![
-        (
-            "receive_summaries",
-            vec![
-                accounts(accts),
-                a(id(email)),
-                a(id(blob)),
-                u(3),
-                u(BODY.len() as u64),
-                a(digest(0x77)),
-                fields,
-            ],
-        ),
-        (
-            "receive_interpretations",
-            vec![
-                accounts(accts),
-                a(id(email)),
-                a(id(blob)),
-                u(1),
-                u(BODY.len() as u64),
-                a(digest(0x77)),
-                u(23),
-                a(V::Blob(td_db::checksum::sha256(part))),
-                a(V::By(vec![0xAB; 32])),
-                a(digest(0x78)),
-            ],
-        ),
         (
             "receive_authentication",
             vec![
@@ -1334,21 +1244,7 @@ fn a_delivery_writes_what_postgres_writes() {
         assert_eq!(got, [vec![V::U(11), V::T(NOW)]]);
         let after = state(m, e, ACCOUNT);
         // Each table: the rows PostgreSQL's INSERTs and UPDATEs leave.
-        let email = vec![
-            id(0x31),
-            id(0x31),
-            id(0x51),
-            V::T(5_000),
-            V::U(1),
-            V::U(4),
-            V::By(vec![192, 0, 2, 7]),
-            V::N,
-            V::U(2),
-            txt("mx.example.net"),
-            txt("a@example.net"),
-            V::U(2),
-            V::U(11),
-        ];
+        let email = vec![id(0x31), id(0x31), id(0x51), V::T(5_000), V::U(2), V::U(11)];
         assert!(dump(m, e, "d2_emails", ACCOUNT).contains(&email));
         assert!(dump(m, e, "d2_blobs", ACCOUNT).contains(&vec![
             id(0x31),
@@ -1508,7 +1404,7 @@ fn a_delivery_writes_what_postgres_writes() {
         };
         let second = Delivery { old: 5, ..second };
         let mut calls = vec![first.call(), second.call()];
-        calls.extend(derived(&[ACCOUNT, SECOND], 0x34, 0x34, PART));
+        calls.extend(checked(&[ACCOUNT, SECOND], 0x34));
         assert_eq!(
             ok(receive(m, db, e, &calls)),
             [vec![V::U(14), V::T(NOW)], vec![V::U(6), V::T(NOW)]]
@@ -1529,23 +1425,6 @@ fn a_delivery_writes_what_postgres_writes() {
             let all = dump(m, e, "d2_smtp", acct);
             let mine: Vec<Vec<V>> = all.into_iter().filter(|r| r[0] == id(0x34)).collect();
             assert_eq!(mine, smtp, "{acct}");
-            assert_eq!(
-                dump(m, e, "d2_summaries", acct),
-                [vec![
-                    id(0x34),
-                    V::U(3),
-                    V::U(BODY.len() as u64),
-                    digest(0x77)
-                ]]
-            );
-            assert_eq!(
-                dump(m, e, "d2_fields", acct)
-                    .iter()
-                    .map(|r| r[1].clone())
-                    .collect::<Vec<_>>(),
-                [V::U(0), V::U(1), V::U(2), V::U(3)]
-            );
-            assert_eq!(dump(m, e, "d2_interpretations", acct).len(), 1);
             assert_eq!(
                 dump(m, e, "d2_auth", acct)[0][..3],
                 [id(0x34), txt("pass"), txt("example.net")]
@@ -1718,14 +1597,14 @@ fn a_delivery_s_guards_refuse_and_apply_nothing() {
             ),
             (
                 "the message's rows without the delivery",
-                derived(&[ACCOUNT], 0x31, 0x31, PART),
+                checked(&[ACCOUNT], 0x31),
                 End::Refused(0, code(m, "stale")),
             ),
             (
                 "the message's rows for an account the Txn did not reach",
                 {
                     let mut c = vec![d.call()];
-                    c.extend(derived(&[ACCOUNT, SECOND], 0x31, 0x31, PART));
+                    c.extend(checked(&[ACCOUNT, SECOND], 0x31));
                     c
                 },
                 End::Refused(1, code(m, "stale")),
@@ -1734,44 +1613,32 @@ fn a_delivery_s_guards_refuse_and_apply_nothing() {
                 "a signature's ordinal past the rows",
                 {
                     let mut c = vec![d.call()];
-                    c.extend(derived(&[ACCOUNT], 0x31, 0x31, PART));
-                    c.remove(4);
+                    c.extend(checked(&[ACCOUNT], 0x31));
+                    c.remove(2);
                     c
                 },
-                End::Refused(4, code(m, "integrity")),
+                End::Refused(2, code(m, "integrity")),
             ),
             (
                 "ordinal 2 after only 0",
                 {
                     let mut c = vec![d.call()];
-                    c.extend(derived(&[ACCOUNT], 0x31, 0x31, PART));
-                    c[5].1[2] = u(2);
+                    c.extend(checked(&[ACCOUNT], 0x31));
+                    c[3].1[2] = u(2);
                     c
                 },
-                End::Refused(5, code(m, "integrity")),
+                End::Refused(3, code(m, "integrity")),
             ),
             (
                 // The primary key's: undeclared.
                 "a repeated ordinal",
                 {
                     let mut c = vec![d.call()];
-                    c.extend(derived(&[ACCOUNT], 0x31, 0x31, PART));
-                    c[5].1[2] = u(0);
+                    c.extend(checked(&[ACCOUNT], 0x31));
+                    c[3].1[2] = u(0);
                     c
                 },
-                End::Refused(5, 0),
-            ),
-            (
-                "three summary fields",
-                {
-                    let mut c = vec![d.call()];
-                    c.extend(derived(&[ACCOUNT], 0x31, 0x31, PART));
-                    if let A::Arr(f) = &mut c[1].1[6] {
-                        f.pop();
-                    }
-                    c
-                },
-                End::Refused(1, code(m, "integrity")),
+                End::Refused(3, 0),
             ),
             (
                 // publish_body charges every account before it writes
@@ -2662,23 +2529,6 @@ fn destroy_world(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
         OWNER,
         &[("s2_retransmit", vec![acct(), a(id(0x60)), a(id(6))])],
     ));
-    let part: &[u8] = b"parts";
-    let tk = upload(db, part);
-    let up = [Upload {
-        add: tk.add(),
-        trigrams: None,
-    }];
-    ok(m.txn_op(
-        e,
-        OWNER,
-        [0; 16],
-        &[(
-            "s2_derived",
-            vec![acct(), a(id(1)), a(V::Blob(td_db::checksum::sha256(part)))],
-        )],
-        &up,
-    ));
-    drop(tk);
     let text: &[u8] = b"hello searchable";
     let set = trigrams(text);
     let fields: &[u8] = b"fields";
@@ -2773,21 +2623,6 @@ fn a_destroy_deletes_what_postgres_deletes() {
         assert_eq!(kw.len(), 3);
         let anchors = m.query(e, FRONTEND, "email_anchors", &[acct(), ids(&[1, 2])]);
         assert_eq!(anchors, [vec![id(1), V::U(5)]]);
-        let members = m.query(e, OWNER, "thread_members", &[acct(), ids(&[50, 51, 52])]);
-        assert_eq!(
-            members
-                .iter()
-                .map(|r| (r[0].clone(), r[2].clone()))
-                .collect::<Vec<_>>(),
-            [
-                (id(50), id(1)),
-                (id(50), id(2)),
-                (id(51), id(3)),
-                (id(51), id(4)),
-                (id(52), id(5)),
-                (id(52), id(6)),
-            ]
-        );
         let before = state(m, e, ACCOUNT);
         let calls = destroy_calls(
             10,
@@ -2826,9 +2661,6 @@ fn a_destroy_deletes_what_postgres_deletes() {
         let blobs: Vec<V> = after[at("d2_blobs")].iter().map(|r| r[0].clone()).collect();
         assert_eq!(blobs, [id(2), id(3), id(4), id(6)]);
         assert_eq!(after[at("d2_blob_ids")], before[at("d2_blob_ids")]);
-        assert!(after[at("d2_summaries")].is_empty());
-        assert!(after[at("d2_fields")].is_empty());
-        assert!(after[at("d2_interpretations")].is_empty());
         assert!(after[at("d2_search")].is_empty());
         assert_eq!(
             after[at("d2_usage")],
@@ -2969,57 +2801,31 @@ fn a_destroy_s_bounds_and_guards_refuse_and_apply_nothing() {
 }
 
 /// td-mta's largest destroy, 256 emails, is one Txn whatever their
-/// bodies hold (gap 12, closed): a retired body is one blob change, and
-/// its cascades unlink its search row's fields and text and its
-/// interpretation's part table, so 256 fully derived bodies are 1,024,
-/// a Txn's most. 257 bare bodies commit, so every other bound holds a
-/// destroy one email past td-mta's; 257 fully derived are 1,028 and
-/// Budget at the last blobs_retire call, call 36.
+/// bodies hold: a retired body is one blob change, and its cascade
+/// unlinks its search row's fields and text. 257 commit too, so every
+/// other bound holds a destroy one email past td-mta's.
 #[test]
 fn td_mta_s_largest_destroy_is_one_txn() {
-    // (search row, interpretation, emails, whether they commit)
-    for (search, interpreted, n, fits) in [
-        (false, false, 256u16, true),
-        (true, false, 256, true),
-        (true, true, 256, true),
-        (false, false, 257, true),
-        (true, true, 257, false),
-    ] {
-        with_world(64, |m, db, e, _| {
-            destroy_past(m, db, e, n, search, interpreted, fits);
-        });
+    for (search, n) in [(false, 256), (true, 256), (false, 257), (true, 257)] {
+        with_world(64, |m, db, e, _| destroy_past(m, db, e, n, search));
     }
 }
 
-/// Seed `n` emails of their own blobs, derived as asked, and destroy
-/// them all in one Txn: committed when `fits`, else Budget at the last
-/// call.
-fn destroy_past(
-    m: &mut Mta<'_>,
-    db: &SDb<'_>,
-    e: &mut Eng<'_>,
-    n: u16,
-    search: bool,
-    interpreted: bool,
-    fits: bool,
-) {
+/// Seed `n` emails of their own blobs, with a search row each when
+/// asked, and destroy them all in one Txn.
+fn destroy_past(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, n: u16, search: bool) {
     let acct = || a(id(ACCOUNT));
     let rows: Vec<(u8, V, u8, i64, u8, u64)> = (0..n)
         .map(|i| (ACCOUNT, nid(i, 0xD5), 99, 7000, INBOX, 5))
         .collect();
     super::statements::seed_emails(m, db, e, &rows);
     let ems: Vec<V> = (0..n).map(|i| nid(i, 0xD5)).collect();
-    let (part, fields, text): (&[u8], &[u8], &[u8]) = (b"parts", b"fields", b"hello text");
+    let (fields, text): (&[u8], &[u8]) = (b"fields", b"hello text");
     let set = trigrams(text);
     for chunk in ems.chunks(8) {
-        let pt = upload(db, part);
         let ft = upload(db, fields);
         let tt = upload(db, text);
         let up = [
-            Upload {
-                add: pt.add(),
-                trigrams: None,
-            },
             Upload {
                 add: ft.add(),
                 trigrams: None,
@@ -3031,16 +2837,6 @@ fn destroy_past(
         ];
         let mut calls = vec![];
         for b in chunk {
-            if interpreted {
-                calls.push((
-                    "s2_derived",
-                    vec![
-                        acct(),
-                        a(b.clone()),
-                        a(V::Blob(td_db::checksum::sha256(part))),
-                    ],
-                ));
-            }
             if search {
                 calls.push((
                     "s2_search",
@@ -3095,18 +2891,9 @@ fn destroy_past(
         calls.push(("blobs_retire", vec![acct(), u(next), arr(chunk)]));
     }
     let end = m.txn(e, FRONTEND, &calls);
-    let at = format!("{n} search {search} interpreted {interpreted}");
-    if fits {
-        assert_eq!(ok(end), [vec![V::U(11)]], "{at}");
-        assert!(dump(m, e, "d2_search", ACCOUNT).is_empty(), "{at}");
-        assert!(dump(m, e, "d2_interpretations", ACCOUNT).is_empty(), "{at}");
-    } else {
-        let last = calls.len() - 1;
-        match end {
-            End::Other(o) => assert_eq!(o, format!("Aborted(Budget {{ call: {last} }})"), "{at}"),
-            o => panic!("{at}: {o:?}"),
-        }
-    }
+    let at = format!("{n} search {search}");
+    assert_eq!(ok(end), [vec![V::U(11)]], "{at}");
+    assert!(dump(m, e, "d2_search", ACCOUNT).is_empty(), "{at}");
 }
 
 // ---- the destroy fit (fit.rs DestroyBatch) ------------------------------
@@ -3268,17 +3055,12 @@ fn seed_destroy(
         }
     }
     if derived {
-        let (part, fields, text): (&[u8], &[u8], &[u8]) = (b"parts", b"fields", b"hello text");
+        let (fields, text): (&[u8], &[u8]) = (b"fields", b"hello text");
         let set = trigrams(text);
         for chunk in emails.chunks(8) {
-            let pt = upload(db, part);
             let ft = upload(db, fields);
             let tt = upload(db, text);
             let up = [
-                Upload {
-                    add: pt.add(),
-                    trigrams: None,
-                },
                 Upload {
                     add: ft.add(),
                     trigrams: None,
@@ -3291,14 +3073,6 @@ fn seed_destroy(
             let mut calls: Calls = vec![];
             for x in chunk {
                 calls.push(("d_auth", vec![acct(), a(x.clone())]));
-                calls.push((
-                    "s2_derived",
-                    vec![
-                        acct(),
-                        a(x.clone()),
-                        a(V::Blob(td_db::checksum::sha256(part))),
-                    ],
-                ));
                 calls.push((
                     "s2_search",
                     vec![
@@ -3388,8 +3162,8 @@ fn a_destroy_counts_and_removes_all_keywords_after_both_flags() {
 /// A destroy that reaches every reserve the fit holds is 8,192 rows by
 /// the fit, and as many by td-db, and commits: 256 emails of their own
 /// threads and blobs, each with its authentication's five rows and its
-/// blob's seven derived rows (1,024 blob changes, a Txn's most), one
-/// of them wide by its 979 keywords, holding 649 memberships over four
+/// blob's search row (768 blob changes), one
+/// of them wide by its 1,015 keywords, each in four
 /// mailboxes. One keyword more is 8,193 by the
 /// fit, refused; sent anyway, td-db ends it Budget, nothing applied.
 #[test]
@@ -3399,11 +3173,11 @@ fn the_largest_fitting_destroy_commits() {
         let boxes = [
             (id(INBOX), 0..256),
             (id(ARCHIVE), 0..256),
-            (id(DRAFTS), 0..136),
-            (id(EMPTY), 0..1),
+            (id(DRAFTS), 0..256),
+            (id(EMPTY), 0..256),
         ];
         let emails = seed_destroy(m, db, e, 256, &boxes, true);
-        let words: Vec<V> = (0..979).map(|n| txt(&format!("w{n:03}"))).collect();
+        let words: Vec<V> = (0..1015).map(|n| txt(&format!("w{n:04}"))).collect();
         for chunk in words.chunks(300) {
             ok(m.txn(
                 e,
@@ -3426,9 +3200,9 @@ fn the_largest_fitting_destroy_commits() {
         let fit = crate::fit::DestroyBatch {
             emails: 256,
             wide: 1,
-            memberships: 649,
-            mailbox_threads: 649,
-            keywords: 980,
+            memberships: 1024,
+            mailbox_threads: 1024,
+            keywords: 1016,
             mailboxes: 4,
             threads: 256,
             blobs: 256,
@@ -3438,7 +3212,7 @@ fn the_largest_fitting_destroy_commits() {
         assert_eq!(p.fit, fit);
         assert_eq!(
             (p.fit.rows(), p.fit.calls(), p.fit.blob_changes()),
-            (Some(8_193), Some(39), Some(1_024))
+            (Some(8_193), Some(39), Some(768))
         );
         assert!(!p.fit.fits(), "one row past");
         let before = state(m, e, ACCOUNT);
@@ -3474,17 +3248,16 @@ fn the_largest_fitting_destroy_commits() {
             .collect();
         assert_eq!(left, [1, 2, 3, 4, 5, 6].map(id));
         assert!(dump(m, e, "d2_dkim", ACCOUNT).is_empty());
-        assert!(dump(m, e, "d2_fields", ACCOUNT).is_empty());
         assert!(dump(m, e, "d2_search", ACCOUNT).is_empty());
         super::counters::assert_counted(m, e, &id(ACCOUNT), "destroyed");
     });
 }
 
 /// The counters review's example: 256 emails of their own threads, each
-/// in seven mailboxes, with nothing else, are 11,791 rows by the fit,
+/// in seven mailboxes, with nothing else, are 10,255 rows by the fit,
 /// which reserves their cascades, and refuses
-/// them; sent anyway, their 8,719 rows end Budget, nothing applied. 177
-/// of them fit (8,157 rows) and commit.
+/// them; sent anyway, their 8,719 rows end Budget, nothing applied. 204
+/// of them fit (8,175 rows) and commit.
 #[test]
 fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
     with_world(64, |m, db, e, _| {
@@ -3505,7 +3278,7 @@ fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
         let emails = seed_destroy(m, db, e, 256, &boxes, false);
         let p = plan_destroy(m, e, &emails);
         assert_eq!((p.fit.memberships, p.fit.mailbox_threads), (1_792, 1_792));
-        assert_eq!(p.fit.rows(), Some(11_791));
+        assert_eq!(p.fit.rows(), Some(10_255));
         assert!(!p.fit.fits());
         let before = state(m, e, ACCOUNT);
         let end = m.txn(e, FRONTEND, &p.calls);
@@ -3514,15 +3287,15 @@ fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
             "{end:?}"
         );
         assert_eq!(state(m, e, ACCOUNT), before);
-        let p = plan_destroy(m, e, &emails[..178]);
-        assert_eq!(p.fit.rows(), Some(8_203));
+        let p = plan_destroy(m, e, &emails[..205]);
+        assert_eq!(p.fit.rows(), Some(8_215));
         assert!(!p.fit.fits());
-        let p = plan_destroy(m, e, &emails[..177]);
-        assert_eq!(p.fit.rows(), Some(8_157));
+        let p = plan_destroy(m, e, &emails[..204]);
+        assert_eq!(p.fit.rows(), Some(8_175));
         assert!(p.fit.fits());
         ok(m.txn(e, FRONTEND, &p.calls));
-        assert_eq!(dump(m, e, "d2_emails", ACCOUNT).len(), 6 + 79);
-        super::counters::assert_counted(m, e, &id(ACCOUNT), "177 destroyed");
+        assert_eq!(dump(m, e, "d2_emails", ACCOUNT).len(), 6 + 52);
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "204 destroyed");
     });
 }
 
@@ -3536,17 +3309,20 @@ fn destroy_fit_sizes_are_the_planner_s() {
     use crate::fit::{
         destroys_wide, DestroyBatch, BLOB_CHANGES, DESTROY_CALL_EMAILS, DESTROY_KEYWORDS,
         DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RETIRE_CALL_BLOBS, SETTLE_CALL_THREADS,
-        TOUCH_CALL_MAILBOXES, TXN_BLOB_CHANGES, TXN_CALLS, TXN_ROW_WRITES,
+        TOUCH_CALL_MAILBOXES, TXN_BLOB_CHANGES, TXN_CALLS, TXN_ROW_WRITES, TXN_TREE_OPS,
     };
     assert_eq!(TXN_BLOB_CHANGES, td_db::blob::MAX_BLOB_CHANGES as u64);
+    assert_eq!(TXN_TREE_OPS, td_db::engine::MAX_TXN_OPS as u64);
     let src = source();
     let sch = schema(&src);
     let p = plans(&sch);
     let bound = |name: &str| p.statement(sch.statement(name).unwrap()).unwrap().bounds;
     // A batch's rows beside publish_begin's.
     let own = |b: DestroyBatch| b.rows().unwrap() - 1;
+    let ops = |b: DestroyBatch| b.tree_ops().unwrap() - 1;
     assert_eq!(own(DestroyBatch::default()), 0);
     assert_eq!(bound("publish_begin").row_writes, 1);
+    assert_eq!(bound("publish_begin").tree_ops, 1);
     // email_destroy: 16 emails at its bounds, a pair a membership.
     let n = DESTROY_CALL_EMAILS;
     let narrow = DestroyBatch {
@@ -3559,6 +3335,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
         ..Default::default()
     };
     assert_eq!(own(narrow), bound("email_destroy").row_writes);
+    assert_eq!(ops(narrow), bound("email_destroy").tree_ops);
     // email_destroy_wide: td-mta's own bounds.
     let wide = DestroyBatch {
         emails: 1,
@@ -3571,26 +3348,30 @@ fn destroy_fit_sizes_are_the_planner_s() {
         ..Default::default()
     };
     assert_eq!(own(wide), bound("email_destroy_wide").row_writes);
+    assert_eq!(ops(wide), bound("email_destroy_wide").tree_ops);
     let touch = DestroyBatch {
         mailboxes: TOUCH_CALL_MAILBOXES,
         ..Default::default()
     };
     assert_eq!(own(touch), bound("mailboxes_touch").row_writes);
+    assert_eq!(ops(touch), bound("mailboxes_touch").tree_ops);
     let settle = DestroyBatch {
         threads: SETTLE_CALL_THREADS,
         ..Default::default()
     };
     assert_eq!(2 * own(settle), bound("threads_settle").row_writes);
+    assert_eq!(ops(settle), bound("threads_settle").tree_ops);
     let retire = DestroyBatch {
         blobs: RETIRE_CALL_BLOBS,
         ..Default::default()
     };
     assert_eq!(own(retire), bound("blobs_retire").row_writes);
+    assert_eq!(ops(retire), bound("blobs_retire").tree_ops);
     assert_eq!(
         retire.blob_changes(),
         Some(bound("blobs_retire").blob_changes)
     );
-    assert_eq!(BLOB_CHANGES * 256, TXN_BLOB_CHANGES);
+    assert_eq!(BLOB_CHANGES * 256, 768);
     // Calls never bind: 256 wide emails in 256 threads, mailboxes and
     // blobs are 278.
     let widest = DestroyBatch {
@@ -3615,13 +3396,29 @@ fn destroy_fit_sizes_are_the_planner_s() {
         blobs: n,
         ..Default::default()
     };
-    // One mailbox fits nine extra rows per email, two fit five.
-    assert_eq!(filed(256, 1, 9).rows(), Some(7_939));
-    assert!(filed(256, 1, 9).fits() && !filed(256, 1, 10).fits());
-    assert_eq!(filed(256, 2, 5).rows(), Some(7_941));
-    assert!(filed(256, 2, 5).fits() && !filed(256, 2, 6).fits());
-    assert_eq!(filed(240, 2, 8).rows(), Some(8_165));
-    assert!(filed(240, 2, 8).fits() && !filed(241, 2, 8).fits());
+    // One mailbox fits fifteen extra rows per email, two fit eleven.
+    assert_eq!(filed(256, 1, 15).rows(), Some(7_939));
+    assert!(filed(256, 1, 15).fits() && !filed(256, 1, 16).fits());
+    assert_eq!(filed(256, 2, 11).rows(), Some(7_941));
+    assert!(filed(256, 2, 11).fits() && !filed(256, 2, 12).fits());
+    assert_eq!(filed(240, 2, 14).rows(), Some(8_165));
+    assert!(filed(240, 2, 14).fits() && !filed(241, 2, 14).fits());
+    // The tree operations bind before the rows where every email has
+    // its own thread, blob and anchor, over all the mailboxes.
+    let spread = |memberships: u64| DestroyBatch {
+        memberships,
+        mailbox_threads: 256,
+        anchors: 256,
+        ..widest
+    };
+    let (most, past) = (spread(1_279), spread(1_280));
+    assert_eq!(
+        (most.tree_ops(), past.tree_ops()),
+        (Some(32_765), Some(32_769))
+    );
+    assert!(past.rows() < Some(TXN_ROW_WRITES));
+    let calls = |b| DestroyBatch { wide: 0, ..b };
+    assert!(calls(most).fits() && !calls(past).fits());
     // Eight emails in 256 mailboxes fit if they share a thread.
     let eight = |threads: u64| DestroyBatch {
         emails: 8,
@@ -3635,7 +3432,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
     };
     assert_eq!(
         (eight(8).rows(), eight(1).rows()),
-        (Some(8_849), Some(7_043))
+        (Some(8_801), Some(6_995))
     );
     assert!(!eight(8).fits() && eight(1).fits());
     // Nothing overflows, and more wide emails than emails is no fit.
@@ -3687,150 +3484,6 @@ fn destroy_fit_sizes_are_the_planner_s() {
     // An email is wide past any of email_destroy's bounds, not at them.
     assert!(!destroys_wide(16, 16, 16));
     assert!(destroys_wide(17, 0, 0) && destroys_wide(0, 17, 0) && destroys_wide(0, 0, 17));
-}
-
-/// A fitting destroy's tree operations stay within a Txn's 32,768, by
-/// the planner's bounds: each unit's operations (a row and its index
-/// entries, a trigram index's delete its parts, an update of no
-/// indexed column one) at each call's most equal the call's planned
-/// tree operations; then, given the row bound, the units td-mta caps
-/// at 256 (emails, their anchors, mailboxes, threads and blobs) at
-/// their caps and the rest at the highest operations a row of them,
-/// 32,682 at most. A schema change that costs a destroy more fails
-/// here. The planner's visits and log bytes cannot hold their margins
-/// (16 email_destroy calls alone plan 879,152 visits, each planned
-/// past its own deletes).
-#[test]
-fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
-    use crate::fit::{
-        DestroyBatch, DESTROY_CALL_EMAILS, DESTROY_EMAILS, DESTROY_KEYWORDS, DESTROY_MAILBOXES,
-        DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RETIRE_CALL_BLOBS, SETTLE_CALL_THREADS,
-        TOUCH_CALL_MAILBOXES, TXN_ROW_WRITES,
-    };
-    use td_db_client::schema::IndexKind;
-    let src = source();
-    let sch = schema(&src);
-    let p = plans(&sch);
-    let planned = |name: &str| {
-        p.statement(sch.statement(name).unwrap())
-            .unwrap()
-            .bounds
-            .tree_ops
-    };
-    // A row put or deleted: the row and its index entries.
-    let put = |table: &str| -> u64 {
-        let t = sch
-            .tables()
-            .iter()
-            .find(|t| sch.text(t.name) == table)
-            .unwrap();
-        let entries: u64 = sch.indexes()[t.indexes.range()]
-            .iter()
-            .map(|ix| match ix.kind {
-                IndexKind::Trigram => td_db_plan::TRIGRAM_DELETE_OPS,
-                _ => 1,
-            })
-            .sum();
-        1 + entries
-    };
-    let update = 1;
-    // (tree operations, rows by the fit, cap) a unit.
-    let rows = |b: DestroyBatch| b.rows().unwrap() - 1;
-    let one = DestroyBatch::default();
-    let membership = (
-        put("memberships") + 2 * update,
-        rows(DestroyBatch {
-            memberships: 1,
-            ..one
-        }),
-    );
-    let pair = (
-        put("mailbox_threads"),
-        rows(DestroyBatch {
-            mailbox_threads: 1,
-            ..one
-        }),
-    );
-    let keyword = (put("keywords"), rows(DestroyBatch { keywords: 1, ..one }));
-    let anchor = (
-        put("thread_anchors"),
-        rows(DestroyBatch { anchors: 1, ..one }),
-    );
-    let recipient = (
-        put("smtp_receipt_recipients"),
-        rows(DestroyBatch {
-            recipients: 1,
-            ..one
-        }),
-    );
-    let email = (
-        put("emails")
-            + put("email_authentication")
-            + 4 * put("email_dkim_signatures")
-            + put("changes"),
-        rows(DestroyBatch { emails: 1, ..one }),
-    );
-    let mailbox = (
-        update + put("changes"),
-        rows(DestroyBatch {
-            mailboxes: 1,
-            ..one
-        }),
-    );
-    // Both branches, as the planner counts them.
-    let thread = (
-        update + put("threads") + 2 * put("changes"),
-        rows(DestroyBatch { threads: 1, ..one }),
-    );
-    let blob = (
-        put("blobs")
-            + update
-            + put("blob_summaries")
-            + 4 * put("blob_summary_fields")
-            + put("blob_interpretations")
-            + put("blob_search"),
-        rows(DestroyBatch { blobs: 1, ..one }),
-    );
-    let fixed = update;
-    // Each call at its most is its planned tree operations.
-    let per_email = |m: u64, k: u64, r: u64| {
-        m * (membership.0 + pair.0) + k * keyword.0 + anchor.0 + r * recipient.0 + email.0
-    };
-    assert_eq!(
-        DESTROY_CALL_EMAILS * per_email(DESTROY_MEMBERSHIPS, DESTROY_KEYWORDS, DESTROY_RECIPIENTS),
-        planned("email_destroy")
-    );
-    assert_eq!(per_email(256, 1_024, 1_000), planned("email_destroy_wide"));
-    assert_eq!(TOUCH_CALL_MAILBOXES * mailbox.0, planned("mailboxes_touch"));
-    assert_eq!(SETTLE_CALL_THREADS * thread.0, planned("threads_settle"));
-    assert_eq!(RETIRE_CALL_BLOBS * blob.0, planned("blobs_retire"));
-    assert_eq!(fixed, planned("publish_begin"));
-    // The uncapped units' highest operations a row, n/d.
-    let mut ratio = (0, 1);
-    for (c, r) in [membership, pair, keyword, recipient] {
-        if c * ratio.1 > ratio.0 * r {
-            ratio = (c, r);
-        }
-    }
-    let (n, d) = ratio;
-    let room = TXN_ROW_WRITES - 1;
-    let capped = [
-        (email, DESTROY_EMAILS),
-        (anchor, DESTROY_EMAILS),
-        (mailbox, DESTROY_MAILBOXES),
-        (thread, DESTROY_EMAILS),
-        (blob, DESTROY_EMAILS),
-    ];
-    let above: u64 = capped
-        .iter()
-        .map(|((c, r), cap)| cap * (c * d).saturating_sub(n * r))
-        .sum();
-    let most = fixed + (n * room + above) / d;
-    assert!(
-        most <= td_db::engine::MAX_TXN_OPS as u64,
-        "a fitting destroy takes {most} tree operations at most"
-    );
-    assert_eq!((ratio, blob, most), ((4, 3), (81, 9), 32_682));
 }
 
 #[test]
@@ -4038,34 +3691,6 @@ fn the_change_log_reads_as_postgres_s() {
                 assert!(pages < 10);
             }
         }
-        // The history audit, inclusive from its cursor.
-        for start in [(0, 0), (11, 128), (12, 140), (13, 0), (16, 0)] {
-            let mut at = start;
-            loop {
-                let want: Vec<Change> = log
-                    .iter()
-                    .filter(|c| (c.0, c.1) >= at)
-                    .take(128)
-                    .cloned()
-                    .collect();
-                let args = [a(id(ACCOUNT)), u(at.0), u(at.1)];
-                let got = change_rows(m, e, "change_history", &args, &mut cut);
-                assert_eq!(got, want, "history from {at:?}");
-                match got.last() {
-                    Some(l) if got.len() == 128 => at = (l.0, l.1 + 1),
-                    _ => break,
-                }
-            }
-        }
-        // Other accounts' rows are not read.
-        assert!(m
-            .query(
-                e,
-                OWNER,
-                "change_history",
-                &[a(id(SECOND_ACCOUNT)), u(0), u(0)]
-            )
-            .is_empty());
         // A page of 128 not partial is not the end: the walk read on
         // past each, and from (14, 0) found exactly 128 and then none.
         assert!(full > 0 && ended_full > 0, "{full} {ended_full}");
@@ -4076,62 +3701,6 @@ fn the_change_log_reads_as_postgres_s() {
         // same, as td-mta must.
         assert_eq!(cut, 0);
         assert!(holds(m, "frontend", "change_page"));
-        for role in ["frontend", "receive", "relay", "acme"] {
-            assert!(!holds(m, role, "change_history"), "{role}");
-        }
-    });
-}
-
-const SECOND_ACCOUNT: u8 = 2;
-
-#[test]
-fn history_retire_raises_every_floor() {
-    with_world(48, |m, _, e, _| {
-        // An all-zero id, which the first call's `after` names, and
-        // ids each the successor of the one before.
-        let ids: Vec<V> = std::iter::once(V::By(vec![0; 16]))
-            .chain((0..300).map(run_id))
-            .collect();
-        for (c, chunk) in ids.chunks(151).enumerate() {
-            ok(m.txn(
-                e,
-                OWNER,
-                &[("s2_accounts", vec![u(100 + 150 * c as u64), arr(chunk)])],
-            ));
-        }
-        let all = m.query(e, OWNER, "d2_accounts", &[]);
-        assert_eq!(all.len(), 302);
-        assert!(all.iter().all(|r| r[2] == V::U(0)));
-        // Recovery's walk: 256 accounts a call from the last raised.
-        let mut after = vec![0u8; 16];
-        let mut raised = vec![];
-        let mut calls = 0;
-        loop {
-            let got = ok(m.txn(
-                e,
-                OWNER,
-                &[("history_retire", vec![a(V::By(after.clone()))])],
-            ));
-            calls += 1;
-            let n = got.len();
-            let next = got.last().and_then(|l| successor(l[0].by()));
-            raised.extend(got.into_iter().map(|r| r[0].clone()));
-            match next {
-                Some(f) if n == 256 => after = f,
-                _ => break,
-            }
-        }
-        assert_eq!(calls, 2);
-        let all = m.query(e, OWNER, "d2_accounts", &[]);
-        assert_eq!(raised, all.iter().map(|r| r[0].clone()).collect::<Vec<_>>());
-        assert!(
-            all.iter().all(|r| r[2] == r[1]),
-            "every floor at its sequence"
-        );
-        // Only the owner, as postgres_recovery runs as it.
-        for role in ["frontend", "receive", "relay", "acme"] {
-            assert!(!holds(m, role, "history_retire"), "{role}");
-        }
     });
 }
 

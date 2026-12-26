@@ -23,7 +23,7 @@ use crate::{
     smtp_ingress::{Ingress, Publication},
     smtp_storage::{Begin, Commits, Completion, Failure, Job, Recipient, Storage},
 };
-use std::{net::IpAddr, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 use td_alloc::Alloc;
 use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 use td_db_client::{
@@ -551,19 +551,7 @@ impl Delivery<'_> {
         }
         let count = self.targets.len();
         let service = &self.backend.service;
-        let receipt = &self.message.receipt;
         let (email, blob) = (Bytes(&self.email), Bytes(self.blob.as_bytes()));
-        let (v4, v6);
-        let (family, peer): (u64, &[u8]) = match receipt.peer {
-            IpAddr::V4(address) => {
-                v4 = address.octets();
-                (4, &v4)
-            }
-            IpAddr::V6(address) => {
-                v6 = address.octets();
-                (6, &v6)
-            }
-        };
         let own = Some(self.content.message_id.as_str()).filter(|own| !own.is_empty());
 
         let mut accounts = td_alloc::with_capacity_in(self.admission, count)?;
@@ -615,12 +603,6 @@ impl Delivery<'_> {
                 Arg::Value(Uint(self.content.bytes.len() as u64)),
                 Arg::Value(Bytes(&self.digest)),
                 Arg::Value(Time(self.message.received_at)),
-                Arg::Value(Uint(family)),
-                Arg::Value(Bytes(peer)),
-                Arg::Value(text(receipt.gateway)),
-                Arg::Value(Uint(u64::from(receipt.tls.tag()))),
-                Arg::Value(Text(receipt.ehlo)),
-                Arg::Value(Text(receipt.reverse_path)),
                 Arg::Array(&target.recipients),
                 Arg::Value(text(own)),
                 Arg::Value(Uint(service.quotas.body_bytes)),
