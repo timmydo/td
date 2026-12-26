@@ -3830,6 +3830,15 @@ marker; the selected legend and graph focus use contrasting text and
 backgrounds. A time absent from the supplied observations has no marker.
 Legend clicks select that series at the current valid time, or the newest
 time when none is retained.
+
+`Chart::with_title` takes a validated label and returns a chart whose
+header puts its title beside the selected value. This layout gives
+the former footer row to the plot and uses paper behind the chart.
+The legend follows the larger plot and underlines the selected series.
+The newest reading uses the right time label. An older reading gets
+a marker and, if space permits, a timestamp in the header. Consumers
+use the same titled geometry for input and paint.
+
 Previous/Next/First/Last time keys and Previous/Next/Clear series keys
 provide pointer equivalents. The adapter routes keys only while the
 graph has focus and supplies focus separately for painting.

@@ -70,6 +70,7 @@ pub struct Chart<'a, I> {
     legend_columns: usize,
     legend_y: i64,
     row: u32,
+    title: Option<&'a str>,
 }
 fn valid_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= LABEL_BYTES && !text.chars().any(char::is_control)
@@ -197,7 +198,34 @@ impl<'a, I: Copy + Eq> Chart<'a, I> {
             legend_columns,
             legend_y,
             row: row as u32,
+            title: None,
         })
+    }
+    /// Fold the value into the header for a titled chart. The plot and
+    /// legend move together so pointer hits still use the painted bounds.
+    pub fn with_title(mut self, title: &'a str) -> Result<Self, Error> {
+        if !valid_text(title) {
+            return Err(Error::InvalidText);
+        }
+        if self.title.is_none() {
+            let cell = (CELL_WIDTH * self.surface.scale.value()) as u32;
+            let time_width = (self
+                .times
+                .iter()
+                .map(|t| t.label.chars().count())
+                .max()
+                .unwrap_or(0) as u32
+                + 1)
+                * cell;
+            if self.plot.width >= 2 * time_width + cell {
+                self.plot.x += i64::from(cell);
+                self.plot.width -= cell;
+            }
+            self.plot.height += self.row;
+            self.legend_y += i64::from(self.row);
+        }
+        self.title = Some(title);
+        Ok(self)
     }
     pub fn plot(&self) -> Rect {
         self.plot
@@ -503,7 +531,13 @@ impl<I: Copy + Eq> Chart<'_, I> {
         damage: Rect,
         sink: &mut dyn FnMut(Draw),
     ) {
-        let background = if selected { SELECTED } else { CHROME };
+        let background = if selected {
+            SELECTED
+        } else if self.title.is_some() {
+            PAPER
+        } else {
+            CHROME
+        };
         fill(rect, background, damage, sink);
         text_run(
             self.surface.scale,
@@ -528,7 +562,12 @@ impl<I: Copy + Eq> Chart<'_, I> {
         let Some(damage) = damage.intersection(self.rect) else {
             return;
         };
-        fill(self.rect, CHROME, damage, sink);
+        fill(
+            self.rect,
+            if self.title.is_some() { PAPER } else { CHROME },
+            damage,
+            sink,
+        );
         fill(self.plot, PAPER, damage, sink);
         let cell = (CELL_WIDTH * self.surface.scale.value()) as u32;
         let thickness = self.surface.scale.value() as u32;
@@ -634,16 +673,64 @@ impl<I: Copy + Eq> Chart<'_, I> {
             }
             None => "Unavailable",
         };
+        let mut value_rect = Rect {
+            height: self.row,
+            ..self.rect
+        };
+        if let Some(title) = self.title {
+            let time = selected_index
+                .and_then(|i| self.times.get(i))
+                .map_or("", |t| t.label);
+            let width = (value.chars().count() + self.axis.unit.chars().count() + 3) as u32 * cell;
+            let time_width = (time.chars().count() + 2) as u32 * cell;
+            let left = self.rect.width.saturating_sub(width);
+            let show_time = selected_index.is_some_and(|index| index + 1 < self.times.len())
+                && left >= time_width + 12 * cell;
+            let title_width = if show_time { left - time_width } else { left };
+            self.text(
+                title.chars(),
+                Rect {
+                    width: title_width,
+                    ..value_rect
+                },
+                focused,
+                damage,
+                sink,
+            );
+            if let Some(line) = self.series.first() {
+                fill(
+                    Rect {
+                        width: 4 * thickness,
+                        ..value_rect
+                    },
+                    line.color,
+                    damage,
+                    sink,
+                );
+            }
+            if show_time {
+                self.text(
+                    time.chars(),
+                    Rect {
+                        x: self.rect.x + i64::from(title_width),
+                        width: time_width,
+                        ..value_rect
+                    },
+                    focused,
+                    damage,
+                    sink,
+                );
+            }
+            value_rect.x += i64::from(left);
+            value_rect.width -= left;
+        }
         self.text(
             value
                 .chars()
                 .chain(" ".chars())
                 .chain(self.axis.unit.chars()),
-            Rect {
-                height: self.row,
-                ..self.rect
-            },
-            focused,
+            value_rect,
+            focused || self.title.is_some(),
             damage,
             sink,
         );
@@ -678,6 +765,7 @@ impl<I: Copy + Eq> Chart<'_, I> {
             }
         }
         if let Some(x) = selected_index
+            .filter(|i| self.title.is_none() || i.saturating_add(1) < self.times.len())
             .and_then(|index| self.times.get(index))
             .and_then(|time| self.x(time.at))
         {
@@ -749,10 +837,25 @@ impl<I: Copy + Eq> Chart<'_, I> {
                 self.text(
                     entry.label.chars(),
                     rect,
-                    selected_series == Some(index),
+                    self.title.is_none() && selected_series == Some(index),
                     damage,
                     sink,
                 );
+                if self.title.is_some() && selected_series == Some(index) {
+                    fill(
+                        Rect {
+                            y: rect.y + i64::from(self.row - thickness * 2),
+                            height: 2 * thickness,
+                            width: rect
+                                .width
+                                .min((entry.label.chars().count() as u32 + 2) * cell),
+                            ..rect
+                        },
+                        SELECTED,
+                        damage,
+                        sink,
+                    );
+                }
                 fill(
                     Rect {
                         x: rect.x,
@@ -766,7 +869,10 @@ impl<I: Copy + Eq> Chart<'_, I> {
                 );
             }
         }
-        if let Some(time) = selected_index.and_then(|index| self.times.get(index)) {
+        if let Some(time) = selected_index
+            .filter(|_| self.title.is_none())
+            .and_then(|index| self.times.get(index))
+        {
             self.text(
                 time.label.chars(),
                 Rect {
@@ -958,6 +1064,71 @@ impl<I: Copy + Eq, R: Copy + Eq> State<I, R> {
                 self.selection = Some(selection);
                 Outcome::Selected(selection)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod titled_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn title_frees_one_plot_row_and_keeps_legend_hits_aligned() {
+        for scale in 1..=4 {
+            let s = scale as usize;
+            let surface =
+                Surface::new(400 * s, 176 * s, td_font::prose::Scale::new(scale).unwrap()).unwrap();
+            let times = [
+                Time {
+                    at: 1,
+                    label: "first",
+                },
+                Time {
+                    at: 2,
+                    label: "last",
+                },
+            ];
+            let lines = [Series {
+                id: 7,
+                label: "Busy",
+                values: &[Some(30), Some(49)],
+                color: 0xaa8844,
+            }];
+            let chart = Chart::new(
+                surface,
+                surface.bounds(),
+                Mode::Lines,
+                Axis {
+                    maximum: 100,
+                    divisor: 1,
+                    decimal_places: 0,
+                    maximum_label: "100",
+                    unit: "%",
+                },
+                &times,
+                &lines,
+            )
+            .unwrap();
+            let before = chart.plot();
+            let card = chart.with_title("CPU").unwrap().with_title("CPU").unwrap();
+            assert_eq!(card.plot().height, before.height + 24 * s as u32);
+            let legend = card.legend(0).unwrap();
+            assert_eq!(legend.y + legend.height as i64, surface.height as i64);
+            let hit = card.hit(legend.x + 1, legend.y + 1, None).unwrap();
+            assert_eq!(hit.series, Some(7));
+            let mut title = String::new();
+            card.emit(Some(hit), true, surface.bounds(), &mut |d| {
+                if let td_draw::Primitive::Glyph { scalar, y, .. } = d.primitive {
+                    if y < 24 * s as i64 {
+                        title.push(scalar)
+                    }
+                }
+            });
+            assert!(title.contains("CPU") && title.contains("49 %") && !title.contains("last"));
+            assert_eq!(
+                card.with_title("invalid\nheading").unwrap_err(),
+                Error::InvalidText
+            );
         }
     }
 }
