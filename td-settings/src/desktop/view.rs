@@ -12,7 +12,7 @@ impl Layout {
     fn scale(self) -> usize {
         self.0.scale.value()
     }
-    fn width(self) -> usize {
+    pub(super) fn width(self) -> usize {
         (self.0.width / (self.scale() * CELL_WIDTH))
             .saturating_sub(4)
             .min(80)
@@ -20,10 +20,10 @@ impl Layout {
     pub(super) fn fits(self) -> bool {
         self.width() >= 42 && self.0.height >= self.scale() * ROW * 13
     }
-    fn tall(self) -> bool {
+    pub(super) fn tall(self) -> bool {
         self.0.height >= self.scale() * ROW * 23
     }
-    fn rect(self, col: usize, row: usize, cols: usize) -> Rect {
+    pub(super) fn rect(self, col: usize, row: usize, cols: usize) -> Rect {
         let unit = self.scale() * CELL_WIDTH;
         Rect {
             x: ((self.0.width - self.width() * unit) / 2 + col * unit) as i64,
@@ -32,7 +32,7 @@ impl Layout {
             height: (ROW * self.scale()) as u32,
         }
     }
-    fn line(self, row: usize) -> Rect {
+    pub(super) fn line(self, row: usize) -> Rect {
         self.rect(0, row, self.width())
     }
     fn tab(self, index: usize) -> Rect {
@@ -105,7 +105,7 @@ impl Layout {
                 return Some(Target::Tab(*section));
             }
         }
-        if page == Page::Forge || !self.fits() {
+        if matches!(page, Page::Forge | Page::Wifi | Page::Updates) || !self.fits() {
             return None;
         }
         let controls: &[Target] = if editing {
@@ -135,13 +135,13 @@ impl Layout {
     }
 }
 
-struct Paint<'a> {
-    layout: Layout,
-    damage: Rect,
-    sink: &'a mut dyn FnMut(Draw),
+pub(super) struct Paint<'a> {
+    pub(super) layout: Layout,
+    pub(super) damage: Rect,
+    pub(super) sink: &'a mut dyn FnMut(Draw),
 }
 impl Paint<'_> {
-    fn text(&mut self, rect: Rect, value: &str, style: GlyphStyle) {
+    pub(super) fn text(&mut self, rect: Rect, value: &str, style: GlyphStyle) {
         text_run(
             self.layout.0.scale,
             value.chars(),
@@ -152,7 +152,7 @@ impl Paint<'_> {
             self.sink,
         );
     }
-    fn line(&mut self, y: usize, value: &str, fg: u32) {
+    pub(super) fn line(&mut self, y: usize, value: &str, fg: u32) {
         self.text(self.layout.line(y), value, GlyphStyle::medium(fg, PAPER));
     }
     fn pair(&mut self, y: usize, label: &str, value: Option<&str>) {
@@ -164,7 +164,7 @@ impl Paint<'_> {
             GlyphStyle::medium(INK, PAPER),
         );
     }
-    fn fill(&mut self, r: Rect, color: u32) {
+    pub(super) fn fill(&mut self, r: Rect, color: u32) {
         fill(r, color, self.damage, self.sink);
     }
 }
@@ -208,7 +208,7 @@ impl Desktop {
             Page::System => "This computer",
             Page::Appearance => "Application themes",
             Page::Clock => "Computer name and time",
-            Page::Forge => return,
+            Page::Forge | Page::Wifi | Page::Updates => return,
         };
         let action = |target, label: &str, enabled, p: &mut Paint<'_>| {
             if let Some(b) = l.button(target) {
@@ -308,7 +308,7 @@ impl Desktop {
                     p.line(y + 2, "Name changes take effect on restart.", INK);
                 }
             }
-            Page::Forge => return,
+            Page::Forge | Page::Wifi | Page::Updates => return,
         }
 
         for i in 0..self.page.count() {
@@ -363,7 +363,7 @@ impl Desktop {
                     };
                     (label, state.current(field).unwrap_or("Unavailable"), "Edit")
                 }
-                Page::Forge => continue,
+                Page::Forge | Page::Wifi | Page::Updates => continue,
             };
             let control = if self.pending.is_some() {
                 "…"
@@ -474,7 +474,11 @@ mod tests {
                 continue;
             }
             for (i, &(page, title)) in PAGES.iter().enumerate() {
-                app.page.switch(page, surface);
+                if matches!(page, Page::Wifi | Page::Updates) {
+                    app.page.page = page;
+                } else {
+                    app.page.switch(page, surface);
+                }
                 let text = frame(&mut app);
                 let problems = td_ui::keys::check(&app.keys());
                 assert!(problems.is_empty(), "{problems:?}");
@@ -485,6 +489,8 @@ mod tests {
                         Page::Appearance => "Coding Agent",
                         Page::Clock => "Automatic sync",
                         Page::Forge => "Forge Builder",
+                        Page::Wifi => "Wi-Fi networks",
+                        Page::Updates => "Install signed release",
                     }),
                     "{text}"
                 );

@@ -15,7 +15,7 @@ use td_ui::window::{self, Clipboard, Flow, Handler, Input};
 
 const ID: &str = "td-settings";
 const USAGE: &[u8] =
-    b"usage: td-settings [--help]\nOpen Settings for this system, app themes, clock and Forge Builder.\n";
+    b"usage: td-settings [--help]\nOpen Settings for this system, app themes, clock, Wi-Fi, updates and Forge Builder.\n";
 
 // Window close waits until a write finishes or a client starts. The
 // client's consent prompt and readback may outlive the window.

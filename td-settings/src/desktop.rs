@@ -1,4 +1,5 @@
 //! Settings navigation, the system overview and the user-owned controls.
+mod hub;
 mod state;
 mod view;
 
@@ -17,12 +18,16 @@ enum Page {
     Appearance,
     Clock,
     Forge,
+    Wifi,
+    Updates,
 }
 const PAGES: &[(Page, &str)] = &[
     (Page::System, "System"),
-    (Page::Appearance, "Appearance"),
-    (Page::Clock, "Name & time"),
+    (Page::Appearance, "Themes"),
+    (Page::Clock, "Time"),
     (Page::Forge, "Forge"),
+    (Page::Wifi, "Wi-Fi"),
+    (Page::Updates, "Updates"),
 ];
 
 impl Page {
@@ -31,7 +36,7 @@ impl Page {
             Self::System => TOOLS.len(),
             Self::Appearance => APPS.len(),
             Self::Clock => FIELDS.len(),
-            Self::Forge => 0,
+            Self::Forge | Self::Wifi | Self::Updates => 0,
         }
     }
 }
@@ -65,6 +70,8 @@ pub(super) struct Desktop {
     tools: [Option<Child>; TOOLS.len()],
     message: &'static str,
     forge: Services,
+    wifi: hub::Hub,
+    updates: hub::Hub,
 }
 
 impl Desktop {
@@ -82,9 +89,18 @@ impl Desktop {
             tools: [const { None }; TOOLS.len()],
             message: "",
             forge: Services::new(worker::update),
+            wifi: hub::Hub::new(false),
+            updates: hub::Hub::new(true),
         }
     }
 
+    fn hub(&mut self) -> Option<&mut hub::Hub> {
+        match self.page {
+            Page::Wifi => Some(&mut self.wifi),
+            Page::Updates => Some(&mut self.updates),
+            _ => None,
+        }
+    }
     fn reset(&mut self) {
         self.shown = None;
         self.pressed = None;
@@ -97,6 +113,9 @@ impl Desktop {
         if self.page == page {
             return;
         }
+        if let Some(hub) = self.hub() {
+            hub.cancel();
+        }
         if self.page == Page::Forge {
             self.forge.input(Input::Focus(false), surface);
         }
@@ -104,6 +123,9 @@ impl Desktop {
         self.edit = None;
         self.selected = 0;
         self.page = page;
+        if let Some(hub) = self.hub() {
+            hub.enter();
+        }
         if self.pending.is_none() {
             self.message = "";
         }
@@ -239,7 +261,7 @@ impl Desktop {
                             .get(index)
                             .is_some_and(|&(field, _)| self.state.current(field).is_some())
                 }
-                Page::Forge => false,
+                Page::Forge | Page::Wifi | Page::Updates => false,
             }
     }
 
@@ -283,7 +305,7 @@ impl Desktop {
                         }
                     }
                     Page::Clock => self.begin(layout),
-                    Page::Forge => {}
+                    Page::Forge | Page::Wifi | Page::Updates => {}
                 }
             }
         }
@@ -339,7 +361,8 @@ impl Desktop {
 impl Section for Desktop {
     const NAME: &'static str = "Settings";
     const SHORTCUTS: &'static [(&'static str, &'static str)] = &[
-        ("C-1..C-4", "open System, Appearance, Name & time or Forge"),
+        ("C-1..C-6", "open a Settings page"),
+        ("s/l", "scan Wi-Fi or list saved networks"),
         ("Up/Down", "select a row"),
         (
             "Return",
@@ -361,9 +384,14 @@ impl Section for Desktop {
             Input::Focus(focused) => {
                 let first = focused && !self.focused;
                 self.focused = focused;
+                if let Some(hub) = self.hub() {
+                    if !focused {
+                        hub.cancel();
+                    }
+                }
                 self.reset();
                 if first
-                    && self.page != Page::Forge
+                    && !matches!(self.page, Page::Forge | Page::Wifi | Page::Updates)
                     && self.edit.is_none()
                     && self.message.is_empty()
                 {
@@ -371,6 +399,9 @@ impl Section for Desktop {
                 }
             }
             Input::Resize(_) => {
+                if let Some(hub) = self.hub() {
+                    hub.cancel();
+                }
                 self.reset();
                 if let (Some(edit), Some(entry)) = (&mut self.edit, layout.entry()) {
                     edit.value.reveal(entry);
@@ -390,6 +421,8 @@ impl Section for Desktop {
                 "C-2" => Some(Page::Appearance),
                 "C-3" => Some(Page::Clock),
                 "C-4" => Some(Page::Forge),
+                "C-5" => Some(Page::Wifi),
+                "C-6" => Some(Page::Updates),
                 _ => None,
             };
             if let Some(page) = key {
@@ -415,6 +448,12 @@ impl Section for Desktop {
         if self.page == Page::Forge {
             self.forge.input(input, surface);
             return;
+        }
+        if self.focused {
+            if let Some(hub) = self.hub() {
+                hub.input(input, layout);
+                return;
+            }
         }
         if !self.focused || !layout.fits() {
             return;
@@ -457,6 +496,9 @@ impl Section for Desktop {
     }
 
     fn back(&mut self) -> bool {
+        if let Some(hub) = self.hub() {
+            return hub.cancel();
+        }
         if self.page == Page::Forge {
             return self.forge.back();
         }
@@ -499,6 +541,8 @@ impl Section for Desktop {
 
     fn poll(&mut self, now: u64) -> bool {
         let mut dirty = self.forge.poll(now) && self.page == Page::Forge;
+        dirty |= self.wifi.poll() && self.page == Page::Wifi;
+        dirty |= self.updates.poll() && self.page == Page::Updates;
         if self.pending.as_ref().is_some_and(JoinHandle::is_finished) {
             self.handoff = None;
             if let Some(Ok((state, message))) = self.pending.take().map(JoinHandle::join) {
@@ -539,17 +583,31 @@ impl Section for Desktop {
         } else {
             u64::MAX
         };
-        delay.min(self.forge.wait_ms(now))
+        delay
+            .min(self.forge.wait_ms(now))
+            .min(self.wifi.wait())
+            .min(self.updates.wait())
     }
 
     fn submitted(&mut self, surface: Surface) {
         self.shown = self.focused.then_some(surface);
+        if self.focused {
+            if let Some(hub) = self.hub() {
+                hub.submitted(surface);
+            }
+        }
         if self.page == Page::Forge {
             self.forge.submitted(surface);
         }
     }
 
     fn status(&self, surface: Surface, columns: usize) -> &'static str {
+        if self.page == Page::Wifi {
+            return self.wifi.status();
+        }
+        if self.page == Page::Updates {
+            return self.updates.status();
+        }
         if self.page == Page::Forge {
             return self.forge.status(surface, columns);
         }
@@ -559,9 +617,9 @@ impl Section for Desktop {
         if self.edit.is_some() {
             "Ctrl+Enter  Request    Esc  Cancel"
         } else if columns < 64 {
-            "Ctrl+1..4  Pages    F1  Keys    Esc  Close"
+            "Ctrl+1..6  Pages    F1  Keys    Esc  Close"
         } else {
-            "Ctrl+1..4  Pages    Up/Down  Select    Enter  Choose    F1  Keys    Esc  Close"
+            "Ctrl+1..6  Pages    Up/Down  Select    Enter  Choose    F1  Keys    Esc  Close"
         }
     }
 
@@ -570,6 +628,14 @@ impl Section for Desktop {
     }
 
     fn emit(&self, surface: Surface, damage: Rect, sink: &mut dyn FnMut(Draw)) {
+        if self.page == Page::Wifi {
+            return self.wifi.emit(Layout(surface), self.focused, damage, sink);
+        }
+        if self.page == Page::Updates {
+            return self
+                .updates
+                .emit(Layout(surface), self.focused, damage, sink);
+        }
         if self.page == Page::Forge {
             self.forge.emit(surface, damage, sink);
         } else {

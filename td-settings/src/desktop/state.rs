@@ -132,7 +132,7 @@ impl Default for Line {
     }
 }
 impl Line {
-    fn parse(text: &str) -> Self {
+    pub(super) fn parse(text: &str) -> Self {
         let mut line = Self::default();
         if !text.is_empty() && text.bytes().all(|b| (32..127).contains(&b)) {
             if let Some(dst) = line.0.get_mut(..text.len()) {
@@ -141,13 +141,31 @@ impl Line {
         }
         line
     }
+    pub(super) fn network(status: &str) -> Self {
+        if !status.bytes().all(|b| (32..127).contains(&b)) {
+            return Self::default();
+        }
+        // Show the cause even in a narrow window with a long SSID.
+        if status
+            .contains("the access point ended the key handshake; the passphrase is likely wrong")
+        {
+            return Self::parse("Wi-Fi password is likely wrong.");
+        }
+        let link = status.split(" netmask ").next().unwrap_or_default();
+        let mut line = Self::default();
+        for (dst, byte) in line.0.iter_mut().zip(link.bytes()) {
+            *dst = byte;
+        }
+        line
+    }
+
     pub(super) fn text(&self) -> Option<&str> {
         let text = std::str::from_utf8(&self.0).ok()?.trim_end_matches('\0');
         (!text.is_empty()).then_some(text)
     }
 }
 
-fn read(mut input: impl Read, buf: &mut [u8]) -> Option<&str> {
+pub(super) fn read(mut input: impl Read, buf: &mut [u8]) -> Option<&str> {
     let mut len = 0;
     while len < buf.len() {
         let n = match input.read(buf.get_mut(len..)?) {
@@ -171,9 +189,8 @@ fn attribute(path: &str) -> Line {
     Line::parse(file(path, &mut [0; 256]).unwrap_or_default())
 }
 
-fn clock_status(buf: &mut [u8]) -> Option<&str> {
-    let mut child = Command::new("/bin/td-time")
-        .arg("status")
+pub(super) fn report(mut command: Command, buf: &mut [u8]) -> Option<&str> {
+    let mut child = command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -244,8 +261,7 @@ impl State {
             }
         }
         if let Some(line) = file("/run/td-netd/status", &mut buf) {
-            let link = line.split(" netmask ").next().unwrap_or_default();
-            state.network = Line::parse(link);
+            state.network = Line::network(line);
         }
         for path in [
             "/sys/class/power_supply/BAT0/capacity",
@@ -261,7 +277,9 @@ impl State {
                 break;
             }
         }
-        if let Some(text) = clock_status(&mut buf) {
+        let mut clock = Command::new("/bin/td-time");
+        clock.arg("status");
+        if let Some(text) = report(clock, &mut buf) {
             state.clock(text);
         }
         for (dst, (_, id)) in state.themes.iter_mut().zip(APPS) {
@@ -320,6 +338,23 @@ mod tests {
             assert_eq!(tool.command().get_args().len(), 0);
             assert!(tool.path().starts_with("/bin/td-"));
         }
+    }
+
+    #[test]
+    fn long_wifi_reports_keep_the_failure_reason_visible() {
+        let status = r#"wlan0: joining "home" failed: the access point ended the key handshake; the passphrase is likely wrong; retrying in 30 seconds"#;
+        assert!(Line::network(status)
+            .text()
+            .unwrap()
+            .contains("likely wrong"));
+        assert!(Line::parse(status).text().is_none());
+        let scan = format!("wlan0: scanning for {}", "a".repeat(140));
+        assert!(Line::network(&scan)
+            .text()
+            .unwrap()
+            .starts_with("wlan0: scanning"));
+        assert!(Line::network(&format!("{scan}\n")).text().is_none());
+        assert_eq!(Line::network("up netmask 255").text(), Some("up"));
     }
 
     #[test]

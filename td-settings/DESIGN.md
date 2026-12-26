@@ -12,8 +12,8 @@ owns persistence and validation. Keep service-specific commands and
 formats out of the window. A new setting must document its authority,
 default, effect at next boot and handling of incomplete changes.
 
-Select a tab or use Ctrl+1 through Ctrl+4. Up and Down, Tab and
-Shift+Tab or the wheel move the selection on the first three pages.
+Select a tab or use Ctrl+1 through Ctrl+6. Up and Down, Tab and
+Shift+Tab or the wheel move the selection outside Forge.
 Click a row or press Enter or Space to choose it. F5 reads the current
 settings. The status row shows the result. Leaving Forge blurs the
 section, including its paste and trust review, and stops periodic reads.
@@ -41,7 +41,7 @@ starts in Settings' working directory, the account home for a launcher
 start. A missing tool is offline. Each has at most one outstanding
 launch per Settings window. Closing Settings leaves the tools running.
 
-## Appearance
+## Themes
 
 Choose a colour sample or cycle a row to change one desktop program's
 saved palette. Compact layouts offer cycling alone. Settings uses
@@ -52,7 +52,7 @@ opens, including after a restart. A failed read disables that row.
 A failed write reports the error and reads the choices again. Settings
 does not inspect an application's private home.
 
-## Name and time
+## Time
 
 Computer name is the saved hostname for the next boot. Time zone
 and automatic mode persist across boots. Automatic sync defaults on
@@ -101,7 +101,7 @@ Idle reflects a recent heartbeat. A long check may remain busy with
 an old contact time. A running process with unavailable diagnostics can
 still be disabled. Diagnostics never open a connection to the scheduler.
 `enable` and `disable` write through the worker's normal interface.
-Settings never reads credentials or parses a launch command. A refused
+The builder page never reads credentials or parses a launch command. A refused
 activation leaves the saved and enabled files untouched. Settings reads
 back the summary after every change attempt, including failures, to
 reflect partial writes and concurrent changes. Failed reads disarm
@@ -180,6 +180,69 @@ resizing disarms the confirmation. Esc goes back. Pass the exact slot,
 job and snapshot token to `worker acknowledge`. Each action affects
 one local marker, reads the result back and leaves activation separate.
 The worker rejects a stale selection under the enrollment lock.
+
+## Wi-Fi
+
+The Wi-Fi tab starts with saved networks. Choose **Scan** or press s
+to discover nearby networks. **Saved** or l returns to the saved list.
+F5 repeats the displayed read. The network status comes from the same
+report as System. Show a likely password failure even when the full
+report would be clipped. A long valid status uses a bounded preview.
+Settings runs the installed owner's `/bin/td-netd
+wifi` client for list, scan, join and forget on a background thread.
+It never opens the watcher's private file. An unavailable service,
+failed command or oversized report leaves no old choices armed.
+
+Show at most 64 rows from a report shorter than 32 KiB. Keep the exact
+name within quotes for printable ASCII names the client reports
+without escapes. Flag skipped names, including escaped names and rows
+beyond the cap. Keep unsupported security visible but refuse a join.
+A click or Enter on a nearby row reviews a join. On a saved row it
+reviews forgetting that network, which may disconnect the computer.
+The operation takes just the chosen SSID after a literal `--`. No
+operation to forget every network is available.
+
+An open network requires explicit review as unencrypted. For WPA2
+Personal, type the key in a masked entry. No clipboard, argument,
+environment variable or status message carries it. Pass the validated
+line to td-netd alone through a pipe ending at EOF. Drop the entry
+after writing. The client derives the key for the watcher.
+This is ordinary session input. Only the physical attention menu can
+provide a trusted path for elevation.
+
+A new network is saved before association and can displace the last
+of 16 entries. Ethernet takes precedence. A successful request may
+therefore mean only that the network is saved for later. The watcher
+uses the saved list again after boot. Read the list and status again
+after any change attempt. A failed join may leave a saved network.
+See the [Wi-Fi client contract](../td-install/INSTALLER.md).
+
+## Updates
+
+**Software and shared folders** opens `/bin/td-software` with the
+installed primary user's fixed compositor control socket. Use f there
+for a Flathub application's folder grants. The software manager retains
+its control and confirmation policy, including for application updates,
+data removal and new grants. Settings makes none of those requests.
+
+Show the first line from `/bin/td-admin status` when available. The two
+system choices ask the installed settings client for [local consent](../td-update/ADMIN.md#local-consent).
+The entire request operand is fixed to `admin-update update --no-reboot`
+for a signed release or `admin-update update-from-source --no-reboot`
+for trusted main. No revision or other argument is accepted. Review
+source and restart policy with Ctrl+Alt+Escape, then H. Approval queues
+the job. It selects the revision later and leaves restart to the user.
+An uncertain result never retries. F5 checks the latest job, which
+may also have come from another client. Brightness and physical menu
+shortcuts are instructions only. The compositor owns those operations.
+
+Wi-Fi and system updates each require their own submitted review frame
+before a separate confirmation click or Ctrl+Enter. Changing tabs,
+resizing or losing focus drops the review and any key being typed.
+Leaving a page or closing Settings cannot revoke an operation already
+sent to a client. Closing waits for a confirmed operation to launch
+and any key to be handed over. The two tabs each run at most one
+background request at a time. Neither retries a failed write.
 
 ## Verification
 

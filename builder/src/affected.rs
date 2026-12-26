@@ -10134,9 +10134,9 @@ mod tests {
             out.sort_unstable();
             out
         };
-        // authd, jail, login, mixer and seatd name the compositor runtime
-        // directory in fixed argv, resolution tests, the render grant test,
-        // the recorder socket and seat assignment.
+        // authd, jail, login, mixer, seatd and settings name the compositor
+        // runtime directory in fixed argv, resolution tests, the render grant
+        // test, the recorder socket, seat assignment and the Software launch.
         // The conservative textual edge widens checks even without a read.
         // UI consumers including taskmgr declare native-compositor-tests,
         // a tool edge (not a source read) discovered by the native runner.
@@ -10159,6 +10159,7 @@ mod tests {
                 "td-portal",
                 "td-seatd",
                 "td-secret",
+                "td-settings",
                 "td-setup",
                 "td-taskmgr",
                 "td-term",
