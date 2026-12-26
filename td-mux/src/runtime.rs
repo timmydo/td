@@ -153,7 +153,7 @@ impl Directory {
         check_private_socket_parent(path.as_path())?;
         let count = self.scan(|other, _| {
             if path == other {
-                return Err("task already exists".into());
+                return Err(wire::EXISTS.into());
             }
             Ok(())
         })?;

@@ -14,10 +14,14 @@ use std::{
 };
 use td_alloc::{Alloc, Reservations};
 
-const USAGE:&str = "usage: td-mux new TASK SANDBOX | new TASK --here | attach TASK | list | detach TASK | stop TASK | console
+const USAGE:&str = "usage: td-mux open TASK SANDBOX | open TASK --here | new TASK SANDBOX | new TASK --here | attach TASK | list | detach TASK | stop TASK | console
+  open enters TASK, taking it from any other terminal, and starts it if there is none.
   console serves one binary list or attachment request as an SSH forced command.
   --here starts /bin/sh -i here with your current authority. Supply isolation first.
   Ctrl-] then d detaches, u/n page back/forward, r redraws, Ctrl-] sends Ctrl-].";
+
+/// The variable that names a session to what runs in it.
+const INSIDE: &str = "TD_MUX";
 
 #[derive(Debug)]
 enum Error {
@@ -100,6 +104,7 @@ fn run(admission: &impl Reservations) -> Result<()> {
             return Err("expected a td-sandbox name or --here".into());
         }
         return match command {
+            "open" => client::open(name, target),
             "new" => client::start(name, target),
             "--serve" => server::start(admission, name, target),
             _ => Err(USAGE.into()),
@@ -107,7 +112,7 @@ fn run(admission: &impl Reservations) -> Result<()> {
     }
     let dial = || runtime::Directory::open(name)?.dial(name);
     match command {
-        "attach" => client::attach(dial()?),
+        "attach" => client::attach(name, dial()?),
         "stop" => wire::control(dial()?, b'S'),
         "detach" => wire::control(dial()?, b'D'),
         _ => Err(USAGE.into()),

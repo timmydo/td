@@ -94,6 +94,7 @@ impl Session {
     fn launch(
         admission: &impl Reservations,
         home: &Path,
+        name: &str,
         target: &str,
         size: Grid,
     ) -> Result<Self> {
@@ -113,6 +114,7 @@ impl Session {
             ("TERMINFO", "/etc/terminfo"),
             ("COLORTERM", "truecolor"),
             ("LANG", "C.UTF-8"),
+            (crate::INSIDE, name),
         ];
         let directory = if target == "--here" {
             Path::new(".")
@@ -421,7 +423,9 @@ fn request(
 ) -> Result<Option<UnixStream>> {
     match wire::receive(&mut stream, Duration::from_millis(100))? {
         (b'A', Some(_)) if client.is_some() => stream.write_all(b"B")?,
-        (b'A', Some(size)) => {
+        (b'A' | b'T', Some(size)) => {
+            // Only `T` finds one here. It is told, so that its command ends.
+            end(admission, session, client, wire::TAKEN);
             session.set_grid(admission, size)?;
             *client = Some(Attachment::open(stream)?);
         }
@@ -539,7 +543,7 @@ pub fn start(admission: &impl Reservations, name: &str, target: &str) -> Result<
     let endpoint = dir.bind(name).inspect_err(|e| {
         wire::refuse(&mut initial, e, "cannot reserve task socket in ~/.td-mux")
     })?;
-    let session = Session::launch(admission, &dir.home, target, size).inspect_err(|e| {
+    let session = Session::launch(admission, &dir.home, name, target, size).inspect_err(|e| {
         wire::refuse(
             &mut initial,
             e,
@@ -616,7 +620,7 @@ mod tests {
         let home = td_fs::TempDir::new("mux-grid").unwrap();
         let admission = Alloc::UNLIMITED;
         let mut task =
-            Session::launch(&admission, home.path(), "--here", Grid::new(24, 80)).unwrap();
+            Session::launch(&admission, home.path(), "work", "--here", Grid::new(24, 80)).unwrap();
         let grid = Grid::new(32, 108);
         assert!(task.set_grid(&Alloc::new(0), grid).is_err());
         assert_eq!(task.model.rows(), 24);
@@ -637,7 +641,7 @@ mod pressure {
         let home = td_fs::TempDir::new("mux-drain").unwrap();
         let admission = td_alloc::Alloc::UNLIMITED;
         let mut task =
-            Session::launch(&admission, home.path(), "--here", Grid::new(24, 80)).unwrap();
+            Session::launch(&admission, home.path(), "work", "--here", Grid::new(24, 80)).unwrap();
         task.feed(b"parting");
         let (stream, mut observer) = UnixStream::pair().unwrap();
         let mut view = Attachment::open(stream).unwrap();

@@ -1,4 +1,4 @@
-use crate::{wire, Result};
+use crate::{runtime::Directory, wire, Error, Result};
 use std::{
     env,
     fs::File,
@@ -34,13 +34,57 @@ pub fn start(name: &str, target: &str) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let outcome = relay(tty, stream);
+    let outcome = relay(tty, name, |size| ask(stream, b'A', size));
     let _ = child.try_wait();
     outcome
 }
 
-pub fn attach(stream: UnixStream) -> Result<()> {
-    relay(terminal()?, stream)
+pub fn attach(name: &str, stream: UnixStream) -> Result<()> {
+    relay(terminal()?, name, |size| ask(stream, b'A', size))
+}
+
+/// Enters the session, from whichever terminal has it, or starts it.
+pub fn open(name: &str, target: &str) -> Result<()> {
+    if env::var_os(crate::INSIDE).is_some_and(|inside| inside == name) {
+        // Its display would draw itself, with no terminal left to stop it from.
+        return Err("this terminal is inside that session".into());
+    }
+    // It can end, or another terminal start it, between the two.
+    for _ in 0..3 {
+        match relay(terminal()?, name, |size| take(name, size)) {
+            Err(Error::System(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) => {}
+            other => return other,
+        }
+        match start(name, target) {
+            Err(Error::Refusal(why)) if why.trim_ascii_end() == wire::EXISTS.as_bytes() => {}
+            other => return other,
+        }
+    }
+    Err("the session keeps ending, try again".into())
+}
+
+type Opening = (UnixStream, u8);
+
+fn ask(mut stream: UnixStream, kind: u8, size: Grid) -> Result<Opening> {
+    let code = wire::request(&mut stream, kind, Some(size))?;
+    Ok((stream, code))
+}
+
+/// The owner is the td-mux that started the session, and one from before this
+/// request hangs up on it: that one is asked to release the other terminal first.
+fn take(name: &str, size: Grid) -> Result<Opening> {
+    let dial = || Directory::open(name)?.dial(name);
+    match ask(dial()?, b'T', size) {
+        Err(Error::System(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            wire::control(dial()?, b'D')?;
+            ask(dial()?, b'A', size)
+        }
+        other => other,
+    }
 }
 
 /// A non-PTY forced command. Only forward bytes after the owner has
@@ -55,7 +99,7 @@ pub fn console() -> Result<()> {
         return Err("unsupported console version".into());
     };
     if len == 0 {
-        crate::runtime::Directory::open("x")?.list()?;
+        Directory::open("x")?.list()?;
         io::stdout().flush()?;
         output.write_all(&[wire::DONE])?;
         return Ok(());
@@ -70,7 +114,7 @@ pub fn console() -> Result<()> {
     let mut size = [0; 4];
     input.read_exact(&mut size)?;
     let grid = Grid::decode(size).ok_or("bad grid")?;
-    let mut owner = crate::runtime::Directory::open(name)?.dial(name)?;
+    let mut owner = Directory::open(name)?.dial(name)?;
     let code = wire::request(&mut owner, b'A', Some(grid))?;
     output.write_all(&[code])?;
     if code != b'+' {
@@ -134,15 +178,15 @@ fn grid(size: WindowSize) -> Grid {
     Grid::new(size.rows, size.columns)
 }
 
-fn relay(tty: File, mut stream: UnixStream) -> Result<()> {
+fn relay(tty: File, name: &str, opening: impl FnOnce(Grid) -> Result<Opening>) -> Result<()> {
     use std::{net::Shutdown, thread, time::Instant};
     let mut raw = RelayTerminal::enter(tty)?;
     let initial = grid(raw.window()?);
-    match wire::request(&mut stream, b'A', Some(initial))? {
-        b'+' => (),
-        b'B' => return Err("already attached (use detach TASK to release it)".into()),
+    let mut stream = match opening(initial)? {
+        (stream, b'+') => stream,
+        (_, b'B') => return Err("already attached (use detach TASK to release it)".into()),
         _ => return Err("cannot start terminal (check workspace and shell)".into()),
-    }
+    };
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let reader = stream.try_clone()?;
@@ -170,6 +214,14 @@ fn relay(tty: File, mut stream: UnixStream) -> Result<()> {
     raw.restore()?;
     match status? {
         Some(wire::DONE) => Ok(()),
+        // An end, not a failure: what ran this must not take the session back.
+        Some(wire::TAKEN) => {
+            let _ = writeln!(
+                io::stderr(),
+                "td-mux: {name} was opened on another terminal, so this one has left it."
+            );
+            Ok(())
+        }
         Some(wire::FAILED) => Err(
             "shell or workspace exited unsuccessfully (check the profile with td-sandbox inspect)"
                 .into(),
@@ -197,7 +249,9 @@ fn draw_stream(stream: &mut UnixStream, out: &mut File) -> Result<Option<u8>> {
             Err(e) => return Err(e.into()),
         };
         let bytes = frame.get(..n).ok_or("bad frame length")?;
-        if let Some((&status @ (wire::DONE | wire::FAILED), last)) = bytes.split_last() {
+        if let Some((&status @ (wire::DONE | wire::FAILED | wire::TAKEN), last)) =
+            bytes.split_last()
+        {
             out.write_all(last)?;
             return Ok(Some(status));
         }

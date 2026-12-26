@@ -203,9 +203,10 @@ async function connect(name, task) {
                     input.focus();
                     text = text.slice(1);
                 }
-                const end = text.search(/[\x00\x01]/);
+                const end = text.search(/[\x00-\x02]/);
                 render(end < 0 ? text : text.slice(0,end));
-                if (end >= 0) return stop(text[end] === "\0" ? "Session ended." : "Session exited with an error.", true);
+                if (end >= 0) return stop(["Session ended.","Session exited with an error.",
+                    "Session opened on another terminal."][text.charCodeAt(end)], true);
             }
             if (!text && !link.queue.length) await Promise.race([wait(140),new Promise(resolve => link.wake = resolve)]);
             event = "io." + link.token + "." + hex(link.queue.splice(0,460));

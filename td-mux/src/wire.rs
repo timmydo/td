@@ -13,6 +13,10 @@ pub const REASON: usize = 96;
 // The renderer emits neither of these C0 bytes. An unmarked EOF is an error.
 pub const DONE: u8 = 0;
 pub const FAILED: u8 = 1;
+/// The session went to another terminal.
+pub const TAKEN: u8 = 2;
+/// The refusal `open` answers by taking the session that got there first.
+pub const EXISTS: &str = "task already exists";
 
 pub fn timeout(stream: &UnixStream, wait: Duration) -> Result<()> {
     stream.set_write_timeout(Some(wait))?;

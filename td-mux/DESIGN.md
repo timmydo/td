@@ -56,8 +56,9 @@ ssh -t builder td-mux attach issue-42
 
 The listing shows names and attachment state. A peer that missed the
 status request appears as `unavailable`. Only one terminal can be
-attached at once. Use `td-mux detach issue-42` from another login to release
-a stale attachment. After the prefix, **u** and **n** page through primary
+attached at once. `attach` refuses while another one is, a dead one
+included: `td-mux detach issue-42` from another login releases it, or
+`td-mux open` below takes its place. After the prefix, **u** and **n** page through primary
 scrollback, **r** redraws, and a second **Ctrl-]** sends one literal prefix.
 Other keyboard input returns to the live view and goes to the child.
 These controls also apply to pasted bytes.
@@ -69,6 +70,39 @@ It requires the builder, shell, PTY owner and workspace to stay alive.
 A reboot, a session manager configured to kill the user's processes on
 logout, or loss of an ephemeral workspace can end the task. Keep work
 in Git and submit it independently of the terminal.
+
+### One command from another machine
+
+`td-mux open TASK SANDBOX`, or `td-mux open TASK --here`, brings this
+terminal into the session whatever its state. It attaches, takes the
+session from another terminal that has it, and starts it as `new` does
+with the same argument if there is none. The argument matters only then:
+an existing session is entered as it was started. As the command of an
+ssh login it needs no typing. On the laptop, in `~/.ssh/config`:
+
+```text
+Host box
+    HostName box.example.org
+    User alex
+    RequestTTY yes
+    RemoteCommand td-mux open work --here
+```
+
+`ssh box` then ends up in the session, and leaves when it is detached or
+ends. The name `box` carries no `git` or other command
+([td-ssh](../td-ssh/DESIGN.md#6-session-client-and-keygen)): keep
+another name for the same machine for those.
+
+The terminal that loses the session gets its own screen back with a line
+that says so, and its command ends with status 0. That is an end, not a
+lost connection, which ssh reports as 255: whatever connects again by
+itself after a loss has nothing to do here. So terminals cannot take a
+session from each other for ever. One that is displaced while its line
+works is out until a person opens the session there again, and one whose
+line was lost takes it back at most once for that loss.
+
+`open` refuses inside the session it names, which would draw itself. A
+session's programs see its name as `TD_MUX`.
 
 ### Already isolated Linux hosts
 
@@ -83,7 +117,7 @@ Provide Linux devpts, procfs, a local Unix-socket capable filesystem and
 the td-term terminfo entry for full-screen programs. The launch environment
 contains only HOME, PATH (`/bin:/usr/bin:$HOME/.local/bin`, without the
 last entry for a home that is `/`, not absolute or holds a `:`), TERM
-(`td-term`), TERMINFO (`/etc/terminfo`), COLORTERM and LANG. Configure
+(`td-term`), TERMINFO (`/etc/terminfo`), COLORTERM, LANG and TD_MUX. Configure
 other tools interactively.
 
 ## Ownership and transport
@@ -107,7 +141,11 @@ socket pair carries the initial attachment. The owner launches only the
 selected shell or sandbox relay in its own controlling-terminal session.
 A new attachment uses the named socket. The six-byte opening request
 contains version 1, the operation and two big-endian u16 dimensions for
-attach (both zero for controls). The one-byte reply precedes any display
+attach and take (both zero for controls). A take ends the attachment there
+is, as a detach does, within a second even if its viewer reads nothing. The
+owner is the td-mux that started the session, so one from an earlier
+version can still run: it hangs up on a take, and `open` then sends it a
+detach and an attach. The one-byte reply precedes any display
 updates. A launch refusal instead returns `!` and a 96-byte space-padded
 ASCII diagnostic. A keyboard or display control event has an opcode and big-endian
 u16 byte count, capped at 4096. Incomplete events stay private to one
@@ -136,8 +174,9 @@ The viewer drains the display independently of keyboard reads and resize
 polling. It uses the alternate screen and restores terminal attributes and
 normal display modes on ordinary exit. At shutdown allow up to 750 ms to
 finish pending rows and send a final redraw, then up to 200 ms to deliver
-the one-byte status. NUL and SOH mark success and failure on the display
-stream. A missing status is an error unless the viewer itself detached.
+the one-byte status. On the display stream NUL marks success, SOH failure
+and STX a session taken by another terminal. A missing status is an error
+unless the viewer itself detached.
 
 ## Console transport
 

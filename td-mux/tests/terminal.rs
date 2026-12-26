@@ -250,6 +250,113 @@ fn actual_shell_survives_detach_disconnect_resize_and_reattach() {
 }
 
 #[test]
+fn open_starts_enters_and_takes_a_session_and_the_loser_ends_well() {
+    let home = Home::new();
+    let open = &["open", "demo", "--here"];
+    let mut first = home.client(open);
+    first.await_output(td_mux_core::ENTER);
+    first.send(b"value=kept; echo first-$value-$TD_MUX\r");
+    first.await_output("first-kept-demo");
+    // From another terminal, with nobody asked to detach.
+    let mut second = home.client(open);
+    second.await_output("first-kept-demo");
+    first.await_output("demo was opened on another terminal");
+    assert_eq!(first.wait().code(), Some(0));
+    home.wait_for("demo\tattached\n");
+    // A plain attach still takes nothing.
+    assert_eq!(home.client(&["attach", "demo"]).wait().code(), Some(1));
+    second.send(b"\x1dd");
+    assert!(second.wait().success());
+    home.wait_for("demo\tdetached\n");
+    // Inside the session, its display would draw itself.
+    let mut third = home.client(open);
+    third.await_output("first-kept-demo");
+    third.send(format!("HOME={} {EXE} open demo --here\r", home.0.display()).as_bytes());
+    third.await_output("is inside that session");
+    third.send(b"exit 0\r");
+    assert!(third.wait().success());
+    home.wait_for("");
+}
+
+#[test]
+fn open_takes_a_session_from_a_viewer_that_reads_nothing() {
+    let home = Home::new();
+    let first = home.client(&["new", "demo", "--here"]);
+    first.await_output(td_mux_core::ENTER);
+    first.send(b"\x1dd");
+    home.wait_for("demo\tdetached\n");
+    let mut dead = UnixStream::connect(home.0.join(".td-mux/demo")).unwrap();
+    dead.write_all(&[1, b'A', 0, 24, 0, 80]).unwrap();
+    home.wait_for("demo\tattached\n");
+    let live = home.client(&["open", "demo", "--here"]);
+    live.await_output(td_mux_core::ENTER);
+    live.send(b"echo alive-$(echo again)\r");
+    live.await_output("alive-again");
+    // The dead one's keys arrive nowhere once it was displaced.
+    let _ = dead.write_all(b"K\0\x05late\r");
+    live.send(b"echo end-$(echo here)\r");
+    live.await_output("end-here");
+    let mut all = Vec::new();
+    dead.set_read_timeout(Some(WAIT)).unwrap();
+    let _ = dead.read_to_end(&mut all);
+    assert_eq!(all.last(), Some(&2));
+}
+
+/// The owner is whatever td-mux started the session, which can be an older one.
+#[test]
+fn open_asks_an_owner_that_does_not_know_the_request_to_detach_first() {
+    let home = Home::new();
+    assert_eq!(home.control(&["list"]), "");
+    let path = home.0.join(".td-mux/demo");
+    let owner = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let served = thread::spawn(move || {
+        let mut asked = Vec::new();
+        loop {
+            let (mut stream, _) = owner.accept().unwrap();
+            let mut request = [0; 6];
+            stream.read_exact(&mut request).unwrap();
+            asked.push(request[1]);
+            match request[1] {
+                b'D' => stream.write_all(b"+").unwrap(),
+                b'A' => {
+                    stream.write_all(b"+old owner\0").unwrap();
+                    return asked;
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut client = home.client(&["open", "demo", "--here"]);
+    client.await_output("old owner");
+    assert!(client.wait().success());
+    assert_eq!(served.join().unwrap(), b"TDA");
+}
+
+#[test]
+fn terminals_that_open_a_missing_session_together_share_one() {
+    let home = Home::new();
+    let mut clients: Vec<_> = (0..4)
+        .map(|_| home.client(&["open", "demo", "--here"]))
+        .collect();
+    let deadline = Instant::now() + WAIT;
+    // Each displaced one ends for good, so one is left, whoever came first.
+    let mut ended = 0;
+    while ended < 3 {
+        assert!(Instant::now() < deadline, "{ended} ended");
+        thread::sleep(Duration::from_millis(25));
+        ended = 0;
+        for client in &mut clients {
+            if let Some(status) = client.child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(0));
+                ended += 1;
+            }
+        }
+    }
+    home.wait_for("demo\tattached\n");
+}
+
+#[test]
 fn detached_output_is_modelled_and_restart_reclaims_a_stale_socket() {
     let home = Home::new();
     assert_eq!(home.control(&["list"]), "");
