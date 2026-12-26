@@ -1547,6 +1547,7 @@ const SPACE_LINES: &[&str] = &[
     "grow_filled_bytes",
     "grows",
     "grow_failures",
+    "disk_free_bytes",
 ];
 
 /// `grow_state`'s values, by the number `space` gives each.

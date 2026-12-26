@@ -2911,9 +2911,9 @@ fn a_walk_off_its_given_row_spends_the_positions_under_it() {
 }
 
 /// An `exists` in an insert's values, as a `case` reads one, and in
-/// its `on conflict update set`: planned, so it runs (td-mta-schema
-/// gap 14). The values see no row, and their lookups take the
-/// register the insert then binds for its new row.
+/// its `on conflict update set`: planned, so it runs. The values see no
+/// row, and their lookups take the register the insert then binds for its
+/// new row.
 #[test]
 fn an_exists_in_an_insert_s_values_runs() {
     small_world(|_, e, ex, w| {
@@ -2995,7 +2995,7 @@ fn an_exists_in_a_write_s_returning_runs() {
 /// joins: each its join refuses is a row it yielded. Cut at its scan
 /// past two such rows, its position is its last key with no rows,
 /// as a lookup without a `limit` counts none, and the server takes
-/// the token it gave back (td-mta-schema gap 16); one tagged as the
+/// the token it gave back; one tagged as the
 /// server would but carrying such rows is refused.
 #[test]
 fn an_exists_over_a_join_resumes_from_its_own_continuation() {

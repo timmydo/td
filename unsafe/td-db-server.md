@@ -48,3 +48,5 @@ through the safe `td_fs::rename_entry` wrapper recorded in
 `unsafe/td-editor.md`. The source and destination are literal names
 under the same opened parent. The confinement test pins this single
 use. The shared wrapper owns the syscall and its no-replace flag.
+`src/file.rs` asks for the room that the store's disk has left through the
+safe `td_fs::space`, recorded there too.

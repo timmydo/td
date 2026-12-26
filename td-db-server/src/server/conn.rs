@@ -13,6 +13,7 @@ use super::{
     GROW_FILLING, GROW_OFF, GROW_WAITING, SNAPSHOT_IDLE, TICK,
 };
 use crate::exec::{Call, ExecError, Executor};
+use crate::file;
 use std::fmt::Write as _;
 use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -1351,7 +1352,8 @@ fn space_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
         "size_bytes {}\nsize_max_bytes {}\nprefix_bytes {}\nused_bytes {}\n\
          pending_bytes {}\nupload_bytes {}\nfree_bytes {}\nreserve_bytes {}\n\
          usable_bytes {}\nspace_refusals {}\ngrow_state {state}\ngrow_target_bytes {}\n\
-         grow_filled_bytes {}\ngrows {}\ngrow_failures {}\n",
+         grow_filled_bytes {}\ngrows {}\ngrow_failures {}\n\
+         disk_free_bytes {}\n",
         bytes(s.size),
         e.size_max.load(r).max(bytes(s.size)),
         bytes(s.prefix),
@@ -1366,6 +1368,7 @@ fn space_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
         e.grow_filled.load(r).saturating_sub(bytes(s.size)),
         e.grows.load(r),
         e.grow_failures.load(r),
+        file::disk_free(hub.db.cache().storage().file()),
     );
 }
 

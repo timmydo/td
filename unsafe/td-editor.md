@@ -6,8 +6,8 @@ roster; read it first.
 The editor's `sys.rs` imports two safe wrappers from `td-fs/src/entry.rs`.
 That shared module carries exactly four x86-64 Linux syscalls through
 one function-scoped instruction. The editor uses `flistxattr` (196)
-and `renameat2` (316). `linkat` (265) and `fstatfs` (138) are td-web's. It
-adopts no descriptor: the Wayland transport — `recvmsg`, `sendmsg`,
+and `renameat2` (316). `linkat` (265) is td-web's, `fstatfs` (138) td-web's
+and td-db-server's. It adopts no descriptor: the Wayland transport — `recvmsg`, `sendmsg`,
 `fcntl` pinned to `F_DUPFD_CLOEXEC` and the one adoption site — and the
 clipboard destination owner's `fcntl` pinned to `F_GETFL` and `F_SETFL`
 are td-ui's (`unsafe/td-ui.md`), which the editor depends on by path and
@@ -46,8 +46,9 @@ resolve the descriptor link without the capability required for
 AT_EMPTY_PATH. The final component under the borrowed destination
 directory must be absent. Neither name outlives the call. No C pointer
 or descriptor is returned. On error no weaker publication is tried.
-td-web alone calls `space`, for the free space its saves and its site
-storage leave. It borrows an opened file across the call and lends the
+Only td-web and td-db-server call `space`: for the free space that saves and
+site storage leave, and for the room of the store's disk in the server's
+statistics. It borrows an opened file across the call and lends the
 kernel fifteen words of the caller's stack, `struct statfs` with its
 tail padding; it returns two sizes and changes nothing.
 The editor's confinement test pins the entire module and its constants.

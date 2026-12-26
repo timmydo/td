@@ -121,6 +121,11 @@ pub(crate) fn on_btrfs(file: &File) -> Result<bool, FileError> {
     Ok(kind == BTRFS_SUPER_MAGIC)
 }
 
+/// The bytes left on the disk that holds `file`, 0 if it does not say.
+pub(crate) fn disk_free(file: &File) -> u64 {
+    td_fs::space(file).map_or(0, |space| space.free)
+}
+
 /// Make a new, still empty store file no-copy-on-write where it lies on
 /// btrfs, which honours the flag only on an empty file: read the flags,
 /// set the bit, read them again and require it. Elsewhere nothing.

@@ -170,7 +170,8 @@ snapshot of the subvolume still makes the next write to each shared
 extent copy once, so a store must not live in a subvolume that is
 snapshotted while it serves. These four value-pinned calls are
 `td-db-server`'s only local raw calls (`unsafe/td-db-server.md`).
-Section 17 uses td-fs's existing safe rename operation. The engine
+Section 17 uses td-fs's existing safe rename operation, and the statistics
+its safe `td_fs::space` for the disk's free room. The engine
 receives an opened `File` and never makes these calls. A later `ENOSPC` is an
 I/O failure (section 7).
 
@@ -4060,6 +4061,7 @@ grow_target_bytes the growth's target, 0 when none
 grow_filled_bytes appended past size_bytes, not yet published
 grows             publishes that raised size_bytes since start
 grow_failures     fills the filesystem refused since start
+disk_free_bytes   what is left on the store's filesystem, 0 if unknown
 ```
 
 The growth lines are the engine's state as the writer last published
@@ -6693,7 +6695,8 @@ reached by three wrappers (`fstatfs`, `ioctl` pinned to
 the flags it read itself with `FS_NOCOW_FL` added) on a borrowed
 `File`, with `file.rs` the only caller
 (`unsafe/td-db-server.md`). Section 17's one caller of the safe
-`td_fs::rename_entry` is pinned by the server's confinement test.
+`td_fs::rename_entry` is pinned by the server's confinement test, and
+`file.rs` alone asks the safe `td_fs::space` for `disk_free_bytes`.
 The shared boundary remains in td-fs (`unsafe/td-editor.md`).
 A proposal to add any other `unsafe` or
 syscall surface (explicit SIMD through `std::arch`, hardware CRC,

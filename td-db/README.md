@@ -1303,6 +1303,7 @@ grow_target_bytes 0
 grow_filled_bytes 0
 grows 0
 grow_failures 0
+disk_free_bytes 33889746944
 archive /.../archive/4ac4152a4840eef4f41c22a129d5b876-d12ca9802e04ae842c57c7243678f386
 archive_start_lsn 36864
 archived_lsn 36864
@@ -1363,6 +1364,8 @@ Then the growth ("Disk full and growing"):
   server sees the publish, which can be a moment after `size_bytes`
   shows it.
 - `grow_failures`: fills the filesystem refused since start.
+- `disk_free_bytes`: left on the disk of the store, for a growth or for
+  a copy, 0 if it does not say.
 
 To see fullness coming: `usable_bytes` falling toward 0, against
 `size_max_bytes` less `size_bytes` for what growth can still add. Once
