@@ -31,6 +31,8 @@ struct Options {
     work: PathBuf,
     timeout: Duration,
     profile: native::Profile,
+    /// A second disk that stops answering once the guest runs.
+    failing: Option<PathBuf>,
 }
 
 fn options(args: &[String]) -> Result<(&str, Options, bool)> {
@@ -88,6 +90,7 @@ fn options(args: &[String]) -> Result<(&str, Options, bool)> {
             work: PathBuf::from(get("--work")?),
             timeout: Duration::from_secs(timeout),
             profile: native::Profile::Release,
+            failing: None,
         },
         rollback,
     ))
@@ -1188,6 +1191,7 @@ pub(crate) fn run_deploy_rollback(
         work,
         timeout: Duration::from_secs(5400),
         profile: native::Profile::Fixture,
+        failing: Some(scratch.path().join("failing.img")),
     };
     let deadline = Instant::now()
         .checked_add(options.timeout)
@@ -3040,6 +3044,7 @@ mod tests {
             disk: dir.path().join("disk.raw"),
             work: dir.path().to_owned(),
             profile: native::Profile::Release,
+            failing: None,
             timeout: Duration::from_secs(600),
         };
         let deadline = Instant::now() + vm.timeout;
@@ -3113,6 +3118,7 @@ mod tests {
             disk: disk.clone(),
             work,
             profile: native::Profile::Release,
+            failing: None,
             timeout: Duration::from_secs(30),
         };
         let rollback = fork_pending(admission, &mut vm, deadline).unwrap();

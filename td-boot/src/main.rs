@@ -2489,6 +2489,15 @@ fn read_only_recovery(
     }
 }
 
+/// `read_only_recovery` for init: with neither deployment intact, another
+/// boot would find the same, so it stops where the reason can be read.
+fn recover_or_stop(mountpoint: &Path, transaction_error: &io::Error) -> (BootDecision, Deployment) {
+    read_only_recovery(mountpoint, transaction_error).unwrap_or_else(|error| {
+        best_effort_unmount(mountpoint);
+        refuse_boot(&error)
+    })
+}
+
 /// What the installed selector hands the deployment beside the kernel and
 /// initramfs on an encrypted volume: the volume key, and after a protected
 /// release the method its admission record carries.
@@ -2663,7 +2672,9 @@ fn run_boot(
     run_command(
         &mut mount_command(device, mountpoint),
         "read-only Btrfs mount",
-    )?;
+    )
+    // Nothing is chosen or spent yet, so a reboot would meet the same volume.
+    .unwrap_or_else(|error| refuse_boot(&error));
     let choice = match menu::choose(mountpoint) {
         Ok(choice) => choice,
         Err(error) => {
@@ -2708,7 +2719,7 @@ fn run_boot(
         run_command(&mut unmount_command(mountpoint), "read-only Btrfs unmount")
     {
         let result = (|| {
-            let (decision, deployment) = read_only_recovery(mountpoint, &transaction_error)?;
+            let (decision, deployment) = recover_or_stop(mountpoint, &transaction_error);
             before_kexec(&mut commit, mountpoint);
             kexec_boot_decision(deployment, &decision, base_cmdline, measured, handoff)
         })();
@@ -2739,7 +2750,7 @@ fn run_boot(
         }
         Err(WritableVolumeFailure::Mounted(transaction_error)) => {
             let result = (|| {
-                let (decision, deployment) = read_only_recovery(mountpoint, &transaction_error)?;
+                let (decision, deployment) = recover_or_stop(mountpoint, &transaction_error);
                 before_kexec(&mut commit, mountpoint);
                 kexec_boot_decision(deployment, &decision, base_cmdline, measured, handoff)
             })();
@@ -2754,9 +2765,10 @@ fn run_boot(
             run_command(
                 &mut mount_command(device, mountpoint),
                 "read-only Btrfs recovery mount",
-            )?;
+            )
+            .unwrap_or_else(|error| refuse_boot(&error));
             let result = (|| {
-                let (decision, deployment) = read_only_recovery(mountpoint, &transaction_error)?;
+                let (decision, deployment) = recover_or_stop(mountpoint, &transaction_error);
                 before_kexec(&mut commit, mountpoint);
                 kexec_boot_decision(deployment, &decision, base_cmdline, measured, handoff)
             })();
@@ -3338,6 +3350,12 @@ fn halt(reason: &str) -> ! {
     }
 }
 
+/// `halt` over the volume's own refusal, which this names.
+fn refuse_boot(error: &io::Error) -> ! {
+    let _ = diagnostic(&mut mirror::stderr(), format_args!("td-boot: {error}"));
+    halt("the td volume cannot boot")
+}
+
 fn run_live_boot(mountpoint: &Path, base_cmdline: &OsStr) -> io::Result<()> {
     check_live_selector(Path::new("/"))?;
     // Before anything reads the medium, so that no live session can release
@@ -3684,7 +3702,14 @@ fn on_volume(mut operation: Mode) -> io::Result<()> {
             MAX_CMDLINE_BYTES as u64,
         )?)?
     };
-    let opened = volume::Opened::open(&uuid)?;
+    let opened = if matches!(operation, Mode::Boot { .. }) {
+        // The installed selector is init: a refusal it left with would
+        // reboot into the same refusal, before any deployment is chosen.
+        let found = volume::await_volume(&uuid).unwrap_or_else(|error| refuse_boot(&error));
+        volume::Opened::pin(found).unwrap_or_else(|error| refuse_boot(&error))
+    } else {
+        volume::Opened::open(&uuid)?
+    };
     // Only the installed selector's boot of a td LUKS2 volume releases; a
     // Btrfs volume's boot and every other operation bind as before.
     let (mut operation, opened) = match (operation, opened) {
@@ -3814,7 +3839,8 @@ fn boot_encrypted(
         selector_release::Unlock::Halt(reason) => halt(&reason),
         selector_release::Unlock::Failed(error) => return Err(error),
     };
-    let mapping = volume::admit_mapping(&partition, uuid, selector_release::MAPPING_NAME)?;
+    let mapping = volume::admit_mapping(&partition, uuid, selector_release::MAPPING_NAME)
+        .unwrap_or_else(|error| refuse_boot(&error));
     console(&format!(
         "volume {uuid} opened with keyslot {keyslot} as {}",
         mapping.describe()
@@ -7769,11 +7795,12 @@ mod tests {
         // Halts: the live selector's cap, the installed one's release
         // (`boot_encrypted`, two calls) and a selector update's failed
         // restart there, and the deployment initramfs's unlock
-        // (`on_volume`), and live early-init setup.
+        // (`on_volume`), live early-init setup, and the selector's own on a
+        // volume it cannot resolve, map, mount or find a deployment on.
         assert_eq!(
             production.matches("halt(").count(),
-            7,
-            "its definition and the six calls"
+            8,
+            "its definition and the seven calls"
         );
         let encrypted = source
             .split_once("\nfn boot_encrypted(")
@@ -7781,7 +7808,13 @@ mod tests {
             .map(|(body, _)| body)
             .unwrap();
         assert_eq!(body.matches("halt(").count(), 1);
+        let boot = production_body("run_boot");
+        assert_eq!(boot.matches("refuse_boot(").count(), 2);
+        assert_eq!(boot.matches("recover_or_stop(").count(), 3);
+        assert!(!boot.contains("read_only_recovery("));
+        assert!(boot.find("refuse_boot(").unwrap() < boot.find("menu::choose(").unwrap());
         assert_eq!(encrypted.matches("halt(").count(), 3);
+        assert_eq!(encrypted.matches("refuse_boot(").count(), 1);
         assert!(encrypted.contains("halt(&selector_update::restart());"));
 
         let halt = source
@@ -7993,7 +8026,7 @@ mod tests {
     fn only_the_selectors_boot_of_a_luks2_volume_releases() {
         let body = production_body("on_volume");
         let opened = body
-            .find("let opened = volume::Opened::open(&uuid)?;")
+            .find("let found = volume::await_volume(&uuid).unwrap_or_else(|error| refuse_boot(&error));\n        volume::Opened::pin(found).unwrap_or_else(|error| refuse_boot(&error))\n    } else {\n        volume::Opened::open(&uuid)?\n    };")
             .unwrap();
         let arm = body
             .find("volume::Opened::Luks2 { partition, mapping },\n        ) => return boot_encrypted(&uuid, partition, mapping, &mountpoint, &cmdline),")
@@ -8051,7 +8084,7 @@ mod tests {
         let halted = position("selector_release::Unlock::Halt(reason) => halt(&reason),");
         let failed = position("selector_release::Unlock::Failed(error) => return Err(error),");
         let admitted = position(
-            "let mapping = volume::admit_mapping(&partition, uuid, selector_release::MAPPING_NAME)?;",
+            "let mapping = volume::admit_mapping(&partition, uuid, selector_release::MAPPING_NAME)",
         );
         // The release's own admission, and nothing else, reaches the handoff.
         let boot = "run_boot(\n        &mapping.path(),\n        mountpoint,\n        cmdline,\n        \

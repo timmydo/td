@@ -960,7 +960,10 @@ host window and verifies that repeated opens and a viewer launch failure
 leave the original monitor running.
 
 The `native-deploy-rollback` step boots a private desktop Btrfs volume
-three times. The B key requests rollback from the secure-attention menu.
+three times. A read-only second disk, emptied as soon as the guest runs so
+that each read of it fails, must be reported by the selector and keep no
+boot from its deployment. The B key requests rollback from the
+secure-attention menu.
 The logged-in user requests a hostname change through the serial shell.
 The oracle sends Set 2 keys and reads the compositor's scanout to check
 which operation the person sees and approves. The second boot checks the

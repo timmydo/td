@@ -217,6 +217,7 @@ pub(crate) fn run(
         work: work.to_path_buf(),
         timeout: Duration::from_secs(7200),
         profile: super::super::native::Profile::Fixture,
+        failing: None,
     };
     let deadline = Instant::now() + vm.timeout;
     let boot = |pass| {

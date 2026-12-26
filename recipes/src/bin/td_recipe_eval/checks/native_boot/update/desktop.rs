@@ -328,6 +328,7 @@ pub(crate) fn run(
         work: child(admission, work, "")?,
         timeout: Duration::from_secs(600),
         profile: super::native::Profile::Fixture,
+        failing: None,
     };
     let (peer_kernel, peer_initrd) =
         viewer_peer(admission, runner, work, &compositor, viewer, &host_editor)?;

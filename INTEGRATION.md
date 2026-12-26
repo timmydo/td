@@ -212,9 +212,10 @@ switches them off.
 Run it with `td-recipe-eval native-boot-devbox /absolute/path/to/td-vmm`.
 
 The `native-deploy-rollback` step boots a private two-deployment desktop
-disk three times with td-vmm. It uses the AT keyboard, captured display
-and ttyS0 to check physical approval and refusal, rollback, hostname
-backoff and persistence. Run it directly with
+disk three times with td-vmm, each beside a second disk whose every read
+fails, which the selector must report and pass over. It uses the AT
+keyboard, captured display and ttyS0 to check physical approval and
+refusal, rollback, hostname backoff and persistence. Run it directly with
 `td-recipe-eval native-deploy-rollback /absolute/path/to/td-vmm`.
 The `native-admin-update` step tests signed updates over guest loopback,
 with the real admin daemon, SSH server, physical approval and automatic

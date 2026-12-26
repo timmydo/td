@@ -591,8 +591,15 @@ Install media are found by a separate descriptor probe, not this one. Each
 candidate's bounded sysfs device number must match its real block node
 before and after a read-only `O_NOFOLLOW|O_NONBLOCK` open, including inode
 identity across the open. The same device and inode checks follow the read.
-Unreadable candidates or malformed sysfs values refuse; small devices cannot
-contain a primary superblock and are skipped.
+Small devices cannot contain a primary superblock and are skipped.
+
+A search for one UUID reports a candidate it cannot probe and passes it
+over: an open or read that fails, or a node that disagrees with its sysfs
+values. A failing or locked second disk, or a bad block at that offset in
+an unused part of td's own disk, therefore stops no boot. No identity is
+weakened: the volume chosen passes every check here, and a copy of it that
+cannot be read could not be mounted either. Without a UUID each of these
+refuses, since the unread device may be the volume.
 
 One 4096-byte primary superblock at byte 65536 is read through the held
 descriptor. The layout is the kernel's `btrfs_super_block`, as
@@ -600,8 +607,10 @@ descriptor. The layout is the kernel's `btrfs_super_block`, as
 Non-Btrfs and differently labelled volumes are ignored. Matching labels
 require CRC32C, the primary offset, a nonzero UUID, one device, and ordinary
 superblock flags. Unsupported checksums, seed/metadump/changing/error flags,
-and corrupt matching superblocks refuse. This is a narrow identity probe,
-not a complete filesystem validator; the kernel still validates mounts.
+and corrupt matching superblocks refuse, except that a search for one UUID
+passes over such a superblock whose UUID field names another volume. This is
+a narrow identity probe, not a complete filesystem validator; the kernel
+still validates mounts.
 
 The same held descriptor is probed for a td LUKS2 header
 ([ENCRYPTION.md](ENCRYPTION.md) "Device-bound formatting"). Each 4096-byte
@@ -627,7 +636,8 @@ header read that fails, a bad sector or a
 short read, before any wanted claim leaves the device no LUKS2
 candidate, so the Btrfs probe alone decides it as before. LUKS1, another
 version or another label is ignored like a foreign Btrfs. A device
-carrying both a td LUKS2 header and a td Btrfs superblock is ambiguous
+carrying both a td LUKS2 header and a td Btrfs superblock, a corrupt one
+that names another volume included, is ambiguous
 and refuses. Each device passed over by these rules is reported on
 standard error once per resolution, one whole line per note, at most 64.
 
@@ -635,13 +645,32 @@ No match is polled against a thirty-second wall-clock deadline checked
 between scans. One scan can overrun it: block I/O may wait despite
 `O_NONBLOCK`. A missing candidate node
 or sysfs value invalidates the entire partial scan and retries within that
-deadline, allowing cold-boot devtmpfs publication to finish. An ambiguity or
+deadline, allowing cold-boot devtmpfs publication to finish. One more scan
+follows the deadline, in which a search for one UUID passes over what is
+still missing. An ambiguity or
 other error is not retried. A successful scan describes currently visible
 devices, not devices that might appear after it, and closes its descriptors before
 returning. The caller must keep the topology stable and revalidate identity
 at a later use. Root-owned devtmpfs/sysfs and their ancestors are trusted;
 this is neither exclusive device admission nor protection from hostile
 hotplug or a privileged namespace writer.
+
+The installed selector's `on-volume boot` is init: leaving it reboots into
+the same search, too fast to read why and before a boot attempt is spent
+that could reach the previous deployment. So it does not give up on an
+absent volume: past the deadline it looks again every ten seconds, each
+time naming on the console what it passed over. It halts with the reason
+when the volume itself refuses: an ambiguous or damaged identity, an
+encrypted volume whose mapping does not carry it, a read-only mount that
+fails before a deployment is chosen, or no intact deployment. A halt
+after an encrypted volume's release holds the volume key in memory until
+the reset, as a booted system does. Every other operation gives up at
+the deadline and returns its error.
+
+These rules are the selector's own, so the discovery that precedes the
+choice of a deployment changes only when the selector does ("Installed
+startup menu"). The deployment initramfs and the running system search
+again with the deployment's td-boot, which an ordinary update replaces.
 
 ### Block destination formatting guard
 

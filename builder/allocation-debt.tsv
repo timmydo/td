@@ -519,7 +519,7 @@ recipes/src/bin/td_recipe_eval/checks/native_boot/setup_input.rs	heap-owner	1
 recipes/src/bin/td_recipe_eval/checks/native_boot/setup_input.rs	unchecked-growth-or-clone	2
 recipes/src/bin/td_recipe_eval/checks/native_boot/test_iso.rs	allocation-macro	9
 recipes/src/bin/td_recipe_eval/checks/native_boot/test_iso.rs	unchecked-growth-or-clone	4
-recipes/src/bin/td_recipe_eval/checks/native_boot/update.rs	allocating-conversion	39
+recipes/src/bin/td_recipe_eval/checks/native_boot/update.rs	allocating-conversion	40
 recipes/src/bin/td_recipe_eval/checks/native_boot/update.rs	allocation-macro	78
 recipes/src/bin/td_recipe_eval/checks/native_boot/update.rs	unchecked-growth-or-clone	4
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin.rs	allocating-conversion	72
@@ -1275,10 +1275,10 @@ td-boot/src/unlock.rs	allocating-conversion	3
 td-boot/src/unlock.rs	allocation-macro	15
 td-boot/src/unlock.rs	heap-owner	1
 td-boot/src/volume.rs	allocating-constructor	1
-td-boot/src/volume.rs	allocating-conversion	25
-td-boot/src/volume.rs	allocation-macro	43
+td-boot/src/volume.rs	allocating-conversion	26
+td-boot/src/volume.rs	allocation-macro	51
 td-boot/src/volume.rs	heap-owner	1
-td-boot/src/volume.rs	unchecked-growth-or-clone	18
+td-boot/src/volume.rs	unchecked-growth-or-clone	22
 td-btrfs-format/src/format.rs	allocating-constructor	12
 td-btrfs-format/src/format.rs	allocation-macro	1
 td-btrfs-format/src/format.rs	unchecked-growth-or-clone	20

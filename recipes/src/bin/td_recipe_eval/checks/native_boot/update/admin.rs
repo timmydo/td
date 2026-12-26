@@ -309,6 +309,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         work: work.to_path_buf(),
         timeout: Duration::from_secs(5400),
         profile: super::native::Profile::Fixture,
+        failing: None,
     };
     let deadline = Instant::now() + options.timeout;
     let result = (|| {

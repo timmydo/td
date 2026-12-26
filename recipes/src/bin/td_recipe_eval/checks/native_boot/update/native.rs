@@ -10,6 +10,9 @@ use std::{
 };
 use td_engine::allocation::Alloc;
 
+/// What td-boot reports of a second disk it cannot read.
+const UNREADABLE_DISK: &str = "td-boot: /dev/vdb: cannot be read at byte 65536 (";
+
 pub(super) enum Profile {
     Fixture,
     Release,
@@ -83,7 +86,15 @@ impl<'a> Desktop<'a> {
             link,
             Some(&options.disk),
         )?;
+        let mut running = false;
+        let mut passed_over = false;
         guest.until(Duration::from_secs(1800), |line| {
+            if let (Some(disk), false) = (&options.failing, running) {
+                // td-vmm has it open by now, and fails each read past its end.
+                fs::File::create(disk).map_err(|e| error(admission, "fail second disk", e))?;
+                running = true;
+            }
+            passed_over |= line.starts_with(UNREADABLE_DISK);
             observe(line)?;
             Ok(crate::checks::native_boot::reports_marker(
                 line,
@@ -91,6 +102,9 @@ impl<'a> Desktop<'a> {
             )
             .then_some(()))
         })?;
+        if running && !passed_over {
+            return Err("the selector did not report the disk that cannot be read".into());
+        }
         Ok(guest)
     }
 
@@ -167,6 +181,12 @@ impl<'a> Desktop<'a> {
             .args(["--net", network]);
         if let Some(disk) = disk {
             cmd.arg("--disk-rw").arg(disk);
+        }
+        if let Some(disk) = &options.failing {
+            fs::File::create(disk)
+                .and_then(|file| file.set_len(64 << 20))
+                .map_err(|e| error(admission, "create second disk", e))?;
+            cmd.arg("--seed-ro").arg(disk);
         }
         desktop.dir.grant(admission, &mut cmd)?;
         let machine = cmd

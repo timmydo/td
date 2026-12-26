@@ -32,6 +32,10 @@ const MAX_DM_UUID_BYTES: usize = 129;
 // A dm-N that vanishes mid-walk makes the walk incomplete; it is retried
 // this long.
 const MAPPING_WAIT: Duration = Duration::from_secs(5);
+// An absent volume is waited for this long, while the kernel finds its disks.
+const VOLUME_WAIT: Duration = Duration::from_secs(30);
+// The selector looks for one that is still absent this often.
+const ABSENT_PAUSE: Duration = Duration::from_secs(10);
 // Distinct notes one resolve reports; the rest are dropped.
 const MAX_NOTES: usize = 64;
 
@@ -213,6 +217,10 @@ fn identify_luks2<R: Read + Seek>(
 
 /// The td volume `device`, of `size` bytes, carries. LUKS2 and Btrfs are
 /// counted together, so a device carrying both is ambiguous.
+///
+/// With a volume sought, a superblock that cannot be read holds no Btrfs
+/// that could be mounted, and a damaged one naming another volume is not
+/// the one sought: neither refuses. Every error returned is a refusal.
 fn identify_volume<R: Read + Seek>(
     device: &mut R,
     size: u64,
@@ -221,15 +229,59 @@ fn identify_volume<R: Read + Seek>(
     identity: impl FnOnce(&mut R) -> Result<luks2::Identity, String>,
 ) -> io::Result<Option<(Uuid, Kind)>> {
     let mut superblock = [0; SUPER_BYTES];
-    read_block(device, SUPER_OFFSET, &mut superblock)?;
-    let btrfs = identify(&superblock)?;
+    let mut damaged = false;
+    let btrfs = match (read_block(device, SUPER_OFFSET, &mut superblock), expected) {
+        (Err(error), Some(_)) => {
+            notes.push(format!(
+                "cannot be read at byte {SUPER_OFFSET} ({error}); not a td Btrfs volume"
+            ));
+            None
+        }
+        (Err(error), None) => return Err(error),
+        (Ok(()), _) => match (identify(&superblock), expected) {
+            (Err(error), Some(uuid))
+                if Header::read(&superblock).is_some_and(|header| header.fsid != uuid.0) =>
+            {
+                notes.push(format!(
+                    "damaged td Btrfs superblock passed over ({error}): not the volume sought"
+                ));
+                damaged = true;
+                None
+            }
+            (identified, _) => identified?,
+        },
+    };
     match (btrfs, identify_luks2(device, size, expected, notes, identity)?) {
-        (Some(_), Some(_)) => Err(invalid(
+        (btrfs, Some(_)) if damaged || btrfs.is_some() => Err(invalid(
             "ambiguous td volume identity: one device carries a td LUKS2 header and a td Btrfs superblock",
         )),
-        (Some(uuid), None) => Ok(Some((uuid, Kind::Btrfs))),
+        (Some(uuid), _) => Ok(Some((uuid, Kind::Btrfs))),
         (None, Some(uuid)) => Ok(Some((uuid, Kind::Luks2))),
         (None, None) => Ok(None),
+    }
+}
+
+/// Why a candidate gave no answer.
+#[derive(Debug)]
+enum Unidentified {
+    /// Its node, or its place in sysfs, could not be opened or held still.
+    /// What it carries is unknown, and it cannot be mounted either.
+    Unreachable(io::Error),
+    /// What it carries refuses: `identify_volume`'s error.
+    Refused(io::Error),
+}
+
+impl From<io::Error> for Unidentified {
+    fn from(error: io::Error) -> Self {
+        Self::Unreachable(error)
+    }
+}
+
+impl From<Unidentified> for io::Error {
+    fn from(error: Unidentified) -> Self {
+        match error {
+            Unidentified::Unreachable(error) | Unidentified::Refused(error) => error,
+        }
     }
 }
 
@@ -279,7 +331,7 @@ fn probe_open(
     path: &Path,
     expected_uuid: Option<&Uuid>,
     notes: &mut Vec<String>,
-) -> io::Result<Option<(Uuid, Kind, File)>> {
+) -> Result<Option<(Uuid, Kind, File)>, Unidentified> {
     let expected = device_number(&text(&sys.join("dev"))?)?;
     let sectors = text(&sys.join("size"))?;
     let sectors: u64 = sectors
@@ -292,7 +344,7 @@ fn probe_open(
     let size = sectors.saturating_mul(512);
     let before = fs::symlink_metadata(path)?;
     if !matches_device(&before, expected) {
-        return Err(invalid("volume path disagrees with sysfs block identity"));
+        return Err(invalid("volume path disagrees with sysfs block identity").into());
     }
     let file = OpenOptions::new()
         .read(true)
@@ -303,15 +355,16 @@ fn probe_open(
         || before.dev() != opened.dev()
         || before.ino() != opened.ino()
     {
-        return Err(invalid("volume device changed during open"));
+        return Err(invalid("volume device changed during open").into());
     }
-    let result = identify_volume(&mut &file, size, expected_uuid, notes, luks2::identity)?;
+    let result = identify_volume(&mut &file, size, expected_uuid, notes, luks2::identity)
+        .map_err(Unidentified::Refused)?;
     let after = fs::symlink_metadata(path)?;
     if !matches_device(&after, expected)
         || after.dev() != opened.dev()
         || after.ino() != opened.ino()
     {
-        return Err(invalid("volume device changed during probe"));
+        return Err(invalid("volume device changed during probe").into());
     }
     Ok(result.map(|(uuid, kind)| (uuid, kind, file)))
 }
@@ -511,7 +564,7 @@ impl Opened {
             Some(&found.uuid),
             &mut notes,
         )?
-        .ok_or_else(|| invalid("resolved volume disappeared"))?;
+        .ok_or_else(|| invalid(format!("resolved volume disappeared{}", reasons(&notes))))?;
         if id != found.uuid || kind != found.kind {
             return Err(invalid("resolved volume identity changed"));
         }
@@ -713,11 +766,9 @@ fn hold_mapping(
     require_over(&directory, &entry.node, partition, held)?;
     let path = Path::new("/dev").join(&entry.node);
     let mut notes = Vec::new();
-    let file = carried(
-        &entry.node,
-        uuid,
-        probe_open(&directory, &path, Some(uuid), &mut notes)?,
-    )?;
+    let probed = probe_open(&directory, &path, Some(uuid), &mut notes)?;
+    let file = carried(&entry.node, uuid, probed)
+        .map_err(|error| invalid(format!("{error}{}", reasons(&notes))))?;
     let again = mapping_entry(&directory, &entry.node, uuid, partition)?;
     let number = device_number(&text(&directory.join("dev"))?)?;
     if again.as_ref() != Some(&entry) || !matches_device(&file.metadata()?, number) {
@@ -895,7 +946,45 @@ fn select_scan(
     Ok(found)
 }
 
-fn scan(expected: Option<&Uuid>, notes: &mut Vec<String>) -> io::Result<Option<Found>> {
+/// What a scan makes of the probe of the device at `path`. A search for
+/// one volume reports a device that cannot be probed and passes it over: it
+/// could not be mounted as the volume either. A node or sysfs value still
+/// being published leaves the scan incomplete until it has `settled`.
+/// Without a volume sought, every failure refuses.
+fn candidate(
+    path: &Path,
+    probed: Result<Option<(Uuid, Kind, File)>, Unidentified>,
+    sought: bool,
+    settled: bool,
+    notes: &mut Vec<String>,
+) -> io::Result<Option<Found>> {
+    match probed {
+        Ok(found) => Ok(found.map(|(uuid, kind, _)| Found {
+            uuid,
+            kind,
+            path: path.into(),
+        })),
+        Err(Unidentified::Unreachable(error))
+            if sought && (settled || error.kind() != io::ErrorKind::NotFound) =>
+        {
+            notes.push(format!("cannot be probed, passed over: {error}"));
+            Ok(None)
+        }
+        Err(error) => {
+            let error = io::Error::from(error);
+            Err(io::Error::new(
+                error.kind(),
+                format!("probe volume {}: {error}", path.display()),
+            ))
+        }
+    }
+}
+
+fn scan(
+    expected: Option<&Uuid>,
+    settled: bool,
+    notes: &mut Vec<String>,
+) -> io::Result<Option<Found>> {
     let entries = fs::read_dir(CLASS_BLOCK)?
         .enumerate()
         .map(|(index, entry)| {
@@ -912,19 +1001,20 @@ fn scan(expected: Option<&Uuid>, notes: &mut Vec<String>) -> io::Result<Option<F
             }
             let path = Path::new("/dev").join(name);
             let mut device_notes = Vec::new();
-            let identity =
-                probe_open(&entry.path(), &path, expected, &mut device_notes).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("probe volume {}: {error}", path.display()),
-                    )
-                })?;
+            let probed = probe_open(&entry.path(), &path, expected, &mut device_notes);
+            let found = candidate(
+                &path,
+                probed,
+                expected.is_some(),
+                settled,
+                &mut device_notes,
+            );
             notes.extend(
                 device_notes
                     .into_iter()
                     .map(|note| format!("{}: {note}", path.display())),
             );
-            Ok(identity.map(|(uuid, kind, _)| Found { uuid, kind, path }))
+            found
         });
     select_scan(entries, expected)
 }
@@ -945,24 +1035,79 @@ fn report_notes(
     Ok(())
 }
 
-pub(crate) fn resolve(expected: Option<&Uuid>) -> io::Result<Found> {
-    let started = Instant::now();
+/// The first `MAX_NOTES` of `notes` as the end of a refusal.
+fn reasons(notes: &[String]) -> String {
+    let named = notes.iter().take(MAX_NOTES);
+    named.map(|note| format!("; {note}")).collect()
+}
+
+/// The volume `scan` finds, looked for until `VOLUME_WAIT` has passed and
+/// once more after it, with whatever is still being published then passed
+/// over. `None` from `absent` gives up; a pause looks again after it.
+fn search(
+    expected: Option<&Uuid>,
+    mut scan: impl FnMut(bool, &mut Vec<String>) -> io::Result<Option<Found>>,
+    mut elapsed: impl FnMut() -> Duration,
+    mut pause: impl FnMut(Duration),
+    mut absent: impl FnMut(&str) -> Option<Duration>,
+) -> io::Result<Found> {
     let mut reported = Vec::new();
     loop {
+        let settled = elapsed() >= VOLUME_WAIT;
         let mut notes = Vec::new();
-        let found = scan(expected, &mut notes);
-        report_notes(&mut crate::mirror::stderr(), &mut reported, notes)?;
+        let found = scan(settled, &mut notes);
+        // Best effort: a console that takes no line must not stop a boot.
+        let _ = report_notes(&mut crate::mirror::stderr(), &mut reported, notes.clone());
         if let Some(volume) = found? {
             return Ok(volume);
         }
-        if started.elapsed() >= Duration::from_secs(30) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "td volume did not appear",
-            ));
+        let mut wait = Duration::from_millis(100);
+        if settled {
+            let name = expected.map_or_else(String::new, |uuid| format!(" {uuid}"));
+            let message = format!("td volume{name} did not appear{}", reasons(&notes));
+            match absent(&message) {
+                Some(again) => wait = again,
+                None => return Err(io::Error::new(io::ErrorKind::NotFound, message)),
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        pause(wait);
     }
+}
+
+pub(crate) fn resolve(expected: Option<&Uuid>) -> io::Result<Found> {
+    let started = Instant::now();
+    search(
+        expected,
+        |settled, notes| scan(expected, settled, notes),
+        || started.elapsed(),
+        std::thread::sleep,
+        |_| None,
+    )
+}
+
+/// The installed selector's search, which is init's: giving up would
+/// reboot into the same search, too fast to read why. An absent volume is
+/// named on the console, again after each scan because the kernel's own
+/// errors scroll it away, and looked for until it appears.
+pub(crate) fn await_volume(uuid: &Uuid) -> io::Result<Found> {
+    let started = Instant::now();
+    search(
+        Some(uuid),
+        |settled, notes| scan(Some(uuid), settled, notes),
+        || started.elapsed(),
+        std::thread::sleep,
+        |message| {
+            let _ = crate::diagnostic(
+                &mut crate::mirror::stderr(),
+                format_args!(
+                    "td-boot: {message}; nothing was changed. Connect the disk td is \
+                     installed on; still looking every {} s",
+                    ABSENT_PAUSE.as_secs()
+                ),
+            );
+            Some(ABSENT_PAUSE)
+        },
+    )
 }
 
 // Install media: the ISO-9660 primary volume descriptor at sector 16, whose
@@ -1916,6 +2061,215 @@ mod tests {
         fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
             self.bytes.seek(to)
         }
+    }
+
+    const UNREADABLE: &[i32] = &[
+        5,   // EIO: a bad sector, or a disk that fails every read.
+        6,   // ENXIO: a reader whose card is gone.
+        19,  // ENODEV: unplugged since it was listed.
+        84,  // EILSEQ: failed protection information.
+        110, // ETIMEDOUT.
+        123, // ENOMEDIUM.
+        1,   // EPERM: a drive that is locked.
+        16,  // EBUSY.
+    ];
+
+    fn sought() -> Uuid {
+        Uuid([0x12; 16])
+    }
+
+    /// Finds `sought()` among devices given as bytes and failing offsets,
+    /// as a scan does.
+    fn seek_among(
+        devices: Vec<(&str, Vec<u8>, Vec<u64>)>,
+        expected: Option<&Uuid>,
+    ) -> (io::Result<Option<Found>>, Vec<String>) {
+        let mut notes = Vec::new();
+        let entries = devices.into_iter().map(|(name, bytes, bad)| {
+            let size = bytes.len() as u64;
+            let mut device = Failing {
+                bytes: io::Cursor::new(bytes),
+                bad,
+            };
+            let probed = identify_volume(&mut device, size, expected, &mut notes, luks2::identity)
+                .map(|found| {
+                    found.map(|(uuid, kind)| (uuid, kind, File::open("/dev/null").unwrap()))
+                })
+                .map_err(Unidentified::Refused);
+            candidate(
+                Path::new(name),
+                probed,
+                expected.is_some(),
+                false,
+                &mut notes,
+            )
+        });
+        let found = select_scan(entries, expected);
+        (found, notes)
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_read_is_reported_and_the_wanted_volume_still_found() {
+        let blank = || vec![0; VOLUME_BYTES];
+        let bad = |bytes: Vec<u8>, at: Vec<u64>| ("/dev/sdb", bytes, at);
+        let own = || ("/dev/vda2", btrfs_volume(), vec![]);
+        // td's own disk read whole, and its ESP: a bad block at the
+        // superblock's offset, which no td volume there uses.
+        for device in [
+            bad(blank(), vec![SUPER_OFFSET]),
+            bad(blank(), vec![0, SUPER_OFFSET]),
+            // Another td volume, or a copy of this one, that cannot be read.
+            bad(
+                luks2_volume(2, b"td-system", OTHER_UUID),
+                vec![SUPER_OFFSET],
+            ),
+            bad(btrfs_volume(), vec![0, SUPER_OFFSET]),
+        ] {
+            for order in [false, true] {
+                let mut devices = vec![device.clone(), own()];
+                if order {
+                    devices.reverse();
+                }
+                let (found, notes) = seek_among(devices.clone(), Some(&sought()));
+                assert_eq!(found.unwrap(), Some(btrfs(sought(), "/dev/vda2")));
+                assert!(
+                    notes
+                        .iter()
+                        .any(|note| note.contains("cannot be read at byte 65536")
+                            && note.contains("medium error")),
+                    "{notes:?}"
+                );
+                // With no volume sought the unread one may be the volume.
+                assert!(seek_among(devices, None).0.is_err());
+            }
+        }
+        // The wanted volume itself unreadable is not found, and says why.
+        let (found, notes) = seek_among(
+            vec![("/dev/vda2", btrfs_volume(), vec![SUPER_OFFSET])],
+            Some(&sought()),
+        );
+        assert_eq!(found.unwrap(), None);
+        assert!(notes[0].contains("medium error"), "{notes:?}");
+        // An encrypted one needs no byte 65536 of its partition.
+        let encrypted = luks2_volume(2, b"td-system", LUKS_UUID);
+        let (found, _) = seek_among(
+            vec![("/dev/vda2", encrypted, vec![SUPER_OFFSET])],
+            Some(&Uuid::parse(LUKS_UUID).unwrap()),
+        );
+        assert_eq!(found.unwrap().unwrap().kind, Kind::Luks2);
+    }
+
+    #[test]
+    fn a_damaged_superblock_refuses_only_for_the_volume_it_names() {
+        let mut damaged = btrfs_volume();
+        damaged[SUPER_OFFSET as usize + 2000] ^= 1;
+        let own = || ("/dev/vda2", btrfs_volume(), vec![]);
+        // Beside the wanted volume it claims the same identity.
+        let (found, _) = seek_among(
+            vec![own(), ("/dev/sdb", damaged.clone(), vec![])],
+            Some(&sought()),
+        );
+        assert!(found.unwrap_err().to_string().contains("checksum"));
+        // Another volume's is passed over.
+        let mut other = damaged;
+        other[SUPER_OFFSET as usize + 32..][..16].fill(0x34);
+        let (found, notes) = seek_among(
+            vec![("/dev/sdb", other.clone(), vec![]), own()],
+            Some(&sought()),
+        );
+        assert_eq!(found.unwrap(), Some(btrfs(sought(), "/dev/vda2")));
+        assert!(notes[0].contains("not the volume sought"), "{notes:?}");
+        assert!(
+            seek_among(vec![("/dev/sdb", other.clone(), vec![]), own()], None)
+                .0
+                .is_err()
+        );
+        // On the wanted encrypted volume's own partition it is a second format.
+        let mut both = luks2_volume(2, b"td-system", LUKS_UUID);
+        both[SUPER_OFFSET as usize..][..SUPER_BYTES]
+            .copy_from_slice(&other[SUPER_OFFSET as usize..][..SUPER_BYTES]);
+        let (found, _) = seek_among(
+            vec![("/dev/vda2", both, vec![])],
+            Some(&Uuid::parse(LUKS_UUID).unwrap()),
+        );
+        assert!(found.unwrap_err().to_string().contains("ambiguous"));
+    }
+
+    #[test]
+    fn a_node_that_cannot_be_probed_is_passed_over_only_in_a_search_for_one_volume() {
+        let probe = |error: Unidentified, sought: bool, settled: bool| {
+            let mut notes = Vec::new();
+            let found = candidate(
+                Path::new("/dev/sdb"),
+                Err(error),
+                sought,
+                settled,
+                &mut notes,
+            );
+            (found, notes)
+        };
+        for &code in UNREADABLE {
+            let failed = || io::Error::from_raw_os_error(code);
+            let (found, notes) = probe(failed().into(), true, false);
+            assert_eq!(found.unwrap(), None, "{code}");
+            assert!(notes[0].contains("passed over"), "{notes:?}");
+            assert!(probe(failed().into(), false, false).0.is_err(), "{code}");
+            assert!(probe(failed().into(), false, true).0.is_err(), "{code}");
+            // What a device carries still refuses.
+            for settled in [false, true] {
+                let refused = Unidentified::Refused(failed());
+                assert!(probe(refused, true, settled).0.is_err(), "{code}");
+            }
+        }
+        // A node still being published holds the scan back until it settles.
+        let missing = || io::Error::from(io::ErrorKind::NotFound);
+        let (found, notes) = probe(missing().into(), true, false);
+        assert_eq!(found.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(notes.is_empty());
+        assert_eq!(probe(missing().into(), true, true).0.unwrap(), None);
+        assert!(probe(missing().into(), false, true).0.is_err());
+    }
+
+    /// The boot search never gives up on an absent volume, takes it when it
+    /// appears and stops at once on a refusal; every other search ends.
+    #[test]
+    fn an_absent_volume_ends_a_search_unless_init_is_looking() {
+        let run = |answers: Vec<io::Result<Option<Found>>>, patient: bool| {
+            let mut answers = answers.into_iter();
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let mut told = Vec::new();
+            let mut settled_scans = 0;
+            let found = search(
+                Some(&sought()),
+                |settled, notes| {
+                    settled_scans += usize::from(settled);
+                    notes.push("/dev/sdb: medium error".into());
+                    answers.next().unwrap()
+                },
+                || clock.get(),
+                // One pause outlasts the wait for disks to appear.
+                |_| clock.set(clock.get() + VOLUME_WAIT),
+                |message| {
+                    told.push(message.to_owned());
+                    patient.then_some(ABSENT_PAUSE)
+                },
+            );
+            (found, told, settled_scans)
+        };
+        let found = || Ok(Some(btrfs(sought(), "/dev/vda2")));
+        let (ended, told, settled) = run(vec![Ok(None), Ok(None)], false);
+        let error = ended.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error
+            .to_string()
+            .contains("did not appear; /dev/sdb: medium error"));
+        assert_eq!((told.len(), settled), (1, 1));
+        let (ended, told, _) = run(vec![Ok(None), Ok(None), Ok(None), found()], true);
+        assert_eq!(ended.unwrap().path, Path::new("/dev/vda2"));
+        assert_eq!(told.len(), 2);
+        let (ended, told, _) = run(vec![Ok(None), Err(invalid("ambiguous"))], true);
+        assert!(ended.unwrap_err().to_string().contains("ambiguous"));
+        assert!(told.is_empty());
     }
 
     #[test]
