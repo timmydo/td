@@ -310,6 +310,27 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                     _ => false,
                 });
                 drop(stalled);
+                // Two that hang keep both workers and permits only until another waits.
+                let mut hanging = [(); 2].map(|()| {
+                    let mut socket = TcpStream::connect(address).unwrap();
+                    socket.write_all(&[22]).unwrap();
+                    socket
+                });
+                wait(|| handshakes.available() == 0);
+                clock.1.fetch_add(2_500, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(handshakes.available(), 0);
+                let mut third = client(address, &lease, &clock);
+                third.abort();
+                wait(|| hanging.iter_mut().any(|socket| {
+                    socket.set_nonblocking(true).unwrap();
+                    match socket.read(&mut [0]) {
+                        Ok(read) => read == 0,
+                        Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+                    }
+                }));
+                drop(hanging);
+                wait(|| handshakes.available() == 2);
                 // A full shared pool delays ClientHello admission instead of closing TCP.
                 let first = handshakes.reserve().unwrap();
                 let second = handshakes.reserve().unwrap();

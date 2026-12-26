@@ -38,6 +38,9 @@ const MAX_PER_PEER: usize = 16;
 const EVENTS_PREFIX: &str = "/jmap/events?";
 const DRAIN_BYTES: usize = 64 * 1024;
 const DRAIN_SECONDS: u64 = 5;
+/// How long a client that has not finished its handshake keeps a worker from
+/// another client that waits for one.
+const HANDSHAKE_TURN_MS: u64 = 2000;
 
 /// A network peer leaves at least one slot, and one ordinary admission, for
 /// another peer; `ordinary` is the profile's `https_connections`.
@@ -49,6 +52,18 @@ fn peer_limit(peer: PeerAddress, slots: usize, ordinary: usize) -> usize {
             .clamp(1, MAX_PER_PEER),
         PeerAddress::Local => slots.min(MAX_PER_PEER),
     }
+}
+
+/// Whether a client in another slot than `index` waits for a TLS worker.
+fn handshake_waits(slots: &[Slot], index: usize) -> bool {
+    slots.iter().enumerate().any(|(other, cell)| {
+        other != index
+            && cell.owned(Owner::Tls)
+            && cell.client.try_lock().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|client| client.phase == Phase::Tls && client.pending.is_some())
+            })
+    })
 }
 
 fn has_peer_capacity(
@@ -913,10 +928,13 @@ impl Https<'_> {
         Ok(())
     }
     fn tls_worker(&self, slots: &[Slot], done: &AtomicBool, control: &Control) {
+        // The peer whose client this worker gave up last. Others come first.
+        let mut last: Option<AdmissionPeer> = None;
         // Network owns shutdown: an early worker exit would look like failure.
         while !done.load(Ordering::Acquire) {
             let mut retry = false;
-            for cell in slots {
+            let (before, mut passed, mut served) = (last, false, false);
+            for (index, cell) in slots.iter().enumerate() {
                 if !cell.owned(Owner::Tls) {
                     continue;
                 }
@@ -934,7 +952,15 @@ impl Https<'_> {
                 let Some(client) = slot.as_mut().filter(|client| client.phase == Phase::Tls) else {
                     continue;
                 };
+                let peer = client.peer.admission_peer();
+                if last == Some(peer) {
+                    passed = true;
+                    continue;
+                }
+                served = true;
+                let mut given_up = false;
                 let result = (|| {
+                    let began = self.clock.monotonic()?;
                     loop {
                         if done.load(Ordering::Acquire) || control.stop_requested() {
                             return Err(Error::WriterStopped);
@@ -947,6 +973,11 @@ impl Https<'_> {
                             return Ok(());
                         };
                         let now = self.clock.monotonic()?;
+                        let turn = now.0.saturating_sub(began.0);
+                        if turn >= HANDSHAKE_TURN_MS && handshake_waits(slots, index) {
+                            given_up = true;
+                            return Err(Error::Deadline);
+                        }
                         let remaining = client
                             .phase_deadline
                             .min(client.absolute)
@@ -964,6 +995,9 @@ impl Https<'_> {
                         }
                     }
                 })();
+                if given_up {
+                    last = Some(peer);
+                }
                 if result.is_err() {
                     let failed = slot.take();
                     if let Some(refused) = failed.and_then(|client| client.refusal()) {
@@ -974,6 +1008,13 @@ impl Https<'_> {
                     retry = true;
                 } else {
                     cell.leave_worker(slot, control);
+                }
+            }
+            if passed {
+                retry = true;
+                // Nobody else came in all of this pass.
+                if !served && before == last {
+                    last = None;
                 }
             }
             if done.load(Ordering::Acquire) {

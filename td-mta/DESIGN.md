@@ -2236,7 +2236,11 @@ Each TLS worker reserves a shared permit, and retries a busy pool within the ori
 deadline. Once admitted, a handshake stays with one worker. When it needs
 wire input, that worker waits for readability for at most a 50 ms slice,
 capped by the original deadline. The socket stays nonblocking.
-Slice expiry retains the connection; deadline expiry or I/O failure retires
+Slice expiry retains the connection. While another client waits for a TLS
+worker, a handshake that has had its worker for two seconds is retired, and
+that worker next serves a client of another peer if there is one; with nobody
+waiting, a slow client has the whole deadline. So clients that hang cannot keep others out
+by holding every permit. Deadline expiry or I/O failure retires
 it. Stop is checked between slices. Pending TLS output receives bounded
 turns with a one-millisecond wait instead of spinning. Other socket turns
 remain nonblocking. TLS wire progress admits at most one
