@@ -8,6 +8,7 @@ mod manifest;
 pub(in crate::repository::integrate) use manifest::{
     entries as manifest_entries, totals as manifest_totals, Entry as ManifestEntry,
 };
+mod passes;
 mod pins;
 mod progress;
 pub(super) use kvm::limit as monitor_limit;
@@ -60,6 +61,8 @@ struct Inputs<'a> {
     sources: &'a Path,
     tools: &'a Path,
     cache: Option<&'a Path>,
+    /// The passes of earlier checks to put in the checkout.
+    passes: Option<&'a Path>,
     /// What the worker says of the pinned files, for the output.
     notes: &'a [u8],
     /// The main commit the builder was built from, when the worker built it.
@@ -74,6 +77,7 @@ impl Config {
             sources: Path::new(&self.sources),
             tools: Path::new(&self.tools),
             cache: self.cache.as_deref().map(Path::new),
+            passes: None,
             notes: &[],
             main,
         }

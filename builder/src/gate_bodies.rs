@@ -1925,8 +1925,8 @@ fn recipe_checks_verdict(
     // re-proved today, and "3 of 44 failed" beside 41 of them as 41 re-proved.
     let memo_note = (memoized != 0).then(|| {
         format!(
-            ">> recipe-checks: {memoized} of {ran} check(s) answered from the verdict memo — each \
-             passed here before with every input it reads unchanged since; TD_CHECK_FULL=1 runs \
+            ">> recipe-checks: {memoized} of {ran} check(s) answered from an earlier pass — each \
+             passed before with every input it reads unchanged since; TD_CHECK_FULL=1 runs \
              them again"
         )
     });
@@ -2059,7 +2059,7 @@ struct FinishedCheck {
 
 const RECIPE_CHECK_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// What precedes the line a check that ran prints in forge mode.
+/// What precedes the line a check prints in forge mode.
 const FORGE_LINE: &[u8] = b"[td-check-forge] ";
 
 /// The last line a check printed after a given prefix, bounded.
@@ -2216,6 +2216,16 @@ fn record_recipe_check(
         .and_then(|d| d.forge.as_ref())
         .map(CapturedLine::text);
     let (key, detail) = forge_line_fields(line.unwrap_or_default());
+    let passed = match answer {
+        Answer::Pass => Some(true),
+        Answer::Fail => Some(false),
+        _ => None,
+    };
+    if let Some((key, passed)) = key.zip(passed) {
+        if let Err(e) = td_engine::forge_passes::answer(root, key, passed) {
+            eprintln!("recipe-checks: the answer of {name} is not kept: {e}");
+        }
+    }
     crate::forge_manifest::record(
         root,
         &crate::forge_manifest::Entry {
@@ -4667,7 +4677,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("2 of 3 check(s) answered from the verdict memo")),
+                .any(|l| l.contains("2 of 3 check(s) answered from an earlier pass")),
             "a failure beside memoized passes still counts them: {lines:?}"
         );
         assert!(v.is_err());

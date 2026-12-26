@@ -123,7 +123,7 @@ fn timings(page: &mut Page<'_, impl Reservations>, manifest: &[u8]) -> Result<()
         page.markup(format_args!("<dt>{title}</dt><dd>{}</dd>", Secs(millis)))?;
     }
     page.markup(format_args!(
-        "<dt>Checks</dt><dd>{} answered, {} kept, {} left to main</dd></dl>",
+        "<dt>Checks</dt><dd>{} answered, {} of them reused from earlier checks, {} left to main</dd></dl>",
         t.checks, t.reused, t.deferred
     ))?;
     let mut slowest: [Option<ready::ManifestEntry<'_>>; SLOWEST] = [None; SLOWEST];

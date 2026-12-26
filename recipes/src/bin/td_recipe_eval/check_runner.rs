@@ -218,6 +218,13 @@ pub fn cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String>
         say_memoized(stem, index, &key);
         runner.record_check_history(stem, index, "memo", entered.elapsed(), &key, why, phases);
     };
+    if let Some(commit) = lent_pass(admission, &runner.root, &key) {
+        say_lent(stem, index, &key, &commit);
+        phases.key = started.elapsed();
+        let why = "the forge worker lent the pass";
+        runner.record_check_history(stem, index, "memo", entered.elapsed(), &key, why, &phases);
+        return Ok(());
+    }
     if !bypassed && reap_then_check_memoized(&runner, stem, index, &key) {
         phases.key = started.elapsed();
         memo_hit("", &phases);
@@ -379,6 +386,29 @@ fn say_memoized(stem: &str, index: usize, key: &str) {
     );
 }
 
+/// The commit whose check passed `key`, by the list the forge worker lent
+/// this run (CHECKS.md, "Reused passes"). `TD_CHECK_FULL` reuses none.
+fn lent_pass(admission: &allocation::Alloc, root: &Path, key: &str) -> Option<String> {
+    if env::var_os(CHECK_FULL_ENV).is_some() {
+        return None;
+    }
+    let passes = td_engine::forge_passes::Passes::lent(admission, root)?;
+    allocation::string_in(admission, passes.commit(key)?).ok()
+}
+
+fn say_lent(stem: &str, index: usize, key: &str, commit: &str) {
+    println!(
+        "{} {stem}#{index}: passed in the check of {commit}, which differs here in \
+         nothing it reads",
+        td_engine::exit::CHECK_MEMO_SENTINEL
+    );
+    println!(
+        "{} memo={key} from={}",
+        td_engine::exit::CHECK_FORGE_SENTINEL,
+        commit.get(..12).unwrap_or(commit)
+    );
+}
+
 /// `TD_CHECK_FULL`, set to anything, runs every check in full, memo or not —
 /// the same knob, read the same way, that makes the check loop rerun gates it
 /// has a passing record for. For a change in something the verdict key does
@@ -391,7 +421,8 @@ fn check_memo_bypassed() -> bool {
     env::var_os(CHECK_FULL_ENV).is_some() || forge_mode()
 }
 
-/// A forge guest's run (`CHECKS.md`, "Forge mode"): no check answers from
+/// A forge guest's run (`CHECKS.md`, "Forge mode"): but for the passes its worker
+/// lent (`lent_pass`), no check answers from
 /// the verdict memo, a deferral or the build-run memo, all of which code the
 /// run executed could have written; a check that runs prints its memo key
 /// and phase times on a `[td-check-forge]` line for the run's manifest.
@@ -7080,6 +7111,49 @@ mod tests {
             .env_remove(td_engine::exit::CHECK_FORGE_ENV);
             if forge == "1" {
                 cmd.env(td_engine::exit::CHECK_FORGE_ENV, "1");
+            }
+            let output = cmd.output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("1 passed"),
+                "{output:?}"
+            );
+        }
+    }
+
+    /// The worker's list answers a forge run, and no other and no full one.
+    #[test]
+    fn a_lent_pass_answers_its_own_key_in_a_forge_run() {
+        const CHILD: &str = "TD_TEST_LENT_PASS";
+        let key = "a1".repeat(32);
+        let commit = "b2".repeat(20);
+        if let Some(root) = env::var_os(CHILD) {
+            let lent = |key: &str| lent_pass(&TEST_ADMISSION, Path::new(&root), key);
+            let answers = forge_mode() && env::var_os(CHECK_FULL_ENV).is_none();
+            assert_eq!(lent(&key), answers.then_some(commit));
+            assert_eq!(lent(&"a2".repeat(32)), None);
+            return;
+        }
+        let root = crate::test_temp::TempDir::new("lent-pass").unwrap();
+        let list = root.path().join(td_engine::forge_passes::LENT);
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let magic = td_engine::forge_passes::MAGIC;
+        fs::write(&list, format!("{magic}{key} {commit}\n")).unwrap();
+        for (forge, full) in [(true, false), (true, true), (false, false)] {
+            let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "check_runner::tests::a_lent_pass_answers_its_own_key_in_a_forge_run",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env_remove(CHECK_FULL_ENV)
+            .env_remove(td_engine::exit::CHECK_FORGE_ENV);
+            if forge {
+                cmd.env(td_engine::exit::CHECK_FORGE_ENV, "1");
+            }
+            if full {
+                cmd.env(CHECK_FULL_ENV, "1");
             }
             let output = cmd.output().unwrap();
             let log = String::from_utf8_lossy(&output.stdout);

@@ -30,6 +30,7 @@ mod no_std;
 mod overlap;
 mod shared_jobs;
 mod source_reads;
+mod step_keys;
 
 pub(crate) use crate::worktree_gc::automatic_cache_gc;
 
@@ -4461,7 +4462,7 @@ fn run_cargo_groups_with(root: &Path, cmds: &[String], reuse: bool, shared: Opti
 }
 
 /// One Cargo command's answer for the forge manifest, with what part of
-/// its time Cargo spent compiling.
+/// its time Cargo spent compiling, or the commit whose check answered it.
 fn record_cargo(
     root: &Path,
     line: &str,
@@ -4469,10 +4470,19 @@ fn record_cargo(
     key: &str,
     elapsed: std::time::Duration,
     compile: Option<u64>,
+    from: Option<&str>,
 ) {
-    let mut buf = [0; 32];
+    let (mut buf, mut from_buf) = ([0; 32], [0; 32]);
     let detail = compile
         .and_then(|ms| allocation::format_into(&mut buf, format_args!("compile={ms}")).ok())
+        .or(
+            match from.map(|commit| commit.get(..12).unwrap_or(commit)) {
+                Some(commit) => {
+                    allocation::format_into(&mut from_buf, format_args!("from={commit}")).ok()
+                }
+                None => None,
+            },
+        )
         .unwrap_or("-");
     crate::forge_manifest::record(
         root,
@@ -4755,6 +4765,26 @@ fn run_cargo_groups_on(
         }
         _ => misses.unavailable = cmds.len(),
     }
+    // A forge run answers from the passes its worker lent, and no other.
+    let mut steps = Vec::new();
+    let lent = td_engine::forge_passes::Passes::lent(admission, root);
+    if let (Some(lent), Some(host), Some(tree), Some(coupled)) = (&lent, &host, &tree, &coupled) {
+        vouchers = Vouchers::default();
+        let keyed = step_keys::step_keys(
+            admission, root, tree, &mut memo, coupled, host, cmds, &canon,
+        )
+        .and_then(|keys| {
+            if std::env::var_os("TD_CHECK_FULL").is_none() {
+                vouchers.lent = step_keys::lent(admission, lent, &keys)?;
+            }
+            Ok(keys)
+        });
+        match keyed {
+            Ok(keys) => steps = keys,
+            Err(e) => eprintln!("affected-checks: no pass is reused: {}", error_text(&e)),
+        }
+    }
+    let reuse = reuse || !vouchers.lent.is_empty();
     // The groups run on the memory its sources held.
     drop(memo);
     if !reuse {
@@ -4773,6 +4803,13 @@ fn run_cargo_groups_on(
                     std::slice::from_ref(line),
                     Some(SHARED_PREFLIGHT_BYTES),
                 );
+            }
+        }
+    };
+    let answer = |line: &str, passed: bool| {
+        if let Some((_, key)) = steps.iter().find(|(step, _)| step == line) {
+            if let Err(e) = td_engine::forge_passes::answer(root, key, passed) {
+                eprintln!("affected-checks: the answer of {line} is not kept: {e}");
             }
         }
     };
@@ -4807,7 +4844,7 @@ fn run_cargo_groups_on(
         .unwrap_or_default();
     let Some(order) = start_order(admission, &groups, &|cmd| {
         let line = canon(&cmd.line);
-        if reuse && vouchers.contains_key(&line) {
+        if reuse && vouchers.first(&line).is_some() {
             Some(0)
         } else {
             recorded_duration(&took, &line)
@@ -4825,7 +4862,7 @@ fn run_cargo_groups_on(
         .iter()
         .filter(|(_, list)| {
             list.iter()
-                .any(|cmd| !(reuse && vouchers.contains_key(&canon(&cmd.line))))
+                .any(|cmd| !(reuse && vouchers.first(&canon(&cmd.line)).is_some()))
         })
         .count();
     // Hosted, the base grant pays for the first lane and each further one
@@ -4950,6 +4987,7 @@ fn run_cargo_groups_on(
             let (host, tree, vouchers, reused, canon, mark) =
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
+            let answer = &answer;
             let (db, journal) = (&db, journal.as_ref());
             let tools = &tools;
             scope.spawn(move || {
@@ -4964,10 +5002,12 @@ fn run_cargo_groups_on(
                         let cmd = &leg.line;
                         let line = canon(cmd);
                         if reuse {
-                            if let Some(from) = vouchers.get(&line).and_then(|v| v.first()) {
+                            if let Some(from) = vouchers.first(&line) {
                                 let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
+                                let lent = !vouchers.lent.is_empty();
+                                let place = if lent { "in the check of" } else { "on tree" };
                                 println!(
-                                    "================ {cmd}: REUSED (passed on tree {from}, \
+                                    "================ {cmd}: REUSED (passed {place} {from}, \
                                  which differs here in nothing it reads) ================"
                                 );
                                 reused.fetch_add(1, Ordering::Relaxed);
@@ -4978,6 +5018,7 @@ fn run_cargo_groups_on(
                                     key_name(leg),
                                     std::time::Duration::ZERO,
                                     None,
+                                    lent.then_some(from),
                                 );
                                 continue;
                             }
@@ -5023,6 +5064,7 @@ fn run_cargo_groups_on(
                             key_name(leg),
                             elapsed,
                             crate::forge_manifest::cargo_compile_millis(&output),
+                            None,
                         );
                         if let (Some(journal), Some(run)) = (timings, run_id) {
                             Attempt {
@@ -5067,6 +5109,7 @@ fn run_cargo_groups_on(
                             let _ = out.flush();
                         }
                         if got != 0 {
+                            answer(&line, false);
                             // Again: a pass another worktree recorded on this
                             // content while this ran does not outweigh the red.
                             // And on each tree whose pass would have answered
@@ -5121,6 +5164,7 @@ fn run_cargo_groups_on(
                     if stable {
                         for (leg, record) in &passed {
                             mark(leg, std::slice::from_ref(record));
+                            answer(&canon(&leg.line), true);
                         }
                     }
                     if let Some(cell) = codes.get(i) {
@@ -5636,6 +5680,9 @@ const PREFLIGHT_PATH_TOOLS: &[&str] = &["dav1d"];
 struct Vouchers {
     binary: std::collections::HashMap<String, Vec<String>>,
     engine: std::collections::HashMap<String, Vec<String>>,
+    /// Per command, the commit whose check passed it, as the forge worker
+    /// says; then the other two are empty.
+    lent: Vec<(String, String)>,
 }
 
 impl Vouchers {
@@ -5643,8 +5690,12 @@ impl Vouchers {
         self.binary.get(line).or_else(|| self.engine.get(line))
     }
 
-    fn contains_key(&self, line: &str) -> bool {
-        self.get(line).is_some()
+    /// The tree or commit whose pass answers the command.
+    fn first(&self, line: &str) -> Option<&str> {
+        let lent = self.lent.iter().find(|(l, _)| l == line);
+        lent.map(|(_, commit)| commit)
+            .or_else(|| self.get(line).and_then(|v| v.first()))
+            .map(String::as_str)
     }
 }
 
@@ -5654,14 +5705,16 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "dfed7868224f75e96a5f1f315d6dfc518eb5f479ad258fc4385f81cb901d8913";
+    "5ec2a6bc30f8d4736756d2340aaa2077672e4d337d8c09c9165c594cdc2cdda8";
 
-/// The two host digests a preflight verdict is journaled under: `full`
+/// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
-/// fingerprints (`engine_keyed`).
+/// fingerprints (`engine_keyed`), and `step` only the code that builds, runs
+/// and judges a step (`step_keys`).
 struct PreflightHost {
     full: [u8; 32],
     engine: [u8; 32],
+    step: [u8; 32],
 }
 
 /// The engine fingerprint the runner at `path` was built with, as it
@@ -5898,6 +5951,7 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
     let mut h = crate::sha256::Sha256::new();
     let mut engine = crate::sha256::Sha256::new();
     engine.update(b"td-preflight-engine-keyed-v1\0");
+    let mut step = crate::sha256::Sha256::new();
     let feed = |h: &mut crate::sha256::Sha256, name: &str, value: Option<&[u8]>| {
         h.update(name.as_bytes());
         match value {
@@ -5910,15 +5964,21 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
         }
     };
     // The binary-keyed digest takes both builders' loaded bytes; the
-    // engine-keyed one takes their engine fingerprints instead.
+    // engine-keyed one takes their engine fingerprints instead, and the
+    // step's the judges' sources and a runner that is another program.
     let mut field = |name: &str, value: Option<&[u8]>| match name {
         "runner" | "td-builder" => feed(&mut h, name, value),
         "runner engine" | "runner bytes" | "td-builder engine" | "recorder" => {
-            feed(&mut engine, name, value)
+            feed(&mut engine, name, value);
+            if name == "recorder" {
+                feed(&mut step, name, value);
+            }
         }
+        "judges" | "other runner" => feed(&mut step, name, value),
         _ => {
             feed(&mut h, name, value);
             feed(&mut engine, name, value);
+            feed(&mut step, name, value);
         }
     };
     field("vars", Some(&(vars.len() as u64).to_le_bytes()));
@@ -5955,6 +6015,11 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
     let own = env!("TD_BUILDER_ENGINE_FINGERPRINT").as_bytes();
     field("td-builder engine", Some(own));
     field("recorder", Some(PREFLIGHT_RECORDER_DIGEST.as_bytes()));
+    let judges = env!("TD_BUILDER_JUDGE_FINGERPRINT").as_bytes();
+    field("judges", Some(judges));
+    if runner != me {
+        field("other runner", runner.as_deref());
+    }
     // Equal loaded bytes carry the same compiled-in fingerprint. A runner
     // that cannot say is keyed by its bytes, under another name.
     let asked;
@@ -6016,6 +6081,7 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
     Some(PreflightHost {
         full: h.finalize(),
         engine: engine.finalize(),
+        step: step.finalize(),
     })
 }
 
@@ -8101,9 +8167,40 @@ fn outside_document(roster: &[GateCrate], path: &str) -> bool {
             .is_some_and(|(owner, _)| roster.iter().any(|c| c.name == owner))
 }
 
-/// The crates that may read `document`: its name or top directory is in
-/// their sources, with what they mount, or in their manifest, or they
-/// cannot be scanned completely.
+/// What decides whether a crate may read a document: its sources, with what
+/// they mount, and its manifest.
+struct DocumentScan {
+    text: String,
+    manifest: String,
+    complete: bool,
+}
+
+impl DocumentScan {
+    fn of(root: &Path, roster: &[GateCrate], reader: &GateCrate) -> Result<Self, String> {
+        let (text, manifest, complete) =
+            crate_reader_scope_inputs(root, reader, source_reads::Scope::Workspace(roster, ""))?;
+        Ok(Self {
+            text,
+            manifest,
+            complete,
+        })
+    }
+
+    /// `document`'s name or top directory is in them, or they cannot be
+    /// scanned completely.
+    fn may_read(&self, admission: &allocation::Alloc, document: &str) -> Result<bool, String> {
+        Ok(!self.complete
+            || may_read_document(&self.text, document)
+            || concat_may_read(admission, &self.text, document)?
+            || self
+                .manifest
+                .lines()
+                .map(manifest_line)
+                .any(|line| may_read_document(line, document)))
+    }
+}
+
+/// The crates that may read `document`.
 fn document_readers(
     admission: &allocation::Alloc,
     root: &Path,
@@ -8112,16 +8209,7 @@ fn document_readers(
 ) -> Result<Vec<String>, String> {
     let mut readers = Vec::new();
     for reader in roster {
-        let (text, manifest, complete) =
-            crate_reader_scope_inputs(root, reader, source_reads::Scope::Workspace(roster, ""))?;
-        if !complete
-            || may_read_document(&text, document)
-            || concat_may_read(admission, &text, document)?
-            || manifest
-                .lines()
-                .map(manifest_line)
-                .any(|line| may_read_document(line, document))
-        {
+        if DocumentScan::of(root, roster, reader)?.may_read(admission, document)? {
             push_unique(&mut readers, &reader.name);
         }
     }
@@ -16354,6 +16442,8 @@ mod tests {
         "fn each_crate_dir_named",
         "fn crate_reader_scope_inputs",
         "fn record_cargo",
+        "fn fixture_units",
+        "fn native_compositor",
     ];
 
     /// An engine-keyed pass is shared by every builder with the same
@@ -16388,6 +16478,7 @@ mod tests {
         for file in [
             "builder/src/verdict_journal.rs",
             "builder/src/affected/source_reads.rs",
+            "builder/src/affected/step_keys.rs",
             "builder/src/forge_manifest.rs",
         ] {
             h.update(&std::fs::read(root.join(file)).unwrap());

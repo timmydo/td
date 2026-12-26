@@ -17,8 +17,11 @@ this file is a new suite and asks for a new protect-main.
 - Sources and crates are those the branch pins, by SHA-256.
 - A check may start from the disk of an earlier full check that passed and
   whose tree main has or had, or from an empty one. It writes to a copy of
-  its own. The disk brings build outputs, never a verdict: every selected
-  check runs again.
+  its own. The disk brings build outputs, never a verdict.
+- A selected step that passed in an earlier check on the same machine is not
+  run again if nothing it reads has changed, by the key the trusted
+  td-builder gives it. A failure is never reused, and a repeated attempt
+  runs every step.
 - Main itself may be checked from an empty disk at any time, and that disk
   then takes the place of the earlier one.
 - A machine without room for a check gives no verdict.

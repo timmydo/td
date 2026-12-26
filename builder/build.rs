@@ -108,6 +108,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let fingerprint = engine_source_fingerprint(Path::new(&manifest_dir))?;
     println!("cargo:rustc-env=TD_BUILDER_ENGINE_FINGERPRINT={fingerprint}");
+    let root = Path::new(&manifest_dir)
+        .parent()
+        .ok_or("builder crate has no parent directory")?;
+    let judges = sources_digest(root, engine_set::STEP_JUDGES.iter().map(under(root)))?;
+    println!("cargo:rustc-env=TD_BUILDER_JUDGE_FINGERPRINT={judges}");
     Ok(())
 }
 
@@ -142,7 +147,7 @@ fn engine_source_fingerprint(manifest_dir: &Path) -> Result<String, Box<dyn Erro
     ]
     .iter()
     .chain(engine_set::INCLUDED)
-    .map(|rel| root.join(rel))
+    .map(under(root))
     .collect();
     // The repo's cargo config, when present. Its directory is what cargo
     // watches, so the file appearing, changing or going reruns this — and
@@ -166,14 +171,28 @@ fn engine_source_fingerprint(manifest_dir: &Path) -> Result<String, Box<dyn Erro
     let engine_src = root.join("engine/src");
     walk_sources(&engine_src, &engine_src, &|_, _| false, &mut files)?;
     files.sort();
+    sources_digest(root, files.into_iter())
+}
+
+/// The path of an entry relative to the repo root.
+fn under(root: &Path) -> impl Fn(&&str) -> PathBuf + '_ {
+    move |rel| root.join(rel)
+}
+
+/// Each file's path and digest in the order given, and the file declared to
+/// cargo.
+fn sources_digest(
+    root: &Path,
+    files: impl Iterator<Item = PathBuf>,
+) -> Result<String, Box<dyn Error>> {
     let mut h = sha256::Sha256::new();
-    for file in &files {
+    for file in files {
         let rel = file
             .strip_prefix(root)?
             .to_str()
             .ok_or("non-UTF-8 path under the engine sources")?;
         println!("cargo:rerun-if-changed={}", file.display());
-        let digest = sha256::sha256_file(file)
+        let digest = sha256::sha256_file(&file)
             .map_err(|e| format!("fingerprint {}: {e}", file.display()))?;
         h.update(rel.as_bytes());
         h.update(b"\0");

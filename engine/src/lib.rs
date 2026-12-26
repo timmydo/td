@@ -79,6 +79,7 @@ pub mod embed_scan;
 pub mod exit;
 pub mod fat;
 pub mod flathub_app;
+pub mod forge_passes;
 pub mod gpt;
 // The mounted gzip decoder and allocation helpers use td-std's re-exports
 // of alloc's format, string, vec and collections::VecDeque. This workspace

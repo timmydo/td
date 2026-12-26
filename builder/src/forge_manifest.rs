@@ -608,6 +608,10 @@ pub(crate) fn run(root: &Path, against: &Hex, checks: impl FnOnce() -> ExitCode)
         eprintln!("ready: --forge: cannot start the manifest's run file: {e}");
         return ExitCode::from(2);
     }
+    // Without them this run is as good; only later ones reuse nothing of it.
+    if let Err(e) = td_engine::forge_passes::start(root) {
+        eprintln!("ready: --forge: this run keeps no answers: {e}");
+    }
     let started = std::time::Instant::now();
     let code = checks();
     phase(root, "ready", started);

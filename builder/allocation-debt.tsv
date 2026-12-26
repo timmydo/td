@@ -226,6 +226,7 @@ engine/src/fat.rs	unchecked-growth-or-clone	17
 engine/src/flathub_app.rs	allocating-conversion	17
 engine/src/flathub_app.rs	allocation-macro	56
 engine/src/flathub_app.rs	unchecked-growth-or-clone	14
+engine/src/forge_passes.rs	unchecked-growth-or-clone	1
 engine/src/gpt.rs	allocating-constructor	1
 engine/src/gpt.rs	allocating-conversion	47
 engine/src/gpt.rs	allocation-macro	48

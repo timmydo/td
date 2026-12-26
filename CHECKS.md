@@ -328,7 +328,7 @@ runs, and no pass on any tree answers for it. Trimming ages verdicts out
 oldest first, a `fail` with the rest. Otherwise it is not run again when it
 passed on this host on this tree, or on a comparable tree whose
 changed paths leave it out of the Cargo selection. Forge mode reads no
-verdict from the journal ("Forge mode").
+verdict from the journal ("Forge mode", "Reused passes").
 
 For journal comparisons a document (`.md`) inside a roster crate counts
 as a whole-crate change, even when branch selection ignores it. Tests in
@@ -599,7 +599,8 @@ recipe check; a shared embed that would compile one in fails the build.
 The repo's cargo config is in that key; the host toolchain that compiles
 either binary is not. The gate says how many checks it answered that way
 and counts them apart from the ones it ran. In forge mode it answers no
-check from the memo ("Forge mode").
+check from the memo but from the worker's list by the same key ("Reused
+passes").
 
 A check that runs says why in its log, as `[memo] CHECK runs (key K):
 ...`: the key's components that changed since the pass it recorded last
@@ -700,9 +701,9 @@ dir.
 A forge guest runs `td-builder ready --forge` with `TD_CHECK_FORGE=1`
 (`td-forge/DESIGN.md`, "Optional ready runner"). The flag alone is
 refused: every process the run starts reads the mode from the
-environment. In forge mode nothing the run itself could have written
-answers for a check, because code under check runs as the same user
-before the lookup that would read it:
+environment. In forge mode a check is answered only from the passes the
+forge worker lent the run ("Reused passes"), and from nothing the run
+itself wrote:
 
 - no preflight answers from the preflight verdict journal, and no
   engine-only change defers recipe checks to main;
@@ -735,7 +736,8 @@ tests they run exercise these lookups. The preflights run as shell lines
 keep it, so a td-builder or evaluator one starts stays in the mode. The
 sandbox gates and recipe checks run in the builder and evaluator stage0
 compiled from the checkout, so there the mode is the candidate's own
-code to honour. Every selected check runs, whatever outputs it starts from
+code to honour. Every selected check that no lent pass answers runs, whatever
+outputs it starts from
 (`td-forge/WARM-CHECKS.md`, "Verdicts in the guest").
 
 The run writes a manifest of how each check was answered and where its
@@ -772,7 +774,8 @@ value is `-`. A `cargo` entry's KEY names the `key` entry holding its
 journal key, and its DETAIL is `compile=MILLIS`, the time Cargo's
 `Finished` line reports, which includes waiting for another command's
 build lock. A native-compositor command streams its output and reports
-none. A `recipe-check` entry's KEY is its memo key and its DETAIL its
+none, and a reused one has `from=` and the start of the commit whose check
+passed it. A `recipe-check` entry's KEY is its memo key and its DETAIL its
 `setup`, `key`, `lock`, `build` and `test` seconds, which td-recipe-eval
 prints on a `[td-check-forge]` line. A `preflight` entry times one
 preflight step. `phase` entries time `ready` as a whole, the check
@@ -791,6 +794,49 @@ report one, and the slowest checks. The forge worker logs one
 `td-forge: timings` line per job with the same totals; its `cargo_ms`
 also counts the commands that report no compile time. The report page
 shows them under "Where the time went".
+
+## Reused passes
+
+A forge worker keeps the passes of its earlier checks and lends them to the
+next (`td-forge/WARM-CHECKS.md`, "Reused passes"). The list lies in the
+checkout as `.td-build-cache/forge-passes`: the line `td-forge-passes 1`,
+then `KEY COMMIT` for each pass. A run that finds one starts
+`.td-build-cache/forge-answers` empty and appends `pass KEY` or `fail KEY`
+for each step it ran that has a key. A run without the list, or with one it
+cannot read whole, runs everything. `TD_CHECK_FULL` reuses nothing and still
+answers. A Cargo step passes only if the content is at the end what it was
+as the run began, like a journaled one.
+
+A step is reused only where its key covers all that decides its verdict. A
+recipe check has its memo key. A Cargo step of one crate has the SHA-256 of
+(`builder/src/affected/step_keys.rs`):
+
+- its command line and what the preflight journal's key says of the host:
+  toolchain, features, environment and configuration;
+- the sources in td-builder that build, run and judge a step
+  (`engine_set::STEP_JUDGES`), the recorder digest, and the test runner's
+  bytes if it is another program than this td-builder. The rest of
+  td-builder selects and schedules steps and is in no key, so a change of
+  it alone runs none again;
+- each file, by mode and Git object, of the crate and of every crate it
+  reads, by the reader graph the selection uses and by any crate directory
+  its sources name, with what those read in turn;
+- the documents outside the crates that one of these may read, by the
+  journal's rule, the evaluator's sources where one reads them, and
+  recipe definitions and control-engine files if any crate does;
+- every other file of the repository but `builder/`, whoever reads it;
+- for a builder-coupled crate also `builder/` and this td-builder's bytes;
+- the whole tree for a crate whose sources cannot be scanned completely.
+
+`a_path_that_selects_a_step_is_in_its_key` holds the key to the selection:
+a path that would run a step changes its key, but for one under `builder/`
+and an uncoupled crate.
+
+These have no key and always run when selected: the workspace's tests and
+clippy, the format check, the other preflights (`net-test` and the shell
+lines), the builds of stage0 and the evaluator, `recipe-rs`, and the
+sandbox gates other than single recipe checks. The first two read the
+whole tree, and the others the artifacts of this run.
 
 # Path scoping
 

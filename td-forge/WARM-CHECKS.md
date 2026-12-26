@@ -7,10 +7,12 @@ states what the code does today; each increment below amends it.
 
 Every PR comes from a trusted, authenticated agent. So this design guards
 against accidents, not against a hostile branch: what a branch's code
-writes in its own guest is its own affair, what a check that did not pass
-leaves is never read again, and no verdict comes from an earlier run. The
+writes in its own guest is its own affair, and of a check that did not pass
+only its answers for single steps are used again, never its files. The
 Cargo libraries a run compiles (`BUILD-CACHE.md`, "Compiled libraries") are
 its own too: it makes their directory empty, and no later run reads it.
+A step that passed before is run again only when something it reads has
+changed ("Reused passes").
 
 ## What a check runs on
 
@@ -106,13 +108,52 @@ A result check, a failed check and a stopped one keep nothing.
 
 ### Verdicts in the guest
 
-A kept disk carries outputs, never verdicts. Forge mode (`CHECKS.md`,
-"Forge mode") answers no check from an earlier pass, so every selected
-check runs, on outputs that need no rebuild.
+A kept disk carries outputs, never verdicts. Those the worker keeps itself
+("Reused passes") and puts beside the branch's checkout. Forge mode
+(`CHECKS.md`, "Forge mode") answers a check from them and from nothing else.
 
 There is no separate incremental check of what main's move affects. The
 landing line checks a group once, on the main it lands on (`DESIGN.md`, "A
 group").
+
+## Reused passes
+
+The trusted builder keys a step by all it reads: a crate's tests or clippy
+as `CHECKS.md` ("Reused passes") says, a recipe check by its memo key. The
+key names no commit, so the pass of one branch answers for another, for the
+group they land in and for main. The worker holds one list for its machine,
+`SCRATCH/passes/list`:
+
+- It lends the passes to each full check, on the job's disk. The guest sends
+  back one line for each step that ran, `pass KEY` or `fail KEY`.
+- The answers of a check count once its report is the answer to the job. A
+  check that was stopped, or that had no verdict, adds nothing. A red check
+  adds the steps that passed in it.
+- A failure is never lent, and a step that failed once is run by every later
+  check for as long as its inputs are the same, whatever it answered before
+  or since.
+- The second and each later attempt at a check gets an empty list and runs
+  everything, as a person who asks for a retry wants to see it run.
+- The list holds for one state of the machine: the guest's image, kernel
+  and monitor, the worker's program and the suite. With another of these it
+  starts empty. It keeps the newest 16384 answers.
+- Two machines keep a list each and tell each other nothing. A lost list,
+  like a lost disk, costs one check's time.
+
+What was reused stands in the output, a line for each step with the commit
+whose check passed it, and is counted in the report. What always runs is
+listed in `CHECKS.md`.
+
+A recipe check that is not run builds nothing, so the disk a landing leaves
+can lack that check's outputs. The next check that needs them builds them.
+
+### Flaky tests
+
+A test that fails now and then can pass once and then be reused, so fewer
+runs see it fail. It is found in three ways. Each change of anything it
+reads runs it again. A failure on inputs that had passed before is counted
+as `contradicted` in the worker's log, and the step then runs in every check
+until its inputs change. The clean check of main (below) runs all of them.
 
 ## A wrong output does not live for ever
 

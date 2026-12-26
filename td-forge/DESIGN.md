@@ -1593,7 +1593,8 @@ checkout with the pinned base, verify and unbundle even an already known tip,
 require descent from the base and verify HEAD and its tree. Run the
 trusted builder's `ready --forge --base AGAINST` with
 `TD_CHECK_FORGE=1`, adding `--record-only` only for a record job with
-a verified prior full pass. Forge mode answers no check from a
+a verified prior full pass. A guest's full check also finds the passes the
+worker [lends it](#reused-passes). Forge mode answers no check from a
 journal, memo or tool slot the run could have written
 ([CHECKS.md, "Forge mode"](../CHECKS.md#forge-mode)). The outer
 process passes a pipe as `host-sandbox`'s standard input, the one
@@ -1670,7 +1671,8 @@ second disk holds the trusted builder and Git objects, exact claim, opaque
 candidate bundle and [pinned files](#pinned-files) in a sparse 64 GiB
 filesystem. A full check has a third, for [what it
 builds](#the-landed-disk). There is no writable
-host share, network adapter, SSH key, worker home or prior verdict.
+host share, network adapter, SSH key or worker home. The one trace of
+earlier verdicts is the list of [passes](#reused-passes) on the second disk.
 Use only inputs approved for release to the job.
 Protect scratch like the private repository.
 
@@ -1820,6 +1822,30 @@ each target recorded in `gc-roots` (`BUILD-CACHE.md`, "Reclaiming the
 shared build cache"), so an output that a newer one replaced goes. A disk
 that takes more than 32 GiB on the host is not kept. Whatever goes wrong
 with keeping one is a line in the worker's log, never the check's verdict.
+
+#### Reused passes
+
+`SCRATCH/passes/list` holds the answers of this machine's full checks
+(`WARM-CHECKS.md`, "Reused passes"). Its first line is `td-forge passes 1`
+and the SHA-256 of the machine: the guest image's key and the identities of
+the kit's kernel and monitor. Then follow `pass KEY COMMIT` and `fail KEY`,
+the oldest first, at most 16384. A list of another machine or form lends
+nothing and is replaced by the next check's.
+
+For a check whose claim says attempt 1 the worker writes the passes to
+`passes` on the job's disk, for a later attempt an empty list, and for a
+result check none. The adapter puts the list into the fresh checkout after
+Git, where `ready` reads it (`CHECKS.md`, "Reused passes"). After the run it
+reads the answers there, at most 128 KiB, and appends them to its reply
+behind the report's digest. The worker takes them in under the store's lock
+only when the report is the answer to its job and the check had a verdict
+("Room on the disk"). It writes the new list beside the old one and
+renames it. A pass keeps the commit that earned it first. A `fail` takes the
+place of a pass and stays. What cannot be read, lent or kept is a line in the
+worker's log and costs only time.
+
+The report page counts the steps that were reused, and names the commit for
+those among the slowest checks. The output has a line for each.
 
 #### Room on the disk
 

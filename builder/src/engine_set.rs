@@ -87,6 +87,28 @@ pub const INCLUDED: &[&str] = &[
     "td-inflate/src/gzip.rs",
 ];
 
+/// The sources in this program that decide how a crate's Cargo step
+/// is built, run and judged, and so what its verdict depends on in it
+/// (`affected/step_keys.rs`): the Cargo driver, the test runner and
+/// the sandbox it enters, the crypto, no_std and native drivers and the
+/// library cache. The rest of `affected.rs`'s `CRATE_LEG_SOURCES` selects
+/// and schedules steps, or refuses all of them.
+pub const STEP_JUDGES: &[&str] = &[
+    "builder/src/affected/no_std.rs",
+    "builder/src/crypto_build.rs",
+    "builder/src/crypto_isolated.rs",
+    "builder/src/crypto_musl.rs",
+    "builder/src/crypto_policy.rs",
+    "builder/src/crypto_portable.rs",
+    "builder/src/host_bin.rs",
+    "builder/src/native_tests.rs",
+    "builder/src/run_capped.rs",
+    "builder/src/rustc_cache.rs",
+    "builder/src/sandbox.rs",
+    "builder/src/sys.rs",
+    "builder/src/test_root.rs",
+];
+
 /// The verbs whose dispatch arms may name a host-only module: the ones no
 /// check invokes. The test holds the dispatch to exactly this set in both
 /// directions, so an engine verb routed into a host-only module — code a

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 const BUILDER: &str = "/tools/td-builder";
 const REJECTED: u8 = 20;
+/// The lent passes in a job's directory, until its checkout exists.
+const PASSES: &str = "passes";
 
 // Expose only immutable inputs from an operator's quiescent snapshot.
 const CACHE: &[(&str, &str)] = &[
@@ -39,6 +41,25 @@ pub(super) fn vendor_present(sources: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Put the passes lent to the job in `dir` where the builder of its
+/// checkout looks for them, in place of any list the branch has there.
+fn lend_passes(dir: &Path) -> io::Result<()> {
+    let (mut a, mut b, mut c) = ([0; 4096], [0; 4096], [0; 4096]);
+    let lent = child_path(dir, PASSES, &mut a)?;
+    if !lent.try_exists()? {
+        return Ok(());
+    }
+    let repo = child_path(dir, "repo", &mut b)?;
+    let place = child_path(repo, passes::LENT, &mut c)?;
+    let cache = place.parent().ok_or_else(invalid)?;
+    match fs::create_dir(cache) {
+        // The vendor sets made it. A link would lead the list elsewhere.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !cache.is_symlink() => (),
+        other => other?,
+    }
+    fs::rename(lent, place)
 }
 
 fn seed_vendor() -> io::Result<()> {
@@ -162,6 +183,9 @@ pub(super) fn check_until(
         child_path(dir, "candidate.bundle", &mut [0; 4096])?,
         child_path(job, "candidate.bundle", &mut [0; 4096])?,
     )?;
+    if let Some(passes) = config.passes {
+        fs::copy(passes, child_path(job, PASSES, &mut [0; 4096])?)?;
+    }
     let mut request_path = [0; 4096];
     let path = child_path(job, "claim", &mut request_path)?;
     File::create_new(path)?.write_all(request.line.as_bytes())?;
@@ -441,6 +465,7 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     verify("HEAD^{tree}", job.tree)?;
     let _cache_reader = if job.prior.is_none() {
         seed_vendor()?;
+        lend_passes(Path::new("."))?;
         seed_cache()?
     } else {
         None
@@ -486,6 +511,37 @@ mod tests {
         fs::remove_file(&vendor)?;
         fs::create_dir(&vendor)?;
         assert!(vendor_present(root.path())?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_lent_passes_reach_the_checkout_and_its_answers_come_back() -> io::Result<()> {
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let dir = td_fs::TempDir::new("forge-lent")?;
+        let repo = dir.join("repo");
+        fs::create_dir(&repo)?;
+        lend_passes(dir.path())?;
+        assert!(!repo.join(".td-build-cache").exists());
+        assert!(passes::read_answers(&alloc, dir.path()).is_empty());
+        for text in ["first", "second"] {
+            fs::write(dir.join(PASSES), text)?;
+            lend_passes(dir.path())?;
+            assert_eq!(fs::read_to_string(repo.join(passes::LENT))?, text);
+            assert!(!dir.join(PASSES).exists());
+        }
+        let answers = repo.join(passes::ANSWERS);
+        fs::write(&answers, "pass x\n")?;
+        assert_eq!(passes::read_answers(&alloc, dir.path()), b"pass x\n");
+        fs::write(&answers, vec![b'x'; passes::ANSWERS_LIMIT + 1])?;
+        assert!(passes::read_answers(&alloc, dir.path()).is_empty());
+        fs::remove_file(&answers)?;
+        std::os::unix::fs::symlink("forge-passes", &answers)?;
+        assert!(passes::read_answers(&alloc, dir.path()).is_empty());
+        // A branch that has a link there gets no list, and no check.
+        fs::remove_dir_all(repo.join(".td-build-cache"))?;
+        std::os::unix::fs::symlink("elsewhere", repo.join(".td-build-cache"))?;
+        fs::write(dir.join(PASSES), "third")?;
+        assert!(lend_passes(dir.path()).is_err());
         Ok(())
     }
 

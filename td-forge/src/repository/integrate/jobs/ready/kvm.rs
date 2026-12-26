@@ -424,6 +424,19 @@ fn image_key(config: &Config, kit: &Path) -> Result<Id, Failure> {
     Ok(Id::Sha256(h.finalize()))
 }
 
+/// What the answers of a check here hold for besides what the builder's keys
+/// say: the guest's image, its kernel and its monitor.
+fn machine(config: &Config, kit: &Path) -> Result<Id, Failure> {
+    let mut h = Sha256::new();
+    h.update(b"td-forge passes 1\n");
+    h.update(image_key(config, kit)?.as_bytes());
+    let mut buf = [0; 4096];
+    for name in [KERNEL, MONITOR] {
+        h.update(&version(&child_path(kit, name, &mut buf)?.metadata()?));
+    }
+    Ok(Id::Sha256(h.finalize()))
+}
+
 fn build(config: &Config, dir: &Path, kit: &Path, dest: &Path) -> Result<(), Failure> {
     let mut buf = [0; 4096];
     let mut path = [0; 4096];
@@ -557,6 +570,7 @@ fn stage(
     (builder, main): (&Path, Option<Id>),
     job: &Request<'_>,
     dir: &Path,
+    machine: Option<&Id>,
     disk: &Path,
 ) -> Result<(), Failure> {
     let mut buf = [0; 4096];
@@ -580,6 +594,11 @@ fn stage(
             child_path(dir, name, &mut [0; 4096])?,
             child_path(root, name, &mut [0; 4096])?,
         )?;
+    }
+    let mut place = [0; 4096];
+    if let Some(machine) = machine {
+        let place = child_path(root, passes::INPUT, &mut place)?;
+        passes::lend(Path::new(&config.scratch), machine, job.attempt, place)?;
     }
     File::create_new(child_path(root, "request", &mut [0; 4096])?)?
         .write_all(job.line.as_bytes())?;
@@ -765,7 +784,11 @@ enum Data {
     Unsaid,
 }
 
-fn read_result(admission: &impl Reservations, mut file: File) -> Result<(Vec<u8>, Data), Failure> {
+/// The guest's report, its answers for the passes, and its word on the disk.
+fn read_result(
+    admission: &impl Reservations,
+    mut file: File,
+) -> Result<(Vec<u8>, Vec<u8>, Data), Failure> {
     if file.metadata()?.len() != INPUT + RESULT {
         return Err(invalid().into());
     }
@@ -789,7 +812,10 @@ fn read_result(admission: &impl Reservations, mut file: File) -> Result<(Vec<u8>
     if digest != Sha256::digest(&data) {
         return Err(invalid().into());
     }
-    Ok((data, data_disk))
+    let mut answers = td_alloc::filled_vec(admission, passes::ANSWERS_LIMIT, 0)
+        .map_err(|_| refs::Error::Allocation)?;
+    file.read_exact(&mut answers)?;
+    Ok((data, passes::reply(answers), data_disk))
 }
 
 /// The guest's report, if it answers what was asked. Only then its word on
@@ -832,19 +858,34 @@ pub(super) fn check(
     guest: (&Path, Size),
     relay: &mut Relay<'_>,
 ) -> Result<Vec<u8>, Failure> {
-    let result = boot(admission, config, tool, dir, asked, guest, relay);
-    space::settle(Path::new(&config.scratch), result)
+    let machine = match asked.job.prior {
+        // A result check runs no step.
+        Some(_) => None,
+        None => Some(machine(config, guest.0)?),
+    };
+    let guest = (guest, machine.as_ref());
+    let (result, answers) = match boot(admission, config, tool, dir, asked, guest, relay) {
+        Ok((reply, answers)) => (Ok(reply), answers),
+        Err(e) => (Err(e), Vec::new()),
+    };
+    let scratch = Path::new(&config.scratch);
+    let result = space::settle(scratch, result);
+    if let (Ok(_), Some(machine)) = (&result, &machine) {
+        passes::keep(admission, scratch, machine, asked.job.result, &answers);
+    }
+    result
 }
 
+/// The guest's report and its answers for the passes.
 fn boot(
     admission: &impl Reservations,
     config: &Config,
     tool: (&Path, Option<Id>),
     dir: &Path,
     asked: &record::Asked<'_>,
-    (kit, size): (&Path, Size),
+    ((kit, size), machine): ((&Path, Size), Option<&Id>),
     relay: &mut Relay<'_>,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<(Vec<u8>, Vec<u8>), Failure> {
     let job = asked.job;
     let started = Instant::now();
     let hit = prepare(config, dir, kit)?;
@@ -859,7 +900,7 @@ fn boot(
         curl: "curl",
     };
     pins.run(admission, job, relay)?;
-    stage(config, tool, job, dir, path)?;
+    stage(config, tool, job, dir, machine, path)?;
     let scratch = Path::new(&config.scratch);
     // Neither a result check nor one of documents builds anything.
     let start = if job.prior.is_none() && !config.light && data_disk(kit)? {
@@ -920,7 +961,7 @@ fn boot(
     )?
     .ok_or(Failure::CheckEnded(job.id))?;
     let elapsed = boot.elapsed();
-    let (reply, data) = read_result(admission, File::open(path)?)?;
+    let (reply, answers, data) = read_result(admission, File::open(path)?)?;
     let report = conclude(asked, (&reply, data), start.as_ref(), scratch, |start| {
         start.keep(scratch, dir, job, config.mirror().ok())
     })?;
@@ -943,7 +984,7 @@ fn boot(
         report.millis,
         size.memory_mib,
     );
-    Ok(reply)
+    Ok((reply, answers))
 }
 
 fn open_port() -> Option<File> {
@@ -1288,12 +1329,15 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
     )?;
     let mut notes = [0; pins::NOTE_BYTES + 1];
     let notes = read_text(File::open("/input/pinned-notes")?, &mut notes)?;
+    let mut lent = [0; 4096];
+    let lent = child_path(Path::new("/input"), passes::INPUT, &mut lent)?;
     let inputs = Inputs {
         builder: Path::new("/input/td-builder"),
         objects: Path::new("/input/objects"),
         sources: Path::new("/sources"),
         tools: Path::new("/toolchain"),
         cache: None,
+        passes: lent.try_exists()?.then_some(lent),
         notes: notes.as_bytes(),
         main,
     };
@@ -1311,6 +1355,7 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
     let mut out = io::stdout().lock();
     transfer::send(&mut out, &report)?;
     out.write_all(&Sha256::digest(&report))?;
+    out.write_all(&passes::read_answers(&admission, Path::new("/work/job")))?;
     out.flush()?;
     Ok(ExitCode::SUCCESS)
 }
@@ -1831,15 +1876,18 @@ mod tests {
         assert!(read().is_err());
         transfer::send(&mut file, b"report")?;
         file.write_all(&Sha256::digest(b"report"))?;
+        file.write_all(b"pass x\n")?;
         assert!(read().is_err());
         file.seek(SeekFrom::Start(INPUT + RESULT - 512))?;
         file.write_all(COMMIT)?;
-        assert!(read().is_ok_and(|(data, disk)| data == b"report" && disk == Data::Unsaid));
+        assert!(read().is_ok_and(|(data, answers, disk)| data == b"report"
+            && answers == b"pass x\n"
+            && disk == Data::Unsaid));
         for (word, said) in [(KEEP, Data::Keep), (LOST, Data::Lost)] {
             let mut file = File::options().write(true).open(&path)?;
             file.seek(SeekFrom::Start(INPUT + RESULT - 512 + COMMIT.len() as u64))?;
             file.write_all(word)?;
-            assert!(read().is_ok_and(|(_, disk)| disk == said));
+            assert!(read().is_ok_and(|(_, _, disk)| disk == said));
         }
         file.seek(SeekFrom::Start(INPUT + 4))?;
         file.write_all(b"x")?;
