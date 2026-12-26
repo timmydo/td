@@ -2,7 +2,7 @@
 //! session channel.
 
 use crate::client_config::{
-    caller_uid, expand_path, parse_port, LogLevel, Options, Origin, RequestTty, Strict,
+    caller_uid, parse_port, LogLevel, Names, Options, Origin, RequestTty, Strict,
 };
 use crate::conn::{
     self, Conn, Credit, Event, EventReceiver, LocalWindow, Sink, WhenBroken, CHANNEL_MAX_PACKET,
@@ -2010,8 +2010,36 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
         Some(user) => user,
         None => return Err(no_user()),
     };
+    let names = Names {
+        admission,
+        home: &home,
+        host: &host,
+        original_host: &original_host,
+        remote_user: &user,
+        local_user: &local_name,
+        port,
+    };
+    if let Some(configured) = options.remote_command() {
+        if invocation.command.is_some() {
+            return Err(Error::refused(
+                "Cannot execute command-line and remote command.",
+            ));
+        }
+        let command = names
+            .command(configured, options.host_key_alias.as_deref())?
+            .into_bytes();
+        check_command_length(&command)?;
+        invocation.command = Some(command);
+    }
     if invocation.dump_config {
-        return Ok(dump_config(&options, &host, &user, port));
+        return Ok(dump_config(
+            admission,
+            &invocation,
+            &options,
+            &host,
+            &user,
+            port,
+        ));
     }
 
     let level = if invocation.quiet {
@@ -2024,17 +2052,7 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
     let logger = Logger { level };
 
     let batch = options.batch_mode.unwrap_or(false);
-    let expand = |value: &str| {
-        expand_path(
-            value,
-            &home,
-            &host,
-            &original_host,
-            &user,
-            &local_name,
-            port,
-        )
-    };
+    let expand = |value: &str| names.path(value);
     let user_files = known_hosts_files(
         admission,
         options.user_known_hosts.as_ref(),
@@ -2142,8 +2160,22 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
     session_loop(established, control, &invocation, &options, logger)
 }
 
-fn dump_config(options: &Options, host: &str, user: &str, port: u16) -> i32 {
+fn dump_config(
+    admission: &td_alloc::Alloc,
+    invocation: &Invocation,
+    options: &Options,
+    host: &str,
+    user: &str,
+    port: u16,
+) -> i32 {
     let mut out = format!("user {user}\nhostname {host}\nport {port}\n");
+    if let (Some(_), Some(command)) = (options.remote_command(), &invocation.command) {
+        let command = String::from_utf8_lossy(command);
+        let line = format_args!("remotecommand {command}\n");
+        if td_alloc::write_fmt_in(admission, &mut out, line).is_err() {
+            return EXIT_FAILURE;
+        }
+    }
     for name in options.kex.as_deref().unwrap_or(DEFAULT_KEX) {
         out.push_str(&format!("kexalgorithms {name}\n"));
     }

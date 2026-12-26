@@ -785,6 +785,8 @@ const OPTIONS: &[&str] = &[
     "IdentitiesOnly=yes",
     "ConnectTimeout=10",
     "ServerAliveInterval=15",
+    // The person's configuration may give this host a command for logins.
+    "RemoteCommand=none",
 ];
 
 /// `reviewer check DIR` and `reviewer serve [DIR [once]]`. Without DIR it is

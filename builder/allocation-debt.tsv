@@ -3678,8 +3678,8 @@ td-source-scan/src/lib.rs	allocating-conversion	3
 td-source-scan/src/lib.rs	allocation-macro	2
 td-source-scan/src/lib.rs	unchecked-growth-or-clone	21
 td-ssh-interop/src/main.rs	allocating-constructor	1
-td-ssh-interop/src/main.rs	allocating-conversion	131
-td-ssh-interop/src/main.rs	allocation-macro	100
+td-ssh-interop/src/main.rs	allocating-conversion	133
+td-ssh-interop/src/main.rs	allocation-macro	106
 td-ssh-interop/src/main.rs	heap-owner	2
 td-ssh-interop/src/main.rs	unchecked-growth-or-clone	31
 td-ssh/src/bin/td-ssh-keygen.rs	allocating-conversion	2
@@ -3691,11 +3691,9 @@ td-ssh/src/client.rs	allocating-conversion	25
 td-ssh/src/client.rs	allocation-macro	48
 td-ssh/src/client.rs	heap-owner	6
 td-ssh/src/client.rs	unchecked-growth-or-clone	31
-td-ssh/src/client_config.rs	allocating-constructor	1
-td-ssh/src/client_config.rs	allocating-conversion	7
+td-ssh/src/client_config.rs	allocating-conversion	5
 td-ssh/src/client_config.rs	allocation-macro	25
-td-ssh/src/client_config.rs	heap-owner	1
-td-ssh/src/client_config.rs	unchecked-growth-or-clone	18
+td-ssh/src/client_config.rs	unchecked-growth-or-clone	10
 td-ssh/src/conn.rs	allocating-conversion	1
 td-ssh/src/conn.rs	allocation-macro	3
 td-ssh/src/conn.rs	direct-reservation	1

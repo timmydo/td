@@ -45,11 +45,12 @@ const FETCH_TIME: Duration = Duration::from_secs(60 * 60);
 const LOCAL_TIME: Duration = Duration::from_secs(120);
 /// The settings that end a stalled transfer: https below a kilobyte a
 /// second for a minute, ssh that cannot connect in half a minute or
-/// whose server stops answering for a minute.
+/// whose server stops answering for a minute. A command the person's
+/// ssh configuration gives this host would keep git's from running.
 const STALL: &[&str] = &[
     "http.lowSpeedLimit=1000",
     "http.lowSpeedTime=60",
-    "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
+    "core.sshCommand=ssh -o BatchMode=yes -o RemoteCommand=none -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
 ];
 
 /// What git a person started may ask past `STALL`'s and the fixed
@@ -57,7 +58,7 @@ const STALL: &[&str] = &[
 /// so it asks its askpass, and git's own credential prompts.
 const ASKING: &[&str] = &[
     "credential.interactive=true",
-    "core.sshCommand=ssh -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
+    "core.sshCommand=ssh -o RemoteCommand=none -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
 ];
 
 /// `text` cut to at most `max` bytes, on a character's boundary.
@@ -3013,6 +3014,7 @@ pub(crate) mod tests {
         let batch = worker.command(&git_dir);
         assert!(!envs(&batch).iter().any(|name| name.contains("ASKPASS")));
         assert!(ssh(&batch).contains("BatchMode=yes"));
+        assert!(ssh(&batch).contains("RemoteCommand=none"));
         let refused = fill(&worker);
         assert!(!refused.status.success());
         assert!(!String::from_utf8_lossy(&refused.stdout).contains("secret"));
@@ -3028,6 +3030,7 @@ pub(crate) mod tests {
             assert!(envs(&command).iter().any(|n| n == name), "{name}");
         }
         assert!(!ssh(&command).contains("BatchMode"));
+        assert!(ssh(&command).contains("RemoteCommand=none"));
         let answered = fill(&asking);
         assert!(answered.status.success(), "{answered:?}");
         let said = String::from_utf8_lossy(&answered.stdout);

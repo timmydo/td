@@ -1327,6 +1327,60 @@ fn request_tty_decides_a_terminal_unless_t_or_big_t_says_otherwise() {
     assert_eq!(run(&["-tt", "-o", "RequestTTY=no"]), "terminal");
 }
 
+#[test]
+fn a_configured_remote_command_runs_and_a_transport_says_none() {
+    let server = start("");
+    let config = server.root.join("command-config");
+    let home = server.home.display();
+    fs::write(
+        &config,
+        format!(
+            "Host box\n  HostName 127.0.0.1\n  User {USER}\n  RemoteCommand echo \"%n %h\"  '# %r' $HOME; exit 7 # %%\n"
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        server
+            .ssh("client")
+            .arg("-F")
+            .arg(&config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["box"]);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(stdout(&output), format!("box 127.0.0.1 # {USER} {home}\n"));
+    // What git and every other transport sends beside it.
+    let output = run(&["box", "echo", "asked"]);
+    assert_eq!(output.status.code(), Some(255));
+    assert_eq!(
+        stderr(&output),
+        "Cannot execute command-line and remote command.\n"
+    );
+    let output = run(&["-o", "RemoteCommand=none", "box", "echo", "asked"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "asked\n");
+    // Git asks this of the destination before anything else.
+    let output = run(&["-G", "box"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout(&output).contains("\nremotecommand echo \"box 127.0.0.1\"  "),
+        "{output:?}"
+    );
+    // Another name for the same machine carries git.
+    let output = run(&["127.0.0.1", "-l", USER, "echo", "asked"]);
+    assert_eq!(stdout(&output), "asked\n", "{output:?}");
+    // A terminal comes of `RequestTTY`, not of the command.
+    fs::write(
+        &config,
+        format!("Host box\n  HostName 127.0.0.1\n  User {USER}\n  RequestTTY force\n  RemoteCommand test -t 0 && echo terminal\n"),
+    )
+    .unwrap();
+    assert_eq!(stdout(&run(&["box"])).trim_end(), "terminal");
+    assert_eq!(stdout(&run(&["-T", "box"])), "");
+}
+
 /// The file a command makes with no mode of its own.
 #[test]
 fn nothing_created_is_group_or_other_writable_under_an_inherited_umask_of_zero() {

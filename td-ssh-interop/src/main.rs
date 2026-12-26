@@ -724,6 +724,75 @@ fn stdout_closing_early(
     Ok(())
 }
 
+/// One file means the same to both clients: which command it gives, its tokens and
+/// quotes, and what happens beside a command on the line.
+fn a_configured_remote_command(
+    work: &Path,
+    stock: &Client<'_>,
+    td: &Client<'_>,
+    report: &mut Report,
+) -> Result<(), String> {
+    let file = work.join("remote_command_config");
+    let with = |command: &str| {
+        let text = format!(
+            "Host box\n  HostName 127.0.0.1\n  HostKeyAlias pinned\n  RemoteCommand {command}\n  RemoteCommand none\n"
+        );
+        fs::write(&file, text).map_err(|error| error.to_string())
+    };
+    let user = stock.target.split('@').next().unwrap_or_default();
+    let ask = |client: &Client<'_>, options: &[&str], remote: &[&str]| {
+        run(client
+            .command()
+            .arg("-F")
+            .arg(&file)
+            .args(options)
+            .args(["-l", user, "box"])
+            .args(remote))
+    };
+    let tokens = "echo \"[%h] [%n] [%p] [%r] [%k] [%u] [%i] [%L] [%l] [%j]\"  '# %%' # it's";
+    with(tokens)?;
+    let (ours, theirs) = (ask(td, &[], &[])?, ask(stock, &[], &[])?);
+    let start = format!("[127.0.0.1] [box] [{}] [{user}] [pinned] [", td.port);
+    report.check(
+        "a configured command expands to the same for td-ssh and ssh",
+        ours.status.success()
+            && theirs.status.success()
+            && ours.stdout == theirs.stdout
+            && text(&ours.stdout).starts_with(&start)
+            && text(&ours.stdout).ends_with(" # %\n"),
+        || format!("td-ssh {}; ssh {}", describe(&ours), describe(&theirs)),
+    );
+    for (name, client) in [("td-ssh", td), ("ssh", stock)] {
+        let output = ask(client, &[], &["echo", "asked"])?;
+        report.check(
+            &format!("{name}: a command beside a configured one is refused"),
+            output.status.code() == Some(255)
+                && saying(&output, "Cannot execute command-line and remote command."),
+            || describe(&output),
+        );
+        let output = ask(client, &["-o", "RemoteCommand=none"], &["echo", "asked"])?;
+        report.check(
+            &format!("{name}: RemoteCommand=none on the line lets a command through"),
+            output.status.success() && output.stdout == b"asked\n",
+            || describe(&output),
+        );
+        for (what, command) in [
+            ("an open quote", "echo it's"),
+            ("an unknown token", "echo %Z"),
+        ] {
+            with(command)?;
+            let output = ask(client, &[], &[])?;
+            report.check(
+                &format!("{name}: a configured command with {what} is refused"),
+                output.status.code() == Some(255) && output.stdout.is_empty(),
+                || describe(&output),
+            );
+        }
+        with(tokens)?;
+    }
+    Ok(())
+}
+
 const PTY_REFUSED: &str = "PTY allocation request failed on channel 0";
 
 /// A refused terminal against stock: told, and the command runs. Without a tty of
@@ -1104,6 +1173,7 @@ fn stock_client_against_td_sshd(
         known_hosts: work.join("known_hosts_td_to_td"),
         target: client.target.clone(),
     };
+    a_configured_remote_command(work, client, &td_client, report)?;
     another_key_refused("td-ssh to td-sshd", &td_client, stranger, report)?;
     a_command_that_is_not_text("td-ssh to td-sshd", &td_client, report)?;
     file_copy_over_exec("td-ssh to td-sshd", home, &td_client, report)?;

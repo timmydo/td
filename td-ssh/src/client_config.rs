@@ -61,6 +61,8 @@ pub struct Options {
     pub send_env: Vec<String>,
     pub log_level: Option<LogLevel>,
     pub request_tty: Option<RequestTty>,
+    /// As written, `none` included, its tokens not yet expanded.
+    remote_command: Option<String>,
     pub kex: Option<Vec<&'static str>>,
     preferred_ok: Option<bool>,
     ignore_unknown: Vec<String>,
@@ -78,13 +80,12 @@ pub struct Options {
 }
 
 /// Keywords td's callers write only to state what td-ssh already does, and the one
-/// value that states it. `td-remote` passes the first three for a stock `ssh`'s sake
+/// value that states it. `td-remote` passes the first two for a stock `ssh`'s sake
 /// (`-a` stands for `ForwardAgent no`), and the rest are in the file `td-vm-guest`
 /// wrote into a VM's state and compares byte for byte on every start, so an older
 /// VM's file must keep reading.
 const STATED: &[(&str, &str)] = &[
     ("ClearAllForwardings", "yes"),
-    ("RemoteCommand", "none"),
     ("ControlPath", "none"),
     ("IdentityAgent", "none"),
     ("CheckHostIP", "no"),
@@ -272,7 +273,8 @@ fn signature_algorithms(admission: &td_alloc::Alloc, value: &str) -> Result<Vec<
 }
 
 /// Splits `Keyword value`, `Keyword=value` and a quoted value. Returns the
-/// keyword and the remaining text, with a `#` outside quotes ending the line.
+/// keyword and the remaining text, with a `#` outside quotes ending the line, but
+/// for a command, which is the rest of the line as it stands.
 fn split_line(line: &str) -> Option<(String, String)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -282,7 +284,40 @@ fn split_line(line: &str) -> Option<(String, String)> {
     let (keyword, rest) = line.split_at(end);
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
-    Some((keyword.to_ascii_lowercase(), strip_comment(rest)))
+    let keyword = keyword.to_ascii_lowercase();
+    let value = if keyword == "remotecommand" {
+        rest.trim_start_matches([' ', '\t', '=']).into()
+    } else {
+        strip_comment(rest)
+    };
+    Some((keyword, value))
+}
+
+/// Whether OpenSSH would read this line, a command's included: each word's quotes
+/// close, up to a word that starts a comment. A backslash hides a quote.
+fn quotes_close(text: &str) -> bool {
+    let mut quote = None;
+    let mut in_word = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            (' ' | '\t', None) => in_word = false,
+            ('#', None) if !in_word => return true,
+            ('\\', _) => {
+                in_word = true;
+                chars.next_if(|next| {
+                    matches!(next, '\'' | '"' | '\\') || (quote.is_none() && *next == ' ')
+                });
+            }
+            ('\'' | '"', None) => {
+                in_word = true;
+                quote = Some(c);
+            }
+            (c, Some(open)) if c == open => quote = None,
+            _ => in_word = true,
+        }
+    }
+    quote.is_none()
 }
 
 fn strip_comment(value: &str) -> String {
@@ -414,6 +449,17 @@ impl Options {
                     _ => Err(Error::refused(format!("RequestTTY: bad value {word}"))),
                 }
             }),
+            "remotecommand" => {
+                if value.is_empty() {
+                    return Err(Error::refused("RemoteCommand: no command given"));
+                }
+                if !quotes_close(value) {
+                    return Err(Error::refused("RemoteCommand: invalid quotes"));
+                }
+                set(&mut self.remote_command, || {
+                    Ok(td_alloc::string_in(admission, value)?)
+                })
+            }
             "preferredauthentications" => set(&mut self.preferred_ok, || {
                 Ok(word
                     .split(',')
@@ -596,6 +642,13 @@ impl Options {
         Ok(())
     }
 
+    /// The command `RemoteCommand` gives the session, before its tokens.
+    pub fn remote_command(&self) -> Option<&str> {
+        self.remote_command
+            .as_deref()
+            .filter(|command| !command.eq_ignore_ascii_case("none"))
+    }
+
     pub fn effective_host_alias<'a>(&'a self, host: &'a str) -> &'a str {
         self.host_key_alias.as_deref().unwrap_or(host)
     }
@@ -650,45 +703,124 @@ fn host_matches(value: &str, host: &str) -> bool {
     accepted
 }
 
-/// `~` and the `%` tokens OpenSSH defines for path-valued options. An unknown
-/// token refuses rather than opening a literally named file.
-pub fn expand_path(
-    value: &str,
-    home: &Path,
-    host: &str,
-    original_host: &str,
-    remote_user: &str,
-    local_user: &str,
-    port: u16,
-) -> Result<PathBuf> {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
+/// What the `%` tokens of a configured value stand for.
+#[derive(Clone, Copy)]
+pub struct Names<'a> {
+    pub admission: &'a td_alloc::Alloc,
+    pub home: &'a Path,
+    pub host: &'a str,
+    pub original_host: &'a str,
+    pub remote_user: &'a str,
+    pub local_user: &'a str,
+    pub port: u16,
+}
+
+impl Names<'_> {
+    /// `more` is asked first, for what only its caller has or refuses.
+    fn expand(
+        &self,
+        value: &str,
+        what: &str,
+        mut more: impl FnMut(char, &mut String) -> Result<bool>,
+    ) -> Result<String> {
+        let mut out = String::new();
+        let mut rest = value;
+        while let Some((text, token)) = rest.split_once('%') {
+            td_alloc::push_str_in(self.admission, &mut out, text)?;
+            let mut chars = token.chars();
+            let name = chars.next();
+            rest = chars.as_str();
+            let known = match name {
+                Some(name) if more(name, &mut out)? => Some(""),
+                Some('%') => Some("%"),
+                Some('h') => Some(self.host),
+                Some('n') => Some(self.original_host),
+                Some('r') => Some(self.remote_user),
+                Some('u') => Some(self.local_user),
+                Some('p') => {
+                    self.write(&mut out, format_args!("{}", self.port))?;
+                    Some("")
+                }
+                Some('d') => {
+                    self.write(&mut out, format_args!("{}", self.home.display()))?;
+                    Some("")
+                }
+                _ => None,
+            };
+            let Some(known) = known else {
+                return Err(Error::refused_in(
+                    self.admission,
+                    format_args!("unknown {what} token %{}", name.unwrap_or(' ')),
+                ));
+            };
+            td_alloc::push_str_in(self.admission, &mut out, known)?;
         }
-        match chars.next() {
-            Some('%') => out.push('%'),
-            Some('d') => out.push_str(&home.display().to_string()),
-            Some('h') => out.push_str(host),
-            Some('n') => out.push_str(original_host),
-            Some('r') => out.push_str(remote_user),
-            Some('u') => out.push_str(local_user),
-            Some('p') => out.push_str(&port.to_string()),
-            other => {
-                return Err(Error::refused(format!(
-                    "unknown path token %{}",
-                    other.map(String::from).unwrap_or_default()
-                )))
-            }
-        }
+        td_alloc::push_str_in(self.admission, &mut out, rest)?;
+        Ok(out)
     }
-    Ok(match out.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None if out == "~" => home.to_path_buf(),
-        None => PathBuf::from(out),
-    })
+
+    fn write(&self, out: &mut String, text: std::fmt::Arguments<'_>) -> Result<()> {
+        td_alloc::write_fmt_in(self.admission, out, text).map_err(|_| td_alloc::Error.into())
+    }
+
+    /// `~` and the `%` tokens OpenSSH defines for path-valued options. An unknown
+    /// token refuses rather than opening a literally named file.
+    pub fn path(&self, value: &str) -> Result<PathBuf> {
+        let out = self.expand(value, "path", |_, _| Ok(false))?;
+        Ok(match out.strip_prefix("~/") {
+            Some(rest) => self.home.join(rest),
+            None if out == "~" => self.home.to_path_buf(),
+            None => PathBuf::from(out),
+        })
+    }
+
+    /// `RemoteCommand` with its tokens, OpenSSH's but for `%C`, a SHA-1 digest. The
+    /// far shell reads the result, so a user name it could read as more is refused.
+    pub fn command(&self, value: &str, key_alias: Option<&str>) -> Result<String> {
+        self.expand(value, "RemoteCommand", |token, out| {
+            match token {
+                'r' if !plain_user(self.remote_user) => {
+                    return Err(Error::refused(
+                        "RemoteCommand %r: the user name holds characters a shell reads",
+                    ))
+                }
+                'i' => self.write(out, format_args!("{}", caller_uid()?))?,
+                // No ProxyJump, so what stock prints without one.
+                'j' => {}
+                'k' => self.write(
+                    out,
+                    format_args!("{}", key_alias.unwrap_or(self.original_host)),
+                )?,
+                'l' | 'L' => {
+                    let name =
+                        std::fs::read_to_string("/proc/sys/kernel/hostname").map_err(|error| {
+                            Error::refused(format!("RemoteCommand %{token}: {error}"))
+                        })?;
+                    let name = name.trim_end();
+                    let short = name.split('.').next().unwrap_or(name);
+                    let name = if token == 'l' { name } else { short };
+                    self.write(out, format_args!("{name}"))?;
+                }
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })
+    }
+}
+
+/// OpenSSH's `valid_ruser`, which it holds a user name from the command line to.
+fn plain_user(user: &str) -> bool {
+    let mut before = ' ';
+    for c in user.chars() {
+        if c.is_control()
+            || "'`\";&<>|(){}".contains(c)
+            || (c == '-' && before.is_ascii_whitespace())
+        {
+            return false;
+        }
+        before = c;
+    }
+    before != '\\'
 }
 
 #[cfg(test)]
@@ -878,7 +1010,6 @@ mod tests {
         for text in [
             "ProxyCommand nc %h %p",
             "ProxyJump bastion",
-            "RemoteCommand tmux",
             "ControlPath /tmp/x",
             "PermitLocalCommand yes",
             "CanonicalizeHostname always",
@@ -908,13 +1039,68 @@ mod tests {
         // td-remote's overrides beat the same keyword in a config file.
         let mut options = Options::default();
         options
+            .apply_option(&UNLIMITED, "ControlPath=none")
+            .unwrap();
+        options
+            .read_text(&UNLIMITED, "ControlPath /tmp/x\n", "h", "test")
+            .unwrap();
+        // And the other way about, the first still decides.
+        assert!(read("ControlPath /tmp/x\nControlPath none\n", "h").is_err());
+    }
+
+    #[test]
+    fn a_remote_command_is_the_rest_of_the_line_and_the_first_stands() {
+        let command = |text: &str| {
+            read(text, "h")
+                .unwrap()
+                .remote_command()
+                .map(str::to_string)
+        };
+        for (text, wanted) in [
+            (
+                "RemoteCommand td-mux open agy --here",
+                "td-mux open agy --here",
+            ),
+            ("remotecommand = tmux  attach \t", "tmux  attach"),
+            (
+                "RemoteCommand=A=b sh -c 'x \"y\" # z' # kept",
+                "A=b sh -c 'x \"y\" # z' # kept",
+            ),
+            (
+                "RemoteCommand echo # it's a comment",
+                "echo # it's a comment",
+            ),
+            ("RemoteCommand echo it\\'s \\\"", "echo it\\'s \\\""),
+            ("RemoteCommand first\nRemoteCommand second", "first"),
+        ] {
+            assert_eq!(command(text).as_deref(), Some(wanted), "{text}");
+        }
+        for text in [
+            "",
+            "RemoteCommand none",
+            "RemoteCommand NONE\nRemoteCommand tmux",
+            "Host other\nRemoteCommand tmux",
+        ] {
+            assert_eq!(command(text), None, "{text}");
+        }
+        for (text, wanted) in [
+            ("RemoteCommand", "no command"),
+            ("RemoteCommand =", "no command"),
+            ("RemoteCommand echo it's", "invalid quotes"),
+            ("RemoteCommand x \"a # b", "invalid quotes"),
+        ] {
+            let error = read(text, "h").err().unwrap().to_string();
+            assert!(error.contains(wanted), "{text}: {error}");
+        }
+        // What td-remote passes beats a person's file.
+        let mut options = Options::default();
+        options
             .apply_option(&UNLIMITED, "RemoteCommand=none")
             .unwrap();
         options
             .read_text(&UNLIMITED, "RemoteCommand tmux\n", "h", "test")
             .unwrap();
-        // And the other way about, the first still decides.
-        assert!(read("RemoteCommand tmux\nRemoteCommand none\n", "h").is_err());
+        assert_eq!(options.remote_command(), None);
     }
 
     #[test]
@@ -1177,17 +1363,16 @@ mod tests {
 
     #[test]
     fn paths_expand_tokens_and_refuse_unknown_ones() {
-        let expand = |value: &str| {
-            expand_path(
-                value,
-                Path::new("/home/l"),
-                "real",
-                "alias",
-                "ruser",
-                "luser",
-                22,
-            )
+        let names = Names {
+            admission: &UNLIMITED,
+            home: Path::new("/home/l"),
+            host: "real",
+            original_host: "alias",
+            remote_user: "ruser",
+            local_user: "luser",
+            port: 22,
         };
+        let expand = |value: &str| names.path(value);
         assert_eq!(
             expand("~/.ssh/%h-%r-%n-%u-%p-%%").unwrap(),
             Path::new("/home/l/.ssh/real-ruser-alias-luser-22-%")
@@ -1195,6 +1380,30 @@ mod tests {
         assert_eq!(expand("%d/x").unwrap(), Path::new("/home/l/x"));
         assert!(expand("%Z").is_err());
         assert!(expand("%").is_err());
+        assert!(expand("%k").is_err());
+
+        let command = |value: &str| names.command(value, None);
+        assert_eq!(
+            command("run %h %n %p %r %u %d %% [%j] %k \u{e9}").unwrap(),
+            "run real alias 22 ruser luser /home/l % [] alias \u{e9}"
+        );
+        assert_eq!(names.command("%k", Some("pin")).unwrap(), "pin");
+        let uid = caller_uid().unwrap().to_string();
+        assert_eq!(command("%i").unwrap(), uid);
+        let host = command("%l").unwrap();
+        assert_eq!(command("%L").unwrap(), host.split('.').next().unwrap());
+        for bad in ["%C", "%Z", "x %", "%\u{e9}"] {
+            let error = command(bad).err().unwrap().to_string();
+            assert!(error.contains("RemoteCommand token %"), "{bad}: {error}");
+        }
+        for user in ["-x", "a;b", "a -b", "a`b", "a$(b)", "a\\"] {
+            let names = Names {
+                remote_user: user,
+                ..names
+            };
+            assert!(names.command("%r", None).is_err(), "{user}");
+            assert!(names.command("%%r", None).is_ok(), "{user}");
+        }
     }
 
     #[test]

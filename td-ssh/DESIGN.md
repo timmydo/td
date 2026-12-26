@@ -670,8 +670,8 @@ no other is read: a copied configuration may need editing.
   `SendEnv` (patterns, against the local environment, sending valid names only; OpenSSH's
   `-PATTERN` clearing is not implemented, so such a word clears nothing and, being no
   valid name, sends nothing), `LogLevel`, `RequestTTY`, `PreferredAuthentications` (must include
-  `publickey`), and `RekeyLimit` in bytes, which can only lower the compiled limit and
-  refuses a time.
+  `publickey`), `RemoteCommand` (below), and `RekeyLimit` in bytes, which can only lower the
+  compiled limit and refuses a time.
 - *Algorithm lists.* For `KexAlgorithms` and `Ciphers`, `+` and `^` keep the
   compiled set, `-` subtracts, and a plain list intersects. For
   `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms`, a plain list selects and
@@ -682,7 +682,7 @@ no other is read: a copied configuration may need editing.
   first among enabled types. A plain list or `^` sets explicit preference.
   Rekeys offer only the original host key type and require the original key.
 - *Stated, each only at the one value saying what td-ssh already does:*
-  `ClearAllForwardings yes`, `RemoteCommand none`, `ControlPath none`, which `td-remote`
+  `ClearAllForwardings yes`, `ControlPath none`, which `td-remote`
   passes because it also runs over a stock `ssh` on a host, with a person's configuration
   behind it; and `IdentityAgent none`, `CheckHostIP no`, `UpdateHostKeys no`,
   `ForwardAgent no`, `PermitLocalCommand no`, `CanonicalizeHostname no`, `ProxyCommand
@@ -692,8 +692,8 @@ no other is read: a copied configuration may need editing.
   `false`, quoted) count as it; `on` and `off` do not, since OpenSSH would read
   `ForwardAgent off` as an agent socket named `off`. Another value is refused when it is the first obtained,
   and `IgnoreUnknown` does not waive it: for `ProxyCommand`, `ProxyJump`,
-  `RemoteCommand`, `ForwardAgent` and `ClearAllForwardings` connecting anyway would
-  silently go somewhere else, run something else, or leak, and for the rest td-ssh does
+  `ForwardAgent` and `ClearAllForwardings` connecting anyway would
+  silently go somewhere else or leak, and for the rest td-ssh does
   not do what the other value asks. After the stated value, as after any first value, a
   later one is not looked at, so `td-remote`'s stated keywords override the same ones in
   a person's file. A person's file is otherwise held to these rules behind `td-remote`
@@ -711,6 +711,31 @@ other than asked: `AddressFamily`, `BindAddress`, `BindInterface`, `CertificateF
 `ForkAfterAuthentication`, `KnownHostsCommand`, `PKCS11Provider`, `RevokedHostKeys`,
 `SecurityKeyProvider`, `SessionType`, `SetEnv`, `StdinNull`, `Tunnel` and
 `TunnelDevice`.
+
+**`RemoteCommand`** is what a session runs when the command line gives no command, by the
+login shell, as `exec` does. As in OpenSSH, it is the rest of its line with nothing taken
+off but the space around it: a `#` or a quote is the far shell's, though a line whose
+quotes do not close is refused. The first value stands and `none` is no command. It does
+not ask for a terminal, which `RequestTTY yes` does. OpenSSH's tokens are expanded, `%%`,
+`%d`, `%h`, `%i`, `%j` (empty, there being no `ProxyJump`), `%k`, `%L`, `%l`, `%n`, `%p`,
+`%r` and `%u`; `%C`, a SHA-1 digest, and unknown ones refuse, as does `%r` for a user name
+OpenSSH would not take from its command line, since the far shell reads the result. `%d`
+is the home td-ssh uses everywhere, `HOME`'s if set, where OpenSSH reads only the passwd
+entry. `-G` prints the command expanded.
+
+A command on the line beside a configured one is refused, in OpenSSH's words: `Cannot
+execute command-line and remote command.` So a `Host` block with a `RemoteCommand` carries
+no `git` and nothing else that runs commands over ssh, with stock `ssh` as with td-ssh,
+unless that caller passes `RemoteCommand=none` first, as td's own transports do and
+`git` does not. Give the interactive login a `Host` name of its own, and leave the
+machine's other name to programs. For a [td-mux session](../td-mux/DESIGN.md#one-command-from-another-machine):
+
+```text
+Host box
+    HostName box.example.org
+    RequestTTY yes
+    RemoteCommand td-mux open work --here
+```
 
 **No agent.** `SSH_AUTH_SOCK` is ignored. A key held only in an agent elsewhere
 does not authenticate through td-ssh.
@@ -883,7 +908,8 @@ user authentication, host-key pinning, algorithm restrictions and rekeying.
   of the refusal, since a dead daemon gives 255 too and a server that permits a forward
   gives its own; stock `ssh` asking for a password and for keyboard-interactive, shown
   only `publickey`; a command that is not UTF-8, which the shell refuses with its own
-  status, for each client against td-sshd; a plain key nothing authorizes, for each
+  status, for each client against td-sshd; one file with a `RemoteCommand`, for each client
+  against td-sshd, whose tokens, quotes and refusals must agree; a plain key nothing authorizes, for each
   client against each server, since a key the client cannot load shows nothing of the
   server; a changed host key;
   and an encrypted stock key through askpass. `td-ssh` against a stock `sshd` allowing
