@@ -96,7 +96,9 @@ pub fn partitioned(entry: &Path, name: &str) -> io::Result<bool> {
     Ok(false)
 }
 
-fn probe(sys: &Path, node: &Path, name: &str) -> io::Result<Option<Found>> {
+/// The device opened for reading, unless its data is not its own to show:
+/// another block device holds it, or it is a whole disk with partitions.
+pub fn open(sys: &Path, node: &Path, name: &str) -> io::Result<Option<File>> {
     let expected = device_number(&sysfs(&sys.join("dev"))?)
         .ok_or_else(|| invalid("invalid sysfs device number"))?;
     if fs::read_dir(sys.join("holders"))?.next().is_some() {
@@ -123,6 +125,13 @@ fn probe(sys: &Path, node: &Path, name: &str) -> io::Result<Option<Found>> {
     if !same(&opened, expected) || opened.ino() != before.ino() {
         return Err(invalid("device node changed during open"));
     }
+    Ok(Some(file))
+}
+
+fn probe(sys: &Path, node: &Path, name: &str) -> io::Result<Option<Found>> {
+    let Some(file) = open(sys, node, name)? else {
+        return Ok(None);
+    };
     Ok(identify(&file)?.map(|(uuid, kind, member)| Found {
         device: node.into(),
         uuid,
@@ -131,25 +140,30 @@ fn probe(sys: &Path, node: &Path, name: &str) -> io::Result<Option<Found>> {
     }))
 }
 
+/// The disks and partitions under `sys`, sorted.
+pub fn names(sys: &Path) -> io::Result<Vec<String>> {
+    let mut names: Vec<String> = fs::read_dir(sys)?
+        .take(MAX_DEVICES)
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| supported_name(name))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// Every Btrfs or ext4 member under `sys` (`/sys/class/block`) with its
 /// node in `dev` (`/dev`), and a note for each device that could not be
 /// read. Sorted by device path.
 pub fn scan(sys: &Path, dev: &Path) -> (Vec<Found>, Vec<String>) {
     let mut found = Vec::new();
     let mut notes = Vec::new();
-    let entries = match fs::read_dir(sys) {
-        Ok(entries) => entries,
+    let names = match names(sys) {
+        Ok(names) => names,
         Err(error) => {
             notes.push(format!("{}: {error}", sys.display()));
             return (found, notes);
         }
     };
-    let mut names: Vec<String> = entries
-        .take(MAX_DEVICES)
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| supported_name(name))
-        .collect();
-    names.sort();
     for name in names {
         match probe(&sys.join(&name), &dev.join(&name), &name) {
             Ok(Some(member)) => found.push(member),

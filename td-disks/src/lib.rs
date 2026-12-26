@@ -4,6 +4,7 @@
 //! See DESIGN.md.
 #![forbid(unsafe_code)]
 
+pub mod data;
 pub mod media;
 pub mod probe;
 pub mod runtime;

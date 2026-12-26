@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::io::Write;
+use td_disks::data::Data;
 use td_disks::media;
 use td_disks::runtime::{self, Places};
-use td_disks::setting::Change;
+use td_disks::setting::{Change, Uuid};
 
 const USAGE: &str = "usage: td-disks [status | add NAME UUID btrfs|ext4 [--exec] | remove NAME \
      | media [list | mount DEVICE | unmount NAME | eject NAME]]";
@@ -49,6 +50,16 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())
         }
         ["mount-all"] => runtime::mount_all(&places),
+        ["server-data", uuid, at, owner] => {
+            let data = Data {
+                uuid: Uuid::parse(uuid)?,
+                at: std::path::Path::new(at),
+                owner: owner
+                    .parse()
+                    .map_err(|_| "server-data UUID DIR OWNER_UID")?,
+            };
+            data.mount(&places)
+        }
         ["apply", rest @ ..] => runtime::apply(&places, &Change::parse(rest)?),
         ["add", name, uuid, kind] => request(&Change::parse(&["add", name, uuid, kind, "data"])?),
         ["add", name, uuid, kind, "--exec"] => {

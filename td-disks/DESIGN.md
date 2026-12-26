@@ -125,6 +125,27 @@ non-zero when any row did not mount.
 Files keep their on-disk owners: a disk written under another system's
 UIDs shows those UIDs. td does not map them.
 
+## A server's data disk
+
+A server image may keep its state on a disk of its own, so that the system
+disk can be replaced. Its unit then runs `td-disks server-data UUID DIR
+OWNER`, as root, before the service that needs the disk. There is no table,
+no consent and no name: the image fixes the filesystem's UUID, the
+directory and the numeric identity that owns it.
+
+- A disk with a Btrfs filesystem of that UUID is mounted at DIR with
+  `nodev,nosuid,noexec`, and its top directory becomes OWNER's, mode 0700.
+- If there is none, but exactly one blank disk, that one is formatted and
+  then mounted. Blank means at least 32 GiB, no partitions, and only zeros in
+  the first and the last 128 MiB, where partition tables and filesystem
+  headers are.
+- Otherwise the unit fails, after waiting up to a minute for the kernel to
+  show the disk. A disk with anything on it is never written, and several
+  blank ones are refused, since any of them could be meant.
+
+A temporary disk that a provider attaches blank would be taken for the data
+disk if that is missing. Use a machine without one.
+
 ## What this does not establish
 
 A volume's identity is its UUID, which is not secret: the table and the

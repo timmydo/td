@@ -30,6 +30,7 @@ pub struct Places {
     pub mounts: PathBuf,
     pub mount: PathBuf,
     pub umount: PathBuf,
+    pub mkfs: PathBuf,
     /// The owner every state directory must have.
     pub owner: u32,
 }
@@ -45,6 +46,7 @@ impl Places {
             mounts: MOUNTS.into(),
             mount: "/bin/mount".into(),
             umount: "/bin/umount".into(),
+            mkfs: "/bin/mkfs.btrfs".into(),
             owner: 0,
         }
     }
@@ -153,7 +155,7 @@ fn in_use<'a>(found: &'a [Found], mounts: &'a Mounts) -> impl Iterator<Item = &'
     })
 }
 
-fn run(program: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn run(program: &Path, args: &[&str]) -> Result<(), String> {
     let output = Command::new(program)
         .args(args)
         .output()
@@ -429,6 +431,7 @@ mod tests {
             mounts: root.join("mounts"),
             mount: "/nonexistent/mount".into(),
             umount: "/nonexistent/umount".into(),
+            mkfs: "/nonexistent/mkfs".into(),
             owner: fs::metadata(root).unwrap().uid(),
         }
     }
