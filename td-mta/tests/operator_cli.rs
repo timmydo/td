@@ -10,11 +10,11 @@ fn invoke(args: &[&str]) -> Output {
     Command::new(binary).args(args).output().unwrap()
 }
 #[test]
-fn help_names_postgres_serving_and_omits_local_store_commands() {
+fn help_names_the_services_and_omits_local_store_commands() {
     let output = invoke(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("serve --connection-file PATH --profile NAME"));
+    assert!(help.contains("serve receive|web|relay|upkeep|acme"));
     assert!(help.contains("postgres device-create"));
     for old in [
         "store init",
@@ -41,35 +41,30 @@ fn obsolete_commands_refuse_without_accessing_a_store() {
     }
 }
 #[test]
-fn serving_and_control_require_explicit_bootstrap_arguments() {
+fn a_service_starts_only_with_the_arguments_it_knows() {
     for args in [
         vec!["serve"],
-        vec!["serve", "--smtp-only", "--config", "/absent"],
-        vec!["serve", "--mailbox-access", "--config", "/absent"],
-        vec![
-            "serve",
-            "--connection-file",
-            "/absent",
-            "--profile",
-            "desktop",
-        ],
-        vec![
-            "serve",
-            "--connection-file",
-            "/absent",
-            "--profile",
-            "desktop",
-            "--runtime",
-            "/absent",
-            "--scratch",
-            "/absent",
-            "--profile",
-            "cloud",
-        ],
+        vec!["serve", "everything"],
+        // It needs a directory, which nobody else does.
+        vec!["serve", "web"],
+        vec!["serve", "relay", "--scratch", "/absent"],
+        vec!["serve", "relay", "--mail"],
+        vec!["serve", "relay", "--mail", "/absent", "--mail", "/absent"],
+        vec!["serve", "relay", "--connection-file", "/absent"],
+        // Commands of the server before this one.
+        vec!["acme"],
         vec!["status"],
-        vec!["status", "--runtime", "/absent"],
         vec!["stop"],
     ] {
-        assert_eq!(invoke(&args).status.code(), Some(2));
+        assert_eq!(invoke(&args).status.code(), Some(2), "{args:?}");
     }
+}
+#[test]
+fn a_service_says_what_it_did_not_find() {
+    let output = invoke(&["serve", "relay", "--mail", "/absent"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "{\"schema\":1,\"command\":\"serve\",\"status\":\"error\",\"stage\":\"mail\",\"error\":\"io\"}\n"
+    );
 }

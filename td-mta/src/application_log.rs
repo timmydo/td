@@ -1,10 +1,9 @@
-//! Nonblocking producers and one bounded, best-effort database sink per service.
+//! What a service notes of its work, kept briefly until its store takes it.
 use crate::{
     clock::RuntimeClock,
-    ids::{BootId, StoreEpoch, SubmissionId},
+    ids::{BootId, SubmissionId},
     observability::{Context, Event, Kind, Severity},
     ports::{Clock, Tick},
-    storage::{self, input::Loaded},
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,6 +15,8 @@ use td_crypto::{Entropy, SystemEntropy};
 use td_transport::refusals::Refusals;
 
 const QUEUE: usize = 384;
+/// The most events of one entry.
+const BATCH: usize = 16;
 const KINDS: usize = 29 + crate::performance::Phase::ALL.len();
 pub struct Producer {
     sender: SyncSender<Event>,
@@ -258,31 +259,10 @@ fn bucket(kind: Kind) -> usize {
         Kind::RelayStepFailed { .. } => 19,
     }
 }
-struct PerformanceSchedule {
-    last: Instant,
-    interval: Duration,
-}
-impl PerformanceSchedule {
-    fn new(now: Instant) -> Self {
-        Self {
-            last: now,
-            interval: Duration::from_secs(60),
-        }
-    }
-    fn due(&mut self, now: Instant) -> bool {
-        if now.saturating_duration_since(self.last) < self.interval {
-            return false;
-        }
-        self.last = now;
-        self.interval = Duration::from_secs(3600);
-        true
-    }
-}
-
 impl Writer {
     fn collect(&self, batch: &mut Vec<Event>, stopping: impl FnOnce() -> bool) -> bool {
         let stopping = stopping();
-        while batch.len() < storage::logs::BATCH - 1 {
+        while batch.len() < BATCH - 1 {
             match self.receiver.try_recv() {
                 Ok(event) => batch.push(event),
                 Err(_) => break,
@@ -297,41 +277,21 @@ impl Writer {
         self.receiver.try_iter().map(|event| event.kind).collect()
     }
 
-    /// No SQL or waiting occurs on producers. Failures drop this batch instead
-    /// of replaying an uncertain commit or recursively logging into the sink.
+    /// Give what `producer` hears to `store`, in the order it came, until
+    /// all else has `finished`. What the store does not take is dropped: no
+    /// producer waits, and nothing is written twice. An empty batch, once a
+    /// minute, lets the store remove what is too old.
     pub fn run(
         self,
         producer: &Producer,
-        loaded: &Loaded,
-        epoch: StoreEpoch,
-        profile: &str,
         finished: &AtomicBool,
+        mut store: impl FnMut(&[Event]) -> Result<(), crate::ports::Error>,
     ) {
-        let mut batch = Vec::with_capacity(storage::logs::BATCH);
+        let mut batch = Vec::with_capacity(BATCH);
         let mut last_maintenance = None;
         let mut last_summary = None;
         let mut reported = 0;
-        let mut performance_schedule = PerformanceSchedule::new(Instant::now());
-        let mut observed =
-            [crate::performance::Sample::default(); crate::performance::Phase::ALL.len()];
         loop {
-            if performance_schedule.due(Instant::now()) {
-                for (phase, prior) in crate::performance::Phase::ALL.iter().zip(&mut observed) {
-                    if let Some(sample) = crate::performance::snapshot(*phase) {
-                        if sample != *prior {
-                            producer.emit(
-                                Kind::Performance {
-                                    phase: *phase,
-                                    sample,
-                                },
-                                None,
-                                None,
-                            );
-                            *prior = sample;
-                        }
-                    }
-                }
-            }
             let stopping = self.collect(&mut batch, || finished.load(Ordering::Acquire));
             let dropped = producer.dropped.load(Ordering::Relaxed);
             if rank(Severity::Warning) >= rank(producer.minimum)
@@ -353,24 +313,12 @@ impl Writer {
                 || last_maintenance
                     .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(60))
             {
-                let result = storage::logs::append_loaded(
-                    loaded,
-                    Instant::now() + Duration::from_secs(2),
-                    epoch,
-                    profile,
-                    &batch,
-                );
-                match result {
-                    Ok(done) => {
-                        producer
-                            .degraded
-                            .store(done.paused || done.suppressed > 0, Ordering::Relaxed);
-                        // Database rate loss also persists in its global counter.
-                        add(&producer.dropped, done.suppressed as u64);
-                        if done.suppressed == 0
-                            && batch
-                                .iter()
-                                .any(|event| matches!(event.kind, Kind::LogSuppressed { .. }))
+                match store(&batch) {
+                    Ok(()) => {
+                        producer.degraded.store(false, Ordering::Relaxed);
+                        if batch
+                            .iter()
+                            .any(|event| matches!(event.kind, Kind::LogSuppressed { .. }))
                         {
                             reported = dropped;
                             last_summary = Some(Instant::now());
@@ -520,30 +468,12 @@ mod tests {
         assert_eq!(remaining[0].context.request, None);
         assert_eq!(producer.status().dropped, 5);
     }
-    #[test]
-    fn performance_history_has_one_initial_snapshot_then_an_hourly_budget() {
-        let now = Instant::now();
-        let mut schedule = PerformanceSchedule::new(now);
-        for seconds in 0..60 {
-            assert!(!schedule.due(now + Duration::from_secs(seconds)));
-        }
-        assert!(schedule.due(now + Duration::from_secs(60)));
-        for seconds in 60..3660 {
-            assert!(!schedule.due(now + Duration::from_secs(seconds)));
-        }
-        assert!(schedule.due(now + Duration::from_secs(3660)));
-        assert!(!schedule.due(now));
-        assert!(!schedule.due(now + Duration::from_secs(3660)));
-        // Missing many intervals emits once, never catches up a log flood.
-        assert!(schedule.due(now + Duration::from_secs(86_400)));
-        assert!(!schedule.due(now + Duration::from_secs(86_400)));
-    }
 
     #[test]
     fn shutdown_publication_is_observed_before_the_final_drain() {
         let (producer, writer) =
             Producer::new(Arc::new(RuntimeClock::new()), 1, Severity::Info).unwrap();
-        let mut batch = Vec::with_capacity(storage::logs::BATCH);
+        let mut batch = Vec::with_capacity(BATCH);
         let finished = AtomicBool::new(false);
         let stopping = writer.collect(&mut batch, || {
             // Deterministically publish the terminal event immediately before

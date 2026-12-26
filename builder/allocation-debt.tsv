@@ -2370,8 +2370,6 @@ td-mime/tools/leap_generate.rs	unchecked-growth-or-clone	4
 td-mta/src/account_configuration.rs	allocating-conversion	5
 td-mta/src/account_configuration.rs	direct-reservation	2
 td-mta/src/account_configuration.rs	unchecked-growth-or-clone	2
-td-mta/src/acme_command.rs	allocating-conversion	1
-td-mta/src/acme_command.rs	unchecked-growth-or-clone	4
 td-mta/src/admission/logical.rs	unchecked-growth-or-clone	3
 td-mta/src/admission/quota.rs	unchecked-growth-or-clone	2
 td-mta/src/application_log.rs	allocating-constructor	1
@@ -2450,8 +2448,6 @@ td-mta/src/config/materialize.rs	allocating-conversion	1
 td-mta/src/config/outbound.rs	unchecked-growth-or-clone	1
 td-mta/src/config/policy.rs	unchecked-growth-or-clone	1
 td-mta/src/config/storage.rs	unchecked-growth-or-clone	2
-td-mta/src/control.rs	allocating-conversion	5
-td-mta/src/control.rs	allocation-macro	1
 td-mta/src/dns_owner.rs	unchecked-growth-or-clone	1
 td-mta/src/dns_wire.rs	unchecked-growth-or-clone	5
 td-mta/src/draft_input.rs	direct-reservation	3
@@ -2921,10 +2917,7 @@ td-mta/src/receiving_headers.rs	unchecked-growth-or-clone	5
 td-mta/src/root_headers_tests.rs	allocating-conversion	6
 td-mta/src/root_headers_tests.rs	allocation-macro	15
 td-mta/src/root_headers_tests.rs	unchecked-growth-or-clone	17
-td-mta/src/serve.rs	allocating-conversion	6
-td-mta/src/serve.rs	direct-reservation	7
-td-mta/src/serve.rs	heap-owner	1
-td-mta/src/serve.rs	unchecked-growth-or-clone	19
+td-mta/src/serve.rs	allocating-conversion	2
 td-mta/src/smart_host_tests.rs	allocating-conversion	6
 td-mta/src/smart_host_tests.rs	allocation-macro	1
 td-mta/src/smart_host_tests.rs	heap-owner	1
@@ -2991,6 +2984,9 @@ td-mta/src/tddb/relay/attempt.rs	unchecked-growth-or-clone	4
 td-mta/src/tddb/relay/host.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/relay/wire.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/sending.rs	unchecked-growth-or-clone	3
+td-mta/src/tddb/serve.rs	allocating-conversion	1
+td-mta/src/tddb/serve.rs	heap-owner	1
+td-mta/src/tddb/serve.rs	unchecked-growth-or-clone	8
 td-mta/src/tddb/settings.rs	heap-owner	2
 td-mta/src/tddb/settings.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/update.rs	allocating-constructor	2

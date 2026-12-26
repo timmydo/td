@@ -11,11 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// (file, module, reason) for each module with no backend-neutral role.
-const POSTGRES_SPECIFIC: &[(&str, &str, &str)] = &[(
-    "src/acme_command.rs",
-    "postgres_runtime_access",
-    "qualifies the PostgreSQL login role and its grants",
-)];
+const POSTGRES_SPECIFIC: &[(&str, &str, &str)] = &[];
 
 fn identifier(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'

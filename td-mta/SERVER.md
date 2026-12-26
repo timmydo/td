@@ -14,26 +14,21 @@ the image carries it and how an account moves in from another server. The
 
 ## Status
 
-This server does not run yet: this is the contract the code is being brought
-to. Until `td-mta serve` runs on td-db:
+`td-mta serve` runs the five services of this server. It receives mail over
+SMTP, serves td-mail, hands outgoing mail to the smart host and reports what
+was not delivered, fills the search index, and gets and renews the
+certificate. Until the server can be used:
 
-- the PostgreSQL service this crate still contains is not a supported
-  deployment. It stays only so that the crate has a working server until
-  the change that replaces it, and that change deletes it;
+- there are no operator commands, so nothing sets a server up, and no image
+  that runs it;
+- the crate still holds the code and the `postgres` commands of the server
+  before this one, which nothing serves any longer. The change that finishes
+  this server deletes them;
 - main gives a server that already runs the PostgreSQL release no update,
-  and cannot convert it in place. An urgent fix for it is made on a branch
-  from the last main commit that holds that service with its deploy tool,
-  or from the revision the server runs;
-- the code for td-db is not called by `td-mta serve`. It receives messages
-  and answers JMAP requests that read folders, messages and conversations,
-  report what changed, search, mark, move and delete messages, make and
-  remove folders, keep drafts, and hand messages in to be sent and take them
-  back, and it takes uploads and serves downloads. It signs devices in and
-  tells an open td-mail what changed. It hands the messages in
-  the queue to a smart host, reports to the sender what was not delivered,
-  and removes what the queue need not keep any longer. It fills the search
-  index, and gets and renews the certificate. It does not offer operator
-  commands;
+  and cannot convert it in place. The revision that stands for such a server
+  is `f1e6bf3872899ffb0c745863176fd8b0145018b6`, the last of main that holds
+  that service together with its deploy tool. An urgent fix for it is made on
+  a branch from there;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 
@@ -232,7 +227,12 @@ shell, except that `td-mta` has the operator commands as its shell.
 | `mta-receive` | `td-mta-in` | `receive` | SMTP on TCP 25 |
 | `mta-web` | `td-mta-web` | `frontend` | JMAP over HTTPS on TCP 443 |
 | `mta-relay` | `td-mta-out` | `relay` | the queue, to every smart host, and its retention |
-| `mta-upkeep` | `td-mta` | `owner` | search index, integrity scrub |
+| `mta-upkeep` | `td-mta` | `owner` | search index |
+
+Each of the last five runs `td-mta serve` with `acme`, `receive`, `web`,
+`relay` or `upkeep`. It prints one JSON line when it is ready, or when it
+waits and for what, and ends in order on SIGTERM. What it notes of its work
+goes to the application log in the store.
 
 Every unit uses `restart=always` and `stop=leaf`, logs under `/var/log/svc`
 and requires `mta-db`. There is one relay for all accounts. td-svc has no

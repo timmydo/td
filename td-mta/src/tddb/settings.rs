@@ -129,6 +129,47 @@ pub struct Configuration {
     certificate: Option<u64>,
 }
 
+/// The selected configuration as every service begins to read it.
+fn begun<'a>(
+    store: Store<'a>,
+    db: &mut Writer<'_, RoleSocket>,
+    machine: &Machine,
+) -> Result<(Service<'a>, Loaded), Unready> {
+    let epoch = epoch(db)?.ok_or(Unready::Setup)?;
+    let found = at_epoch(db, epoch, |db| {
+        let Some(selection) = selection(db)? else {
+            return Ok(None);
+        };
+        let text = text(db, store.budget, &selection.version)?;
+        Ok(Some((selection, text)))
+    })?;
+    let (selection, text) = found.ok_or(Unready::Setup)?;
+    let has = account_configuration::has(&text).map_err(|_| Unready::Configuration)?;
+    if !(has.smart_host && has.account) {
+        return Err(Unready::Setup);
+    }
+    let loaded = parse(store.budget, &text, machine).map_err(|_| Unready::Configuration)?;
+    let service = Service {
+        store,
+        epoch,
+        selection,
+        quotas: Quotas::of(loaded.candidate().resources().admission()),
+    };
+    Ok((service, loaded))
+}
+
+/// Serve the selected configuration without a secret or a certificate.
+pub(super) fn selected<'a>(
+    store: Store<'a>,
+    role: Role,
+    machine: &Machine,
+    until: Instant,
+) -> Result<Service<'a>, Unready> {
+    let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
+    let mut db = store.connect(role, until, &mut entropy)?;
+    begun(store, &mut db, machine).map(|(service, _)| service)
+}
+
 impl Configuration {
     /// Load what `role` needs, by `until`.
     pub fn load(
@@ -146,31 +187,12 @@ impl Configuration {
         let roles = Roles::from_bits(roles).ok_or(Error::Invalid)?;
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
         let mut db = store.connect(role, until, &mut entropy)?;
-        let epoch = epoch(&mut db)?.ok_or(Unready::Setup)?;
-        let found = at_epoch(&mut db, epoch, |db| {
-            let Some(selection) = selection(db)? else {
-                return Ok(None);
-            };
-            let text = text(db, store.budget, &selection.version)?;
-            Ok(Some((selection, text)))
-        })?;
-        let (selection, text) = found.ok_or(Unready::Setup)?;
-        let has = account_configuration::has(&text).map_err(|_| Unready::Configuration)?;
-        if !(has.smart_host && has.account) {
-            return Err(Unready::Setup);
-        }
-        let loaded = parse(store.budget, &text, machine).map_err(|_| Unready::Configuration)?;
+        let (service, loaded) = begun(store, &mut db, machine)?;
         let relay = loaded.candidate().outbound();
         let relay = relay.ok().and_then(|outbound| outbound.relay().ok());
         let relay = relay.ok_or(Unready::Configuration)?;
         let route = Route::from_relay(store.budget, "smart-host", relay)
             .map_err(|_| Unready::Configuration)?;
-        let service = Service {
-            store,
-            epoch,
-            selection,
-            quotas: Quotas::of(loaded.candidate().resources().admission()),
-        };
         let mut scratch =
             Buffer::filled(store.budget, stream::SCRATCH_BYTES, 0).map_err(|_| Error::Capacity)?;
         let mut failed = None;
@@ -227,8 +249,8 @@ impl Configuration {
         );
         let policies = domain.current().ok_or(Error::Corrupt)?;
         Ok(Self {
-            epoch,
-            selection,
+            epoch: service.epoch,
+            selection: service.selection,
             quotas: service.quotas,
             route,
             resolved,

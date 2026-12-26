@@ -928,7 +928,7 @@ through each deadline-bounded wait. HTTPS and direct SMTP each wait on a
 fixed set sized for a private wake receiver, 16 listeners and 96 client slots.
 The [transport contract](../td-transport/DESIGN.md) owns readiness.
 The binary denies unsafe code
-with function-scoped termination and listener exceptions recorded in
+with a function-scoped termination exception recorded in
 `unsafe/td-mta.md`. The signal boundary stays in `signal_sys.rs`. On
 x86-64 and aarch64 Linux, serve blocks SIGINT and SIGTERM before
 starting workers, then consumes them synchronously with zero-timeout
@@ -940,23 +940,15 @@ The mask remains in force until this one-command process exits. Other
 CLI commands in that binary use their documented signal policy.
 Source confinement
 pins the full raw module and its callers. Process-directed
-supervisor/terminal signals use the same orderly stop path as the
-private control command; thread-directed signals are not a control
-interface. Cold configuration and storage setup retain inherited signal
-behavior; blocking begins immediately before control binding and worker
-creation. Once blocked, both signals request stop even with inherited
-SIG_IGN; no disposition is rewritten or signal re-raised. Blocking
-native I/O during serving retains its existing limits. CONFIG.md owns
-shutdown timing and observations.
+signals are the only way to stop a service in order; thread-directed ones
+are not. Preparation keeps the inherited signal behavior; blocking begins
+immediately before the first thread starts. Once blocked, both signals
+request stop even with inherited SIG_IGN; no disposition is rewritten or
+signal re-raised. A visit to the store under way may still end first.
 
-The separate binary-only `listener_sys.rs` boundary creates IPv6 stream
-sockets with close-on-exec, sets SO_REUSEADDR and IPV6_V6ONLY to one, binds
-the checked numeric address and listens with backlog 128. One scoped raw
-instruction and one fresh descriptor adoption are confined and fingerprinted
-as specified in `unsafe/td-mta.md`. OwnedFd closes all failure paths;
-IPv4 retains std binding. No pointer, descriptor or socket-option escape
-hatch enters the library. The configured port and family are verified
-again by the receiving adapters before readiness.
+A listening service receives its listener on standard input from the
+launcher and binds nothing. The receiving adapters verify its address and
+family before readiness.
 The separate test executable
 `tests/rust_alloc_probe.rs` has the user-approved allocation instrumentation
 exception specified in `unsafe/td-mta-allocation-probe.md`. Its single
@@ -1631,11 +1623,7 @@ Current commands use stable JSON output and exit codes:
 | Command | Contract |
 | --- | --- |
 | `postgres config-import`, `postgres config-check`, `postgres config-converge`, `postgres config-select` | Validate, store, converge to the defaults and select database configuration |
-| `serve --connection-file PATH --profile NAME --runtime PATH --scratch PATH` | Foreground PostgreSQL receive/JMAP/relay service; `--minimum-retry-seconds` shortens the relay retry floor |
-| `acme`, `acme-status` | Native certificate issuance and inspection ([ACME.md](ACME.md)) |
-| `status --json --runtime PATH` | Selected service lifecycle; `--require-ready` makes its exit code a readiness probe |
-| `stop --runtime PATH` | Request orderly shutdown through the private control socket |
-| `queue-clock-status`, `queue-clock-confirm`, `queue-route-status`, `queue-route-repair`, `logging-status`, `performance-status` | Other private control-socket requests (CONFIG.md, OBSERVABILITY.md) |
+| `serve ROLE` | One service of the mail server on td-db ([SERVER.md](SERVER.md)) |
 | `postgres device-create`, `postgres device-revoke`, `postgres device-list` | Database credential administration |
 | `postgres schema-init`, `postgres schema-inspect`, `postgres schema-plan`, `postgres schema-upgrade` | Explicit database schema administration |
 | `postgres account-init`, `postgres account-inspect` | Account initialization and inspection |
@@ -1657,19 +1645,9 @@ entries, but never receiving aliases or already accepted outgoing messages.
 None of these commands starts or restarts a service or provisions a device
 password. POSTGRES.md owns their retention and partial-completion contract.
 
-POSTGRES.md specifies arguments and the remaining database commands. The
-private Unix control socket carries status, stop, and the queue-clock, route,
-logging-status and performance-status requests; database changes use
-authenticated PostgreSQL connections. Its directory permissions establish
-local control authority. It stays bound across an internal reload, so
-`not-running` means no process holds it. A request in that gap stays queued for
-the next generation: `stop` waits 30 seconds for its reply and other requests 2,
-and may report `io` across a longer gap. Each deadline starts before the client
-dials, and connecting gets at most 2 seconds of it, so a full accept queue also
-ends in `io` rather than an unbounded wait. A client that gives up has an unknown
-outcome, since the next generation still serves what it sent. An operator's or
-a reload's stop before readiness is an orderly end that announces nothing; any
-other is a failed start. There is no public administration HTTP API.
+POSTGRES.md specifies arguments and the remaining database commands. There is
+no public administration HTTP API, and a service has no control socket: it
+takes changes from the store.
 Physical backup and recovery use PostgreSQL tooling. Readiness does not
 contact Migadu or a CA. Configuration errors do not echo supplied secrets.
 
@@ -2234,12 +2212,10 @@ The HTTPS runtime uses the configured connection count and shared
 handshake cap; RESOURCES.md records its concrete buffers. Whole-service
 memory measurement follows section 5.
 
-`serve` with a JMAP role runs the `https` driver beside any receiver over
-IPv4 or IPv6-only listeners. The binary's confined `listener_sys` adapter
-sets IPV6_V6ONLY before bind, independent of kernel defaults, and both safe
-protocol adapters verify that option for IPv6 caller-bound sockets. Separate
-IPv4 and IPv6 binds can share a port; scoped and mapped IPv6 binds remain
-refused.
+`serve web` runs the `https` driver on the listener that its launcher bound.
+The protocol adapters accept IPv4 and IPv6-only listeners. They verify
+IPV6_V6ONLY on an IPv6 one, independent of kernel defaults; scoped and mapped
+IPv6 addresses are refused.
 The fixed HTTPS network thread gives each occupied slot one bounded turn,
 rotates the starting slot and listener, and processes available local work
 before waiting. Linux ppoll waits on listening sockets with room to accept,

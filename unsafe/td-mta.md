@@ -8,7 +8,7 @@ waits recorded in [td-transport](td-transport.md). PostgreSQL connections
 do not use this readiness path.
 
 The binary denies unsafe code, with one
-function-scoped allowance in `signal_sys.rs` and two in `listener_sys.rs`.
+function-scoped allowance in `signal_sys.rs`.
 The signal module's private four-argument entry has one instruction per
 supported architecture: x86-64 `syscall`
 and aarch64 `svc 0`, selected at compile time. Other platforms refuse to
@@ -23,56 +23,20 @@ adoption or handler. Its only two safe callers supply fixed operations:
   It consumes at most one request, maps EAGAIN/EINTR to no request, and
   refuses other unexpected returns. Neither call retains its input pointers.
 
-Serve calls block after cold configuration/storage setup, immediately
-before control binding and any worker creation; workers inherit the
-mask. The one-command binary exits after serve, so the mask remains
-blocked through teardown and is not restored. Main checks pending
-requests after control binding; the control worker polls on each turn,
-even during listener resource-pressure backoff, and sets the orderly
-stop flag. Its local two-second exchange can delay signal observation.
-Cold startup retains inherited signal behavior. Blocking native storage
-I/O during serving retains its interruption limits. The blocked signals
-request stop even with inherited SIG_IGN; no disposition is rewritten.
-Only process-directed SIGINT/SIGTERM are this control interface. A
-thread-directed request can remain pending on a different thread; it is
-not a supported stop mechanism. SIGKILL remains abrupt. Source
-confinement pins the complete raw module, allowance/instruction counts,
-import and caller inventory. Both architectures require execution
-qualification.
-
-The native ACME command uses the same fixed signal operations: it blocks
-before binding HTTP-01 and creating its sole responder worker, then polls
-between bounded issuance turns and during scheduled waits. A network turn
-may delay shutdown by its 100-second cap plus bounded database operations.
-The mail coordinator also polls before starting another certificate-reload
-cycle. No additional syscall, mask, pointer shape or unsafe block is added.
-
-The binary's `listener_sys.rs` binds IPv6 sockets with an explicit
-IPv6-only policy before exposing a listener. IPv4 uses safe std's
-binding path. Its private five-argument instruction admits exactly:
-
-- `socket` (x86-64 41, aarch64 198): AF_INET6 (10), SOCK_STREAM (1) plus
-  SOCK_CLOEXEC (0x80000), protocol 0.
-- `setsockopt` (54, 208): the newly owned socket, SOL_SOCKET/SO_REUSEADDR
-  (1/2) or IPPROTO_IPV6/IPV6_V6ONLY (41/26), a live four-byte signed 1,
-  and option length 4. Both options precede bind.
-- `bind` (49, 200): that socket and a live 28-byte repr(C) sockaddr_in6,
-  family 10, network-order port, sixteen address octets, zero flow and
-  scope. Scoped, mapped and nonzero-flow bind values are refused.
-- `listen` (50, 201): that socket and backlog 128.
-
-A second function-scoped allowance adopts exactly the successful socket
-result into OwnedFd, once. All subsequent errors close it through std;
-success transfers ownership into TcpListener. No arbitrary descriptor,
-option, syscall number or pointer enters the safe public binding function.
-No pointer is dereferenced by owned code or retained by the kernel. The
-instruction uses x86-64 syscall or aarch64 svc 0; layout size and the
-complete module/caller inventory are pinned by confinement tests. The safe
-SMTP and HTTPS adapters additionally read back IPV6_V6ONLY and refuse a
-caller-bound dual-stack socket. Ambient sysctl defaults grant no exception.
-Native tests bind both wildcard families on the same port, exchange bytes
-on each, refuse IPv4 through the IPv6 listener and rebind after use. Both
-architectures need their own execution qualification.
+Serve calls block once, after it read its files and before it starts the
+first thread, so every thread inherits the mask. The one-command binary exits
+after serve; the mask stays blocked through teardown and is not restored. The
+main thread then does nothing but poll `requested` every tenth of a second
+until the work has ended, and asks the work to stop when it hears a signal or
+can no longer hear one. A visit to the store under way may delay the end by
+its ten seconds, a step with the certificate authority by its 100.
+Preparation retains inherited signal behavior. The blocked signals request
+stop even with inherited SIG_IGN; no disposition is rewritten. Only
+process-directed SIGINT/SIGTERM are this control interface. A thread-directed
+request can remain pending on a different thread; it is not a supported stop
+mechanism. SIGKILL remains abrupt. Source confinement pins the complete raw
+module, allowance/instruction counts, import and caller inventory. Both
+architectures require execution qualification.
 
 Filesystem operations use safe std APIs under STORAGE.md's stable-path
 contract. The separate test executable retains the surface
