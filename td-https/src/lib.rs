@@ -4,6 +4,10 @@ mod admission;
 mod certificates;
 mod limits;
 mod proxy;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "tests/refused.rs"]
+mod refused_tests;
 mod scgi;
 mod tls;
 
@@ -69,6 +73,44 @@ fn now() -> Result<i64, Error> {
     .map_err(|_| Error::Deadline)
 }
 
+/// How long after a new certificate that was refused another is ordered.
+const ANOTHER_MS: i64 = 86_400_000;
+
+/// Serve the pair that is kept; whether that is still to be done. A refused one
+/// is as none: another is ordered, at once if this one was found here, and a
+/// day later if it is what an order brought. `failures` holds that over a
+/// restart, as only a new certificate clears it.
+fn load(
+    keys: &tls::Keys,
+    name: &str,
+    account: &mut Account<'_>,
+    state: &mut order::State,
+    time: i64,
+) -> Result<bool, Error> {
+    let error = match keys.install(name, account.pair()?, time)? {
+        tls::Installed::Yes => {
+            eprintln!("td-https: loaded certificate for {name}");
+            return Ok(false);
+        }
+        tls::Installed::NotNow => return Ok(true),
+        tls::Installed::Refused(error) => error,
+    };
+    if state.failures == 0 {
+        state.failures = 1;
+        state.next_ms = if account.published {
+            time.saturating_add(ANOTHER_MS)
+        } else {
+            time
+        };
+        account.save(state, None)?;
+    }
+    let at = state.next_ms;
+    eprintln!(
+        "td-https: the certificate of {name} is of no use, {error}; next order at {at} ms UTC"
+    );
+    Ok(false)
+}
+
 fn orders(
     settings: &Settings,
     account: &mut Account<'_>,
@@ -79,14 +121,15 @@ fn orders(
     let executable = std::env::current_exe().map_err(|_| Error::Transport)?;
     let mut state = account.resume()?;
     let name = settings.names.first().ok_or(Error::Invalid)?;
-    let mut load = state.expires_ms > 0;
+    let mut unloaded = state.expires_ms > 0;
     let mut refresh = Instant::now();
     while !control.stopped() {
         let time = now()?;
         if Instant::now() >= refresh || time >= state.next_ms {
             account.challenge(&state)?;
-            if load && time < state.expires_ms {
-                load = !keys.install(name, account.pair()?, time)?;
+            if unloaded && time < state.expires_ms {
+                account.published = false;
+                unloaded = load(keys, name, account, &mut state, time)?;
             }
             refresh = Instant::now() + Duration::from_secs(30);
         }
@@ -111,10 +154,7 @@ fn orders(
                 eprintln!("td-https: ACME {e:?}, retry at {} ms UTC", state.next_ms);
             }
             if account.published {
-                load = !keys.install(name, account.pair()?, now()?)?;
-                if !load {
-                    eprintln!("td-https: loaded certificate for {name}");
-                }
+                unloaded = load(keys, name, account, &mut state, now()?)?;
             }
         }
         thread::sleep(Duration::from_secs(1));
@@ -147,7 +187,7 @@ fn worker(
                     continue;
                 };
                 if let Ok(io) = TcpTransport::from_stream(client) {
-                    let _ = keys.serve(io, port, name, socket, control);
+                    let _ = keys.serve((io, ip), port, name, socket, control);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

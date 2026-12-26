@@ -159,6 +159,11 @@ Existing connections retain their admitted configuration during a
 rotation. Admit new connections only inside the certificate's validity
 interval, with exact name selection. No private CA switch is exposed.
 
+A published pair that the TLS stack refuses for anything but its dates is
+as none, and the log says why. At startup another is ordered at once. One
+that was just issued waits a day before the next order, over a restart too,
+so a CA whose certificates are refused is not asked again and again.
+
 ## Connection limits and responses
 
 `td-http-model` checks per-peer slot accounting
@@ -192,3 +197,8 @@ handler was never reached. Monitor the
 listener and bound resource use under the supervisor. Several sources can
 still occupy the entire pool. There is no HTTP keepalive.
 Keep private review on its separate authenticated origin.
+
+A handshake the gateway or its peer refuses writes one stderr line with the
+peer's address and a fixed reason. A peer, for IPv6 its /64, is named once
+an hour and at most 30 peers in a minute; the next line has the number left
+out. A connection cut or timed out before that writes none.

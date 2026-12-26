@@ -1,16 +1,19 @@
 use super::{now, proxy, Control, Error};
 use std::{
     io::{self, Read, Write},
-    sync::{Arc, RwLock},
+    net::IpAddr,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use td_crypto::{
-    ClockHandle, IdentitySelection, ServerConfig, ServerIdentity, TlsProtocol, TlsSession,
+    ClockHandle, IdentitySelection, ServerConfig, ServerIdentity, TlsError, TlsProtocol,
+    TlsSession, VerificationFailure,
 };
 use td_transport::{
     clock::{RuntimeClock, TlsClockSource},
     ports::{Clock, Deadline, FlushProgress, IoProgress, Transport},
     readiness_sys::{self, Interest},
+    refusals::Refusals,
     tls_io::{TlsIo, TLS_WIRE_BYTES},
     transport::Socket,
 };
@@ -24,6 +27,15 @@ pub(super) struct Keys {
     clock: Arc<dyn Clock>,
     source: Arc<ClockHandle>,
     active: RwLock<Option<Active>>,
+    refusals: Mutex<Refusals>,
+}
+/// What became of a pair that was to be served.
+pub(super) enum Installed {
+    Yes,
+    /// Its time has not come, or is over.
+    NotNow,
+    /// Nor will it be.
+    Refused(TlsError),
 }
 fn transport(_: impl Sized) -> io::Error {
     io::ErrorKind::ConnectionAborted.into()
@@ -36,6 +48,7 @@ impl Keys {
             clock,
             source,
             active: RwLock::new(None),
+            refusals: Mutex::new(Refusals::default()),
         }
     }
     pub(super) fn install(
@@ -43,40 +56,44 @@ impl Keys {
         name: &str,
         (chain, key): (&[u8], &[u8]),
         time: i64,
-    ) -> Result<bool, Error> {
-        use td_crypto::{TlsError, VerificationFailure};
-        let id = match ServerIdentity::from_pem(chain, key, &[name], Some((time / 1000) as u64)) {
-            Ok(id) => id,
+    ) -> Result<Installed, Error> {
+        let made = ServerIdentity::from_pem(chain, key, &[name], Some((time / 1000) as u64))
+            .and_then(|id| {
+                id.check_exact_dns_names()?;
+                let validity = id.validity();
+                let config = ServerConfig::new(
+                    &[Arc::new(id)],
+                    TlsProtocol::Http1,
+                    IdentitySelection::RequiredName,
+                    None,
+                    Arc::clone(&self.source),
+                )?;
+                Ok(Active {
+                    config: Arc::new(config),
+                    validity,
+                })
+            });
+        let next = match made {
+            Ok(next) => next,
             Err(TlsError::Verification(
                 VerificationFailure::NotYetValid | VerificationFailure::Expired,
-            )) => return Ok(false),
-            Err(_) => return Err(Error::Crypto),
-        };
-        id.check_exact_dns_names().map_err(|_| Error::Crypto)?;
-        let validity = id.validity();
-        let config = match ServerConfig::new(
-            &[Arc::new(id)],
-            TlsProtocol::Http1,
-            IdentitySelection::RequiredName,
-            None,
-            Arc::clone(&self.source),
-        ) {
-            Ok(config) => config,
-            Err(TlsError::Verification(
-                VerificationFailure::NotYetValid | VerificationFailure::Expired,
-            )) => return Ok(false),
-            Err(_) => return Err(Error::Crypto),
-        };
-        let next = Active {
-            config: Arc::new(config),
-            validity,
+            )) => return Ok(Installed::NotNow),
+            Err(TlsError::Clock) => return Err(Error::Crypto),
+            Err(error) => return Ok(Installed::Refused(error)),
         };
         *self.active.write().map_err(|_| Error::Conflict)? = Some(next);
-        Ok(true)
+        Ok(Installed::Yes)
+    }
+
+    /// Whether to name a peer that was refused; if so, how many were not since
+    /// the last.
+    pub(super) fn refused(&self, peer: IpAddr) -> Option<u64> {
+        let now = self.clock.monotonic().ok()?;
+        self.refusals.lock().ok()?.admit(peer, now)
     }
     pub(super) fn serve(
         &self,
-        client: impl Socket,
+        (client, peer): (impl Socket, IpAddr),
         port: u16,
         name: &str,
         socket: super::Application<'_>,
@@ -111,7 +128,19 @@ impl Keys {
             control,
             read_by: end,
         };
-        wire.drive(end, |tls| tls.handshake())?;
+        if let Err(error) = wire.drive(end, |tls| tls.handshake()) {
+            if let Some(reason) = wire.tls.refusal() {
+                let peer = peer.to_canonical();
+                match self.refused(peer) {
+                    None => {}
+                    Some(0) => eprintln!("td-https: no TLS with {peer}: {reason}"),
+                    Some(more) => {
+                        eprintln!("td-https: no TLS with {peer}: {reason} ({more} more not said)");
+                    }
+                }
+            }
+            return Err(error);
+        }
         wire.read_by = until();
         let alloc = td_alloc::Alloc::UNLIMITED;
         proxy::relay(&mut wire, name, port, socket, &alloc)?;

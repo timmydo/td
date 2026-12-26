@@ -956,6 +956,68 @@ fn gateway_requires_terms_and_exact_resolver_invocation() {
     }
 }
 
+/// A pair that cannot be served, of another key here, is as none: the program
+/// stays and orders another, which this directory does not answer.
+#[test]
+fn a_kept_pair_that_is_refused_is_ordered_anew() {
+    use std::{io::BufRead, os::unix::fs::PermissionsExt, process::Stdio};
+    let dir = td_fs::TempDir::new("td-https-refused").unwrap();
+    let private = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(dir.path(), private).unwrap();
+    let path = dir.path().join("state");
+    let settings = Settings {
+        directory: "https://localhost:1/directory".into(),
+        contact: "operator@example.test".into(),
+        names: vec!["localhost".into()],
+    };
+    let current = std::sync::RwLock::new(acme::challenge::Current {
+        names: settings.names.clone(),
+        token: String::new(),
+        authorization: String::new(),
+        expires: std::time::Instant::now(),
+    });
+    let alloc = allocation::Alloc::UNLIMITED;
+    let mut state = State::initial().unwrap();
+    let chain = issue_for(&state, "localhost");
+    let other = State::initial().unwrap();
+    state.expires_ms = 2_051_222_400_000;
+    state.next_ms = state.expires_ms - 86_400_000;
+    let mut account = td_https::Account::open(&path, &settings, &current, &alloc).unwrap();
+    account
+        .save(&state, Some((&chain, other.certificate_key.as_bytes())))
+        .unwrap();
+    drop(account);
+    let run = || {
+        // The program refuses port 0, so take two that are free.
+        let free = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let [http, https] = free.map(|held| held.local_addr().unwrap().to_string());
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_td-https"))
+            .args(["localhost", &settings.contact, &settings.directory])
+            .arg(&path)
+            .args(["/missing/socket", &http, &https])
+            .arg("--accept-terms")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = std::io::BufReader::new(child.stderr.take().unwrap());
+        let said: Vec<_> = said.lines().take(2).map(Result::unwrap).collect();
+        let running = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        (said, running)
+    };
+    // Another process may take a port before the program does.
+    let (said, running) = std::iter::repeat_with(run)
+        .find(|(said, _)| !said.iter().any(|line| line.contains("cannot bind")))
+        .unwrap();
+    assert!(
+        said[0].contains("the certificate of localhost is of no use"),
+        "{said:?}"
+    );
+    assert!(said[1].contains("ACME"), "{said:?}");
+    assert!(running);
+}
+
 #[test]
 fn inherited_listeners_replace_both_bindings() {
     use std::process::{Command, Stdio};
