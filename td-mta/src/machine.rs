@@ -49,6 +49,8 @@ pub struct Machine {
     /// name or authority gets another one.
     pub certificate: String,
     pub acme: Settings,
+    /// The DNS servers.
+    pub resolvers: Vec<SocketAddr>,
     text: String,
 }
 
@@ -116,6 +118,10 @@ impl Machine {
         if servers == [None; MAX_RESOLVERS] {
             return Err(Error::NotFound);
         }
+        let mut resolvers = Vec::new();
+        for server in servers.into_iter().flatten() {
+            push_in(budget, &mut resolvers, server).map_err(|_| Error::Capacity)?;
+        }
         // Last, since the accounts complete it.
         add(format_args!(
             "[server]\nhostname = \"{host}\"\njmap_origin = \"https://{host}"
@@ -127,6 +133,7 @@ impl Machine {
         Ok(Self {
             certificate,
             acme,
+            resolvers,
             text,
         })
     }

@@ -246,25 +246,41 @@ impl<'a> Owner<'a> {
         Ok(name)
     }
 
-    /// Create an account with its Inbox. No mail reaches it before a
-    /// configuration names it.
+    /// Create an account with its Inbox and the folders that td-mail moves
+    /// messages to. No mail reaches it before a configuration names it.
     pub fn create_account(&mut self) -> Result<AccountId, Failure> {
         let (account, inbox) = (self.random()?, self.random()?);
+        let (archive, trash) = (self.random()?, self.random()?);
         let (epoch, first) = (self.epoch, INITIAL_INBOX);
-        self.change(&[(
-            "account_create",
-            &[
+        // The Inbox is the first change, and each folder the one after.
+        let folder = |ordinal, id, name| {
+            [
                 Value::Bytes(&account),
-                Value::Bytes(&inbox),
-                Value::Text(first.name),
-                Value::Null,
-                first.role.map_or(Value::Null, Value::Text),
-                Value::Uint(u64::from(first.sort_order)),
-                Value::Bool(first.subscribed),
-                Value::Bytes(epoch.as_bytes()),
+                Value::Uint(1),
+                Value::Uint(ordinal),
+                Value::Bytes(id),
+                Value::Text(name),
             ]
-            .map(Arg::Value),
-        )])?;
+            .map(Arg::Value)
+        };
+        self.change(&[
+            (
+                "account_create",
+                &[
+                    Value::Bytes(&account),
+                    Value::Bytes(&inbox),
+                    Value::Text(first.name),
+                    Value::Null,
+                    first.role.map_or(Value::Null, Value::Text),
+                    Value::Uint(u64::from(first.sort_order)),
+                    Value::Bool(first.subscribed),
+                    Value::Bytes(epoch.as_bytes()),
+                ]
+                .map(Arg::Value),
+            ),
+            ("mailbox_create", &folder(2, &archive, "Archive")),
+            ("mailbox_create", &folder(3, &trash, "Trash")),
+        ])?;
         Ok(AccountId::from_bytes(account))
     }
 

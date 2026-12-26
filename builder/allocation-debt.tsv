@@ -2372,8 +2372,8 @@ td-mime/tools/leap_generate.rs	allocation-macro	1
 td-mime/tools/leap_generate.rs	direct-reservation	2
 td-mime/tools/leap_generate.rs	unchecked-growth-or-clone	4
 td-mta/src/account_configuration.rs	allocating-conversion	5
-td-mta/src/account_configuration.rs	direct-reservation	2
-td-mta/src/account_configuration.rs	unchecked-growth-or-clone	2
+td-mta/src/account_configuration.rs	direct-reservation	3
+td-mta/src/account_configuration.rs	unchecked-growth-or-clone	3
 td-mta/src/admission/logical.rs	unchecked-growth-or-clone	3
 td-mta/src/admission/quota.rs	unchecked-growth-or-clone	2
 td-mta/src/application_log.rs	allocating-constructor	1
@@ -2983,6 +2983,7 @@ td-mta/src/tddb/drafts.rs	unchecked-growth-or-clone	3
 td-mta/src/tddb/emails.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/folders.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/receive.rs	unchecked-growth-or-clone	9
+td-mta/src/tddb/records.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/relay.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/relay/attempt.rs	unchecked-growth-or-clone	4
 td-mta/src/tddb/relay/host.rs	unchecked-growth-or-clone	2
@@ -2993,6 +2994,7 @@ td-mta/src/tddb/serve.rs	heap-owner	1
 td-mta/src/tddb/serve.rs	unchecked-growth-or-clone	8
 td-mta/src/tddb/settings.rs	heap-owner	2
 td-mta/src/tddb/settings.rs	unchecked-growth-or-clone	1
+td-mta/src/tddb/sign_in.rs	heap-owner	1
 td-mta/src/tddb/update.rs	allocating-constructor	2
 td-mta/src/tddb/update.rs	unchecked-growth-or-clone	4
 td-mta/src/tddb/view.rs	unchecked-growth-or-clone	6

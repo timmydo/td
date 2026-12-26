@@ -427,6 +427,48 @@ pub fn owner(source: &[u8], address: &str) -> Result<Option<AccountId>, Error> {
     Ok(found)
 }
 
+/// Show every address and whose it is.
+pub fn addresses(source: &[u8], mut show: impl FnMut(&str, AccountId)) -> Result<(), Error> {
+    let mut address = String::new();
+    walk(source, |_, statement| {
+        match statement {
+            Statement::Section { name, label, .. } => {
+                address.clear();
+                if let (true, Some(label)) = (name == "alias", label) {
+                    address
+                        .try_reserve(label.len())
+                        .map_err(|_| Error::Capacity)?;
+                    address.push_str(label);
+                }
+            }
+            Statement::Assignment {
+                key: "account",
+                value: Value::Text(id),
+                ..
+            } if !address.is_empty() => {
+                show(&address, AccountId::parse(id).map_err(|_| Error::Invalid)?);
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+/// Show every domain that mail is received for.
+pub fn domains(source: &[u8], mut show: impl FnMut(&str)) -> Result<(), Error> {
+    walk(source, |_, statement| {
+        if let Statement::Section {
+            name: "domain",
+            label: Some(label),
+            ..
+        } = statement
+        {
+            show(label);
+        }
+        Ok(())
+    })
+}
+
 /// Receive mail for `name`, if it is not one of the domains yet.
 pub fn domain(source: &[u8], name: &str) -> Result<Vec<u8>, Error> {
     values::dns_name(name).map_err(|_| Error::Invalid)?;
