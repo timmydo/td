@@ -89,9 +89,8 @@ impl Machine {
                 .find(|(_, old)| old.is_none());
             let Some((index, free)) = free else { break };
             *free = Some(server);
-            let address = SocketAddr::new(server, 53);
             add(format_args!(
-                "[resolver \"dns{index}\"]\naddress = \"{address}\"\n"
+                "[resolver \"dns{index}\"]\naddress = \"{server}\"\n"
             ))?;
         }
         if servers == [None; MAX_RESOLVERS] {
@@ -118,11 +117,15 @@ impl Machine {
     }
 }
 
-fn nameserver(line: &str) -> Option<IpAddr> {
+/// The server a line names, which may have a port other than 53.
+fn nameserver(line: &str) -> Option<SocketAddr> {
     let mut words = line.split_ascii_whitespace();
-    (words.next() == Some("nameserver"))
-        .then(|| words.next()?.parse().ok())
-        .flatten()
+    if words.next() != Some("nameserver") {
+        return None;
+    }
+    let word = words.next()?;
+    let usual = word.parse().map(|server| SocketAddr::new(server, 53));
+    usual.or_else(|_| word.parse()).ok()
 }
 
 #[cfg(test)]
@@ -164,6 +167,7 @@ mod tests {
         };
         assert_eq!(count("search test\nnameserver 192.0.2.1 # first\n"), 1);
         assert_eq!(count("nameserver 192.0.2.1\nnameserver 192.0.2.1\n"), 1);
+        assert_eq!(count("nameserver 192.0.2.1\nnameserver 192.0.2.1:54\n"), 2);
         let many: String = (1..9)
             .map(|n| format!("nameserver 2001:db8::{n}\n"))
             .collect();
