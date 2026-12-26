@@ -13,6 +13,9 @@ use crate::{
 };
 use std::net::IpAddr;
 
+/// The bytes of a message that count as one record of work.
+const TURN_BYTES: usize = 64 * 1024;
+
 enum Stage {
     Writing,
     Prepared(Deadline, Option<Observed>),
@@ -147,23 +150,23 @@ impl<'a> Ingress<'a> {
         if !matches!(self.stage, Stage::Writing) || bytes.len() > 1000 || bytes.is_empty() {
             return Err(Failure::Refused(Error::Invalid));
         }
+        let known = self.bytes.len();
+        let Some(length) = known
+            .checked_add(bytes.len())
+            .filter(|length| *length <= self.maximum)
+        else {
+            return Err(Failure::Refused(Error::Quota));
+        };
         charge(
             self.clock,
             &mut self.meter,
             Charge {
                 io_bytes: bytes.len() as u64,
-                records: 1,
+                // Lines may be as short as their sender likes.
+                records: (length / TURN_BYTES - known / TURN_BYTES) as u64,
                 ..Charge::default()
             },
         )?;
-        if self
-            .bytes
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|n| n > self.maximum)
-        {
-            return Err(Failure::Refused(Error::Quota));
-        }
         self.bytes.extend_from_slice(bytes);
         Ok(())
     }

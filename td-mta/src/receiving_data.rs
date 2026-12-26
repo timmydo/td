@@ -179,7 +179,8 @@ fn data_chunk(window: &[u8], cr: &mut bool) -> Result<usize, Error> {
     }
     Ok(window.len())
 }
-// Charge each line fragment, sampling deadlines once per bounded turn.
+// Charge the bytes of each line fragment, and a record per bounded turn: lines
+// may be as short as their sender likes. Deadlines are sampled once a turn.
 fn copy_body(
     mut remaining: &[u8],
     mut cr: bool,
@@ -189,21 +190,16 @@ fn copy_body(
     const TURN_BYTES: usize = 64 * 1024;
     while !remaining.is_empty() {
         let now = work.tick().map_err(Error::Input)?;
+        let turn = Charge {
+            records: 1,
+            ..Charge::default()
+        };
+        work.meter.charge(now, turn).map_err(body_work_error)?;
         let mut consumed = 0;
         while !remaining.is_empty() && consumed < TURN_BYTES {
             let window = remaining
                 .get(..remaining.len().min(1000))
                 .ok_or(Error::Integrity)?;
-            work.meter
-                .charge(
-                    now,
-                    Charge {
-                        io_bytes: window.len() as u64,
-                        records: 1,
-                        ..Charge::default()
-                    },
-                )
-                .map_err(body_work_error)?;
             let length = data_chunk(window, &mut cr)?;
             let line = remaining.get(..length).ok_or(Error::Integrity)?;
             if length == remaining.len() && !line.ends_with(b"\n") {
@@ -293,30 +289,22 @@ mod tests {
         (result, output, meter)
     }
     #[test]
-    fn body_turns_preserve_bytes_and_original_line_charges() {
+    fn body_turns_preserve_bytes_and_are_charged_by_size() {
         let body = b"short line\r\n".repeat(100_000);
         let clock = CountingClock(AtomicU64::new(0));
         let (result, output, meter) = run(&body, &clock, 100, capacity());
         assert_eq!(result, Ok(()));
         assert_eq!(output, body);
-        let mut remaining = body.len();
-        let scan_bytes: usize = body
-            .split_inclusive(|b| *b == b'\n')
-            .map(|line| {
-                let scanned = remaining.min(1000);
-                remaining -= line.len();
-                scanned
-            })
-            .sum();
         assert_eq!(
             meter.remaining().io_bytes,
-            capacity().io_bytes - (scan_bytes + body.len()) as u64
+            capacity().io_bytes - body.len() as u64
         );
         assert_eq!(
             meter.remaining().output_bytes,
             capacity().output_bytes - body.len() as u64
         );
-        assert_eq!(meter.remaining().records, capacity().records - 100_000);
+        // A turn takes 5,462 of these lines.
+        assert_eq!(meter.remaining().records, capacity().records - 19);
         assert!(clock.0.load(Ordering::Relaxed) < 32);
     }
     #[test]
