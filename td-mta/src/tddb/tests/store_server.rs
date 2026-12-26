@@ -126,6 +126,11 @@ impl Store {
         Path::new(self.dir.path()).join(name)
     }
 
+    /// Run one of the program's commands, which has to succeed.
+    pub fn command(&self, args: &[&std::ffi::OsStr]) {
+        assert!(program().args(args).status().unwrap().success());
+    }
+
     fn ask(&self, what: &str) -> bool {
         let mut ask = program();
         ask.args([what, "--run"]).arg(self.run());

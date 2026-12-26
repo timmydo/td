@@ -76,6 +76,7 @@ mod sending;
 mod serving;
 mod settings;
 mod signin;
+mod size;
 mod store_server;
 mod whole;
 use relay::{Cut, Relay};
