@@ -6,7 +6,7 @@ mod compare;
 mod line;
 mod policy;
 pub(super) use compare::{Contents, Delta, Fresh};
-pub(super) use line::{front, hold, line, release, Place};
+pub(super) use line::{awaited, front, hold, line, release, Place};
 use opinion::wanted::Progress;
 pub(super) use policy::{
     of_main as policy, state as policy_at, State as Policy, Tip as MainTip, NAME as POLICY,
@@ -73,6 +73,10 @@ impl Consent {
             front_ms: number(r, 9)?,
             revision: number(r, 10)?,
         }))
+    }
+
+    pub(super) fn fronted(&self) -> bool {
+        self.front_ms != 0
     }
 }
 
@@ -904,14 +908,14 @@ impl Retries {
     /// Failures after which a group's branches are checked by themselves.
     const GROUP: u32 = 3;
 
-    fn waits(&self, consent: &[u8; 32], ticket: &[u8; 32], now: Instant) -> bool {
+    pub(super) fn waits(&self, consent: &[u8; 32], ticket: &[u8; 32], now: Instant) -> bool {
         self.0
             .iter()
             .any(|r| r.consent == *consent && r.ticket == *ticket && now < r.until)
     }
 
     /// Count a failure. How many there were in a row.
-    fn failed(
+    pub(super) fn failed(
         &mut self,
         admission: &impl Reservations,
         consent: &[u8; 32],
@@ -1138,6 +1142,7 @@ pub(super) fn pass(
     retries: &mut Retries,
     mut out: impl Write,
 ) -> Result<bool, Failure> {
+    order::make_way(admission, path)?;
     let line = connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         end_displaced(db)?;

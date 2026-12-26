@@ -1,0 +1,420 @@
+//! Which push a builder is given next, and what the others are told.
+use super::*;
+use group::push_on;
+use schedule::pool::{after_poll, live, status, wait_for};
+
+const A: &str = "refs/heads/work/a";
+const B: &str = "refs/heads/work/b";
+const C: &str = "refs/heads/work/c";
+const D: &str = "refs/heads/work/d";
+const GRANT: &str = "refs/heads/work/";
+
+/// One pushed and prepared branch for each name, oldest first.
+fn pushed_all(scope: &str, names: &[&str]) -> (Fixture, String) {
+    let (f, base) = world(scope, RULES);
+    f.run(&["set-agent", "repo", "beta", "0", GRANT, "trusted-sha1"]);
+    for name in names {
+        let file = name.replace(GRANT, "c/");
+        push_on(&f, &base, name, &file, "new\n");
+    }
+    f.run(PREPARE);
+    (f, base)
+}
+
+fn plan(f: &Fixture, topic: &str) -> Plan {
+    schedule::latest_on(f, topic, &pin_on(f, topic))
+}
+
+/// What the author is told: each branch's line, and why it waits.
+fn said(f: &Fixture, topic: &str) -> String {
+    let mut ask = f.command(&["ssh", "repo", "td.git", "beta"]);
+    let out = ask.env("SSH_ORIGINAL_COMMAND", "checks td.git").output();
+    let text = String::from_utf8(out.unwrap().stdout).unwrap();
+    let mut lines = text.lines().skip_while(|l| !l.starts_with(topic));
+    lines.next().unwrap();
+    let why = lines.next().and_then(|l| l.strip_prefix("    "));
+    why.unwrap_or_default().to_owned()
+}
+
+fn row(f: &Fixture, topic: &str) -> String {
+    let page = view(f, "");
+    let name = topic.strip_prefix("refs/heads/").unwrap();
+    let rows = page.split("<article").skip(1);
+    let row = rows.into_iter().find(|r| r.contains(name)).unwrap();
+    row.split("</article>").next().unwrap().to_owned()
+}
+
+fn next(f: &Fixture) -> String {
+    f.run(CLAIM).split(' ').nth(3).unwrap_or("none").to_owned()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn approval_goes_before_a_review_and_both_before_age() {
+    let (f, _) = pushed_all("branch", &[A, B, C, D]);
+    let (none, reviewed, approved, both) = (A, B, C, D);
+    // The newest has both.
+    for topic in [approved, both] {
+        stand(&f, &plan(&f, topic));
+    }
+    for topic in [reviewed, both] {
+        opinion::review_on(&f, topic, "approve", "");
+    }
+    let words = [
+        (both, "Waiting for a builder: it is next"),
+        (approved, "Waiting for a builder: 1 check goes first"),
+        (reviewed, "Waiting for a builder: 2 checks go first"),
+        (none, "Waiting for a builder: 3 checks go first"),
+    ];
+    for (topic, words) in words {
+        assert_eq!(said(&f, topic), words, "{topic}");
+        assert!(row(&f, topic).contains(words), "{topic}");
+        let page = view(&f, &format!("pr={}", plan(&f, topic).ticket));
+        assert!(page.contains(&format!("<p id=\"turn\">{words}.</p>")));
+    }
+    for (topic, _) in words {
+        assert_eq!(next(&f), topic);
+        assert_eq!(said(&f, topic), "");
+    }
+    assert_eq!(f.run(CLAIM), "");
+}
+
+/// What a game knows of a branch.
+#[derive(Default)]
+struct Known {
+    /// When it was pushed last; 0 is never.
+    pushed: usize,
+    due: bool,
+    approved: bool,
+    held: bool,
+    /// Whether the push's last review allows it or sends it back.
+    review: Option<bool>,
+}
+
+impl Known {
+    /// The less, the sooner it is checked; none if it is not.
+    fn turn(&self) -> Option<(u8, usize)> {
+        let turn = match (self.approved, self.review) {
+            _ if !self.due || self.held => return None,
+            (_, Some(false)) => return None,
+            (true, Some(true)) => 2,
+            (true, None) => 3,
+            (false, Some(true)) => 4,
+            (false, None) => 5,
+        };
+        Some((turn, self.pushed))
+    }
+}
+
+/// Six branches pushed, approved, reviewed and held in any order, and now
+/// and then a builder: it gets the very check that is next, and in the end
+/// each that is due.
+#[test]
+#[ignore = "requires host Git"]
+fn builders_keep_to_the_order_whatever_happens() {
+    let number = |name, or| std::env::var(name).map_or(or, |n| n.parse::<u64>().unwrap());
+    let first = number("TD_FORGE_PLAY", 1);
+    for game in first..first + number("TD_FORGE_PLAYS", 3) {
+        let mut seed = game.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut any = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from((seed >> 11) % n as u64).unwrap()
+        };
+        let (f, base) = pushed_all("branch", &[]);
+        // Main stays where it is, so a check is passed for good.
+        f.run(&["pause-landing", "repo"]);
+        let mut all: std::collections::BTreeMap<String, Known> = Default::default();
+        let mut log = Vec::new();
+        for step in 1..=60 {
+            let topic = format!("{GRANT}n{}", any(6));
+            let known = all.entry(topic.clone()).or_default();
+            // The last steps only check.
+            let what = match any(10) {
+                _ if step > 50 => 9,
+                _ if known.pushed == 0 => 0,
+                what => what,
+            };
+            log.push(format!("{topic} {what}"));
+            match what {
+                0 => {
+                    push_on(&f, &base, &topic, &format!("c/{step}.rs"), "new\n");
+                    f.run(PREPARE);
+                    (known.pushed, known.due, known.review) = (step, true, None);
+                }
+                1 | 2 if !known.approved => {
+                    stand(&f, &plan(&f, &topic));
+                    known.approved = true;
+                }
+                3 | 4 => {
+                    opinion::review_on(&f, &topic, "approve", "");
+                    known.review = Some(true);
+                }
+                5 => {
+                    opinion::review_on(&f, &topic, "wait", "Fix it.");
+                    known.review = Some(false);
+                }
+                6 | 7 if known.approved => {
+                    let act = ["hold-landing", "release-landing"];
+                    line::act(&f, act.get(usize::from(known.held)).unwrap(), &topic);
+                    known.held = !known.held;
+                }
+                _ => {
+                    let mut turns: Vec<_> = all
+                        .iter()
+                        .filter_map(|(topic, k)| Some((k.turn()?, topic.clone())))
+                        .collect();
+                    turns.sort();
+                    for (n, (_, topic)) in turns.iter().enumerate() {
+                        let words = match n {
+                            0 => "it is next".to_owned(),
+                            1 => "1 check goes first".to_owned(),
+                            n => format!("{n} checks go first"),
+                        };
+                        let words = format!("Waiting for a builder: {words}");
+                        assert_eq!(said(&f, topic), words, "game {game}: {log:?}");
+                    }
+                    let Some((_, topic)) = turns.first() else {
+                        assert_eq!(f.run(CLAIM), "", "game {game}: {log:?}");
+                        continue;
+                    };
+                    let job = check(&f, "pass");
+                    assert_eq!(job.get(3), Some(topic), "game {game}: {log:?}");
+                    all.get_mut(topic).unwrap().due = false;
+                }
+            }
+        }
+        assert!(all.values().all(|k| k.turn().is_none()), "game {game}");
+    }
+}
+
+/// Main changed the same file: the forge merged the push by lines, and its
+/// review counts as before.
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_gives_the_turn_also_after_a_merge_by_lines() {
+    let (f, base) = pushed_all("branch", &[A]);
+    let (older, reviewed) = (A, B);
+    push_on(&f, &base, reviewed, "a/x.rs", &lines("a/x.rs", 10));
+    f.run(PREPARE);
+    let before = plan(&f, reviewed);
+    opinion::review_on(&f, reviewed, "approve", "");
+    let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
+    land_other(&f, &base, "a/x.rs", &theirs);
+    f.run(PREPARE);
+    assert_ne!(plan(&f, reviewed).ticket, before.ticket);
+    assert_eq!(said(&f, reviewed), "Waiting for a builder: it is next");
+    assert_eq!(next(&f), reviewed);
+    assert_eq!(next(&f), older);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_that_a_review_sends_back_gets_no_full_check() {
+    let (f, _) = pushed_all("split", &[A, B]);
+    let (sent, other) = (A, B);
+    const WORDS: &str = "No full check: a review asks for a fix. Push one";
+    opinion::review_on(&f, sent, "wait", "Fix it.");
+    assert_eq!(said(&f, sent), WORDS);
+    assert!(row(&f, sent).contains(WORDS));
+    assert_eq!(said(&f, other), "Waiting for a builder: it is next");
+    assert_eq!(check(&f, "pass").get(3).unwrap(), other);
+    // Its result check, and nothing else.
+    assert_eq!(check(&f, "pass").get(1).unwrap(), "record");
+    assert_eq!(f.run(CLAIM), "");
+    // The same reviewer thinks otherwise.
+    opinion::review_on(&f, sent, "approve", "");
+    assert_eq!(check(&f, "pass").get(3).unwrap(), sent);
+    // It asks to wait after the full pass: the result check goes on.
+    opinion::review_on(&f, sent, "wait", "Fix it.");
+    assert_eq!(said(&f, sent), "Waiting for a builder: it is next");
+    assert_eq!(check(&f, "pass").get(1).unwrap(), "record");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_that_sends_a_push_back_ends_its_check_for_another() {
+    let (f, base) = pushed_all("branch", &[A]);
+    let (sent, other) = (A, B);
+    let bin = schedule::bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    let _held = live(&f, &bin, "z", "held", "wait");
+    let job = f.scratch.path().join("held/bridge.job");
+    let given = |topic: &str| {
+        wait_for(|| fs::read_to_string(&job).is_ok_and(|line| line.contains(topic)));
+    };
+    given(sent);
+    let p = plan(&f, sent);
+    opinion::review_on(&f, sent, "wait", "Fix it.");
+    // Nobody else needs the builder.
+    f.run(LAND);
+    assert!(p.status(&f).starts_with("running "));
+    push_on(&f, &base, other, "c/b", "new\n");
+    f.run(PREPARE);
+    f.run(LAND);
+    assert!(p.status(&f).starts_with("canceled "));
+    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
+    fs::write(f.scratch.path().join("held/release"), "").unwrap();
+    given(other);
+    status(&f, "z 1 0\n");
+    // It was no lost attempt, and is not handed out again.
+    assert!(p.status(&f).starts_with("canceled "));
+    assert_eq!(f.run(CLAIM), "");
+}
+
+/// The packs of the older push are gone: it waits, and the other does not.
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_that_cannot_be_handed_out_keeps_nobody_back() {
+    let (f, base) = pushed_all("branch", &[]);
+    let (broken, other) = (A, B);
+    let root = f.scratch.path();
+    let before = packs(root);
+    push_on(&f, &base, broken, "c/a", "new\n");
+    let mut lost = packs(root);
+    lost.retain(|p| !before.contains(p));
+    assert!(!lost.is_empty());
+    push_on(&f, &base, other, "c/b", "new\n");
+    f.run(PREPARE);
+    let (p, q) = (plan(&f, broken), plan(&f, other));
+    for (i, pack) in lost.iter().enumerate() {
+        fs::rename(pack, root.join(format!("lost{i}"))).unwrap();
+    }
+    let bin = schedule::bridge(root);
+    let dir = root.to_str().unwrap();
+    let run = [
+        "run-check",
+        "repo",
+        SUITE,
+        "--",
+        &bin,
+        dir,
+        "pass",
+        EVIDENCE,
+    ];
+    assert!(f.run(&run).contains(" pass "));
+    assert!(q.status(&f).starts_with("pass "));
+    assert!(p.status(&f).starts_with("unchecked "));
+    // Asked for the one that is left, it says what is wrong.
+    f.reject(&run);
+    for (i, pack) in lost.iter().enumerate() {
+        fs::rename(root.join(format!("lost{i}")), pack).unwrap();
+    }
+    assert!(f.run(&run).contains(" pass "));
+    assert!(p.status(&f).starts_with("pass "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_over_the_limit_is_told_so_and_passed_over() {
+    let (f, _) = pushed_all("branch", &[A, B]);
+    let (large, other) = (A, B);
+    let p = plan(&f, large);
+    let note = format!("repo/too-large-{}", p.ticket);
+    fs::write(f.scratch.path().join(note), "").unwrap();
+    const WORDS: &str = "Too large to check: a check takes at most 256 MiB of commits";
+    assert_eq!(said(&f, large), WORDS);
+    assert!(row(&f, large).contains(WORDS));
+    assert_eq!(next(&f), other);
+    assert_eq!(f.run(CLAIM), "");
+}
+
+/// Two whose group failed are checked alone, so they part the line.
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_says_that_two_groups_take_two_checks() {
+    let (f, base) = pushed_all("branch", &[A, B]);
+    let line = group::Line::on((f, base));
+    let push = |topic: &str| {
+        push_on(
+            &line.f,
+            &line.base,
+            topic,
+            &topic.replace(GRANT, "c/"),
+            "new\n",
+        );
+        line.f.run(PREPARE);
+    };
+    [A, B].iter().for_each(|t| line.approve(t));
+    line.f.run(LAND);
+    line.check("fail");
+    line.f.run(LAND);
+    for topic in [C, D] {
+        push(topic);
+        line.approve(topic);
+    }
+    line::act(&line.f, "front-landing", D);
+    let first = |n| match n {
+        0 => "Waiting for a builder: it is next".to_owned(),
+        1 => "Waiting for a builder: 1 check goes first".to_owned(),
+        n => format!("Waiting for a builder: {n} checks go first"),
+    };
+    for (n, topic) in [D, A, B, C].iter().enumerate() {
+        assert_eq!(said(&line.f, topic), first(n), "{topic}");
+    }
+}
+
+/// A result check goes by its push's age alone, also before one of the
+/// line that the owner moved to the front.
+#[test]
+#[ignore = "requires host Git"]
+fn the_older_push_gets_its_result_check_first() {
+    let (f, _) = pushed_all("split", &[A, B]);
+    let (older, fronted) = (A, B);
+    for job in [older, fronted].map(|_| f.run(CLAIM)) {
+        let id = job.split(' ').next().unwrap();
+        f.run(&["complete-check", "repo", id, "pass", EVIDENCE]);
+    }
+    stand(&f, &plan(&f, fronted));
+    opinion::review_on(&f, fronted, "approve", "");
+    line::act(&f, "front-landing", fronted);
+    for topic in [older, fronted] {
+        assert_eq!(said(&f, topic), "Waiting for a builder: it is next");
+        let job = check(&f, "pass");
+        assert_eq!(
+            (job.get(1).unwrap().as_str(), job.get(3).unwrap().as_str()),
+            ("record", topic)
+        );
+    }
+}
+
+/// However many jobs were handed out since, a check that is in the way ends.
+#[test]
+#[ignore = "requires host Git"]
+fn a_long_check_is_still_found_after_many_short_ones() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    let (f, base) = pushed_all("branch", &[A]);
+    let (sent, other, busy) = (A, B, C);
+    let bin = schedule::bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    f.run(&["set-builder", "repo", "y", "0", "1", "1"]);
+    let _held = live(&f, &bin, "z", "held", "wait");
+    let job = f.scratch.path().join("held/bridge.job");
+    wait_for(|| fs::read_to_string(&job).is_ok_and(|line| line.contains(sent)));
+    let p = plan(&f, sent);
+    push_on(&f, &base, busy, "c/c", "new\n");
+    f.run(PREPARE);
+    let ticket = plan(&f, busy).ticket;
+    let mut last = f.run(CLAIM);
+    for n in 0..40 {
+        let id = last.split(' ').next().unwrap().to_owned();
+        let given = [
+            Bytes(&standing::id32(&id)),
+            Text("y"),
+            Uint(1),
+            Uint(1_000 + n),
+            Uint(1),
+            Uint(1),
+            Uint(0),
+        ];
+        f.db.call_as(support::SCHEMA, "assign_builder", &given);
+        last = f.run(&["retry-check", "repo", SUITE, &ticket, &id, "running"]);
+    }
+    opinion::review_on(&f, sent, "wait", "Fix it.");
+    push_on(&f, &base, other, "c/b", "new\n");
+    f.run(PREPARE);
+    f.run(LAND);
+    assert!(p.status(&f).starts_with("canceled "));
+    fs::write(f.scratch.path().join("held/release"), "").unwrap();
+}

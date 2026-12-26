@@ -8,6 +8,8 @@ mod group;
 mod line;
 #[path = "opinion.rs"]
 mod opinion;
+#[path = "order.rs"]
+mod order;
 #[path = "stack.rs"]
 mod stack;
 
@@ -704,7 +706,7 @@ fn replace(f: &Fixture, to: &str) {
     f.git(&["update-ref", "-d", TOPIC]);
 }
 
-fn id32(hex: &str) -> [u8; 32] {
+pub(super) fn id32(hex: &str) -> [u8; 32] {
     let mut out = [0; 32];
     for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
@@ -1261,11 +1263,11 @@ fn result_checks_go_first_and_then_the_older_push() {
     }
 }
 
-/// A check that only an automatic landing needs waits for every check a PR
-/// needs, and gives its builder up once nothing waits for it.
+/// A check that only an automatic landing needs goes before a push nobody
+/// looked at, and gives its builder up once nothing waits for it.
 #[test]
 #[ignore = "requires host Git"]
-fn an_exact_check_yields_to_others_and_to_a_change_of_plan() {
+fn an_exact_check_goes_first_and_yields_to_a_change_of_plan() {
     use td_db_types::Value::{Bytes, Text, Uint};
     let (f, base, _) = approved("branch");
     check(&f, "pass");
@@ -1275,9 +1277,6 @@ fn an_exact_check_yields_to_others_and_to_a_change_of_plan() {
     assert_eq!(state(&f), "await-main");
     let (other_pin, _) = pushed(&f, &onto, "b/y.rs", "third\n");
     f.run(PREPARE);
-    // The other branch came later, but its own check is due.
-    let first = check(&f, "pass");
-    assert_eq!(first.get(3).unwrap(), OTHER);
     let claim = || {
         let line = f.run(CLAIM);
         assert_eq!(line.split(' ').nth(3), Some(TOPIC), "{line}");
@@ -1292,6 +1291,9 @@ fn an_exact_check_yields_to_others_and_to_a_change_of_plan() {
         fields.get(4) == Some(&"canceled")
     };
     let mut was = (key(), claim());
+    // The other branch waits for its own check, which comes next.
+    let next = check(&f, "pass");
+    assert_eq!(next.get(3).unwrap(), OTHER);
     // Nothing changed, so it runs on.
     f.run(LAND);
     assert!(!ended(&was.0, &was.1));

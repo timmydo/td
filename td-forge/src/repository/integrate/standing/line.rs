@@ -23,7 +23,7 @@ impl std::fmt::Display for Place {
 }
 
 /// A review that comes in minutes and may ask to wait.
-pub(super) fn awaited(review: Progress) -> bool {
+pub(in super::super) fn awaited(review: Progress) -> bool {
     matches!(review, Progress::Wanted | Progress::Reviewing)
 }
 

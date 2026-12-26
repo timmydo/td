@@ -1315,13 +1315,8 @@ tip matches an older submission.
 ### Check scheduling
 
 The local operator runs `claim-check REPO SUITE` with the expected
-suite digest. Refuse a configuration mismatch. Scan current pending
-tickets for result checks first, which take seconds and are all their
-landings wait for, then for full checks, then for those only a landing
-by itself needs: each time [the line](#the-line) in its order, then the
-others by push. An endpoint and `run-check` take [a group](#a-group)
-before any other full check. A branch on hold gets no check but by a
-retry. Claim at
+suite digest. Refuse a configuration mismatch. Go through the current
+pending tickets in [their order](#the-order-of-checks). Claim at
 most one unchecked key, returning nothing if none can be claimed. A key
 whose latest attempt an [override](#check-override) canceled counts as
 unchecked for a later ticket. Skip an overridden ticket. Never retry, supersede ongoing work,
@@ -1366,6 +1361,65 @@ again.
 A previous full job can belong to a displaced ticket only when the
 current ticket uses exactly the same check key. A result check is
 always ticket-specific. A late completion loses to a committed retry.
+
+### The order of checks
+
+One pure function, in `repository/integrate/order.rs`, says for each push
+which turn its next check has, or why it has none. Claims go by it, and
+the queue, the PR's page and [`checks`](#shared-ready-reports) say it in
+words.
+
+| Turn | The next check of a push |
+| --- | --- |
+| 1 | A result check: it takes seconds and is all its landing waits for |
+| 2 | A full check, approved to land when ready, and a review allows it |
+| 3 | A full check, approved, and no review allows it yet |
+| 4 | A full check, not approved, and a review allows it |
+| 5 | A full check, neither |
+
+A review does not allow a push while another is `wanted` or `reviewing`.
+The full check on a moved main that only a landing by itself needs has
+turn 2. Within a turn the oldest push goes first. In turn 2 the branches of
+[the line](#the-line) keep the line's order: each counts as old as the
+oldest push it goes before, and one the owner moved to the front goes before
+all. An endpoint and `run-check` take [a group](#a-group) at its first
+branch's place.
+
+For every six hours since its push was first prepared, a full check moves
+up one turn, but not past turn 2. There it is among the oldest. So a push
+is checked in the end, whatever is pushed, approved and reviewed meanwhile.
+
+These get no check. The first that holds is the reason told:
+
+- a branch on hold;
+- a PR on [another](#stacks), except in a group;
+- a candidate whose commits are too large for a check, which reads one
+  bundle of at most 256 MiB;
+- a key that lost two attempts ("Lost jobs");
+- for its full check, a push of which some reviewer's latest
+  [review](#agents-reviews) asks to wait, since it has to be pushed again
+  anyway. Its result check, after a full pass, goes on. That reviewer's next
+  review, a push or a [check override](#check-override) ends this. Where
+  no review comes, for want of a reviewer or because it failed, checks go
+  on.
+
+An explicit retry is held up by neither the turn nor these reasons, except
+that a PR on another has no check of its own.
+
+A review that asks to wait can arrive while the push's full check runs.
+The next landing pass then ends that check, as no lost attempt, if a
+full check of another push waits for a builder. Otherwise it goes on: its
+result still tells the author something. A check that no connected builder
+took, or that the operator retried, goes on too.
+
+A candidate whose check cannot be handed out for a reason of its own, as
+where a pack is missing, keeps nobody back: the endpoint says so on stderr,
+takes the next one, and tries it again after 15 seconds and then after
+longer, up to five minutes. A bundle over the limit leaves the empty file
+`too-large-TICKET` in the repository's directory, and is not made again.
+Such files go after 30 days, when another is written. Where branches cannot
+be checked together for such a reason, each is checked by itself.
+`run-check` reports the reason if it finds no other check to hand out.
 
 ### Lost jobs
 
@@ -2122,6 +2176,9 @@ the full and the result check, `-` where there is none, each followed by
 its job or `-`; for a branch of the open [group](#a-group) FULL is the
 group's check. PLACE is the branch's number in [the line](#the-line),
 `held` or `-`. BELOW is the branch it [sits on](#stacks) or `-`.
+Where a check of the branch is due and does not run, a line of four spaces
+and [the reason](#the-order-of-checks) follows, such as `Waiting for a
+builder: 2 checks go first`.
 `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
 SHOWN LENGTH`, BRANCH being the last of a group, and then the SHOWN bytes the report retains of the LENGTH
 the check wrote. Printable ASCII, tabs and line feeds are unchanged and
@@ -2611,7 +2668,7 @@ review](#agents-reviews) allows it while none holds it. Until its review
 has come it is not in the line, nor while another one is `wanted` or
 `reviewing`: one that asks to wait would waste a check of hours. A branch
 outside the line that is not on hold still gets the checks every push gets,
-after those of the line. A pause leaves the line as it is.
+in [their order](#the-order-of-checks). A pause leaves the line as it is.
 
 The place is by the branch's current push, the oldest first, so a branch
 that keeps changing does not keep the others back. When the owner
@@ -2646,14 +2703,15 @@ after the other. A pass lands them all. A branch that is the only one
 keeps its own checks ("Standing approval").
 
 A group is put together when an endpoint, or `run-check`, asks for a full
-check, no result check is due, no group is open, automatic landing is not
+check, the line has its turn, no group is open, automatic landing is not
 paused, main has a valid [landing policy](#landing-policy), and no branch
 of the line is being checked or about to land, which would move main.
 `claim-check` hands out no group, since its caller
 fetches the commits by ticket. The forge goes down the line and replays
 each branch onto the result of the one before, as "Local landing preview"
 does onto main, a PR [on another](#stacks) with its own commits only. One
-that does not go there cleanly is left for later, with those on top of it. The
+that does not go there cleanly, or is too large for a check by itself, is
+left for later, with those on top of it. The
 group also ends where one more would pass the 64 increments of main's
 pack series, and before a branch whose last group failed. The very
 branches that failed together are not put together again. Its packs are

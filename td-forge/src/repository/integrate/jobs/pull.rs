@@ -249,7 +249,10 @@ pub(super) fn frame<'a>(
     size: usize,
     buf: &'a mut [u8; HEADER],
 ) -> Result<&'a [u8], Failure> {
-    if !(1..=MAX_BUNDLE).contains(&size) {
+    if size > MAX_BUNDLE {
+        return Err(td_git::pack::Error::Exceeds(td_git::pack::Bound::Pack).into());
+    }
+    if size == 0 {
         return Err(invalid().into());
     }
     let mut rest = buf.as_mut_slice();

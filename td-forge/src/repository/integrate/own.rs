@@ -25,10 +25,12 @@ fn escaped(text: &[u8], out: &mut impl Write) -> io::Result<()> {
 }
 
 /// A branch that waits on a group has that check in place of its full one.
+/// Why no check of it runs is a line of its own.
 fn show(
     item: &queue::Item,
     place: standing::Place,
     group: Option<&Check>,
+    said: Option<order::Said>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     write!(
@@ -55,7 +57,11 @@ fn show(
             }
         }
     }
-    writeln!(out, " {place} {}", item.below().unwrap_or("-"))
+    writeln!(out, " {place} {}", item.below().unwrap_or("-"))?;
+    match said {
+        Some(said) => writeln!(out, "    {said}"),
+        None => Ok(()),
+    }
 }
 
 /// Run an agent's request. It needs the access a push needs, and covers
@@ -102,11 +108,16 @@ pub(in crate::repository) fn agent<'a>(
         })
     })?;
     let Some((objects, job, digest, group)) = report else {
+        let plan = match items.is_empty() {
+            true => None,
+            false => Some(order::Look::new(admission, path)?.plan),
+        };
         for item in &items {
             let mark = line.iter().find(|m| m.consent.topic == item.name);
             let place = mark.map_or(standing::Place::Out, |m| m.place);
             let group = mark.and_then(|m| m.group.as_ref());
-            show(item, place, group.map(|g| &g.check), &mut out)?;
+            let said = plan.as_ref().and_then(|p| p.say(item.revision));
+            show(item, place, group.map(|g| &g.check), said, &mut out)?;
         }
         return Ok(out.flush()?);
     };

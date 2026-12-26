@@ -44,7 +44,7 @@ impl Base {
 pub(super) struct Item {
     pub(super) blocked: Option<&'static str>,
     pub(super) prepared: Option<Prepared>,
-    /// What agents' reviews say of it, where the view asks.
+    /// What agents' reviews say of it, but in a plain view.
     pub(super) gate: opinion::Gate,
     /// And how the one asked for stands.
     pub(super) review: opinion::wanted::Progress,
@@ -446,7 +446,7 @@ fn load(admission: &impl Reservations, db: &mut Db<'_>, view: View<'_>) -> Resul
     if !matches!(view, View::Ticket(_)) {
         settle(admission, db, &mut items, main, policy.version)?;
     }
-    if matches!(view, View::Blockers) {
+    if !matches!(view, View::Plain) {
         opinion::gates(db, &mut items)?;
     }
     Ok(Queue {

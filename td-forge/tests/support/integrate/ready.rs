@@ -1020,7 +1020,9 @@ fn agents_list_unprepared_and_running_checks() {
     };
     assert_eq!(list(), format!("{TOPIC} {pin} unprepared - - - - - -\n"));
     prepare(&f, &pin, &base, &tip, "0");
-    let idle = format!("{TOPIC} {pin} unchecked unchecked - unchecked - - -\n");
+    let idle = format!(
+        "{TOPIC} {pin} unchecked unchecked - unchecked - - -\n    Waiting for a builder: it is next\n"
+    );
     assert_eq!(list(), idle);
     let line = f.run(&["claim-check", "repo", SUITE]);
     let job = line.split(' ').next().unwrap();

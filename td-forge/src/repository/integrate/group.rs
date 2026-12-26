@@ -61,6 +61,21 @@ impl Mark {
     }
 }
 
+/// Whether some of the line are checked or about to land, whose landing
+/// would end the check of others.
+pub(super) fn under_way(items: &[queue::Item], line: &[Mark]) -> bool {
+    let result = |mark: &Mark| {
+        let mut prepared = items.iter().filter_map(|i| i.prepared.as_ref());
+        let own = prepared.find(|p| Some(p.ticket) == mark.ticket);
+        let record = own.and_then(|p| p.checks.record.as_ref());
+        record.is_some_and(|r| r.state == "running")
+    };
+    let lands = |m: &Mark| m.check() == "pass" && m.may();
+    line.iter()
+        .filter(|m| matches!(m.place, Place::Nth(_)))
+        .any(|m| m.group.is_some() || m.check() == "running" || lands(m) || result(m))
+}
+
 /// What the line's next full check is. A group ends before a branch that
 /// is to be checked alone, so newer branches do not overtake it.
 pub(super) fn next(
@@ -77,24 +92,15 @@ pub(super) fn next(
     if pause.paused || !grouping {
         return Ok(Next::ALONE);
     }
-    let own = |mark: &Mark| {
-        let mut prepared = queue.items.iter().filter_map(|i| i.prepared.as_ref());
-        prepared.find(|p| Some(p.ticket) == mark.ticket)
-    };
-    let result = |mark: &Mark| {
-        let record = own(mark).and_then(|p| p.checks.record.as_ref());
-        record.is_some_and(|r| r.state == "running")
-    };
-    let line = || line.iter().filter(|m| matches!(m.place, Place::Nth(_)));
-    // Its landing would end the group.
-    let lands = |m: &Mark| m.check() == "pass" && m.may();
-    if line().any(|m| m.check() == "running" || lands(m) || result(m)) {
+    if under_way(&queue.items, line) {
         return Ok(Next::WAIT);
     }
+    let line = || line.iter().filter(|m| matches!(m.place, Place::Nth(_)));
     let due = || line().take_while(|m| !m.consent.alone).filter(|m| m.may());
     if due().count() < 2 {
         return Ok(Next::ALONE);
     }
+    let root = directory(path)?;
     let mut chain = None;
     for mark in due() {
         if chain.as_ref().is_some_and(Chain::full) {
@@ -112,6 +118,10 @@ pub(super) fn next(
         let Some(ticket) = mark.ticket else {
             continue;
         };
+        // With it the group would be too large as well.
+        if large::noted(&root, &ticket)? {
+            continue;
+        }
         let (ticket, selected, ()) = match Ticket::view(admission, path, &ticket, |_, _, _| Ok(()))
         {
             Ok(loaded) => loaded,

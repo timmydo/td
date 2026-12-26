@@ -1439,7 +1439,7 @@ fn local_pause_and_availability_control_the_live_daemon() {
 }
 
 #[path = "pool.rs"]
-mod pool;
+pub(super) mod pool;
 
 #[test]
 #[ignore = "requires host Git"]

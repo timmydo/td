@@ -1,4 +1,4 @@
-store forge version 21;
+store forge version 22;
 
 role forge;
 abort moved = 1;
@@ -1437,7 +1437,7 @@ query recent_assignments() for forge {
 }
 
 query job_builder(job bytes(32)) for forge {
-    select name, version, turn, claimed_ms from builder_jobs where job = $job
+    select name, version, turn, claimed_ms, eligible_ms from builder_jobs where job = $job
 }
 
 query job_summary(job bytes(32)) for forge {

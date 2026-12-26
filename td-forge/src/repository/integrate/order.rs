@@ -1,0 +1,727 @@
+//! Which push is checked next, and why another is not (DESIGN.md, "The
+//! order of checks").
+use super::*;
+use queue::{Item, Queue};
+use standing::{Mark, Place};
+
+/// A push moves up one turn for each of these it has waited.
+const RISE_MS: u64 = 6 * 3_600_000;
+
+/// What a push is to be checked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Due {
+    Nothing,
+    Result,
+    Full,
+}
+
+/// What decides a push's turn.
+#[derive(Clone, Copy)]
+struct Push {
+    due: Due,
+    /// The owner keeps it out of the line.
+    held: bool,
+    /// Its candidate goes on another PR's, or is to since that came.
+    stacked: bool,
+    /// Its commits are over what a check takes.
+    large: bool,
+    /// The check due was lost too often.
+    lost: bool,
+    /// The owner lets it land by itself.
+    approved: bool,
+    /// A review asks for a fix.
+    wait: bool,
+    /// A review allows it, and none is awaited.
+    reviewed: bool,
+    waited_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Turn {
+    /// It takes seconds and is all its landing still waits for.
+    Result,
+    /// Approved and reviewed: it lands once it passes.
+    Ready,
+    Approved,
+    Reviewed,
+    Rest,
+}
+
+impl Turn {
+    fn after(self, waited_ms: u64) -> Self {
+        let mut turn = self;
+        for _ in 0..waited_ms / RISE_MS {
+            turn = match turn {
+                Self::Rest => Self::Reviewed,
+                Self::Reviewed => Self::Approved,
+                Self::Approved => Self::Ready,
+                Self::Result | Self::Ready => return turn,
+            };
+        }
+        turn
+    }
+}
+
+/// Why a push has no turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    Nothing,
+    Owner,
+    Below,
+    Large,
+    Lost,
+    Fix,
+}
+
+impl Push {
+    fn turn(&self) -> Result<Turn, Why> {
+        if self.due == Due::Nothing {
+            Err(Why::Nothing)
+        } else if self.held {
+            Err(Why::Owner)
+        } else if self.stacked {
+            Err(Why::Below)
+        } else if self.large {
+            Err(Why::Large)
+        } else if self.lost {
+            Err(Why::Lost)
+        } else if self.due == Due::Result {
+            Ok(Turn::Result)
+        } else if self.wait {
+            Err(Why::Fix)
+        } else {
+            let turn = match (self.approved, self.reviewed) {
+                (true, true) => Turn::Ready,
+                (true, false) => Turn::Approved,
+                (false, true) => Turn::Reviewed,
+                (false, false) => Turn::Rest,
+            };
+            Ok(turn.after(self.waited_ms))
+        }
+    }
+}
+
+/// The check of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Record,
+    Full,
+    /// The full check that only its landing on this main needs.
+    Exact,
+}
+
+pub(super) struct Step {
+    pub(super) turn: Turn,
+    /// The older push, by its number; one of the line may stand for another.
+    since: u64,
+    nth: u64,
+    pub(super) item: usize,
+    pub(super) kind: Kind,
+    /// It is in the line.
+    pub(super) lined: bool,
+    /// One check may cover it with the others of the line that have this
+    /// number: how many before it are to be checked alone.
+    together: Option<u64>,
+}
+
+/// The checks to hand out, the first one first.
+#[derive(Default)]
+pub(super) struct Plan {
+    pub(super) steps: Vec<Step>,
+    /// Each push and why it has none, in the order of the queue.
+    why: Vec<(u64, Option<Why>)>,
+    /// The line waits for those of it that are checked or land now.
+    under_way: bool,
+}
+
+/// What a push waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Said {
+    /// The approved PRs that are checked or land now.
+    Line,
+    /// A builder, after so many other checks.
+    Turn(usize),
+    Not(Why),
+}
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Line => "Waiting for approved PRs that are checked or land now",
+            Self::Turn(0) => "Waiting for a builder: it is next",
+            Self::Turn(1) => "Waiting for a builder: 1 check goes first",
+            Self::Turn(n) => {
+                return write!(f, "Waiting for a builder: {n} checks go first");
+            }
+            Self::Not(Why::Nothing) => "No check is due",
+            Self::Not(Why::Owner) => "On hold until the owner releases it",
+            Self::Not(Why::Below) => "Waiting for the PR below",
+            Self::Not(Why::Large) => "Too large to check: a check takes at most 256 MiB of commits",
+            Self::Not(Why::Lost) => {
+                "Its check ended twice without a result: push again or retry it"
+            }
+            Self::Not(Why::Fix) => "No full check: a review asks for a fix. Push one",
+        })
+    }
+}
+
+impl Said {
+    /// Whether a page that names the owner's hold and the PR below, and of
+    /// an approved branch the checks lost, does not say it already.
+    pub(super) fn news(&self, approved: bool) -> bool {
+        match self {
+            Self::Not(Why::Owner | Why::Below) => false,
+            Self::Not(Why::Lost) => !approved,
+            _ => true,
+        }
+    }
+}
+
+/// A check that a builder may take, or that was lost too often.
+#[derive(Clone, Copy)]
+struct Found {
+    kind: Kind,
+    lost: bool,
+}
+
+/// The check an item needs next, if `mark` is its standing approval.
+fn next(item: &Item, mark: Option<&Mark>, landing: bool) -> Option<Found> {
+    let p = item
+        .prepared
+        .as_ref()
+        .filter(|_| item.disposition == "pending")?;
+    if matches!(p.state, "stale" | "landed" | "approved" | "overridden") {
+        return None;
+    }
+    let record = p.checks.record.as_ref();
+    let (kind, check) = if p.checks.full.state != "pass" {
+        (Kind::Full, &p.checks.full)
+    } else if let Some(record) = record.filter(|r| r.state != "pass") {
+        (Kind::Record, record)
+    } else {
+        let main = mark.filter(|m| landing && m.may())?.waits.as_ref()?;
+        (Kind::Exact, &main.check)
+    };
+    matches!(check.state, "unchecked" | "canceled").then(|| Found {
+        kind,
+        lost: check.given_up(),
+    })
+}
+
+/// When the push was first prepared. A move of main prepares it again.
+fn since(db: &mut Db<'_>, item: &Item) -> Result<Option<u64>, Failure> {
+    let first = item.prepared.as_ref().map(|p| p.prepared_ms);
+    if item.sequence <= 1 {
+        return Ok(first);
+    }
+    let mut at = None;
+    let args = [Arg::Value(Uint(item.revision)), Arg::Value(Uint(1))];
+    db.query("queued", &args, |r| {
+        at = Some(number(&r, 6)?);
+        Ok(())
+    })?;
+    Ok(at.or(first))
+}
+
+impl Push {
+    fn new(
+        root: &File,
+        items: &[Item],
+        item: &Item,
+        mark: Option<&Mark>,
+        found: Option<Found>,
+    ) -> Result<Self, Failure> {
+        let large = match (&found, &item.prepared) {
+            (Some(_), Some(p)) => large::noted(root, &p.ticket)?,
+            _ => false,
+        };
+        Ok(Self {
+            due: match found {
+                None => Due::Nothing,
+                Some(Found {
+                    kind: Kind::Record, ..
+                }) => Due::Result,
+                Some(_) => Due::Full,
+            },
+            held: mark.is_some_and(|m| m.consent.held),
+            stacked: item.state() == "stacked" || item.overtaken(items),
+            large,
+            lost: found.is_some_and(|f| f.lost),
+            approved: mark.is_some(),
+            wait: item.gate.wait,
+            reviewed: !item.gate.missing() && !standing::awaited(item.review),
+            waited_ms: 0,
+        })
+    }
+}
+
+impl Plan {
+    /// Order the checks that the queue's items need, whose gates are read.
+    /// `landing` says that branches may land by themselves now.
+    pub(super) fn new(
+        admission: &impl Reservations,
+        path: &Path,
+        items: &[Item],
+        marks: &[Mark],
+        landing: bool,
+    ) -> Result<Self, Failure> {
+        let short = |_| Failure::Refs(refs::Error::Allocation);
+        let mark = |item: &Item| marks.iter().find(|m| m.consent.topic == item.name);
+        let root = directory(path)?;
+        let mut pushes = Vec::new();
+        for item in items {
+            // A group's check stands for the full ones of its branches.
+            let grouped = mark(item).is_some_and(|m| m.group.is_some());
+            let found =
+                next(item, mark(item), landing).filter(|f| !grouped || f.kind == Kind::Record);
+            let push = Push::new(&root, items, item, mark(item), found)?;
+            td_alloc::push_in(admission, &mut pushes, (push, found)).map_err(short)?;
+        }
+        // Only one that others go before needs its age.
+        let young = |push: &Push| push.turn().is_ok_and(|turn| turn > Turn::Ready);
+        if pushes.iter().any(|(push, _)| young(push)) {
+            let now = checks::timestamp_ms();
+            connect(|db| {
+                db.snapshot(|db| {
+                    for ((push, _), item) in pushes.iter_mut().zip(items) {
+                        if young(push) {
+                            let since = since(db, item)?;
+                            push.waited_ms = since.map_or(0, |at| now.saturating_sub(at));
+                        }
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        let mut plan = Self {
+            steps: Vec::new(),
+            why: Vec::new(),
+            under_way: landing && group::under_way(items, marks),
+        };
+        for (at, (item, (push, found))) in items.iter().zip(&pushes).enumerate() {
+            let turn = push.turn();
+            td_alloc::push_in(admission, &mut plan.why, (item.revision, turn.err()))
+                .map_err(short)?;
+            let (Ok(turn), Some(found)) = (turn, found) else {
+                continue;
+            };
+            let mark = mark(item);
+            let nth = mark.and_then(|m| match m.place {
+                Place::Nth(n) => Some(n),
+                _ => None,
+            });
+            // Only turn 2 keeps the line's order.
+            let since = match nth {
+                Some(n) if turn == Turn::Ready => oldest(marks, n),
+                _ => item.revision,
+            };
+            // A group ends before a branch that is checked alone.
+            let alone = |m: &&Mark| {
+                m.consent.alone && matches!((m.place, nth), (Place::Nth(m), Some(n)) if m < n)
+            };
+            let shares = landing && mark.is_some_and(|m| !m.consent.alone);
+            let run = nth.filter(|_| shares);
+            let run = run.map(|_| marks.iter().filter(alone).count() as u64);
+            let step = Step {
+                turn,
+                since,
+                nth: nth.unwrap_or(u64::MAX),
+                item: at,
+                kind: found.kind,
+                lined: nth.is_some(),
+                together: run,
+            };
+            td_alloc::push_in(admission, &mut plan.steps, step).map_err(short)?;
+        }
+        plan.steps
+            .sort_unstable_by_key(|s| (s.turn, s.since, s.nth, s.item));
+        Ok(plan)
+    }
+
+    /// Every check of the only item. A retry names the state of one.
+    fn every(admission: &impl Reservations) -> Result<Self, Failure> {
+        let mut steps = Vec::new();
+        for kind in [Kind::Record, Kind::Full, Kind::Exact] {
+            let step = Step {
+                turn: Turn::Ready,
+                since: 0,
+                nth: 0,
+                item: 0,
+                kind,
+                lined: false,
+                together: None,
+            };
+            td_alloc::push_in(admission, &mut steps, step).map_err(|_| refs::Error::Allocation)?;
+        }
+        Ok(Self {
+            steps,
+            why: Vec::new(),
+            under_way: false,
+        })
+    }
+
+    /// What a push waits for, by its number, if a check of it is due.
+    pub(super) fn say(&self, revision: u64) -> Option<Said> {
+        let item = self.why.iter().position(|(r, _)| *r == revision)?;
+        if let Some((_, Some(why))) = self.why.get(item).copied() {
+            return (why != Why::Nothing).then_some(Said::Not(why));
+        }
+        let at = self.steps.iter().position(|s| s.item == item)?;
+        let (before, [own, ..]) = self.steps.split_at_checked(at)? else {
+            return None;
+        };
+        if self.waits(own) {
+            return Some(Said::Line);
+        }
+        let run = |s: &Step| s.together.filter(|_| s.kind != Kind::Record);
+        let own = run(own);
+        // Those that are checked together take one check.
+        let counts = |(at, step): &(usize, &Step)| match run(step) {
+            None => true,
+            shared if shared == own => false,
+            shared => before.iter().take(*at).all(|s| run(s) != shared),
+        };
+        let first = before.iter().enumerate().filter(|(_, s)| !self.waits(s));
+        Some(Said::Turn(first.filter(counts).count()))
+    }
+
+    /// Whether it is a check of the line that others of the line hold up.
+    fn waits(&self, step: &Step) -> bool {
+        self.under_way && step.lined && step.kind != Kind::Record
+    }
+
+    /// Whether a full check waits for a builder only.
+    fn full(&self) -> bool {
+        let full = |s: &Step| s.kind != Kind::Record && !self.waits(s);
+        self.steps.iter().any(full)
+    }
+}
+
+/// The oldest push that the line's `nth` stands for: its own, or that of one
+/// further on, which it goes before. The owner's front is before all.
+fn oldest(marks: &[Mark], nth: u64) -> u64 {
+    let place = |m: &Mark| matches!(m.place, Place::Nth(n) if n >= nth);
+    let least = |fronted| {
+        let mine = |m: &&Mark| place(m) && m.consent.fronted() == fronted;
+        let some = marks.iter().filter(mine);
+        some.map(|m| m.consent.revision).min()
+    };
+    match least(true) {
+        Some(_) => 0,
+        None => least(false).unwrap_or(0),
+    }
+}
+
+/// The queue with its order.
+pub(super) struct Look {
+    pub(super) queue: Queue,
+    pub(super) marks: Vec<Mark>,
+    /// Whether main's policy lets anything land by itself, if any may.
+    pub(super) allowed: bool,
+    pub(super) plan: Plan,
+}
+
+impl Look {
+    pub(super) fn new(admission: &impl Reservations, path: &Path) -> Result<Self, Failure> {
+        let queue = queue::select(admission, path, queue::View::Blockers)?;
+        if queue.items.is_empty() {
+            return Self::of(admission, path, queue, None);
+        }
+        let marked = standing::marks(admission, path, &queue.items)?;
+        Self::of(admission, path, queue, Some(marked))
+    }
+
+    fn of(
+        admission: &impl Reservations,
+        path: &Path,
+        queue: Queue,
+        marked: Option<(standing::Pause, Vec<Mark>)>,
+    ) -> Result<Self, Failure> {
+        let (paused, marks) = match marked {
+            Some((pause, marks)) => (pause.paused, marks),
+            None => (false, Vec::new()),
+        };
+        let allowed = !marks.is_empty() && standing::allowed(admission, path)?;
+        let plan = Plan::new(admission, path, &queue.items, &marks, allowed && !paused)?;
+        Ok(Self {
+            queue,
+            marks,
+            allowed,
+            plan,
+        })
+    }
+
+    /// Every check of one candidate, for the operator's retry. Neither its
+    /// place nor a review keeps it back.
+    pub(super) fn again(
+        admission: &impl Reservations,
+        path: &Path,
+        ticket: &[u8; 32],
+    ) -> Result<Self, Failure> {
+        let queue = queue::select(admission, path, queue::View::Ticket(ticket))?;
+        let (_, marks) = standing::marks(admission, path, &queue.items)?;
+        let undecided = |item: &Item| {
+            item.disposition == "pending"
+                && !matches!(
+                    item.state(),
+                    "stale" | "landed" | "approved" | "overridden" | "stacked"
+                )
+        };
+        Ok(Self {
+            allowed: !marks.is_empty() && standing::allowed(admission, path)?,
+            plan: match queue.items.iter().any(undecided) {
+                true => Plan::every(admission)?,
+                false => Plan::default(),
+            },
+            queue,
+            marks,
+        })
+    }
+}
+
+/// Whether a builder took the job by itself, not on the operator's retry.
+fn taken(db: &mut Db<'_>, job: &[u8; 32]) -> Result<bool, Failure> {
+    let mut taken = false;
+    db.query("job_builder", &[Arg::Value(Bytes(job))], |r| {
+        // A retry has waited for nothing.
+        taken = number(&r, 4)? != 0;
+        Ok(())
+    })?;
+    Ok(taken)
+}
+
+/// End the running full check of each push that a review sends back, if
+/// another push waits for one: nothing lands on it. It is no lost attempt.
+pub(super) fn make_way(admission: &impl Reservations, path: &Path) -> Result<(), Failure> {
+    let any = connect(|db| {
+        db.snapshot(|db| {
+            let mut any = false;
+            db.query("review_gates", &[], |r| {
+                any |= matches!(r.get(2), Some(Value::Bool(true)));
+                Ok::<_, Failure>(())
+            })?;
+            Ok(any)
+        })
+    })?;
+    if !any {
+        return Ok(());
+    }
+    let queue = queue::select(admission, path, queue::View::Blockers)?;
+    let marked = standing::marks(admission, path, &queue.items)?;
+    let mut jobs = Vec::new();
+    for item in queue.items.iter().filter(|item| item.gate.wait) {
+        let mark = marked.1.iter().find(|m| m.consent.topic == item.name);
+        let own = item.prepared.as_ref().map(|p| &p.checks.full);
+        let exact = mark.and_then(|m| m.waits.as_ref()).map(|main| &main.check);
+        let running = |check: &&Check| check.state == "running";
+        for job in own.into_iter().chain(exact).filter(running) {
+            if let Some(job) = job.job {
+                td_alloc::push_in(admission, &mut jobs, job)
+                    .map_err(|_| refs::Error::Allocation)?;
+            }
+        }
+    }
+    if jobs.is_empty() || !Look::of(admission, path, queue, Some(marked))?.plan.full() {
+        return Ok(());
+    }
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        for job in &jobs {
+            if !taken(db, job)? {
+                continue;
+            }
+            match apply(db, "end_exact", &[Arg::Value(Bytes(job))]) {
+                // It ended by itself meanwhile.
+                Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const HOUR: u64 = 3_600_000;
+
+    const REST: Push = Push {
+        due: Due::Full,
+        held: false,
+        stacked: false,
+        large: false,
+        lost: false,
+        approved: false,
+        wait: false,
+        reviewed: false,
+        waited_ms: 0,
+    };
+
+    /// Every state: the first reason that applies, else the turn.
+    #[test]
+    fn each_state_has_its_turn_or_a_reason() {
+        let mut seen = 0;
+        for bits in 0..1u32 << 7 {
+            let bit = |n: u32| bits >> n & 1 == 1;
+            for due in [Due::Nothing, Due::Result, Due::Full] {
+                let push = Push {
+                    due,
+                    held: bit(0),
+                    stacked: bit(1),
+                    large: bit(2),
+                    lost: bit(3),
+                    wait: bit(4),
+                    approved: bit(5),
+                    reviewed: bit(6),
+                    waited_ms: 0,
+                };
+                // The first row that fits, as DESIGN.md lists them.
+                let rows = [
+                    (due == Due::Nothing, Err(Why::Nothing)),
+                    (push.held, Err(Why::Owner)),
+                    (push.stacked, Err(Why::Below)),
+                    (push.large, Err(Why::Large)),
+                    (push.lost, Err(Why::Lost)),
+                    (due == Due::Result, Ok(Turn::Result)),
+                    (push.wait, Err(Why::Fix)),
+                    (push.approved && push.reviewed, Ok(Turn::Ready)),
+                    (push.approved, Ok(Turn::Approved)),
+                    (push.reviewed, Ok(Turn::Reviewed)),
+                    (true, Ok(Turn::Rest)),
+                ];
+                let want = rows.iter().find(|(fits, _)| *fits).unwrap().1;
+                assert_eq!(push.turn(), want, "{due:?} {bits:07b}");
+                // No wait brings back what has no turn.
+                let old = Push {
+                    waited_ms: u64::MAX,
+                    ..push
+                };
+                let later = want.map(|t| if t == Turn::Result { t } else { Turn::Ready });
+                assert_eq!(old.turn(), later, "{due:?} {bits:07b}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 3 << 7);
+    }
+
+    #[test]
+    fn a_push_rises_every_six_hours() {
+        for (hours, approved, reviewed, turn) in [
+            (5, false, false, Turn::Rest),
+            (6, false, false, Turn::Reviewed),
+            (12, false, false, Turn::Approved),
+            (17, false, false, Turn::Approved),
+            (18, false, false, Turn::Ready),
+            (12, false, true, Turn::Ready),
+            (5, true, false, Turn::Approved),
+            (6, true, false, Turn::Ready),
+            (900, true, true, Turn::Ready),
+        ] {
+            let push = Push {
+                approved,
+                reviewed,
+                waited_ms: hours * HOUR,
+                ..REST
+            };
+            assert_eq!(push.turn(), Ok(turn), "{hours}");
+        }
+    }
+
+    /// A new approved and reviewed push every hour, and one check an hour:
+    /// a push that nobody looked at still gets its check.
+    #[test]
+    fn new_pushes_do_not_keep_an_old_one_back() {
+        let mut waiting = vec![(0, false)];
+        let checked = (0..48).find(|&hour| {
+            waiting.push((hour + 1, true));
+            waiting.sort_by_key(|&(at, ready)| {
+                let push = Push {
+                    approved: ready,
+                    reviewed: ready,
+                    waited_ms: (hour + 1 - at) * HOUR,
+                    ..REST
+                };
+                (push.turn().unwrap(), at)
+            });
+            waiting.remove(0) == (0, false)
+        });
+        assert_eq!(checked, Some(17));
+    }
+
+    fn step(item: usize, turn: Turn, kind: Kind, together: Option<u64>) -> Step {
+        Step {
+            turn,
+            since: 0,
+            nth: 0,
+            item,
+            kind,
+            lined: together.is_some(),
+            together,
+        }
+    }
+
+    /// The second is checked alone, so it parts the line into groups.
+    #[test]
+    fn each_group_of_the_line_takes_one_check() {
+        let mut steps: Vec<_> = [Some(0), None, Some(1), Some(1)]
+            .into_iter()
+            .enumerate()
+            .map(|(item, run)| step(item, Turn::Ready, Kind::Full, run))
+            .collect();
+        steps.push(step(4, Turn::Rest, Kind::Full, None));
+        let plan = Plan {
+            steps,
+            why: (0..5).map(|n| (n, None)).collect(),
+            ..Plan::default()
+        };
+        let said = [0, 1, 2, 3, 4].map(|n| match plan.say(n) {
+            Some(Said::Turn(checks)) => checks,
+            _ => usize::MAX,
+        });
+        assert_eq!(said, [0, 1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn a_waiting_push_says_how_many_checks_go_first() {
+        let mut plan = Plan {
+            under_way: false,
+            steps: vec![
+                step(3, Turn::Result, Kind::Record, Some(0)),
+                step(1, Turn::Ready, Kind::Full, Some(0)),
+                step(4, Turn::Ready, Kind::Exact, Some(0)),
+                step(0, Turn::Ready, Kind::Full, None),
+                step(2, Turn::Rest, Kind::Full, None),
+            ],
+            why: vec![
+                (0, None),
+                (1, None),
+                (2, None),
+                (3, None),
+                (4, None),
+                (5, Some(Why::Fix)),
+                (6, Some(Why::Nothing)),
+            ],
+        };
+        let said = |n| plan.say(n).map(|s| s.to_string()).unwrap_or_default();
+        assert_eq!(said(3), "Waiting for a builder: it is next");
+        // The line's two are checked together.
+        for at in [1, 4] {
+            assert_eq!(said(at), "Waiting for a builder: 1 check goes first");
+        }
+        assert_eq!(said(0), "Waiting for a builder: 2 checks go first");
+        assert_eq!(said(2), "Waiting for a builder: 3 checks go first");
+        assert_eq!(said(5), "No full check: a review asks for a fix. Push one");
+        assert_eq!(said(6), "");
+        assert_eq!(said(7), "");
+        // While one of the line is checked, only those outside it go on.
+        plan.under_way = true;
+        let said = |n| plan.say(n).map(|s| s.to_string()).unwrap_or_default();
+        for at in [1, 4] {
+            assert_eq!(said(at), Said::Line.to_string());
+        }
+        assert_eq!(said(0), "Waiting for a builder: 1 check goes first");
+        assert_eq!(said(2), "Waiting for a builder: 2 checks go first");
+    }
+}

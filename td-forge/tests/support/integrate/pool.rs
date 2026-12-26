@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(25);
 
-fn wait_for(ready: impl FnMut() -> bool) {
+pub(in super::super) fn wait_for(ready: impl FnMut() -> bool) {
     wait_within(DEADLINE, ready);
 }
 
@@ -19,11 +19,11 @@ fn wait_within(limit: Duration, mut ready: impl FnMut() -> bool) {
 /// An endpoint notices a canceled job or a changed store only at its
 /// next poll, up to CANCEL_POLL away; the ordinary deadline then covers
 /// that poll's connection and what follows it.
-fn after_poll(ready: impl FnMut() -> bool) {
+pub(in super::super) fn after_poll(ready: impl FnMut() -> bool) {
     wait_within(CANCEL_POLL + DEADLINE, ready);
 }
 
-fn live(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str) -> Service {
+pub(in super::super) fn live(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str) -> Service {
     live_via(f, bin, name, dir, mode, &[])
 }
 
@@ -47,7 +47,7 @@ fn live_via(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str, wrap: &[&
     Service(f.command(&args).spawn().unwrap())
 }
 
-fn status(f: &Fixture, expected: &str) {
+pub(in super::super) fn status(f: &Fixture, expected: &str) {
     wait_for(|| f.run(&["builder-status", "repo"]) == expected);
 }
 

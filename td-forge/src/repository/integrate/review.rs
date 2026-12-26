@@ -760,6 +760,8 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             standing::policy(page.admission, path)?
         },
     };
+    let landing = !pause.paused && switch.policy == standing::Policy::Valid;
+    let plan = order::Plan::new(page.admission, path, &queue.items, &marks, landing)?;
     let mark = |item: &queue::Item| marks.iter().find(|m| m.consent.topic == item.name);
     // The line in its order, then the rest by name.
     let nth = |item: &queue::Item| match mark(item).map(|m| m.place) {
@@ -841,10 +843,14 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 branch(page, below)?;
             }
             // An approved branch's own line may say how its review stands.
+            let news = |said: &order::Said| said.news(mark(item).is_some());
+            let said = plan.say(item.revision).filter(news);
             let mut told = false;
             if let Some(mark) = mark(item) {
                 told = automatic::note(page, mark, &switch, state)?;
-            } else if let Some(wants) = opinions::wants(item.gate).filter(|_| link.is_some()) {
+            } else if let Some(wants) = opinions::wants(item.gate)
+                .filter(|_| link.is_some() && said != Some(order::Said::Not(order::Why::Fix)))
+            {
                 page.markup(format_args!("<br>{wants}"))?;
             } else if switch.policy == standing::Policy::Valid && automatic::early(item) {
                 page.text("<br>You can approve it once it is prepared.")?;
@@ -852,6 +858,9 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             let stands = opinions::stands(item.review);
             if let Some(stands) = stands.filter(|_| link.is_some() && !told) {
                 page.markup(format_args!("<br>{stands}"))?;
+            }
+            if let Some(said) = said {
+                page.markup(format_args!("<br>{said}"))?;
             }
             page.text("</small></div>")?;
             // The badge is the row's one status, leading to its step.
@@ -1138,11 +1147,13 @@ fn detail<W: Write>(
         admission: page.admission,
         body: Vec::new(),
     };
+    let mut revision = 0;
     // The check on the current main, where the others passed on another.
     let mut main = None;
     let (ticket, selected, (context, checks, state, policy, full_origin, record_origin)) =
         Ticket::view(page.admission, path, token, |db, format, lease| {
-            let (revision, context) = (lease.revision, lease.context);
+            let context = lease.context;
+            revision = lease.revision;
             let checks = lease.checks(db, token)?;
             let state = lease_state(db, token, lease, &checks)?;
             stack = stack::read(db, revision)?;
@@ -1270,6 +1281,15 @@ fn detail<W: Write>(
                 automatic::panel(page, token, mark, &switch, state)?;
             }
             None => opinions::waits(page, state, gate)?,
+        }
+        let mut waits = main.as_ref().map(|(m, _)| m.check.state);
+        waits = waits.or(Some(state).filter(|s| *s != "pass"));
+        if matches!(waits, Some("unchecked" | "canceled" | "await-record")) {
+            let look = order::Look::new(page.admission, path)?;
+            let news = |said: &order::Said| said.news(mark.is_some());
+            if let Some(said) = look.plan.say(revision).filter(news) {
+                page.markup(format_args!(r#"<p id="turn">{said}.</p>"#))?;
+            }
         }
         // Unless it ran, only an automatic landing makes it due.
         let due = mark.as_ref().is_some_and(|m| m.waits.is_some());

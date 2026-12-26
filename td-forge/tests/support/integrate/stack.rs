@@ -1669,3 +1669,42 @@ fn prs_with_checks_of_their_own_land_in_the_line_s_order() {
     // The one below goes with the one that was moved to the front.
     assert_eq!(pile.line.land(), [LOWER]);
 }
+
+/// A `wait` is about the commits of its own push: the PR on top is checked
+/// as soon as those are not under it any more, or are on main.
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_sent_back_holds_up_the_one_on_top_only_while_it_is_there() {
+    for end in ["landed", "amended", "closed"] {
+        let pile = Pile::two("branch");
+        approved(&pile, &[LOWER, UPPER]);
+        opinion::review_on(&pile.f, LOWER, "wait", "Fix it.");
+        assert!(pile.check("pass").is_empty(), "{end}");
+        match end {
+            // The owner thinks otherwise.
+            "landed" => pile.land(LOWER),
+            "amended" => {
+                pile.amend(LOWER, "a/lower.rs", "again\n");
+                pile.prepare();
+                opinion::review_on(&pile.f, LOWER, "approve", "");
+            }
+            _ => {
+                let tip = pile.tip(LOWER);
+                pile.f.run(&["update-refs", "repo", LOWER, &tip, "-"]);
+            }
+        }
+        pile.prepare();
+        if end == "closed" {
+            // The commits are its own now, so the owner looks at them first.
+            assert!(pile.check("pass").is_empty());
+            moves::release(&pile, UPPER);
+        }
+        // An amended one may have a check of its own first.
+        let mut last = None;
+        while let Some(topic) = named(&pile.check("pass")) {
+            last = Some(topic.to_owned());
+            pile.line.land();
+        }
+        assert_eq!(last.as_deref(), Some(UPPER), "{end}");
+    }
+}

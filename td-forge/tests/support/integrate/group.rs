@@ -764,6 +764,16 @@ fn a_branch_that_conflicts_is_left_for_later() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_branch_too_large_for_a_check_is_left_out() {
+    let line = Line::new("branch", FILES);
+    let note = format!("repo/too-large-{}", line.plan(TOPIC).ticket);
+    fs::write(line.f.scratch.join(note), "").unwrap();
+    assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD);
+    assert_eq!(line.land(), [OTHER, THIRD]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn only_what_was_approved_and_reviewed_goes_into_a_group() {
     let line = Line::new("branch", FILES);
     // Not approved.

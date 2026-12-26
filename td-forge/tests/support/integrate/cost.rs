@@ -741,6 +741,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     let claimed = f.run(&["claim-check", "repo", SUITE]);
     let job = claimed.split_whitespace().next().unwrap();
     let pr = prs.first().unwrap();
+    let waiting = prs.last().unwrap();
     let mut limits = Limits::new("review-page-queries");
     // Each limit sits a little above what the page does today for this
     // fixture (in parentheses: queries, rows), below what one more query
@@ -750,10 +751,12 @@ fn warm_clone_and_review_pages_are_bounded() {
     for (name, query, status, queries, rows) in [
         ("queue", String::new(), 200, 53, 40),   // (52, 38)
         ("PR", format!("pr={pr}"), 200, 33, 19), // (33, 17)
+        // To say what goes before a PR that waits takes the whole queue.
+        ("waiting PR", format!("pr={waiting}"), 200, 78, 51), // (77, 49)
         ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
-        ("history", format!("history={pr}"), 200, 27, 14), // (25, 11)
-        ("builders", "builders".to_owned(), 200, 6, 4), // (4, 2)
-        ("publication", "mirrors=".to_owned(), 200, 5, 4), // (3, 2)
+        ("history", format!("history={pr}"), 200, 27, 14),    // (25, 11)
+        ("builders", "builders".to_owned(), 200, 6, 4),       // (4, 2)
+        ("publication", "mirrors=".to_owned(), 200, 5, 4),    // (3, 2)
         // A claimed job with no output yet: the page says so.
         ("log", format!("log={job}"), 404, 4, 3), // (2, 1)
     ] {
@@ -1004,7 +1007,7 @@ fn closing_landed_issues_is_bounded() {
     let handler = Handler::start(&f);
     let mut before = handler.totals();
     for (name, query, queries, rows) in [
-        ("PR", format!("pr={pr}"), 31, 50),
+        ("PR", format!("pr={pr}"), 49, 57),
         ("issue", "issue=5097".to_owned(), 4, 8),
         ("other issue", "issue=5160".to_owned(), 4, 5),
     ] {

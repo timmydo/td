@@ -1721,6 +1721,13 @@ Look at the PR and release it with the ticket of that candidate, the list's
 PREPARED, to approve them too. Without a ticket only your own hold ends
 ([commits that change hands](DESIGN.md#commits-that-change-hands)).
 
+The queue, a PR's page and `checks` say why a push is not checked yet: it
+waits for a builder behind so many others, you hold it, a review asks for a
+fix, or its commits are over what a check takes. A push that a review sends
+back gets no full check until it is pushed again or that reviewer thinks
+otherwise; to check it anyway, retry its last check, or land it without
+([the order of checks](DESIGN.md#the-order-of-checks)).
+
 The [review site](#make-a-decision) does all of this too. A pause keeps
 every standing approval and ends the checks that only a single branch's
 automatic landing waits for. A group's check goes on, and it lands once
