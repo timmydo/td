@@ -22,7 +22,6 @@ pub fn recipe() -> Recipe {
             "td-mime",
             "td-mta-schema",
             "td-nfc",
-            "td-postgres",
             "td-primitives",
             "td-std",
             "td-tls-provider",

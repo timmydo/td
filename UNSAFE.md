@@ -71,7 +71,7 @@ Per crate:
   readiness to one function for x86-64 and aarch64 Linux.
 - [`td-mta`](unsafe/td-mta.md) confines termination signals to the binary for
   x86-64 and aarch64 Linux. Safe std owns local scratch-path and lock
-  operations; its record also covers the PostgreSQL client boundary. The
+  operations. The
   crypto admission is specified in
   [td-crypto/DESIGN.md](td-crypto/DESIGN.md). Test allocators remain
   separate.

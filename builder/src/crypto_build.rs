@@ -313,7 +313,7 @@ mod tests {
         let root = Path::new("/nonexistent-td-root");
         let refusal = |action: &str, manifest: &str| run(root, root, action, manifest).unwrap_err();
         let actions = "crypto-cargo accepts only test, clippy, build or perf";
-        for action in ["postgres-integration", "leakage", "bench"] {
+        for action in ["integration", "leakage", "bench"] {
             assert_eq!(refusal(action, "td-mta/Cargo.toml"), actions);
         }
         // td-crypto passes the perf gate and fails only at validation.

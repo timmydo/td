@@ -13,7 +13,7 @@ the same registry packages as td-crypto. Their local sources differ.
 Both services use td-transport, td-http and td-acme alongside td-alloc,
 td-calendar, td-civil, td-fs, td-h1, td-json and td-std. The mail lock also
 includes td-db-client, td-db-types, td-encoding, td-header, td-html,
-td-mime, td-mta-schema, td-nfc, td-postgres and td-unicode.
+td-mime, td-mta-schema, td-nfc and td-unicode.
 
 td-tls-provider's lock holds Rustls 0.23.49 with no backend feature (custom
 provider, std, TLS 1.2) and local std-only td-primitives. Its selected graph
@@ -30,8 +30,8 @@ forms; td-tls-provider and td-primitives supply every cryptographic
 operation. Its selected graph is td-tls-provider's seven registry packages
 and webpki-roots, 8 of the lock's 26 registry packages; the other 18 are
 locked only. No selected package has a build script that compiles C, and no
-native code is built. Mail selects no further registry package (PostgreSQL
-client below). No async runtime is selected.
+native code is built. Mail selects no further registry package. No async
+runtime is selected.
 
 Inactive entries are retained by Cargo's lock resolution, including ring and
 cc. They are fetched and checksum-verified as locked source data, but absent
@@ -72,11 +72,3 @@ artifact packaging must retain all applicable notices, including root data.
 | windows_x86_64_msvc | 0.52.6 | inactive | MIT OR Apache-2.0 |
 | zeroize | 1.9.2 | active | Apache-2.0 OR MIT |
 
-## PostgreSQL client
-
-td-mta's PostgreSQL client is the local std-only `td-postgres` crate
-(td-postgres/DESIGN.md), over td-alloc, td-encoding, td-fs and
-td-primitives. It adds no registry package: the mail lock holds the
-crypto lock's packages and local crates only, and mail's selected graph is
-crypto's. Its SCRAM uses td-primitives' SHA-256, HMAC and PBKDF2. It
-reaches the database only over a Unix socket and uses no TLS.

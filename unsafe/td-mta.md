@@ -1,4 +1,4 @@
-# `td-mta` — termination signals and the PostgreSQL client
+# `td-mta` — termination signals
 
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
@@ -41,8 +41,3 @@ architectures require execution qualification.
 Filesystem operations use safe std APIs under STORAGE.md's stable-path
 contract. The separate test executable retains the surface
 `unsafe/td-mta-allocation-probe.md` records.
-
-The PostgreSQL client is the local `td-postgres`, which forbids
-`unsafe`; td-mta's adapters over it add no unsafe, FFI, scoped allowance
-or syscall. They retain the bounded I/O and authentication boundary in
-td-mta/POSTGRES.md.

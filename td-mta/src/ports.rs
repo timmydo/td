@@ -509,7 +509,6 @@ mod crypto_boundary_tests {
                 r#"td-mime = { path = "../td-mime" }"#,
                 r#"td-mta-schema = { path = "../td-mta-schema" }"#,
                 r#"td-nfc = { path = "../td-nfc" }"#,
-                r#"td-postgres = { path = "../td-postgres" }"#,
                 r#"td-fs = { path = "../td-fs" }"#,
                 r#"td-transport = { path = "../td-transport" }"#
             ]

@@ -27,7 +27,6 @@ td-json = { path = "../td-json" }
 td-mime = { path = "../td-mime" }
 td-mta-schema = { path = "../td-mta-schema" }
 td-nfc = { path = "../td-nfc" }
-td-postgres = { path = "../td-postgres" }
 td-fs = { path = "../td-fs" }
 td-transport = { path = "../td-transport" }
 

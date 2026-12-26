@@ -49,7 +49,7 @@ instructions a runtime check found.
 | `sha` | SHA-1, as one function and as `Sha1` for data sent while it is read, neither a `Digest` | OpenPGP v4 fingerprints, SSH's hashed `known_hosts`, td-forge's offline checks of SHA-1 Git packs and object IDs and the trailers of packs it sends, and td-fetchd's WebSocket opening challenge (RFC 6455). No signature can be built on it, and no HMAC but the one below |
 | `hmac` | HMAC (RFC 2104) | TLS key schedules. HKDF and the TLS 1.2 PRF are not here: rustls derives both from it |
 | `hmac` | `hmac_sha1`, one function | td-ssh's reading of hashed `known_hosts` entries, whose format defines it. SHA-1 still is no `Digest` |
-| `hmac` | `pbkdf2_sha256`: PBKDF2-HMAC-SHA-256 (RFC 8018 5.2), up to 1024 bytes of output | td-postgres's SCRAM-SHA-256 client (RFC 7677), whose `Hi` it is. It has no cap on iterations: a database server chooses them, so the caller that reads them sets one |
+| `hmac` | `pbkdf2_sha256`: PBKDF2-HMAC-SHA-256 (RFC 8018 5.2), up to 1024 bytes of output | none yet: td-fido and td-luks have their own. It has no cap on iterations, so a caller that reads them sets one |
 | `keccak` | SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202) | ML-KEM, which is built from them |
 | `chacha20_poly1305` | ChaCha20-Poly1305 (RFC 8439) | TLS records. Poly1305 is reachable only through this AEAD and the next |
 | `chacha20_poly1305` | `OpenSshAead`: `chacha20-poly1305@openssh.com` (OpenSSH's PROTOCOL.chacha20poly1305) | td-ssh's packets, its one cipher |

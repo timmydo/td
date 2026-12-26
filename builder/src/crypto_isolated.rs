@@ -2421,7 +2421,7 @@ pub(crate) fn runtime_inner() -> Result<()> {
     })?;
     cli_evidence(&output)?;
     println!(
-        "portable CLI: all 3 PostgreSQL operator argument tests passed with no helper installed ({:.2}s, {} output bytes)",
+        "portable CLI: all 3 argument tests passed with no helper installed ({:.2}s, {} output bytes)",
         started.elapsed().as_secs_f64(),
         output.len()
     );

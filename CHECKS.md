@@ -944,7 +944,7 @@ check and says so.
 
 The forge, database and mail targets stage `td-forge`, `td-git`, `td-db`,
 `td-db-types`, `td-db-client`, `td-db-plan`, `td-db-server`, `td-mta`,
-`td-mta-schema`, `td-header`, `td-mime` and `td-postgres`. Edits
+`td-mta-schema`, `td-header` and `td-mime`. Edits
 select check and recipe-checks alongside host Cargo and affected readers,
 but for `td-forge/tests/`, which staging leaves out (`BUILD-CACHE.md`,
 "Local-source staging") and which selects host Cargo alone.

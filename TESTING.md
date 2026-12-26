@@ -376,9 +376,8 @@ the fixture retains only its own CLI, store server and mail client from the
 canonical profile directory and the TLS peer from the test executable's
 directory.
 
-td-postgres tests need no database: the client's run against in-memory and
-Unix-socket peers. td-mta's tests of the td-db store need none installed
-either: the wrapper builds `td-db-server` from the same checkout and names it
+td-mta's tests of the td-db store need no database installed: the wrapper
+builds `td-db-server` from the same checkout and names it
 in `TD_MTA_TEST_DB_SERVER`, and each test serves a fresh store of its own,
 which lies in memory ("Synced fixture state on a loaded host"). Only the run
 directory is in the temporary directory: the server takes none below a

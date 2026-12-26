@@ -2,7 +2,7 @@
 
 td-db is td's own relational store: one preallocated file, owned by one
 server process, reached over Unix sockets by programs that link
-`td-db-client`. It is meant to replace PostgreSQL for td's services.
+`td-db-client`. It is the database of td's own services.
 
 This guide is for someone who wants to set up a td-db server and use it
 from a program. [`DESIGN.md`](DESIGN.md) is the normative specification;
@@ -18,12 +18,12 @@ and `/srv/tddb/archive`.
 
 - [td-forge](../td-forge/DESIGN.md#local-branch-transactions) uses
   td-db for branch transactions and an inventory of external Git packs.
-  td-mta still stores mail in PostgreSQL
-  (`td-mta/POSTGRES.md`); DESIGN §21 "What td-mta uses, mapped" lays
-  out what it would use.
-- **Shipped only with the forge.** The `td-db-server` recipe builds the
-  server, and the forge server image installs and supervises it. Elsewhere
-  you build it from a checkout and run it under your own supervisor.
+  td-mta keeps mail, accounts and its queue in it
+  (`td-mta/SERVER.md`); DESIGN §21 "What td-mta uses, mapped" lists
+  what it needs.
+- **Shipped with the forge and the mail server.** The `td-db-server`
+  recipe builds the server, and those two images install and supervise it.
+  Elsewhere you build it from a checkout and run it under your own supervisor.
 - **Linux x86-64 only.** `td-db-server` refuses to compile elsewhere
   (its one raw syscall sets the btrfs no-copy-on-write flag, §3).
 - **Not built yet:** shipping the log to a follower. The admin's

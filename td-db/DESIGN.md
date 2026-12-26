@@ -11,9 +11,8 @@ limit, protocol message or invariant stated here amends this file in
 the same landing.
 
 Status: this is a target contract. A passage binds code from the landing
-that implements it; until both crates exist nothing here is a claim about
-a shipped store, and td-mta's storage authority remains PostgreSQL
-(`td-mta/POSTGRES.md`).
+that implements it. td-forge and td-mta keep their stores in td-db;
+`td-mta/SERVER.md` says how the mail server uses it.
 
 To set up a server and use it from a program, start with `README.md`,
 the operator's guide; it explains and links here, and this file stays

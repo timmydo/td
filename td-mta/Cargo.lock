@@ -235,7 +235,6 @@ dependencies = [
  "td-mime",
  "td-mta-schema",
  "td-nfc",
- "td-postgres",
  "td-transport",
 ]
 
@@ -250,16 +249,6 @@ dependencies = [
 [[package]]
 name = "td-nfc"
 version = "0.1.0"
-
-[[package]]
-name = "td-postgres"
-version = "0.1.0"
-dependencies = [
- "td-alloc",
- "td-encoding",
- "td-fs",
- "td-primitives",
-]
 
 [[package]]
 name = "td-primitives"

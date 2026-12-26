@@ -53,17 +53,13 @@ including through indirect dependencies. The static td-https target
 stages its own lock and local sources. td-mta/DESIGN.md section 3 owns
 the direct mail dependency rule.
 
-td-mta's PostgreSQL client is the local `td-postgres`, whose SCRAM uses
-td-primitives. It reaches the database only over a Unix socket, carries
-no TLS and uses nothing from this crate.
-
 The shared host vendor checks each archive against td-crypto's lock.
 Crypto and all its consumers select the same eight registry packages,
 td-tls-provider's seven and webpki-roots. They differ only in local
 crates. Exact manifests, locks and active features are pinned in the
 shared policy, which also admits these crates over td-tls
-(td-tls/DESIGN.md, "The policy"). Mail's POSTGRES.md owns SQL and database
-resource semantics;
+(td-tls/DESIGN.md, "The policy"). td-mta-schema owns the statements and
+their limits;
 STORAGE.md owns local runtime and response scratch.
 
 `td-crypto` does not depend on td-mta, its identifiers, configuration grammar,
@@ -83,9 +79,8 @@ files are refused for all pinned local source packages in
 `crypto_policy::LOCAL_SOURCES`. Besides the seven admitted roots,
 td-alloc, td-calendar, td-civil, td-db-client, td-db-types,
 td-encoding, td-fs, td-h1, td-header, td-html, td-json, td-mime,
-td-mta-schema, td-nfc, td-postgres, td-primitives, td-source-scan,
-td-std, td-tls, td-unicode and td-x509 are pinned and use only td and
-toolchain crates.
+td-mta-schema, td-nfc, td-primitives, td-source-scan, td-std, td-tls,
+td-unicode and td-x509 are pinned and use only td and toolchain crates.
 td-source-scan is td-primitives' dev-dependency. It is pinned
 because the portable builds compile td-primitives' test executables
 (PORTABLE.md), for which Cargo compiles it, and it is in no admitted

@@ -1645,7 +1645,6 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
                     | "td-mta-schema"
                     | "td-header"
                     | "td-mime"
-                    | "td-postgres"
             )
         })
     {
@@ -6979,7 +6978,6 @@ const MAIL_EDGES: &[&str] = &[
     "td-mime",
     "td-mta-schema",
     "td-nfc",
-    "td-postgres",
     "td-transport",
 ];
 
@@ -14375,8 +14373,8 @@ mod tests {
         }
         // Any of these also takes the workspace legs, as any read crate's does.
         for path in [
-            "td-mta/src/postgres_schema.rs",
-            "td-mta/src/postgres_mail.sql",
+            "td-mta/src/tddb.rs",
+            "td-mta/src/jmap_request/dispatch.rs",
             "td-mta/Cargo.toml",
             "td-mta/Cargo.lock",
         ] {
@@ -14574,36 +14572,6 @@ mod tests {
     }
 
     #[test]
-    fn postgres_paths_reach_the_mail_consumers_only() {
-        let root = repo_root();
-        if !root.join("td-postgres/Cargo.toml").is_file() {
-            return;
-        }
-        for path in [
-            "td-postgres/src/lib.rs",
-            "td-postgres/Cargo.toml",
-            "td-postgres/Cargo.lock",
-        ] {
-            let commands = cargo_test_cmds(&root, &[path.into()]).unwrap();
-            for name in ["td-postgres", "td-mta"] {
-                assert!(
-                    commands.iter().any(|c| cmd_manifest_crate(c) == Some(name)),
-                    "{path} missing {name}"
-                );
-            }
-            let output = path_output(&root, path);
-            assert!(output.contains("check recipe-checks"), "{path}: {output}");
-        }
-        assert!(path_output(&root, "td-postgres/DESIGN.md").contains("Selected checks: none"));
-        for path in [
-            "td-postgres-extra/src/lib.rs",
-            "td-postgres/../td-sh/src/main.rs",
-        ] {
-            assert!(path_output(&root, path).contains("td-builder check"));
-        }
-    }
-
-    #[test]
     fn shared_network_sources_reach_both_services_and_gateway_fixtures_stay_separate() {
         let root = repo_root();
         if !root.join("td-https/Cargo.toml").is_file() {
@@ -14666,11 +14634,6 @@ mod tests {
         if let Ok(roster) = discover_gate_crates(&root) {
             if roster.iter().any(|krate| krate.name == "td-header") {
                 let readers = crate_readers(&root, &roster).unwrap();
-                let clients = readers
-                    .iter()
-                    .find(|(name, _)| name == "td-postgres")
-                    .unwrap();
-                assert_eq!(clients.1, ["td-mta"]);
                 let consumers = readers
                     .iter()
                     .find(|(name, _)| name == "td-header")

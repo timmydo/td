@@ -803,7 +803,6 @@ mod tests {
                 "td-pixels",
                 "td-png",
                 "td-portal",
-                "td-postgres",
                 "td-primitives",
                 "td-protector",
                 "td-pty",

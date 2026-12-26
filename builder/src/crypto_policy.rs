@@ -34,7 +34,6 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-mta",
     "td-mta-schema",
     "td-nfc",
-    "td-postgres",
     "td-primitives",
     "td-source-scan",
     "td-std",
@@ -142,10 +141,9 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-https" => "05cf497c6ca462c6962e50d89114d4abab9f03e84f88d2457a94d9243a5318fe",
         "td-json" => "fe4375787cdad48840095c4ca776fc3d761170e5115a339d4dc6379129f0e120",
         "td-mime" => "fbd6ada3d4a91a6ca8a9958a404f055a9254bd0020a3b3f72abcd24cfb409762",
-        "td-mta" => "21197e9da69c79fbb271ddad81dabb7f0fed59a6b29753849c57ebe95a40a86b",
+        "td-mta" => "416ea5ba50c5a6d4ecade4f08be1a6984c30e1ff39346133e450458bbc8d5381",
         "td-mta-schema" => "ff5a962cc8961193980d856d0b01406226d4dcb885509fae3091980387aa28c5",
         "td-nfc" => "39d752d381e239345e4ba213ea2ce2fb4efb723a4ea9f16f1d8aa1f1173359cf",
-        "td-postgres" => "8a328fc8505ddebeda0abca7654013cf3e40228117d91c2abd919333a0a5d0dd",
         "td-primitives" => "0f4961da97adcf372ebebfd6e57e6411d6d5fe4d69cbb62d0b213aad8e4c16d0",
         "td-source-scan" => "a380afb246633ec088b69078cd005c4d86fbccc442fac738bce8aa2519abd3c1",
         "td-std" => "5ef0e6428f3d5e6a27cef75a95509a0ec190bec1aae97758e5e3fdc6bf3d4c01",
@@ -187,10 +185,9 @@ pub(crate) fn lock_pin(engine: Engine, name: &str, text: &str) -> Result<(), Str
         "td-https" => "c2b3d599ea6dc86f5bbaa946ca1ab00329e4ec8e1963ee22f07efebf775be7aa",
         "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
         "td-mime" => "959581604be8f7342e98c1356b80e32bc43527173c5f0fd3e5b9365f6421c614",
-        "td-mta" => "f520d6704d46baa826d337ac2bb7758721d8c88203a01ec64968f99f448247d0",
+        "td-mta" => "8f2737191a2c5b124aa1a38d769ee2aa75cb777a0877ee847fb1a5a8517acd65",
         "td-mta-schema" => "46926dac0b8db67b1c92ae58206bae933023f9ea696b6dd1301138fef8e534a5",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
-        "td-postgres" => "855684a250346447ed532fb41d929cafccb26d191ba43d11c11aab9bcab68a0b",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
         "td-source-scan" => "1b14eed16717e72e43ad4e8bbc33976a11fc3039bff763852ca1cb1a23010542",
         "td-std" => "dcbb42c1e823d334a50812344127347b8cd6e4aef4aee86fc61347a497c984e7",
@@ -350,7 +347,6 @@ fn active_local(engine: Engine, name: &str) -> impl Iterator<Item = &'static str
         "td-mta",
         "td-mta-schema",
         "td-nfc",
-        "td-postgres",
         "td-unicode",
     ];
     let layers: Option<&[&[&str]]> = match name {
@@ -844,9 +840,8 @@ pub(crate) mod tests {
         assert!(!dirs.contains("aws-lc-rs-1.19.0"));
         assert!(!dirs.contains("cc-1.15.0"));
         assert!(dirs.contains("rustls-0.23.49"));
-        // The mail graph compiles no PostgreSQL closure, and no runtime.
+        // The mail graph compiles no runtime.
         assert!(!dirs.iter().any(|dir| dir.starts_with("tokio")));
-        assert!(!dirs.iter().any(|dir| dir.starts_with("postgres-")));
         assert!(!dirs.contains("ring-0.17.14"));
         // A name or version that drifted from the lock would match no vendored
         // directory, and its notice would silently stop being required.
@@ -989,7 +984,7 @@ pub(crate) mod tests {
                 }
             }
             for bad in [
-                format!("{consumer}postgres-protocol v0.6.12|default\n"),
+                format!("{consumer}tokio v1.52.0|default\n"),
                 format!("{consumer}ring v0.17.14|alloc\n"),
                 consumer.replace("tls12", "tls12,ring"),
             ] {

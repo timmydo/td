@@ -1788,24 +1788,19 @@ mod tests {
         );
     }
 
-    /// td-mta's PostgreSQL client is td-postgres, a sibling: it declares
-    /// no external dependency, and none of td-crypto's is admitted to it.
+    /// td-mta declares no external dependency, and none of td-crypto's is
+    /// admitted to it.
     #[test]
     fn mail_declares_only_sibling_dependencies() {
         let admitted = include_str!("../../td-mta/Cargo.toml");
         let (paths, dev_paths) = manifest_path_dependencies("td-mta", admitted).unwrap();
         assert!(paths.iter().all(|name| name.starts_with("td-")));
         assert_eq!(dev_paths, ["td-calendar"]);
-        for expected in [
-            "td-db-client",
-            "td-db-types",
-            "td-mta-schema",
-            "td-postgres",
-        ] {
+        for expected in ["td-db-client", "td-db-types", "td-mta-schema"] {
             assert!(paths.iter().any(|name| name == expected));
         }
         for line in [
-            "tokio-postgres = { version = \"=0.7.18\", default-features = false }",
+            "tokio = { version = \"=1.52.0\", default-features = false }",
             crate::crypto_policy::DEPENDENCIES[0],
         ] {
             let manifest =

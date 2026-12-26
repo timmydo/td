@@ -316,7 +316,7 @@ teardown removes remaining processes. The ordinary host Cargo wrapper
 clears the portable compile-time switch. This runtime fixture does not
 apply the host test runner's data-memory cap.
 
-The three process tests check the PostgreSQL serving help, refusal of
+The three process tests check the serving help, refusal of
 removed local-store commands, and required serving/control arguments
 against the exact retained executable. They do not start a database or
 qualify serving. The runtime/debug companion pair
@@ -1192,10 +1192,3 @@ capacity. Repeated refusals must retain no extra requested bytes. Terminal
 failure must discard output and refuse further operations.
 No executable, unsafe surface or link flag is introduced. RESOURCES.md
 defines the attribution limits and remaining admission work.
-
-## Mail database qualification
-
-The mail artifact includes td's own synchronous PostgreSQL client,
-`td-postgres`. Removed embedded-database allocation, RSS, worker-stack and backup
-scenarios are not qualification of PostgreSQL. Existing crypto, TLS, MIME,
-configuration and operator-CLI portable checks retain their stated scope.
