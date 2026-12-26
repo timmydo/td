@@ -69,6 +69,8 @@ pub struct Process<'a> {
     pub machine: &'a Machine,
     /// [`LOOK`], but for tests.
     pub look: Duration,
+    /// Where the time service says what it heard.
+    pub time: &'a Path,
     /// Stopped when the process is to end.
     pub stop: &'a Control,
     /// Hears what is new, once each time.
@@ -288,6 +290,7 @@ impl Process<'_> {
                 under.clock.clone(),
                 self.store.budget,
             )?;
+            let network = || network_time::read(self.time);
             let stop = || self.stop.stop_requested();
             let mut relays = Vec::new();
             for account in accounts(self.store.budget, configuration)? {
@@ -297,7 +300,7 @@ impl Process<'_> {
                     route: configuration.route().name(),
                     boot: BootId::from_bytes(boot),
                     clock: under.clock.clone(),
-                    network: &network_time::read,
+                    network: &network,
                     stop: &stop,
                     retry: RetryFloor::DEFAULT,
                     patience: Patience::default(),
@@ -360,6 +363,15 @@ impl Process<'_> {
             };
             let (mut said, mut silent) = (None, true);
             while !self.stop.stop_requested() && !answering.stopped() {
+                if !network_time::usable(self.time) {
+                    let clock = Said::Waiting(Unready::Clock);
+                    if said != Some(clock) {
+                        (self.say)(clock);
+                    }
+                    said = Some(clock);
+                    self.stop.pause(WAIT);
+                    continue;
+                }
                 let mut authority = AcmeHttps {
                     executable,
                     directory: &self.machine.acme.directory,
@@ -420,7 +432,12 @@ impl Process<'_> {
     ) -> Result<(), Error> {
         let mut said = None;
         while !self.stop.stop_requested() {
-            match prepare(Instant::now() + VISIT) {
+            let prepared = if network_time::usable(self.time) {
+                prepare(Instant::now() + VISIT)
+            } else {
+                Err(Unready::Clock)
+            };
+            match prepared {
                 Ok(prepared) => {
                     said = None;
                     match work(prepared) {

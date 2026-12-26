@@ -11,7 +11,7 @@ use std::{
 };
 use td_mta::{
     machine::{Listening, Machine},
-    ports,
+    network_time, ports,
     smtp_receiving::Control,
     tddb::{self, MailSchema, Process, Said, Store, Unready},
 };
@@ -47,19 +47,22 @@ pub(super) struct Options {
     run: PathBuf,
     mail: PathBuf,
     resolvers: PathBuf,
+    time: PathBuf,
     scratch: Option<String>,
 }
 
 pub(super) fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
     let role = args.next()?;
     let (name, role) = *Role::ALL.iter().find(|(name, _)| role == *name)?;
-    let (mut run, mut mail, mut resolvers, mut scratch) = (None, None, None, None);
+    let (mut run, mut mail, mut resolvers) = (None, None, None);
+    let (mut time, mut scratch) = (None, None);
     while let Some(flag) = args.next() {
         let value = args.next()?;
         let place = match flag.to_str()? {
             "--run" => &mut run,
             "--mail" => &mut mail,
             "--resolvers" => &mut resolvers,
+            "--time" => &mut time,
             "--scratch" if role == Role::Web => &mut scratch,
             _ => return None,
         };
@@ -77,6 +80,7 @@ pub(super) fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Opti
         run: path(run, "/run/td-mta"),
         mail: path(mail, "/var/lib/td/mail"),
         resolvers: path(resolvers, "/etc/resolv.conf"),
+        time: path(time, network_time::STATUS),
         scratch: scratch.map(OsString::into_string).transpose().ok()?,
     })
 }
@@ -136,6 +140,7 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
         },
         machine: &machine,
         look: tddb::LOOK,
+        time: &options.time,
         stop: &stop,
         say: &|said| say(options.name, said),
     };
@@ -183,6 +188,7 @@ fn say(name: &str, said: Said) {
     let mut out = io::stdout().lock();
     let _ = match said {
         Said::Ready => line(&mut out, name, "ready"),
+        Said::Waiting(Unready::Clock) => line(&mut out, name, "waiting-for-time"),
         Said::Waiting(Unready::Setup) => line(&mut out, name, "waiting-for-setup"),
         Said::Waiting(Unready::Certificate) => line(&mut out, name, "waiting-for-certificate"),
         Said::Waiting(Unready::Configuration) => line(&mut out, name, "configuration-refused"),

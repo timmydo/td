@@ -27,9 +27,10 @@ fn automatic_policy_repairs_seven_hours_but_honors_disable_and_large_error() {
         assert!(td_time::automatic_time(local, now, false).is_err());
     }
     for offset in [-86_400_001i64, 86_400_001] {
-        assert!(
-            td_time::automatic_time(now.checked_add_signed(offset).unwrap(), now, true).is_err()
-        );
+        // td-mta/src/network_time.rs looks for these words.
+        let local = now.checked_add_signed(offset).unwrap();
+        let error = td_time::automatic_time(local, now, true).unwrap_err();
+        assert!(error.starts_with("clock differs by more than one day"));
     }
     assert!(td_time::automatic_time(0, 0, true).is_err());
     assert!(td_time::automatic_time(u64::MAX, u64::MAX, true).is_err());

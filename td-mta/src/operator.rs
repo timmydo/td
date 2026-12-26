@@ -27,11 +27,21 @@ const TIME: Duration = Duration::from_secs(60);
 const MAX_SECRET: u64 = 2 << 20;
 /// How many events `logs` shows if nobody says.
 const LOGS: usize = 100;
+/// The commands that write nothing into the store.
+const LOOKS: &[&str] = &[
+    "account-list",
+    "backup",
+    "device-list",
+    "dns",
+    "logs",
+    "status",
+];
 
 pub(super) struct Options {
     run: PathBuf,
     mail: PathBuf,
     resolvers: PathBuf,
+    time: PathBuf,
     store: PathBuf,
     database: PathBuf,
     database_config: PathBuf,
@@ -45,6 +55,7 @@ pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options>
         run: "/run/td-mta".into(),
         mail: "/var/lib/td/mail".into(),
         resolvers: "/etc/resolv.conf".into(),
+        time: network_time::STATUS.into(),
         store: "/var/home/td-mta/mail.store".into(),
         database: "/bin/td-db-server".into(),
         database_config: "/etc/td-mta/database".into(),
@@ -61,6 +72,7 @@ pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options>
             "--run" => &mut options.run,
             "--mail" => &mut options.mail,
             "--resolvers" => &mut options.resolvers,
+            "--time" => &mut options.time,
             "--store" => &mut options.store,
             "--database" => &mut options.database,
             "--database-config" => &mut options.database_config,
@@ -214,6 +226,12 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
                 rest.push_str(word);
             }
         }
+    }
+    let looks = LOOKS.iter().any(|name| words.first() == Some(name));
+    if !looks && !network_time::usable(&options.time) {
+        let help = "the machine does not know the time yet, which takes ten minutes at most \
+                    after a start: try again";
+        return Err(Refusal::new("machine", "clock", help));
     }
     let budget = td_alloc::Budget::new(BUDGET).map_err(|_| ports::Error::Capacity)?;
     let schema = MailSchema::load(&budget)?;

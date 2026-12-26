@@ -66,6 +66,8 @@ impl Kind {
 /// Why a service cannot do its work yet. Each ends without a restart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unready {
+    /// The machine does not know the time yet.
+    Clock,
     /// The store cannot be used now.
     Store(Error),
     /// There is no smart host or no account yet.

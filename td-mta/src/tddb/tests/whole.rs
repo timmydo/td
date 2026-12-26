@@ -256,6 +256,18 @@ fn program() -> PathBuf {
     program
 }
 
+/// Write to `status` what the time service says when it heard that it is
+/// `ahead` seconds before the machine's own time.
+pub(super) fn hear(status: &Path, ahead: i64) {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let uptime = std::fs::read_to_string("/proc/uptime").unwrap();
+    let (seconds, _) = uptime.split_once('.').unwrap();
+    let at = crate::network_time::machine() / 1000 - ahead;
+    let at = td_civil::format_rfc3339_utc(at);
+    let line = format!("last-sync {at} {} {seconds}000\n", boot.trim_end());
+    std::fs::write(status, line).unwrap();
+}
+
 /// The machine the server runs on: its store, its files and its listeners.
 struct Place {
     program: PathBuf,
@@ -290,12 +302,19 @@ impl Place {
         }
     }
 
+    /// Let the time service hear that it is `ahead` seconds before the
+    /// machine's own time.
+    fn hear(&self, ahead: i64) {
+        hear(&self.file("time"), ahead);
+    }
+
     /// What an operator command says, and whether all was well.
     fn operator(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
         let mut operator = Command::new(&self.program);
         operator.arg("operator").arg("--run").arg(self.server.run());
         operator.arg("--mail").arg(self.file("mail"));
         operator.arg("--resolvers").arg(self.file("resolv.conf"));
+        operator.arg("--time").arg(self.file("time"));
         operator
             .arg("--store")
             .arg(self.server.file("mail.store"))
@@ -370,6 +389,7 @@ impl Place {
             .arg(self.server.run());
         command.arg("--mail").arg(self.file("mail"));
         command.arg("--resolvers").arg(self.file("resolv.conf"));
+        command.arg("--time").arg(self.file("time"));
         if role == "web" {
             command.arg("--scratch").arg(self.file("scratch"));
         }
@@ -699,8 +719,16 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         scope.spawn(|| world.answer_names());
         scope.spawn(|| world.take_mail());
 
+        // Nothing is written into the store by a clock that is wrong.
+        place.hear(3600);
         // An empty store: everything waits.
         let services = SERVICES.map(|role| place.serve(role));
+        for service in &services {
+            service.says("waiting-for-time");
+        }
+        let (well, line) = place.told("accept-terms", b"");
+        assert_eq!((well, &line["error"]), (false, &json!("clock")));
+        place.hear(0);
         for service in &services {
             service.says("waiting-for-setup");
         }
@@ -760,8 +788,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         authority.certify(&issuance);
         receive.says("ready");
         web.says("ready");
-        // No time service runs in a test.
-        assert_eq!(attention(&place), ["no-network-time", "backup"]);
+        assert_eq!(attention(&place), ["backup"]);
 
         let over = &world.over;
         let (socket, fetch) = place.fetch(&authority.root);
@@ -828,7 +855,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             let working = Duration::from_millis(super::super::api::EXECUTION_MS).as_secs();
             assert!(reader.patience() > working + 30);
         }
-        assert_eq!(attention(&place), ["no-network-time"]);
+        assert_eq!(attention(&place), [""; 0]);
         let sent = place.told("status", b"").1;
         assert!(sent.get("oldest_unsent_minutes").is_none(), "{sent}");
         let events = place.done("logs 5", b"");
@@ -849,6 +876,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         // The machine is lost. The backup is from before the answers were
         // sent, so in it they still wait.
         let mut place = Place::new(names);
+        place.hear(0);
         let services = SERVICES.map(|role| place.serve(role));
         for service in &services {
             service.says("waiting-for-setup");

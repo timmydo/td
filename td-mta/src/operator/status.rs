@@ -1,17 +1,10 @@
 //! Whether the mail server is well, and what its domains need in DNS.
 use super::{backup, date, edits, json_text, network_time, ports, Answer, Context, Refusal};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use td_mta::tddb::{records, Mx};
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
-const CLOCK_MS: i64 = 5 * 60_000;
-
-/// This machine's own time.
-fn machine_ms() -> i64 {
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    now.map_or(0, |now| i64::try_from(now.as_millis()).unwrap_or(i64::MAX))
-}
 
 /// The fields of a status line, and what of them needs a person.
 struct Report {
@@ -65,13 +58,15 @@ impl Context<'_> {
         report.attend(queue.held > 0, "route-repair");
 
         // Without it mail is still sent, but nothing is given up or removed.
-        let heard = network_time::read();
+        let heard = network_time::read(&self.options.time);
         report.field("network_time", format_args!("{}", heard.is_some()));
         report.attend(heard.is_none(), "no-network-time");
+        let usable = network_time::usable(&self.options.time);
+        report.attend(!usable, "machine-clock");
         // The store's clock never goes back. After it ran ahead it stands
         // still, and so does every wait for a next attempt.
-        let ahead = now.saturating_sub(heard.unwrap_or(machine_ms()));
-        report.attend(ahead > CLOCK_MS, "store-clock-ahead");
+        let clock = heard.unwrap_or_else(network_time::machine);
+        report.attend(network_time::ahead(now, clock), "store-clock-ahead");
 
         let [used, most] = backup::space(self.options)?;
         report.field("store_bytes", format_args!("{used}"));

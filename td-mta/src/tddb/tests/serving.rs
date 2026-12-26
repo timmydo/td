@@ -4,7 +4,7 @@ use super::{
     certificate::Authority,
     settings::{issued, soon, LINE},
     store_server::Store as Server,
-    whole::hand_in,
+    whole::{hand_in, hear},
     *,
 };
 use crate::{
@@ -105,11 +105,14 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
         let tell = std::sync::Mutex::new(tell.clone());
         move |said| tell.lock().unwrap().send((name, said)).unwrap()
     };
+    let time = dir.path().join("time");
+    hear(&time, 0);
     let names = ["receive", "web", "relay", "upkeep", "acme"];
     let own = names.map(|name| (say(name), super::budget()));
     let [receive, web, relay, upkeep, acme] = own.each_ref().map(|(say, budget)| Process {
         store: Store { budget, ..store },
         machine: &machine,
+        time: &time,
         look: Duration::from_millis(100),
         stop: &stop,
         say,

@@ -46,7 +46,9 @@ statements.
 
 A delivery or a JMAP write is acknowledged only after its transaction is
 durable. When the answer to a transaction is lost, the process asks the
-store what became of it and never sends it again blindly. When a transaction
+store what became of it and never sends it again blindly. Only if the store
+does not say so before the job's time is over does the sender hear that it
+should try again, and the message can then be there twice. When a transaction
 is refused because something else changed the account first, nothing was
 written: the process reads again and retries within its deadline, unless the
 client named the state it expected.
@@ -164,6 +166,14 @@ Thirty days after the end the store forgets that it sent the message, or that
 it gave up. It goes by its own clock for that, right or wrong: the sender's
 copy stays, and what is over must never fill the account that new mail comes
 to.
+
+The store's clock never goes back: what a clock that ran ahead once left in it
+stays, and until that time has come nothing that failed is tried again. So no
+service and no command writes under a clock that is more than five minutes
+ahead of the network's time, or that the time service finds more than a day
+off, which only a person can correct. After a start they wait for the time
+service, for ten minutes at most: if it hears nothing at all, the machine's
+clock has to do.
 
 ## Not supported
 
@@ -416,6 +426,7 @@ mail server that is down cannot report that it is.
 | `unsent-mail` | a message waits for more than four hours: `logs` says why |
 | `route-repair` | `smart-host-set` with the right password, or `route-repair` |
 | `no-network-time` | mail comes and goes, but nothing is given up or removed; see the time service |
+| `machine-clock` | nothing works before the clock is right: `td-time status` says why the time service left it as it is |
 | `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
 | `store-nearly-full` | four fifths of the store are used |
 | `backup` | the last backup is older than a day and a half, or there is none |

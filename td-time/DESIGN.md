@@ -74,8 +74,10 @@ startup repairs localtime from that committed name after interruption.
 The compositor reloads the selected zone when its setting bytes change. Persisted status is public
 read-only data with boot identity and monotonic age and never a source of
 authorization. The mail server reads its `last-sync` line, whose fields are
-the UTC time, the boot identity and the uptime in milliseconds: it gives up
-on old mail only while its clock agrees with it (td-mta/SERVER.md).
+the UTC time, the boot identity and the uptime in milliseconds, and whether
+its `last-result` line says that the clock differs by more than one day: it
+works only under a clock that does not run ahead, and gives up on old mail
+only while its own clock agrees with the network's (td-mta/SERVER.md).
 
 The CLI status reports current UTC, configured timezone, RTC UTC when
 readable, automatic mode, last successful synchronization and its age,
