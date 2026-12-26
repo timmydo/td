@@ -899,9 +899,11 @@ mod tests {
             start.elapsed()
         );
         // EOF is READY, not "no data": the writer is gone, so a read returns 0
-        // at once. This is the arm that makes `read -t` terminate at all.
+        // at once. This is the arm that makes `read -t` terminate at all. A
+        // program another test starts holds a copy of the writer until its exec,
+        // so the end may take a moment: hence a timeout here and for the reader.
         drop(writer);
-        assert_eq!(poll_readable(fd, 0), Ok(true));
+        assert_eq!(poll_readable(fd, 5_000), Ok(true));
 
         // A timeout is honoured rather than ignored: an empty pipe whose writer
         // is still alive must take at least the time asked for.
@@ -924,7 +926,7 @@ mod tests {
         }
         assert_eq!(poll_writable(sink, 1), Ok(false));
         drop(reader);
-        assert_eq!(poll_writable(sink, 0), Ok(true));
+        assert_eq!(poll_writable(sink, 5_000), Ok(true));
 
         // The two arguments the wrapper refuses rather than passes on. Both
         // would be ANSWERED by poll — a negative descriptor is ignored and
