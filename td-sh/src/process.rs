@@ -2545,71 +2545,72 @@ pub fn exec_external(
     run_external(sh, argv, path, arg0, false)
 }
 
+/// What an operand of `kill` names at a prompt.
+enum Target {
+    /// The job at this place in the table.
+    Job(usize),
+    NoJob,
+    /// What the program makes of it: a process or a group.
+    Other,
+}
+
+fn target(sh: &Shell, word: &str) -> Target {
+    if word.starts_with('%') {
+        return sh.jobs.position(word).map_or(Target::NoJob, Target::Job);
+    }
+    // The group of a job is the same number with a `-`.
+    let id = word.strip_prefix('-').unwrap_or(word).parse().ok();
+    let led = id.and_then(|id| sh.jobs.led_by(id));
+    led.map_or(Target::Other, Target::Job)
+}
+
 /// `kill` at a prompt, which is a program and knows no jobs: a job named by its
-/// `%` spec or by its `$!` becomes the process group it runs in.
+/// `%` spec or by its `$!` becomes the process group it runs in. Each job has a
+/// run of the program to itself, whose status says whether it got the signal.
 fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>) -> R<()> {
     let mut signal = None;
-    let mut operands = 1;
+    let mut at = 1;
     let mut ended = false;
-    while let Some(option) = argv.get(operands).and_then(|arg| arg.strip_prefix('-')) {
+    while let Some(option) = argv.get(at).and_then(|arg| arg.strip_prefix('-')) {
         // Once the signal is known, a number with a `-` is a group.
         if signal.is_some() && option.parse::<u32>().is_ok() {
             break;
         }
-        operands += 1;
+        at += 1;
         match option {
             "-" => {
                 ended = true;
                 break;
             }
-            "s" | "n" => {
-                signal = argv.get(operands).map(String::as_str);
-                operands += 1;
+            // Its operands are signals.
+            "l" | "L" | "t" | "-list" | "-table" => {
+                return run_external(sh, argv, path, arg0, false);
             }
-            _ => signal = Some(option),
+            "s" | "n" | "-signal" => {
+                signal = argv.get(at).map(String::as_str);
+                at += 1;
+            }
+            _ => signal = Some(option.strip_prefix("-signal=").unwrap_or(option)),
         }
+    }
+    let mut operands = argv.get(at..).unwrap_or(&[]);
+    if operands.is_empty() {
+        return run_external(sh, argv, path, arg0, false);
     }
     let allowance = sh.allowance.share();
-    let mut words = Vec::new();
-    let mut add = |word: std::fmt::Arguments<'_>| {
+    let add = |words: &mut Vec<String>, word: std::fmt::Arguments<'_>| {
         let word = crate::allocation::format_in(&allowance, word).map_err(|_| Sig::Allocation)?;
-        crate::allocation::push_in(&allowance, &mut words, word).map_err(exec::oom)
+        crate::allocation::push_in(&allowance, words, word).map_err(exec::oom)
     };
-    for word in argv.iter().take(operands) {
-        add(format_args!("{word}"))?;
+    let mut words = Vec::new();
+    for word in argv.iter().take(at) {
+        add(&mut words, format_args!("{word}"))?;
     }
     // A group is a number with a `-`, which is no option past this.
-    if !ended && argv.len() > operands {
-        add(format_args!("--"))?;
+    if !ended {
+        add(&mut words, format_args!("--"))?;
     }
-    let mut named = Vec::new();
-    for word in argv.iter().skip(operands) {
-        let at = if word.starts_with('%') {
-            sh.jobs.position(word)
-        } else {
-            // Its group is the same number with a `-`.
-            let id = word.strip_prefix('-').unwrap_or(word).parse().ok();
-            id.and_then(|id| sh.jobs.led_by(id))
-        };
-        match at.map(|at| (at, sh.jobs.target(at))) {
-            Some((at, Some((id, pause)))) => {
-                add(format_args!("-{id}"))?;
-                let job = (at, pause);
-                crate::allocation::push_in(&sh.allowance, &mut named, job).map_err(exec::oom)?;
-            }
-            None if !word.starts_with('%') => add(format_args!("{word}"))?,
-            _ => {
-                let why = crate::allocation::format_in(
-                    &allowance,
-                    format_args!("kill: {word}: no such job"),
-                );
-                let _ = exec::diag(sh, &why.map_err(|_| Sig::Allocation)?);
-                sh.set_status(1);
-                return Ok(());
-            }
-        }
-    }
-    run_external(sh, &words, path, arg0, false)?;
+    let options = words.len();
     let is = |names: &[&str]| {
         // `-s` and `-n` may have it in their own word.
         let attached = signal.and_then(|given| given.strip_prefix(['s', 'n']));
@@ -2626,18 +2627,62 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
     let ends = signal.is_none() || is(&["TERM", "15", "HUP", "1", "KILL", "9"]);
     let resumes = is(&["CONT", "18"]);
     let stops = is(&["STOP", "19"]);
-    if sh.status == 0 {
-        for (at, _) in &named {
-            if ends {
-                sh.jobs.end(*at);
-            } else if resumes {
-                sh.jobs.go_on(*at);
-            } else if stops {
-                sh.jobs.stop(*at);
+    let mut status = 0;
+    while let Some((word, rest)) = operands.split_first() {
+        words.truncate(options);
+        operands = rest;
+        let (at, pause) = match target(sh, word) {
+            Target::Other => {
+                add(&mut words, format_args!("{word}"))?;
+                while let Some((word, rest)) = operands.split_first() {
+                    if !matches!(target(sh, word), Target::Other) {
+                        break;
+                    }
+                    add(&mut words, format_args!("{word}"))?;
+                    operands = rest;
+                }
+                run_external(sh, &words, path, arg0, false)?;
+                status = if sh.status == 0 { status } else { sh.status };
+                continue;
             }
+            Target::Job(at) => match sh.jobs.target(at) {
+                Some((id, pause)) => {
+                    add(&mut words, format_args!("-{id}"))?;
+                    (at, pause)
+                }
+                None => {
+                    status = no_such_job(sh, word)?;
+                    continue;
+                }
+            },
+            Target::NoJob => {
+                status = no_such_job(sh, word)?;
+                continue;
+            }
+        };
+        run_external(sh, &words, path, arg0, false)?;
+        if sh.status != 0 {
+            status = sh.status;
+        } else if ends {
+            sh.jobs.end(at);
+        } else if resumes {
+            sh.jobs.go_on(at);
+        } else if stops {
+            sh.jobs.stop(at);
         }
+        // Not before the job knows, or its threads would do more.
+        drop(pause);
     }
+    sh.set_status(status);
     Ok(())
+}
+
+/// The status of a `kill` that this is an operand of.
+fn no_such_job(sh: &mut Shell, word: &str) -> R<i32> {
+    let why = format_args!("kill: {word}: no such job");
+    let why = crate::allocation::format_in(&sh.allowance, why).map_err(|_| Sig::Allocation)?;
+    let _ = exec::diag(sh, &why);
+    Ok(1)
 }
 
 /// Spawn `file` as argv[0] `word` for `run_external`. A command that leads a

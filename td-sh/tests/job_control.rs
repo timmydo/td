@@ -1998,6 +1998,27 @@ fn a_program_within_a_job_is_waited_for_by_its_pid() -> Result<(), Box<dyn std::
     Ok(())
 }
 
+/// Each operand of `kill` is signalled for itself, so one that cannot be leaves
+/// the jobs beside it no other than they are.
+#[test]
+fn a_bad_operand_of_kill_hides_no_job() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    shell.shown("( read x <&9; echo go''t=$x ) &")?;
+    for operands in ["%1 99999999", "99999999 %1", "%9 %1", "%1 %9"] {
+        for (signal, state) in [("STOP", "Stopped"), ("CONT", "Running")] {
+            let line = format!("kill -{signal} {operands}; echo sta''tus=$?; jobs");
+            let shown = shell.shown(&line)?;
+            assert!(shown.contains("status=1\r\n"), "{line}: {shown:?}");
+            assert!(shown.contains(state), "{line}: {shown:?}");
+        }
+    }
+    let shown = shell.shown("kill %1 99999999")?;
+    shell.told(shown, "Terminated")?;
+    Ok(())
+}
+
 /// A stage that ends takes back its own trap, and none that another stage has set
 /// since.
 #[test]
@@ -2018,6 +2039,25 @@ fn a_stage_that_ends_leaves_the_others_their_traps() -> Result<(), Box<dyn std::
     let_on(&second)?;
     shell.transcript.until(b"got=on\r\n");
     shell.told(String::new(), "Done")?;
+    Ok(())
+}
+
+/// `kill -l` is asked about signals, and none of its operands is a job.
+#[test]
+fn kill_lists_signals_whatever_jobs_there_are() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    executable(&shell, "kill", b"#!./child\necho \"asked: $*\"\n", 0o755)?;
+    shell.shown("exec 9<> hold; PATH=$PWD:$PATH")?;
+    shell.shown("./child -c 'read x <&9; echo go\"\"t=$x' &")?;
+    for option in ["-l", "-L", "--list", "-t", "--table"] {
+        let shown = shell.shown(&format!("[ \"$(kill {option} $! %1)\" = \"asked: {option} $! %1\" ]; echo sta''tus=$?; kill {option} $! %1"))?;
+        assert!(shown.contains("status=0\r\n"), "{option}: {shown:?}");
+        assert!(shown.contains(&format!("asked: {option} ")), "{shown:?}");
+        assert!(shown.contains(" %1\r\n"), "{option}: {shown:?}");
+    }
+    let_on(&hold)?;
+    shell.transcript.until(b"got=on\r\n");
     Ok(())
 }
 
