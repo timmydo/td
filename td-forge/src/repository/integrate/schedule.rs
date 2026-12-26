@@ -128,11 +128,20 @@ fn round(
         }
         let state = match one(admission, path, &queue, item, (through, against), who)? {
             Some(state) => state,
-            // The one below is prepared again, unless the owner decided on it.
+            // Those below are prepared again, from the lowest that is replayed
+            // otherwise now, unless the owner decided on one of them.
             None => {
-                if let Some((lower, on)) = queue.lower(item) {
+                let mut upper = item;
+                for _ in 0..stack::MOST {
+                    let Some((lower, on)) = queue.lower(upper) else {
+                        break;
+                    };
                     let state = one(admission, path, &queue, lower, on, who)?;
                     tell(lower, state.unwrap_or("moved"))?;
+                    if state.is_some() {
+                        break;
+                    }
+                    upper = lower;
                 }
                 "moved"
             }

@@ -8,6 +8,7 @@ use std::path::{Component, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use td_alloc::SmallText;
 mod sandbox;
 pub(crate) use sandbox::child;
 
@@ -316,9 +317,29 @@ fn verdict(reply: &[u8]) -> Option<(&str, &'static str)> {
 
 /// A review that runs, as the forge is told of it.
 struct Run<'scope> {
-    topic: String,
+    topic: SmallText<211>,
     tip: Id,
     thread: std::thread::ScopedJoinHandle<'scope, ()>,
+}
+
+/// A thread for the next review. The forge counts a review once it offers
+/// it, so what may fail to start is there before.
+struct Idle<'scope> {
+    hand: std::sync::mpsc::SyncSender<Offer>,
+    thread: std::thread::ScopedJoinHandle<'scope, ()>,
+}
+
+impl<'scope> Idle<'scope> {
+    fn give(self, offer: Offer) -> Result<Run<'scope>, Failure> {
+        let topic = SmallText::copy(&offer.topic).ok_or_else(invalid)?;
+        let tip = offer.tip;
+        self.hand.send(offer).map_err(|_| invalid())?;
+        Ok(Run {
+            topic,
+            tip,
+            thread: self.thread,
+        })
+    }
 }
 
 impl Reviewer<'_> {
@@ -349,7 +370,7 @@ impl Reviewer<'_> {
         let mut names = [0; 1536];
         let mut out = io::Cursor::new(names.as_mut_slice());
         for run in runs.iter().flatten() {
-            write!(out, " {} {}", run.topic, run.tip)?;
+            write!(out, " {} {}", run.topic.as_str(), run.tip)?;
         }
         let used = out.position() as usize;
         let names = names.get(..used).and_then(|n| std::str::from_utf8(n).ok());
@@ -690,6 +711,7 @@ impl Reviewer<'_> {
         scope: &'scope std::thread::Scope<'scope, '_>,
     ) -> Result<(), Failure> {
         let mut runs = [const { None::<Run<'_>> }; RUNS];
+        let mut idle = None::<Idle<'_>>;
         let mut pause = Duration::ZERO;
         loop {
             // Taking the configuration away ends it, after its reviews.
@@ -704,22 +726,33 @@ impl Reviewer<'_> {
                 continue;
             }
             let started = Instant::now();
-            let wait = match self.next(admission, WAIT, &runs) {
-                Ok(None) => {
+            let ready = match idle.take() {
+                Some(ready) => Ok(ready),
+                None => self.stand_by(admission, conf, scope),
+            };
+            let asked = ready.and_then(|ready| Ok((self.next(admission, WAIT, &runs)?, ready)));
+            let wait = match asked {
+                Ok((None, ready)) => {
+                    idle = Some(ready);
                     pause = Duration::ZERO;
                     // The forge waited, unless something is wrong.
                     Duration::from_secs(1).saturating_sub(started.elapsed())
                 }
-                Ok(Some(offer)) => {
+                Ok((Some(offer), ready)) => {
                     pause = Duration::ZERO;
                     let slot = runs.iter_mut().find(|run| run.is_none());
                     let slot = slot.ok_or_else(invalid)?;
-                    match self.start(admission, conf, scope, offer) {
-                        Ok(run) => *slot = Some(run),
+                    match ready.give(offer) {
+                        Ok(run) => {
+                            *slot = Some(run);
+                            Duration::ZERO
+                        }
                         // Not named, it ends with the next question.
-                        Err(e) => report(None, e),
+                        Err(e) => {
+                            report(None, e);
+                            REST
+                        }
                     }
-                    Duration::ZERO
                 }
                 Err(e) => {
                     if pause.is_zero() {
@@ -733,27 +766,27 @@ impl Reviewer<'_> {
         }
     }
 
-    /// Give an offered review beside the others. One that failed keeps its
-    /// place, and so its push, for `REST` more.
-    fn start<'scope>(
+    /// A thread that gives the review it is handed, beside the others. One
+    /// that failed keeps its place, and so its push, for `REST` more.
+    fn stand_by<'scope>(
         &'scope self,
         admission: &'scope (impl Reservations + Sync),
         conf: &'scope Path,
         scope: &'scope std::thread::Scope<'scope, '_>,
-        offer: Offer,
-    ) -> Result<Run<'scope>, Failure> {
-        let topic =
-            td_alloc::string_in(admission, &offer.topic).map_err(|_| refs::Error::Allocation)?;
-        let tip = offer.tip;
+    ) -> Result<Idle<'scope>, Failure> {
+        let (hand, offers) = std::sync::mpsc::sync_channel::<Offer>(1);
         let thread = std::thread::Builder::new()
             .name("review".into())
             .spawn_scoped(scope, move || {
+                let Ok(offer) = offers.recv() else {
+                    return;
+                };
                 if let Err(e) = self.review(admission, &offer) {
                     report(Some(&offer.topic), e);
                     rest(conf, REST);
                 }
             })?;
-        Ok(Run { topic, tip, thread })
+        Ok(Idle { hand, thread })
     }
 }
 

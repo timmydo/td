@@ -3362,7 +3362,9 @@ and asks for one last line, `VERDICT approve|comment|wait`.
 signed in, beside or without the [check worker](#outbound-check-workers),
 under that person's account. It asks for work whenever it runs fewer
 reviews than `parallel` says, and gives each in a checkout and a sandbox
-of its own. With `once` it serves at most one request and exits, with
+of its own. It asks only once the thread for the review is there, since the
+forge counts a review when it offers it; if none can start it rests, up to a
+minute. With `once` it serves at most one request and exits, with
 an error if the review failed. Once `reviewer.conf` is gone it asks no
 more and ends with success after the reviews that run. One process serves
 from a DIR at a time: a second is refused.

@@ -508,6 +508,10 @@ struct Serving(Child);
 
 impl Serving {
     fn start(account: &Account) -> Self {
+        Self::with(account, &[])
+    }
+
+    fn with(account: &Account, env: &[(&str, &str)]) -> Self {
         let home = account.home.path();
         let path = std::env::var("PATH").unwrap();
         let log = fs::File::options()
@@ -520,6 +524,7 @@ impl Serving {
             .arg(home.join("reviewer"))
             .env("PATH", format!("{}/bin:{path}", home.display()))
             .env("HOME", home)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
@@ -626,4 +631,24 @@ fn a_failed_review_rests_beside_one_that_runs() {
     until("again", || starts("00") == 2);
     assert_eq!(starts("11"), 1);
     assert_eq!(wanted::stands_of(&f, good), "reviewing");
+}
+
+/// The forge counts a review once it is offered, so none is asked for while
+/// the program could not begin it.
+#[test]
+#[ignore = "requires host Git"]
+fn a_program_that_can_start_no_review_takes_none() {
+    let (f, _) = wanted();
+    let account = Account::new(&f, "echo Fine.; echo VERDICT approve");
+    let log = || fs::read_to_string(account.home.join("log")).unwrap_or_default();
+    // No thread gets a stack of this size.
+    let short = Serving::with(&account, &[("RUST_MIN_STACK", "140737488355328")]);
+    until("a complaint", || !log().is_empty());
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert_eq!(log().lines().count(), 1, "{}", log());
+    // It has not asked, so no try is spent.
+    assert_eq!(wanted::stands_of(&f, TOPIC), "offline");
+    drop(short);
+    let _serving = Serving::start(&account);
+    until("a review", || log().contains("reviewer: approve "));
 }

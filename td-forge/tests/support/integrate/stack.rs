@@ -334,9 +334,21 @@ fn a_conflict_with_the_pr_below_names_it() {
     assert_eq!(pile.floor(UPPER), pile.tip(LOWER));
 }
 
-/// Store a candidate on main for all of a branch's push, as if the replay had
+/// Store a candidate for all of a branch's push, as if the replay had
 /// once given this result.
 fn pretend(pile: &Pile, topic: &str, result: &str) {
+    pretend_on(pile, topic, result, 7, None);
+}
+
+/// The same with a ticket of these bytes, on main or on another such one, of
+/// that branch, with that result and the pack that holds it.
+fn pretend_on(
+    pile: &Pile,
+    topic: &str,
+    result: &str,
+    id: u8,
+    below: Option<(u8, &str, &str, [u8; 32])>,
+) {
     use td_db_types::Value::{Bytes, Null, Text, Uint};
     let f = &pile.f;
     let queue = f.run(&["queue", "repo"]);
@@ -347,6 +359,10 @@ fn pretend(pile: &Pile, topic: &str, result: &str) {
     let (decision, previous) = (word(2), word(4));
     let revision = revision.parse().unwrap();
     let (main, tip) = (pile.main(), pile.tip(topic));
+    let against = below.map_or(main.as_str(), |(_, _, result, _)| result);
+    let source = below.map_or(pile.base.clone(), |(_, lower, ..)| pile.tip(lower));
+    let under = below.map(|(id, ..)| [id; 32]);
+    let carried = below.map(|(.., pack)| pack);
     let policy = f.run(&["main-policy", "repo"]);
     let policy = policy.split(' ').next().unwrap().parse().unwrap();
     let guard = [("guard_generation", &[Uint(0)][..])];
@@ -356,20 +372,20 @@ fn pretend(pile: &Pile, topic: &str, result: &str) {
         Uint(revision),
         Text(&tip),
         Uint(previous),
-        Bytes(&[7; 32]),
+        Bytes(&[id; 32]),
         Bytes(&ready.store_epoch),
         Text(&tip),
-        Text(&main),
+        Text(against),
         Text(result),
         Text(&tip),
         Bytes(WHO.as_bytes()),
         Uint(decision),
         Uint(policy),
-        Bytes(&[7; 32]),
-        Text(&pile.base),
+        Bytes(&[id; 32]),
+        Text(&source),
         Uint(1),
-        Null,
-        Null,
+        under.as_ref().map_or(Null, |id| Bytes(id)),
+        carried.as_ref().map_or(Null, |pack| Bytes(pack)),
     ];
     let why = f.db.abort_as(support::SCHEMA, &[("prepare", &args)]).1;
     assert_eq!(why, None);
@@ -419,6 +435,48 @@ fn a_pr_below_that_is_replayed_otherwise_now_is_prepared_again() {
     );
     assert!(said.contains(&("moved".into(), UPPER.into())), "{said:?}");
     assert!(!visible(&view(&pile.f, "")).contains("Conflicts with work/lower"));
+}
+
+/// Both lower ones are replayed otherwise now: the lowest comes first.
+#[test]
+#[ignore = "requires host Git"]
+fn a_whole_stack_that_is_replayed_otherwise_now_is_prepared_again() {
+    let pile = Pile::two("branch");
+    pile.start(TOP, &local(UPPER));
+    pile.push(TOP, "a/top.rs", "top\n");
+    pile.start(OTHER, &pile.base);
+    pile.push(OTHER, "a/other.rs", "other\n");
+    pile.prepare();
+    // The pack that a PR on the other one carries.
+    let side = "refs/heads/work/side";
+    pile.start(side, &local(OTHER));
+    pile.push(side, "a/side.rs", "side\n");
+    let root = pile.f.scratch.path();
+    let before = packs(root);
+    pile.prepare();
+    let mut new = packs(root);
+    new.retain(|p| !before.contains(p));
+    assert_eq!(new.len(), 1, "{new:?}");
+    let pack = new.first().unwrap();
+    let pack = id32(pack.file_stem().unwrap().to_str().unwrap());
+    // As if the lowest had once given that one's result.
+    let (lower, upper) = (pile.result(OTHER), pile.tip(LOWER));
+    pretend_on(&pile, LOWER, &lower, 7, None);
+    pretend_on(&pile, UPPER, &upper, 8, Some((7, LOWER, &lower, pack)));
+    assert_eq!(pile.state(UPPER), "stacked");
+    let said = pile.prepare();
+    let first = said.iter().position(|s| s.0 == "prepared");
+    assert_eq!(
+        first.and_then(|n| said.get(n)).unwrap().1,
+        LOWER,
+        "{said:?}"
+    );
+    assert_eq!(pile.under(UPPER), pile.result(LOWER));
+    assert_eq!(pile.under(TOP), pile.result(UPPER));
+    for topic in [LOWER, UPPER, TOP] {
+        pile.land(topic);
+        pile.prepare();
+    }
 }
 
 #[test]

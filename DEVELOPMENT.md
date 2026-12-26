@@ -333,9 +333,9 @@ git push -u origin HEAD:refs/heads/<upper>
 The forge sees that the branch contains the other pull request's tip. The
 upper one shows only its own commits and lands after the lower one. When
 the lower one is amended, rebased or lands, the forge replays the upper one
-by itself; you need not rebase for that. If its page says "Conflicts with
-<lower>", rebase your own commits onto that branch's new tip and push with
-the lease:
+by itself; you need not rebase for that. If its row in the review queue says
+"Conflicts with <lower>", rebase your own commits onto that branch's new tip
+and push with the lease:
 
 ```text
 git rebase --onto origin/<lower> <old lower tip>
