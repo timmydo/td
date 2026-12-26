@@ -353,9 +353,13 @@ impl<'r, 's> Worker<'r, 's> {
             return Ok(());
         }
         self.asked = Instant::now();
-        match self.renew() {
+        let mut renewed = self.renew();
+        if renewed == Err(Halt::Configuration) {
+            let adopted = self.adopt().map_err(Halt::from);
+            renewed = adopted.and_then(|()| self.renew());
+        }
+        match renewed {
             Ok(()) => Ok(()),
-            Err(Halt::Configuration) => self.adopt(),
             // The store may be back before the lease ends.
             Err(halt) if halt != Halt::Lost && self.held.elapsed() < self.relay.patience.lease => {
                 Ok(())

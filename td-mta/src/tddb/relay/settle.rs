@@ -274,6 +274,8 @@ impl Worker<'_, '_> {
         let selection = self.service.selection.generation;
         // A route's health is for the relay that has the route to judge.
         let judge = self.lease == Some(attempt.lease) && attempt.boot == relay.boot;
+        // A failure under the last configuration says nothing about this one.
+        let tried = self.service.selection == relay.service.selection;
         let done = self.commit(None, |db, now| {
             let mut settlement = Settlement {
                 route: relay.route,
@@ -327,7 +329,7 @@ impl Worker<'_, '_> {
             }
             if judge && !settlement.next.is_empty() {
                 let verdict = match (&report.reached, report.route) {
-                    (_, Some(failure)) => Some(Some(failure)),
+                    (_, Some(failure)) => tried.then_some(Some(failure)),
                     (Reached::Answer(answer), None) if !answer.refuses() => Some(None),
                     _ => None,
                 };

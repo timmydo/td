@@ -94,6 +94,23 @@ impl Smarthost for Closed {
     }
 }
 
+/// A smart host that refuses the password, while another configuration is
+/// selected.
+struct Replaced<'a>(&'a Site);
+impl Smarthost for Replaced<'_> {
+    type Wire<'w>
+        = Box<[u8; TLS_WIRE_BYTES]>
+    where
+        Self: 'w;
+    fn connect<'w>(
+        &'w mut self,
+        _: &mut Hold<'_>,
+    ) -> Result<Connected<Self::Wire<'w>>, Unreachable> {
+        select(self.0);
+        Err(Unreachable(Some(Failure::Auth)))
+    }
+}
+
 /// What a relay process keeps between its turns.
 struct Process {
     guard: Mutex<Guard>,
@@ -648,6 +665,49 @@ fn a_smart_host_that_fails_is_left_alone_for_a_while() {
             until(&site, &relay, &mut host, id, |states| states == [4, 4]);
         }
         assert_eq!(host.taken().len(), 2);
+    });
+}
+
+#[test]
+fn new_configurations_do_not_cost_a_slow_message_the_route() {
+    let site = short_leases();
+    let process = Process::new(1);
+    let id = message(&site);
+    let answer = |heard: Heard<'_>| {
+        if matches!(heard, Heard::Message(_)) {
+            // Each before another renewal, and longer than a lease in all.
+            for _ in 0..3 {
+                select(&site);
+                std::thread::sleep(Duration::from_secs(4));
+            }
+            let other = Process::new(2);
+            let other = other.relay(site.service());
+            assert_eq!(other.step(&mut Closed(Failure::Network)), Ok(Turn::Busy));
+        }
+        polite(heard)
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = short(process.relay(site.service()));
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        assert_eq!(host.taken().len(), 1);
+    });
+    assert_eq!(states(&site, &id), [4, 4]);
+}
+
+#[test]
+fn a_password_refused_before_is_not_held_against_a_new_configuration() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let id = message(&site);
+    let relay = process.relay(site.service());
+    assert_eq!(relay.step(&mut Replaced(&site)), Ok(Turn::Done));
+    assert_eq!(states(&site, &id), [3, 3]);
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        let relay = process.relay(site.service());
+        until(&site, &relay, &mut host, &id, |states| states == [4, 4]);
+        assert_eq!(host.taken().len(), 1);
     });
 }
 
