@@ -97,45 +97,12 @@ EmailSubmission-updated CHANGE in the same transaction, even when only local
 diagnostics change. Mailbox/Email/Thread changes are added only when their
 objects actually change (for example a local failure notice).
 
-Explicit restored-store release instead renews the store epoch and advances
-all history floors to their current sequence in the quarantine transaction;
-old incremental states cannot cross this boundary.
-
-Recovery's `recipient_sweep::Sweep` enforces the current-state combinations
-above after local row-codec checks, along with exact ordinal coverage and the
-completedAt/notification/whole-submission cancellation rules below. It checks
-required reply codes and separators, not full JMAP normalization. This is a
-final-view consistency check: retained replies do not establish transition
-history, worker identity or a valid fence. Those remain transaction/dispatcher
-obligations. Queue errors identify the submission and optional recipient ordinal.
-
-A change of a submission or its recipients is checked as a whole before it is
-committed, with the exact set of ordinals. An inconsistent group refuses the entire
-transaction. The core also preserves existing immutable
-submission/envelope identity, the uncertainty latch, retained attempt history
-and one-way failure-notice state, plus an already-present completedAt. For an existing submission, None cannot advance
-directly to Stored: Pending must commit first. An already completed
-submission with None must retain None. With an initially consistent group,
-first cancellation cannot introduce Pending: a final Canceled recipient
-PUT for an existing None-to-Pending submission causes Conflict. The core
-also preserves RCPT replies from existing InFlight/Body or
-InFlight/AcceptancePossible rows until a later attempt commits Prepared. A
-final Canceled row preserves both original replies, including from an
-active Prepared or Body attempt. The core refuses revival or a new attempt
-on terminal recipients, preserves Accepted/Canceled state, allows Failed
-only to remain Failed or join whole-group cancellation, and keeps terminal
-OutcomeUnknown terminal and uncertain. Terminal phase, uncertainty and
-actual replies are fixed, with a reason change only for Failed becoming
-Canceled; diagnostic text can still change.
-A final DELETE of an existing Submission also requires completedAt in the
-original row: completion must commit separately before removal. This
-protects existing unfinished consistent groups, not retention age or
-permission to destroy a completed record. Storing a Pending notice before
-deletion remains a service obligation. The core compares final PUTs and
-final Submission DELETEs with original rows before writing, so repeated
-keys cannot reset history within a transaction. Full transition checks,
-creation and deletion authorization, and attempt fences remain service
-obligations.
+Every change of a submission commits against the account's change sequence
+that it was planned from; if another change came first, nothing is written
+and it is planned again. A result is recorded only for a recipient that is
+InFlight for the same attempt at the phase the worker read; anything else
+refuses the whole transaction. A submission is removed only after its
+completedAt was committed, never while its failure notice is Pending.
 
 ## 3. Attempt and restart transitions
 

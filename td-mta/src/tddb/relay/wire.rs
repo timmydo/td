@@ -5,7 +5,6 @@ use crate::{
     clock::RuntimeClock,
     format::row::MAX_SMTP_REPLY,
     ports::{Deadline, Error},
-    recipient_sweep::reply_class,
     smtp_data_encode::Body as Encoding,
     smtp_relay_auth::Session,
     smtp_relay_body as body,
@@ -35,7 +34,11 @@ const TURN: Duration = Duration::from_millis(5);
 pub(super) struct Reply(pub(super) String);
 impl Reply {
     pub(super) fn class(&self) -> Option<u16> {
-        reply_class(Some(&self.0))
+        let bytes = self.0.as_bytes();
+        let [class @ b'2'..=b'5', b'0'..=b'5', b'0'..=b'9'] = bytes.get(..3)? else {
+            return None;
+        };
+        matches!(bytes.get(3), None | Some(b' ')).then(|| u16::from(class - b'0'))
     }
     /// It refuses, for now or for good.
     pub(super) fn refuses(&self) -> bool {
@@ -220,6 +223,28 @@ impl<'w, B: TlsWireStorage> Conversation<'w, B> {
             };
             silence.turn(exchange.progress())?;
             hold()?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reply;
+
+    #[test]
+    fn a_reply_is_classed_by_its_whole_code() {
+        for (text, class) in [
+            ("250", Some(2)),
+            ("451 4.3.0 later", Some(4)),
+            ("550 no", Some(5)),
+            ("25", None),
+            ("150 no", None),
+            ("290 no", None),
+            ("2500", None),
+            ("250-more", None),
+            ("", None),
+        ] {
+            assert_eq!(Reply(text.to_owned()).class(), class, "{text}");
         }
     }
 }

@@ -26,26 +26,11 @@ mod compose_text;
 use td_mta::{
     bounded, config, format, ids, limits, ownership, performance, ports, store_paths, wire,
 };
-pub use td_mta::{mailbox_sweep, reference_sweep};
 #[path = "../src/admission.rs"]
 #[allow(unused)] // Keep quota/work helpers in this measured source compilation.
 mod admission;
-#[path = "../src/row_references.rs"]
-#[allow(unused)]
-mod row_references;
-use row_references as measured_row_references;
-use td_mta::{email_mutation, mailbox_mutation, mailbox_parents};
-#[path = "../src/mailbox_sweep.rs"]
-#[allow(unused)]
-mod measured_mailbox_sweep;
-#[path = "../src/recipient_sweep.rs"]
-#[allow(unused)]
-mod recipient_sweep;
-use recipient_sweep as measured_recipient_sweep;
-#[path = "../src/reference_sweep.rs"]
-#[allow(unused)]
-mod measured_reference_sweep;
 pub use td_mta::smtp_wire;
+use td_mta::{email_mutation, mailbox_mutation};
 #[path = "../src/store_fs.rs"]
 #[allow(unused)] // Second compilation; the library build remains the lint authority.
 pub mod store_fs;
@@ -117,10 +102,6 @@ fn hot_paths() {
         black_box(digest.finish().unwrap());
 
         store_paths();
-        measured_row_references::tests::probe();
-        measured_reference_sweep::tests::probe();
-        measured_recipient_sweep::tests::probe();
-        measured_mailbox_sweep::tests::probe();
         let mut line = td_mta::smtp_wire::LineReader::new(&mut scratch).unwrap();
         assert!(!line.feed(black_box(b"EHLO example")).unwrap().complete);
         assert!(line.feed(black_box(b".test\r\n")).unwrap().complete);
@@ -12747,8 +12728,6 @@ fn main() {
     mime_unfold();
     header_raw();
 
-    mailbox_parent_walks();
-
     hot_paths();
     println!("rust-allocation-probe-v1: counter-model forwarding hot-paths passed");
 }
@@ -12897,110 +12876,6 @@ fn tls_remote_chain() {
         );
     }
     println!("tls-{scenario}-allocation-v1: rust passed");
-}
-
-fn mailbox_parent_walks() {
-    use td_mta::{
-        format::{
-            key::Key,
-            row::{MailboxRow, Row},
-            ObjectType, Sequence, Table,
-        },
-        ids::{AccountId, MailboxId, StoreEpoch},
-        mailbox_parents::{Error, ParentWalk},
-        ports::{self, ChangeCursor, ChangeStep, ReadView, Record, ViewIdentity},
-    };
-    struct View {
-        identity: ViewIdentity,
-        cycle: bool,
-    }
-    impl ReadView for View {
-        fn identity(&self) -> ViewIdentity {
-            self.identity
-        }
-        fn next_change(
-            &mut self,
-            _: ChangeCursor,
-            _: ObjectType,
-        ) -> Result<ChangeStep, ports::Error> {
-            Err(ports::Error::Invalid)
-        }
-        fn next<'a>(
-            &mut self,
-            _: Table,
-            _: Option<&[u8]>,
-            _: &'a mut [u8],
-            _: &'a mut [u8],
-        ) -> Result<Option<Record<'a>>, ports::Error> {
-            Err(ports::Error::Invalid)
-        }
-        fn get<'a>(
-            &mut self,
-            key: Key<'_>,
-            value: &'a mut [u8],
-        ) -> Result<Option<(Row<'a>, Sequence)>, ports::Error> {
-            let Key::Mailbox(id) = key else {
-                return Err(ports::Error::Invalid);
-            };
-            let parent = match id.as_bytes().first().copied() {
-                Some(0) => Some(1),
-                Some(1) => Some(if self.cycle { 0 } else { 2 }),
-                Some(2) => None,
-                _ => return Ok(None),
-            };
-            let row = Row::Mailbox(MailboxRow {
-                name: "folder",
-                parent: parent.map(|v| MailboxId::from_bytes([v; 16])),
-                role: None,
-                sort_order: 0,
-                subscribed: true,
-            });
-            let used = row.encode(value).map_err(|_| ports::Error::Capacity)?;
-            let row = Row::decode(
-                Table::Mailboxes,
-                value.get(..used).ok_or(ports::Error::Invalid)?,
-            )
-            .map_err(|_| ports::Error::Corrupt)?;
-            Ok(Some((row, Sequence::from_u64(5))))
-        }
-    }
-    let identity = ViewIdentity {
-        account: AccountId::from_bytes([1; 16]),
-        epoch: StoreEpoch::from_bytes([2; 16]),
-
-        committed_sequence: Sequence::from_u64(5),
-        history_floor: Sequence::from_u64(0),
-    };
-    let mut value = [0; 64];
-    let before = COUNTERS.snapshot();
-    for (cycle, start, budget, expected) in [
-        (false, 0, 10, None),
-        (true, 0, 10, Some(Error::Cycle)),
-        (false, 0, 1, Some(Error::ReadLimit)),
-        (
-            false,
-            9,
-            10,
-            Some(Error::Missing(MailboxId::from_bytes([9; 16]))),
-        ),
-    ] {
-        let mut view = View { identity, cycle };
-        let mut walk =
-            ParentWalk::new(identity, MailboxId::from_bytes([start; 16]), budget).unwrap();
-        let result = loop {
-            if let Err(error) = walk.advance(&mut view, &mut value) {
-                assert!(walk.is_failed());
-                assert_eq!(walk.advance(&mut view, &mut value), Err(Error::Failed));
-                assert_eq!(walk.finish(), Err(Error::Failed));
-                break Err(error);
-            }
-            if walk.is_complete() {
-                break walk.finish();
-            }
-        };
-        assert_eq!(result.err(), expected);
-    }
-    assert_eq!(COUNTERS.snapshot(), before, "mailbox parent walk allocated");
 }
 
 #[path = "../src/transmitted_headers.rs"]
