@@ -12,10 +12,9 @@ const STEM: &str = "td-tls-suite";
 const MARKER: &str = "TD-TLS-SUITE-OK ";
 
 pub(super) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    runner.prepare_recipe_target(STEM)?;
-    let build_out = runner.build_plan(STEM)?;
-    let in_store = |rung: &str| -> Result<String, String> {
-        let output = runner.ladder_out_from(&build_out, rung)?;
+    let in_store = |stem: &str| -> Result<String, String> {
+        runner.prepare_recipe_target(stem)?;
+        let output = runner.ladder_out_from(&runner.build_plan(stem)?, stem)?;
         Ok(format!("{TD_STORE_DIR}/{}", path_basename(&output)?))
     };
     let program = format!("{}/bin/td-tls-peers", in_store("td-tls-peers")?);

@@ -79,7 +79,7 @@ mod tests {
         });
         let mut names: Vec<(&str, Vec<&str>)> = peers.collect();
         assert_eq!(names.len(), 8);
-        names.push((PROGRAM, vec![PROGRAM, SUITE, "td-tls-test"]));
+        names.push((PROGRAM, vec![PROGRAM, "td-tls-test"]));
         names.push(("td-tls-test", vec!["td-tls-test"]));
         names.push((SUITE, vec![SUITE]));
         for (stem, recipe) in crate::catalog::all() {

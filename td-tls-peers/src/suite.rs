@@ -16,9 +16,9 @@ const UNIMPLEMENTED: usize = 5434;
 const DISABLED: usize = 2067;
 
 /// The tests switched off for "Another alert", and td's: what the runner, a Go
-/// program, calls it, or nothing where td is to end the stream without one. They
-/// run with the others switched off, each to fail by exactly that: the runner
-/// cannot be told of another alert than BoringSSL's.
+/// program, calls it, or nothing where td is to end the stream without one, as
+/// it was sent one itself. They run with the others switched off, each to fail
+/// by exactly that: the runner cannot be told of another alert than BoringSSL's.
 const ALERTS: &[(&str, &str)] = &[
     ("DuplicateExtensionClient-TLS-TLS12", "illegal parameter"),
     // It is refused for being there, before it comes again.
@@ -131,21 +131,24 @@ fn patterns() -> Vec<&'static str> {
 }
 
 /// Whether each of `expected` failed, and for its alert alone. An end of
-/// another kind, a time that ran out or an error of the runner's, is not "none".
+/// another kind, a time that ran out or an error of the runner's, is not "none",
+/// nor is one that td has another reason for than an alert it was sent.
 fn other_alerts(report: &str, expected: &[(&str, &str)]) -> Result<(), String> {
     let mut ends = BTreeMap::new();
-    let (mut failed, mut got) = (None, false);
+    let (mut failed, mut got, mut told) = (None, false, false);
     for line in report.lines() {
         if let Some(name) = line.strip_prefix("FAILED (") {
-            (failed, got) = (name.strip_suffix(')'), false);
+            (failed, got, told) = (name.strip_suffix(')'), false, false);
         } else if line == "got:" {
             got = true;
+        } else if line.starts_with("\t\t:Alert(") {
+            told = true;
         } else if line == "want:" {
             // What follows is of the suite, not of td.
             failed = None;
         } else if let (true, Some(local)) = (got, line.strip_prefix("\tlocal: \"")) {
             if let Some(name) = failed.take() {
-                ends.insert(name, local.strip_suffix('"').unwrap_or(local));
+                ends.insert(name, (local.strip_suffix('"').unwrap_or(local), told));
             }
         }
     }
@@ -157,7 +160,9 @@ fn other_alerts(report: &str, expected: &[(&str, &str)]) -> Result<(), String> {
                 alert => format!("remote error: {alert}"),
             };
             let end = ends.get(name).copied();
-            (end != Some(&meant)).then(|| format!("{name}: {end:?}, not {meant:?}"))
+            let is_meant =
+                end.is_some_and(|(end, told)| end == meant && (told || !alert.is_empty()));
+            (!is_meant).then(|| format!("{name}: {end:?}, not {meant:?}"))
         })
         .collect();
     if wrong.is_empty() {
@@ -174,8 +179,13 @@ mod tests {
     #[test]
     fn a_test_fails_by_the_alert_it_should() {
         let block = |name: &str, local: &str| {
+            let why = if local == "EOF" {
+                "Alert(90)"
+            } else {
+                "Illegal"
+            };
             format!(
-                "FAILED ({name})\nunexpected error\ngot:\n\tstderr:\n\t\t:Illegal:\n\n\
+                "FAILED ({name})\nunexpected error\ngot:\n\tstderr:\n\t\t:{why}:\n\n\
                  \tlocal: \"{local}\"\n\tchild: \"exit status 1\"\n\nwant:\n\
                  \tlocal: \"remote error: error decoding message\"\n"
             )
@@ -186,6 +196,9 @@ mod tests {
         assert!(!judge(&[("A", "error decoding message")]));
         assert!(!judge(&[("A", "")]));
         assert!(!judge(&[("B", "illegal parameter")]));
+        // Ended, but not for an alert.
+        let closed = report.replace(":Alert(90):", ":Closed:");
+        assert!(other_alerts(&closed, &[("B", "")]).is_err());
         // One that passes, or does not run.
         assert!(!judge(&[("C", "")]));
         // One that hangs, or ends by an error of the runner's own.

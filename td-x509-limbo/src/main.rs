@@ -301,7 +301,8 @@ mod tests {
         ] {
             assert!(run(&mut corpus("SUCCESS"), stale).is_err(), "{stale}");
         }
-        assert!(run(&mut corpus("FAILURE"), listed).is_err());
+        // It agrees, and its refusal is listed.
+        assert!(super::run(&mut corpus("FAILURE"), listed, REFUSED).is_err());
         assert!(run(&mut corpus("PERHAPS"), "").is_err());
     }
 

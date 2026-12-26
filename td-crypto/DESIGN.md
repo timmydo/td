@@ -83,8 +83,8 @@ files are refused for all pinned local source packages in
 `crypto_policy::LOCAL_SOURCES`. Besides the seven admitted roots,
 td-alloc, td-calendar, td-civil,
 td-encoding, td-fs, td-h1, td-header, td-html, td-json, td-mime, td-nfc,
-td-postgres, td-primitives, td-source-scan, td-std and td-unicode are
-pinned and use only td and toolchain crates.
+td-postgres, td-primitives, td-source-scan, td-std, td-tls, td-unicode and
+td-x509 are pinned and use only td and toolchain crates.
 td-source-scan is td-primitives' dev-dependency. It is pinned
 because the portable builds compile td-primitives' test executables
 (PORTABLE.md), for which Cargo compiles it, and it is in no admitted

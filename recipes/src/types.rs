@@ -539,10 +539,9 @@ impl CheckRunner {
             CheckRunner::RustToolchain => {
                 &["ripgrep", "fd", "uutils", "td-sh", "td-util", "td-txt"]
             }
-            CheckRunner::BuildOnly
-            | CheckRunner::Tzdata
-            | CheckRunner::SshInterop
-            | CheckRunner::TlsSuite => &[],
+            // The shim, apart from the runner, whose build reads nothing of td.
+            CheckRunner::TlsSuite => &["td-tls-peers"],
+            CheckRunner::BuildOnly | CheckRunner::Tzdata | CheckRunner::SshInterop => &[],
         }
     }
 }

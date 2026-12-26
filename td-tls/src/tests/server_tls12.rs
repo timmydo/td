@@ -576,6 +576,8 @@ fn after_the_handshake() {
     // A new handshake, which is a renegotiation.
     let again = message(1, &hello().body());
     assert_eq!(refused(Kind::Handshake, &again), Error::Unexpected);
+    // A HelloRequest, which a client alone is asked, and may answer with no.
+    assert_eq!(refused(Kind::Handshake, &[0; 4]), Error::Unexpected);
     assert_eq!(refused(Kind::Alert, &[1, 0]), Error::Closed);
     assert_eq!(refused(Kind::Alert, &[2, 40]), Error::Alert(40));
 }

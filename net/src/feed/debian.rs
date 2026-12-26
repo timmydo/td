@@ -10,8 +10,9 @@
 // reviewed lock commits its sha256, and builds fetch only those pins.
 //
 // A lock with a `base` line in place of `image` (the test peers', TRUST.md)
-// takes its layer from the lock of that name beside it, as pinned there, and
-// asks no registry.
+// takes its layer from the lock of that name beside it, as pinned there: it
+// asks no registry what a tag names, and fetches the layer only if it is not
+// in the source cache.
 //
 // InRelease's signature is not checked: the index hashes it lists only steer
 // discovery, and what a build trusts is the reviewed lock diff.

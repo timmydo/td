@@ -74,6 +74,27 @@ impl Pipe {
     }
 }
 
+/// Where `text` ends in `printed`, which may have `NOISE` before and within it.
+fn end_of(text: &str, printed: &str) -> Option<usize> {
+    let mut quiet = printed.to_string();
+    for noise in NOISE {
+        quiet = quiet.replace(noise, "");
+    }
+    let mut left = quiet.find(text)? + text.len();
+    let mut rest = printed;
+    while left > 0 {
+        rest = match NOISE.iter().find_map(|noise| rest.strip_prefix(noise)) {
+            Some(after) => after,
+            None => {
+                let mut chars = rest.chars();
+                left = left.saturating_sub(chars.next()?.len_utf8());
+                chars.as_str()
+            }
+        };
+    }
+    Some(printed.len() - rest.len())
+}
+
 /// `openssl` with nothing of the caller's environment, in `dir`.
 fn command<A: AsRef<OsStr>>(openssl: &Path, dir: &Path, args: &[A]) -> Command {
     let mut command = Command::new(openssl);
@@ -164,13 +185,8 @@ impl OpenSsl {
     pub fn until(&mut self, text: &str) -> Result<(), String> {
         let what = format!("{:?}", text.get(..60).unwrap_or(text));
         let seen = self.seen;
-        self.seen = self.look(&what, |stdout, _| {
-            let mut fresh = stdout.get(seen..).unwrap_or_default().to_string();
-            for noise in NOISE {
-                fresh = fresh.replace(noise, "");
-            }
-            // Where noise was cut out this is early, never late.
-            fresh.find(text).map(|at| seen + at + text.len())
+        self.seen += self.look(&what, |stdout, _| {
+            end_of(text, stdout.get(seen..).unwrap_or_default())
         })?;
         Ok(())
     }
@@ -201,5 +217,24 @@ impl Drop for OpenSsl {
     fn drop(&mut self) {
         self.lines = None;
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_found_is_not_found_again() {
+        let noise = NOISE.concat();
+        for printed in [
+            "ab\ncd\n".to_string(),
+            format!("{noise}ab\ncd\n"),
+            format!("{noise}{noise}{noise}é ab{noise}\ncd\n"),
+        ] {
+            let rest = end_of("ab\n", &printed).and_then(|end| printed.get(end..));
+            assert_eq!(rest, Some("cd\n"));
+        }
+        assert_eq!(end_of("ab\n", &noise), None);
     }
 }

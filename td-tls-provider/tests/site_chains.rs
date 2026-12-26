@@ -439,7 +439,9 @@ fn spoilt(site: &Site, anchors: &[Anchor<'static>], counts: &mut BTreeMap<String
         ("another name", anchors, &|s| {
             s.name = "other.example".into()
         }),
-        ("before its time", anchors, &|s| time(s, first - 1)),
+        ("before its time", anchors, &|s| {
+            time(s, first.saturating_sub(1))
+        }),
         ("after its time", anchors, &|s| time(s, last + 1)),
         ("the leaf alone", anchors, &|s| s.chain.truncate(1)),
         ("the leaf's signature", anchors, &|s| flip(s, 0)),

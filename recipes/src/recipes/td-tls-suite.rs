@@ -1,7 +1,6 @@
 use crate::shared::BUILD_ROOT_PATH;
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
-const PROGRAM: &str = "td-tls-peers";
 const SUITE: &str = "boringssl-suite-source";
 /// Go and the libraries the suite's runner takes from outside, by their Debian
 /// packages.
@@ -94,7 +93,6 @@ pub fn recipe() -> Recipe {
     let mut inputs = vec![SUITE];
     inputs.extend(GO);
     Recipe::mesboot("td-tls-suite", "1.0")
-        .native_inputs(&[PROGRAM])
         .inputs(&inputs)
         .build_root()
         .steps(steps)
