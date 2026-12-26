@@ -69,7 +69,10 @@ enum At {
 }
 #[derive(Clone, Copy, Debug)]
 enum Act {
+    /// End the connection as a crash does.
     Close,
+    /// End it in order, over TLS with its close_notify.
+    Goodbye,
     Reply(&'static [u8]),
 }
 pub(super) fn sockets() -> (TcpTransport, TcpTransport) {
@@ -115,6 +118,11 @@ fn answer(peer: &mut impl Transport, here: bool, act: Act, normal: &[u8]) -> boo
     if !here {
         send(peer, normal);
         return true;
+    }
+    if let Act::Goodbye = act {
+        while matches!(peer.close(), Ok(FlushProgress::Pending)) {
+            std::thread::yield_now();
+        }
     }
     if let Act::Reply(bytes) = act {
         send(peer, bytes);
@@ -292,11 +300,12 @@ fn a_close_or_421_at_any_stage_backs_the_route_off() {
         for &at in stages {
             for act in [
                 Act::Close,
+                Act::Goodbye,
                 Act::Reply(b"421 4.3.2 closing\r\n"),
                 Act::Reply(b"421-4.3.2 busy\r\n421 4.3.2 closing\r\n"),
                 Act::Reply(b"454 4.7.0 try again later\r\n"),
             ] {
-                if at == At::Handshake && !matches!(act, Act::Close) {
+                if at == At::Handshake && matches!(act, Act::Reply(_)) {
                     continue;
                 }
                 let (_, route, refused) = reason(scripted(&material, mode, at, act));
@@ -308,6 +317,18 @@ fn a_close_or_421_at_any_stage_backs_the_route_off() {
         assert!(scripted(&material, mode, At::Done, Act::Close).is_ok());
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_host_that_refuses_in_its_greeting_is_tried_again() {
+    let _serial = serial();
+    let material = Material::new();
+    for mode in [Mode::RequiredStartTls, Mode::ImplicitTls] {
+        for reply in [b"554 5.3.2 no service\r\n".as_slice(), b"521 no mail\r\n"] {
+            let outcome = scripted(&material, mode, At::Greeting, Act::Reply(reply));
+            assert_eq!(reason(outcome).1, Some(Failure::Network), "{mode:?}");
+        }
+    }
 }
 
 #[test]
