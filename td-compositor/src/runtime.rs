@@ -2165,8 +2165,16 @@ impl Runtime {
         self.ledger.set_budget(limits.picture_bytes);
     }
 
-    pub(crate) fn client_descriptors(&self) -> Arc<crate::limits::ClientDescriptors> {
-        self.descriptors.client()
+    pub(crate) fn client_descriptors(
+        &self,
+        portal: bool,
+    ) -> Option<Arc<crate::limits::ClientDescriptors>> {
+        self.descriptors.client(portal)
+    }
+
+    /// No room for one more program's windows, said on the bar.
+    pub(crate) fn no_room_for_client(&mut self) {
+        let _ = self.input_notice(crate::launcher::TOO_MANY_PROGRAMS);
     }
 
     /// Whether this is the dmabuf test boot, naming vgem's node: the one
@@ -7281,8 +7289,9 @@ impl Runtime {
     }
 
     /// A late keyboard's or pointer's notice (td-compositor/DESIGN.md,
-    /// "Input hotplug"), on the bar as a screenshot's is, while the
-    /// session is unlocked. Advisory: nothing claims the person sees it.
+    /// "Input hotplug"), or a program refused or ended at a limit, on the
+    /// bar as a screenshot's is, while the session is unlocked. Advisory:
+    /// nothing claims the person sees it.
     pub(crate) fn input_notice(&mut self, text: &str) -> Result<(), String> {
         if self.session_locked() {
             return Ok(());

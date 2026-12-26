@@ -3166,7 +3166,13 @@ impl LiveInputTarget {
                     eprintln!("td-compositor: {failure}");
                 }
             }
-            Err(error) => eprintln!("td-compositor: {error}"),
+            Err(error) => {
+                eprintln!("td-compositor: {error}");
+                self.runtime
+                    .lock()
+                    .map_err(|_| "runtime lock poisoned")?
+                    .input_notice(crate::launcher::launch_notice(&error))?;
+            }
         }
         Ok(())
     }
@@ -6364,6 +6370,29 @@ mod tests {
                 crate::allocation::Alloc::new(limit);
             assert_eq!(target.volume(crate::audio::Key::Up).unwrap_err(), expected);
         }
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_is_said_on_the_bar() {
+        let (_cleanup, runtime) = automation_runtime();
+        let runtime = Arc::new(Mutex::new(runtime));
+        let launches = LaunchProcesses::new(LaunchOptions {
+            socket: PathBuf::from("/nonexistent/socket"),
+            client: PathBuf::from("/nonexistent/client"),
+            terminal: PathBuf::from("/nonexistent/terminal"),
+        })
+        .unwrap();
+        let mut target = LiveInputTarget {
+            runtime: Arc::clone(&runtime),
+            launches: LaunchBackend::Direct(launches),
+            secret_attempt: None,
+            seat: Seat::default(),
+        };
+        target.spawn(LaunchRequest::Terminal).unwrap();
+        assert_eq!(
+            runtime.lock().unwrap().take_notice().as_deref(),
+            Some("PROGRAM NOT STARTED")
+        );
     }
 
     fn pointer_report(x: u32, y: u32, buttons: u8) -> AutomationPointer {

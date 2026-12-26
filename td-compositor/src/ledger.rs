@@ -7,7 +7,7 @@
 //! that drops. A client GPU buffer has one `Lease`, whoever shows it.
 
 use crate::allocation::{push_in, Alloc};
-use crate::limits::MAX_CLIENTS;
+use crate::limits::SURE_CLIENTS;
 use crate::scene::SurfaceKey;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -219,11 +219,28 @@ impl Ledger {
         self.budget / FLOOR_SHARE
     }
 
-    /// What is left of a budget beside the floors of every client there may
-    /// be, connected or not.
+    /// What is left of the picture budget beside the floors set aside,
+    /// whether anyone has them or not, and past those of every client that
+    /// has a picture.
     pub(crate) fn shared(&self) -> usize {
-        self.budget
-            .saturating_sub(self.floor().saturating_mul(MAX_CLIENTS))
+        self.beside_floors(self.holders(|client| &client.pictures))
+            .unwrap_or(0)
+    }
+
+    /// The clients that hold any of one of the budgets. Each budget has its
+    /// own: a client that holds none of one has no floor set aside there.
+    fn holders(&self, counter: impl Fn(&ClientCounters) -> &Counter) -> usize {
+        self.clients
+            .values()
+            .filter(|client| counter(client).held() > 0)
+            .count()
+    }
+
+    /// What is left of a budget when `holders` have their floors in it, or
+    /// none where it has not that many.
+    fn beside_floors(&self, holders: usize) -> Option<usize> {
+        let floors = holders.max(SURE_CLIENTS);
+        self.budget.checked_sub(self.floor().checked_mul(floors)?)
     }
 
     /// Of `held` by every client together, what is held of the shared part.
@@ -238,14 +255,22 @@ impl Ledger {
     /// much of the shared part, of which all hold `shared`, as it then holds:
     /// one alone has half, and after n that take all they may, the next still
     /// has its 1 in 2^(n+1). Something small needs only a quarter left free.
-    fn fits(&self, own: usize, shared: usize, more: usize) -> bool {
+    ///
+    /// Of `holders` clients that hold any of the budget, one past those whose
+    /// floors are set aside takes its own out of the shared part with its
+    /// first piece, so that must have it free.
+    fn fits(&self, holders: usize, own: usize, shared: usize, more: usize) -> bool {
         let above = |held: usize| held.saturating_sub(self.floor());
         let after = above(own.saturating_add(more));
         let all = shared.saturating_add(after.saturating_sub(above(own)));
-        let budget = self.shared();
-        after == 0
-            || all.saturating_add(after) <= budget
-            || (more <= self.budget / SMALL_SHARE && all <= budget - budget / 4)
+        let holders = holders.saturating_add(usize::from(own == 0));
+        if after == 0 && (own > 0 || holders <= SURE_CLIENTS) {
+            return true;
+        }
+        self.beside_floors(holders).is_some_and(|budget| {
+            all.saturating_add(after) <= budget
+                || (more <= self.budget / SMALL_SHARE && all <= budget - budget / 4)
+        })
     }
 
     /// Whether room was given back since this was last asked.
@@ -291,7 +316,9 @@ impl Ledger {
     /// its own, so a redraw at the same size or a smaller one never asks.
     pub(crate) fn has_room(&self, key: SurfaceKey, bytes: usize) -> bool {
         let more = bytes.saturating_sub(self.picture_of(key));
-        more == 0 || self.fits(self.pictures(key.client).0, self.shared_in_use(), more)
+        let (own, shared) = (self.pictures(key.client).0, self.shared_in_use());
+        let holders = self.holders(|client| &client.pictures);
+        more == 0 || self.fits(holders, own, shared, more)
     }
 
     /// Room for a picture of `key` that replaces the one it has.
@@ -366,9 +393,10 @@ impl Ledger {
             bytes <= slot.bytes() && standing <= MAX_REDRAWS && (within || beside == 0)
         });
         let shared = self.of_shared(all, |client| &client.buffers);
+        let holders = self.holders(|client| &client.buffers);
         let slot = match shown {
             Some(slot) => Some(Arc::clone(slot)),
-            None if self.fits(own, shared, bytes) => {
+            None if self.fits(holders, own, shared, bytes) => {
                 Some(Slot::new(&self.client(client).buffers, bytes))
             }
             None if placed && within => None,
@@ -549,7 +577,7 @@ mod tests {
         let mut ledger = Ledger::new(BUDGET);
         assert_eq!((ledger.floor(), ledger.shared()), (1000, 224_000));
         let (mut rooms, mut tokens) = (Vec::new(), Vec::new());
-        for client in 0..MAX_CLIENTS - 1 {
+        for client in 0..SURE_CLIENTS - 1 {
             // Large pieces as long as they fit, then small ones.
             for (kind, bytes) in [50_000, 5000, 1000, 10].into_iter().enumerate() {
                 for object in 0.. {
@@ -575,7 +603,7 @@ mod tests {
             assert!(own >= 1000 && all <= BUDGET, "{client}: {own} of {all}");
             assert_eq!(ledger.buffers(client as u64), (own, all));
         }
-        let last = MAX_CLIENTS - 1;
+        let last = SURE_CLIENTS - 1;
         rooms.push(ledger.picture(key(last, 1), 1000).unwrap());
         assert!(ledger
             .lease(last as u64, (1, u64::MAX), 1000, None, false)
@@ -583,6 +611,64 @@ mod tests {
         assert!(ledger.in_use() <= BUDGET);
         drop(rooms);
         assert_eq!(ledger.in_use(), 0);
+    }
+
+    /// Past the clients whose floors are set aside one more has its own while
+    /// one is free, and the budget holds.
+    #[test]
+    fn a_client_past_the_sure_ones_has_a_floor_while_one_is_free() {
+        const BUDGET: usize = 256_000;
+        let mut ledger = Ledger::new(BUDGET);
+        let mut rooms = Vec::new();
+        for client in 0..60 {
+            rooms.push(ledger.picture(key(client, 1), 1000).unwrap());
+        }
+        assert_eq!(ledger.shared(), BUDGET - 60_000);
+        // Small pieces fill what is shared but a quarter, large ones no more.
+        for client in 0..60 {
+            for bytes in [50_000, 1000] {
+                for object in 2.. {
+                    let id = (bytes + object) as u32;
+                    let Some(room) = ledger.picture(key(client, id), bytes) else {
+                        break;
+                    };
+                    rooms.push(room);
+                }
+            }
+        }
+        for client in 60..300 {
+            rooms.extend(ledger.picture(key(client, 1), 1000));
+        }
+        assert!(ledger.in_use() <= BUDGET, "{}", ledger.in_use());
+        assert!(ledger.picture(key(300, 1), 1000).is_none());
+        rooms.truncate(60);
+        assert!(ledger.picture(key(300, 1), 1000).is_some());
+    }
+
+    /// Each budget keeps to itself with as many clients as there may be: one
+    /// that has something of the one has nothing set aside in the other,
+    /// and takes its floor there only while it is free.
+    #[test]
+    fn a_client_of_one_budget_has_no_floor_in_the_other() {
+        const BUDGET: usize = 256_000;
+        let mut ledger = Ledger::new(BUDGET);
+        let (mut rooms, mut tokens) = (Vec::new(), Vec::new());
+        for client in 0..SURE_CLIENTS {
+            for bytes in [50_000, 1000, 10] {
+                for object in 0..200 {
+                    let id = (bytes * 1000 + object) as u32;
+                    rooms.extend(ledger.picture(key(client, id), bytes));
+                }
+            }
+        }
+        // Every other client there may be holds a GPU buffer first.
+        for client in SURE_CLIENTS..300 {
+            let id = (1, client as u64);
+            tokens.extend(ledger.lease(client as u64, id, 1, None, false));
+            rooms.extend(ledger.picture(key(client, 1), 1000));
+        }
+        assert!(ledger.in_use() <= BUDGET, "{}", ledger.in_use());
+        assert_eq!(tokens.len(), 256, "a floor each, no more");
     }
 
     /// What a refusal looks at it leaves as it was: a buffer nothing holds

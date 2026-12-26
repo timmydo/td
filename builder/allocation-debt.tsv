@@ -1442,7 +1442,7 @@ td-compositor/src/keyboard.rs	allocating-constructor	1
 td-compositor/src/keyboard.rs	allocating-conversion	4
 td-compositor/src/keyboard.rs	unchecked-growth-or-clone	4
 td-compositor/src/launcher.rs	allocating-conversion	12
-td-compositor/src/launcher.rs	allocation-macro	14
+td-compositor/src/launcher.rs	allocation-macro	13
 td-compositor/src/launcher.rs	unchecked-growth-or-clone	14
 td-compositor/src/launcher_table.rs	allocating-conversion	4
 td-compositor/src/launcher_table.rs	allocation-macro	4

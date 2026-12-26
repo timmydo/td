@@ -212,7 +212,9 @@ const DECORATION_CONFIGURE: u16 = 0;
 const MAX_CLIENT_BUFFER: usize = 256 * 1024;
 const MAX_PENDING_FDS: usize = 64;
 const MAX_OBJECTS: usize = 512;
-pub(crate) const MAX_PUBLIC_CLIENTS: usize = 30;
+/// Clients served at once, each three threads and some 200 KiB. What a machine has
+/// room for before that is `limits::Descriptors::client`'s to say.
+pub(crate) const MAX_PUBLIC_CLIENTS: usize = 254;
 pub(crate) const MAX_PORTAL_CLIENTS: usize = 2;
 const PORTAL_UID: u32 = 991;
 const PORTAL_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1156,6 +1158,39 @@ impl Drop for ClientPermit {
             ClientAccess::Portal => ACTIVE_PORTAL_CLIENTS.fetch_sub(1, Ordering::AcqRel),
         };
     }
+}
+
+/// A connection let in: who may make it, and the descriptors set aside for
+/// it before it has a thread or takes any more of them.
+struct ClientPlace {
+    access: ClientAccess,
+    descriptors: Arc<ClientDescriptors>,
+}
+
+/// `permit`, and the place of a client that has one. A program refused
+/// either is said on the bar, since its window only does not come.
+fn admit_client<P>(
+    runtime: &Mutex<Runtime>,
+    access: ClientAccess,
+    permit: Result<P, String>,
+) -> Result<(P, ClientPlace), String> {
+    let mut runtime = runtime.lock().map_err(poisoned("runtime"))?;
+    let admitted = permit.and_then(|permit| {
+        let descriptors = runtime
+            .client_descriptors(access == ClientAccess::Portal)
+            .ok_or("refused: too few descriptors are free for another program")?;
+        Ok((
+            permit,
+            ClientPlace {
+                access,
+                descriptors,
+            },
+        ))
+    });
+    if admitted.is_err() && access == ClientAccess::Public {
+        runtime.no_room_for_client();
+    }
+    admitted
 }
 
 fn next_serial() -> u32 {
@@ -2602,15 +2637,8 @@ impl Client {
         keymap: KeymapFile,
     ) -> Result<Client, String> {
         let deadline = WriteDeadline::for_access(ClientAccess::Public);
-        Self::new_with_access(
-            id,
-            stream,
-            runtime,
-            keymap,
-            ClientAccess::Public,
-            false,
-            deadline,
-        )
+        let ((), place) = admit_client(&runtime, ClientAccess::Public, Ok(()))?;
+        Self::new_with_access(id, stream, runtime, keymap, place, false, deadline)
     }
 
     #[cfg(test)]
@@ -2621,15 +2649,8 @@ impl Client {
         keymap: KeymapFile,
     ) -> Result<Client, String> {
         let deadline = WriteDeadline::for_access(ClientAccess::Portal);
-        Self::new_with_access(
-            id,
-            stream,
-            runtime,
-            keymap,
-            ClientAccess::Portal,
-            false,
-            deadline,
-        )
+        let ((), place) = admit_client(&runtime, ClientAccess::Portal, Ok(()))?;
+        Self::new_with_access(id, stream, runtime, keymap, place, false, deadline)
     }
 
     fn new_with_access(
@@ -2637,10 +2658,14 @@ impl Client {
         stream: UnixStream,
         runtime: Arc<Mutex<Runtime>>,
         keymap: KeymapFile,
-        access: ClientAccess,
+        place: ClientPlace,
         protected: bool,
         deadline: WriteDeadline,
     ) -> Result<Client, String> {
+        let ClientPlace {
+            access,
+            descriptors,
+        } = place;
         let mut objects = BTreeMap::new();
         objects.insert(1, Object::Display);
         let writer = stream
@@ -2651,7 +2676,7 @@ impl Client {
         let outbound = Outbound::new(writer, deadline)?;
         let resources = Arc::new(ClientResourceHighWater::default());
         resources.observe_objects(objects.len());
-        let (dmabuf, descriptions, descriptors) = {
+        let (dmabuf, descriptions) = {
             let target = (access == ClientAccess::Public)
                 .then(|| crate::quit_target::Target::capture(&stream))
                 .flatten();
@@ -2665,7 +2690,6 @@ impl Client {
             (
                 runtime.dmabuf_feedback(),
                 !protected && access == ClientAccess::Public && runtime.agent_enabled(),
-                runtime.client_descriptors(),
             )
         };
         Ok(Client {
@@ -2725,9 +2749,10 @@ impl Client {
             Ok(held) => return Ok(held),
             Err(error) => error,
         };
-        let runtime = self.runtime.lock().map_err(poisoned("runtime"))?;
-        let apps = AppIds(&runtime, self.id);
-        Err(format!("client of{apps} {error}"))
+        let mut runtime = self.runtime.lock().map_err(poisoned("runtime"))?;
+        let refused = format!("client of{} {error}", AppIds(&runtime, self.id));
+        let _ = runtime.input_notice("PROGRAM ENDED: TOO MANY PICTURE BUFFERS");
+        Err(refused)
     }
 
     fn pending_frame_callbacks(&self) -> Result<usize, String> {
@@ -8216,16 +8241,17 @@ fn serve_client_with_access(
     id: u64,
     runtime: Arc<Mutex<Runtime>>,
     keymap: KeymapFile,
-    access: ClientAccess,
+    place: ClientPlace,
     protected: bool,
     deadline: WriteDeadline,
 ) -> Result<(), String> {
+    let access = place.access;
     let mut client = Client::new_with_access(
         id,
         stream,
         Arc::clone(&runtime),
         keymap,
-        access,
+        place,
         protected,
         deadline,
     )?;
@@ -8456,15 +8482,8 @@ fn serve_client(
     keymap: KeymapFile,
 ) -> Result<(), String> {
     let deadline = WriteDeadline::for_access(ClientAccess::Public);
-    serve_client_with_access(
-        stream,
-        id,
-        runtime,
-        keymap,
-        ClientAccess::Public,
-        false,
-        deadline,
-    )
+    let ((), place) = admit_client(&runtime, ClientAccess::Public, Ok(()))?;
+    serve_client_with_access(stream, id, runtime, keymap, place, false, deadline)
 }
 
 fn keymap_directory(path: &Path) -> Result<&Path, String> {
@@ -8959,8 +8978,9 @@ fn accept_clients(
                 return Ok(());
             }
         };
-        let permit = match ClientPermit::acquire(access) {
-            Ok(permit) => permit,
+        let permit = ClientPermit::acquire(access);
+        let (permit, place) = match admit_client(&runtime, access, permit) {
+            Ok(admitted) => admitted,
             Err(error) => {
                 eprintln!("td-compositor: {channel}: {error}");
                 return Ok(());
@@ -8988,7 +9008,7 @@ fn accept_clients(
                     id,
                     Arc::clone(&runtime),
                     keymap,
-                    access,
+                    place,
                     protected,
                     deadline,
                 );
@@ -10871,13 +10891,14 @@ mod tests {
         let (server, peer) = UnixStream::pair().unwrap();
         let (deadline, _readings) = stepped_deadline(Duration::from_secs(3600));
         let thread_runtime = Arc::clone(&runtime);
+        let ((), place) = admit_client(&runtime, ClientAccess::Public, Ok(())).unwrap();
         let worker = thread::spawn(move || {
             serve_client_with_access(
                 server,
                 93,
                 thread_runtime,
                 test_keymap(),
-                ClientAccess::Public,
+                place,
                 false,
                 deadline,
             )
@@ -15395,12 +15416,13 @@ mod tests {
                 runtime.lock().unwrap().enable_agent_capture();
             }
             let (server, mut peer) = UnixStream::pair().unwrap();
+            let ((), place) = admit_client(&runtime, access, Ok(())).unwrap();
             let mut client = Client::new_with_access(
                 89,
                 server,
                 runtime,
                 test_keymap(),
-                access,
+                place,
                 protected,
                 WriteDeadline::for_access(access),
             )
@@ -27530,6 +27552,47 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
+    /// A program past the room there is gets no place, and the bar says so;
+    /// the portal still gets one. One that leaves makes room.
+    #[test]
+    fn a_program_without_a_place_is_said_on_the_bar() {
+        const FULL: Option<&str> = Some("TOO MANY PROGRAMS OPEN: CLOSE ONE AND TRY AGAIN");
+        let (client, _peer, runtime, path) = toplevel_fixture("td-client-place");
+        let admit = |access| admit_client(&runtime, access, Ok(()));
+        let notice = || runtime.lock().unwrap().take_notice();
+        let mut places = Vec::new();
+        while let Ok(place) = admit(ClientAccess::Public) {
+            assert_eq!(notice(), None);
+            places.push(place);
+        }
+        assert_eq!(notice().as_deref(), FULL);
+        assert!(admit(ClientAccess::Portal).is_ok());
+        assert_eq!(notice(), None);
+        places.pop();
+        places.push(admit(ClientAccess::Public).unwrap());
+        // One refused a permit is told of it as well, and takes no place.
+        let refused: Result<(), _> = Err("full".to_string());
+        assert!(admit_client(&runtime, ClientAccess::Public, refused).is_err());
+        assert_eq!(notice().as_deref(), FULL);
+        drop((places, client));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_client_ended_for_its_buffers_is_said_on_the_bar() {
+        let (client, _peer, runtime, path) = toplevel_fixture("td-buffer-limit");
+        let mut held = Vec::new();
+        while let Ok(one) = client.hold(ClientDescriptors::admit) {
+            held.push(one);
+        }
+        assert_eq!(held.len(), crate::limits::MAX_CLIENT_DESCRIPTORS);
+        assert_eq!(
+            runtime.lock().unwrap().take_notice().as_deref(),
+            Some("PROGRAM ENDED: TOO MANY PICTURE BUFFERS")
+        );
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn connection_limits_fail_closed_and_a_replaced_buffer_counts_once() {
         // Replacing a surface's buffer leaves ONE holding, not two. The four
@@ -27578,6 +27641,8 @@ mod tests {
             assert_eq!(server.read_timeout().unwrap(), Some(timeout));
             assert_eq!(server.write_timeout().unwrap(), None);
             let worker_runtime = Arc::clone(&runtime);
+            let portal = ClientAccess::Portal;
+            let (permit, place) = admit_client(&runtime, portal, Ok(permit)).unwrap();
             workers.push(thread::spawn(move || {
                 let _permit = permit;
                 serve_client_with_access(
@@ -27585,7 +27650,7 @@ mod tests {
                     u64::try_from(id).unwrap(),
                     worker_runtime,
                     test_keymap(),
-                    ClientAccess::Portal,
+                    place,
                     false,
                     WriteDeadline::for_access(ClientAccess::Portal),
                 )

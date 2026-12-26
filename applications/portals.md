@@ -488,9 +488,10 @@ used together — the private socket also checks exact uid-991
 
 `td-compositor` resolves the public, private, and application-evidence
 endpoints once, refuses aliases, binds both Wayland listeners before its
-ordinary readiness marker, and admits at most 30 public clients plus two
-independently reserved private clients. That keeps a 32-client total
-without letting public load starve the portal. The private endpoint is
+ordinary readiness marker, and admits public clients while descriptors are
+free for them, at most 254 (td-compositor/DESIGN.md, "Descriptors"), beside
+two independently counted private clients, without letting public load starve
+the portal. The private endpoint is
 bound before the public readiness endpoint, so a successful ordinary
 readiness connection implies both names exist. Its accept loop reads one
 exact 12-byte `SO_PEERCRED` result before consuming a private slot and

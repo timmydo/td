@@ -11,7 +11,11 @@ const CARD_HEIGHT: usize = 546;
 const CARD: [u8; 4] = [0x20, 0x18, 0x28, 0];
 const HIGHLIGHT: [u8; 4] = [0x58, 0x30, 0x70, 0];
 const CARD_PADDING: usize = 24;
-const MAX_LAUNCHED_CLIENTS: usize = 16;
+/// As many as there may be clients: a launched child is a process to reap and
+/// a readiness path, nothing more here.
+const MAX_LAUNCHED_CLIENTS: usize = crate::server::MAX_PUBLIC_CLIENTS;
+/// What the bar says when there is no room for one more.
+pub(crate) const TOO_MANY_PROGRAMS: &str = "TOO MANY PROGRAMS OPEN: CLOSE ONE AND TRY AGAIN";
 /// Where the first row's text starts below the card's top, how far apart
 /// rows are, and the highlight drawn behind the selected one. One set of
 /// numbers for the paint and the pointer, so a click lands on the row it
@@ -1045,11 +1049,18 @@ fn failures_and_error(failures: &[String], error: String) -> String {
     }
 }
 
+/// What the bar says of a launch that failed with `error`.
+pub(crate) fn launch_notice(error: &str) -> &'static str {
+    if error.ends_with(TOO_MANY_PROGRAMS) {
+        TOO_MANY_PROGRAMS
+    } else {
+        "PROGRAM NOT STARTED"
+    }
+}
+
 fn ensure_capacity(active: usize) -> Result<(), String> {
     if active >= MAX_LAUNCHED_CLIENTS {
-        return Err(format!(
-            "launcher retains {MAX_LAUNCHED_CLIENTS} live clients"
-        ));
+        return Err(TOO_MANY_PROGRAMS.into());
     }
     Ok(())
 }
@@ -1699,7 +1710,11 @@ mod tests {
     #[test]
     fn launch_capacity_is_bounded() {
         assert!(ensure_capacity(MAX_LAUNCHED_CLIENTS.saturating_sub(1)).is_ok());
-        assert!(ensure_capacity(MAX_LAUNCHED_CLIENTS).is_err());
+        let full = ensure_capacity(MAX_LAUNCHED_CLIENTS).unwrap_err();
+        assert_eq!(launch_notice(&full), TOO_MANY_PROGRAMS);
+        let also = failures_and_error(&["one exited".to_string()], full);
+        assert_eq!(launch_notice(&also), TOO_MANY_PROGRAMS);
+        assert_eq!(launch_notice("spawn: no such file"), "PROGRAM NOT STARTED");
         assert!(ensure_capacity(MAX_LAUNCHED_CLIENTS.saturating_add(1)).is_err());
     }
 

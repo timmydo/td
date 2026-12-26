@@ -2,7 +2,7 @@
 //! by every client (td-compositor/DESIGN.md, "Descriptors").
 
 use crate::allocation::Alloc;
-use crate::server::{MAX_PORTAL_CLIENTS, MAX_PUBLIC_CLIENTS};
+use crate::server::MAX_PORTAL_CLIENTS;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,13 +11,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// Shm pools and GPU buffers one client may have td hold a descriptor for:
 /// each surface of a window has three or four buffers.
 pub(crate) const MAX_CLIENT_DESCRIPTORS: usize = 256;
-/// Clients connected at once.
-pub(crate) const MAX_CLIENTS: usize = MAX_PUBLIC_CLIENTS + MAX_PORTAL_CLIENTS;
+/// Clients whose floors are set aside whoever is connected, so that one
+/// large program never has less for their sake. Each beyond them takes its
+/// floor from what the others share as it connects.
+pub(crate) const SURE_CLIENTS: usize = 32;
 /// Of these, what each client always has whatever the others hold: a small
 /// window's buffers. More would lower what one program may have, whose end a
 /// refusal is.
 const DESCRIPTOR_FLOOR: usize = 8;
-/// Descriptors kept for td itself: 32 clients' connections, copy
+/// What a client's connection itself takes: its socket for reading and for
+/// writing, what names it to be quit, and a sync file or a copy in flight.
+const CONNECTION: usize = 4;
+/// Descriptors kept for td itself: `SURE_CLIENTS` connections, copy
 /// destinations and sync files, the display, input and helpers.
 const OWN_DESCRIPTORS: usize = 256;
 /// The kernel's default soft limit, assumed when the real one is unreadable.
@@ -41,34 +46,67 @@ const MIN_OUTPUT_BYTES: usize = 32 << 20;
 /// The descriptors every client together may have td hold: each its floor,
 /// and beyond that what they share.
 pub(crate) struct Descriptors {
-    /// Held beyond the floors. A client's own count changes under its lock.
-    above: Mutex<usize>,
+    /// A client's own count changes under its lock.
+    counts: Mutex<Counts>,
     shared: usize,
+}
+
+#[derive(Default)]
+struct Counts {
+    /// Held by clients beyond their floors.
+    above: usize,
+    /// Public clients connected.
+    public: usize,
+}
+
+impl Counts {
+    /// What is taken of the shared descriptors: what clients hold beyond
+    /// their floors, and the connection and floor of each public client past
+    /// the ones set aside, whichever of them leave.
+    fn taken(&self) -> usize {
+        self.public
+            .saturating_sub(SURE_CLIENTS - MAX_PORTAL_CLIENTS)
+            .saturating_mul(CONNECTION + DESCRIPTOR_FLOOR)
+            .saturating_add(self.above)
+    }
 }
 
 impl Descriptors {
     /// `open_files` is the process's soft limit.
     pub(crate) fn within(open_files: usize) -> Arc<Descriptors> {
         Arc::new(Descriptors {
-            above: Mutex::new(0),
+            counts: Mutex::new(Counts::default()),
             shared: open_files
                 .saturating_sub(OWN_DESCRIPTORS)
-                .saturating_sub(DESCRIPTOR_FLOOR * MAX_CLIENTS),
+                .saturating_sub(DESCRIPTOR_FLOOR * SURE_CLIENTS),
         })
     }
 
-    pub(crate) fn client(self: &Arc<Self>) -> Arc<ClientDescriptors> {
-        Arc::new(ClientDescriptors {
+    /// One more client's share, or none where every floor set aside is taken
+    /// and too few descriptors are free for another's. The portal's floors
+    /// are its own, whatever programs there are; its permits bound them.
+    pub(crate) fn client(self: &Arc<Self>, portal: bool) -> Option<Arc<ClientDescriptors>> {
+        let mut counts = self.counts();
+        if !portal {
+            counts.public = counts.public.saturating_add(1);
+            if counts.public > SURE_CLIENTS - MAX_PORTAL_CLIENTS && counts.taken() > self.shared {
+                counts.public = counts.public.saturating_sub(1);
+                return None;
+            }
+        }
+        drop(counts);
+        Some(Arc::new(ClientDescriptors {
             all: Arc::clone(self),
+            portal,
             held: AtomicUsize::new(0),
             pools: AtomicUsize::new(0),
             pool_bytes: AtomicUsize::new(0),
-        })
+        }))
     }
 
-    fn above(&self) -> MutexGuard<'_, usize> {
+    fn counts(&self) -> MutexGuard<'_, Counts> {
         // Nothing under it can panic halfway.
-        self.above.lock().unwrap_or_else(PoisonError::into_inner)
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -77,6 +115,7 @@ impl Descriptors {
 /// counted for as long as it is open.
 pub(crate) struct ClientDescriptors {
     all: Arc<Descriptors>,
+    portal: bool,
     held: AtomicUsize,
     pools: AtomicUsize,
     pool_bytes: AtomicUsize,
@@ -102,9 +141,18 @@ impl fmt::Display for Refused {
             ),
             Self::Shared { held, all, shared } => write!(
                 f,
-                "holds {held} shm pools and GPU buffers, and all clients {all} beyond \
-                 {DESCRIPTOR_FLOOR} each: more than are free of {shared}"
+                "holds {held} shm pools and GPU buffers, and {all} of the {shared} descriptors \
+                 clients share would be taken: too few would be left free"
             ),
+        }
+    }
+}
+
+impl Drop for ClientDescriptors {
+    fn drop(&mut self) {
+        if !self.portal {
+            let mut counts = self.all.counts();
+            counts.public = counts.public.saturating_sub(1);
         }
     }
 }
@@ -114,19 +162,19 @@ impl ClientDescriptors {
     /// it stays under its own bound and leaves at least as many free of the
     /// shared ones as it holds of them.
     pub(crate) fn admit(self: &Arc<Self>) -> Result<HeldDescriptor, Refused> {
-        let mut above = self.all.above();
+        let mut counts = self.all.counts();
         let held = self.held.load(Ordering::Relaxed).saturating_add(1);
         if held > MAX_CLIENT_DESCRIPTORS {
             return Err(Refused::Own(held));
         }
         let own = held.saturating_sub(DESCRIPTOR_FLOOR);
         if own > 0 {
-            let all = above.saturating_add(1);
+            let all = counts.taken().saturating_add(1);
             let shared = self.all.shared;
             if own.saturating_add(all) > shared {
                 return Err(Refused::Shared { held, all, shared });
             }
-            *above = all;
+            counts.above = counts.above.saturating_add(1);
         }
         self.held.store(held, Ordering::Relaxed);
         Ok(HeldDescriptor(Arc::clone(self)))
@@ -134,10 +182,10 @@ impl ClientDescriptors {
 
     /// One less, which may be of the shared ones.
     fn release(&self) {
-        let mut above = self.all.above();
+        let mut counts = self.all.counts();
         let held = self.held.load(Ordering::Relaxed);
         if held > DESCRIPTOR_FLOOR {
-            *above = above.saturating_sub(1);
+            counts.above = counts.above.saturating_sub(1);
         }
         self.held.store(held.saturating_sub(1), Ordering::Relaxed);
     }
@@ -266,7 +314,9 @@ mod tests {
     impl PoolCharge {
         /// A pool of a client of its own.
         pub(crate) fn for_test(bytes: usize) -> Arc<PoolCharge> {
-            let client = Descriptors::within(DEFAULT_OPEN_FILES).client();
+            let client = Descriptors::within(DEFAULT_OPEN_FILES)
+                .client(false)
+                .unwrap();
             Arc::new(client.admit_pool(bytes).unwrap())
         }
     }
@@ -275,7 +325,8 @@ mod tests {
         /// A descriptor of a client of its own.
         pub(crate) fn for_test() -> HeldDescriptor {
             Descriptors::within(DEFAULT_OPEN_FILES)
-                .client()
+                .client(false)
+                .unwrap()
                 .admit()
                 .unwrap()
         }
@@ -323,6 +374,60 @@ mod tests {
         assert_eq!(output_bytes(usize::MAX), crate::MAX_UI_FRAME_BYTES);
     }
 
+    /// Past the clients whose floors are set aside each takes its own as it
+    /// connects, with room for its connection, until too few are free; one
+    /// that leaves makes room for one.
+    #[test]
+    fn more_clients_connect_while_descriptors_are_free() {
+        let all = Descriptors::within(DEFAULT_OPEN_FILES);
+        let mut clients = Vec::new();
+        while let Some(client) = all.client(false) {
+            clients.push(client);
+        }
+        assert_eq!(clients.len(), SURE_CLIENTS - MAX_PORTAL_CLIENTS + 42);
+        // The portal always gets in, with its floor.
+        for _ in 0..MAX_PORTAL_CLIENTS {
+            clients.push(all.client(true).unwrap());
+        }
+        // Each still has its floor.
+        let held: Vec<_> = clients
+            .iter()
+            .flat_map(|client| (0..DESCRIPTOR_FLOOR).map(|_| client.admit().unwrap()))
+            .collect();
+        assert!(held.len() + 42 * CONNECTION <= DEFAULT_OPEN_FILES - OWN_DESCRIPTORS);
+        // What is left of the shared ones goes as before.
+        let last = clients.last().unwrap();
+        let more: Vec<_> = std::iter::from_fn(|| last.admit().ok()).collect();
+        assert_eq!(more.len(), 4);
+        drop((held, more));
+        clients.remove(0);
+        assert!(all.client(false).is_some());
+        clients.clear();
+        let counts = all.counts();
+        assert_eq!((counts.above, counts.public), (0, 0));
+        drop(counts);
+        // A machine that allows more open files has room for as many as td
+        // serves.
+        let wide = Descriptors::within(4096);
+        let most: Vec<_> = (0..crate::server::MAX_PUBLIC_CLIENTS)
+            .map_while(|_| wide.client(false))
+            .collect();
+        assert_eq!(most.len(), crate::server::MAX_PUBLIC_CLIENTS);
+    }
+
+    /// The room past the floors set aside goes to whoever is connected,
+    /// whichever clients leave: those that came late and stay hold no more
+    /// of it than those that came first would.
+    #[test]
+    fn clients_that_stay_give_back_the_room_of_those_that_leave() {
+        let all = Descriptors::within(DEFAULT_OPEN_FILES);
+        let mut clients: Vec<_> = std::iter::from_fn(|| all.client(false)).collect();
+        clients.drain(..clients.len() - 20);
+        let large = clients.first().unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| large.admit().ok()).collect();
+        assert_eq!(held.len(), MAX_CLIENT_DESCRIPTORS);
+    }
+
     /// Clients that each ask without end leave room: the first is stopped
     /// at its own bound, every later one while as many as it holds of the
     /// shared ones are free. However many there are, the last client there
@@ -332,8 +437,8 @@ mod tests {
         let all = Descriptors::within(DEFAULT_OPEN_FILES);
         let mut held = Vec::new();
         let mut most = Vec::new();
-        for _ in 0..MAX_CLIENTS - 1 {
-            let client = all.client();
+        for n in 1..SURE_CLIENTS {
+            let client = all.client(n <= MAX_PORTAL_CLIENTS).unwrap();
             let before = held.len();
             while let Ok(guard) = client.admit() {
                 held.push(guard);
@@ -342,20 +447,22 @@ mod tests {
         }
         assert_eq!(most[..4], [256, 140, 74, 41]);
         assert!(most.iter().all(|most| *most >= DESCRIPTOR_FLOOR));
-        let last = all.client();
+        let last = all.client(false).unwrap();
         held.extend((0..DESCRIPTOR_FLOOR).map(|_| last.admit().unwrap()));
         assert!(held.len() <= DEFAULT_OPEN_FILES - OWN_DESCRIPTORS);
         // In any order.
         while !held.is_empty() {
             held.swap_remove(held.len() / 2);
         }
-        assert_eq!(*all.above(), 0);
+        assert_eq!(all.counts().above, 0);
         assert_eq!(last.held.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn a_pool_counts_until_its_last_reference_and_grows_once() {
-        let client = Descriptors::within(DEFAULT_OPEN_FILES).client();
+        let client = Descriptors::within(DEFAULT_OPEN_FILES)
+            .client(false)
+            .unwrap();
         let pool = Arc::new(client.admit_pool(4096).unwrap());
         let buffer = Arc::clone(&pool);
         pool.grow(8192);

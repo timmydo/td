@@ -3457,6 +3457,10 @@ pub struct MappedRegion {
                 < accept.find("ClientPermit::acquire").unwrap(),
             "private peer authentication must precede slot admission"
         );
+        assert!(
+            accept.find("admit_client(").unwrap() < accept.find("thread::Builder").unwrap(),
+            "a client must have its descriptors before it has a thread"
+        );
         assert_eq!(
             occurrences(production(server), "sys::ReceivedFd::adopt("),
             1,

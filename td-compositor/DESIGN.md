@@ -2611,7 +2611,7 @@ destroyed and reused object id.
 
 Foreign object and relationship counts need no independent unbounded
 allocator: every export and import consumes one of the client's 512 objects,
-there are at most 32 clients, generated handles have fixed size, and rejected
+there are at most 256 clients, generated handles have fixed size, and rejected
 handles are not retained. One revocation batches all invalidated generations
 per importing client into one item on its bounded seat queue and
 removes all affected relationships in one bounded map pass. Thus the number of
@@ -3065,8 +3065,10 @@ at most 64 MiB of td GPU images and 64 MiB of helper output:
   held for that commit. A copy
   being written carries its own. A client GPU buffer is one lease, whoever
   shows it ("A dmabuf is leased", below).
-- **The sharing rule** (`Ledger::fits`) is the same for both. Each of the 32
-  clients there may be has a floor of its own, 1/256 of the budget: about
+- **The sharing rule** (`Ledger::fits`) is the same for both, each counted by
+  itself. 32 clients that hold any of a budget each have a floor of their own
+  in it, 1/256 of the budget, set aside whether there are as many or not, and
+  one more has its floor while it is free: about
   1.9 MiB on a 4 GB machine, 8 MiB, near a full window at 1920x1080, from
   16 GB. The other seven eighths are shared: beyond its floor a client may add
   to what it holds while it leaves free at least as much as it then holds. One
@@ -3153,11 +3155,18 @@ destinations, sync files and descriptors a client has sent but not yet used.
 Those last can be 64 a client, so the 256 are sized for ordinary use, not for
 every client sending its most at once. The limit is read at start from
 `/proc/self/limits` and logged; it is the kernel's default, 1024, as nothing
-in td raises it, so all clients share 768. Each of the 32 there may be always
-has 8 of them, a small window's buffers; a larger floor would leave one
-program alone fewer. Of the other 512 a client may have more, up to 256 in
+in td raises it, so all clients share 768. Each of 32 clients, connected or
+not, always has 8 of them, a small window's buffers; a larger floor would leave
+one program alone fewer. Of the other 512 a client may have more, up to 256 in
 all, while as many stay free as it then holds of them. A client refused one is
-ended, its app ids in the log. A pool's declared size costs td nothing and is
+ended, its app ids in the log. While more than 32 are connected, each past
+that number, whichever leave, takes 12 of the 512, a floor of 8 and 4 for its
+connection: 74 clients when none holds more than its floor, and up to 256 (254
+public) where the limit of open files is higher. The portal's two floors are
+always its own. One there are too few for is refused before it has a thread
+or a descriptor but its socket, and the bar says that too many programs are
+open. A pool's declared
+size costs td nothing and is
 not limited beyond the arithmetic checks on sizes and offsets every buffer
 passes.
 
@@ -4399,8 +4408,9 @@ lock. Direct `td-ui-demo` and `td-term` requests select their
 program and take the same two run flags. The compositor derives a unique
 readiness-socket name beside the socket and passes both paths as literal
 argv values without a shell. It reaps exited native children before each
-launch and retains at most 16 live launched clients. A native launch or
-reap failure is reported without terminating the evdev reader.
+launch and retains at most as many live launched clients as may connect. A
+native launch that fails is logged and said on the bar, and neither it nor a
+reap failure terminates the evdev reader.
 Application activation is a scene mutation, so its paint or focus
 failure propagates like any other input-driven scene failure. Reaping
 also removes a dead child's private readiness socket and reports any
@@ -5696,9 +5706,10 @@ pointer frame, and `wl_display.delete_id` therefore retain one order, and the
 object ID reservation remains held until every earlier keyboard or pointer
 event naming that surface is serialized.
 
-Resource ceilings are part of the protocol boundary: at most 32 clients run
-at once, each has at most 512 objects, 256 shm pools, params planes and
-dmabufs ("Descriptors"), 64 queued descriptors, one pending layout
+Resource ceilings are part of the protocol boundary: at most 256 clients run
+at once, and fewer where descriptors run out ("Descriptors"), each has at most
+512 objects, 256 shm pools, params
+planes and dmabufs, 64 queued descriptors, one pending layout
 wakeup, 256 pending seat deliveries, 128 unapplied synchronized-subsurface
 commits, and 256 pending frame callbacks. Retained surface pixels are bounded
 for all clients together, as described below.
@@ -6608,7 +6619,7 @@ The landing must prove:
 - the compositor resolves and refuses aliases among its public, private
   portal, and application-readiness endpoints, binds the private then public
   session-admitted Wayland listeners before readiness with independent ceilings
-  of 30 public and two private clients, authenticates public peers as uid 1000
+  of 254 public and two private clients, authenticates public peers as uid 1000
   and private portal peers as uid 991, and advertises the exact private
   registry with the privileged `td_portal_manager_v1` the portal dialog binds;
 - wire parsing rejects truncation, overflow, invalid object use, and a
