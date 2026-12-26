@@ -100,10 +100,19 @@ pub(super) fn next(
         if chain.as_ref().is_some_and(Chain::full) {
             break;
         }
+        // One that is left out takes those on top of it along.
+        let joined = |t| {
+            chain
+                .as_ref()
+                .is_some_and(|c: &Chain| c.members.iter().any(|m| m.ticket == t))
+        };
+        if mark.below.is_some_and(|b| !joined(b)) {
+            continue;
+        }
         let Some(ticket) = mark.ticket else {
             continue;
         };
-        let (ticket, selected, ()) = match Ticket::load(admission, path, &ticket, |_, _, _| Ok(()))
+        let (ticket, selected, ()) = match Ticket::view(admission, path, &ticket, |_, _, _| Ok(()))
         {
             Ok(loaded) => loaded,
             Err(Failure::Refs(refs::Error::Stale)) => continue,

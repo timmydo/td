@@ -252,17 +252,17 @@ fn request_in(
 pub(in super::super) fn needed(
     admission: &impl Reservations,
     db: &mut Db<'_>,
-    consents: &[standing::Consent],
+    line: &[standing::Mark],
 ) -> Result<(), Failure> {
-    if consents.is_empty() {
+    if line.is_empty() {
         return Ok(());
     }
+    let consents = || line.iter().map(|mark| &mark.consent);
     let mut missing = Vec::new();
     let format = db.snapshot(|db| {
         db.query("review_gates", &[], |r| {
             let (revision, gate) = (number(&r, 1)?, Gate::read(&r)?);
-            let mut consents = consents.iter();
-            let approved = consents.position(|c| !c.held && c.revision == revision);
+            let approved = consents().position(|c| !c.held && c.revision == revision);
             if let Some(at) = approved.filter(|_| gate.missing() && !gate.wait) {
                 td_alloc::push_in(admission, &mut missing, (revision, at))
                     .map_err(|_| refs::Error::Allocation)?;
@@ -279,7 +279,7 @@ pub(in super::super) fn needed(
         Ok(current(db)?.0)
     })?;
     for (revision, at) in missing {
-        let Some(consent) = consents.get(at) else {
+        let Some(consent) = consents().nth(at) else {
             continue;
         };
         let (push, held) = db.snapshot(|db| {

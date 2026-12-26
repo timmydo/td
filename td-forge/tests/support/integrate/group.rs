@@ -6,9 +6,9 @@ const THIRD: &str = "refs/heads/work/third";
 const NAMES: &[&str] = &[TOPIC, OTHER, THIRD];
 
 /// A forge with approved, reviewed and prepared branches, oldest first.
-struct Line {
-    f: Fixture,
-    base: String,
+pub(super) struct Line {
+    pub(super) f: Fixture,
+    pub(super) base: String,
     bridge: String,
 }
 
@@ -44,11 +44,15 @@ fn id(fields: &[String]) -> &str {
 }
 
 impl Line {
+    /// A forge that nothing was pushed to yet, of `world`.
+    pub(super) fn on((f, base): (Fixture, String)) -> Self {
+        let bridge = schedule::bridge(f.scratch.path());
+        Self { f, base, bridge }
+    }
+
     /// One branch for each file, approved in reverse.
     fn new(scope: &str, files: &[&str]) -> Self {
-        let (f, base) = world(scope, RULES);
-        let bridge = schedule::bridge(f.scratch.path());
-        let line = Self { f, base, bridge };
+        let line = Self::on(world(scope, RULES));
         for (topic, file) in NAMES.iter().zip(files) {
             line.push(topic, file, &format!("{topic}\n"));
         }
@@ -65,7 +69,7 @@ impl Line {
     }
 
     /// The owner approves a branch, and an agent's review allows it.
-    fn approve(&self, topic: &str) {
+    pub(super) fn approve(&self, topic: &str) {
         stand(&self.f, &self.plan(topic));
         opinion::review_on(&self.f, topic, "approve", "");
     }
@@ -75,7 +79,7 @@ impl Line {
     }
 
     /// Run the next check: its job line, or nothing.
-    fn check(&self, verdict: &str) -> Vec<String> {
+    pub(super) fn check(&self, verdict: &str) -> Vec<String> {
         let job = self.f.scratch.join("bridge.job");
         let _ = fs::remove_file(&job);
         let dir = self.f.scratch.path().to_str().unwrap();
@@ -94,7 +98,7 @@ impl Line {
     }
 
     /// Start a group's check and leave it running: its fields.
-    fn start(&self) -> Vec<String> {
+    pub(super) fn start(&self) -> Vec<String> {
         // A program that gives no verdict leaves its attempt.
         let dir = self.f.scratch.path().to_str().unwrap();
         let args = [
@@ -113,7 +117,7 @@ impl Line {
     }
 
     /// End that check.
-    fn end(&self, fields: &[String], verdict: &str) {
+    pub(super) fn end(&self, fields: &[String], verdict: &str) {
         self.f
             .run(&["complete-check", "repo", id(fields), verdict, EVIDENCE]);
     }
@@ -136,7 +140,7 @@ impl Line {
     }
 
     /// Landing passes as the loop runs them, until nothing lands.
-    fn land(&self) -> Vec<String> {
+    pub(super) fn land(&self) -> Vec<String> {
         let mut landed = Vec::new();
         for _ in 0..9 {
             let said = self.f.run(LAND);
@@ -149,12 +153,12 @@ impl Line {
         landed
     }
 
-    fn tree(&self, commit: &str) -> String {
+    pub(super) fn tree(&self, commit: &str) -> String {
         self.f.git(&["rev-parse", &format!("{commit}^{{tree}}")])
     }
 
     /// The trees main had, oldest first.
-    fn trees(&self) -> Vec<String> {
+    pub(super) fn trees(&self) -> Vec<String> {
         let log = self.f.run(&["landing-log", "repo"]);
         let tree = |l: &str| l.split(' ').nth(8).unwrap().to_owned();
         log.lines().map(tree).collect()
@@ -167,7 +171,7 @@ const THREE: &str = "a/three.rs";
 const FILES: &[&str] = &[ONE, TWO, THREE];
 
 // Where the job line has the branch, the result and the tree.
-const BRANCH: usize = 3;
+pub(super) const BRANCH: usize = 3;
 
 #[test]
 #[ignore = "requires host Git"]
@@ -747,9 +751,7 @@ fn a_check_lost_twice_counts_as_failed() {
 #[test]
 #[ignore = "requires host Git"]
 fn a_branch_that_conflicts_is_left_for_later() {
-    let (f, base) = world("branch", RULES);
-    let bridge = schedule::bridge(f.scratch.path());
-    let line = Line { f, base, bridge };
+    let line = Line::on(world("branch", RULES));
     for (topic, text) in [(TOPIC, "one\n"), (OTHER, "two\n")] {
         line.push(topic, "a/new.rs", text);
     }

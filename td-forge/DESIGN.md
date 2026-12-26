@@ -2615,8 +2615,15 @@ after those of the line. A pause leaves the line as it is.
 
 The place is by the branch's current push, the oldest first, so a branch
 that keeps changing does not keep the others back. When the owner
-approved does not matter. What the line needs next is checked as [a
-group](#a-group). The owner changes the line with
+approved does not matter. A PR [on another](#stacks) is in the line only
+while the one below is. A stack stands in it from its bottom: where an upper
+PR's own place would come first, those below come just before it, unless it
+is on hold or has another reason of its own not to be in the line. So moving
+it to the front brings them along. Each landing pass goes by this order too,
+whether a group's check or a check of its own lets a branch land.
+
+What the line needs next is checked as [a group](#a-group). The owner
+changes the line with
 
 - `front-landing REPO APPROVAL`, which moves the branch before all
   others, the one moved last being the first;
@@ -2645,7 +2652,8 @@ of the line is being checked or about to land, which would move main.
 `claim-check` hands out no group, since its caller
 fetches the commits by ticket. The forge goes down the line and replays
 each branch onto the result of the one before, as "Local landing preview"
-does onto main. One that does not go there cleanly is left for later. The
+does onto main, a PR [on another](#stacks) with its own commits only. One
+that does not go there cleanly is left for later, with those on top of it. The
 group also ends where one more would pass the 64 increments of main's
 pack series, and before a branch whose last group failed. The very
 branches that failed together are not put together again. Its packs are
@@ -2663,7 +2671,8 @@ tree and the raw ticket of each branch in order. The attempts are the
 last branch's revision's under that key. The claim's transaction records
 the group and each branch's place, ticket, push, standing approval and
 the tree main has once it landed, and requires that all of them are still
-current, approved and not on hold.
+current, approved and not on hold, and that each is prepared on the main
+the group is on, or on the candidate of one with an earlier place.
 
 At most one group is open. While it is and main has a landing policy, no
 branch of the line gets a full check of its own or lands by itself, and
@@ -2702,9 +2711,10 @@ restart between two landings loses nothing.
 
 If the check fails, two attempts of it were lost, or a landing on its pass
 failed three times in a row, the pass closes the
-group, and each of its branches that has not landed is checked by itself
-until it is pushed again: the good ones land, and the bad one waits for a
-fix or a retry.
+group, and each of its branches that has not landed is checked by itself,
+one on another PR once it is on main, until it is pushed again: the good
+ones land, and the bad one waits for a fix or a retry. It keeps back those on
+top of it and nobody else.
 
 `automatic_landings` names the group a landing rests on.
 
@@ -2815,11 +2825,11 @@ has decided on it. A conflict found there is the lower PR's.
 another candidate is `stacked`, while its own branch, decision and policy
 and everything below it down to main's tip are current; every reader works
 that out again. Otherwise it is `stale`. Nothing can approve a `stacked`
-candidate, override its checks, check or land it: each of these requires
-main's tip as its `against`. Once the lower PR has landed as it was
-prepared, main's tip is the commit the upper candidate goes on, and that
-becomes an ordinary current candidate without another preparation. After any
-other change the forge prepares it again.
+candidate, override its checks, check it without those below or land it:
+each of these requires main's tip as its `against`. Once the lower PR has
+landed as it was prepared, main's tip is the commit the upper candidate goes
+on, and that becomes an ordinary current candidate without another
+preparation. After any other change the forge prepares it again.
 
 | The PR below | The upper PR |
 | --- | --- |
@@ -2849,13 +2859,14 @@ a stack of one.
 [standing approval](#standing-approval) at any time. It covers that PR, never
 those below, which wait for one of their own, and lasts through every replay
 and push like any other. Nothing of the PR lands before main is under it.
-Then its checks run and it lands on the same terms as any PR. Whether main
-lets anything land by itself is read from main's
-[policy](#landing-policy), never from an unlanded PR below. "What changed since you
-approved" compares with the result the approval named. If the PR below has
-changed since so that main never got that result, and the approved commits
-are not all still there, there is nothing to compare with and the page says
-so.
+It stands in [the line](#the-line) after the one below, and
+[a group](#a-group) checks them together; without that it is checked once
+it is on main. Whether main lets anything land by itself is read from
+main's [policy](#landing-policy), never from an unlanded PR below. "What
+changed since you approved" compares with the result the approval named. If
+the PR below has changed since so that main never got that result, and the
+approved commits are not all still there, there is nothing to compare with
+and the page says so.
 
 <a id="commits-that-change-hands"></a>
 **Commits that change hands.** Commits of one PR can become another's: the
@@ -2899,7 +2910,9 @@ A candidate prepared before a PR opened below its push holds that one's
 commits too. Nothing checks it for the line or lands it by itself.
 
 At most eight unlanded PRs of a stack are prepared, empty ones not counted.
-One above them waits.
+One above them waits. A new branch must
+[meet main](#where-a-branch-meets-main) within 64 commits, those of the PRs
+below included.
 
 The queue lists such PRs under "On another PR" with "Lands after BRANCH".
 One that is approved to land when ready, on hold or held by a review stands

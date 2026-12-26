@@ -68,8 +68,8 @@ fn a_branch_of_any_name_takes_any_number_of_pushes() {
 struct Old {
     f: Fixture,
     base: String,
-    epoch: [u8; 16],
     objects: std::path::PathBuf,
+    epoch: [u8; 16],
     /// Main's own pack.
     root: ([u8; 32], u64),
     generation: std::cell::Cell<u64>,
@@ -99,8 +99,8 @@ impl Old {
         let mut old = Self {
             f,
             base,
-            epoch: ready.store_epoch,
             objects,
+            epoch: ready.store_epoch,
             root: ([0; 32], 0),
             generation: std::cell::Cell::new(0),
         };
@@ -187,6 +187,10 @@ impl Old {
         g + 1
     }
 
+    fn tree(&self, commit: &str) -> String {
+        self.f.git(&["rev-parse", &format!("{commit}^{{tree}}")])
+    }
+
     /// Commit a file on a new local branch `my/…` at `on`.
     fn commit(&self, topic: &str, on: &str) -> String {
         let file = format!("{}.rs", topic.replace("refs/heads/work/", ""));
@@ -231,6 +235,184 @@ fn a_branch_from_before_stacks_keeps_any_name_it_has() {
     whole(&f);
 }
 
+#[test]
+#[ignore = "requires host Git"]
+fn work_that_is_under_way_goes_on_after_the_upgrade() {
+    use td_db_types::Value::{Bool, Bytes, Text, Uint};
+    const ASKED: &str = "refs/heads/work/asked";
+    const LATER: &str = "refs/heads/work/later";
+    let old = Old::new();
+    let (epoch, base) = (old.epoch, old.base.clone());
+    // Two PRs in a group whose check runs, one on top of the first, one that
+    // a reviewer has taken and one that the owner put off.
+    let mut made = Vec::new();
+    for (n, topic, on) in [
+        (1, LOWER, base.clone()),
+        (2, OTHER, base.clone()),
+        (3, UPPER, local(LOWER)),
+        (4, ASKED, base.clone()),
+        (5, LATER, base.clone()),
+    ] {
+        old.publish(topic);
+        let tip = old.commit(topic, &on);
+        let revision = old.extend(topic, &base, 0);
+        let (ticket, context) = ([n; 32], [0x10 + n; 32]);
+        old.call(
+            "prepare",
+            &[
+                Text(topic),
+                Uint(revision),
+                Text(&tip),
+                Uint(0),
+                Bytes(&ticket),
+                Bytes(&epoch),
+                Text(&tip),
+                Text(&base),
+                Text(&tip),
+                Text(&old.tree(&tip)),
+                Bytes(WHO.as_bytes()),
+                Uint(0),
+                Uint(1),
+                Bytes(&context),
+                Text(&base),
+                Uint(1),
+                Bool(true),
+            ],
+        );
+        made.push((topic, tip, revision, ticket));
+    }
+    let [lower, other, _, asked, later] = made.first_chunk::<5>().unwrap();
+    old.f.git(&["checkout", "-q", "-b", "both", &local(LOWER)]);
+    old.f.git(&["cherry-pick", &local(OTHER)]);
+    let (one, two) = (old.tree(&lower.1), old.tree("HEAD"));
+    let mut hash = Sha256::new();
+    hash.update(b"td-forge group v1\0");
+    let bytes: Vec<u8> = (0..two.len() / 2)
+        .map(|i| u8::from_str_radix(two.get(2 * i..2 * i + 2).unwrap(), 16).unwrap())
+        .collect();
+    hash.update(&bytes);
+    hash.update(&lower.3);
+    hash.update(&other.3);
+    let key = hash.finalize();
+    for (n, (topic, _, _, ticket)) in [(1, lower), (2, other)] {
+        old.call(
+            "stand",
+            &[
+                Bytes(&[0x20 + n; 32]),
+                Bytes(ticket),
+                Text(topic),
+                Bytes(&epoch),
+                Text("operator"),
+                Uint(n.into()),
+                Bytes(&old.root.0),
+                Uint(old.root.1),
+                Uint(1),
+                Bytes(ticket),
+            ],
+        );
+    }
+    let job = [0x30; 32];
+    let join = |n: u8, ticket, tree| {
+        [
+            Bytes(&key),
+            Uint(n.into()),
+            Bytes(ticket),
+            Bytes(if n == 1 { &[0x21; 32] } else { &[0x22; 32] }),
+            Text(tree),
+        ]
+    };
+    old.calls(&[
+        (
+            "open_group",
+            &[
+                Bytes(&key),
+                Uint(other.2),
+                Uint(1),
+                Text(&base),
+                Uint(2),
+                Uint(1),
+            ],
+        ),
+        ("join_group", &join(1, &lower.3, &one)),
+        ("join_group", &join(2, &other.3, &two)),
+        (
+            "claim_check",
+            &[
+                Bytes(&job),
+                Bytes(&other.3),
+                Bytes(&epoch),
+                Bytes(&[0xaa; 32]),
+                Text("full"),
+                Bytes(&key),
+                Uint(0),
+                Bytes(&[0; 32]),
+                Uint(0),
+                Bytes(&[0; 32]),
+                Text("unchecked"),
+                Bytes(&[0x22; 32]),
+            ],
+        ),
+    ]);
+    let ask = [
+        Text(ASKED),
+        Uint(asked.2),
+        Text(&asked.1),
+        Text("operator"),
+        Bool(true),
+        Uint(0),
+        Uint(1),
+    ];
+    old.call("ask_review", &ask);
+    old.call("reviewer_asks", &[Text("critic"), Uint(1)]);
+    let take = [
+        Bytes(&asked.3),
+        Bytes(&epoch),
+        Text("critic"),
+        Uint(0),
+        Uint(0),
+        Uint(1),
+        Uint(u64::MAX / 2),
+    ];
+    old.call("take_review", &take);
+    let put_off = [
+        Text(LATER),
+        Uint(later.2),
+        Text(&later.1),
+        Uint(0),
+        Text("deferred"),
+    ];
+    old.call("mark_review", &put_off);
+    let tickets = [&lower.3, &other.3].map(|t| hex(t));
+
+    let world = old.migrate();
+    let line = group::Line::on(world);
+    let grant = ["alpha", "0", "refs/heads/", "trusted-sha1"];
+    line.f.run(&[&["set-agent", "repo"], &grant[..]].concat());
+    let pile = Pile { line };
+    // Nothing that was prepared or runs is begun anew.
+    let said = pile.prepare();
+    assert_eq!(said, [("prepared".to_owned(), UPPER.to_owned())]);
+    assert_eq!([LOWER, OTHER].map(|t| pile.ticket(t)), tickets);
+    assert_eq!(pile.state(UPPER), "stacked");
+    assert_eq!(pile.own(UPPER), ["upper.rs: text"]);
+    assert_eq!(pile.said(LATER), "deferred");
+    for topic in [LOWER, OTHER] {
+        opinion::review_on(&pile.f, topic, "approve", "");
+    }
+    assert_eq!(named(&pile.check("pass")), Some(ASKED));
+    // The check ends after the upgrade and covers both.
+    pile.f
+        .run(&["complete-check", "repo", &hex(&job), "pass", EVIDENCE]);
+    assert_eq!(pile.line.land(), [LOWER, OTHER]);
+    assert_eq!(pile.trees(), [one, two]);
+    assert_eq!(pile.own(UPPER), ["upper.rs: text"]);
+    // The reviewer's work is offered again, once it asks.
+    let (offer, _) = offered(&pile, "critic").unwrap();
+    assert_eq!(offer.first().map(String::as_str), Some(ASKED));
+    answers(&pile, "critic", &offer, "approve");
+    whole(&pile.f);
+}
+
 /// A stack of three as an export and its import leave it.
 fn restored() -> Pile {
     let mut pile = Pile::two("candidate");
@@ -238,7 +420,7 @@ fn restored() -> Pile {
     pile.push(TOP, "a/top.rs", "top\n");
     pile.prepare();
     let root = pile.f.scratch.path().to_owned();
-    pile.f.db.restore(&root);
+    pile.line.f.db.restore(&root);
     // An agent's access ends with a restore.
     let grant = ["alpha", "2", "refs/heads/", "trusted-sha1"];
     pile.f.run(&[&["set-agent", "repo"], &grant[..]].concat());
@@ -371,6 +553,60 @@ fn decided_pushes_are_looked_at_last_and_a_few_at_a_time() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_restored_stack_is_reviewed_and_checked_and_lands() {
+    let pile = restored();
+    pile.prepare();
+    let main = pile.main();
+    for topic in [UPPER, TOP] {
+        let line = format!("review-bundle td.git {topic} {} {main}", pile.tip(topic));
+        let mut ask = pile
+            .f
+            .command(&["ssh-reviewer", "repo", "td.git", "critic"]);
+        let out = ask.env("SSH_ORIGINAL_COMMAND", line).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let head = format!("\n{} ", pile.result(topic));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&head));
+    }
+    let all = [LOWER, UPPER, TOP];
+    approved(&pile, &all);
+    assert_eq!(named(&pile.check("pass")), Some(TOP));
+    assert_eq!(pile.line.land(), all);
+    whole(&pile.f);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn what_a_branch_let_go_of_before_the_upgrade_is_not_its_own_again() {
+    let old = Old::new();
+    old.f.git(&["branch", "work"]);
+    old.publish(LOWER);
+    old.publish(UPPER);
+    let tip = old.commit(LOWER, &old.base);
+    old.extend(LOWER, &old.base, 0);
+    old.commit(UPPER, &local(LOWER));
+    old.extend(UPPER, &old.base, 0);
+    old.replace(LOWER, &tip, true);
+    let line = group::Line::on(old.migrate());
+    let grant = ["alpha", "0", "refs/heads/", "trusted-sha1"];
+    line.f.run(&[&["set-agent", "repo"], &grant[..]].concat());
+    let pile = Pile { line };
+    let both = ["lower.rs: text", "upper.rs: text"];
+    pile.prepare();
+    assert_eq!(pile.own(UPPER), both);
+    // Nor by what it is pushed with next, open or landed.
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, "other.rs", "other\n");
+    pile.prepare();
+    assert_eq!(pile.own(UPPER), both);
+    pile.land(LOWER);
+    pile.prepare();
+    assert_eq!(pile.own(UPPER), both);
+    pile.land(UPPER);
+    whole(&pile.f);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn a_stack_lands_while_main_begins_a_new_series() {
     const LONG: &str = "refs/heads/work/long";
     let pile = Pile::new("candidate");
@@ -398,37 +634,6 @@ fn a_stack_lands_while_main_begins_a_new_series() {
         assert!(pile.prepare().is_empty(), "{topic}");
         whole(f);
     }
-}
-
-#[test]
-#[ignore = "requires host Git"]
-fn what_a_branch_let_go_of_before_the_upgrade_is_not_its_own_again() {
-    let old = Old::new();
-    old.f.git(&["branch", "work"]);
-    old.publish(LOWER);
-    old.publish(UPPER);
-    let tip = old.commit(LOWER, &old.base);
-    old.extend(LOWER, &old.base, 0);
-    old.commit(UPPER, &local(LOWER));
-    old.extend(UPPER, &old.base, 0);
-    old.replace(LOWER, &tip, true);
-    let (f, base) = old.migrate();
-    let grant = ["alpha", "0", "refs/heads/", "trusted-sha1"];
-    f.run(&[&["set-agent", "repo"], &grant[..]].concat());
-    let pile = Pile { f, base };
-    let both = ["lower.rs: text", "upper.rs: text"];
-    pile.prepare();
-    assert_eq!(pile.own(UPPER), both);
-    // Nor by what it is pushed with next, open or landed.
-    pile.start(LOWER, &pile.base);
-    pile.push(LOWER, "other.rs", "other\n");
-    pile.prepare();
-    assert_eq!(pile.own(UPPER), both);
-    pile.land(LOWER);
-    pile.prepare();
-    assert_eq!(pile.own(UPPER), both);
-    pile.land(UPPER);
-    whole(&pile.f);
 }
 
 #[test]
@@ -536,10 +741,10 @@ fn an_approval_from_before_the_upgrade_covers_what_its_page_showed() {
             old.extend(UPPER, &old.base, 0);
             tip = old.f.git(&["rev-parse", "HEAD"]);
         }
-        let (f, base) = old.migrate();
+        let line = group::Line::on(old.migrate());
         let grant = ["alpha", "0", "refs/heads/", "trusted-sha1"];
-        f.run(&[&["set-agent", "repo"], &grant[..]].concat());
-        let pile = Pile { f, base };
+        line.f.run(&[&["set-agent", "repo"], &grant[..]].concat());
+        let pile = Pile { line };
         assert_eq!(pile.tip(UPPER), tip);
         pile.prepare();
         assert_eq!(pile.own(UPPER), ["upper.rs: text"]);

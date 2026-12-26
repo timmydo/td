@@ -291,11 +291,15 @@ fn claim(
         else {
             continue;
         };
+        let group = formed
+            .as_ref()
+            .filter(|g| turn == Turn::Group && g.wanted.ticket == prepared.ticket);
         let checks = &prepared.checks;
         if matches!(
             prepared.state,
-            "stale" | "stacked" | "landed" | "approved" | "overridden"
-        ) || retry.is_some_and(|r| r.ticket != prepared.ticket)
+            "stale" | "landed" | "approved" | "overridden"
+        ) || (prepared.state == "stacked" && group.is_none())
+            || retry.is_some_and(|r| r.ticket != prepared.ticket)
         {
             continue;
         }
@@ -307,9 +311,6 @@ fn claim(
                 |r| check.state == r.state,
             )
         };
-        let group = formed
-            .as_ref()
-            .filter(|g| turn == Turn::Group && g.wanted.ticket == prepared.ticket);
         let exact = group.map(|g| &g.wanted).or_else(|| {
             wanted
                 .iter()

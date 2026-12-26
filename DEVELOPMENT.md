@@ -341,8 +341,9 @@ git rebase --onto origin/<lower> <old lower tip>
 If the lower branch is deleted without landing, or reset to an earlier
 commit, the commits it leaves become part of the upper pull request; rebase
 to drop them. The last column of `checks` names the branch a pull request
-sits on. The forge prepares at most eight on top of each other. It has an
-upper one reviewed at once and checks it when those below it have landed
+sits on. The forge prepares at most eight on top of each other. An upper
+one is reviewed at once, and checked together with those below it once all
+are approved to land when ready, or else after they have landed
 (`td-forge/DESIGN.md`, "Stacks").
 
 ### Drafts

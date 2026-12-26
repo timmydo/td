@@ -610,11 +610,8 @@ fn a_long_line(high: usize) {
                 // By as many reviewers as have read it so far.
                 let said = f.run(&["reviews", "repo", topic]);
                 assert!(said.lines().next().unwrap().ends_with(" none"), "{said}");
-                let (state, place) = match n {
-                    1 => ("unchecked", "1"),
-                    _ => ("stacked", "-"),
-                };
-                [topic.clone(), state.to_owned(), place.to_owned()]
+                let state = if n == 1 { "unchecked" } else { "stacked" };
+                [topic.clone(), state.to_owned(), format!("{n}")]
             })
             .collect();
         let mut said = approvals(&pile);
@@ -670,4 +667,73 @@ fn a_review_of_an_upper_pr_outlives_every_change_below() {
 #[ignore = "requires host Git"]
 fn a_review_of_an_upper_pr_on_a_third_outlives_every_change_below() {
     read_across(true);
+}
+
+/// Approved, reviewed and checked together, a stack lands from its bottom,
+/// and the pass covers nothing of the upper PR once the lower one changed.
+fn grouped(tall: bool) {
+    let stack: &[&str] = if tall {
+        &[BOTTOM, LOWER, UPPER]
+    } else {
+        &[LOWER, UPPER]
+    };
+    let pass = |pile: &Pile| {
+        approved(pile, stack);
+        assert_eq!(named(&pile.check("pass")), Some(UPPER));
+    };
+    let has = |pile: &Pile, file: &str| {
+        let args = ["cat-path", "repo", MAIN, &pile.main(), file];
+        pile.f.command(&args).output().unwrap().status.success()
+    };
+    each_since(tall, pass, |pile, (), state, comes, _| {
+        // Commits of the lower one that it took over wait for the owner.
+        let held = approvals(pile).iter().any(|[_, _, place]| place == "held");
+        assert_eq!(held, comes == Takes, "{state}");
+        if held {
+            moves::release(pile, UPPER);
+        }
+        let first = pile.line.land();
+        let whole = matches!(
+            state,
+            "open" | "the lowest landed" | "landed" | "landed again"
+        );
+        assert_eq!(first.contains(&UPPER.to_owned()), whole, "{state}");
+        assert_eq!(has(pile, "a/upper.rs"), whole, "{state}");
+        let mut landed = first;
+        for _ in 0..4 {
+            for &topic in stack {
+                if matches!(&*pile.state(topic), "unchecked" | "stacked") {
+                    let (tip, under) = (pile.tip(topic), pile.under(topic));
+                    let line = format!("review td.git {topic} {tip} {under} approve m high");
+                    opinion::posted(&pile.f, "critic", &line, "");
+                }
+            }
+            pile.check("pass");
+            landed.extend(pile.line.land());
+        }
+        // From the bottom, and all but what waits for its author. With other
+        // work, or a new PR under its name, the lower one is no longer below.
+        let new = state == "other work" || state.ends_with(AGAIN);
+        let apart = |t: &String| new && t == LOWER;
+        landed.retain(|t| !apart(t));
+        let place = |t: &&str| stack.iter().position(|s| s == t);
+        let order: Vec<_> = landed.iter().map(|t| place(&t.as_str())).collect();
+        assert!(order.is_sorted(), "{state}: {landed:?}");
+        assert_eq!(has(pile, "a/upper.rs"), comes != Waits, "{state}");
+        if comes != Waits {
+            assert!(has(pile, "a/lower.rs"), "{state}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_lands_an_upper_pr_only_as_it_was_checked() {
+    grouped(false);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_of_three_lands_the_top_one_only_as_it_was_checked() {
+    grouped(true);
 }

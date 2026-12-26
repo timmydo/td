@@ -1,4 +1,4 @@
-store forge version 18;
+store forge version 19;
 
 role forge;
 abort moved = 1;
@@ -1275,7 +1275,12 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    -- On main, or in the group that this very transaction opened there.
+    require one repository where singleton = 1 and (exists(select name from branches as m
+            where m.name = 'refs/heads/main' and m.tip = c.against)
+        or (exists(select g.key from check_groups as g where g.key = $context and g.open = true)
+            and exists(select m.key from check_group_members as m
+                where m.key = $context and m.ticket = $ticket scan 8))) else stale;
     require one protection where singleton = 1 and version = c.policy else stale;
     require none approvals where ticket = $ticket else stale;
     require none overrides where ticket = $ticket else stale;
@@ -2231,11 +2236,14 @@ command open_group(key bytes(32), revision u64, policy u64, tip text(64), size u
 
 command join_group(key bytes(32), position u64, ticket bytes(32), consent bytes(32), tree text(64)) for forge {
     require one candidates using by_ticket where ticket = $ticket else stale;
-    let c = select topic, tip, revision, sequence, against, decision
+    let c = select topic, tip, revision, sequence, against, below, decision
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
-    require one check_groups where key = $key and tip = c.against else stale;
+    -- On main, or on the result of one with an earlier place in it.
+    require one check_groups where key = $key and open = true and (tip = c.against or exists(
+        select m.key from check_group_members as m
+            where m.key = $key and m.position < $position and m.ticket = c.below scan 8)) else stale;
     require none approvals where ticket = $ticket else stale;
     require none overrides where ticket = $ticket else stale;
     require one consents where id = $consent and active = true and held = false

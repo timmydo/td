@@ -1256,7 +1256,8 @@ fn detail<W: Write>(
                     mark.part = part;
                 }
                 let next = mark.as_ref().and_then(|m| m.group.as_ref());
-                open = told.filter(|_| next.is_none_or(|g| !g.next));
+                let by_hand = state != "stacked";
+                open = told.filter(|_| by_hand && next.is_none_or(|g| !g.next));
                 Ok((mark, standing::pause(db)?))
             })
         })?;

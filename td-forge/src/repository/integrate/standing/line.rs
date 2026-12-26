@@ -44,22 +44,44 @@ impl Mark {
             && self.pending()
     }
 
-    /// Neither failed, decided nor stale.
+    /// Neither failed, decided nor stale: on main, or on a PR below.
     pub(super) fn pending(&self) -> bool {
         matches!(
             self.state,
-            "unchecked" | "running" | "canceled" | "await-record" | "pass"
+            "unchecked" | "running" | "canceled" | "await-record" | "pass" | "stacked"
         )
     }
 }
 
-/// Give each branch its place. They are in order already.
-pub(super) fn number(marks: &mut [Mark]) {
+/// Give each branch its place: the marks are in the line's order, but for
+/// one below another that may stand, which comes just before it.
+pub(super) fn order(marks: &mut [Mark]) {
+    for at in 0..marks.len() {
+        for _ in 0..stack::MOST {
+            let upper = marks.get(at).filter(|m| m.stands());
+            let below = upper.and_then(|m| m.below);
+            let after = marks.get(at..).unwrap_or_default();
+            let Some(n) = after
+                .iter()
+                .position(|m| below.is_some() && m.ticket == below)
+            else {
+                break;
+            };
+            if let Some(some) = marks.get_mut(at..=at + n) {
+                some.rotate_right(1);
+            }
+        }
+    }
     let mut last = 0;
-    for mark in marks {
+    for at in 0..marks.len() {
+        let Some((before, [mark, ..])) = marks.split_at_mut_checked(at) else {
+            break;
+        };
+        let nth = |m: &Mark| matches!(m.place, Place::Nth(_));
+        let below = |b| before.iter().any(|m| m.ticket == Some(b) && nth(m));
         mark.place = if mark.consent.held {
             Place::Held
-        } else if mark.stands() {
+        } else if mark.stands() && mark.below.is_none_or(below) {
             last += 1;
             Place::Nth(last)
         } else {
@@ -94,7 +116,7 @@ pub(in super::super) fn line(
         };
         td_alloc::push_in(admission, &mut list, mark).map_err(|_| refs::Error::Allocation)?;
     }
-    number(&mut list);
+    order(&mut list);
     Ok(list)
 }
 

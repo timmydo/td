@@ -2075,7 +2075,8 @@ a disposable repository first.
    the approval back, and **Pause automatic landing** on the queue stops
    all of them until you resume. The queue starts with these PRs in the
    order they are checked and land. **Move to front** puts one before the
-   others, and **Hold** keeps one out until you choose **Release**; in the
+   others, with the PRs it is on top of, and **Hold** keeps one out, with
+   those on top of it, until you choose **Release**; in the
    row they are under **Change its place**. Several of them are checked at
    once: each says **Checking together with** the others, and where landing
    a PR by hand would start that check over, a line above the buttons says

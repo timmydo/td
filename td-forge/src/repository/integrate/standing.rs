@@ -123,6 +123,8 @@ pub(super) struct Mark {
     pub(super) given_up: bool,
     /// The candidate is the very one approved.
     pub(super) same: bool,
+    /// The candidate of the PR below that it is on.
+    pub(super) below: Option<[u8; 32]>,
     /// The full check on the current main, while its other checks pass.
     pub(super) waits: Option<Main>,
     /// What agents' reviews say of the candidate.
@@ -198,7 +200,11 @@ impl Mark {
         let (checks, state) = read_status(db, ticket)?;
         let review = opinion::wanted::progress(db, consent.revision, gate)?;
         let overtaken = stack::overtaken(db, ticket)?;
-        Self::new(
+        let below = match state {
+            "stacked" => stack::lease(db, ticket)?.below(),
+            _ => None,
+        };
+        let mark = Self::new(
             db,
             consent,
             ticket,
@@ -206,7 +212,8 @@ impl Mark {
             gate,
             review,
             overtaken,
-        )
+        )?;
+        Ok(Self { below, ..mark })
     }
 
     fn unprepared(consent: Consent) -> Self {
@@ -216,6 +223,7 @@ impl Mark {
             state: "unprepared",
             given_up: false,
             same: false,
+            below: None,
             waits: None,
             gate: opinion::Gate::default(),
             review: Progress::None,
@@ -249,6 +257,7 @@ pub(super) fn marks(
                         let over = item.is_some_and(|i| i.overtaken(items));
                         Mark {
                             part: item.is_some_and(|i| i.tip != p.through),
+                            below: p.below,
                             ..Mark::new(db, consent, &p.ticket, status, gate, review, over)?
                         }
                     }
@@ -259,7 +268,7 @@ pub(super) fn marks(
                 };
                 td_alloc::push_in(admission, &mut list, mark).map_err(short)?;
             }
-            line::number(&mut list);
+            line::order(&mut list);
             if !list.is_empty() {
                 group::tell(admission, db, &mut list)?;
             }
@@ -1129,19 +1138,19 @@ pub(super) fn pass(
     retries: &mut Retries,
     mut out: impl Write,
 ) -> Result<bool, Failure> {
-    let consents = connect(|db| {
+    let line = connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         end_displaced(db)?;
-        let consents = db.snapshot(|db| all(admission, db))?;
-        opinion::wanted::needed(admission, db, &consents)?;
-        Ok(consents)
+        let line = db.snapshot(|db| line(admission, db))?;
+        opinion::wanted::needed(admission, db, &line)?;
+        Ok(line)
     })?;
     let turn = group::turn(admission, path)?;
-    if consents.is_empty() || !allowed(admission, path)? {
+    if line.is_empty() || !allowed(admission, path)? {
         out.flush()?;
         return Ok(false);
     }
-    for consent in &consents {
+    for Mark { consent, .. } in &line {
         match one(admission, path, consent, &turn, retries, &mut out) {
             Ok(false) => {}
             Ok(true) => {

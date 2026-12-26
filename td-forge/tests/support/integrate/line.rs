@@ -35,11 +35,11 @@ pub(super) fn listed(f: &Fixture) -> Vec<[String; 3]> {
         .collect()
 }
 
-fn places(f: &Fixture) -> Vec<(String, String)> {
+pub(super) fn places(f: &Fixture) -> Vec<(String, String)> {
     listed(f).into_iter().map(|[t, _, p]| (t, p)).collect()
 }
 
-fn at(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(super) fn at(rows: &[(&str, &str)]) -> Vec<(String, String)> {
     let own = |(t, p): &(&str, &str)| (t.to_string(), p.to_string());
     rows.iter().map(own).collect()
 }

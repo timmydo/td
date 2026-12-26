@@ -5,6 +5,8 @@ use super::*;
 mod below;
 #[path = "moves.rs"]
 mod moves;
+#[path = "random.rs"]
+mod random;
 #[path = "stored.rs"]
 mod stored;
 
@@ -15,8 +17,15 @@ const TOP: &str = "refs/heads/work/top";
 /// A protected forge and a client whose local branches are named after the
 /// forge's.
 struct Pile {
-    f: Fixture,
-    base: String,
+    line: group::Line,
+}
+
+impl std::ops::Deref for Pile {
+    type Target = group::Line;
+
+    fn deref(&self) -> &Self::Target {
+        &self.line
+    }
 }
 
 fn local(topic: &str) -> String {
@@ -25,8 +34,12 @@ fn local(topic: &str) -> String {
 
 impl Pile {
     fn new(scope: &str) -> Self {
-        let (f, base) = world(scope, RULES);
-        f.run(&[
+        Self::on(world(scope, RULES))
+    }
+
+    fn on(world: (Fixture, String)) -> Self {
+        let line = group::Line::on(world);
+        line.f.run(&[
             "set-agent",
             "repo",
             "alpha",
@@ -34,7 +47,7 @@ impl Pile {
             "refs/heads/",
             "trusted-sha1",
         ]);
-        Self { f, base }
+        Self { line }
     }
 
     /// A PR with one commit on main, and another on top of it.
@@ -831,16 +844,7 @@ fn one_approval_of_an_upper_pr_lasts_until_it_lands() {
 #[ignore = "requires host Git"]
 fn the_policy_of_an_unlanded_pr_is_never_read() {
     for (rules, theirs, on) in [("", RULES, false), (RULES, "nonsense\n", true)] {
-        let (f, base) = world("branch", rules);
-        f.run(&[
-            "set-agent",
-            "repo",
-            "alpha",
-            "1",
-            "refs/heads/",
-            "trusted-sha1",
-        ]);
-        let pile = Pile { f, base };
+        let pile = Pile::on(world("branch", rules));
         pile.start(LOWER, &pile.base);
         pile.push(LOWER, POLICY, theirs);
         pile.start(UPPER, &local(LOWER));
@@ -1006,6 +1010,7 @@ fn what_changed_since_an_approval_tells_a_rewritten_main_from_a_new_pr_below() {
         assert_eq!(says, [landed, !landed], "{page}");
     }
 }
+
 /// Take the review a reviewer is offered: branch, tip, main and result, and
 /// the prompt.
 fn offered(pile: &Pile, reviewer: &str) -> Option<([String; 4], String)> {
@@ -1302,4 +1307,366 @@ fn a_request_that_cannot_be_served_keeps_back_no_other() {
     let log = String::from_utf8(out.stderr).unwrap();
     let says = format!("td-forge: review of push {revision} passed over: ");
     assert_eq!(log.matches(&says).count(), 1, "{log}");
+}
+
+/// The owner approves a PR, and an agent's review allows its candidate.
+fn allowed(pile: &Pile, topic: &str) {
+    stands(pile, topic);
+    let (tip, under) = (pile.tip(topic), pile.under(topic));
+    let line = format!("review td.git {topic} {tip} {under} approve m high");
+    assert!(opinion::posted(&pile.f, "critic", &line, ""), "{line}");
+}
+
+/// Prepare the PRs, and have them approved and reviewed in this order.
+fn approved(pile: &Pile, topics: &[&str]) {
+    pile.prepare();
+    topics.iter().for_each(|t| allowed(pile, t));
+    pile.f.run(LAND);
+}
+
+/// The branch a job names, the last of its group.
+fn named(job: &[String]) -> Option<&str> {
+    job.get(group::BRANCH).map(String::as_str)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn one_check_covers_a_stack_that_lands_from_its_bottom() {
+    for scope in ["branch", "split", "candidate"] {
+        let pile = Pile::new(scope);
+        pile.start(OTHER, &pile.base);
+        pile.push(OTHER, "a/other.rs", "other\n");
+        let mut below = pile.base.clone();
+        for (topic, file) in [
+            (LOWER, "a/lower.rs"),
+            (UPPER, "a/upper.rs"),
+            (TOP, "a/top.rs"),
+        ] {
+            pile.start(topic, &below);
+            pile.push(topic, file, "text\n");
+            below = local(topic);
+        }
+        let all = [OTHER, LOWER, UPPER, TOP];
+        approved(&pile, &[TOP, UPPER, OTHER, LOWER]);
+        let page = visible(&view(&pile.f, ""));
+        assert!(page.contains("Lands after work/lower"), "{page}");
+        let job = pile.check("pass");
+        assert_eq!(named(&job), Some(TOP));
+        assert!(pile.check("pass").is_empty());
+        assert_eq!(pile.line.land(), all);
+        // Main went through the very trees that were checked.
+        let trees = pile.trees();
+        assert_eq!(trees.len(), 4);
+        assert!(job.contains(trees.last().unwrap()), "{job:?} {trees:?}");
+        assert!(pile.check("pass").is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn only_a_page_that_can_land_its_pr_warns_of_the_open_group() {
+    let pile = Pile::two("branch");
+    for topic in [OTHER, TOP] {
+        pile.start(topic, &pile.base);
+        pile.push(topic, &format!("b/{}.rs", topic.len()), "text\n");
+    }
+    approved(&pile, &[OTHER, TOP]);
+    let job = pile.line.start();
+    assert_eq!(named(&job), Some(TOP));
+    let warns = |topic: &str| {
+        let page = visible(&pile.page(topic));
+        page.contains("Landing this one starts that check over.")
+    };
+    assert_eq!((warns(LOWER), warns(UPPER)), (true, false));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_stack_stands_in_the_line_from_its_bottom() {
+    use line::{act, at, places};
+    let pile = Pile::new("branch");
+    let f = &pile.f;
+    pile.start(OTHER, &pile.base);
+    pile.push(OTHER, "a/other.rs", "other\n");
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, "a/lower.rs", "lower\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    approved(&pile, &[OTHER, UPPER]);
+    // The one below is not approved, so nothing brings it to main.
+    assert_eq!(places(f), at(&[(OTHER, "1"), (UPPER, "-")]));
+    allowed(&pile, LOWER);
+    assert_eq!(places(f), at(&[(OTHER, "1"), (LOWER, "2"), (UPPER, "3")]));
+    // Moved to the front, it brings the one below along.
+    act(f, "front-landing", UPPER);
+    let first = at(&[(LOWER, "1"), (UPPER, "2"), (OTHER, "3")]);
+    assert_eq!(places(f), first);
+    let page = visible(&view(f, ""));
+    let row = |page: &str, topic: &str| page.find(&format!("work/{topic}")).unwrap();
+    assert!(row(&page, "lower") < row(&page, "upper"), "{page}");
+    assert!(row(&page, "upper") < row(&page, "other"), "{page}");
+    // It leaves the line with the one below, and comes back with it.
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    pile.prepare();
+    let out = at(&[(LOWER, "-"), (UPPER, "-"), (OTHER, "1")]);
+    assert_eq!(places(f), out);
+    opinion::review_on(f, LOWER, "approve", "");
+    assert_eq!(places(f), first);
+    act(f, "hold-landing", LOWER);
+    assert_eq!(
+        places(f),
+        at(&[(LOWER, "held"), (UPPER, "-"), (OTHER, "1")])
+    );
+    act(f, "release-landing", LOWER);
+    act(f, "hold-landing", UPPER);
+    // On hold it lends its place to nobody.
+    assert_eq!(
+        places(f),
+        at(&[(UPPER, "held"), (OTHER, "1"), (LOWER, "2")])
+    );
+    let page = visible(&view(f, ""));
+    assert!(row(&page, "other") < row(&page, "lower"), "{page}");
+    act(f, "release-landing", UPPER);
+    assert_eq!(places(f), first);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn one_left_out_of_a_group_takes_those_on_top_of_it_along() {
+    let pile = Pile::new("branch");
+    pile.start(OTHER, &pile.base);
+    pile.push(OTHER, "a/lower.rs", "other\n");
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, "a/lower.rs", "lower\n");
+    // This one would go onto main by itself.
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.start(TOP, &pile.base);
+    pile.push(TOP, "a/top.rs", "top\n");
+    approved(&pile, &[OTHER, LOWER, UPPER, TOP]);
+    assert_eq!(named(&pile.check("pass")), Some(TOP));
+    assert_eq!(pile.line.land(), [OTHER, TOP]);
+    assert!(pile.check("pass").is_empty());
+    let main = pile.main();
+    pile.f
+        .reject(&["cat-path", "repo", MAIN, &main, "a/upper.rs"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_failed_pr_keeps_back_those_on_top_of_it() {
+    let pile = Pile::two("branch");
+    approved(&pile, &[LOWER, UPPER]);
+    let nothing = Vec::<String>::new();
+    assert_eq!(named(&pile.check("fail")), Some(UPPER));
+    assert_eq!(pile.line.land(), nothing);
+    // Each is checked by itself, the upper one only once it is on main.
+    assert_eq!(named(&pile.check("fail")), Some(LOWER));
+    assert_eq!(pile.line.land(), nothing);
+    assert!(pile.check("pass").is_empty());
+    let out = line::at(&[(LOWER, "-"), (UPPER, "-")]);
+    assert_eq!(line::places(&pile.f), out);
+    pile.amend(LOWER, "a/lower.rs", "again\n");
+    pile.prepare();
+    opinion::review_on(&pile.f, LOWER, "approve", "");
+    assert_eq!(named(&pile.check("pass")), Some(LOWER));
+    assert_eq!(pile.line.land(), [LOWER]);
+    assert_eq!(named(&pile.check("pass")), Some(UPPER));
+    assert_eq!(pile.line.land(), [UPPER]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_ends_when_its_next_pr_comes_to_sit_on_another() {
+    for passed in [true, false] {
+        let pile = Pile::new("branch");
+        pile.start(UPPER, &pile.base);
+        pile.commit(UPPER, "a/lower.rs", "lower\n");
+        pile.push(UPPER, "a/upper.rs", "upper\n");
+        pile.start(OTHER, &pile.base);
+        pile.push(OTHER, "b/other.rs", "other\n");
+        approved(&pile, &[UPPER, OTHER]);
+        if passed {
+            assert_eq!(named(&pile.check("pass")), Some(OTHER));
+        }
+        // Another agent splits its first commit off.
+        pile.start(LOWER, &format!("{}~1", local(UPPER)));
+        pile.send(LOWER);
+        pile.prepare();
+        assert_eq!(told(&pile, UPPER), ["stacked", LOWER]);
+        // Its review counts for what is left of it: only its place is new.
+        let (tip, under) = (pile.tip(UPPER), pile.under(UPPER));
+        let line = format!("review td.git {UPPER} {tip} {under} approve m high");
+        opinion::posted(&pile.f, "critic", &line, "");
+        assert_eq!(pile.line.land(), Vec::<String>::new());
+        // The rest does not wait for that.
+        assert_eq!(named(&pile.check("pass")), Some(OTHER));
+        assert_eq!(pile.line.land(), [OTHER]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_passed_group_lands_nothing_on_a_pr_that_is_gone() {
+    for why in ["withdrawn", "amended", "changes", "closed", "held"] {
+        let pile = Pile::two("branch");
+        let f = &pile.f;
+        approved(&pile, &[LOWER, UPPER]);
+        assert_eq!(named(&pile.check("pass")), Some(UPPER));
+        match why {
+            "withdrawn" => line::act(f, "cancel-landing", LOWER),
+            "held" => line::act(f, "hold-landing", LOWER),
+            "amended" => {
+                pile.amend(LOWER, "a/lower.rs", "again\n");
+            }
+            "closed" => {
+                f.run(&["update-refs", "repo", LOWER, &pile.tip(LOWER), "-"]);
+            }
+            _ => {
+                f.run(&["mark-review", "repo", LOWER, &pin_on(f, LOWER), "0", why]);
+            }
+        }
+        assert_eq!(pile.line.land(), Vec::<String>::new(), "{why}");
+        assert_eq!(pile.main(), pile.base, "{why}");
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_takes_a_pr_only_after_the_one_below_it() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    let pile = Pile::two("branch");
+    let f = &pile.f;
+    pile.start(OTHER, &pile.base);
+    pile.push(OTHER, "a/other.rs", "other\n");
+    approved(&pile, &[LOWER, UPPER, OTHER]);
+    let list = f.run(&["standing-approvals", "repo"]);
+    let [lower, upper, other] = [LOWER, UPPER, OTHER].map(|topic| {
+        let line = list.lines().find(|l| l.contains(topic)).unwrap();
+        let consent = line.split(' ').next().unwrap();
+        (id32(&pile.ticket(topic)), id32(consent))
+    });
+    let policy = f.run(&["main-policy", "repo"]);
+    let policy = policy.split(' ').next().unwrap().parse().unwrap();
+    let (key, main) = ([7; 32], pile.main());
+    // Without it, in a place before it, or after another one only; then right.
+    let orders: [&[(u64, _)]; 5] = [
+        &[(1, &upper)],
+        &[(1, &upper), (2, &lower)],
+        &[(2, &lower), (1, &upper)],
+        &[(1, &other), (2, &upper)],
+        &[(1, &lower), (2, &upper)],
+    ];
+    for (at, members) in orders.into_iter().enumerate() {
+        let open = [
+            Bytes(&key),
+            Uint(1),
+            Uint(policy),
+            Text(&main),
+            Uint(2),
+            Uint(1),
+        ];
+        let joins: Vec<_> = members
+            .iter()
+            .map(|(at, (ticket, consent))| {
+                let (ticket, consent) = (Bytes(ticket), Bytes(consent));
+                [Bytes(&key), Uint(*at), ticket, consent, Text(&main)]
+            })
+            .collect();
+        let mut calls: Vec<(&str, &[_])> = vec![("open_group", &open)];
+        calls.extend(joins.iter().map(|join| ("join_group", join.as_slice())));
+        let why = f.db.abort_as(support::SCHEMA, &calls).1;
+        assert_eq!(why.is_none(), at == 4, "{at}: {why:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_store_checks_a_pr_on_another_only_after_it() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    for ended in [false, true] {
+        let pile = Pile::two("branch");
+        let f = &pile.f;
+        approved(&pile, &[LOWER, UPPER]);
+        let list = f.run(&["standing-approvals", "repo"]);
+        let [lower, upper] = [LOWER, UPPER].map(|topic| {
+            let line = list.lines().find(|l| l.contains(topic)).unwrap();
+            let consent = line.split(' ').next().unwrap();
+            (id32(&pile.ticket(topic)), id32(consent))
+        });
+        let main = pile.main();
+        let (epoch, _) =
+            f.db.txn_as(support::SCHEMA, &[("guard_generation", &[Uint(0)])]);
+        let (suite, zero) = (id32(SUITE), [0; 32]);
+        let claimed = |ticket: &[u8; 32], ids: [&[u8; 32]; 3], state: &str| {
+            let [context, prior, standing] = ids;
+            let args = [
+                Bytes(&[9; 32]),
+                Bytes(ticket),
+                Bytes(&epoch.store_epoch),
+                Bytes(&suite),
+                Text("full"),
+                Bytes(context),
+                Uint(0),
+                Bytes(&zero),
+                Uint(u64::from(state == "fail")),
+                Bytes(prior),
+                Text(state),
+                Bytes(standing),
+            ];
+            let calls: &[(&str, &[_])] = &[("claim_check", &args)];
+            f.db.abort_as(support::SCHEMA, calls).1.is_none()
+        };
+        let alone = |topic: &str, ticket: &[u8; 32]| {
+            let context = schedule::latest_on(f, topic, &pin_on(f, topic)).context;
+            claimed(ticket, [&id32(&context), &zero, &zero], "unchecked")
+        };
+        // Nor does it get a check of its own.
+        assert!(!alone(UPPER, &upper.0));
+        // Nor another one of a group that ended.
+        let job = pile.check("fail");
+        assert_eq!(named(&job), Some(UPPER));
+        let list = f.run(&["standing-approvals", "repo"]);
+        let key = id32(list.lines().nth(1).unwrap().split(' ').nth(7).unwrap());
+        let prior = id32(job.first().unwrap());
+        if ended {
+            f.run(LAND);
+        }
+        // Nor does one that ended take another.
+        let late = [
+            Bytes(&key),
+            Uint(3),
+            Bytes(&upper.0),
+            Bytes(&upper.1),
+            Text(&main),
+        ];
+        let calls: &[(&str, &[_])] = &[("join_group", &late)];
+        let why = f.db.abort_as(support::SCHEMA, calls).1;
+        assert_eq!(why.is_some(), ended, "{why:?}");
+        let again = claimed(&upper.0, [&key, &prior, &upper.1], "fail");
+        assert_eq!(again, !ended);
+        assert!(!alone(UPPER, &upper.0));
+        assert!(!ended || alone(LOWER, &lower.0));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn prs_with_checks_of_their_own_land_in_the_line_s_order() {
+    let pile = Pile::new("candidate");
+    let f = &pile.f;
+    pile.start(OTHER, &pile.base);
+    pile.push(OTHER, "a/other.rs", "other\n");
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, "a/lower.rs", "lower\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    approved(&pile, &[OTHER, LOWER, UPPER]);
+    line::act(f, "front-landing", UPPER);
+    for topic in [OTHER, LOWER] {
+        let pin = pin_on(f, topic);
+        schedule::latest_on(f, topic, &pin).pass_on(f, topic, &pin, 0);
+    }
+    // The one below goes with the one that was moved to the front.
+    assert_eq!(pile.line.land(), [LOWER]);
 }

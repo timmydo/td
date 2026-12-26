@@ -12,7 +12,7 @@ pub(super) struct Prepared {
     pub(super) result: Id,
     pub(super) context: [u8; 32],
     /// The unlanded candidate it goes on, while it is `stacked`.
-    below: Option<[u8; 32]>,
+    pub(super) below: Option<[u8; 32]>,
 }
 
 /// What a candidate goes on.

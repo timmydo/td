@@ -1,52 +1,15 @@
-# Stacked pull requests
+# Finding a bad pull request in a group
 
-A design for what is left to build. What the forge does today is in
-`DESIGN.md`; where the two disagree, `DESIGN.md` holds. Each increment
-moves what it builds into `DESIGN.md`, `OPERATOR.md` and `DEVELOPMENT.md`;
-the last one deletes this document.
+A design for what is left to build of [stacks](DESIGN.md#stacks) and
+[groups](DESIGN.md#a-group). What the forge does today is in `DESIGN.md`;
+where the two disagree, `DESIGN.md` holds. Each increment moves what it
+builds there and into `OPERATOR.md`; the last one deletes this document.
 
-An agent goes on working while its pull request waits, by putting the next
-one on top. Approved PRs already stand in one line, and one full check
-covers several of them; what is left there is to find a bad one sooner.
+Approved PRs stand in one line, and one full check covers several of them.
+When that fails, each of them is checked by itself. What is left is to find
+the bad one sooner.
 
-## What people see
-
-**A stack is plain Git.** A branch that contains another open PR's tip
-sits on that PR. Nobody declares it. Its page shows its own commits, names
-the PR below, and says "Lands after BRANCH". It is reviewed and approved
-for its own commits. When the PR below changes or lands, the forge replays
-the upper one by itself. Where that does not come out clean, the page says
-"Conflicts with BRANCH" with the files, and the author rebases.
-
-**A stack in the line.** PRs under a standing approval form [one
-line](DESIGN.md#the-line). A stack stands in it from its bottom, and
-**Move to front** brings the PRs below along. A PR whose check failed, or
-ended twice without a result, leaves the line and keeps back only the PRs
-on top of it. Its page says so, and a retry or a new push puts it back.
-
-**After a failure** the forge checks smaller groups: the good ones land,
-and the bad one goes back to its author.
-
-**By hand.** A PR on top of another cannot be landed by hand before the
-one below.
-
-## Stacks
-
-What a PR sits on, its candidate, its page and its reviews are in
-[DESIGN.md](DESIGN.md#stacks). A PR on another is checked once it is on
-main; what follows is about doing so before.
-
-## The line and a group
-
-[The line](DESIGN.md#the-line) orders what goes into [a
-group](DESIGN.md#a-group). A PR on another is in the line only while the
-PR below has landed or is in it too. One that is left out of a group takes
-those on top of it along. A PR on top of another gets no full check
-outside a group: it is checked with the lower one, or on main once that
-has landed. A follow-up to a PR that is being checked belongs in a PR on
-top of it, since a push to the PR itself starts the check over.
-
-### Narrowing a failure
+## Narrowing a failure
 
 After a failed group each of its PRs is checked by itself today, which for
 eight takes nine checks. Instead, the next group is the first half,
@@ -75,14 +38,22 @@ If two PRs in a row fail alone on the same main, main itself may be
 broken. The forge then pauses automatic landing and says so, rather than
 return the whole line. The owner resumes.
 
-### A PR that changes the check tool
+The **PR page** says "Failed with BRANCH and 2 others; checking fewer" or
+"Failed on its own" after a failure.
+
+Tests: the table, for each position of the bad PR; a failure that does not
+repeat. Amends "A group" and "Landing policy".
+
+## A PR that changes the check tool
 
 A check runs the td-builder of its AGAINST ("The check tool"), so main's
 tip judges a whole group, and a PR after one that changes a rule would
 escape the new rule. So a PR that changes the tool is the last of its
 group. `auto-land.policy`, whose one line is the switch today, gets lines
 `tool P` that name the paths; a test in the builder holds them to what
-td-builder is compiled from.
+td-builder is compiled from. A line the forge does not know turns automatic
+landing off, so main's file has them only once the forge that reads them is
+deployed.
 
 Such a PR may be unable to pass at all, when main's tool pins what it
 changes (issue 1062). It then goes to the owner, not to its author: "This
@@ -90,26 +61,4 @@ PR changes the check tool". Landing it without checks stays the owner's
 decision. The second result from the PR's own tool, which the issue asks
 for, is not part of this design.
 
-## Pages and commands
-
-- The **PR page** links the PRs below and above and says "Lands after
-  BRANCH" where that holds, and "Failed with BRANCH and 2 others; checking
-  fewer" or "Failed on its own" after a failure.
-
-## Bounds
-
-- A new branch must meet a tip of main within 64 commits, those of the PRs
-  below included ("Where a branch meets main").
-
-## Increments
-
-Each lands with its tests and amends the sections named.
-
-- **Narrowing by halves**, the pause on a broken main and the `tool`
-  lines. A line the forge does not know turns automatic landing off, so
-  main's file has them only once the forge that reads them is deployed.
-  Tests: the table, for each position of the bad PR; a failure that does
-  not repeat. Amends "A group", "Landing policy" and "The check tool".
-- **Stacks in the line and in groups.** Tests: a stack's order; a member
-  left out takes those on top of it along; nothing lands before the PR
-  below. Amends "The line" and "A group".
+Amends "Landing policy" and "The check tool".
