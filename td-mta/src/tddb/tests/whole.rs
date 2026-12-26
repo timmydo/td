@@ -815,7 +815,12 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             let line = place.told("status", b"").1;
             line["services"][name] == json!("ready")
         };
-        assert!(SERVICES.iter().all(|name| well(name)));
+        // Each writes its state soon after it has said it.
+        let until = Instant::now() + PATIENCE;
+        while !SERVICES.iter().all(|name| well(name)) {
+            assert!(Instant::now() < until, "{:?}", place.told("status", b""));
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert_eq!(attention(&place, Some(store)), ["backup"]);
 
         let over = &world.over;
