@@ -63,8 +63,15 @@ nothing is stored: no account gets it twice when the sender tries again.
 
 A search finds a message as soon as it has arrived. It uses an index of what
 messages say, which `mta-upkeep` fills a little later; a message that is not
-in the index yet is read whole. A search that would have to read too many
-such messages is refused, never answered with a part of what it should find.
+in the index yet is read whole, within an allowance of its own, and all such
+messages together within a larger one. Of a message that cannot be read to its
+end, or only at too great a cost, the index keeps the text up to there and
+that the rest is missing. A search finds it by that text. Where it does not,
+the rest might have: td-mail then shows what it found and says how many
+messages it could not search; it does the same with those it had no allowance
+left to read. Another program, which has not said that it can take a part,
+gets an error. So one message, whatever is in it, costs a search or the index
+only so much, and hides no other.
 
 A job, such as one received message or one JMAP request, has its own deadline.
 Each request to the store and its answer have ten seconds of that, or what is

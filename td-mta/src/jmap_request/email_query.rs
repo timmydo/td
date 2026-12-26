@@ -267,6 +267,14 @@ impl Worker<'_, '_, '_, '_, '_> {
                                 skipped = skipped.checked_add(1).ok_or(Error::StorageCapacity)?;
                                 false
                             }
+                            // What one message may cost ran out, and not what
+                            // the search may.
+                            Err(Error::StorageCapacity)
+                                if self.partial_search && work.stopped().is_none() =>
+                            {
+                                skipped = skipped.checked_add(1).ok_or(Error::StorageCapacity)?;
+                                false
+                            }
                             Err(error) => return Err(error),
                         };
                     if matched {

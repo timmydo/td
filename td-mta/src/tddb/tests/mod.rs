@@ -224,7 +224,7 @@ fn send(
 ) -> String {
     let clock = Arc::new(RuntimeClock::new());
     let limits = Limits {
-        message_bytes: 1 << 20,
+        message_bytes: 16 << 20,
         header_bytes: 64 << 10,
         recipients: 100,
         work: WorkLimits::default(),
@@ -343,6 +343,14 @@ fn local(id: impl wire::LocalId) -> String {
 
 /// The body of the answer to `calls` on Alice's account.
 fn request(service: Service<'_>, password: &[u8], calls: Json) -> Result<Json, Error> {
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": calls,
+    });
+    post(service, password, body)
+}
+
+fn post(service: Service<'_>, password: &[u8], body: Json) -> Result<Json, Error> {
     let files = Fixture::new();
     let mut root = files.locked();
     let clock = Arc::new(RuntimeClock::new());
@@ -386,11 +394,7 @@ fn request(service: Service<'_>, password: &[u8], calls: Json) -> Result<Json, E
         clock: &clock,
         timeouts: &NetworkLimits::default().plan(&plan).unwrap(),
     };
-    let body = json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-        "methodCalls": calls,
-    })
-    .to_string();
+    let body = body.to_string();
     let login = base64(&[b"alice:".as_slice(), password].concat());
     let credentials = crate::http_auth::parse_basic(Some(&format!("Basic {login}"))).unwrap();
     let request = Request {

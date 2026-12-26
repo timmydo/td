@@ -139,9 +139,9 @@ fn validate_name<'a>(
     };
     Ok(property)
 }
-pub use body::collect_verified_search;
 pub(super) use body::search_verified;
 pub(crate) use body::write_with_evidence;
+pub use body::{collect_search_start, collect_verified_search};
 pub use body::{write_verified, Output};
 pub(super) struct BodyProjection<'a> {
     pub metadata: crate::email_response::EmailMetadata,

@@ -30,7 +30,7 @@ pub struct Pass {
     /// The account and the text looked at last.
     after: Option<([u8; 16], [u8; 16])>,
     pub added: u64,
-    /// Texts nothing can be taken from, and those deleted meanwhile.
+    /// Texts deleted meanwhile.
     pub skipped: u64,
 }
 
@@ -43,8 +43,10 @@ struct Lacking {
 }
 
 impl Service<'_> {
-    /// Add the next text to the index. False says that `pass` is over. After
-    /// a failure `pass` goes on with the text behind the one that failed.
+    /// Add the next text to the index, or its beginning if it cannot be read
+    /// to its end, so that no pass comes back to it. False says that `pass`
+    /// is over. After a failure, which is never the text's own, `pass` goes
+    /// on with the text behind.
     pub fn index_next(
         &self,
         pass: &mut Pass,
@@ -74,14 +76,10 @@ impl Service<'_> {
             };
             let blob = BlobId::from_bytes(next.blob);
             let mut pin = PinnedBlob::from_verified(&mut body, blob, next.row)?;
-            search::prepare(&mut pin, job)?
+            search::prepare_start(&mut pin, job)?
         };
         drop(bytes);
-        let added = match text {
-            Some(text) => self.index(&mut db, &next, &text, job)?,
-            None => false,
-        };
-        if added {
+        if self.index(&mut db, &next, &text, job)? {
             pass.added += 1;
         } else {
             pass.skipped += 1;

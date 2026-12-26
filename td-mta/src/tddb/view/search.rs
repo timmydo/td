@@ -8,7 +8,7 @@ use crate::{
     admission::work::{Charge, Meter, Stop},
     ids::{EmailId, MailboxId},
     jmap_request::dispatch::{Error as SearchError, SearchFields},
-    ports::{Clock, Error},
+    ports::{Clock, Error, Tick},
     storage::{
         read::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
         search,
@@ -17,6 +17,7 @@ use crate::{
 };
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
+use td_mime::time::Deadline;
 use td_mta_schema::snapshot::{self, rows};
 
 const VERSION: Value<'static> = Value::Uint(SearchFields::VERSION as u64);
@@ -24,6 +25,22 @@ const VERSION: Value<'static> = Value::Uint(SearchFields::VERSION as u64);
 const TERM: usize = 4096;
 /// The emails of one text the index gives before they are asked for by id.
 const TOGETHER: usize = 16;
+/// What reading one message the index lacks may cost a search, which is what
+/// adding it to the index may.
+const MESSAGE: Charge = Charge {
+    io_bytes: 512 * 1024 * 1024,
+    records: 64 * 1024 * 1024,
+    output_bytes: 128 * 1024 * 1024,
+    unlinks: 0,
+};
+/// And what all of them may cost the searches of one request, which may
+/// spend half of their time on them.
+const MESSAGES: Charge = Charge {
+    io_bytes: 8 * MESSAGE.io_bytes,
+    records: 8 * MESSAGE.records,
+    output_bytes: 8 * MESSAGE.output_bytes,
+    unlinks: 0,
+};
 
 type Id = [u8; 16];
 
@@ -43,6 +60,15 @@ pub(super) struct Found {
     term: String,
     /// None if they are too many to be told apart from all others.
     list: Option<Vec<(i64, Id)>>,
+    /// Those in `list` that the index has only a part of, without the term,
+    /// in the order of their ids.
+    incomplete: Vec<Id>,
+}
+
+/// What is left for reading messages that the index lacks.
+pub(super) struct Reading {
+    end: Tick,
+    left: Charge,
 }
 
 impl View<'_, '_> {
@@ -54,6 +80,7 @@ impl View<'_, '_> {
         term: Option<&str>,
     ) -> Result<EmailPage, Error> {
         let Some(term) = term else {
+            self.found = None;
             return self.query(query);
         };
         // What holds the term holds its beginning.
@@ -63,11 +90,15 @@ impl View<'_, '_> {
             let same = |found: &Found| found.bounds == bounds && found.term == term;
             let found = match view.found.take().filter(same) {
                 Some(found) => found,
-                None => Found {
-                    bounds,
-                    term: td_alloc::string_in(view.budget, term).map_err(capacity)?,
-                    list: view.find(&query, term)?,
-                },
+                None => {
+                    let mut incomplete = Vec::new();
+                    Found {
+                        bounds,
+                        term: td_alloc::string_in(view.budget, term).map_err(capacity)?,
+                        list: view.find(&query, term, &mut incomplete)?,
+                        incomplete,
+                    }
+                }
             };
             let page = match &found.list {
                 Some(list) => view.cut(&query, list),
@@ -76,6 +107,48 @@ impl View<'_, '_> {
             view.found = Some(found);
             page
         })
+    }
+
+    /// Whether the last search was told that the index has only a part of
+    /// `email`, and that the term is not in it.
+    pub(crate) fn search_incomplete(&self, email: EmailId) -> bool {
+        self.found
+            .as_ref()
+            .is_some_and(|found| found.incomplete.binary_search(email.as_bytes()).is_ok())
+    }
+
+    /// What reading the next message may cost: no more than half of the time
+    /// there is for all of them, so that one does not take it from the rest.
+    pub(crate) fn reading(&mut self, work: &Meter, clock: &dyn Clock) -> Result<Meter, Error> {
+        let now = clock.monotonic()?;
+        let half = |end: Tick| Tick(now.0.saturating_add(end.0.saturating_sub(now.0) / 2));
+        let all = self.reading.get_or_insert_with(|| Reading {
+            end: half(work.deadline().tick()),
+            left: MESSAGES,
+        });
+        let own = Charge {
+            io_bytes: MESSAGE.io_bytes.min(all.left.io_bytes),
+            records: MESSAGE.records.min(all.left.records),
+            output_bytes: MESSAGE.output_bytes.min(all.left.output_bytes),
+            unlinks: 0,
+        };
+        Ok(Meter::new(Deadline::at(half(all.end)), own))
+    }
+
+    /// Count what reading a message cost: `given` before, and `left` after.
+    pub(crate) fn have_read(&mut self, given: Charge, left: Charge) {
+        if let Some(all) = &mut self.reading {
+            let spend = |all: &mut u64, given: u64, left: u64| {
+                *all = all.saturating_sub(given.saturating_sub(left));
+            };
+            spend(&mut all.left.io_bytes, given.io_bytes, left.io_bytes);
+            spend(&mut all.left.records, given.records, left.records);
+            spend(
+                &mut all.left.output_bytes,
+                given.output_bytes,
+                left.output_bytes,
+            );
+        }
     }
 
     fn cut(&self, query: &EmailQuery, list: &[(i64, Id)]) -> Result<EmailPage, snapshot::Error> {
@@ -103,6 +176,7 @@ impl View<'_, '_> {
         &mut self,
         query: &EmailQuery,
         term: &str,
+        incomplete: &mut Vec<Id>,
     ) -> Result<Option<Vec<(i64, Id)>>, snapshot::Error> {
         let mailbox = match query.scope {
             EmailScope::All => None,
@@ -133,6 +207,20 @@ impl View<'_, '_> {
         self.unindexed(mailbox, range, &mut list)?;
         list.sort_unstable();
         list.dedup();
+        // What the index has only a part of may hold the term all the same.
+        // It gives no more than 4,096 of these, which are as many as counted.
+        let mut parts = Vec::new();
+        self.indexed(mailbox, range, SearchFields::INCOMPLETE_MARK, &mut parts)?;
+        parts.sort_unstable();
+        parts.dedup();
+        parts.retain(|part| list.binary_search(part).is_err());
+        for part in parts {
+            td_alloc::push_in(self.budget, incomplete, part.1).map_err(capacity)?;
+            td_alloc::push_in(self.budget, &mut list, part).map_err(capacity)?;
+        }
+        incomplete.sort_unstable();
+        // The parts came behind the rest.
+        list.sort_unstable();
         if !query.ascending {
             // Emails of one time stay in the order of their ids.
             list.sort_by(|(one, _), (other, _)| other.cmp(one));

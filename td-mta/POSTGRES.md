@@ -3555,6 +3555,18 @@ index-completeness receipt. The capability is an explicit query-mode
 distinction; successful matching, ordering and immutable interpretation
 versions are unchanged.
 
+The td-db store (SERVER.md) differs in two points. Each message that the
+index lacks is read under an allowance of its own, taken from a larger one of
+the method; a message that exhausts only its own is skippable like an
+interpretation refusal and is a `storageWorkLimit` without the opt-in. And
+its index holds a row for every message: one that cannot be read to its end
+within its allowance keeps the fields collected so far, marked incomplete. A
+search that matches those fields has found the message. One that does not
+counts it as skipped, or fails as `messageInterpretation` without the opt-in;
+such a row is never a proven nonmatch. A match found before a read ended
+is a match in the same way. PostgreSQL stores nothing for an unsearchable
+message.
+
 The td-mail client opts in only for text queries on an advertising
 account, rejects unsolicited partial inventory, and shows known matches
 with a persistent incomplete-results warning. Its filtered list responses

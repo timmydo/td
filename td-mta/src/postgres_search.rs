@@ -3,7 +3,7 @@ use crate::postgres_probe::Client;
 use crate::{
     admission::work::{Charge, Meter},
     clock::RuntimeClock,
-    jmap_request::dispatch::{collect_verified_search, SearchFields},
+    jmap_request::dispatch::{collect_search_start, collect_verified_search, SearchFields},
     limits::Limits,
     ports::Error,
     store_fs::PinnedBlob,
@@ -91,6 +91,38 @@ pub(crate) fn prepare(
     pin: &mut PinnedBlob<'_, '_>,
     deadline: Instant,
 ) -> Result<Option<Prepared>, Error> {
+    prepared(
+        pin,
+        deadline,
+        |pin, limits, clock, work| match collect_verified_search(pin, limits, clock, work) {
+            Err(crate::jmap_request::dispatch::Error::MessageInterpretation) => Ok(None),
+            collected => collected,
+        },
+    )
+}
+
+/// What can be said of any message, whatever is in it: if it cannot be read
+/// to its end, what comes before that, marked as incomplete.
+pub(crate) fn prepare_start(
+    pin: &mut PinnedBlob<'_, '_>,
+    deadline: Instant,
+) -> Result<Prepared, Error> {
+    prepared(pin, deadline, |pin, limits, clock, work| {
+        collect_search_start(pin, limits, clock, work).map(Some)
+    })?
+    .ok_or(Error::Invalid)
+}
+
+fn prepared(
+    pin: &mut PinnedBlob<'_, '_>,
+    deadline: Instant,
+    collect: impl FnOnce(
+        &mut PinnedBlob<'_, '_>,
+        &Limits,
+        &RuntimeClock,
+        &mut Meter,
+    ) -> Result<Option<SearchFields>, crate::jmap_request::dispatch::Error>,
+) -> Result<Option<Prepared>, Error> {
     use crate::ports::BlobReader;
     check_deadline(deadline)?;
     let clock = RuntimeClock::new();
@@ -109,16 +141,13 @@ pub(crate) fn prepare(
         mime_depth: 32,
         ..Limits::default()
     };
-    let collected = collect_verified_search(pin, &limits, &clock, &mut work);
+    let collected = collect(pin, &limits, &clock, &mut work);
     pin.check_deadline()?;
     check_deadline(deadline)?;
-    let fields = match collected {
-        Ok(Some(fields)) => fields.encode().map_err(operation)?,
-        Ok(None) | Err(crate::jmap_request::dispatch::Error::MessageInterpretation) => {
-            return Ok(None);
-        }
-        Err(error) => return Err(operation(error)),
+    let Some(fields) = collected.map_err(operation)? else {
+        return Ok(None);
     };
+    let fields = fields.encode().map_err(operation)?;
     pin.check_deadline()?;
     let digest = digest(pin.digest(), pin.len(), &fields, deadline)?;
     let candidate_text = candidate_text(&fields, deadline)?;
@@ -137,7 +166,8 @@ fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
     }
     check_deadline(deadline)?;
     let mut text = Vec::new();
-    text.try_reserve_exact(encoded.len())
+    let mark = SearchFields::INCOMPLETE_MARK;
+    text.try_reserve_exact(encoded.len().saturating_add(mark.len()))
         .map_err(|_| Error::Capacity)?;
     let mut rest = encoded;
     let mut count = 0usize;
@@ -152,11 +182,16 @@ fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
                 .ok_or(Error::Invalid)?
                 .try_into()
                 .map_err(|_| Error::Invalid)?,
-        ) as usize;
+        );
         rest = rest.get(4..).ok_or(Error::Invalid)?;
-        let field = rest.get(..size).ok_or(Error::Invalid)?;
+        let field = if size == SearchFields::INCOMPLETE && rest.is_empty() {
+            mark.as_bytes()
+        } else {
+            let (field, after) = rest.split_at_checked(size as usize).ok_or(Error::Invalid)?;
+            rest = after;
+            field
+        };
         std::str::from_utf8(field).map_err(|_| Error::Invalid)?;
-        rest = rest.get(size..).ok_or(Error::Invalid)?;
         for chunk in field.chunks(65536) {
             check_deadline(deadline)?;
             text.extend(
@@ -168,7 +203,7 @@ fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
         text.push(b'\n');
     }
     check_deadline(deadline)?;
-    if text.len() > SearchFields::MAX_BYTES + SearchFields::MAX_FIELDS {
+    if text.len() > SearchFields::MAX_BYTES + SearchFields::MAX_FIELDS + mark.len() {
         return Err(Error::Invalid);
     }
     String::from_utf8(text).map_err(|_| Error::Invalid)

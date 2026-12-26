@@ -16,8 +16,8 @@ use crate::{
     ports::{BlobReader, Clock, Tick},
     store_fs::PinnedBlob,
 };
-pub use search::collect_verified_search;
 pub(in crate::jmap_request::dispatch) use search::search_verified;
+pub use search::{collect_search_start, collect_verified_search};
 
 fn buffer<T: Default + Copy>(
     memory: &td_alloc::Budget,

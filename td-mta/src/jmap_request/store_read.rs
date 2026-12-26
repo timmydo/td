@@ -130,17 +130,36 @@ impl MailRead for View<'_, '_> {
         work: &mut crate::admission::work::Meter,
     ) -> Result<bool, Error> {
         if crate::storage::search::compatible(limits) {
+            if self.search_incomplete(id) {
+                return Err(Error::MessageInterpretation);
+            }
             if let Some(fields) = self.search_fields(id, work, clock).map_err(storage)? {
                 return fields.matches_search(search, work, clock);
             }
         }
         let email = self.email(id).map_err(storage)?.ok_or(Error::State)?;
-        email_search::charge_body(work, clock, email.size)?;
-        self.body(id, |pin| {
-            email_get::search_verified(pin, limits, search, clock, work)
-        })
-        .map_err(storage)?
-        .ok_or(Error::State)?
+        search.reset();
+        let mut own = self.reading(work, clock).map_err(storage)?;
+        let given = own.remaining();
+        let read = match email_search::charge_body(&mut own, clock, email.size) {
+            Ok(()) => self
+                .body(id, |pin| {
+                    email_get::search_verified(pin, limits, search, clock, &mut own)
+                })
+                .map_err(storage)?
+                .ok_or(Error::State)?,
+            Err(error) => Err(error),
+        };
+        self.have_read(given, own.remaining());
+        email_search::charge(work, clock, 1)?;
+        let ended = own.stopped().is_some();
+        match read {
+            // A message says what was found in it before its reading ended.
+            Err(Error::MessageInterpretation) if !ended && search.matched() => Ok(true),
+            Err(_) if ended && search.matched() => Ok(true),
+            Err(_) if ended => Err(Error::StorageCapacity),
+            read => read,
+        }
     }
     fn identity(&self) -> ports::ViewIdentity {
         View::identity(self)

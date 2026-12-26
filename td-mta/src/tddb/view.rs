@@ -60,6 +60,8 @@ pub(crate) struct View<'a, 's> {
     /// What the search index keeps of them, once that was asked for.
     texts: Option<[Option<search::Text>; EMAILS]>,
     found: Option<search::Found>,
+    /// Set once a search had to read a message.
+    reading: Option<search::Reading>,
     failed: Option<snapshot::Error>,
 }
 
@@ -98,6 +100,7 @@ impl Service<'_> {
                 emails: [None; EMAILS],
                 texts: None,
                 found: None,
+                reading: None,
                 failed: None,
             };
             let value = read(&mut view);

@@ -108,3 +108,93 @@ fn text_is_found_in_what_messages_say() {
     set(&site, &site.password, json!({"destroy": [&mail[0]]}));
     assert_eq!(find(&site, &mail, json!({"text": "harbour"})), [3]);
 }
+
+/// What a search for `text` finds that may leave out messages, by their place
+/// in `mail`, and how many it left out.
+fn find_some(site: &Site, mail: &[String], text: &str) -> (Vec<usize>, u64) {
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+            crate::jmap_request::PARTIAL_SEARCH],
+        "methodCalls": [["Email/query",
+            {"accountId": local(ALICE), "filter": {"text": text}}, "0"]],
+    });
+    let answer = post(site.service(), site.phone.expose(), body).unwrap();
+    let answer = &answer["methodResponses"][0][1];
+    let skipped = answer["searchSkipped"].as_u64();
+    let skipped = skipped.unwrap_or_else(|| panic!("{answer}"));
+    let place = |id| mail.iter().position(|email| id == &json!(email)).unwrap();
+    let ids = answer["ids"].as_array().unwrap();
+    let mut found: Vec<_> = ids.iter().map(place).collect();
+    found.sort_unstable();
+    (found, skipped)
+}
+
+/// Mail whose every byte is in 217 parts, one within the other.
+fn nested() -> String {
+    let mut mail = "From: carol@sender.test\r\nSubject: Orchard\r\n".to_owned();
+    for message in 0..7 {
+        for part in 0..31 {
+            let boundary = format!("b{message}-{part}-");
+            mail += &format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n");
+            mail += &format!("\r\n--{boundary}\r\n");
+        }
+        if message < 6 {
+            mail += "Content-Type: message/rfc822\r\n\r\n";
+        }
+    }
+    mail += "Content-Type: application/octet-stream\r\n\r\n";
+    let line = format!("{}\r\n", "x".repeat(76));
+    mail + &line.repeat(1024 * 1024 / line.len())
+}
+
+#[test]
+fn a_message_too_costly_to_read_does_not_stop_a_search_or_the_index() {
+    const HARBOUR: &str = "From: carol@sender.test\r\nSubject: Lunch\r\n\r\nAt the harbour.\r\n";
+    let site = Site::new();
+    for mail in [HARBOUR, &nested(), HARBOUR] {
+        deliver(site.service(), TO, mail);
+    }
+    let mail = emails(&site);
+    let both = || {
+        assert_eq!(find_some(&site, &mail, "harbour"), (vec![0, 2], 1));
+        assert_eq!(find_some(&site, &mail, "orchard"), (vec![1], 0));
+    };
+    both();
+    assert_eq!(index(&site), (3, 0));
+    assert_eq!(index(&site), (0, 0));
+    both();
+    // A term too short for the index.
+    assert_eq!(find_some(&site, &mail, "at"), (vec![0, 2], 1));
+    // A client that did not ask for less gets no less.
+    let args = json!({"filter": {"text": "harbour"}});
+    let answer = ask(site.service(), &site.phone, "Email/query", args);
+    assert_eq!(
+        answer["description"],
+        json!("messageInterpretation"),
+        "{answer}"
+    );
+}
+
+#[test]
+fn the_start_of_a_message_too_large_for_the_index_is_found() {
+    let site = Site::new();
+    let line = format!("{}\r\n", "x".repeat(76));
+    let text = line.repeat(9 * 1024 * 1024 / line.len());
+    let large = format!("From: carol@sender.test\r\n\r\nharbour\r\n{text}orchard\r\n");
+    let unread = "From: carol@sender.test\r\nSubject: Harbour\r\n\
+        Content-Type: message/partial\r\n\r\norchard\r\n";
+    for mail in [unread, MESSAGE] {
+        deliver(site.service(), TO, mail);
+    }
+    let mail = emails(&site);
+    assert_eq!(find_some(&site, &mail, "harbour"), (vec![0], 0));
+    assert_eq!(find_some(&site, &mail, "orchard"), (vec![], 1));
+    deliver(site.service(), TO, &large);
+    assert_eq!(index(&site), (3, 0));
+    assert_eq!(index(&site), (0, 0));
+    let mail = emails(&site);
+    assert_eq!(find_some(&site, &mail, "harbour"), (vec![0, 2], 0));
+    assert_eq!(find_some(&site, &mail, "orchard"), (vec![], 2));
+    // What a search found before does not leave out mail from the next.
+    assert_eq!(find_some(&site, &mail, "or"), (vec![], 2));
+}

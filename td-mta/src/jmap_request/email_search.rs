@@ -58,11 +58,13 @@ pub(super) trait Sink {
     }
 }
 
-/// Complete, bounded search interpretation. Field boundaries are significant:
-/// phrases cannot match across separate addresses, headers or MIME parts.
+/// Bounded search interpretation. Field boundaries are significant: phrases
+/// cannot match across separate addresses, headers or MIME parts.
 pub struct SearchFields {
     fields: Vec<String>,
     bytes: usize,
+    /// More may be in the message: reading ended before its end.
+    incomplete: bool,
     new_field: bool,
     whitespace: bool,
     representation_full: bool,
@@ -71,11 +73,17 @@ impl SearchFields {
     pub const VERSION: u32 = 1;
     pub const MAX_BYTES: usize = 8 * 1024 * 1024;
     pub const MAX_FIELDS: usize = 65536;
+    /// In place of a last field's length: the fields are incomplete.
+    pub(crate) const INCOMPLETE: u32 = u32::MAX;
+    /// Its counterpart in the index's text, by which such messages are found.
+    /// In a message's own text it does no more than being incomplete does.
+    pub(crate) const INCOMPLETE_MARK: &str = "\u{1}\u{2}\u{3}";
 
     pub(super) fn new() -> Self {
         Self {
             fields: Vec::new(),
             bytes: 0,
+            incomplete: false,
             new_field: true,
             whitespace: false,
             representation_full: false,
@@ -94,6 +102,15 @@ impl SearchFields {
         self.representation_full
     }
 
+    /// Say that more may be in the message. This takes the place of a field.
+    pub(super) fn set_incomplete(&mut self) {
+        if self.fields.len() >= Self::MAX_FIELDS {
+            let last = self.fields.pop();
+            self.bytes = self.bytes.saturating_sub(last.map_or(0, |last| last.len()));
+        }
+        self.incomplete = true;
+    }
+
     /// Match already normalized fields in bounded batches without repeating
     /// MIME decoding or sampling the clock once per scalar.
     pub fn matches(
@@ -110,6 +127,8 @@ impl SearchFields {
         self.matches_search(&mut search, work, clock)
     }
 
+    /// Incomplete fields can say that a message matches, never that it does
+    /// not, which is [`Error::MessageInterpretation`].
     pub(super) fn matches_search(
         &self,
         search: &mut Search,
@@ -151,24 +170,33 @@ impl SearchFields {
             }
         }
         charge(work, clock, 0)?;
+        if self.incomplete && !search.matched() {
+            return Err(Error::MessageInterpretation);
+        }
         Ok(search.matched())
     }
 
     pub(crate) const MAX_ENCODED: usize = Self::MAX_BYTES + 4 * Self::MAX_FIELDS;
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
+        let prefixes = self.fields.len() + usize::from(self.incomplete);
         let length = self
             .bytes
-            .checked_add(4 * self.fields.len())
+            .checked_add(4 * prefixes)
             .ok_or(Error::StorageCapacity)?;
         let mut output = Vec::new();
         output
             .try_reserve_exact(length)
             .map_err(|_| Error::StorageCapacity)?;
-        for field in &self.fields {
-            let length = u32::try_from(field.len()).map_err(|_| Error::StorageCapacity)?;
+        let fields = self.fields.iter().map(|field| {
+            u32::try_from(field.len())
+                .map(|length| (length, field.as_str()))
+                .map_err(|_| Error::StorageCapacity)
+        });
+        for field in fields.chain(self.incomplete.then_some(Ok((Self::INCOMPLETE, "")))) {
+            let (length, text) = field?;
             output.extend_from_slice(&length.to_be_bytes());
-            output.extend_from_slice(field.as_bytes());
+            output.extend_from_slice(text.as_bytes());
         }
         Ok(output)
     }
@@ -189,7 +217,15 @@ impl SearchFields {
         while !input.is_empty() {
             before_field()?;
             let (prefix, rest) = input.split_at_checked(4).ok_or(Error::State)?;
-            let length = u32::from_be_bytes(prefix.try_into().map_err(|_| Error::State)?) as usize;
+            let length = u32::from_be_bytes(prefix.try_into().map_err(|_| Error::State)?);
+            if length == Self::INCOMPLETE {
+                if !rest.is_empty() {
+                    return Err(Error::State);
+                }
+                fields.incomplete = true;
+                break;
+            }
+            let length = length as usize;
             let (bytes, rest) = rest.split_at_checked(length).ok_or(Error::State)?;
             let text = std::str::from_utf8(bytes).map_err(|_| Error::State)?;
             fields.bytes = fields
@@ -219,6 +255,7 @@ impl Sink for SearchFields {
     fn reset(&mut self) {
         self.fields.clear();
         self.bytes = 0;
+        self.incomplete = false;
         self.representation_full = false;
         self.field();
     }
@@ -687,6 +724,40 @@ mod tests {
             fields.matches("", &mut expired, &Fixed),
             Err(Error::ExecutionDeadline)
         );
+    }
+
+    #[test]
+    fn incomplete_fields_say_what_matches_and_never_what_does_not() {
+        let mut fields = SearchFields::new();
+        let mut build = Meter::new(
+            td_mime::time::Deadline::at(crate::ports::Tick(100)),
+            Charge {
+                io_bytes: 1000,
+                output_bytes: 100,
+                ..work().remaining()
+            },
+        );
+        fields.text("harbour", &mut build, &Fixed).unwrap();
+        let whole = fields.encode().unwrap();
+        fields.set_incomplete();
+        let part = fields.encode().unwrap();
+        assert_eq!(part, [whole.as_slice(), &[0xff; 4]].concat());
+        let read = SearchFields::decode;
+        let (whole, read_part) = (read(&whole).unwrap(), read(&part).unwrap());
+        for (term, in_whole, in_part) in [
+            ("harbour", Ok(true), Ok(true)),
+            ("orchard", Ok(false), Err(Error::MessageInterpretation)),
+        ] {
+            assert_eq!(whole.matches(term, &mut build, &Fixed), in_whole);
+            assert_eq!(read_part.matches(term, &mut build, &Fixed), in_part);
+        }
+        // Nothing comes after the mark, and it finds a place among the fields.
+        assert!(read(&[part, vec![0; 4]].concat()).is_err());
+        let mut full = SearchFields::new();
+        full.fields = vec![String::new(); SearchFields::MAX_FIELDS];
+        full.set_incomplete();
+        assert_eq!(full.encode().unwrap().len(), 4 * SearchFields::MAX_FIELDS);
+        assert!(read(&full.encode().unwrap()).is_ok());
     }
 
     #[test]

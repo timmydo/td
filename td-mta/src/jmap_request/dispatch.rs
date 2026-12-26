@@ -34,8 +34,8 @@ pub use email_search::SearchFields;
 #[path = "email_get.rs"]
 mod email_get;
 pub use email_get::{
-    collect_verified_search, write_verified as write_verified_email, Output as EmailOutput,
-    Selection as EmailProjection,
+    collect_search_start, collect_verified_search, write_verified as write_verified_email,
+    Output as EmailOutput, Selection as EmailProjection,
 };
 #[path = "get_ids.rs"]
 mod get_ids;

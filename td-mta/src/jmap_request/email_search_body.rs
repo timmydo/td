@@ -79,6 +79,41 @@ pub fn collect_verified_search(
     clock: &dyn Clock,
     work: &mut Meter,
 ) -> Result<Option<SearchFields>, Error> {
+    let (fields, result) = collect(pin, limits, clock, work)?;
+    if let Some(stop) = work.stopped() {
+        return Err(mime(stop));
+    }
+    charge(work, clock, 0)?;
+    if fields.representation_full() && result == Err(Error::StorageCapacity) {
+        return Ok(None);
+    }
+    result?;
+    Ok(Some(fields))
+}
+/// Derive the fields as far as the message can be read within the same
+/// bounds. Where its own content or size ends that, what was read until then
+/// is returned, marked as incomplete. Only operational failures are errors.
+pub fn collect_search_start(
+    pin: &mut PinnedBlob<'_, '_>,
+    limits: &Limits,
+    clock: &dyn Clock,
+    work: &mut Meter,
+) -> Result<SearchFields, Error> {
+    let (mut fields, result) = collect(pin, limits, clock, work)?;
+    match result {
+        Ok(()) => charge(work, clock, 0)?,
+        Err(Error::MessageInterpretation | Error::StorageCapacity) => fields.set_incomplete(),
+        Err(error) => return Err(error),
+    }
+    Ok(fields)
+}
+/// The fields read until `walk` ended, and how it ended.
+fn collect(
+    pin: &mut PinnedBlob<'_, '_>,
+    limits: &Limits,
+    clock: &dyn Clock,
+    work: &mut Meter,
+) -> Result<(SearchFields, Result<(), Error>), Error> {
     let mut fields = SearchFields::new();
     let result = walk(
         pin,
@@ -89,15 +124,7 @@ pub fn collect_verified_search(
         &mut HeaderBudget::new(),
     );
     pin.check_deadline().map_err(storage)?;
-    if let Some(stop) = work.stopped() {
-        return Err(mime(stop));
-    }
-    charge(work, clock, 0)?;
-    if fields.representation_full() && result == Err(Error::StorageCapacity) {
-        return Ok(None);
-    }
-    result?;
-    Ok(Some(fields))
+    Ok((fields, result))
 }
 fn search_inner(
     pin: &mut PinnedBlob<'_, '_>,
