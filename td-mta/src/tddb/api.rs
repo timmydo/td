@@ -20,7 +20,7 @@ use crate::{
 use td_crypto::SystemEntropy;
 
 /// How long the methods of one request may take together.
-const EXECUTION_MS: u64 = 10_000;
+const EXECUTION_MS: u64 = 60_000;
 
 /// The HTTPS server and the retained responses use this same `clock`.
 pub struct Api<'s, 'sr, 'a> {

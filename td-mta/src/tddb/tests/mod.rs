@@ -225,7 +225,7 @@ fn send(
     let clock = Arc::new(RuntimeClock::new());
     let limits = Limits {
         message_bytes: 16 << 20,
-        header_bytes: 64 << 10,
+        header_bytes: 256 << 10,
         recipients: 100,
         work: WorkLimits::default(),
     };
@@ -317,14 +317,18 @@ fn deliver(service: Service<'_>, to: &[&str], mail: &str) {
     assert!(reply.starts_with("250 "), "{reply}");
 }
 
-/// Takes a whole request at once and keeps the response.
-struct Wire(Vec<u8>);
-impl Transport for Wire {
-    fn read(&mut self, _: &mut [u8]) -> Result<IoProgress, Error> {
-        Err(Error::Invalid)
+/// A client that has sent all of its request, of which this much is still to
+/// be read, and keeps the response.
+struct Wire<'a>(&'a [u8], Vec<u8>);
+impl Transport for Wire<'_> {
+    fn read(&mut self, output: &mut [u8]) -> Result<IoProgress, Error> {
+        let count = self.0.len().min(output.len());
+        output[..count].copy_from_slice(&self.0[..count]);
+        self.0 = &self.0[count..];
+        Ok(IoProgress::Bytes(count))
     }
     fn write(&mut self, bytes: &[u8]) -> Result<IoProgress, Error> {
-        self.0.extend_from_slice(bytes);
+        self.1.extend_from_slice(bytes);
         Ok(IoProgress::Bytes(bytes.len()))
     }
     fn flush(&mut self) -> Result<FlushProgress, Error> {
@@ -355,7 +359,7 @@ fn post(service: Service<'_>, password: &[u8], body: Json) -> Result<Json, Error
     let mut root = files.locked();
     let clock = Arc::new(RuntimeClock::new());
     let now = clock.sample().unwrap().monotonic;
-    let deadline = Deadline::after(now, 30_000).unwrap();
+    let deadline = Deadline::after(now, 60_000).unwrap();
     let spool = RequestSpool::open(&mut root, clock.clone(), deadline).unwrap();
     let resources = crate::limits::Limits::default().plan().unwrap();
     let plan = DiskLimits::default()
@@ -395,6 +399,8 @@ fn post(service: Service<'_>, password: &[u8], body: Json) -> Result<Json, Error
         timeouts: &NetworkLimits::default().plan(&plan).unwrap(),
     };
     let body = body.to_string();
+    // Of a body the head's reader sees only the beginning.
+    let (first, rest) = body.as_bytes().split_at(body.len().min(1024));
     let login = base64(&[b"alice:".as_slice(), password].concat());
     let credentials = crate::http_auth::parse_basic(Some(&format!("Basic {login}"))).unwrap();
     let request = Request {
@@ -402,20 +408,20 @@ fn post(service: Service<'_>, password: &[u8], body: Json) -> Result<Json, Error
         device: Presented::parse(password).unwrap().id(),
         credentials: &credentials,
         framing: Framing::Length(body.len() as u64),
-        prefix: body.as_bytes(),
+        prefix: first,
         expect_continue: false,
         deadline,
     };
-    let mut wire = Wire(Vec::new());
+    let mut wire = Wire(rest, Vec::new());
     match api.serve(&request, &mut wire, &Control::default()) {
         Ok(_) => {}
         Err(Unserved::Before(error)) => return Err(error),
         Err(error) => panic!("{error:?}"),
     }
-    let split = wire.0.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = std::str::from_utf8(&wire.0[..split]).unwrap();
+    let split = wire.1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&wire.1[..split]).unwrap();
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-    Ok(td_json::parse_slice(&wire.0[split + 4..]).unwrap())
+    Ok(td_json::parse_slice(&wire.1[split + 4..]).unwrap())
 }
 
 /// The methods' answers to one request of Alice's device.
@@ -672,6 +678,31 @@ fn a_lost_connection_stores_the_message_once() {
     site.run = relay.run();
     let reply = send(site.service(), &["alice@example.test"], MESSAGE, None, 1500);
     assert!(reply.starts_with("451 "), "{reply}");
+}
+
+#[test]
+fn one_request_asks_for_as_many_emails_as_two_methods_may() {
+    let site = Site::new();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let known = changes::emails(&site).remove(0);
+    let ids = |from: u64| {
+        let unknown = |id: u64| local(EmailId::from_bytes((u128::from(id) + 1).to_be_bytes()));
+        let ids = (from..from + 255).map(unknown).chain([known.clone()]);
+        json!({"accountId": local(ALICE), "ids": ids.collect::<Vec<_>>(), "properties": ["subject"]})
+    };
+    let calls = json!([["Email/get", ids(0), "0"], ["Email/get", ids(255), "1"]]);
+    for answer in jmap(&site, calls) {
+        assert_eq!(answer["list"][0]["subject"], json!("Lunch"));
+        assert_eq!(answer["notFound"].as_array().unwrap().len(), 255);
+    }
+}
+
+#[test]
+fn a_message_of_very_many_short_lines_is_taken() {
+    let site = Site::new();
+    let mail = format!("{MESSAGE}{}", "\r\n".repeat(1_500_000));
+    deliver(site.service(), &["alice@example.test"], &mail);
+    assert_eq!(total(&site, ALICE), 1);
 }
 
 #[test]

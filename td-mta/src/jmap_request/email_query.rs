@@ -232,7 +232,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         } else {
             None
         };
-        let batch = if term.is_some() { 256 } else { 32 };
+        let batch = 256;
         let (mut offset, mut matches, mut skipped) = (0u64, 0u64, 0u64);
         while query.calculate_total || result.ids.len() < query.limit {
             self.check()?;
@@ -246,13 +246,14 @@ impl Worker<'_, '_, '_, '_, '_> {
                 },
                 term.as_deref(),
             )?;
-            if page.state != result.state || page.position != offset || page.ids.len() > batch {
+            if page.position != offset || page.ids.len() > batch {
                 return Err(Error::State);
             }
             offset = offset
                 .checked_add(page.ids.len() as u64)
                 .ok_or(Error::StorageCapacity)?;
             'candidates: for window in page.ids.chunks(crate::storage::body::MAX_METADATA_IDS) {
+                view.search_room()?;
                 view.prefetch_metadata(
                     self.budget,
                     window,
@@ -342,9 +343,8 @@ impl Worker<'_, '_, '_, '_, '_> {
         } else {
             (view.query(query)?, 0)
         };
-        let state = QueryState::current(view.identity(), QueryType::Email);
-        if result.state != state
-            || result.position != arguments.position
+        let state = result.state;
+        if result.position != arguments.position
             || result.ids.len() > arguments.limit
             || (result.total.is_some() != arguments.total && skipped == 0)
         {

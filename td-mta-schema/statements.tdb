@@ -2321,14 +2321,13 @@ query audit_blobs(account bytes(16), after bytes(16))
 -- a.id=$1 AND e.id=ANY($2) ORDER BY e.id LIMIT 17`, Snapshot::email and
 -- prefetch_metadata's. The sequence and floor are account_state's in
 -- the same snapshot; the foreign keys hold the blob and the thread. The
--- chunks are the body blob, which td-mta reads by BlobRead, every
--- chunk verified against its manifest, where with_verified_pin hashed
--- the chunks; td-mta still holds the bytes to `length` and `digest`.
+-- body is blob_read's: a snapshot gives only so many blobs, and most
+-- readers of this want none.
 query email_metadata(account bytes(16), ids [bytes(16); 16])
         for frontend, owner {
     select e.id, e.blob_id, e.thread_id, e.received_at, e.changed,
         b.length, b.digest, b.created_at, b.changed as blob_changed,
-        t.changed as thread_changed, b.body
+        t.changed as thread_changed
     from emails as e
         join blobs as b on b.account = e.account and b.id = e.blob_id
         join threads as t on t.account = e.account and t.id = e.thread_id

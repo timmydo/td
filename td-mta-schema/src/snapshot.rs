@@ -44,6 +44,18 @@ pub fn service<T: Transport, V>(
     result
 }
 
+/// End the snapshot `service` runs in and go on in a new one, which has to
+/// show the same service again.
+pub fn renew<T: Transport>(
+    db: &mut Writer<'_, T>,
+    max_age_ms: u32,
+    epoch: &[u8; 16],
+) -> Result<(), Error> {
+    db.end().map_err(Error::Client)?;
+    db.begin(max_age_ms).map_err(Error::Client)?;
+    admitted(db, epoch)
+}
+
 fn admitted<T: Transport>(db: &mut Writer<'_, T>, expected: &[u8; 16]) -> Result<(), Error> {
     let row = singleton(db, "runtime_admission", &[], |row| {
         match (row.get(0), row.get(1)) {

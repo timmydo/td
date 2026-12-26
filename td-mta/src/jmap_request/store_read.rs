@@ -9,9 +9,14 @@ use crate::{
     jmap_request::Mutation,
     ports,
     storage::{body::MAX_BODY_BYTES, mailboxes::Mailbox, read},
+    store_fs::PinnedBlob,
     sync::{DataState, DataType},
     tddb::{change::Changes, view::View},
 };
+
+/// What is read behind the most that header fields may take, so that a message
+/// with more of them is told from one that ends there.
+const HEADER_REST: usize = 64 * 1024;
 
 /// Run a batch that changes nothing. `execution` must not end before
 /// `view` does.
@@ -121,6 +126,9 @@ impl MailRead for View<'_, '_> {
     ) -> Result<(), Error> {
         self.prefetch(ids).map_err(storage)
     }
+    fn search_room(&mut self) -> Result<(), Error> {
+        View::search_room(self).map_err(storage)
+    }
     fn search_email(
         &mut self,
         id: EmailId,
@@ -129,6 +137,10 @@ impl MailRead for View<'_, '_> {
         clock: &dyn ports::Clock,
         work: &mut crate::admission::work::Meter,
     ) -> Result<bool, Error> {
+        // It was removed since the search began.
+        if !self.prefetched(id) {
+            return Ok(false);
+        }
         if crate::storage::search::compatible(limits) {
             if self.search_incomplete(id) {
                 return Err(Error::MessageInterpretation);
@@ -163,6 +175,9 @@ impl MailRead for View<'_, '_> {
     }
     fn identity(&self) -> ports::ViewIdentity {
         View::identity(self)
+    }
+    fn moved(&mut self) -> bool {
+        View::moved(self)
     }
     fn check(&mut self) -> Result<(), Error> {
         View::check(self).map_err(storage)
@@ -215,11 +230,16 @@ impl MailRead for View<'_, '_> {
         if self.email(email).map_err(storage)? != Some(projection.metadata) {
             return Err(Error::State);
         }
-        if projection.metadata.size > MAX_BODY_BYTES {
+        let size = projection.metadata.size;
+        if size > MAX_BODY_BYTES {
             return Err(Error::StorageCapacity);
         }
-        admit_body(projection.metadata.size, &mut projection, output)?;
-        self.body(email, |pin| {
+        // More than what the header fields may take, to tell when they do.
+        let header = projection.limits.header_bytes.saturating_add(HEADER_REST);
+        let whole = projection.selection.body();
+        let length = if whole { size } else { size.min(header as u64) };
+        admit_body(length, &mut projection, output)?;
+        let write = |pin: &mut PinnedBlob<'_, '_>| {
             email_get::write_verified(
                 output,
                 pin,
@@ -228,8 +248,12 @@ impl MailRead for View<'_, '_> {
                 projection.clock,
                 projection.work,
             )
-        })
-        .map_err(storage)?
-        .ok_or(Error::State)?
+        };
+        let written = if whole {
+            self.body(email, write)
+        } else {
+            self.beginning(email, header, write)
+        };
+        written.map_err(storage)?.ok_or(Error::State)?
     }
 }

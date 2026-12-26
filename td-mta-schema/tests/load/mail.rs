@@ -734,9 +734,10 @@ pub fn email_get(
     let mut handle = None;
     for chunk in emails.chunks(16) {
         let meta = c.rows("email_metadata", &[acct(), ids(chunk)])?;
-        if handle.is_none() {
-            handle = meta.first().and_then(|r| match (&r[0], &r[5], &r[10]) {
-                (id, len, V::Hash(h)) => Some((id.id(), len.u(), *h)),
+        if let (None, Some(first)) = (handle, meta.first()) {
+            let body = c.rows("blob_read", &[acct(), by(&first[1].id())])?;
+            handle = body.first().and_then(|b| match &b[4] {
+                V::Hash(h) => Some((first[0].id(), b[0].u(), *h)),
                 _ => None,
             });
         }

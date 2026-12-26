@@ -8,7 +8,7 @@ use crate::{
     dkim, dmarc,
     email_response::EmailMetadata,
     format::{row::BlobRow, Sequence},
-    ids::{AccountId, BlobId, EmailId, MailboxId, ThreadId},
+    ids::{AccountId, BlobId, EmailId, MailboxId, StoreEpoch, ThreadId},
     mailbox_response::MailboxCounts,
     ports::{BlobReader, Error, ThreadEmail, ThreadEmails, ViewIdentity},
     sender_authentication::{stored, trace_name, Results},
@@ -34,35 +34,56 @@ mod search;
 
 /// The most emails one query for their stored values takes.
 const EMAILS: usize = 16;
+/// The handles of bodies and texts one snapshot gives.
+const HANDLES: usize = 1024;
 /// The rows after which an email page and a count of emails end.
 const PAGE: u64 = 256;
 const COUNT_PAGE: u64 = 4096;
 /// The most bytes one read of a body takes.
 const PART: usize = 64 * 1024;
 
-/// An email's stored values and the handle of its body.
+/// An email's stored values.
 #[derive(Clone, Copy)]
 struct Stored {
     email: EmailMetadata,
     row: BlobRow,
-    body: [u8; 32],
 }
 
-/// Everything read through it comes from the same snapshot. After a
-/// failure it reads nothing more.
+/// The time and id by which a list is ordered.
+type Entry = (i64, [u8; 16]);
+/// What an email query is about, and whether the earliest come first.
+type Bounds = (EmailScope, Option<i64>, Option<i64>, bool);
+
+/// Where a page of emails ended, for the page behind it.
+struct Reached {
+    bounds: Bounds,
+    position: u64,
+    last: Entry,
+}
+
+/// The mail of one account in one state. After a failure it reads nothing
+/// more.
 pub(crate) struct View<'a, 's> {
     db: &'a mut Writer<'s, RoleSocket>,
+    service: &'a Service<'a>,
+    device: &'a Presented,
     budget: &'a Budget,
     identity: ViewIdentity,
     end: Instant,
+    /// The handles the snapshot has given, at most.
+    handles: usize,
     /// The emails asked for last, those that do not exist left out.
     emails: [Option<Stored>; EMAILS],
     /// What the search index keeps of them, once that was asked for.
     texts: Option<[Option<search::Text>; EMAILS]>,
     found: Option<search::Found>,
+    reached: Option<Reached>,
     /// Set once a search had to read a message.
     reading: Option<search::Reading>,
+    moved: bool,
     failed: Option<snapshot::Error>,
+    /// The device or the configuration is no longer admitted.
+    refused: bool,
 }
 
 impl Service<'_> {
@@ -78,36 +99,56 @@ impl Service<'_> {
     ) -> Result<V, Error> {
         let mut db = self.connect(Role::Frontend, end, entropy)?;
         self.read(&mut db, |db| {
-            let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
-            let (last, floor) = singleton(db, "account_state", &args, |row| {
-                Ok((uint(row, 0)?, uint(row, 1)?))
-            })?
-            .filter(|(last, floor)| floor <= last)
-            .ok_or(snapshot::Error::Integrity)?;
+            let identity = identity(db, self.epoch, account)?;
             if !admitted(db, account, device)? {
                 return Ok(None);
             }
             let mut view = View {
                 db,
+                service: self,
+                device,
                 budget: self.budget,
-                identity: ViewIdentity {
-                    account,
-                    epoch: self.epoch,
-                    committed_sequence: Sequence::from_u64(last),
-                    history_floor: Sequence::from_u64(floor),
-                },
+                identity,
                 end,
+                handles: 0,
                 emails: [None; EMAILS],
                 texts: None,
                 found: None,
+                reached: None,
                 reading: None,
+                moved: false,
                 failed: None,
+                refused: false,
             };
             let value = read(&mut view);
-            view.failed.map_or(Ok(Some(value)), Err)
+            match view.failed {
+                Some(error) => Err(error),
+                None if view.refused => Ok(None),
+                None => Ok(Some(value)),
+            }
         })?
         .ok_or(Error::Forbidden)
     }
+}
+
+/// How far the account's history reaches in this snapshot.
+pub(super) fn identity(
+    db: &mut Writer<'_, RoleSocket>,
+    epoch: StoreEpoch,
+    account: AccountId,
+) -> Result<ViewIdentity, snapshot::Error> {
+    let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
+    let (last, floor) = singleton(db, "account_state", &args, |row| {
+        Ok((uint(row, 0)?, uint(row, 1)?))
+    })?
+    .filter(|(last, floor)| floor <= last)
+    .ok_or(snapshot::Error::Integrity)?;
+    Ok(ViewIdentity {
+        account,
+        epoch,
+        committed_sequence: Sequence::from_u64(last),
+        history_floor: Sequence::from_u64(floor),
+    })
 }
 
 pub(super) fn admitted(
@@ -190,6 +231,9 @@ impl View<'_, '_> {
         if let Some(error) = self.failed {
             return Err(read_error(error));
         }
+        if self.refused {
+            return Err(Error::Forbidden);
+        }
         if Instant::now() >= self.end {
             return Err(Error::Deadline);
         }
@@ -205,6 +249,64 @@ impl View<'_, '_> {
             self.failed = Some(error);
             read_error(error)
         })
+    }
+
+    /// Make room for the handles of `count` more bodies or texts. The store
+    /// gives one snapshot only so many, so the reader may go on in another,
+    /// as long as the account has not changed. If it has, this fails, and
+    /// `moved` says so: what began before has to be read again.
+    fn room(&mut self, count: usize) -> Result<(), Error> {
+        if self.turn(count)? {
+            (self.found, self.reached) = (None, None);
+            self.moved = true;
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Make room for what a search asks of `EMAILS` more emails, and go on
+    /// even if the account has changed: the text of an email never does. The
+    /// search finds what its first state had, but for what was removed since,
+    /// and has to answer with that state, after which a client asks.
+    pub(crate) fn search_room(&mut self) -> Result<(), Error> {
+        self.turn(2 * EMAILS)?;
+        // Those handles are asked for one by one.
+        self.handles -= 2 * EMAILS;
+        Ok(())
+    }
+
+    /// Whether the account changed before the snapshot in which there is room
+    /// for `count` more handles.
+    fn turn(&mut self, count: usize) -> Result<bool, Error> {
+        self.check()?;
+        self.handles += count;
+        if self.handles <= HANDLES {
+            return Ok(false);
+        }
+        let now = self.keep(|view| {
+            let account = view.identity.account;
+            if !view.service.renew(view.db)? || !admitted(view.db, account, view.device)? {
+                return Ok(None);
+            }
+            identity(view.db, view.identity.epoch, account).map(Some)
+        })?;
+        let Some(now) = now else {
+            self.refused = true;
+            return Err(Error::Forbidden);
+        };
+        self.handles = count;
+        let changed = std::mem::replace(&mut self.identity, now) != now;
+        if changed {
+            self.emails = [None; EMAILS];
+            self.texts = None;
+        }
+        Ok(changed)
+    }
+
+    /// Whether the account changed since this was last asked, so that what
+    /// failed may succeed if done again.
+    pub(crate) fn moved(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
     }
 
     fn last(&self) -> u64 {
@@ -295,51 +397,77 @@ impl View<'_, '_> {
         if query.calculate_total {
             page.total = Some(self.count(mailbox, range)?);
         }
-        let order = (query.ascending, query.position, query.limit);
+        let bounds = (query.scope, query.after, query.before, query.ascending);
+        let reached = self.reached.take();
+        let behind = reached
+            .filter(|reached| (reached.bounds, reached.position) == (bounds, query.position))
+            .map(|reached| reached.last);
+        let skip = if behind.is_some() { 0 } else { query.position };
+        let order = (query.ascending, skip, query.limit);
         let list = List::emails(mailbox);
-        (page.ids, page.has_more) = self.window(&list, range, order, EmailId::from_bytes)?;
+        let (entries, more) = self.window(&list, range, order, behind)?;
+        page.ids = self.ids(&entries, EmailId::from_bytes)?;
+        page.has_more = more;
+        self.reached = entries.last().map(|last| Reached {
+            bounds,
+            position: query.position.saturating_add(entries.len() as u64),
+            last: *last,
+        });
         Ok(page)
     }
 
-    /// At most `limit` of what `list` has in `range`, from `position` on, and
-    /// whether there is more. The earliest come first if `ascending`.
-    fn window<I>(
+    /// At most `limit` of what `list` has in `range`, `skip` of them left
+    /// out, and whether there is more. The earliest come first if
+    /// `ascending`. All of it comes behind `behind`, if that is given.
+    fn window(
         &mut self,
         list: &List,
         range: Range,
-        (ascending, position, limit): (bool, u64, usize),
-        id: impl Fn([u8; 16]) -> I,
-    ) -> Result<(Vec<I>, bool), snapshot::Error> {
-        let mut ids = td_alloc::with_capacity_in(self.budget, limit).map_err(capacity)?;
+        (ascending, skip, limit): (bool, u64, usize),
+        behind: Option<Entry>,
+    ) -> Result<(Vec<Entry>, bool), snapshot::Error> {
+        let mut entries = td_alloc::with_capacity_in(self.budget, limit).map_err(capacity)?;
         let (mut at, mut more) = (0u64, false);
         let take = |next| {
-            if at >= position {
-                if ids.len() == limit {
+            if at >= skip {
+                if entries.len() == limit {
                     more = true;
                     return false;
                 }
-                ids.push(id(next));
+                entries.push(next);
             }
             at += 1;
             true
         };
         if ascending {
-            self.ascending(list, range, take)?;
+            self.ascending(list, range, behind, take)?;
         } else {
-            self.descending(list, range, take)?;
+            self.descending(list, range, behind, take)?;
         }
-        Ok((ids, more))
+        Ok((entries, more))
     }
 
-    /// Give `take` the ids of one page until it wants no more, and return
+    fn ids<I>(
+        &self,
+        entries: &[Entry],
+        id: impl Fn([u8; 16]) -> I,
+    ) -> Result<Vec<I>, snapshot::Error> {
+        let mut ids = td_alloc::with_capacity_in(self.budget, entries.len()).map_err(capacity)?;
+        for (_, entry) in entries {
+            td_alloc::push_in(self.budget, &mut ids, id(*entry)).map_err(capacity)?;
+        }
+        Ok(ids)
+    }
+
+    /// Give `take` the entries of one page until it wants no more, and return
     /// the last row if there may be more.
     fn page(
         &mut self,
         list: &List,
         name: &str,
         rest: &[Value<'_>],
-        take: &mut impl FnMut([u8; 16]) -> bool,
-    ) -> Result<Option<(i64, [u8; 16])>, snapshot::Error> {
+        take: &mut impl FnMut(Entry) -> bool,
+    ) -> Result<Option<Entry>, snapshot::Error> {
         let account = self.identity.account;
         let last = self.last();
         let mut args = [Arg::Value(Value::Null); 5];
@@ -358,8 +486,8 @@ impl View<'_, '_> {
             args.get(..used).ok_or(snapshot::Error::Integrity)?,
             |row| {
                 sequence_within(row, 2, last)?;
-                let next = id(row, 0)?;
-                end = Some((time(row, 1)?, next));
+                let next = (time(row, 1)?, id(row, 0)?);
+                end = Some(next);
                 seen += 1;
                 more = more && take(next);
                 Ok(())
@@ -372,9 +500,14 @@ impl View<'_, '_> {
         &mut self,
         list: &List,
         mut range: Range,
-        mut take: impl FnMut([u8; 16]) -> bool,
+        behind: Option<Entry>,
+        mut take: impl FnMut(Entry) -> bool,
     ) -> Result<(), snapshot::Error> {
-        let mut after = [0; 16];
+        let mut after = match behind.map(|last| range.resume(last)) {
+            None => [0; 16],
+            Some(Some(next)) => next,
+            Some(None) => return Ok(()),
+        };
         loop {
             let rest = [
                 Value::Time(range.lower),
@@ -395,11 +528,17 @@ impl View<'_, '_> {
         &mut self,
         list: &List,
         mut range: Range,
-        mut take: impl FnMut([u8; 16]) -> bool,
+        mut behind: Option<Entry>,
+        mut take: impl FnMut(Entry) -> bool,
     ) -> Result<(), snapshot::Error> {
         while !range.is_empty() {
-            let rest = [Value::Time(range.upper), Value::Time(range.lower)];
-            let last = self.page(list, list.descending, &rest, &mut take)?;
+            let last = match behind.take() {
+                Some(last) => Some(last),
+                None => {
+                    let rest = [Value::Time(range.upper), Value::Time(range.lower)];
+                    self.page(list, list.descending, &rest, &mut take)?
+                }
+            };
             let Some((at, mut after)) = last else {
                 return Ok(());
             };
@@ -497,8 +636,7 @@ impl View<'_, '_> {
             for column in [4, 8, 9] {
                 sequence_within(row, column, last)?;
             }
-            let (Some(Value::Bytes(sum)), Some(Value::Blob(body))) = (row.get(6), row.get(10))
-            else {
+            let Some(Value::Bytes(sum)) = row.get(6) else {
                 return Err(snapshot::Error::Integrity);
             };
             let blob = BlobRow {
@@ -516,7 +654,6 @@ impl View<'_, '_> {
                     received_at: time(row, 3)?,
                 },
                 row: blob,
-                body: *body,
             });
             Ok(())
         })
@@ -532,6 +669,12 @@ impl View<'_, '_> {
             self.prefetch(&[email])?;
         }
         Ok(known(self))
+    }
+
+    /// Whether `email` exists, of those that `prefetch` was asked for last.
+    pub(crate) fn prefetched(&self, email: EmailId) -> bool {
+        let mut emails = self.emails.iter().flatten();
+        emails.any(|stored| stored.email.email == email)
     }
 
     pub(crate) fn email(&mut self, email: EmailId) -> Result<Option<EmailMetadata>, Error> {
@@ -696,6 +839,29 @@ impl View<'_, '_> {
         })
     }
 
+    /// The handle of a stored body.
+    fn handle(&mut self, stored: &Stored) -> Result<[u8; 32], Error> {
+        self.room(1)?;
+        let blob = stored.email.blob;
+        self.keep(|view| {
+            let account = view.identity.account;
+            let args = [account.as_bytes(), blob.as_bytes()];
+            let args = args.map(|id| Arg::Value(Value::Bytes(id)));
+            singleton(view.db, "blob_read", &args, |row| {
+                let (Some(Value::Bytes(sum)), Some(Value::Blob(body))) = (row.get(1), row.get(4))
+                else {
+                    return Err(snapshot::Error::Integrity);
+                };
+                let kept = (uint(row, 0)?, digest(sum)?);
+                if kept != (stored.row.length, stored.row.digest) {
+                    return Err(snapshot::Error::Integrity);
+                }
+                Ok(*body)
+            })?
+            .ok_or(snapshot::Error::Integrity)
+        })
+    }
+
     /// Read the whole body of `email`, verified, or none without one.
     pub(crate) fn body<V>(
         &mut self,
@@ -707,13 +873,92 @@ impl View<'_, '_> {
         };
         let length = usize::try_from(stored.row.length).map_err(|_| Error::Capacity)?;
         let mut bytes = Buffer::filled(self.budget, length, 0u8).map_err(|_| Error::Capacity)?;
-        self.keep(|view| read_body(view.db, &stored.body, &stored.row.digest, &mut bytes))?;
+        let handle = self.handle(&stored)?;
+        self.keep(|view| read_body(view.db, &handle, &stored.row.digest, &mut bytes))?;
         let mut source = Body {
             bytes: &bytes,
             end: self.end,
         };
         let mut pin = PinnedBlob::from_verified(&mut source, stored.email.blob, stored.row)?;
         Ok(Some(read(&mut pin)))
+    }
+
+    /// Read the body of `email` only as far as `read` asks for it, which is
+    /// to look at no more than its first `most` bytes. What is not read is
+    /// not verified, nor is the rest then: a digest covers a whole body.
+    pub(crate) fn beginning<V>(
+        &mut self,
+        email: EmailId,
+        most: usize,
+        read: impl FnOnce(&mut PinnedBlob<'_, '_>) -> V,
+    ) -> Result<Option<V>, Error> {
+        let Some(stored) = self.stored(email)? else {
+            return Ok(None);
+        };
+        if stored.row.length <= PART as u64 {
+            return self.body(email, read);
+        }
+        let most = usize::try_from(stored.row.length).map_or(most, |length| most.min(length));
+        let bytes = Buffer::filled(self.budget, most, 0u8).map_err(|_| Error::Capacity)?;
+        let handle = self.handle(&stored)?;
+        let mut source = Beginning {
+            view: self,
+            handle,
+            length: stored.row.length,
+            bytes,
+            have: 0,
+        };
+        let mut pin = PinnedBlob::from_beginning(&mut source, stored.email.blob, stored.row)?;
+        Ok(Some(read(&mut pin)))
+    }
+}
+
+/// The first bytes of a long body, read from the store as they are asked for.
+struct Beginning<'v, 'a, 's> {
+    view: &'v mut View<'a, 's>,
+    handle: [u8; 32],
+    length: u64,
+    bytes: Buffer<u8>,
+    /// How many of `bytes` have been read.
+    have: usize,
+}
+impl BlobReader for Beginning<'_, '_, '_> {
+    fn len(&self) -> u64 {
+        self.length
+    }
+    fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
+        let from = usize::try_from(offset).map_err(|_| Error::Invalid)?;
+        if offset >= self.length {
+            return Ok(0);
+        }
+        while self.have <= from {
+            let part = self.bytes.get_mut(self.have..).unwrap_or_default();
+            let part = part.len().min(PART);
+            let part = self.bytes.get_mut(self.have..self.have + part);
+            let Some(part) = part.filter(|part| !part.is_empty()) else {
+                // The reader was to be content with less.
+                return Err(Error::Capacity);
+            };
+            let (handle, at) = (&self.handle, self.have as u64);
+            self.have += self
+                .view
+                .keep(|view| match view.db.blob_read(handle, at, part) {
+                    Ok(0) => Err(snapshot::Error::Integrity),
+                    count => count.map_err(snapshot::Error::Client),
+                })?;
+        }
+        let have = self.bytes.get(from..self.have).ok_or(Error::Invalid)?;
+        let count = have.len().min(output.len());
+        output
+            .iter_mut()
+            .zip(have)
+            .for_each(|(out, byte)| *out = *byte);
+        Ok(count)
+    }
+}
+impl VerifiedSource for Beginning<'_, '_, '_> {
+    fn check(&mut self) -> Result<(), Error> {
+        self.view.check()
     }
 }
 

@@ -37,6 +37,22 @@ pub struct Quotas {
     pub blob_count: u64,
 }
 
+/// The configuration selected by now, none if there never was one.
+pub(super) fn selection<T: Transport>(
+    db: &mut Writer<'_, T>,
+) -> Result<Option<Selection>, snapshot::Error> {
+    singleton(db, "selection_state", &[], |row| {
+        if row.get(1) == Some(Value::Null) {
+            return Ok(None);
+        }
+        Ok(Some(Selection {
+            generation: uint(row, 0)?,
+            version: id(row, 1)?,
+        }))
+    })?
+    .ok_or(snapshot::Error::Integrity)
+}
+
 #[derive(Clone, Copy)]
 pub struct Service<'a> {
     pub schema: &'a MailSchema,
@@ -81,6 +97,16 @@ impl<'a> Service<'a> {
         })
         .map_err(read_error)?
         .ok_or(Error::Forbidden)
+    }
+
+    /// Read on in the present state of the store, and in as much of it as a
+    /// new snapshot shows. False if another configuration is selected.
+    pub(super) fn renew<T: Transport>(
+        &self,
+        db: &mut Writer<'_, T>,
+    ) -> Result<bool, snapshot::Error> {
+        snapshot::renew(db, SNAPSHOT_MS, self.epoch.as_bytes())?;
+        Ok(selection(db)? == Some(self.selection))
     }
 }
 

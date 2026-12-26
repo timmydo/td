@@ -326,6 +326,10 @@ trait MailRead: crate::email_response::Source<Error = crate::storage::read::Erro
         ids: &[crate::ids::EmailId],
         selected: crate::email_response::Stored,
     ) -> Result<(), Error>;
+    /// Ask before each window of emails of a search, which looks at any
+    /// number of them, and so perhaps in more than one state of the store.
+    fn search_room(&mut self) -> Result<(), Error>;
+    /// Whether an email of the window prefetched last matches.
     fn search_email(
         &mut self,
         id: crate::ids::EmailId,
@@ -335,6 +339,9 @@ trait MailRead: crate::email_response::Source<Error = crate::storage::read::Erro
         work: &mut crate::admission::work::Meter,
     ) -> Result<bool, Error>;
     fn identity(&self) -> ports::ViewIdentity;
+    /// Whether the last failure was that the account changed under a reading
+    /// too long for one state of the store.
+    fn moved(&mut self) -> bool;
     fn check(&mut self) -> Result<(), Error>;
     fn mailboxes(&mut self) -> Result<Vec<crate::storage::mailboxes::Mailbox>, Error>;
     fn query(
@@ -375,6 +382,13 @@ trait MailRead: crate::email_response::Source<Error = crate::storage::read::Erro
     ) -> Result<(), Error>;
 }
 impl MailRead for crate::storage::read::Snapshot<'_> {
+    // PostgreSQL shows one state for as long as it is read.
+    fn search_room(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn moved(&mut self) -> bool {
+        false
+    }
     fn prefetch_metadata(
         &mut self,
         admission: &dyn td_alloc::Reservations,
@@ -798,7 +812,18 @@ fn run_inner<'state, 'c, 's, 'sr, 'a>(
         implicit: None,
     };
     for (ordinal, token) in calls.iter().copied().enumerate() {
-        let result = worker.method(&responses, ordinal, token, core, mail);
+        let result = loop {
+            let result = worker.method(&responses, ordinal, token, core, mail);
+            // A long reading goes on in a later state only if the account has
+            // not changed until then. Otherwise it begins again, once: then a
+            // state has room for all that one method may read.
+            let moved = worker.read.as_mut().is_some_and(|view| view.moved());
+            if !moved || result.is_ok() || worker.retention.failure().is_some() {
+                break result;
+            }
+            worker.retention.rollback_tail().map_err(Error::Storage)?;
+            worker.implicit = None;
+        };
         let (name, range) = match result {
             Ok(result) => result,
             Err(error) => {

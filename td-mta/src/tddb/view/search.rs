@@ -2,13 +2,13 @@
 //! the store's index, and the text kept there to match a query against.
 use super::{
     super::service::{capacity, id, sequence_within, uint},
-    digest, successor, time, Range, View, COUNT_PAGE, EMAILS, PAGE, PART,
+    digest, successor, time, Bounds, Range, View, COUNT_PAGE, EMAILS, PAGE, PART,
 };
 use crate::{
     admission::work::{Charge, Meter, Stop},
     ids::{EmailId, MailboxId},
     jmap_request::dispatch::{Error as SearchError, SearchFields},
-    ports::{Clock, Error, Tick},
+    ports::{Clock, Error, Tick, ViewIdentity},
     storage::{
         read::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
         search,
@@ -56,7 +56,9 @@ pub(super) struct Text {
 
 /// The emails one search is about, in its order.
 pub(super) struct Found {
-    bounds: (EmailScope, Option<i64>, Option<i64>, bool),
+    /// The state the first page was read in. The others belong to it.
+    identity: ViewIdentity,
+    bounds: Bounds,
     term: String,
     /// None if they are too many to be told apart from all others.
     list: Option<Vec<(i64, Id)>>,
@@ -87,12 +89,16 @@ impl View<'_, '_> {
         let term = term.get(..term.floor_char_boundary(TERM)).unwrap_or(term);
         let bounds = (query.scope, query.after, query.before, query.ascending);
         self.keep(|view| {
-            let same = |found: &Found| found.bounds == bounds && found.term == term;
+            let same = |found: &Found| {
+                let state = query.position > 0 || found.identity == view.identity;
+                state && found.bounds == bounds && found.term == term
+            };
             let found = match view.found.take().filter(same) {
                 Some(found) => found,
                 None => {
                     let mut incomplete = Vec::new();
                     Found {
+                        identity: view.identity,
                         bounds,
                         term: td_alloc::string_in(view.budget, term).map_err(capacity)?,
                         list: view.find(&query, term, &mut incomplete)?,
@@ -352,6 +358,7 @@ impl View<'_, '_> {
             return Ok(None);
         };
         if self.texts.is_none() {
+            self.room(EMAILS)?;
             let texts = self.keep(Self::read_texts)?;
             self.texts = Some(texts);
         }

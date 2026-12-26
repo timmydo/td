@@ -467,7 +467,6 @@ fn pg_metadata(world: &[Meta], ids: &[V]) -> Vec<Vec<V>> {
                 V::T(x.created),
                 V::U(x.blob_changed),
                 V::U(x.thread_changed),
-                blob(&x.body),
             ]
         })
         .collect()
@@ -590,7 +589,8 @@ fn email_metadata_and_bodies_are_postgres_s() {
         // The body: read by BlobRead, verified chunk by chunk, it is the
         // email's bytes, its length and its SHA-256 the row's.
         for row in run(m, e, &[nid(0xE0, 0), nid(0xE0, 1), nid(0xE0, 2)]) {
-            let bytes = read_blob(e, &row[10]);
+            let read = m.query(e, FRONTEND, "blob_read", &[a(id(3)), a(row[1].clone())]);
+            let bytes = read_blob(e, &read[0][4]);
             let x = world.iter().find(|x| x.id == row[0]).unwrap();
             assert_eq!(bytes, x.body);
             assert_eq!(V::U(bytes.len() as u64), row[5]);

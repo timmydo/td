@@ -36,6 +36,7 @@ impl PinnedSource<'_, '_> {
 /// One immutable body retaining its original snapshot custody. Every returned
 /// byte is verified, either before admission for the whole body or per chunk.
 /// Unrequested chunks need not be read by the explicitly qualified chunk path.
+/// `from_beginning` is the exception.
 pub struct PinnedBlob<'a, 'c> {
     source: PinnedSource<'a, 'c>,
     id: BlobId,
@@ -79,6 +80,15 @@ impl<'a, 'c> PinnedBlob<'a, 'c> {
             row,
             failed: None,
         })
+    }
+    /// The one exception to that rule: a body read no further than its
+    /// reader looks. `source` shows the row's length and nothing verified.
+    pub(crate) fn from_beginning(
+        source: &'a mut (dyn VerifiedSource + 'c),
+        id: BlobId,
+        row: BlobRow,
+    ) -> Result<Self, PolicyError> {
+        Self::from_verified(source, id, row)
     }
     pub fn id(&self) -> BlobId {
         self.id

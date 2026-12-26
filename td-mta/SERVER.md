@@ -73,15 +73,28 @@ left to read. Another program, which has not said that it can take a part,
 gets an error. So one message, whatever is in it, costs a search or the index
 only so much, and hides no other.
 
-A job, such as one received message or one JMAP request, has its own deadline.
-Each request to the store and its answer have ten seconds of that, or what is
-left of the job if that is less, so a slow job is not cut off while the store
-keeps answering. The store closes a connection that is idle for 60 seconds, or
-for 30 seconds inside a snapshot. A job that has to wait for another server
-therefore holds no snapshot while it waits, and connects again afterwards. The
-relay holds a message under a lease of 30 seconds that it renews while the
-smart host is still answering, so a long send neither ends at a fixed time nor
-lets a second process take the message.
+When a list of messages needs only their header fields, the server reads no
+more than that of a message longer than 64 KiB. The digest it keeps covers the
+whole message, so it is not compared then, as it is whenever a message is
+opened, searched, downloaded or sent. That the store returns what was written
+is checked in every case.
+
+A request sees one state of the account from beginning to end if it can. One
+that reads more messages than the store shows at once goes on in a new state
+if nothing in the account has changed, and reads again if something has. A
+search in many messages goes on in any case, since the text of a message never
+changes. It answers with the state in which it began, so that td-mail asks for
+what changed since.
+
+A job, such as one received message or one JMAP request, has its own deadline;
+a JMAP request has a minute. Each request to the store and its answer have ten
+seconds of that, or what is left of the job if that is less, so a slow job is
+not cut off while the store keeps answering. The store closes a connection
+that is idle for 60 seconds, or for 30 seconds inside a snapshot. A job that
+has to wait for another server therefore holds no snapshot while it waits, and
+connects again afterwards. The relay holds a message under a lease of 30
+seconds that it renews while the smart host is still answering, so a long send
+neither ends at a fixed time nor lets a second process take the message.
 
 ## Not supported
 

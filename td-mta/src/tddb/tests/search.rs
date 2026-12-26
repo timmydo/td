@@ -198,3 +198,145 @@ fn the_start_of_a_message_too_large_for_the_index_is_found() {
     // What a search found before does not leave out mail from the next.
     assert_eq!(find_some(&site, &mail, "or"), (vec![], 2));
 }
+
+#[test]
+fn a_search_looks_at_any_number_of_messages() {
+    // One state of the store gives the texts of 1,024 messages, and the index
+    // names 4,096 at most.
+    const MAIL: usize = 4200;
+    let site = &Site::new();
+    std::thread::scope(|scope| {
+        for first in 0..4 {
+            scope.spawn(move || {
+                let place = ["harbour", "field", "wood", "hill"][first];
+                for number in (first..MAIL).step_by(4) {
+                    let subject = format!("From: carol@sender.test\r\nSubject: Note {number}\r\n");
+                    let mail = format!("{subject}\r\nПривет, {place}.\r\n");
+                    deliver(site.service(), TO, &mail);
+                }
+            });
+        }
+    });
+    let found = |text: &str, position: usize| {
+        let args = json!({"filter": {"text": text}, "position": position, "calculateTotal": true});
+        let answer = ask(site.service(), &site.phone, "Email/query", args);
+        let ids = answer["ids"].as_array();
+        let ids = ids.unwrap_or_else(|| panic!("{text}: {answer}")).len();
+        (answer["total"].as_u64().unwrap() as usize, ids)
+    };
+    assert_eq!(index(site), (MAIL as u64, 0));
+    // The index names these, cannot name them all, or knows nothing of two
+    // letters.
+    assert_eq!(found("harbour", 1000), (MAIL / 4, 50));
+    for text in ["note", "ПРИВЕТ", "no"] {
+        assert_eq!(found(text, 4100), (MAIL, 100), "{text}");
+    }
+    assert_eq!(found("note 1099", 0), (1, 1));
+    // Mail that comes meanwhile does not put an end to it.
+    let done = &std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(move || {
+            for sent in 0..200 {
+                if done.load(Ordering::SeqCst) {
+                    return sent;
+                }
+                deliver(site.service(), TO, MESSAGE);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            200
+        });
+        for _ in 0..3 {
+            assert_eq!(found("note", 0), (MAIL, 256));
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(sender.join().unwrap() > 0);
+    });
+}
+
+#[test]
+fn a_long_reading_goes_on_as_long_as_the_account_is_the_same() {
+    let site = Site::new();
+    deliver(site.service(), TO, MESSAGE);
+    let whole = |pin: &mut crate::store_fs::PinnedBlob<'_, '_>| {
+        use crate::ports::BlobReader;
+        pin.len()
+    };
+    let email = view(&site, ALICE, |view| {
+        let query = EmailQuery {
+            scope: EmailScope::All,
+            after: None,
+            before: None,
+            ascending: true,
+            position: 0,
+            limit: 1,
+            calculate_total: false,
+        };
+        let email = view.query(query).unwrap().ids[0];
+        let length = view.body(email, whole).unwrap().unwrap();
+        for _ in 0..1500 {
+            assert_eq!(view.body(email, whole), Ok(Some(length)));
+        }
+        assert!(!view.moved());
+        let before = view.identity();
+        deliver(site.service(), TO, MESSAGE);
+        let failed = (0..1024).find_map(|_| view.body(email, whole).err());
+        assert_eq!(failed, Some(Error::Conflict));
+        assert!(view.moved());
+        // It begins again in the state there is now.
+        assert!(!view.moved());
+        assert!(view.identity().committed_sequence > before.committed_sequence);
+        assert_eq!(view.body(email, whole), Ok(Some(length)));
+        email
+    });
+    // The device is looked at again too.
+    let device = Presented::parse(site.phone.expose()).unwrap();
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    let end = Instant::now() + Duration::from_secs(300);
+    let service = site.service();
+    let read = service.view(ALICE, &device, end, &mut entropy, |view| {
+        let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+        let id = device.id();
+        let revoke: [&[u8]; 5] = [ALICE.as_bytes(), id.as_bytes(), &[3; 16], &[4; 32], &EPOCH];
+        let revoke = revoke.map(Value::Bytes);
+        call(&mut db, "device_revoke", &revoke).unwrap();
+        let failed = (0..1025).find_map(|_| view.body(email, whole).err());
+        assert_eq!(failed, Some(Error::Forbidden));
+    });
+    assert_eq!(read, Err(Error::Forbidden));
+}
+
+#[test]
+fn a_list_shows_the_header_of_a_large_message_without_reading_the_rest() {
+    use crate::ports::BlobReader;
+    let site = Site::new();
+    let line = format!("{}\r\n", "y".repeat(76));
+    let field = |bytes: usize| format!("X-Long: {}\r\n", "z".repeat(900)).repeat(bytes / 910);
+    let start = "From: carol@sender.test\r\n";
+    for header in [0, 100_000] {
+        let mail = format!(
+            "{start}{}Subject: Large\r\n\r\n{}",
+            field(header),
+            line.repeat(20_000)
+        );
+        deliver(site.service(), TO, &mail);
+    }
+    let mail = emails(&site);
+    let subject = |email: &str| {
+        let args = json!({"ids": [email], "properties": ["subject"]});
+        ask(site.service(), &site.phone, "Email/get", args)
+    };
+    for email in &mail {
+        assert_eq!(subject(email)["list"][0]["subject"], json!("Large"));
+    }
+    let email = all(&site, EmailScope::All, true, 1).0[0];
+    view(&site, ALICE, |view| {
+        let read = view.beginning(email, 100_000, |pin| {
+            let mut bytes = [0; 24];
+            assert_eq!(pin.read_at(0, &mut bytes), Ok(24));
+            assert!(bytes.starts_with(b"Return-Path:"));
+            assert_eq!(pin.read_at(99_990, &mut bytes), Ok(10));
+            pin.read_at(100_000, &mut bytes)
+        });
+        assert_eq!(read, Ok(Some(Err(Error::Capacity))));
+    });
+}
