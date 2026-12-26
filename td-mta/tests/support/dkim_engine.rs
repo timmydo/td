@@ -82,12 +82,12 @@ fn canonicalizes_body_octets_before_length_truncation() {
         for (relax, expected) in [(false, simple), (true, relaxed)] {
             assert_eq!(
                 canon::body(raw, relax, None, &|| true).unwrap(),
-                digest(expected)
+                (digest(expected), true)
             );
             for size in 0..=expected.len() {
                 assert_eq!(
                     canon::body(raw, relax, Some(size as u64), &|| true).unwrap(),
-                    digest(&expected[..size])
+                    (digest(&expected[..size]), size == expected.len())
                 );
             }
             assert_eq!(
@@ -144,6 +144,30 @@ fn body_and_signed_header_changes_cannot_pass() {
         .signatures
         .iter()
         .all(|s| s.outcome == Outcome::Pass));
+}
+
+#[test]
+fn a_signature_that_leaves_out_a_part_of_the_body_does_not_pass() {
+    let message = vectors::LENGTH_MESSAGE;
+    for (raw, expected) in [
+        (message.to_owned(), Outcome::Pass),
+        // Empty lines at the end are in no body hash.
+        (format!("{message}\r\n\r\n"), Outcome::Pass),
+        (format!("{message}Pay here.\r\n"), Outcome::Permerror),
+        (
+            format!("{message}\r\n\r\nPay here.\r\n"),
+            Outcome::Permerror,
+        ),
+        (message.replace("See you", "See him"), Outcome::Fail),
+    ] {
+        let report = check(raw.as_bytes());
+        assert!(!report.incomplete && !report.unavailable);
+        let [signature] = report.signatures.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(signature.outcome, expected, "{raw}");
+        assert_eq!(signature.key_bits, Some(256));
+    }
 }
 
 #[test]

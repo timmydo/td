@@ -990,8 +990,10 @@ Inbox. SPF covers the envelope sender.
 
 At the end of DATA the receiver verifies DKIM signatures over the original
 headers and body, before adding its own trace. A passing signature identifies
-the signing domain and covers the selected header fields. When a signature
-includes an `l=` tag, it covers only that many canonicalized body bytes. Signatures
+the signing domain and covers the selected header fields and the whole body.
+An `l=` tag limits a signature to that many canonicalized body bytes; if it
+leaves out a part of the body, the result is `permerror` (POLICY.md, "Senders
+in td-mail"). Signatures
 using RSA-SHA256 with 1,024 through 4,096-bit keys and Ed25519-SHA256 are
 eligible. The local result records the algorithm and actual key size.
 Every verified signature can establish DKIM alignment for DMARC.

@@ -89,6 +89,8 @@ struct Output {
     buffer: [u8; BLOCK],
     used: usize,
     remaining: Option<u64>,
+    /// Something came after the last byte that `remaining` allows.
+    cut: bool,
 }
 
 impl Output {
@@ -98,6 +100,7 @@ impl Output {
             buffer: [0; BLOCK],
             used: 0,
             remaining,
+            cut: false,
         })
     }
     fn flush(&mut self) -> Checked<()> {
@@ -109,6 +112,7 @@ impl Output {
     fn put(&mut self, byte: u8) -> Checked<()> {
         if let Some(n) = &mut self.remaining {
             if *n == 0 {
+                self.cut = true;
                 return Ok(());
             }
             *n -= 1;
@@ -133,12 +137,14 @@ impl Output {
     }
 }
 
+/// The digest of the canonical body up to `limit`, and whether that is all
+/// of it.
 pub(super) fn body(
     raw: &[u8],
     relaxed: bool,
     limit: Option<u64>,
     current: &dyn Fn() -> bool,
-) -> Checked<[u8; 32]> {
+) -> Checked<([u8; 32], bool)> {
     let mut out = Output::new(limit)?;
     let mut cr = false;
     let mut wsp = false;
@@ -147,8 +153,8 @@ pub(super) fn body(
     for chunk in raw.chunks(BLOCK) {
         alive(current)?;
         for &byte in chunk {
-            if out.remaining == Some(0) {
-                return out.finish();
+            if out.cut {
+                return Ok((out.finish()?, false));
             }
             if cr {
                 if byte != b'\n' {
@@ -164,7 +170,7 @@ pub(super) fn body(
                 b'\n' => return Err(Error::Invalid),
                 b' ' | b'\t' if relaxed => wsp = true,
                 _ => {
-                    while pending_lines != 0 && out.remaining != Some(0) {
+                    while pending_lines != 0 && !out.cut {
                         if pending_lines.is_multiple_of(BLOCK / 2) {
                             alive(current)?;
                         }
@@ -187,7 +193,8 @@ pub(super) fn body(
     if !relaxed || nonempty {
         out.crlf()?;
     }
-    out.finish()
+    let whole = !out.cut;
+    Ok((out.finish()?, whole))
 }
 
 fn header(

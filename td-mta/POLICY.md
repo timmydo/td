@@ -920,6 +920,17 @@ is the reader's decision, and the server does not move it back. The results
 themselves are in the message's Authentication-Results field and in the
 `senderAuthentication` property, for whoever wants to look.
 
+A DKIM signature counts only if it covers the whole body. With an `l=` tag a
+sender signs the beginning alone, so that a mailing list can add a footer;
+anybody else can add something as well, and a reader cannot see where the
+signed part ends. Such a signature is `permerror`, in the
+Authentication-Results field too, and does not authenticate the author. One
+whose `l=` leaves out nothing passes like any other; empty lines at the end do
+not count. The price is that a message with a list's footer, from a domain
+that signs with `l=` and asks for quarantine or rejection, goes to Junk unless
+another signature or SPF speaks for that domain, as it does without `l=`,
+where the footer breaks the signature.
+
 ## td-mail permanent deletion profile
 
 Email/set accepts a pure destroy array under fresh device Email-mutation

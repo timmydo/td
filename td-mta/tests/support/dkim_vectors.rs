@@ -31,3 +31,14 @@ pub const MESSAGE: &[u8] = concat!(
     "\r\n",
 )
 .as_bytes();
+/// Signed with the RFC's Ed25519 key, with an `l=` that covers the whole body.
+pub const LENGTH_MESSAGE: &str = concat!(
+    "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed;",
+    " d=football.example.com; s=brisbane; t=1528637909; l=14; h=from:subject;",
+    " bh=Ed8uNaPcmolUN/ilbRWBsRRR+M5e3AR6fi69urOtPtk=;",
+    " b=FrtQyXsly3QtMhdDDk+D3JgeL/mh7iVqr2ftiBFhFW7p8BUG7TW8Fc8iz/ef98amuinWwTZLNsj66tRNoahGCQ==\r\n",
+    "From: Joe <joe@football.example.com>\r\n",
+    "Subject: Dinner\r\n",
+    "\r\n",
+    "See you then\r\n",
+);

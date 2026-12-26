@@ -98,6 +98,8 @@ struct BodyHash {
     relaxed: bool,
     length: Option<u64>,
     digest: [u8; 32],
+    /// `length` leaves out nothing.
+    whole: bool,
 }
 
 struct Evaluation<'a, D> {
@@ -110,7 +112,7 @@ struct Evaluation<'a, D> {
 }
 
 impl<D: Dns> Evaluation<'_, D> {
-    fn body(&mut self, signature: &tags::Signature<'_>) -> Checked<[u8; 32]> {
+    fn body(&mut self, signature: &tags::Signature<'_>) -> Checked<([u8; 32], bool)> {
         let relaxed = signature.relaxed_body;
         let length = signature.length;
         if let Some(cache) = self
@@ -118,9 +120,9 @@ impl<D: Dns> Evaluation<'_, D> {
             .iter()
             .find(|old| old.relaxed == relaxed && old.length == length)
         {
-            return Ok(cache.digest);
+            return Ok((cache.digest, cache.whole));
         }
-        let digest = canon::body(self.headers.body, relaxed, length, self.current)?;
+        let (digest, whole) = canon::body(self.headers.body, relaxed, length, self.current)?;
         td_alloc::push_in(
             self.admission,
             &mut self.bodies,
@@ -128,9 +130,10 @@ impl<D: Dns> Evaluation<'_, D> {
                 relaxed,
                 length,
                 digest,
+                whole,
             },
         )?;
-        Ok(digest)
+        Ok((digest, whole))
     }
 
     fn verify(
@@ -199,13 +202,16 @@ impl<D: Dns> Evaluation<'_, D> {
         if !result.verified {
             return Ok(Outcome::Fail);
         }
-        let actual = self.body(&signature)?;
+        let (actual, whole) = self.body(&signature)?;
         alive(self.current)?;
-        Ok(if actual == signature.body_hash {
-            Outcome::Pass
-        } else {
-            Outcome::Fail
-        })
+        if actual != signature.body_hash {
+            return Ok(Outcome::Fail);
+        }
+        // Anybody can have added what `l=` leaves out.
+        if !whole {
+            return Err(Error::Invalid);
+        }
+        Ok(Outcome::Pass)
     }
 }
 
