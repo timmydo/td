@@ -278,6 +278,7 @@ impl Editor {
                 if let Some(out) = &mut out {
                     let mut view = View::new(self.terminal, comp.admission);
                     view.measure(term::size(out.as_fd()));
+                    view.start();
                     view.show(prompt, &line, line.len());
                     view.end(out, prompt, &line, "\n");
                     view.flush(out);
@@ -478,6 +479,7 @@ impl Editor {
 
         let mut view = View::new(self.terminal, src.admission);
         view.measure((keys.size)());
+        view.start();
         loop {
             match self.paste.rest(src.admission) {
                 Ok(Some((rest, cursor))) => {
@@ -1184,6 +1186,11 @@ impl<'a> View<'a> {
             self.terminal.width = Some(width);
             self.terminal.height = height;
         }
+    }
+
+    /// Leave what a command wrote last, line end or not, above the prompt.
+    fn start(&mut self) {
+        self.painter.fresh_row(self.admission, self.terminal);
     }
 
     fn show(&mut self, prompt: &str, text: &str, pos: usize) {
@@ -2148,6 +2155,11 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         let got = ed.edit("$ ", &mut k, &mut out, interruptible, comp);
         (got, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// The empty rows above a prompt that starts in the first column.
+    fn above(kind: Kind) -> usize {
+        usize::from(!kind.xenl)
     }
 
     /// The rows with text, joined by line ends, and the cursor.
@@ -3310,13 +3322,20 @@ mod tests {
                 let mut ed = hist(&["ls"]);
                 let all = [LONG.as_bytes(), keys].concat();
                 let (screen, shots) = shown(&mut ed, kind, (20, 6), &all);
-                let mut cursor = *cursor;
+                // Ctrl-L clears the empty row away.
+                let above = if keys.contains(&b'\x0c') {
+                    0
+                } else {
+                    above(kind)
+                };
+                let mut cursor = (cursor.0 + above, cursor.1);
                 if cursor.1 == 20 {
                     cursor = (cursor.0 + 1, 0);
                 }
                 let last = shots.last().unwrap();
                 let trimmed: Vec<&str> = rows.lines().map(str::trim_end).collect();
-                assert_eq!(last, &(trimmed.join("\n"), cursor), "{kind:?} {keys:?}");
+                let rows = "\n".repeat(above) + &trimmed.join("\n");
+                assert_eq!(last, &(rows, cursor), "{kind:?} {keys:?}");
                 let writes = &screen.writes;
                 assert!(writes.iter().all(|n| *n <= 1), "{keys:?} {writes:?}");
                 assert_eq!(screen.model.borrow().clamped, 0);
@@ -3338,9 +3357,13 @@ mod tests {
                 if key == b"\r" {
                     model.feed("\n");
                 }
-                assert_eq!(model.cursor(), (3, 0), "{kind:?} {key:?}");
-                assert_eq!(model.text().join("\n"), format!("{ROWS}\n!{after}"));
-                assert_eq!(model.copied(2), format!("$ {LONG}!{after}"));
+                let above = above(kind);
+                assert_eq!(model.cursor(), (above + 3, 0), "{kind:?} {key:?}");
+                let rows = "\n".repeat(above) + ROWS;
+                assert_eq!(model.text().join("\n"), format!("{rows}\n!{after}"));
+                // The empty row can be joined to it, as output would be.
+                let line = model.copied(above + 2);
+                assert_eq!(line.trim_start(), format!("$ {LONG}!{after}"));
             }
         }
     }
@@ -3403,12 +3426,14 @@ mod tests {
                 &mut |_, _| {},
             );
             let (rows, cursor) = shots.last().unwrap();
-            let mut lines = vec!["a"];
+            let above = above(kind);
+            let mut lines = vec![""; above];
+            lines.push("a");
             lines.extend(ROWS.lines());
             lines.extend(["seven-up  seventy", "a"]);
             lines.extend(ROWS.lines());
             assert_eq!(rows, &lines.join("\n"), "{kind:?}");
-            assert_eq!(*cursor, (7, 0));
+            assert_eq!(*cursor, (above + 7, 0));
             assert!(screen.writes.iter().all(|n| *n <= 1));
         }
     }

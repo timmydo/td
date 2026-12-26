@@ -40,7 +40,7 @@ struct Window {
     rest: String,
     terminal: pty::Pty,
     session: Child,
-    _directory: td_fs::TempDir,
+    directory: td_fs::TempDir,
 }
 
 impl Drop for Window {
@@ -88,7 +88,7 @@ impl Window {
             rest: String::new(),
             terminal,
             session,
-            _directory: directory,
+            directory,
         };
         window.until("above\n$")?;
         Ok(window)
@@ -204,6 +204,45 @@ fn a_resized_window_has_the_whole_command_at_the_next_key() -> Outcome {
         window.resize(columns)?;
         window.keys(b"!")?;
         window.until(rows)?;
+    }
+    Ok(())
+}
+
+/// Text without a line end is on the screen still when the prompt comes, and
+/// what Ctrl-D ended has all of it.
+#[test]
+fn a_prompt_goes_below_output_that_ended_without_a_line_end() -> Outcome {
+    for (kind, term) in [(td(), "td-term"), (XTERM, "xterm-256color")] {
+        let mut window = Window::open(kind, term)?;
+        window.keys(b"printf %s one-two-three-four-five-six\r")?;
+        window.until(
+            "above\n$ printf %s one-two-thre\ne-four-five-six\none-two-three-four-five-\nsix\n$",
+        )?;
+        window.keys(b"cat >f\r")?;
+        window.until(
+            "above\n$ printf %s one-two-thre\ne-four-five-six\none-two-three-four-five-\nsix\n$ cat >f",
+        )?;
+        // Typed before the editor has given the terminal back, Ctrl-D would be
+        // a character to the command.
+        let file = window.directory.path().join("f");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !file.exists() {
+            assert!(Instant::now() < deadline, "the command did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        window.keys(b"a line of thirty characters...")?;
+        window.keys(b"\x04\x04")?;
+        let screen = "above\n$ printf %s one-two-thre\ne-four-five-six\n\
+             one-two-three-four-five-\nsix\n$ cat >f\na line of thirty charact\ners...\n$";
+        window.until(screen)?;
+        // The prompt is no part of the line above it, to td's terminal.
+        assert_eq!(window.screen.wrapped(7), term != "td-term");
+        // Drawn again for each key, it leaves the row above alone.
+        window.keys(b"ls")?;
+        window.until(&format!("{screen} ls"))?;
+        window.keys(b"\x15")?;
+        window.until(screen)?;
+        assert_eq!(std::fs::read(file)?, b"a line of thirty characters...");
     }
     Ok(())
 }

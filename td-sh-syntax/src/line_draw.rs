@@ -289,6 +289,28 @@ impl Painter {
         allocation::push_str_in(admission, &mut self.frame, text).is_ok()
     }
 
+    /// Start a new row below output that ended without a line end, and stay
+    /// on the empty one after any other. Where the cursor is, only an answer
+    /// from the terminal would tell; a row's worth of blanks wraps from every
+    /// column but the first, whose own row they only fill.
+    ///
+    /// The terminal takes the row for the rest of the output's line. A row
+    /// inserted there parts them where that ends the line above, as td's does.
+    /// A terminal that wraps at once (without `xenl`) leaves an empty row.
+    pub fn fresh_row(&mut self, admission: &dyn Reservations, terminal: Terminal) {
+        let Some((width, _)) = terminal.rows() else {
+            return;
+        };
+        let kept = self.frame.len();
+        let mut out = Out {
+            admission,
+            frame: &mut self.frame,
+        };
+        if write!(out, "{:width$}\r\x1b[L", "").is_err() {
+            self.frame.truncate(kept);
+        }
+    }
+
     /// The line's rows are gone, or no longer the line's: the next one starts
     /// at the cursor.
     pub fn forget(&mut self) {

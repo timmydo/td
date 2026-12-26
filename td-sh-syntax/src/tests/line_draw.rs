@@ -857,3 +857,102 @@ fn a_full_row_is_ended_whole_or_not_at_all() {
     }
     assert!(ended);
 }
+
+/// A prompt after `output`, on a screen of 10 columns.
+fn after(kind: Kind, output: &str) -> Rig {
+    let mut rig = Rig::new(kind, 10, 6, "$ ");
+    rig.model.feed(output);
+    rig.painter.fresh_row(&ANY, rig.model.terminal());
+    rig.frame();
+    rig.lead = Some(rig.model.cursor().0 - rig.edge() - 1);
+    rig.show();
+    rig
+}
+
+#[test]
+fn a_prompt_leaves_output_without_a_line_end_whole() {
+    for kind in Model::kinds() {
+        for cells in 0..=25 {
+            let output = "abcdefghijklmnopqrstuvwxy".get(..cells).unwrap();
+            let mut rig = after(kind, output);
+            let first = rig.edge() + 1;
+            let prompt = rig.model.cursor().0;
+            let shown: String = (first..prompt).map(|row| rig.model.row_text(row)).collect();
+            assert_eq!(shown, output, "{cells} cells\n{rig}");
+            // The rows of the output, and no empty one: that is left only by a
+            // terminal that wraps at once, whose cursor was in the first column.
+            let empty = usize::from(!kind.xenl && cells % 10 == 0);
+            assert_eq!(prompt - first, cells.div_ceil(10) + empty, "{cells}\n{rig}");
+            assert_eq!(rig.model.row_text(prompt), "$");
+            // Neither is a longer line, or its end, drawn over it.
+            rig.type_in("one two three");
+            rig.set("ls", 2);
+            // Copied, the line has the one above it where the terminal joins them.
+            if kind.single {
+                rig.accept();
+            }
+            assert_eq!(rig.model.row_text(prompt), "$ ls");
+            let shown: String = (first..prompt).map(|row| rig.model.row_text(row)).collect();
+            assert_eq!(shown, output, "{cells} cells\n{rig}");
+        }
+    }
+}
+
+/// The prompt is not the rest of the output's line, on a terminal that parts
+/// them at an inserted row: it is not copied with it, nor joined to it by a
+/// resize, after which the next key would erase the end of both.
+#[test]
+fn a_prompt_is_not_joined_to_the_output_above() {
+    for kind in [
+        td(),
+        Kind {
+            reflow: true,
+            ..td()
+        },
+    ] {
+        for cells in 1..=25 {
+            let output = "abcdefghijklmnopqrstuvwxy".get(..cells).unwrap();
+            for width in [4, 7, 13, 40] {
+                let mut rig = after(kind, output);
+                let above = rig.model.cursor().0 - 1;
+                assert!(!rig.model.wrapped(above), "{rig}");
+                assert_eq!(rig.model.copied(above), output);
+                rig.model.resize(width, 6);
+                rig.text.push('!');
+                rig.pos = 1;
+                rig.draw();
+                let first = rig.edge() + 1;
+                let prompt = rig.model.cursor().0;
+                let shown: String = (first..prompt).map(|row| rig.model.row_text(row)).collect();
+                // A narrower window cuts the rows of a terminal that keeps them.
+                if kind.reflow || width > 10 {
+                    assert_eq!(shown, output, "{cells} cells, {width} wide\n{rig}");
+                }
+                assert_eq!(rig.model.row_text(prompt), "$ !");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_row_is_started_on_a_terminal_that_cannot_wrap_the_line() {
+    let mut painter = Painter::default();
+    let sized = Terminal {
+        width: Some(10),
+        height: Some(6),
+        ..Terminal::default()
+    };
+    for terminal in [
+        Terminal {
+            width: None,
+            ..sized
+        },
+        Terminal {
+            dumb: true,
+            ..sized
+        },
+    ] {
+        painter.fresh_row(&ANY, terminal);
+        painter.flush(|frame| panic!("{frame:?}"));
+    }
+}

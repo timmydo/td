@@ -192,6 +192,14 @@ impl Model {
                     self.erase(row, 0);
                 }
             }
+            'L' => {
+                self.rows.insert(self.row, blank(self.width));
+                self.rows.pop();
+                // As td's terminal does; others may leave the row above going on.
+                if self.kind.single && self.row > 0 {
+                    self.rows[self.row - 1].1 = false;
+                }
+            }
             'h' | 'l' if digits == "?7" => {
                 self.fixed = last == 'l';
                 return;
