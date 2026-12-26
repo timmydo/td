@@ -1899,7 +1899,9 @@ See [the account and storage contract](../td-forge/DESIGN.md#td-server-profile).
 The optional `mail-server-x86-64` variant adds the desktop's `time` daemon,
 the oneshot `mta-disk`, which mounts the store's disk, and six daemons.
 `mta-db` requires the disk; its probe waits until the store answers with the
-packaged schema. The other five require `mta-db`. Three of them exec a fixed
+packaged schema. The other five require the disk too and start after
+`mta-db`: if it has not answered in time they wait for it themselves, where
+a `requires=` would keep them off until the next boot. Three of them exec a fixed
 root launcher that binds one port and gives the listener to a service
 account, as `review-https` does. Before `/var` is unmounted at shutdown, the
 script unmounts the store's disk. Boot health does not depend on mail, so a

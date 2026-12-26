@@ -2282,7 +2282,7 @@ log=/var/log/svc/mta-db.log
 type=daemon
 exec=/bin/td-mta appliance acme
 after=mta-db
-requires=mta-db
+requires=mta-disk
 restart=always
 stop=leaf
 log=/var/log/svc/mta-acme.log
@@ -2291,7 +2291,7 @@ log=/var/log/svc/mta-acme.log
 type=daemon
 exec=/bin/td-mta appliance receive
 after=mta-db
-requires=mta-db
+requires=mta-disk
 restart=always
 stop=leaf
 log=/var/log/svc/mta-receive.log
@@ -2300,7 +2300,7 @@ log=/var/log/svc/mta-receive.log
 type=daemon
 exec=/bin/td-mta appliance web
 after=mta-db
-requires=mta-db
+requires=mta-disk
 restart=always
 stop=leaf
 log=/var/log/svc/mta-web.log
@@ -2309,16 +2309,17 @@ log=/var/log/svc/mta-web.log
 type=daemon
 exec=/bin/td-login exec-service-as td-mta-out -- /bin/td-mta serve relay
 after=mta-db
-requires=mta-db
+requires=mta-disk
 restart=always
 stop=leaf
+stop-timeout=90
 log=/var/log/svc/mta-relay.log
 
 [mta-upkeep]
 type=daemon
 exec=/bin/td-login exec-as td-mta -- /bin/td-mta serve upkeep
 after=mta-db
-requires=mta-db
+requires=mta-disk
 restart=always
 stop=leaf
 log=/var/log/svc/mta-upkeep.log
@@ -21532,7 +21533,8 @@ mod server_tests {
             ),
         ] {
             assert_eq!(value(unit(name), "exec"), Some(exec));
-            assert_eq!(value(unit(name), "requires"), Some("mta-db"), "{name}");
+            // They wait for a store that answers later than it should.
+            assert_eq!(value(unit(name), "requires"), Some("mta-disk"), "{name}");
             assert_eq!(value(unit(name), "after"), Some("mta-db"), "{name}");
             assert_eq!(value(unit(name), "restart"), Some("always"), "{name}");
             assert_eq!(value(unit(name), "stop"), Some("leaf"), "{name}");

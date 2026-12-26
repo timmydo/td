@@ -194,7 +194,8 @@ machine of its own: the forge and mail do not share one, since each would
 then be exposed to the other's Internet-facing code.
 
 ```text
-./build-server-image --mail PROFILE --user NAME --authorized-keys FILE --vhd --out FILE
+./build-server-image --mail PROFILE --user NAME --authorized-keys FILE \
+    --admin-key FILE --vhd --out FILE
 ```
 
 PROFILE is a directory of public inputs, never secrets:
@@ -245,8 +246,10 @@ waits and for what, and ends in order on SIGTERM. What it notes of its work
 goes to the application log in the store.
 
 Every unit uses `restart=always` and `stop=leaf`, logs under `/var/log/svc`
-and requires `mta-db`. There is one relay for all accounts. td-svc has no
-timers, so `mta-upkeep` is one process that schedules its own bounded work.
+and requires the disk of the store. The last five start after `mta-db`, and
+wait for it themselves if it answers late. There is one relay for all
+accounts. td-svc has no timers, so `mta-upkeep` is one process that schedules
+its own bounded work.
 
 The three listening units start as root in a fixed launcher that binds its
 one port and passes the listener to the service account through

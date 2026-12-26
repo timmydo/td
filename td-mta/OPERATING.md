@@ -20,12 +20,14 @@ SMTP.
    ```
 
    The server asks for its certificate within half a minute. If it cannot get
-   one, `status` shows `no-certificate` and `logs` why.
+   one, `status` shows `no-certificate`, and `logs` has an entry
+   `certificate_renewal_failed` with the reason.
 3. **Smart host.** The command signs in with what you give it, and changes
-   nothing if that fails. The password is read from the first line you type:
+   nothing if that fails. It reads the password from the first line of its
+   input, and the input to its end. Pipe it in, so that it shows nowhere:
 
    ```text
-   ssh operator smart-host-set smtp.example.com 465 USER
+   td-pass show smart-host | ssh operator smart-host-set smtp.example.com 465 USER
    ```
 
    Add at your DNS provider the SPF and DKIM records that the smart host's
@@ -52,9 +54,11 @@ SMTP.
 
    Send a message from td-mail to an address elsewhere. When it arrives, the
    certificate, the account and the smart host all work.
-5. **Mail to you.** `ssh operator dns` lists the records that are still
-   missing. Add the MX record it names. From then on other servers deliver
-   here; answer the message from step 4 to see it.
+5. **Mail to you.** `ssh operator dns` lists the records of your domains.
+   `found` says what DNS has: compare the addresses of the A record with the
+   server's own, which it cannot know itself. Add the MX record it names. From
+   then on other servers deliver here; answer the message from step 4 to see
+   it.
 
 Then check:
 
@@ -66,50 +70,103 @@ ssh operator status
 
 ## Pull a backup every day
 
-Make an Ed25519 key without a passphrase on the machine that will keep the
-backups, and give its public part to the server. It replaces the one before,
-and can run `backup` and `status` and nothing else:
+The machine that keeps the backups needs `td-db-server`, which checks them. In
+a checkout of td at the revision the server runs, build it and put it on the
+path:
+
+```text
+cargo build --release --locked --manifest-path td-db-server/Cargo.toml
+```
+
+Make an Ed25519 key without a passphrase on that machine, and give its public
+part to the server. It replaces the one before, and can run `backup` and
+`status` and nothing else:
 
 ```text
 ssh operator backup-key-set < mail-backup.pub
 ```
 
 `mail-backup` below is an SSH host entry with that key and the user `td-mta`,
-like `operator`. On the machine that keeps the backups:
+like `operator`. Run this once a day in a directory for nothing else:
 
 ```text
 set -e
 umask 077
+rm -f -- mail-*.part
 new=mail-$(date +%Y-%m-%d)
 ssh mail-backup backup > "$new.part"
 td-db-server verify-backup --in "$new.part"
-mv "$new.part" "$new"
+mv -- "$new.part" "$new"
+ln -f -- "$new" "mail-week-$(date +%G-%V)"
 ls mail-????-??-?? | head -n -7 | xargs -r rm --
+ls mail-week-????-?? | head -n -8 | xargs -r rm --
 ssh mail-backup status
 ```
 
-Run it from a scheduler that tells you when it fails. It fails when the copy
-is damaged or cut short, and when `status` finds something wrong. It removes
-an old backup only after a new one was verified.
+It keeps the last seven days and the last copy of each of eight weeks, and
+removes an old one only after a new one was verified. Run it from a scheduler
+that tells you when it fails. It fails when the copy is damaged or cut short,
+and when `status` finds something wrong.
 
 ## Restore
 
 Practise this once before mail that matters depends on it.
 
 1. Switch the old machine off, if it still runs.
-2. Start a new server with the same host name and an empty data disk.
-3. Give it the newest backup:
+2. Start a new server with the same host name and an empty data disk. It has
+   a new SSH host key: compare it, and put it in the place of the old one in
+   the `known_hosts` of the operator and of the machine that keeps the
+   backups.
+3. Give it the newest backup, and create no account before:
 
    ```text
    ssh operator restore < mail-2026-01-31
    ```
-4. Make a new password for each person with
+
+   If it fails, nothing has changed and it can be repeated. Only the error
+   `restart` means that the backup is in its place already: then restart the
+   machine instead.
+4. Give it the backup key again, with `backup-key-set` as above. It was on
+   the old data disk.
+5. Make a new password for each person with
    `ssh operator device-create ADDRESS LABEL`, and put it into td-mail.
-5. If the address of the server is another one, change its A record.
+6. If the address of the server is another one, change its A record. `dns`
+   shows what DNS has.
+7. `ssh operator status` names nothing but `backup`, and not even that once
+   the next backup was pulled.
 
 Messages that waited to be sent when the backup was made are not sent. Their
 sender finds a report for each in the Inbox, and sends again what did not
 arrive. Mail that came after the backup is lost.
+
+## Update and go back
+
+The server builds and installs the newest td by itself, for the key given as
+`--admin-key` when its image was built:
+
+```text
+ssh td-admin@mail.example.com update-from-source --no-reboot
+ssh td-admin@mail.example.com status
+```
+
+When `status` says that the update is installed, pull a backup, and restart:
+
+```text
+ssh td-admin@mail.example.com reboot
+ssh operator status
+```
+
+While the machine restarts, other servers keep their mail and try again.
+Going back to the version before is one command, which restarts it too. Mail
+stays as it is, since the store is on its own disk:
+
+```text
+ssh td-admin@mail.example.com rollback
+```
+
+If `status` fails with `schema-changed`, the installed version was made for
+another store: go back. A server that cannot update itself gets a new
+image instead ([td-infra](../td-infra/MAIL.md#flows), "Replace").
 
 ## A lost device
 

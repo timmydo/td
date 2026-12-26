@@ -192,7 +192,8 @@ the provider's words; the group's activity log in the portal has those.
 **Bootstrap** creates the group, the data disk, its lock and the daily
 account's role. `OBJECT_ID` is the daily user's.
 
-**Upload** takes the fixed VHD that `./build-server-image --vhd` makes,
+**Upload** takes the fixed VHD that `./build-server-image --mail PROFILE
+--vhd` makes ([the image](../td-mta/SERVER.md#the-image) has the whole command),
 under the name `IMAGE.vhd`. It checks the footer and size, creates the
 temporary disk, has td-net write the file into it, makes the image from it
 and deletes the temporary disk. td-net alone sees the signed address of the
@@ -222,6 +223,20 @@ retry, so mail arriving in between is late, not lost. If the command stops
 after the deletion, `apply mail` finishes it. The old image and system disk
 stay. An image serves one machine once, since its system disk's name is
 then taken: to go back, upload the older image under a new name.
+
+The new machine has a new SSH host key, so compare it as at the first
+connection, and put it in the place of the old one in the `known_hosts` of
+the operator and of the machine that pulls the backups, whose daily run fails
+until then. The backup key itself stays: it is on the data disk. After the
+mail server's `restore` onto a new data disk both have to be done again.
+
+The first boot formats the blank data disk. If the machine loses power in
+that minute, the disk is neither blank nor a mail disk, and every later boot
+refuses it: `ssh operator status` answers that the store does not, and
+`/var/log/svc/mta-disk.log` says that the disk is refused. No mail can be on
+it. The administrator then deletes the lock and the resource group in the
+portal, and bootstrap begins again; the address is a new one, so the `A`
+record changes with it.
 
 The image must keep the mail store on the disk at LUN 0. An image that
 keeps it on the system disk loses the store from service on replacement,
