@@ -133,23 +133,24 @@ fn read_by(
     names: [&str; 3],
 ) -> Result<([u8; 32], u64), Failure> {
     let [topic, tip, main] = names;
-    let mut taken = None;
-    db.query("taken", &[Arg::Value(Text(reviewer))], |r| {
-        let same = Id::from_hex(format, text(&r, 1)?) == Id::from_hex(format, main);
-        taken = same.then_some(bytes::<32>(&r, 0)?);
-        Ok(())
-    })?;
-    if let Some(ticket) = taken {
+    let told = Id::from_hex(format, main).ok_or(Failure::Usage)?;
+    let mut read = None;
+    for (revision, offer) in wanted::taken(db, reviewer)? {
+        let Some((ticket, _)) = offer.filter(|(_, main)| *main == told) else {
+            continue;
+        };
         let mut same = false;
         db.query("ticket", &[Arg::Value(Bytes(&ticket))], |r| {
             same = text(&r, 0)? == topic && text(&r, 1)? == tip && text(&r, 2)? == tip;
             Ok(())
         })?;
-        if same {
-            return Ok((ticket, stack::lease(db, &ticket)?.revision));
+        // The same tip may have been pushed again since.
+        if !same || read.is_some_and(|(_, before)| before > revision) {
+            continue;
         }
+        read = Some((ticket, revision));
     }
-    named(db, format, names)
+    read.map_or_else(|| named(db, format, names), Ok)
 }
 
 /// The ticket of a branch's current candidate.

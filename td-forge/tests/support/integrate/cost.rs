@@ -748,7 +748,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     // main's landing policy once, for the buttons that approve. It already
     // queries each PR's state, and reads what each sits on.
     for (name, query, status, queries, rows) in [
-        ("queue", String::new(), 200, 52, 40),   // (51, 38)
+        ("queue", String::new(), 200, 53, 40),   // (52, 38)
         ("PR", format!("pr={pr}"), 200, 33, 19), // (33, 17)
         ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
         ("history", format!("history={pr}"), 200, 27, 14), // (25, 11)
@@ -776,7 +776,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     let (html, w) = page(&f, "", 200);
     let off = "Automatic landing is off: main has no <code>auto-land.policy</code> file";
     assert_eq!(html.matches(off).count(), 6);
-    limits.at_most("queue of approved PRs", "queries", w.queries, 54); // 52
+    limits.at_most("queue of approved PRs", "queries", w.queries, 55); // 54
 
     // Every one reviewed and passing, but prepared again on a moved main,
     // whose own check failed for one: four queries more for each PR.
@@ -819,10 +819,10 @@ fn warm_clone_and_review_pages_are_bounded() {
         5
     );
     assert_eq!(html.matches("Check failed on the current main").count(), 1);
-    limits.at_most("queue on a moved main", "queries", w.queries, 78); // 76
+    limits.at_most("queue on a moved main", "queries", w.queries, 79); // 78
     let (html, w) = page(&f, &format!("pr={failed}"), 200);
     assert!(html.contains("id=\"failed-on-main\""));
-    limits.at_most("PR on a moved main", "queries", w.queries, 59); // 57
+    limits.at_most("PR on a moved main", "queries", w.queries, 61); // 60
     limits.finish();
 }
 

@@ -270,8 +270,10 @@ survives an update of the system, and the unit then runs the new image's
 backoff, from 100 ms up to five minutes. Without the marker td-svc skips
 both units and refuses to activate them.
 
-One process serves from each setup. A unit that finds a copy started by
-hand waits, and takes over when that one ends.
+One process serves from each setup, the reviewer's also several reviews at
+once if its setup says so (`parallel`), without a second key or setup. A
+unit that finds a copy started by hand waits, and takes over when that one
+ends.
 
 A unit's processes have what a login of the account has: its groups, so
 `/dev/kvm` too ("KVM"), its limits and umask. They differ in two things.

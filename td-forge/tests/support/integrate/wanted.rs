@@ -7,7 +7,16 @@ const NEXT: &str = "review-next td.git 0";
 
 /// The branch, tip and main of the review `name` is given, if any.
 pub(in super::super) fn take(f: &Fixture, name: &str) -> Option<[String; 3]> {
-    let out = ask(f, name, NEXT, b"");
+    take_beside(f, name, &[])
+}
+
+/// The same, while `name` still runs the reviews of `live`.
+fn take_beside(f: &Fixture, name: &str, live: &[&[String; 3]]) -> Option<[String; 3]> {
+    let mut line = NEXT.to_owned();
+    for [topic, tip, _] in live {
+        line += &format!(" {topic} {tip}");
+    }
+    let out = ask(f, name, &line, b"");
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(
         out.status.success(),
@@ -359,6 +368,7 @@ fn a_reviewer_that_is_gone_keeps_nothing() {
             Uint(now),
             Uint(until),
             Text(&main),
+            Uint(now),
         ];
         let asks = [Text(name), Uint(now)];
         call(&[("reviewer_asks", &asks), ("take_review", &args)])
@@ -378,6 +388,240 @@ fn a_reviewer_that_is_gone_keeps_nothing() {
     f.run(&["review-request", "repo", TOPIC]);
     assert!(chosen("second", 0, 0, 2_000, 9_000).is_some());
     assert_eq!(chosen("second", 0, 1, 2_000, 9_000), None);
+}
+
+/// Push a branch of its own on main, to be reviewed.
+pub(super) fn beside(f: &Fixture, base: &str, n: usize) -> String {
+    let topic = format!("refs/heads/work/beside-{n}");
+    group::push_on(f, base, &topic, &format!("b/{n}.rs"), "new\n");
+    topic
+}
+
+pub(super) fn stands_of(f: &Fixture, topic: &str) -> String {
+    let said = f.run(&["reviews", "repo", topic]);
+    let head = said.lines().next().unwrap();
+    head.rsplit(' ').next().unwrap().to_owned()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_reviewer_runs_the_reviews_it_names() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    let topics = [0, 1, 2, 3, 4].map(|n| beside(&f, &base, n));
+    f.run(PREPARE);
+    let stand = || -> Vec<_> { topics.iter().map(|t| stands_of(&f, t)).collect() };
+    // Each question names what runs, and gets another.
+    let mut live: Vec<[String; 3]> = Vec::new();
+    for topic in topics.iter().take(4) {
+        let taken = take_beside(&f, "critic", &live.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(&taken[0], topic);
+        live.push(taken);
+    }
+    assert_eq!(
+        stand(),
+        ["reviewing", "reviewing", "reviewing", "reviewing", "wanted"]
+    );
+    // Four at once are the most, so nobody names four and asks for more.
+    let names = |of: &[[String; 3]]| -> String {
+        of.iter()
+            .map(|[topic, tip, _]| format!(" {topic} {tip}"))
+            .collect()
+    };
+    let refused = |rest: &str| {
+        !ask(&f, "critic", &(NEXT.to_owned() + rest), b"")
+            .status
+            .success()
+    };
+    assert!(refused(&names(&live)));
+    let [one, two, three, four] = <[_; 4]>::try_from(live).unwrap();
+    let fifth = topics.last().unwrap().clone();
+    let [topic, tip, _] = &one;
+    for bad in [
+        format!(" {topic}"),
+        format!(" {topic} {tip} {topic}"),
+        format!(" main {tip}"),
+        format!(" {topic} {}", &tip[1..]),
+        format!(" {topic} {tip} "),
+    ] {
+        assert!(refused(&bad), "{bad:?}");
+    }
+    let probe = format!("review-next td.git test {topic} {tip}");
+    assert!(!ask(&f, "critic", &probe, b"").status.success());
+    assert_eq!(stand().iter().filter(|s| *s == "reviewing").count(), 4);
+    // A review that is posted ends its own run alone.
+    let post = |of: &[String; 3], name: &str| {
+        let line = format!("review td.git {} approve neon-1 high", of.join(" "));
+        ask(&f, name, &line, b"").status.success()
+    };
+    assert!(post(&two, "critic"));
+    assert_eq!(
+        stand(),
+        ["reviewing", "none", "reviewing", "reviewing", "wanted"]
+    );
+    // One that failed, or an offer that was lost, is not named: it ends and
+    // is offered again. No live one is, to its own reviewer or another.
+    let again = take_beside(&f, "critic", &[&one, &four]).unwrap();
+    assert_eq!(again, three);
+    assert_eq!(
+        stand(),
+        ["reviewing", "none", "reviewing", "reviewing", "wanted"]
+    );
+    assert_eq!(take(&f, "second").unwrap()[0], fifth);
+    assert_eq!(take_beside(&f, "second", &[]).unwrap()[0], fifth);
+    assert_eq!(take(&f, "third"), None);
+    // A name is of a run the reviewer has: it gives none of another's.
+    assert_eq!(take_beside(&f, "third", &[&one]), None);
+    assert!(post(&one, "critic"));
+    assert_eq!(
+        stand(),
+        ["none", "none", "reviewing", "reviewing", "reviewing"]
+    );
+    // Started again it names none: all of its own end, and only those. One
+    // had its second run, so it failed; the other it takes again.
+    assert_eq!(take(&f, "critic").unwrap()[0], four[0]);
+    assert_eq!(
+        stand(),
+        ["none", "none", "failed", "reviewing", "reviewing"]
+    );
+}
+
+/// What the store does for a question that another overtook, and a run past
+/// its time.
+#[test]
+#[ignore = "requires host Git"]
+fn one_push_never_has_two_runs() {
+    let (f, _) = world("branch", RULES);
+    f.run(AUTO);
+    change(&f);
+    let p = ready(&f);
+    let revision = pin(&f).split_once(':').unwrap().0.parse().unwrap();
+    let ticket = id32(&p.ticket);
+    let asks = [Text("critic"), Uint(500)];
+    let first = f.db.txn_as(support::SCHEMA, &[("reviewer_asks", &asks)]);
+    assert!(first.1);
+    let epoch = first.0.store_epoch;
+    let call =
+        |calls: &[(&str, &[td_db_types::Value<'_>])]| f.db.abort_as(support::SCHEMA, calls).1;
+    let main = main_id(&f);
+    let take_at = |name, tries, now, asked| {
+        call(&[(
+            "take_review",
+            &[
+                Bytes(&ticket),
+                Bytes(&epoch),
+                Text(name),
+                Uint(tries),
+                Uint(0),
+                Uint(now),
+                Uint(2_000),
+                Text(&main),
+                Uint(asked),
+            ],
+        )])
+    };
+    let ask_at = |name, at| call(&[("reviewer_asks", &[Text(name), Uint(at)])]);
+    let end_at = |name, asked| call(&[("end_review", &[Text(name), Uint(asked), Uint(revision)])]);
+    // A question that a newer one overtook takes nothing.
+    assert_eq!(ask_at("critic", 1_000), None);
+    assert!(take_at("critic", 0, 1_000, 500).is_some());
+    assert_eq!(take_at("critic", 0, 1_000, 1_000), None);
+    // Its own run holds the push past its time too: it still names it.
+    assert_eq!(ask_at("critic", 3_000), None);
+    assert!(take_at("critic", 1, 3_000, 3_000).is_some());
+    // Nor does an overtaken question end anything, or another reviewer's.
+    assert!(end_at("critic", 1_000).is_some());
+    assert_eq!(ask_at("second", 1_500), None);
+    assert_eq!(end_at("second", 1_500), None);
+    assert!(take_at("second", 1, 1_500, 1_500).is_some());
+    assert_eq!(end_at("critic", 3_000), None);
+    assert_eq!(take_at("second", 1, 1_500, 1_500), None);
+}
+
+/// The forge is updated while a review runs.
+#[test]
+#[ignore = "requires host Git"]
+fn a_run_outlives_the_forge_s_update() {
+    use td_db_types::Value::{Bool, Null};
+    const BEFORE: &[u8] = include_bytes!("../../../schema/forge-v20.tdb");
+    let mut f = Fixture {
+        db: Database::start_at(20),
+        scratch: TempDir::new("forge-wanted").unwrap(),
+    };
+    let (main, tip) = ("a".repeat(40), "b".repeat(40));
+    let (none, suite, ticket) = ([0; 32], [9; 32], [11; 32]);
+    let write = |calls: &[(&str, &[td_db_types::Value<'_>])]| {
+        let (ready, why) = f.db.abort_as(BEFORE, calls);
+        assert!(why.is_none(), "{:?}: {why:?}", calls.first().map(|c| c.0));
+        ready
+    };
+    write(&[("initialize", &[Text("sha1")])]);
+    for (g, name, tip, pushed) in [(1, MAIN, &main, false), (2, TOPIC, &tip, true)] {
+        let pack = [g as u8; 32];
+        let publish = [
+            Uint(g),
+            Uint(0),
+            Text(name),
+            Text("-"),
+            Text(tip),
+            Bytes(&pack),
+            Uint(1),
+            Bool(pushed),
+            Bytes(&none),
+            Uint(0),
+        ];
+        write(&[("advance", &[Uint(g - 1)]), ("publish", &publish)]);
+    }
+    let protect = [Text(&main), Uint(0), Text("topic"), Bytes(&suite)];
+    let ready = write(&[("protect", &protect)]);
+    let epoch = ready.store_epoch;
+    let prepare = [
+        Text(TOPIC),
+        Uint(2),
+        Text(&tip),
+        Uint(0),
+        Bytes(&ticket),
+        Bytes(&epoch),
+        Text(&tip),
+        Text(&main),
+        Text(&tip),
+        Text(&tip),
+        Bytes(b"who"),
+        Uint(0),
+        Uint(1),
+        Bytes(&suite),
+        Text(&main),
+        Uint(1),
+        Null,
+        Null,
+    ];
+    write(&[("prepare", &prepare)]);
+    let ask = [Text(TOPIC), Uint(2), Text(&tip), Text(""), Bool(true)];
+    write(&[("ask_review", &[&ask[..], &[Uint(0), Uint(1)]].concat())]);
+    write(&[("reviewer_asks", &[Text("critic"), Uint(1)])]);
+    let late = 1 << 50;
+    let taking = [Bytes(&ticket), Bytes(&epoch), Text("critic"), Uint(0)];
+    let taking = [&taking[..], &[Uint(0), Uint(1), Uint(late), Text(&main)]].concat();
+    write(&[("take_review", &taking)]);
+    f.db.migrate(&[]);
+    let hex: String = ready.store_id.iter().map(|b| format!("{b:02x}")).collect();
+    let root = f.scratch.join("repo");
+    for dir in [&root, &root.join(format!("objects-{hex}"))] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    // No other reviewer is given the push, nor its own while it names it.
+    let run = [TOPIC.to_owned(), tip, main];
+    assert_eq!(stands(&f), "reviewing");
+    assert_eq!(take(&f, "second"), None);
+    assert_eq!(take_beside(&f, "critic", &[&run]), None);
+    assert_eq!(stands(&f), "reviewing");
+    // Its reviewer started again, and has it as any other from then on.
+    assert_eq!(take(&f, "critic").as_ref(), Some(&run));
+    assert_eq!(stands(&f), "reviewing");
+    assert_eq!(take(&f, "second"), None);
+    let post = format!("review td.git {} approve neon-1 high", run.join(" "));
+    assert!(super::ask(&f, "critic", &post, b"").status.success());
+    assert_eq!(stands(&f), "none");
 }
 
 #[test]

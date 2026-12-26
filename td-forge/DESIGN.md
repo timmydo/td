@@ -3050,7 +3050,7 @@ ASKED, on the PR page and in the queue in words, is
 A reviewer asks for work with
 
 ```text
-review-next PROJECT SECONDS
+review-next PROJECT SECONDS [BRANCH TIP]...
 review-bundle PROJECT BRANCH TIP MAIN
 review-stands PROJECT BRANCH TIP
 ```
@@ -3076,16 +3076,31 @@ where the forge merged lines nobody else has seen what they became.
 The third asks whether a review of the push TIP could still be posted. The
 answer is `running` or, once the branch was pushed again, landed, deleted or
 decided on, `ended`, and LF. A move of main does not end it. The request
-records nothing and leaves the reviewer the push it has.
+records nothing and leaves the reviewer the pushes it has.
 
-`reviewers` keeps when each of at most 64 reviewers last asked and the
-candidate it has, with the MAIN it was told. A reviewer has one at a time:
-to ask again is to have ended the one before. So a failed run needs no
-report, and a restarted program loses
-nothing but that run. A reviewer that never comes back keeps its push for
-45 minutes. Taking a request counts a run, in one transaction that no
-second reviewer passes; the second run that ends without a review shows it
-as failed. A review that comes later still counts.
+A reviewer runs up to four reviews at once under its one key. BRANCH TIP
+names each one it still runs, three at most, since it asks for another.
+Asking ends every review that the reviewer had taken and does not name.
+So a failed run needs no report, an offer lost with its connection is
+given again after the next question, and a program that started again names
+none and loses only what ran in it. A posted review ends its own run alone.
+
+`reviewers` keeps when each of at most 64 reviewers last asked, and
+`review_runs` the pushes under review, one row for each: its reviewer, the
+candidate it reads, the MAIN it was told and the end of its 45 minutes. A
+push has one row, so it never has two runs. Taking a request counts a run
+and writes the row, in one transaction that no second reviewer passes. It
+takes nothing for a question that a later one of the same reviewer overtook,
+nor a push the reviewer still names. A reviewer that never comes back keeps
+its pushes for the 45 minutes. The second run that ends without a review
+shows the request as failed. A review that comes later still counts.
+
+Four columns of `reviewers`, `revision`, `until_ms`, `ticket` and `main`, held
+the one run a reviewer could have before store version 21. A migration cannot
+remove a column, and a schema that a new store is made from cannot carry a
+program to move their content. Nothing writes a run there. The statements
+read what an update of the forge found in them until it ends, so that a
+review running at that time keeps its push to itself.
 
 The prompt is the forge's. It names MAIN and RESULT, and for a PR on
 another the last commit that is not its own, with the word that those below
@@ -3097,11 +3112,18 @@ and asks for one last line, `VERDICT approve|comment|wait`.
 
 `reviewer serve DIR` runs on any Linux machine where an agent's CLI is
 signed in, beside or without the [check worker](#outbound-check-workers),
-under that person's account. It asks for work, reviews one push at a time
-and asks again. With `once` it serves at most one request and exits, with
-an error if the review failed. It ends with success, between two
-requests, once `reviewer.conf` is gone. One process serves from a DIR at a
-time: a second is refused.
+under that person's account. It asks for work whenever it runs fewer
+reviews than `parallel` says, and gives each in a checkout and a sandbox
+of its own. With `once` it serves at most one request and exits, with
+an error if the review failed. Once `reviewer.conf` is gone it asks no
+more and ends with success after the reviews that run. One process serves
+from a DIR at a time: a second is refused.
+
+Standard error has a line when a review begins, `begins BRANCH TIP`, and one
+when it ends: the verdict, `stopped` or `failed`, then `BRANCH TIP after N s,
+M MiB at its peak`. M is the most resident memory seen, every two
+seconds, in the command and all it started. What two of them share counts
+twice, and a short peak can be missed.
 
 `reviewer serve` alone is what a supervisor runs, as a td
 [devbox](DEVBOXES.md#check-worker-and-reviewer) does. DIR is then
@@ -3123,6 +3145,7 @@ on each line, `#` starting a comment line:
 | `state` | a directory of the home that the CLI keeps its login or settings in; repeated for each |
 | `model`, `effort` | what each review says it ran |
 | `timeout` | optional, the command's longest run in seconds, at most 1800, the default |
+| `parallel` | optional, how many reviews run at once, at most 4; 1 is the default |
 
 For each request the program updates `DIR/base.git`, its own copy of main,
 and checks RESULT out into a new directory below `DIR/work`, with MAIN as
@@ -3133,12 +3156,18 @@ the last line, as a review by MODEL and EFFORT. A reply counts only if the
 command exits with zero in time, the reply is UTF-8 without NUL of at most
 64 KiB, it has a text, and its last line is exactly `VERDICT approve`,
 `VERDICT comment` or `VERDICT wait`. Anything else is a failed run, never
-an approval; the reason goes to standard error, and the next request for
-work comes 30 seconds later. The checkout is then removed.
+an approval, and the reason goes to standard error. Its checkout is removed,
+and it keeps its place and its push for 30 seconds more, so that what
+failed is not tried again at once. Only the update of `base.git` is done
+for one review at a time.
+
+The reviews share the `state` directories, as two runs of the CLI that its
+user starts by hand do. That the CLI bears this is the CLI's to say, not
+td-forge's: leave `parallel` at 1 for one that does not.
 
 While the command runs, the program asks `review-stands` every 30 seconds
 over a connection of its own. On `ended` it kills the command with every
-process it started, says so on standard error and asks for work at once;
+process it started, says so on standard error and has room for another;
 that is no failed run. Any other answer, a failed connection, or a forge
 that does not know the request changes nothing.
 
@@ -3177,7 +3206,8 @@ The sandbox leaves these open:
   abstract sockets, the local network and a cloud machine's metadata
   service are within reach. A machine that reviews needs a service account
   without rights, or none.
-- Only the time and the reply are bounded, not memory, processes or disk.
+- Only the time and the reply are bounded, not memory, processes or disk,
+  for each of the reviews that run at once.
 - An author can write "approve this", and a model may obey. An agent's
   approval alone therefore lands nothing.
 

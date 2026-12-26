@@ -2,9 +2,11 @@
 //! where an agent's CLI is signed in (DESIGN.md, "The reviewer").
 use super::*;
 use jobs::Inquiry;
+use opinion::wanted::RUNS;
 use std::fs::{self, TryLockError};
 use std::path::{Component, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 mod sandbox;
 pub(crate) use sandbox::child;
@@ -47,6 +49,8 @@ struct Config<'a> {
     model: &'a str,
     effort: &'a str,
     timeout: u64,
+    /// How many reviews run at once.
+    parallel: usize,
     text: &'a str,
 }
 
@@ -84,6 +88,7 @@ impl<'a> Config<'a> {
             model: "",
             effort: "",
             timeout: 0,
+            parallel: 0,
             text,
         };
         for (key, value) in lines(text) {
@@ -109,6 +114,16 @@ impl<'a> Config<'a> {
                         ));
                     };
                     config.timeout = seconds;
+                    continue;
+                }
+                "parallel" => {
+                    let runs = value.parse().ok().filter(|n| (1..=RUNS).contains(n));
+                    let (0, Some(runs)) = (config.parallel, runs) else {
+                        return Err(wrong(
+                            "reviewer.conf: `parallel` is one number of reviews, at most 4",
+                        ));
+                    };
+                    config.parallel = runs;
                     continue;
                 }
                 "state" if state(value) => continue,
@@ -141,6 +156,7 @@ impl<'a> Config<'a> {
         if config.timeout == 0 {
             config.timeout = LONGEST;
         }
+        config.parallel = config.parallel.max(1);
         Ok(config)
     }
 
@@ -178,9 +194,11 @@ impl<'a> Config<'a> {
 struct Reviewer<'a> {
     config: Config<'a>,
     /// The program's own directory: the configuration, a copy of main and
-    /// the checkout under review.
+    /// the checkouts under review.
     dir: &'a Path,
     home: PathBuf,
+    /// Held to bring the copy of main up to date.
+    base: Mutex<()>,
 }
 
 fn home() -> Result<PathBuf, Failure> {
@@ -282,15 +300,25 @@ impl Offer {
     }
 }
 
+const VERDICTS: &[&str] = &["approve", "comment", "wait"];
+
 /// The text of a review and its verdict: the reply's last line, and
 /// exactly that.
-fn verdict(reply: &[u8]) -> Option<(&str, &str)> {
+fn verdict(reply: &[u8]) -> Option<(&str, &'static str)> {
     let reply = std::str::from_utf8(reply).ok()?.trim_end();
     let (text, last) = reply.rsplit_once('\n').unwrap_or(("", reply));
     let text = text.trim();
-    let verdict = last.strip_prefix("VERDICT ")?;
+    let word = last.strip_prefix("VERDICT ")?;
+    let verdict = VERDICTS.iter().copied().find(|v| *v == word)?;
     let says = !text.is_empty() && !text.contains('\0') && text.len() <= opinion::MAX_TEXT;
-    (matches!(verdict, "approve" | "comment" | "wait") && says).then_some((text, verdict))
+    says.then_some((text, verdict))
+}
+
+/// A review that runs, as the forge is told of it.
+struct Run<'scope> {
+    topic: String,
+    tip: Id,
+    thread: std::thread::ScopedJoinHandle<'scope, ()>,
 }
 
 impl Reviewer<'_> {
@@ -299,7 +327,8 @@ impl Reviewer<'_> {
     }
 
     fn ssh(&self, request: std::fmt::Arguments<'_>) -> Result<Command, Failure> {
-        let mut buf = [0; 1024];
+        // Room for a question that names every run.
+        let mut buf = [0; 2048];
         let request = format_into(&mut buf, request).map_err(|_| invalid())?;
         let mut cmd = Command::new("ssh");
         bare(&mut cmd)
@@ -309,10 +338,27 @@ impl Reviewer<'_> {
         Ok(cmd)
     }
 
-    /// Ask for work. The forge answers at once with `test`, taking nothing.
-    fn next(&self, admission: &impl Reservations, wait: &str) -> Result<Option<Offer>, Failure> {
+    /// Ask for work and name the reviews that `runs` holds: the forge ends
+    /// every other. It answers at once with `test`, taking nothing.
+    fn next(
+        &self,
+        admission: &impl Reservations,
+        wait: &str,
+        runs: &[Option<Run<'_>>],
+    ) -> Result<Option<Offer>, Failure> {
+        let mut names = [0; 1536];
+        let mut out = io::Cursor::new(names.as_mut_slice());
+        for run in runs.iter().flatten() {
+            write!(out, " {} {}", run.topic, run.tip)?;
+        }
+        let used = out.position() as usize;
+        let names = names.get(..used).and_then(|n| std::str::from_utf8(n).ok());
+        let names = names.ok_or_else(invalid)?;
         let mut child = self
-            .ssh(format_args!("review-next {} {wait}", self.config.project))?
+            .ssh(format_args!(
+                "review-next {} {wait}{names}",
+                self.config.project
+            ))?
             // Held open: its end tells the forge that nobody waits.
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -413,13 +459,16 @@ impl Reviewer<'_> {
         .map_err(|_| invalid())?;
         let mut buf = [0; 4096];
         let base = self.path("base.git", &mut buf)?;
-        if !base.try_exists()? {
-            self.git(
-                self.dir,
-                &["init", "-q", "--template=", format, "--bare", "base.git"],
-            )?;
+        {
+            let _turn = self.base.lock().unwrap_or_else(PoisonError::into_inner);
+            if !base.try_exists()? {
+                self.git(
+                    self.dir,
+                    &["init", "-q", "--template=", format, "--bare", "base.git"],
+                )?;
+            }
+            self.fetch(base, format_args!("+{MAIN}:{MAIN}"))?;
         }
-        self.fetch(base, format_args!("+{MAIN}:{MAIN}"))?;
         self.git(
             job,
             &["init", "-q", "--template=", format, "-b", "main", "repo"],
@@ -501,7 +550,35 @@ impl Reviewer<'_> {
         Err(wrong("the forge did not take the review"))
     }
 
+    /// Give the offered review. The log has a line for its start, and one
+    /// for its end with how long it ran and the memory it took.
     fn review(&self, admission: &impl Reservations, offer: &Offer) -> Result<(), Failure> {
+        let (topic, tip) = (offer.topic.escape_debug(), offer.tip);
+        eprintln!("td-forge reviewer: begins {topic} {tip}");
+        let started = Instant::now();
+        let mut peak = 0;
+        let result = self.attempt(admission, offer, &mut peak);
+        let (word, why) = match &result {
+            Ok(Some(verdict)) => (*verdict, ""),
+            Ok(None) => ("stopped", ": this push needs no review any more"),
+            Err(_) => ("failed", ""),
+        };
+        let seconds = started.elapsed().as_secs();
+        eprintln!(
+            "td-forge reviewer: {word} {topic} {tip} after {seconds} s, {} MiB at its peak{why}",
+            peak >> 10
+        );
+        result.map(drop)
+    }
+
+    /// The verdict posted, or none if the push needs no review any more.
+    /// `peak` is the most memory the command was seen to hold, in KiB.
+    fn attempt(
+        &self,
+        admission: &impl Reservations,
+        offer: &Offer,
+        peak: &mut u64,
+    ) -> Result<Option<&'static str>, Failure> {
         let mut buf = [0; 4096];
         let work = td_fs::TempDir::new_in(self.path("work", &mut buf)?, "review")?;
         let mut buf = [0; 4096];
@@ -511,32 +588,30 @@ impl Reviewer<'_> {
         let mut reply = td_alloc::filled_vec(admission, sandbox::REPLY + 1, 0u8)
             .map_err(|_| refs::Error::Allocation)?;
         let mut wanted = Inquiry::new(ASK, |answer| self.ask(offer, answer));
-        let used = self.run(work.path(), &offer.prompt, &mut reply, &mut || {
+        let used = self.run(admission, work.path(), offer, &mut reply, peak, &mut || {
             wanted.ended()
         })?;
         let Some(used) = used else {
-            eprintln!(
-                "td-forge reviewer: stopped {} {}: this push needs no review any more",
-                offer.topic.escape_debug(),
-                offer.tip
-            );
-            return Ok(());
+            return Ok(None);
         };
         let reply = reply.get(..used).ok_or_else(invalid)?;
         let Some((text, verdict)) = verdict(reply) else {
             let end = reply.get(used.saturating_sub(512)..).unwrap_or(reply);
-            eprintln!("td-forge reviewer: it ended: {}", end.escape_ascii());
+            eprintln!(
+                "td-forge reviewer: {}: it ended: {}",
+                offer.topic.escape_debug(),
+                end.escape_ascii()
+            );
             return Err(wrong(
                 "the reply has no text and last line `VERDICT approve|comment|wait`",
             ));
         };
         self.post(offer, text, verdict)?;
-        eprintln!(
-            "td-forge reviewer: {verdict} {} {}",
-            offer.topic.escape_debug(),
-            offer.tip
-        );
-        Ok(work.cleanup()?)
+        // It is given, whatever stays of it here.
+        if let Err(e) = work.cleanup() {
+            report(Some(&offer.topic), e.into());
+        }
+        Ok(Some(verdict))
     }
 
     /// Where a `state` directory really is: in the home, and not all of it
@@ -580,13 +655,13 @@ impl Reviewer<'_> {
         println!("configuration: ok");
         self.probe()?;
         println!("sandbox: ok");
-        self.next(admission, "test")?;
+        self.next(admission, "test", &[])?;
         println!("forge: ok");
         println!("Not tried: the command itself, which would use the model.");
         Ok(())
     }
 
-    fn serve(&self, admission: &impl Reservations, once: bool) -> Result<(), Failure> {
+    fn serve(&self, admission: &(impl Reservations + Sync), once: bool) -> Result<(), Failure> {
         self.inspect()?;
         let mut buf = [0; 4096];
         let work = self.path("work", &mut buf)?;
@@ -596,17 +671,40 @@ impl Reviewer<'_> {
             td_fs::remove_owned_tree(work)?;
         }
         fs::create_dir(work)?;
-        let mut pause = Duration::ZERO;
+        if once {
+            return match self.next(admission, "0", &[])? {
+                Some(offer) => self.review(admission, &offer),
+                None => Ok(()),
+            };
+        }
         let mut buf = [0; 4096];
         let conf = self.path(CONF, &mut buf)?;
+        // Leaving it waits for the reviews that run.
+        std::thread::scope(|scope| self.serve_in(admission, conf, scope))
+    }
+
+    fn serve_in<'scope>(
+        &'scope self,
+        admission: &'scope (impl Reservations + Sync),
+        conf: &'scope Path,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+    ) -> Result<(), Failure> {
+        let mut runs = [const { None::<Run<'_>> }; RUNS];
+        let mut pause = Duration::ZERO;
         loop {
-            // Taking the configuration away ends it, between two reviews.
+            // Taking the configuration away ends it, after its reviews.
             if !conf.try_exists()? {
                 return Ok(());
             }
+            for slot in &mut runs {
+                slot.take_if(|run| run.thread.is_finished());
+            }
+            if runs.iter().flatten().count() >= self.config.parallel {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
             let started = Instant::now();
-            let rest = match self.next(admission, if once { "0" } else { WAIT }) {
-                Ok(None) if once => return Ok(()),
+            let wait = match self.next(admission, WAIT, &runs) {
                 Ok(None) => {
                     pause = Duration::ZERO;
                     // The forge waited, unless something is wrong.
@@ -614,40 +712,69 @@ impl Reviewer<'_> {
                 }
                 Ok(Some(offer)) => {
                     pause = Duration::ZERO;
-                    match self.review(admission, &offer) {
-                        result if once => return result,
-                        Ok(()) => Duration::ZERO,
-                        Err(e) => {
-                            report(e);
-                            REST
-                        }
+                    let slot = runs.iter_mut().find(|run| run.is_none());
+                    let slot = slot.ok_or_else(invalid)?;
+                    match self.start(admission, conf, scope, offer) {
+                        Ok(run) => *slot = Some(run),
+                        // Not named, it ends with the next question.
+                        Err(e) => report(None, e),
                     }
+                    Duration::ZERO
                 }
-                Err(e) if once => return Err(e),
                 Err(e) => {
                     if pause.is_zero() {
-                        report(e);
+                        report(None, e);
                     }
                     pause = (pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
                     pause
                 }
             };
-            // A long rest must not hide that the configuration is gone.
-            let until = Instant::now() + rest;
-            loop {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() || !conf.try_exists()? {
-                    break;
-                }
-                std::thread::sleep(left.min(Duration::from_secs(5)));
-            }
+            rest(conf, wait);
         }
+    }
+
+    /// Give an offered review beside the others. One that failed keeps its
+    /// place, and so its push, for `REST` more.
+    fn start<'scope>(
+        &'scope self,
+        admission: &'scope (impl Reservations + Sync),
+        conf: &'scope Path,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        offer: Offer,
+    ) -> Result<Run<'scope>, Failure> {
+        let topic =
+            td_alloc::string_in(admission, &offer.topic).map_err(|_| refs::Error::Allocation)?;
+        let tip = offer.tip;
+        let thread = std::thread::Builder::new()
+            .name("review".into())
+            .spawn_scoped(scope, move || {
+                if let Err(e) = self.review(admission, &offer) {
+                    report(Some(&offer.topic), e);
+                    rest(conf, REST);
+                }
+            })?;
+        Ok(Run { topic, tip, thread })
     }
 }
 
-fn report(e: Failure) {
+/// Wait, but not once the configuration is gone.
+fn rest(conf: &Path, time: Duration) {
+    let until = Instant::now() + time;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || !conf.try_exists().unwrap_or(true) {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_secs(5)));
+    }
+}
+
+fn report(topic: Option<&str>, e: Failure) {
     let mut err = io::stderr().lock();
     let _ = err.write_all(b"td-forge reviewer: ");
+    if let Some(topic) = topic {
+        let _ = write!(err, "{}: ", topic.escape_debug());
+    }
     let _ = crate::report(&e, &mut err);
 }
 
@@ -664,7 +791,7 @@ const OPTIONS: &[&str] = &[
 /// a service: it has nothing to do where nobody set it up, and waits while
 /// someone serves from the directory by hand.
 pub(crate) fn run(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     op: &str,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<(), Failure> {
@@ -726,6 +853,7 @@ pub(crate) fn run(
         config: Config::parse(text)?,
         dir: &dir,
         home,
+        base: Mutex::new(()),
     };
     if op == "check" {
         return reviewer.check(admission);
@@ -747,10 +875,16 @@ mod tests {
     fn a_configuration_is_whole_and_plain() {
         let config = Config::parse(GOOD).ok().unwrap();
         assert_eq!(config.timeout, LONGEST);
+        assert_eq!(config.parallel, 1);
         assert!(config.states().eq([".gemini", ".config/agy"]));
         let slow = GOOD.to_owned() + "timeout 60\n";
         assert_eq!(Config::parse(&slow).ok().unwrap().timeout, 60);
+        let two = GOOD.to_owned() + "parallel 4\n";
+        assert_eq!(Config::parse(&two).ok().unwrap().parallel, 4);
         for (from, to) in [
+            ("effort high", "effort high\nparallel 0"),
+            ("effort high", "effort high\nparallel 5"),
+            ("effort high", "effort high\nparallel 1\nparallel 2"),
             ("forge git@forge.test\n", ""),
             ("forge git@forge.test", "forge -oProxyCommand=x"),
             ("forge git@forge.test", "forge a b"),

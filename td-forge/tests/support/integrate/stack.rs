@@ -1244,6 +1244,7 @@ fn a_landing_below_while_a_review_is_offered_refuses_it() {
             Uint(1),
             Uint(2),
             Text(main),
+            Uint(1),
         ];
         f.db.abort_as(support::SCHEMA, &[("take_review", &args)]).1
     };

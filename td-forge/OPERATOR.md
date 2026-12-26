@@ -1091,8 +1091,8 @@ a person acts, and the log says which and why.
 
 Stop the worker with `td-forge worker disable`, which lets a running
 check finish, and start it again with `td-forge worker enable`. Stop the
-reviewer by moving its configuration away; it ends after the review it is
-at, or within about a minute:
+reviewer by moving its configuration away; it ends after the reviews it is
+giving, or within about a minute:
 
 ```sh
 mv ~/.config/td-reviewer/reviewer.conf ~/.config/td-reviewer/reviewer.off
@@ -1593,12 +1593,29 @@ td-svc activate forge-reviewer
 ```
 
 [Watch and stop it](#run-the-worker-and-the-reviewer-on-a-devbox) with
-the check worker. A review it had taken when it was cut off is offered
+the check worker. Reviews it had taken when it was cut off are offered
 again after 45 minutes, or at once when it serves again. Its log says why
 a review failed. If the CLI asks to sign in, do so outside the program,
 whose service keeps running, and ask for the review again. After an
 update of the machine, build `td-builder` again if the log or `check`
 says that the CLI did not start in the sandbox.
+
+To have it give several reviews at once, up to four, under the same key,
+[stop it](#run-the-worker-and-the-reviewer-on-a-devbox), which lets the
+reviews that run finish, add this line to its configuration, move that back
+and activate the unit:
+
+```text
+parallel 2
+```
+
+Update the forge and this machine first: a forge from before this refuses
+the second question. The log has a line when each review begins and one when it
+ends, with its seconds and the most memory it was seen to hold:
+`approve refs/heads/work/topic TIP after 431 s, 812 MiB at its peak`.
+Nothing limits that memory, so start with 2, and go on to 3 or 4 only if
+as many such peaks fit beside what else the machine runs. The reviews share
+the CLI's login and its limits, and its `state` directories.
 
 On another Linux machine build `td-forge` from main too, and run
 `td-forge reviewer serve ~/.config/td-reviewer` under a supervisor of

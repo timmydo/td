@@ -357,7 +357,7 @@ pub(super) fn open(db: &mut Db<'_>) -> Result<Option<Open>, Failure> {
     Ok(open)
 }
 
-fn id(hex: &str) -> Result<Id, Failure> {
+pub(super) fn id(hex: &str) -> Result<Id, Failure> {
     let id = Id::from_hex(Format::Sha1, hex).or(Id::from_hex(Format::Sha256, hex));
     Ok(id.ok_or_else(invalid)?)
 }

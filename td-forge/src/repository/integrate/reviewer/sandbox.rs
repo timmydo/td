@@ -12,6 +12,9 @@ const ERRORS: usize = 2 << 10;
 const TOOLS: &str = "/tools";
 const HOME: &str = "/job/home";
 const PROBE: &str = "--probe";
+/// Between two looks at the memory of a run. Each reads the status of every
+/// process of the machine.
+const LOOK: Duration = Duration::from_secs(2);
 
 /// What a program needs of the host beside its system directories, most
 /// of it to name and trust servers.
@@ -63,6 +66,75 @@ fn tail(mut input: impl Read, kept: &mut [u8; ERRORS]) -> io::Result<usize> {
             .copy_from_slice(part.get(..n).ok_or_else(invalid)?);
         used += n;
     }
+}
+
+/// A process: its ID, its parent's, what it holds in KiB, and whether it
+/// belongs to the run.
+type Process = (u32, u32, u64, bool);
+
+/// The parent and resident memory that `/proc/PID/status` names.
+fn process(status: &[u8]) -> Option<(u32, u64)> {
+    let field = |name: &[u8]| {
+        let line = status
+            .split(|b| *b == b'\n')
+            .find_map(|line| line.strip_prefix(name))?;
+        std::str::from_utf8(line)
+            .ok()?
+            .split_ascii_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let parent = u32::try_from(field(b"PPid:")?).ok()?;
+    // One that has ended holds none.
+    Some((parent, field(b"VmRSS:").unwrap_or(0)))
+}
+
+/// What `root` and all that descends from it hold.
+fn family(all: &mut [Process], root: u32) -> u64 {
+    all.sort_unstable_by_key(|p| p.0);
+    loop {
+        let mut grew = false;
+        for at in 0..all.len() {
+            let Some(&(id, parent, _, false)) = all.get(at) else {
+                continue;
+            };
+            let of = all.binary_search_by_key(&parent, |p| p.0).ok();
+            if id == root || of.and_then(|of| all.get(of)).is_some_and(|p| p.3) {
+                if let Some(process) = all.get_mut(at) {
+                    process.3 = true;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            return all.iter().filter(|p| p.3).map(|p| p.2).sum();
+        }
+    }
+}
+
+/// The memory of `root` and all that descends from it now, in KiB. What two
+/// of them share counts twice.
+fn memory(admission: &impl Reservations, all: &mut Vec<Process>, root: u32) -> io::Result<u64> {
+    all.clear();
+    let mut path = [0; 32];
+    let mut status = [0; 4096];
+    for entry in fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let path =
+            format_into(&mut path, format_args!("/proc/{id}/status")).map_err(|_| invalid())?;
+        // It may have ended since.
+        let read = File::open(path).and_then(|mut file| file.read(&mut status));
+        let found = read.ok().and_then(|n| process(status.get(..n)?));
+        if let Some((parent, held)) = found {
+            td_alloc::push_in(admission, all, (id, parent, held, false))
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        }
+    }
+    Ok(family(all, root))
 }
 
 impl Reviewer<'_> {
@@ -118,12 +190,15 @@ impl Reviewer<'_> {
     }
 
     /// Run the command on the checkout in `work/job`. Its reply's length, or
-    /// none if `ended` stopped it.
+    /// none if `ended` stopped it. `peak` is the most memory it was seen to
+    /// hold, in KiB.
     pub(super) fn run(
         &self,
+        admission: &impl Reservations,
         work: &Path,
-        prompt: &str,
+        offer: &Offer,
         reply: &mut [u8],
+        peak: &mut u64,
         ended: &mut dyn FnMut() -> bool,
     ) -> Result<Option<usize>, Failure> {
         let (name, _) = self.config.program(&self.home)?;
@@ -131,7 +206,7 @@ impl Reviewer<'_> {
         cmd.arg(name);
         for word in self.config.command.split_ascii_whitespace().skip(1) {
             cmd.arg(match word {
-                "{prompt}" => prompt,
+                "{prompt}" => offer.prompt.as_str(),
                 "{model}" => self.config.model,
                 "{effort}" => self.config.effort,
                 word => word,
@@ -151,6 +226,7 @@ impl Reviewer<'_> {
         let mut noted = Ok(0);
         let mut why = None;
         let mut stopped = false;
+        let (mut processes, mut looked) = (Vec::new(), None::<Instant>);
         let status = std::thread::scope(|scope| {
             let start = |name: &str| std::thread::Builder::new().name(name.into());
             let readers = [
@@ -178,7 +254,14 @@ impl Reviewer<'_> {
                         let _ = child.kill();
                         return child.wait();
                     }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Ok(None) => {
+                        if looked.is_none_or(|at| at.elapsed() >= LOOK) {
+                            let held = memory(admission, &mut processes, child.id());
+                            *peak = (*peak).max(held.unwrap_or(0));
+                            looked = Some(Instant::now());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     Ok(Some(status)) => return Ok(status),
                     Err(e) => return Err(e),
                 }
@@ -196,7 +279,8 @@ impl Reviewer<'_> {
         if let Some(why) = why {
             let note = kept.get(..noted?).ok_or_else(invalid)?;
             eprintln!(
-                "td-forge reviewer: its errors ended: {}",
+                "td-forge reviewer: {}: its errors ended: {}",
+                offer.topic.escape_debug(),
                 note.escape_ascii()
             );
             return Err(wrong(why));
@@ -266,6 +350,27 @@ mod tests {
             let used = fill(&[1; 9][..len], &mut [0; 8], &full).unwrap();
             assert_eq!((used, full.into_inner()), (len.min(8), over), "{len}");
         }
+    }
+
+    #[test]
+    fn a_run_holds_what_its_descendants_do() {
+        let status = b"Name:\tagy\nPid:\t9\nPPid:\t7\nVmHWM:\t 90 kB\nVmRSS:\t 80 kB\n";
+        assert_eq!(process(status), Some((7, 80)));
+        assert_eq!(process(b"PPid:\t2\n"), Some((2, 0)));
+        assert_eq!(process(b"Name:\tx\n"), None);
+        // A child may have a lower ID than its parent, and 5 is no part.
+        let mut all = [(9, 7, 10, false), (3, 9, 100, false), (7, 1, 1, false)];
+        assert_eq!(family(&mut all, 7), 111);
+        let mut all = [(5, 1, 1000, false), (7, 1, 1, false), (8, 5, 9, false)];
+        assert_eq!(family(&mut all, 7), 1);
+        let own = std::process::id();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut processes = Vec::new();
+        let mut held = |root| memory(&td_alloc::Alloc::UNLIMITED, &mut processes, root).unwrap();
+        let (all, one) = (held(own), held(child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(one > 0 && all > one, "{all} {one}");
     }
 
     #[test]

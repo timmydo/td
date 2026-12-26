@@ -17,6 +17,8 @@ const SETTLE: Duration = Duration::from_millis(100);
 /// Runs of a review that end without one, before it is shown as failed.
 const TRIES: u64 = 2;
 const MAX_REVIEWERS: usize = 64;
+/// The most reviews one reviewer runs at once (`take_review`).
+pub(in super::super) const RUNS: usize = 4;
 
 /// Where the review asked for of a push stands.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -80,30 +82,91 @@ impl Ask {
     }
 }
 
+/// A review that a reviewer took.
+struct Run<'a> {
+    revision: u64,
+    reviewer: &'a str,
+    until_ms: u64,
+    offer: Option<Offer>,
+}
+
+impl<'a> Run<'a> {
+    fn read(r: &'a Row<'_>) -> Result<Self, Failure> {
+        Ok(Self {
+            revision: number(r, 0)?,
+            reviewer: text(r, 1)?,
+            until_ms: number(r, 2)?,
+            offer: match r.get(4) {
+                Some(Value::Null) => None,
+                _ => Some((bytes(r, 3)?, group::id(text(r, 4)?)?)),
+            },
+        })
+    }
+}
+
+/// The candidate a reviewer reads, and main's tip as it was told.
+type Offer = ([u8; 32], Id);
+
+/// Visit every review that is taken, and say when a reviewer last asked.
+fn runs(
+    db: &mut Db<'_>,
+    mut visit: impl FnMut(Run<'_>) -> Result<(), Failure>,
+) -> Result<u64, Failure> {
+    db.query("review_runs", &[], |r| visit(Run::read(&r)?))?;
+    let mut asked = 0;
+    db.query("reviewers", &[], |r| {
+        asked = asked.max(number(&r, 5)?);
+        // One that a store of an earlier version still holds.
+        let run = Run::read(&r)?;
+        if run.revision > 0 {
+            visit(run)?;
+        }
+        Ok(())
+    })?;
+    Ok(asked)
+}
+
+/// The pushes that `reviewer` took and has not answered, by revision, with
+/// what it was offered. The rest are zero.
+pub(super) fn taken(
+    db: &mut Db<'_>,
+    reviewer: &str,
+) -> Result<[(u64, Option<Offer>); RUNS + 1], Failure> {
+    let mut all = [(0, None); RUNS + 1];
+    let mut slots = all.iter_mut();
+    runs(db, |run| {
+        if run.reviewer == reviewer {
+            *slots.next().ok_or(refs::Error::Limit)? = (run.revision, run.offer);
+        }
+        Ok(())
+    })?;
+    Ok(all)
+}
+
 /// What the reviewers do now.
 struct Reviewers {
     online: bool,
-    reading: [u64; MAX_REVIEWERS],
+    reading: [u64; MAX_REVIEWERS * (RUNS + 1)],
 }
 
 impl Reviewers {
-    fn load(db: &mut Db<'_>) -> Result<Self, Failure> {
+    /// Those of `own` count as running however long ago it took them.
+    fn load(db: &mut Db<'_>, own: Option<&str>) -> Result<Self, Failure> {
         let now = checks::timestamp_ms();
         let mut all = Self {
             online: false,
-            reading: [0; MAX_REVIEWERS],
+            reading: [0; MAX_REVIEWERS * (RUNS + 1)],
         };
         let mut slots = all.reading.iter_mut();
         let online = &mut all.online;
-        db.query("reviewers", &[], |r| {
-            let (asked, revision, until) = (number(&r, 1)?, number(&r, 2)?, number(&r, 3)?);
-            let reads = until > now;
-            *online |= reads || now.saturating_sub(asked) < ONLINE_MS;
-            if reads {
-                *slots.next().ok_or(refs::Error::Limit)? = revision;
+        let asked = runs(db, |run| {
+            if run.until_ms > now || own == Some(run.reviewer) {
+                *online = true;
+                *slots.next().ok_or(refs::Error::Limit)? = run.revision;
             }
             Ok(())
         })?;
+        all.online |= now.saturating_sub(asked) < ONLINE_MS;
         Ok(all)
     }
 
@@ -129,7 +192,7 @@ pub(in super::super) fn progress(
 ) -> Result<Progress, Failure> {
     match ask_of(db, revision)? {
         None => Ok(Progress::None),
-        Some(ask) => Ok(ask.progress(gate, &Reviewers::load(db)?)),
+        Some(ask) => Ok(ask.progress(gate, &Reviewers::load(db, None)?)),
     }
 }
 
@@ -138,7 +201,7 @@ pub(super) fn mark(db: &mut Db<'_>, items: &mut [queue::Item]) -> Result<(), Fai
     if items.is_empty() {
         return Ok(());
     }
-    let reviewers = Reviewers::load(db)?;
+    let reviewers = Reviewers::load(db, None)?;
     db.query("review_requests", &[], |r| {
         let ask = Ask::read(&r)?;
         if let Some(item) = items.iter_mut().find(|i| i.revision == ask.revision) {
@@ -349,17 +412,18 @@ struct Found {
     result: Id,
 }
 
-/// The oldest review asked for that a reviewer can take now: of a prepared
+/// The oldest review asked for that `reviewer` can take now: of a prepared
 /// push, on the current main or on another PR's candidate that is. It passes
 /// over `aside`, and `tried` is the push it looks at.
 fn oldest(
     admission: &impl Reservations,
     db: &mut Db<'_>,
+    reviewer: &str,
     aside: &[u64],
     tried: &mut Option<u64>,
 ) -> Result<Option<Found>, Failure> {
     let (format, _) = current(db)?;
-    let reviewers = Reviewers::load(db)?;
+    let reviewers = Reviewers::load(db, Some(reviewer))?;
     let mut asks: Vec<(Ask, Option<[u8; 32]>)> = Vec::new();
     db.query("review_requests", &[], |r| {
         let ask = Ask::read(&r)?;
@@ -421,7 +485,7 @@ fn oldest(
     Ok(None)
 }
 
-fn take(db: &mut Db<'_>, reviewer: &str, found: &Found) -> Result<bool, Failure> {
+fn take(db: &mut Db<'_>, reviewer: &str, asked: u64, found: &Found) -> Result<bool, Failure> {
     let epoch = db.ready.store_epoch;
     let now = checks::timestamp_ms();
     let taken = stack::bound(db, &found.ticket, |db, guard| {
@@ -437,13 +501,14 @@ fn take(db: &mut Db<'_>, reviewer: &str, found: &Found) -> Result<bool, Failure>
                 Arg::Value(Uint(now)),
                 Arg::Value(Uint(now.saturating_add(LEASE_MS))),
                 Arg::Value(Text(schedule::hex(&mut main, found.main)?)),
+                Arg::Value(Uint(asked)),
             ],
         };
         db.txn(&[guard, take]).map(drop)
     });
     match taken {
         Ok(()) => Ok(true),
-        // A push, a move of main, a review or another reviewer came first.
+        // A push, a move of main, a review or another question came first.
         Err(Failure::Refs(refs::Error::Stale)) => Ok(false),
         Err(e) => Err(e),
     }
@@ -508,9 +573,45 @@ fn prompt(out: &mut impl Write, result: Id, main: Id, base: Id) -> io::Result<()
     )
 }
 
-/// `review-next`: wait up to SECONDS for a review that is asked for and
-/// take it. Asking ends what this reviewer had taken before, so a run that
-/// failed needs no report. `test` takes nothing.
+/// Record that `reviewer` asks, and end what it took and does not name:
+/// `live` holds the branch and tip of each review it still runs. When it
+/// asked, which this question takes work with.
+fn asks(db: &mut Db<'_>, reviewer: &str, live: &[Option<(&str, &str)>]) -> Result<u64, Failure> {
+    let asked = checks::timestamp_ms();
+    let (name, at) = (Arg::Value(Text(reviewer)), Arg::Value(Uint(asked)));
+    apply(db, "reviewer_asks", &[name, at])?;
+    let gone = db.snapshot(|db| {
+        let (format, _) = current(db)?;
+        let mut taken = taken(db, reviewer)?;
+        for (revision, offer) in &mut taken {
+            let Some((ticket, _)) = offer else { continue };
+            db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
+                let (topic, tip) = (text(&r, 0)?, id(format, &r, 1)?);
+                for (branch, of) in live.iter().flatten() {
+                    if *branch == topic && Id::from_hex(format, of) == Some(tip) {
+                        *revision = 0;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(taken)
+    })?;
+    for (revision, _) in gone.iter().filter(|(revision, _)| *revision != 0) {
+        apply(db, "end_review", &[name, at, Arg::Value(Uint(*revision))])?;
+    }
+    Ok(asked)
+}
+
+fn id(format: Format, r: &Row<'_>, column: usize) -> Result<Id, Failure> {
+    Ok(Id::from_hex(format, text(r, column)?).ok_or_else(invalid)?)
+}
+
+/// `review-next SECONDS [BRANCH TIP]...`: wait up to SECONDS for a review
+/// that is asked for and take it. The names are of the reviews that this
+/// reviewer still runs. Asking ends every other that it had taken, so a run
+/// that failed, an offer that was lost and a program that started again
+/// need no report. `test` takes and ends nothing.
 pub(in crate::repository) fn next<'a>(
     admission: &impl Reservations,
     path: &Path,
@@ -519,28 +620,31 @@ pub(in crate::repository) fn next<'a>(
     mut out: impl Write,
 ) -> Result<(), Failure> {
     check_name(reviewer)?;
-    let (Some(word), None) = (args.next(), args.next()) else {
-        return Err(Failure::Usage);
-    };
+    let word = args.next().ok_or(Failure::Usage)?;
+    // One more is what it asks for.
+    let mut live = [None; RUNS - 1];
+    let mut slots = live.iter_mut();
+    while let Some(topic) = args.next() {
+        let tip = args.next().ok_or(Failure::Usage)?;
+        let known = [Format::Sha1, Format::Sha256];
+        if !submittable(topic) || known.iter().all(|f| Id::from_hex(*f, tip).is_none()) {
+            return Err(Failure::Usage);
+        }
+        *slots.next().ok_or(Failure::Usage)? = Some((topic, tip));
+    }
     let wait = match word {
-        "test" => None,
+        "test" if live == [None; RUNS - 1] => None,
         _ => Some(previous_number(word)?),
     };
     if wait.is_some_and(|n| n > LONGEST_WAIT) {
         return Err(Failure::Usage);
     }
-    connect(|db| {
+    let known = |db: &mut Db<'_>| -> Result<(), Failure> {
         Objects::open(path, &db.ready.store_id, false)?;
-        if wait.is_none() {
-            return Ok(());
-        }
-        let args = [
-            Arg::Value(Text(reviewer)),
-            Arg::Value(Uint(checks::timestamp_ms())),
-        ];
-        apply(db, "reviewer_asks", &args)
-    })?;
+        Ok(())
+    };
     let Some(wait) = wait else {
+        connect(known)?;
         writeln!(out, "none")?;
         return Ok(out.flush()?);
     };
@@ -558,15 +662,20 @@ pub(in crate::repository) fn next<'a>(
         })?;
         here(SETTLE)?;
     }
+    // Only now: a question that came late from a lost connection ends none.
+    let asked = connect(|db| {
+        known(db)?;
+        asks(db, reviewer, &live)
+    })?;
     let end = Instant::now() + Duration::from_secs(wait);
     let mut races = 0;
     let mut aside = Vec::new();
     loop {
         let mut tried = None;
         let looked = connect(|db| {
-            let found = db.snapshot(|db| oldest(admission, db, &aside, &mut tried))?;
+            let found = db.snapshot(|db| oldest(admission, db, reviewer, &aside, &mut tried))?;
             let taken = match &found {
-                Some(found) => take(db, reviewer, found)?,
+                Some(found) => take(db, reviewer, asked, found)?,
                 None => false,
             };
             Ok((found, taken))
@@ -720,7 +829,7 @@ mod tests {
 
     const REST: Reviewers = Reviewers {
         online: true,
-        reading: [0; MAX_REVIEWERS],
+        reading: [0; MAX_REVIEWERS * (RUNS + 1)],
     };
 
     #[test]

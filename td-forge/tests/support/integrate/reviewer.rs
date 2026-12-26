@@ -4,6 +4,7 @@ use super::wanted::{stands, AUTO};
 use super::*;
 use std::io::{BufRead, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::process::Child;
 
 fn builder() -> std::path::PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -491,4 +492,138 @@ fn a_lost_connection_stops_no_review() {
     let (good, said) = account.once();
     assert!(good && said.contains(&format!("approve {TOPIC}")), "{said}");
     assert!(account.home.join("asked").exists());
+}
+
+/// Wait for what a program does by itself.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A program that serves until it is stopped, its log in the home.
+struct Serving(Child);
+
+impl Serving {
+    fn start(account: &Account) -> Self {
+        let home = account.home.path();
+        let path = std::env::var("PATH").unwrap();
+        let log = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(home.join("log"))
+            .unwrap();
+        let child = Command::new(SERVER)
+            .args(["reviewer", "serve"])
+            .arg(home.join("reviewer"))
+            .env("PATH", format!("{}/bin:{path}", home.display()))
+            .env("HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn();
+        Self(child.unwrap())
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Notes each start, and ends once it may.
+const HELD: &str = "n=$(git log -1 --format=%s | tr -dc 0-9)\n\
+    echo x >> \"$HOME/.agy/on-$n\"\n\
+    while [ ! -e \"$HOME/.agy/go-$n\" ]; do sleep 0.1; done\n\
+    [ ! -e \"$HOME/.agy/bad-$n\" ] || exit 1\n\
+    echo Fine.; echo VERDICT approve";
+
+#[test]
+#[ignore = "requires host Git"]
+fn one_program_runs_several_reviews_and_a_restart_ends_them() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    let topics = [0, 1, 2].map(|n| wanted::beside(&f, &base, n));
+    f.run(PREPARE);
+    let account = Account::new(&f, HELD);
+    account.configure("timeout 60", "timeout 90\nparallel 2");
+    let agy = account.home.join(".agy");
+    let starts = |n: usize| {
+        fs::read_to_string(agy.join(format!("on-{n}{n}"))).map_or(0, |said| said.lines().count())
+    };
+    let go = |n: usize| fs::write(agy.join(format!("go-{n}{n}")), "").unwrap();
+    let stand = |n: usize| wanted::stands_of(&f, topics.get(n).unwrap());
+    let mut first = Serving::start(&account);
+    until("two at once", || starts(0) == 1 && starts(1) == 1);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(starts(2), 0);
+    assert_eq!([0, 1, 2].map(stand), ["reviewing", "reviewing", "wanted"]);
+    // The place of one that ended is taken, beside the one that still runs.
+    go(1);
+    until("the third", || starts(2) == 1);
+    assert_eq!([0, 1, 2].map(stand), ["reviewing", "none", "reviewing"]);
+    assert_eq!((starts(0), starts(1)), (1, 1));
+    // Killed and started again, it gives both that ran with it once more.
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let mut second = Serving::start(&account);
+    until("both again", || starts(0) == 2 && starts(2) == 2);
+    assert_eq!([0, 1, 2].map(stand), ["reviewing", "none", "reviewing"]);
+    // Without its configuration it ends, after its reviews.
+    fs::remove_file(account.home.join("reviewer/reviewer.conf")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(second.0.try_wait().unwrap().is_none());
+    go(0);
+    go(2);
+    assert!(second.0.wait().unwrap().success());
+    assert_eq!([0, 1, 2].map(stand), ["none", "none", "none"]);
+    let log = fs::read_to_string(account.home.join("log")).unwrap();
+    for (n, topic) in topics.iter().enumerate() {
+        let begun = format!("td-forge reviewer: begins {topic} ");
+        assert_eq!(log.matches(&begun).count(), starts(n), "{log}");
+        let ended = format!("td-forge reviewer: approve {topic} ");
+        let line = log.lines().find(|l| l.starts_with(&ended)).unwrap();
+        let (_, spent) = line.split_once(" after ").unwrap();
+        let (seconds, held) = spent.split_once(" s, ").unwrap();
+        assert!(seconds.parse::<u64>().is_ok(), "{line}");
+        let held = held.strip_suffix(" MiB at its peak").unwrap();
+        assert!(held.parse::<u64>().unwrap() > 0, "{line}");
+    }
+}
+
+/// It rests for 30 seconds and may have asked just before, so this takes as
+/// long.
+#[test]
+#[ignore = "requires host Git"]
+fn a_failed_review_rests_beside_one_that_runs() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    let topics = [0, 1].map(|n| wanted::beside(&f, &base, n));
+    f.run(PREPARE);
+    let account = Account::new(&f, HELD);
+    account.configure("timeout 60", "timeout 120\nparallel 2");
+    let agy = account.home.join(".agy");
+    fs::write(agy.join("bad-00"), "").unwrap();
+    fs::write(agy.join("go-00"), "").unwrap();
+    let starts = |n: &str| {
+        fs::read_to_string(agy.join(format!("on-{n}"))).map_or(0, |said| said.lines().count())
+    };
+    let log = || fs::read_to_string(account.home.join("log")).unwrap();
+    let _serving = Serving::start(&account);
+    let [bad, good] = &topics;
+    let failed = format!("td-forge reviewer: failed {bad} ");
+    until("both", || starts("11") == 1 && log().contains(&failed));
+    let why = format!("td-forge reviewer: {bad}: the command failed\n");
+    until("its reason", || log().contains(&why));
+    // Its push stays with it meanwhile, and is given again after.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(starts("00"), 1);
+    assert_eq!(wanted::stands_of(&f, bad), "reviewing");
+    until("again", || starts("00") == 2);
+    assert_eq!(starts("11"), 1);
+    assert_eq!(wanted::stands_of(&f, good), "reviewing");
 }

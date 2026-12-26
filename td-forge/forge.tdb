@@ -1,4 +1,4 @@
-store forge version 20;
+store forge version 21;
 
 role forge;
 abort moved = 1;
@@ -711,17 +711,33 @@ table review_requests {
     check (revision > 0 and tries <= 2 and (spent = false or open = false)),
 }
 
--- The reviewers that ask for work, and the push each one reviews now.
+-- The reviewers that ask for work.
 table reviewers {
     name text(64),
+    -- When it last asked, which also tells its newest question from others.
     asked_ms u64,
+    -- The one review it ran, in a store of an earlier version: a migration
+    -- cannot drop columns. `review_runs` holds what is taken now.
     revision u64,
     until_ms u64,
-    -- The candidate it reviews, and main's tip as it was told.
     ticket bytes(32)?,
     main text(64)?,
     primary key (name),
     check (name != '' and (revision > 0 or until_ms = 0)),
+}
+
+-- The pushes under review, each by one reviewer. A row past `until_ms`
+-- holds nothing against another.
+table review_runs {
+    revision u64,
+    reviewer text(64),
+    -- The candidate it reads, and main's tip as the reviewer was told.
+    ticket bytes(32),
+    main text(64),
+    until_ms u64,
+    primary key (revision),
+    index by_reviewer (reviewer),
+    check (revision > 0 and reviewer != ''),
 }
 
 query review_auto() for forge {
@@ -756,13 +772,14 @@ query awaits_review(name text(211), revision u64, tip text(64)) for forge {
         and tip = $tip and $revision > 0 and disposition = 'pending'
 }
 
+-- With the run that a store of an earlier version may still hold.
 query reviewers() for forge {
-    select name, asked_ms, revision, until_ms from reviewers order by key limit 64
+    select revision, name, until_ms, ticket, main, asked_ms from reviewers order by key limit 64
 }
 
--- What a reviewer took and has not answered.
-query taken(name text(64)) for forge {
-    select ticket, main from reviewers where name = $name and ticket is not null
+-- What reviewers took and have not answered.
+query review_runs() for forge {
+    select revision, reviewer, until_ms, ticket, main from review_runs order by key limit 256
 }
 
 -- Ask for a review of a branch's current push. `reviews` counts those it
@@ -778,21 +795,30 @@ command ask_review(name text(211), revision u64, tip text(64), actor text(64), o
         on conflict update set actor = $actor, at_ms = $at_ms, spent = false, open = true, tries = 0;
 }
 
--- A reviewer asks for work, which ends the review it had taken.
+-- A reviewer asks for work.
 command reviewer_asks(name text(64), at_ms u64) for forge {
     let held = select count(*) from reviewers limit 64;
     require one repository where singleton = 1 and (held < 64 or
         exists(select name from reviewers where name = $name)) else full;
     insert reviewers (name, asked_ms, revision, until_ms) values ($name, $at_ms, 0, 0)
-        on conflict update set asked_ms = $at_ms, revision = 0, until_ms = 0, ticket = null, main = null;
+        on conflict update set asked_ms = $at_ms;
+}
+
+-- End a review that a reviewer's newest question did not name.
+command end_review(name text(64), asked_ms u64, revision u64) for forge {
+    require one reviewers where name = $name and asked_ms = $asked_ms else stale;
+    delete from review_runs where revision = $revision and reviewer = $name;
+    update reviewers set revision = 0, until_ms = 0, ticket = null, main = null
+        where name = $name and revision = $revision;
 }
 
 -- Give a reviewer the review asked for of a branch's current candidate.
 -- `reviews` counts those the push had when it was chosen: another since
--- may be the one asked for.
+-- may be the one asked for. Only its newest question, of `asked_ms`, takes
+-- anything, and never what the reviewer already runs.
 -- `guard_stack` comes first and vouches for what the candidate goes on.
 command take_review(ticket bytes(32), epoch bytes(16), reviewer text(64), tries u64,
-                    reviews u32, now_ms u64, until_ms u64, main text(64)) for forge {
+                    reviews u32, now_ms u64, until_ms u64, main text(64), asked_ms u64) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
     let c = select topic, tip, revision, sequence
         from candidates using by_ticket where ticket = $ticket;
@@ -804,11 +830,16 @@ command take_review(ticket bytes(32), epoch bytes(16), reviewer text(64), tries 
         and tries = $tries and $tries < 2 else stale;
     let held = select count(*) from agent_reviews where revision = c.revision limit 64;
     require one repository where singleton = 1 and held = $reviews else stale;
+    require none review_runs where revision = c.revision
+        and (until_ms > $now_ms or reviewer = $reviewer) else stale;
     require none reviewers where revision = c.revision and until_ms > $now_ms scan 65 else stale;
-    require one reviewers where name = $reviewer and revision = 0 else stale;
+    require one reviewers where name = $reviewer and asked_ms = $asked_ms else stale;
+    let runs = select count(*) from review_runs using by_reviewer where reviewer = $reviewer limit 4;
+    require one repository where singleton = 1 and runs < 4 else stale;
     update review_requests set tries = $tries + 1 where revision = c.revision;
-    update reviewers set revision = c.revision, until_ms = $until_ms, ticket = $ticket,
-        main = $main where name = $reviewer;
+    insert review_runs (revision, reviewer, ticket, main, until_ms)
+        values (c.revision, $reviewer, $ticket, $main, $until_ms)
+        on conflict update set reviewer = $reviewer, ticket = $ticket, main = $main, until_ms = $until_ms;
 }
 
 -- Post one agent's review of a candidate of a branch's current push, one
@@ -843,6 +874,7 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
             true, $model, $effort, $verdict,
             case when $size > 0 then $digest else null end, $size, $at_ms);
     update review_requests set open = false, spent = false, tries = 0 where revision = c.revision;
+    delete from review_runs where revision = c.revision and reviewer = $reviewer;
     update reviewers set revision = 0, until_ms = 0, ticket = null, main = null
         where name = $reviewer and revision = c.revision;
 }
