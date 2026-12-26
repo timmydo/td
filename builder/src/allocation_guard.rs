@@ -4,7 +4,19 @@ use std::fs;
 use std::path::Path;
 
 type Inventory = BTreeMap<(String, String), usize>;
+/// The debt of every crate in one list. A tree has this file or `LISTS`.
 pub(crate) const INVENTORY: &str = "builder/allocation-debt.tsv";
+/// A list per crate that has any debt, `NAME.tsv`.
+const LISTS: &str = "builder/allocation-debt";
+
+/// Whether `path` records debt: only this guard reads it.
+pub(crate) fn is_record(path: &str) -> bool {
+    path == INVENTORY
+        || path
+            .strip_prefix(LISTS)
+            .and_then(|rest| rest.strip_prefix('/')?.strip_suffix(".tsv"))
+            .is_some_and(|name| !name.contains('/'))
+}
 
 fn tokens(code: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -751,6 +763,48 @@ fn parse(text: &str) -> Result<Inventory, String> {
     Ok(out)
 }
 
+fn recorded(root: &Path) -> Result<Inventory, String> {
+    let lists = root.join(LISTS);
+    let entries = match fs::read_dir(&lists) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return parse(&read(&root.join(INVENTORY))?);
+        }
+        found => found.map_err(|e| named(&lists, e))?,
+    };
+    if fs::symlink_metadata(root.join(INVENTORY)).is_ok() {
+        return Err(format!(
+            "{INVENTORY} and {LISTS}/ both record allocation debt; delete the file"
+        ));
+    }
+    let mut out = Inventory::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| named(&lists, e))?;
+        crate_list(&entry, &mut out).map_err(|e| format!("{}: {e}", entry.path().display()))?;
+    }
+    Ok(out)
+}
+
+/// Add the rows of one crate's list to `out`.
+fn crate_list(entry: &fs::DirEntry, out: &mut Inventory) -> Result<(), String> {
+    let name = entry.file_name();
+    let regular = entry.file_type().map_err(|e| e.to_string())?.is_file();
+    let owner = name.to_str().filter(|_| regular);
+    let owner = owner
+        .and_then(|name| name.strip_suffix(".tsv"))
+        .ok_or("not a crate's list, NAME.tsv")?;
+    let rows = parse(&fs::read_to_string(entry.path()).map_err(|e| e.to_string())?)?;
+    if rows.is_empty() {
+        return Err("a crate without debt has no list; delete it".into());
+    }
+    for ((path, operation), count) in rows {
+        if path.split_once('/').map(|(top, _)| top) != Some(owner) {
+            return Err(format!("{path} is no file of {owner}"));
+        }
+        out.insert((path, operation), count);
+    }
+    Ok(())
+}
+
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     check_owned_boundary(root)?;
     for (paths, checked) in STORAGE_SOURCES {
@@ -760,9 +814,7 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
             }
         }
     }
-    let recorded =
-        fs::read_to_string(root.join(INVENTORY)).map_err(|e| format!("{INVENTORY}: {e}"))?;
-    compare(&parse(&recorded)?, &inventory(root)?)
+    compare(&recorded(root)?, &inventory(root)?)
 }
 
 type Checked = fn(&str) -> Result<(), String>;
@@ -1244,6 +1296,56 @@ mod tests {
         assert!(compare(&old, &parse("b.rs\tallocation-macro\t1\n").unwrap()).is_err());
         assert!(compare(&old, &Inventory::new()).is_err());
         assert!(parse("a.rs\tx\t1\na.rs\tx\t1\n").is_err());
+    }
+
+    #[test]
+    fn a_list_per_crate_takes_the_place_of_the_one_list() {
+        for path in [INVENTORY, "builder/allocation-debt/td-a.tsv"] {
+            assert!(is_record(path), "{path}");
+        }
+        for path in [
+            "builder/allocation-debt/../a.tsv",
+            "builder/allocation-debt/a.rs",
+            "builder/allocation-debts.tsv",
+        ] {
+            assert!(!is_record(path), "{path}");
+        }
+        let temp = crate::test_temp::TempDir::new("allocation-lists").unwrap();
+        let root = temp.path();
+        let rows = |owner: &str| format!("# debt\n{owner}/src/lib.rs\tallocation-macro\t2\n");
+        fs::create_dir_all(root.join("builder")).unwrap();
+        assert!(recorded(root).unwrap_err().contains(INVENTORY));
+        fs::write(root.join(INVENTORY), rows("td-a") + &rows("td-b")).unwrap();
+        let one = recorded(root).unwrap();
+        assert_eq!(one.len(), 2);
+
+        fs::create_dir(root.join(LISTS)).unwrap();
+        let list = |name: &str| root.join(LISTS).join(name);
+        for owner in ["td-a", "td-b"] {
+            fs::write(list(&format!("{owner}.tsv")), rows(owner)).unwrap();
+        }
+        assert!(recorded(root).unwrap_err().contains("delete the file"));
+        fs::remove_file(root.join(INVENTORY)).unwrap();
+        assert_eq!(recorded(root).unwrap(), one);
+
+        for (name, text, why) in [
+            (
+                "td-c.tsv",
+                rows("td-a"),
+                "td-a/src/lib.rs is no file of td-c",
+            ),
+            ("td-c.tsv", rows("td-c-d"), "is no file of td-c"),
+            ("td-c.tsv", "# debt\n".into(), "has no list"),
+            ("td-c.tsv", "td-c/src/lib.rs\n".into(), "malformed"),
+            ("td-c.txt", rows("td-c"), "not a crate's list"),
+        ] {
+            fs::write(list(name), text).unwrap();
+            let error = recorded(root).unwrap_err();
+            assert!(error.contains(name) && error.contains(why), "{error}");
+            fs::remove_file(list(name)).unwrap();
+        }
+        fs::create_dir(list("td-c.tsv")).unwrap();
+        assert!(recorded(root).unwrap_err().contains("not a crate's list"));
     }
 
     #[test]

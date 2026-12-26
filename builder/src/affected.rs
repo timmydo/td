@@ -872,7 +872,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // every staged crate tree, so no recipe key holds it, and no build step,
     // build script or test opens it: it selects no crate legs
     // (`changed_roster_crates`) and no recipe check (`check_scope`).
-    if p == crate::allocation_guard::INVENTORY {
+    if crate::allocation_guard::is_record(p) {
         sel.add_preflight("cargo-test");
         sel.add_note(
             "the allocation debt inventory is read by the allocation guard alone: the \
@@ -8273,7 +8273,7 @@ fn changed_roster_crates(roster: &[GateCrate], changed: &[String]) -> Option<Vec
         }
         // The guard runs before every cargo command; it owes nothing more,
         // and does not cost a narrowed crate its workspace exemption.
-        if p == crate::allocation_guard::INVENTORY {
+        if crate::allocation_guard::is_record(p) {
             inventory = true;
             continue;
         }
@@ -8320,7 +8320,7 @@ fn beyond_first_hop<'a>(
                 return None;
             }
             evaluator = true;
-        } else if !(workspace_only_change(path) || path == crate::allocation_guard::INVENTORY) {
+        } else if !(workspace_only_change(path) || crate::allocation_guard::is_record(path)) {
             return None;
         }
     }
@@ -8346,7 +8346,7 @@ fn close_over_changed_readers(
     let own = changed.iter().all(|p| {
         p.split_once('/')
             .is_some_and(|(owner, _)| roster.iter().any(|c| c.name == owner))
-            || p == crate::allocation_guard::INVENTORY
+            || crate::allocation_guard::is_record(p)
             || (workspace_only_change(p) && !evaluator_source(p) && !outside_document(roster, p))
     });
     let mut pending: Vec<(String, bool)> = selected.iter().map(|s| (s.clone(), own)).collect();
@@ -8461,7 +8461,7 @@ fn check_scope(root: &Path, changed: &[String], targets: &[String]) -> Option<Ve
     // otherwise leave the run unscoped.
     let changed: Vec<String> = changed
         .iter()
-        .filter(|p| *p != crate::allocation_guard::INVENTORY)
+        .filter(|p| !crate::allocation_guard::is_record(p))
         .cloned()
         .collect();
     if !runs_recipe_checks(targets)
@@ -13820,12 +13820,21 @@ mod tests {
     /// crate's change it changes nothing: not its legs and not its recipe-checks scope.
     #[test]
     fn the_debt_inventory_selects_the_guard_and_no_crate_legs() {
+        for path in [
+            crate::allocation_guard::INVENTORY,
+            "builder/allocation-debt/td-mta.tsv",
+        ] {
+            selects_the_guard_and_no_crate_legs(path);
+        }
+    }
+
+    fn selects_the_guard_and_no_crate_legs(inventory: &str) {
         let root = repo_root();
         if discover_gate_crates(&root).is_err() {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
             return;
         }
-        let inventory = crate::allocation_guard::INVENTORY.to_string();
+        let inventory = inventory.to_string();
         // Outside every staged local-source tree, so no recipe key holds it.
         let roster = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
         for line in roster.lines().filter(|l| !l.starts_with('#')) {
