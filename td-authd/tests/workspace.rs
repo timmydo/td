@@ -1629,6 +1629,43 @@ fn a_deletion_says_that_no_file_went_only_before_the_emptying() {
     assert_eq!(untouched(&UNLIMITED, ""), "");
 }
 
+/// Two creations never overlap, from the look at the slot to the mark's
+/// removal: a full ledger could give one's row to the other in between.
+#[test]
+fn creations_take_turns() {
+    let creating = Mutex::new(());
+    let running = std::sync::atomic::AtomicUsize::new(0);
+    let one = |uid| {
+        create(
+            &creating,
+            || {
+                assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0);
+                Ok(None)
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(uid)
+            },
+            |_| {
+                assert_eq!(running.fetch_sub(1, Ordering::SeqCst), 1);
+                Ok(())
+            },
+            |_| (),
+        )
+    };
+    std::thread::scope(|scope| {
+        let all: Vec<_> = (98304..98308)
+            .map(|uid| {
+                let one = &one;
+                scope.spawn(move || one(uid))
+            })
+            .collect();
+        for (thread, uid) in all.into_iter().zip(98304..) {
+            assert_eq!(thread.join().unwrap().unwrap(), uid);
+        }
+    });
+}
+
 /// A creation never goes over a sandbox that holds files or grants: that
 /// is `exists`, and nothing is allocated or unmarked. A name the ledger
 /// lacks, or a sandbox holding nothing, a deleted one among them, is
@@ -1642,7 +1679,8 @@ fn a_creation_never_goes_over_a_held_sandbox() {
     };
     for state in [held(false), held(true)] {
         let refused = create(
-            Some(state),
+            &Mutex::new(()),
+            || Ok(Some(state)),
             || panic!("allocated over a held sandbox"),
             |_| panic!("unmarked a held sandbox"),
             |_| panic!("forgot a held sandbox"),
@@ -1666,7 +1704,8 @@ fn a_creation_never_goes_over_a_held_sandbox() {
     ] {
         steps.borrow_mut().clear();
         let uid = create(
-            state,
+            &Mutex::new(()),
+            || Ok(state),
             || {
                 steps.borrow_mut().push("allocate".to_string());
                 Ok(98304)
@@ -1690,7 +1729,8 @@ fn a_creation_never_goes_over_a_held_sandbox() {
         held: false,
     });
     assert!(create(
-        free,
+        &Mutex::new(()),
+        || Ok(free),
         || Ok(98305),
         |_| panic!("unmarked another"),
         |_| panic!("forgot another")
@@ -1804,7 +1844,13 @@ fn status_names_a_sandbox_held_free_or_absent_and_a_deleted_one_refuses() {
     assert_eq!(exchange(b"delete x\n", &active, &raced), b"ok\n");
     assert_eq!(*raced.asked.borrow(), ["delete x"]);
     assert_eq!(
-        create(state(true, true), || Ok(98304), |_| Ok(()), |_| ()),
+        create(
+            &Mutex::new(()),
+            || Ok(state(true, true)),
+            || Ok(98304),
+            |_| Ok(()),
+            |_| ()
+        ),
         Err(EXISTS.into())
     );
 }
@@ -1997,7 +2043,7 @@ fn the_intake_allocates_only_at_create_and_writes_grants_only_through_the_writer
     // A creation reads the sandbox's state and destroys nothing: it
     // neither deletes, clears nor empties, so it cannot go over a held
     // sandbox; the free `create` refuses one before allocating.
-    assert!(create.contains("self.state(kind, name)?,"));
+    assert!(create.contains("|| self.state(kind, name),"));
     for absent in ["delete", "clear", "empty", "Clear"] {
         assert!(!create.contains(absent), "{absent}");
     }
@@ -2629,7 +2675,13 @@ fn a_scratch_tree_holds_files_by_its_listings() {
             held: scratch_holds(&UNLIMITED, state, other, uid)?,
             deleted: false,
         };
-        create(Some(state), || Ok(other), |_| Ok(()), |_| ())
+        create(
+            &Mutex::new(()),
+            || Ok(Some(state)),
+            || Ok(other),
+            |_| Ok(()),
+            |_| (),
+        )
     };
     assert_eq!(retry().unwrap(), other);
     fs::write(theirs.join("tmp/kept"), b"state").unwrap();
@@ -2642,6 +2694,58 @@ fn a_scratch_tree_holds_files_by_its_listings() {
     fs::set_permissions(&theirs, fs::Permissions::from_mode(0o710)).unwrap();
     assert!(retry().is_err());
     temp.cleanup().unwrap();
+}
+
+/// A stop between the ledger's new row and the account's own home is no
+/// state of the sandbox's or slot's: creating it again, and a launch,
+/// go on to firstboot, which completes it. A home of root's that is not
+/// as firstboot leaves it, or of another account, refuses.
+#[test]
+fn a_home_not_yet_the_accounts_is_completed_by_the_next_create() {
+    for kind in [Kind::Sandbox, Kind::Workspace] {
+        let temp = crate::test_temp::TempDir::new("td-workspace-begun").unwrap();
+        let base = temp.path();
+        // The test's own uid stands for root.
+        let root = fs::metadata(base).unwrap().uid();
+        let uid = root.wrapping_add(1);
+        let home = base.join(format!("{}-home", kind.as_str()));
+        let again = |uid| {
+            create(
+                &Mutex::new(()),
+                || files_state(&UNLIMITED, base, &home, uid, root).map(Some),
+                || Ok(uid),
+                |_| Ok(()),
+                |_| (),
+            )
+        };
+        let private = |mode| fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(again(uid), Ok(uid));
+        assert!(!marked(&UNLIMITED, &home, uid, root).unwrap());
+        fs::create_dir(&home).unwrap();
+        private(0o700);
+        assert_eq!(again(uid), Ok(uid));
+        assert!(!marked(&UNLIMITED, &home, uid, root).unwrap());
+
+        // Root's, but not as firstboot leaves it.
+        private(0o755);
+        assert!(again(uid).is_err());
+        private(0o700);
+        fs::write(home.join("file"), "x").unwrap();
+        assert!(again(uid).is_err());
+        assert!(marked(&UNLIMITED, &home, uid, root).is_err());
+        // The account's own, holding a file.
+        assert_eq!(again(root), Err(EXISTS.into()));
+        fs::remove_file(home.join("file")).unwrap();
+        assert_eq!(again(root), Ok(root));
+        // Neither the account's nor root's.
+        assert!(files_state(&UNLIMITED, base, &home, uid, uid.wrapping_add(1)).is_err());
+        // A link to such a home is not one.
+        let real = base.join("real");
+        fs::rename(&home, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &home).unwrap();
+        assert!(again(uid).is_err());
+        temp.cleanup().unwrap();
+    }
 }
 
 /// Workspace instances have pools of their own: at most `MAX_INSTANCES`

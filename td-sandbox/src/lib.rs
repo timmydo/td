@@ -758,6 +758,9 @@ fn run() -> io::Result<u8> {
                 "Created {name} as {}{uid}; network off",
                 workload_accounts::WORKLOAD_ACCOUNT_PREFIX
             );
+            if let Some(warning) = workload_accounts::few_left(uid) {
+                eprintln!("td-sandbox: {warning}");
+            }
         }
         "adopt" => {
             end(&mut args)?;

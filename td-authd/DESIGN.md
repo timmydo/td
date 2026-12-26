@@ -701,7 +701,7 @@ KIND<TAB>name<TAB>uid
 
 `KIND` is `application`, `sandbox` or `workspace`, and allocation writes
 all three. v1 parsed workspace and sandbox rows before anything wrote
-one, because rows are permanent and a deployment that rolls back must
+one, because a deployment that rolls back must
 still read the ledger a later one extended. Any further kind or format
 change is `td-accounts-v2`, landed in two steps: first a deployment that
 reads both versions, then one that writes v2, which may not ship until
@@ -727,20 +727,40 @@ held by two rows. It bounds the ledger to 4096 rows and 256 KiB, a 64-byte
 average row, with the same headroom reason: a bound a later deployment
 outgrows strands the rollback. Allocation, not the parser, bounds
 sandbox and workspace rows together at 2048 (`WORKLOAD_ROWS`) and each
-kind at half of that, 1024 (`WORKLOAD_KIND_ROWS`): rows are permanent,
-and any program running as the human can have root allocate a sandbox
-under any name through root's workspace intake, so cycling names would
-otherwise spend every row and leave no application install or carried
-row a place, and one kind's names would leave the other kind none,
-td-agent's workspaces none once sandboxes were cycled. A new row is
-refused for good once either bound is reached, an existing one is still
-returned, and applications keep the rest of the row and byte bounds
-(with long names the 256 KiB bound binds first, still far above the
-declared Flathub set). A ledger already holding more still parses: one
-an earlier deployment wrote may hold up to 2048 sandboxes, past the
-kind's bound, and then takes no new sandbox for good, since rows are
-never removed, nor any workspace while the two kinds hold 2048
-together.
+kind at half of that, 1024 (`WORKLOAD_KIND_ROWS`): any program running
+as the human can have root allocate a sandbox under any name through
+root's workspace intake, so cycling names would otherwise spend every
+row and leave no application install or carried row a place, and one
+kind's names would leave the other kind none, td-agent's workspaces none
+once sandboxes were cycled. Applications keep the rest of the row and
+byte bounds (with long names the 256 KiB bound binds first, still far
+above the declared Flathub set). An existing row is returned at any
+count, and a ledger already holding more still parses.
+
+At a bound that sandboxes fill, a new sandbox, or a workspace where the
+joint bound is reached, takes the place of the sandbox deleted longest
+ago, by its mark's time, in the one write of the ledger that adds it, so
+the bound is on the sandboxes that exist. Its uid is the lowest free one
+above every row of the two kinds. Such a sandbox must have
+nothing left: its home holds root's deletion mark alone, its scratch
+tree its own four directories, empty, or is absent, the grant table
+names it nowhere, no process holds its uid, no mount names it, it has no
+runtime directory, and its delegation, removed at that point, held
+neither a process nor another cgroup than its leaves; one that stays
+keeps those too. Anything else, or anything that
+cannot be read, keeps the row, and with no such sandbox the allocation
+is refused, saying to delete one or, for those deleted since the last
+start, to restart. A crash after the write leaves the new row, which the
+next try completes as any interrupted allocation. Root's intake runs one
+creation at a time, from its look at the slot to the mark's removal, so
+none finds a sandbox whose row another gives away.
+
+The emptied home stays, with its mark, so allocation, this deployment's
+and an earlier one's, never gives that uid again: a number is given once.
+The range therefore holds 32,768 creations of a sandbox that took a new
+number, deleted ones included. `td-sandbox create` says so once three
+quarters are used, and past the last a new sandbox is refused, while
+those that exist, and names whose row still stands, keep working.
 
 Every check that a uid is an application's uses the ledger's application
 range, 65536 through 98303 (`APPLICATION_UIDS`): td-login's and td-jail's
@@ -770,7 +790,7 @@ a carried row, since nothing allocates one at boot. A Flathub declaration
 (`flathub_app::FLATHUB_SOURCES`) needs none: td-authd allocates its row
 when td-software installs it.
 
-Rows are never removed. A removed application keeps its row, so a
+An application's row is never removed: a removed one keeps it, so a
 reinstall gets the same uid and no uid is ever reused. A lost ledger,
 restored offline from a copy missing later rows, forgets those
 allocations, but no allocation re-issues a uid whose home remains under
@@ -832,8 +852,10 @@ an error, never an empty ledger:
   just after any miss is seen by the next one; a stream of misses against
   an unchanged ledger costs one inspection each and no read. A failed
   read is retried once the file changes. The fresh ledger is adopted only
-  when it extends the one held: rows are never removed or moved, so one
-  that drops or moves a row is ignored, with one line on stderr. Neither
+  when it extends the one held: a deleted sandbox's row alone may go, its
+  uid nobody's, the sandbox and workspace rows no fewer and the newest uid
+  above all it held, so an earlier copy or one
+  that drops or moves a row otherwise is ignored, with one line on stderr. Neither
   an undeclared name nor a uid outside the application range causes a
   read.
 - The long-running session services, the broker, the compositor, the
@@ -937,7 +959,9 @@ refuses) and returns an existing row of the kind and name unchanged, or
 adds the lowest uid of 98304 through 131071 that no row of any kind
 holds and that the taken set above does not name, while the two kinds
 hold fewer than `WORKLOAD_ROWS` rows and the kind fewer than
-`WORKLOAD_KIND_ROWS`, then publishes the ledger as boot does. Rows are keyed by kind and name, not by human owner, as
+`WORKLOAD_KIND_ROWS`, or else, in the place of a deleted sandbox, one
+above every row ("Workload account ledger"), then publishes the ledger as
+boot does. Rows are keyed by kind and name, not by human owner, as
 applications' are: a second session owner would share them, and a
 sandbox and a workspace of one name are two accounts. There is no
 launch admission to agree with: a sandbox's or workspace's policy is
@@ -963,7 +987,9 @@ the root-owned `builders` sibling of `session` as an empty domain
 leaf and gives the account only that leaf's `cgroup.procs`. When the
 delegation offers `io`, it enables and verifies that controller too.
 Both leaves are prepared before publishing the delegation. Workspace
-rows retain the single session leaf at preparation.
+rows retain the single session leaf at preparation. A delegation already
+published keeps what runs in it; a leaf it lacks, or one whose
+preparation stopped, is made again.
 It gets no `/run/user/UID`: td-login sets no
 `XDG_RUNTIME_DIR`, and a workspace jail binds nothing of `/run`. For a row
 this allocation added, an existing home, delegation or `/run/user/UID`
@@ -2658,7 +2684,9 @@ holds any row of its name, the account's home holds anything besides
 root's deletion mark, or any directory of its scratch tree holds files.
 A slot is also held while its delegation's `cgroup.events` says `populated
 1`, which a conversation that ended without deleting its slot leaves for
-the next to refuse rather than inherit. Before firstboot publishes the tree at mode 0710, a missing child or an
+the next to refuse rather than inherit. A home that is absent, or root's,
+private and empty, holds nothing and bears no mark: a creation stopped before
+firstboot gave it to the account, and the next one completes it. Before firstboot publishes the tree at mode 0710, a missing child or an
 empty root-owned staging directory permits creation to resume. A listing
 with files counts as held even then. Root reads each top-level
 listing alone, through a descriptor that follows no link and must be the
@@ -2708,7 +2736,8 @@ or empty. A deletion's refusal that came before the emptying began, the
 order above's among them, is `no file deleted: ` and the reason. Every
 other refusal of a deletion, and an answer that never comes, leaves open
 whether files went: td-agent then tells the person that they may be gone
-(td-agent/DESIGN.md). The ledger row stays, since rows are permanent. A marked
+(td-agent/DESIGN.md). The ledger row stays until a new sandbox needs its
+place ("Workload account ledger"). A marked
 sandbox or slot takes no launch or instance and no `grant`, `revoke` or
 `network`, each refused `deleted`, until it is created again; its
 listing and `status` still answer. Views an earlier launch published

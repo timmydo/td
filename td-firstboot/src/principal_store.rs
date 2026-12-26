@@ -759,20 +759,32 @@ impl Directory {
             }
             Ok(())
         };
-        self.allocate_account(Kind::Application, name, outside, admit, prepare)
+        self.allocate_account(
+            Kind::Application,
+            name,
+            outside,
+            admit,
+            |_| Ok(false),
+            prepare,
+        )
     }
 
     /// The `kind` account `name` holds in the published ledger, allocated
     /// as `allocate` allocates an application's: `admit` judges the
     /// resulting ledger, under the lock and before anything is published,
     /// with the retained reservations and the account's uid. Its taken set
-    /// covers every kind, so a uid one kind left is never another's.
+    /// covers every kind, so a uid one kind left is never another's. A new
+    /// sandbox or workspace that finds no row takes the place of a deleted
+    /// sandbox (`gone_sandbox`), in the same write: a crash before or after
+    /// it leaves either ledger whole, and the next try completes the new
+    /// account.
     fn allocate_account(
         &self,
         kind: Kind,
         name: &str,
         outside: impl FnOnce() -> Result<BTreeSet<u32>, String>,
         admit: impl FnOnce(&Registry, &Ledger, u32) -> Result<(), String>,
+        idle: impl FnMut(u32) -> Result<bool, String>,
         prepare: impl FnOnce(u32, bool) -> Result<(), String>,
     ) -> Result<u32, String> {
         let _lock = self.lock()?;
@@ -783,7 +795,20 @@ impl Directory {
         let mut taken = outside()?;
         taken.extend(retained.applications().map(|application| application.uid));
         taken.extend(self.homes()?);
-        let (ledger, uid, new) = Ledger::parse(&text)?.allocate(kind, name, &taken)?;
+        let prior = Ledger::parse(&text)?;
+        let awaits = prior.uid_of(kind, name).is_none() && prior.awaits_sandbox(kind);
+        let gone = if awaits {
+            self.gone_sandbox(&prior, idle)?
+        } else {
+            None
+        };
+        let (ledger, uid, new) = match gone {
+            Some(gone) => {
+                let (ledger, uid) = prior.allocate_for(gone, kind, name, &taken)?;
+                (ledger, uid, true)
+            }
+            None => prior.allocate(kind, name, &taken)?,
+        };
         admit(&retained, &ledger, uid)?;
         if new {
             self.publish_as(
@@ -796,6 +821,79 @@ impl Directory {
         }
         prepare(uid, new)?;
         Ok(uid)
+    }
+
+    /// The sandbox deleted longest ago of which nothing is left: root's
+    /// mark is all its home holds, its scratch tree is empty, the grant
+    /// table names it nowhere, and `idle` finds no process, cgroup, mount
+    /// or runtime directory of its account. Whatever cannot be read keeps
+    /// its row. The home stays, so its uid is never free (`homes`).
+    fn gone_sandbox<'a>(
+        &self,
+        ledger: &'a Ledger,
+        mut idle: impl FnMut(u32) -> Result<bool, String>,
+    ) -> Result<Option<&'a str>, String> {
+        let Some(grants) = self.read_as(workload_grants::FILE_NAME, GRANTS_MODE, GRANTS_LIMIT)?
+        else {
+            return Ok(None);
+        };
+        let grants = Table::parse(&grants)?;
+        let homes = match self.child(Kind::Sandbox.homes()) {
+            Ok(homes) => homes,
+            Err(_) => return Ok(None),
+        };
+        let mut deleted: Vec<_> = ledger
+            .sandboxes()
+            .filter_map(|(name, uid)| {
+                let mark = homes.path(&format!("{uid}/{}", workload_accounts::DELETED_MARK));
+                let mark = fs::symlink_metadata(mark).ok()?;
+                (mark.is_file() && mark.uid() == self.uid)
+                    .then(|| ((mark.mtime(), mark.mtime_nsec()), name, uid))
+            })
+            .collect();
+        deleted.sort_unstable();
+        for (_, name, uid) in deleted {
+            if !grants.holds_any(Kind::Sandbox, name)
+                && self.nothing_left(&homes, uid)
+                && idle(uid).unwrap_or(false)
+            {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the account `uid` left no file: its home below `homes` lists
+    /// the deletion mark alone, and its scratch tree, when it has one, its
+    /// own directories, each empty.
+    fn nothing_left(&self, homes: &Self, uid: u32) -> bool {
+        let names = |path: PathBuf| -> std::io::Result<Vec<std::ffi::OsString>> {
+            if !fs::symlink_metadata(&path)?.is_dir() {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            fs::read_dir(path)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect()
+        };
+        if !names(homes.path(&uid.to_string())).is_ok_and(
+            |held| matches!(held.as_slice(), [mark] if mark == workload_accounts::DELETED_MARK),
+        ) {
+            return false;
+        }
+        let tree = self.path(&format!("{}/{uid}", workload_accounts::SCRATCH));
+        match fs::symlink_metadata(&tree) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        names(tree.clone()).is_ok_and(|children| {
+            children.iter().all(|child| {
+                child
+                    .to_str()
+                    .is_some_and(|child| workload_accounts::SCRATCH_NAMES.contains(&child))
+                    && names(tree.join(child)).is_ok_and(|held| held.is_empty())
+            })
+        })
     }
 
     /// The `kind` account `name` the published ledger already holds,
@@ -1122,13 +1220,16 @@ fn workload_allocatable(
 /// `delegated` reads the uids of the account cgroups that exist, which a
 /// new row avoids, as do the homes, runtime directories, passwd and group
 /// ids and retained reservations an application's allocation avoids, and
-/// every workspace scratch tree left. No caller supplies a uid.
+/// every workspace scratch tree left. With no row free it takes a deleted
+/// sandbox's, `idle` saying that nothing of an account still runs. No caller
+/// supplies a uid.
 pub(crate) fn allocate_workload(
     admission: &crate::allocation::Alloc,
     owner: u32,
     kind: Kind,
     name: &str,
     delegated: impl FnOnce() -> Result<BTreeSet<u32>, String>,
+    idle: impl FnMut(u32) -> Result<bool, String>,
     prepare: impl FnOnce(u32, bool) -> Result<(), String>,
 ) -> Result<u32, String> {
     let desired = Registry::load()?;
@@ -1137,7 +1238,7 @@ pub(crate) fn allocate_workload(
     prior.verify_installed_accounts(&desired)?;
     workload_allocatable(admission, &desired, owner, kind, name)?;
     let outside = || outside_ids(delegated);
-    directory.allocate_account(kind, name, outside, |_, _, _| Ok(()), prepare)
+    directory.allocate_account(kind, name, outside, |_, _, _| Ok(()), idle, prepare)
 }
 
 /// Root's preparation of a sandbox's or workspace's existing account at its

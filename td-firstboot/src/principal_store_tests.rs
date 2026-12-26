@@ -941,6 +941,11 @@ fn allocation_fixture(
     (temp, directory)
 }
 
+/// No deleted sandbox's row is asked for.
+fn never_idle(uid: u32) -> Result<bool, String> {
+    Err(format!("asked whether {uid} is idle"))
+}
+
 fn no_ids() -> Result<BTreeSet<u32>, String> {
     Ok(BTreeSet::new())
 }
@@ -1296,6 +1301,7 @@ fn allocate_sandbox(
         name,
         || Ok(outside),
         |_, _, _| Ok(()),
+        never_idle,
         |uid, fresh| {
             prepared.push((uid, fresh));
             Ok(())
@@ -1343,6 +1349,7 @@ fn a_sandbox_allocation_takes_a_workload_uid_once() {
             "broken",
             no_ids,
             |_, _, _| Ok(()),
+            never_idle,
             |_, _| Err("no cgroup".into()),
         )
         .is_err());
@@ -1363,6 +1370,7 @@ fn a_sandbox_allocation_takes_a_workload_uid_once() {
             "refused",
             no_ids,
             |_, _, _| Err("refused".into()),
+            never_idle,
             |_, _| Err("prepared".into()),
         )
         .is_err());
@@ -1656,6 +1664,7 @@ fn allocate_workspace(
         name,
         || Ok(outside),
         |_, _, _| Ok(()),
+        never_idle,
         |uid, fresh| {
             prepared.push((uid, fresh));
             Ok(())
@@ -1745,17 +1754,282 @@ fn a_full_workload_kind_refuses_and_leaves_the_other_its_rows() {
                 "more",
                 no_ids,
                 |_, _, _| Ok(()),
+                never_idle,
                 |_, _| Err("prepared".into()),
             )
             .unwrap_err();
-        assert!(refused.contains("bound"), "{full:?}: {refused}");
+        assert!(refused.contains("1024"), "{full:?}: {refused}");
         assert_eq!(account_ledger(&directory), before);
         let uid = directory
-            .allocate_account(other, "more", no_ids, |_, _, _| Ok(()), |_, _| Ok(()))
+            .allocate_account(
+                other,
+                "more",
+                no_ids,
+                |_, _, _| Ok(()),
+                never_idle,
+                |_, _| Ok(()),
+            )
             .unwrap();
         assert_eq!(uid, 98304 + 1024, "{other:?}");
         temp.cleanup().unwrap();
     }
+}
+
+/// A ledger holding `sandboxes` sandboxes named by number, beside a seeded
+/// grant table.
+fn full_of_sandboxes(sandboxes: usize) -> (notebook_temp::TempDir, Directory) {
+    let mut text = String::from(SEEDED);
+    for index in 0..sandboxes {
+        text.push_str(&format!("sandbox\ts{index:05}\t{}\n", 98304 + index));
+    }
+    let (temp, directory) = allocation_fixture(&Registry::parse(SESSION).unwrap(), Some(&text));
+    publish_grants(&directory, &Table::seeded());
+    (temp, directory)
+}
+
+fn publish_grants(directory: &Directory, table: &Table) {
+    directory
+        .publish_as(
+            workload_grants::FILE_NAME,
+            GRANTS_STAGED,
+            &table.encode(),
+            GRANTS_MODE,
+            GRANTS_LIMIT,
+        )
+        .unwrap();
+}
+
+/// Sandbox `index` as its deletion left it `age` seconds after 1970: a
+/// marked home and an empty scratch tree.
+fn deleted_sandbox(state: &Path, index: u32, age: u64) -> (PathBuf, PathBuf) {
+    let uid = (98304 + index).to_string();
+    let home = state.join("workloads").join(&uid);
+    let tree = state.join(workload_accounts::SCRATCH).join(&uid);
+    let mut public = DirBuilder::new();
+    public.mode(0o755).recursive(true);
+    public.create(&home).unwrap();
+    for name in workload_accounts::SCRATCH_NAMES {
+        public.create(tree.join(name)).unwrap();
+    }
+    let mark = File::create(home.join(workload_accounts::DELETED_MARK)).unwrap();
+    let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(age);
+    mark.set_times(fs::FileTimes::new().set_modified(time))
+        .unwrap();
+    (home, tree)
+}
+
+fn sandbox_where(
+    directory: &Directory,
+    name: &str,
+    idle: impl FnMut(u32) -> Result<bool, String>,
+) -> Result<u32, String> {
+    let every = |_, _: bool| Ok(());
+    directory.allocate_account(Kind::Sandbox, name, no_ids, |_, _, _| Ok(()), idle, every)
+}
+
+/// At the bound a new sandbox takes the place of the one deleted longest
+/// ago, never its number: the emptied home that stays holds that, for the
+/// deployment before this one too.
+#[test]
+fn a_new_sandbox_takes_the_place_of_the_longest_deleted() {
+    let bound = workload_accounts::WORKLOAD_KIND_ROWS;
+    // One short of the bound no sandbox gives way.
+    let (temp, directory) = full_of_sandboxes(bound - 1);
+    deleted_sandbox(temp.path(), 5, 10);
+    let last = 98304 + bound as u32 - 1;
+    assert_eq!(sandbox_where(&directory, "last", never_idle), Ok(last));
+
+    let before = Ledger::parse(&account_ledger(&directory).unwrap()).unwrap();
+    let (home, _) = deleted_sandbox(temp.path(), 9, 4);
+    let mut asked = Vec::new();
+    let uid = sandbox_where(&directory, "new", |uid| {
+        asked.push(uid);
+        Ok(true)
+    });
+    assert_eq!((uid, asked), (Ok(last + 1), vec![98313]));
+    let ledger = Ledger::parse(&account_ledger(&directory).unwrap()).unwrap();
+    assert_eq!(ledger.uid_of(Kind::Sandbox, "s00009"), None);
+    assert_eq!(ledger.sandboxes().count(), bound);
+    assert!(ledger.extends(&before) && !before.extends(&ledger));
+    assert!(home.join(workload_accounts::DELETED_MARK).is_file());
+
+    // The deleted name made again is another sandbox, with a number of its
+    // own, and the next of the deleted gives way to it.
+    assert_eq!(
+        sandbox_where(&directory, "s00009", |_| Ok(true)),
+        Ok(last + 2)
+    );
+    let ledger = Ledger::parse(&account_ledger(&directory).unwrap()).unwrap();
+    assert_eq!(ledger.uid_of(Kind::Sandbox, "s00005"), None);
+    // A reader that missed the ledger between the two follows as well.
+    assert!(ledger.extends(&before) && !before.extends(&ledger));
+
+    // Even with the rows gone, as a rollback's allocator sees them: it
+    // reads the same rows, and avoids the same homes.
+    let homes = directory.homes().unwrap();
+    let (_, uid, _) = Ledger::parse(SEEDED)
+        .unwrap()
+        .allocate(Kind::Sandbox, "old", &homes)
+        .unwrap();
+    assert!(!homes.contains(&uid) && homes.contains(&98309) && homes.contains(&98313));
+    temp.cleanup().unwrap();
+}
+
+/// A deleted sandbox of which anything is left keeps its row, and the
+/// refusal says what a person can do.
+#[test]
+fn a_deleted_sandbox_with_anything_left_keeps_its_row() {
+    type Leave = fn(&Directory, &Path, &Path);
+    let nothing: Leave = |_, _, _| {};
+    let cases: [(&str, bool, Leave); 9] = [
+        ("a live process", false, nothing),
+        ("a file at home", true, |_, home, _| {
+            fs::write(home.join("kept"), "").unwrap();
+        }),
+        ("a scratch file", true, |_, _, tree| {
+            fs::write(tree.join("shm").join("kept"), "").unwrap();
+        }),
+        ("a strange scratch entry", true, |_, _, tree| {
+            fs::create_dir(tree.join("other")).unwrap();
+        }),
+        ("no mark", true, |_, home, _| {
+            fs::remove_file(home.join(workload_accounts::DELETED_MARK)).unwrap();
+        }),
+        ("a directory for a mark", true, |_, home, _| {
+            let mark = home.join(workload_accounts::DELETED_MARK);
+            fs::remove_file(&mark).unwrap();
+            fs::create_dir(mark).unwrap();
+        }),
+        ("a link for a mark", true, |_, home, _| {
+            let mark = home.join(workload_accounts::DELETED_MARK);
+            fs::remove_file(&mark).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", mark).unwrap();
+        }),
+        ("a grant", true, |directory, _, _| {
+            let (table, _) = Table::seeded()
+                .grant(Kind::Sandbox, "s00003", Access::ReadOnly, "Downloads")
+                .unwrap();
+            publish_grants(directory, &table);
+        }),
+        ("no grant table", true, |directory, _, _| {
+            fs::remove_file(directory.path(workload_grants::FILE_NAME)).unwrap();
+        }),
+    ];
+    for (what, idle, leave) in cases {
+        let (temp, directory) = full_of_sandboxes(workload_accounts::WORKLOAD_KIND_ROWS);
+        let (home, tree) = deleted_sandbox(temp.path(), 3, 1);
+        leave(&directory, &home, &tree);
+        let before = account_ledger(&directory);
+        let refused = sandbox_where(&directory, "new", |_| Ok(idle)).unwrap_err();
+        assert!(
+            refused.contains("1024 sandboxes") && refused.contains("td-sandbox delete NAME"),
+            "{what}: {refused}"
+        );
+        assert_eq!(account_ledger(&directory), before, "{what}");
+        temp.cleanup().unwrap();
+    }
+}
+
+/// One deleted sandbox whose state cannot be read keeps its row and does
+/// not stop the search; with none to be read, the usual refusal stands.
+#[test]
+fn an_unreadable_deleted_sandbox_does_not_stop_the_search() {
+    let bound = workload_accounts::WORKLOAD_KIND_ROWS;
+    let (temp, directory) = full_of_sandboxes(bound);
+    deleted_sandbox(temp.path(), 3, 1);
+    deleted_sandbox(temp.path(), 4, 2);
+    let unreadable = |_| Err("inspect /run/user: Input/output error".to_string());
+    let before = account_ledger(&directory);
+    let refused = sandbox_where(&directory, "new", unreadable).unwrap_err();
+    assert!(refused.contains("1024 sandboxes"), "{refused}");
+    assert_eq!(account_ledger(&directory), before);
+
+    let uid = sandbox_where(&directory, "new", |uid| match uid {
+        98307 => unreadable(uid),
+        _ => Ok(true),
+    });
+    assert_eq!(uid, Ok(98304 + bound as u32));
+    let ledger = Ledger::parse(&account_ledger(&directory).unwrap()).unwrap();
+    assert_eq!(ledger.uid_of(Kind::Sandbox, "s00003"), Some(98307));
+    assert_eq!(ledger.uid_of(Kind::Sandbox, "s00004"), None);
+    temp.cleanup().unwrap();
+}
+
+/// Root stopped after the ledger's write and before the new home's
+/// creation: the new row stands, the next try completes it, and the row
+/// that went stays gone.
+#[test]
+fn a_crash_between_the_ledger_and_the_new_home_is_completed() {
+    let (temp, directory) = full_of_sandboxes(workload_accounts::WORKLOAD_KIND_ROWS);
+    deleted_sandbox(temp.path(), 3, 1);
+    let admit = |_: &Registry, _: &Ledger, _| Ok(());
+    let stopped = directory.allocate_account(
+        Kind::Sandbox,
+        "new",
+        no_ids,
+        admit,
+        |_| Ok(true),
+        |_, fresh| Err(format!("stopped, new: {fresh}")),
+    );
+    assert_eq!(stopped, Err("stopped, new: true".into()));
+    let between = account_ledger(&directory);
+    let mut prepared = Vec::new();
+    let uid = allocate_sandbox(&directory, "new", BTreeSet::new(), &mut prepared);
+    assert_eq!((uid, prepared), (Ok(99328), vec![(99328, false)]));
+    assert_eq!(account_ledger(&directory), between);
+    let ledger = Ledger::parse(&between.unwrap()).unwrap();
+    assert_eq!(ledger.uid_of(Kind::Sandbox, "s00003"), None);
+    temp.cleanup().unwrap();
+}
+
+/// Sandboxes an earlier deployment allocated past the kind's bound give
+/// way one for one, to a workspace as well, so the ledger never shrinks
+/// under a reader that holds a copy.
+#[test]
+fn sandboxes_past_the_bound_give_way_one_for_one() {
+    let (temp, directory) = full_of_sandboxes(workload_accounts::WORKLOAD_ROWS);
+    for index in 0..3 {
+        deleted_sandbox(temp.path(), index, 1 + u64::from(index));
+    }
+    let first = 98304 + workload_accounts::WORKLOAD_ROWS as u32;
+    assert_eq!(sandbox_where(&directory, "new", |_| Ok(true)), Ok(first));
+    let slot = directory.allocate_account(
+        Kind::Workspace,
+        "agent-1",
+        no_ids,
+        |_, _, _| Ok(()),
+        |_| Ok(true),
+        |_, _| Ok(()),
+    );
+    assert_eq!(slot, Ok(first + 1));
+    let text = account_ledger(&directory).unwrap();
+    assert_eq!(
+        text.lines().count(),
+        SEEDED.lines().count() + workload_accounts::WORKLOAD_ROWS
+    );
+    temp.cleanup().unwrap();
+}
+
+/// With every number given once, a new sandbox is refused in words, and
+/// one the ledger holds is still found.
+#[test]
+fn spent_numbers_refuse_a_new_sandbox_only() {
+    let (temp, directory) = full_of_sandboxes(1);
+    let all: BTreeSet<u32> = workload_accounts::WORKLOAD_UIDS.collect();
+    let mut last = all.clone();
+    last.remove(&131071);
+    let mut none = Vec::new();
+    assert_eq!(
+        allocate_sandbox(&directory, "last", last, &mut none),
+        Ok(131071)
+    );
+    let refused = allocate_sandbox(&directory, "more", all.clone(), &mut none).unwrap_err();
+    assert!(refused.contains("all 32768 sandbox account numbers are used"));
+    assert_eq!(
+        allocate_sandbox(&directory, "s00000", all, &mut none),
+        Ok(98304)
+    );
+    temp.cleanup().unwrap();
 }
 
 /// A workspace's new row avoids every scratch tree left below
@@ -1776,7 +2050,14 @@ fn a_workload_allocation_avoids_left_scratch_trees() {
                 .unwrap();
         }
         let uid = directory
-            .allocate_account(kind, "agent-1", no_ids, |_, _, _| Ok(()), |_, _| Ok(()))
+            .allocate_account(
+                kind,
+                "agent-1",
+                no_ids,
+                |_, _, _| Ok(()),
+                never_idle,
+                |_, _| Ok(()),
+            )
             .unwrap();
         assert_eq!(uid, 98305, "{kind:?}");
         temp.cleanup().unwrap();

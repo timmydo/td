@@ -1,6 +1,7 @@
 //! The workload account ledger (td-authd/DESIGN.md, "Workload account
 //! ledger"; WORKLOADS.md, "Accounts"): the uid each workload account holds,
-//! keyed by kind and name. Rows are never removed, so no uid is reused,
+//! keyed by kind and name. An application's row is never removed, a deleted
+//! sandbox's only for a new one's place, and no uid is ever reused,
 //! after an application's removal included. The file is std-only and uses
 //! no other module, so target programs include it by path: td-firstboot
 //! seeds the ledger at boot and allocates in it when td-authd installs an
@@ -33,8 +34,9 @@ pub const O_NONBLOCK: i32 = 0x800;
 /// at a 64-byte average.
 pub const MAX_BYTES: usize = 256 * 1024;
 const MAX_ROWS: usize = 4096;
-/// The sandbox and workspace rows allocation adds, together, at most. Rows
-/// are permanent and a session's programs can ask root for any sandbox or
+/// The sandbox and workspace rows allocation adds, together, at most: a
+/// deleted sandbox gives its row up for a new one's. A
+/// session's programs can ask root for any sandbox or
 /// workspace name, so without this bound they could spend every row and
 /// leave no application install or carried row a place.
 pub const WORKLOAD_ROWS: usize = 2048;
@@ -170,6 +172,8 @@ pub const KVM_SPEC_SUFFIX: &str = ".kvm";
 pub const KVM_REQUEST_PREFIX: &str = "kvm ";
 /// Root's directory of per-account scratch trees, each named by uid.
 pub const SCRATCH: &str = "workload-scratch";
+/// Root's file in the emptied home of a deleted sandbox or slot.
+pub const DELETED_MARK: &str = ".td-deleted";
 /// The fixed on-disk layout, also understood by the previous deployment.
 pub const SCRATCH_NAMES: &[&str] = &["tmp", "var-tmp", "shm", "run"];
 
@@ -392,6 +396,33 @@ pub fn valid_name(value: &str) -> bool {
         })
 }
 
+/// Why no uid is left: each was given once, and none is given
+/// again.
+fn used_up(kind: Kind) -> String {
+    let range = kind.allocated();
+    let all = range.end() - range.start() + 1;
+    match kind {
+        Kind::Application => format!("all {all} application account numbers are used"),
+        Kind::Sandbox | Kind::Workspace => format!(
+            "all {all} sandbox account numbers are used, none is given twice; reuse a deleted \
+             sandbox's name"
+        ),
+    }
+}
+
+/// What to say of a new sandbox whose account number is past three
+/// quarters of them all: numbers are given lowest first and once.
+pub fn few_left(uid: u32) -> Option<String> {
+    let all = WORKLOAD_UIDS.end() - WORKLOAD_UIDS.start() + 1;
+    let used = uid.checked_sub(*WORKLOAD_UIDS.start())? + 1;
+    (used > all / 4 * 3 && used <= all).then(|| {
+        format!(
+            "{used} of this computer's {all} sandbox account numbers have been used, and none is \
+             given twice; one made again under the name of a deleted sandbox usually keeps its number"
+        )
+    })
+}
+
 fn decimal(value: &str, range: RangeInclusive<u32>) -> Result<u32, String> {
     let number = value
         .parse::<u32>()
@@ -484,14 +515,94 @@ impl Ledger {
             .map(|kind| (*kind, uid))
     }
 
-    /// Whether this ledger holds every row of `older` at the same uid. Rows
-    /// are never removed or reassigned, so a later read of the published
-    /// ledger always does; a reader keeps its copy when one does not.
+    /// Whether this ledger may follow `older`: it holds every row of it at
+    /// the same uid, but for deleted sandboxes' rows that newer ones took
+    /// the place of. Such a row's uid is nobody's here, the sandbox and
+    /// workspace rows are no fewer, and the newest uid is above every one
+    /// of `older`'s, as is that of a given-up name made again. A copy that
+    /// lost or moved a row in any other way, an earlier one among them, is
+    /// refused: a reader keeps its own.
     pub fn extends(&self, older: &Self) -> bool {
-        older
+        let mut given_up = older
             .rows
             .iter()
-            .all(|(key, uid)| self.rows.get(key) == Some(uid))
+            .filter(|(key, uid)| self.rows.get(key) != Some(uid))
+            .peekable();
+        if given_up.peek().is_none() {
+            return true;
+        }
+        let held: BTreeSet<u32> = self.rows.values().copied().collect();
+        let newest = older.newest_workload();
+        self.workloads(None) >= older.workloads(None)
+            && self.newest_workload() > newest
+            && given_up.all(|(key, uid)| {
+                key.0 == Kind::Sandbox
+                    && !held.contains(uid)
+                    && self.rows.get(key).is_none_or(|again| Some(*again) > newest)
+            })
+    }
+
+    /// The highest uid of a sandbox or workspace.
+    fn newest_workload(&self) -> Option<u32> {
+        self.rows
+            .iter()
+            .filter(|((kind, _), _)| *kind != Kind::Application)
+            .map(|(_, uid)| *uid)
+            .max()
+    }
+
+    /// The rows of `kind`, or of sandboxes and workspaces together.
+    fn workloads(&self, kind: Option<Kind>) -> usize {
+        self.rows
+            .keys()
+            .filter(|(held, _)| kind.map_or(*held != Kind::Application, |kind| *held == kind))
+            .count()
+    }
+
+    /// Whether a new `kind` account waits for a sandbox's row to go: its
+    /// kind's or the joint bound is reached, and sandboxes are what fill it.
+    pub fn awaits_sandbox(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Application => false,
+            Kind::Sandbox => {
+                self.workloads(Some(kind)) >= WORKLOAD_KIND_ROWS
+                    || self.workloads(None) >= WORKLOAD_ROWS
+            }
+            Kind::Workspace => {
+                self.workloads(Some(kind)) < WORKLOAD_KIND_ROWS
+                    && self.workloads(None) >= WORKLOAD_ROWS
+            }
+        }
+    }
+
+    /// Every sandbox's name and uid.
+    pub fn sandboxes(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.rows
+            .iter()
+            .filter(|((kind, _), _)| *kind == Kind::Sandbox)
+            .map(|((_, name), uid)| (name.as_str(), *uid))
+    }
+
+    /// `allocate` where a new `kind` account awaits a sandbox's row: `name`
+    /// takes the place of the deleted sandbox `gone`, never its uid but one
+    /// above every sandbox's and workspace's, by which a reader tells the
+    /// ledger from an earlier one (`extends`). The caller has found that
+    /// nothing is left of `gone` but its marked, empty home, which keeps
+    /// that uid from ever being given again.
+    pub fn allocate_for(
+        &self,
+        gone: &str,
+        kind: Kind,
+        name: &str,
+        taken: &BTreeSet<u32>,
+    ) -> Result<(Self, u32), String> {
+        self.uid_of(Kind::Sandbox, gone)
+            .filter(|_| self.awaits_sandbox(kind) && self.uid_of(kind, name).is_none())
+            .ok_or("only a full ledger gives a sandbox's row to a new account")?;
+        let mut next = self.clone();
+        next.rows
+            .retain(|(kind, name), _| *kind != Kind::Sandbox || name != gone);
+        next.add(kind, name, taken, self.newest_workload())
     }
 
     /// This ledger with the carried reservations and `imported` application
@@ -527,30 +638,45 @@ impl Ledger {
         if let Some(uid) = self.uid_of(kind, name) {
             return Ok((self.clone(), uid, false));
         }
-        let count =
-            |of: &dyn Fn(Kind) -> bool| self.rows.keys().filter(|(held, _)| of(*held)).count();
-        let full = if kind == Kind::Application {
-            None
-        } else if count(&|held| held != Kind::Application) >= WORKLOAD_ROWS {
-            Some((WORKLOAD_ROWS, "sandbox and workspace"))
-        } else if count(&|held| held == kind) >= WORKLOAD_KIND_ROWS {
-            Some((WORKLOAD_KIND_ROWS, kind.as_str()))
-        } else {
-            None
-        };
-        if let Some((bound, what)) = full {
-            return Err(format!(
-                "the account ledger holds {bound} {what} accounts, its bound; refusing {name:?}"
-            ));
+        if kind != Kind::Application
+            && (self.workloads(None) >= WORKLOAD_ROWS
+                || self.workloads(Some(kind)) >= WORKLOAD_KIND_ROWS)
+        {
+            // Root's intake passes some 120 bytes of it on.
+            return Err(if self.awaits_sandbox(kind) {
+                format!(
+                    "{} sandboxes, the most there can be: `td-sandbox delete NAME` one; if you \
+                     have, restart first",
+                    self.workloads(Some(Kind::Sandbox))
+                )
+            } else {
+                format!(
+                    "all {WORKLOAD_KIND_ROWS} {} accounts are held",
+                    kind.as_str()
+                )
+            });
         }
+        let (next, uid) = self.add(kind, name, taken, None)?;
+        Ok((next, uid, true))
+    }
+
+    /// This ledger with a new row for `name`, at the lowest free uid that
+    /// is above `above`.
+    fn add(
+        &self,
+        kind: Kind,
+        name: &str,
+        taken: &BTreeSet<u32>,
+        above: Option<u32>,
+    ) -> Result<(Self, u32), String> {
         let held: BTreeSet<u32> = self.rows.values().copied().collect();
         let uid = kind
             .allocated()
-            .find(|uid| !held.contains(uid) && !taken.contains(uid))
-            .ok_or_else(|| format!("no {} uid is free for {name:?}", kind.as_str()))?;
+            .find(|uid| Some(*uid) > above && !held.contains(uid) && !taken.contains(uid))
+            .ok_or_else(|| used_up(kind))?;
         let mut next = self.clone();
         next.insert(kind, name, uid)?;
-        Ok((next.checked()?, uid, true))
+        Ok((next.checked()?, uid))
     }
 
     fn insert(&mut self, kind: Kind, name: &str, uid: u32) -> Result<(), String> {
@@ -898,6 +1024,33 @@ mod tests {
         assert_eq!((uid, new), (98305, true));
     }
 
+    /// A row that took a deleted sandbox's place is above every other, so a
+    /// reader tells the ledger from the one before it.
+    #[test]
+    fn a_ledger_follows_only_one_that_came_before_it() {
+        let none = BTreeSet::new();
+        let row = |n: usize| format!("sandbox\ts{n:05}\t{}\n", 98306 + n);
+        let rows: String = (0..WORKLOAD_KIND_ROWS).map(row).collect();
+        let full = Ledger::parse(&format!("{SEEDED}{rows}")).unwrap();
+        assert!(full.allocate(Kind::Sandbox, "new", &none).is_err());
+        let above = 98306 + WORKLOAD_KIND_ROWS as u32;
+        // 98304 is free, and below.
+        let (next, uid) = full
+            .allocate_for("s00007", Kind::Sandbox, "new", &none)
+            .unwrap();
+        assert_eq!(uid, above);
+        let (again, uid) = next
+            .allocate_for("s00003", Kind::Sandbox, "s00007", &none)
+            .unwrap();
+        assert_eq!(uid, above + 1);
+        for (later, older) in [(&next, &full), (&again, &next), (&again, &full)] {
+            assert!(later.extends(older) && !older.extends(later));
+        }
+        // Its rows as many, one is gone and one stands at another uid.
+        let moved = rows.replace("s00004\t98310", "s00004\t98304");
+        let moved = Ledger::parse(&format!("{SEEDED}{moved}")).unwrap();
+        assert!(!moved.extends(&full) && !moved.extends(&again));
+    }
     #[test]
     fn allocation_refuses_exhaustion_and_invalid_names() {
         let ledger = seeded();

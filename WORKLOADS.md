@@ -276,7 +276,9 @@ every application row the reservation ledger retains, so a former
 install's Claude Code keeps 65539. Rows are keyed by kind and name,
 not by human owner, sandboxes' and workspaces' as applications': a
 second human would share them, and serving one is a later decision.
-Sandbox and workspace rows stop at 2048 together and at 1024 each, so a
+Sandbox and workspace rows stop at 2048 together and at 1024 each, where
+a new sandbox takes the place of a deleted one of which nothing is left,
+never its uid, so a
 session that cycles sandbox names can spend neither the rows
 applications need nor td-agent's workspace rows; a workspace's name is
 one of td-agent's own slots, so spending those only makes slots
@@ -286,7 +288,7 @@ The sandbox account's cgroup has two shared leaves. Launches enter
 `session`. A native development sandbox can move its td-builder check
 host and descendants into `builders` through one membership file
 (applications/jail.md, “The workspace kind”). Both leaves belong to
-the same permanent account and are drained together on deletion.
+the same account and are drained together on deletion.
 
 ## Grants
 

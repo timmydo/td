@@ -526,6 +526,7 @@ fn run_with_primary(
                 kind,
                 &name,
                 application_runtime::delegated_uids,
+                application_runtime::idle_accounts(),
                 |uid, fresh| {
                     application_state::create_workload(admission, kind, uid, fresh)?;
                     application_runtime::ensure(admission, uid, fresh, kind)

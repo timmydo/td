@@ -180,7 +180,8 @@ times, until the home lists empty. Root then marks the emptied home
 deleted with a file of its own, `.td-deleted`, made new and never through
 a link; a marked sandbox takes no launch and no grant change, refused
 `deleted`, until it is created again, which takes the mark. The ledger
-row stays: rows are permanent, and a sandbox created again under the
+row stays until a new sandbox needs its place (td-authd/DESIGN.md,
+"Workload account ledger"), and until then a sandbox created again under the
 name gets the same account, empty. Views a deleted sandbox's earlier
 launch published are released at its account's next launch or at
 shutdown.

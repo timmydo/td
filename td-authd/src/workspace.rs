@@ -106,7 +106,7 @@ const EMPTY_DEPTH: usize = 128;
 const EMPTY_PASSES: usize = 4;
 /// Root's mark in a deleted sandbox's emptied home: a root-owned file the
 /// account, which runs only in a launch a mark refuses, never gets to.
-const DELETED_MARK: &str = ".td-deleted";
+const DELETED_MARK: &str = accounts::DELETED_MARK;
 /// The refusals td-sandbox reads by their words: a creation over a
 /// sandbox that holds files or grants, and a launch or grant change of a
 /// deleted one.
@@ -1615,6 +1615,13 @@ fn empty_pass(
     Ok(())
 }
 
+fn open_home(home: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_DIRECTORY)
+        .open(home)
+}
+
 /// The account `uid`'s home, opened by root without following a link and
 /// required to be the account's: root reads only its top-level listing
 /// and one fixed name in it, and walks nothing.
@@ -1623,10 +1630,7 @@ fn owned_home(
     home: &Path,
     uid: u32,
 ) -> Result<fs::File, String> {
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_DIRECTORY)
-        .open(home)
+    let directory = open_home(home)
         .map_err(|e| request_message(admission, format_args!("open {}: {e}", home.display())))?;
     let owner = directory
         .metadata()
@@ -1639,6 +1643,41 @@ fn owned_home(
         ));
     }
     Ok(directory)
+}
+
+/// `owned_home`, or none while the account's creation is still to be
+/// completed: the home is absent, or root's, private and empty as td-firstboot
+/// makes it before it gives it to the account.
+fn begun_home(
+    admission: &dyn allocation::Reservations,
+    home: &Path,
+    uid: u32,
+    root: u32,
+) -> Result<Option<fs::File>, String> {
+    let directory = match open_home(home) {
+        Ok(directory) => directory,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(request_message(
+                admission,
+                format_args!("open {}: {e}", home.display()),
+            ))
+        }
+    };
+    let metadata = directory.metadata().map_err(|e| request_io(admission, e))?;
+    if metadata.uid() == uid {
+        return Ok(Some(directory));
+    }
+    let mut listing = fs::read_dir(fd_entry(&directory, None, &mut [0; 32])?)
+        .map_err(|e| request_message(admission, format_args!("list {}: {e}", home.display())))?;
+    if metadata.uid() != root || metadata.mode() & 0o7777 & !0o700 != 0 || listing.next().is_some()
+    {
+        return Err(request_message(
+            admission,
+            format_args!("{} is neither the account's nor a new one", home.display()),
+        ));
+    }
+    Ok(None)
 }
 
 fn mark_path<'a>(directory: &fs::File, storage: &'a mut [u8]) -> Result<&'a Path, String> {
@@ -1658,8 +1697,10 @@ fn marked(
     uid: u32,
     marker: u32,
 ) -> Result<bool, String> {
-    let directory = owned_home(admission, home, uid)?;
-    Ok(is_mark(mark_path(&directory, &mut [0; 64])?, marker))
+    match begun_home(admission, home, uid, marker)? {
+        Some(directory) => Ok(is_mark(mark_path(&directory, &mut [0; 64])?, marker)),
+        None => Ok(false),
+    }
 }
 
 /// Whether the account `uid`'s home holds anything but the deletion mark,
@@ -1670,7 +1711,9 @@ fn holds_files(
     uid: u32,
     marker: u32,
 ) -> Result<bool, String> {
-    let directory = owned_home(admission, home, uid)?;
+    let Some(directory) = begun_home(admission, home, uid, marker)? else {
+        return Ok(false);
+    };
     let mut storage = [0; 64];
     for entry in fs::read_dir(fd_entry(&directory, None, &mut storage)?)
         .map_err(|e| request_message(admission, format_args!("list {}: {e}", home.display())))?
@@ -1681,6 +1724,22 @@ fn holds_files(
         }
     }
     Ok(false)
+}
+
+/// What the home and the scratch tree below `base` say of the account `uid`.
+fn files_state(
+    admission: &dyn allocation::Reservations,
+    base: &Path,
+    home: &Path,
+    uid: u32,
+    root: u32,
+) -> Result<State, String> {
+    Ok(State {
+        uid,
+        deleted: marked(admission, home, uid, root)?,
+        held: holds_files(admission, home, uid, root)?
+            || scratch_holds(admission, base, uid, root)?,
+    })
 }
 
 /// Marks the emptied home of the deleted account `uid`: a new file, never
@@ -2086,11 +2145,13 @@ trait Serve {
 
 /// What the service keeps of workspace accounts while it runs: the plans
 /// their running instances hold, by account and launch, whose union its
-/// views are; and which accounts td-firstboot prepared since it started.
+/// views are; which accounts td-firstboot prepared since it started; and
+/// the turn creations take.
 #[derive(Default)]
 struct Instances {
     plans: Mutex<Plans>,
     prepared: Mutex<HashMap<u32, ()>>,
+    creating: Mutex<()>,
 }
 
 /// Each account's running instances' plans, by launch id.
@@ -2538,19 +2599,15 @@ impl Serve for Root<'_> {
         };
         let mut storage = [0; 64];
         let home = home_path(kind, uid, &mut storage)?;
-        let held = grant_views::read_table()?.holds_any(kind, name)
-            || holds_files(self.admission, home, uid, 0)?
-            || scratch_holds(self.admission, Path::new(accounts::DIRECTORY), uid, 0)?
+        let mut state = files_state(self.admission, Path::new(accounts::DIRECTORY), home, uid, 0)?;
+        state.held = state.held
+            || grant_views::read_table()?.holds_any(kind, name)
             || (kind == Kind::Workspace
                 && delegation_of(self.admission, Path::new(CGROUPS), uid)?
                     .map(|directory| populated(self.admission, &directory))
                     .transpose()?
                     .unwrap_or(false));
-        Ok(Some(State {
-            uid,
-            deleted: marked(self.admission, home, uid, 0)?,
-            held,
-        }))
+        Ok(Some(state))
     }
 
     fn create(&self, kind: Kind, name: &str) -> Result<u32, Cow<'static, str>> {
@@ -2559,7 +2616,8 @@ impl Serve for Root<'_> {
             _ => &application::ALLOCATE_SANDBOX,
         };
         create(
-            self.state(kind, name)?,
+            &self.instances.creating,
+            || self.state(kind, name),
             || application::admit(self.admission, allocate, primary_account::UID, name),
             |uid| unmark(self.admission, home_path(kind, uid, &mut [0; 64])?, uid, 0),
             |uid| self.instances.forget(uid),
@@ -2646,12 +2704,19 @@ fn supervise_instance(
 /// a deletion's mark is taken from it (`unmark`): a deleted sandbox or
 /// slot, its home empty and its rows cleared, is created again fresh, and
 /// its account is prepared again at its next launch (`forget`).
+///
+/// One creation runs at a time (`creating`), from its look at the slot to
+/// the mark's removal: with the ledger full, another's allocation may give
+/// a marked sandbox's row away, which this one may have just found.
 fn create(
-    state: Option<State>,
+    creating: &Mutex<()>,
+    state: impl FnOnce() -> Result<Option<State>, String>,
     allocate: impl FnOnce() -> Result<u32, String>,
     unmark: impl FnOnce(u32) -> Result<(), String>,
     forget: impl FnOnce(u32),
 ) -> Result<u32, Cow<'static, str>> {
+    let _one = creating.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = state()?;
     if state.is_some_and(|state| state.held) {
         return Err(Cow::Borrowed(EXISTS));
     }

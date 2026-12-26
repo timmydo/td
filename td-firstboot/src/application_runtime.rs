@@ -21,6 +21,8 @@ const NONBLOCK: i32 = 0x800;
 const CONTROLLERS: &[&str] = &["cpu", "memory", "pids"];
 const CONTROL_LIMIT: u64 = 4096;
 const MOUNT_LIMIT: u64 = 1024 * 1024;
+/// `ESRCH`, for a process that ended while its status was read.
+const NO_SUCH_PROCESS: i32 = 3;
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -229,15 +231,25 @@ pub(crate) fn ensure(
     let runtime = crate::principal_store::application_runtime_owner(uid)?;
     let steps = ensure_steps(admission, uid, fresh, found, runtime)?;
     let label = steps.label;
-    if steps.delegate {
-        delegate(name, uid, label, kind == Kind::Sandbox).map_err(|error| {
-            crate::allocation::format_in(
-                admission,
-                format_args!("prepare {label} uid {uid} cgroup: {error}"),
-            )
-            .unwrap_or_default()
-        })?;
-    }
+    let sandbox = kind == Kind::Sandbox;
+    let delegated = if steps.delegate {
+        delegate(name, uid, label, sandbox)
+    } else {
+        hierarchy()
+            .and_then(|hierarchy| directory(&at(&hierarchy, name), &[uid]))
+            .and_then(|app| {
+                complete(&at(&app, "."), uid, sandbox, |leaf| {
+                    prepare_leaf(&app, leaf, uid)
+                })
+            })
+    };
+    delegated.map_err(|error| {
+        crate::allocation::format_in(
+            admission,
+            format_args!("prepare {label} uid {uid} cgroup: {error}"),
+        )
+        .unwrap_or_default()
+    })?;
     if steps.runtime {
         crate::principal_store::prepare_application_runtime(uid).map_err(|error| {
             crate::allocation::format_in(
@@ -263,9 +275,9 @@ struct Steps {
 }
 
 /// `ensure`'s decision for `uid`, from the owners of its delegation and its
-/// `/run/user/UID` as found. A delegation published to `uid` is trusted as
-/// complete: `delegate` assigns the cgroup to the account only as its last
-/// step. The runtime directory is judged for a sandbox's account too, though
+/// `/run/user/UID` as found. A delegation published to `uid` is not made
+/// again, since `delegate` assigns the cgroup to the account only as its
+/// last step; `ensure` gives it the leaves it lacks. The runtime directory is judged for a sandbox's account too, though
 /// none is made for it, as a defence: a fresh account refuses one it owns,
 /// and any account one of another owner, which allocation avoided.
 fn ensure_steps(
@@ -327,6 +339,172 @@ fn delegations_in(root: &Path) -> Result<BTreeSet<u32>, String> {
         crate::principal_store::uid_entries(root, prefix, &mut uids)?;
     }
     Ok(uids)
+}
+
+/// Whether nothing of a deleted sandbox's account is alive: no process
+/// runs as it, no mount names it and it has no runtime directory. Its
+/// cgroup, empty since the deletion, is then removed, which the kernel
+/// refuses while it holds a process. The processes and mounts are read
+/// once, at the first account asked for.
+pub(crate) fn idle_accounts() -> impl FnMut(u32) -> Result<bool, String> {
+    let read = || -> Result<(BTreeSet<u32>, String), String> {
+        Ok((
+            process_uids(Path::new("/proc"))
+                .map_err(|error| format!("list the running accounts: {error}"))?,
+            File::open("/proc/self/mountinfo")
+                .and_then(|file| bounded(file, MOUNT_LIMIT))
+                .map_err(|error| format!("read the mounts: {error}"))?,
+        ))
+    };
+    let mut alive = None;
+    move |uid| {
+        let (running, mounts) = alive
+            .get_or_insert_with(read)
+            .as_ref()
+            .map_err(String::clone)?;
+        let name = delegation(uid).ok_or("invalid workload account uid")?;
+        let name = name.to_string();
+        if running.contains(&uid)
+            || mounts_name(mounts, uid, &name)
+            || crate::principal_store::application_runtime_owner(uid)?.is_some()
+        {
+            return Ok(false);
+        }
+        let hierarchy =
+            hierarchy().map_err(|error| format!("open the cgroup hierarchy: {error}"))?;
+        Ok(remove_empty(&at(&hierarchy, &name)))
+    }
+}
+
+/// Every uid, real, effective, saved and filesystem, a process holds.
+fn process_uids(proc: &Path) -> io::Result<BTreeSet<u32>> {
+    let mut uids = BTreeSet::new();
+    for entry in fs::read_dir(proc)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name
+            .as_encoded_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        let status = match File::open(entry.path().join("status")) {
+            Ok(file) => bounded(file, 64 * 1024),
+            Err(error) => Err(error),
+        };
+        // One that ended meanwhile holds nothing.
+        let status = match status {
+            Ok(status) => status,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(NO_SUCH_PROCESS) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let held = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .ok_or_else(|| invalid("a process names no uid"))?;
+        for uid in held.split_ascii_whitespace() {
+            uids.insert(uid.parse().map_err(|_| invalid("a process's uid"))?);
+        }
+    }
+    Ok(uids)
+}
+
+/// Whether a mount's source or mount point has the account's uid or
+/// delegation among its names.
+fn mounts_name(mountinfo: &str, uid: u32, delegation: &str) -> bool {
+    let uid = uid.to_string();
+    mountinfo.lines().any(|line| {
+        line.split_ascii_whitespace().any(|field| {
+            field
+                .split('/')
+                .skip(1)
+                .any(|name| name == uid || name == delegation)
+        })
+    })
+}
+
+/// The leaves of a delegation.
+fn leaves(sandbox: bool) -> &'static [&'static str] {
+    if sandbox {
+        &["session", "builders"]
+    } else {
+        &["session"]
+    }
+}
+
+/// Removes the cgroup at `path` with the leaves a delegation has. False
+/// when it stays, whole: a process or another cgroup is in it.
+fn remove_empty(path: &Path) -> bool {
+    let absent = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    if fs::symlink_metadata(path).is_err_and(|error| absent(&error)) {
+        return true;
+    }
+    if !holds_nothing(path).unwrap_or(false) {
+        return false;
+    }
+    for leaf in leaves(true) {
+        if fs::remove_dir(path.join(leaf)).is_err_and(|error| !absent(&error)) {
+            return false;
+        }
+    }
+    fs::remove_dir(path).is_ok()
+}
+
+/// Whether the cgroup at `path` has no process below it and no cgroup but
+/// its own leaves, themselves without one.
+fn holds_nothing(path: &Path) -> io::Result<bool> {
+    match File::open(path.join("cgroup.events")) {
+        Ok(events) => {
+            if !bounded(events, CONTROL_LIMIT)?
+                .lines()
+                .any(|line| line == "populated 0")
+            {
+                return Ok(false);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if !leaves(true).iter().any(|leaf| entry.file_name() == *leaf) {
+            return Ok(false);
+        }
+        for below in fs::read_dir(entry.path())? {
+            if below?.file_type()?.is_dir() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Makes again, by `make`, each leaf of the published delegation `app` that
+/// is absent or whose preparation stopped: `prepare_leaf` gives `uid` its
+/// `cgroup.procs` last. A leaf in use is whole.
+fn complete(
+    app: &Path,
+    uid: u32,
+    sandbox: bool,
+    mut make: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    for leaf in leaves(sandbox) {
+        match fs::symlink_metadata(app.join(leaf).join("cgroup.procs")) {
+            Ok(procs) if procs.uid() == uid => {}
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => make(leaf)?,
+        }
+    }
+    Ok(())
 }
 
 /// The owner of the unified hierarchy's child `name`, if there is one.
@@ -411,14 +589,12 @@ fn delegate(name: &str, uid: u32, kind: &str, sandbox: bool) -> io::Result<()> {
     if io && !has_io(&active) {
         return Err(invalid("sandbox io controller did not read back"));
     }
-    let session = prepare_leaf(&app, "session", uid)?;
-    if sandbox {
-        prepare_leaf(&app, "builders", uid)?;
+    for leaf in leaves(sandbox) {
+        prepare_leaf(&app, leaf, uid)?;
     }
     for name in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
         assign(&control(&app, name, false, uid)?, uid)?;
     }
-    assign(&control(&session, "cgroup.threads", false, uid)?, uid)?;
     // Delegate the directory only after controllers and ownership read back.
     assign(&app, uid)
 }
@@ -429,7 +605,7 @@ fn has_io(controllers: &str) -> bool {
         .any(|word| word == "io")
 }
 
-fn prepare_leaf(app: &File, name: &str, uid: u32) -> io::Result<File> {
+fn prepare_leaf(app: &File, name: &str, uid: u32) -> io::Result<()> {
     let leaf = create(app, name, 0)?;
     if read(&leaf, "cgroup.type", 0)? != "domain"
         || !read(&leaf, "cgroup.procs", uid)?.is_empty()
@@ -441,14 +617,109 @@ fn prepare_leaf(app: &File, name: &str, uid: u32) -> io::Result<File> {
         )));
     }
     assign(&leaf, 0)?;
-    assign(&control(&leaf, "cgroup.procs", false, uid)?, uid)?;
-    Ok(leaf)
+    if name == "session" {
+        assign(&control(&leaf, "cgroup.threads", false, uid)?, uid)?;
+    }
+    // Last: `complete` takes it for the sign of a whole leaf.
+    assign(&control(&leaf, "cgroup.procs", false, uid)?, uid)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_account_is_found_by_its_processes_mounts_and_cgroup() {
+        let temp = td_fs::TempDir::new("td-idle-account").unwrap();
+        let proc = temp.path().join("proc");
+        for (name, status) in [
+            ("1", "Name:\tinit\nUid:\t0\t0\t0\t0\n"),
+            ("77", "Name:\tsh\nUid:\t1000\t98304\t98305\t98306\n"),
+            ("self", "no process\n"),
+        ] {
+            fs::create_dir_all(proc.join(name)).unwrap();
+            fs::write(proc.join(name).join("status"), status).unwrap();
+        }
+        // One that ended after the listing.
+        fs::create_dir(proc.join("78")).unwrap();
+        assert_eq!(
+            process_uids(&proc).unwrap(),
+            BTreeSet::from([0, 1000, 98304, 98305, 98306])
+        );
+        fs::write(proc.join("78").join("status"), "Name:\tsh\n").unwrap();
+        assert!(process_uids(&proc).is_err());
+
+        let mounts = "98304 1 0:98304 / /var rw - btrfs /dev/x rw\n40 1 0:5 / /var/lib/td/grant-views/98305/0 rw - btrfs /dev/x rw\n41 1 0:6 /td-workload-98306/session /mnt rw - cgroup2 c rw\n";
+        for (uid, named) in [(98304, false), (98305, true), (98306, true), (9830, false)] {
+            let name = delegation(98304.max(uid)).unwrap().to_string();
+            assert_eq!(mounts_name(mounts, uid, &name), named, "{uid}");
+        }
+
+        let cgroup = temp.path().join("cgroup");
+        assert!(remove_empty(&cgroup), "none is nothing left");
+        for leaf in ["session", "builders"] {
+            fs::create_dir_all(cgroup.join(leaf)).unwrap();
+        }
+        assert!(remove_empty(&cgroup) && !cgroup.exists());
+        temp.cleanup().unwrap();
+    }
+
+    /// A delegation that stays keeps its leaves, whatever keeps it, so the
+    /// account can still start.
+    #[test]
+    fn a_delegation_is_removed_whole_or_not_at_all() {
+        let temp = td_fs::TempDir::new("td-idle-delegation").unwrap();
+        let cgroup = temp.path().join("cgroup");
+        for leaf in leaves(true) {
+            fs::create_dir_all(cgroup.join(leaf)).unwrap();
+        }
+        let whole = || leaves(true).iter().all(|leaf| cgroup.join(leaf).is_dir());
+        for nested in ["nested", "session/nested", "builders/nested"] {
+            fs::create_dir(cgroup.join(nested)).unwrap();
+            assert!(!remove_empty(&cgroup) && whole(), "{nested}");
+            fs::remove_dir(cgroup.join(nested)).unwrap();
+        }
+        let events = cgroup.join("cgroup.events");
+        for text in ["populated 1\nfrozen 0\n", ""] {
+            fs::write(&events, text).unwrap();
+            assert!(!remove_empty(&cgroup) && whole(), "{text}");
+        }
+        fs::remove_file(events).unwrap();
+        assert!(remove_empty(&cgroup) && !cgroup.exists());
+        temp.cleanup().unwrap();
+    }
+
+    /// Whatever took a leaf of a published delegation away, or stopped its
+    /// preparation, the next preparation makes that leaf and no other.
+    #[test]
+    fn a_published_delegation_gets_its_missing_leaves_again() {
+        let temp = td_fs::TempDir::new("td-delegation-leaves").unwrap();
+        let app = temp.path();
+        let uid = fs::metadata(app).unwrap().uid();
+        let completed = |uid, sandbox| {
+            let mut made = Vec::new();
+            complete(app, uid, sandbox, |leaf| {
+                made.push(leaf.to_string());
+                fs::create_dir_all(app.join(leaf))?;
+                fs::write(app.join(leaf).join("cgroup.procs"), "")
+            })
+            .unwrap();
+            made
+        };
+        assert_eq!(completed(uid, false), ["session"]);
+        assert_eq!(completed(uid, true), ["builders"]);
+        assert!(completed(uid, true).is_empty());
+        for leaf in leaves(true) {
+            fs::remove_dir_all(app.join(leaf)).unwrap();
+            assert_eq!(completed(uid, true), [*leaf]);
+            // Made, but its membership file not yet the account's.
+            fs::remove_file(app.join(leaf).join("cgroup.procs")).unwrap();
+            assert_eq!(completed(uid, true), [*leaf]);
+        }
+        assert_eq!(completed(uid + 1, true), leaves(true));
+        temp.cleanup().unwrap();
+    }
 
     #[test]
     fn optional_io_is_a_whole_controller_name() {

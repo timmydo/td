@@ -359,6 +359,52 @@ mod account_ledger_reader {
         let moved = Ledger::parse(&LEDGER.replace("65537", "65539")).unwrap();
         assert!(!moved.extends(&earlier));
         assert!(earlier.extends(&Ledger::default()));
+        // A deleted sandbox's row may go for a new one's, and only so.
+        let held = "sandbox\told\t98304\nsandbox\tother\t98305\nworkspace\tagent-1\t98306\n";
+        let holding = Ledger::parse(&format!("{LEDGER}{held}")).unwrap();
+        for (now, follows) in [
+            (
+                "sandbox\tnew\t98307\nsandbox\tother\t98305\nworkspace\tagent-1\t98306\n",
+                true,
+            ),
+            (
+                "sandbox\tother\t98305\nworkspace\tagent-1\t98306\nworkspace\tagent-2\t98307\n",
+                true,
+            ),
+            // Its name made again since.
+            (
+                "sandbox\told\t98307\nsandbox\tother\t98305\nworkspace\tagent-1\t98306\n",
+                true,
+            ),
+            // Fewer rows, the number given again, a row at a freed or a lower
+            // number, a slot's gone.
+            ("sandbox\tother\t98305\nworkspace\tagent-1\t98306\n", false),
+            (
+                "sandbox\tnew\t98304\nsandbox\tother\t98305\nworkspace\tagent-1\t98306\n",
+                false,
+            ),
+            (
+                "sandbox\tnew\t98307\nsandbox\tother\t98304\nworkspace\tagent-1\t98306\n",
+                false,
+            ),
+            (
+                "sandbox\tnew\t98307\nsandbox\told\t98304\nsandbox\tother\t98305\n",
+                false,
+            ),
+        ] {
+            let next = Ledger::parse(&format!("{LEDGER}{now}")).unwrap();
+            assert_eq!(next.extends(&holding), follows, "{now}");
+        }
+        // An application's row never goes, whatever comes.
+        let short = "td-accounts-v1\napplication\tfirefox\t65536\nsandbox\told\t98304\nsandbox\tother\t98305\nsandbox\tzz\t98308\nworkspace\tagent-1\t98306\n";
+        assert!(!Ledger::parse(short).unwrap().extends(&holding));
+        // The warning starts past three quarters of the numbers.
+        use crate::workload_accounts::few_left;
+        assert_eq!(few_left(98304 + 24575), None);
+        assert!(few_left(98304 + 24576)
+            .unwrap()
+            .contains("24577 of this computer's 32768"));
+        assert!(few_left(131071).is_some() && few_left(65536).is_none());
     }
 
     /// A republished ledger has another stamp, an untouched one the same;
