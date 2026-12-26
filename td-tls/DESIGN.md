@@ -465,7 +465,12 @@ Handshake storage bounds a peer's largest message; one that does not fit is
 refused at its header. Messages other than Certificate have limits of their
 own, all below 17 KiB. A server presents at most eight certificates and 64
 KiB, `MAX_CHAIN`. `room_for` a chain is that and 2 KiB for all that goes with
-it: what storage needs on either side, and a server's output. A server that
+it: what a server's storage and its output need. A client's needs
+`room_to_read`, by the oldest version it starts with. In TLS 1.2 a server may
+ask for a certificate behind its own, which the client still keeps, in as much
+as 16 KiB of names of authorities; so that is added, and a chain with less
+behind it may take the rest. In TLS 1.3 it asks before,
+and storage of 16 KiB is enough for a short chain too. A server that
 lends less than its identity's chain needs fails that handshake with
 `internal_error`. A peer may have limits of its own: Rustls takes no
 certificates of more than 64 KiB with their framing.
@@ -474,7 +479,8 @@ certificates of more than 64 KiB with their framing.
 
 | For | How much | Until |
 | --- | --- | --- |
-| a handshake's storage, on a client | `room_for` the longest chain it reads: 66 KiB for 64 | the handshake is done |
+| a handshake's storage, on a client from TLS 1.2 on | `room_to_read` the longest chain it takes: 82 KiB for 64 | the handshake is done |
+| the same, on a client of TLS 1.3 alone | the same function: 66 KiB for 64, and 16 at least | the same |
 | the same, on a server that asks for nothing | `MAX_HELLO`, 16 KiB, or `room_for` its own chain if that is more | the same |
 | the same, on a server that asks for a certificate | `room_for` the longer of the two chains, and `MAX_HELLO` at least | the same |
 | a record, lent for one call | `MAX_RECORD` | the call returns |
@@ -577,7 +583,7 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 | 1 to 16 identities, 512 exact names, a name required (HTTPS) or not (SMTP) | the routing the facade has, inside `Service::identity` |
 | a changed name after a retry refused | td-tls |
 | an address asked for, or a name with a trailing dot, refused | `Asked`, the name as it was sent, which `Service::identity` refuses |
-| an identity of eight certificates and 64 KiB, and as much from a peer | `MAX_CHAIN`, with `room_for` it lent |
+| an identity of eight certificates and 64 KiB, and as much from a peer | `MAX_CHAIN`, with `room_for` or `room_to_read` it lent |
 | a live change of certificate | a session keeps its `ServerConfig` and makes a `Service` of it for each record |
 | STARTTLS | a new handshake on the same stream; what was buffered before it is the caller's to refuse |
 | a clean close told from a cut | `Connection::is_peer_closed`, which `transport_eof` asks |

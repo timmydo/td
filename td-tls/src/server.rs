@@ -25,8 +25,8 @@ use td_x509::{Certificate, PublicKey, Reader};
 /// The longest chain a server presents, in all.
 pub const MAX_CHAIN: usize = 1 << 16;
 
-/// The room for a chain of this many bytes and all that goes with it: in the
-/// handshake's storage, whichever side presents it, and on a server in `out`.
+/// The room for a chain of this many bytes and all that goes with it: in a
+/// server's storage, whichever side presents it, and in its `out`.
 pub const fn room_for(chain: usize) -> usize {
     chain.saturating_add(2048)
 }

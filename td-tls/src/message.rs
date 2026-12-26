@@ -676,10 +676,11 @@ fn asked(value: &[u8]) -> Result<Asked<'_>, Error> {
     let mut value = Reader::new(value);
     let mut list = Reader::new(value.run16()?);
     value.end()?;
-    // A name of any kind begins with its length (RFC 6066 3).
+    // A name of any kind begins with its length, and a host's is not empty (RFC
+    // 6066 3).
     let mut entry = || {
         let (kind, name) = (list.u8()?, list.run16()?);
-        if name.is_empty() {
+        if kind == 0 && name.is_empty() {
             return Err(Error::Decode);
         }
         Ok((kind, name, list.is_empty()))

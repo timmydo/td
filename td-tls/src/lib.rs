@@ -28,7 +28,7 @@ mod suite;
 mod tests;
 mod wire;
 
-pub use client::{ClientHandshake, MAX_FLIGHT};
+pub use client::{room_to_read, ClientHandshake, MAX_FLIGHT};
 pub use connection::{Connection, Failure, Received};
 pub use entropy::Entropy;
 pub use error::Error;

@@ -16,6 +16,7 @@ use super::peer::{Established, Next, Peer, Progress};
 use super::proof::{Authenticated, Confirmed, Trust};
 use super::record::{self, Kind, Opener, Sealer};
 use super::schedule::{HandshakeSecrets, Master, Transcript};
+use super::server::{room_for, MAX_HELLO};
 use super::signature::Side;
 use super::suite::{Suite, Version};
 use super::wire::Wire;
@@ -144,6 +145,18 @@ impl State {
     }
 }
 
+/// The storage of a client that takes any chain of this many bytes, and starts
+/// with this `oldest`. In TLS 1.2 the longest message may come behind the
+/// chain; where none does, a longer chain fits too.
+pub const fn room_to_read(chain: usize, oldest: Version) -> usize {
+    let room = room_for(chain);
+    match oldest {
+        Version::Tls12 => room.saturating_add(MAX_HELLO),
+        Version::Tls13 if room < MAX_HELLO => MAX_HELLO,
+        Version::Tls13 => room,
+    }
+}
+
 /// A handshake that has said hello and not finished.
 pub struct ClientHandshake<S> {
     wire: Wire<S>,
@@ -161,8 +174,8 @@ impl<S> ClientHandshake<S> {
 impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
     /// Say hello to `name`, offering TLS 1.3 and what lies between it and
     /// `oldest`. `storage` is where the server's certificates are joined, and
-    /// bounds them (`room_for`); `out` must hold `MAX_FLIGHT`. Returns how much
-    /// of `out` to send.
+    /// bounds them (`room_to_read`); `out` must hold `MAX_FLIGHT`. Returns how
+    /// much of `out` to send.
     pub fn start(
         name: &ServerName<'_>,
         oldest: Version,

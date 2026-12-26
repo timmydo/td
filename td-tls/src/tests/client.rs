@@ -1,11 +1,11 @@
 //! The client against a server that does as it is told, right or wrong.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 #![allow(clippy::type_complexity)] // Tables of closures.
-use super::super::client::{ClientHandshake, MAX_FLIGHT};
+use super::super::client::{room_to_read, ClientHandshake, MAX_FLIGHT};
 use super::super::connection::{Connection, Failure};
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
-use super::super::message::{Alpn, Protocol};
+use super::super::message::{Alpn, Protocol, MAX_MESSAGE};
 use super::super::peer;
 use super::super::proof::Trust;
 use super::super::record::{self, Kind, Opener, Sealer, MAX_CONTENT};
@@ -606,6 +606,43 @@ fn a_certificate_request_names_its_algorithms_and_no_context() {
         steps.insert(1, Step::Request(body));
         assert_eq!(play(&steps).1.err(), refused);
     }
+}
+
+/// The longest message but a Certificate, in the least storage a caller is told
+/// to lend for a short chain.
+#[test]
+fn storage_is_for_every_message() {
+    let judge = |room, length| {
+        let mut out = vec![0; MAX_FLIGHT];
+        let name = ServerName::parse("host.example").unwrap();
+        let (entropy, storage) = (Entropy::fixed(3), vec![0; room]);
+        let started = ClientHandshake::start(
+            &name,
+            Version::Tls13,
+            Alpn::None,
+            entropy,
+            storage,
+            &mut out,
+        );
+        let (handshake, written) = started.unwrap();
+        let mut server = Server::new(SUITE, &out[..written]);
+        let mut records = vec![server.greet()];
+        let known = extension(13, &run(2, &[4, 3]));
+        let filling = extension(0x2a2a, &vec![0; length - known.len() - 7]);
+        let body = [run(1, &[]), run(2, &[known, filling].concat())].concat();
+        assert_eq!(body.len(), length);
+        let mut steps = flight();
+        steps.insert(1, Step::Request(body));
+        let messages: Vec<u8> = steps.iter().flat_map(|step| server.message(step)).collect();
+        for part in messages.chunks(1 << 14) {
+            records.push(server.seal(Kind::Handshake, part));
+        }
+        feed(handshake, &records).err()
+    };
+    let room = room_to_read(chain().concat().len(), Version::Tls13);
+    assert_eq!(judge(room, MAX_MESSAGE), None);
+    assert_eq!(judge(room - 1, MAX_MESSAGE), Some(Error::Limit));
+    assert_eq!(judge(room + 1, MAX_MESSAGE + 1), Some(Error::Limit));
 }
 
 /// In every message that has extensions, the known and the unknown alike; and

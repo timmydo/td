@@ -853,14 +853,17 @@ fn server_names() {
         read(run(2, &[&one[..], &one].concat())),
         Err(Error::Illegal)
     );
-    for tail in [&[0][..], &[0, 0, 9, b'a'], &[0, 0, 0], &[1, 0, 0]] {
+    for tail in [&[0][..], &[0, 0, 9, b'a'], &[0, 0, 0], &[1, 0]] {
         let list = [&one[..], tail].concat();
         assert_eq!(read(run(2, &list)), Err(Error::Decode), "{tail:?}");
     }
+    // Only a host's name may not be empty.
+    let empty = [&one[..], &[1, 0, 0]].concat();
+    assert_eq!(read(run(2, &empty)), Err(Error::Illegal));
     let mut other = named(b"a.b");
     other[2] = 1;
     assert_eq!(read(other), Err(Error::Illegal));
-    assert_eq!(read(run(2, &[1, 0, 0])), Err(Error::Decode));
+    assert_eq!(read(run(2, &[1, 0, 0])), Err(Error::Illegal));
     assert_eq!(read(vec![]), Err(Error::Decode));
     assert_eq!(read(run(2, &[])), Err(Error::Decode));
     assert_eq!(read([named(b"a.b"), vec![0]].concat()), Err(Error::Decode));
@@ -1273,7 +1276,7 @@ fn an_identity_belongs_together() {
 
 /// Eight certificates, of which a path needs the first two, as long as a chain
 /// may be to a few bytes.
-fn longest() -> Vec<Vec<u8>> {
+pub(super) fn longest() -> Vec<Vec<u8>> {
     let filler = |length| {
         let filling = mint::extension(0x63, false, &vec![0; length]);
         Cert::authority("other", 7, "root", 9).with(filling).der()

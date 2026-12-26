@@ -1,11 +1,11 @@
 //! The client against a TLS 1.2 server that follows a script, right or wrong.
 #![allow(clippy::panic)]
-use super::super::client::{ClientHandshake, MAX_FLIGHT};
+use super::super::client::{room_to_read, ClientHandshake, MAX_FLIGHT};
 use super::super::codec::Writer;
 use super::super::connection::Connection;
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
-use super::super::message::{self as said, Alpn, Protocol};
+use super::super::message::{self as said, Alpn, Protocol, MAX_MESSAGE};
 use super::super::peer::Progress;
 use super::super::prf::MasterSecret;
 use super::super::proof::Trust;
@@ -15,6 +15,7 @@ use super::super::signature::Side;
 use super::super::suite::{Suite, Version};
 use super::super::Error;
 use super::mutate::Mutator;
+use super::server::longest;
 use super::sign::{Hash, How, Key};
 use super::{chain, chain_of, deliver, extension, message, open, records, root, rounds, run, seal};
 use super::{NOW, SESSION, SIGNATURES};
@@ -303,6 +304,48 @@ fn feed(handshake: Handshake, records: &[Vec<u8>]) -> Result<Fed, (Error, Vec<u8
         }
     }
     Ok((Ok(handshake), None))
+}
+
+/// The longest chain and behind it the longest CertificateRequest, in the least
+/// storage a caller is told to lend.
+#[test]
+fn the_longest_chain_and_request_are_taken() {
+    let long = longest();
+    let room = room_to_read(long.concat().len(), Version::Tls12);
+    let judge = |room| {
+        let mut out = vec![0; MAX_FLIGHT];
+        let name = ServerName::parse("host.example").unwrap();
+        let (entropy, storage) = (Entropy::fixed(3), vec![0; room]);
+        let started = ClientHandshake::start(
+            &name,
+            Version::Tls12,
+            Alpn::None,
+            entropy,
+            storage,
+            &mut out,
+        );
+        let (handshake, length) = started.unwrap();
+        let script = Script {
+            chain: longest(),
+            flight: |m| {
+                let name = run(2, &vec![0x30; MAX_MESSAGE - 10]);
+                let body = [run(1, &[64]), run(2, &[4, 3]), run(2, &name)].concat();
+                assert_eq!(body.len(), MAX_MESSAGE);
+                m.insert(3, message(13, &body));
+            },
+            packed: |records| {
+                let messages: Vec<u8> = records.iter().flat_map(|r| r[5..].to_vec()).collect();
+                let parts = messages.chunks(1 << 14);
+                parts.map(|part| plain(Kind::Handshake, part)).collect()
+            },
+            ..Script::new()
+        };
+        let played = script.play_from(handshake, &out[..length]);
+        played.map(|played| played.certificates)
+    };
+    assert_eq!(judge(room), Ok(long));
+    let short = room - 2048;
+    assert!(matches!(judge(short), Err((Error::Limit, _))));
 }
 
 /// Data one way and the other.
