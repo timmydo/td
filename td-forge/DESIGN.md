@@ -879,19 +879,39 @@ complete pack. Append one big-endian u32 per entry in physical order,
 giving its zero-based position in the ID table. Finish with SHA-256
 of all preceding bytes. Derive
 the exact length from the verified pack header and hash format.
-Change the version when verification rules invalidate prior results.
+
+Version 3 is read too. It has 8 more bytes before the count of links and
+8 after it, work totals that nothing reads. An index of the previous
+version serves every read, and an advance from it writes the current
+one, so that an update which changes the format leaves main and every
+other branch readable. A branch whose packs main takes over as they are
+gives main its index in the current format too: check the old index's
+binding, tip and checksum, then drop the totals, set the version and
+take the checksum anew, which reads no pack. The review handler, whose
+process lives on, also
+starts the rebuild of such an index in the background when it reads one,
+and answers from the old one meanwhile. A renewal gives way to a rebuild
+that runs, and one that failed is not tried again while the process
+remembers the failure. An index of any other version is a miss.
+
+A change of the format raises the version by one, reads the version
+before it and drops the one before that. If that version lacks something
+the new one needs, main gets no index from it when it takes a branch
+over, and rebuilds its own. When new verification rules
+invalidate prior results instead, read no previous version: every
+branch is then a miss until it is rebuilt.
 
 ### How large main may grow
 
-An index that is missing, damaged or of an earlier version is rebuilt
-from the whole snapshot in memory, as `fsck` and `repack-main` read it.
-If main outgrew the memory for that, the next update that changes the
-index format would leave no branch readable. So the forge refuses to
-grow a snapshot whose complete verification would take more than half
-of the machine's memory, or 1 GiB if that is more. The machine's memory
-is MemTotal, lowered to any finite cgroup `memory.max` above the
-process. The other half is for the database, the other services, and
-requests that hold a snapshot at the same time.
+An index that is missing, damaged or in a version that is not read is
+rebuilt from the whole snapshot in memory, as is one of the previous
+version, and as `fsck` and `repack-main` read it. If main outgrew the
+memory for that, a lost index would leave its branch unreadable. So the
+forge refuses to grow a snapshot whose complete verification would take
+more than half of the machine's memory, or 1 GiB if that is more. The
+machine's memory is MemTotal, lowered to any finite cgroup `memory.max`
+above the process. The other half is for the database, the other
+services, and requests that hold a snapshot at the same time.
 
 The estimate is the snapshot's pack bytes, 300 bytes for each object and
 64 for each link, from its verified index, and 320 MiB, the most the
@@ -5637,19 +5657,25 @@ Their fixture generates a main of 3,000 commits over 256 files with
 one complete verification of it is about 18,000 objects and 13 MB of
 rebuilt bodies, far from any incremental step. It needs no network,
 takes under a second to generate, and lands one commit so main is a
-root pack and an increment, as the live forge keeps it. To model a
-deploy that changes the verified index format, a test rewrites every
-`verified-ref-`, `verified-on-` and `verified-root-` file's version byte to the
-previous format's. The scenarios and what each limit allows:
+root pack and an increment, as the live forge keeps it. To model lost
+indexes, a test gives every `verified-ref-`, `verified-on-` and
+`verified-root-` file a version that nothing reads. To model a deploy
+that changes the index format, one rewrites them all in the previous
+format. The scenarios and what each limit allows:
 
-- A PR page after the format change, two first requests at once on the
+- After a format change: a PR page answers its first request and its
+  indexes are renewed in the background; a clone, a one-commit push to a
+  new branch and to one from before the change, and a preparation before
+  and after main moves cost no complete verification and stay within the
+  warm bounds below.
+- A PR page after the indexes were lost, two first requests at once on the
   review handler's workers, each reloading through the 503 it answers
   while indexes are rebuilt: one complete verification in all, of at
   most the history the page reads. The next request verifies nothing
   complete and reads within the warm bounds below.
 - A one-commit push to a new or an existing branch, with a warm index
-  and after the format change once one push has paid the cold pass,
-  to a branch made since and to one whose index predates it: no
+  and after a loss once one push has paid the cold pass,
+  to a branch made since and to one whose index was lost: no
   complete verification, at most 200 objects verified, 64 KiB inflated
   and 256 KiB rebuilt, which covers the new objects' delta chains.
 - A preparation after main moves by one landing, warm and after one

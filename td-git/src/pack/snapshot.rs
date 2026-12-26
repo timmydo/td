@@ -1,8 +1,16 @@
 //! Derived state for extending a previously verified immutable branch.
 use super::*;
 
+/// The first bytes of the format this writes, and of the one before it,
+/// which is still read until a new index is there (td-forge/DESIGN.md,
+/// "Verified snapshot indexes").
 const MAGIC: &[u8; 8] = b"tdgit\0\0\x04";
+const PREVIOUS: &[u8; 8] = b"tdgit\0\0\x03";
+const _: () = assert!(PREVIOUS[7] + 1 == MAGIC[7]);
 const HEADER: usize = MAGIC.len() + 32 + 4;
+/// The previous format's work totals, which nothing reads: 8 bytes before
+/// the count of links and 8 after it.
+const TOTALS: usize = 16;
 const CHECKSUM: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -42,7 +50,44 @@ impl CachedIndex {
     pub fn matches_binding(&self) -> bool {
         self.bytes
             .strip_prefix(MAGIC)
+            .or_else(|| self.bytes.strip_prefix(PREVIOUS))
             .is_some_and(|v| v.starts_with(&self.digest))
+    }
+
+    /// Whether it is in the previous format: read, and due to be replaced.
+    pub fn outdated(&self) -> bool {
+        self.bytes.starts_with(PREVIOUS)
+    }
+
+    /// The bytes for another branch that takes over this snapshot at
+    /// `tip`, in the current format, or None for another snapshot's. The
+    /// previous format is changed in place, which takes no memory and two
+    /// hashes. Its own checksum must hold, as the new one would hide
+    /// damage; the current format goes on as it is for its reader to check.
+    pub fn take_over(mut self, tip: Id, hash: impl Fn(Format, &[u8]) -> Id) -> Option<Vec<u8>> {
+        if !self.matches_binding() {
+            return None;
+        }
+        if !self.outdated() {
+            return Some(self.bytes);
+        }
+        let (data, checksum) = self.bytes.split_last_chunk::<CHECKSUM>()?;
+        let (tip, half) = (tip.as_bytes(), TOTALS / 2);
+        let after = data.get(MAGIC.len() + self.digest.len()..)?;
+        if hash(Format::Sha256, data).as_bytes() != checksum
+            || !after.starts_with(tip)
+            || after.len() < tip.len() + TOTALS + 4
+        {
+            return None;
+        }
+        // The totals' halves are before and after the count of links.
+        let links = MAGIC.len() + self.digest.len() + tip.len();
+        self.bytes.drain(links + half + 4..links + TOTALS + 4);
+        self.bytes.drain(links..links + half);
+        *self.bytes.first_chunk_mut()? = *MAGIC;
+        let (data, checksum) = self.bytes.split_last_chunk_mut::<CHECKSUM>()?;
+        *checksum = hash(Format::Sha256, data).as_bytes().try_into().ok()?;
+        Some(self.bytes)
     }
 }
 
@@ -69,17 +114,24 @@ impl<'a> View<'a> {
             Id::Sha1(_) => Format::Sha1,
             Id::Sha256(_) => Format::Sha256,
         };
-        let size = HEADER + format.width() + count * (format.width() + 9);
+        let totals = match data.first_chunk() {
+            Some(MAGIC) => 0,
+            Some(PREVIOUS) => TOTALS,
+            _ => return Err(Error::Index),
+        };
+        let size = HEADER + totals + format.width() + count * (format.width() + 9);
         let (mut input, checksum) = data.split_at_checked(size).ok_or(Error::Index)?;
         if checksum.len() != CHECKSUM
             || hash(Format::Sha256, input).as_bytes() != checksum
-            || take(&mut input, MAGIC.len())? != MAGIC
+            || take(&mut input, MAGIC.len()).is_err()
             || bytes::<32>(&mut input)? != *digest
             || Id::read(format, &mut input)? != tip
         {
             return Err(Error::Index);
         }
+        take(&mut input, totals / 2)?;
         let links = u32::from_be_bytes(bytes(&mut input)?) as usize;
+        take(&mut input, totals / 2)?;
         let records = take(&mut input, count * (format.width() + 5))?;
         let (order, rest) = input.as_chunks::<4>();
         if order.len() != count || !rest.is_empty() {
@@ -156,11 +208,12 @@ impl<'a> View<'a> {
 }
 
 impl SnapshotIndex {
-    /// The largest encoding for a snapshot of `count` objects.
+    /// The largest encoding for a snapshot of `count` objects, in either
+    /// format that is read.
     pub fn most(count: usize) -> usize {
         count
             .saturating_mul(41)
-            .saturating_add(HEADER + 32 + CHECKSUM)
+            .saturating_add(HEADER + TOTALS + 32 + CHECKSUM)
     }
 
     /// How much the snapshot's complete verification holds beside its
@@ -356,6 +409,66 @@ impl SnapshotIndex {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    // Not SHA-256, but each byte and its place count.
+    fn mix(_: Format, data: &[u8]) -> Id {
+        let mut out = [0u8; 32];
+        for (i, b) in data.iter().enumerate() {
+            let at = out.get_mut(i % 32).unwrap();
+            *at = at.wrapping_mul(31) ^ b;
+        }
+        Id::Sha256(out)
+    }
+
+    #[test]
+    fn an_index_is_taken_over_in_the_current_format() {
+        let a = Alloc::UNLIMITED;
+        let sum = |data: &[u8]| mix(Format::Sha256, data).as_bytes().try_into().unwrap();
+        for (tip, id) in [
+            (Id::Sha1([5; 20]), Id::Sha1([1; 20])),
+            (Id::Sha256([5; 32]), Id::Sha256([1; 32])),
+        ] {
+            let object = Object {
+                id,
+                kind: Kind::Commit,
+                offset: 12,
+                size: 0,
+                depth: 0,
+                crc: 0,
+            };
+            let index = Tip::collect_index(&a, tip, Limits { links: 0x010203 }, vec![object]);
+            let new = index.unwrap().encode(&a, &[9; 32], sum).unwrap();
+            let cached = |bytes: &[u8]| CachedIndex {
+                digest: [9; 32],
+                bytes: bytes.to_vec(),
+            };
+            let sealed = |data: &[u8]| cached(&[data, &sum(data)].concat());
+            let links = 8 + 32 + tip.as_bytes().len();
+            let (head, rest) = new.split_last_chunk::<32>().unwrap().0.split_at(links);
+            let (count, rest) = rest.split_at(4);
+            let mut old = [head, &[3; 8], count, &[4; 8], rest].concat();
+            *old.get_mut(7).unwrap() -= 1;
+
+            for sound in [cached(&new), sealed(&old)] {
+                assert_eq!(sound.take_over(tip, mix), Some(new.clone()));
+            }
+            assert_eq!(sealed(&old).take_over(id, mix), None, "another tip");
+            let mut other = sealed(&old);
+            other.digest = [8; 32];
+            assert_eq!(other.take_over(tip, mix), None, "another snapshot");
+            let whole = sealed(&old).bytes;
+            for at in 0..whole.len() {
+                let mut damaged = cached(&whole);
+                *damaged.bytes.get_mut(at).unwrap() ^= 0x40;
+                assert_eq!(damaged.take_over(tip, mix), None, "byte {at}");
+            }
+            // Cut anywhere before the end of the totals, and sealed.
+            for len in 0..links + 20 {
+                let short = sealed(old.get(..len).unwrap());
+                assert_eq!(short.take_over(tip, mix), None, "{len} bytes");
+            }
+        }
+    }
 
     #[test]
     fn dense_and_sparse_updates_preserve_both_index_orders() {

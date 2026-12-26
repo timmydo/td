@@ -1,7 +1,7 @@
-//! How large main may grow here. A verified index that is missing or of an
-//! older format is rebuilt from the whole snapshot in memory, so main must
-//! stay within what this machine can hold, or no read would work after that.
-//! See DESIGN.md, "How large main may grow".
+//! How large main may grow here. A verified index that is missing or in a
+//! format that is not read is rebuilt from the whole snapshot in memory, so
+//! main must stay within what this machine can hold, or no read would work
+//! after that. See DESIGN.md, "How large main may grow".
 use super::*;
 use crate::memory::host_memory_mib;
 use std::sync::OnceLock;

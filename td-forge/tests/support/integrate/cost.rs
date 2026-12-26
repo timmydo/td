@@ -29,7 +29,7 @@ const PENDING: &[(&str, &str)] = &[
     ),
     (
         "push-to-earlier-branch",
-        "a push to a branch indexed before the change verifies main's history again",
+        "a push to a branch whose index was lost verifies main's history again",
     ),
     (
         "prepare-after-main-moves",
@@ -365,25 +365,61 @@ fn objects(f: &Fixture, revs: &[&str]) -> u64 {
     f.git(&args).lines().count() as u64
 }
 
-/// Turn every verified index into the previous format's, as a deploy
-/// that changes the format finds them.
+/// Give every verified index a version that nothing reads, as if a deploy
+/// had skipped a format or the indexes were lost.
 fn invalidate(f: &Fixture) {
-    let mut n = 0;
-    for e in fs::read_dir(f.scratch.join("repo")).unwrap() {
-        let path = e.unwrap().path();
-        let name = path.file_name().unwrap().to_str().unwrap();
-        if ["verified-ref-", "verified-on-", "verified-root-"]
-            .iter()
-            .any(|kind| name.starts_with(kind))
-        {
-            let mut bytes = fs::read(&path).unwrap();
-            assert_eq!(bytes.get(..8), Some(&b"tdgit\0\0\x04"[..]));
-            *bytes.get_mut(7).unwrap() = 3;
-            fs::write(&path, bytes).unwrap();
-            n += 1;
+    rewrite(f, |bytes| *bytes.get_mut(7).unwrap() = 2);
+}
+
+/// Turn every verified index into the previous format's, as a deploy that
+/// changes the format finds them.
+fn previous_format(f: &Fixture) {
+    use td_primitives::sha::{Digest, Sha256};
+    rewrite(f, |bytes| {
+        // The version, binding and SHA-1 tip come before the links.
+        let links = 8 + 32 + 20;
+        bytes.splice(links + 4..links + 4, [0; 8]);
+        bytes.splice(links..links, [0; 8]);
+        *bytes.get_mut(7).unwrap() = 3;
+        bytes.truncate(bytes.len() - 32);
+        let sum = Sha256::digest(bytes);
+        bytes.extend(sum);
+    });
+}
+
+/// How many verified indexes are not of the current format.
+fn outdated(f: &Fixture) -> usize {
+    indexes(f)
+        .iter()
+        .filter(|path| !fs::read(path).unwrap().starts_with(b"tdgit\0\0\x04"))
+        .count()
+}
+
+fn indexes(f: &Fixture) -> Vec<std::path::PathBuf> {
+    fs::read_dir(f.scratch.join("repo"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            ["verified-ref-", "verified-on-", "verified-root-"]
+                .iter()
+                .any(|kind| name.starts_with(kind))
+        })
+        .collect()
+}
+
+/// Change every index in the current format.
+fn rewrite(f: &Fixture, change: impl Fn(&mut Vec<u8>)) {
+    let mut rewritten = 0;
+    for path in indexes(f) {
+        let mut bytes = fs::read(&path).unwrap();
+        if bytes.starts_with(b"tdgit\0\0\x04") {
+            change(&mut bytes);
+            fs::write(path, bytes).unwrap();
+            rewritten += 1;
         }
     }
-    assert!(n > 1, "no verified indexes to invalidate");
+    assert!(rewritten > 0, "no index in the current format to rewrite");
 }
 
 /// One review page through the CGI: its body and the work it took.
@@ -551,9 +587,9 @@ impl Drop for Handler {
     }
 }
 
-/// The first requests for a PR page after a deploy changed the verified
-/// index format, two at once as the handler's workers take them, share
-/// at most one pass over the history; the next request does none.
+/// The first requests for a PR page after the verified indexes were lost,
+/// two at once as the handler's workers take them, share at most one pass
+/// over the history; the next request does none.
 #[test]
 #[ignore = "requires host Git"]
 fn cold_review_page_verifies_once() {
@@ -606,8 +642,8 @@ fn cold_review_page_verifies_once() {
 }
 
 /// A one-commit push to a new or an existing branch costs its own
-/// objects, with main's index warm and after a format change has
-/// invalidated it, once one request has paid the cold cache's pass.
+/// objects, with main's index warm and after it was lost, once one
+/// request has paid the cold cache's pass.
 #[test]
 #[ignore = "requires host Git"]
 fn one_commit_pushes_cost_their_objects() {
@@ -623,21 +659,147 @@ fn one_commit_pushes_cost_their_objects() {
     bounds.small_advance("an existing branch", push(&f));
     invalidate(&f);
     let (_, w) = branch(&f, "b");
-    bounds.one_complete("a new branch after the format change", w, main);
+    bounds.one_complete("a new branch after the loss", w, main);
     let (_, w) = branch(&f, "c");
     limits.small_advance("the next new branch", w);
     commit(&f, "c2");
     bounds.small_advance("then a branch made since", push(&f));
     f.git(&["-C", "client", "checkout", "-q", "work/a"]);
     commit(&f, "a3");
-    earlier.small_advance("then a branch from before the change", push(&f));
+    earlier.small_advance("then a branch from before the loss", push(&f));
     earlier.finish();
     bounds.finish();
     limits.finish();
 }
 
+/// A deploy that changes the index format leaves every branch readable:
+/// the indexes in the format before it serve pages, clones, pushes,
+/// preparations and landings at once and without a complete verification,
+/// and the review handler renews what it reads in the background.
+#[test]
+#[ignore = "requires host Git"]
+fn a_format_change_leaves_every_branch_readable() {
+    let f = forge();
+    let base = main_tip(&f);
+    let (a, _) = branch(&f, "a");
+    let (o, _) = branch(&f, "o");
+    let (pr, _) = prepare_pr(&f, "a", &a, &base, 0);
+
+    previous_format(&f);
+    let handler = Handler::start(&f);
+    let query = format!("pr={pr}");
+    let before = outdated(&f);
+    // Answered at the first request, with no page that reloads.
+    assert!(handler.get(&query).contains("work/a"));
+    for _ in 0..3000 {
+        if outdated(&f) < before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        handler.get(&query);
+    }
+    assert!(outdated(&f) < before, "nothing was renewed");
+    drop(handler);
+
+    let mut limits = Limits::new("previous-format");
+    previous_format(&f);
+    let w = ssh(&f, &["clone", "-q", "host:td.git", "fresh"]);
+    limits.warm_read("a clone", w);
+    let (_, w) = branch(&f, "b");
+    limits.small_advance("a new branch", w);
+    f.git(&["-C", "client", "checkout", "-q", "work/a"]);
+    let tip = commit(&f, "a2");
+    limits.small_advance("a branch from before the change", push(&f));
+    let (_, w) = prepare_pr(&f, "a", &tip, &base, 0);
+    limits.warm_read("a preparation", w);
+    let moved = land(&f, "o", &o, &base);
+    let (_, w) = prepare_pr(&f, "a", &tip, &moved, 1);
+    limits.warm_read("after main moved", w);
+    limits.finish();
+    // The advances wrote the current format.
+    assert!(outdated(&f) < indexes(&f).len());
+}
+
+/// A branch's own verified index as it is stored.
+fn branch_index(f: &Fixture, name: &str) -> Vec<u8> {
+    use td_primitives::sha::{Digest, Sha256};
+    let digest = Sha256::digest(name.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    fs::read(f.scratch.join("repo").join(format!("verified-ref-{hex}"))).unwrap()
+}
+
+/// A branch from before a format change that becomes main, by a landing
+/// that takes its packs as they are or by the owner's move, gives main its
+/// index in the current format.
+#[test]
+#[ignore = "requires host Git"]
+fn main_takes_over_an_old_index_in_the_current_format() {
+    let f = forge();
+    let base = main_tip(&f);
+    let (a, _) = branch(&f, "a");
+    let written = branch_index(&f, "refs/heads/work/a");
+    previous_format(&f);
+    assert!(branch_index(&f, "refs/heads/work/a").starts_with(b"tdgit\0\0\x03"));
+    assert_eq!(land(&f, "a", &a, &base), a, "not a fast-forward");
+    assert!(branch_index(&f, MAIN) == written, "after a landing");
+
+    let (b, _) = branch(&f, "b");
+    let written = branch_index(&f, "refs/heads/work/b");
+    previous_format(&f);
+    f.run(&["set-main", "repo", "refs/heads/work/b", &a, "why"]);
+    assert_eq!(main_tip(&f), b);
+    assert!(branch_index(&f, MAIN) == written, "after a move");
+}
+
+/// A renewal that fails is tried once for a snapshot, not at every read,
+/// and the old index goes on serving.
+#[test]
+#[ignore = "requires host Git"]
+fn a_failed_renewal_is_not_tried_again() {
+    let f = forge();
+    let base = main_tip(&f);
+    let (a, _) = branch(&f, "a");
+    let (pr, _) = prepare_pr(&f, "a", &a, &base, 0);
+    previous_format(&f);
+    // The middle of the largest pack, in history that no page reads.
+    let root = packs(f.scratch.path())
+        .into_iter()
+        .max_by_key(|path| fs::metadata(path).unwrap().len())
+        .unwrap();
+    let mut bytes = fs::read(&root).unwrap();
+    let middle = bytes.len() / 2;
+    *bytes.get_mut(middle).unwrap() ^= 1;
+    fs::write(&root, bytes).unwrap();
+
+    let handler = Handler::start(&f);
+    let query = format!("pr={pr}");
+    let count = |what: &str| handler.log.lock().unwrap().matches(what).count();
+    let mut names = 0;
+    // One renewal at a time: each request may start the next branch's.
+    for _ in 0..100 {
+        assert!(handler.get(&query).contains("work/a"));
+        names = ["main", "work/a"]
+            .iter()
+            .filter(|name| count(&format!("indexing refs/heads/{name} failed after ")) > 0)
+            .count();
+        if names == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(names, 2, "{}", handler.log.lock().unwrap());
+    for _ in 0..5 {
+        assert!(handler.get(&query).contains("work/a"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for name in ["main", "work/a"] {
+        let started = count(&format!("indexing refs/heads/{name} in the background"));
+        assert_eq!(started, 1, "{name}: {}", handler.log.lock().unwrap());
+    }
+}
+
 /// Preparing a PR again once main has moved by one commit works from
-/// verified indexes, warm or after one pass following a format change.
+/// verified indexes, warm or after one pass after they were lost.
 #[test]
 #[ignore = "requires host Git"]
 fn prepare_after_main_moves_is_bounded() {
@@ -656,7 +818,7 @@ fn prepare_after_main_moves_is_bounded() {
     invalidate(&f);
     let read = objects(&f, &["work/a", "origin/main"]);
     let (_, w) = prepare_pr(&f, "a", &a, &moved, 2);
-    limits.one_complete("the first preparation after the format change", w, read);
+    limits.one_complete("the first preparation after the loss", w, read);
     let again = land(&f, "p", &p, &moved);
     let (_, w) = prepare_pr(&f, "a", &a, &again, 3);
     bounds.warm_read("after main moved again", w);

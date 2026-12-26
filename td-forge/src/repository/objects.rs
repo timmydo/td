@@ -959,6 +959,9 @@ impl Objects {
                 })? {
                     // A nested inspect takes the lock again.
                     drop(lock);
+                    if cache.outdated() {
+                        self.renew(admission, head, tip, &snapshot);
+                    }
                     return inspect(&mut reader);
                 }
             }
@@ -1039,6 +1042,39 @@ impl Objects {
         match self.spawn_rebuild(admission, lock, head, tip, binding) {
             Ok(()) => Failure::Indexing,
             Err(e) => e,
+        }
+    }
+
+    /// Replace an index in the previous format on another thread, in a
+    /// process that lives long enough, while reads go on with it. Nothing
+    /// waits for this, so it gives way to a rebuild that runs, and what
+    /// failed here is not tried again while this process remembers it.
+    fn renew(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        snapshot: &Snapshot,
+    ) {
+        let binding = snapshot.binding;
+        let failed = || {
+            FAILED
+                .lock()
+                .map_or(true, |all| all.contains(&Some(binding)))
+        };
+        if !DEFERRED.load(Ordering::Relaxed) || failed() {
+            return;
+        }
+        let Ok(lock) = self.rebuild_lock() else {
+            return;
+        };
+        // One that just ended may have failed, or replaced it.
+        if failed() {
+            return;
+        }
+        let again = self.cache(admission, head, tip.reference(), snapshot);
+        if matches!(again, Ok(Some(index)) if index.outdated() && index.matches_binding()) {
+            let _ = self.spawn_rebuild(admission, lock, head, tip, binding);
         }
     }
 
@@ -1482,10 +1518,10 @@ impl Objects {
     ) -> Result<Option<Vec<u8>>, Failure> {
         // A concurrent advance can replace the cache. Readers always
         // validate the binding and fall back to the immutable packs.
-        Ok(self
-            .cache(admission, head, tip.reference(), snapshot)?
-            .filter(pack::CachedIndex::matches_binding)
-            .map(|c| c.bytes))
+        let cache = self.cache(admission, head, tip.reference(), snapshot)?;
+        Ok(timed("take-over-index", || {
+            cache.and_then(|c| c.take_over(head.id, hash))
+        }))
     }
 
     pub(super) fn suffix<'a>(

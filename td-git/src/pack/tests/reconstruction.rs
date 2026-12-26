@@ -135,6 +135,19 @@ fn a_snapshots_writer_is_bound_by_its_bytes_alone() {
     );
 }
 
+// `index` in the format before this one, which had 8 more bytes on each
+// side of the count of links, after the version, binding and tip.
+fn previous(index: &CachedIndex) -> CachedIndex {
+    let (head, rest) = index.bytes.split_at(8 + 32 + 20);
+    let (links, rest) = rest.split_at(4);
+    let mut bytes = [head, &[7; 8], links, &[7; 8], rest].concat();
+    *bytes.get_mut(7).unwrap() -= 1;
+    CachedIndex {
+        digest: index.digest,
+        bytes,
+    }
+}
+
 // A branch advanced the way the forge advances main: each push a thin
 // pack of one commit whose files are REF deltas of the seed's file,
 // verified against the cached index of the snapshot it extends.
@@ -269,15 +282,42 @@ fn each_advance_and_read_pays_only_for_its_own_objects() {
         .unwrap();
     let path = |name: &'static [u8]| RepoPath::new(name).unwrap();
     assert_eq!(reader.read_path(path(b"f010")).unwrap().1, file(10));
-    // A version 3 index carried work totals and is not reused: the next
-    // advance rebuilds it.
-    let mut old = history.cache(&a);
-    *old.bytes.get_mut(7).unwrap() = 3;
-    assert!(!old.matches_binding());
-    assert!(tip
+    // The previous format is read like the current one, by a reader and
+    // by an advance, until it is damaged. The one before that is not.
+    assert!(!cache.outdated());
+    let old = previous(&history.cache(&a));
+    assert!(old.outdated() && old.matches_binding());
+    assert!(old.bytes.len() <= SnapshotIndex::most(history.index.order.len()));
+    let mut reader = tip
         .indexed_reader(&a, prefix, size, &old, &read, hash)
         .unwrap()
-        .is_none());
+        .unwrap();
+    assert_eq!(reader.graph(), Some(history.index.graph()));
+    assert_eq!(reader.read_path(path(b"f010")).unwrap().1, file(10));
+    let count = history.index.order.len();
+    let decoded = SnapshotIndex::decode(
+        &a,
+        history.index.tip,
+        count,
+        size - 20,
+        &old.digest,
+        &old.bytes,
+        &hash,
+    );
+    let sha256 = |b: &[u8]| hash(Format::Sha256, b).as_bytes().try_into().unwrap();
+    let again = decoded.unwrap().encode(&a, &old.digest, sha256).unwrap();
+    assert!(again == cache.bytes, "not the same index in the new format");
+    let mut damaged = previous(&history.cache(&a));
+    *damaged.bytes.get_mut(10).unwrap() ^= 1;
+    let mut older = previous(&history.cache(&a));
+    *older.bytes.get_mut(7).unwrap() = 2;
+    assert!(!older.outdated() && !older.matches_binding());
+    for unread in [damaged, older] {
+        assert!(tip
+            .indexed_reader(&a, prefix, size, &unread, &read, hash)
+            .unwrap()
+            .is_none());
+    }
     // A cache miss verifies the whole stored history, bounded by time.
     let mut reader = tip
         .time_bounded()
