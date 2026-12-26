@@ -6,6 +6,8 @@ use td_ui::picture::Fitted;
 type Result<T> = std::result::Result<T, &'static str>;
 
 const HEADER: &str = "Expected VP8 WebM/IVF, VP8 or MJPEG MKV, MJPEG AVI or YUV4MPEG2";
+const MAX_AXIS: usize = 4096;
+const MAX_SURFACE: usize = 8192;
 const SIZE: &str = "Expected a video size within 4096 by 4096";
 const RATE: &str = "Expected a frame rate between 1 and 240 fps";
 const FRAMES: &str = "Expected whole frames with plain FRAME headers";
@@ -24,7 +26,7 @@ pub struct Info {
 
 impl Info {
     pub fn checked(self) -> Result<Self> {
-        if !(1..=4096).contains(&self.width) || !(1..=4096).contains(&self.height) {
+        if !(1..=MAX_AXIS).contains(&self.width) || !(1..=MAX_AXIS).contains(&self.height) {
             return Err(SIZE);
         }
         let d = self.denominator;
@@ -183,7 +185,12 @@ impl Movie {
         }
 
         let Target { width, height, .. } = target;
-        if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 8 << 20 {
+        if width == 0
+            || height == 0
+            || width > MAX_SURFACE
+            || height > MAX_SURFACE
+            || width * height > 8 << 20
+        {
             return Err("Invalid playback surface");
         }
         td_alloc::resize_in(admission, &mut out.bgra, width * height * 4, 0)
@@ -220,14 +227,25 @@ impl Movie {
                         .iter_mut()
                         .zip(rgb.data.as_chunks::<3>().0)
                     {
-                        *pixel = [b, g, r, 255];
+                        *pixel =
+                            (0xff00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
+                                .to_le_bytes();
                     }
                     return Ok(());
                 }
-                scale(out, rgb.width, rgb.height, |x, y| {
-                    let pos = 3 * (y * rgb.width + x);
-                    let [r, g, b] = *rgb.data.get(pos..)?.first_chunk::<3>()?;
-                    Some([b, g, r, 255])
+                resample(out, rgb.width, rgb.height, |sy, positions, dest| {
+                    let start = 3 * sy * rgb.width;
+                    let src = rgb
+                        .data
+                        .get(start..start + 3 * rgb.width)
+                        .ok_or(FRAMES)?
+                        .as_chunks::<3>()
+                        .0;
+                    for (p, &sx) in dest.iter_mut().zip(positions) {
+                        let &[r, g, b] = src.get(usize::from(sx)).ok_or(FRAMES)?;
+                        *p = [b, g, r, 255];
+                    }
+                    Ok(())
                 })
             }
             Source::Y4m(yuv) => {
@@ -266,40 +284,128 @@ fn planar<'a>(
 ) -> Result<()> {
     let Info { width, height, .. } = info;
     let native = (out.width, out.height) == (width, height) && dx == 2 && width.is_multiple_of(2);
-    for (row, dest) in out.bgra.chunks_exact_mut(4 * out.width).enumerate() {
-        let sy = if native {
-            row
-        } else {
-            (2 * row + 1) * height / (2 * out.height)
-        };
+    if native {
+        for (row, dest) in out.bgra.chunks_exact_mut(4 * width).enumerate() {
+            let (y, u, v) = row_at(row).ok_or(FRAMES)?;
+            native_row(dest, y, u, v, full);
+        }
+        return Ok(());
+    }
+    // For modest reductions and enlargement, converting a whole
+    // source row is faster than gathering three channels per pixel.
+    let packed = dx == 2 && width.is_multiple_of(2) && width <= out.width * 4;
+    let mut scratch = [0u8; 4 * MAX_AXIS];
+    resample(out, width, height, |sy, positions, dest| {
         let (luma, cb, cr) = row_at(sy).ok_or(FRAMES)?;
-        if native {
-            // Two neighbouring pixels share chroma. At 1:1 there
-            // is no need to map each pixel to source coordinates.
-            for ((pair, &[a, b]), (&u, &v)) in dest
-                .as_chunks_mut::<8>()
-                .0
-                .iter_mut()
-                .zip(luma.as_chunks::<2>().0)
-                .zip(cb.iter().zip(cr))
-            {
-                let (p, q) = pair.split_at_mut(4);
-                p.copy_from_slice(&bgra(a, u, v, full));
-                q.copy_from_slice(&bgra(b, u, v, full));
+        if packed {
+            let row = scratch.get_mut(..4 * width).ok_or(SIZE)?;
+            native_row(row, luma, cb, cr, full);
+            let pixels = row.as_chunks::<4>().0;
+            for (pixel, &column) in dest.iter_mut().zip(positions) {
+                *pixel = *pixels.get(usize::from(column)).ok_or(FRAMES)?;
             }
         } else {
-            for (x, pixel) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let sx = (2 * x + 1) * width / (2 * out.width);
+            for (pixel, &column) in dest.iter_mut().zip(positions) {
+                let sx = usize::from(column);
+                let c = if dx == 2 { sx / 2 } else { sx };
                 *pixel = bgra(
                     *luma.get(sx).ok_or(FRAMES)?,
-                    *cb.get(sx / dx).ok_or(FRAMES)?,
-                    *cr.get(sx / dx).ok_or(FRAMES)?,
+                    *cb.get(c).ok_or(FRAMES)?,
+                    *cr.get(c).ok_or(FRAMES)?,
                     full,
                 );
             }
         }
+        Ok(())
+    })
+}
+
+// Nearest-neighbour sample centres are identical across rows.
+// When enlarging, reuse every repeated row including its conversion.
+fn resample(
+    out: &mut Fitted,
+    width: usize,
+    height: usize,
+    mut draw: impl FnMut(usize, &[u16], &mut [[u8; 4]]) -> Result<()>,
+) -> Result<()> {
+    let mut columns = [0u16; MAX_SURFACE];
+    let positions = columns.get_mut(..out.width).ok_or(SIZE)?;
+    for (x, sx) in positions.iter_mut().enumerate() {
+        *sx = ((2 * x + 1) * width / (2 * out.width)) as u16;
+    }
+    let mut previous: Option<(usize, &[u8])> = None;
+    for (row, dest) in out.bgra.chunks_exact_mut(4 * out.width).enumerate() {
+        let sy = (2 * row + 1) * height / (2 * out.height);
+        if let Some((_, prior)) = previous.filter(|&(y, _)| y == sy) {
+            dest.copy_from_slice(prior);
+        } else {
+            draw(sy, positions, dest.as_chunks_mut::<4>().0)?;
+        }
+        previous = Some((sy, dest));
     }
     Ok(())
+}
+
+// Load adjacent luma samples as a word. Their chroma is shared, so
+// the compiler can handle several pairs in parallel.
+fn native_row(dest: &mut [u8], y: &[u8], u: &[u8], v: &[u8], full: bool) {
+    if full {
+        convert::<true>(dest, y, u, v)
+    } else {
+        convert::<false>(dest, y, u, v)
+    }
+}
+
+fn convert<const FULL: bool>(dest: &mut [u8], luma: &[u8], cb: &[u8], cr: &[u8]) {
+    let pairs = dest.as_chunks_mut::<4>().0.as_chunks_mut::<2>().0;
+    for (((out, y), &u), &v) in pairs
+        .iter_mut()
+        .zip(luma.as_chunks::<2>().0)
+        .zip(cb)
+        .zip(cr)
+    {
+        let word = u16::from_le_bytes(*y);
+        *out = [
+            pair_pixel(word as u8, u, v, FULL),
+            pair_pixel((word >> 8) as u8, u, v, FULL),
+        ];
+    }
+}
+
+// Half the BT.601 coefficients with the output centred on zero.
+// Only V has odd coefficients, so flooring its half
+// before the final shift preserves the original rounding exactly.
+#[inline(always)]
+fn pair_pixel(y: u8, u: u8, v: u8, full: bool) -> [u8; 4] {
+    let half = (v >> 1) as i16 - 64;
+    let (y, u, v) = (y as i16, u as i16 - 128, v as i16 - 128);
+    // (y - 16) * 149 + 64 - 128 * 128, rebased to fit i16.
+    let l = if full {
+        (y - 128) * 128 + 64
+    } else {
+        (y - 128) * 149 + 368
+    };
+    let (b, g, r) = if full {
+        (
+            l.saturating_add(227 * u),
+            l.saturating_add(-44 * u - 92 * v + half),
+            l.saturating_add(179 * v + half),
+        )
+    } else {
+        // Split 258 * u because 258 * -128 would overflow. Both
+        // terms have the same sign, so early saturation is exact.
+        (
+            l.saturating_add(u << 8).saturating_add(2 * u),
+            l.saturating_add(-50 * u - 104 * v),
+            l.saturating_add(204 * v + half),
+        )
+    };
+    // Doubling with saturation clips to a signed byte in the high
+    // half. Undo the bias and pack one little-endian BGRA word.
+    let sat = |n: i16| (n.saturating_add(n) as u16 >> 8) ^ 128;
+    let lo = sat(b) | (sat(g) << 8);
+    let hi = sat(r) | 0xff00;
+    (lo as u32 | (hi as u32) << 16).to_le_bytes()
 }
 
 fn read_frame(
@@ -374,22 +480,6 @@ impl VideoState {
     }
 }
 
-fn scale(
-    out: &mut Fitted,
-    width: usize,
-    height: usize,
-    sample: impl Fn(usize, usize) -> Option<[u8; 4]>,
-) -> Result<()> {
-    for (row, dest) in out.bgra.chunks_exact_mut(4 * out.width).enumerate() {
-        let sy = (2 * row + 1) * height / (2 * out.height);
-        for (column, pixel) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let sx = (2 * column + 1) * width / (2 * out.width);
-            *pixel = sample(sx, sy).ok_or(FRAMES)?;
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
     pub frame: u64,
@@ -453,6 +543,63 @@ mod tests {
     }
 
     #[test]
+    fn packed_conversion_matches_bt601_in_both_ranges() {
+        // Enumerate the full cube in release mode. Sweep chroma edges
+        // and rounding boundaries on every debug run.
+        let y = std::array::from_fn::<_, 256, _>(|i| i as u8);
+        let mut pixels = [0u8; 1024];
+        for full in [false, true] {
+            for u in 0..=255u8 {
+                if cfg!(debug_assertions) && !matches!(u,0..=2|16|64|126..=130|235|253..=255) {
+                    continue;
+                }
+                for v in 0..=255u8 {
+                    native_row(&mut pixels, &y, &[u; 128], &[v; 128], full);
+                    for (pixel, &level) in pixels.as_chunks::<4>().0.iter().zip(&y) {
+                        assert_eq!(*pixel, bgra(level, u, v, full), "{level} {u} {v} {full}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_planar_pixels_match_scalar_centres() {
+        let y: Vec<u8> = (0..1024).map(|i| (i * 13) as u8).collect();
+        for (width, dx) in [(32, 2), (31, 2), (32, 1)] {
+            let height = 7;
+            let info = Info {
+                width,
+                height,
+                numerator: 1,
+                denominator: 1,
+                frames: 1,
+                format: "Y4M",
+            };
+            for (w, h) in [(1, 1), (16, 4), (19, 5), (32, 7), (79, 17), (8192, 1)] {
+                let mut out = crate::player::empty();
+                out.width = w;
+                out.height = h;
+                out.bgra.resize(w * h * 4, 0);
+                for full in [false, true] {
+                    planar(&mut out, info, dx, full, |r| {
+                        let a = r * width;
+                        let c = (r / 2) * width.div_ceil(dx);
+                        Some((&y[a..a + width], &y[300 + c..], &y[600 + c..]))
+                    })
+                    .unwrap();
+                    for (i, p) in out.bgra.as_chunks::<4>().0.iter().enumerate() {
+                        let x = (2 * (i % w) + 1) * width / (2 * w);
+                        let r = (2 * (i / w) + 1) * height / (2 * h);
+                        let c = (r / 2) * width.div_ceil(dx) + x / dx;
+                        assert_eq!(*p, bgra(y[r * width + x], y[300 + c], y[600 + c], full));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_headers_and_truncated_payloads() {
         let budget = Budget::new(4096).unwrap();
         for field in ["It", "A4:3", "C420p10", "F60:1", "Cmono", "W4097"] {
@@ -478,6 +625,10 @@ mod tests {
     }
 
     fn avi() -> Vec<u8> {
+        avi_with_first_frame(&[0; 192])
+    }
+
+    fn avi_with_first_frame(first: &[u8; 192]) -> Vec<u8> {
         let mut h = [0; 56];
         h[..8].copy_from_slice(b"vidsMJPG");
         h[20] = 1;
@@ -518,21 +669,19 @@ mod tests {
             .concat(),
         );
         let hdrl = chunk(b"LIST", [b"hdrl".to_vec(), stream, sound].concat());
-        let jpeg = |colour| {
+        let jpeg = |rgb: &[u8; 192]| {
             let mut encoder = td_jpeg::Encoder::new(8, 8, 92).unwrap();
-            encoder
-                .encode_rows(&[colour; 192], &td_jpeg::InOrder)
-                .unwrap();
+            encoder.encode_rows(rgb, &td_jpeg::InOrder).unwrap();
             chunk(b"00dc", encoder.finish(&td_jpeg::InOrder).unwrap())
         };
         let movi = chunk(
             b"LIST",
             [
                 b"movi".to_vec(),
-                jpeg(0),
+                jpeg(first),
                 chunk(b"JUNK", vec![0]),
                 chunk(b"01wb", vec![0; 8]),
-                jpeg(255),
+                jpeg(&[255; 192]),
             ]
             .concat(),
         );
@@ -540,6 +689,41 @@ mod tests {
             b"RIFF",
             [b"AVI ".to_vec(), hdrl, movi, chunk(b"idx1", vec![0xff; 32])].concat(),
         )
+    }
+
+    #[test]
+    fn fitted_mjpeg_matches_native_pixel_centres() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let rgb = std::array::from_fn(|i| (i * 47) as u8);
+        let mut file = Cursor::new(avi_with_first_frame(&rgb));
+        let mut movie = Movie::open(&mut file, &budget).unwrap();
+        let mut raw = Vec::new();
+        let mut out = crate::player::empty();
+        let mut render = |n| {
+            movie
+                .render(
+                    &mut file,
+                    Target {
+                        frame: 0,
+                        width: n,
+                        height: n,
+                    },
+                    &mut raw,
+                    &mut out,
+                    &budget,
+                )
+                .unwrap();
+            out.bgra.as_chunks::<4>().0.to_vec()
+        };
+        let native = render(8);
+        assert_ne!(native[0], native[63]);
+        for side in [7, 13] {
+            let fit = render(side);
+            let source = |i| (2 * i + 1) * 8 / (2 * side);
+            for (i, pixel) in fit.iter().enumerate() {
+                assert_eq!(*pixel, native[source(i / side) * 8 + source(i % side)]);
+            }
+        }
     }
 
     #[test]

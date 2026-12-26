@@ -144,10 +144,17 @@ after a failed render or import. The toolkit bounds mixed scratch at
 32 MiB. Each of up to three slots holds a code page and input and
 output objects of at most 32 MiB each. Preview remains CPU-only.
 
-The worker converts to opaque BGRA at the fitted display size with
-nearest-neighbour sampling. Two display buffers are each bounded by the
-toolkit's 32 MiB surface limit. The index budget excludes these,
-the raw frame, decoder scratch, reference pictures and UI storage. The native
+The worker converts to opaque BGRA at the fitted display size. For
+even-width 4:2:0 and 4:2:2, pairs share chroma and use signed 16-bit
+arithmetic equivalent to the scalar BT.601 conversion. Native-size
+output goes directly into the display buffer. Resizing maps pixel
+centres once per column and reuses repeated rows. For reductions
+beyond 4:1 horizontally, only sampled pixels need conversion.
+
+Two display buffers are each bounded by the toolkit's 32 MiB surface
+limit. Scaling uses up to 16 KiB of column positions and one 16 KiB
+source row on the stack. The index budget excludes these, the raw
+frame, decoder scratch, reference pictures and UI storage. The native
 compositor test observes playback, a step back and resumed playback
 in captured pixels, then checks that the process closes.
 
