@@ -39,6 +39,8 @@ pub struct Relay {
     pub pages: Arc<AtomicUsize>,
     /// How many uploads it was sent.
     pub uploads: Arc<AtomicUsize>,
+    /// How many uploads still lose their connection.
+    pub broken: Arc<AtomicUsize>,
     /// How many snapshots were begun.
     pub snapshots: Arc<AtomicUsize>,
 }
@@ -87,6 +89,7 @@ impl Relay {
             cuts: Arc::default(),
             pages: Arc::default(),
             uploads: Arc::default(),
+            broken: Arc::default(),
             snapshots: Arc::default(),
         };
         let name = Path::new(role.name());
@@ -98,7 +101,13 @@ impl Relay {
         let store = run.join(name).join("socket");
         let fate: Arc<(AtomicUsize, Box<Fate>)> = Arc::new((AtomicUsize::new(0), Box::new(fate)));
         let over = relay.over.clone();
-        let counts = [&relay.pages, &relay.uploads, &relay.snapshots].map(Arc::clone);
+        let counts = [
+            &relay.pages,
+            &relay.uploads,
+            &relay.snapshots,
+            &relay.broken,
+        ];
+        let counts = counts.map(Arc::clone);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if over.load(Ordering::SeqCst) {
@@ -122,7 +131,7 @@ fn serve(
     client: UnixStream,
     store: UnixStream,
     (count, fate): &(AtomicUsize, Box<Fate>),
-    [pages, uploads, snapshots]: &[Arc<AtomicUsize>; 3],
+    [pages, uploads, snapshots, broken]: &[Arc<AtomicUsize>; 4],
 ) {
     let lost = Arc::new(AtomicBool::new(false));
     let (from, to) = (store.try_clone().unwrap(), client.try_clone().unwrap());
@@ -150,7 +159,12 @@ fn serve(
             Kind::Txn => fate(count.fetch_add(1, Ordering::SeqCst)),
             _ => None,
         };
-        if cut == Some(Cut::Before) {
+        let one = |n: usize| n.checked_sub(1);
+        let torn = kind == Kind::BlobBegin
+            && broken
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, one)
+                .is_ok();
+        if cut == Some(Cut::Before) || torn {
             break;
         }
         let now = cut.is_some();

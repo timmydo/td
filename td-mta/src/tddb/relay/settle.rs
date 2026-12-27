@@ -368,7 +368,7 @@ impl Plan for Abandoned<'_> {
 }
 
 /// When the message of a live attempt expires.
-fn expires(
+pub(super) fn expires(
     db: &mut Writer<'_, RoleSocket>,
     relay: &Relay<'_>,
     attempt: &Attempt,

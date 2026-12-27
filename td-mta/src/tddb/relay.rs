@@ -10,11 +10,13 @@ pub(super) mod host;
 mod notice;
 mod retain;
 mod run;
+mod said;
 mod settle;
 mod turn;
 pub(super) mod wire;
 
 pub use host::{Failed, Host};
+pub use said::Unrecorded;
 
 use super::{
     change::{Calls, Id, Plan},
@@ -41,7 +43,7 @@ use td_db_types::Value;
 use td_mta_schema::{
     abort,
     snapshot::{self, singleton},
-    write::{Failure as Refused, Role, Writer},
+    write::{Failure as Refused, Pending, Role, Writer},
 };
 
 /// How long one change, or one look at the queue, may take.
@@ -100,6 +102,8 @@ pub struct Relay<'a> {
     pub stop: &'a (dyn Fn() -> bool + Sync),
     pub retry: RetryFloor,
     pub patience: Patience,
+    /// The process's, whatever configuration its relays are for.
+    pub unrecorded: &'a Unrecorded,
 }
 impl Relay<'_> {
     /// Whether the store's clock, which said `at` just now, tells the age of
@@ -124,6 +128,27 @@ pub enum Turn {
 struct Lease {
     generation: u64,
     operation: Id,
+}
+
+/// What became of a change that the store did not refuse for good.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Made {
+    Yes,
+    /// It was certainly not made: what it was decided on is no longer so.
+    Stale,
+    /// It was certainly not made, which says nothing about the lease.
+    Again,
+}
+
+/// Why the store did not say what became of a change.
+enum End {
+    Unknown(Pending),
+    Failed(Error),
+}
+impl From<Error> for End {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
 }
 
 /// Why the store did not take a change.
@@ -218,6 +243,18 @@ impl<'r, 's> Worker<'r, 's> {
         self.service.connect(Role::Relay, end, &mut self.entropy)
     }
 
+    /// Use the connection to the store. It is kept only if that succeeds:
+    /// one that failed may be in the middle of something.
+    fn with<V, E: From<Error>>(
+        &mut self,
+        work: impl FnOnce(&Service<'s>, &mut Writer<'s, RoleSocket>) -> Result<V, E>,
+    ) -> Result<V, E> {
+        let mut db = self.connection()?;
+        let value = work(&self.service, &mut db)?;
+        self.db = Some(db);
+        Ok(value)
+    }
+
     /// Read the account in one snapshot.
     fn read<V>(
         &mut self,
@@ -227,65 +264,64 @@ impl<'r, 's> Worker<'r, 's> {
         let mut read = Some(read);
         loop {
             let kept = self.db.is_some();
-            let mut db = self.connection()?;
-            let result = self.service.read(&mut db, |db| {
-                let now = Now {
-                    last: sequence(db, account)?,
-                    at: db.now().map_err(snapshot::Error::Client)?,
-                };
-                let read = read.take().ok_or(snapshot::Error::Integrity)?;
-                read(db, now)
+            let result = self.with(|service, db| {
+                service.read(db, |db| {
+                    let now = Now {
+                        last: sequence(db, account)?,
+                        at: db.now().map_err(snapshot::Error::Client)?,
+                    };
+                    let read = read.take().ok_or(snapshot::Error::Integrity)?;
+                    read(db, now)
+                })
             });
             match result {
-                Ok(value) => {
-                    self.db = Some(db);
-                    return Ok(value);
-                }
                 // The store closes a connection that was idle for long.
                 Err(Error::Busy) if kept && read.is_some() => {}
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
     }
 
-    /// Make one change, `head` first. False says that it was certainly not
-    /// made and has to be decided again.
+    /// Make one change, `head` first.
     fn publish(
         &mut self,
         head: (&'static str, &[Arg<'_>]),
         calls: &Calls<'_>,
         next: u64,
         end: Instant,
-    ) -> Result<bool, Halt> {
-        let mut db = self.connection()?;
-        let result = calls.publish(&mut db, self.relay.account, next, head, until(end))?;
-        if let Err(Refused::Unknown { pending, .. }) = result {
-            drop(db);
-            return match self.service.settle(&pending, end, &mut self.entropy) {
-                Ok(()) => Ok(true),
-                Err(Stop::Again) => Ok(false),
-                Err(Stop::Unknown) => Err(Error::Busy.into()),
-                Err(Stop::Refused(error)) => Err(error.into()),
+    ) -> Result<Made, Halt> {
+        let account = self.relay.account;
+        // A refusal says nothing against the connection.
+        let result = self.with(|_, db| {
+            let refused = match calls.publish(db, account, next, head, until(end))? {
+                Ok(()) => return Ok(None),
+                Err(Refused::Unknown { pending, .. }) => return Err(End::Unknown(pending)),
+                Err(refused) => refused,
             };
-        }
-        match result.map_err(Halt::from) {
-            Ok(()) => {}
-            Err(Halt::Failed(error)) => return Err(error.into()),
-            Err(halt) => {
-                self.db = Some(db);
-                return match halt {
-                    Halt::Aborted(abort::STALE) => Ok(false),
-                    // Its clock went back a little since it was read.
-                    Halt::Aborted(abort::CLOCK) => {
-                        std::thread::sleep(CLOCK);
-                        Ok(false)
-                    }
-                    halt => Err(halt),
-                };
+            match Halt::from(refused) {
+                Halt::Failed(error) => Err(End::Failed(error)),
+                halt => Ok(Some(halt)),
+            }
+        });
+        match result {
+            Ok(None) => Ok(Made::Yes),
+            Ok(Some(Halt::Aborted(abort::STALE))) => Ok(Made::Stale),
+            // Its clock went back a little since it was read.
+            Ok(Some(Halt::Aborted(abort::CLOCK))) => {
+                std::thread::sleep(CLOCK);
+                Ok(Made::Again)
+            }
+            Ok(Some(halt)) => Err(halt),
+            Err(End::Failed(error)) => Err(error.into()),
+            Err(End::Unknown(pending)) => {
+                match self.service.settle(&pending, end, &mut self.entropy) {
+                    Ok(()) => Ok(Made::Yes),
+                    Err(Stop::Again) => Ok(Made::Again),
+                    Err(Stop::Unknown) => Err(Error::Busy.into()),
+                    Err(Stop::Refused(error)) => Err(error.into()),
+                }
             }
         }
-        self.db = Some(db);
-        Ok(true)
     }
 
     /// Take the route. False says that another relay has it.
@@ -302,6 +338,10 @@ impl<'r, 's> Worker<'r, 's> {
             let (generation, old) = match old {
                 (Ok(generation), old) => (generation, old.map_or(0, |old| old.generation)),
                 (Err(Refusal::Capacity), _) => return Err(Error::Capacity.into()),
+                (Err(Refusal::Clock), _) => {
+                    std::thread::sleep(CLOCK);
+                    continue;
+                }
                 (Err(_), _) => return Ok(false),
             };
             let selection = self.service.selection;
@@ -318,7 +358,7 @@ impl<'r, 's> Worker<'r, 's> {
             .map(Arg::Value);
             let calls = Calls::new(self.service.budget, None)?;
             match self.publish(("route_claim", &head), &calls, 0, end) {
-                Ok(true) => {
+                Ok(Made::Yes) => {
                     self.lease = Some(Lease {
                         generation,
                         operation,
@@ -326,7 +366,7 @@ impl<'r, 's> Worker<'r, 's> {
                     (self.held, self.asked) = (started, started);
                     return Ok(true);
                 }
-                Ok(false) => {}
+                Ok(Made::Stale | Made::Again) => {}
                 Err(Halt::Aborted(abort::BUSY)) => return Ok(false),
                 Err(halt) => return Err(halt),
             }
@@ -353,12 +393,17 @@ impl<'r, 's> Worker<'r, 's> {
         .map(Arg::Value);
         let calls = Calls::new(self.service.budget, None)?;
         let end = started + relay.patience.renew;
-        if !self.publish(("route_renew", &head), &calls, 0, end)? {
-            self.lease = None;
-            return Err(Halt::Lost);
+        match self.publish(("route_renew", &head), &calls, 0, end)? {
+            Made::Yes => {
+                self.held = started;
+                Ok(())
+            }
+            Made::Stale => {
+                self.lease = None;
+                Err(Halt::Lost)
+            }
+            Made::Again => Err(Error::Busy.into()),
         }
-        self.held = started;
-        Ok(())
     }
 
     /// Called often until the smart host may have the message. An error says
@@ -396,9 +441,7 @@ impl<'r, 's> Worker<'r, 's> {
     /// Go on under the configuration selected by now. Only for a message the
     /// smart host already hears of: what it says must not be lost.
     fn adopt(&mut self) -> Result<(), Error> {
-        let mut db = self.connection()?;
-        self.service.selection = self.service.selected(&mut db)?;
-        self.db = Some(db);
+        self.service.selection = self.with(|service, db| service.selected(db))?;
         Ok(())
     }
 
@@ -422,7 +465,7 @@ impl<'r, 's> Worker<'r, 's> {
         };
         let end = Instant::now() + RENEW;
         for _ in 0..3 {
-            if self.publish(("route_release", &head), &calls, 0, end) != Ok(false) {
+            if self.publish(("route_release", &head), &calls, 0, end) != Ok(Made::Again) {
                 break;
             }
         }
@@ -443,22 +486,27 @@ impl<'r, 's> Worker<'r, 's> {
             let handle = match content {
                 None => None,
                 Some(content) => {
-                    let mut db = self.connection()?;
-                    let handle = upload(&mut db, (content.bytes, &content.digest), end, |_| Ok(()));
-                    self.db = Some(db);
-                    Some(handle?)
+                    let content = (content.bytes, &content.digest);
+                    Some(self.with(|_, db| upload(db, content, end, |_| Ok(())))?)
                 }
             };
             let read = self.read(|db, now| {
-                if !holds(db, relay, &lease, &now)? {
-                    return Ok(None);
+                if let Err(refusal) = holds(db, relay, &lease, &now)? {
+                    return Ok(Err(refusal));
                 }
                 let plan = plan(db, &now)?;
-                Ok(Some((now, plan)))
+                Ok(Ok((now, plan)))
             })?;
-            let Some((now, plan)) = read else {
-                self.lease = None;
-                return Err(Halt::Lost);
+            let (now, plan) = match read {
+                Ok(read) => read,
+                Err(Refusal::Clock) => {
+                    std::thread::sleep(CLOCK);
+                    continue;
+                }
+                Err(_) => {
+                    self.lease = None;
+                    return Err(Halt::Lost);
+                }
             };
             let mut calls = Calls::new(budget, handle.as_ref())?;
             plan.calls(&mut calls)?;
@@ -488,7 +536,7 @@ impl<'r, 's> Worker<'r, 's> {
             let mut head = td_alloc::with_capacity_in(budget, 11).map_err(|_| Error::Capacity)?;
             head.extend(values.map(Arg::Value));
             let next = now.last.checked_add(1).ok_or(Error::Capacity)?;
-            if self.publish((name, &head), &calls, next, end)? {
+            if self.publish((name, &head), &calls, next, end)? == Made::Yes {
                 drop(calls);
                 return Ok(plan);
             }
@@ -542,20 +590,20 @@ fn owner(
     }
 }
 
-/// Whether the route is still held under `lease`.
+/// Whether the route is still held under `lease`. A refusal for the clock
+/// says nothing about that.
 fn holds(
     db: &mut Writer<'_, RoleSocket>,
     relay: &Relay<'_>,
     lease: &Lease,
     now: &Now,
-) -> Result<bool, snapshot::Error> {
+) -> Result<Result<(), Refusal>, snapshot::Error> {
     let operation = RouteClaimId::from_bytes(lease.operation);
     let (to, generation) = (&DESTINATION, lease.generation);
-    Ok(owner(db, relay)?.is_some_and(|owner| {
-        owner
-            .current(relay.boot, operation, to, generation, now.at, true)
-            .is_ok()
-    }))
+    Ok(match owner(db, relay)? {
+        Some(owner) => owner.current(relay.boot, operation, to, generation, now.at, true),
+        None => Err(Refusal::Stale),
+    })
 }
 
 /// What the last attempts say about the route.

@@ -2,9 +2,10 @@
 //! from the queue to the smart host's answer.
 use super::{
     health, holds,
-    settle::{Attempt, Reached, Replies, Report, Settled},
+    said::Said,
+    settle::{expires, Attempt, Reached, Replies, Report, Settled},
     wire::{Conversation, Hold, Reply},
-    Failed, Halt, Lease, Now, Relay, Turn, Worker,
+    Failed, Halt, Lease, Made, Now, Relay, Turn, Worker, CLOCK,
 };
 use crate::{
     attempt_mutation::Identity,
@@ -13,6 +14,7 @@ use crate::{
     limits::MAX_MESSAGE_BYTES,
     ports::{Deadline, Error},
     route_health::Failure,
+    route_lease::Refusal,
     smtp_data_encode::Body as Encoding,
     smtp_relay_auth::Session,
     smtp_relay_body,
@@ -73,12 +75,12 @@ pub(in crate::tddb) struct Unreachable(pub(in crate::tddb) Option<Failure>);
 
 /// Why the smart host did not answer for the message.
 #[derive(Clone, Copy, Debug)]
-struct Broken {
-    reason: Failure,
+pub(super) struct Broken {
+    pub(super) reason: Failure,
     /// What this says about the route.
-    route: Option<Failure>,
+    pub(super) route: Option<Failure>,
     /// The end of the message may have been sent.
-    ended: bool,
+    pub(super) ended: bool,
 }
 impl Broken {
     const NETWORK: Self = Self {
@@ -126,40 +128,36 @@ impl Worker<'_, '_> {
             with_capacity_in(self.service.budget, taken.to.len()).map_err(|_| Error::Capacity)?;
         replies.extend(taken.to.iter().map(|(ordinal, _)| (*ordinal, None)));
         let answer = self.talk(&taken, host, &mut replies);
-        let (reached, route) = match &answer {
-            Ok(answer) => (Reached::Answer(answer), None),
-            Err(broken) => (
-                Reached::Stopped {
-                    reason: broken.reason,
-                    ended: broken.ended,
-                },
-                broken.route,
-            ),
-        };
-        let report = Report {
-            replies: &replies,
-            reached,
-            route,
-        };
-        self.record(&taken.attempt, &report)?;
+        self.record(Said {
+            attempt: taken.attempt,
+            replies,
+            answer,
+        })?;
         Ok(Turn::Done)
     }
 
     /// Settle an attempt whatever it takes: nobody else knows how it ended.
-    fn record(&mut self, attempt: &Attempt, report: &Report<'_>) -> Result<(), Error> {
-        let end = Instant::now() + self.relay.patience.answer;
-        loop {
-            let halt = match self.settle(attempt, report) {
-                Ok(Settled::Gone) => return Ok(self.abandon(attempt)?),
+    /// What cannot be recorded now is kept for a later turn, unless somebody
+    /// else has settled the attempt.
+    fn record(&mut self, said: Said) -> Result<(), Error> {
+        let relay = self.relay;
+        let attempt = said.attempt;
+        let end = Instant::now() + relay.patience.answer;
+        let halt = loop {
+            let halt = match self.settle(&attempt, &said.report()) {
+                Ok(Settled::Gone) => return Ok(self.abandon(&attempt)?),
                 Ok(_) => return Ok(()),
                 Err(halt) => halt,
             };
             let again = match halt {
                 Halt::Configuration => self.adopt(),
-                // Nobody else has settled it unless somebody has the route.
                 Halt::Lost => match self.claim() {
                     Ok(true) => Ok(()),
-                    Ok(false) => Err(Error::Conflict),
+                    // The lease may be this relay's own, for a while yet.
+                    Ok(false) => match self.read(|db, now| expires(db, relay, &attempt, &now)) {
+                        Ok(None) => return Err(halt.into()),
+                        live => live.and(Err(Error::Busy)),
+                    },
                     Err(Halt::Configuration) => self.adopt(),
                     Err(halt) => Err(halt.into()),
                 },
@@ -167,10 +165,13 @@ impl Worker<'_, '_> {
             };
             let passes = |error| matches!(error, Error::Busy | Error::Deadline | Error::Capacity);
             if again.is_err_and(|error| !passes(error)) || Instant::now() >= end {
-                return Err(halt.into());
+                break halt;
             }
             std::thread::sleep(PAUSE);
-        }
+        };
+        let budget = self.service.budget;
+        relay.unrecorded.keep(budget, relay.account, said);
+        Err(halt.into())
     }
 
     /// The smart host's answer for the message as a whole.
@@ -232,6 +233,9 @@ impl Worker<'_, '_> {
         self.reach(&taken.attempt, replies, Reached::Body)?;
         wire.send(&bytes, encoding, &mut || self.hold())?;
         self.hold()?;
+        // The answer must not be lost for want of room.
+        wire.make_room()?;
+        self.relay.unrecorded.make_room(budget)?;
         self.reach(&taken.attempt, replies, Reached::Possible)?;
         // From here on the answer counts, whoever has the route by then.
         let stop = self.relay.stop;
@@ -301,15 +305,20 @@ impl Worker<'_, '_> {
         let request = identity.digest().ok_or(Error::Crypto)?;
         while Instant::now() < end {
             let read = self.read(|db, now| {
-                if !holds(db, relay, &attempt.lease, &now)? {
-                    return Ok(None);
+                if let Err(refusal) = holds(db, relay, &attempt.lease, &now)? {
+                    return Ok(Err(refusal));
                 }
                 let revision = health(db, relay)?.map_or(0, |health| health.revision);
                 let envelope = envelope(db, relay, budget, &now, (due.submission, states))?;
-                Ok(envelope.map(|(from, to)| (now, revision, from, to)))
+                Ok(Ok(envelope.map(|(from, to)| (now, revision, from, to))))
             })?;
-            let Some((now, revision, from, to)) = read else {
-                return Ok(None);
+            let (now, revision, from, to) = match read {
+                Ok(Some(read)) => read,
+                Err(Refusal::Clock) => {
+                    std::thread::sleep(CLOCK);
+                    continue;
+                }
+                Ok(None) | Err(_) => return Ok(None),
             };
             let mut ordinals = with_capacity_in(budget, to.len()).map_err(|_| Error::Capacity)?;
             let mut encoded = Vec::new();
@@ -346,8 +355,8 @@ impl Worker<'_, '_> {
             ];
             calls.add_unnumbered("route_health_hold", &health)?;
             match self.publish(("attempt_claim", &head), &calls, 0, end) {
-                Ok(true) => return Ok(Some(Taken { attempt, from, to })),
-                Ok(false) => {}
+                Ok(Made::Yes) => return Ok(Some(Taken { attempt, from, to })),
+                Ok(Made::Stale | Made::Again) => {}
                 // Its time is over, or it was canceled.
                 Err(Halt::Aborted(abort::NOT_DUE | abort::MISSING)) => return Ok(None),
                 Err(halt) => return Err(halt.into()),

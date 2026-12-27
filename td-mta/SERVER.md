@@ -108,15 +108,32 @@ The relay notes in the store how far a message has got before the smart host
 hears of it. After a crash it therefore knows whether the smart host can have
 taken the message. If it cannot, the message is sent again and arrives once. If
 only the smart host's last answer is missing, the message is sent again later
-and may arrive twice, but is never lost. Another configuration does not
-interrupt the message being sent; the next one is sent under the new one. A
-smart host that refuses the password gets no more messages until `route-repair`
-or another configuration releases it. One that shows a wrong certificate is
-tried again every hour, since it gets no password before its certificate is
-right. When the relay is told to end, it breaks off a message whose end it has
-not sent yet, and waits up to a minute for the answer to one that it has. The
-relay takes the accounts in turn, one message each, so a full queue keeps
-nobody else waiting for more than the message being sent.
+and may arrive twice, but is never lost.
+
+What the smart host answered to the end of a message is recorded whatever
+happens meanwhile: the store is away, full, busy or started again, its clock
+goes back, another configuration is selected, the lease runs out, or the relay
+is told to end. The relay tries for five minutes, and if the store does not
+take the answer by then, the relay keeps it and records it before it sends
+anything else from that account. So a message goes out twice only where SMTP
+leaves it open whether the smart host has it:
+
+- the connection to the smart host ends, or nothing arrives on it that is an
+  answer, for ten minutes, or for one minute after the relay was told to end;
+- the relay's process or the machine ends after the answer and before the
+  store has it;
+- another relay process took over the route after the lease had run out. The
+  server runs only one.
+
+Another configuration does not interrupt the message being sent; the next one
+is sent under the new one. A smart host that refuses the password gets no more
+messages until `route-repair` or another configuration releases it. One that
+shows a wrong certificate is tried again every hour, since it gets no password
+before its certificate is right. When the relay is told to end, it breaks off
+a message whose end it has not sent yet, and waits up to a minute for the
+answer to one that it has. The relay takes the accounts in turn, one message
+each, so a full queue keeps nobody else waiting for more than the message
+being sent.
 
 A message goes to whichever smart host is set when its turn comes. So after a
 change of the smart host, the messages that still wait go to the new one,

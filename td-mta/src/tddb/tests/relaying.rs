@@ -16,7 +16,7 @@ use crate::{
         attempt::{Connected, Smarthost, Unreachable},
         host::Stages,
         wire::{unlimited, Hold},
-        Patience, Relay as Outgoing, Turn,
+        Patience, Relay as Outgoing, Turn, Unrecorded,
     },
     tls_io::TLS_WIRE_BYTES,
     tls_policy::tests::smart_host::{polite, Heard, SmartHost, Taken},
@@ -118,6 +118,7 @@ impl Smarthost for Replaced<'_> {
 pub(super) struct Process {
     clock: Arc<RuntimeClock>,
     boot: BootId,
+    pub(super) unrecorded: Unrecorded,
 }
 
 impl Process {
@@ -126,6 +127,7 @@ impl Process {
         Self {
             clock,
             boot: BootId::from_bytes([boot; 16]),
+            unrecorded: Unrecorded::default(),
         }
     }
 
@@ -140,6 +142,7 @@ impl Process {
             stop: &|| false,
             retry: RetryFloor::from_seconds(FLOOR.as_secs()).unwrap(),
             patience: Patience::default(),
+            unrecorded: &self.unrecorded,
         }
     }
 }
@@ -219,7 +222,7 @@ fn lapse(site: &Site) {
 }
 
 /// The subjects and texts of the reports in Alice's Inbox.
-fn reports(site: &Site) -> Vec<String> {
+pub(super) fn reports(site: &Site) -> Vec<String> {
     let args = json!({"ids": emails(site), "fetchTextBodyValues": true,
         "properties": ["subject", "textBody", "bodyValues"]});
     let found = ask(site.service(), &site.phone, "Email/get", args);
@@ -616,7 +619,7 @@ fn short_leases() -> Site {
     Site::with(schema.leak())
 }
 
-fn short(mut relay: Outgoing<'_>) -> Outgoing<'_> {
+pub(super) fn short(mut relay: Outgoing<'_>) -> Outgoing<'_> {
     relay.patience.lease = Duration::from_secs(9);
     relay.patience.renew = Duration::from_secs(3);
     relay

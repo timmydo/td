@@ -129,12 +129,26 @@ impl Worker<'_, '_> {
         })
     }
 
-    /// Settle an attempt whose relay is gone. Only the store knows how far
-    /// it got.
+    /// Settle an attempt that nobody works on any more. How far it got is
+    /// what this process still has to record, or else only what the store
+    /// knows.
     fn recover(&mut self, attempt: &Attempt) -> Result<Turn, Error> {
-        let report = Report::stopped(Failure::Network, true);
-        if self.settle(attempt, &report)? == Settled::Gone {
-            self.abandon(attempt)?;
+        let relay = self.relay;
+        let said = relay.unrecorded.take(relay.account, &attempt.id);
+        let report = match &said {
+            Some(said) => said.report(),
+            None => Report::stopped(Failure::Network, true),
+        };
+        match self.settle(attempt, &report) {
+            Ok(Settled::Gone) => self.abandon(attempt)?,
+            Ok(_) => {}
+            Err(halt) => {
+                if let Some(said) = said {
+                    let budget = self.service.budget;
+                    relay.unrecorded.keep(budget, relay.account, said);
+                }
+                return Err(halt.into());
+            }
         }
         Ok(Turn::Done)
     }
