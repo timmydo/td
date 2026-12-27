@@ -53,29 +53,42 @@ impl Relay<'_> {
     /// Do the next thing the account's queue has for this route.
     pub(in crate::tddb) fn step<H: Smarthost>(&self, host: &mut H) -> Result<Turn, Error> {
         let mut worker = Worker::new(self)?;
-        if worker.work()?.is_none() {
+        if worker.work(true)?.is_none() {
             return Ok(Turn::Idle);
         }
         if !worker.claim()? {
             return Ok(Turn::Busy);
         }
         // Whoever had the route may have done it meanwhile.
-        let done = worker.work().and_then(|work| match work {
-            None => Ok(Turn::Idle),
-            Some((Work::Settle(attempt), _)) => worker.recover(&attempt),
-            Some((Work::Repair(state), _)) => worker.repair(state),
-            Some((Work::Send(due), _)) => worker.send(due, host),
-            Some((Work::Expire(submission), _)) => worker.expire(submission),
-            Some((Work::Notify(owed), at)) => worker.notify(&owed, at),
-        });
+        let mut done = worker.turn(host, true);
+        if done == Ok(None) {
+            done = worker.turn(host, false);
+        }
         worker.release();
-        done
+        done.map(|done| done.unwrap_or(Turn::Idle))
     }
 }
 
 impl Worker<'_, '_> {
-    /// The next thing to do, and the time it was found.
-    fn work(&mut self) -> Result<Option<(Work, i64)>, Error> {
+    /// Do the next thing. None says that it is too early for it: the store
+    /// gives up on a few recipients a second, and other work need not wait.
+    fn turn<H: Smarthost>(&mut self, host: &mut H, expiry: bool) -> Result<Option<Turn>, Error> {
+        let Some((work, at)) = self.work(expiry)? else {
+            return Ok(Some(Turn::Idle));
+        };
+        match work {
+            Work::Settle(attempt) => self.recover(&attempt),
+            Work::Expire(submission) => return self.expire(submission),
+            Work::Repair(state) => self.repair(state),
+            Work::Send(due) => self.send(due, host),
+            Work::Notify(owed) => self.notify(&owed, at),
+        }
+        .map(Some)
+    }
+
+    /// The next thing to do, and the time it was found. `expiry` says whether
+    /// to give up on messages, which goes before sending any.
+    fn work(&mut self, expiry: bool) -> Result<Option<(Work, i64)>, Error> {
         let relay = self.relay;
         let selected = self.service.selection.generation;
         let from = self.random()?;
@@ -83,6 +96,11 @@ impl Worker<'_, '_> {
             let work = if let Some(attempt) = left(db, relay)? {
                 Some(Work::Settle(attempt))
             } else {
+                if expiry && relay.may_age(now.at) {
+                    if let Some(late) = expire::first(db, relay, now.at)? {
+                        return Ok(Some((Work::Expire(late), now.at)));
+                    }
+                }
                 let health = health(db, relay)?;
                 let closed = health.filter(|health| {
                     health
@@ -102,11 +120,7 @@ impl Worker<'_, '_> {
                         due = due.into_iter().chain(found).min_by_key(|due: &Due| due.at);
                     }
                 }
-                let mut work = due.map(|due| probed.map_or(Work::Send(due), Work::Repair));
-                if work.is_none() && relay.may_age(now.at) {
-                    work = expire::first(db, relay, now.at)?.map(Work::Expire);
-                }
-                match work {
+                match due.map(|due| probed.map_or(Work::Send(due), Work::Repair)) {
                     None => owed(db, relay, &from)?.map(Work::Notify),
                     work => work,
                 }

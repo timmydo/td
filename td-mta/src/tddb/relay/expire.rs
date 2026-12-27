@@ -66,8 +66,9 @@ impl Plan for Expired<'_> {
 
 impl Worker<'_, '_> {
     /// Give up on some recipients of `submission`, whose time is over. No
-    /// attempt is under way on the route.
-    pub(super) fn expire(&mut self, submission: Id) -> Result<Turn, Error> {
+    /// attempt is under way on the route. None says that the store does not
+    /// take it yet.
+    pub(super) fn expire(&mut self, submission: Id) -> Result<Option<Turn>, Error> {
         let relay = self.relay;
         let budget = self.service.budget;
         let lease = self.lease.ok_or(Error::Conflict)?;
@@ -104,9 +105,9 @@ impl Worker<'_, '_> {
             })
         });
         match done {
-            Ok(_) => Ok(Turn::Done),
+            Ok(_) => Ok(Some(Turn::Done)),
             // The store takes one batch a second.
-            Err(Halt::Aborted(abort::RATE_LIMITED | abort::NOT_DUE)) => Ok(Turn::Idle),
+            Err(Halt::Aborted(abort::RATE_LIMITED | abort::NOT_DUE)) => Ok(None),
             Err(halt) => Err(halt.into()),
         }
     }

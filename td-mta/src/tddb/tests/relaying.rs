@@ -930,6 +930,42 @@ fn a_store_that_is_slow_once_does_not_keep_a_message_from_being_given_up() {
 }
 
 #[test]
+fn what_is_too_old_is_given_up_before_anything_is_sent() {
+    const AGE: &str = "
+command queue_age(account bytes(16)) for owner {
+    let all = select id from submissions where account = $account limit 100;
+    for x in all {
+        update submissions set expires_at = now()
+            where account = $account and id = x.id;
+    }
+}
+";
+    // One batch an hour instead of one a second.
+    let schema = altered("published_at + 1000 > $at", "published_at + 3600000 > $at");
+    let site = Site::with([schema, AGE].concat().leak());
+    let process = Process::new(1);
+    let late = [message(&site), message(&site)];
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    call(&mut db, "queue_age", &[Value::Bytes(ALICE.as_bytes())]).unwrap();
+    let young = message(&site);
+    let mut relay = process.relay(site.service());
+    relay.network = &same;
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        let mut now = late.each_ref().map(|id| states(&site, id));
+        now.sort();
+        assert_eq!((now, host.taken().len()), ([vec![1, 1], vec![5, 5]], 0));
+        // The other one has to wait, which holds up nothing else.
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        assert_eq!(states(&site, &young), [4, 4]);
+        assert_eq!(host.taken().len(), 1);
+        drain(&relay, &mut host);
+    });
+    assert_eq!(reports(&site).len(), 1);
+}
+
+#[test]
 fn a_smart_host_that_somebody_else_opened_is_used_at_once() {
     let site = Site::new();
     let process = Process::new(1);
