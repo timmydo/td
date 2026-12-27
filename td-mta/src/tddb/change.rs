@@ -112,7 +112,6 @@ impl Changes<'_> {
         let service = &self.service;
         let mut link = self.link.try_borrow_mut().map_err(|_| Error::Busy)?;
         let Link { db, entropy } = &mut *link;
-        let mut again = false;
         loop {
             let mut writer = match db.take() {
                 Some(writer) => writer,
@@ -120,8 +119,8 @@ impl Changes<'_> {
             };
             let (last, plan) = service.read(&mut writer, |db| {
                 // The store looks at the device with each change, but there
-                // may be nothing left to change now.
-                if again && !credential(db, self.account, self.device)?.2 {
+                // may be nothing to change.
+                if !credential(db, self.account, self.device)?.2 {
                     return Ok(Err(Error::Forbidden));
                 }
                 let last = sequence(db, self.account)?;
@@ -131,7 +130,6 @@ impl Changes<'_> {
                 }
                 Ok(Ok((last, plan(db, last)?)))
             })??;
-            again = true;
             let calls = plan.calls(service.budget)?;
             let next = if calls.list.is_empty() {
                 Ok(last)

@@ -1,6 +1,9 @@
 //! Changes made over JMAP, by one device and by two at once.
-use super::*;
-use crate::ids::DeviceId;
+use super::{
+    super::change::{Calls, Plan},
+    *,
+};
+use crate::{format::Sequence, ids::DeviceId};
 use td_mta_schema::snapshot;
 
 /// The answer to one `method` of Alice's, sent with `password`.
@@ -247,6 +250,35 @@ fn a_device_revoked_meanwhile_is_not_told_what_another_one_did() {
 }
 
 #[test]
+fn a_device_revoked_before_a_change_is_not_told_that_there_is_none() {
+    struct Nothing;
+    impl Plan for Nothing {
+        fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
+            Ok(Calls::new(budget))
+        }
+    }
+    let site = Site::new();
+    let device = Presented::parse(site.password.expose()).unwrap();
+    let clock = RuntimeClock::new();
+    let end = Instant::now() + Duration::from_secs(300);
+    let entropy = SystemEntropy::try_new().unwrap();
+    let service = site.service();
+    let changes = service
+        .changes(ALICE, &device, &clock, end, entropy)
+        .unwrap();
+    let nothing = |expected| changes.apply(expected, |_, _| Ok(Nothing)).map(|_| ());
+    let old = Some((StoreEpoch::from_bytes(EPOCH), Sequence::from_u64(1000)));
+    assert_eq!(nothing(None), Ok(()));
+    assert_eq!(nothing(old), Err(Error::Conflict));
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let id = device.id();
+    let revoke: [&[u8]; 5] = [ALICE.as_bytes(), id.as_bytes(), &[3; 16], &[4; 32], &EPOCH];
+    call(&mut db, "device_revoke", &revoke.map(Value::Bytes)).unwrap();
+    assert_eq!(nothing(None), Err(Error::Forbidden));
+    assert_eq!(nothing(old), Err(Error::Forbidden));
+}
+
+#[test]
 fn an_id_that_is_no_id_names_no_folder() {
     let site = Site::new();
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
@@ -258,8 +290,6 @@ fn an_id_that_is_no_id_names_no_folder() {
     assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 2);
 }
 
-/// Alice's emails in the order they came.
-/// Alice's emails in the order they came.
 /// Alice's emails in the order they came.
 pub(super) fn emails(site: &Site) -> Vec<String> {
     let (ids, _) = all(site, EmailScope::All, true, 1024);
