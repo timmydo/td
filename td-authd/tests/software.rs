@@ -468,8 +468,9 @@ fn a_status_reads_stdout_and_an_operation_stderr() {
     };
     let ended = |verb| {
         let mut run = Run::start(streams(), verb).unwrap();
+        let bound = run.deadline;
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        let ended = loop {
             match run.advance() {
                 Ended::Running => {}
                 Ended::Exited(output, success) => break (output, success),
@@ -477,14 +478,55 @@ fn a_status_reads_stdout_and_an_operation_stderr() {
             }
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
-        }
+        };
+        // Only what an install or update writes renews the authority's.
+        let renewed = matches!(verb, Verb::Install | Verb::Update);
+        assert_eq!(run.deadline > bound, renewed, "{verb:?}");
+        ended
     };
     let (out, success) = ended(Verb::Status);
     assert!(success);
     assert!(out.ends_with(RECORD), "{}", String::from_utf8_lossy(&out));
     assert!(!out.windows(9).any(|w| w == b"on stderr"));
-    let (err, _) = ended(Verb::Remove);
-    assert_eq!(err, b"td-authd: on stderr\n");
+    for verb in [Verb::Remove, Verb::Install] {
+        let (err, _) = ended(verb);
+        assert_eq!(err, b"td-authd: on stderr\n");
+    }
+}
+
+/// The authority never ends an operation before its own bound and the
+/// backstop. Each run of td-app has a whole hour of silence, so the
+/// authority's must begin with each, not only with the first.
+#[test]
+fn a_later_run_has_its_whole_bound_from_the_authority_too() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "application_cache::tests::two_runs_fixture",
+        "--ignored",
+    ]);
+    let began = Instant::now();
+    let mut run = Run::start(command, Verb::Install).unwrap();
+    let output = loop {
+        match run.advance() {
+            Ended::Running => {}
+            Ended::Exited(output, success) => {
+                assert!(success);
+                break output;
+            }
+            Ended::Lost => panic!("lost"),
+        }
+        assert!(began.elapsed() < Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(10));
+    };
+    let output = String::from_utf8(output).unwrap();
+    assert_eq!(
+        output,
+        "td-authd: td-app first begins\ntd-authd: td-app second begins\n"
+    );
+    // The second began when the first's silent second was over.
+    let second = began + Duration::from_secs(1);
+    assert!(run.deadline >= second + Verb::Install.lifetime() + BACKSTOP);
 }
 
 #[test]

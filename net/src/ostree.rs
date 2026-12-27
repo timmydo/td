@@ -22,6 +22,7 @@ use td_engine::ostree::{
     GraphLimits, ObjectKey, ObjectKind, GRAPH_LIMITS, MAX_GRAPH_DECODED_BYTES, MAX_GRAPH_OBJECTS,
     MAX_GRAPH_PATHS, MAX_GRAPH_TOTAL_PATH_BYTES, MAX_GRAPH_TRANSFER_BYTES,
 };
+use td_engine::ostree_deploy::remove_directory;
 use td_engine::sha256::{to_base16, Sha256};
 
 const MAX_FETCH_WORKERS: usize = 16;
@@ -126,6 +127,8 @@ struct FetchPolicy<'a> {
     mode: FetchMode,
     limits: GraphLimits,
     progress: Option<&'a Progress>,
+    /// [`Progress::worked`], also of a graph that is only checked.
+    worked: &'a AtomicU64,
     /// Set when one worker fails, which ends the others' downloads.
     stop: Option<&'a AtomicBool>,
 }
@@ -138,6 +141,10 @@ pub(crate) struct Progress {
     pub(crate) objects: AtomicU64,
     pub(crate) known: AtomicU64,
     pub(crate) bytes: AtomicU64,
+    /// Goes up with every step besides the transfer and is never reset:
+    /// objects and bytes authenticated, directories synced, entries
+    /// removed. A step that is not counted looks like one that hangs.
+    pub(crate) worked: AtomicU64,
 }
 
 impl Progress {
@@ -171,16 +178,18 @@ impl Progress {
     }
 }
 
-struct WorkDirectory {
+struct WorkDirectory<'a> {
     path: Option<PathBuf>,
     transaction: PathBuf,
+    worked: &'a AtomicU64,
 }
 
-impl WorkDirectory {
-    fn new(path: PathBuf, transaction: PathBuf) -> Self {
+impl<'a> WorkDirectory<'a> {
+    fn new(path: PathBuf, transaction: PathBuf, worked: &'a AtomicU64) -> Self {
         Self {
             path: Some(path),
             transaction,
+            worked,
         }
     }
 
@@ -199,10 +208,10 @@ impl WorkDirectory {
     }
 }
 
-impl Drop for WorkDirectory {
+impl Drop for WorkDirectory<'_> {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
-            let _ = fs::remove_dir_all(path);
+            let _ = remove_directory(path, self.worked);
             let _ = fs::remove_dir(&self.transaction);
         }
     }
@@ -487,9 +496,14 @@ fn finish_file_object(
     transfer_bytes: u64,
     references: u64,
     decoded_bytes: &mut u64,
-    mode: FetchMode,
-    limits: GraphLimits,
+    policy: FetchPolicy<'_>,
 ) -> Result<ObjectRecord, String> {
+    let FetchPolicy {
+        mode,
+        limits,
+        worked,
+        ..
+    } = policy;
     let path = object_path(root, key)?;
     let file = open_file_object(&path, transfer_bytes)?;
     let archive = ArchiveFileReader::open(file)?;
@@ -506,10 +520,15 @@ fn finish_file_object(
             limits.decoded_bytes
         ));
     }
-    let file_kind = match archive.verify(key.checksum, |_| Ok(()))?.kind {
+    let verified = archive.verify(key.checksum, |part| {
+        worked.fetch_add(part.len() as u64, Ordering::Relaxed);
+        Ok(())
+    })?;
+    let file_kind = match verified.kind {
         ArchiveFileKind::Regular(_) => FileNodeKind::Regular,
         ArchiveFileKind::Symlink(_) => FileNodeKind::Symlink,
     };
+    worked.fetch_add(1, Ordering::Relaxed);
     *decoded_bytes = next;
     seal_fetched_object(&path, mode)?;
     Ok(ObjectRecord {
@@ -528,7 +547,9 @@ fn fetch_object(
     policy: FetchPolicy<'_>,
 ) -> Result<ObjectRecord, String> {
     let transfer_bytes = prepare_object(spec, root, key, transfer_budget, policy)?;
-    finish_object(root, key, transfer_bytes, policy.mode)
+    let record = finish_object(root, key, transfer_bytes, policy.mode)?;
+    policy.worked.fetch_add(1, Ordering::Relaxed);
+    Ok(record)
 }
 
 /// Keep the first failure, then end the others: what those say of being ended
@@ -653,6 +674,7 @@ fn fetch_file_objects(
                     Ok(transfer_bytes) => match prepared.lock() {
                         Ok(mut records) => {
                             records.push((key, transfer_bytes));
+                            policy.worked.fetch_add(1, Ordering::Relaxed);
                             Progress::fetched(policy.progress);
                         }
                         Err(_) => {
@@ -704,8 +726,7 @@ fn fetch_file_objects(
             transfer_bytes,
             references,
             decoded_bytes,
-            policy.mode,
-            policy.limits,
+            policy,
         )?);
     }
     Ok(records)
@@ -921,6 +942,7 @@ fn expand_directory(
     Ok(())
 }
 
+#[cfg(test)]
 fn build_graph(
     spec: &AcquireSpec,
     root: &Path,
@@ -977,13 +999,14 @@ fn admit_depth(depth: usize, limits: GraphLimits) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn build_graph_with_limits(
     spec: &AcquireSpec,
     root: &Path,
     mode: FetchMode,
     limits: GraphLimits,
 ) -> Result<(GraphStats, String), String> {
-    build_graph_from(spec, root, mode, limits, None, None)
+    build_graph_from(spec, root, mode, limits, None, None, &AtomicU64::new(0))
 }
 
 fn build_graph_from(
@@ -993,12 +1016,14 @@ fn build_graph_from(
     limits: GraphLimits,
     feed: Option<&str>,
     progress: Option<&Progress>,
+    worked: &AtomicU64,
 ) -> Result<(GraphStats, String), String> {
     let policy = FetchPolicy {
         feed,
         mode,
         limits,
         progress,
+        worked,
         stop: None,
     };
     let own_budget = AtomicU64::new(0);
@@ -1057,6 +1082,7 @@ fn build_graph_from(
             {
                 let tree = parse_cached_dirtree(root, task.tree)?;
                 entry.insert(tree);
+                worked.fetch_add(1, Ordering::Relaxed);
             }
         }
         let mut next = Vec::new();
@@ -1342,7 +1368,11 @@ fn parse_manifest(
     Ok((stats, records))
 }
 
-fn existing_graph(spec: &AcquireSpec, destination: &Path) -> Result<GraphStats, String> {
+fn existing_graph(
+    spec: &AcquireSpec,
+    destination: &Path,
+    worked: &AtomicU64,
+) -> Result<GraphStats, String> {
     let metadata = fs::symlink_metadata(destination)
         .map_err(|error| format!("stat {}: {error}", destination.display()))?;
     if !metadata.file_type().is_dir() {
@@ -1356,18 +1386,27 @@ fn existing_graph(spec: &AcquireSpec, destination: &Path) -> Result<GraphStats, 
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| "OSTree graph manifest is not UTF-8".to_string())?;
     let (manifest_stats, _) = parse_manifest(spec, text)?;
-    let (verified_stats, verified_manifest) = build_graph(spec, destination, FetchMode::CacheOnly)?;
+    let (verified_stats, verified_manifest) = build_graph_from(
+        spec,
+        destination,
+        FetchMode::CacheOnly,
+        GRAPH_LIMITS,
+        None,
+        None,
+        worked,
+    )?;
     if manifest_stats != verified_stats || text != verified_manifest {
         return Err("OSTree graph manifest does not match its authenticated objects".into());
     }
     Ok(verified_stats)
 }
 
-fn remove_path(path: &Path) -> Result<(), String> {
+fn remove_path(path: &Path, worked: &AtomicU64) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("stat old cache {}: {error}", path.display()))?;
     if metadata.file_type().is_dir() {
-        fs::remove_dir_all(path).map_err(|error| format!("remove {}: {error}", path.display()))
+        remove_directory(path, worked)
+            .map_err(|error| format!("remove {}: {error}", path.display()))
     } else {
         fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))
     }
@@ -1379,7 +1418,7 @@ fn sync_directory(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("sync directory {}: {error}", path.display()))
 }
 
-fn sync_object_directories(root: &Path) -> Result<(), String> {
+fn sync_object_directories(root: &Path, worked: &AtomicU64) -> Result<(), String> {
     let objects = root.join("objects");
     let entries =
         fs::read_dir(&objects).map_err(|error| format!("read {}: {error}", objects.display()))?;
@@ -1395,6 +1434,7 @@ fn sync_object_directories(root: &Path) -> Result<(), String> {
             ));
         }
         sync_directory(&path)?;
+        worked.fetch_add(1, Ordering::Relaxed);
     }
     sync_directory(&objects)
 }
@@ -1501,6 +1541,7 @@ fn recover_reservation(
     spec: &AcquireSpec,
     destination: &Path,
     reservation: &Path,
+    worked: &AtomicU64,
 ) -> Result<(), String> {
     if !recover_incomplete_transaction_directory(spec, reservation)? {
         return Ok(());
@@ -1508,7 +1549,7 @@ fn recover_reservation(
     match fs::symlink_metadata(destination) {
         Ok(_) => {
             if require_owned_destination(spec, destination).is_ok() {
-                remove_path(reservation)?;
+                remove_path(reservation, worked)?;
                 return Ok(());
             }
             if !directory_is_empty(destination)? {
@@ -1545,6 +1586,7 @@ fn recover_transaction(
     spec: &AcquireSpec,
     destination: &Path,
     transaction: &Path,
+    worked: &AtomicU64,
 ) -> Result<(), String> {
     let metadata = match fs::symlink_metadata(transaction) {
         Ok(metadata) => metadata,
@@ -1575,7 +1617,7 @@ fn recover_transaction(
         }
     }
     if fs::symlink_metadata(&reservation).is_ok() {
-        recover_reservation(spec, destination, &reservation)?;
+        recover_reservation(spec, destination, &reservation, worked)?;
     }
     let work_exists = fs::symlink_metadata(&work).is_ok();
     let old_exists = fs::symlink_metadata(&old).is_ok();
@@ -1587,7 +1629,7 @@ fn recover_transaction(
         match fs::symlink_metadata(destination) {
             Ok(_) => {
                 require_owned_destination(spec, destination)?;
-                remove_path(&old)?;
+                remove_path(&old, worked)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 fs::rename(&old, destination).map_err(|error| {
@@ -1603,20 +1645,24 @@ fn recover_transaction(
         }
     }
     if work_owned {
-        remove_path(&work)?;
+        remove_path(&work, worked)?;
     }
     fs::remove_dir(transaction)
         .map_err(|error| format!("remove {}: {error}", transaction.display()))
 }
 
-fn create_work_directory(spec: &AcquireSpec, transaction: &Path) -> Result<WorkDirectory, String> {
+fn create_work_directory<'a>(
+    spec: &AcquireSpec,
+    transaction: &Path,
+    worked: &'a AtomicU64,
+) -> Result<WorkDirectory<'a>, String> {
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
     builder
         .create(transaction)
         .map_err(|error| format!("create {}: {error}", transaction.display()))?;
     let path = transaction.join("work");
-    let work = WorkDirectory::new(path.clone(), transaction.to_path_buf());
+    let work = WorkDirectory::new(path.clone(), transaction.to_path_buf(), worked);
     builder
         .create(&path)
         .map_err(|error| format!("create {}: {error}", path.display()))?;
@@ -1650,7 +1696,7 @@ fn reserve_destination(
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     require_owned_destination(spec, destination)?;
-                    remove_path(&reservation)?;
+                    remove_path(&reservation, &AtomicU64::new(0))?;
                     fs::remove_dir(transaction)
                         .map_err(|error| format!("remove {}: {error}", transaction.display()))?;
                     return Ok(false);
@@ -1770,7 +1816,7 @@ fn publish_work_after_owner_check(
         );
         return Ok(());
     }
-    if let Err(error) = remove_path(&old) {
+    if let Err(error) = remove_path(&old, work.worked) {
         eprintln!(
             "warning: published OSTree graph but could not remove stale cache {}: {error}",
             old.display()
@@ -1848,9 +1894,12 @@ pub(crate) fn export_feed(
     let _lock = cache_lock(destination)?;
     let parent = destination_parent(destination)?;
     let identity = destination_identity(destination)?;
-    recover_transaction(spec, destination, &transaction_path(parent, &identity))?;
+    // Nothing waits on an export's progress.
+    let worked = AtomicU64::new(0);
+    let transaction = transaction_path(parent, &identity);
+    recover_transaction(spec, destination, &transaction, &worked)?;
     require_owned_destination(spec, destination)?;
-    let stats = existing_graph(spec, destination)?;
+    let stats = existing_graph(spec, destination, &worked)?;
     validate(stats)?;
     let manifest_path = destination.join(MANIFEST_NAME);
     let bytes = read_regular_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
@@ -1953,10 +2002,12 @@ fn acquire_from(
     let parent = destination_parent(destination)?;
     let identity = destination_identity(destination)?;
     let transaction = transaction_path(parent, &identity);
-    recover_transaction(spec, destination, &transaction)?;
+    let own = AtomicU64::new(0);
+    let worked = progress.map_or(&own, |progress| &progress.worked);
+    recover_transaction(spec, destination, &transaction, worked)?;
     let reserved = reserve_destination(spec, destination, &transaction)?;
     if !reserved {
-        match existing_graph(spec, destination) {
+        match existing_graph(spec, destination, worked) {
             Ok(stats) => {
                 validate(stats)?;
                 return Ok((stats, false));
@@ -1968,7 +2019,7 @@ fn acquire_from(
         }
     }
 
-    let work = create_work_directory(spec, &transaction)?;
+    let work = create_work_directory(spec, &transaction, worked)?;
     let (stats, manifest) = build_graph_from(
         spec,
         work.path()?,
@@ -1976,9 +2027,10 @@ fn acquire_from(
         GRAPH_LIMITS,
         feed,
         progress,
+        worked,
     )?;
     validate(stats)?;
-    sync_object_directories(work.path()?)?;
+    sync_object_directories(work.path()?, worked)?;
     let manifest_path = work.path()?.join(MANIFEST_NAME);
     let mut manifest_file = OpenOptions::new()
         .create_new(true)
@@ -2868,12 +2920,25 @@ pub(crate) mod tests {
         assert_eq!(stats.regular_files, 1);
         assert_eq!(stats.symlinks, 0);
         assert_eq!(stats.decoded_bytes, 5);
-        let (again, fetched) = acquire(&spec, &destination, None).unwrap();
+        // The five objects, the file's again with its five bytes once it is
+        // authenticated, the tree, the fanout directories synced, and the
+        // reservation it replaced: a marker seen and its directory.
+        let checked = 5 + 1 + 5 + 1;
+        let fanout = fs::read_dir(destination.join("objects")).unwrap().count() as u64;
+        assert_eq!(
+            progress.worked.load(Ordering::Relaxed),
+            checked + fanout + 2
+        );
+        let progress = Progress::default();
+        let (again, fetched) = acquire(&spec, &destination, Some(&progress)).unwrap();
         assert!(
             !fetched,
             "a complete graph must not contact the dead server"
         );
         assert_eq!(again, stats);
+        // Checking it moves as well, and nothing of it is fetched.
+        assert_eq!(progress.worked.load(Ordering::Relaxed), checked);
+        assert_eq!(progress.bytes.load(Ordering::Acquire), 0);
 
         let manifest = fs::read_to_string(destination.join(MANIFEST_NAME)).unwrap();
         let (_, records) = parse_manifest(&spec, &manifest).unwrap();
@@ -3058,6 +3123,7 @@ pub(crate) mod tests {
                 mode: FetchMode::CacheOnly,
                 limits: GRAPH_LIMITS,
                 progress: None,
+                worked: &AtomicU64::new(0),
                 stop: None,
             },
         )
@@ -3116,6 +3182,7 @@ pub(crate) mod tests {
                 mode: FetchMode::FetchMissing,
                 limits: GRAPH_LIMITS,
                 progress: None,
+                worked: &AtomicU64::new(0),
                 stop: None,
             },
         )
@@ -3192,7 +3259,8 @@ pub(crate) mod tests {
         let destination = parent.join("cache");
         let identity = destination_identity(&destination).unwrap();
         let transaction = transaction_path(&parent, &identity);
-        let work = create_work_directory(&spec, &transaction).unwrap();
+        let worked = AtomicU64::new(0);
+        let work = create_work_directory(&spec, &transaction, &worked).unwrap();
 
         fs::create_dir(&destination).unwrap();
         let sentinel = destination.join("keep");
@@ -3224,7 +3292,8 @@ pub(crate) mod tests {
         fs::write(foreign.join("keep"), b"mine").unwrap();
         let identity = destination_identity(&destination).unwrap();
         let transaction = transaction_path(&parent, &identity);
-        let work = create_work_directory(&spec, &transaction).unwrap();
+        let worked = AtomicU64::new(0);
+        let work = create_work_directory(&spec, &transaction, &worked).unwrap();
 
         let error = publish_work_after_owner_check(work, &destination, &spec, || {
             fs::rename(&destination, &displaced)
@@ -3257,13 +3326,14 @@ pub(crate) mod tests {
         let destination = parent.join("cache");
         let identity = destination_identity(&destination).unwrap();
         let transaction = transaction_path(&parent, &identity);
-        let mut work = create_work_directory(&spec, &transaction).unwrap();
+        let worked = AtomicU64::new(0);
+        let mut work = create_work_directory(&spec, &transaction, &worked).unwrap();
         fs::write(work.path().unwrap().join("partial"), b"partial").unwrap();
         work.disarm();
         drop(work);
         assert!(transaction.exists());
 
-        recover_transaction(&spec, &destination, &transaction).unwrap();
+        recover_transaction(&spec, &destination, &transaction, &AtomicU64::new(0)).unwrap();
 
         assert!(!transaction.exists());
         let _ = fs::remove_dir_all(parent);
@@ -3285,7 +3355,7 @@ pub(crate) mod tests {
         fs::create_dir(&transaction).unwrap();
         fs::create_dir(transaction.join("work")).unwrap();
 
-        recover_transaction(&spec, &destination, &transaction).unwrap();
+        recover_transaction(&spec, &destination, &transaction, &AtomicU64::new(0)).unwrap();
 
         assert!(!transaction.exists());
         let _ = fs::remove_dir_all(parent);
@@ -3310,7 +3380,7 @@ pub(crate) mod tests {
         write_owner_marker(&spec, &reservation).unwrap();
         fs::create_dir(&destination).unwrap();
 
-        recover_transaction(&spec, &destination, &transaction).unwrap();
+        recover_transaction(&spec, &destination, &transaction, &AtomicU64::new(0)).unwrap();
 
         require_owned_destination(&spec, &destination).unwrap();
         assert!(!transaction.exists());
@@ -3335,7 +3405,7 @@ pub(crate) mod tests {
         fs::create_dir(&old).unwrap();
         write_owner_marker(&spec, &old).unwrap();
 
-        recover_transaction(&spec, &destination, &transaction).unwrap();
+        recover_transaction(&spec, &destination, &transaction, &AtomicU64::new(0)).unwrap();
 
         require_owned_destination(&spec, &destination).unwrap();
         assert!(!transaction.exists());

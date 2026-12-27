@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 /// starts no more reads than the interval allows each kept one.
 const NAMES: usize = 16;
 /// The soonest a status read for a name starts again after the last
-/// began, unless an operation on it ended since: each read walks the
-/// generations' deploys (td-authd/DESIGN.md, "Application cache
-/// operation").
+/// began, unless an operation on it ended since: each read runs two
+/// processes, and walks a deploy whose size is not recorded
+/// (td-authd/DESIGN.md, "Application cache operation").
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 /// How recent a read must be for an operation to start on what it found:
 /// td-software asks a status at least this often.
@@ -33,7 +33,8 @@ const FRESH: Duration = Duration::from_secs(30);
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Past the operation's own bound, root stops waiting for it. The
 /// operation kills td-app at its bound and exits, so this is reached only
-/// by an operation that cannot.
+/// by an operation that cannot. An install's bound begins again with each
+/// line it writes, at most 30 seconds after td-app's own.
 const BACKSTOP: Duration = Duration::from_secs(60);
 /// The longest refusal reason an answer carries.
 pub(crate) const REASON_BYTES: usize = 200;
@@ -127,6 +128,8 @@ struct Run {
     oversized: bool,
     /// When it was found exited with its output still open.
     exited: Option<Instant>,
+    /// How long it may stay silent, if what it writes renews its bound.
+    silence: Option<Duration>,
     deadline: Instant,
 }
 
@@ -164,9 +167,8 @@ impl Run {
     }
 
     fn new(mut child: Child, wire: UnixStream, verb: Verb) -> Result<Self, String> {
-        let deadline = Instant::now()
-            .checked_add(verb.lifetime())
-            .and_then(|end| end.checked_add(BACKSTOP));
+        let bound = verb.lifetime().saturating_add(BACKSTOP);
+        let deadline = Instant::now().checked_add(bound);
         let (Some(deadline), Ok(())) = (deadline, wire.set_nonblocking(true)) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -180,6 +182,7 @@ impl Run {
             eof: false,
             oversized: false,
             exited: None,
+            silence: verb.renewed().then_some(bound),
             deadline,
         })
     }
@@ -192,6 +195,10 @@ impl Run {
                 Ok(0) => self.eof = true,
                 Ok(count) => {
                     read += count;
+                    if let Some(silence) = self.silence {
+                        self.deadline =
+                            Instant::now().checked_add(silence).unwrap_or(self.deadline);
+                    }
                     self.bytes
                         .extend_from_slice(buffer.get(..count).ok_or("invalid read")?);
                     if self.status {

@@ -11,6 +11,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const MAX_NAMESPACE_PATH_BYTES: usize = 4096;
@@ -472,6 +473,7 @@ fn validate_library_paths(paths: &[String]) -> Result<(), String> {
 fn collect_payload_files(
     namespace: &Namespace<'_>,
     optional_targets: &[String],
+    worked: &AtomicU64,
 ) -> Result<(Vec<(String, PathBuf)>, usize), String> {
     let mut files = Vec::new();
     let mut missing_optional_links = 0usize;
@@ -492,6 +494,7 @@ fn collect_payload_files(
                     physical_directory.display()
                 )
             })?;
+            worked.fetch_add(1, Ordering::Relaxed);
             entries = entries
                 .checked_add(1)
                 .ok_or("dynamic application tree entry count overflow")?;
@@ -999,6 +1002,7 @@ fn validate_loader_graph(
     entry_interpreter: Option<ResolvedPath>,
     library_paths: &[impl AsRef<str>],
     allowed_roots: &[String],
+    worked: &AtomicU64,
 ) -> Result<(), String> {
     #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
     enum RequiredElf {
@@ -1044,6 +1048,7 @@ fn validate_loader_graph(
         inherited_rpaths,
     }) = pending.pop_front()
     {
+        worked.fetch_add(1, Ordering::Relaxed);
         let state = (object.virtual_path.clone(), Arc::clone(&inherited_rpaths));
         match visited.get(&state) {
             Some(previous) if *previous >= required_elf => continue,
@@ -1161,6 +1166,8 @@ fn validate_loader_graph(
     Ok(())
 }
 
+/// `worked` goes up with every entry looked at and every object read, so
+/// that another thread sees that a long validation moves.
 pub fn validate_dynamic_application(
     out: &Path,
     entry: &str,
@@ -1168,6 +1175,7 @@ pub fn validate_dynamic_application(
     library_paths: &[String],
     optional_targets: &[String],
     expected_optional_links: usize,
+    worked: &AtomicU64,
 ) -> Result<(), String> {
     validate_library_paths(library_paths)?;
     validate_optional_roots(optional_targets)?;
@@ -1182,7 +1190,7 @@ pub fn validate_dynamic_application(
     validate_runtime_alias_targets(&namespace)?;
     let entry_interpreter = validate_entry(&namespace, entry)?;
     let allowed_roots = prepare_library_roots(&namespace, library_paths)?;
-    let (files, optional_links) = collect_payload_files(&namespace, optional_targets)?;
+    let (files, optional_links) = collect_payload_files(&namespace, optional_targets, worked)?;
     if optional_links != expected_optional_links {
         return Err(format!(
             "dynamic application has {optional_links} omitted-extension links, expected \
@@ -1195,12 +1203,14 @@ pub fn validate_dynamic_application(
         entry_interpreter,
         library_paths,
         &allowed_roots,
+        worked,
     )
 }
 
 /// Validate two deployed `files/` directories while the caller holds the
 /// Platform generation. Driver libraries precede the Platform defaults.
-pub fn validate_gl_extension(driver: &Path, usr: &Path) -> Result<(), String> {
+/// `worked` is as for [`validate_dynamic_application`].
+pub fn validate_gl_extension(driver: &Path, usr: &Path, worked: &AtomicU64) -> Result<(), String> {
     let paths = [GL_LIBRARY_PATH];
     validate_tree_root(driver, "GL extension files root")?;
     validate_tree_root(usr, "GL Platform files root")?;
@@ -1217,8 +1227,8 @@ pub fn validate_gl_extension(driver: &Path, usr: &Path) -> Result<(), String> {
     validate_tree_root(&anchor.physical_path, "Platform GL mount point")?;
     validate_runtime_alias_targets(&namespace)?;
     let allowed = prepare_library_roots(&namespace, &paths)?;
-    let (files, _) = collect_payload_files(&namespace, &[])?;
-    validate_loader_graph(&namespace, files, None, &paths, &allowed)
+    let (files, _) = collect_payload_files(&namespace, &[], worked)?;
+    validate_loader_graph(&namespace, files, None, &paths, &allowed, worked)
 }
 
 #[cfg(test)]
@@ -1267,7 +1277,7 @@ mod tests {
         );
         fixture_dirs(&mount, &[""]);
         fixture_dirs(&driver, &["", "lib", "lib/dri"]);
-        let check = || validate_gl_extension(&driver, &usr);
+        let check = || validate_gl_extension(&driver, &usr, &AtomicU64::new(0));
         let elf = |path, needed: &[&str]| write_provider(path, synth_needed_elf(needed, true));
         let entry = driver.join("lib/dri/driver.so");
         elf(entry.clone(), &["libdriver.so"]);
@@ -1371,7 +1381,7 @@ mod tests {
     fn exact_gl_and_platform_deploys_pass_offline_admission() {
         let driver = PathBuf::from(std::env::var_os("TD_GL_FILES").unwrap());
         let platform = PathBuf::from(std::env::var_os("TD_PLATFORM_FILES").unwrap());
-        validate_gl_extension(&driver, &platform).unwrap();
+        validate_gl_extension(&driver, &platform, &AtomicU64::new(0)).unwrap();
     }
 
     #[test]
@@ -1733,28 +1743,57 @@ mod tests {
         .unwrap();
         make_executable(&bash);
         let paths = vec!["/app/lib".into(), "/app/lib/firefox".into()];
-        let error =
-            validate_dynamic_application(&package, "/app/bin/firefox", &runtime, &paths, &[], 0)
-                .unwrap_err();
+        let error = validate_dynamic_application(
+            &package,
+            "/app/bin/firefox",
+            &runtime,
+            &paths,
+            &[],
+            0,
+            &AtomicU64::new(0),
+        )
+        .unwrap_err();
         assert!(error.contains("libmissing.so"), "{error}");
         let mut wrong_role = crate::elf_synth::synth_needed_elf(&[], true);
         wrong_role[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
         write_provider(usr.join("lib/libmissing.so"), wrong_role);
-        let error =
-            validate_dynamic_application(&package, "/app/bin/firefox", &runtime, &paths, &[], 0)
-                .unwrap_err();
+        let error = validate_dynamic_application(
+            &package,
+            "/app/bin/firefox",
+            &runtime,
+            &paths,
+            &[],
+            0,
+            &AtomicU64::new(0),
+        )
+        .unwrap_err();
         assert!(error.contains("wrong ELF role"), "{error}");
         fs::write(
             usr.join("lib/libmissing.so"),
             crate::elf_synth::synth_needed_elf(&[], true),
         )
         .unwrap();
-        validate_dynamic_application(&package, "/app/bin/firefox", &runtime, &paths, &[], 0)
-            .unwrap();
+        validate_dynamic_application(
+            &package,
+            "/app/bin/firefox",
+            &runtime,
+            &paths,
+            &[],
+            0,
+            &AtomicU64::new(0),
+        )
+        .unwrap();
         fs::remove_dir(usr.join("sbin")).unwrap();
-        let error =
-            validate_dynamic_application(&package, "/app/bin/firefox", &runtime, &paths, &[], 0)
-                .unwrap_err();
+        let error = validate_dynamic_application(
+            &package,
+            "/app/bin/firefox",
+            &runtime,
+            &paths,
+            &[],
+            0,
+            &AtomicU64::new(0),
+        )
+        .unwrap_err();
         assert!(error.contains("alias /sbin"), "{error}");
         fs::remove_dir_all(root).unwrap();
     }
@@ -1775,9 +1814,18 @@ mod tests {
         let elf = crate::elf_synth::synth_needed_elf(&[], true);
         fs::write(&bash, &elf).unwrap();
         make_executable(&bash);
+        let worked = AtomicU64::new(0);
         let check = || {
             let paths = ["/app/lib".to_string()];
-            validate_dynamic_application(&package, "/app/bin/game", &runtime, &paths, &[], 0)
+            validate_dynamic_application(
+                &package,
+                "/app/bin/game",
+                &runtime,
+                &paths,
+                &[],
+                0,
+                &worked,
+            )
         };
 
         // Sparse: 6 GiB of assets take no disk.
@@ -1789,6 +1837,8 @@ mod tests {
         };
         resize(6 * 1024 * 1024 * 1024);
         check().unwrap();
+        // Three directories and two files, then the entry's interpreter.
+        assert_eq!(worked.load(Ordering::Relaxed), 5 + 1);
         // The entry is a script, so these are all the application's own.
         let object = app.join("share/0");
         write_provider(object.clone(), b"data");
@@ -1823,6 +1873,7 @@ mod tests {
             &["/app/lib".into(), "/app/lib/firefox".into()],
             &["/app/share/runtime/langpack".into()],
             102,
+            &AtomicU64::new(0),
         )
         .unwrap();
     }

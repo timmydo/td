@@ -38,6 +38,38 @@ static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
 /// td-engine has no syscall surface of its own.
 pub type RenameNoReplace = fn(&CStr, &CStr) -> std::io::Result<()>;
 
+/// What `materialize` has of its caller besides the validation.
+pub struct Caller<'a> {
+    pub rename: RenameNoReplace,
+    /// Goes up with every byte, file and directory worked on, so that
+    /// another thread sees that a long one moves.
+    pub worked: &'a AtomicU64,
+}
+
+/// Remove a directory with all below it, following no link, and count what
+/// is seen and removed in `worked`: `remove_dir_all` tells nothing until a
+/// whole tree is gone.
+pub fn remove_directory(path: &Path, worked: &AtomicU64) -> std::io::Result<()> {
+    let mut found = vec![path.to_path_buf()];
+    let mut next = 0usize;
+    while let Some(directory) = found.get(next) {
+        next += 1;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            worked.fetch_add(1, Ordering::Relaxed);
+            if entry.file_type()?.is_dir() {
+                found.push(entry.path());
+            }
+        }
+    }
+    // Each after those below it, so it holds only files by then.
+    for directory in found.iter().rev() {
+        fs::remove_dir_all(directory)?;
+        worked.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeployRoot {
     App,
@@ -426,6 +458,7 @@ fn collect_deploy(
     commit_checksum: Checksum,
     content_checksum: Checksum,
     budget: &mut Budget,
+    worked: &AtomicU64,
 ) -> Result<(Vec<String>, Vec<FileTask>), String> {
     let commit_bytes = read_object(
         cache,
@@ -458,6 +491,7 @@ fn collect_deploy(
     let mut files = Vec::new();
     while let Some(task) = frontier.pop_front() {
         admit_depth(task.depth, budget.limits)?;
+        worked.fetch_add(1, Ordering::Relaxed);
         if parsed_metas.insert(task.meta) {
             let meta_bytes = read_object(
                 cache,
@@ -597,8 +631,9 @@ fn set_epoch(file: &File, path: &Path) -> Result<(), String> {
     .map_err(|error| format!("normalize timestamps on {}: {error}", path.display()))
 }
 
-fn make_directories(root: &Path, paths: &[String]) -> Result<(), String> {
+fn make_directories(root: &Path, paths: &[String], worked: &AtomicU64) -> Result<(), String> {
     for path in paths.iter().filter(|path| !path.is_empty()) {
+        worked.fetch_add(1, Ordering::Relaxed);
         let destination = root.join(path);
         let mut builder = fs::DirBuilder::new();
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -689,6 +724,7 @@ fn materialize_files(
     files: &[FileTask],
     budget: &mut Budget,
     root: DeployRoot,
+    worked: &AtomicU64,
 ) -> Result<(usize, usize), String> {
     let mut references = BTreeMap::<Checksum, Vec<&FileTask>>::new();
     for file in files {
@@ -708,6 +744,7 @@ fn materialize_files(
                 write_regular_blob(&blob, executable, |file| {
                     archive
                         .verify(checksum, |part| {
+                            worked.fetch_add(part.len() as u64, Ordering::Relaxed);
                             file.write_all(part)
                                 .map_err(|error| write_error(&blob, &error))
                         })
@@ -716,6 +753,7 @@ fn materialize_files(
                 for task in paths {
                     let destination = staging.tree.join(&task.path);
                     link_regular_blob(&blob, &destination, executable)?;
+                    worked.fetch_add(1, Ordering::Relaxed);
                     regular_files = regular_files
                         .checked_add(1)
                         .ok_or_else(|| "OSTree regular-file count overflow".to_string())?;
@@ -726,6 +764,7 @@ fn materialize_files(
             ArchiveFileKind::Symlink(target) => {
                 archive.verify(checksum, |_| Ok(()))?;
                 for task in paths {
+                    worked.fetch_add(1, Ordering::Relaxed);
                     validate_symlink_target(root, &task.path, &target)?;
                     let destination = staging.tree.join(&task.path);
                     std::os::unix::fs::symlink(&target, &destination).map_err(|error| {
@@ -765,8 +804,11 @@ where
     Ok(())
 }
 
-fn seal_directories(root: &Path, paths: &[String]) -> Result<(), String> {
-    seal_directories_with(root, paths, seal_directory)
+fn seal_directories(root: &Path, paths: &[String], worked: &AtomicU64) -> Result<(), String> {
+    seal_directories_with(root, paths, |directory| {
+        worked.fetch_add(1, Ordering::Relaxed);
+        seal_directory(directory)
+    })
 }
 
 fn syscall_path(path: &Path) -> Result<CString, String> {
@@ -832,9 +874,9 @@ fn publish_tree(staging: &StagingTree, rename: RenameNoReplace) -> Result<Vec<St
     )
 }
 
-fn failed_with_staging_cleanup(staging: &StagingTree, error: String) -> String {
+fn failed_with_staging_cleanup(staging: &StagingTree, error: String, worked: &AtomicU64) -> String {
     let requested = staging.requested_destination.display();
-    match fs::remove_dir_all(&staging.work) {
+    match remove_directory(&staging.work, worked) {
         Ok(()) => format!("materialize OSTree deploy {requested}: {error}"),
         Err(cleanup) => format!(
             "materialize OSTree deploy {requested}: {error}; additionally could not remove private staging {}: {cleanup}",
@@ -849,7 +891,7 @@ pub fn materialize(
     commit: &str,
     content: &str,
     destination: &Path,
-    rename: RenameNoReplace,
+    caller: Caller<'_>,
     validate: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<MaterializedStats, String> {
     let root = DeployRoot::from_exact_ref(exact_ref)?;
@@ -866,11 +908,13 @@ pub fn materialize(
     let staging = create_staging(destination)?;
     let result = (|| {
         let mut budget = Budget::new(GRAPH_LIMITS);
-        let (directories, files) = collect_deploy(cache, exact_ref, commit, content, &mut budget)?;
-        make_directories(&staging.tree, &directories)?;
+        let worked = caller.worked;
+        let (directories, files) =
+            collect_deploy(cache, exact_ref, commit, content, &mut budget, worked)?;
+        make_directories(&staging.tree, &directories, worked)?;
         let (regular_files, symlinks) =
-            materialize_files(cache, &staging, &files, &mut budget, root)?;
-        seal_directories(&staging.tree, &directories)?;
+            materialize_files(cache, &staging, &files, &mut budget, root, worked)?;
+        seal_directories(&staging.tree, &directories, worked)?;
         // A restored tree may already be named by a live selection.
         validate(&staging.tree)?;
         let directories_count = directories
@@ -887,10 +931,10 @@ pub fn materialize(
             transfer_bytes: budget.transfer_bytes,
             warnings: Vec::new(),
         };
-        stats.warnings = publish_tree(&staging, rename)?;
+        stats.warnings = publish_tree(&staging, caller.rename)?;
         Ok(stats)
     })();
-    result.map_err(|error| failed_with_staging_cleanup(&staging, error))
+    result.map_err(|error| failed_with_staging_cleanup(&staging, error, caller.worked))
 }
 
 #[cfg(test)]
@@ -917,6 +961,15 @@ mod tests {
             return Err(std::io::Error::from_raw_os_error(17));
         }
         fs::rename(old, new)
+    }
+
+    static WORKED: AtomicU64 = AtomicU64::new(0);
+
+    fn caller() -> Caller<'static> {
+        Caller {
+            rename: rename_absent,
+            worked: &WORKED,
+        }
     }
 
     struct Fixture {
@@ -1539,6 +1592,23 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_directory_counts_what_it_held_and_follows_no_link() {
+        let root = test_root("remove");
+        fs::create_dir_all(root.join("doomed/a/b")).unwrap();
+        fs::create_dir(root.join("kept")).unwrap();
+        fs::write(root.join("kept/file"), b"kept").unwrap();
+        fs::write(root.join("doomed/a/b/file"), b"").unwrap();
+        std::os::unix::fs::symlink(root.join("kept"), root.join("doomed/a/link")).unwrap();
+        let worked = AtomicU64::new(0);
+        remove_directory(&root.join("doomed"), &worked).unwrap();
+        // Four entries seen and three directories removed.
+        assert_eq!(worked.into_inner(), 7);
+        assert!(!root.join("doomed").exists());
+        assert_eq!(fs::read(root.join("kept/file")).unwrap(), b"kept");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn exact_graph_materializes_transactionally_with_canonical_store_properties() {
         let exact_ref = "app/example.App/x86_64/stable";
         let (regular, regular_bytes) = archive_file(0o100711, "", b"hello");
@@ -1554,17 +1624,23 @@ mod tests {
         let root = test_root("complete");
         let cache = write_fixture(&root, &fixture);
         let destination = root.join("deploy");
+        let worked = AtomicU64::new(0);
         let stats = materialize(
             &cache,
             exact_ref,
             &fixture.commit.to_hex(),
             &fixture.content.to_hex(),
             &destination,
-            rename_absent,
+            Caller {
+                rename: rename_absent,
+                worked: &worked,
+            },
             |_| Ok(()),
         )
         .unwrap();
 
+        // The tree read, five bytes, two files and a link, the root sealed.
+        assert_eq!(worked.into_inner(), 1 + 5 + 3 + 1);
         assert_eq!(stats.objects, 6);
         assert_eq!(stats.paths, 3);
         assert_eq!(stats.directories, 0);
@@ -1628,7 +1704,7 @@ mod tests {
                 &fixture.commit.to_hex(),
                 &fixture.content.to_hex(),
                 &destination,
-                rename_absent,
+                caller(),
                 |tree| {
                     assert!(!destination.exists());
                     assert_eq!(fs::metadata(tree).unwrap().mode() & 0o7777, 0o755);
@@ -1636,7 +1712,7 @@ mod tests {
                         fs::metadata(tree.join("lib/a/b")).unwrap().mode() & 0o7777,
                         0o755
                     );
-                    crate::dynamic_application::validate_gl_extension(tree, &usr)
+                    crate::dynamic_application::validate_gl_extension(tree, &usr, &WORKED)
                 },
             )
         };
@@ -1670,7 +1746,7 @@ mod tests {
             &fixture.commit.to_hex(),
             &fixture.content.to_hex(),
             &destination,
-            rename_absent,
+            caller(),
             |_| Ok(()),
         )
         .unwrap();
@@ -1732,7 +1808,7 @@ mod tests {
             &fixture.commit.to_hex(),
             &fixture.content.to_hex(),
             &destination,
-            rename_absent,
+            caller(),
             |_| Ok(()),
         )
         .unwrap_err();
@@ -1760,7 +1836,7 @@ mod tests {
             &fixture_file.commit.to_hex(),
             &fixture_file.content.to_hex(),
             &other.join("deploy"),
-            rename_absent,
+            caller(),
             |_| Ok(()),
         )
         .unwrap_err();
@@ -1783,7 +1859,7 @@ mod tests {
             &fixture.commit.to_hex(),
             &fixture.content.to_hex(),
             &second,
-            rename_absent,
+            caller(),
             |_| Ok(()),
         )
         .unwrap_err();

@@ -15,17 +15,64 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// One bound covers the Platform, application and any driver check.
-const CHECK_TIME: Duration = Duration::from_secs(3600);
+/// How long an install's or update's td-app may show no progress. How long
+/// one takes is the size of the application over the speed of the line,
+/// which no bound here can know; td-app says every minute that it moves.
+const CHECK_SILENCE: Duration = Duration::from_secs(3600);
+/// The least time between two lines that pass this on, for the authority
+/// that serves requests (`software.rs`): below its `BACKSTOP`.
+const RELAY_INTERVAL: Duration = Duration::from_secs(30);
 const DRIVER_FAILURE: &str =
     "Firefox is installed. Graphics driver update failed. Use Check now to retry.";
 /// Removing generations or an application's state, and a runtime no
 /// installed application names.
 const REMOVE_TIME: Duration = Duration::from_secs(600);
-/// A status walks at most the two generations' deploys, on every poll; a
-/// cold cache holding a platform runtime is the case this bound must fit.
+/// A status reads the two generations' records, on every poll, and walks a
+/// deploy whose size none records; a cold cache holding a platform runtime
+/// is the case this bound must fit.
 const STATUS_TIME: Duration = Duration::from_secs(60);
 const WAIT_STEP: Duration = Duration::from_millis(10);
+
+/// How long an operation's td-app runs may go on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Bound {
+    /// All of them until this instant.
+    Until(Instant),
+    /// Each while no silence on its stderr is this long.
+    Silence(Duration),
+}
+
+impl Bound {
+    fn new(lifetime: Duration, renewed: bool) -> Result<Self, String> {
+        if renewed {
+            return Ok(Self::Silence(lifetime));
+        }
+        Instant::now()
+            .checked_add(lifetime)
+            .map(Self::Until)
+            .ok_or_else(|| "cache operation deadline overflow".into())
+    }
+
+    /// When a run that shows something now ends if it shows nothing more.
+    fn deadline(self) -> Result<Instant, String> {
+        match self {
+            Self::Until(deadline) => Ok(deadline),
+            Self::Silence(silence) => Instant::now()
+                .checked_add(silence)
+                .ok_or_else(|| "cache operation deadline overflow".into()),
+        }
+    }
+
+    fn passed(self) -> String {
+        match self {
+            Self::Until(_) => "td-app did not finish within its bound".into(),
+            Self::Silence(silence) => format!(
+                "td-app showed no progress for {} minutes and was stopped; try again",
+                silence.as_secs() / 60
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Verb {
@@ -71,10 +118,15 @@ impl Verb {
 
     pub(crate) fn lifetime(self) -> Duration {
         match self {
-            Self::Install | Self::Update => CHECK_TIME,
+            Self::Install | Self::Update => CHECK_SILENCE,
             Self::Remove | Self::DeleteData => REMOVE_TIME,
             Self::Status => STATUS_TIME,
         }
+    }
+
+    /// Whether `lifetime` begins again as the operation shows progress.
+    pub(crate) fn renewed(self) -> bool {
+        matches!(self, Self::Install | Self::Update)
     }
 }
 
@@ -109,10 +161,14 @@ impl RuntimeVerb {
 
     fn lifetime(self) -> Duration {
         match self {
-            Self::Install | Self::Update => CHECK_TIME,
+            Self::Install | Self::Update => CHECK_SILENCE,
             Self::Remove => REMOVE_TIME,
             Self::Status => STATUS_TIME,
         }
+    }
+
+    fn renewed(self) -> bool {
+        matches!(self, Self::Install | Self::Update)
     }
 }
 
@@ -193,19 +249,22 @@ impl Drop for Guard {
 }
 
 /// What the child wrote before EOF, and how it exited, both within the
-/// deadline. `limit` refuses more output; `tail` keeps only the last bytes.
+/// bound, which what it writes renews if it is a silence; `moved` is told
+/// then. `limit` refuses more output; without one only the tail is kept.
 fn collect(
     mut child: Guard,
     mut wire: UnixStream,
-    deadline: Instant,
+    bound: Bound,
     limit: Option<usize>,
+    mut moved: impl FnMut(),
 ) -> Result<(Vec<u8>, ExitStatus), String> {
+    let mut deadline = bound.deadline()?;
     let mut output = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("td-app did not finish within its bound".into());
+            return Err(bound.passed());
         }
         wire.set_read_timeout(Some(remaining))
             .map_err(|e| e.to_string())?;
@@ -220,6 +279,10 @@ fn collect(
                     Some(_) => {}
                     None => stderr_tail::push(&mut output, &[]),
                 }
+                if matches!(bound, Bound::Silence(_)) {
+                    deadline = bound.deadline()?;
+                    moved();
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e)
@@ -228,7 +291,7 @@ fn collect(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err("td-app did not finish within its bound".into());
+                return Err(bound.passed());
             }
             Err(e) => return Err(format!("read td-app: {e}")),
         }
@@ -314,7 +377,7 @@ trait Host {
         &mut self,
         command: Command,
         status: bool,
-        deadline: Instant,
+        bound: Bound,
         what: &str,
     ) -> Result<Vec<u8>, String>;
     fn admitted_uid(&mut self, name: &str) -> Result<u32, String>;
@@ -334,10 +397,10 @@ impl Host for System<'_> {
         &mut self,
         command: Command,
         status: bool,
-        deadline: Instant,
+        bound: Bound,
         what: &str,
     ) -> Result<Vec<u8>, String> {
-        run_td_app(command, status, deadline, what)
+        run_td_app(command, status, bound, what)
     }
 
     fn admitted_uid(&mut self, name: &str) -> Result<u32, String> {
@@ -392,16 +455,8 @@ pub(crate) fn run(
             )),
         };
     };
-    let deadline = Instant::now()
-        .checked_add(request.verb.lifetime())
-        .ok_or("application cache deadline overflow")?;
-    operate(
-        admission,
-        &mut System(admission),
-        &request,
-        source,
-        deadline,
-    )
+    let bound = Bound::new(request.verb.lifetime(), request.verb.renewed())?;
+    operate(admission, &mut System(admission), &request, source, bound)
 }
 
 /// A Flathub application's operation. An install first allocates the
@@ -418,7 +473,7 @@ fn operate(
     host: &mut impl Host,
     request: &Request,
     source: FlathubSource,
-    deadline: Instant,
+    bound: Bound,
 ) -> Result<Vec<u8>, String> {
     let uid = match request.verb {
         Verb::Install => host.allocate(&request.name)?,
@@ -435,16 +490,16 @@ fn operate(
             host.td_app(
                 runtime_command(source.runtime.name, RuntimeVerb::Update),
                 false,
-                deadline,
+                bound,
                 &format!("runtime update {}", source.runtime.name),
             )?;
-            host.td_app(command(), false, deadline, &what)?;
+            host.td_app(command(), false, bound, &what)?;
             // Firefox is usable even if the separate driver check fails.
             if let Some(driver) = source.driver() {
                 host.td_app(
                     runtime_command(driver.name, RuntimeVerb::Update),
                     false,
-                    deadline,
+                    bound,
                     "graphics driver update",
                 )
                 .map_err(|why| {
@@ -459,16 +514,13 @@ fn operate(
         }
         // Runtimes are shared with workspaces and are removed explicitly.
         Verb::Remove => {
-            host.td_app(command(), false, deadline, &what)?;
+            host.td_app(command(), false, bound, &what)?;
         }
         Verb::DeleteData => {
-            host.td_app(command(), false, deadline, &what)?;
+            host.td_app(command(), false, bound, &what)?;
         }
         Verb::Status => {
-            return checked_status(
-                &request.name,
-                &host.td_app(command(), true, deadline, &what)?,
-            )
+            return checked_status(&request.name, &host.td_app(command(), true, bound, &what)?)
         }
     }
     Ok(Vec::new())
@@ -483,10 +535,8 @@ pub(crate) fn run_runtime(
     let request = RuntimeRequest::parse(arguments)?;
     crate::launch::require_operation_startup()
         .map_err(|e| format!("runtime cache startup: {e}"))?;
-    let deadline = Instant::now()
-        .checked_add(request.verb.lifetime())
-        .ok_or("runtime cache deadline overflow")?;
-    operate_runtime(&mut System(admission), &request, deadline)
+    let bound = Bound::new(request.verb.lifetime(), request.verb.renewed())?;
+    operate_runtime(&mut System(admission), &request, bound)
 }
 
 /// A removal refuses while an application naming the runtime is installed
@@ -494,13 +544,13 @@ pub(crate) fn run_runtime(
 fn operate_runtime(
     host: &mut impl Host,
     request: &RuntimeRequest,
-    deadline: Instant,
+    bound: Bound,
 ) -> Result<Vec<u8>, String> {
     let runtime = request.runtime;
     let (word, _) = request.verb.td_app();
     let what = format!("runtime {word} {}", runtime.name);
     if request.verb == RuntimeVerb::Remove
-        && named_elsewhere(host, flathub_app::FLATHUB_SOURCES, runtime, None, deadline)
+        && named_elsewhere(host, flathub_app::FLATHUB_SOURCES, runtime, None, bound)
     {
         return Err(format!(
             "runtime {} stays while an installed application names it",
@@ -511,7 +561,7 @@ fn operate_runtime(
     let output = host.td_app(
         runtime_command(runtime.name, request.verb),
         status,
-        deadline,
+        bound,
         &what,
     )?;
     if status {
@@ -540,7 +590,7 @@ fn named_elsewhere(
     sources: &[FlathubSource],
     runtime: FlathubRuntime,
     except: Option<&str>,
-    deadline: Instant,
+    bound: Bound,
 ) -> bool {
     let registry = host.registry();
     sources
@@ -548,14 +598,14 @@ fn named_elsewhere(
         .filter(|other| other.runtime.name == runtime.name && Some(other.name) != except)
         .any(|other| match &registry {
             Ok(names) if !names.iter().any(|name| name == other.name) => false,
-            Ok(_) => occupied(host, other.name, deadline).unwrap_or(true),
+            Ok(_) => occupied(host, other.name, bound).unwrap_or(true),
             Err(_) => true,
         })
 }
 
 /// Whether `name`'s cache has a `current` or a writer. An application with
 /// no account has no cache.
-fn occupied(host: &mut impl Host, name: &str, deadline: Instant) -> Result<bool, String> {
+fn occupied(host: &mut impl Host, name: &str, bound: Bound) -> Result<bool, String> {
     if host.account(name)?.is_none() {
         return Ok(false);
     }
@@ -563,7 +613,7 @@ fn occupied(host: &mut impl Host, name: &str, deadline: Instant) -> Result<bool,
     let record = host.td_app(
         application_command(uid, Verb::Status, name),
         true,
-        deadline,
+        bound,
         &format!("status {name}"),
     )?;
     let text = std::str::from_utf8(&record).map_err(|_| "td-app's status is not UTF-8")?;
@@ -576,14 +626,15 @@ fn occupied(host: &mut impl Host, name: &str, deadline: Instant) -> Result<bool,
         .is_some_and(|cache| cache.current.is_some() || cache.progress.is_some()))
 }
 
-/// Run one td-app `command` to its end within `deadline`, with nothing of
+/// Run one td-app `command` to its end within `bound`, with nothing of
 /// root's: for a status its stdout, bounded to a record, and a null
 /// stderr; otherwise a null stdout and its stderr's tail, whose last line
-/// a failed exit reports. `what` names the run in that report.
+/// a failed exit reports. `what` names the run in that report, and in the
+/// line that says an install goes on, in which nothing is td-app's.
 fn run_td_app(
     mut command: Command,
     status: bool,
-    deadline: Instant,
+    bound: Bound,
     what: &str,
 ) -> Result<Vec<u8>, String> {
     let (parent, endpoint) = UnixStream::pair().map_err(|e| e.to_string())?;
@@ -607,7 +658,18 @@ fn run_td_app(
     // comes when td-app exits.
     drop(command);
     let limit = status.then_some(flathub_app::MAX_STATUS_BYTES);
-    let (output, exit) = collect(child, parent, deadline, limit)?;
+    // The authority's clock for the whole operation begins again with this
+    // run's own, however long the run before it was silent.
+    if matches!(bound, Bound::Silence(_)) {
+        let _ = writeln!(std::io::stderr().lock(), "td-authd: td-app {what} begins");
+    }
+    let mut relayed = Instant::now();
+    let (output, exit) = collect(child, parent, bound, limit, || {
+        if relayed.elapsed() >= RELAY_INTERVAL {
+            relayed = Instant::now();
+            let _ = writeln!(std::io::stderr().lock(), "td-authd: td-app {what} goes on");
+        }
+    })?;
     if !exit.success() {
         // A status's stderr is null and its stdout is no diagnostic.
         let reason = if status {
@@ -710,6 +772,15 @@ mod tests {
         assert_eq!(RuntimeVerb::Install.lifetime(), Verb::Install.lifetime());
         assert_eq!(RuntimeVerb::Remove.lifetime(), Verb::Remove.lifetime());
         assert_eq!(RuntimeVerb::Status.lifetime(), Verb::Status.lifetime());
+        for (runtime, verb, renewed) in [
+            (RuntimeVerb::Install, Verb::Install, true),
+            (RuntimeVerb::Update, Verb::Update, true),
+            (RuntimeVerb::Remove, Verb::Remove, false),
+            (RuntimeVerb::Status, Verb::Status, false),
+        ] {
+            assert_eq!((runtime.renewed(), verb.renewed()), (renewed, renewed));
+        }
+        assert!(!Verb::DeleteData.renewed());
     }
 
     #[test]
@@ -742,7 +813,7 @@ mod tests {
         account: fn(&str) -> Result<Option<u32>, String>,
         answer: fn(&[String]) -> Result<Vec<u8>, String>,
         runs: Vec<Vec<String>>,
-        deadlines: Vec<Instant>,
+        bounds: Vec<Bound>,
         admissions: usize,
     }
 
@@ -755,7 +826,7 @@ mod tests {
                 account: |_| Ok(Some(65536)),
                 answer,
                 runs: Vec::new(),
-                deadlines: Vec::new(),
+                bounds: Vec::new(),
                 admissions: 0,
             }
         }
@@ -766,10 +837,10 @@ mod tests {
             &mut self,
             command: Command,
             _status: bool,
-            deadline: Instant,
+            bound: Bound,
             _what: &str,
         ) -> Result<Vec<u8>, String> {
-            self.deadlines.push(deadline);
+            self.bounds.push(bound);
             assert_eq!(command.get_program(), "/bin/td-login");
             let args: Vec<String> = command
                 .get_args()
@@ -836,7 +907,7 @@ mod tests {
             verb,
         };
         let source = flathub_app::flathub_source("firefox").unwrap();
-        let far = Instant::now() + Duration::from_secs(60);
+        let far = Bound::Until(Instant::now() + Duration::from_secs(60));
         let admission = crate::allocation::Alloc::UNLIMITED;
         operate(&admission, host, &request, source, far)
     }
@@ -846,7 +917,11 @@ mod tests {
             runtime: flathub_app::flathub_source("firefox").unwrap().runtime,
             verb: RuntimeVerb::Remove,
         };
-        operate_runtime(host, &request, Instant::now() + Duration::from_secs(60))
+        operate_runtime(
+            host,
+            &request,
+            Bound::Until(Instant::now() + Duration::from_secs(60)),
+        )
     }
 
     /// Only an explicit runtime removal touches the shared store on removal.
@@ -865,7 +940,7 @@ mod tests {
                 DRIVER_UPDATE,
             ]);
             assert_eq!(host.runs, runs(&wanted));
-            assert!(matches!(host.deadlines.as_slice(), [a, b, c] if a == b && b == c));
+            assert!(matches!(host.bounds.as_slice(), [a, b, c] if a == b && b == c));
             let mut host = Script::new(|run| match verb_of(run) {
                 "update" => Err("application failed".into()),
                 _ => Ok(Vec::new()),
@@ -932,7 +1007,14 @@ mod tests {
             ..flathub_app::flathub_source("firefox").unwrap()
         };
         let admission = crate::allocation::Alloc::new(0);
-        operate(&admission, &mut host, &request, source, Instant::now()).unwrap();
+        operate(
+            &admission,
+            &mut host,
+            &request,
+            source,
+            Bound::Until(Instant::now()),
+        )
+        .unwrap();
         assert_eq!(
             host.runs,
             runs(&[RUNTIME_UPDATE, "tda65536 update photo --force"])
@@ -974,11 +1056,15 @@ mod tests {
             };
             let source = flathub_app::flathub_source("firefox").unwrap();
             let admission = crate::allocation::Alloc::new(0);
-            assert!(
-                operate(&admission, &mut refused, &request, source, Instant::now())
-                    .unwrap_err()
-                    .starts_with("download failed ")
-            );
+            assert!(operate(
+                &admission,
+                &mut refused,
+                &request,
+                source,
+                Bound::Until(Instant::now())
+            )
+            .unwrap_err()
+            .starts_with("download failed "));
         }
     }
 
@@ -1089,7 +1175,7 @@ mod tests {
             entry: "/app/bin/photo",
         };
         let sources = [firefox, photo];
-        let far = Instant::now() + Duration::from_secs(60);
+        let far = Bound::Until(Instant::now() + Duration::from_secs(60));
         let mut host = Script::new(|_| {
             let photo = String::from_utf8(record(true, false)).unwrap();
             Ok(photo.replace("name=firefox", "name=photo").into_bytes())
@@ -1260,8 +1346,38 @@ mod tests {
                     .exec();
                 panic!("exec the sleep fixture: {error}");
             }
+            // Goes on for longer than the silence it is allowed, then stops.
+            5 => {
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    wire.write_all(b"td-app: fetch\n").unwrap();
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            }
             _ => std::thread::sleep(Duration::from_secs(30)),
         }
+    }
+
+    /// The operation of `software::tests`: two runs, each silent for a
+    /// second, one after the other.
+    #[test]
+    #[ignore = "exec-only two runs fixture"]
+    fn two_runs_fixture() {
+        for what in ["first", "second"] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "application_cache::tests::second_fixture",
+                "--ignored",
+            ]);
+            run_td_app(command, false, Bound::Silence(CHECK_SILENCE), what).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "exec-only one silent second fixture"]
+    fn second_fixture() {
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     #[test]
@@ -1290,21 +1406,23 @@ mod tests {
 
     #[test]
     fn output_is_bounded_by_size_and_by_the_deadline() {
-        let soon = || Instant::now() + Duration::from_secs(10);
+        let within = |time| Bound::Until(Instant::now() + time);
+        let soon = || within(Duration::from_secs(10));
+        let quiet = || panic!("a fixed bound is not renewed");
         let (guard, wire) = child(0);
-        let (output, status) = collect(guard, wire, soon(), Some(64)).unwrap();
+        let (output, status) = collect(guard, wire, soon(), Some(64), quiet).unwrap();
         assert_eq!(output, b"one\ntwo\n");
         assert_eq!(status.code(), Some(3));
         assert_eq!(diagnostic(&output), "two");
 
         let (guard, wire) = child(1);
-        assert!(collect(guard, wire, soon(), Some(64))
+        assert!(collect(guard, wire, soon(), Some(64), quiet)
             .unwrap_err()
             .contains("exceeds"));
 
         // Diagnostics keep only their tail, however long they run.
         let (guard, wire) = child(2);
-        let (output, status) = collect(guard, wire, soon(), None).unwrap();
+        let (output, status) = collect(guard, wire, soon(), None, quiet).unwrap();
         assert!(status.success());
         assert!(output.len() <= stderr_tail::TAIL_BYTES);
         assert_eq!(diagnostic(&output), "last");
@@ -1312,13 +1430,8 @@ mod tests {
         let begin = Instant::now();
         let (guard, wire) = child(3);
         let pid = guard.0.id();
-        let error = collect(
-            guard,
-            wire,
-            Instant::now() + Duration::from_millis(200),
-            None,
-        )
-        .unwrap_err();
+        let bound = within(Duration::from_millis(200));
+        let error = collect(guard, wire, bound, None, quiet).unwrap_err();
         assert!(error.contains("within its bound"), "{error}");
         assert!(begin.elapsed() < Duration::from_secs(5));
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
@@ -1327,10 +1440,30 @@ mod tests {
         let begin = Instant::now();
         let (guard, wire) = child(4);
         let pid = guard.0.id();
-        let error =
-            collect(guard, wire, Instant::now() + Duration::from_secs(5), None).unwrap_err();
+        let bound = within(Duration::from_secs(5));
+        let error = collect(guard, wire, bound, None, quiet).unwrap_err();
         assert!(error.contains("did not exit"), "{error}");
         assert!(begin.elapsed() < Duration::from_secs(15));
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    /// Ten steps of 200 ms with a silence of one second allowed: it lives
+    /// for the two seconds that it moves and one more.
+    #[test]
+    fn an_install_lives_while_it_shows_progress() {
+        let begin = Instant::now();
+        let (guard, wire) = child(5);
+        let pid = guard.0.id();
+        let mut moves = 0;
+        let bound = Bound::Silence(Duration::from_secs(1));
+        let error = collect(guard, wire, bound, None, || moves += 1).unwrap_err();
+        assert!(error.contains("no progress"), "{error}");
+        assert_eq!(
+            Bound::Silence(CHECK_SILENCE).passed(),
+            "td-app showed no progress for 60 minutes and was stopped; try again"
+        );
+        assert!(begin.elapsed() >= Duration::from_secs(3));
+        assert!(moves > 1, "{moves}");
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 }

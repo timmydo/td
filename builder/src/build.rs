@@ -4887,6 +4887,7 @@ fn execute_steps(ctx: &StepCtx, recipe_name: &str, steps: Vec<Step>) -> Result<(
                     &library_paths,
                     &optional_targets,
                     optional_links,
+                    &AtomicU64::new(0),
                 )
                 .map_err(err)?;
             }

@@ -1488,7 +1488,12 @@ runtime account and a foreign `HOME` as `update` does:
   zeros before it has). A record a killed check left is never read as
   running, and the next writer unlinks it once it holds the lock. The
   record is written by rename and not synced, since nothing reads it
-  after a crash. A check refreshes it twice a second while it runs and
+  after a crash. Each minute in which a check got further it also says so
+  in one line on stderr, by which td-authd knows that a long one still
+  moves. What counts is the stage and every byte or file that it fetched,
+  authenticated, unpacked, synced, validated, measured or removed. One
+  that waits for the lock of another operation says that, at once and
+  then each minute. A check refreshes the record twice a second while it runs and
   at each stage: `resolve`, `fetch`, `materialize`, `validate`,
   `publish`, `collect`, and `revalidate`, `remove` or `delete-data` for
   the verbs below. A pointer that a concurrent check moves between its

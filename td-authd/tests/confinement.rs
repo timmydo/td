@@ -1283,9 +1283,9 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let order = [
         "RuntimeRequest::parse(arguments)?",
         "crate::launch::require_operation_startup()",
-        "operate_runtime(&mut System(admission), &request, deadline)",
+        "operate_runtime(&mut System(admission), &request, bound)",
         // A removal asks the applications before it spawns anything.
-        "named_elsewhere(host, flathub_app::FLATHUB_SOURCES, runtime, None, deadline)",
+        "named_elsewhere(host, flathub_app::FLATHUB_SOURCES, runtime, None, bound)",
         "host.td_app(",
     ]
     .map(|call| runtime.find(call).unwrap());
@@ -1296,7 +1296,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "crate::launch::require_operation_startup()",
         // An application the image ships is admitted and has no cache.
         "crate::application::admitted_uid(admission, &request.name)?",
-        "operate(\n        admission,\n        &mut System(admission),\n        &request,\n        source,\n        deadline,",
+        "operate(admission, &mut System(admission), &request, source, bound)",
     ]
     .map(|call| application.find(call).unwrap());
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
@@ -1311,7 +1311,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "None => return Err(format!(\"{} is not installed\", request.name)),",
         "host.td_app(",
         "runtime_command(source.runtime.name, RuntimeVerb::Update)",
-        "host.td_app(command(), false, deadline, &what)?;",
+        "host.td_app(command(), false, bound, &what)?;",
         "if let Some(driver) = source.driver()",
         "runtime_command(driver.name, RuntimeVerb::Update)",
     ]
@@ -1327,7 +1327,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // Every td-app run goes through the host, whose only production form
     // is the one spawn.
     assert_eq!(cache.matches("run_td_app(").count(), 2);
-    assert!(cache.contains("        run_td_app(command, status, deadline, what)\n"));
+    assert!(cache.contains("        run_td_app(command, status, bound, what)\n"));
     assert_eq!(
         cache
             .matches("crate::application::admitted_uid(admission, &request.name)?")
@@ -1407,7 +1407,8 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // A running operation is killed only past its own bound and root's
     // backstop beyond it, never because the peer asked again.
     assert_eq!(software.matches(".kill()").count(), 2);
-    assert!(software.contains(".and_then(|end| end.checked_add(BACKSTOP));"));
+    assert!(software.contains("let bound = verb.lifetime().saturating_add(BACKSTOP);"));
+    assert!(software.contains("silence: verb.renewed().then_some(bound),"));
     // The one file it reads is the image's immutable registry, bounded,
     // for the names `23` follows.
     assert!(software.contains("pub(crate) const REGISTRY: &str = \"/etc/td-applications.tsv\";"));
@@ -2040,8 +2041,8 @@ const LOGIN_STATE_FINGERPRINT: u64 = 0x10b1af1d87d02b94;
 const SHARED_LOGIN_STATE_FINGERPRINT: u64 = 0xdd45f7b51b1271d8;
 const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
-const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
-const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
+const CACHE_FINGERPRINT: u64 = 0xab9e82495e043a85;
+const SOFTWARE_FINGERPRINT: u64 = 0x99dc37bb8358a0c3;
 const LAUNCH_FINGERPRINT: u64 = 0x0b4c273170a276de;
 const MAIN_FINGERPRINT: u64 = 0xfc97ba66bcb875e8;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;

@@ -1963,12 +1963,21 @@ null and stderr the socket; root keeps only its last 512 bytes, and on a
 failed exit reports the last line as printable ASCII in its own
 diagnostic, except for the fixed driver failure above. A failed
 `status` reports only td-app's exit. Either failure
-exits 1; success of a verb other than `status` prints nothing.
+exits 1. A verb other than `status` prints no result; an `install` or
+`update` writes the lines below on its stderr while it runs.
 
-Each operation is bounded, every td-app run it makes sharing the bound:
-an hour for `install` and `update`, including the driver, ten minutes for `remove` and
-`delete-data`, and 60 seconds for `status`, whose deploy-size walk runs
-on every poll. At the bound root kills and reaps td-app; td-app's cache
+Each operation is bounded. The runs of a `remove` or `delete-data` share
+ten minutes and those of a `status`, which walks a deploy whose size is
+not recorded, 60 seconds. An `install` or `update` has no bound on the
+whole, since how long it takes is the application's size over the line's
+speed: each of its runs, the driver's included, ends when it shows
+nothing on its stderr for an hour. td-app writes a line there each
+minute in which it got further, whatever it does, or waits for another
+operation's lock (`applications/updates.md#flathub-applications`). Root
+writes a fixed line on its own stderr as each run begins, and another at
+most every 30 seconds in which td-app wrote, with nothing of td-app's in
+it; the serving authority begins its own bound again with each ("Application
+requests"), so it never ends before that of the run. At the bound root kills and reaps td-app; td-app's cache
 lock and generation leases make a killed run safe to repeat. The bound
 holds only while the operation lives: root carries no lifetime into
 td-app, so a caller that kills the operation early leaves td-app to
@@ -1976,7 +1985,7 @@ finish its run under its own lock, and the caller must not, except as
 a paired generation's end does ("Application requests"). td-app's
 lock blocks rather than refuses, so a second request for the same
 application waits behind a running check: a `remove` or `delete-data`
-issued during an hour's install can reach its ten minutes first and
+issued during a long install can reach its ten minutes first and
 fail without changing anything. Request `24` therefore runs one
 operation per application at a time and starts one only on a recent
 `status` that shows no writer. The operation reaps td-app with a
@@ -2061,7 +2070,8 @@ far more often than that. A recent read that failed admits the
 operation: td-app cannot read a damaged cache's status, `remove` is
 what clears one, and the operation's own bound covers a wait on a lock
 the read could not show. It never kills an operation early: an
-operation is stopped only once it has outlived its own bound by a
+operation is stopped only once it has outlived its own bound, which
+each line of an install or update begins again, by a
 further minute, which the operation, killing td-app at its bound, never
 does, and an unreadable output ends only the reading. One that exits
 with its output held open by a process it left is taken as ended two
@@ -2094,8 +2104,8 @@ with `flathub_app::Status` or `RuntimeStatus` according to the requested
 name, requiring it to name that application or runtime and to fit the
 frame beside the header; one that does not reads as `03`. A status read starts when a status request finds none running and
 none begun in the last two seconds, or an operation has ended since the
-last began: each read walks the generations' deploys, so a peer polling
-faster is answered from the last read and costs no more walks.
+last began: each read runs two processes and may walk a deploy, so a peer
+polling faster is answered from the last read and costs no more of them.
 
 Each record describes its own cache. td-software also polls a runtime's
 status while installing an application that needs it, so the application's

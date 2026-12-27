@@ -3201,9 +3201,10 @@ fn build_desktop_td_svc_conf() -> String {
          # Firefox autostarts; anywhere else nothing installs until the owner\n\
          # asks in td-software. Its output, the operation's diagnostic and\n\
          # td-app's last line on a failure, is copied to the console whole\n\
-         # lines at a time, so it cannot split another unit's marker. That is\n\
-         # all it shows: td-app's progress stays root's, and a run td-svc\n\
-         # kills at its bound shows only td-svc's timeout.\n\
+         # lines at a time, so it cannot split another unit's marker. Beside\n\
+         # a line that says it goes on that is all it shows: td-app's\n\
+         # progress stays root's, and a run td-svc kills at its bound shows\n\
+         # only td-svc's timeout.\n\
          [firefox-fetch]\n\
          type=oneshot\n\
          unless-exists={applications_on_demand}\n\

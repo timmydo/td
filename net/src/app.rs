@@ -68,7 +68,8 @@ const REMOVING: &str = ".removing-";
 /// Checks the signature and ref bindings of one fetched commit (rules 1–2).
 type Verify = fn(&str, Checksum, &[u8], &[u8], u64) -> Result<Commit, String>;
 /// The dynamic validator over an application and runtime tree (rule 5).
-type Validate = fn(&Path, &str, &Path, &[String], &[String], usize) -> Result<(), String>;
+type Validate =
+    fn(&Path, &str, &Path, &[String], &[String], usize, &AtomicU64) -> Result<(), String>;
 
 struct Admission<'a> {
     repository: &'a str,
@@ -136,6 +137,7 @@ fn validate_dynamic(
     library_paths: &[String],
     optional_targets: &[String],
     optional_links: usize,
+    worked: &AtomicU64,
 ) -> Result<(), String> {
     td_engine::dynamic_application::validate_dynamic_application(
         out,
@@ -144,6 +146,7 @@ fn validate_dynamic(
         library_paths,
         optional_targets,
         optional_links,
+        worked,
     )
 }
 
@@ -349,10 +352,34 @@ fn open_regular(path: &Path, options: &mut OpenOptions) -> Result<Option<File>, 
 
 fn lock(cache: &Path) -> Result<File, String> {
     let (path, file) = lock_file(cache)?;
-    file.lock()
-        .map_err(|error| format!("lock {}: {error}", path.display()))?;
+    wait_for_lock(&file, TOLD_INTERVAL, || {
+        eprintln!(
+            "td-app: waiting for another operation on {}",
+            cache.display()
+        );
+    })
+    .map_err(|error| format!("lock {}: {error}", path.display()))?;
     forget_progress(cache);
     Ok(file)
+}
+
+/// Take the lock however long its holder, whose own steps are bounded,
+/// needs. `tell` says at once and then each `interval` that this waits, so
+/// that td-authd does not take it for one that hangs.
+fn wait_for_lock(file: &File, interval: Duration, mut tell: impl FnMut()) -> std::io::Result<()> {
+    let mut told: Option<Instant> = None;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        if told.is_none_or(|told| told.elapsed() >= interval) {
+            tell();
+            told = Some(Instant::now());
+        }
+        std::thread::sleep(PROGRESS_TICK);
+    }
 }
 
 fn lock_file(cache: &Path) -> Result<(PathBuf, File), String> {
@@ -622,6 +649,7 @@ impl RefCheck<'_> {
                 td_engine::dynamic_application::validate_gl_extension(
                     files,
                     &files_path(&alloc, &parent.deploy)?,
+                    &tracker.graph.worked,
                 )?;
             }
             Ok(())
@@ -635,7 +663,8 @@ impl RefCheck<'_> {
             return Ok(out);
         }
         if fs::symlink_metadata(&out).is_ok() {
-            remove_tree(&set_aside(cache, DEPLOY, hex)?)?;
+            let worked = &tracker.graph.worked;
+            remove_counted(&set_aside(cache, DEPLOY, hex, worked)?, worked)?;
         }
         let objects = cache.join(OBJECTS).join(hex);
         let spec = AcquireSpec::parse(
@@ -667,7 +696,10 @@ impl RefCheck<'_> {
             hex,
             &candidate.content.to_hex(),
             &out.join(FILES),
-            rename_absent,
+            td_engine::ostree_deploy::Caller {
+                rename: rename_absent,
+                worked: &tracker.graph.worked,
+            },
             validate,
         )?;
         for warning in stats.warnings {
@@ -905,15 +937,23 @@ fn publish(cache: &Path, selection: &str, previous: Option<u64>) -> Result<u64, 
 }
 
 /// Remove a tree the account owns, opening any directory a reader sealed.
+/// For what holds a few files, or is not part of a check.
 fn remove_tree(path: &Path) -> Result<(), String> {
-    remove_tree_on(path, None)
+    remove_counted(path, &AtomicU64::new(0))
+}
+
+/// `remove_tree` for a deploy or an object graph, which counts in `worked`
+/// what it opens and removes.
+fn remove_counted(path: &Path, worked: &AtomicU64) -> Result<(), String> {
+    remove_tree_on(path, None, worked)
 }
 
 /// `remove_tree`, refusing before it removes anything when a directory in
 /// the tree is on another filesystem than `device`.
-fn remove_tree_on(path: &Path, device: Option<u64>) -> Result<(), String> {
-    if open_tree(path, device)? {
-        fs::remove_dir_all(path).map_err(|error| format!("remove {}: {error}", path.display()))
+fn remove_tree_on(path: &Path, device: Option<u64>, worked: &AtomicU64) -> Result<(), String> {
+    if open_tree(path, device, worked)? {
+        td_engine::ostree_deploy::remove_directory(path, worked)
+            .map_err(|error| format!("remove {}: {error}", path.display()))
     } else {
         fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))
     }
@@ -948,7 +988,7 @@ fn foreign_directory(path: &Path, device: u64) -> Result<(), String> {
 /// Open every directory of a tree to its owner, refusing a directory on
 /// another filesystem than `device` before anything is removed; whether
 /// `path` is a directory.
-fn open_tree(path: &Path, device: Option<u64>) -> Result<bool, String> {
+fn open_tree(path: &Path, device: Option<u64>, worked: &AtomicU64) -> Result<bool, String> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| format!("stat {}: {error}", path.display()))?;
     if !metadata.file_type().is_dir() {
@@ -962,6 +1002,7 @@ fn open_tree(path: &Path, device: Option<u64>) -> Result<bool, String> {
             .map_err(|error| format!("read {}: {error}", directory.display()))?
         {
             let entry = entry.map_err(|error| format!("read {}: {error}", directory.display()))?;
+            worked.fetch_add(1, Ordering::Relaxed);
             if entry
                 .file_type()
                 .map_err(|error| format!("stat {}: {error}", entry.path().display()))?
@@ -1032,11 +1073,11 @@ fn hold(selection: &Path) -> Result<Hold, String> {
 /// which other accounts read, a tree must leave its name first: a reader
 /// looking it up then finds it absent, which it reads as collected, never
 /// a directory it may not enter.
-fn set_aside(cache: &Path, area: &str, name: &str) -> Result<PathBuf, String> {
+fn set_aside(cache: &Path, area: &str, name: &str, worked: &AtomicU64) -> Result<PathBuf, String> {
     let path = cache.join(area).join(name);
     let doomed = cache.join(area).join(format!("{REMOVING}{name}"));
     if fs::symlink_metadata(&doomed).is_ok() {
-        remove_tree(&doomed)?;
+        remove_counted(&doomed, worked)?;
     }
     fs::rename(&path, &doomed)
         .map_err(|error| format!("rename {} for removal: {error}", path.display()))?;
@@ -1048,7 +1089,7 @@ fn set_aside(cache: &Path, area: &str, name: &str) -> Result<PathBuf, String> {
 /// ([`Store::kept`]) and `also`; nothing else in the cache survives. A
 /// generation goes only under an exclusive lock on its selection, so a
 /// holder that locks it afterwards finds it unlinked and asks again.
-fn collect(store: &Store, also: &[String]) -> Result<(), String> {
+fn collect(store: &Store, also: &[String], worked: &AtomicU64) -> Result<(), String> {
     let cache = &store.root;
     let mut keep_generations = Vec::new();
     let mut keep_commits: Vec<String> = also.to_vec();
@@ -1067,13 +1108,15 @@ fn collect(store: &Store, also: &[String]) -> Result<(), String> {
         // as a deploy does.
         let numbered = flathub_app::generation_number(&name).is_some();
         match hold(&selection)? {
-            Hold::Debris if numbered => remove_tree(&set_aside(cache, GENERATIONS, &name)?)?,
-            Hold::Debris => remove_tree(&path)?,
+            Hold::Debris if numbered => {
+                remove_counted(&set_aside(cache, GENERATIONS, &name, worked)?, worked)?;
+            }
+            Hold::Debris => remove_counted(&path, worked)?,
             Hold::Free(proof) => {
                 if numbered {
-                    remove_tree(&set_aside(cache, GENERATIONS, &name)?)?;
+                    remove_counted(&set_aside(cache, GENERATIONS, &name, worked)?, worked)?;
                 } else {
-                    remove_tree(&path)?;
+                    remove_counted(&path, worked)?;
                 }
                 drop(proof);
             }
@@ -1101,15 +1144,15 @@ fn collect(store: &Store, also: &[String]) -> Result<(), String> {
                     // Not a commit, so nothing reads it as complete.
                     path
                 } else {
-                    set_aside(cache, area, &name)?
+                    set_aside(cache, area, &name, worked)?
                 };
-                remove_tree(&doomed)?;
+                remove_counted(&doomed, worked)?;
             }
         }
     }
     for (name, path) in list(cache)? {
         if !CACHE_ENTRIES.contains(&name.as_str()) {
-            remove_tree(&path)?;
+            remove_counted(&path, worked)?;
         }
     }
     Ok(())
@@ -1156,6 +1199,29 @@ fn clear_refusal(cache: &Path) -> Result<(), String> {
 /// How often a running check refreshes its progress record.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 const PROGRESS_TICK: Duration = Duration::from_millis(50);
+/// How often it says on stderr that it moves, for td-authd, which ends one
+/// that says nothing for an hour (td-authd/DESIGN.md, "Application cache
+/// operation").
+const TOLD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How far a running check was when it was last told: its stage, the bytes
+/// it fetched and what it did besides. Whatever a check does that grows
+/// with an application is in one of them, or td-authd takes it to hang.
+struct Told {
+    at: Instant,
+    moved: (Stage, u64, u64),
+}
+
+impl Told {
+    /// Whether to say now that it moves: only if it did since.
+    fn due(&mut self, now: Instant, moved: (Stage, u64, u64)) -> bool {
+        let due = now.saturating_duration_since(self.at) >= TOLD_INTERVAL && moved != self.moved;
+        if due {
+            *self = Told { at: now, moved };
+        }
+        due
+    }
+}
 
 /// What the writer holding the lock is doing, published as one line in
 /// `.work/progress` for `status`, which takes no lock.
@@ -1165,6 +1231,7 @@ struct Tracker {
     stage: Mutex<(Stage, Option<Part>)>,
     /// Serializes the ticker's writes with `set`'s.
     writing: Mutex<()>,
+    /// The graph being fetched, and in `worked` every other step.
     graph: crate::ostree::Progress,
     done: AtomicBool,
 }
@@ -1221,6 +1288,14 @@ impl Tracker {
         progress
     }
 
+    fn moved(&self) -> (Stage, u64, u64) {
+        (
+            self.record().stage,
+            self.graph.bytes.load(Ordering::Acquire),
+            self.graph.worked.load(Ordering::Relaxed),
+        )
+    }
+
     /// Best effort and not durable: one rename publishes the line whole,
     /// and nothing needs it after a crash, since `status` reads it only
     /// while the lock's holder lives. A record that cannot be written
@@ -1243,11 +1318,23 @@ impl Tracker {
             let finish = Finish(&self.done);
             let ticker = std::thread::Builder::new().spawn_scoped(scope, || {
                 let mut last = Instant::now();
+                let mut told = Told {
+                    at: last,
+                    moved: self.moved(),
+                };
                 while !self.done.load(Ordering::Acquire) {
                     std::thread::sleep(PROGRESS_TICK);
                     if last.elapsed() >= PROGRESS_INTERVAL {
                         last = Instant::now();
                         self.write();
+                        let moved = self.moved();
+                        if told.due(last, moved) {
+                            let (stage, fetched, worked) = moved;
+                            eprintln!(
+                                "td-app: {}: {fetched} bytes fetched, {worked} bytes and files worked on",
+                                stage.word()
+                            );
+                        }
                     }
                 }
             });
@@ -1282,14 +1369,17 @@ fn checked_run(
     let outcome = (|| -> Result<Outcome, String> {
         let work = fresh_work(cache)?;
         let tracker = Tracker::new(&work, Stage::Resolve);
-        let outcome = tracker.run(|| body(&tracker));
+        let outcome = tracker.run(|| {
+            let outcome = body(&tracker)?;
+            if let Err(error) = record_sizes(cache, &tracker.graph.worked) {
+                eprintln!("td-app: {error}");
+            }
+            Ok::<_, String>(outcome)
+        });
         clear_work(&work);
         let outcome = outcome?;
         write_state(&cache.join(CHECKED), &format!("{now}\n"))?;
         clear_refusal(cache)?;
-        if let Err(error) = record_sizes(cache) {
-            eprintln!("td-app: {error}");
-        }
         Ok(outcome)
     })();
     if let Err(error) = &outcome {
@@ -1462,7 +1552,8 @@ fn runtime_check(
     })();
     drop(held);
     tracker.set(Stage::Collect, None);
-    let collection = collect(store, std::slice::from_ref(&candidate.admitted.commit));
+    let tried = std::slice::from_ref(&candidate.admitted.commit);
+    let collection = collect(store, tried, &tracker.graph.worked);
     collected(outcome, collection)
 }
 
@@ -1545,6 +1636,7 @@ fn check(
             &expected.library_paths,
             &expected.optional_targets,
             expected.optional_links,
+            &tracker.graph.worked,
         )?;
         // Written before the flip, so the floor is never below `current`.
         write_state(&cache.join(ADMITTED), &admitted_text)?;
@@ -1564,7 +1656,8 @@ fn check(
     drop(runtime);
     // A refused candidate keeps its deploy for the next attempt, and only it.
     tracker.set(Stage::Collect, None);
-    let collection = collect(store, std::slice::from_ref(&application.admitted.commit));
+    let tried = std::slice::from_ref(&application.admitted.commit);
+    let collection = collect(store, tried, &tracker.graph.worked);
     collected(outcome, collection)
 }
 
@@ -1589,7 +1682,7 @@ fn ready(store: &Store, view: &RuntimeView, source: FlathubSource) -> Result<Opt
 
 /// The regular-file bytes below a deploy's `files/`, walked without
 /// following links; an entry that goes during the walk is not counted.
-fn deploy_bytes(files: &Path) -> Result<u64, String> {
+fn deploy_bytes(files: &Path, worked: &AtomicU64) -> Result<u64, String> {
     let bound = u64::try_from(ostree::MAX_GRAPH_PATHS).unwrap_or(u64::MAX);
     let mut entries = 0u64;
     let mut bytes = 0u64;
@@ -1603,6 +1696,7 @@ fn deploy_bytes(files: &Path) -> Result<u64, String> {
         for entry in listing {
             let entry = entry.map_err(|error| format!("read {}: {error}", directory.display()))?;
             entries += 1;
+            worked.fetch_add(1, Ordering::Relaxed);
             if entries > bound {
                 return Err(format!("{} has more than {bound} entries", files.display()));
             }
@@ -1624,12 +1718,12 @@ fn deploy_bytes(files: &Path) -> Result<u64, String> {
 /// Measure each complete deploy once, for the many times `status` tells
 /// it. One without the record is measured each time, so failing to write
 /// one fails no check.
-fn record_sizes(cache: &Path) -> Result<(), String> {
+fn record_sizes(cache: &Path, worked: &AtomicU64) -> Result<(), String> {
     for (commit, deploy) in list(&cache.join(DEPLOY))? {
         if !deployed(cache, &commit) || recorded_size(&deploy).is_some() {
             continue;
         }
-        let bytes = deploy_bytes(&deploy.join(FILES))?;
+        let bytes = deploy_bytes(&deploy.join(FILES), worked)?;
         let path = deploy.join(SIZE);
         // An application's account reads the runtime store's.
         let readable = |file: &File| file.set_permissions(fs::Permissions::from_mode(0o644));
@@ -1673,8 +1767,9 @@ fn deploy_status(cache: &Path, row: &Admitted) -> DeployStatus {
     // Deployed before and after a walk: a tree collected meanwhile has
     // no size rather than a partial one.
     let deploy = deploy_path(cache, &row.commit);
+    let walk = || deploy_bytes(&deploy.join(FILES), &AtomicU64::new(0)).ok();
     let bytes = deployed(cache, &row.commit)
-        .then(|| recorded_size(&deploy).or_else(|| deploy_bytes(&deploy.join(FILES)).ok()))
+        .then(|| recorded_size(&deploy).or_else(walk))
         .flatten()
         .filter(|_| deployed(cache, &row.commit));
     DeployStatus {
@@ -1812,7 +1907,7 @@ fn remove(store: &Store) -> Result<Outcome, String> {
         }
         sync_dir(cache)?;
         remove_entry(&cache.join(REFUSED))?;
-        collect(store, &[])
+        collect(store, &[], &AtomicU64::new(0))
     })();
     clear_work(&work);
     removed?;
@@ -1866,7 +1961,7 @@ fn delete_data(home: &Path, store: &Store, source: FlathubSource) -> Result<Outc
                 ));
             }
         }
-        collect(store, &[])?;
+        collect(store, &[], &AtomicU64::new(0))?;
         if !list(&cache.join(GENERATIONS))?.is_empty() {
             return Err(format!(
                 "{} is running; its data stays until every instance exits",
@@ -1893,7 +1988,7 @@ fn delete_state(home: &Path, name: &str) -> Result<bool, String> {
     }
     let doomed = applications.join(format!("{REMOVING}{name}"));
     if let Some(metadata) = own_directory(&doomed, uid)? {
-        remove_tree_on(&doomed, Some(metadata.dev()))?;
+        remove_tree_on(&doomed, Some(metadata.dev()), &AtomicU64::new(0))?;
     }
     let state = applications.join(name);
     let Some(metadata) = own_directory(&state, uid)? else {
@@ -1905,7 +2000,7 @@ fn delete_state(home: &Path, name: &str) -> Result<bool, String> {
     fs::rename(&state, &doomed)
         .map_err(|error| format!("rename {} for removal: {error}", state.display()))?;
     sync_dir(&applications)?;
-    remove_tree_on(&doomed, Some(metadata.dev()))?;
+    remove_tree_on(&doomed, Some(metadata.dev()), &AtomicU64::new(0))?;
     Ok(true)
 }
 
@@ -1943,7 +2038,7 @@ const UNANNOUNCED_WAIT: Duration = Duration::from_secs(2);
 
 /// The cache's lock for a launch, or `None` while a writer that fetches
 /// or removes holds it: a launch never waits behind an update, whose
-/// bound is an hour. It waits only behind another launch's revalidation,
+/// length nothing bounds. It waits only behind another launch's revalidation,
 /// within its own bound, and a writer's first moments.
 fn launch_lock(cache: &Path) -> Result<Option<File>, String> {
     let (path, file) = lock_file(cache)?;
@@ -2017,6 +2112,7 @@ fn revalidate_held(
             &expected.library_paths,
             &expected.optional_targets,
             expected.optional_links,
+            &AtomicU64::new(0),
         )?;
         let next = Selection {
             checks: expected.checks.clone(),
@@ -2027,7 +2123,7 @@ fn revalidate_held(
         // The stale copy is no rollback: `previous` stays what it was.
         let previous = read_pointer(cache, PREVIOUS)?.map(|(generation, _)| generation);
         let generation = publish(cache, &next.render(), previous)?;
-        collect(store, &[])?;
+        collect(store, &[], &AtomicU64::new(0))?;
         Ok(generation)
     })();
     clear_work(&work);
@@ -2540,6 +2636,9 @@ mod tests {
         Ok(parsed)
     }
 
+    /// What the fixture validator counts, more than any fixture's bytes.
+    const VALIDATED_WORK: u64 = 1_000_000;
+
     fn validate_fixture(
         out: &Path,
         _entry: &str,
@@ -2547,7 +2646,9 @@ mod tests {
         _library_paths: &[String],
         _optional_targets: &[String],
         _optional_links: usize,
+        worked: &AtomicU64,
     ) -> Result<(), String> {
+        worked.fetch_add(VALIDATED_WORK, Ordering::Relaxed);
         if REFUSE.with(|refuse| *refuse.borrow()) {
             return Err("fixture validator refuses".into());
         }
@@ -3104,7 +3205,8 @@ mod tests {
         publish_commit(&fixture.repository, RUNTIME, b"one", 10, None, b"signed");
         fixture.update_runtime(source().runtime, NOW).unwrap();
         let store = fixture.runtime_cache();
-        let aside = set_aside(&store, GENERATIONS, "1").unwrap();
+        let worked = AtomicU64::new(0);
+        let aside = set_aside(&store, GENERATIONS, "1", &worked).unwrap();
         assert_eq!(aside, store.join(GENERATIONS).join(".removing-1"));
         assert_eq!(
             File::open(selection_path(&store, 1)).unwrap_err().kind(),
@@ -3120,10 +3222,10 @@ mod tests {
         assert!(error.contains("was collected each time"), "{error}");
         // Set aside again over a removal cut short: the newer one replaces it.
         fs::create_dir(store.join(GENERATIONS).join("1")).unwrap();
-        set_aside(&store, GENERATIONS, "1").unwrap();
+        set_aside(&store, GENERATIONS, "1", &worked).unwrap();
         assert!(!aside.join(SELECTION).exists());
         remove_entry(&store.join(CURRENT)).unwrap();
-        collect(&fixture.runtime_store(), &[]).unwrap();
+        collect(&fixture.runtime_store(), &[], &worked).unwrap();
         assert!(fixture.runtime_names(GENERATIONS).is_empty());
         assert!(fixture.runtime_names(DEPLOY).is_empty());
     }
@@ -4233,6 +4335,97 @@ mod tests {
         assert_eq!(damaged.application.bytes, Some(3));
     }
 
+    /// td-authd ends an install that shows nothing for an hour, so what
+    /// grows with an application is counted while it is done.
+    #[test]
+    fn each_part_of_a_check_counts_as_movement() {
+        let fixture = Fixture::new("movement");
+        publish_commit(&fixture.repository, RUNTIME, b"usr", 10, None, b"signed");
+        fixture.update_runtime(source().runtime, NOW).unwrap();
+        app_commit(&fixture, b"app", 20);
+        let store = fixture.store();
+        // A deploy cut short, which goes first.
+        prepare_cache(&store).unwrap();
+        let commit = names_in(&fixture.runtime_cache().join(DEPLOY)).remove(0);
+        let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let mut seen = 0;
+        checked_run(&store, NOW, |tracker| {
+            let worked = &tracker.graph.worked;
+            let outcome = check(
+                &fixture.admission(),
+                &store,
+                &fixture.view(),
+                source(),
+                (None, None),
+                NOW,
+                tracker,
+            );
+            seen = count(worked);
+            outcome
+        })
+        .unwrap();
+        // The validator was given the check's own counter, and fetching,
+        // authenticating and unpacking counted in it before.
+        assert!(seen > VALIDATED_WORK + 12, "{seen}");
+
+        // Measuring a deploy and removing it with its graph.
+        let runtime = fixture.runtime_store();
+        let deploy = fixture.runtime_cache().join(DEPLOY).join(&commit);
+        fs::remove_file(deploy.join(SIZE)).unwrap();
+        let worked = AtomicU64::new(0);
+        record_sizes(&fixture.runtime_cache(), &worked).unwrap();
+        assert_eq!(count(&worked), 1);
+        remove_entry(&fixture.runtime_cache().join(CURRENT)).unwrap();
+        let worked = AtomicU64::new(0);
+        collect(&runtime, &[], &worked).unwrap();
+        assert!(!deploy.exists());
+        assert!(count(&worked) > 12, "{}", count(&worked));
+    }
+
+    #[test]
+    fn a_wait_for_the_lock_says_that_it_waits() {
+        let root = crate::test_temp::TempDir::new("td-app-wait").unwrap();
+        let holder = File::create(root.join(LOCK)).unwrap();
+        holder.lock().unwrap();
+        // It lets go once it was told of three times, or after a while.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let told = (0..3)
+                .take_while(|_| receiver.recv_timeout(Duration::from_secs(10)).is_ok())
+                .count();
+            drop(holder);
+            told
+        });
+        let waiter = File::open(root.join(LOCK)).unwrap();
+        wait_for_lock(&waiter, Duration::from_millis(1), || {
+            let _ = sender.send(());
+        })
+        .unwrap();
+        assert_eq!(holder.join().unwrap(), 3);
+        // One that is free is taken without a word.
+        drop(waiter);
+        let waiter = File::open(root.join(LOCK)).unwrap();
+        wait_for_lock(&waiter, Duration::ZERO, || panic!("it waited")).unwrap();
+    }
+
+    #[test]
+    fn a_check_tells_that_it_moves_only_when_it_did() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut told = Told {
+            at: start,
+            moved: (Stage::Fetch, 0, 0),
+        };
+        assert!(!told.due(after(59), (Stage::Fetch, 1, 0)));
+        assert!(told.due(after(60), (Stage::Fetch, 1, 0)));
+        // One that stands still says nothing, however long it does.
+        assert!(!told.due(after(4000), (Stage::Fetch, 1, 0)));
+        assert!(told.due(after(4001), (Stage::Fetch, 2, 0)));
+        assert!(!told.due(after(4002), (Stage::Fetch, 3, 0)));
+        assert!(told.due(after(4061), (Stage::Materialize, 3, 0)));
+        assert!(told.due(after(4121), (Stage::Materialize, 3, 1)));
+    }
+
     /// Progress is what the lock's holder last recorded, and only while it
     /// holds the lock: a record a killed check left is no progress.
     #[test]
@@ -4250,6 +4443,8 @@ mod tests {
         tracker.graph.known.store(7, Ordering::Release);
         tracker.graph.objects.store(3, Ordering::Release);
         tracker.graph.bytes.store(1024, Ordering::Release);
+        tracker.graph.worked.store(9, Ordering::Release);
+        assert_eq!(tracker.moved(), (Stage::Fetch, 1024, 9));
         tracker.write();
         let progress = fixture.status(source()).progress.unwrap();
         let (objects_bound, bytes_bound) = crate::ostree::Progress::bounds();
