@@ -222,6 +222,9 @@ pub(crate) fn run(
             .peek()
             .is_some_and(|s| arg(s).is_ok_and(|s| checks::digest(s).is_err()))
     {
+        if command == "land-when-ready" {
+            return by_name::stand(admission, path, args, out);
+        }
         let name = args.next().ok_or(Failure::Usage)?;
         let mut buf = [0; overrides::REASON];
         let reason = match command {

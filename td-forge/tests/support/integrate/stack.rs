@@ -9,6 +9,8 @@ mod by_name;
 mod moves;
 #[path = "random.rs"]
 mod random;
+#[path = "several.rs"]
+mod several;
 #[path = "stored.rs"]
 mod stored;
 

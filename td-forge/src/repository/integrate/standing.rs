@@ -627,7 +627,7 @@ pub(super) struct Approved {
     /// That candidate's place among the push's, 0 before the first.
     prepared: u64,
     /// It has an approval that stands.
-    stands: bool,
+    pub(super) stands: bool,
 }
 
 /// Which commits a candidate selects: after the first, up to the second.
@@ -1518,15 +1518,16 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
     Ok(out.flush()?)
 }
 
-/// The operator's approval of a candidate's branch.
+/// The operator's approval of a candidate's branch, and whether it stood
+/// before.
 pub(super) fn consent(
     admission: &impl Reservations,
     path: &Path,
     ticket: &[u8; 32],
     result: &str,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     create(admission, path, ticket, result, overrides::CLI_ACTOR)?
-        .map(|_| ())
+        .map(|given| given.stands)
         .map_err(|refused| Failure::Review(refused.why()))
 }
 
@@ -1555,7 +1556,7 @@ pub(super) fn run(
         ("land-when-ready", (Some(ticket), Some(result), None)) => {
             let result = arg(result)?;
             let ticket = seen(arg(ticket)?, result)?;
-            consent(admission, path, &ticket, result)
+            consent(admission, path, &ticket, result).map(|_| ())
         }
         ("cancel-landing", (Some(id), None, None)) => {
             cancel(path, &checks::digest(arg(id)?)?, overrides::CLI_ACTOR)

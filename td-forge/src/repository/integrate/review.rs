@@ -18,6 +18,8 @@ mod opinions;
 mod origin;
 mod report;
 mod sessions;
+mod several;
+pub(super) use several::lacking;
 mod stat;
 use crate::html::{Page, Render};
 pub(super) use sessions::{control, listen};
@@ -71,6 +73,8 @@ enum After {
     /// The queue, at one PR.
     Row(Spot),
     Issue(u64),
+    /// What came of a "Land all when ready".
+    Approved(Id),
 }
 
 impl std::fmt::Display for After {
@@ -86,6 +90,7 @@ impl std::fmt::Display for After {
             Self::Row(spot) => write!(f, "?#{spot}"),
             // Its form went to another path than the page is at.
             Self::Issue(number) => write!(f, "/?issue={number}"),
+            Self::Approved(id) => write!(f, "/?approved={id}"),
         }
     }
 }
@@ -381,6 +386,8 @@ fn dispatch(
             report::show(&mut page, &data)?;
         } else if let Some(id) = query.strip_prefix("history=") {
             history::show(&mut page, path, id)?;
+        } else if let Some(id) = query.strip_prefix("approved=") {
+            several::show(&mut page, path, id)?;
         } else if let Some(after) = query.strip_prefix("mirrors=") {
             destinations(&mut page, path, after)?;
         } else if query.is_empty() {
@@ -865,6 +872,9 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         .items
         .sort_unstable_by(|a, b| (nth(a), &a.name).cmp(&(nth(b), &b.name)));
     automatic::switch(page, &switch)?;
+    if paired && switch.policy == standing::Policy::Valid {
+        several::offer(page, &queue.items, &marks)?;
+    }
     page.text(r#"<nav class="groups" aria-label="Submissions by status">"#)?;
     for &(group, heading) in GROUPS {
         let count = queue

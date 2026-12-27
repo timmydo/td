@@ -607,6 +607,117 @@ pub(super) fn decide(
     Ok(out.flush()?)
 }
 
+/// `land-when-ready REPO NAME[:TIP]...`, or `--all` for every PR that has the
+/// queue's button now. One alone is any other decision by name.
+pub(super) fn stand(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    args: impl Iterator<Item = OsString>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let short_of = |_| Failure::from(refs::Error::Allocation);
+    let mut specs = Vec::new();
+    for word in args {
+        td_alloc::push_in(admission, &mut specs, word).map_err(short_of)?;
+    }
+    let all = specs.first().is_some_and(|s| s == "--all");
+    match specs.as_slice() {
+        [_] if all => {}
+        [one] => return decide(admission, path, "land-when-ready", arg(one)?, "", out),
+        _ if all => return Err(Failure::Usage),
+        specs => {
+            for spec in specs {
+                parse(arg(spec)?)?;
+            }
+        }
+    }
+    let queue = queue::select(admission, path, queue::View::Blockers)?;
+    let mut failed = false;
+    let mut list: Vec<&Item> = Vec::new();
+    if all {
+        let (_, marks) = standing::marks(admission, path, &queue.items)?;
+        list = review::lacking(admission, &queue.items, &marks)?;
+        for item in &list {
+            writeln!(
+                out,
+                "{}: to approve, {}",
+                short(&item.name),
+                Brief(item.tip)
+            )?;
+        }
+        if list.is_empty() {
+            writeln!(out, "no PR needs an approval")?;
+        }
+    } else {
+        for spec in &specs {
+            let spec = arg(spec)?;
+            match takes(admission, &queue, spec)? {
+                // Named twice, it is approved once.
+                Ok(item) if list.iter().any(|i| i.name == item.name) => {}
+                Ok(item) => td_alloc::push_in(admission, &mut list, item).map_err(short_of)?,
+                Err(e) => {
+                    failed = true;
+                    unapproved(&mut out, spec, &e)?;
+                }
+            }
+        }
+        list.sort_unstable_by_key(|item| item.line());
+    }
+    // Nothing is approved that could not be shown.
+    out.flush()?;
+    for item in list {
+        let name = short(&item.name);
+        let p = item.prepared.as_ref().ok_or_else(invalid)?;
+        let mut hex = [0; 64];
+        let result = schedule::hex(&mut hex, p.result)?;
+        match standing::consent(admission, path, &p.ticket, result) {
+            Ok(stood) => {
+                let done = if stood {
+                    "was approved before"
+                } else {
+                    "approved to land when ready"
+                };
+                writeln!(out, "{name}: {done}, {}", Brief(item.tip))?;
+            }
+            Err(e) => {
+                failed = true;
+                unapproved(&mut out, name, &e)?;
+            }
+        }
+        out.flush()?;
+    }
+    if failed {
+        return Err(Failure::Review("not all were approved"));
+    }
+    Ok(())
+}
+
+fn unapproved(out: &mut impl Write, name: &str, why: &Failure) -> Result<(), Failure> {
+    write!(out, "{name}: not approved: ")?;
+    Ok(crate::report(why, out)?)
+}
+
+/// The open PR of NAME[:TIP], if it takes a standing approval. The outer
+/// failure is not the PR's.
+fn takes<'a>(
+    admission: &impl Reservations,
+    queue: &'a Queue,
+    spec: &str,
+) -> Result<Result<&'a Item, Failure>, Failure> {
+    let (name, start) = parse(spec)?;
+    let Some(item) = queue.items.iter().find(|i| i.name == name.as_str()) else {
+        return Ok(Err(Failure::MissingBranch));
+    };
+    if !names(item.tip, start)? {
+        return Ok(Err(Failure::Unlandable(Stop::Pushed(item.tip))));
+    }
+    let step = next(Look::at(item, &queue.items));
+    match refusal("land-when-ready", &step, item.prepared.is_some()) {
+        Some(no) => Ok(Err(no.failure(admission)?)),
+        None => Ok(Ok(item)),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

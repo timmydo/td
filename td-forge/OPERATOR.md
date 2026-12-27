@@ -1715,6 +1715,18 @@ ssh operator land-when-ready "$ticket" "$result"
 ssh operator standing-approvals
 ```
 
+To approve all that waits for you, press **Land all when ready** at the top
+of the queue. It takes the PRs that the page shows with a **Land when ready**
+button, also those whose checks still run or whose review asks to wait, and
+answers with what came of each. A PR that arrived since is not among them.
+Over SSH, `--all` prints the list that it takes and approves it, and several
+names approve only those:
+
+```sh
+ssh operator land-when-ready --all
+ssh operator land-when-ready work/first work/second
+```
+
 `prepare-live` lands it when every required check passes on the exact
 result and [agents' reviews](#let-an-agent-review) allow it. When several
 approved branches need a check, your builders check up to eight of them

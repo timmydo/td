@@ -1,6 +1,6 @@
 //! What the forge remembers of a candidate or a group's check beside the
-//! database: an empty file in the repository's directory, named by its ID.
-//! Losing one costs a look more, so none is backed up.
+//! database: a file in the repository's directory, named by its ID and
+//! mostly empty. Losing one costs a look more, so none is backed up.
 use super::*;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
@@ -14,6 +14,11 @@ pub(super) const LARGE: Note = Note("too-large-");
 /// Its landing was refused for want of room (DESIGN.md, "How large main may
 /// grow"), which only the process that lands knows.
 pub(super) const NO_ROOM: Note = Note("no-room-");
+/// What came of one "Land all when ready", under an ID of its own, for the
+/// page that answers it (DESIGN.md, "Several at once").
+pub(super) const APPROVED: Note = Note("approved-");
+/// More than the PRs that one form carries take.
+const LIST: usize = 64 << 10;
 
 /// Notes this old go once another of their kind is written. One that still
 /// holds is then found again.
@@ -29,10 +34,40 @@ impl Note {
     }
 
     pub(super) fn set(&self, path: &Path, id: &[u8; 32]) -> Result<(), Failure> {
+        self.keep(path, id, b"")
+    }
+
+    /// What a note says, if it is there.
+    pub(super) fn read(
+        &self,
+        admission: &impl Reservations,
+        path: &Path,
+        id: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let mut buf = [0; 128];
+        let root = directory(path)?;
+        let (fd, kind, id) = (root.as_raw_fd(), self.0, Id::Sha256(*id));
+        let path = format_into(&mut buf, format_args!("/proc/self/fd/{fd}/{kind}{id}"))
+            .map_err(|_| invalid())?;
+        let mut file = match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        let length = usize::try_from(file.metadata()?.len()).map_err(|_| invalid())?;
+        if length > LIST {
+            return Err(invalid().into());
+        }
+        let mut text = td_alloc::filled_vec(admission, length, 0)
+            .map_err(|_| Failure::from(refs::Error::Allocation))?;
+        file.read_exact(&mut text)?;
+        Ok(Some(text))
+    }
+
+    pub(super) fn keep(&self, path: &Path, id: &[u8; 32], text: &[u8]) -> Result<(), Failure> {
         let mut buf = [0; 96];
         let name = format_into(&mut buf, format_args!("{}{}", self.0, Id::Sha256(*id)))
             .map_err(|_| invalid())?;
-        td_fs::replace_cache(&directory(path)?, name.as_ref(), b"")?;
+        td_fs::replace_cache(&directory(path)?, name.as_ref(), text)?;
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let kind = self.0.as_bytes();

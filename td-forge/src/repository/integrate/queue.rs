@@ -251,6 +251,11 @@ impl Item {
         Some(self.on.as_str()).filter(|s| !s.is_empty())
     }
 
+    /// Orders each PR after those it goes on.
+    pub(super) fn line(&self) -> (usize, u64) {
+        (self.depth, self.revision)
+    }
+
     /// Nothing can be prepared before the PR below is.
     pub(super) fn waits(&self) -> bool {
         self.base == Base::Waits && self.below().is_some()

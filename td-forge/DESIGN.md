@@ -2993,6 +2993,13 @@ is at least 7 digits of the push it means, and any other newest push
 refuses. So few digits guard against a push that nobody noticed, not
 against one made to match: give all digits for that.
 
+`land-when-ready` also takes several NAME[:TIP], or `--all` alone for every
+PR that has the queue's button at that moment ("[Several at
+once](#several-at-once)"). `--all` first prints the list, a line with the
+name and push of each, and approves nothing if that could not be written.
+Both approve lower PRs of a stack before upper ones, write a line for each,
+go on after one that fails, and fail in the end if one did.
+
 `land-now REPO NAME[:TIP]... -- REASON...` lands several branches without
 checks, in the order given. It adds no authority. For each branch it runs
 the transactions of `override-checks`, `approve` and `land`, each on its
@@ -4396,7 +4403,7 @@ takes only POST, with up to 32 KiB. The whole body of an `/issue` request
 is read before any answer, since closing early would reach the browser as
 a gateway error. Its session is checked before the body is interpreted;
 without one the body is discarded. It takes the forms of the issue pages
-("Issues").
+("Issues") and of ["Land all when ready"](#several-at-once).
 Run at most four handler threads with 30 second socket inactivity
 limits. Never put request fields in the process environment. A page
 must start within the gateway's 30 seconds, so a read that misses the
@@ -4803,7 +4810,8 @@ wants stands where those do not, and has "Cancel" instead.
 Its other buttons are under "Change its place", away from that one. The
 queue has no button that lands without checks. On a narrow page a row's
 button is on a line of its own. It costs the queue one read of main's
-policy, however many PRs it lists.
+policy, however many PRs it lists. One button at the top approves them all
+([Several at once](#several-at-once)).
 
 A PR in the open [group](#a-group) says "Checking together with BRANCH and
 2 others", or "Passed together" with them, "landing". On the queue its
@@ -5073,6 +5081,33 @@ at most 160 MiB for the comparison: 16 bytes for each line between a
 side's first change and its last, and about 200 for each edit, of which
 the steps allow some 500,000. A file of 2 MiB takes a few MiB. Size the
 front end's memory limit for that.
+
+#### Several at once
+
+While at least two PRs in the queue have "Land when ready", a paired
+browser gets "Land all when ready (N)" at the top. It does what pressing
+those N buttons does. The form holds the ticket and result of each PR the
+page showed. So the click is one consent bound to one request, exactly that
+list (`AGENTS.md`, principle 7): a PR that arrives later is not in it, and
+one that is pushed again since is approved as by its own button, for its
+branch. The approvals are given one by one, each in the transaction and
+under the guards of a single one, lower PRs of a stack before upper ones.
+None undoes or stops another.
+
+The list goes to `/issue`, since `/` takes 1024 bytes, some nine PRs. 32 KiB
+hold 309 of them with SHA-1 commits and 251 with SHA-256; with more, the
+button names how many it takes, and the page then shown offers the next.
+Approvals are begun for 15 seconds, half of what the gateway waits for an
+answer, as the last one may have a large PR to keep. Those left are named as
+not approved yet, with a button for exactly them.
+
+The answer is a `303` to `/?approved=ID`, a page that names each PR, what
+came of it in words, and "Cancel" where its approval stands. A PR whose
+approval came from elsewhere before the click is among them too. The outcomes
+are kept in the file `approved-ID` in the repository's directory, under a
+random ID, for 30 days; no backup holds it, and without it the page points to
+the queue. It decides nothing: what stands, and what "Cancel" ends, is read
+from the store.
 
 #### Parts of a file
 

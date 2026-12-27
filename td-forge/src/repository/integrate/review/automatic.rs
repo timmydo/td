@@ -152,7 +152,7 @@ fn words(
 
 /// One change of a standing approval. It names the PR, whose branch says
 /// what stands if this approval has ended meanwhile.
-fn button(
+pub(super) fn button(
     page: &mut Page<'_, impl Reservations>,
     consent: &Consent,
     name: &str,

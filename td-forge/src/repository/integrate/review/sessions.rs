@@ -425,7 +425,7 @@ fn parse(raw: &str) -> io::Result<Request<'_>> {
 }
 
 /// Where a form goes that the 1024 bytes of `/` cannot hold.
-const FORM_PATH: &str = "/issue";
+pub(super) const FORM_PATH: &str = "/issue";
 pub(super) const FORM_MAX: usize = 32 << 10;
 
 /// What the fields alone refuse a request with. Both paths share it.
@@ -459,6 +459,7 @@ fn refusal(r: &Request<'_>, host: &str) -> Option<(&'static str, &'static [u8])>
 /// uninterpreted.
 fn long_form(
     mut stream: UnixStream,
+    path: &Path,
     r: &Request<'_>,
     host: &str,
     actor: &str,
@@ -482,9 +483,15 @@ fn long_form(
     if !allowed {
         return reply(stream, "401 Unauthorized", start, None);
     }
-    match std::str::from_utf8(body) {
-        Ok(body) => issues::submit(stream, actor, body),
-        Err(_) => respond(stream, "400 Bad Request", b"Invalid review request."),
+    let Ok(body) = std::str::from_utf8(body) else {
+        return respond(stream, "400 Bad Request", b"Invalid review request.");
+    };
+    let several = body
+        .strip_prefix(several::NAME)
+        .and_then(|rest| rest.strip_prefix('='));
+    match several {
+        Some(prs) => several::submit(stream, path, actor, prs),
+        None => issues::submit(stream, actor, body),
     }
 }
 
@@ -499,7 +506,7 @@ fn request(
     let mut buf = [0; 32768];
     let r = parse(scgi::frame(&mut stream, &mut buf)?)?;
     if r.path == FORM_PATH {
-        return long_form(stream, &r, host, actor, sessions);
+        return long_form(stream, path, &r, host, actor, sessions);
     }
     let mut data = [0; 1024];
     let data = data.get_mut(..r.length).ok_or_else(invalid)?;

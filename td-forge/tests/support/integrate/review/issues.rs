@@ -2,8 +2,8 @@
 use super::*;
 
 pub(in super::super::super) struct Site {
-    fd: fs::File,
-    token: String,
+    pub(in super::super::super) fd: fs::File,
+    pub(in super::super::super) token: String,
 }
 
 impl Site {
@@ -11,7 +11,7 @@ impl Site {
         visit(&self.fd, query, &self.token, "", HOST, status)
     }
 
-    fn post(&self, form: &str, status: u16) -> String {
+    pub(in super::super::super) fn post(&self, form: &str, status: u16) -> String {
         let head = format!("CONTENT_LENGTH\0{}\0SCGI\x001\0REQUEST_METHOD\0POST\0PATH_INFO\0/issue\0QUERY_STRING\0\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{}\0CONTENT_TYPE\0application/x-www-form-urlencoded\0HTTP_ORIGIN\0https://{HOST}\0HTTP_SEC_FETCH_SITE\0same-origin\0", form.len(), self.token);
         send(&self.fd, &head, form.as_bytes(), status)
     }
