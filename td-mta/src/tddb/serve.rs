@@ -382,7 +382,7 @@ impl Process<'_> {
                 machine: self.machine,
                 challenge: &current,
             };
-            let mut said = None;
+            let (mut said, mut silent) = (None, true);
             while !self.stop.stop_requested() && !answering.stopped() {
                 let mut authority = AcmeHttps {
                     executable,
@@ -392,6 +392,14 @@ impl Process<'_> {
                 };
                 let (new, pause) = match work.step(&mut authority) {
                     Ok(Step::Terms) => (Some(Said::Terms), WAIT),
+                    // Whoever starts it learns how it is, whatever is due.
+                    Ok(Step::Wait) if silent => {
+                        let stands = work.certified().ok().map(|certified| match certified {
+                            true => Said::Certified,
+                            false => Said::Waiting(Unready::Certificate),
+                        });
+                        (stands, WAIT)
+                    }
                     Ok(Step::Wait) => (said, WAIT),
                     Ok(Step::Progress) => (None, Duration::ZERO),
                     Ok(Step::Certified) => (Some(Said::Certified), WAIT),
@@ -401,6 +409,7 @@ impl Process<'_> {
                 };
                 if let Some(new) = new.filter(|new| said != Some(*new)) {
                     (self.say)(new);
+                    silent = false;
                 }
                 said = new;
                 self.stop.pause(pause);

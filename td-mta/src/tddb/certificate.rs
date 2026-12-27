@@ -163,6 +163,12 @@ impl<'a> Issuance<'a> {
         Ok(Some(Found { epoch, known, now }))
     }
 
+    /// Whether there is a certificate that has not expired.
+    pub fn certified(&self) -> Result<bool, acme::Error> {
+        let found = self.look()?;
+        Ok(found.is_some_and(|found| found.now < found.known.state.expires_ms))
+    }
+
     /// Take the right to change what was found.
     fn claim(&self, found: &Found) -> Result<Held<'_, 'a>, acme::Error> {
         let settings = self.machine.acme.identity()?;

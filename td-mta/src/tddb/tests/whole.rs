@@ -651,6 +651,9 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in &services {
             service.says("ready");
         }
+        let acme = place.serve("acme");
+        acme.says("certified");
+        acme.end();
 
         let mut taken = world.taken(2);
         taken.sort_by(|a, b| a.from.cmp(&b.from));
