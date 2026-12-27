@@ -140,9 +140,8 @@ fn text_is_found_in_what_messages_say() {
     assert_eq!(find(&site, &mail, json!({"text": "harbour"})), [3]);
 }
 
-/// What a search for `text` finds that may leave out messages, by their place
-/// in `mail`, and how many it left out.
-fn find_some(site: &Site, mail: &[String], text: &str) -> (Vec<usize>, u64) {
+/// The answer to a search for `text` that may leave out messages.
+fn search_some(site: &Site, text: &str) -> Json {
     let body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
             crate::jmap_request::PARTIAL_SEARCH],
@@ -150,7 +149,13 @@ fn find_some(site: &Site, mail: &[String], text: &str) -> (Vec<usize>, u64) {
             {"accountId": local(ALICE), "filter": {"text": text}}, "0"]],
     });
     let answer = post(site.service(), site.phone.expose(), body).unwrap();
-    let answer = &answer["methodResponses"][0][1];
+    answer["methodResponses"][0][1].clone()
+}
+
+/// What such a search finds, by its place in `mail`, and how many messages it
+/// left out.
+fn find_some(site: &Site, mail: &[String], text: &str) -> (Vec<usize>, u64) {
+    let answer = search_some(site, text);
     let skipped = answer["searchSkipped"].as_u64();
     let skipped = skipped.unwrap_or_else(|| panic!("{answer}"));
     let place = |id| mail.iter().position(|email| id == &json!(email)).unwrap();
@@ -282,6 +287,36 @@ fn a_search_looks_at_any_number_of_messages() {
         done.store(true, Ordering::SeqCst);
         assert!(sender.join().unwrap() > 0);
     });
+}
+
+#[test]
+fn a_search_that_may_leave_out_messages_does_not_leave_out_a_failure() {
+    let mut site = Site::new();
+    let large = "x".repeat(76) + "\r\n";
+    let large = large.repeat(9 * 1024 * 1024 / large.len());
+    // A search passes over what is not text at little cost.
+    let large = format!("Content-Type: application/octet-stream\r\n\r\n{large}");
+    for text in ["\r\nAt the harbour.\r\n", &large] {
+        let mail = format!("From: carol@sender.test\r\n{text}");
+        deliver(site.service(), TO, &mail);
+    }
+    let mail = emails(&site);
+    assert_eq!(find_some(&site, &mail, "harbour"), (vec![0], 0));
+    // The large message does not fit into this memory.
+    site.budget = Budget::new(8 << 20).unwrap();
+    let answer = search_some(&site, "harbour");
+    let failed = json!({"type": "serverFail", "description": "storageWorkLimit"});
+    assert_eq!(answer, failed);
+    // The index says the same, and has nothing of the message then.
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    let job = Instant::now() + Duration::from_secs(300);
+    let mut pass = Pass::default();
+    let mut added = [0; 2].map(|_| site.service().index_next(&mut pass, job, &mut entropy));
+    added.sort_by_key(|added| added.is_err());
+    assert_eq!(added, [Ok(true), Err(Error::Capacity)]);
+    site.budget = budget();
+    assert_eq!(index(&site), (1, 0));
+    assert_eq!(find_some(&site, &mail, "harbour"), (vec![0], 0));
 }
 
 #[test]

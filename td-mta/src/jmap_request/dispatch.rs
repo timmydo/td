@@ -77,6 +77,8 @@ pub enum Error {
     StorageCapacity,
     StorageBusy,
     MessageInterpretation,
+    /// What reading one message may cost ran out, and nothing else did.
+    MessageCost,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -442,7 +444,11 @@ impl MailRead for crate::storage::read::Snapshot<'_> {
             Ok(())
         })
         .map_err(postgres_read_error)?;
-        result
+        // A search of this store leaves out no message for its cost.
+        result.map_err(|error| match error {
+            Error::MessageCost => Error::StorageCapacity,
+            error => error,
+        })
     }
     fn identity(&self) -> ports::ViewIdentity {
         self.identity()
@@ -850,7 +856,7 @@ fn run_inner<'state, 'c, 's, 'sr, 'a>(
                     Error::MessageInterpretation => {
                         br#"{"type":"serverFail","description":"messageInterpretation"}"#
                     }
-                    Error::StorageCapacity => {
+                    Error::StorageCapacity | Error::MessageCost => {
                         br#"{"type":"serverFail","description":"storageWorkLimit"}"#
                     }
                     Error::StorageBusy => {

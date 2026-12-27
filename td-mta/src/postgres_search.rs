@@ -82,7 +82,7 @@ fn operation(error: crate::jmap_request::dispatch::Error) -> Error {
     match error {
         Search::Storage(error) => error,
         Search::ExecutionDeadline => Error::Deadline,
-        Search::StorageCapacity | Search::ResponseCapacity => Error::Capacity,
+        Search::StorageCapacity | Search::MessageCost | Search::ResponseCapacity => Error::Capacity,
         _ => Error::Invalid,
     }
 }

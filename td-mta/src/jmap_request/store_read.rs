@@ -167,9 +167,9 @@ impl MailRead for View<'_, '_> {
         let ended = own.stopped().is_some();
         match read {
             // A message says what was found in it before its reading ended.
-            Err(Error::MessageInterpretation) if !ended && search.matched() => Ok(true),
+            Err(Error::MessageInterpretation | Error::MessageCost) if search.matched() => Ok(true),
             Err(_) if ended && search.matched() => Ok(true),
-            Err(_) if ended => Err(Error::StorageCapacity),
+            Err(_) if ended => Err(Error::MessageCost),
             read => read,
         }
     }

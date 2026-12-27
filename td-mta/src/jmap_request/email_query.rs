@@ -264,14 +264,8 @@ impl Worker<'_, '_, '_, '_, '_> {
                     let matched =
                         match view.search_email(id, limits, search, clock.as_ref(), &mut work) {
                             Ok(matched) => matched,
-                            Err(Error::MessageInterpretation) if self.partial_search => {
-                                skipped = skipped.checked_add(1).ok_or(Error::StorageCapacity)?;
-                                false
-                            }
-                            // What one message may cost ran out, and not what
-                            // the search may.
-                            Err(Error::StorageCapacity)
-                                if self.partial_search && work.stopped().is_none() =>
+                            Err(Error::MessageInterpretation | Error::MessageCost)
+                                if self.partial_search =>
                             {
                                 skipped = skipped.checked_add(1).ok_or(Error::StorageCapacity)?;
                                 false

@@ -44,8 +44,9 @@ impl Output for Headers<'_> {
     }
     fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.check()?;
+        // The fields of one message take more room than any may have.
         if bytes.len() > self.maximum.saturating_sub(self.bytes.len()) {
-            return Err(Error::StorageCapacity);
+            return Err(Error::MessageCost);
         }
         self.bytes
             .try_reserve(bytes.len())
@@ -92,7 +93,8 @@ pub fn collect_verified_search(
 }
 /// Derive the fields as far as the message can be read within the same
 /// bounds. Where its own content or size ends that, what was read until then
-/// is returned, marked as incomplete. Only operational failures are errors.
+/// is returned, marked as incomplete. Only operational failures are errors, a
+/// lack of memory among them.
 pub fn collect_search_start(
     pin: &mut PinnedBlob<'_, '_>,
     limits: &Limits,
@@ -100,9 +102,11 @@ pub fn collect_search_start(
     work: &mut Meter,
 ) -> Result<SearchFields, Error> {
     let (mut fields, result) = collect(pin, limits, clock, work)?;
+    let spent = work.stopped().is_some() || fields.representation_full();
     match result {
         Ok(()) => charge(work, clock, 0)?,
-        Err(Error::MessageInterpretation | Error::StorageCapacity) => fields.set_incomplete(),
+        Err(Error::MessageInterpretation | Error::MessageCost) => fields.set_incomplete(),
+        Err(Error::StorageCapacity) if spent => fields.set_incomplete(),
         Err(error) => return Err(error),
     }
     Ok(fields)
@@ -464,6 +468,21 @@ mod tests {
             );
         });
         outcome
+    }
+    #[test]
+    fn a_header_that_takes_too_much_room_ends_its_message_only() {
+        let limits = Limits {
+            header_bytes: 12_100,
+            ..Limits::default()
+        };
+        let message = format!("To: {}c@d\r\n\r\nharbour\r\n", "a@b,".repeat(3000));
+        let read = check_source(message.as_bytes(), &limits, "harbour");
+        assert_eq!(read, Err(Error::MessageCost));
+        crate::store_fs::with_pinned_fixture(message.as_bytes(), &Fixed, |mut pin| {
+            let mut meter = work(100_000_000);
+            let start = collect_search_start(&mut pin, &limits, &Fixed, &mut meter);
+            assert!(start.unwrap().incomplete());
+        });
     }
     #[test]
     fn collected_fields_match_verified_traversal_without_reinterpreting_mime() {
