@@ -3,7 +3,7 @@ use crate::{
     clock::RuntimeClock,
     config::outbound::MAX_RESOLVERS,
     dns_reply::{self, Message, Path, MAX_ALIASES},
-    dns_transport::{self, Budget, Packet},
+    dns_transport::{self, Budget, Packet, IDLE},
     dns_wire::{Error as WireError, Name, WireQuestion},
     ports::{Deadline, Entropy, Error},
     spf::{Dns, DnsError, Query, Record, MAX_PTR_NAMES},
@@ -80,6 +80,7 @@ impl<'a> Resolver<'a> {
             deadline: self.deadline,
             meter: &mut self.meter,
             remaining_aliases: remaining,
+            idle: IDLE,
         };
         for server in self.servers {
             for edns in [true, false] {

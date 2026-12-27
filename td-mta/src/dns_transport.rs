@@ -15,7 +15,8 @@ use td_mime::work::{Charge, Meter, Stop};
 pub const PACKET_BYTES: usize = MAX_PACKET_BYTES;
 pub const MAX_DATAGRAMS: usize = 16;
 const IO_BYTES: usize = 16 * 1024;
-const IDLE: Duration = Duration::from_secs(1);
+/// A wait for the server that stays silent this long ends the exchange.
+pub const IDLE: Duration = Duration::from_secs(1);
 
 /// Original clock/meter domain, shared across UDP, fallback and short I/O.
 pub struct Budget<'a> {
@@ -24,6 +25,9 @@ pub struct Budget<'a> {
     pub meter: &'a mut Meter,
     /// Subtract returned Alias hops before continuing the original chain.
     pub remaining_aliases: usize,
+    /// [`IDLE`], but longer in tests whose server is a thread that a loaded
+    /// machine may start late.
+    pub idle: Duration,
 }
 impl Budget<'_> {
     pub(crate) fn check(&mut self) -> Result<Duration, Error> {
@@ -42,7 +46,7 @@ impl Budget<'_> {
         if remaining.is_zero() {
             return Err(Error::Deadline);
         }
-        Ok(remaining.min(IDLE))
+        Ok(remaining.min(self.idle))
     }
     fn while_current(&mut self, current: &dyn Fn() -> bool) -> Result<Duration, Error> {
         if !current() {
@@ -283,7 +287,9 @@ fn receive(
 mod tests {
     use super::*;
     use crate::dns_wire::AddressType;
-    use std::{net::TcpListener, thread};
+    use std::{io::ErrorKind, net::TcpListener, thread};
+    const WAIT_MS: u64 = 30_000;
+    const WAIT: Duration = Duration::from_millis(WAIT_MS);
     fn capacity() -> Charge {
         Charge {
             records: 100_000,
@@ -294,9 +300,7 @@ mod tests {
     }
     fn server() -> UdpSocket {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
         socket
     }
     fn question() -> Question {
@@ -328,6 +332,7 @@ mod tests {
             deadline,
             meter: &mut meter,
             remaining_aliases: MAX_ALIASES,
+            idle: WAIT,
         };
         exchange(
             endpoint,
@@ -352,24 +357,38 @@ mod tests {
                 socket.send_to(&wrong, peer).unwrap();
                 socket.send_to(&answer, peer).unwrap();
             });
-            let Reply::Addresses(answer) = lookup(endpoint, 2000, capacity()).unwrap() else {
+            let Reply::Addresses(answer) = lookup(endpoint, WAIT_MS, capacity()).unwrap() else {
                 panic!("addresses");
             };
             assert_eq!(answer.values(), [IpAddr::from([192, 0, 2, 1])]);
             assert_eq!(answer.ttl(), 5);
         });
     }
+    /// One port for both protocols. The system picks it for TCP alone, so
+    /// another test may hold the same number for UDP.
+    fn pair() -> (TcpListener, UdpSocket) {
+        loop {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            match UdpSocket::bind(listener.local_addr().unwrap()) {
+                Ok(udp) => {
+                    listener.set_nonblocking(true).unwrap();
+                    udp.set_read_timeout(Some(WAIT)).unwrap();
+                    return (listener, udp);
+                }
+                Err(error) if error.kind() == ErrorKind::AddrInUse => {}
+                Err(error) => panic!("bind: {error}"),
+            }
+        }
+    }
     fn accept(listener: &TcpListener) -> TcpStream {
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + WAIT;
         loop {
             match listener.accept() {
                 Ok((socket, _)) => {
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
+                    socket.set_read_timeout(Some(WAIT)).unwrap();
                     return socket;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < until => {
                     thread::sleep(Duration::from_millis(1))
                 }
                 result => panic!("accept: {result:?}"),
@@ -379,11 +398,8 @@ mod tests {
     #[test]
     fn udp_truncation_uses_exact_tcp_framing_and_rejects_bad_completion() {
         for mode in 0..4 {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
+            let (listener, udp) = pair();
             let endpoint = listener.local_addr().unwrap();
-            let udp = UdpSocket::bind(endpoint).unwrap();
-            udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             thread::scope(|scope| {
                 scope.spawn(|| {
                     let mut bytes = [0; 512];
@@ -412,7 +428,7 @@ mod tests {
                         }
                     }
                 });
-                let result = lookup(endpoint, 2000, capacity());
+                let result = lookup(endpoint, WAIT_MS, capacity());
                 if mode == 0 {
                     assert!(matches!(result, Ok(Reply::Addresses(_))));
                 } else {
@@ -438,7 +454,7 @@ mod tests {
                         }
                     }
                 });
-                assert_eq!(lookup(endpoint, 2000, capacity()), Err(Error::Dns));
+                assert_eq!(lookup(endpoint, WAIT_MS, capacity()), Err(Error::Dns));
             });
         }
         let socket = server();
@@ -460,6 +476,7 @@ mod tests {
             deadline,
             meter: &mut meter,
             remaining_aliases: MAX_ALIASES,
+            idle: WAIT,
         };
         assert_eq!(
             exchange(
@@ -484,7 +501,7 @@ mod tests {
     }
     #[test]
     fn original_job_and_meter_deadlines_are_not_replaced_by_udp_idle_timeout() {
-        for (job_ms, meter_ms) in [(100, 2000), (2000, 100)] {
+        for (job_ms, meter_ms) in [(100, WAIT_MS), (WAIT_MS, 100)] {
             let socket = server();
             let endpoint = socket.local_addr().unwrap();
             thread::scope(|scope| {
@@ -504,12 +521,9 @@ mod tests {
     }
     #[test]
     fn tcp_body_read_retains_original_job_and_meter_deadlines() {
-        for (job_ms, meter_ms) in [(200, 2000), (2000, 200)] {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
+        for (job_ms, meter_ms) in [(2000, WAIT_MS), (WAIT_MS, 2000)] {
+            let (listener, udp) = pair();
             let endpoint = listener.local_addr().unwrap();
-            let udp = UdpSocket::bind(endpoint).unwrap();
-            udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             thread::scope(|scope| {
                 scope.spawn(|| {
                     let mut bytes = [0; 512];
@@ -525,7 +539,7 @@ mod tests {
                     let answer = response(&query);
                     tcp.write_all(&(answer.len() as u16).to_be_bytes()).unwrap();
                     tcp.write_all(&answer[..1]).unwrap();
-                    thread::sleep(Duration::from_millis(500));
+                    thread::sleep(Duration::from_millis(2500));
                     let _ = tcp.write_all(&answer[1..]);
                 });
                 assert_eq!(

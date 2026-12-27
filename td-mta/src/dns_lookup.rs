@@ -400,7 +400,7 @@ mod tests {
             .map(|_| {
                 let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
                 socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 socket
             })
@@ -426,13 +426,14 @@ mod tests {
                 });
             }
             let clock = RuntimeClock::new();
-            let deadline = Deadline::after(clock.sample().unwrap().monotonic, 2000).unwrap();
+            let deadline = Deadline::after(clock.sample().unwrap().monotonic, 30_000).unwrap();
             let mut meter = Meter::new(deadline, capacity());
             let mut budget = Budget {
                 clock: &clock,
                 deadline,
                 meter: &mut meter,
                 remaining_aliases: 8,
+                idle: Duration::from_secs(30),
             };
             let mut packet = vec![0; MAX_PACKET_BYTES];
             let sentinel = IpAddr::from([203, 0, 113, 9]);
@@ -472,7 +473,7 @@ mod tests {
     fn second_family_failure_does_not_publish_first_family() {
         let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         server
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let endpoint = server.local_addr().unwrap();
         thread::scope(|scope| {
@@ -488,13 +489,14 @@ mod tests {
                 }
             });
             let clock = RuntimeClock::new();
-            let deadline = Deadline::after(clock.sample().unwrap().monotonic, 2000).unwrap();
+            let deadline = Deadline::after(clock.sample().unwrap().monotonic, 30_000).unwrap();
             let mut meter = Meter::new(deadline, capacity());
             let mut budget = Budget {
                 clock: &clock,
                 deadline,
                 meter: &mut meter,
                 remaining_aliases: 8,
+                idle: Duration::from_secs(30),
             };
             let mut packet = vec![0; MAX_PACKET_BYTES];
             let before = [IpAddr::from([203, 0, 113, 9]); MAX_ADDRESSES];

@@ -4,7 +4,7 @@ use crate::{
     config::{certificate, outbound},
     dns_lookup,
     dns_reply::{MAX_ADDRESSES, MAX_ALIASES},
-    dns_transport::{Budget, PACKET_BYTES},
+    dns_transport::{Budget, IDLE, PACKET_BYTES},
     ports::{Clock, Deadline, Entropy, Error, Resolution, Resolver, Tick},
 };
 use std::{
@@ -204,6 +204,7 @@ impl<E: Entropy> Resolver for Configured<'_, E> {
                     deadline,
                     meter: &mut meter,
                     remaining_aliases: MAX_ALIASES,
+                    idle: IDLE,
                 };
                 let resolution = dns_lookup::lookup(
                     configured,
