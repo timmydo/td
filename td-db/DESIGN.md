@@ -470,11 +470,18 @@ log area of 16 MiB + 8 KiB, takes the largest group.
 One bit per block, held in memory (16 KiB a GiB for each of six
 bitmaps, section 10), allocating lowest
 address first for pages and highest first for blob extents. An upload
-takes the top of the highest free run that holds it whole, else that
-whole run and the next below, at most 64 runs, each search starting
-below the run taken last; one that needs more is refused `Space`. The
-free set is one mutex in `Db`, shared by the writer and uploading
-threads; nothing is locked under it. Three in-memory states refine it:
+takes the top of the highest free run that holds it whole. If none does,
+it takes some of the 64 largest runs, of equal ones the higher: each
+time the highest that holds what is left, else the highest of at least
+an equal share of it for every run still allowed, 1/64 for the first.
+Tiny runs at the top thus use up none of the 64 while larger ones below
+are needed, and it is refused `Space` only when the 64 largest together
+do not hold it: the runs not yet taken, as many as are still allowed,
+hold what is left after any such run if they held it before. The store
+then grows for it (section 16, "Growth"). The search is one pass over
+the bitmap (section 20 has its cost). The free set is one mutex
+in `Db`, shared by the writer and uploading threads; nothing is locked
+under it. Three in-memory states refine it:
 
 - **live**: reachable from the newest root;
 - **released at commit f**: superseded or unlinked by commit `f`, still
@@ -3583,10 +3590,36 @@ been:
   a new engine starts with none. A refused request stays refused, and
   succeeds when sent again.
 
-Never past the maximum. An upload refused `Space` for fragmentation
-records no growth need. The store already has the blocks. The caller
-must grow the store or free larger runs before retrying. Offline
-`recover` grows for it (section 17).
+- when an upload found enough free blocks, but not in 64 runs, and
+  was refused `Space` for it. Free blocks cannot meet that, and it notes
+  no need: the `Db` keeps the size of the largest such upload, one
+  number, which the engine takes and clears at its next step. If the
+  engine is idle, no growth awaits its publish and no need starts one,
+  the store then grows by all of the upload, in whole slices past
+  `MIN_GROW`, and every free-set page. Otherwise nothing happens: a
+  growth under way keeps its target, and the upload, sent again, is
+  granted or asks anew. The checkpoint that publishes new blocks clears
+  the number under the free set's mutex: whoever was refused before it
+  did not see them, and must not start a second growth.
+
+  Blobs take the highest free blocks, so the new ones hold the upload
+  unless others cut them up first. Scattered uploads grow a store by at
+  most 8/7 of the sum of what was written into the new blocks meanwhile,
+  two of the largest such uploads, a slice and the free-set pages. What
+  was written counts whether it is kept or not: a blob deleted since, an
+  upload given up or expired, a page released. Blocks never written lie
+  in one run a slice, as blobs fill it from the top and pages from the
+  bottom, and whenever an upload is refused the 64 largest runs hold
+  less than it, any other at most 1/64 of it. The factor is for a
+  `blob_max` up to 64 MiB, the default, an eighth of 64 slices. Above it
+  the factor is worse, 2 at 256 MiB, and from 512 MiB on there is none:
+  uploads of one block that come all the time can cut every slice, and a
+  larger upload then grows the store to its maximum, and is stored only
+  once they pause.
+
+Never past the maximum. There a store whose free blocks are scattered
+refuses large uploads until deletions join free blocks. Offline `recover`
+grows for an upload it replays (section 17).
 
 A slice runs once the last slice's own duration has passed since it
 ended, the last growth's slice included: growth has at most half the
@@ -5277,7 +5310,7 @@ answer.
   past the size; a start finds the 60 s wait exactly when it found a
   tail and can grow; a refusal for too few blocks or a checkpoint
   wait notes a need, a transaction's in the engine and an upload's
-  in the `Db`. For an upload refused `Space` without a need, the
+  in the `Db`. For an upload that notes its size instead, the
   simulator checks the free bitmap for enough blocks but too many
   extents. A need never
   told to wait, or one a checkpoint has followed, that the free blocks
@@ -6296,7 +6329,8 @@ tails for:
 - the ceiling (`scale`): the free set of a 1 TiB store on a sparse
   file, 2^27 blocks: persisting every page and syncing, loading it,
   an upload's search from the top of a bitmap whose one free block is
-  at the bottom, page allocation on a nearly full bitmap, and a
+  at the bottom, and of one whose every second block is free, page
+  allocation on a nearly full bitmap, and a
   reclaim that closes a bulk generation and frees it; the release
   queue under one hold across checkpoints that change every bitmap
   page; and an engine's open of a 16 MiB store for maxima up to 1 TiB,
@@ -6447,9 +6481,21 @@ The ceiling's rows are two runs, 2026-12-09, on base `327623b39` with
 the ceiling at 1 TiB, on the same host and clock source, btrfs, store
 files no-copy-on-write: the `grow` group's `grow/publish` rows, then
 the `scale` group. They keep the ceiling at 1 TiB: a whole-bitmap
-pass, at a reclaim that frees a bulk generation, is 2 ms; the worst
-upload search 2 ms under the free-set mutex; an open's share of the
-size 71 ms; and a hold queues no more than its own checkpoint's pages.
+pass, at a reclaim that frees a bulk generation, is 2 ms; an upload's
+search of a nearly full store 2 ms under the free-set mutex; an open's
+share of the size 71 ms; and a hold queues no more than its own
+checkpoint's pages.
+
+An upload's search also costs about 12 ns for each free run, and the
+writer and other uploads wait for it. The worst is 826 ms (p99 1.04 s),
+measured on a slower host than the other rows, for a store made for
+that row: 1 TiB of which every second block is free, 2^26 runs, and an
+upload that they refuse. In proportion, not measured, it is 52 ms at the
+default maximum of 64 GiB, and at 1 TiB with free and used runs of 16
+blocks each. The ceiling stands all the same: the search refuses no
+commit, only delays it, that store is all single blocks, and a lower
+`max-size` bounds the time.
+
 An open of a small store costs the same for any maximum, within the
 noise of its recovery checkpoint's syncs. Over the open for the
 store's own size, its data segment grows by section 10's bitmaps to
@@ -6464,7 +6510,8 @@ shows the heap earlier cases left resident, which its drop trims.
 | grow/publish +24 / +128 MiB, max 1 TiB | 3 | 19.2 / 18.3 ms | 19.2 / 20.2 ms | `MIN_GROW` 24 MiB: the size of the maximum costs nothing |
 | freeset/1 TiB: persist every page | 10 | 41.0 ms | 46.4 ms | 2,069 pages, 394 MiB/s written and synced |
 | freeset/1 TiB: load | 10 | 71.7 ms | 72.6 ms | each page read once and counted |
-| freeset/1 TiB: reserve_high, nearly full | 100 | 2.11 ms | 2.15 ms | the search passes 16 MiB of bitmap to the one free block |
+| freeset/1 TiB: a search, nearly full | 100 | 2.11 ms | 2.15 ms | an upload's search passes 16 MiB of bitmap to the one free block |
+| freeset/1 TiB: a search, half free | 10 | 826 ms | 1.04 s | every second block: one pass over 2^26 runs, 12 ns each, refused; 52 ms in proportion at 64 GiB. From a slower host with other work, where the row above took 9.14 ms |
 | freeset/1 TiB: alloc_low, nearly full | 20000 | 1.47 µs | 1.96 µs | a free block every 4,096 |
 | freeset/1 TiB: reclaim's bulk pass | 10 | 2.40 ms | 2.68 ms | a generation closed, freed and cleared |
 | hold/queue, 1 TiB, every page changed | 24 | 23.9 ms | 27.1 ms | a checkpoint's persist and reclaim; under a hold the queue held at most 2,069 releases, `need`, of 65,536 |

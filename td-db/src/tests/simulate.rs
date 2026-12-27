@@ -25,14 +25,14 @@ fn a_fragmented_upload_fits_exactly_64_runs() {
     let d = Db::new(Cache::small(&s, 256).unwrap(), &clock, &config).unwrap();
     let mut options = crate::growth_tests::opts();
     options.size = 16 << 20;
-    let mut engine = Engine::create(&d, &options).unwrap();
+    let _engine = Engine::create(&d, &options).unwrap();
     assert!(sim.upload_noted(&d, 65 * BLOCK64, &Error::Space).is_err());
     // Leave only isolated blocks and plenty of room for linking.
     let held = {
         let mut free = d.free_set().unwrap();
-        let (first, count) = free.reserve_high(u32::MAX, u64::MAX).unwrap();
+        let highest = crate::online_tests::reserve_highest(&mut free);
         assert_eq!(free.available(), 0);
-        for block in (first..first + u64::from(count)).step_by(2) {
+        for block in highest.step_by(2) {
             free.unreserve(block, 1).unwrap();
         }
         free.reserved()
@@ -48,7 +48,7 @@ fn a_fragmented_upload_fits_exactly_64_runs() {
             Some(Error::Space)
         );
         assert!(!d.need_recorded());
-        assert_eq!(engine.grow_step(), Ok(Grow::Idle));
+        assert!(d.scattered_recorded());
         assert!(sim.upload_noted(&d, 65 * BLOCK64, &Error::Space).is_ok());
         assert_eq!(d.free_set().unwrap().reserved(), held);
         let upload = d.begin_upload(64 * BLOCK64, &[2; 32], 1000).unwrap();

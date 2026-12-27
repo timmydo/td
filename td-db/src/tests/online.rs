@@ -12,14 +12,17 @@ use crate::engine::{
     TAIL_WAIT_NS,
 };
 use crate::error::{Error, BUSY_SPACE_WAIT};
-use crate::freeset::Layout;
+use crate::freeset::{FreeSet, Layout};
 use crate::growth_tests::{commit, opts, restart, verified, SIZE, SLICE, TREE};
 use crate::io::{Clock, IoError, Storage};
 use crate::layout::BLOCK64;
 use crate::log::Op;
 use crate::sim::{Fate, SimClock, SimStorage};
 use crate::txn::Ops;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The store's blocks.
 const BLOCKS: u64 = SIZE / BLOCK64;
@@ -159,7 +162,8 @@ fn drive<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>) -> Vec<Grow> {
             return seen;
         }
     }
-    panic!("the growth did not settle: {:?}", &seen[seen.len() - 5..]);
+    let last = &seen[seen.len() - 5..];
+    panic!("the growth did not settle: {last:?}, {:?}", e.grow_state());
 }
 
 fn started(g: Grow) -> (u64, u64, Why) {
@@ -203,6 +207,524 @@ fn a_refused_upload_starts_a_growth_that_lets_it_pass() {
         let t = upload(&d, &data).unwrap();
         link(&mut e, t);
         assert_eq!(s.stats().unwrap().unpreallocated_writes, 0);
+    }
+}
+
+/// Reserve the whole highest free run.
+pub(crate) fn reserve_highest(free: &mut FreeSet) -> Range<u64> {
+    let mut end = free.blocks();
+    while free.is_busy(end - 1) {
+        end -= 1;
+    }
+    let mut first = end - 1;
+    while !free.is_busy(first - 1) {
+        first -= 1;
+    }
+    free.reserve_run(first, u32::try_from(end - first).unwrap())
+        .unwrap();
+    first..end
+}
+
+/// Hold every second free block, so that an upload finds only runs of
+/// one, but leave `top` blocks free at the grid's end.
+fn scatter<S: Storage + Copy, C: Clock>(d: &Db<S, C>, top: u64) {
+    let mut free = d.free_set().unwrap();
+    let highest = reserve_highest(&mut free);
+    let (first, end) = (highest.start, highest.end - top);
+    if top > 0 {
+        free.unreserve(end, u32::try_from(top).unwrap()).unwrap();
+    }
+    for block in (first..end - 1).step_by(2) {
+        free.unreserve(block, 1).unwrap();
+    }
+}
+
+/// An upload that finds its blocks in too many runs starts a growth by
+/// all of it, once, though the threshold asks for none; none with no step
+/// configured or at the maximum, nor in an engine opened after it.
+#[test]
+fn an_upload_refused_for_scattered_blocks_starts_a_growth_that_holds_it() {
+    let size = 2048;
+    for (max, step, grows) in [(4096, SLICE, true), (4096, 0, false), (size, SLICE, false)] {
+        let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+        let clock = SimClock::new(1_000);
+        let d = gdb(&s, &clock, Growth { max, step, ..GROWS }, None);
+        let mut options = opts();
+        options.size = size * BLOCK64;
+        let mut e = Engine::create(&d, &options).unwrap();
+        scatter(&d, 0);
+        assert_eq!(e.grow_step(), Ok(Grow::Idle));
+        let data = blob(100, 7);
+        assert_eq!(upload(&d, &data).err(), Some(Error::Space));
+        assert!(d.scattered_recorded() && !d.need_recorded());
+        let first = e.grow_step().unwrap();
+        assert!(!d.scattered_recorded());
+        if !grows {
+            assert_eq!(first, Grow::Idle);
+            continue;
+        }
+        let (from, target, why) = started(first);
+        assert_eq!((from, why), (size, Why::Scattered));
+        assert!(target >= from + 100, "{target}");
+        drive(&mut e);
+        assert_eq!(e.superblock().block_count, target);
+        let t = upload(&d, &data).unwrap();
+        link(&mut e, t);
+        assert_eq!(e.grow_step(), Ok(Grow::Idle));
+        assert_eq!(e.superblock().block_count, target);
+
+        scatter(&d, 0);
+        assert_eq!(upload(&d, &data).err(), Some(Error::Space));
+        drop(e);
+        assert!(!d.scattered_recorded());
+    }
+}
+
+/// What a test saw while uploads were sent again and again.
+struct Seen {
+    growths: usize,
+    /// Targets raised while a growth filled.
+    raises: usize,
+    /// Refusals while a growth filled.
+    refused: usize,
+    /// Blocks uploaded meanwhile, one an upload, given up or not.
+    small: u64,
+    /// Uploads not stored.
+    left: usize,
+}
+
+/// Send each of `wants` before every pass of the writer until all are
+/// stored, or for `passes`, with `small` uploads of one block before and
+/// after every step: every second one is given up again.
+fn insist<S: Storage + Copy, C: Clock>(
+    d: &Db<S, C>,
+    e: &mut Engine<'_, S, C>,
+    wants: &[Vec<u8>],
+    small: usize,
+    passes: u32,
+) -> Seen {
+    let mut left: Vec<_> = wants.iter().map(|w| (w, sha256(w))).collect();
+    let mut seen = Seen {
+        growths: 0,
+        raises: 0,
+        refused: 0,
+        small: 0,
+        left: 0,
+    };
+    let mut target = 0;
+    let mut one = vec![0u8; BLOCK64 as usize];
+    let mut others = |e: &mut Engine<'_, S, C>, seen: &mut Seen| {
+        let mut tickets = Vec::new();
+        for _ in 0..small {
+            // Unlike any other of this store: its size and commits only rise.
+            let at = e.superblock().block_count << 32 | seen.small;
+            one[..8].copy_from_slice(&at.to_le_bytes());
+            one[8..16].copy_from_slice(&e.commit_seq().to_le_bytes());
+            if let Ok(t) = upload(d, &one) {
+                tickets.push(t);
+                seen.small += 1;
+            }
+        }
+        for t in tickets.into_iter().step_by(2) {
+            link(e, t);
+        }
+    };
+    for _ in 0..passes {
+        left.retain(
+            |(data, digest)| match d.begin_upload(data.len() as u64, digest, 60_000) {
+                Ok(mut u) => {
+                    for part in data.chunks(1 << 16) {
+                        u.write(part).unwrap();
+                    }
+                    let t = u.end().unwrap();
+                    link(e, t);
+                    false
+                }
+                Err(err) => {
+                    assert!(
+                        matches!(err, Error::Space | Error::Busy(BUSY_SPACE_WAIT)),
+                        "{err:?}"
+                    );
+                    let filling = matches!(e.grow_state(), GrowState::Filling { .. });
+                    seen.refused += usize::from(filling);
+                    true
+                }
+            },
+        );
+        if left.is_empty() {
+            break;
+        }
+        others(e, &mut seen);
+        if let Grow::Started { target: t, .. } = e.grow_step().unwrap() {
+            seen.growths += 1;
+            target = t;
+        }
+        if let GrowState::Filling { target: t } = e.grow_state() {
+            seen.raises += usize::from(t != target);
+            target = t;
+        }
+        others(e, &mut seen);
+        if e.needs_checkpoint() {
+            e.checkpoint().unwrap();
+        }
+    }
+    drive(e);
+    seen.left = left.len();
+    seen
+}
+
+/// The blocks of an upload as large to [`WIDE`]s slices as one of 20 MiB is
+/// to those of a store as shipped.
+const LARGE: u64 = (5 << 20) / BLOCK64;
+
+/// Room for several of them.
+const WIDE: Growth = Growth {
+    max: 12_000,
+    slice: 256,
+    step: 256,
+    ..GROWS
+};
+
+/// A store simulated here is held twice, up to 100 MiB each, and a test
+/// binary may hold 1 GiB (`td-builder run-capped`): one at a time.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A store of `size` blocks whose free ones lie in runs of one, but for
+/// `top` at its end; what [`insist`] sees there, and the blocks it grew.
+fn insisted(
+    g: Growth,
+    (size, top): (u64, u64),
+    sizes: &[u64],
+    small: usize,
+    passes: u32,
+) -> (Seen, u64) {
+    let _alone = alone();
+    let s = SimStorage::new(0, (g.max + 64) * BLOCK64, 1).unwrap();
+    let clock = SimClock::new(1_000);
+    let d = gdb(&s, &clock, g, None);
+    let mut options = opts();
+    options.size = size * BLOCK64;
+    let mut e = Engine::create(&d, &options).unwrap();
+    scatter(&d, top);
+    let wants: Vec<Vec<u8>> = sizes.iter().zip(1..).map(|(b, i)| blob(*b, i)).collect();
+    let seen = insist(&d, &mut e, &wants, small, passes);
+    (seen, e.superblock().block_count - size)
+}
+
+/// Whether `grown` blocks are what the bound allows scattered uploads
+/// (DESIGN.md §16, "Growth") of at most `large` blocks each, `stored` of
+/// them and others meanwhile.
+fn bounded(g: Growth, large: u64, stored: u64, grown: u64) -> bool {
+    let window = 64 * g.slice;
+    let beside = 2 * large + g.slice + g.layout.need(g.max);
+    grown * (window - large) <= (stored + beside) * window
+}
+
+/// An upload sent again after every slice asks for nothing more while the
+/// growth for it goes on: one growth, its target never raised.
+#[test]
+fn an_upload_sent_again_during_its_growth_asks_for_no_more() {
+    for top in [0, 250] {
+        let (seen, grown) = insisted(WIDE, (4096, top), &[LARGE], 0, 1000);
+        assert_eq!((seen.left, seen.growths, seen.raises), (0, 1, 0), "{top}");
+        assert!(seen.refused > 1, "refused {} times", seen.refused);
+        let most = (LARGE + WIDE.layout.need(WIDE.max)).next_multiple_of(WIDE.slice);
+        assert!((LARGE..=most).contains(&grown), "{top}: {grown}");
+    }
+}
+
+/// Uploads of one block come between all steps, and take the top of
+/// whatever is published, some to leave it in holes: a large upload is
+/// stored all the same, and one of an eighth of 64 slices, which 64 MiB
+/// are in a store as shipped.
+#[test]
+fn small_uploads_in_between_do_not_multiply_a_growth() {
+    let small = Growth {
+        slice: SLICE,
+        step: SLICE,
+        ..WIDE
+    };
+    for (g, blocks) in [(WIDE, LARGE), (small, SLICE * 5 / 2), (small, 8 * SLICE)] {
+        for others in [1, 6] {
+            let (seen, grown) = insisted(g, (4096, 0), &[blocks], others, 2000);
+            assert_eq!(seen.left, 0, "{blocks}, {others}");
+            assert!(seen.small > 1 && seen.refused > 1);
+            assert!(
+                bounded(g, blocks, blocks + seen.small, grown),
+                "{blocks}, {others}: grown {grown}, {} small",
+                seen.small
+            );
+        }
+    }
+}
+
+/// Between a growth's end and the upload sent again, others cut the top of
+/// it into more holes than an upload has runs: they do not hide what is
+/// free below them, and the store grows once more at most.
+#[test]
+fn holes_at_the_top_of_a_growth_do_not_hide_what_lies_below() {
+    let _alone = alone();
+    let size = 4096;
+    let blocks = 5 * WIDE.slice - 30;
+    let s = SimStorage::new(0, (WIDE.max + 64) * BLOCK64, 1).unwrap();
+    let clock = SimClock::new(1_000);
+    let d = gdb(&s, &clock, WIDE, None);
+    let mut options = opts();
+    options.size = size * BLOCK64;
+    let mut e = Engine::create(&d, &options).unwrap();
+    scatter(&d, 0);
+    let data = blob(blocks, 1);
+    let mut others = 0;
+    let stored = loop {
+        match upload(&d, &data) {
+            Ok(t) => break t,
+            Err(err) => assert_eq!(err, Error::Space),
+        }
+        let grown = e.superblock().block_count - size;
+        assert!(
+            bounded(WIDE, blocks, others, grown + blocks),
+            "{grown} for {others}"
+        );
+        let (_, _, why) = started(e.grow_step().unwrap());
+        assert_eq!(why, Why::Scattered);
+        drive(&mut e);
+        let mut free = d.free_set().unwrap();
+        let top = free.blocks() - 128;
+        free.reserve_run(top, 128).unwrap();
+        for block in (top..free.blocks()).step_by(2) {
+            free.unreserve(block, 1).unwrap();
+        }
+        others += 128;
+    };
+    link(&mut e, stored);
+    assert_eq!(others, 256);
+}
+
+/// An upload refused once more while its growth waits for the checkpoint
+/// that publishes it starts no other: it is granted after the checkpoint.
+#[test]
+fn an_upload_refused_before_its_growth_is_published_starts_no_other() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    let clock = SimClock::new(1_000);
+    let d = gdb(&s, &clock, GROWS, None);
+    let mut options = opts();
+    options.size = 16 << 20;
+    let mut e = Engine::create(&d, &options).unwrap();
+    scatter(&d, 0);
+    let data = blob(100, 7);
+    assert_eq!(upload(&d, &data).err(), Some(Error::Space));
+    let (_, target, _) = started(e.grow_step().unwrap());
+    while e.grow_step().unwrap() != Grow::Filled {}
+    assert!(e.superblock().block_count < target);
+
+    assert_eq!(upload(&d, &data).err(), Some(Error::Space));
+    assert!(d.scattered_recorded());
+    e.checkpoint().unwrap();
+    assert_eq!(e.superblock().block_count, target);
+    let t = upload(&d, &data).unwrap();
+    link(&mut e, t);
+    assert_eq!(e.grow_step(), Ok(Grow::Idle));
+    // One refused after it is not forgotten.
+    scatter(&d, 0);
+    assert_eq!(upload(&d, &data).err(), Some(Error::Space));
+    e.checkpoint().unwrap();
+    assert_eq!(started(e.grow_step().unwrap()).2, Why::Scattered);
+}
+
+/// Over and over, uploads that find only scattered blocks, with others of
+/// one block between all steps, half of them given up in some rounds, grow
+/// a store by no more than the bound says after any round, also at half of
+/// 64 slices.
+#[test]
+fn scattered_uploads_grow_a_store_by_little_more_than_they_store() {
+    let _alone = alone();
+    let size = 6144;
+    for (large, rounds) in [(65, 100), (4 * 64, 20)] {
+        let g = Growth {
+            max: 16_000,
+            slice: 8,
+            step: 8,
+            ..GROWS
+        };
+        let s = SimStorage::new(0, (g.max + 64) * BLOCK64, 1).unwrap();
+        let clock = SimClock::new(1_000);
+        let d = gdb(&s, &clock, g, None);
+        let mut options = opts();
+        options.size = size * BLOCK64;
+        let mut e = Engine::create(&d, &options).unwrap();
+        scatter(&d, 0);
+        let (mut stored, mut growths) = (0, 0);
+        for round in 0..rounds {
+            let mut data = blob(large, 1);
+            data[..4].copy_from_slice(&u32::to_le_bytes(round));
+            let others = [0, 1, 2][round as usize % 3];
+            let seen = insist(&d, &mut e, &[data], others, 1000);
+            assert_eq!(seen.left, 0, "round {round}");
+            stored += large + seen.small;
+            growths += seen.growths;
+            let grown = e.superblock().block_count - size;
+            assert!(
+                bounded(g, large, stored, grown),
+                "{large}, round {round}: {grown} for {stored}"
+            );
+        }
+        assert!(growths >= rounds as usize / 4, "{growths}");
+    }
+}
+
+/// An upload of more than 64 slices less a block each may find no 64 runs
+/// that hold it however far the store grows, while others come between all
+/// steps: it is stored once they pause, and the store keeps its maximum.
+#[test]
+fn an_upload_of_more_than_64_slices_waits_for_a_pause() {
+    let _alone = alone();
+    let g = Growth {
+        slice: 8,
+        step: 8,
+        ..WIDE
+    };
+    let blocks = 64 * 7 + 1;
+    let s = SimStorage::new(0, (g.max + 64) * BLOCK64, 1).unwrap();
+    let clock = SimClock::new(1_000);
+    let d = gdb(&s, &clock, g, None);
+    let mut options = opts();
+    options.size = 4096 * BLOCK64;
+    let mut e = Engine::create(&d, &options).unwrap();
+    scatter(&d, 0);
+    let data = [blob(blocks, 1)];
+    let seen = insist(&d, &mut e, &data, 1, 500);
+    assert!(seen.small > 500);
+    assert_eq!(seen.left, 1);
+    assert_eq!(insist(&d, &mut e, &data, 0, 500).left, 0);
+}
+
+/// Near its maximum the store grows to it at most, and an upload that
+/// finds no room even there is refused without end, not the others.
+#[test]
+fn an_upload_too_large_for_the_maximum_leaves_the_store_usable() {
+    for (over, fits) in [(1024 + 256, true), (512, false)] {
+        let g = Growth {
+            max: 4096 + over,
+            slice: 128,
+            step: 128,
+            ..GROWS
+        };
+        let (seen, grown) = insisted(g, (4096, 0), &[1024], 1, 300);
+        assert_eq!(seen.left, usize::from(!fits), "{over}");
+        assert!(grown <= over, "{over}: {grown}");
+        assert!(seen.growths <= 2 && seen.small >= 2, "{}", seen.growths);
+    }
+}
+
+/// Several large uploads refused at once share the growth for the
+/// largest, and those that find its room taken ask again.
+#[test]
+fn several_uploads_refused_together_are_all_stored_within_the_bound() {
+    let sizes = [LARGE, 400, LARGE, 260];
+    for small in [0, 1, 6] {
+        let (seen, grown) = insisted(WIDE, (4096, 0), &sizes, small, 1000);
+
+        assert_eq!(seen.left, 0);
+        let stored = sizes.iter().sum::<u64>() + seen.small;
+        assert!(bounded(WIDE, LARGE, stored, grown), "{grown} for {stored}");
+    }
+}
+
+/// A larger upload refused while the growth for a smaller one fills
+/// changes nothing of it, and starts its own when sent again afterwards.
+#[test]
+fn a_larger_upload_refused_during_a_growth_asks_again_after_it() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    let clock = SimClock::new(1_000);
+    let d = gdb(&s, &clock, GROWS, None);
+    let mut options = opts();
+    options.size = 16 << 20;
+    let mut e = Engine::create(&d, &options).unwrap();
+    scatter(&d, 0);
+    let (little, large) = (blob(65, 1), blob(400, 2));
+    assert_eq!(upload(&d, &little).err(), Some(Error::Space));
+    let (_, target, why) = started(e.grow_step().unwrap());
+    assert_eq!(why, Why::Scattered);
+    assert_eq!(upload(&d, &large).err(), Some(Error::Space));
+    drive(&mut e);
+    assert_eq!(e.superblock().block_count, target);
+    assert!(!d.scattered_recorded());
+    assert_eq!(upload(&d, &large).err(), Some(Error::Space));
+    let (from, larger, why) = started(e.grow_step().unwrap());
+    assert_eq!((from, why), (target, Why::Scattered));
+    assert!(larger >= from + 400);
+    drive(&mut e);
+    assert_eq!(e.superblock().block_count, larger);
+    for data in [large, little] {
+        let t = upload(&d, &data).unwrap();
+        link(&mut e, t);
+    }
+}
+
+/// A transaction refused for blocks is served as without any scattered
+/// upload: first, when both wait for the step, and by a higher target,
+/// when the growth for the upload already fills.
+#[test]
+fn a_transaction_refused_beside_a_scattered_upload_is_served_as_ever() {
+    for filling in [false, true] {
+        let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+        let clock = SimClock::new(1_000);
+        let d = gdb(&s, &clock, GROWS, None);
+        let mut options = opts();
+        options.size = 8 << 20;
+        let mut e = Engine::create(&d, &options).unwrap();
+        new_tree(&mut e);
+        // Blobs of one block as far as they go, then every second removed.
+        let mut every = Vec::new();
+        for i in 0u32.. {
+            let mut one = blob(1, 9);
+            one[..4].copy_from_slice(&i.to_le_bytes());
+            let Ok(t) = upload(&d, &one) else { break };
+            link(&mut e, t);
+            e.checkpoint().unwrap();
+            every.push(sha256(&one));
+        }
+        d.take_need().unwrap();
+        for id in every.iter().step_by(2) {
+            let o = commit(&mut e, &[], &[BlobChange::Remove(*id)]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            e.checkpoint().unwrap();
+        }
+        // Rows take the lowest blocks, until only single ones are left.
+        let mut row = 1000;
+        let data = blob(100, 3);
+        while d.begin_upload(100 * BLOCK64, &sha256(&data), 1000).is_ok() {
+            assert!(matches!(put_row(&mut e, row, 1), Outcome::Committed(_)));
+            e.checkpoint().unwrap();
+            row += 1;
+        }
+        assert!(d.scattered_recorded() && !d.need_recorded());
+        let mut at = 0;
+        if filling {
+            let (_, target, why) = started(e.grow_step().unwrap());
+            assert_eq!(why, Why::Scattered);
+            at = target;
+        }
+        while available(&e) >= e.space_reserve() + 45 {
+            assert!(matches!(put_row(&mut e, row, 1), Outcome::Committed(_)));
+            e.checkpoint().unwrap();
+            row += 1;
+        }
+        let refusal = big_puts(&mut e, 0);
+        assert_eq!(refusal, Outcome::Rejected(Error::Space));
+        let g = e.grow_step().unwrap();
+        if filling {
+            assert!(matches!(e.grow_state(), GrowState::Filling { target } if target > at));
+        } else {
+            assert_eq!(started(g).2, Why::Need);
+        }
+        let steps = drive(&mut e);
+        assert!(!steps.iter().any(|g| matches!(g, Grow::Started { .. })));
+        assert!(matches!(big_puts(&mut e, 0), Outcome::Committed(_)));
+        assert_eq!(insist(&d, &mut e, &[data], 0, 1000).left, 0);
     }
 }
 

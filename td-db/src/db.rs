@@ -336,6 +336,10 @@ pub struct Db<S: Storage, C: Clock> {
     /// for since the engine last took it (DESIGN.md §16, "Growth").
     /// A leaf: nothing is locked under it.
     need: Mutex<Option<Need>>,
+    /// The blocks of the largest upload whose free blocks lay in more
+    /// than 64 runs, since the engine's last step (DESIGN.md §16,
+    /// "Growth"); 0 for none.
+    scattered: AtomicU64,
     /// The tag of the last upload granted, for the engine to forget a
     /// need it served (DESIGN.md §16, "Growth"); 0 for none. One slot:
     /// a second grant before the engine takes it hides the first, a
@@ -410,6 +414,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             pressed: AtomicBool::new(false),
             queue_pressed: AtomicBool::new(false),
             need: Mutex::new(None),
+            scattered: AtomicU64::new(0),
             served: AtomicU64::new(0),
             log: Mutex::new(LogState::default()),
             log_moved: Condvar::new(),
@@ -481,6 +486,17 @@ impl<S: Storage, C: Clock> Db<S, C> {
         Ok(self.need.lock().map_err(|_| Error::Poisoned)?.take())
     }
 
+    /// An upload of `blocks` found its free blocks in too many runs.
+    pub(crate) fn record_scattered(&self, blocks: u64) {
+        self.scattered.fetch_max(blocks, Ordering::SeqCst);
+    }
+
+    /// The largest such upload's blocks since the last call, taken; 0
+    /// for none.
+    pub(crate) fn take_scattered(&self) -> u64 {
+        self.scattered.swap(0, Ordering::SeqCst)
+    }
+
     /// An upload tagged `tag` was granted: a need recorded for it is
     /// served, here and, when the engine next takes the cell, there.
     pub(crate) fn serve_need(&self, tag: u64) -> Result<(), Error> {
@@ -501,6 +517,12 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// simulator's oracles.
     pub(crate) fn need_recorded(&self) -> bool {
         self.need.lock().is_ok_and(|n| n.is_some())
+    }
+
+    /// Whether such an upload is recorded and not yet taken: for the
+    /// simulator's oracles.
+    pub(crate) fn scattered_recorded(&self) -> bool {
+        self.scattered.load(Ordering::SeqCst) != 0
     }
 
     /// The log's places as last published.
@@ -838,6 +860,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
         // and no need (DESIGN.md §16, "Growth").
         self.uploads_reset()?;
         self.take_need()?;
+        self.take_scattered();
         let mut shared = self.lock()?;
         shared.open = false;
         self.revoke_active();
@@ -986,6 +1009,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
         // no upload presses after this. So is a need (DESIGN.md §16).
         self.take_presses();
         let _ = self.take_need();
+        self.take_scattered();
         self.attached.store(false, Ordering::SeqCst);
     }
 }

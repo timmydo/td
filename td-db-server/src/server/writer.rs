@@ -629,6 +629,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 let mut text = [0u8; 64];
                 let why = match (why, self.engine.lacked()) {
                     (Why::Threshold, _) => "under grow-below",
+                    (Why::Scattered, _) => "an upload found its room in too many pieces",
                     (Why::Admin, _) => "the admin's request",
                     (Why::Need, Some(Lacked { blocks, waited })) => {
                         let bytes = blocks.saturating_mul(BLOCK64);

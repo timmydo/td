@@ -24,11 +24,13 @@
 //! backup and verify alike.
 
 use crate::bits::Bits;
+use crate::blob::Run;
 use crate::bytes::{put, u64_at};
 use crate::db::Pins;
 use crate::error::{Error, BUSY_GROUP_ALLOCS, BUSY_RELEASES};
 use crate::io::Storage;
 use crate::layout::{read_block, seal, write_block, Block, Header, Kind, Pointer, BLOCK};
+use std::cmp::Reverse;
 
 /// Blocks one bitmap page describes: 65,152.
 pub const BITS_PER_PAGE: u64 = ((BLOCK - Header::LEN) * 8) as u64;
@@ -250,6 +252,33 @@ pub struct FreeSet {
     claim: u64,
     /// Blocks the marked group allocated less those of them it freed.
     group_net: i64,
+}
+
+/// Move to the front of `runs`, whose first `found` lie from the top
+/// down, the ones that hold `blocks`, and return how many: each the
+/// highest that holds what is left, its top alone, or else the highest
+/// of at least an equal share for every run still allowed. The runs not
+/// taken hold what is left after any such run if they held it before, so
+/// this fails only if all together do not hold `blocks`.
+fn choose(blocks: u64, runs: &mut [Run], found: usize) -> Result<usize, Error> {
+    let mut left = blocks;
+    let mut taken = 0;
+    while left > 0 {
+        let share = left.div_ceil((runs.len().saturating_sub(taken) as u64).max(1));
+        let rest = runs.get_mut(taken..found).ok_or(Error::Space)?;
+        let of = |least: u64| rest.iter().position(|r| u64::from(r.blocks) >= least);
+        let at = of(left).or_else(|| of(share)).ok_or(Error::Space)?;
+        let run = rest.get_mut(..=at).ok_or(Error::Space)?;
+        run.rotate_right(1);
+        let run = run.first_mut().ok_or(Error::Space)?;
+        if let Some(below) = u64::from(run.blocks).checked_sub(left) {
+            run.start += below;
+            run.blocks = u32::try_from(left).map_err(|_| Error::Invalid("block run"))?;
+        }
+        left -= u64::from(run.blocks);
+        taken += 1;
+    }
+    Ok(taken)
 }
 
 fn usize_of(n: u64) -> Result<usize, Error> {
@@ -741,40 +770,79 @@ impl FreeSet {
         self.claim = 0;
     }
 
-    /// Reserve, for a blob upload, the top `max` blocks of the highest
-    /// free run below `below` that holds them all, or else the whole
-    /// highest free run below it (DESIGN.md §6, §11): blobs fill the
-    /// grid from the top, pages from the bottom. An upload passes
-    /// [`blocks`](Self::blocks) first and then each run's start, as no
-    /// free block lies above a whole run it took. Reserved blocks are
-    /// busy but not live until linked.
-    pub fn reserve_high(&mut self, max: u32, below: u64) -> Result<(u64, u32), Error> {
-        if max == 0 {
+    /// Reserve `blocks` blocks for a blob upload in as many of `runs` as
+    /// it returns: the top of the highest free run that holds them all,
+    /// or else runs among as many of the largest, chosen by [`choose`]
+    /// (DESIGN.md §6, §11): blobs fill the grid from the top, pages from
+    /// the bottom. `Space`, and nothing reserved, only when all those
+    /// largest runs do not hold them. Reserved blocks are busy but not
+    /// live until linked.
+    pub fn reserve_runs(&mut self, blocks: u64, runs: &mut [Run]) -> Result<usize, Error> {
+        if blocks == 0 {
             return Err(Error::Invalid("empty reservation"));
         }
-        let want = u64::from(max);
-        let mut end = below.min(self.blocks);
-        let mut highest = None;
-        let (start, last) = loop {
-            let Some(last) = self.busy.last_clear(self.grid_first, end) else {
-                break highest.ok_or(Error::Space)?;
-            };
-            let bottom = self
+        let found = self.largest_free(blocks, runs);
+        let taken = choose(blocks, runs, found)?;
+        if let Some(others) = runs.get_mut(taken..) {
+            others.fill(Run::default());
+        }
+        for run in runs.iter().take(taken) {
+            for b in run.start..run.start.saturating_add(u64::from(run.blocks)) {
+                self.set_busy(b, true);
+                self.set_reserved(b, true);
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Fill `runs` with the largest free runs, of equal ones the higher,
+    /// from the top down, in one pass; or with the highest that holds
+    /// `blocks` alone. Returns how many.
+    fn largest_free(&self, blocks: u64, runs: &mut [Run]) -> usize {
+        if runs.is_empty() {
+            return 0;
+        }
+        let mut found = 0;
+        // The last of the smallest in a full `runs`, and its size.
+        let mut least = (0, 0);
+        let mut end = self.blocks;
+        while let Some(last) = self.busy.last_clear(self.grid_first, end) {
+            let start = self
                 .busy
                 .last_set(self.grid_first, last)
                 .map_or(self.grid_first, |b| b + 1);
-            if last - bottom + 1 >= want {
-                break (last + 1 - want, last);
+            let run = Run {
+                start,
+                blocks: u32::try_from(last - start + 1).unwrap_or(u32::MAX),
+            };
+            end = start;
+            if u64::from(run.blocks) >= blocks {
+                if let Some(slot) = runs.first_mut() {
+                    *slot = run;
+                }
+                return 1;
             }
-            highest.get_or_insert((bottom, last));
-            end = bottom;
-        };
-        let blocks = u32::try_from(last - start + 1).map_err(|_| Error::Invalid("block run"))?;
-        for b in start..=last {
-            self.set_busy(b, true);
-            self.set_reserved(b, true);
+            if let Some(slot) = runs.get_mut(found) {
+                *slot = run;
+                found += 1;
+            } else if run.blocks > least.1 {
+                if let Some(later) = runs.get_mut(least.0..) {
+                    later.rotate_left(1);
+                }
+                if let Some(slot) = runs.last_mut() {
+                    *slot = run;
+                }
+            } else {
+                continue;
+            }
+            if found == runs.len() {
+                let all = runs.iter().map(|r| r.blocks).enumerate();
+                least = all
+                    .min_by_key(|&(i, n)| (n, Reverse(i)))
+                    .unwrap_or_default();
+            }
         }
-        Ok((start, blocks))
+        found
     }
 
     /// Reserve exactly this run, every block of which must be free:
@@ -1616,13 +1684,22 @@ mod tests {
         SimStorage::new(blocks * BLOCK64, blocks * BLOCK64, 5).unwrap()
     }
 
+    impl FreeSet {
+        /// The start and length of one free run of `blocks`.
+        fn reserve_high(&mut self, blocks: u64) -> Result<(u64, u32), Error> {
+            let mut run = [Run::default()];
+            self.reserve_runs(blocks, &mut run)?;
+            Ok((run[0].start, run[0].blocks))
+        }
+    }
+
     #[test]
     fn allocation_order_and_reservation() {
         let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         assert_eq!((f.used(), f.available()), (10, 90));
         assert_eq!(f.alloc_low().unwrap(), 10);
         assert_eq!(f.alloc_low().unwrap(), 11);
-        assert_eq!(f.reserve_high(5, u64::MAX).unwrap(), (95, 5));
+        assert_eq!(f.reserve_high(5).unwrap(), (95, 5));
         assert_eq!(f.used(), 12);
         assert_eq!(f.available(), 83);
         f.link(95, 3).unwrap();
@@ -1631,13 +1708,100 @@ mod tests {
         assert!(f.link(98, 1).is_err());
         // 98 and 99 are free again; 95 to 97 are linked. A run that
         // holds all ten is taken before the higher one that does not.
-        assert_eq!(f.reserve_high(10, u64::MAX).unwrap(), (85, 10));
-        assert_eq!(f.reserve_high(90, u64::MAX).unwrap(), (98, 2));
+        assert_eq!(f.reserve_high(10).unwrap(), (85, 10));
+        assert_eq!(f.reserve_high(90), Err(Error::Space));
+        assert_eq!(f.reserve_high(2).unwrap(), (98, 2));
         assert_eq!(f.reserved(), 12);
         assert!(f.reserve_run(97, 1).is_err());
         f.reserve_run(80, 5).unwrap();
         assert!(f.reserve_run(84, 2).is_err());
         assert_eq!(f.reserved(), 17);
+    }
+
+    /// A free set of 10 prefix blocks whose other free runs have these
+    /// lengths, from the bottom up, one busy block after each.
+    fn holes(lengths: &[u64]) -> FreeSet {
+        let blocks = 10 + lengths.iter().map(|n| n + 1).sum::<u64>();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 10).unwrap();
+        let mut at = 10;
+        for n in lengths {
+            at += n;
+            f.reserve_run(at, 1).unwrap();
+            at += 1;
+        }
+        f
+    }
+
+    /// The lengths of the runs `f` reserves for `blocks` in at most
+    /// `limit`, each whole or, the last, the top of one.
+    fn taken(f: &mut FreeSet, blocks: u64, limit: usize) -> Option<Vec<u32>> {
+        let (reserved, available) = (f.reserved(), f.available());
+        let mut runs = vec![Run::default(); limit];
+        let n = match f.reserve_runs(blocks, &mut runs) {
+            Ok(n) => n,
+            Err(e) => {
+                assert_eq!(e, Error::Space);
+                assert_eq!((f.reserved(), f.available()), (reserved, available));
+                return None;
+            }
+        };
+        assert_eq!(f.reserved(), reserved + blocks);
+        for r in &runs[..n] {
+            f.unreserve(r.start, r.blocks).unwrap();
+        }
+        assert_eq!(f.available(), available);
+        Some(runs[..n].iter().map(|r| r.blocks).collect())
+    }
+
+    /// Which runs hold an upload that no single one holds: from the top,
+    /// but none so small that the runs left would not do.
+    #[test]
+    fn an_upload_in_pieces_takes_no_run_that_leaves_too_few() {
+        type Case<'a> = (&'a [u64], u64, usize, Option<&'a [u32]>);
+        let cases: &[Case<'_>] = &[
+            (&[5, 20, 9], 9, 3, Some(&[9])),
+            (&[5, 20, 9], 25, 3, Some(&[9, 16])),
+            // The share of the first of two is 13: 9 is too small for it.
+            (&[5, 20, 9], 25, 2, Some(&[20, 5])),
+            (&[5, 20, 9], 29, 2, Some(&[20, 9])),
+            (&[5, 20, 9], 30, 2, None),
+            (&[5, 20, 9], 34, 3, Some(&[20, 9, 5])),
+            (&[5, 20, 9], 35, 3, None),
+            // Small runs above do not hide the large one below them.
+            (&[30, 1, 1, 1, 1], 31, 3, Some(&[30, 1])),
+            (&[5, 20, 9], 9, 0, None),
+            (&[5, 20, 9], 25, 0, None),
+        ];
+        for &(lengths, blocks, limit, expected) in cases {
+            let got = taken(&mut holes(lengths), blocks, limit);
+            assert_eq!(got.as_deref(), expected, "{lengths:?} {blocks} {limit}");
+        }
+    }
+
+    /// An upload is refused exactly when as many of the largest free runs
+    /// as it may have do not hold it.
+    #[test]
+    fn an_upload_is_refused_only_when_the_largest_runs_do_not_hold_it() {
+        let mut x = 1u64;
+        let mut next = |n: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % n
+        };
+        for round in 0..300 {
+            let most = 1 + next(12);
+            let lengths: Vec<u64> = (0..1 + next(150)).map(|_| 1 + next(most)).collect();
+            let mut sorted = lengths.clone();
+            sorted.sort_unstable_by(|a, b| b.cmp(a));
+            let mut f = holes(&lengths);
+            for limit in [1, 2, 7, 64] {
+                let held: u64 = sorted.iter().take(limit).sum();
+                assert_eq!(taken(&mut f, held + 1, limit), None, "{round} {limit}");
+                for blocks in [held, 1 + next(held)] {
+                    let got = taken(&mut f, blocks, limit);
+                    assert!(got.is_some(), "{round} {limit}: {blocks} of {held}");
+                }
+            }
+        }
     }
 
     /// A marked group's links and give-backs return to reserved on
@@ -1647,9 +1811,9 @@ mod tests {
     #[test]
     fn blob_runs_roll_back_to_reserved() {
         let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
-        let (a, _) = f.reserve_high(4, u64::MAX).unwrap();
-        let (b, _) = f.reserve_high(4, u64::MAX).unwrap();
-        let (c, _) = f.reserve_high(4, u64::MAX).unwrap();
+        let (a, _) = f.reserve_high(4).unwrap();
+        let (b, _) = f.reserve_high(4).unwrap();
+        let (c, _) = f.reserve_high(4).unwrap();
         let available = f.available();
         let mark = f.mark().unwrap();
         f.link(a, 4).unwrap();
@@ -1659,7 +1823,7 @@ mod tests {
         assert!(f.is_busy(b) && !f.is_reserved(b));
         assert_eq!(f.available(), available + 4);
         // The upload's run is reserved again; the given-back one is not.
-        assert_eq!(f.reserve_high(4, u64::MAX).unwrap(), (c, 4));
+        assert_eq!(f.reserve_high(4).unwrap(), (c, 4));
         f.release(a, 4, 1, 0).unwrap();
         f.rollback(mark, |_| {}).unwrap();
         for x in [a, b] {
@@ -1707,8 +1871,8 @@ mod tests {
     fn space_partitions_the_blocks_inside_a_marked_group() {
         let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let kept: Vec<u64> = (0..6).map(|_| f.alloc_low().unwrap()).collect();
-        let (a, _) = f.reserve_high(4, u64::MAX).unwrap();
-        let (b, _) = f.reserve_high(4, u64::MAX).unwrap();
+        let (a, _) = f.reserve_high(4).unwrap();
+        let (b, _) = f.reserve_high(4).unwrap();
         let start = partition(&f);
         assert_eq!(
             (
@@ -1772,7 +1936,7 @@ mod tests {
         assert!(f.unreserve(a, 1).is_err());
         assert!(f.link(a, 1).is_err());
         assert!(f.is_busy(a) && !f.is_live(a));
-        let (start, n) = f.reserve_high(2, u64::MAX).unwrap();
+        let (start, n) = f.reserve_high(2).unwrap();
         f.link(start, n).unwrap();
         assert!(f.link(start, n).is_err());
         assert!(f.unreserve(start, n).is_err());
@@ -1980,7 +2144,7 @@ mod tests {
         for _ in 0..50 {
             f.alloc_low().unwrap();
         }
-        let (start, n) = f.reserve_high(30, u64::MAX).unwrap();
+        let (start, n) = f.reserve_high(30).unwrap();
         assert_eq!(start, blocks - 30);
         f.link(start, n).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
@@ -2052,7 +2216,7 @@ mod tests {
         assert!(g.live_equals(&f.live));
         // Dirty only page 2; persisting then allocates on page 1, a
         // page nothing else changed, which a second pass picks up.
-        let (start, n) = f.reserve_high(1, u64::MAX).unwrap();
+        let (start, n) = f.reserve_high(1).unwrap();
         f.link(start, n).unwrap();
         f.persist(&s, 2, 2).unwrap();
         let root = f.root();
@@ -2291,7 +2455,7 @@ mod tests {
                 assert_eq!(f.index.len() as u64, pages.div_ceil(f6), "{blocks}");
                 reload(&s, &f, 1);
                 let (index, bitmap) = (f.index.clone(), f.pages.clone());
-                let (start, n) = f.reserve_high(1, u64::MAX).unwrap();
+                let (start, n) = f.reserve_high(1).unwrap();
                 f.link(start, n).unwrap();
                 f.persist(&s, 2, 2).unwrap();
                 for (i, page) in f.index.iter().enumerate() {
@@ -2431,7 +2595,7 @@ mod tests {
         reload(&s, &f, 1);
         let before = f.index.clone();
         // Change only page 17, under index page 2.
-        let (start, n) = f.reserve_high(1, u64::MAX).unwrap();
+        let (start, n) = f.reserve_high(1).unwrap();
         assert_eq!(start / 64, 17);
         f.link(start, n).unwrap();
         f.persist(&s, 2, 2).unwrap();
@@ -2547,7 +2711,7 @@ mod tests {
         assert!(all(&g).iter().all(|&b| b == 7));
         // Page 12, under index page 2, changes; persisting changes the
         // low pages, under index page 0, as well.
-        let (start, n) = g.reserve_high(1, u64::MAX).unwrap();
+        let (start, n) = g.reserve_high(1).unwrap();
         g.link(start, n).unwrap();
         let old = (g.index.clone(), g.pages.clone(), g.root);
         g.persist(&s, 8, 2).unwrap();
@@ -2752,7 +2916,7 @@ mod tests {
         for (blocks, index) in [(512, 1), (end, 1), (end + 1, 2), (top, 7)] {
             let s = sparse(blocks);
             let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 10).unwrap();
-            let (start, n) = f.reserve_high(3, u64::MAX).unwrap();
+            let (start, n) = f.reserve_high(3).unwrap();
             assert_eq!(start + u64::from(n), blocks);
             f.link(start, n).unwrap();
             f.persist(&s, 1, 1).unwrap();

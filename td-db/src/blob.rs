@@ -595,31 +595,16 @@ impl<S: Storage, C: Clock> Db<S, C> {
             return Err(Error::Invalid("upload slot"));
         };
         let mut runs = [Run::default(); MAX_RUNS];
-        let mut n = 0;
-        let mut left = blocks;
-        let mut below = u64::MAX;
-        while left > 0 && n < MAX_RUNS {
-            let want = u32::try_from(left).unwrap_or(u32::MAX);
-            let (start, got) = match free.reserve_high(want, below) {
-                Ok(r) => r,
-                Err(e) => {
-                    give_back(&mut free, runs.get(..n).unwrap_or_default());
-                    return Err(e);
+        let n = match blocks {
+            0 => 0,
+            _ => free.reserve_runs(blocks, &mut runs).inspect_err(|e| {
+                // Nothing guarantees the runs will coalesce, and the free
+                // blocks already meet a need of them: only new ones hold it.
+                if *e == Error::Space && leave.is_none() {
+                    self.record_scattered(blocks);
                 }
-            };
-            if let Some(slot) = runs.get_mut(n) {
-                *slot = Run { start, blocks: got };
-            }
-            n += 1;
-            left -= u64::from(got);
-            below = start;
-        }
-        if left > 0 {
-            give_back(&mut free, runs.get(..n).unwrap_or_default());
-            // Nothing guarantees the runs will coalesce. A free-block
-            // growth request would already be satisfied.
-            return Err(Error::Space);
-        }
+            })?,
+        };
         drop(free);
         s.state = State::Writing;
         s.id = *id;
@@ -825,13 +810,6 @@ impl<S: Storage, C: Clock> Db<S, C> {
             }
         }
         Ok(())
-    }
-}
-
-fn give_back(free: &mut FreeSet, runs: &[Run]) {
-    for r in runs {
-        // Reserved a moment ago under the same lock.
-        let _ = free.unreserve(r.start, r.blocks);
     }
 }
 

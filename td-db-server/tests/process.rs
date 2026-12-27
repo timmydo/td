@@ -5944,6 +5944,95 @@ fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
     assert_eq!(log.matches("grew to ").count() as u64, after["grows"]);
 }
 
+/// An upload whose free blocks lie in more pieces than it may have is
+/// refused `Space`, the store grows for it and says so, and the same
+/// upload sent again succeeds.
+#[test]
+fn an_upload_with_its_room_in_too_many_pieces_grows_the_store_for_itself() {
+    let g = gid();
+    let f = Fixture::with_args(
+        Some(GROWS),
+        &format!(
+            "connections 4\nuploads-per-connection 4\nmax-size 64M\ngrow-below 0\n\
+             role app group {g}\n"
+        ),
+        &["--size", "16M"],
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
+    let write = |c: &mut Client<'_, Sock>, name: &str, calls: Vec<&[Arg<'_>]>| {
+        let statement = c.statement(name).unwrap();
+        let calls: Vec<_> = calls
+            .into_iter()
+            .map(|args| CallIn { statement, args })
+            .collect();
+        let o = txn_run(c, e, 21, &calls);
+        assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    };
+    // Blobs of one block, until less than 3 MiB are left.
+    let mut rows = 0u32;
+    let left = |v: Space| v["free_bytes"] + v["pending_bytes"];
+    while left(space(&f)) > 3 * MIB {
+        let new = rows..rows + 4;
+        let blobs: Vec<_> = new
+            .clone()
+            .map(|row| {
+                let mut small = vec![0; 8 << 10];
+                small[..4].copy_from_slice(&row.to_le_bytes());
+                upload_retrying(&mut c, &small).unwrap()
+            })
+            .collect();
+        let args: Vec<_> = new
+            .zip(&blobs)
+            .map(|(row, id)| {
+                [
+                    Arg::Value(Value::Uint(row.into())),
+                    Arg::Value(Value::Blob(id)),
+                ]
+            })
+            .collect();
+        write(&mut c, "putb", args.iter().map(|a| &a[..]).collect());
+        rows += 4;
+    }
+    // Every second one gone again: runs of one block.
+    let old: Vec<_> = (0..rows)
+        .step_by(2)
+        .map(|row| [Arg::Value(Value::Uint(row.into()))])
+        .collect();
+    for some in old.chunks(64) {
+        write(&mut c, "del", some.iter().map(|a| &a[..]).collect());
+    }
+    let (st, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
+    assert!(st.success(), "{out}");
+    // All that is free but half the holes: 64 pieces hold less.
+    let holes = u64::from(rows / 2) * (8 << 10);
+    let big = distinct(space(&f)["free_bytes"] - holes / 2, 1);
+
+    assert_eq!(
+        upload_retrying(&mut c, &big).err(),
+        Some(Error::Aborted(wire::AbortReason::Space))
+    );
+    let grown = space_when(&f, "grown once for the upload", |v| {
+        v["size_bytes"] > 16 * MIB && state(v) == "idle" && v["grows"] == 1
+    });
+    let id = upload_retrying(&mut c, &big).unwrap();
+    link_row(&mut c, e, rows, &id);
+    drop(c);
+    assert!(f.stop(child).success());
+    let log = f.log_text();
+    assert!(
+        log.contains(&format!(
+            "growing from 16777216 to {} bytes: an upload found its room in too many pieces",
+            grown["size_bytes"]
+        )),
+        "{log}"
+    );
+    assert_eq!(log.matches("growing from ").count(), 1, "{log}");
+}
+
 /// `max-size 0` keeps the store at its size: `Stats` says `off`, a
 /// refused upload grows nothing and `Grow` is refused. A `max-size`
 /// under the store's size serves it at its size, said once at start,

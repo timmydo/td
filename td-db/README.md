@@ -1059,11 +1059,10 @@ Any request may be refused. `Error::Refused(r)` carries a `Refusal`;
 `Error::Aborted(reason)` from a query is `Budget`, `Invalid` (a
 continuation not this call's), `Handles` or `Constraint`. From
 `blob_begin` it is `Space` if the store lacks room or if the free
-blocks are too fragmented for the upload's 64 extents. With enough
-free blocks the refusal requests no growth. A checkpoint or the end
-of another upload may free a larger run. Otherwise grow the store
-or try a smaller upload. A shortage of blocks can trigger
-automatic growth ("Disk full and growing"). Room a commit holds, room
+blocks are too fragmented for the upload's 64 extents. Either can start
+automatic growth ("Disk full and growing"): send the upload again after
+it. A store that cannot grow by itself needs an operator, or a smaller
+upload. Room a commit holds, room
 uploads hold (your own unlinked uploads and tickets among them), or
 room deletes free at the next checkpoint is `Busy` ("a commit holds the
 room", "the uploads hold the room", "space awaits a checkpoint")
@@ -1673,9 +1672,18 @@ as much again does not grow the store.
 
 A transaction or `blob_begin` refused `Space` for lack of blocks
 requests growth of at least the shortfall and at least a step. Retry
-after growth. A fragmented upload that needs more than 64 extents
-also fails with `Space` but requests no growth on that account. A
-refusal for room a checkpoint will free (`Busy`, "space awaits a
+after growth. An upload that the 64 largest runs of free blocks do not
+hold also fails with `Space`, and requests growth by its whole size: the
+log says "an upload found its room in too many pieces". One refused while
+another growth fills requests it when sent again afterwards. With
+`blob-max` up to 64 MiB, the default, such uploads grow the store by
+little more than what is written meanwhile, deleted or given up blobs
+included; with a larger one they grow it by more, and from near 512 MiB
+on to `max-size`, if small uploads arrive all the time. At `max-size` a
+store with scattered free blocks refuses large uploads until deletions
+join some.
+
+A refusal for room a checkpoint will free (`Busy`, "space awaits a
 checkpoint") makes the server checkpoint at once; if a snapshot,
 backup or export keeps that room from coming back, the store grows by
 what is still lacking, rather than end a backup for space. No client
@@ -1909,9 +1917,8 @@ td-db-server: max-size 4194304 is under the store's 8388608: the store will not 
 "Growth stopped" is said at the first refusal of a growth and then at
 most once a minute; "space is low" once, and again only after usable
 space has been over twice the threshold. All space refusals share one
-log line at most once a minute. A refusal that starts growth can
-suppress the line for a subsequent fragmented upload. Check the
-client result and `space_refusals` for refusals between lines.
+log line at most once a minute, those that start a growth among them.
+Check the client result and `space_refusals` for refusals between lines.
 
 A failed start says what failed and exits 1 (2 for configuration
 errors); see "Troubleshooting".
@@ -2029,7 +2036,7 @@ Messages are as the programs print them.
 | `Refused(Denied)`, `a role the schema does not declare` | The configuration names a role the schema lacks. |
 | `Refused(Denied)`, `not granted` | The role is not in the statement's `for` list. |
 | `Refused(Barrier)` | At `Hello`: the store was restored, recovered or imported, or the operator ran `barrier --set`; clear it with `barrier --clear`. |
-| `Aborted(Space)` from `blob_begin`, or a transaction aborted `Space` | If enough blocks are free, a fragmented upload may exceed 64 extents. Free larger runs, grow explicitly or reduce the upload. For a shortage of blocks, retry after growth. If `grow_state` is `off` or `at-max`, raise `max-size` and restart, or grow it offline ("Disk full and growing"). For a block shortage at `blob_begin`, nothing held or awaiting a checkpoint would free room either; a transaction's `Space` does not count room uploads hold, so dropping your own unlinked uploads, or letting them expire, may let it fit (linking does not free room). |
+| `Aborted(Space)` from `blob_begin`, or a transaction aborted `Space` | Too few blocks are free, or an upload would need more than 64 extents of them. The store grows by itself for either: retry after the growth. If `grow_state` is `off` or `at-max`, raise `max-size` and restart, or grow it offline ("Disk full and growing"); a smaller upload may also fit. For a block shortage at `blob_begin`, nothing held or awaiting a checkpoint would free room either; a transaction's `Space` does not count room uploads hold, so dropping your own unlinked uploads, or letting them expire, may let it fit (linking does not free room). |
 | `refused: growth is off: max-size 0` / `refused: past the maximum, N bytes` / `refused: less than the least growth: at least N bytes` / `refused: a size in whole 8 KiB blocks` (from `grow --run`) | The `--to` the server cannot grow to: raise `max-size` and restart for the first two, or give a size at least the one named, in whole 8 KiB blocks. |
 | `the growth waits: no space on the filesystem, ...` (from `grow --run --wait`), `growth stopped at ... no space on the filesystem` (log) | The filesystem refused the fill. Free space or grow the filesystem: the growth tries again by itself, within a minute. |
 | `N bytes past the store's size, ...: a growth did not finish; growth waits 60 s` (log) | A growth was stopped, killed or refused part way. Nothing is lost; the store grows again after a minute, or at once with `grow --run`. If it recurs at every start, look for a file-size limit or a filesystem that fails writes ("Running it as a service user"). |

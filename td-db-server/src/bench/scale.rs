@@ -11,9 +11,12 @@ use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::Instant;
+use td_db::blob::{Run, MAX_RUNS};
 use td_db::cache::MIN_FRAMES;
 use td_db::db::{Pins, SLICE_BLOCKS};
+use td_db::error::Error;
 use td_db::freeset::{FreeSet, Layout};
+
 use td_db::io::{IoError, IoKind, IoOp, Storage};
 use td_db::layout::{BLOCK64, LOG_FIRST, MIN_LOG};
 
@@ -145,33 +148,63 @@ fn free_set(b: &mut Bench<'_>, path: &Path, blocks: u64) -> Result<(), Fail> {
     )?;
     // Everything above the free set's pages reserved, one block at the
     // bottom left: the search from the top passes every word.
-    let (start, n) = f
-        .reserve_high(u32::MAX, u64::MAX)
-        .map_err(|e| Fail::Store("reserve_high", e))?;
+    let mut runs = [Run::default(); MAX_RUNS];
+    f.reserve_runs(f.available(), &mut runs)
+        .map_err(|e| Fail::Store("reserve_runs", e))?;
+    let rest = runs.iter().max_by_key(|r| r.blocks);
+    let Run { start, blocks: n } = rest.copied().unwrap_or_default();
     f.unreserve(start, 1)
         .map_err(|e| Fail::Store("unreserve", e))?;
     let mut search = Samples::new(b.budget, reps * 10)?;
     for _ in 0..reps * 10 {
         let t = Instant::now();
-        let (got, one) = f
-            .reserve_high(1, u64::MAX)
-            .map_err(|e| Fail::Store("reserve_high", e))?;
+        let got = f
+            .reserve_runs(1, &mut runs)
+            .map_err(|e| Fail::Store("reserve_runs", e))?;
         search.ps(ps(t.elapsed()))?;
-        if (got, one) != (start, 1) {
+        if (got, runs[0]) != (1, Run { start, blocks: 1 }) {
             return Err(Fail::Wrong("the search found another block"));
         }
-        f.unreserve(got, 1)
+        f.unreserve(start, 1)
             .map_err(|e| Fail::Store("unreserve", e))?;
     }
     let r = search.summary();
     b.report.row(
-        format_args!("freeset/{at}: reserve_high, nearly full"),
+        format_args!("freeset/{at}: a search, nearly full"),
         &r,
         format_args!(
             "from the top to the one free block at the bottom: {:.0} MiB of bitmap",
             (blocks / 8) as f64 / f64::from(1u32 << 20)
         ),
     )?;
+    // Every second block free, the most runs there can be.
+    let every_second = || (start..start + u64::from(n)).step_by(2);
+    for block in every_second().skip(1) {
+        f.unreserve(block, 1)
+            .map_err(|e| Fail::Store("unreserve", e))?;
+    }
+    let mut search = Samples::new(b.budget, reps)?;
+    for _ in 0..reps {
+        let t = Instant::now();
+        let got = f.reserve_runs(MAX_RUNS as u64 + 1, &mut runs);
+        search.ps(ps(t.elapsed()))?;
+        if got != Err(Error::Space) {
+            return Err(Fail::Wrong("an upload of 65 blocks found 64 runs"));
+        }
+    }
+    let r = search.summary();
+    b.report.row(
+        format_args!("freeset/{at}: a search, half free"),
+        &r,
+        format_args!(
+            "every second block: one pass over {} runs, refused",
+            every_second().count()
+        ),
+    )?;
+    for block in every_second().skip(1) {
+        f.reserve_run(block, 1)
+            .map_err(|e| Fail::Store("reserve_run", e))?;
+    }
     // A free block every 4,096: each allocation searches 64 words.
     let gap = 4096u64;
     let mut hole = start + gap;

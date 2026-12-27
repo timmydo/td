@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(said(&mut l, manual, t0).len(), 1);
     }
 
-    /// Even with growth enabled, a fragmented upload starts no growth.
+    /// Whatever the growth does, a refusal that starts one included.
     #[test]
     fn space_refusals_are_logged_at_most_once_a_minute() {
         let t0 = Instant::now();

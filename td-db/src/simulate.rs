@@ -2319,12 +2319,14 @@ impl<'b> Sim<'b> {
         Ok(true)
     }
 
-    /// Only a block shortage calls for growth. In this single-threaded
-    /// run a refused upload has just given back all its reservations.
+    /// An upload refused for space notes a need of blocks, or, found
+    /// scattered, its size. In this single-threaded run it has just given
+    /// back all its reservations.
     fn upload_noted(&mut self, db: &SimDb<'_>, len: u64, err: &Error) -> Result<(), End> {
         let space = matches!(err, Error::Space | Error::Busy(BUSY_SPACE_WAIT));
         if space && !db.need_recorded() {
-            if *err == Error::Space && fragmented(db, len).map_err(|e| self.harness(e))? {
+            let scattered = *err == Error::Space && db.scattered_recorded();
+            if scattered && fragmented(db, len).map_err(|e| self.harness(e))? {
                 return Ok(());
             }
             return Err(self.fail_with(Oracle::Engine, "an upload's refusal noted no need", *err));
@@ -3720,8 +3722,8 @@ enum QueryEnd {
     Wrong(&'static str),
 }
 
-/// Check fragmentation independently against the free bitmap. An
-/// upload can take the highest 63 runs and any one run lower down.
+/// Check fragmentation independently against the free bitmap: the
+/// largest runs an upload may take do not hold it.
 fn fragmented(db: &SimDb<'_>, len: u64) -> Result<bool, Error> {
     let blocks = blob::blocks_for(len);
     if blocks <= blob::MAX_RUNS as u64 {
@@ -3736,24 +3738,17 @@ fn fragmented(db: &SimDb<'_>, len: u64) -> Result<bool, Error> {
     if free.available() < blocks.saturating_add(floor.max(free.claim())) {
         return Ok(false);
     }
-    let mut left = blocks;
-    let mut slots = blob::MAX_RUNS;
+    let mut largest = [0u64; blob::MAX_RUNS];
     let mut run = 0;
-    for block in (free.grid_first()..free.blocks()).rev() {
-        if !free.is_busy(block) {
+    for block in free.grid_first()..=free.blocks() {
+        if block < free.blocks() && !free.is_busy(block) {
             run += 1;
-            if run >= left {
-                return Ok(false);
-            }
-        } else if run > 0 {
-            if slots > 1 {
-                slots -= 1;
-                left -= run;
-            }
+        } else if let Some(least) = largest.iter_mut().min() {
+            *least = run.max(*least);
             run = 0;
         }
     }
-    Ok(true)
+    Ok(largest.iter().sum::<u64>() < blocks)
 }
 
 /// Upload `spec` whole through `db`, `frame` its scratch.

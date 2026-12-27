@@ -626,6 +626,8 @@ pub enum Why {
     /// A request refused for space, or the free blocks under which a
     /// hold is revoked, was still short.
     Need,
+    /// An upload found its free blocks in more than 64 runs.
+    Scattered,
     /// [`Engine::grow_to`].
     Admin,
 }
@@ -3514,6 +3516,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // count.
         self.reclaimed = db.synced_free(|free| {
             let r = store.checkpoint_publishing(free, &next, pins, publish);
+            if store.superblock().block_count != before {
+                // Uploads refused until now had none of the new blocks.
+                db.take_scattered();
+            }
             (r, store.failed())
         })?;
         if ripe && self.store.superblock().block_count == before {
@@ -3719,16 +3725,18 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// engine's own clock, on the writer's thread between groups: at
     /// most one transition or one slice. From idle it starts a growth
     /// when the room ordinary writes can take is under the threshold, or
-    /// a need recorded by a refusal for space is still unmet (one told
-    /// to wait for a checkpoint, once a checkpoint has completed since);
-    /// filling, it raises the target for a larger need, then fills one
-    /// slice once the last slice's own duration has passed since it
-    /// ended; a slice refused for space waits, 1 s doubling to 60 s,
-    /// then fills toward the same target again. A caller that never
+    /// an upload found its free blocks in too many runs since the last
+    /// step, or a need recorded by a refusal for space is still unmet
+    /// (one told to wait for a checkpoint, once a checkpoint has
+    /// completed since); filling, it raises the target for a larger need,
+    /// then fills one slice once the last slice's own duration has passed
+    /// since it ended; a slice refused for space waits, 1 s doubling to
+    /// 60 s, then fills toward the same target again. A caller that never
     /// calls it leaves the engine idle.
     pub fn grow_step(&mut self) -> Result<Grow, Error> {
         self.live()?;
         self.take_needs()?;
+        let scattered = self.db.take_scattered();
         let now = self.db.clock().monotonic_ns();
         match self.grow {
             GrowState::Waiting { until_ns, .. } if now < until_ns => Ok(Grow::Idle),
@@ -3742,10 +3750,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             }
             GrowState::Waiting { target: None, .. } => {
                 self.grow = GrowState::Idle;
-                self.trigger(now)
+                self.trigger(scattered, now)
             }
             GrowState::Filling { target } => self.fill_step(target, now),
-            GrowState::Idle => self.trigger(now),
+            GrowState::Idle => self.trigger(scattered, now),
         }
     }
 
@@ -3796,8 +3804,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         }
     }
 
-    /// From idle: start a growth if a trigger holds.
-    fn trigger(&mut self, now: u64) -> Result<Grow, Error> {
+    /// From idle: start a growth if a trigger holds, one of them an upload
+    /// of `scattered` blocks that found them in too many runs.
+    fn trigger(&mut self, scattered: u64, now: u64) -> Result<Grow, Error> {
         let (available, room) = {
             let free = self.db.free_set()?;
             // Blocks awaiting a checkpoint or a pin count as free: they
@@ -3828,6 +3837,17 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             });
             self.wanted = None;
             return Ok(self.start(target, Why::Need, now));
+        }
+        if scattered > 0 {
+            // All of it in new blocks: those free now meet the reserve.
+            let whole = Need {
+                base: scattered,
+                leave: Leave::None,
+                waiting: false,
+                from: 0,
+            };
+            let target = self.need_target(whole, 0);
+            return Ok(self.start(target, Why::Scattered, now));
         }
         let below = self.grow_below.min(published / 4);
         if room < below.max(self.reserve) {
