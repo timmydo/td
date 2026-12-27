@@ -13,10 +13,6 @@ use td_db_client::{Client, Transport};
 /// pages a transaction may touch, and one more.
 pub const READ_RETRIES: u32 = 16;
 
-/// Ends a transaction the store keeps refusing as busy, for a caller
-/// that neither pauses nor watches its own deadline.
-const BUSY_RETRIES: u16 = 40_000;
-
 /// The roles td-mta's processes connect as. The server grants each its
 /// own statements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,9 +189,10 @@ impl<'s, T: Transport> Writer<'s, T> {
     }
 
     /// Run `calls` as one transaction. `permit` is asked before every step
-    /// for the milliseconds left to the caller, none to stop. `committed`
-    /// sees the result even when that time has just run out, since the
-    /// transaction is durable then.
+    /// for the milliseconds left to the caller, none to stop. Only it ends
+    /// the tries while the store is busy, so it must watch a deadline.
+    /// `committed` sees the result even when that time has just run out,
+    /// since the transaction is durable then.
     pub fn publish<V>(
         &mut self,
         calls: &[CallIn<'_>],
@@ -203,15 +200,9 @@ impl<'s, T: Transport> Writer<'s, T> {
         committed: impl FnOnce(u64, &[u8]) -> V,
     ) -> Result<V, Failure> {
         let mut cold = READ_RETRIES;
-        let mut busy = BUSY_RETRIES;
         let mut turn = Attempt::Start;
         let mut operation = None;
         loop {
-            if turn == Attempt::Busy {
-                busy = busy
-                    .checked_sub(1)
-                    .ok_or(Failure::Client(Error::Refused(Refusal::Busy)))?;
-            }
             let mut allowed = permit(turn);
             if allowed == 0 {
                 return Err(Failure::Stopped);

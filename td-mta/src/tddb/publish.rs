@@ -1,6 +1,9 @@
 //! The end of a service's transaction: how long it may be tried, why it
 //! was refused, and what became of one whose answer was lost.
-use super::service::{aborted, client_error, transient, Service};
+use super::{
+    service::{aborted, client_error, transient, Service},
+    socket::STEP,
+};
 use crate::ports::Error;
 use std::time::{Duration, Instant};
 use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
@@ -82,13 +85,18 @@ fn passes(error: client::Error) -> bool {
     transient(client_error(error))
 }
 
+/// How long the store may work on a transaction. It ends sooner than the
+/// wait for its answer, which then says what became of it.
+const WORK_MS: u32 = 9_000;
+const _: () = assert!((WORK_MS as u128) < STEP.as_millis());
+
 /// Let a transaction be tried until `job`.
 pub(super) fn until(job: Instant) -> impl FnMut(Attempt) -> u32 {
     move |attempt| {
         if attempt == Attempt::Busy {
             std::thread::sleep(PAUSE);
         }
-        left(job)
+        left(job).min(WORK_MS)
     }
 }
 

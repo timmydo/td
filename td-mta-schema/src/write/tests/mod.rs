@@ -268,15 +268,18 @@ fn permits_cover_clock_contention_and_known_commits_are_final() {
 }
 
 #[test]
-fn busy_is_bounded_even_without_a_deadline() {
+fn a_busy_store_is_asked_until_the_callers_time_is_over() {
     let s = parsed(&budget());
-    let answers: Vec<_> = (0..=40_000).map(|_| Answer::Busy("clock")).collect();
+    let answers: Vec<_> = (0..50_000).map(|_| Answer::Busy("clock")).collect();
     let mut w = connect(&s, Role::Owner, 1, &answers);
+    let mut left = 50_000;
+    let permit = |attempt| {
+        left -= u32::from(attempt == Attempt::Busy);
+        left
+    };
     assert_eq!(
-        w.publish(&calls(&w), |_| 10, |_, _| ()),
-        Err(Failure::Client(Error::Refused(
-            td_db_client::client::Refusal::Busy
-        )))
+        w.publish(&calls(&w), permit, |_, _| ()),
+        Err(Failure::Stopped)
     );
     assert_eq!(w.client.into_transport().sent.len(), answers.len() + 1);
 }

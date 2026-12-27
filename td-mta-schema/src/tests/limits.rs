@@ -1,9 +1,10 @@
 //! LIMITS.md's ratchet. Every query and command of statements.tdb
-//! holding an integer literal, every fit.rs constant, the operation
-//! expiry and every td-db limit here name exactly one row in its first
-//! column, and that row's second column states exactly its values, read
-//! from the sources themselves: a new number or limit cannot land
-//! unlisted, and a changed number cannot leave its row stale.
+//! holding an integer literal, every constant of fit.rs and write.rs,
+//! the operation expiry and every td-db limit here name exactly one row
+//! in its first column, and that row's second column states exactly its
+//! values, read from the sources themselves: a new number or limit
+//! cannot land unlisted, and a changed number cannot leave its row
+//! stale.
 //!
 //! The first column lists a row's names in backticks; the second their
 //! values in the same order, separated by `; `, a name's several
@@ -14,6 +15,7 @@
 const LIMITS: &str = include_str!("../../LIMITS.md");
 const STATEMENTS: &str = include_str!("../../statements.tdb");
 const FIT: &str = include_str!("../fit.rs");
+const WRITE: &str = include_str!("../write.rs");
 const CONFIG: &str = include_str!("../../../td-db-server/src/config.rs");
 
 /// The td-db limits a td-mta request can reach: a module path as
@@ -340,23 +342,27 @@ fn field(source: &str, opening: &str, name: &str) -> Result<u128, String> {
 }
 
 /// Every name the ratchet holds and its values: the statements with
-/// numbers, fit.rs's constants, the operation expiry and td-db's named
-/// constants and defaults. Unreadable sources go in `missing`.
+/// numbers, the constants of fit.rs and write.rs, the operation expiry
+/// and td-db's named constants and defaults. Unreadable sources go in
+/// `missing`.
 fn sources(missing: &mut Vec<String>) -> Vec<(String, Vec<u128>)> {
     let mut out = statements(STATEMENTS);
     out.push((
         "td_mta_schema::OPERATION_EXPIRY_MS".into(),
         vec![u128::from(crate::OPERATION_EXPIRY_MS)],
     ));
-    for line in code(FIT, "//") {
-        let Some(rest) = line.split("const ").nth(1) else {
-            continue;
-        };
-        let name = rest.split(':').next().unwrap_or_default().trim();
-        let label = format!("fit::{name}");
-        match constant(line, name) {
-            Ok(v) => out.push((label, vec![v])),
-            Err(e) => missing.push(format!("{label}: {e}")),
+    for (module, source) in [("fit", FIT), ("write", WRITE)] {
+        for line in code(source, "//") {
+            let rest = line.split("const ").nth(1);
+            let Some(rest) = rest.filter(|rest| !rest.starts_with("fn ")) else {
+                continue;
+            };
+            let name = rest.split(':').next().unwrap_or_default().trim();
+            let label = format!("{module}::{name}");
+            match constant(line, name) {
+                Ok(v) => out.push((label, vec![v])),
+                Err(e) => missing.push(format!("{label}: {e}")),
+            }
         }
     }
     for (module, source, names) in TD_DB {
