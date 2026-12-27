@@ -43,6 +43,7 @@ pub struct Writer<'s, T: Transport> {
     store: [u8; 16],
     epoch: [u8; 16],
     ceiling: u32,
+    snapshot_ms: u32,
     next: u128,
     client: Client<'s, T>,
 }
@@ -107,6 +108,7 @@ impl<'s, T: Transport> Writer<'s, T> {
                 store: ready.store_id,
                 epoch: ready.store_epoch,
                 ceiling: ready.limits.txn_deadline_max_ms,
+                snapshot_ms: ready.limits.snapshot_age_max_ms,
                 next: u128::from_be_bytes(seed),
                 client,
             },
@@ -132,6 +134,12 @@ impl<'s, T: Transport> Writer<'s, T> {
     /// The `limit` of a query, if it has one.
     pub fn limit(&self, statement: u16) -> Option<u32> {
         self.client.limit(statement)
+    }
+
+    /// How old the store lets a snapshot get, whatever [`Writer::begin`]
+    /// asks for.
+    pub fn snapshot_ms(&self) -> u32 {
+        self.snapshot_ms
     }
 
     pub fn begin(&mut self, max_age_ms: u32) -> Result<Snapshot, Error> {

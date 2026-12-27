@@ -137,6 +137,7 @@ impl MailRead for View<'_, '_> {
         clock: &dyn ports::Clock,
         work: &mut crate::admission::work::Meter,
     ) -> Result<bool, Error> {
+        View::search_on(self).map_err(storage)?;
         // It was removed since the search began.
         if !self.prefetched(id) {
             return Ok(false);
@@ -230,6 +231,7 @@ impl MailRead for View<'_, '_> {
         mut projection: email_get::BodyProjection<'_>,
         output: &mut dyn EmailOutput,
     ) -> Result<(), Error> {
+        self.fresh().map_err(storage)?;
         if self.email(email).map_err(storage)? != Some(projection.metadata) {
             return Err(Error::State);
         }

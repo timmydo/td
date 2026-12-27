@@ -5,7 +5,10 @@ use crate::{
     ids::{AccountId, MailboxId, StoreEpoch},
     ports::Error,
 };
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use td_alloc::Budget;
 use td_crypto::SystemEntropy;
 use td_db_client::{
@@ -20,7 +23,8 @@ use td_mta_schema::{
     write::{Role, Writer},
 };
 
-/// How old a snapshot may get before the store ends it.
+/// How old a snapshot may get before the store ends it, which may have a
+/// lower limit of its own.
 const SNAPSHOT_MS: u32 = 60_000;
 
 /// The configuration a process loaded. The store refuses its reads and
@@ -93,6 +97,12 @@ impl<'a> Service<'a> {
         })
         .map_err(read_error)?
         .ok_or(Error::Forbidden)
+    }
+
+    /// How old a snapshot gets before the reader takes a new one. Of the time
+    /// the store gives it a third is left, for what was begun in it.
+    pub(super) fn serves<T: Transport>(db: &Writer<'_, T>) -> Duration {
+        Duration::from_millis(db.snapshot_ms().min(SNAPSHOT_MS).into()) * 2 / 3
     }
 
     /// Read on in the present state of the store, and in as much of it as a

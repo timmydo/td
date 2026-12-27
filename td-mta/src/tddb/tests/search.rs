@@ -457,6 +457,77 @@ fn a_long_reading_goes_on_as_long_as_the_account_is_the_same() {
     assert_eq!(read, Err(Error::Forbidden));
 }
 
+/// One way of reading an email or what lists it.
+type Part = fn(&mut View<'_, '_>, EmailId) -> Result<(), Error>;
+
+#[test]
+fn a_reading_goes_on_past_the_age_of_a_snapshot() {
+    let mut site = Site::new();
+    for _ in 0..2 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    let some = all(&site, EmailScope::All, true, 1).0;
+    let (gone, stays) = (some[0], some[1]);
+    site.store.stop();
+    site.store.set("snapshot-max-ms 3000");
+    site.store.start();
+    let wait = || std::thread::sleep(Duration::from_millis(3100));
+    let whole = |view: &mut View<'_, '_>| view.body(stays, |_| ());
+    let parts: [Part; 8] = [
+        |view, _| view.mailboxes().map(drop),
+        |view, _| view.query(newest(0, 10)).map(drop),
+        |view, email| view.prefetch(&[email]),
+        |view, email| {
+            let thread = view.email(email)?.unwrap().thread;
+            view.thread_emails(thread, None, 10).map(drop)
+        },
+        |view, email| view.email_mailboxes(email, None, 10).map(drop),
+        |view, email| view.email_keywords(email, None, 10).map(drop),
+        |view, email| {
+            let unlimited = td_alloc::Alloc::UNLIMITED;
+            view.authentication(&unlimited, email).map(drop)
+        },
+        |view, _| {
+            view.search_candidates(newest(0, 10), Some("noon"))
+                .map(drop)
+        },
+    ];
+    std::thread::scope(|scope| {
+        for (at, part) in parts.into_iter().enumerate() {
+            let site = &site;
+            scope.spawn(move || {
+                view(site, ALICE, |view| {
+                    let before = view.identity();
+                    wait();
+                    assert_eq!(part(view, stays), Ok(()), "{at}");
+                    assert_eq!(view.identity(), before);
+                })
+            });
+        }
+    });
+    view(&site, ALICE, |view| {
+        let found = view.search_candidates(newest(0, 10), Some("noon"));
+        assert_eq!(found.unwrap().ids.len(), 2);
+        view.search_room().unwrap();
+        view.prefetch(&[gone, stays]).unwrap();
+        wait();
+        let gone_id = &emails(&site)[0];
+        set(&site, &site.password, json!({"destroy": [gone_id]}));
+        // A search goes on without what was removed.
+        view.search_on().unwrap();
+        assert!(!view.prefetched(gone));
+        assert!(view.prefetched(stays));
+        assert_eq!(whole(view), Ok(Some(())));
+        assert!(!view.moved());
+        // Nothing else does.
+        deliver(site.service(), TO, MESSAGE);
+        wait();
+        assert_eq!(view.mailboxes().map(drop), Err(Error::Conflict));
+        assert!(view.moved());
+        assert_eq!(view.mailboxes().map(drop), Ok(()));
+    });
+}
+
 /// Read `email` until the snapshot has given nearly all of its handles, so
 /// that the next search has to look for room in another.
 fn use_up(view: &mut View<'_, '_>, email: EmailId) {

@@ -19,7 +19,7 @@ use crate::{
     store_fs::{PinnedBlob, VerifiedSource},
     sync::{QueryState, QueryType},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use td_alloc::{Budget, Buffer, Reservations};
 use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
 use td_db_client::wire::{Arg, Row};
@@ -67,6 +67,9 @@ pub(crate) struct View<'a, 's> {
     budget: &'a Budget,
     identity: ViewIdentity,
     end: Instant,
+    /// When the snapshot was asked for, and how long it serves.
+    began: Instant,
+    serves: Duration,
     /// How many snapshots there were before this one.
     snapshot: u64,
     /// The handles the snapshot has given, at most.
@@ -100,18 +103,21 @@ impl Service<'_> {
         read: impl FnOnce(&mut View<'_, '_>) -> V,
     ) -> Result<V, Error> {
         let mut db = self.connect(Role::Frontend, end, entropy)?;
+        let began = Instant::now();
         self.read(&mut db, |db| {
             let identity = identity(db, self.epoch, account)?;
             if !admitted(db, account, device)? {
                 return Ok(None);
             }
             let mut view = View {
+                serves: Self::serves(db),
                 db,
                 service: self,
                 device,
                 budget: self.budget,
                 identity,
                 end,
+                began,
                 snapshot: 0,
                 handles: 0,
                 emails: [None; EMAILS],
@@ -274,7 +280,22 @@ impl View<'_, '_> {
     /// as long as the account has not changed. If it has, this fails, and
     /// `moved` says so: what began before has to be read again.
     fn room(&mut self, count: usize) -> Result<(), Error> {
-        if self.turn(count)? {
+        self.go_on(count, false)
+    }
+
+    /// Go on in a new snapshot, as `room` does, if the store will soon end
+    /// this one. Whatever reads a next part of the account begins with this;
+    /// what was prepared of it stays.
+    pub(crate) fn fresh(&mut self) -> Result<(), Error> {
+        self.go_on(0, self.old())
+    }
+
+    fn old(&self) -> bool {
+        self.began.elapsed() >= self.serves
+    }
+
+    fn go_on(&mut self, count: usize, old: bool) -> Result<(), Error> {
+        if self.turn(count, old)? {
             // They are not asked for now.
             self.handles = 0;
             self.found = None;
@@ -289,20 +310,38 @@ impl View<'_, '_> {
     /// search finds what its first state had, but for what was removed since,
     /// and has to answer with that state, after which a client asks.
     pub(crate) fn search_room(&mut self) -> Result<(), Error> {
-        self.turn(2 * EMAILS)?;
+        self.turn(2 * EMAILS, self.old())?;
         // Those handles are asked for one by one.
         self.handles -= 2 * EMAILS;
         Ok(())
     }
 
+    /// The same between the emails it was asked for, whose texts and bodies
+    /// take the time.
+    pub(crate) fn search_on(&mut self) -> Result<(), Error> {
+        if !self.old() {
+            return Ok(());
+        }
+        let mut ids = [EmailId::from_bytes([0; 16]); EMAILS];
+        let mut used = 0;
+        for (id, stored) in ids.iter_mut().zip(self.emails.iter().flatten()) {
+            *id = stored.email.email;
+            used += 1;
+        }
+        self.search_room()?;
+        // Without those that were removed since.
+        self.prefetch(ids.get(..used).unwrap_or_default())
+    }
+
     /// Whether the account changed before the snapshot in which there is room
-    /// for `count` more handles.
-    fn turn(&mut self, count: usize) -> Result<bool, Error> {
+    /// for `count` more handles. It is a new one if this is too `old`.
+    fn turn(&mut self, count: usize, old: bool) -> Result<bool, Error> {
         self.check()?;
         self.handles += count;
-        if self.handles <= HANDLES {
+        if self.handles <= HANDLES && !old {
             return Ok(false);
         }
+        self.began = Instant::now();
         let now = self.keep(|view| {
             let account = view.identity.account;
             if !view.service.renew(view.db)? || !admitted(view.db, account, view.device)? {
@@ -337,6 +376,7 @@ impl View<'_, '_> {
     }
 
     pub(crate) fn mailboxes(&mut self) -> Result<Vec<Mailbox>, Error> {
+        self.fresh()?;
         self.keep(Self::read_mailboxes)
     }
 
@@ -395,6 +435,7 @@ impl View<'_, '_> {
 
     /// Emails by received time, those of one time by id.
     pub(crate) fn query(&mut self, query: EmailQuery) -> Result<EmailPage, Error> {
+        self.fresh()?;
         let reached = self.reached.take();
         let (page, reached) = self.keep(|view| view.read_query(query, reached))?;
         self.reached = reached;
@@ -645,6 +686,7 @@ impl View<'_, '_> {
 
     /// Read the stored values of at most 16 emails ahead of their use.
     pub(crate) fn prefetch(&mut self, ids: &[EmailId]) -> Result<(), Error> {
+        self.fresh()?;
         self.keep(|view| view.read_emails(ids))
     }
 
@@ -718,6 +760,7 @@ impl View<'_, '_> {
         after: Option<ThreadEmail>,
         maximum: usize,
     ) -> Result<Option<ThreadEmails>, Error> {
+        self.fresh()?;
         self.keep(|view| {
             let (identity, last) = (view.identity, view.last());
             let account = Value::Bytes(identity.account.as_bytes());
@@ -773,6 +816,7 @@ impl View<'_, '_> {
         after: Option<MailboxId>,
         maximum: usize,
     ) -> Result<(Vec<MailboxId>, bool), Error> {
+        self.fresh()?;
         self.keep(|view| {
             let mut values = td_alloc::with_capacity_in(view.budget, maximum).map_err(capacity)?;
             let mut more = false;
@@ -811,6 +855,7 @@ impl View<'_, '_> {
         after: Option<&str>,
         maximum: usize,
     ) -> Result<(Vec<String>, bool), Error> {
+        self.fresh()?;
         self.keep(|view| {
             let budget = view.budget;
             let mut values = td_alloc::with_capacity_in(budget, maximum).map_err(capacity)?;
@@ -846,6 +891,7 @@ impl View<'_, '_> {
         admission: &dyn Reservations,
         email: EmailId,
     ) -> Result<Option<Results>, Error> {
+        self.fresh()?;
         self.keep(|view| {
             let account = view.identity.account;
             let ids = [Value::Bytes(email.as_bytes())];

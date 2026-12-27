@@ -85,6 +85,12 @@ impl View<'_, '_> {
         query: EmailQuery,
         term: Option<&str>,
     ) -> Result<EmailPage, Error> {
+        // A state is told with the first page alone.
+        if query.position == 0 {
+            self.fresh()?;
+        } else {
+            self.search_room()?;
+        }
         let Some(term) = term else {
             self.found = None;
             return self.keep(|view| view.search_all(query));

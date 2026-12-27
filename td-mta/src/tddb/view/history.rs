@@ -114,6 +114,7 @@ impl History for Changes<'_, '_, '_> {
     fn read_change(&mut self, after: ChangeCursor, kind: ObjectType) -> Result<ChangeStep, Error> {
         let mut record = self.page.get(self.next).copied().flatten();
         if record.is_none() && !self.last {
+            self.view.fresh()?;
             let page = &mut self.page;
             self.last = self.view.keep(|view| view.change_page(after, kind, page))?;
             self.next = 0;
