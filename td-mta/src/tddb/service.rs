@@ -10,11 +10,12 @@ use td_alloc::Budget;
 use td_crypto::SystemEntropy;
 use td_db_client::{
     client::{self, Refusal},
-    wire::{Arg, Row},
+    wire::{AbortReason, Arg, Row, WireError},
     Transport, TransportError,
 };
 use td_db_types::Value;
 use td_mta_schema::{
+    abort,
     snapshot::{self, singleton},
     write::{Role, Writer},
 };
@@ -85,15 +86,10 @@ impl<'a> Service<'a> {
         read: impl FnOnce(&mut Writer<'_, T>) -> Result<V, snapshot::Error>,
     ) -> Result<V, Error> {
         snapshot::service(db, SNAPSHOT_MS, self.epoch.as_bytes(), |db| {
-            let selected = singleton(db, "selection_state", &[], |row| {
-                Ok(row.get(0) == Some(Value::Uint(self.selection.generation))
-                    && row.get(1) == Some(Value::Bytes(&self.selection.version)))
-            })?;
-            match selected {
-                Some(true) => read(db).map(Some),
-                Some(false) => Ok(None),
-                None => Err(snapshot::Error::Integrity),
+            if selection(db)? != Some(self.selection) {
+                return Ok(None);
             }
+            read(db).map(Some)
         })
         .map_err(read_error)?
         .ok_or(Error::Forbidden)
@@ -114,28 +110,69 @@ impl<'a> Service<'a> {
 /// itself.
 fn connect_error(error: ConnectError) -> Error {
     match error {
-        ConnectError::Local(
-            error @ (Error::Capacity
-            | Error::Deadline
-            | Error::Entropy
-            | Error::Crypto
-            | Error::Corrupt),
-        ) => error,
-        ConnectError::Local(_) => Error::Busy,
+        ConnectError::Local(Error::Io { .. }) => Error::Busy,
+        ConnectError::Local(error) => error,
         ConnectError::Hello(error) => client_error(error),
     }
 }
 
+/// What a caller does about each refusal of the store: [`Error::Busy`] may
+/// succeed if tried again, [`Error::Capacity`] if less is asked for, and
+/// [`Error::Corrupt`] says that the store is not as this program expects.
 pub(super) fn client_error(error: client::Error) -> Error {
     use client::Error as E;
     match error {
-        E::Send(TransportError::TimedOut)
-        | E::Receive(TransportError::TimedOut)
-        | E::Refused(Refusal::Deadline) => Error::Deadline,
-        E::Refused(Refusal::Denied) => Error::Forbidden,
-        E::Refused(Refusal::Corrupt { .. }) | E::Protocol(_) => Error::Corrupt,
-        E::Request(_) | E::Refused(Refusal::TooLarge) => Error::Invalid,
-        _ => Error::Busy,
+        E::Send(error) | E::Receive(error) => match error {
+            TransportError::TimedOut => Error::Deadline,
+            TransportError::Closed | TransportError::Failed(_) => Error::Busy,
+        },
+        // Nothing was sent: it is larger than one request may be, or wrong.
+        E::Request(WireError::Space | WireError::TooLong | WireError::Range(_)) => Error::Capacity,
+        E::Request(_) => Error::Invalid,
+        E::Protocol(_) => Error::Corrupt,
+        E::Refused(refusal) => match refusal {
+            Refusal::Deadline => Error::Deadline,
+            Refusal::TooLarge => Error::Capacity,
+            // Denied to every client of this role, not to a device.
+            Refusal::Denied | Refusal::Corrupt { .. } => Error::Corrupt,
+            // The operator or a restart ends these.
+            Refusal::Busy | Refusal::Fatal | Refusal::SchemaChanged | Refusal::Barrier => {
+                Error::Busy
+            }
+        },
+        E::Aborted(reason) => aborted(reason),
+        E::Closed => Error::Busy,
+    }
+}
+
+/// Whether what failed may succeed later although neither the program nor its
+/// configuration changes.
+pub(super) fn transient(error: Error) -> bool {
+    matches!(error, Error::Busy | Error::Deadline | Error::Capacity)
+}
+
+/// The same for a transaction, a query or an upload that was stopped.
+pub(super) fn aborted(reason: AbortReason) -> Error {
+    match reason {
+        AbortReason::Constraint(abort::QUOTA) => Error::Quota,
+        AbortReason::Constraint(abort::POLICY | abort::UNAUTHENTICATED) => Error::Forbidden,
+        AbortReason::Constraint(abort::CONFLICT | abort::EPOCH) | AbortReason::EpochChanged => {
+            Error::Conflict
+        }
+        AbortReason::Constraint(abort::CAPACITY)
+        | AbortReason::Budget
+        | AbortReason::Footprint
+        | AbortReason::Handles => Error::Capacity,
+        AbortReason::Constraint(_) => Error::Corrupt,
+        AbortReason::Deadline => Error::Deadline,
+        // A full store grows or reclaims room. The others end with the
+        // operation, its uploads or what else the store is doing.
+        AbortReason::Space
+        | AbortReason::Invalid
+        | AbortReason::Expired
+        | AbortReason::Abandoned
+        | AbortReason::Mismatch
+        | AbortReason::ReadBudget => Error::Busy,
     }
 }
 
@@ -159,7 +196,12 @@ pub(super) fn sequence<T: Transport>(
     account: AccountId,
 ) -> Result<u64, snapshot::Error> {
     let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
-    singleton(db, "account_state", &args, |row| uint(row, 0))?.ok_or(snapshot::Error::Integrity)
+    singleton(db, "account_state", &args, |row| {
+        // Its history does not begin behind its end.
+        sequence_within(row, 1, uint(row, 0)?)?;
+        uint(row, 0)
+    })?
+    .ok_or(snapshot::Error::Integrity)
 }
 
 /// The folder with `role`, changed no later than `sequence`.

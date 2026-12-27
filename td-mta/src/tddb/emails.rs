@@ -46,9 +46,6 @@ impl<'a> Ids<'a> {
         each: (usize, usize),
         take: impl FnMut(Row<'_>) -> Result<(), snapshot::Error>,
     ) -> Result<(), snapshot::Error> {
-        if self.is_empty() {
-            return Ok(());
-        }
         let args = [
             Arg::Value(Value::Bytes(account.as_bytes())),
             Arg::Array(&self.0),

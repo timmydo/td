@@ -161,6 +161,9 @@ pub fn first<T: Transport, V>(
 
 /// Give `take` the rows of a query, page after page, until it says of a row
 /// that no page behind its own is wanted.
+///
+/// A list says which rows are asked for, so an empty one asks for none. The
+/// store takes no empty list.
 fn pages<T: Transport>(
     db: &mut Writer<'_, T>,
     name: &str,
@@ -168,6 +171,9 @@ fn pages<T: Transport>(
     mut take: impl FnMut(Row<'_>) -> Result<bool, Error>,
 ) -> Result<(), Error> {
     let statement = db.statement(name).ok_or(Error::Integrity)?;
+    if args.iter().any(|arg| matches!(arg, Arg::Array([]))) {
+        return Ok(());
+    }
     let mut next = Continuation::new();
     loop {
         let mut status = Ok(true);

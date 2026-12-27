@@ -5,7 +5,10 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
-use super::{view::View, Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection, Service};
+use super::{
+    publish::Stop, view::View, Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection,
+    Service,
+};
 use crate::{
     admission::{logical, timers::NetworkLimits, DiskLimits, ViewMode, WorkLimits},
     clock::RuntimeClock,
@@ -736,6 +739,69 @@ fn a_full_account_or_another_configuration_takes_no_mail() {
     other.selection.generation = 2;
     assert!(send(other, &to, MESSAGE, None, 30_000).starts_with("451 "));
     assert_eq!(total(&site, ALICE), 1);
+}
+
+#[test]
+fn what_became_of_a_change_is_not_asked_where_nothing_can_answer() {
+    let mut site = Site::new();
+    let run = site.run.clone();
+    let relay = Relay::new(&run, Role::Owner, Cut::Before, 1);
+    let mut db = connect(&site.mail, &relay.run(), Role::Owner, &site.budget);
+    let lost = call(&mut db, "store_install", &[Value::Bytes(&EPOCH)]);
+    let Err(Failure::Unknown { pending, .. }) = lost else {
+        panic!("{lost:?}");
+    };
+    drop(db);
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    let mut settle = |site: &Site| {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(20);
+        let done = site.service().settle(&pending, end, &mut entropy);
+        (done, start.elapsed() < Duration::from_secs(10))
+    };
+    site.run = PathBuf::from("no/absolute/path");
+    assert!(matches!(settle(&site), (Err(Stop::Unknown), true)));
+    site.run = run;
+    assert!(matches!(settle(&site), (Err(Stop::Again), true)));
+}
+
+#[test]
+fn ids_that_no_email_has_are_not_found() {
+    let site = Site::new();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let account = local(ALICE);
+    let answers = |ids: Json| {
+        let get = |name, properties: Json| {
+            let args = json!({"accountId": account, "ids": ids, "properties": properties});
+            json!([name, args, "0"])
+        };
+        let calls = json!([
+            get("Email/get", json!(["subject"])),
+            get("Email/get", json!(["mailboxIds", "keywords", "preview"])),
+            get("Thread/get", json!(null)),
+            get("Mailbox/get", json!(null)),
+        ]);
+        jmap(&site, calls)
+    };
+    let bogus = json!(["bogus", "nothing"]);
+    for answer in answers(bogus.clone()) {
+        assert_eq!(answer["list"], json!([]), "{answer}");
+        assert_eq!(answer["notFound"], bogus, "{answer}");
+    }
+    for answer in answers(json!([])) {
+        assert_eq!(answer["type"], json!(null), "{answer}");
+    }
+    let mark = json!({"bogus": {"keywords/$seen": true}});
+    let none = local(EmailId::from_bytes([8; 16]));
+    for (change, refused) in [
+        (json!({"destroy": bogus}), "notDestroyed"),
+        (json!({"destroy": [none]}), "notDestroyed"),
+        (json!({"update": mark}), "notUpdated"),
+    ] {
+        let answer = changes::set(&site, &site.password, change);
+        let refused = answer[refused].as_object().unwrap();
+        assert!(!refused.is_empty(), "{answer}");
+    }
 }
 
 #[test]

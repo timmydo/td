@@ -61,8 +61,10 @@ window's length.
   distinct blob handle limit.
 - **Budget**, **ReadBudget**, **Footprint**, **Busy**, **Space**: td-db's own
   outcomes (td-db DESIGN.md §12, §16). The client classifies `Busy`
-  as retry and aborted budgets and `Footprint` as not applied;
-  td-mta's facade decides what follows.
+  as retry and aborted budgets and `Footprint` as not applied.
+  td-mta treats Budget, Footprint and Handles as Capacity, and Busy,
+  Space and ReadBudget as failures that pass: a JMAP method fails
+  `serverUnavailable`, an upload answers HTTP 503 and receiving 451.
 
 "Test" names a test only where mutation shows that it drives the number.
 In a scratch copy, every occurrence of the number in the statement that

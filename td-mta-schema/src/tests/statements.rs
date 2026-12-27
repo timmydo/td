@@ -3263,7 +3263,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("route_renew", "relay owner"),
     ("route_release", "relay owner"),
     ("submission_source", "frontend owner"),
-    // holds relay's grants, SELECT on account_usage among them.
     ("account_usage", "frontend receive relay owner"),
     ("submission_publish", "frontend owner"),
     ("recipients_add", "frontend owner"),
@@ -3788,6 +3787,19 @@ fn measure(
         }
         position = next(out.last().unwrap());
     }
+}
+
+/// td-mta takes an empty list for a question without an answer, which it
+/// is only if the rows asked for are those in the list.
+#[test]
+fn no_query_asks_for_rows_outside_a_list() {
+    let source = source();
+    let words: Vec<_> = source.split_whitespace().collect();
+    let outside = |at: &[&str]| at[0] == "not" && at[1] == "in" && at[2].starts_with('$');
+    assert!(!words.windows(3).any(outside));
+    assert!(words
+        .windows(2)
+        .any(|at| at[0] == "in" && at[1].starts_with('$')));
 }
 
 #[test]

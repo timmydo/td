@@ -114,6 +114,53 @@ fn an_account_has_at_most_256_folders() {
 }
 
 #[test]
+fn folders_whose_names_are_too_long_together_are_refused() {
+    use crate::{
+        admission::work::{Charge, Meter},
+        jmap_request::dispatch::MailboxMutator,
+        store_fs::{MailboxCreateRequest, UploadError},
+    };
+    let site = Site::new();
+    let device = Presented::parse(site.password.expose()).unwrap();
+    let clock = RuntimeClock::new();
+    let end = Instant::now() + Duration::from_secs(300);
+    let deadline = clock.deadline_before(end).unwrap();
+    let entropy = SystemEntropy::try_new().unwrap();
+    let service = site.service();
+    let changes = service
+        .changes(ALICE, &device, &clock, end, entropy)
+        .unwrap();
+    let make = |count: usize| {
+        let name = |number| format!("{number:04}{}", "n".repeat(1020));
+        let names: Vec<_> = (0..count).map(name).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let request = MailboxCreateRequest {
+            account: ALICE,
+            device: device.id(),
+            expected: None,
+            names: &names,
+            deadline,
+        };
+        let much = Charge {
+            io_bytes: 1 << 30,
+            records: 1 << 30,
+            output_bytes: 1 << 30,
+            unlinks: 0,
+        };
+        changes
+            .create_mailboxes(request, &mut Meter::new(deadline, much))
+            .map(|made| made.outcome.is_ok())
+    };
+    // One transaction has no room for them, whatever a request may hold.
+    let refused = make(250);
+    let full = matches!(refused, Err(UploadError::Store(Error::Capacity)));
+    assert!(full, "{refused:?}");
+    assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 1);
+    assert!(matches!(make(200), Ok(true)));
+    assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 201);
+}
+
+#[test]
 fn two_devices_make_a_folder_of_one_name_once() {
     let site = Site::new();
     for round in 0..8 {

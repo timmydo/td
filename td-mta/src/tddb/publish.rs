@@ -1,21 +1,20 @@
 //! The end of a service's transaction: how long it may be tried, why it
 //! was refused, and what became of one whose answer was lost.
-use super::service::{client_error, Service};
+use super::service::{aborted, client_error, transient, Service};
 use crate::ports::Error;
 use std::time::{Duration, Instant};
 use td_crypto::SystemEntropy;
 use td_db_client::{
-    client::Resolved,
+    client::{self, Refusal, Resolved},
     wire::{AbortReason, BLOB_DATA_MAX, UPLOAD_TIMEOUT_MAX_MS},
     Transport,
 };
-use td_mta_schema::{
-    abort,
-    write::{Attempt, Failure as Refused, Pending, Writer},
-};
+use td_mta_schema::write::{Attempt, Failure as Refused, Pending, Writer};
 
 /// How long to leave a busy store alone.
 const PAUSE: Duration = Duration::from_millis(3);
+/// The same after having asked it many times.
+const PAUSE_MAX: Duration = Duration::from_millis(250);
 
 /// Why an attempt stored nothing, as far as is known.
 pub(super) enum Stop {
@@ -61,6 +60,11 @@ pub(super) fn upload<T: Transport>(
     db.blob_end().map_err(client_error)
 }
 
+/// Whether the store may answer another time.
+fn passes(error: client::Error) -> bool {
+    transient(client_error(error))
+}
+
 /// Let a transaction be tried until `job`.
 pub(super) fn until(job: Instant) -> impl FnMut(Attempt) -> u32 {
     move |attempt| {
@@ -80,20 +84,39 @@ impl Service<'_> {
         job: Instant,
         entropy: &mut SystemEntropy,
     ) -> Result<(), Stop> {
-        while Instant::now() < job {
-            if let Ok(mut db) = self.connect(pending.role(), job, entropy) {
-                match db.resolve(pending) {
-                    Some(Resolved::Committed { .. }) => return Ok(()),
-                    Some(Resolved::Absent | Resolved::Aborted(AbortReason::Abandoned)) => {
-                        return Err(Stop::Again)
+        let mut pause = PAUSE;
+        let mut wait = || {
+            let left = job.saturating_duration_since(Instant::now());
+            std::thread::sleep(pause.min(left));
+            pause = PAUSE_MAX.min(pause * 2);
+            Instant::now() < job
+        };
+        loop {
+            match self.connect(pending.role(), job, entropy) {
+                Ok(mut db) => loop {
+                    match db.resolve(pending) {
+                        Some(Resolved::Committed { .. }) => return Ok(()),
+                        Some(Resolved::Absent | Resolved::Aborted(AbortReason::Abandoned)) => {
+                            return Err(Stop::Again)
+                        }
+                        // The connection serves for asking again.
+                        Some(Resolved::Refused(Refusal::Busy)) if wait() => {}
+                        Some(Resolved::Refused(refusal))
+                            if passes(client::Error::Refused(refusal)) =>
+                        {
+                            break
+                        }
+                        Some(Resolved::Lost(error)) if passes(error) => break,
+                        _ => return Err(Stop::Unknown),
                     }
-                    Some(Resolved::Refused(_) | Resolved::Lost(_)) => {}
-                    Some(Resolved::Aborted(_) | Resolved::Forgotten) | None => break,
-                }
+                },
+                Err(error) if transient(error) => {}
+                Err(_) => return Err(Stop::Unknown),
             }
-            std::thread::sleep(PAUSE);
+            if !wait() {
+                return Err(Stop::Unknown);
+            }
         }
-        Err(Stop::Unknown)
     }
 }
 
@@ -101,15 +124,7 @@ pub(super) fn refusal(error: Refused) -> Error {
     match error {
         Refused::Client(error) => client_error(error),
         Refused::Stopped => Error::Deadline,
-        Refused::Aborted { reason, .. } => match reason {
-            AbortReason::Constraint(abort::QUOTA) => Error::Quota,
-            AbortReason::Constraint(abort::POLICY | abort::UNAUTHENTICATED) => Error::Forbidden,
-            AbortReason::Constraint(abort::CONFLICT | abort::EPOCH) => Error::Conflict,
-            AbortReason::Constraint(abort::CAPACITY) | AbortReason::Space => Error::Capacity,
-            AbortReason::Constraint(_) => Error::Corrupt,
-            AbortReason::Deadline => Error::Deadline,
-            _ => Error::Busy,
-        },
+        Refused::Aborted { reason, .. } => aborted(reason),
         Refused::Exhausted | Refused::Unknown { .. } => Error::Busy,
     }
 }
@@ -117,22 +132,68 @@ pub(super) fn refusal(error: Refused) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use td_db_client::{wire::WireError, TransportError};
+    use td_mta_schema::abort;
 
+    /// Every reason the store has. A new one does not compile until
+    /// `aborted` says what it means.
     #[test]
-    fn a_refused_transaction_says_whose_fault_it_was() {
-        let abort = |code| {
-            refusal(Refused::Aborted {
-                reason: AbortReason::Constraint(code),
-                call: 0,
-            })
-        };
-        assert_eq!(abort(abort::QUOTA), Error::Quota);
-        assert_eq!(abort(abort::POLICY), Error::Forbidden);
-        assert_eq!(abort(abort::UNAUTHENTICATED), Error::Forbidden);
-        assert_eq!(abort(abort::CAPACITY), Error::Capacity);
-        assert_eq!(abort(abort::CONFLICT), Error::Conflict);
-        assert_eq!(abort(abort::EPOCH), Error::Conflict);
-        assert_eq!(abort(u16::MAX), Error::Corrupt);
+    fn every_refusal_of_the_store_says_what_can_be_done() {
+        use client::Error as E;
+        for (reason, expected) in [
+            (AbortReason::Constraint(abort::QUOTA), Error::Quota),
+            (AbortReason::Constraint(abort::POLICY), Error::Forbidden),
+            (
+                AbortReason::Constraint(abort::UNAUTHENTICATED),
+                Error::Forbidden,
+            ),
+            (AbortReason::Constraint(abort::CAPACITY), Error::Capacity),
+            (AbortReason::Constraint(abort::CONFLICT), Error::Conflict),
+            (AbortReason::Constraint(abort::EPOCH), Error::Conflict),
+            (AbortReason::Constraint(0), Error::Corrupt),
+            (AbortReason::Constraint(u16::MAX), Error::Corrupt),
+            (AbortReason::Budget, Error::Capacity),
+            (AbortReason::Deadline, Error::Deadline),
+            (AbortReason::Space, Error::Busy),
+            (AbortReason::Invalid, Error::Busy),
+            (AbortReason::Expired, Error::Busy),
+            (AbortReason::Abandoned, Error::Busy),
+            (AbortReason::Mismatch, Error::Busy),
+            (AbortReason::EpochChanged, Error::Conflict),
+            (AbortReason::Footprint, Error::Capacity),
+            (AbortReason::Handles, Error::Capacity),
+            (AbortReason::ReadBudget, Error::Busy),
+        ] {
+            let transaction = refusal(Refused::Aborted { reason, call: 0 });
+            assert_eq!(transaction, expected, "{reason:?}");
+            assert_eq!(client_error(E::Aborted(reason)), expected, "{reason:?}");
+        }
+        for (refused, expected) in [
+            (Refusal::Busy, Error::Busy),
+            (Refusal::Deadline, Error::Deadline),
+            (Refusal::Denied, Error::Corrupt),
+            (Refusal::TooLarge, Error::Capacity),
+            (Refusal::Corrupt { blob: None }, Error::Corrupt),
+            (Refusal::Fatal, Error::Busy),
+            (Refusal::SchemaChanged, Error::Busy),
+            (Refusal::Barrier, Error::Busy),
+        ] {
+            assert_eq!(client_error(E::Refused(refused)), expected, "{refused:?}");
+        }
+        for (error, expected) in [
+            (E::Send(TransportError::TimedOut), Error::Deadline),
+            (E::Receive(TransportError::TimedOut), Error::Deadline),
+            (E::Send(TransportError::Closed), Error::Busy),
+            (E::Receive(TransportError::Closed), Error::Busy),
+            (E::Closed, Error::Busy),
+            (E::Request(WireError::Space), Error::Capacity),
+            (E::Request(WireError::Range("calls")), Error::Capacity),
+            (E::Request(WireError::TooLong), Error::Capacity),
+            (E::Request(WireError::Value("a value")), Error::Invalid),
+        ] {
+            assert_eq!(client_error(error), expected, "{error:?}");
+            assert_eq!(refusal(Refused::Client(error)), expected, "{error:?}");
+        }
         assert_eq!(refusal(Refused::Stopped), Error::Deadline);
         assert_eq!(refusal(Refused::Exhausted), Error::Busy);
     }
