@@ -187,6 +187,7 @@ fn no_switch_overrides_document_policy() {
 fn a_late_external_source_cannot_restore_scripts() {
     let next = "https://example.org/next";
     let late = "https://example.org/late";
+    let later = "https://example.org/later";
     let table = Table::default()
         .page(A, "text/html", APP)
         .page(
@@ -194,18 +195,21 @@ fn a_late_external_source_cannot_restore_scripts() {
             "text/html",
             "<script src=/late></script><script src=/later></script>",
         )
-        .page(late, "text/javascript", "0");
+        .page(late, "text/javascript", "0")
+        .page(later, "text/javascript", "document.title='stale'");
     let (gate, release) = gate(table, &[late]);
     let mut app = app_over(gate.clone());
     app.script = true;
     visit(&mut app, A, "on");
     app.open(next);
-    wait(&mut app, |_| out(&gate) == 3);
+    wait(&mut app, |_| out(&gate) == 4);
     key(&mut app, "C-S-j");
     release.send(()).unwrap();
     settle(&mut app);
     idle(&app);
-    assert_eq!(started(&gate), [A, next, late, A]);
+    let mut requests = started(&gate);
+    requests.get_mut(2..4).unwrap().sort();
+    assert_eq!(requests, [A, next, late, later, A]);
     assert_eq!(page_text(&app).trim(), "off\n!");
     assert!(app.current.doc.script.is_none());
 }

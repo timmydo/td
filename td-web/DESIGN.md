@@ -4239,8 +4239,14 @@ or better (six is not measured yet), and sheets keep the two the
 bound above gives them.
 
 Script sources count with pictures and fonts toward `PICTURE_SLOTS`.
-Each navigation worker asks for one at a time, at most four across
-the window. Each request has at most 4 MiB of response body. The
+A navigation gathers synchronous external classics in batches of up to
+four, using the window's existing script slots. It waits for its first
+slot only, then takes what is free. The navigation worker and up to
+three subresource threads fetch together. Each slot stays held until
+its reply is copied or dropped. As with concurrent sheets, a request
+sees the cookies available when it starts. Supply sources in document
+order, regardless of completion order. Module graphs still load one
+source at a time. Each request has at most 4 MiB of response body. The
 window attempts at most 32 sources on a page, counting pinned and
 same-origin classics, module entries, all imports, async and worker sources.
 The initial queue has one 30-second deadline. Each later import,

@@ -205,8 +205,17 @@ fn prepared_classics_accept_only_the_current_source_once() {
     assert!(prepared.base().is_none());
     let (failed, reference) = prepared.next_source().unwrap();
     assert_eq!(reference, "missing");
+    let expected = {
+        let mut pending = prepared.pending_classics();
+        let (node, src, pin) = pending.next().unwrap();
+        assert_eq!((src, pin), ("supplied", None));
+        assert!(pending.next().is_none());
+        node
+    };
     let (current, reference) = prepared.next_source().unwrap();
     assert_eq!(reference, "supplied");
+    assert_eq!(current, expected);
+    assert!(prepared.pending_classics().next().is_none());
     assert!(!prepared.supply(failed, "throw 2"));
     assert!(prepared.supply(
         current,

@@ -831,10 +831,12 @@ fn same_origin_classics_share_the_inline_queue() {
     app.open(HERE);
     settle(&mut app);
     assert_eq!(page_text(&app).trim(), "abcdé");
+    let mut urls = table.urls();
+    assert_eq!(urls.remove(0), HERE);
+    urls.sort();
     assert_eq!(
-        table.urls(),
+        urls,
         [
-            HERE,
             "https://example.org/assets/first.js",
             "https://example.org/assets/next.js",
             "https://example.org/last.js"
@@ -893,13 +895,15 @@ fn cross_origin_and_blocked_hops_are_never_asked() {
     app.script = true;
     app.open(HERE);
     settle(&mut app);
+    let mut urls = table.urls();
+    assert_eq!(urls.remove(0), HERE);
+    urls.sort();
     assert_eq!(
-        table.urls(),
+        urls,
         [
-            HERE,
+            "https://example.org/duplicate",
             "https://example.org/go",
             "https://example.org/hop",
-            "https://example.org/duplicate",
             "https://example.org/ok"
         ]
     );
@@ -1016,11 +1020,18 @@ fn partial_ambiguous_or_non_script_responses_are_not_executed() {
 #[test]
 fn stopped_script_load_keeps_no_cookie_or_request_queue() {
     let first = "https://example.org/a";
+    let held = [
+        first,
+        "https://example.org/b",
+        "https://example.org/c",
+        "https://example.org/d",
+    ];
     let table = Table::default()
         .page(
             HERE,
             "text/html",
-            "<script src=/a></script><script src=/b></script>",
+            "<script src=/a></script><script src=/b></script>\
+             <script src=/c></script><script src=/d></script><script src=/never></script>",
         )
         .reply(
             first,
@@ -1032,20 +1043,24 @@ fn stopped_script_load_keeps_no_cookie_or_request_queue() {
             b"0",
         )
         .page("https://example.org/next", "text/plain", "next");
-    let (gate, release) = gate(table, &[first]);
+    let (gate, release) = gate(table, &held);
     let mut app = app_over(gate.clone());
     app.script = true;
     app.open(HERE);
-    wait(&mut app, |_| out(&gate) == 2);
+    wait(&mut app, |_| out(&gate) > held.len());
+    assert_eq!(app.slots.out(), held.len());
     assert!(!app.script_activity().unwrap().slow(u64::MAX));
     app.poll(0);
     assert!(!notes(&mut app).contains("loading styles"));
     key(&mut app, "Escape");
     assert!(app.loading.is_none());
-    release.send(()).unwrap();
+    drop(release);
     idle(&app);
     slots_free(&app);
-    assert_eq!(started(&gate), [HERE, first]);
+    let mut urls = started(&gate);
+    assert_eq!(urls.remove(0), HERE);
+    urls.sort();
+    assert_eq!(urls, held);
     typed(&mut app, "example.org/next");
     assert_eq!(gate.table.sent().last().unwrap().1, "");
 }
@@ -1175,4 +1190,60 @@ fn snapshots_reuse_unchanged_nodes_but_keep_fields_and_attributes_independent() 
         third.document().node(x).unwrap(),
         original.node(x).unwrap()
     ));
+}
+
+const FIRST_SCRIPT: &str = "https://example.org/first";
+const SECOND_SCRIPT: &str = "https://example.org/second";
+
+fn two_classics() -> Table {
+    Table::default()
+        .page(
+            HERE,
+            "text/html",
+            "<p id=t>.</p><script src=/first></script><script src=/second></script>",
+        )
+        .page(
+            FIRST_SCRIPT,
+            "text/javascript",
+            "const t=document.getElementById('t');t.textContent='a'",
+        )
+        .page(SECOND_SCRIPT, "text/javascript", "t.textContent+='b'")
+}
+
+#[test]
+fn classics_can_share_one_remaining_slot() {
+    let mut app = app(two_classics());
+    let held: Vec<_> = (1..crate::pictures::PICTURE_SLOTS)
+        .map(|_| {
+            app.slots
+                .take_within(crate::pictures::PICTURE_SLOTS)
+                .unwrap()
+        })
+        .collect();
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(page_text(&app).trim(), "ab");
+    assert_eq!(app.slots.out(), held.len());
+}
+
+#[test]
+fn pending_classics_download_together_but_execute_in_order() {
+    let (gate, release) = gate(two_classics(), &[FIRST_SCRIPT]);
+    let mut app = app_over(gate.clone());
+    app.script = true;
+    app.open(HERE);
+    let deadline = Instant::now() + WAIT;
+    while !gate.table.urls().iter().any(|url| url == SECOND_SCRIPT) {
+        assert!(
+            Instant::now() < deadline,
+            "second script waited for the first"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(app.slots.out(), 2);
+    release.send(()).unwrap();
+    settle(&mut app);
+    assert_eq!(page_text(&app).trim(), "ab");
+    assert_eq!(app.slots.out(), 0);
 }

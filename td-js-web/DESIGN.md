@@ -272,7 +272,11 @@ disables the URL matches. The host checks that the origin is foreign,
 validates the pin before making a request, requires anonymous CORS,
 forbids redirects and verifies the bytes before supplying the script
 (td-web/DESIGN.md, "Page scripts"). The original `next_source` never
-offers integrity-bearing sources.
+offers integrity-bearing sources. `Prepared::pending_classics` previews
+the references and integrity metadata in `next_with_integrity` order
+so a host can overlap downloads. The same checks apply to each request.
+Previewing leaves the cursor and permission to supply unchanged. Only
+the most recently requested node can receive its checked source.
 
 A denied element stays out of both queues. If connect-src or its
 default disallows the origin, no Fetch binding is installed. String

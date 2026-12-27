@@ -28,8 +28,6 @@ fn overdue(gathered: Result<(), td_js::Termination>, deadline: Instant) -> bool 
 
 pub(crate) const MAX_SOURCES: usize = 32;
 const MAX_SOURCE: u64 = 4 << 20;
-// Each navigation has at most one script request in flight.
-const _: () = assert!(crate::app::MAX_WORKERS <= 4);
 
 pub(super) fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
     check_strict_response(
@@ -123,7 +121,113 @@ struct Loader<'a> {
 /// Why a script is not had, and the address refused, if that is why.
 type Refused = (Loss, Option<Url>);
 
+struct Classic {
+    node: td_html::document::NodeId,
+    request: Option<(Url, Option<Pin>)>,
+    answer: Result<fetch::Loaded, Refused>,
+    // Keep the response charged until it has been copied or dropped.
+    _slot: Option<super::Slot>,
+}
+
+impl Classic {
+    fn run(&mut self, loader: &Loader<'_>) {
+        if let Some((url, pin)) = self.request.take() {
+            self.answer = loader.download(url, pin);
+        }
+    }
+}
+
 impl Loader<'_> {
+    fn classic(
+        &self,
+        reference: &str,
+        integrity: Option<&str>,
+    ) -> Result<(Url, Option<Pin>), Refused> {
+        let (url, pin) = match integrity {
+            Some(value) => {
+                let pin = Pin::parse(value).ok_or((Loss::Left(LeftOut::Form), None))?;
+                (
+                    Url::parse(reference).map_err(|_| (Loss::Failed, None))?,
+                    Some(pin),
+                )
+            }
+            None => (
+                resolve(self.base, reference).ok_or((Loss::Failed, None))?,
+                None,
+            ),
+        };
+        self.admit(url, pin)
+    }
+
+    /// Reserve in document order. Never wait for another slot while
+    /// holding one: another navigation may be doing the same.
+    fn classic_batch(&mut self, prepared: &mut Prepared) -> bool {
+        let mut batch = [const { None }; super::SCRIPT_SLOTS];
+        let mut occupied = false;
+        for (place, (node, reference, pin)) in batch.iter_mut().zip(prepared.pending_classics()) {
+            let (request, answer, slot) = match self.classic(reference, pin) {
+                Ok(request) => {
+                    let slot = if occupied {
+                        self.slots.and_then(Slots::take_script)
+                    } else {
+                        self.slot().ok().flatten()
+                    };
+                    let Some(slot) = slot else { break };
+                    occupied = true;
+                    self.attempts += 1;
+                    (Some(request), Err((Loss::Failed, None)), Some(slot))
+                }
+                Err(why) => (None, Err(why), None),
+            };
+            *place = Some(Classic {
+                node,
+                request,
+                answer,
+                _slot: slot,
+            });
+        }
+        let Some((Some(first), rest)) = batch.split_first_mut() else {
+            return false;
+        };
+        let loader = &*self;
+        std::thread::scope(|scope| {
+            let mut workers = [const { None }; super::SCRIPT_SLOTS];
+            for (worker, job) in workers.iter_mut().zip(rest.iter_mut().flatten()) {
+                if job.request.is_some() {
+                    *worker = super::fetch_thread(prepared.budget(), "td-web script")
+                        .spawn_scoped(scope, move || job.run(loader))
+                        .ok();
+                }
+            }
+            first.run(loader);
+            for worker in workers.into_iter().flatten() {
+                let _ = std::thread::ScopedJoinHandle::join(worker);
+            }
+        });
+        for mut job in batch.into_iter().flatten() {
+            // A refused thread leaves the request for this worker.
+            job.run(self);
+            if self.cancelled() || prepared.next_with_integrity().map(|r| r.0) != Some(job.node) {
+                return false;
+            }
+            match job.answer {
+                Ok(loaded) => {
+                    let Some(body) = source(&loaded.reply, self.encoding) else {
+                        self.lost(Loss::Failed, None);
+                        continue;
+                    };
+                    if !blocking::page_text(&loaded.url, prepared.budget())
+                        .is_ok_and(|text| prepared.supply_at(job.node, body, &text))
+                    {
+                        return false;
+                    }
+                }
+                Err((why, at)) => self.lost(why, at.as_ref().map(Url::origin)),
+            }
+        }
+        true
+    }
+
     fn asked(&self, url: Url) -> Url {
         if self.upgrades {
             url.upgraded()
@@ -132,14 +236,7 @@ impl Loader<'_> {
         }
     }
 
-    /// Whether `supply` took the script at `url`.
-    fn load(
-        &mut self,
-        url: Url,
-        encoding: Encoding,
-        pin: Option<Pin>,
-        supply: impl FnOnce(&Url, &str) -> bool,
-    ) -> Result<bool, Refused> {
+    fn admit(&self, url: Url, pin: Option<Pin>) -> Result<(Url, Option<Pin>), Refused> {
         let url = self.asked(url);
         let foreign = url.origin() != self.page.origin();
         if let Err(why) = self.home(&url) {
@@ -153,19 +250,26 @@ impl Loader<'_> {
         if self.attempts >= MAX_SOURCES {
             return Err((Loss::Many, None));
         }
-        self.attempts += 1;
-        let _slot = loop {
+        Ok((url, pin))
+    }
+
+    fn slot(&self) -> Result<Option<super::Slot>, Refused> {
+        loop {
             if self.cancelled() {
                 return Err((Loss::Late, None));
             }
             let Some(slots) = self.slots else {
-                break None;
+                return Ok(None);
             };
             if let Some(slot) = slots.take_script() {
-                break Some(slot);
+                return Ok(Some(slot));
             }
             std::thread::sleep(TICK);
-        };
+        }
+    }
+
+    fn download(&self, url: Url, pin: Option<Pin>) -> Result<fetch::Loaded, Refused> {
+        let foreign = url.origin() != self.page.origin();
         let ask = Ask {
             public: true,
             accept: "*/*",
@@ -197,13 +301,13 @@ impl Loader<'_> {
             Err(_) if self.cancelled() => return Err((Loss::Late, None)),
             Err(_) => return Err((Loss::Failed, None)),
         };
-        let text = source(&loaded.reply, encoding)
-            .filter(|_| pin.is_none_or(|p| p.verifies(&loaded.reply.body)))
-            .ok_or((Loss::Failed, None))?;
         if self.cancelled() {
             return Err((Loss::Late, None));
         }
-        Ok(supply(&loaded.url, text))
+        if pin.is_some_and(|p| !p.verifies(&loaded.reply.body)) {
+            return Err((Loss::Failed, None));
+        }
+        Ok(loaded)
     }
 
     /// Whether `url` is of the page's origin.
@@ -219,9 +323,16 @@ impl Loader<'_> {
         body: &mut BudgetString,
     ) -> Result<(), Loss> {
         let at = Url::parse(url).map_err(|_| Loss::Failed)?;
-        let came = self.load(at, encoding, None, |at, text| {
+        let came = self.admit(at, None).and_then(|(at, _)| {
+            self.attempts += 1;
+            let _slot = self.slot()?;
+            let loaded = self.download(at, None)?;
+            let text = source(&loaded.reply, encoding).ok_or((Loss::Failed, None))?;
+            if self.cancelled() {
+                return Err((Loss::Late, None));
+            }
             body.clear();
-            serialize(at, final_url) && body.try_push_str(text).is_ok()
+            Ok(serialize(&loaded.url, final_url) && body.try_push_str(text).is_ok())
         });
         match came {
             Ok(true) => Ok(()),
@@ -353,32 +464,7 @@ pub(super) fn gather(
         tally,
         upgrades,
     };
-    while !loader.cancelled() {
-        let Some((node, reference, integrity)) = prepared.next_with_integrity() else {
-            break;
-        };
-        let asked = match integrity {
-            Some(value) => match (Pin::parse(value), Url::parse(reference)) {
-                (Some(pin), Ok(url)) => Ok((url, Some(pin))),
-                (Some(_), Err(_)) => Err(Loss::Failed),
-                (None, _) => Err(Loss::Left(LeftOut::Form)),
-            },
-            None => resolve(base, reference)
-                .map(|url| (url, None))
-                .ok_or(Loss::Failed),
-        };
-        let came = asked.map_err(|why| (why, None)).and_then(|(url, pin)| {
-            loader.load(url, encoding, pin, |at, body| {
-                blocking::page_text(at, prepared.budget())
-                    .is_ok_and(|text| prepared.supply_at(node, body, &text))
-            })
-        });
-        match came {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err((why, at)) => loader.lost(why, at.as_ref().map(Url::origin)),
-        }
-    }
+    while !loader.cancelled() && loader.classic_batch(prepared) {}
     // Prepared retains any termination. Session startup checks it before
     // execution so the renderer can still fall back to the original markup.
     let gathered = prepared.gather_modules(&mut loader);

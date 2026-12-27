@@ -228,14 +228,28 @@ impl Prepared {
         self.next_classic(true)
     }
 
+    /// Preview the remaining requests in next_with_integrity order. This
+    /// neither advances the queue nor authorizes supplying another node.
+    pub fn pending_classics(&self) -> impl Iterator<Item = (NodeId, &str, Option<&str>)> {
+        self.sources.iter().skip(self.cursor).filter_map(|source| {
+            let Source::Missing(node) = source else {
+                return None;
+            };
+            Self::reference(&self.doc, *node)
+        })
+    }
+
+    fn reference(doc: &Document, node: NodeId) -> Option<(NodeId, &str, Option<&str>)> {
+        let e = doc.node(node)?.element()?;
+        Some((node, classify(e)?.src?, e.attribute("integrity")))
+    }
+
     fn next_classic(&mut self, pinned: bool) -> Option<(NodeId, &str, Option<&str>)> {
         self.requested = None;
         while let Some(source) = self.sources.get(self.cursor) {
             self.cursor += 1;
             if let Source::Missing(node) = source {
-                let e = self.doc.node(*node)?.element()?;
-                let src = classify(e)?.src?;
-                let integrity = e.attribute("integrity");
+                let (_, src, integrity) = Self::reference(&self.doc, *node)?;
                 if !pinned && integrity.is_some() {
                     continue;
                 }
