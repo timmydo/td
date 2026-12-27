@@ -19,6 +19,7 @@ td-civil = { path = "../td-civil" }
 td-crypto = { path = "../td-crypto" }
 td-db-client = { path = "../td-db-client" }
 td-db-types = { path = "../td-db-types" }
+td-encoding = { path = "../td-encoding" }
 td-header = { path = "../td-header" }
 td-html = { path = "../td-html" }
 td-http = { path = "../td-http" }

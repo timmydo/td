@@ -117,10 +117,11 @@ The wrapper verifies private archive copies, reconstructs
 and rehashes extracted sources before cache reuse, uses a fresh Cargo home,
 forces offline/frozen source replacement, and checks Cargo's selected graph.
 A missing, stale or tampered vendor fails; Cargo never fetches a substitute.
-The native td-mta test leg builds td-db-server from the same checkout, for
-the tests that run a real store. This host-only helper follows its
-existing roster policy, not the private crypto active-graph allowlist;
-portable crypto/mail builds and crypto-only qualification do not require it.
+The native td-mta test leg builds td-db-server and td-mail from the same
+checkout, so that tests can run a real store and a real mail client. These
+host-only helpers follow their existing roster policy, not the private crypto
+active-graph allowlist; portable crypto/mail builds and crypto-only
+qualification do not require them.
 TESTING.md owns helper selection and test-runner bounds; td-mta's
 CONFORMANCE.md owns the fixture's evidence and limits.
 The wrapper qualifies the provisioned host Rust toolchain, with the

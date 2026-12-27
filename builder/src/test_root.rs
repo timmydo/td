@@ -207,8 +207,8 @@ fn bindings<'a>(
 }
 
 // A private /tmp can hide a separate Cargo target. Keep mail's own CLI, its
-// store server and the TLS peer from the same build.
-fn mail_helpers(program: &Path, peer: PathBuf) -> io::Result<[PathBuf; 3]> {
+// store server, the mail client and the TLS peer from the same build.
+fn mail_helpers(program: &Path, peer: PathBuf) -> io::Result<[PathBuf; 4]> {
     let deps = program
         .parent()
         .filter(|path| path.ends_with("deps"))
@@ -228,7 +228,12 @@ fn mail_helpers(program: &Path, peer: PathBuf) -> io::Result<[PathBuf; 3]> {
         .map(PathBuf::from)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
     };
-    let helpers = [built("td-mta")?, built("td-db-server")?, peer];
+    let helpers = [
+        built("td-mta")?,
+        built("td-db-server")?,
+        built("td-mail")?,
+        peer,
+    ];
     for path in &helpers {
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.mode() & 0o111 == 0 {
@@ -260,7 +265,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
             .ok_or_else(|| io::Error::other("missing mail test peer"))?;
         mail_helpers(&program, PathBuf::from(peer))?.map(Some)
     } else {
-        [None, None, None]
+        [None, None, None, None]
     };
     let omit = omissions(
         mode.as_deref() == Some("shell".as_ref()),
@@ -481,8 +486,11 @@ mod tests {
         make(&peer);
         make(&cli);
         let server = profile.join("td-db-server");
+        let client = profile.join("td-mail");
         assert!(mail_helpers(&program, peer.clone()).is_err());
         make(&server);
+        assert!(mail_helpers(&program, peer.clone()).is_err());
+        make(&client);
         let helpers = mail_helpers(&program, peer.clone()).unwrap();
         let binds = bindings(
             Path::new("/"),
@@ -492,7 +500,7 @@ mod tests {
         )
         .unwrap();
         assert!(!binds.iter().any(|b| Path::new(&b.src) == profile));
-        for path in [&peer, &cli, &server] {
+        for path in [&peer, &cli, &server, &client] {
             assert!(binds.iter().any(|b| Path::new(&b.src) == path));
         }
         assert!(mail_helpers(&program, cli.clone()).is_err());

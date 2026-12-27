@@ -139,6 +139,7 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
             .env("CARGO_ENCODED_RUSTFLAGS", "")
             .env_remove("TD_MTA_TEST_TLS_PEER")
             .env_remove("TD_MTA_TEST_DB_SERVER")
+            .env_remove("TD_MTA_TEST_MAIL_CLIENT")
             .env_remove("TD_MTA_PORTABLE_CLI")
             .env(crate::stage0::target_linker_var(&host), &cc)
             .stdin(Stdio::null());
@@ -207,6 +208,17 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
             fixture_executable(
                 server,
                 "td-db-server",
+                crate::crypto_isolated::ArtifactKind::Installed,
+                &target,
+            )?,
+        );
+        let mut client = command("build", "td-mail/Cargo.toml");
+        client.args(["--bin", "td-mail"]);
+        cmd.env(
+            "TD_MTA_TEST_MAIL_CLIENT",
+            fixture_executable(
+                client,
+                "td-mail",
                 crate::crypto_isolated::ArtifactKind::Installed,
                 &target,
             )?,

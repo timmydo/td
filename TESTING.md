@@ -332,8 +332,9 @@ directory behind.
 The native td-mta wrapper uses the private test root with
 `TD_TEST_TRUSTED_ROOT=mail`. The host root has no mapped owner in the
 check host's user namespace. For a separate Cargo target under `/tmp`,
-the fixture retains only its own CLI and store server from the canonical
-profile directory and the TLS peer from the test executable's directory.
+the fixture retains only its own CLI, store server and mail client from the
+canonical profile directory and the TLS peer from the test executable's
+directory.
 
 td-postgres tests need no database: the client's run against in-memory and
 Unix-socket peers. td-mta's tests of the td-db store need none installed

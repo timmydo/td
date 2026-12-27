@@ -226,6 +226,7 @@ dependencies = [
  "td-crypto",
  "td-db-client",
  "td-db-types",
+ "td-encoding",
  "td-fs",
  "td-header",
  "td-html",

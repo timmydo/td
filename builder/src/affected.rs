@@ -7535,6 +7535,12 @@ fn mail_fixture(reader: &str, input: &str) -> bool {
     reader == "td-mta" && input == "td-db-server"
 }
 
+// They are given td-mail too, for its command line. What td-mail draws with
+// decides nothing there, so only a change of td-mail's own files counts.
+fn mail_client(reader: &str, input: &str) -> bool {
+    reader == "td-mta" && input == "td-mail"
+}
+
 fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGraph, String> {
     let mut out: Vec<(String, Vec<String>)> = roster
         .iter()
@@ -7569,6 +7575,7 @@ fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGr
                 || (reads_boot_dates && read.name == "td-calendar")
                 || (reader.native_compositor_tests && read.name == "td-compositor")
                 || mail_fixture(&reader.name, &read.name)
+                || mail_client(&reader.name, &read.name)
             {
                 if let Some((_, readers)) = out.iter_mut().find(|(n, _)| *n == read.name) {
                     push_unique(readers, &reader.name);
@@ -7694,11 +7701,13 @@ const MAIL_EDGES: &[&str] = &[
     "td-db-client",
     "td-db-server",
     "td-db-types",
+    "td-encoding",
     "td-fs",
     "td-header",
     "td-html",
     "td-http",
     "td-json",
+    "td-mail",
     "td-mime",
     "td-mta-schema",
     "td-nfc",
@@ -8486,9 +8495,13 @@ fn close_over_changed_readers(
                 {
                     continue;
                 }
+                if mail_client(consumer, &donor) && paths.is_empty() {
+                    continue;
+                }
                 let whole = reader.path_dependencies.contains(&donor)
                     || (reader.native_compositor_tests && donor == "td-compositor")
-                    || mail_fixture(consumer, &donor);
+                    || mail_fixture(consumer, &donor)
+                    || mail_client(consumer, &donor);
                 if let Some((files, beyond)) = scope.filter(|_| !whole) {
                     if !inputs.contains_key(consumer) {
                         let (text, manifest, complete) =
@@ -15911,6 +15924,19 @@ mod tests {
                 .any(|c| cmd_manifest_crate(c) == Some("td-mta")),
             "{commands:?}"
         );
+        // So does the mail client's, but not what the client is made of.
+        std::fs::write(
+            root.join("td-mail/Cargo.toml"),
+            "[package]\nname = \"td-mail\"\n[dependencies]\ntd-json = { path = \"../td-json\" }\n\
+             td-authd = { path = \"../td-authd\" }\n",
+        )
+        .unwrap();
+        for (changed, runs) in [("td-mail/src/lib.rs", true), ("td-authd/src/lib.rs", false)] {
+            let commands = cargo_test_cmds(&root, &[changed.into()]).unwrap();
+            let ran = |name| commands.iter().any(|c| cmd_manifest_crate(c) == Some(name));
+            assert!(ran("td-mail"), "{changed}: {commands:?}");
+            assert_eq!(ran("td-mta"), runs, "{changed}: {commands:?}");
+        }
         // A diagnostic string also counts as an edge in the conservative graph.
         std::fs::write(
             root.join("td-mta/src/lib.rs"),

@@ -501,6 +501,7 @@ mod crypto_boundary_tests {
                 r#"td-crypto = { path = "../td-crypto" }"#,
                 r#"td-db-client = { path = "../td-db-client" }"#,
                 r#"td-db-types = { path = "../td-db-types" }"#,
+                r#"td-encoding = { path = "../td-encoding" }"#,
                 r#"td-header = { path = "../td-header" }"#,
                 r#"td-html = { path = "../td-html" }"#,
                 r#"td-http = { path = "../td-http" }"#,
