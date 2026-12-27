@@ -26,22 +26,9 @@ const VERSION: Value<'static> = Value::Uint(SearchFields::VERSION as u64);
 const TERM: usize = 4096;
 /// The emails of one text the index gives before they are asked for by id.
 const TOGETHER: usize = 16;
-/// What reading one message the index lacks may cost a search, which is what
-/// adding it to the index may.
-const MESSAGE: Charge = Charge {
-    io_bytes: 512 * 1024 * 1024,
-    records: 64 * 1024 * 1024,
-    output_bytes: 128 * 1024 * 1024,
-    unlinks: 0,
-};
-/// And what all of them may cost the searches of one request, which may
-/// spend half of their time on them.
-const MESSAGES: Charge = Charge {
-    io_bytes: 8 * MESSAGE.io_bytes,
-    records: 8 * MESSAGE.records,
-    output_bytes: 8 * MESSAGE.output_bytes,
-    unlinks: 0,
-};
+/// The searches of one request may read messages that the index lacks for as
+/// much as this many of the costliest cost, and for half of their time.
+const MESSAGES: u64 = 8;
 
 type Id = [u8; 16];
 /// As many as the account has. Their memory counts against the budget.
@@ -156,14 +143,21 @@ impl View<'_, '_> {
     pub(crate) fn reading(&mut self, work: &Meter, clock: &dyn Clock) -> Result<Meter, Error> {
         let now = clock.monotonic()?;
         let half = |end: Tick| Tick(now.0.saturating_add(end.0.saturating_sub(now.0) / 2));
+        // What adding a message to the index may cost, reading it here may.
+        let one = self.service.schema.reading;
         let all = self.reading.get_or_insert_with(|| Reading {
             end: half(work.deadline().tick()),
-            left: MESSAGES,
+            left: Charge {
+                io_bytes: MESSAGES * one.io_bytes,
+                records: MESSAGES * one.records,
+                output_bytes: MESSAGES * one.output_bytes,
+                unlinks: 0,
+            },
         });
         let own = Charge {
-            io_bytes: MESSAGE.io_bytes.min(all.left.io_bytes),
-            records: MESSAGE.records.min(all.left.records),
-            output_bytes: MESSAGE.output_bytes.min(all.left.output_bytes),
+            io_bytes: one.io_bytes.min(all.left.io_bytes),
+            records: one.records.min(all.left.records),
+            output_bytes: one.output_bytes.min(all.left.output_bytes),
             unlinks: 0,
         };
         Ok(Meter::new(Deadline::at(half(all.end)), own))

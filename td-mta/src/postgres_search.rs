@@ -95,6 +95,7 @@ pub(crate) fn prepare(
 ) -> Result<Option<Prepared>, Error> {
     prepared(
         pin,
+        MESSAGE,
         deadline,
         |pin, limits, clock, work| match collect_verified_search(pin, limits, clock, work) {
             Err(crate::jmap_request::dispatch::Error::MessageInterpretation) => Ok(None),
@@ -107,16 +108,26 @@ pub(crate) fn prepare(
 /// to its end, what comes before that, marked as incomplete.
 pub(crate) fn prepare_start(
     pin: &mut PinnedBlob<'_, '_>,
+    most: Charge,
     deadline: Instant,
 ) -> Result<Prepared, Error> {
-    prepared(pin, deadline, |pin, limits, clock, work| {
+    prepared(pin, most, deadline, |pin, limits, clock, work| {
         collect_search_start(pin, limits, clock, work).map(Some)
     })?
     .ok_or(Error::Invalid)
 }
 
+/// What reading one message for its text may cost.
+pub(crate) const MESSAGE: Charge = Charge {
+    io_bytes: 512 * 1024 * 1024,
+    records: 64 * 1024 * 1024,
+    output_bytes: 128 * 1024 * 1024,
+    unlinks: 0,
+};
+
 fn prepared(
     pin: &mut PinnedBlob<'_, '_>,
+    most: Charge,
     deadline: Instant,
     collect: impl FnOnce(
         &mut PinnedBlob<'_, '_>,
@@ -128,15 +139,7 @@ fn prepared(
     use crate::ports::BlobReader;
     check_deadline(deadline)?;
     let clock = RuntimeClock::new();
-    let mut work = Meter::new(
-        clock.deadline_before(deadline)?,
-        Charge {
-            io_bytes: 512 * 1024 * 1024,
-            records: 64 * 1024 * 1024,
-            output_bytes: 128 * 1024 * 1024,
-            ..Charge::default()
-        },
-    );
+    let mut work = Meter::new(clock.deadline_before(deadline)?, most);
     let limits = Limits {
         header_bytes: 256 * 1024,
         mime_parts: 1024,

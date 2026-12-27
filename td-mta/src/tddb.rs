@@ -1,5 +1,5 @@
 //! The mail store on td-db: its schema and the connections to it.
-use crate::ports::Error;
+use crate::{admission::work::Charge, ports::Error, storage::search};
 use td_alloc::Budget;
 use td_crypto::{Crypto, Digest, Provider};
 use td_db_client::schema::{ErrorKind, Schema};
@@ -39,6 +39,9 @@ pub struct MailSchema {
     /// The handles of bodies and texts one snapshot gives. Only a test sets
     /// it lower.
     handles: usize,
+    /// What reading one message for its text may cost. Only a test sets it
+    /// lower.
+    reading: Charge,
 }
 
 impl MailSchema {
@@ -57,6 +60,7 @@ impl MailSchema {
             schema,
             digest: hash.finish()?,
             handles: 1024,
+            reading: search::MESSAGE,
         })
     }
 

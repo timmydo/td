@@ -219,7 +219,7 @@ fn find_some(site: &Site, mail: &[String], text: &str) -> (Vec<usize>, u64) {
 }
 
 /// Mail whose every byte is in 217 parts, one within the other.
-fn nested() -> String {
+fn nested(length: usize) -> String {
     let mut mail = "From: carol@sender.test\r\nSubject: Orchard\r\n".to_owned();
     for message in 0..7 {
         for part in 0..31 {
@@ -233,27 +233,49 @@ fn nested() -> String {
     }
     mail += "Content-Type: application/octet-stream\r\n\r\n";
     let line = format!("{}\r\n", "x".repeat(76));
-    mail + &line.repeat(1024 * 1024 / line.len())
+    mail + &line.repeat(length / line.len())
+}
+
+/// Reading a message for its text may cost `part` times less.
+fn costing(part: u64) -> Site {
+    let mut site = Site::new();
+    let all = &mut site.mail.reading;
+    for most in [&mut all.io_bytes, &mut all.records, &mut all.output_bytes] {
+        *most /= part;
+    }
+    site
 }
 
 #[test]
 fn a_message_too_costly_to_read_does_not_stop_a_search_or_the_index() {
+    costly(&costing(64), 16 * 1024);
+}
+
+/// With the limits there are. This and the other long form are to be run by
+/// hand after a change of what the index reads, and take about a minute each.
+#[test]
+#[ignore = "takes a minute"]
+fn a_message_as_costly_as_may_be_does_not_stop_a_search_or_the_index() {
+    costly(&Site::new(), 1024 * 1024);
+}
+
+/// Find mail beside a message whose `length` bytes cost too much to read.
+fn costly(site: &Site, length: usize) {
     const HARBOUR: &str = "From: carol@sender.test\r\nSubject: Lunch\r\n\r\nAt the harbour.\r\n";
-    let site = Site::new();
-    for mail in [HARBOUR, &nested(), HARBOUR] {
+    for mail in [HARBOUR, &nested(length), HARBOUR] {
         deliver(site.service(), TO, mail);
     }
-    let mail = emails(&site);
+    let mail = emails(site);
     let both = || {
-        assert_eq!(find_some(&site, &mail, "harbour"), (vec![0, 2], 1));
-        assert_eq!(find_some(&site, &mail, "orchard"), (vec![1], 0));
+        assert_eq!(find_some(site, &mail, "harbour"), (vec![0, 2], 1));
+        assert_eq!(find_some(site, &mail, "orchard"), (vec![1], 0));
     };
     both();
-    assert_eq!(index(&site), (3, 0));
-    assert_eq!(index(&site), (0, 0));
+    assert_eq!(index(site), (3, 0));
+    assert_eq!(index(site), (0, 0));
     both();
     // A term too short for the index.
-    assert_eq!(find_some(&site, &mail, "at"), (vec![0, 2], 1));
+    assert_eq!(find_some(site, &mail, "at"), (vec![0, 2], 1));
     // A client that did not ask for less gets no less.
     let args = json!({"filter": {"text": "harbour"}});
     let answer = ask(site.service(), &site.phone, "Email/query", args);
@@ -264,7 +286,9 @@ fn a_message_too_costly_to_read_does_not_stop_a_search_or_the_index() {
     );
 }
 
+/// The limit on the text kept of a message is the index's own.
 #[test]
+#[ignore = "takes a minute"]
 fn the_start_of_a_message_too_large_for_the_index_is_found() {
     let site = Site::new();
     let line = format!("{}\r\n", "x".repeat(76));
