@@ -2,7 +2,7 @@
 //! the store's index, and the text kept there to match a query against.
 use super::{
     super::service::{capacity, id, sequence_within, uint},
-    digest, successor, time, Bounds, Range, View, EMAILS, PART,
+    digest, flag, successor, time, Bounds, Range, View, EMAILS, PART,
 };
 use crate::{
     admission::work::{Charge, Meter, Stop},
@@ -52,6 +52,8 @@ pub(super) struct Text {
     digest: [u8; 32],
     fields: [u8; 32],
     expected: [u8; 32],
+    /// The message may hold more.
+    incomplete: bool,
 }
 
 /// The emails one search is about, in its order.
@@ -62,9 +64,9 @@ pub(super) struct Found {
     term: String,
     /// None if they are too many to be told apart from all others.
     list: Option<Vec<(i64, Id)>>,
-    /// Those in `list` that the index has only a part of, without the term,
+    /// Those in `list` whose text in the index, if it has one, lacks the term,
     /// in the order of their ids.
-    incomplete: Vec<Id>,
+    open: Vec<Id>,
 }
 
 /// What is left for reading messages that the index lacks.
@@ -96,13 +98,13 @@ impl View<'_, '_> {
             let found = match view.found.take().filter(same) {
                 Some(found) => found,
                 None => {
-                    let mut incomplete = Vec::new();
+                    let mut open = Vec::new();
                     Found {
                         identity: view.identity,
                         bounds,
                         term: td_alloc::string_in(view.budget, term).map_err(capacity)?,
-                        list: view.find(&query, term, &mut incomplete)?,
-                        incomplete,
+                        list: view.find(&query, term, &mut open)?,
+                        open,
                     }
                 }
             };
@@ -115,12 +117,14 @@ impl View<'_, '_> {
         })
     }
 
-    /// Whether the last search was told that the index has only a part of
-    /// `email`, and that the term is not in it.
-    pub(crate) fn search_incomplete(&self, email: EmailId) -> bool {
-        self.found
-            .as_ref()
-            .is_some_and(|found| found.incomplete.binary_search(email.as_bytes()).is_ok())
+    /// Whether the index has only a part of `email`, in which the last search
+    /// was told that the term is not.
+    pub(crate) fn search_incomplete(&mut self, email: EmailId) -> Result<bool, Error> {
+        let open = |found: &Found| found.open.binary_search(email.as_bytes()).is_ok();
+        if !self.found.as_ref().is_some_and(open) {
+            return Ok(false);
+        }
+        Ok(self.text(email)?.is_some_and(|text| text.incomplete))
     }
 
     /// What reading the next message may cost: no more than half of the time
@@ -182,7 +186,7 @@ impl View<'_, '_> {
         &mut self,
         query: &EmailQuery,
         term: &str,
-        incomplete: &mut Vec<Id>,
+        open: &mut Vec<Id>,
     ) -> Result<Option<Vec<(i64, Id)>>, snapshot::Error> {
         let mailbox = match query.scope {
             EmailScope::All => None,
@@ -196,24 +200,18 @@ impl View<'_, '_> {
         if self.indexed(mailbox, range, term, &mut list)? == Extent::Cut {
             return Ok(None);
         }
-        self.unindexed(mailbox, range, &mut list)?;
         list.sort_unstable();
         list.dedup();
-        // What the index has only a part of may hold the term all the same.
-        let mut parts = Vec::new();
-        let mark = SearchFields::INCOMPLETE_MARK;
-        if self.indexed(mailbox, range, mark, &mut parts)? == Extent::Cut {
-            return Ok(None);
+        // Some of these are in the index with a part of their text, and may be
+        // in the list already.
+        let mut rest = Vec::new();
+        self.unindexed(mailbox, range, &mut rest)?;
+        rest.retain(|email| list.binary_search(email).is_err());
+        for email in rest {
+            td_alloc::push_in(self.budget, open, email.1).map_err(capacity)?;
+            td_alloc::push_in(self.budget, &mut list, email).map_err(capacity)?;
         }
-        parts.sort_unstable();
-        parts.dedup();
-        parts.retain(|part| list.binary_search(part).is_err());
-        for part in parts {
-            td_alloc::push_in(self.budget, incomplete, part.1).map_err(capacity)?;
-            td_alloc::push_in(self.budget, &mut list, part).map_err(capacity)?;
-        }
-        incomplete.sort_unstable();
-        // The parts came behind the rest.
+        open.sort_unstable();
         list.sort_unstable();
         if !query.ascending {
             // Emails of one time stay in the order of their ids.
@@ -282,7 +280,7 @@ impl View<'_, '_> {
         Ok(extent)
     }
 
-    /// The emails whose text the index does not have yet.
+    /// The emails whose whole text the index does not have.
     fn unindexed(
         &mut self,
         mailbox: Option<MailboxId>,
@@ -353,14 +351,9 @@ impl View<'_, '_> {
         }
     }
 
-    /// The text the index keeps of an email, or none if it has none that
-    /// serves.
-    pub(crate) fn search_fields(
-        &mut self,
-        email: EmailId,
-        work: &mut Meter,
-        clock: &dyn Clock,
-    ) -> Result<Option<SearchFields>, Error> {
+    /// What the index says of an email's text, if it has the text of this
+    /// body.
+    fn text(&mut self, email: EmailId) -> Result<Option<Text>, Error> {
         let Some(stored) = self.stored(email)? else {
             return Ok(None);
         };
@@ -373,8 +366,19 @@ impl View<'_, '_> {
             text.blob == *stored.email.blob.as_bytes()
                 && (text.length, text.digest) == (stored.row.length, stored.row.digest)
         };
-        let texts = self.texts.iter().flatten().flatten();
-        let Some(text) = { texts }.find(own).copied() else {
+        let mut texts = self.texts.iter().flatten().flatten();
+        Ok(texts.find(own).copied())
+    }
+
+    /// The text the index keeps of an email, or none if it has none that
+    /// serves.
+    pub(crate) fn search_fields(
+        &mut self,
+        email: EmailId,
+        work: &mut Meter,
+        clock: &dyn Clock,
+    ) -> Result<Option<SearchFields>, Error> {
+        let Some(text) = self.text(email)? else {
             return Ok(None);
         };
         let mut fields = Vec::new();
@@ -441,6 +445,7 @@ impl View<'_, '_> {
                 digest: digest(sum)?,
                 fields: *fields,
                 expected: digest(expected)?,
+                incomplete: flag(row, 5)?.ok_or(snapshot::Error::Integrity)?,
             });
             Ok(())
         })?;

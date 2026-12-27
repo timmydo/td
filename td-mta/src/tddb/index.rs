@@ -112,6 +112,7 @@ impl Service<'_> {
             Value::Blob(&fields),
             Value::Bytes(&prepared.digest),
             Value::Blob(&candidate),
+            Value::Bool(prepared.incomplete),
         ]
         .map(Arg::Value);
         let statement = db.statement("search_put").ok_or(Error::Corrupt)?;

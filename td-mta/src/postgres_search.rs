@@ -16,6 +16,8 @@ pub(crate) const MAX_BYTES: usize = SearchFields::MAX_ENCODED;
 pub(crate) struct Prepared {
     pub(crate) fields: Vec<u8>,
     pub(crate) candidate_text: String,
+    /// The message may hold more than the fields say.
+    pub(crate) incomplete: bool,
     pub(crate) digest: [u8; 32],
 }
 
@@ -147,6 +149,7 @@ fn prepared(
     let Some(fields) = collected.map_err(operation)? else {
         return Ok(None);
     };
+    let incomplete = fields.incomplete();
     let fields = fields.encode().map_err(operation)?;
     pin.check_deadline()?;
     let digest = digest(pin.digest(), pin.len(), &fields, deadline)?;
@@ -154,6 +157,7 @@ fn prepared(
     Ok(Some(Prepared {
         fields,
         candidate_text,
+        incomplete,
         digest,
     }))
 }
@@ -166,8 +170,7 @@ fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
     }
     check_deadline(deadline)?;
     let mut text = Vec::new();
-    let mark = SearchFields::INCOMPLETE_MARK;
-    text.try_reserve_exact(encoded.len().saturating_add(mark.len()))
+    text.try_reserve_exact(encoded.len())
         .map_err(|_| Error::Capacity)?;
     let mut rest = encoded;
     let mut count = 0usize;
@@ -184,13 +187,11 @@ fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
                 .map_err(|_| Error::Invalid)?,
         );
         rest = rest.get(4..).ok_or(Error::Invalid)?;
-        let field = if size == SearchFields::INCOMPLETE && rest.is_empty() {
-            mark.as_bytes()
-        } else {
-            let (field, after) = rest.split_at_checked(size as usize).ok_or(Error::Invalid)?;
-            rest = after;
-            field
-        };
+        if size == SearchFields::INCOMPLETE && rest.is_empty() {
+            break;
+        }
+        let (field, after) = rest.split_at_checked(size as usize).ok_or(Error::Invalid)?;
+        rest = after;
         std::str::from_utf8(field).map_err(|_| Error::Invalid)?;
         for chunk in field.chunks(65536) {
             check_deadline(deadline)?;
@@ -203,7 +204,7 @@ fn candidate_text(encoded: &[u8], deadline: Instant) -> Result<String, Error> {
         text.push(b'\n');
     }
     check_deadline(deadline)?;
-    if text.len() > SearchFields::MAX_BYTES + SearchFields::MAX_FIELDS + mark.len() {
+    if text.len() > SearchFields::MAX_BYTES + SearchFields::MAX_FIELDS {
         return Err(Error::Invalid);
     }
     String::from_utf8(text).map_err(|_| Error::Invalid)

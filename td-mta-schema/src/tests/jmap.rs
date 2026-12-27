@@ -915,6 +915,7 @@ fn derived_rows_are_postgres_s() {
                         a(bytes(0x55, 32)),
                         a(blob(&bodies[usize::from(n)])),
                         null(),
+                        a(V::B(n % 2 == 1)),
                     ],
                 )],
             ));
@@ -933,6 +934,7 @@ fn derived_rows_are_postgres_s() {
                         bytes(0x55, 32),
                         V::U(fields(n).len() as u64),
                         bytes(0x66, 32),
+                        V::B(n % 2 == 1),
                     ]
                 })
                 .collect()
@@ -963,6 +965,7 @@ fn derived_rows_are_postgres_s() {
                         r[2].clone(),
                         V::U(bytes.len() as u64),
                         r[4].clone(),
+                        r[5].clone(),
                     ]
                 })
                 .collect();

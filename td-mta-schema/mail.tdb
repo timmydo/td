@@ -885,6 +885,9 @@ table blob_search {
     fields blob,
     fields_digest bytes(32),
     candidate_text blob?,
+    -- The body may hold more text than the row, which could not be read to
+    -- its end.
+    incomplete bool,
     primary key (account, blob_id),
     foreign key (account, blob_id) references blobs on delete cascade(1),
     trigram index blob_search_candidates (account; candidate_text),

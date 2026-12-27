@@ -429,6 +429,7 @@ pub fn prepare(sh: &Shared, ns: &[(u64, u64)]) -> Txn {
                 fields,
                 by(&fields_digest),
                 text,
+                A::V(V::B(false)),
             ],
         );
     }

@@ -284,6 +284,25 @@ fn a_search_looks_at_any_number_of_messages() {
     });
 }
 
+#[test]
+fn a_message_cannot_say_that_the_index_has_only_a_part_of_it() {
+    let site = Site::new();
+    let odd = "From: carol@sender.test\r\nSubject: \u{1}\u{2}\u{3}\r\n\r\n\
+        \u{1}\u{2}\u{3}\r\n\r\nAt the harbour.\r\n";
+    for mail in [odd, MESSAGE] {
+        deliver(site.service(), TO, mail);
+    }
+    let mail = emails(&site);
+    let both = || {
+        assert_eq!(find(&site, &mail, json!({"text": "noon"})), [1]);
+        assert_eq!(find(&site, &mail, json!({"text": "harbour"})), [0]);
+        assert_eq!(find_some(&site, &mail, "supper"), (vec![], 0));
+    };
+    both();
+    assert_eq!(index(&site), (2, 0));
+    both();
+}
+
 /// Both queries of the search give the first `most` texts and no more.
 fn naming(most: usize) -> Site {
     let texts = format!("limit {most} scan 4096");

@@ -70,13 +70,13 @@ command s2_members(account bytes(16), mailbox bytes(16), changed u64,
     }
 }
 command s2_search(account bytes(16), blob bytes(16), version u32,
-                  length u64, digest bytes(32), fields blob, text blob?)
-        for owner {
+                  length u64, digest bytes(32), fields blob, text blob?,
+                  incomplete bool) for owner {
     insert blob_search (account, blob_id, version, body_length, body_digest,
-            fields, fields_digest, candidate_text)
+            fields, fields_digest, candidate_text, incomplete)
         values ($account, $blob, $version, $length, $digest, $fields,
             x'6666666666666666666666666666666666666666666666666666666666666666',
-            $text);
+            $text, $incomplete);
 }
 command s2_change(account bytes(16), sequence u64, operation u32, kind u8,
                   action u8, object bytes(16)) for owner {
@@ -488,14 +488,15 @@ struct Mail {
 
 /// A blob's search row as the model holds it: its version and digest
 /// (current when both are the search's and the blob's), its candidate
-/// text (None for null), and whether its upload carried no trigram set
-/// (overflow).
+/// text (None for null), whether its upload carried no trigram set
+/// (overflow), and whether the text is only a part of the body's.
 #[derive(Clone)]
 struct Row {
     version: u64,
     digest: u8,
     text: Option<Vec<u8>>,
     overflow: bool,
+    incomplete: bool,
 }
 
 impl Row {
@@ -518,7 +519,8 @@ fn pg_candidate(row: Option<&Row>, term: &[u8]) -> bool {
 }
 
 /// td-db's: the same, but a current row is a candidate when its text
-/// holds every trigram of the term, or it is overflow (DESIGN.md 14).
+/// holds every trigram of the term, or it is overflow (DESIGN.md 14), or
+/// the text is not all of the body's.
 fn tdb_candidate(row: Option<&Row>, term: &[u8]) -> bool {
     match row {
         Some(
@@ -527,7 +529,7 @@ fn tdb_candidate(row: Option<&Row>, term: &[u8]) -> bool {
             },
         ) if r.current() => {
             let have: BTreeSet<u32> = trigrams(text).into_iter().collect();
-            r.overflow || trigrams(term).iter().all(|t| have.contains(t))
+            r.overflow || r.incomplete || trigrams(term).iter().all(|t| have.contains(t))
         }
         _ => true,
     }
@@ -873,6 +875,7 @@ fn seed_search_blob(
                     a(digest(dig)),
                     a(V::Blob(td_db::checksum::sha256(fields))),
                     text_arg,
+                    a(V::B(r.incomplete)),
                 ],
             )],
             &up,
@@ -887,6 +890,7 @@ fn prepared(text: &[u8]) -> Option<Row> {
         digest: BODY_DIGEST,
         text: Some(text.to_vec()),
         overflow: false,
+        incomplete: false,
     })
 }
 
@@ -941,6 +945,7 @@ fn search_candidates_hold_postgres_s() {
                 digest,
                 text: Some(b"nothing to see".to_vec()),
                 overflow: false,
+                incomplete: false,
             })
         };
         let cases: Vec<(u8, Option<Row>, Mails)> = vec![
@@ -968,6 +973,7 @@ fn search_candidates_hold_postgres_s() {
                     digest: BODY_DIGEST,
                     text: None,
                     overflow: false,
+                    incomplete: false,
                 }),
                 vec![(id(0x27), 900, true)],
             ),
@@ -982,8 +988,21 @@ fn search_candidates_hold_postgres_s() {
                     digest: BODY_DIGEST,
                     text: Some(b"nothing here".to_vec()),
                     overflow: true,
+                    incomplete: false,
                 }),
                 vec![(id(0x29), 1100, false)],
+            ),
+            // Not all of the body's text: always a candidate, once.
+            (
+                0x2D,
+                Some(Row {
+                    version: SEARCH_VERSION,
+                    digest: BODY_DIGEST,
+                    text: Some(b"goodbye, and".to_vec()),
+                    overflow: false,
+                    incomplete: true,
+                }),
+                vec![(id(0x2D), 1100, true)],
             ),
             // A matching row no email names: no candidate.
             (0x2A, prepared(b"hello orphan"), vec![]),
@@ -1010,7 +1029,7 @@ fn search_candidates_hold_postgres_s() {
         for (blob, row, mails) in cases {
             seed_search_blob(m, db, e, &mut w, id(blob), row, &mails);
         }
-        let drops: BTreeSet<V> = [id(0x28), id(0x29)].into_iter().collect();
+        let drops: BTreeSet<V> = [id(0x28), id(0x29), id(0x2D)].into_iter().collect();
         let mut cut = 0;
         // The rows pending, as uploaded, then merged into postings.
         for merged in [false, true] {
@@ -2693,6 +2712,7 @@ fn destroy_world(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
                 a(digest(BODY_DIGEST)),
                 a(V::Blob(td_db::checksum::sha256(fields))),
                 a(V::Blob(td_db::checksum::sha256(text))),
+                a(V::B(false)),
             ],
         )],
         &up,
@@ -3036,6 +3056,7 @@ fn destroy_past(
                         a(digest(BODY_DIGEST)),
                         a(V::Blob(td_db::checksum::sha256(fields))),
                         a(V::Blob(td_db::checksum::sha256(text))),
+                        a(V::B(false)),
                     ],
                 ));
             }
@@ -3304,6 +3325,7 @@ fn seed_destroy(
                         a(digest(BODY_DIGEST)),
                         a(V::Blob(td_db::checksum::sha256(fields))),
                         a(V::Blob(td_db::checksum::sha256(text))),
+                        a(V::B(false)),
                     ],
                 ));
             }

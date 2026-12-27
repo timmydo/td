@@ -75,9 +75,6 @@ impl SearchFields {
     pub const MAX_FIELDS: usize = 65536;
     /// In place of a last field's length: the fields are incomplete.
     pub(crate) const INCOMPLETE: u32 = u32::MAX;
-    /// Its counterpart in the index's text, by which such messages are found.
-    /// In a message's own text it does no more than being incomplete does.
-    pub(crate) const INCOMPLETE_MARK: &str = "\u{1}\u{2}\u{3}";
 
     pub(super) fn new() -> Self {
         Self {
@@ -100,6 +97,10 @@ impl SearchFields {
 
     pub(super) fn representation_full(&self) -> bool {
         self.representation_full
+    }
+
+    pub(crate) fn incomplete(&self) -> bool {
+        self.incomplete
     }
 
     /// Say that more may be in the message. This takes the place of a field.

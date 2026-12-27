@@ -989,9 +989,11 @@ query search_blob_emails_in(account bytes(16), mailbox bytes(16),
 }
 
 -- The second branch: emails whose blob has no current blob_search row
--- with a candidate_text, from `after` (inclusive; td-mta passes the
--- successor of the last id) in id order. It reads every email of the
--- account, as PostgreSQL's anti-join does.
+-- with a candidate_text, or one that lacks a part of the body, from
+-- `after` (inclusive; td-mta passes the successor of the last id) in id
+-- order. It reads every email of the account, as PostgreSQL's anti-join
+-- does. An email of an incomplete row comes in the first branch too if
+-- that part matches; td-mta counts it once.
 query search_unprepared(account bytes(16), version u32, after bytes(16),
                         lower time, upper time)
         for frontend, owner {
@@ -1004,7 +1006,7 @@ query search_unprepared(account bytes(16), version u32, after bytes(16),
             where s.account = e.account and s.blob_id = e.blob_id
                 and s.version = $version and s.body_length = b.length
                 and s.body_digest = b.digest
-                and s.candidate_text is not null)
+                and s.candidate_text is not null and s.incomplete = false)
     order by key limit 256 scan 4096
 }
 
@@ -1026,7 +1028,7 @@ query search_unprepared_in(account bytes(16), mailbox bytes(16),
             where s.account = e.account and s.blob_id = e.blob_id
                 and s.version = $version and s.body_length = b.length
                 and s.body_digest = b.digest
-                and s.candidate_text is not null)
+                and s.candidate_text is not null and s.incomplete = false)
     order by key limit 256 scan 4096
 }
 
@@ -2394,7 +2396,8 @@ query summary_rows(account bytes(16), blobs [bytes(16); 16], version u32)
 -- statement reads a blob's length (gap 17). Its scan is summary_rows'.
 query search_descriptors(account bytes(16), blobs [bytes(16); 16],
                          version u32) for frontend, owner {
-    select blob_id, body_length, body_digest, fields, fields_digest
+    select blob_id, body_length, body_digest, fields, fields_digest,
+        incomplete
     from blob_search
     where account = $account and blob_id in $blobs and version = $version
     limit 16 scan 32
@@ -6319,7 +6322,8 @@ command interpretation_put(epoch bytes(16), account bytes(16),
 -- held to the length as well as the digest the row's currency compares.
 command search_put(epoch bytes(16), account bytes(16), blob bytes(16),
                    version u32, length u64, digest bytes(32), fields blob,
-                   fields_digest bytes(32), text blob) for owner {
+                   fields_digest bytes(32), text blob, incomplete bool)
+        for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one blobs where account = $account and id = $blob else stale;
@@ -6327,12 +6331,13 @@ command search_put(epoch bytes(16), account bytes(16), blob bytes(16),
             and digest = $digest and length = $length
         else integrity;
     insert blob_search (account, blob_id, version, body_length, body_digest,
-            fields, fields_digest, candidate_text)
+            fields, fields_digest, candidate_text, incomplete)
         values ($account, $blob, $version, $length, $digest, $fields,
-            $fields_digest, $text)
+            $fields_digest, $text, $incomplete)
         on conflict update set version = $version, body_length = $length,
             body_digest = $digest, fields = $fields,
-            fields_digest = $fields_digest, candidate_text = $text;
+            fields_digest = $fields_digest, candidate_text = $text,
+            incomplete = $incomplete;
 }
 
 -- postgres_search::store's refusal: `DELETE FROM td_mta.blob_search

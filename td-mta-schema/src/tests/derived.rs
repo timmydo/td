@@ -78,10 +78,11 @@ command s9_search(account bytes(16), version u32, length u64,
                   ids [bytes(16); 12]) for owner {
     for x in $ids {
         insert blob_search (account, blob_id, version, body_length,
-                body_digest, fields, fields_digest, candidate_text)
+                body_digest, fields, fields_digest, candidate_text,
+                incomplete)
             values ($account, x, $version, $length, $digest, $fields,
                 x'6666666666666666666666666666666666666666666666666666666666666666',
-                $text);
+                $text, false);
     }
 }
 query d9_summaries(account bytes(16)) for owner {
@@ -100,7 +101,7 @@ query d9_interpretations(account bytes(16)) for owner {
 }
 query d9_search(account bytes(16)) for owner {
     select blob_id, version, body_length, body_digest, fields, fields_digest,
-        candidate_text
+        candidate_text, incomplete
     from blob_search where account = $account order by key limit 4096
 }
 ";
@@ -1375,6 +1376,12 @@ fn num(id: &[u8]) -> u8 {
     id[2]
 }
 
+/// Whether a search value lacks a part of the body: those of one version
+/// and not those of the next, told by their fields' digest.
+fn incomplete(digest: &[u8]) -> bool {
+    digest[0] % 2 == 1
+}
+
 /// The values a run of `version` derives: every one, but where `none`
 /// names the body's number for that kind.
 fn derive(id: &[u8], version: u64, none: &[(u8, &str)]) -> Derived {
@@ -1408,7 +1415,7 @@ fn derive(id: &[u8], version: u64, none: &[(u8, &str)]) -> Derived {
 /// A summary row with its fields; an interpretation row; a search row.
 type SumRow = (u64, u64, Vec<u8>, Vec<Vec<u8>>);
 type IntRow = (u64, u64, Vec<u8>, u64, Vec<u8>, Vec<u8>, Vec<u8>);
-type SearchRow = (u64, u64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+type SearchRow = (u64, u64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool);
 
 /// An account's derived tables by blob id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1453,6 +1460,7 @@ fn dump(m: &mut Mta<'_>, e: &Eng<'_>, acct: &[u8]) -> Tables {
             read_blob(e, &r[4]),
             r[5].by().to_vec(),
             text,
+            r[7] == V::B(true),
         );
         t.search.insert(r[0].by().to_vec(), row);
     }
@@ -1625,6 +1633,7 @@ fn apply_model(t: &mut BTreeMap<Vec<u8>, Tables>, writes: &[Write], v: Versions)
                     s.0.clone(),
                     s.1.clone(),
                     Some(s.2.clone()),
+                    incomplete(&s.1),
                 );
                 t.entry(r.0.clone())
                     .or_default()
@@ -1678,6 +1687,7 @@ fn call_of(wr: &Write, v: Versions, epoch: u8) -> Call {
         Write::Search(r, s) => {
             let mut args = head(r);
             args.extend([u(SV), u(r.2), by(&r.3), blob(&s.0), by(&s.1), blob(&s.2)]);
+            args.push(a(V::B(incomplete(&s.1))));
             ("search_put", args)
         }
         Write::Drop(r) => ("search_drop", head(r)),

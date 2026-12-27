@@ -142,7 +142,7 @@ impl MailRead for View<'_, '_> {
             return Ok(false);
         }
         if crate::storage::search::compatible(limits) {
-            if self.search_incomplete(id) {
+            if self.search_incomplete(id).map_err(storage)? {
                 return Err(Error::MessageInterpretation);
             }
             if let Some(fields) = self.search_fields(id, work, clock).map_err(storage)? {
