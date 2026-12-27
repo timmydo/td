@@ -856,8 +856,9 @@ fn poll_ready(fd: RawFd, event: u32, timeout_ms: i32, go_on: bool) -> Result<boo
 pub enum Disposition {
     Default,
     Ignore,
-    /// Count it if it is SIGINT, and carry on. What an interactive shell has
-    /// where a script has the default; a child it starts gets the default.
+    /// Count it if it is SIGINT or SIGTSTP, and carry on. What an interactive
+    /// shell has where a script has the default; a child it starts gets the
+    /// default.
     Record,
 }
 

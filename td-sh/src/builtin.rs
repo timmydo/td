@@ -6,7 +6,7 @@
 //! table (`process::write_fd`), never straight to `println!`, so a builtin obeys
 //! the redirections in force.
 
-use crate::allocation::{format_in, push_str_in};
+use crate::allocation::format_in;
 use crate::ast::TimeFormat;
 use crate::exec::{Ignorer, Local, Shell, Sig, R};
 use crate::interrupt::{Interrupted, Interrupts, KEYS};
@@ -205,36 +205,8 @@ fn list_jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
     }
     // One write, not one per job: a sibling stage sharing this descriptor would
     // otherwise be able to interleave between two lines of one listing.
-    let mut text = String::new();
-    if specs.is_empty() {
-        text = sh
-            .jobs
-            .list(&sh.allowance, how)
-            .map_err(|_| Sig::Allocation)?;
-    }
-    let mut unknown = None;
-    for spec in specs {
-        let Some(at) = sh.jobs.position(spec) else {
-            unknown = Some(spec);
-            break;
-        };
-        // Those named after it are still to be looked up.
-        let one = Listing {
-            only: Some(sh.jobs.label(at).0),
-            forget: false,
-            ..how
-        };
-        let line = sh.jobs.list(&sh.allowance, one);
-        push_str_in(
-            &sh.allowance,
-            &mut text,
-            &line.map_err(|_| Sig::Allocation)?,
-        )
-        .map_err(|_| Sig::Allocation)?;
-    }
-    if how.forget {
-        sh.jobs.forget_heard(&sh.allowance);
-    }
+    let listed = sh.jobs.list(&sh.allowance, how, specs);
+    let (text, unknown) = listed.map_err(|_| Sig::Allocation)?;
     // `out` sets `$?` (0, or 1 on write error); do not overwrite it.
     out(sh, text.as_bytes())?;
     if let Some(spec) = unknown {
@@ -291,15 +263,22 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
         sh.jobs.wait_all(who)?;
         return status(sh, 0);
     }
+    // One that has been waited for is gone, and another the current job.
+    let named = if operands.iter().any(|operand| operand.starts_with('%')) {
+        let named = sh.jobs.named(&sh.allowance, operands);
+        named.map_err(|_| Sig::Allocation)?
+    } else {
+        Vec::new()
+    };
     let mut last = 0;
-    for operand in operands {
+    for (at, operand) in operands.iter().enumerate() {
         // A `%…` jobspec resolves to an id, and only then joins -- so `wait %1`
         // and `wait $!` take exactly the same path and cannot disagree about
         // what a job's status was. A spelling this shell cannot resolve is the
         // usage error dash reports rather than a silent 127, as is a `%name` in a
         // script, which keeps no command text to find it in.
         if operand.starts_with('%') {
-            let Some(id) = sh.jobs.spec_id(operand) else {
+            let Some(id) = named.get(at).copied().flatten().and_then(|job| job.id) else {
                 err_line(sh, &format!("{operand}: no such job"));
                 return status(sh, 2);
             };
@@ -454,6 +433,10 @@ fn printf(sh: &mut Shell, argv: &[String]) -> R<()> {
 }
 
 fn exit(sh: &mut Shell, argv: &[String]) -> R<()> {
+    // An EXIT trap's own `exit` is past refusing.
+    if sh.prompts() && sh.trap_status.is_none() && refuse_exit(sh) {
+        return status(sh, 1);
+    }
     let code = match argv.get(1) {
         Some(s) => number(sh, s)?,
         // POSIX: inside a trap action, "the last command" is the one that ran
@@ -461,10 +444,6 @@ fn exit(sh: &mut Shell, argv: &[String]) -> R<()> {
         // already exiting with -- not whatever the action's own last command left.
         None => sh.trap_status.unwrap_or(sh.status),
     };
-    // An EXIT trap's own `exit` is past refusing.
-    if sh.prompts() && sh.trap_status.is_none() && refuse_exit(sh) {
-        return status(sh, 1);
-    }
     // No mask of its own: `set_status` and `main` are where a status narrows.
     Err(Sig::Exit(code))
 }
@@ -1933,12 +1912,6 @@ pub fn may_install(sh: &mut Shell, signo: u8) -> bool {
 /// Returns whether it succeeded, so a kernel that disagrees is REPORTED rather
 /// than leaving the table and the process describing different shells.
 fn apply_disposition(sh: &mut Shell, signo: u8) -> bool {
-    // dash is silent about the signals it may not move, and so is this: the trap
-    // is still RECORDED, which is what `trap` prints.
-    if !may_install(sh, signo) {
-        return true;
-    }
-    let ignored = sh.ignorer(signo) == Some(Ignorer::Trap);
     // A PIPELINE STAGE records and stops there. The kernel disposition is one
     // cell shared by every stage, and each stage's `Subshell` restores what it
     // saw when it changed one -- so with stages running at once a stage captures
@@ -1953,12 +1926,22 @@ fn apply_disposition(sh: &mut Shell, signo: u8) -> bool {
     // this writes. What a stage gives up is protecting ITSELF from the signal,
     // which is already the case: a pipeline is not covered by the interrupt guard
     // either, for the same reason.
+    //
+    // The job it is a part of hears of every trap, whatever this shell may do
+    // about the signal: a job stops where the shell was started ignoring that.
     if sh.concurrent {
+        let ignores = sh.job_ignores(signo);
         if let Some(member) = &mut sh.group {
-            member.ignore(signo, ignored);
+            member.ignore(signo, ignores);
         }
         return true;
     }
+    // dash is silent about the signals it may not move, and so is this: the trap
+    // is still RECORDED, which is what `trap` prints.
+    if !may_install(sh, signo) {
+        return true;
+    }
+    let ignored = sh.ignorer(signo) == Some(Ignorer::Trap);
     let want = disposition(sh, signo);
     let prev = match crate::process::set_disposition(signo, want) {
         Ok(prev) => prev,

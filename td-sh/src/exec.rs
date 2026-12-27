@@ -643,6 +643,17 @@ impl Shell {
         }
     }
 
+    /// Whether a job that this shell starts, or is a part of, ignores `signo`. The
+    /// operator has it do so, or whoever started the shell unless the signal is
+    /// one that stops jobs.
+    pub fn job_ignores(&self, signo: u8) -> bool {
+        match self.ignorer(signo) {
+            Some(Ignorer::Trap) => true,
+            Some(Ignorer::Start) => !crate::builtin::STOPS.contains(&signo),
+            Some(Ignorer::JobControl) | None => false,
+        }
+    }
+
     /// What a wait in this shell gives up for: nothing where it ignores SIGINT.
     pub fn listening(&self) -> Interrupts {
         match self.ignorer(process::SIGINT) {

@@ -275,10 +275,16 @@ pub struct Listing {
     pub long: bool,
     pub running: bool,
     pub stopped: bool,
-    /// One job, by its number.
-    pub only: Option<u32>,
     /// Drop the finished jobs once they are listed, as a prompt does.
     pub forget: bool,
+}
+
+/// A job that an operand names.
+#[derive(Clone, Copy)]
+pub struct Named {
+    /// Its own until it leaves the table and another starts.
+    pub number: u32,
+    pub id: Option<u32>,
 }
 
 /// The shell's own background jobs. Not inherited by a clone: a subshell cannot
@@ -545,10 +551,42 @@ impl Jobs {
     /// Which one that is depends on what the jobs have done, so it looks first.
     pub fn position(&mut self, spec: &str) -> Option<usize> {
         self.reap();
+        self.find(spec)
+    }
+
+    /// The jobs that the operands of one command name, by a spec, by the id that
+    /// leads its group or by that with a `-`. All are looked up before the command
+    /// does anything, or what it does to one would change which the next one is.
+    pub fn named(
+        &mut self,
+        room: &impl Reservations,
+        words: &[String],
+    ) -> Result<Vec<Option<Named>>, allocation::Error> {
+        self.reap();
+        let mut named = allocation::with_capacity_in(room, words.len())?;
+        for word in words {
+            let at = if word.starts_with('%') {
+                self.find(word)
+            } else {
+                let id = word.strip_prefix('-').unwrap_or(word).parse().ok();
+                id.and_then(|id| self.led_by(id))
+            };
+            let job = at.and_then(|at| self.jobs.get(at)).map(|job| Named {
+                number: job.number,
+                id: job.id,
+            });
+            allocation::push_in(room, &mut named, job)?;
+        }
+        Ok(named)
+    }
+
+    /// As `position`, in the table as it is.
+    fn find(&self, spec: &str) -> Option<usize> {
         let rest = spec.strip_prefix('%').filter(|rest| !rest.is_empty())?;
         let number = match rest {
             "%" | "+" => self.marks.0?,
-            "-" => self.marks.1?,
+            // As in bash: a job that is the only one is that before it too.
+            "-" => self.marks.1.or(self.marks.0)?,
             digits if digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse().ok()?,
             name => {
                 let within = name.strip_prefix('?').filter(|part| !part.is_empty());
@@ -567,11 +605,6 @@ impl Jobs {
         self.jobs.iter().position(|job| job.number == number)
     }
 
-    pub fn spec_id(&mut self, spec: &str) -> Option<u32> {
-        let at = self.position(spec)?;
-        self.jobs.get(at)?.id
-    }
-
     /// The places of the jobs in the order of their numbers, which reuse can leave
     /// the table out of: collect `%2` of three, start a fourth, and it reads 1, 3, 2.
     fn numbered(&self, room: &impl Reservations) -> Result<Vec<usize>, FormatError> {
@@ -586,39 +619,66 @@ impl Jobs {
 
     /// One line per job, for the `jobs` builtin: the `%N` number, whether it is
     /// the current (`+`) or previous (`-`) one, its state, and its command --
-    /// in a script, whose jobs have no text, its id.
-    pub fn list(&mut self, room: &impl Reservations, how: Listing) -> Result<String, FormatError> {
+    /// in a script, whose jobs have no text, its id. With `specs` it is of those
+    /// they name, up to one that names none, which comes back too.
+    pub fn list<'a>(
+        &mut self,
+        room: &impl Reservations,
+        how: Listing,
+        specs: &'a [String],
+    ) -> Result<(String, Option<&'a str>), FormatError> {
         // Reaped FIRST, or a job that has already finished is reported
         // `Running`: nothing else joins a thread, so without this the state
         // shown is whatever was true when the last `&` ran. Measured saying
         // `Running` for a job that had exited a fifth of a second earlier.
         self.reap();
         let mut out = String::new();
-        let marks = self.marks;
-        for at in self.numbered(room)? {
-            let Some(job) = self.jobs.get_mut(at) else {
-                continue;
+        if specs.is_empty() {
+            for at in self.numbered(room)? {
+                self.show(room, how, at, &mut out)?;
+            }
+            if how.forget {
+                self.forget_heard(room);
+            }
+        }
+        for spec in specs {
+            let Some(at) = self.find(spec) else {
+                return Ok((out, Some(spec)));
             };
-            let state = job.state();
-            if how.only.is_some_and(|only| only != job.number)
-                || how.running && state != Heard::Running
-                || how.stopped && state != Heard::Stopped
-            {
-                continue;
+            self.show(room, how, at, &mut out)?;
+            // A finished one is gone for the spec after it, as in bash.
+            if how.forget {
+                self.forget_heard(room);
             }
-            if how.ids_only {
-                if let Some(id) = job.id {
-                    allocation::write_fmt_in(room, &mut out, format_args!("{id}\n"))?;
-                }
-                continue;
+        }
+        Ok((out, None))
+    }
+
+    /// Add the job at `at` to a listing, where it is one of those asked for.
+    fn show(
+        &mut self,
+        room: &impl Reservations,
+        how: Listing,
+        at: usize,
+        out: &mut String,
+    ) -> Result<(), FormatError> {
+        let marks = self.marks;
+        let Some(job) = self.jobs.get_mut(at) else {
+            return Ok(());
+        };
+        let state = job.state();
+        if how.running && state != Heard::Running || how.stopped && state != Heard::Stopped {
+            return Ok(());
+        }
+        if how.ids_only {
+            if let Some(id) = job.id {
+                allocation::write_fmt_in(room, out, format_args!("{id}\n"))?;
             }
-            describe(room, &mut out, job, marks, how.long)?;
-            job.heard = state;
+            return Ok(());
         }
-        if how.forget {
-            self.forget_heard(room);
-        }
-        Ok(out)
+        describe(room, out, job, marks, how.long)?;
+        job.heard = state;
+        Ok(())
     }
 
     /// What has happened to the jobs of a prompt since it last said so: each
@@ -784,19 +844,22 @@ impl Jobs {
     }
 
     /// The job with a process group of its own that `id` leads. Once such a job has
-    /// ended the number is not its any more.
-    pub fn led_by(&mut self, id: u32) -> Option<usize> {
-        self.reap();
+    /// ended the id is not its any more.
+    fn led_by(&self, id: u32) -> Option<usize> {
         let at = self.jobs.iter().position(|job| job.id == Some(id))?;
         let job = self.jobs.get(at)?;
         matches!(job.task, Task::Terminal(_) | Task::Group(_)).then_some(at)
     }
 
-    /// The process that leads the job's group, where it has one, and what lets no
+    fn numbered_mut(&mut self, number: u32) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|job| job.number == number)
+    }
+
+    /// The process that leads job `number`'s group, where it has one, and what lets no
     /// program join that group until it is dropped. The table is not to be reaped
     /// before the group has been signalled.
-    pub fn target(&self, at: usize) -> Option<(u32, Option<Pause>)> {
-        match &self.jobs.get(at)?.task {
+    pub fn target(&self, number: u32) -> Option<(u32, Option<Pause>)> {
+        match &self.jobs.get(self.place(number)?)?.task {
             Task::Terminal(task) if task.exited.is_none() => Some((task.child.id(), None)),
             Task::Group(group) => group.target().map(|(id, pause)| (id, Some(pause))),
             _ => None,
@@ -804,8 +867,8 @@ impl Jobs {
     }
 
     /// Let a job that is stopped, or is about to be, go on where it is.
-    pub fn go_on(&mut self, at: usize) {
-        let Some(job) = self.jobs.get_mut(at) else {
+    pub fn go_on(&mut self, number: u32) {
+        let Some(job) = self.numbered_mut(number) else {
             return;
         };
         job.heard = Heard::Running;
@@ -819,16 +882,16 @@ impl Jobs {
     }
 
     /// Have a job stopped whose group was sent SIGSTOP.
-    pub fn stop(&mut self, at: usize) {
-        if let Some(Task::Group(group)) = self.jobs.get(at).map(|job| &job.task) {
+    pub fn stop(&mut self, number: u32) {
+        if let Some(Task::Group(group)) = self.numbered_mut(number).map(|job| &job.task) {
             group.stop();
         }
     }
 
     /// Let a job have the signal it was sent, which is to end it: a stopped one
     /// gets it when it goes on, and has perhaps not been seen to be one.
-    pub fn end(&mut self, at: usize) {
-        self.go_on(at);
+    pub fn end(&mut self, number: u32) {
+        self.go_on(number);
         self.reap();
     }
 
@@ -1231,6 +1294,10 @@ mod tests {
              wait %-; echo prev=$?\nwait %+; echo cur=$?");
         assert_eq!(out, "prev=8\ncur=9\n");
         assert_eq!(run("{ exit 5; } &\nwait %%; echo $?").1, "5\n");
+        assert_eq!(run("{ exit 5; } &\nwait %-; echo $?").1, "5\n");
+        // What is waited for first is not in the way of the next.
+        let two = "{ exit 8; } & { exit 9; } &\nwait %+ %-; echo $?";
+        assert_eq!(run(two).1, "8\n");
         assert_eq!(
             run("{ exit 6; } & p=$!\nwait %1; echo $?\nwait $p; echo $?").1,
             "6\n127\n"

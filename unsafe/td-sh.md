@@ -133,10 +133,11 @@ private table, including inherited fds above a lowered soft limit.
 The worker only spawns or execs a command with
 inherited standard streams. All prepared file owners remain with the
 caller. A successful process replacement keeps the shell's PID. After a
-spawn, the worker drops its child handle in the private table and returns
-only the PID. It exits before the shell waits, releasing its snapshot
-of other pipeline ends. The shell reaps that exact positive PID with
-`wait4(pid, &status, 0, NULL)`, retrying interruption. No new executable
+spawn, the worker drops the standard child handle in the private table and
+returns the child as a `sys::OwnChild`. It exits before the shell waits,
+releasing its snapshot of other pipeline ends. The shell reaps the child
+through that alone, with `wait4(pid, &status, 0, NULL)` for its positive
+PID, retrying interruption. No new executable
 or mounted procfs is needed for the descriptor setup. Startup discovery of ambient
 descriptors uses procfs when mounted, or the POSIX range 3–9 before
 procfs is available. A here-document up to Linux PIPE_BUF (4096 bytes)

@@ -25,7 +25,8 @@
 #           own-amp    echo "$( ./child FILE & )"
 # front   how it comes to the front: `here` as it is, `&fg` as `… & fg`, `later`
 #         as `… &` and a line with `fg`; `back` is `… &` left in the background
-# prompt  the trap of the prompt, in capitals what it is started with, and
+# prompt  the trap of the prompt, in capitals what it is started with, `+` between
+#         that and a trap of its own, and
 # job     that of the job: none, or a signal with 0 for '', c for a command and
 #         - for the default
 # doing   `reads` a line of the terminal, `waits` in a read of a fifo, which for
@@ -690,8 +691,15 @@ first here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
 first here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
 first here TERM0 none waits TERM = on got=on end=0 rest=0 more ?0
 first here TERM0 term- waits TERM = on got=on end=0 rest=0 more ?0
-first here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0
+first here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first here TSTP0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first here TSTP0 tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! whole: on rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 last here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+last here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last here TSTP0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last here TSTP0 tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+last here TSTP0+tstp- tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+last here TSTP0+tstp0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 list here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0 ! start: more ?0
 list here INT0 none waits ^C = on got=on end=0 rest=0 more ?0 ! start: more ?0
 program here INT0 int- waits ^C = on got=on end=0 rest=0 more ?0 ! start: more ?0
@@ -699,7 +707,10 @@ program here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
 program here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
 program here TERM0 none waits TERM = on got=on end=0 rest=0 more ?0
 program here TERM0 term- waits TERM = on got=on end=0 rest=0 more ?0
-program here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0
+program here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+program here TSTP0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+program here TSTP0 tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+program here TSTP0+tstp0 tstp- waits ^Z-fg = on got=on end=0 rest=0 more ?0
 sub-amp here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
 sub-pipe here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
 sub-pipe here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
@@ -710,6 +721,14 @@ subshell here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
 subshell here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
 subshell here TERM0 none waits TERM = on got=on end=0 rest=0 more ?0
 subshell here TERM0 term- waits TERM = on got=on end=0 rest=0 more ?0
-subshell here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0
+subshell here TERM0 term0 waits TERM = on got=on end=0 rest=0 more ?0
+subshell here TERM0+term0 term- waits TERM = on got=on end=0 rest=0 more ?0
+subshell here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here TSTP0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here TSTP0 tstp0 reads ^Z-fg = on got=typed end=0 rest=0 more ?0
+subshell here TSTP0 tstp0 runs ^Z-fg = on ran end=0 rest=0 more ?0
+subshell here TSTP0 tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+subshell here TSTP0+tstp- tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+subshell here TSTP0+tstp0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 subst here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0 ! start: on more ?0
 subst here INT0 none waits ^C = on got=on end=0 rest=0 more ?0 ! start: on more ?0

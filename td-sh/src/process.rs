@@ -2549,25 +2549,6 @@ pub fn exec_external(
     run_external(sh, argv, path, arg0, false)
 }
 
-/// What an operand of `kill` names at a prompt.
-enum Target {
-    /// The job at this place in the table.
-    Job(usize),
-    NoJob,
-    /// What the program makes of it: a process or a group.
-    Other,
-}
-
-fn target(sh: &mut Shell, word: &str) -> Target {
-    if word.starts_with('%') {
-        return sh.jobs.position(word).map_or(Target::NoJob, Target::Job);
-    }
-    // The group of a job is the same number with a `-`.
-    let id = word.strip_prefix('-').unwrap_or(word).parse().ok();
-    let led = id.and_then(|id| sh.jobs.led_by(id));
-    led.map_or(Target::Other, Target::Job)
-}
-
 /// `kill` at a prompt, which is a program and knows no jobs: a job named by its
 /// `%` spec or by its `$!` becomes the process group it runs in. Each job has a
 /// run of the program to itself, whose status says whether it got the signal.
@@ -2597,7 +2578,7 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
             _ => signal = Some(option.strip_prefix("-signal=").unwrap_or(option)),
         }
     }
-    let mut operands = argv.get(at..).unwrap_or(&[]);
+    let operands = argv.get(at..).unwrap_or(&[]);
     if operands.is_empty() {
         return run_external(sh, argv, path, arg0, false);
     }
@@ -2631,48 +2612,45 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
     let ends = signal.is_none() || is(&["TERM", "15", "HUP", "1", "KILL", "9"]);
     let resumes = is(&["CONT", "18"]);
     let stops = is(&["STOP", "19"]);
+    let named = sh.jobs.named(&sh.allowance, operands);
+    let named = named.map_err(|_| Sig::Allocation)?;
+    let mut operands = operands.iter().zip(named).peekable();
     let mut status = 0;
-    while let Some((word, rest)) = operands.split_first() {
+    while let Some((word, job)) = operands.next() {
         words.truncate(options);
-        operands = rest;
-        let (at, pause) = match target(sh, word) {
-            Target::Other => {
+        let number = match job {
+            Some(job) => job.number,
+            None if word.starts_with('%') => {
+                status = no_such_job(sh, word)?;
+                continue;
+            }
+            // What the program makes of it: a process or a group.
+            None => {
                 add(&mut words, format_args!("{word}"))?;
-                while let Some((word, rest)) = operands.split_first() {
-                    if !matches!(target(sh, word), Target::Other) {
-                        break;
-                    }
+                let other =
+                    |(word, job): &(&String, Option<_>)| job.is_none() && !word.starts_with('%');
+                while let Some((word, _)) = operands.next_if(other) {
                     add(&mut words, format_args!("{word}"))?;
-                    operands = rest;
                 }
                 run_external(sh, &words, path, arg0, false)?;
                 status = if sh.status == 0 { status } else { sh.status };
                 continue;
             }
-            Target::Job(at) => match sh.jobs.target(at) {
-                Some((id, pause)) => {
-                    add(&mut words, format_args!("-{id}"))?;
-                    (at, pause)
-                }
-                None => {
-                    status = no_such_job(sh, word)?;
-                    continue;
-                }
-            },
-            Target::NoJob => {
-                status = no_such_job(sh, word)?;
-                continue;
-            }
         };
+        let Some((id, pause)) = sh.jobs.target(number) else {
+            status = no_such_job(sh, word)?;
+            continue;
+        };
+        add(&mut words, format_args!("-{id}"))?;
         run_external(sh, &words, path, arg0, false)?;
         if sh.status != 0 {
             status = sh.status;
         } else if ends {
-            sh.jobs.end(at);
+            sh.jobs.end(number);
         } else if resumes {
-            sh.jobs.go_on(at);
+            sh.jobs.go_on(number);
         } else if stops {
-            sh.jobs.stop(at);
+            sh.jobs.stop(number);
         }
         // Not before the job knows, or its threads would do more.
         drop(pause);

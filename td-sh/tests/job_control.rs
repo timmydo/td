@@ -1839,13 +1839,32 @@ fn a_signal_the_job_ignores_ends_nothing() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// What `kill` does to the first of its jobs has no say in which the second is.
+#[test]
+fn a_kill_looks_its_jobs_up_first() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    // One that returns when a stop has long been there to be seen.
+    let slow = b"#!./child\nPATH=${PATH#.:} kill \"$@\"; s=$?; sleep 0.3; exit $s\n";
+    executable(&shell, "kill", slow, 0o755)?;
+    shell.shown("PATH=.:$PATH")?;
+    for operands in ["%- %+", "%1 %+", "%- $!"] {
+        shell.shown("sleep 100 & sleep 101 &")?;
+        shell.shown(&format!("kill -STOP {operands}"))?;
+        let shown = shell.shown("jobs")?;
+        assert_eq!(shown.matches("Stopped").count(), 2, "{operands}: {shown:?}");
+        shell.shown("kill -9 %1 %2")?;
+        shell.shown("jobs")?;
+    }
+    Ok(())
+}
+
 /// `jobs %1` tells of an end as `jobs` does, once, whatever is named after it.
 #[test]
 fn a_finished_job_is_told_of_once_by_name() -> Result<(), Box<dyn std::error::Error>> {
     let mut shell = interactive(":")?;
     let hold = shell.fifo("hold")?;
     shell.shown("exec 9<> hold")?;
-    for (ask, lines) in [("jobs %1", 1), ("jobs %1 %9", 1), ("jobs %1 %1", 2)] {
+    for (ask, lines) in [("jobs %1", 1), ("jobs %1 %9", 1), ("jobs %1 %1", 1)] {
         // The program ends once the job has, and before a prompt tells of it.
         shell.say(&format!(
             "( exit 3 ) & ./child -c 'read x <&9'; {ask}; jobs"

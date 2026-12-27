@@ -195,10 +195,8 @@ impl Run<'_> {
             doing,
             ..
         } = *self.case;
-        let trap = match self.case.prompt {
-            prompt if prompt.chars().any(|it| it.is_uppercase()) => String::new(),
-            prompt => Case::trap(prompt),
-        };
+        let own = self.case.prompt.split('+').find(|it| !inherited(it));
+        let trap = own.map(Case::trap).unwrap_or_default();
         self.prompt(&format!("exec 9<> hold; {trap}:"))?;
         let mut line = self.case.line()?;
         if matches!(front, "later" | "back") {
@@ -333,15 +331,15 @@ fn lines(table: &'static str) -> impl Iterator<Item = (&'static str, &'static st
         })
 }
 
+/// Whether a prompt's trap is one that the shell is started with.
+fn inherited(trap: &str) -> bool {
+    trap.starts_with(char::is_uppercase)
+}
+
 fn answer(words: &str) -> Outcome<String> {
     let case = Case::parse(words).ok_or("six words name a case")?;
-    // In capitals, what the shell is started with.
-    let inherited = case.prompt.chars().any(|it| it.is_uppercase());
-    let setup = if inherited {
-        Case::trap(case.prompt)
-    } else {
-        String::new()
-    };
+    let from = case.prompt.split('+').find(|it| inherited(it));
+    let setup = from.map(Case::trap).unwrap_or_default();
     let shell = started(&format!("{setup}:"), "exec ./child")?;
     std::fs::write(shell.directory.path().join("ran"), "read x <&9; echo ran\n")?;
     std::fs::write(shell.directory.path().join("body"), case.body()?)?;
