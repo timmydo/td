@@ -53,8 +53,12 @@ impl Relay<'_> {
             if retained.is_none_or(|at| at.elapsed() >= RETAIN) {
                 let mut more = false;
                 for relay in relays {
+                    if control.stop_requested() {
+                        return Ok(());
+                    }
                     match relay.retain() {
                         Ok(turn) => more |= turn == Turn::Done,
+                        Err(Error::Forbidden) => return Err(Error::Forbidden),
                         Err(_) => {
                             let stage = RelayStep::Retention;
                             control.log(Kind::RelayStepFailed { stage }, None, None);

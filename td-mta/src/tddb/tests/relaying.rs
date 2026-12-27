@@ -14,7 +14,7 @@ use crate::{
     smtp_wire::LINE_BYTES,
     tddb::relay::{
         attempt::{Connected, Smarthost, Unreachable},
-        host::Stages,
+        host::{Failed, Stages},
         wire::{unlimited, Hold},
         Patience, Relay as Outgoing, Turn, Unrecorded,
     },
@@ -1240,4 +1240,57 @@ fn a_relay_at_work_goes_round_the_accounts_until_it_is_told_to_stop() {
         let work = Outgoing::work(&relays(service), &mut host, &Control::default());
         assert_eq!(work, Err(Error::Forbidden));
     });
+}
+
+/// Calls this after each turn of a relay.
+struct Between<F>(F);
+impl<F: FnMut()> Smarthost for Between<F> {
+    type Wire<'w>
+        = Box<[u8; TLS_WIRE_BYTES]>
+    where
+        Self: 'w;
+    fn connect<'w>(
+        &'w mut self,
+        _: &mut Hold<'_>,
+    ) -> Result<Connected<Self::Wire<'w>>, Unreachable> {
+        Err(Unreachable(None))
+    }
+    fn failed(&mut self) -> Option<Failed> {
+        (self.0)();
+        None
+    }
+}
+
+#[test]
+fn a_relay_that_has_to_end_goes_through_no_more_accounts_to_clean_up() {
+    let site = Site::new();
+    let process = Process::new(1);
+    for (stop, end, looks) in [(true, Ok(()), 0), (false, Err(Error::Forbidden), 1)] {
+        let counted = Relay::new(&site.run, Role::Relay, Cut::Before, 0);
+        let run = counted.run();
+        let service = Service {
+            run: &run,
+            ..site.service()
+        };
+        let alices = process.relay(service);
+        let bobs = Outgoing {
+            account: BOB,
+            ..alices.clone()
+        };
+        let control = Control::default();
+        let (mut turns, mut before) = (0, 0);
+        let mut host = Between(|| {
+            turns += 1;
+            if turns == 2 {
+                match stop {
+                    true => control.stop(),
+                    false => select(&site),
+                }
+                before = counted.snapshots.load(Ordering::SeqCst);
+            }
+        });
+        assert_eq!(Outgoing::work(&[bobs, alices], &mut host, &control), end);
+        let after = counted.snapshots.load(Ordering::SeqCst);
+        assert_eq!(after - before, looks, "{stop}");
+    }
 }
