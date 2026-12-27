@@ -97,7 +97,7 @@ impl Interrupts {
     /// has been killed.
     pub fn pending(self) -> bool {
         match self {
-            Self::DeafIn(group) => group.is_dead(),
+            Self::Job(group, _) | Self::DeafIn(group) if group.is_dead() => true,
             _ => self.counts().is_some_and(|(seen, come)| seen != come),
         }
     }

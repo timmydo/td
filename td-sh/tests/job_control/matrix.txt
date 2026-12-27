@@ -62,10 +62,10 @@
 #   shared  a `$( )` is no process of its own, and where it ignores Ctrl-C the
 #           line it is part of does not get one. Nor is a nested `( )`, which then is
 #           not left either
-#   whole   a job is one: a stage's or a `$( )`'s trap speaks for all of it, that of a
-#           subshell that is not the last command of either for none, and it is over
-#           when every program of it is. It is stopped then too, or where one is by
-#           SIGTTIN or SIGTTOU
+#   whole   a job is one: a stage's trap speaks for all of it, that of a `$( )` or of
+#           a subshell that is not its last command for none, and what the shell of a
+#           `( )` ignores no shell within takes back. It is over when every program
+#           of it is. It is stopped then too, or where one is by SIGTTIN or SIGTTOU
 #   sent    a SIGTTIN or SIGTTOU from elsewhere does nothing to a job that has no
 #           program for it to stop
 #   async   a command with `&` that is no job of its own ignores Ctrl-C, in a `$( )`

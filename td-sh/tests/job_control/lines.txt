@@ -189,6 +189,9 @@ trap '' INT; ( read x < hold ) & / kill %1 / jobs = 1+Terminated ?0
 trap '' INT; read x < hold | cat & / kill %1 / jobs = 1+Terminated ?0
 trap '' INT; ( echo "$( sleep 100 )" > out ) & / kill -9 %1 / jobs / [ -e out ] = 1+Killed ?1
 trap '' INT; ( echo "$( read x < hold )" > out ) & / kill %1 / jobs / [ -e out ] = 1+Terminated ?1
+# What outlives it holds the pipe of a `$( )`, which nobody waits for
+( x=$( ./child -c './child -c "trap \"\" TERM; read x < hold" & read y < hold' ) ) & / kill %1 / jobs = 1+Terminated ?0
+( x=$( ./child -c './child -c "trap \"\" TERM; read x < hold" & read y < hold' ); : ) & / kill %1 / jobs = 1+Terminated ?0
 
 # A read of the terminal that is refused
 ( trap '' TTIN; read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1

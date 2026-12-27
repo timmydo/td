@@ -1845,7 +1845,10 @@ mod tests {
         group.interrupt(&mut group.state());
         assert!(who.pending() && !deaf.iter().any(|who| who.pending()));
         group.die(&mut group.state());
-        assert!(deaf.iter().all(|who| who.pending()));
+        // One that has answered the kill has not outlived it.
+        let mut settled = who;
+        settled.settle();
+        assert!(settled.pending() && deaf.iter().all(|who| who.pending()));
         drop(job);
         // The next one in its place is another.
         assert!(!Member::claim().unwrap().group().is_dead());
