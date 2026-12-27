@@ -63,6 +63,8 @@
 #           of the prompt too
 #   kill    a stopped job is over, and bash leaves it stopped. After `STOP+kill`
 #           it does so in some runs, and has the same as here in the others
+#   start   what the shell is started ignoring it ignores for good, and so does a
+#           shell that it starts. The prompt of bash hears Ctrl-C nevertheless
 
 program here none none reads KILL = rest=137 more ?0
 program here none none reads TERM = rest=143 more ?0
@@ -683,3 +685,31 @@ subst back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 subst back none none waits STOP-kill = ?0 Stopped /kill ?0
 subst back none none waits kill = ?0
 
+first here INT0 int- waits ^C = on got=on end=0 rest=0 more ?0 ! start: more ?0
+first here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
+first here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+first here TERM0 none waits TERM = on got=on end=0 rest=0 more ?0
+first here TERM0 term- waits TERM = on got=on end=0 rest=0 more ?0
+first here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0
+last here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+list here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0 ! start: more ?0
+list here INT0 none waits ^C = on got=on end=0 rest=0 more ?0 ! start: more ?0
+program here INT0 int- waits ^C = on got=on end=0 rest=0 more ?0 ! start: more ?0
+program here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
+program here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+program here TERM0 none waits TERM = on got=on end=0 rest=0 more ?0
+program here TERM0 term- waits TERM = on got=on end=0 rest=0 more ?0
+program here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0
+sub-amp here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+sub-pipe here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
+sub-pipe here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+sub-sub here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
+sub-sub here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+subshell here INT0 int- waits ^C = on got=on end=0 rest=0 more ?0 ! start: more ?0
+subshell here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0
+subshell here INT0 none waits ^C = on got=on end=0 rest=0 more ?0
+subshell here TERM0 none waits TERM = on got=on end=0 rest=0 more ?0
+subshell here TERM0 term- waits TERM = on got=on end=0 rest=0 more ?0
+subshell here TSTP0 none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0
+subst here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0 ! start: on more ?0
+subst here INT0 none waits ^C = on got=on end=0 rest=0 more ?0 ! start: on more ?0

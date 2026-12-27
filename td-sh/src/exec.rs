@@ -616,15 +616,38 @@ impl Cwd {
     }
 }
 
+/// Who has a shell ignore a signal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ignorer {
+    /// The operator, with `trap ''`.
+    Trap,
+    /// Whoever started the shell, for good.
+    Start,
+    /// The shell, for as long as it has job control.
+    JobControl,
+}
+
 impl Shell {
-    /// What a wait in this shell gives up for: nothing under `trap '' INT`, which
-    /// a concurrent clone records without telling the kernel.
-    pub fn listening(&self) -> Interrupts {
-        let ignored = self.traps.get(&process::SIGINT);
-        if ignored.is_some_and(String::is_empty) {
-            Interrupts::Deaf
+    /// Who has this shell ignore `signo`, of whom the operator comes first. The
+    /// kernel has one answer for all threads, so it is asked at the start alone, and
+    /// a concurrent clone's trap is in its table only. A signal that something else
+    /// than an ignore was installed for is `Start`'s too.
+    pub fn ignorer(&self, signo: u8) -> Option<Ignorer> {
+        if self.traps.get(&signo).is_some_and(String::is_empty) {
+            Some(Ignorer::Trap)
+        } else if self.sig_may_set.get(&signo) == Some(&false) {
+            Some(Ignorer::Start)
         } else {
-            self.interrupts
+            (self.ignores_stops && crate::builtin::STOPS.contains(&signo))
+                .then_some(Ignorer::JobControl)
+        }
+    }
+
+    /// What a wait in this shell gives up for: nothing where it ignores SIGINT.
+    pub fn listening(&self) -> Interrupts {
+        match self.ignorer(process::SIGINT) {
+            Some(_) => Interrupts::Deaf,
+            None => self.interrupts,
         }
     }
 

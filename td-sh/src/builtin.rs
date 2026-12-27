@@ -8,7 +8,7 @@
 
 use crate::allocation::{format_in, push_str_in};
 use crate::ast::TimeFormat;
-use crate::exec::{Local, Shell, Sig, R};
+use crate::exec::{Ignorer, Local, Shell, Sig, R};
 use crate::interrupt::{Interrupted, Interrupts, KEYS};
 use crate::jobs::{Listing, Resumed};
 use crate::process::{self, write_fd};
@@ -1850,7 +1850,7 @@ fn signal_name(n: u8) -> String {
 /// recorded and printed like any other; only the kernel is left out of it.
 const SIGCHLD: u8 = 17;
 /// What a prompt with job control ignores: SIGTSTP and SIGTTOU.
-const STOPS: &[u8] = &[20, 22];
+pub(crate) const STOPS: &[u8] = &[20, 22];
 
 /// Whether td-sh may set `signo`'s disposition, asked of the kernel ONCE and
 /// remembered — dash's `sigmode`, and for the same reason: after the first
@@ -1933,12 +1933,13 @@ pub fn may_install(sh: &mut Shell, signo: u8) -> bool {
 ///
 /// Returns whether it succeeded, so a kernel that disagrees is REPORTED rather
 /// than leaving the table and the process describing different shells.
-fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -> bool {
+fn apply_disposition(sh: &mut Shell, signo: u8) -> bool {
     // dash is silent about the signals it may not move, and so is this: the trap
     // is still RECORDED, which is what `trap` prints.
     if !may_install(sh, signo) {
         return true;
     }
+    let ignored = sh.ignorer(signo) == Some(Ignorer::Trap);
     // A PIPELINE STAGE records and stops there. The kernel disposition is one
     // cell shared by every stage, and each stage's `Subshell` restores what it
     // saw when it changed one -- so with stages running at once a stage captures
@@ -1955,18 +1956,11 @@ fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -
     // either, for the same reason.
     if sh.concurrent {
         if let Some(member) = &mut sh.group {
-            member.ignore(signo, want == crate::sys::Disposition::Ignore);
+            member.ignore(signo, ignored);
         }
         return true;
     }
-    let ignored = want == crate::sys::Disposition::Ignore;
-    let want = match want {
-        crate::sys::Disposition::Default if sh.ignores_stops && STOPS.contains(&signo) => {
-            crate::sys::Disposition::Ignore
-        }
-        crate::sys::Disposition::Default => sh.interrupts.unignored(signo),
-        other => other,
-    };
+    let want = disposition(sh, signo);
     let prev = match crate::process::set_disposition(signo, want) {
         Ok(prev) => prev,
         Err(e) => {
@@ -1997,12 +1991,20 @@ fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -
     true
 }
 
+/// What this shell has the kernel do with a signal that is its to install.
+pub(crate) fn disposition(sh: &Shell, signo: u8) -> crate::sys::Disposition {
+    match sh.ignorer(signo) {
+        Some(_) => crate::sys::Disposition::Ignore,
+        None => sh.interrupts.unignored(signo),
+    }
+}
+
 /// Have an interactive shell survive Ctrl-C and Ctrl-\, until `stop_listening`.
 /// One it was started ignoring it goes on ignoring.
 pub fn start_listening(sh: &mut Shell) {
     sh.interrupts = Interrupts::listening();
     for &signo in KEYS {
-        if !apply_disposition(sh, signo, crate::sys::Disposition::Default) {
+        if !apply_disposition(sh, signo) {
             return;
         }
     }
@@ -2017,13 +2019,8 @@ pub fn start_listening(sh: &mut Shell) {
 pub fn ignore_stops(sh: &mut Shell, ignore: bool) {
     sh.ignores_stops = ignore;
     for &signo in STOPS {
-        let trapped = sh.traps.get(&signo).is_some_and(String::is_empty);
-        if !trapped && may_install(sh, signo) {
-            let wanted = match ignore {
-                true => crate::sys::Disposition::Ignore,
-                false => crate::sys::Disposition::Default,
-            };
-            let _ = crate::process::set_disposition(signo, wanted);
+        if may_install(sh, signo) {
+            let _ = crate::process::set_disposition(signo, disposition(sh, signo));
         }
     }
 }
@@ -2033,9 +2030,7 @@ pub fn ignore_stops(sh: &mut Shell, ignore: bool) {
 pub fn stop_listening(sh: &mut Shell) {
     sh.interrupts = Interrupts::Fatal;
     for &signo in KEYS {
-        if !sh.sig_installed.contains(&signo) {
-            apply_disposition(sh, signo, crate::sys::Disposition::Default);
-        }
+        apply_disposition(sh, signo);
     }
 }
 
@@ -2080,23 +2075,13 @@ fn trap(sh: &mut Shell, argv: &[String]) -> R<()> {
             code = 1;
             continue;
         };
-        let want = match action {
-            None | Some("-") => {
-                sh.change_traps(|traps| traps.remove(&signo));
-                crate::sys::Disposition::Default
-            }
-            Some(a) => {
-                sh.change_traps(|traps| traps.insert(signo, a.to_string()));
-                if a.is_empty() {
-                    crate::sys::Disposition::Ignore
-                } else {
-                    crate::sys::Disposition::Default
-                }
-            }
+        match action {
+            None | Some("-") => sh.change_traps(|traps| traps.remove(&signo)),
+            Some(a) => sh.change_traps(|traps| traps.insert(signo, a.to_string())),
         };
         // The table is written first, so `trap` reports what was asked for even
         // when the kernel would not take it -- dash records unconditionally too.
-        if !apply_disposition(sh, signo, want) {
+        if !apply_disposition(sh, signo) {
             code = 1;
         }
     }
@@ -8160,11 +8145,8 @@ mod tests {
         super::prime_signal_entries(&mut sh);
         let mut trapping = crate::process::fork_shell(&sh);
         let trapped = during(Box::new(move || {
-            assert!(super::apply_disposition(
-                &mut trapping,
-                2,
-                sys::Disposition::Ignore
-            ));
+            trapping.traps.insert(2, String::new());
+            assert!(super::apply_disposition(&mut trapping, 2));
             Some(trapping)
         }));
         assert!(ignored(2), "a trap was undone");
@@ -8172,11 +8154,8 @@ mod tests {
 
         let _ = sys::signal_set(2, sys::Disposition::Default);
         let mut leaving = crate::process::fork_shell(&sh);
-        assert!(super::apply_disposition(
-            &mut leaving,
-            2,
-            sys::Disposition::Ignore
-        ));
+        leaving.traps.insert(2, String::new());
+        assert!(super::apply_disposition(&mut leaving, 2));
         during(Box::new(move || {
             drop(leaving);
             None

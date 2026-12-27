@@ -781,8 +781,7 @@ fn read_complete(
     // abandons the line and sets `$?`, and the action does not run, as it does
     // not for an interrupt that reaches a running command. It is where td-sh
     // differs from dash, which runs the action.
-    let ignored_on_entry = !builtin::may_set_signal(sh, SIGINT);
-    let interruptible = !ignored_on_entry && !sh.traps.get(&SIGINT).is_some_and(String::is_empty);
+    let interruptible = process::dies_of_interrupt(sh);
     editor.set_terminal(sh.get_var("TERM").as_deref());
     let home = sh.get_var("HOME");
     let user = sh.get_var("USER").or_else(|| sh.get_var("LOGNAME"));

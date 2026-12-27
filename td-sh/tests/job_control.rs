@@ -2075,6 +2075,8 @@ fn a_reset_trap_stops_nothing_of_the_prompts_own() -> Result<(), Box<dyn std::er
         (":", "trap - TSTP;"),
         (":", "trap '' TSTP; trap - TSTP;"),
         (":", ": \"$(trap - TSTP)\";"),
+        ("trap '' TSTP", ": | { trap - TSTP;"),
+        (":", "trap '' TSTP; : | { trap - TSTP;"),
     ] {
         shell.shown(typed)?;
         let end = if within.contains('{') { "; }" } else { "" };

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::{plan_redirection, AndOr, Cmd, List, Plan, PlanError, Redir, Sep, Stage, STDOUT};
 use crate::exec::{
-    self, Shell, Sig, EACCES, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, R,
+    self, Ignorer, Shell, Sig, EACCES, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, R,
 };
 use crate::fd_exec::Gate;
 use crate::interrupt::{Interrupted, Interrupts, Worker};
@@ -926,8 +926,8 @@ enum StageError {
 /// Asked of the shell and never of the kernel, whose disposition is one for every
 /// thread: a stage or a job changes its traps without moving it, and a standing
 /// guard has it say `Ignore` of a shell that is only busy.
-pub(super) fn dies_of_interrupt(sh: &mut Shell) -> bool {
-    sh.listening() != Interrupts::Deaf && crate::builtin::may_set_signal(sh, SIGINT)
+pub(super) fn dies_of_interrupt(sh: &Shell) -> bool {
+    sh.listening() != Interrupts::Deaf
 }
 
 /// End an in-process clone an interrupt reached, and answer whether the interrupt
@@ -1490,13 +1490,15 @@ fn spawn_uninherited(
             continue;
         }
         let spared = sh.interrupts == Interrupts::Deaf && HELD.contains(&sig);
-        want.push(
-            if spared || sh.traps.get(&sig).is_some_and(String::is_empty) {
-                (sig, crate::sys::Disposition::Ignore)
-            } else {
-                (sig, sh.interrupts.unignored(sig))
-            },
-        );
+        let wanted = match sh.ignorer(sig) {
+            // Neither is a controlled child's.
+            Some(Ignorer::JobControl | Ignorer::Start) if controlled => {
+                crate::sys::Disposition::Default
+            }
+            _ if spared => crate::sys::Disposition::Ignore,
+            _ => crate::builtin::disposition(sh, sig),
+        };
+        want.push((sig, wanted));
     }
 
     // Under the guard's lock, so two stages cannot interleave here and neither

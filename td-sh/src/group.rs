@@ -44,7 +44,7 @@
 //! with no holder (`jobs::Offer`).
 
 use crate::ast::AndOr;
-use crate::exec::{Shell, Sig, Var, R};
+use crate::exec::{Ignorer, Shell, Sig, Var, R};
 use crate::fd_exec::{Child, Modes, TerminalJob};
 use crate::interrupt::{Interrupted, Interrupts, Worker, TICK, TICK_MS};
 use crate::process::{self, Subshell};
@@ -1029,7 +1029,7 @@ impl Holder {
         }
         let mut command = Command::new(process::SELF_EXE);
         command.arg0(HOLDER).env_clear().current_dir("/");
-        let ignores = |signo| sh.traps.get(&signo).is_some_and(String::is_empty);
+        let ignores = |signo| sh.ignorer(signo) == Some(Ignorer::Trap);
         Self::lead(&mut command, sh.listening(), ignores)
     }
 
