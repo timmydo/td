@@ -414,6 +414,30 @@ What td-db keeps for it all:
 | Operation receipts | none | every write | td-db-server's writer, 1,024 a step, after an hour | the store grows by about 100 bytes a write |
 | The trigram index's document numbers and its total | 32 bits | a message | document numbers are not used again; the total falls when parts are merged | past 2^32 word parts, three to four million messages, the merges stop: mail still comes, searching slows |
 
+## What holds each scan
+
+A command that reaches a `scan` before it is through fails, now and every time
+after, so each needs a reason why it cannot. `src/tests/limits.rs` compares this
+table with the scans of every command. A query needs none: at its `scan` it ends
+the page and goes on with the next.
+
+| Command | Its scans | What holds them |
+| --- | --- | --- |
+| release_canceled | 1,001 / 1,001 | a message's recipients, numbered 0 to 999 by the check of `recipients`, and the end |
+| route_health_reset | 1,001 | the same |
+| submission_expire | 1,001 | the same |
+| recovery_quarantine | 1,001 | the same |
+| attempt_settle | 1,001 / 1,001 / 1,001 / 4 | the same; the last is as `notice_publish`'s |
+| submission_cancel | 1,001 / 1,001 / 4 | the same; the last is as `notice_publish`'s |
+| notice_publish | 4 | two queued messages of one body, each an entry and a row, of which one is enough |
+| account_folder | 257 | the few folders that a new account has so far |
+| keywords_add | 1,280 | 1,024 memberships, which the statement has counted before, and the ends of its 256 messages |
+| keywords_remove | 1,280 | the same |
+| attempts_reclaim | 128 | the 64 attempts it is given, and their ends |
+| expiry_batch_publish | 17 / 17 / 17 | the eight messages, two visits each, that the same transaction gave up on, which the statement has counted before |
+| acme_forget | 49 / 17 | three logins with 16 certificates each, which `bindings_clear` holds; the 16 slots of `acme_profiles` |
+| materials_prune | 1,024 | the two secrets of the configuration in use, and one or two for each operator command that ended between storing them and using them: 64 of those go with each selection |
+
 ## Category 3
 
 - **Pages evicted between sends.** td-db pins every page a run reaches
@@ -445,7 +469,7 @@ What td-db keeps for it all:
   send, so no command's scan may rest on a cap the configuration sets or
   on how many rows an account happens to keep: what a scan walks is held
   by a key's own check, by the length of an argument, or by the same
-  transaction.
+  transaction. "What holds each scan" names it for each command.
 - **Deletes whose bound rests on a cap.** A capped delete with a check
   or a foreign key after it fails when rows pass its `limit`, from an
   import, a restore or a raised configuration ceiling, and then at every

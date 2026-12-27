@@ -636,3 +636,47 @@ fn everything_that_can_fill_says_what_empties_it() {
     let tdb = "command a() {\n  x\n        else quota;\n}\ncommand b() {\n  -- else busy;\n}\n";
     assert_eq!(guarded(tdb), ["a"]);
 }
+
+/// Every command that looks through rows, and how many each time.
+fn scans(tdb: &str) -> Vec<(&str, Vec<u128>)> {
+    let mut found: Vec<(&str, Vec<u128>)> = Vec::new();
+    let mut name = None;
+    for line in code(tdb, "--") {
+        if line.starts_with("query ") {
+            name = None;
+        }
+        if let Some(rest) = line.strip_prefix("command ") {
+            name = rest.split('(').next();
+        }
+        let Some(name) = name else { continue };
+        for after in line.split(" scan ").skip(1) {
+            let scan = bounds(after)[0];
+            match found.last_mut() {
+                Some((last, scans)) if *last == name => scans.push(scan),
+                _ => found.push((name, vec![scan])),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn every_scan_of_a_command_says_what_holds_it() {
+    let section = LIMITS.split("\n## What holds each scan\n").nth(1).unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    let rows = section.lines().filter(|line| line.starts_with('|')).skip(2);
+    let mut listed: Vec<_> = rows
+        .map(|row| {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            assert!(!cells[3].is_empty(), "{row}");
+            let scans = cells[2].split(" / ").map(|n| number(n).unwrap());
+            (cells[1], scans.collect())
+        })
+        .collect();
+    listed.sort();
+    assert!(listed.len() > 10);
+    assert_eq!(listed, scans(STATEMENTS));
+    let tdb = "query q() {\n  limit 1 scan 9\n}\ncommand c() {\n  limit 2 scan 7;\n  -- scan 5\n        scan 6);\n}\n";
+    assert_eq!(scans(tdb), [("c", vec![7, 6])]);
+}
