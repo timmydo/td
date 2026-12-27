@@ -18265,7 +18265,13 @@ mod tests {
                 }
             );
         }
-        for name in ["td-db", "td-db-server", "td-install", "td-layout"] {
+        for name in [
+            "td-busd",
+            "td-db",
+            "td-db-server",
+            "td-install",
+            "td-layout",
+        ] {
             assert_eq!(
                 host.iter()
                     .filter(|cmd| cmd.starts_with("cargo test ")
