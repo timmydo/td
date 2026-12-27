@@ -29,16 +29,20 @@ enum Work {
 
 struct Repair<'a> {
     relay: &'a Relay<'a>,
-    revision: u64,
+    /// The closed state, unless something else has opened the route.
+    revision: Option<u64>,
     at: i64,
 }
 impl Step for Repair<'_> {}
 impl Plan for Repair<'_> {
     fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
+        let Some(revision) = self.revision else {
+            return Ok(());
+        };
         let values = [
             Value::Text(self.relay.route),
             Value::Bytes(&DESTINATION),
-            Value::Uint(self.revision),
+            Value::Uint(revision),
             Value::Time(self.at),
         ];
         calls.add_unnumbered("route_health_repair", &values)
@@ -125,10 +129,11 @@ impl Worker<'_, '_> {
     /// refused before, or the smart host a certificate that is right.
     fn repair(&mut self, state: State) -> Result<Turn, Error> {
         let relay = self.relay;
-        self.commit(None, |_, now| {
+        self.commit(None, |db, now| {
+            let same = health(db, relay)?.is_some_and(|now| now.revision == state.revision);
             Ok(Repair {
                 relay,
-                revision: state.revision,
+                revision: same.then_some(state.revision),
                 at: now.at,
             })
         })?;

@@ -930,6 +930,51 @@ fn a_store_that_is_slow_once_does_not_keep_a_message_from_being_given_up() {
 }
 
 #[test]
+fn a_smart_host_that_somebody_else_opened_is_used_at_once() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let id = message(&site);
+    drain(&process.relay(site.service()), &mut Closed(Failure::Auth));
+    std::thread::sleep(2 * FLOOR);
+    select(&site);
+    let [(tell, told), (go, gone)] = [std::sync::mpsc::channel(), std::sync::mpsc::channel()];
+    let gone = Mutex::new(gone);
+    // The first change takes the route, and the second one opens it.
+    let slow = Relay::with(&site.run, Role::Relay, move |before| {
+        if before == 1 {
+            tell.send(()).unwrap();
+            gone.lock().unwrap().recv().unwrap();
+        }
+        None
+    });
+    let run = slow.run();
+    let service = Service {
+        run: &run,
+        ..site.service()
+    };
+    let mut relay = process.relay(service);
+    relay.patience.change = Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let step = scope.spawn(|| relay.step(&mut Closed(Failure::Network)));
+        told.recv().unwrap();
+        let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+        let open = [
+            Value::Bytes(ALICE.as_bytes()),
+            Value::Text("smarthost"),
+            Value::Bytes(&crate::tddb::service::DESTINATION),
+            Value::Uint(1),
+            Value::Time(same().unwrap()),
+        ];
+        call(&mut db, "route_health_repair", &open).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(step.join().unwrap(), Ok(Turn::Done));
+        let mut host = SmartHost::new(scope, &polite);
+        until(&site, &relay, &mut host, &id, |states| states == [4, 4]);
+        assert_eq!(host.taken().len(), 1);
+    });
+}
+
+#[test]
 fn a_message_the_store_does_not_give_is_not_held_against_the_smart_host() {
     let from = "where s.account = $account and s.id = $submission and s.completed_at is null
 }";
