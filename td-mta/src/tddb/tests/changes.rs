@@ -419,6 +419,17 @@ fn a_list_that_the_store_may_have_cut_is_never_taken_for_the_whole() {
         let (words, more) = view.email_keywords(first, None, 256).unwrap();
         assert_eq!((words.len(), more), (2, true));
     });
+    // The last page of a conversation may be empty.
+    for reply in ["fifth@", "sixth@"] {
+        let to = "References: <first@sender.test>\r\n";
+        let mail = MESSAGE.replace("first@", reply);
+        deliver(site.service(), TO, &format!("{to}{mail}"));
+    }
+    let get = |method, ids: &Json| ask(site.service(), &site.password, method, json!({"ids": ids}));
+    let thread = &get("Email/get", &json!([local(first)]))["list"][0]["threadId"];
+    let thread = get("Thread/get", &json!([thread]));
+    let ids = thread["list"][0]["emailIds"].as_array();
+    assert_eq!(ids.map(|ids| ids.len()), Some(6), "{thread}");
 }
 
 /// Where `email` is, how it is marked, and the state this was read in.

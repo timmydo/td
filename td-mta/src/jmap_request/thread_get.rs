@@ -153,9 +153,6 @@ impl Worker<'_, '_, '_, '_, '_> {
                         page = view
                             .thread_emails(id, Some(after), window)?
                             .ok_or(Error::State)?;
-                        if page.emails.is_empty() {
-                            return Err(Error::State);
-                        }
                     }
                     self.append(b"]")?;
                 }

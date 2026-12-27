@@ -1,7 +1,7 @@
 //! Filling the search index: the text of each message that has none there.
 use super::{
     publish::{refusal, until, upload},
-    service::{capacity, id, uint, Service},
+    service::{capacity, id, sequence_within, uint, Service},
     view::{digest, read_body, successor, Body},
     RoleSocket,
 };
@@ -167,6 +167,10 @@ fn lacking(
         else {
             return Err(snapshot::Error::Integrity);
         };
+        let last = uint(row, 2)?;
+        for column in [3, 7] {
+            sequence_within(row, column, last)?;
+        }
         Ok(Lacking {
             account: id(row, 0)?,
             blob: id(row, 1)?,
