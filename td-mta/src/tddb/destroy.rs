@@ -10,7 +10,7 @@ use crate::{
     ids::{AccountId, EmailId},
     ports::Error,
 };
-use td_alloc::Budget;
+use td_alloc::{Budget, BudgetVec};
 use td_db_types::Value;
 use td_mta_schema::{
     fit::{
@@ -42,7 +42,7 @@ pub(super) struct Deletions {
     pub results: Vec<UpdateResult>,
     items: Vec<Item>,
     /// Each of these in order and once.
-    folders: Vec<Id>,
+    folders: BudgetVec<Id>,
     threads: Vec<Id>,
     blobs: Vec<Id>,
     counts: DestroyBatch,
@@ -103,7 +103,7 @@ impl Deletions {
             .ok_or(snapshot::Error::Integrity)?;
         let mut plan = Self {
             results,
-            folders: Vec::new(),
+            folders: BudgetVec::new(budget).map_err(capacity)?,
             threads: distinct(budget, &items, |item| item.thread)?,
             blobs: distinct(budget, &items, |item| item.blob)?,
             counts: DestroyBatch {
@@ -130,17 +130,16 @@ impl Deletions {
         last: u64,
     ) -> Result<(), snapshot::Error> {
         let counts = &mut self.counts;
-        let mut held = Vec::new();
+        let mut held = BudgetVec::new(budget).map_err(capacity)?;
         // A folder and a conversation with an email in it.
-        let mut pairs: Vec<Pair> = Vec::new();
+        let mut pairs: BudgetVec<Pair> = BudgetVec::new(budget).map_err(capacity)?;
         for part in self.items.chunks_mut(FILED) {
             let emails = Ids::new(budget, FILED, part.iter().map(|item| &item.email))?;
-            memberships(budget, db, account, last, &emails, &mut held)?;
+            memberships(db, account, last, &emails, &mut held)?;
             for item in part {
                 let own = of(&held, &item.email)?;
                 for (_, folder) in own {
-                    td_alloc::push_in(budget, &mut pairs, (*folder, item.thread))
-                        .map_err(capacity)?;
+                    pairs.try_push((*folder, item.thread)).map_err(capacity)?;
                 }
                 counts.memberships += own.len() as u64;
                 item.wide = destroys_wide(own.len() as u64, 0, item.recipients);
@@ -177,9 +176,11 @@ impl Deletions {
         pairs.sort_unstable();
         pairs.dedup();
         counts.mailbox_threads = pairs.len() as u64;
-        pairs.dedup_by_key(|(folder, _)| *folder);
-        self.folders = with_capacity(budget, pairs.len())?;
-        self.folders.extend(pairs.iter().map(|(folder, _)| *folder));
+        for (folder, _) in &pairs {
+            if self.folders.last() != Some(folder) {
+                self.folders.try_push(*folder).map_err(capacity)?;
+            }
+        }
         Ok(())
     }
 }
@@ -198,7 +199,7 @@ fn distinct(
 
 impl Plan for Deletions {
     fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget);
+        let mut calls = Calls::new(budget)?;
         if self.items.is_empty() {
             return Ok(calls);
         }

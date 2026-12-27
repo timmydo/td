@@ -15,6 +15,7 @@ use crate::{
     },
     sync::{QueryState, QueryType},
 };
+use td_alloc::{BudgetVec, Buffer};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mime::time::Deadline;
@@ -43,6 +44,8 @@ const MESSAGES: Charge = Charge {
 };
 
 type Id = [u8; 16];
+/// As many as the account has. Their memory counts against the budget.
+type Emails = BudgetVec<(i64, Id)>;
 
 /// The text kept of one message, and the message it was taken from.
 #[derive(Clone, Copy)]
@@ -65,10 +68,10 @@ pub(super) struct Found {
     bounds: Bounds,
     term: String,
     /// None if they are too many to be told apart from all others.
-    list: Option<Vec<(i64, Id)>>,
+    list: Option<Emails>,
     /// Those in `list` whose text in the index, if it has one, lacks the term,
     /// in the order of their ids.
-    open: Vec<Id>,
+    open: BudgetVec<Id>,
 }
 
 /// What is left for reading messages that the index lacks.
@@ -106,7 +109,7 @@ impl View<'_, '_> {
             let found = match view.found.take().filter(same) {
                 Some(found) => found,
                 None => {
-                    let mut open = Vec::new();
+                    let mut open = BudgetVec::new(view.budget).map_err(capacity)?;
                     Found {
                         identity: view.identity,
                         snapshot: view.snapshot,
@@ -207,17 +210,17 @@ impl View<'_, '_> {
         &mut self,
         query: &EmailQuery,
         term: &str,
-        open: &mut Vec<Id>,
-    ) -> Result<Option<Vec<(i64, Id)>>, snapshot::Error> {
+        open: &mut BudgetVec<Id>,
+    ) -> Result<Option<Emails>, snapshot::Error> {
+        let mut list = Emails::new(self.budget).map_err(capacity)?;
         let mailbox = match query.scope {
             EmailScope::All => None,
             EmailScope::Mailbox(mailbox) => Some(mailbox),
-            EmailScope::Empty => return Ok(Some(Vec::new())),
+            EmailScope::Empty => return Ok(Some(list)),
         };
         let Some(range) = Range::of(query.after, query.before) else {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(list));
         };
-        let mut list = Vec::new();
         if self.indexed(mailbox, range, term, &mut list)? == Extent::Cut {
             return Ok(None);
         }
@@ -225,12 +228,15 @@ impl View<'_, '_> {
         list.dedup();
         // Some of these are in the index with a part of their text, and may be
         // in the list already.
-        let mut rest = Vec::new();
+        let mut rest = Emails::new(self.budget).map_err(capacity)?;
         self.unindexed(mailbox, range, &mut rest)?;
-        rest.retain(|email| list.binary_search(email).is_err());
+        let found = list.len();
         for email in rest {
-            td_alloc::push_in(self.budget, open, email.1).map_err(capacity)?;
-            td_alloc::push_in(self.budget, &mut list, email).map_err(capacity)?;
+            let found = list.get(..found).unwrap_or_default();
+            if found.binary_search(&email).is_err() {
+                open.try_push(email.1).map_err(capacity)?;
+                list.try_push(email).map_err(capacity)?;
+            }
         }
         open.sort_unstable();
         list.sort_unstable();
@@ -248,7 +254,7 @@ impl View<'_, '_> {
         mailbox: Option<MailboxId>,
         range: Range,
         term: &str,
-        list: &mut Vec<(i64, Id)>,
+        list: &mut Emails,
     ) -> Result<Extent, snapshot::Error> {
         let account = self.identity.account;
         let args = [Value::Bytes(account.as_bytes()), VERSION, Value::Text(term)];
@@ -261,7 +267,7 @@ impl View<'_, '_> {
         if extent == Extent::Cut {
             return Ok(extent);
         }
-        let (budget, last) = (self.budget, self.last());
+        let last = self.last();
         // The same texts, each with its first emails.
         let most = Some((texts, TOGETHER));
         let names = ("search_candidates", "search_candidates_in");
@@ -271,12 +277,12 @@ impl View<'_, '_> {
             Value::Time(range.lower),
             Value::Time(range.upper),
         ];
-        let mut held: Vec<(Id, Id)> = Vec::new();
+        let mut held: BudgetVec<(Id, Id)> = BudgetVec::new(self.budget).map_err(capacity)?;
         let extent = self.matching(names, mailbox, &rest, most, |row| {
             let email = id(row, 1)?;
             listed_within(row, 3, last)?;
-            td_alloc::push_in(budget, &mut held, (id(row, 0)?, email)).map_err(capacity)?;
-            td_alloc::push_in(budget, list, (time(row, 2)?, email)).map_err(capacity)
+            held.try_push((id(row, 0)?, email)).map_err(capacity)?;
+            list.try_push((time(row, 2)?, email)).map_err(capacity)
         })?;
         held.sort_unstable();
         for held in held.chunk_by(|(one, _), (other, _)| one == other) {
@@ -306,7 +312,7 @@ impl View<'_, '_> {
         &mut self,
         mailbox: Option<MailboxId>,
         range: Range,
-        list: &mut Vec<(i64, Id)>,
+        list: &mut Emails,
     ) -> Result<(), snapshot::Error> {
         let mut from = [0; 16];
         loop {
@@ -331,15 +337,15 @@ impl View<'_, '_> {
         names: (&str, &str),
         mailbox: Option<MailboxId>,
         rest: &[Value<'_>],
-        list: &mut Vec<(i64, Id)>,
+        list: &mut Emails,
     ) -> Result<Option<Id>, snapshot::Error> {
-        let (budget, known) = (self.budget, self.last());
+        let known = self.last();
         let mut last = None;
         let extent = self.matching(names, mailbox, rest, None, |row| {
             listed_within(row, 2, known)?;
             let email = id(row, 0)?;
             last = Some(email);
-            td_alloc::push_in(budget, list, (time(row, 1)?, email)).map_err(capacity)
+            list.try_push((time(row, 1)?, email)).map_err(capacity)
         })?;
         Ok(last.filter(|_| extent == Extent::Cut))
     }
@@ -402,28 +408,23 @@ impl View<'_, '_> {
         let Some(text) = self.text(email)? else {
             return Ok(None);
         };
-        let mut fields = Vec::new();
-        loop {
-            self.check()?;
-            let start = fields.len();
-            let room = PART.min((SearchFields::MAX_ENCODED + 1).saturating_sub(start));
-            td_alloc::resize_in(self.budget, &mut fields, start + room, 0u8)
-                .map_err(|_| Error::Capacity)?;
-            let part = fields.get_mut(start..).unwrap_or_default();
-            if part.is_empty() {
-                return Ok(None);
-            }
+        let mut part = Buffer::filled(self.budget, PART, 0u8).map_err(|_| Error::Capacity)?;
+        let mut fields = BudgetVec::new(self.budget).map_err(|_| Error::Capacity)?;
+        while fields.len() <= SearchFields::MAX_ENCODED {
+            let start = fields.len() as u64;
             let count = self.keep(|view| {
                 view.db
-                    .blob_read(&text.fields, start as u64, part)
+                    .blob_read(&text.fields, start, &mut part)
                     .map_err(snapshot::Error::Client)
             })?;
             let bytes = count as u64;
             spend(work, clock, 4 * bytes, 1 + bytes.div_ceil(4096))?;
-            fields.truncate(start + count);
             if count == 0 {
                 break;
             }
+            fields
+                .try_extend_from_slice(part.get(..count).unwrap_or_default())
+                .map_err(|_| Error::Capacity)?;
         }
         let found = search::digest(&text.digest, text.length, &fields, self.end)?;
         if found != text.expected {

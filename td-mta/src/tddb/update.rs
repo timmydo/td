@@ -17,7 +17,7 @@ use crate::{
         EmailUpdateRequest, UploadError,
     },
 };
-use td_alloc::Budget;
+use td_alloc::{Budget, BudgetVec};
 use td_db_types::Value;
 use td_mta_schema::{
     fit::{FlagBatch, KEYWORD_CALL_MEMBERSHIPS, TXN_ROW_WRITES},
@@ -55,9 +55,9 @@ struct Updates {
     results: Vec<UpdateResult>,
     items: Vec<Item>,
     /// A folder and an email that leaves or enters it, in that order.
-    removed: Vec<Pair>,
-    added: Vec<Pair>,
-    folders: Vec<Id>,
+    removed: BudgetVec<Pair>,
+    added: BudgetVec<Pair>,
+    folders: BudgetVec<Id>,
 }
 
 impl EmailMutator for Changes<'_> {
@@ -152,9 +152,9 @@ impl Updates {
         let mut plan = Self {
             results: with_capacity(budget, updates.len())?,
             items: with_capacity(budget, updates.len())?,
-            removed: Vec::new(),
-            added: Vec::new(),
-            folders: Vec::new(),
+            removed: BudgetVec::new(budget).map_err(capacity)?,
+            added: BudgetVec::new(budget).map_err(capacity)?,
+            folders: BudgetVec::new(budget).map_err(capacity)?,
         };
         for update in updates {
             let email = *update.email.as_bytes();
@@ -200,7 +200,7 @@ impl Updates {
     ) -> Result<(), snapshot::Error> {
         let filed = |item: &&mut Item| item.seen.is_some() || item.target.is_some();
         let mut items = self.items.iter_mut().filter(filed);
-        let mut held = Vec::new();
+        let mut held = BudgetVec::new(budget).map_err(capacity)?;
         loop {
             let mut part: [_; FILED] = std::array::from_fn(|_| items.next());
             let emails = part.iter().flatten().map(|item| &item.email);
@@ -208,12 +208,12 @@ impl Updates {
             if emails.is_empty() {
                 return Ok(());
             }
-            memberships(budget, db, account, last, &emails, &mut held)?;
+            memberships(db, account, last, &emails, &mut held)?;
             for item in part.iter_mut().flatten() {
                 let own = of(&held, &item.email)?;
                 let seen = item.seen.is_some();
-                let add = |list: &mut Vec<_>, folder: &Id| {
-                    td_alloc::push_in(budget, list, (*folder, item.email)).map_err(capacity)
+                let add = |list: &mut BudgetVec<_>, folder: &Id| {
+                    list.try_push((*folder, item.email)).map_err(capacity)
                 };
                 let mut stays = own.len();
                 let mut moved = false;
@@ -226,13 +226,13 @@ impl Updates {
                     }
                     if !present {
                         add(&mut self.added, target)?;
-                        td_alloc::push_in(budget, &mut self.folders, *target).map_err(capacity)?;
+                        self.folders.try_push(*target).map_err(capacity)?;
                     }
                 }
                 item.held = if seen { stays as u64 } else { 0 };
                 for (_, folder) in own {
                     if seen || item.target.is_some_and(|target| target != *folder) {
-                        td_alloc::push_in(budget, &mut self.folders, *folder).map_err(capacity)?;
+                        self.folders.try_push(*folder).map_err(capacity)?;
                     }
                 }
                 if !moved {
@@ -249,7 +249,7 @@ impl Updates {
 
 impl Plan for Updates {
     fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget);
+        let mut calls = Calls::new(budget)?;
         if self.items.is_empty() {
             return Ok(calls);
         }

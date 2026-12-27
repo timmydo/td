@@ -16,7 +16,7 @@ use crate::{
     ports::{CommitFailure, Error},
 };
 use std::{cell::RefCell, ops::Range, time::Instant};
-use td_alloc::Budget;
+use td_alloc::{Budget, BudgetVec};
 use td_crypto::{Entropy, SystemEntropy};
 use td_db_client::wire::{AbortReason, Arg, CallIn};
 use td_db_types::Value;
@@ -185,8 +185,7 @@ impl Changes<'_> {
         ]
         .map(Arg::Value);
         let budget = self.service.budget;
-        let count = calls.list.len();
-        let mut args = td_alloc::with_capacity_in(budget, count).map_err(|_| Error::Capacity)?;
+        let mut args = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
         for call in &calls.list {
             let mut row = [Arg::Value(Value::Null); 6];
             let values = [account, Value::Uint(next)];
@@ -198,13 +197,13 @@ impl Changes<'_> {
                 *slot = arg;
                 used += 1;
             }
-            args.push((row, used));
+            args.try_push((row, used)).map_err(|_| Error::Capacity)?;
         }
-        let mut all = td_alloc::with_capacity_in(budget, count + 1).map_err(|_| Error::Capacity)?;
+        let mut all = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
         let mut add = |name, args| {
             let statement = db.statement(name).ok_or(Error::Corrupt)?;
-            all.push(CallIn { statement, args });
-            Ok::<_, Error>(())
+            all.try_push(CallIn { statement, args })
+                .map_err(|_| Error::Capacity)
         };
         add("publish_begin", begin.as_slice())?;
         for (call, (row, used)) in calls.list.iter().zip(&args) {
@@ -217,9 +216,8 @@ impl Changes<'_> {
 /// The calls of one transaction after `publish_begin`. Each takes the
 /// account and the number of the change, then its own values and ids.
 pub(super) struct Calls<'a> {
-    budget: &'a Budget,
-    ids: Vec<Value<'a>>,
-    list: Vec<Call<'a>>,
+    ids: BudgetVec<Value<'a>>,
+    list: BudgetVec<Call<'a>>,
 }
 
 struct Call<'a> {
@@ -230,17 +228,18 @@ struct Call<'a> {
 }
 
 impl<'a> Calls<'a> {
-    pub(super) fn new(budget: &'a Budget) -> Self {
-        Self {
-            budget,
-            ids: Vec::new(),
-            list: Vec::new(),
-        }
+    pub(super) fn new(budget: &Budget) -> Result<Self, Error> {
+        Ok(Self {
+            ids: BudgetVec::new(budget).map_err(|_| Error::Capacity)?,
+            list: BudgetVec::new(budget).map_err(|_| Error::Capacity)?,
+        })
     }
 
     /// Give the next call to be added this id too.
     pub(super) fn id(&mut self, id: &'a Id) -> Result<(), Error> {
-        td_alloc::push_in(self.budget, &mut self.ids, Value::Bytes(id)).map_err(|_| Error::Capacity)
+        self.ids
+            .try_push(Value::Bytes(id))
+            .map_err(|_| Error::Capacity)
     }
 
     pub(super) fn add(
@@ -254,7 +253,7 @@ impl<'a> Calls<'a> {
             values,
             ids: start..self.ids.len(),
         };
-        td_alloc::push_in(self.budget, &mut self.list, call).map_err(|_| Error::Capacity)
+        self.list.try_push(call).map_err(|_| Error::Capacity)
     }
 
     /// Add a call for the ids given since the last one, if there are any.

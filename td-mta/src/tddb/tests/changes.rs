@@ -315,7 +315,7 @@ fn a_device_revoked_before_a_change_is_not_told_that_there_is_none() {
     struct Nothing;
     impl Plan for Nothing {
         fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-            Ok(Calls::new(budget))
+            Calls::new(budget)
         }
     }
     let site = Site::new();

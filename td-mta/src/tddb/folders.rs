@@ -165,7 +165,7 @@ impl MailboxMutator for Changes<'_> {
 
 impl Plan for Creations<'_> {
     fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget);
+        let mut calls = Calls::new(budget)?;
         let made = self.entries.iter().zip(&self.results);
         let made = made.filter(|(_, result)| matches!(result, ResultEntry::Created(_)));
         for (ordinal, (entry, _)) in (0u64..).zip(made) {
@@ -182,7 +182,7 @@ impl Plan for Creations<'_> {
 
 impl Plan for Deletion {
     fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget);
+        let mut calls = Calls::new(budget)?;
         if self.result == MailboxDeleteResult::Destroyed {
             let folder = Some(Value::Bytes(&self.folder));
             calls.add("mailbox_destroy", [folder, None, None])?;

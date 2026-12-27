@@ -636,6 +636,42 @@ fn a_row_of_the_index_that_contradicts_its_text_is_not_believed() {
 }
 
 #[test]
+fn what_a_search_holds_counts_against_the_memory() {
+    use crate::admission::work::{Charge, Meter};
+    let site = Site::new();
+    let words = "harbour ".repeat(9).trim_end().to_owned() + "\r\n";
+    let long = format!("From: carol@sender.test\r\n\r\n{}", words.repeat(40_000));
+    deliver(site.service(), TO, &long);
+    assert_eq!(index(&site), (1, 0));
+    let email = all(&site, EmailScope::All, true, 1).0[0];
+    let device = Presented::parse(site.password.expose()).unwrap();
+    let clock = RuntimeClock::new();
+    let end = Instant::now() + Duration::from_secs(300);
+    let until = clock.deadline_before(end).unwrap();
+    let read = |budget: usize| {
+        let budget = Budget::new(budget).unwrap();
+        let service = Service {
+            budget: &budget,
+            ..site.service()
+        };
+        let mut entropy = SystemEntropy::try_new().unwrap();
+        service.view(ALICE, &device, end, &mut entropy, |view| {
+            let much = Charge {
+                io_bytes: 1 << 30,
+                records: 1 << 30,
+                output_bytes: 1 << 30,
+                unlinks: 0,
+            };
+            view.prefetch(&[email]).unwrap();
+            let fields = view.search_fields(email, &mut Meter::new(until, much), &clock);
+            fields.map(|fields| fields.is_some())
+        })
+    };
+    assert_eq!(read(16 << 20), Ok(Ok(true)));
+    assert_eq!(read(2 << 20), Ok(Err(Error::Capacity)));
+}
+
+#[test]
 fn an_email_that_came_into_a_folder_after_the_last_change_is_damage() {
     let changed = "m.changed as membership_changed";
     let ahead = "m.changed + 1000 as membership_changed";

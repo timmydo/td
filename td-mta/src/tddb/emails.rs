@@ -5,7 +5,7 @@ use super::{
     RoleSocket,
 };
 use crate::{ids::AccountId, storage::mailboxes::MAX_MAILBOXES};
-use td_alloc::Budget;
+use td_alloc::{Budget, BudgetVec};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mta_schema::{
@@ -64,12 +64,11 @@ pub(super) const FILED: usize = 15;
 
 /// Each of at most [`FILED`] emails with each folder it is in, in order.
 pub(super) fn memberships(
-    budget: &Budget,
     db: &mut Writer<'_, RoleSocket>,
     account: AccountId,
     last: u64,
     emails: &Ids<'_>,
-    held: &mut Vec<Pair>,
+    held: &mut BudgetVec<Pair>,
 ) -> Result<(), snapshot::Error> {
     held.clear();
     // One more than an email may have.
@@ -77,7 +76,7 @@ pub(super) fn memberships(
     emails.query(db, "email_memberships", account, each, |row| {
         sequence_within(row, 2, last)?;
         sequence_within(row, 3, last)?;
-        td_alloc::push_in(budget, held, (id(row, 0)?, id(row, 1)?)).map_err(capacity)
+        held.try_push((id(row, 0)?, id(row, 1)?)).map_err(capacity)
     })?;
     held.sort_unstable();
     Ok(())
