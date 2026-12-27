@@ -298,8 +298,10 @@ the certificate's key to the two services that show it.
 
 What belongs to the machine and not to the mail comes from the machine: the
 host name, the ACME contact and directory from the image's `mail` file, and
-the DNS servers from `/etc/resolv.conf`. Ports are fixed. Mail to `postmaster`
-at any served domain goes to the account that was created first.
+the DNS servers from `/etc/resolv.conf`. A service whose machine has other DNS
+servers than at its start ends within seconds, and td-svc starts it with those.
+Ports are fixed. Mail to `postmaster` at any served domain goes to the account
+that was created first.
 
 A service that finds no smart host, no account or no certificate waits for it
 and looks again every few seconds. Every 30 seconds each service looks for a

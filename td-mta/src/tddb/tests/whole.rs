@@ -345,10 +345,15 @@ impl Service {
     }
 
     /// End it as the supervisor does.
-    fn end(mut self) {
+    fn end(self) {
         let mut stop = Command::new("kill");
         stop.arg("-TERM").arg(self.child.id().to_string());
         assert!(stop.status().unwrap().success());
+        self.ends();
+    }
+
+    /// Wait until it has ended in order.
+    fn ends(mut self) {
         let until = Instant::now() + PATIENCE;
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -715,8 +720,13 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for reader in &mut readers {
             assert_eq!(reader.folder("Sent").len(), 1);
         }
+        // With other DNS servers each has to begin anew.
+        let resolvers = place.file("resolv.conf");
+        let mut other = std::fs::read_to_string(&resolvers).unwrap();
+        other.push_str("nameserver 127.0.0.2\n");
+        std::fs::write(&resolvers, other).unwrap();
         for service in services {
-            service.end();
+            service.ends();
         }
     });
 }

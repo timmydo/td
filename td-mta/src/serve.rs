@@ -7,18 +7,21 @@ use std::{
     os::fd::AsFd,
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use td_mta::{
     machine::{Listening, Machine},
     ports,
     smtp_receiving::Control,
-    tddb::{MailSchema, Process, Said, Store, Unready, LOOK},
+    tddb::{self, MailSchema, Process, Said, Store, Unready},
 };
 
 /// What a process may use for its connections to the store, on top of the
 /// buffers that its configuration plans.
 const BUDGET: usize = 512 << 20;
+
+/// How often to look whether the machine is still the same.
+const LOOK: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Role {
@@ -116,13 +119,13 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
             _ => {}
         }
     }
-    let machine = Machine::new(
-        &budget,
-        &text(&options.mail, "mail")?,
-        &text(&options.resolvers, "resolvers")?,
-        listening,
-    )
-    .map_err(|error| adapter("machine", error))?;
+    let present = || {
+        let line = text(&options.mail, "mail")?;
+        let resolvers = text(&options.resolvers, "resolvers")?;
+        Machine::new(&budget, &line, &resolvers, listening)
+            .map_err(|error| adapter("machine", error))
+    };
+    let machine = present()?;
     super::signal_sys::block().map_err(|_| failure("signals", "io"))?;
     let stop = Control::default();
     let process = Process {
@@ -132,7 +135,7 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
             budget: &budget,
         },
         machine: &machine,
-        look: LOOK,
+        look: tddb::LOOK,
         stop: &stop,
         say: &|said| say(options.name, said),
     };
@@ -151,7 +154,16 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
     };
     thread::scope(|scope| {
         let work = scope.spawn(work);
+        let mut looked = Instant::now();
         while !work.is_finished() {
+            if looked.elapsed() >= LOOK {
+                // The supervisor starts it again with what is there now. A
+                // file that cannot be used is still being written.
+                if present().is_ok_and(|now| now.text() != machine.text()) {
+                    stop.stop();
+                }
+                looked = Instant::now();
+            }
             match super::signal_sys::requested() {
                 Ok(false) => {}
                 // Without signals nobody could end the process in order.
