@@ -107,6 +107,10 @@ fn the_program_opens_the_document_it_is_named_or_handed_and_runs_nothing() {
         ] {
             assert!(!text.contains(word), "{source} names {word}");
         }
+        assert_eq!(
+            text.matches("/proc/meminfo").count(),
+            usize::from(*source == "main.rs")
+        );
         opens += text.matches("File::open").count();
         // Fonts, the theme and the compositor are td-ui's to find.
         assert!(!text.contains("std::fs::read"), "{source} reads a file");
@@ -116,7 +120,7 @@ fn the_program_opens_the_document_it_is_named_or_handed_and_runs_nothing() {
         let expected = if *source == "main.rs" { 2 } else { 0 };
         assert_eq!(options, expected, "{source} opens a file with options");
     }
-    assert_eq!(opens, 1, "the document's path, once");
+    assert_eq!(opens, 2, "the document's path and the memory there is");
     // Only main.rs, the program's arguments and the handed copy, touches
     // the filesystem.
     for source in ["intake.rs", "render.rs", "text.rs", "window.rs"] {

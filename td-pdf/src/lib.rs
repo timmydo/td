@@ -30,8 +30,9 @@ pub use document::{Decoded, Document, Page, Rect};
 pub use filter::ImageFilter;
 pub use store::{Array, Dict, Object, Ref, Stream, Value};
 
-/// The largest document read.
-pub const MAX_INPUT: usize = 256 << 20;
+/// The largest document read. Offsets into one are held in 32 bits, and a
+/// caller holds it whole: its own limit is what its machine can spare.
+pub const MAX_INPUT: usize = 1 << 30;
 /// ISO 32000-2 Annex C's limit on indirect objects.
 pub const MAX_OBJECTS: u32 = 8_388_607;
 /// Arrays and dictionaries within one object.

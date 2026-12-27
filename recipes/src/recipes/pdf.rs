@@ -41,14 +41,14 @@ pub fn recipe() -> Recipe {
     // The Wayland socket it draws in; its handoff directory read-only, never
     // created by the jail; one bus name, under `org.td.pdf.*`, where the
     // portal finds it to hand it a document. No network, no fetch service,
-    // no terminal. `memory-high` is 2497 MiB, the sum of the budgets it
+    // no terminal. `memory-high` is 3137 MiB, the sum of the budgets it
     // chooses (td-pdf/DESIGN.md §8.4) while a handed document replaces the
     // one shown, both live until the new one opens: the window's 64 MiB,
     // td-ui's three window buffers on a 3840x2160 output (99.5 MB) with its
     // atlas pages (13.5), and twice a document's own, its 768, one tile's
-    // 192, its display lists' 128 and its painted tiles' 65. So a budget
+    // 512, its display lists' 128 and its painted tiles' 65. So a budget
     // refuses before the cap; a document the portal hands it is at most
-    // 64 MiB, far under them. `memory-max` is 2625 MiB, 128 MiB above it.
+    // 64 MiB, far under them. `memory-max` is 3265 MiB, 128 MiB above it.
     // The tasks hold the window's thread, td-ui's, two render threads, the
     // opening worker and the intake's two with room, since td-svc does not
     // restart a program that exits on the cap.
@@ -58,8 +58,8 @@ pub fn recipe() -> Recipe {
             permissions.with_filesystem(HANDOFF, FilesystemAccess::ReadOnly, false)
         })
         .and_then(|permissions| permissions.with_session_bus(DOCUMENTS_NAMES, BusAccess::Own))
-        .and_then(|permissions| permissions.with_memory_high(2497 * 1024 * 1024))
-        .and_then(|permissions| permissions.with_memory_max(2625 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_high(3137 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_max(3265 * 1024 * 1024))
         .and_then(|permissions| permissions.with_pids_max(16))
         .and_then(|permissions| permissions.with_cpu_max(100_000, 100_000))
     else {
@@ -151,7 +151,7 @@ mod tests {
         assert_eq!(permissions.session_bus().count(), 1);
         assert_eq!(
             permissions.to_keyfile(),
-            "format=2\n\n[Context]\nsockets=wayland\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.td.pdf.*=own\n\n[Resources]\nmemory-high=2618294272\nmemory-max=2752512000\npids-max=16\ncpu-max=100000 100000\n"
+            "format=2\n\n[Context]\nsockets=wayland\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.td.pdf.*=own\n\n[Resources]\nmemory-high=3289382912\nmemory-max=3423600640\npids-max=16\ncpu-max=100000 100000\n"
         );
         let steps = recipe.steps.as_ref().expect("steps");
         for (file, dest) in [

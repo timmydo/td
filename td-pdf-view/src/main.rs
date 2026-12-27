@@ -96,6 +96,10 @@ const WINDOW_BYTES: usize = 64 << 20;
 const OPENED: &str = "/home/td/Opened";
 /// The name a window with no document goes by.
 const PROGRAM: &str = "td-pdf-view";
+/// What `read` says sets the limit of the program's own document.
+const HERE: &str = "with the memory there is";
+/// The same of a document the portal hands over.
+const HANDED_OVER: &str = "from another program; start it in a terminal with the file's name";
 const O_NOFOLLOW: i32 = 0x20000;
 const O_DIRECTORY: i32 = 0x10000;
 /// A FIFO planted as the copy would otherwise hold the open until a
@@ -153,16 +157,43 @@ fn main() -> ExitCode {
     code
 }
 
+/// The largest document read here, held in memory whole: an eighth of the
+/// machine's, since its pages, their pictures and a second document while
+/// it opens take as much again, within td-pdf's bound; and 256 MiB on a
+/// small machine, or one that does not say.
+fn largest() -> usize {
+    let mut said = [0u8; 256];
+    let read = std::fs::File::open("/proc/meminfo").and_then(|mut file| file.read(&mut said));
+    let said = read.ok().and_then(|read| said.get(..read));
+    said.and_then(memory)
+        .map_or(0, |bytes| bytes / 8)
+        .clamp(256 << 20, td_pdf::MAX_INPUT)
+}
+
+/// `MemTotal`, the first line of the kernel's account of memory, in bytes.
+fn memory(meminfo: &[u8]) -> Option<usize> {
+    let line = core::str::from_utf8(meminfo).ok()?.lines().next()?;
+    let count = line.strip_prefix("MemTotal:")?.strip_suffix(" kB")?;
+    count.trim_start().parse::<usize>().ok()?.checked_mul(1024)
+}
+
 /// Reads `source` whole, at most `limit` bytes, into storage charged to
 /// `budget`. Its room is doubled as it fills, but never past `limit`, so
-/// the bytes held stay charged at no more than the most it reads.
-fn read(source: &mut dyn Read, budget: &Budget, limit: usize) -> Result<BudgetVec<u8>, String> {
+/// the bytes held stay charged at no more than the most it reads, and a
+/// budget of `read_peak` holds it. `whence` ends the refusal of a larger
+/// one: what sets the limit.
+fn read(
+    source: &mut dyn Read,
+    budget: &Budget,
+    limit: usize,
+    whence: &str,
+) -> Result<BudgetVec<u8>, String> {
     let refused = |what: &str| -> String {
         td_alloc::format_in(budget, format_args!("{what}")).unwrap_or_default()
     };
     let memory = || refused("not enough memory for the document");
     let mut bytes = BudgetVec::new(budget).map_err(|_| memory())?;
-    let mut chunk = [0u8; 64 << 10];
+    let mut chunk = [0u8; PART];
     loop {
         let read = match source.read(&mut chunk) {
             Ok(0) => return Ok(bytes),
@@ -174,13 +205,19 @@ fn read(source: &mut dyn Read, budget: &Budget, limit: usize) -> Result<BudgetVe
         };
         let need = bytes.len().saturating_add(read);
         if need > limit {
-            return Err(refused("larger than td-pdf-view reads (256 MiB)"));
+            return Err(td_alloc::format_in(
+                budget,
+                format_args!(
+                    "larger than the {} MiB td-pdf-view reads {whence}",
+                    limit >> 20
+                ),
+            )
+            .unwrap_or_default());
         }
         if need > bytes.capacity() {
             // Moved into room of its own choosing, held to the limit.
-            let room = bytes.capacity().saturating_mul(2).max(need).min(limit);
-            let mut grown =
-                td_alloc::BudgetVec::with_capacity(budget, room).map_err(|_| memory())?;
+            let mut grown = td_alloc::BudgetVec::with_capacity(budget, room(need, limit))
+                .map_err(|_| memory())?;
             grown.try_extend_from_slice(&bytes).map_err(|_| memory())?;
             bytes = grown;
         }
@@ -188,6 +225,25 @@ fn read(source: &mut dyn Read, budget: &Budget, limit: usize) -> Result<BudgetVe
         bytes.try_extend_from_slice(part).map_err(|_| memory())?;
     }
 }
+
+/// What `read` takes from a source at a time, and the least room it makes.
+const PART: usize = 64 << 10;
+
+/// The room `read` makes for `need` bytes. However short the reads were, it
+/// is a power of two until it is `limit`, so that what `read_peak` says holds.
+fn room(need: usize, limit: usize) -> usize {
+    let room = need.max(PART).checked_next_power_of_two();
+    room.unwrap_or(limit).min(limit)
+}
+
+/// The budget that `read` needs for any document of up to `limit` bytes: its
+/// last room, the one before it, the largest power of two below, and the
+/// budget's own account.
+const fn read_peak(limit: usize) -> usize {
+    limit + limit.next_power_of_two() / 2 + Budget::metadata_bytes()
+}
+const _: () = assert!(render::DOCUMENT_BYTES >= read_peak(td_pdf::MAX_INPUT));
+const _: () = assert!(render::HANDED_BYTES >= read_peak(render::HANDED));
 
 /// Reads a document the portal handed td-pdf-view: its copy in the handoff
 /// directory and nowhere else. The subdirectory is opened as a directory
@@ -234,7 +290,7 @@ fn handed_in(
     if !file.metadata().map_err(|e| text(&e))?.is_file() {
         return Err(text(&"the copy is not a regular file"));
     }
-    read(&mut file, budget, td_pdf::MAX_INPUT)
+    read(&mut file, budget, render::HANDED, HANDED_OVER)
 }
 
 /// Why the program stopped: refusing the document before any window,
@@ -262,13 +318,13 @@ fn run(path: Option<&OsStr>, named: &str, setting: Option<&OsStr>) -> Result<(),
     };
     let shown = match path {
         Some(path) => {
-            let document = Budget::new(render::DOCUMENT_BYTES).map_err(|e| text(&e))?;
+            let document = render::document_budget().map_err(|e| text(&e))?;
             let bytes = if path == "-" {
-                read(&mut std::io::stdin().lock(), &document, td_pdf::MAX_INPUT)
+                read(&mut std::io::stdin().lock(), &document, largest(), HERE)
                     .map_err(Stop::Refused)?
             } else {
                 let mut file = std::fs::File::open(path).map_err(|e| Stop::Refused(text(&e)))?;
-                read(&mut file, &document, td_pdf::MAX_INPUT).map_err(Stop::Refused)?
+                read(&mut file, &document, largest(), HERE).map_err(Stop::Refused)?
             };
             let cache = Budget::new(window::CACHE_BYTES).map_err(|e| text(&e))?;
             let (renderer, layout) =
@@ -330,7 +386,7 @@ mod tests {
     fn a_document_is_read_within_its_limit_and_no_room_past_it() {
         let budget = Budget::new(1 << 20).unwrap();
         let data = [7u8; 200_000];
-        let read_with = |limit| read(&mut &data[..], &budget, limit);
+        let read_with = |limit| read(&mut &data[..], &budget, limit, HERE);
         let bytes = read_with(200_000).unwrap();
         assert_eq!(bytes.as_slice(), &data[..]);
         assert!(bytes.capacity() <= 200_000);
@@ -338,16 +394,104 @@ mod tests {
         assert!(read_with(199_999).is_err_and(|why| why.contains("larger")));
         // A budget too small for it is refused, not exceeded.
         let small = Budget::new(64 << 10).unwrap();
-        assert!(read(&mut &data[..], &small, 200_000).is_err_and(|why| why.contains("memory")));
+        assert!(
+            read(&mut &data[..], &small, 200_000, HERE).is_err_and(|why| why.contains("memory"))
+        );
     }
 
+    /// A source whose first read gives `first` bytes, as a pipe may, and the
+    /// later ones up to `later`.
+    struct Short<'a> {
+        data: &'a [u8],
+        first: usize,
+        later: usize,
+    }
+
+    impl Read for Short<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let most = std::mem::replace(&mut self.first, self.later).min(buffer.len());
+            self.data.read(&mut buffer[..most])
+        }
+    }
+
+    #[test]
+    fn a_document_as_large_as_the_limit_is_read_however_short_the_reads() {
+        let limit = 1 << 20;
+        let data = vec![7u8; limit];
+        for (first, later) in [
+            (1, usize::MAX),
+            (33_000, usize::MAX),
+            (48 << 10, usize::MAX),
+            (33_000, 33_000),
+            (48 << 10, 48 << 10),
+            (4096, 4096),
+            (usize::MAX, usize::MAX),
+        ] {
+            let budget = Budget::new(read_peak(limit)).unwrap();
+            let mut source = Short {
+                data: &data,
+                first,
+                later,
+            };
+            let bytes = read(&mut source, &budget, limit, HERE);
+            assert!(bytes.is_ok_and(|bytes| bytes.len() == limit), "{first}");
+        }
+    }
+
+    #[test]
+    fn the_documents_budget_holds_every_step_to_the_largest_document() {
+        // The charges of the rooms alone: a test's memory is capped below them.
+        for limit in [td_pdf::MAX_INPUT, td_pdf::MAX_INPUT - 1, (512 << 20) + 1] {
+            let budget = render::document_budget().unwrap();
+            let (mut held, mut _charge) = (0, None);
+            while held < limit {
+                let next = room(held + 1, limit);
+                assert!(next > held);
+                let grown = budget.charge(next);
+                assert!(grown.is_ok(), "{next} beside {held}");
+                (held, _charge) = (next, grown.ok());
+            }
+            assert_eq!(held, limit);
+            // And then its store.
+            assert!(budget.charge(512 << 20).is_ok());
+        }
+    }
+
+    #[test]
+    #[ignore = "touches 1.5 GiB: run with TD_RUN_CAPPED_MIB=2048"]
+    fn the_largest_document_is_read_whole() {
+        let mut source = std::io::repeat(7).take(td_pdf::MAX_INPUT as u64);
+        let budget = render::document_budget().unwrap();
+        let bytes = read(&mut source, &budget, td_pdf::MAX_INPUT, HERE).unwrap();
+        assert_eq!(bytes.len(), td_pdf::MAX_INPUT);
+        drop(bytes);
+        let mut source = std::io::repeat(7).take(td_pdf::MAX_INPUT as u64 + 1);
+        let refused = read(&mut source, &budget, td_pdf::MAX_INPUT, HERE).err();
+        assert!(refused.unwrap().contains("the 1024 MiB"));
+    }
+
+    #[test]
+    fn a_document_may_be_an_eighth_of_the_memory() {
+        let said = b"MemTotal:       16315372 kB\nMemFree:         1 kB\n";
+        assert_eq!(memory(said), Some(16_315_372 << 10));
+        for odd in [&b""[..], b"MemTotal: x kB\n", b"MemFree: 1 kB\n", b"\xff"] {
+            assert_eq!(memory(odd), None);
+        }
+        assert!((256 << 20..=td_pdf::MAX_INPUT).contains(&largest()));
+        let budget = Budget::new(1 << 20).unwrap();
+        let why = read(&mut &[7u8; 3][..], &budget, 2, HERE).unwrap_err();
+        assert_eq!(
+            why,
+            "larger than the 0 MiB td-pdf-view reads with the memory there is"
+        );
+    }
     #[test]
     fn a_read_refused_its_reservations_is_refused_and_says_so_if_it_can() {
         let data = [7u8; 200_000];
         let mut silent = false;
         for attempts in 0.. {
             let budget = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
-            match read(&mut &data[..], &budget, 200_000) {
+            match read(&mut &data[..], &budget, 200_000, HERE) {
                 Ok(bytes) => {
                     assert_eq!(bytes.as_slice(), &data[..]);
                     break;
@@ -373,7 +517,7 @@ mod tests {
     #[test]
     fn a_source_that_fails_is_refused_with_its_own_words() {
         let budget = Budget::new(1 << 20).unwrap();
-        let refused = read(&mut Broken, &budget, 1 << 10);
+        let refused = read(&mut Broken, &budget, 1 << 10, HERE);
         assert!(refused.is_err_and(|why| why.contains("the disk went away")));
     }
 

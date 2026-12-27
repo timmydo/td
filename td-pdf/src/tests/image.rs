@@ -705,7 +705,7 @@ fn inline_dictionaries_at_their_edges() {
 }
 
 #[test]
-fn an_allocators_refusal_is_the_pages_not_a_gap() {
+fn a_spent_allowance_of_reservations_is_the_pages_not_a_gap() {
     let data = doc(
         b"/Im Do BI /W 2 /H 1 /BPC 8 /CS /G ID \x00\xff EI",
         "/XObject << /Im 5 0 R >>",
@@ -846,4 +846,244 @@ fn huffman_tables_in_one_segment_are_each_paid_for() {
         ),
         Err(Error::Work)
     );
+}
+
+/// A page with one grey image of `side` pixels a side and `data`, drawn in
+/// `room` bytes with streams held to 10,000.
+fn big_image(side: usize, filter: &str, data: &[u8], room: usize) -> (bool, Missing) {
+    let dict = format!("{BASE} /Width {side} /Height {side} /ColorSpace /DeviceGray {filter}");
+    let data = doc(
+        b"/Im Do",
+        "/XObject << /Im 5 0 R >>",
+        &[(5, &dict, Some(data))],
+    );
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let budget = Budget::new(room).unwrap();
+    let mut recorder = Recorder::default();
+    let missing = doc
+        .draw_page(&page, &mut recorder, &budget, 10_000, &mut effort(&cancel))
+        .unwrap();
+    let drawn = recorder
+        .calls
+        .iter()
+        .any(|call| matches!(call, Call::Image(..)));
+    (drawn, missing)
+}
+
+/// Bytes as a DEFLATE stream of stored blocks.
+fn stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut parts = data.chunks(65_535).peekable();
+    while let Some(part) = parts.next() {
+        let len = part.len() as u16;
+        out.push(u8::from(parts.peek().is_none()));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+#[test]
+fn an_image_out_of_memory_is_a_gap_and_the_page_goes_on() {
+    // One row of a PNG predictor as long as the data, after another filter:
+    // the chain holds four buffers of the data's size, one more than the
+    // room looked for before it is tried.
+    let side = 256;
+    let mut runs = Vec::new();
+    for part in stored(&vec![0u8; side * side * 6 + 1]).chunks(128) {
+        runs.push(part.len() as u8 - 1);
+        runs.extend_from_slice(part);
+    }
+    let dict = format!(
+        "/Type /XObject /Subtype /Image /BitsPerComponent 16 /ColorSpace /DeviceRGB \
+         /Width {side} /Height {side} /Filter [/RunLengthDecode /FlateDecode] /DecodeParms \
+         [null << /Predictor 15 /Colors 3 /BitsPerComponent 16 /Columns 1000000 >>]"
+    );
+    let data = doc(
+        b"/Im Do 0 0 1 1 re f",
+        "/XObject << /Im 5 0 R >>",
+        &[(5, &dict, Some(&runs))],
+    );
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut outcomes = Vec::new();
+    for room in (300_000..3_000_000).step_by(20_000) {
+        let budget = Budget::new(room).unwrap();
+        let mut recorder = Recorder::default();
+        let missing = doc
+            .draw_page(&page, &mut recorder, &budget, 10_000, &mut effort(&cancel))
+            .unwrap_or_else(|error| panic!("{room}: {error}"));
+        let drawn = recorder
+            .calls
+            .iter()
+            .any(|call| matches!(call, Call::Image(..)));
+        assert_ne!(drawn, missing.contains(Missing::IMAGE), "{room}");
+        // The rectangle after it is painted either way.
+        assert_eq!(recorder.calls.len(), 1 + usize::from(drawn), "{room}");
+        outcomes.push(drawn);
+    }
+    assert!(outcomes.is_sorted(), "{outcomes:?}");
+    assert!(outcomes.contains(&true) && outcomes.contains(&false));
+}
+
+/// A picture with a mask that takes all of it away, each with parameters
+/// in an object of their own; the one of these that `long` names is long.
+/// A long matte or colour key is a mask's that names an object of its own.
+fn parameters(long: &str) -> Vec<u8> {
+    let entries: String = (0..400).map(|i| format!("/K{i} {i} ")).collect();
+    let part = "/Width 1 /Height 1 /ColorSpace /DeviceGray /Filter /RunLengthDecode";
+    let of = |name: &str| {
+        if name == long {
+            entries.as_str()
+        } else {
+            ""
+        }
+    };
+    let mask = match long {
+        "colour key" => "/Mask [9 0 R 255]",
+        _ => "/SMask 6 0 R",
+    };
+    let matte = match long {
+        "matte" => "/Matte [9 0 R]",
+        _ => of("mask"),
+    };
+    doc(
+        b"/Im Do",
+        "/XObject << /Im 5 0 R >>",
+        &[
+            (
+                5,
+                &format!("{BASE} {part} /DecodeParms 7 0 R {mask}"),
+                Some(b"\x00\xff\x80"),
+            ),
+            (
+                6,
+                &format!("{BASE} {part} /DecodeParms 8 0 R {matte}"),
+                Some(b"\x00\x00\x80"),
+            ),
+            (7, &format!("<< {} >>", of("image parameters")), None),
+            (8, &format!("<< {} >>", of("mask parameters")), None),
+            (9, &format!("<< {entries} >>"), None),
+        ],
+    )
+}
+
+#[test]
+fn a_mask_out_of_memory_leaves_its_image_opaque() {
+    let masked = masked_by_room("mask", &[b"DecodeParms"]);
+    assert!(masked.contains(&true) && masked.contains(&false));
+    for long in ["mask parameters", "matte"] {
+        let masked = masked_by_room(long, &[b"DecodeParms", b"SMask"]);
+        assert!(masked.contains(&true) && masked.contains(&false), "{long}");
+    }
+    // The key's long object is no number, so it masks nothing once it is read.
+    let masked = masked_by_room("colour key", &[b"DecodeParms"]);
+    assert!(!masked.contains(&true));
+}
+
+/// Whether the mask is applied, else the image drawn opaque, as the
+/// document's store may grow further. It has the page, its image and what
+/// `there` of it names, but not the `long` object.
+fn masked_by_room(long: &str, there: &[&[u8]]) -> Vec<bool> {
+    let data = parameters(long);
+    let cancel = AtomicBool::new(false);
+    let mut masked = Vec::new();
+    for room in (0..200_000).step_by(1_000) {
+        let budget = Budget::new(64 << 20).unwrap();
+        let mut effort = effort(&cancel);
+        let mut doc = Document::open(&data, &budget, 16 << 20, &mut effort).unwrap();
+        let page = doc.page(0).unwrap();
+        doc.get(page.dict, b"Contents", &mut effort).unwrap();
+        let mut at = page.resources;
+        for key in [&b"XObject"[..], b"Im"] {
+            let dict = doc.dict(at, &mut effort).unwrap().unwrap();
+            at = doc.get(dict, key, &mut effort).unwrap();
+        }
+        let dict = doc.dict(at, &mut effort).unwrap().unwrap();
+        for key in there {
+            let named = doc.get(dict, key, &mut effort).unwrap();
+            assert_ne!(named, Value::NULL);
+        }
+        let _rest = budget
+            .charge(budget.limit() - budget.used() - room)
+            .unwrap();
+        let mut recorder = Recorder::default();
+        let missing = doc
+            .draw_page(&page, &mut recorder, &scratch(), 1 << 20, &mut effort)
+            .unwrap();
+        assert!(missing.is_none(), "{long}, {room}: {missing:?}");
+        let [Call::Image(_, _, rgba, _)] = recorder.calls.as_slice() else {
+            panic!("{long}, {room}: not one image");
+        };
+        masked.push(rgba.as_slice() == [255, 255, 255, 0]);
+        assert!(masked.last() == Some(&true) || rgba.as_slice() == [255; 4]);
+    }
+    assert!(masked.is_sorted(), "{long}: {masked:?}");
+    masked
+}
+
+#[test]
+fn the_documents_spent_allowance_stops_the_page_at_an_image_too() {
+    for long in ["image parameters", "mask", "mask parameters", "matte"] {
+        let data = parameters(long);
+        let cancel = AtomicBool::new(false);
+        let (mut stopped, mut whole) = (0, false);
+        for attempts in 0..256 {
+            let budget = Budget::with_reservation_limit(64 << 20, attempts).unwrap();
+            let mut effort = effort(&cancel);
+            let Ok(mut doc) = Document::open(&data, &budget, 16 << 20, &mut effort) else {
+                continue;
+            };
+            let Some(page) = doc.page(0) else { continue };
+            let mut recorder = Recorder::default();
+            match doc.draw_page(&page, &mut recorder, &scratch(), 1 << 20, &mut effort) {
+                Ok(missing) => {
+                    assert!(missing.is_none(), "{long} at {attempts}: {missing:?}");
+                    let [Call::Image(_, _, rgba, _)] = recorder.calls.as_slice() else {
+                        panic!("{long} at {attempts}: not one image");
+                    };
+                    assert_eq!(rgba.as_slice(), [255, 255, 255, 0], "{long} at {attempts}");
+                    whole = true;
+                }
+                Err(error) => {
+                    assert_eq!(error, Error::Resources, "{long} at {attempts}");
+                    stopped += 1;
+                }
+            }
+        }
+        assert!(whole && stopped > 0, "{long}: {stopped}");
+    }
+}
+
+#[test]
+fn an_image_may_hold_what_its_size_says_past_the_stream_limit() {
+    const ROOM: usize = 16 << 20;
+    let rows = 512 * 512;
+    // A predictor's tag on each row counts, and some bytes after the last.
+    let flate = |count: usize| deflate_bomb(count.div_ceil(258));
+    for (filter, data) in [
+        ("", vec![7u8; rows]),
+        ("/Filter /FlateDecode", flate(rows)),
+        (
+            "/Filter /FlateDecode /DecodeParms << /Predictor 2 /Columns 512 >>",
+            flate(rows),
+        ),
+        ("/Filter /RunLengthDecode", [129u8, 7].repeat(rows / 128)),
+    ] {
+        let (drawn, missing) = big_image(512, filter, &data, ROOM);
+        assert!(drawn && missing.is_none(), "{filter}: {missing:?}");
+        // Without room for the data the picture is a gap; the page goes on.
+        let (drawn, missing) = big_image(512, filter, &data, rows * 4 + 100_000);
+        assert!(!drawn && missing.contains(Missing::IMAGE), "{filter}");
+    }
+    // Data that goes on past the rows and their padding is a gap still.
+    let most = rows + 512 + 4096;
+    for (len, fits) in [(most, true), (most + 1, false)] {
+        let (drawn, missing) = big_image(512, "", &vec![7u8; len], ROOM);
+        assert_eq!((drawn, missing.is_none()), (fits, fits), "{len}");
+    }
 }

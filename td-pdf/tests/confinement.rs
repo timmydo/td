@@ -158,7 +158,7 @@ fn the_manifest_names_its_six_siblings_and_joins_the_gate() {
 
 #[test]
 fn the_bounds_are_the_ones_the_design_names() {
-    assert_eq!(td_pdf::MAX_INPUT, 256 << 20);
+    assert_eq!(td_pdf::MAX_INPUT, 1 << 30);
     assert_eq!(td_pdf::MAX_OBJECTS, 8_388_607);
     assert_eq!(td_pdf::MAX_NESTING, 64);
     assert_eq!(td_pdf::MAX_XREF_SECTIONS, 256);
@@ -179,7 +179,7 @@ fn the_bounds_are_the_ones_the_design_names() {
     assert_eq!(td_pdf::MAX_TILES, 65_536);
     let design = read("DESIGN.md");
     for row in [
-        "| `MAX_INPUT` | 256 MiB |",
+        "| `MAX_INPUT` | 1 GiB |",
         "| `MAX_OBJECTS` | 8 388 607 |",
         "| `MAX_NESTING` | 64 |",
         "| `MAX_XREF_SECTIONS` | 256 |",

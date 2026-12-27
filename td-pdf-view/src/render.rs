@@ -16,13 +16,30 @@ use td_pdf_paint::{draw_list, draw_tile, extent, Error, Faces, List, Request, Ti
 use td_ui::face_file::{self, Family};
 use td_ui::picture::Fitted;
 
-/// The document's budget: its bytes, at most td-pdf's `MAX_INPUT`, and
-/// its object store, which grows as pages are read (td-pdf/DESIGN.md §2).
-pub const DOCUMENT_BYTES: usize = 768 << 20;
+/// A document's object store, which grows as pages are read
+/// (td-pdf/DESIGN.md §2).
+const STORE_BYTES: usize = 512 << 20;
+/// The budget of the document the program is given: its bytes, at most
+/// what `main` reads on this machine, its store, and the budget's own
+/// account, which it charges to itself.
+pub const DOCUMENT_BYTES: usize = td_pdf::MAX_INPUT + STORE_BYTES + Budget::metadata_bytes();
+
+/// A budget for the document the program is given.
+pub fn document_budget() -> Result<Budget, td_alloc::BudgetError> {
+    Budget::new(DOCUMENT_BYTES)
+}
+/// The largest document the portal hands over that is read; the portal's
+/// own bound is lower.
+pub const HANDED: usize = 256 << 20;
+/// A handed document's budget. The application's memory limit is reckoned
+/// from two of these (recipes/src/recipes/pdf.rs).
+pub const HANDED_BYTES: usize = HANDED + STORE_BYTES;
 /// Each tile's budget: td-pdf's interpreter, its content streams at
 /// eight times `STREAM_LIMIT` (td-pdf/DESIGN.md §2), and the painter's
-/// scratch, masks and layers.
-pub const TILE_BYTES: usize = 192 << 20;
+/// scratch, masks and layers; or the largest picture on a page, whose
+/// lossless data and pixels take thirteen bytes a pixel in colour: an A4
+/// page scanned at 600 dots an inch is 452 MB.
+pub const TILE_BYTES: usize = 512 << 20;
 /// One stream's decoded bytes at most.
 pub const STREAM_LIMIT: usize = 16 << 20;
 /// td-pdf's work for one tile, and the painter's own.

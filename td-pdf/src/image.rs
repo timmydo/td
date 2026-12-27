@@ -4,11 +4,14 @@
 
 use crate::colour::{self, Ranges, Space};
 use crate::document::decode_chain;
-use crate::filter::{Filter, Params};
+use crate::filter::{Filter, Limit, Params};
 use crate::function::{interpolate, read_bits, Context, MAX_COMPONENTS};
 use crate::lex::{Lexer, Token};
 use crate::store::{decode_hex, decode_literal, decode_name, Dict, Object, Value};
-use crate::{Effort, Error, ImageFilter, MAX_FILTERS};
+use crate::{Effort, Error, ImageFilter, MAX_FILTERS, MAX_STREAM};
+
+/// What may follow an image's rows in its data.
+const PADDING: usize = 4096;
 use td_alloc::{Budget, BudgetError, BudgetVec, Charge};
 
 /// An image's pixels, ready for the device.
@@ -340,7 +343,10 @@ pub(crate) enum Source<'b, 'a> {
 
 /// Reads `source` into pixels. Only the caller's bounds and an encrypted
 /// document stop the page; any fault of the document's in an image (a
-/// filter that does not decode, an object that does not parse) is a gap.
+/// filter that does not decode, an object that does not parse) is a gap,
+/// and so is one that memory does not suffice for: what it held is given
+/// back, so the page goes on, unless no allocation is allowed any more.
+/// Within, `Error::Resources` is any want of memory; here it is told apart.
 pub(crate) fn read(
     cx: &mut Context<'_, '_>,
     source: Source<'_, '_>,
@@ -349,13 +355,32 @@ pub(crate) fn read(
     effort: &mut Effort,
 ) -> Result<Drawn, Error> {
     match read_as(cx, source, resources, fill, Role::Image, effort) {
-        Err(error) if !error.stops() => Ok(Drawn::Gap),
+        Err(error) if passed(cx, error) => Ok(Drawn::Gap),
         other => other,
     }
 }
 
+/// Whether the page goes on without the image or the mask that ended in
+/// `error`: a fault of the document's, or memory that did not suffice while
+/// the page and the document may still allocate.
+fn passed(cx: &Context<'_, '_>, error: Error) -> bool {
+    match error {
+        Error::Resources => !cx.budget.is_spent() && !cx.doc.budget.is_spent(),
+        error => !error.stops(),
+    }
+}
+
+/// What was `read` for a mask, or none where the page goes on without it.
+fn unless_passed<T>(cx: &Context<'_, '_>, read: Result<T, Error>) -> Result<Option<T>, Error> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(error) if passed(cx, error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// A mask's pixels, or none if it cannot be read: a mask that cannot be
-/// read leaves its image opaque.
+/// read, or that memory does not suffice for, leaves its image opaque.
 fn read_mask(
     cx: &mut Context<'_, '_>,
     value: Value,
@@ -367,12 +392,11 @@ fn read_mask(
         alpha: 1.0,
         visible: true,
     };
-    match read_as(cx, Source::XObject(value), None, paint, role, effort) {
-        Ok(Drawn::Pixels(pixels)) => Ok(Some(pixels)),
-        Ok(_) => Ok(None),
-        Err(error) if !error.stops() => Ok(None),
-        Err(error) => Err(error),
-    }
+    let drawn = read_as(cx, Source::XObject(value), None, paint, role, effort);
+    Ok(match unless_passed(cx, drawn)? {
+        Some(Drawn::Pixels(pixels)) => Some(pixels),
+        _ => None,
+    })
 }
 
 fn read_as(
@@ -422,7 +446,8 @@ fn read_as(
             if !image_filter_last(cx, *value, effort)? {
                 return Ok(Drawn::Gap);
             }
-            let Some(decoded) = cx.doc.stream(*value, cx.limit, cx.budget, effort)? else {
+            let limit = stream_limit(cx, &spec, size);
+            let Some(decoded) = cx.doc.image_stream(*value, limit, cx.budget, effort)? else {
                 return Ok(Drawn::Gap);
             };
             let transform = match decoded.image {
@@ -441,7 +466,7 @@ fn read_as(
             let mut decoded = decode_chain(
                 data,
                 chain.get(..len).unwrap_or(&[]),
-                cx.limit,
+                Limit::at_most(cx.limit),
                 cx.budget,
                 effort,
             )?;
@@ -478,8 +503,8 @@ fn read_as(
         // JPX, CCITT and JBIG2 are gaps until a decoder for each is admitted.
         Some(_) => return Ok(Drawn::Gap),
     };
-    // Past the room (or an overflowing size) is a gap; the allocator's own
-    // refusal is the page's.
+    // Past the room (or an overflowing size) is a gap, and so is what the
+    // allocator refuses, unless `read` finds the allowance spent.
     let mut rgba = match BudgetVec::filled(cx.budget, size, 0u8) {
         Ok(rgba) => rgba,
         Err(BudgetError::Limit | BudgetError::Overflow) => return Ok(Drawn::Gap),
@@ -507,6 +532,32 @@ fn read_as(
         }
     }
     Ok(Drawn::Pixels(pixels))
+}
+
+/// How far an image's data may decode: to the caller's limit or, past it,
+/// to what the image's own size says its rows hold (a predictor's tag each
+/// and some padding), where the budget has room for three such buffers, as
+/// a chain of filters mostly holds at once, and the `pixels` made of them.
+/// One that holds more finds out as it decodes, and is a gap.
+fn stream_limit(cx: &Context<'_, '_>, spec: &Spec, pixels: usize) -> Limit {
+    let rows = spec
+        .width
+        .checked_mul(spec.space.map_or(1, |(_, n)| n))
+        .and_then(|v| v.checked_mul(spec.bits))
+        .and_then(|bits| bits.div_ceil(8).checked_add(1))
+        .and_then(|row| row.checked_mul(spec.height))
+        .and_then(|rows| rows.checked_add(PADDING))
+        .filter(|rows| (cx.limit.saturating_add(1)..=MAX_STREAM).contains(rows));
+    let room = |rows: &usize| {
+        let held = rows
+            .checked_mul(3)
+            .and_then(|held| held.checked_add(pixels));
+        held.is_some_and(|held| cx.budget.charge(held).is_ok())
+    };
+    match rows.filter(room) {
+        Some(most) => Limit { most, whole: true },
+        None => Limit::at_most(cx.limit),
+    }
 }
 
 /// Whether an XObject's image filter, if it names one, ends its chain:
@@ -1132,6 +1183,17 @@ fn pixel(
     Ok(rgb.map(|rgb| rgb.map(|v| (v * 255.0 + 0.5) as u8)))
 }
 
+/// What an image names as its mask by `key`, null when it cannot be read.
+fn mask_named(
+    cx: &mut Context<'_, '_>,
+    dict: Dict,
+    key: &[u8],
+    effort: &mut Effort,
+) -> Result<Value, Error> {
+    let named = cx.doc.get(dict, key, effort);
+    Ok(unless_passed(cx, named)?.unwrap_or(Value::NULL))
+}
+
 /// An image XObject's masks, as alpha: its `/SMask` (a greyscale image's
 /// values, its `/Matte` taken back out of the colours), else its `/Mask`
 /// (a stencil image mask's paint, or a colour key's ranges of raw
@@ -1151,15 +1213,22 @@ fn apply_masks(
     let Some(dict) = cx.doc.dict(image, effort)? else {
         return Ok(());
     };
-    let smask = cx.doc.get(dict, b"SMask", effort)?;
+    let smask = mask_named(cx, dict, b"SMask", effort)?;
     if let Object::Stream(_) = cx.doc.object(smask) {
+        // All of the mask is read before any of it is applied.
+        let matte = matte(cx, smask, space, n, &spec.table, effort);
+        let Some(matte) = unless_passed(cx, matte)? else {
+            return Ok(());
+        };
         if let Some(alpha) = read_mask(cx, smask, Role::SoftMask, effort)? {
             resample_alpha(&alpha, pixels, |px| px[0], effort)?;
-            unmatte(cx, smask, space, n, &spec.table, pixels, effort)?;
+            if let Some(matte) = matte {
+                unmatte(matte, pixels, effort)?;
+            }
         }
         return Ok(());
     }
-    let mask = cx.doc.get(dict, b"Mask", effort)?;
+    let mask = mask_named(cx, dict, b"Mask", effort)?;
     match cx.doc.object(mask) {
         Object::Stream(_) => {
             if let Some(stencil) = read_mask(cx, mask, Role::Stencil, effort)? {
@@ -1172,7 +1241,8 @@ fn apply_masks(
                 Samples::Packed { .. } => spec.bits,
             };
             let mut ranges = [0.0; 2 * MAX_COMPONENTS];
-            if cx.numbers(dict, b"Mask", &mut ranges, effort)? != Some(2 * n) {
+            let count = cx.numbers(dict, b"Mask", &mut ranges, effort);
+            if unless_passed(cx, count)?.flatten() != Some(2 * n) {
                 return Ok(());
             }
             let rows = pixels.rgba.as_chunks_mut::<4>().0;
@@ -1198,29 +1268,30 @@ fn apply_masks(
     Ok(())
 }
 
-/// A soft mask's `/Matte`: the colour the image's were blended with by
-/// its alpha, taken back out (ISO 32000-2 §11.6.5.3), in sRGB after the
-/// image's colours are converted, where a pixel with alpha has one.
-fn unmatte(
+/// A soft mask's `/Matte`, if it has one: the colour the image's were
+/// blended with by its alpha, in sRGB.
+fn matte(
     cx: &mut Context<'_, '_>,
     smask: Value,
     space: ImageSpace,
     n: usize,
     table: &Table,
-    pixels: &mut Pixels,
     effort: &mut Effort,
-) -> Result<(), Error> {
+) -> Result<Option<[f32; 3]>, Error> {
     let Some(dict) = cx.doc.dict(smask, effort)? else {
-        return Ok(());
+        return Ok(None);
     };
     let mut matte = [0.0; MAX_COMPONENTS];
     if cx.numbers(dict, b"Matte", &mut matte, effort)? != Some(n) {
-        return Ok(());
+        return Ok(None);
     }
-    let Some(m) = pixel(cx, space, table, matte.get(..n).unwrap_or(&[]), effort)? else {
-        return Ok(());
-    };
-    let m = m.map(f32::from);
+    let colour = pixel(cx, space, table, matte.get(..n).unwrap_or(&[]), effort)?;
+    Ok(colour.map(|m| m.map(f32::from)))
+}
+
+/// Takes the matte `m` back out of the colours (ISO 32000-2 §11.6.5.3),
+/// after they are converted, where a pixel with alpha has one.
+fn unmatte(m: [f32; 3], pixels: &mut Pixels, effort: &mut Effort) -> Result<(), Error> {
     let rows = pixels.rgba.as_chunks_mut::<4>().0;
     effort.charge_len(rows.len())?;
     for px in rows {

@@ -3117,6 +3117,7 @@ td-pass/src/store.rs	allocation-macro	9
 td-pass/src/store.rs	unchecked-growth-or-clone	14
 td-pass/src/window.rs	allocating-conversion	2
 td-pass/src/window.rs	allocation-macro	2
+td-pdf/src/filter.rs	allocating-constructor	1
 td-photo-core/src/auto.rs	allocating-conversion	2
 td-photo-core/src/avif.rs	allocating-constructor	1
 td-photo-core/src/avif.rs	unchecked-growth-or-clone	4

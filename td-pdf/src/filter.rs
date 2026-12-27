@@ -92,6 +92,28 @@ fn corrupt(what: &'static str) -> Error {
     Error::Filter(FilterError::Corrupt(what))
 }
 
+/// The most bytes a stage makes.
+#[derive(Clone, Copy)]
+pub(crate) struct Limit {
+    pub(crate) most: usize,
+    /// Whether that many are expected: a stage then takes their room once
+    /// and does not grow, so its peak is its input and them.
+    pub(crate) whole: bool,
+}
+
+impl Limit {
+    pub(crate) fn at_most(most: usize) -> Self {
+        Self { most, whole: false }
+    }
+
+    pub(crate) fn within(self, most: usize) -> Self {
+        Self {
+            most: self.most.min(most),
+            ..self
+        }
+    }
+}
+
 /// Output held to a limit, its growth charged to the budget and its
 /// bytes to the work allowance as they are written.
 struct Out<'e, 'c> {
@@ -106,10 +128,15 @@ struct Out<'e, 'c> {
 const WORK_CHUNK: usize = 1 << 16;
 
 impl<'e, 'c> Out<'e, 'c> {
-    fn new(budget: &Budget, limit: usize, effort: &'e mut Effort<'c>) -> Result<Self, Error> {
+    fn new(budget: &Budget, limit: Limit, effort: &'e mut Effort<'c>) -> Result<Self, Error> {
+        let bytes = if limit.whole {
+            BudgetVec::with_capacity(budget, limit.most)?
+        } else {
+            BudgetVec::new(budget)?
+        };
         Ok(Self {
-            bytes: BudgetVec::new(budget)?,
-            limit,
+            bytes,
+            limit: limit.most,
             effort,
             unpaid: 0,
         })
@@ -149,7 +176,7 @@ pub(crate) fn decode(
     filter: Filter,
     params: Params,
     input: &[u8],
-    limit: usize,
+    limit: Limit,
     budget: &Budget,
     effort: &mut Effort,
 ) -> Result<Owned, Error> {
@@ -187,7 +214,7 @@ pub(crate) fn decode(
 
 /// FlateDecode: a zlib header is skipped if there is one, and the raw
 /// stream after it read with no check of its Adler-32 or what trails it.
-fn flate(input: &[u8], limit: usize, budget: &Budget, effort: &mut Effort) -> Result<Owned, Error> {
+fn flate(input: &[u8], limit: Limit, budget: &Budget, effort: &mut Effort) -> Result<Owned, Error> {
     let body = match input {
         [cmf, flg, rest @ ..]
             if cmf & 0x0f == 8
@@ -204,15 +231,18 @@ fn flate(input: &[u8], limit: usize, budget: &Budget, effort: &mut Effort) -> Re
     // Inflate no further than the work left pays for, so a small stream
     // that expands is stopped before its bytes are made, not after.
     let left = usize::try_from(effort.left()).unwrap_or(usize::MAX);
-    let cap = limit.min(left);
-    let (bytes, _) = td_inflate::decompress_raw_prefix_checked(budget, body, cap).map_err(
-        |error| match error {
-            td_inflate::RawError::Allocation => Error::Resources,
-            td_inflate::RawError::OutputLimit(_) if cap < limit => Error::Work,
-            td_inflate::RawError::OutputLimit(_) => Error::Filter(FilterError::Limit),
-            _ => corrupt("Flate"),
-        },
-    )?;
+    let cap = limit.most.min(left);
+    let inflated = if limit.whole {
+        td_inflate::decompress_raw_prefix_preallocated_checked(budget, body, cap)
+    } else {
+        td_inflate::decompress_raw_prefix_checked(budget, body, cap)
+    };
+    let (bytes, _) = inflated.map_err(|error| match error {
+        td_inflate::RawError::Allocation => Error::Resources,
+        td_inflate::RawError::OutputLimit(_) if cap < limit.most => Error::Work,
+        td_inflate::RawError::OutputLimit(_) => Error::Filter(FilterError::Limit),
+        _ => corrupt("Flate"),
+    })?;
     effort.charge_len(bytes.len())?;
     let charge = budget.charge(bytes.capacity())?;
     Ok(Owned::Charged {
@@ -420,7 +450,7 @@ fn run_length(input: &[u8], out: &mut Out) -> Result<(), Error> {
 fn predict(
     input: &[u8],
     params: Params,
-    limit: usize,
+    limit: Limit,
     budget: &Budget,
     effort: &mut Effort,
 ) -> Result<Owned, Error> {
@@ -585,7 +615,15 @@ mod tests {
         let budget = Budget::new(16 << 20).unwrap();
         let cancel = AtomicBool::new(false);
         let mut effort = Effort::new(u64::MAX, &cancel);
-        decode(filter, params, input, limit, &budget, &mut effort).map(|o| o.as_slice().to_vec())
+        decode(
+            filter,
+            params,
+            input,
+            Limit::at_most(limit),
+            &budget,
+            &mut effort,
+        )
+        .map(|o| o.as_slice().to_vec())
     }
 
     fn plain(filter: Filter, input: &[u8]) -> Result<Vec<u8>, Error> {
@@ -803,7 +841,7 @@ mod tests {
                 Filter::RunLength,
                 Params::default(),
                 &bomb,
-                1 << 20,
+                Limit::at_most(1 << 20),
                 &budget,
                 &mut effort
             )
@@ -831,7 +869,14 @@ mod tests {
             for attempts in 0.. {
                 let budget = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
                 let mut effort = Effort::new(u64::MAX, &cancel);
-                match decode(filter, params, &data, 1 << 20, &budget, &mut effort) {
+                match decode(
+                    filter,
+                    params,
+                    &data,
+                    Limit::at_most(1 << 20),
+                    &budget,
+                    &mut effort,
+                ) {
                     Ok(_) => break,
                     Err(error) => {
                         assert_eq!(error, Error::Resources);

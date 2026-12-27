@@ -71,7 +71,8 @@ The caller brings:
   predictor's prior row (up to the limit) and its output, whose growth
   keeps the old storage charged while the new is taken (up to three
   times). A caller reckons a stream at eight times its limit, and its
-  budget's spare room at that;
+  budget's spare room at that. An image's data alone may pass the limit
+  (§6.3);
 - a work allowance, `u64` units charged per byte lexed (white space and
   comments included), per byte a filter emits or returns undecoded and
   per dictionary entry looked through, so a small document that expands
@@ -110,7 +111,7 @@ part of a page, never the page: what they skip is reported as
 
 | Bound | Value | Why |
 |---|---|---|
-| `MAX_INPUT` | 256 MiB | the library's ceiling; its callers' own are lower (the portal's handoff 64 MiB, td-web's documents 16 MiB) |
+| `MAX_INPUT` | 1 GiB | the library's ceiling; its callers' own are lower (td-pdf-view's an eighth of the memory, the portal's handoff 64 MiB, td-web's documents 16 MiB) |
 | `MAX_OBJECTS` | 8 388 607 | ISO 32000 Annex C's indirect-object limit |
 | `MAX_NESTING` | 64 | arrays and dictionaries within one object |
 | `MAX_XREF_SECTIONS` | 256 | `/Prev` and `/XRefStm` chain |
@@ -480,8 +481,19 @@ pixels' room is taken first, by a charge on the page's budget, whose
 parents count too, let go without allocating: an image past it is a
 gap, and its data is not decoded. Then its pixels are charged as work,
 before anything is decoded or filled, so an image that turns out
-broken costs what it claims; the pixels are allocated last, the
-allocator's own refusal `Error::Resources`.
+broken costs what it claims; the pixels are allocated last. An image that
+memory does not suffice for, wherever in its reading that shows and
+whether the budget or the allocator refuses, gives back what it held and is
+a gap, and the page goes on; only a spent allowance of reservations, the
+page's or the document's, stops the page, `Error::Resources`.
+The caller's stream limit does not hold an image XObject back: where the
+rows its size declares (each with a predictor's tag, and 4 KiB of padding
+after the last) are more, the data may decode to them, within
+`MAX_STREAM`, if the budget has room for three such buffers beside the
+pixels. Each filter then takes that room once and does not grow. The room
+only decides whether to try: a chain may hold more, as a PNG predictor
+with wide columns after another filter does, and is then a gap for want
+of memory. Data that goes on past the rows is a gap.
 
 - **Inline images.** The dictionary is read from the content into a
   table of at most 256 items, nested within 8, not the document's
@@ -519,8 +531,9 @@ allocator's own refusal `Error::Resources`.
   `/Matte` taken back out of the colours (§11.6.5.3) in sRGB after they
   are converted; else its `/Mask`: a stencil, which must be an image
   mask, its paint the alpha, sampled alike, or a colour key's ranges of
-  raw samples that leave a pixel out. A mask that cannot be read leaves
-  the image opaque; a mask's own masks are not read. The fill's alpha
+  raw samples that leave a pixel out. A mask that cannot be read, or that
+  memory does not suffice for, leaves the image opaque; a mask's own
+  masks are not read. The fill's alpha
   (`/ca`) multiplies the image's.
 - **Nothing.** An image mask painted in `/None` colorants, or an image
   whose own space is one (§6.2), marks nothing and is no gap.
@@ -540,8 +553,8 @@ allocator's own refusal `Error::Resources`.
   frame's coefficients beside its planes) and its RGB are charged to
   the budget, each refused charge a gap; and its samples and
   coefficients are charged as work. Its RGB stays charged while the
-  image is read; td-jpeg's own allocation refused is
-  `Error::Resources`.
+  image is read; an allocation of td-jpeg's own refused is a want of
+  memory like any other, a gap.
 - **Gaps.** JPX, CCITT and JBIG2 data, a JPEG td-jpeg does not read, a
   size of zero, a width that is not 1, 2, 4, 8 or 16 bits, a space that
   is not one, and any fault of the document's in reading an image (a
@@ -1332,7 +1345,7 @@ What each part amends, in its own landing:
   first and settle, prints the line the host answers with `1`, and then
   requires td-pdf-view's window to show the document, td-open's answer 0
   and the portal's record.
-- **Resources** (built). Its jail's `memory-high`, 2497 MiB, is the sum of
+- **Resources** (built). Its jail's `memory-high`, 3137 MiB, is the sum of
   the budgets §8.4 names with td-ui's buffers on a 3840x2160 output, a
   document's own counted twice, since a handed document opens on a worker
   while the one shown keeps its budgets until it is replaced. So a budget

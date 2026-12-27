@@ -17,8 +17,9 @@ Links remain on the roadmap (td-pdf/DESIGN.md §8.4).
 
 The program opens the one document it is named, or reads standard
 input, or, with its document intake on, the copies the desktop portal
-hands it in its own handoff directory, and nothing else of its own: the
-pinned faces, its theme and the compositor are td-ui's to find
+hands it in its own handoff directory. Beside them it reads `/proc/meminfo`,
+for how large a document it takes ("Memory", below), and nothing else of its
+own: the pinned faces, its theme and the compositor are td-ui's to find
 (`face_file`, `theme_file`, `wayland::endpoint`). It runs no program and
 follows no link. `tests/confinement.rs` holds its sources to that: of
 its own, only `main.rs` names the filesystem; the td-busd sources it
@@ -30,9 +31,9 @@ td-test-compositor under test alone.
 ## 2. The program
 
 `td-pdf-view FILE`, or `-` for standard input, reads the document whole
-into storage charged to the document's budget, refusing it past
-td-pdf's `MAX_INPUT`, its room doubled as it fills but never past that;
-hands it to the render thread and waits for it to open: a document
+into storage charged to the document's budget, refusing it past an eighth
+of the machine's memory ("Memory", below), its room doubled as it fills
+but never past that; hands it to the render thread and waits for it to open: a document
 that does not open is refused on standard error, naming the file,
 before any window, the program ending with exit status 2 (td-ui's
 `viewer::REFUSED`) so a program that started it can open the file
@@ -191,11 +192,17 @@ or covered content, and columns can be interleaved in drawing order.
 
 **Memory**, each a budget of its own:
 
-- the document's, 768 MiB: its bytes, at most 256 MiB, and its object
-  store (td-pdf/DESIGN.md §2);
-- each tile's, a fresh 192 MiB: td-pdf's interpreter and content
+- the document's: its bytes and 512 MiB for its object store
+  (td-pdf/DESIGN.md §2). The program's own document is read to an eighth
+  of the machine's memory, at least 256 MiB and at most td-pdf's 1 GiB,
+  and a larger one is refused with that figure; one the portal hands
+  over to 256 MiB, above the portal's own bound, so that
+  `HANDED_BYTES`, 768 MiB, holds in the application's memory limit;
+- each tile's, a fresh 512 MiB: td-pdf's interpreter and content
   streams decoded within a 16 MiB limit, reckoned at eight times it
-  (td-pdf/DESIGN.md §2), and the painter's (td-pdf-paint/DESIGN.md §3);
+  (td-pdf/DESIGN.md §2), the painter's (td-pdf-paint/DESIGN.md §3), and
+  the pictures: an A4 page scanned at 600 dots an inch in colour and
+  kept without loss takes 452 MB, and a larger picture is left blank;
 - the cache's, 65 MiB: each tile's pixels, at most a mebibyte, charged
   as it is painted and returned when the window lets it go;
 - the lists', 128 MiB (`LIST_BYTES`): the pages' display lists, each

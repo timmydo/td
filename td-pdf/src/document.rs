@@ -1,7 +1,7 @@
 //! A document: its bytes, its index and store, resolution, streams and
 //! the page list (DESIGN.md §2 to §6).
 
-use crate::filter::{self, Filter, Owned, Params};
+use crate::filter::{self, Filter, Limit, Owned, Params};
 use crate::lex::{Lexer, Token};
 use crate::store::{Dict, Node, Object, Store, Stream, Value};
 use crate::xref::{Entry, Place, IN_PROGRESS, UNRESOLVED};
@@ -615,6 +615,17 @@ impl<'a> Document<'a> {
         budget: &Budget,
         effort: &mut Effort,
     ) -> Result<Option<Decoded<'a>>, Error> {
+        self.image_stream(value, Limit::at_most(limit), budget, effort)
+    }
+
+    /// `stream` for an image, whose size may say what to expect.
+    pub(crate) fn image_stream(
+        &mut self,
+        value: Value,
+        limit: Limit,
+        budget: &Budget,
+        effort: &mut Effort,
+    ) -> Result<Option<Decoded<'a>>, Error> {
         let value = self.resolve(value, effort)?;
         match self.store.object(value) {
             Object::Stream(stream) => self.decode_stream(stream, limit, budget, effort),
@@ -632,18 +643,18 @@ impl<'a> Document<'a> {
         // Its own streams are data it parses: one ending at an image
         // filter is not.
         Ok(self
-            .decode_stream(stream, self.stream_limit, &budget, effort)?
+            .decode_stream(stream, Limit::at_most(self.stream_limit), &budget, effort)?
             .filter(|decoded| decoded.image.is_none()))
     }
 
     fn decode_stream(
         &mut self,
         stream: Stream,
-        limit: usize,
+        limit: Limit,
         budget: &Budget,
         effort: &mut Effort,
     ) -> Result<Option<Decoded<'a>>, Error> {
-        let limit = limit.min(MAX_STREAM);
+        let limit = limit.within(MAX_STREAM);
         let start = stream.start as usize;
         let raw = self
             .input
@@ -998,12 +1009,12 @@ pub(crate) fn scan(
 pub(crate) fn decode_chain<'r>(
     raw: &'r [u8],
     chain: &[(Filter, Params)],
-    limit: usize,
+    limit: Limit,
     budget: &Budget,
     effort: &mut Effort,
 ) -> Result<Decoded<'r>, Error> {
     // No caller's limit passes the crate's own.
-    let limit = limit.min(MAX_STREAM);
+    let limit = limit.within(MAX_STREAM);
     let mut bytes = Bytes::Borrowed(raw);
     for &(filter, params) in chain {
         if matches!(filter, Filter::Image(_) | Filter::Crypt) {
@@ -1019,7 +1030,7 @@ pub(crate) fn decode_chain<'r>(
     // Bytes returned as they are in the document are held to the same
     // limit and charged as work, as decoded bytes are.
     if matches!(bytes, Bytes::Borrowed(_)) {
-        if raw.len() > limit {
+        if raw.len() > limit.most {
             return Err(Error::Filter(FilterError::Limit));
         }
         effort.charge_len(raw.len())?;

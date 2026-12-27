@@ -852,7 +852,7 @@ fn opened(
     admission: &Budget,
     said: &dyn Fn(&dyn core::fmt::Display, &'static str) -> &'static str,
 ) -> Answer {
-    let document = Budget::new(crate::render::DOCUMENT_BYTES).map_err(|e| said(&e, NO_MEMORY))?;
+    let document = Budget::new(crate::render::HANDED_BYTES).map_err(|e| said(&e, NO_MEMORY))?;
     let bytes = read(handed, &document).map_err(|e| said(&e, UNREADABLE))?;
     let cache = Budget::new(CACHE_BYTES).map_err(|e| said(&e, NO_MEMORY))?;
     let (renderer, layout) =
