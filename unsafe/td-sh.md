@@ -74,7 +74,7 @@ seconds, and a byte is not written to a full pipe. A program that a signal
 stops after it has joined the group and before its `exec` blocks the thread
 that starts it. The group is then sent SIGCONT, and SIGTSTP again once the
 program has started if the job is to be stopped. Once a signal has ended the
-holder, a program of the job that stops is killed.
+holder, a program of the job that stops or that joins the group is killed.
 
 An interactive shell that owns its terminal ignores SIGTSTP and SIGTTOU:
 the keys stop its jobs and not itself. Its children get the default back as

@@ -833,13 +833,19 @@ impl Program {
     }
 
     /// `program` has joined the group. Give it the key that came just before, if
-    /// that was Ctrl-Z; a Ctrl-C is counted by now.
+    /// that was Ctrl-Z; a Ctrl-C is counted by now. A signal that ended the job before
+    /// that has missed it, so it is ended here.
     pub fn joined(&mut self, program: &Child) {
         drop(self.started());
         // Under the lock, as `Group::go` sends its SIGCONT.
         let mut state = self.member.group().caught_up();
         // The others go on with it after a nudge.
         let nudged = std::mem::take(&mut state.nudged);
+        if state.killed() {
+            // The job's status is by the signal, and not by this.
+            let _ = program.kill();
+            return;
+        }
         if state.stopping() {
             // A second SIGTSTP goes unnoticed in a program that is stopped.
             let _ = match &state.leader {

@@ -2258,6 +2258,23 @@ fn a_stop_while_a_program_starts_stops_the_job() -> Result<(), Box<dyn std::erro
     shell.gone()
 }
 
+/// A signal from outside for the group of a job misses a program that has yet to
+/// join it. That one ends all the same.
+#[test]
+fn a_program_that_joins_a_killed_job_ends() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    for _ in 0..150 {
+        shell.ready("{ echo REA''DY >&2; ./child -c 'read x <&9'; } | ./child -c 'read x <&9'")?;
+        let group = shell.job_group()?;
+        // Whoever is in it by now.
+        send("TERM", &format!("-{group}"))?;
+        shell.prompt();
+    }
+    shell.gone()
+}
+
 /// `wait` for all jobs takes the statuses with it, of those too that the prompt
 /// has told of.
 #[test]
