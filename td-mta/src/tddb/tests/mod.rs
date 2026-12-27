@@ -73,6 +73,7 @@ mod relaying;
 mod reported;
 mod search;
 mod sending;
+mod serving;
 mod settings;
 mod signin;
 mod store_server;
@@ -144,6 +145,21 @@ fn call(db: &mut Writer<'_, RoleSocket>, name: &str, args: &[Value<'_>]) -> Resu
         args: &args,
     }];
     db.publish(&calls, |_| 5000, |_, _| ())
+}
+
+/// Give the store a new epoch, as opening a restored one does.
+fn renew_epoch(store: Store<'_>, accounts: &[AccountId]) {
+    let mut db = connect(store.schema, store.run, Role::Owner, store.budget);
+    let epoch = super::service::epoch(&mut db).unwrap().unwrap();
+    let old = Value::Bytes(epoch.as_bytes());
+    call(&mut db, "maintenance_enter", &[old]).unwrap();
+    for account in accounts {
+        let account = Value::Bytes(account.as_bytes());
+        call(&mut db, "recovery_account", &[old, account]).unwrap();
+    }
+    let mut new = *epoch.as_bytes();
+    new[0] ^= 1;
+    call(&mut db, "recovery_release", &[old, Value::Bytes(&new)]).unwrap();
 }
 
 /// A store with a selected configuration, the accounts of Alice and Bob,

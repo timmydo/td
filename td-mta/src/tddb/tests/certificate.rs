@@ -53,6 +53,11 @@ impl<'a> Authority<'a> {
         }
     }
 
+    /// Take one step that is not the last.
+    pub fn begin(&mut self, work: &Issuance<'_>) {
+        assert_eq!(work.step(self), Ok(Step::Progress));
+    }
+
     /// Take steps until there is a certificate.
     pub fn certify(&mut self, work: &Issuance<'_>) {
         let until = Instant::now() + Duration::from_secs(300);

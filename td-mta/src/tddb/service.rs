@@ -136,6 +136,16 @@ impl Service<'_> {
         })
     }
 
+    /// Whether another configuration is selected by now, or the store is
+    /// another one: a restored store has a new epoch.
+    pub(super) fn superseded<T: Transport>(&self, db: &mut Writer<'_, T>) -> Result<bool, Error> {
+        match self.selected(db) {
+            Ok(selection) => Ok(selection != self.selection),
+            Err(Error::Conflict) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Read in one snapshot of the store, under the selected configuration.
     pub(super) fn read<T: Transport, V>(
         &self,

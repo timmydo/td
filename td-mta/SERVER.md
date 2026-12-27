@@ -304,7 +304,8 @@ at any served domain goes to the account that was created first.
 A service that finds no smart host, no account or no certificate waits for it
 and looks again every few seconds. Every 30 seconds each service looks for a
 newer configuration or certificate, finishes what it is doing, and goes on
-with that one. No command and no restart is needed for either.
+with that one. It does the same when the store was replaced by a restored one.
+No command and no restart is needed for any of them.
 
 ### Certificates
 

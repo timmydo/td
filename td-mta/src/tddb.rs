@@ -36,7 +36,7 @@ pub use owner::{Device, Failure, Owner, Selected};
 pub use receive::{Backend, Limits};
 pub use relay::{Failed, Host, Patience, Relay, Turn, Unrecorded};
 pub use sending::Sending;
-pub use serve::{Process, Said};
+pub use serve::{Process, Said, LOOK};
 pub use service::{Quotas, Selection, Service, Store};
 pub use settings::{Configuration, Unready};
 pub use signin::SignIn;

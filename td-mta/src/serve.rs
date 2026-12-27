@@ -13,7 +13,7 @@ use td_mta::{
     machine::{Listening, Machine},
     ports,
     smtp_receiving::Control,
-    tddb::{MailSchema, Process, Said, Store, Unready},
+    tddb::{MailSchema, Process, Said, Store, Unready, LOOK},
 };
 
 /// What a process may use for its connections to the store, on top of the
@@ -132,6 +132,7 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
             budget: &budget,
         },
         machine: &machine,
+        look: LOOK,
         stop: &stop,
         say: &|said| say(options.name, said),
     };

@@ -488,7 +488,7 @@ impl Drop for Reader {
 }
 
 /// Give `at` a message as another server does.
-fn hand_in(at: SocketAddr, to: &str, subject: &str) {
+pub(super) fn hand_in(at: SocketAddr, to: &str, subject: &str) {
     let socket = TcpStream::connect(at).unwrap();
     socket.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut replies = BufReader::new(socket.try_clone().unwrap());

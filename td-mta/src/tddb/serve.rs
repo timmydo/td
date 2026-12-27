@@ -48,8 +48,8 @@ const VISIT: Duration = Duration::from_secs(10);
 /// How long to wait while something is missing, or for the next step
 /// towards a certificate.
 const WAIT: Duration = Duration::from_secs(5);
-/// How often to look for a newer configuration or certificate.
-const LOOK: Duration = Duration::from_secs(30);
+/// How often each process looks for something newer in the store.
+pub const LOOK: Duration = Duration::from_secs(30);
 /// How long an entry of the log may take.
 const LOG: Duration = Duration::from_secs(2);
 
@@ -67,6 +67,8 @@ pub enum Said {
 pub struct Process<'a> {
     pub store: Store<'a>,
     pub machine: &'a Machine,
+    /// [`LOOK`], but for tests.
+    pub look: Duration,
     /// Stopped when the process is to end.
     pub stop: &'a Control,
     /// Hears what is new, once each time.
@@ -313,7 +315,7 @@ impl Process<'_> {
         let prepare = |until| selected(self.store, Role::Owner, self.machine, until);
         self.waiting(prepare, |service| {
             (self.say)(Said::Ready);
-            service.upkeep(self.stop)
+            service.upkeep(self.look, self.stop)
         })
     }
 
@@ -404,7 +406,8 @@ impl Process<'_> {
     }
 
     /// Prepare and work until told to stop. Work that ends as forbidden met
-    /// another configuration than its own, and is prepared again.
+    /// another configuration than its own, or another store, and is prepared
+    /// again.
     fn waiting<P>(
         &self,
         prepare: impl Fn(Instant) -> Result<P, Unready>,
@@ -481,7 +484,7 @@ impl Process<'_> {
         let _ending = Ending(&under.control);
         let mut looked = Instant::now();
         while !under.control.stop_requested() && !self.stop.stop_requested() {
-            if looked.elapsed() >= LOOK {
+            if looked.elapsed() >= self.look {
                 let until = Instant::now() + VISIT;
                 let configuration = under.configuration;
                 // A store that does not answer has nothing newer to offer.

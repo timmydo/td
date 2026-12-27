@@ -173,7 +173,7 @@ fn upkeep_adds_what_comes_until_it_is_told_to_stop() {
     std::thread::scope(|scope| {
         let service = site.service();
         let rest = Duration::from_secs(1);
-        let upkeep = scope.spawn(move || service.upkeep_after(rest, control));
+        let upkeep = scope.spawn(move || service.upkeep(rest, control));
         let stop = Stop(control);
         for _ in 0..2 {
             deliver(site.service(), TO, MESSAGE);
@@ -188,7 +188,7 @@ fn upkeep_adds_what_comes_until_it_is_told_to_stop() {
         // Another process has to begin with the new configuration.
         let service = site.service();
         select(site);
-        let end = service.upkeep(&Control::default());
+        let end = service.upkeep(rest, &Control::default());
         assert_eq!(end, Err(Error::Forbidden));
     });
 }

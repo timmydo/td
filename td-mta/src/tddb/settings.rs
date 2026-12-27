@@ -372,10 +372,10 @@ impl Configuration {
     ) -> Result<bool, Error> {
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = store.connect(role, until, &mut entropy)?;
+        if self.service(store).superseded(&mut db)? {
+            return Ok(true);
+        }
         at_epoch(&mut db, self.epoch, |db| {
-            if selection(db)? != Some(self.selection) {
-                return Ok(true);
-            }
             let mut newest = None;
             if self.certificate.is_some() {
                 snapshot::rows(db, "service_certificate_generations", &[], |row| {

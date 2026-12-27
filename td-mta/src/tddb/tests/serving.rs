@@ -1,0 +1,153 @@
+//! The processes of the server while their store is replaced.
+use super::{
+    super::{Issuance, Owner, Process, Said},
+    certificate::Authority,
+    settings::{issued, soon, LINE},
+    store_server::Store as Server,
+    whole::hand_in,
+    *,
+};
+use crate::{
+    account_configuration::{self as edits, Edit, SmartHost},
+    acme::challenge::Current,
+    machine::{Listening, Machine},
+};
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    os::unix::fs::DirBuilderExt,
+    sync::{mpsc, RwLock},
+    thread,
+};
+use td_fs::TempDir;
+
+const PATIENCE: Duration = Duration::from_secs(300);
+
+/// Ends the processes, also when the test fails.
+struct Over<'c>(&'c Control);
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+#[test]
+fn every_process_goes_on_with_a_store_that_was_restored() {
+    let _alone = alone();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let dir = TempDir::new("mail-serving").unwrap();
+    let scratch = dir.path().join("scratch");
+    let mut private = std::fs::DirBuilder::new();
+    private.mode(0o700).create(&scratch).unwrap();
+    let bound = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let [smtp, https, http] = [bound(), bound(), bound()];
+    let at = |listener: &TcpListener| -> SocketAddr { listener.local_addr().unwrap() };
+    let listening = Listening {
+        smtp: at(&smtp),
+        https: at(&https),
+    };
+    let line = format!("{HOST} {LINE}");
+    let machine = Machine::new(&budget, &line, "nameserver 192.0.2.53\n", listening).unwrap();
+
+    let mut owner = Owner::open(store, soon()).unwrap();
+    let password = owner.password(b"secret").unwrap();
+    let [authority, ..] = issued("smart-host.test");
+    let authority = owner.authority(&authority).unwrap();
+    let host = SmartHost {
+        host: "smart-host.test",
+        port: 587,
+        username: "example",
+        password: &password,
+        authority: Some(&authority),
+    };
+    let old = owner.selected().unwrap();
+    let account = owner.create_account().unwrap();
+    let created = Edit::Create {
+        account,
+        identity: IDENTITY,
+        address: "alice@example.test",
+        name: "Alice",
+        username: "alice@example.test",
+    };
+    let text = edits::smart_host(&old.text, &host).unwrap();
+    let text = edits::domain(&text, "example.test").unwrap();
+    let text = edits::edit(&text, &created).unwrap();
+    owner.select(&old, &text, &machine).unwrap();
+    owner.accept_terms(&machine).unwrap();
+    let challenge = RwLock::new(Current {
+        names: machine.acme.names.clone(),
+        token: String::new(),
+        authorization: String::new(),
+        expires: Instant::now(),
+    });
+    let issuance = Issuance {
+        store,
+        machine: &machine,
+        challenge: &challenge,
+    };
+    // An order that was begun before is ended after.
+    let mut authority = Authority::new(&issuance);
+    authority.begin(&issuance);
+    renew_epoch(store, &[account]);
+    authority.certify(&issuance);
+
+    let stop = Control::default();
+    let (tell, told) = mpsc::channel();
+    let say = |name| {
+        let tell = std::sync::Mutex::new(tell.clone());
+        move |said| tell.lock().unwrap().send((name, said)).unwrap()
+    };
+    let names = ["receive", "web", "relay", "upkeep", "acme"];
+    let own = names.map(|name| (say(name), super::budget()));
+    let [receive, web, relay, upkeep, acme] = own.each_ref().map(|(say, budget)| Process {
+        store: Store { budget, ..store },
+        machine: &machine,
+        look: Duration::from_millis(100),
+        stop: &stop,
+        say,
+    });
+    // Each of these begins anew.
+    let ready = || {
+        let mut left = vec!["receive", "web", "relay", "upkeep"];
+        while !left.is_empty() {
+            let (name, said) = told.recv_timeout(PATIENCE).unwrap();
+            match (name, said) {
+                ("acme", Said::Certified) => {}
+                // The store is held for a moment, and the others of this
+                // process may come in between.
+                (_, Said::Waiting(_)) => {}
+                (name, Said::Ready) => left.retain(|other| *other != name),
+                said => panic!("{said:?}, without {left:?}"),
+            }
+        }
+    };
+    let program = Path::new("/nobody/runs/this");
+    thread::scope(|scope| {
+        let _over = Over(&stop);
+        let ends = [
+            scope.spawn(|| receive.receive(&smtp)),
+            scope.spawn(|| web.web(&https, scratch.to_str().unwrap())),
+            scope.spawn(|| relay.relay()),
+            scope.spawn(|| upkeep.upkeep()),
+            scope.spawn(|| acme.certify(http.try_clone().unwrap(), program)),
+        ];
+        ready();
+        hand_in(at(&smtp), "alice@example.test", "before");
+        renew_epoch(store, &[account]);
+        ready();
+        hand_in(at(&smtp), "alice@example.test", "after");
+        assert_eq!(issuance.certified(), Ok(true));
+        stop.stop();
+        for end in ends {
+            assert_eq!(end.join().unwrap(), Ok(()));
+        }
+    });
+}
