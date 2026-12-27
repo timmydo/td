@@ -422,7 +422,12 @@ pub(super) fn offer(
         )),
     };
     if let (Some(Ok(())), "pass", Some(first)) = (&result, report.verdict, &job.first) {
-        second::file(admission, first, &job.item.name);
+        match job.group {
+            Some(group) => second::file(admission, first, || {
+                group.branches().map(|(_, topic)| topic)
+            }),
+            None => second::file(admission, first, || std::iter::once(job.item.name.as_str())),
+        }
     }
     // The attempt ended while the worker ran: take the report, keep no
     // verdict, and say so, so the worker clears its slot.

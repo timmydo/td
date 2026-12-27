@@ -145,10 +145,16 @@ fn share(run: usize, searched: bool) -> usize {
     }
 }
 
-/// The branches of the line, each with how many from it on are searched in the
-/// same group or in none.
-fn runs(line: &[Mark]) -> impl Iterator<Item = (&Mark, usize)> {
-    let line = || line.iter().filter(|m| matches!(m.place, Place::Nth(_)));
+/// The branches of the line.
+fn lined(marks: &[Mark]) -> impl Iterator<Item = &Mark> {
+    marks.iter().filter(|m| matches!(m.place, Place::Nth(_)))
+}
+
+/// Each of these with how many from it on are searched in the same group or
+/// in none.
+fn runs<'a, I: Iterator<Item = &'a Mark>>(
+    line: impl Fn() -> I,
+) -> impl Iterator<Item = (&'a Mark, usize)> {
     line().enumerate().map(move |(at, mark)| {
         let same = |m: &&Mark| m.consent.searched == mark.consent.searched;
         (mark, line().skip(at).take_while(same).count())
@@ -156,17 +162,25 @@ fn runs(line: &[Mark]) -> impl Iterator<Item = (&Mark, usize)> {
 }
 
 /// For each place of the line the number of the check that covers it, if
-/// those before it pass.
+/// those before it pass. An open group's is the first, and covers no other.
 pub(super) fn checks(admission: &impl Reservations, line: &[Mark]) -> Result<Vec<u64>, Failure> {
     let mut list = Vec::new();
-    let (mut check, mut left) = (0, 0);
-    for (mark, run) in runs(line) {
-        if left == 0 {
-            check += 1;
-            left = share(run, mark.consent.searched.is_some());
-        }
-        left -= 1;
-        td_alloc::push_in(admission, &mut list, check).map_err(|_| refs::Error::Allocation)?;
+    let open = lined(line).any(|m| m.group.is_some());
+    let mut rest = runs(|| lined(line).filter(|m| m.group.is_none()));
+    let (mut check, mut left) = (u64::from(open), 0);
+    for mark in lined(line) {
+        let number = if mark.group.is_some() {
+            1
+        } else {
+            let run = rest.next().map_or(1, |(_, run)| run);
+            if left == 0 {
+                check += 1;
+                left = share(run, mark.consent.searched.is_some());
+            }
+            left -= 1;
+            check
+        };
+        td_alloc::push_in(admission, &mut list, number).map_err(|_| refs::Error::Allocation)?;
     }
     Ok(list)
 }
@@ -206,12 +220,12 @@ pub(super) fn next(
     if under_way(&queue.items, line) {
         return Ok(Next::WAIT);
     }
-    let Some((first, run)) = runs(line).next() else {
+    let Some((first, run)) = runs(|| lined(line)).next() else {
         return Ok(Next::ALONE);
     };
     let mut most = share(run, first.consent.searched.is_some());
     while most > 1 {
-        let due = runs(line).take(run).map(|(mark, _)| mark);
+        let due = lined(line).take(run);
         let chain = match chain(admission, path, queue, due, most)? {
             Ok(chain) => chain,
             Err(next) => return Ok(next),

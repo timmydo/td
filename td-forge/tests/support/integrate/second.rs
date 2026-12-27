@@ -6,6 +6,7 @@ use td_primitives::sha::{Digest, Sha256};
 
 const A: &str = "refs/heads/work/a";
 const B: &str = "refs/heads/work/b";
+const GRANT: &str = "refs/heads/work/";
 /// The greeting of a worker that knows what a second run is, and of one
 /// from before.
 pub(super) const NEW: u8 = 9;
@@ -566,6 +567,55 @@ fn a_second_run_makes_way_for_another_push() {
     let said = again.say(&[(TESTS_Z, "pass")], "");
     assert!(said.contains(" void "), "{said}");
     assert_eq!(Job::take(&line.f, NEW).field(BRANCH), A);
+}
+
+/// The second run covers its own branches only, and goes before the rest of
+/// the line, also before one that the owner moved to the front.
+#[test]
+#[ignore = "requires host Git"]
+fn those_behind_a_second_run_are_told_of_it() {
+    const C: &str = "refs/heads/work/c";
+    const D: &str = "refs/heads/work/d";
+    let line = line(&[A, B]);
+    let grant = ["set-agent", "repo", "beta", "0", GRANT, "trusted-sha1"];
+    line.f.run(&grant);
+    Job::take(&line.f, NEW).say(&[(TESTS_Z, "fail")], LOG);
+    for (topic, file) in [(C, "c/new.rs"), (D, "d/new.rs")] {
+        group::push_on(&line.f, &line.base, topic, file, "new\n");
+    }
+    line.f.run(PREPARE);
+    for topic in [C, D] {
+        line.approve(topic);
+    }
+    for front in [None, Some(D)] {
+        if let Some(topic) = front {
+            line::act(&line.f, "front-landing", topic);
+        }
+        line.f.run(LAND);
+        for (topic, turn) in [
+            (A, "it is next"),
+            (B, "it is next"),
+            (C, "1 check goes first"),
+            (D, "1 check goes first"),
+        ] {
+            let want = format!(
+                "Waiting for a builder: {turn}. Checked together with up to 1 other approved PR"
+            );
+            assert_eq!(order::said(&line.f, topic), want, "{topic} {front:?}");
+            assert!(page(&line, topic).contains(&want), "{topic} {front:?}");
+        }
+    }
+    // As they were told.
+    let again = Job::take(&line.f, NEW);
+    assert_eq!((again.field(BRANCH), again.first()[0]), (B, "1"));
+    let moving = "Waiting for approved PRs that are checked or land now";
+    assert!(order::said(&line.f, C).starts_with(moving));
+    again.say(&[(TESTS_Z, "pass")], "");
+    let issues = line.f.run(&["issues", "repo"]);
+    let number = issues.split(' ').next().unwrap();
+    let text = line.f.run(&["issue", "repo", number]);
+    let both = ", work/a and work/b together: poll (job ";
+    assert!(text.contains(both), "{text}");
 }
 
 /// The group ends with a push, so nothing is run twice for it.

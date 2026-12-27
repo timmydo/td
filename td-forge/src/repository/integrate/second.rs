@@ -394,10 +394,15 @@ const ABOUT: &str = "These tests failed in a check and passed when the forge ran
 a second time on the same tree. The newest are last.\n";
 
 /// File what failed by chance: an issue for each step, or a line more in the
-/// open one it has. The check has passed whatever becomes of this.
-pub(super) fn file(admission: &impl Reservations, first: &First, topic: &str) {
+/// open one it has. `topics` are all the check covered. It has passed whatever
+/// becomes of this.
+pub(super) fn file<'a, I: Iterator<Item = &'a str>>(
+    admission: &impl Reservations,
+    first: &First,
+    topics: impl Fn() -> I,
+) {
     for step in first.steps() {
-        if let Err(e) = file_step(admission, first, step, topic) {
+        if let Err(e) = file_step(admission, first, step, topics()) {
             let mut err = io::stderr().lock();
             let _ = write!(err, "td-forge: no issue for {}: ", Short(step));
             let _ = crate::report(&e, &mut err);
@@ -405,27 +410,45 @@ pub(super) fn file(admission: &impl Reservations, first: &First, topic: &str) {
     }
 }
 
-fn file_step(
+fn file_step<'a>(
     admission: &impl Reservations,
     first: &First,
     step: &str,
-    topic: &str,
+    topics: impl Iterator<Item = &'a str>,
 ) -> Result<(), Failure> {
     let mut title = [0; issues::MAX_TITLE];
     let title = format_into(&mut title, format_args!("Fails by chance: {}", Short(step)))
         .map_err(|_| invalid())?;
     let mut line = [0; LINE];
-    let line = in_issue(&mut line, first, topic)?;
+    let line = in_issue(&mut line, first, topics)?;
     issues::note(admission, title, ABOUT, line, issues::By::person(ACTOR))
 }
 
-/// Room for a branch's name, eight tests' names of 95 bytes and the job.
-const LINE: usize = 1536;
+/// Room for the names of a group's branches, of 200 bytes each, eight tests'
+/// names of 95 bytes and the job. An issue's description takes 4096.
+const LINE: usize = 2560;
 
-fn in_issue<'a>(line: &'a mut [u8; LINE], first: &First, topic: &str) -> Result<&'a str, Failure> {
+fn in_issue<'a, 'l>(
+    line: &'l mut [u8; LINE],
+    first: &First,
+    topics: impl Iterator<Item = &'a str>,
+) -> Result<&'l str, Failure> {
     let mut out = line.as_mut_slice();
-    let when = overrides::Utc(checks::timestamp_ms());
-    write!(out, "- {when}, {}:", issues::short(topic))?;
+    write!(out, "- {}", overrides::Utc(checks::timestamp_ms()))?;
+    let mut topics = topics.map(issues::short).peekable();
+    let mut named = 0;
+    while let Some(topic) = topics.next() {
+        let between = match topics.peek() {
+            None if named > 0 => " and ",
+            _ => ", ",
+        };
+        write!(out, "{between}{topic}")?;
+        named += 1;
+    }
+    if named > 1 {
+        out.write_all(b" together")?;
+    }
+    out.write_all(b":")?;
     // A name too many is on the PR's page.
     for test in first.tests().take(8).filter(|t| t.len() < 96) {
         write!(out, " {test}")?;
@@ -561,9 +584,19 @@ cargo\ttwo\tpass\tk\t1\t-\tthis\nrecipe-check\tthree#0\tfail\tk\t1\t-\tthis\n";
         };
         let topic = format!("refs/heads/{}", "b".repeat(200));
         let mut line = [0; LINE];
-        let line = in_issue(&mut line, &first, &topic).ok().unwrap();
+        let topics = std::iter::repeat_n(topic.as_str(), group::MOST);
+        let line = in_issue(&mut line, &first, topics).ok().unwrap();
         assert_eq!(line.matches(&"t".repeat(95)).count(), 8);
+        assert_eq!(line.matches(&"b".repeat(200)).count(), group::MOST);
         assert!(line.ends_with(")\n"));
+        for (topics, named) in [
+            (&["a", "b"][..], ", a and b together: t"),
+            (&["a"], ", a: t"),
+        ] {
+            let mut line = [0; LINE];
+            let line = in_issue(&mut line, &first, topics.iter().copied());
+            assert!(line.ok().unwrap().contains(named));
+        }
     }
 
     #[test]

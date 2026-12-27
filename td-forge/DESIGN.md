@@ -1518,7 +1518,9 @@ turn 2. Within a turn the oldest push goes first. In turn 2 the branches of
 [the line](#the-line) keep the line's order: each counts as old as the
 oldest push it goes before, and one the owner moved to the front goes before
 all. An endpoint and `run-check` take [a group](#a-group) at its first
-branch's place.
+branch's place. The [second run](#a-second-run) of an open group goes before
+all others of the line, and only its own branches are told that it covers
+them.
 
 For every six hours since its push was first prepared, a full check moves
 up one turn, but not past turn 2. There it is among the oldest. So a push
@@ -1725,7 +1727,8 @@ what failed first and link to that run's log, for one branch as for a group,
 and for its own check as for the one on the main it landed on. The names of
 tests are what the output said. After the pass the forge files an
 issue "Fails by chance" for each step, or adds a line to the open one of
-that title; the oldest such lines go when the description is full. If the
+that title. A line names every branch that the check covered; the oldest
+such lines go when the description is full. If the
 tracker refuses, the endpoint says so on stderr and the check stays passed.
 
 A fault that shows only now and then in new code can pass this way. It is

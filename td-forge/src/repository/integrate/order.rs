@@ -394,15 +394,18 @@ impl Plan {
             let (Ok(turn), Some(found)) = (turn, found) else {
                 continue;
             };
+            // The open group's second run goes before the rest of the line.
+            let opened = mark.is_some_and(|m| m.group.is_some());
+            let place = nth.map(|n| if opened { 0 } else { n });
             // Only turn 2 keeps the line's order.
-            let since = match nth {
+            let since = match place {
                 Some(n) if turn == Turn::Ready => oldest(marks, n),
                 _ => item.revision,
             };
             let step = Step {
                 turn,
                 since,
-                nth: nth.unwrap_or(u64::MAX),
+                nth: place.unwrap_or(u64::MAX),
                 item: at,
                 kind: found.kind,
                 lined: nth.is_some(),
