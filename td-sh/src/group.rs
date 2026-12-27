@@ -31,8 +31,8 @@
 //! The holder ends with the pipe on its stdin, so it cannot outlive the shell. A
 //! signal that ends it was sent to the group, and ends the job: the pipe it
 //! reports on has no other writer, so its end says that. TERM and HUP it
-//! ignores as the prompt does, until a `trap` of the job's own shell, or of a
-//! stage of its pipeline, says otherwise (`Ignored`).
+//! ignores as the prompt does, until a `trap` in one of the job's parts says
+//! otherwise (`Ignored`).
 //!
 //! What a job started in the background can outlast it, as `sleep` does in
 //! `( sleep 100 & )`, and is still in its group. So each part of the job has a
@@ -203,10 +203,6 @@ const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// What a thread of a job ends with whose holder is no more. `GroupJob::look` has
 /// the signal.
 pub const KILLED: Sig = Sig::Interrupt(128 + SIGTERM);
-
-/// The depth of the shell of `( … )` and of a pipeline's stage: the job begins in
-/// a clone of the prompt.
-const OWN: u8 = 2;
 
 /// How many such jobs a process can have at once. One more runs as it would in
 /// a script.
@@ -1024,8 +1020,6 @@ type Said = [(u8, Option<bool>); 5];
 /// A share in a `Group`, which is free again once the last is dropped.
 pub struct Member {
     group: &'static Group,
-    /// How many shells of the job there are around the one that has it.
-    depth: u8,
     /// The shell that has it stands for one of the processes the job would be.
     part: bool,
     said: Said,
@@ -1042,7 +1036,6 @@ impl Member {
                 group.dead.store(false, Ordering::SeqCst);
                 return Some(Self {
                     group,
-                    depth: 0,
                     part: false,
                     said: UNSAID,
                 });
@@ -1059,7 +1052,6 @@ impl Member {
         self.group.held.fetch_add(1, Ordering::SeqCst);
         Self {
             group: self.group,
-            depth: self.depth.saturating_add(1),
             part: false,
             said: UNSAID,
         }
@@ -1094,9 +1086,9 @@ impl Member {
     }
 
     /// `trap` has the shell ignore `signo`, or no longer. It is the job that does
-    /// where its shell is the job's own or one stage of it, until that ends.
+    /// where that shell is a part of it, until it ends.
     pub fn ignore(&mut self, signo: u8, ignore: bool) {
-        if self.depth > OWN {
+        if !self.part {
             return;
         }
         if let Some((_, said)) = self.said.iter_mut().find(|(it, _)| *it == signo) {
@@ -1872,8 +1864,12 @@ mod tests {
             let state = group.state();
             (state.ignored.term.now, state.ignored.hangup.now)
         };
-        let mut first = job.share().share();
-        let mut second = job.share().share();
+        let part = || {
+            let mut part = job.share();
+            part.take_part();
+            part
+        };
+        let (mut first, mut second) = (part(), part());
         first.ignore(15, true);
         assert_eq!(ignored(), (true, false));
         second.ignore(1, true);
@@ -1883,12 +1879,15 @@ mod tests {
         second.ignore(15, false);
         assert_eq!(ignored(), (false, true));
         // Another ignores it for the job all the same.
-        let mut third = job.share().share();
+        let mut third = part();
         third.ignore(15, true);
         assert_eq!(ignored(), (true, true));
         drop(second);
         assert_eq!(ignored(), (true, false));
         drop(third);
+        assert_eq!(ignored(), (false, false));
+        // What a part runs and waits for says nothing.
+        job.share().ignore(15, true);
         assert_eq!(ignored(), (false, false));
     }
 

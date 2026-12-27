@@ -63,8 +63,9 @@
 #           line it is part of does not get one. Nor is a nested `( )`, which then is
 #           not left either
 #   whole   a job is one: a stage's or a `$( )`'s trap speaks for all of it, that of a
-#           subshell nested in it for none, and it is over when every program of it
-#           is. It is stopped then too, or where one is by SIGTTIN or SIGTTOU
+#           subshell that is not the last command of either for none, and it is over
+#           when every program of it is. It is stopped then too, or where one is by
+#           SIGTTIN or SIGTTOU
 #   sent    a SIGTTIN or SIGTTOU from elsewhere does nothing to a job that has no
 #           program for it to stop
 #   async   a command with `&` that is no job of its own ignores Ctrl-C, in a `$( )`
@@ -545,8 +546,8 @@ sub-sub here none none waits ^Z-exit = ?148 Stopped /exit ! paste: rest=148 more
 sub-sub here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 sub-sub here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
 sub-sub here none none waits end = got=on end=0 rest=0 more ?0
-sub-sub here none term0 waits TERM = rest=143 more ?0 ! whole: on got=on end=0 rest=0 more ?0
-sub-sub here none tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! whole: on got=on end=0 rest=0 more ?0
+sub-sub here none term0 waits TERM = on got=on end=0 rest=0 more ?0
+sub-sub here none tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
 sub-sub here term0 none waits TERM = on got=on end=0 rest=0 more ?0
 sub-sub here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
 sub-sub later none none waits ^C = ?130 ! paste: more ?0
