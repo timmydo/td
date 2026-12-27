@@ -154,7 +154,6 @@ impl Worker<'_, '_> {
                 Err(halt) => halt,
             };
             let again = match halt {
-                Halt::Configuration => self.adopt(),
                 Halt::Lost => match self.claim() {
                     Ok(true) => Ok(()),
                     // The lease may be this relay's own, for a while yet.
@@ -162,10 +161,13 @@ impl Worker<'_, '_> {
                         Ok(None) => return Err(halt.into()),
                         live => live.and(Err(Error::Busy)),
                     },
-                    Err(Halt::Configuration) => self.adopt(),
                     Err(halt) => Err(halt.into()),
                 },
                 halt => Err(halt.into()),
+            };
+            let again = match again {
+                Err(Error::Forbidden) => self.adopt(),
+                again => again,
             };
             let passes = |error| matches!(error, Error::Busy | Error::Deadline | Error::Capacity);
             if again.is_err_and(|error| !passes(error)) || Instant::now() >= end {
