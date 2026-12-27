@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::time::{Duration, Instant};
 use td_pty as pty;
@@ -21,13 +21,106 @@ const QUIT: &[u8] = &[0x1c];
 /// How long anything may take. Only what never happens takes that long.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-struct Session(Child);
+/// A shell that leads a session, and every program started in it.
+struct Session {
+    /// Collected after all the others: its PID is the session's until then, and names
+    /// no other.
+    leader: Child,
+    /// `end` has been called, which is not to be tried again where it failed.
+    ended: bool,
+}
+
+impl Session {
+    fn id(&self) -> String {
+        self.leader.id().to_string()
+    }
+
+    /// Whether the shell has ended.
+    fn is_over(&self) -> std::io::Result<bool> {
+        is_over(&self.id())
+    }
+
+    /// Wait until the shell has ended by itself.
+    fn leaves(&self) -> std::io::Result<()> {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.is_over()? {
+            assert!(Instant::now() < deadline, "the shell did not leave");
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    /// End the shell and all that it left, and answer how the shell ended.
+    fn end(&mut self) -> Result<ExitStatus, Box<dyn std::error::Error>> {
+        self.ended = true;
+        self.leader.kill()?;
+        let deadline = Instant::now() + PATIENCE;
+        let mut clear = 0;
+        // One look can miss a program that starts meanwhile.
+        while clear < 2 {
+            // Asked first: what it had started by then is seen.
+            let over = self.is_over()?;
+            let left = living(&self.id())?;
+            clear = if over && left.is_empty() {
+                clear + 1
+            } else {
+                0
+            };
+            if Instant::now() > deadline {
+                return Err(format!("left behind: {left:?}, shell over: {over}").into());
+            }
+            if !left.is_empty() {
+                std::process::Command::new("kill")
+                    .arg("-9")
+                    .args(left.iter().map(|(pid, ..)| pid))
+                    .stderr(std::process::Stdio::null())
+                    .status()?;
+            }
+        }
+        Ok(self.leader.wait()?)
+    }
+}
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if !self.ended {
+            let ended = self.end();
+            assert!(ended.is_ok() || std::thread::panicking(), "{ended:?}");
+        }
     }
+}
+
+/// The processes of `session` but the shell that leads it: each one's PID, state and
+/// group.
+fn programs(session: &str) -> std::io::Result<Vec<(String, String, String)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        let fields = stat.rsplit(") ").next().unwrap_or_default();
+        let mut fields = fields.split(' ').map(str::to_owned);
+        let (state, group) = (fields.next(), fields.nth(1));
+        let pid = entry.file_name().to_string_lossy().into_owned();
+        if fields.next().as_deref() == Some(session) && pid != session {
+            found.push((pid, state.unwrap_or_default(), group.unwrap_or_default()));
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `pid` has ended and is yet to be collected. The first thread of a shell can
+/// be a `Z` before the others are gone, which start programs.
+fn is_over(pid: &str) -> std::io::Result<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let state = stat.rsplit(") ").next().unwrap_or_default();
+    Ok(state.starts_with('Z') && std::fs::read_dir(format!("/proc/{pid}/task"))?.count() == 1)
+}
+
+/// Those that have not ended. Whoever is to collect the others may take its time.
+fn living(session: &str) -> std::io::Result<Vec<(String, String, String)>> {
+    let mut found = programs(session)?;
+    found.retain(|(pid, ..)| !is_over(pid).unwrap_or(true));
+    Ok(found)
 }
 
 struct Transcript {
@@ -99,7 +192,7 @@ fn started(setup: &str, start: &str) -> Result<Fixture, Box<dyn std::error::Erro
     let shell = Path::new(env!("CARGO_BIN_EXE_td-sh"));
     std::os::unix::fs::symlink(shell, directory.path().join("child"))?;
     let terminal = pty::Pty::open()?;
-    let session = Session(pty::spawn(
+    let leader = pty::spawn(
         &pty::ChildCommand {
             program: shell.into(),
             arguments: vec!["-c".into(), format!("{setup}; {start}").into()],
@@ -108,7 +201,11 @@ fn started(setup: &str, start: &str) -> Result<Fixture, Box<dyn std::error::Erro
         &[("PS1", "PROMPT "), ("HISTFILE", "")],
         directory.path(),
         terminal.peer()?,
-    )?);
+    )?;
+    let session = Session {
+        leader,
+        ended: false,
+    };
     let (send, output) = sync_channel(32);
     let _reader = pty::spawn_reader(terminal.master().try_clone()?, send, |o| o, || {})?;
     let mut transcript = Transcript {
@@ -125,6 +222,44 @@ fn started(setup: &str, start: &str) -> Result<Fixture, Box<dyn std::error::Erro
     // The shells around it have started it, and wait.
     shell.at_rest()?;
     Ok(shell)
+}
+
+/// Whatever becomes of a test, its programs end with it, also those that no hangup
+/// ends or that are stopped, and those of a shell that has left.
+#[test]
+fn a_test_leaves_no_program_behind() -> Result<(), Box<dyn std::error::Error>> {
+    let id = std::sync::Mutex::new(String::new());
+    let run = |leaves: bool, fails: bool| -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = interactive(":")?;
+        shell.fifo("hold")?;
+        shell.shown("trap '' HUP TERM")?;
+        shell.shown("./child -c 'read x < hold' &")?;
+        shell.shown("./child -c 'kill -STOP $$' &")?;
+        let deadline = Instant::now() + PATIENCE;
+        // The kernel can show it stopped before the shell is told.
+        while !shell.shown("jobs")?.contains("Stopped") {
+            assert!(Instant::now() < deadline, "nothing has stopped");
+        }
+        // `exit` straight after `jobs` leaves.
+        shell.shown(":")?;
+        *id.lock().map_err(|_| "poisoned")? = shell.session.id();
+        if leaves {
+            shell.shown("exit")?;
+            shell.leaves()?;
+        }
+        assert!(!fails, "as it is to");
+        Ok(())
+    };
+    for (leaves, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+        let run = std::panic::AssertUnwindSafe(|| run(leaves, fails).map_err(|e| e.to_string()));
+        let ran = std::panic::catch_unwind(run);
+        assert_eq!(ran.is_err(), fails, "{ran:?}");
+        ran.unwrap_or(Ok(()))?;
+        let session = id.lock().map_err(|_| "poisoned")?.clone();
+        assert!(!session.is_empty());
+        assert_eq!(living(&session)?, []);
+    }
+    Ok(())
 }
 
 #[test]
@@ -667,7 +802,7 @@ impl Fixture {
     /// Wait until every thread on the terminal sleeps or is stopped, so that no
     /// shell is still busy with the start of the one now prompting.
     fn at_rest(&self) -> std::io::Result<()> {
-        let session = self.session.0.id().to_string();
+        let session = self.session.id();
         let mut quiet = 0;
         let deadline = Instant::now() + PATIENCE;
         while quiet < 3 {
@@ -987,7 +1122,8 @@ fn an_interrupt_ends_a_shell_that_is_leaving() -> Result<(), Box<dyn std::error:
     shell.say("trap 'echo BY''E' EXIT; { : < hold; } & exit")?;
     shell.transcript.until(b"BYE\r\n");
     shell.terminal.master().write_all(INTERRUPT)?;
-    assert_eq!(shell.session.0.wait()?.signal(), Some(2));
+    shell.session.leaves()?;
+    assert_eq!(shell.session.end()?.signal(), Some(2));
     // One whose profile leaves never was at a prompt.
     let mut shell = started(":", "exec ./child")?;
     shell.fifo("hold")?;
@@ -998,7 +1134,8 @@ fn an_interrupt_ends_a_shell_that_is_leaving() -> Result<(), Box<dyn std::error:
     shell.say("HOME=$PWD exec ./child -l")?;
     shell.transcript.until(b"BYE\r\n");
     shell.terminal.master().write_all(INTERRUPT)?;
-    assert_eq!(shell.session.0.wait()?.signal(), Some(2));
+    shell.session.leaves()?;
+    assert_eq!(shell.session.end()?.signal(), Some(2));
     Ok(())
 }
 
@@ -1406,12 +1543,7 @@ fn a_background_program_outlives_the_shell() -> Result<(), Box<dyn std::error::E
     let pid = read("pid")?;
     let shown = shell.shown("echo id=$!")?;
     assert!(shown.contains(&format!("id={pid}\r\n")), "{pid}: {shown:?}");
-    shell.say("exit")?;
-    let deadline = Instant::now() + PATIENCE;
-    while shell.session.0.try_wait()?.is_none() {
-        assert!(Instant::now() < deadline, "the shell did not leave");
-        std::thread::yield_now();
-    }
+    shell.leaves()?;
     let_on(&hold)?;
     assert_eq!(read("said")?, "on");
     Ok(())
@@ -1432,11 +1564,7 @@ fn leaving_with_a_stopped_job_takes_two_tries() -> Result<(), Box<dyn std::error
         let shown = shell.key(leave)?;
         assert!(shown.contains("There are stopped jobs.\r\n"), "{shown:?}");
         shell.terminal.master().write_all(leave)?;
-        let deadline = Instant::now() + PATIENCE;
-        while shell.session.0.try_wait()?.is_none() {
-            assert!(Instant::now() < deadline, "the shell did not leave");
-            std::thread::yield_now();
-        }
+        shell.session.leaves()?;
     }
     Ok(())
 }
@@ -1545,18 +1673,13 @@ impl Fixture {
     /// Leave, which nothing is to hold up.
     fn leaves(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.say("exit")?;
-        let deadline = Instant::now() + PATIENCE;
-        while self.session.0.try_wait()?.is_none() {
-            assert!(Instant::now() < deadline, "the shell did not leave");
-            std::thread::yield_now();
-        }
-        Ok(())
+        Ok(self.session.leaves()?)
     }
 
     /// The children of the shell that lead or are in a job's group, by the state
     /// the kernel gives each: one that nobody has waited for is a `Z`.
     fn job_processes(&self) -> std::io::Result<String> {
-        let shell = self.session.0.id().to_string();
+        let shell = self.session.id();
         let mut states = String::new();
         for entry in std::fs::read_dir("/proc")? {
             let stat = std::fs::read_to_string(entry?.path().join("stat")).unwrap_or_default();
@@ -1713,7 +1836,7 @@ fn an_interrupted_fg_ends_the_line() -> Result<(), Box<dyn std::error::Error>> {
 impl Fixture {
     /// The group of the job in front, once it has the terminal.
     fn job_group(&self) -> Result<String, Box<dyn std::error::Error>> {
-        let shell = self.session.0.id().to_string();
+        let shell = self.session.id();
         let deadline = Instant::now() + PATIENCE;
         loop {
             let front = self.front()?;
@@ -1727,35 +1850,21 @@ impl Fixture {
 
     /// The group that has the terminal.
     fn front(&self) -> Result<String, Box<dyn std::error::Error>> {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.session.0.id()))?;
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.session.id()))?;
         // After the name: the state, the parent, the group, the session, the
         // terminal and its foreground group.
         let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
         Ok(fields.nth(5).ok_or("no group")?.to_owned())
     }
 
-    /// The processes of the session but the shell: each one's PID, state and
-    /// group.
+    /// Its `programs`.
     fn session(&self) -> std::io::Result<Vec<(String, String, String)>> {
-        let shell = self.session.0.id().to_string();
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir("/proc")? {
-            let entry = entry?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
-            let fields = stat.rsplit(") ").next().unwrap_or_default();
-            let mut fields = fields.split(' ').map(str::to_owned);
-            let (state, group) = (fields.next(), fields.nth(1));
-            let pid = entry.file_name().to_string_lossy().into_owned();
-            if fields.next().as_ref() == Some(&shell) && pid != shell {
-                found.push((pid, state.unwrap_or_default(), group.unwrap_or_default()));
-            }
-        }
-        Ok(found)
+        programs(&self.session.id())
     }
 
     /// The group of the one job there is.
     fn leader(&self) -> Result<String, Box<dyn std::error::Error>> {
-        let shell = self.session.0.id().to_string();
+        let shell = self.session.id();
         let mut groups = self.session()?.into_iter().map(|it| it.2);
         Ok(groups.find(|group| *group != shell).ok_or("no job")?)
     }
@@ -2069,7 +2178,7 @@ fn an_inherited_ignore_outlasts_a_job() -> Result<(), Box<dyn std::error::Error>
         shell.say("( trap - INT; echo REA''DY; read x; echo go''t=$x )")?;
         shell.transcript.until(b"READY\r\n");
         shell.at_rest()?;
-        let status = format!("/proc/{}/status", shell.session.0.id());
+        let status = format!("/proc/{}/status", shell.session.id());
         let now = mask(&std::fs::read_to_string(status)?).ok_or("no mask")?;
         assert_eq!(now & 2, 2, "{typed}");
         shell.say("typed")?;
@@ -2302,7 +2411,7 @@ fn leaving_waits_for_no_job_that_is_over() -> Result<(), Box<dyn std::error::Err
     let_on(&hold)?;
     let shown = shell.transcript.through(b"left\r\n");
     let mut shown = String::from_utf8_lossy(&shown).into_owned();
-    shell.session.0.wait()?;
+    shell.session.leaves()?;
     shown.push_str(&String::from_utf8_lossy(
         &shell.transcript.within(Duration::from_millis(200)),
     ));

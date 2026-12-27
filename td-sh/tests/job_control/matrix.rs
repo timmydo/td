@@ -4,9 +4,7 @@
 //!
 //! And what a line makes of jobs that have changed since the prompt, in `lines.txt`.
 
-use super::{
-    let_on, started, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, PATIENCE, SUSPEND,
-};
+use super::{let_on, started, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, SUSPEND};
 use std::io::Write as _;
 use std::time::Duration;
 
@@ -150,7 +148,7 @@ impl Run<'_> {
                 self.said.push(word.to_owned());
             }
         }
-        if self.prompts && self.shell.front()? != self.shell.session.0.id().to_string() {
+        if self.prompts && self.shell.front()? != self.shell.session.id() {
             self.said.push("no-terminal".to_owned());
         }
         Ok(self.prompts)
@@ -319,15 +317,8 @@ impl Run<'_> {
         if self.paste("exit")? {
             self.shell.say("exit")?;
         }
-        let limit = std::time::Instant::now() + PATIENCE;
         self.prompts = false;
-        while self.shell.session.0.try_wait()?.is_none() {
-            if std::time::Instant::now() > limit {
-                return Err("the shell does not leave".into());
-            }
-            std::thread::yield_now();
-        }
-        Ok(())
+        Ok(self.shell.session.leaves()?)
     }
 }
 
@@ -393,7 +384,7 @@ fn typed(lines: &str) -> Outcome<String> {
     }
     for line in lines {
         run.enter(&line)?;
-        if run.shell.session.0.try_wait()?.is_some() {
+        if run.shell.session.is_over()? {
             run.said.push("left".to_owned());
             break;
         }
