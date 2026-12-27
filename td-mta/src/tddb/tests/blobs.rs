@@ -144,3 +144,30 @@ fn an_upload_whose_answer_is_lost_is_stored_once() {
         assert_eq!(usage(&site)[1], count as u64 + 1);
     }
 }
+
+#[test]
+fn an_upload_gets_the_room_of_every_expired_one() {
+    const AGE: &str = "
+command uploads_age(account bytes(16)) for owner {
+    let all = select blob_id from leases where account = $account limit 200;
+    for x in all {
+        update leases set expires_at = now()
+            where account = $account and blob_id = x.blob_id;
+    }
+}
+";
+    let site = Site::with([td_mta_schema::SCHEMA, AGE].concat().leak());
+    // More than one upload removes at once.
+    let few = vec![7; (1 << 20) / 80];
+    for _ in 0..80 {
+        upload(site.service(), &site.password, &few).unwrap();
+    }
+    let fill = vec![8; 1 << 20];
+    let more = || upload(site.service(), &site.password, &fill);
+    assert_eq!(more(), Err(Error::Quota));
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    call(&mut db, "uploads_age", &[Value::Bytes(ALICE.as_bytes())]).unwrap();
+    let blob = more().unwrap();
+    assert_eq!(download(&site, &site.password, &blob).unwrap(), fill);
+    assert_eq!(usage(&site), [1 << 20, 1, 1 << 20]);
+}

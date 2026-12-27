@@ -104,25 +104,57 @@ impl Found {
     }
 }
 
+/// The next uploads to remove, whose time is over.
+struct Expired(Vec<[u8; 16]>);
+
+impl Expired {
+    fn find(
+        db: &mut Writer<'_, RoleSocket>,
+        budget: &Budget,
+        account: AccountId,
+    ) -> Result<Self, snapshot::Error> {
+        let mut found = with_capacity(budget, EXPIRED)?;
+        // The store's clock decides, not this machine's.
+        let now = db.now().map_err(snapshot::Error::Client)?;
+        let args = [Value::Bytes(account.as_bytes()), Value::Time(now)].map(Arg::Value);
+        let mut bytes = 0u64;
+        let _ = snapshot::page(db, "expired_leases", &args, |row| {
+            // One transaction removes no more than two of the largest.
+            bytes = bytes.saturating_add(uint(row, 2)?);
+            if bytes <= 2 * MAX_BYTES && found.len() < EXPIRED {
+                found.push(id(row, 0)?);
+            }
+            Ok(())
+        })?;
+        Ok(Self(found))
+    }
+}
+
+impl Plan for Expired {
+    fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
+        for some in self.0.chunks(EXPIRED_CALL) {
+            for blob in some {
+                calls.id(blob)?;
+            }
+            calls.add_unnumbered("lease_reclaim", &[])?;
+        }
+        Ok(())
+    }
+}
+
 struct Upload<'a> {
     content: Content<'a>,
     blob: [u8; 16],
     device: DeviceId,
     /// How long it stays unless a message uses it.
     keep_ms: i64,
-    /// The uploads to remove.
-    expired: Vec<[u8; 16]>,
+    expired: Expired,
     caps: [u64; 3],
 }
 
 impl Plan for Upload<'_> {
     fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
-        for expired in self.expired.chunks(EXPIRED_CALL) {
-            for blob in expired {
-                calls.id(blob)?;
-            }
-            calls.add_unnumbered("lease_reclaim", &[])?;
-        }
+        self.expired.calls(calls)?;
         let [body, count, uploads] = self.caps.map(Value::Uint);
         calls.add(
             "upload_publish",
@@ -145,23 +177,40 @@ impl Changes<'_> {
     /// Keep `bytes` for this device to use, for as long as `keep_ms`. The
     /// store may or may not have them if this returns no id.
     pub(super) fn upload(&self, bytes: &[u8], keep_ms: i64) -> Result<Option<BlobId>, Error> {
+        match self.keep(bytes, keep_ms) {
+            // What is refused removes nothing, so more may be over than one
+            // upload clears away.
+            Err(Error::Quota) if self.clear()? => self.keep(bytes, keep_ms),
+            done => done,
+        }
+    }
+
+    /// Remove every upload whose time is over. False says there was none.
+    fn clear(&self) -> Result<bool, Error> {
+        let mut some = false;
+        loop {
+            let find = |db: &mut Writer<'_, RoleSocket>, _| {
+                Expired::find(db, self.service.budget, self.account)
+            };
+            let done = self.apply(None, None, find)?;
+            if done.plan.0.is_empty() {
+                return Ok(some);
+            }
+            match done.outcome {
+                Err(CommitFailure::Rejected(error)) => return Err(error),
+                // The next look says whether an unknown one was made.
+                _ => some = true,
+            }
+        }
+    }
+
+    fn keep(&self, bytes: &[u8], keep_ms: i64) -> Result<Option<BlobId>, Error> {
         let content = Content::of(bytes)?;
         let blob = self.random()?;
         let quotas = self.service.quotas;
-        let now = self.clock.sample()?.utc_ms;
         let done = self.apply(None, Some(content), |db, _| {
-            let mut expired = with_capacity(self.service.budget, EXPIRED)?;
-            let args = [Value::Bytes(self.account.as_bytes()), Value::Time(now)].map(Arg::Value);
-            let mut bytes = 0u64;
             // The next upload removes what this one leaves.
-            let _ = snapshot::page(db, "expired_leases", &args, |row| {
-                // One transaction removes no more than two of the largest.
-                bytes = bytes.saturating_add(uint(row, 2)?);
-                if bytes <= 2 * MAX_BYTES && expired.len() < EXPIRED {
-                    expired.push(id(row, 0)?);
-                }
-                Ok(())
-            })?;
+            let expired = Expired::find(db, self.service.budget, self.account)?;
             Ok(Upload {
                 content,
                 blob,
