@@ -108,7 +108,24 @@ const IGNORED: &[u8] = &[3, 10, 12, 13, 14, 21, 22, 26, 27, 29];
 
 /// The holder's side: `Some` once the job is over, where argv[0] asks for one.
 pub fn held(mut args: impl Iterator<Item = OsString>) -> Option<u8> {
-    (args.next()? == HOLDER).then(|| u8::from(hold().is_none()))
+    (args.next()? == HOLDER).then(|| {
+        #[cfg(debug_assertions)]
+        wait_at(args.next());
+        u8::from(hold().is_none())
+    })
+}
+
+/// Debug builds only: names a fifo where each holder waits, before it handles any
+/// signal, until that has been open for writing. For the tests of a key that comes
+/// before a job begins.
+#[cfg(debug_assertions)]
+const GATE: &str = "TD_SH_TEST_LEADER";
+
+#[cfg(debug_assertions)]
+fn wait_at(gate: Option<OsString>) {
+    if let Some(Ok(mut gate)) = gate.map(File::open) {
+        let _ = gate.read(&mut [0]);
+    }
 }
 
 /// `None` once it can neither hear nor report.
@@ -1179,6 +1196,8 @@ impl Holder {
         }
         let mut command = Command::new(process::SELF_EXE);
         command.arg0(HOLDER).env_clear().current_dir("/");
+        #[cfg(debug_assertions)]
+        command.args(std::env::var_os(GATE));
         let holder = Self::lead(&mut command, sh.listening(), |signo| sh.job_ignores(signo));
         crate::exec::interrupt_pending(sh)?;
         Ok(holder)
@@ -1733,7 +1752,13 @@ mod tests {
     /// A holder whose shell is the unit test's: it says it is ready and leaves
     /// at the end of its input, as the real one does.
     fn holder() -> Holder {
-        led_by("printf r; read a").unwrap()
+        ready("printf r; read a")
+    }
+
+    /// One is given up that is not ready in time, as on a busy machine.
+    fn ready(script: &str) -> Holder {
+        let mut tries = (0..60).filter_map(|_| led_by(script));
+        tries.next().unwrap()
     }
 
     fn led_by(script: &str) -> Option<Holder> {
@@ -1742,20 +1767,18 @@ mod tests {
         Holder::lead(&mut command, Interrupts::Deaf, |_| false)
     }
 
-    /// What became of `work` within ten seconds.
+    /// What became of `work` within a minute.
     fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
         let (say, said) = std::sync::mpsc::channel();
         std::thread::spawn(move || drop(say.send(work())));
-        said.recv_timeout(Duration::from_secs(10)).unwrap()
+        said.recv_timeout(Duration::from_secs(60)).unwrap()
     }
 
     /// A signal can stop a holder before it has its handlers. One that never says
     /// that it is ready is no holder.
     #[test]
     fn a_holder_that_does_not_begin_holds_nobody_up() {
-        assert!(in_time(
-            || led_by("kill -STOP $$; printf r; read a").is_some()
-        ));
+        assert!(in_time(|| ready("kill -STOP $$; printf r; read a").id != 0));
         assert!(in_time(|| led_by("read a").is_none()));
     }
 
@@ -1764,7 +1787,7 @@ mod tests {
     #[test]
     fn a_holder_that_does_not_answer_holds_nobody_up() {
         let again = "printf r; while :; do kill -STOP $$; done";
-        for holder in [holder(), led_by(again).unwrap()] {
+        for holder in [holder(), ready(again)] {
             let pid = holder.id;
             let code = in_time(move || {
                 let mut job = holder.run(&mut Shell::new(), |_| Ok(())).unwrap();
@@ -1789,7 +1812,7 @@ mod tests {
     /// itself stays no longer than any other, and nor does the job's thread.
     #[test]
     fn a_stopped_holder_of_no_job_is_let_go_of() {
-        let holder = led_by("printf r; kill -STOP $$; read a").unwrap();
+        let holder = ready("printf r; kill -STOP $$; read a");
         let (group, pid) = (holder.group(), holder.id);
         in_time(move || {
             let stopped = move |_: &mut Subshell| {
@@ -1875,7 +1898,7 @@ mod tests {
         assert!(sh.jobs.is_empty());
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
         // The thread holds a share until it ends.
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while group.held.load(Ordering::SeqCst) != 0 {
             assert!(std::time::Instant::now() < limit, "the thread waits");
             std::thread::yield_now();

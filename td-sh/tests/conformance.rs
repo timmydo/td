@@ -934,9 +934,11 @@ fn corpus_conformance() -> Result<(), Box<dyn std::error::Error>> {
         stale.len()
     );
 
+    // A login shell that is to say nothing says what the host's profile does.
+    let host = format!("stdout: expected \"\", got {:?}", host_profile()?);
     let regressions: Vec<&_> = outcomes
         .iter()
-        .filter(|o| o.disposition == Disposition::Fail)
+        .filter(|o| o.disposition == Disposition::Fail && o.detail.as_ref() != Some(&host))
         .collect();
     for o in &regressions {
         eprintln!(
@@ -1127,7 +1129,11 @@ fn argv0_is_the_word_the_shell_was_given_not_the_path_it_resolved(
         .arg0("-sh")
         .args(["-c", "case $0 in -*) echo LOGIN;; *) echo NOT;; esac"])
         .output()?;
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "LOGIN\n");
+    let host = host_profile()?;
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{host}LOGIN\n")
+    );
 
     // Every generated script QUOTES the directory: `$TMPDIR` may hold a space
     // or a glob character, and an unquoted `cd` would fail somewhere else in a
@@ -1179,7 +1185,8 @@ fn argv0_is_the_word_the_shell_was_given_not_the_path_it_resolved(
         .output()?;
     assert_eq!(String::from_utf8_lossy(&out.stdout), "renamed\n");
 
-    // `-a` takes the next word RAW, so `--` is a NAME and not a terminator.
+    // `-a` takes the next word RAW, so `--` is a NAME and not a terminator, and
+    // one that makes a login shell.
     // Spelled absolutely: a bare name would meet ash's search divergence below
     // and so could not be measured against it.
     let script = format!("exec -a -- '{}' -c 'echo $0'\n", shell.display());
@@ -1187,7 +1194,7 @@ fn argv0_is_the_word_the_shell_was_given_not_the_path_it_resolved(
         .arg("-c")
         .arg(&script)
         .output()?;
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "--\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{host}--\n"));
 
     // It renames WITHOUT redirecting the search, unlike ash (ash.c:8354). The
     // two names must be DIFFERENT PROGRAMS or the assertion is vacuous.
@@ -4159,6 +4166,13 @@ fn profile_home(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(home)
 }
 
+/// What the host's `/etc/profile` prints in a login shell, which reads it before
+/// anything of a test's own.
+fn host_profile() -> Result<String, Box<dyn std::error::Error>> {
+    let home = td_fs::TempDir::new("td-sh-host-profile")?;
+    Ok(login_run(home.path(), "-sh", &[], ":")?.0)
+}
+
 /// One login shell over that `$HOME`, as `(stdout, exit status)`. `$0` and the
 /// positional parameters are always the same three words, so a profile can report
 /// what it was handed.
@@ -4904,7 +4918,11 @@ fn an_interrupted_profile_ends_a_non_interactive_login() -> Result<(), Box<dyn s
 
     // Non-interactive: the login ends at 130 and the command never runs.
     let (out, code) = login_run(&home, "-sh", &[], "echo RAN_COMMAND")?;
-    assert_eq!(out, "", "an interrupted profile still started the session");
+    let host = host_profile()?;
+    assert_eq!(
+        out, host,
+        "an interrupted profile still started the session"
+    );
     assert_eq!(
         code,
         Some(130),
@@ -4916,7 +4934,8 @@ fn an_interrupted_profile_ends_a_non_interactive_login() -> Result<(), Box<dyn s
     // interrupt's status standing.
     let (out, code) = login_run(&home, "-sh", &["-i"], "echo status=$?")?;
     assert_eq!(
-        out, "status=130\n",
+        out,
+        format!("{host}status=130\n"),
         "an interactive login did not recover the interrupt"
     );
     assert_eq!(code, Some(0));
@@ -5492,9 +5511,11 @@ fn the_bash_name_brings_its_own_words() -> Result<(), Box<dyn std::error::Error>
             .output()
     };
     let words = "time -p builtin echo a; false | true; echo \"${PIPESTATUS[@]}\"; ./script";
-    for name in ["bash", "-bash", "/bin/bash"] {
+    let host = host_profile()?;
+    for (name, host) in [("bash", ""), ("-bash", &host), ("/bin/bash", "")] {
         let out = run(name, words)?;
-        assert_eq!(out.stdout, b"a\n1 0\n1 0\n", "{name}: {out:?}");
+        let said = format!("{host}a\n1 0\n1 0\n");
+        assert_eq!(out.stdout, said.as_bytes(), "{name}: {out:?}");
         assert!(out.stderr.starts_with(b"real "), "{name}: {out:?}");
     }
     for name in ["sh", "/bin/ash", "td-sh"] {

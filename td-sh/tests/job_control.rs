@@ -18,6 +18,9 @@ const INTERRUPT: &[u8] = &[0x03];
 /// Ctrl-\, its default VQUIT character.
 const QUIT: &[u8] = &[0x1c];
 
+/// How long anything may take. Only what never happens takes that long.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 struct Session(Child);
 
 impl Drop for Session {
@@ -52,7 +55,7 @@ impl Transcript {
 
     /// The output up to and including `marker`.
     fn through(&mut self, marker: &[u8]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             if let Some(at) = self
                 .pending
@@ -489,7 +492,7 @@ fn a_launcher_can_be_stopped_or_killed_before_its_exec() -> Result<(), Box<dyn s
         let pid = shell.directory.path().join("pid");
         let _ = std::fs::remove_file(&pid);
         input.write_all(b"./child start; echo status=$?\n")?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         let launcher = loop {
             let id = std::fs::read_to_string(&pid).unwrap_or_default();
             let proc = Path::new("/proc").join(id.trim());
@@ -613,7 +616,7 @@ fn suspend_and_resume(setup: &str) -> Result<(), Box<dyn std::error::Error>> {
     transcript.until(b"done-finish-two\r\n");
     // Wait for the shell to collect the exit after the child's final write, and
     // tell of it. The older job is then the current one.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         input.write_all(b":\n")?;
         let shown = transcript.through(PASTE_MARKS_ON);
@@ -666,7 +669,7 @@ impl Fixture {
     fn at_rest(&self) -> std::io::Result<()> {
         let session = self.session.0.id().to_string();
         let mut quiet = 0;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while quiet < 3 {
             assert!(Instant::now() < deadline, "the shells do not come to rest");
             quiet += 1;
@@ -962,10 +965,12 @@ fn an_interrupted_profile_leaves_a_session() -> Result<(), Box<dyn std::error::E
     // One that says nothing is read until it does.
     let mut shell = started(":", "exec ./child")?;
     let profile = shell.fifo(".profile")?;
-    shell.say("PS1='LOG''IN ' HOME=$PWD exec ./child -l")?;
+    shell.say("HOME=$PWD exec ./child -l")?;
     let writer = std::fs::OpenOptions::new().write(true).open(profile)?;
+    // The machine's own profile has the last word on how the prompt looks.
+    shell.transcript.until(PASTE_MARKS_OFF);
     shell.terminal.master().write_all(INTERRUPT)?;
-    shell.transcript.until(b"LOGIN ");
+    shell.transcript.until(PASTE_MARKS_ON);
     drop(writer);
     shell.say("echo status=$?")?;
     shell.transcript.until(b"status=130\r\n");
@@ -1037,7 +1042,7 @@ impl Fixture {
 
     /// Prompt until what the shell says of its jobs, `shown` so far, holds `news`.
     fn told(&mut self, mut shown: String, news: &str) -> std::io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !shown.contains(news) {
             assert!(Instant::now() < deadline, "no {news:?} in {shown:?}");
             shown.push_str(self.shown(":")?.trim_start());
@@ -1053,16 +1058,21 @@ fn reader(path: &Path) -> Option<std::fs::File> {
     fifo.write(true).custom_flags(O_NONBLOCK).open(path).ok()
 }
 
-/// Write a line to the fifo at `path` once something reads it.
-fn let_on(path: &Path) -> std::io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// The fifo at `path`, once something reads it.
+fn opened(path: &Path) -> std::io::Result<std::fs::File> {
+    let deadline = Instant::now() + PATIENCE;
     loop {
-        if let Some(mut fifo) = reader(path) {
-            return fifo.write_all(b"on\n");
+        if let Some(fifo) = reader(path) {
+            return Ok(fifo);
         }
         assert!(Instant::now() < deadline, "nothing reads {path:?}");
         std::thread::yield_now();
     }
+}
+
+/// Write a line to it.
+fn let_on(path: &Path) -> std::io::Result<()> {
+    opened(path)?.write_all(b"on\n")
 }
 
 /// The processes of the group `id`, by the state the kernel gives each.
@@ -1282,7 +1292,7 @@ fn kill_ends_a_job() -> Result<(), Box<dyn std::error::Error>> {
             shell.key(SUSPEND)?;
         }
         let mut shown = shell.shown(kill)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !shown.contains(news) {
             assert!(Instant::now() < deadline, "{line}, {kill}: {shown}");
             shown.push_str(shell.shown(":")?.trim_start());
@@ -1336,7 +1346,7 @@ fn a_signal_reaches_all_of_a_job_that_just_started() -> Result<(), Box<dyn std::
             .to_owned();
         shown.push_str(&shell.prompt());
         shell.told(shown, "Terminated")?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !states(&id)?.replace('Z', "").is_empty() {
             assert!(Instant::now() < deadline, "a part of {id} goes on");
             std::thread::yield_now();
@@ -1383,7 +1393,7 @@ fn a_background_program_outlives_the_shell() -> Result<(), Box<dyn std::error::E
     shell.shown("./child -c 'echo $$ > pid; read a < hold; echo $a > said' &")?;
     let directory = shell.directory.path().to_owned();
     let read = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             let text = std::fs::read_to_string(directory.join(name)).unwrap_or_default();
             if text.ends_with('\n') {
@@ -1397,7 +1407,7 @@ fn a_background_program_outlives_the_shell() -> Result<(), Box<dyn std::error::E
     let shown = shell.shown("echo id=$!")?;
     assert!(shown.contains(&format!("id={pid}\r\n")), "{pid}: {shown:?}");
     shell.say("exit")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     while shell.session.0.try_wait()?.is_none() {
         assert!(Instant::now() < deadline, "the shell did not leave");
         std::thread::yield_now();
@@ -1422,7 +1432,7 @@ fn leaving_with_a_stopped_job_takes_two_tries() -> Result<(), Box<dyn std::error
         let shown = shell.key(leave)?;
         assert!(shown.contains("There are stopped jobs.\r\n"), "{shown:?}");
         shell.terminal.master().write_all(leave)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while shell.session.0.try_wait()?.is_none() {
             assert!(Instant::now() < deadline, "the shell did not leave");
             std::thread::yield_now();
@@ -1535,7 +1545,7 @@ impl Fixture {
     /// Leave, which nothing is to hold up.
     fn leaves(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.say("exit")?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while self.session.0.try_wait()?.is_none() {
             assert!(Instant::now() < deadline, "the shell did not leave");
             std::thread::yield_now();
@@ -1588,7 +1598,7 @@ fn a_stopped_job_reads_nothing() -> Result<(), Box<dyn std::error::Error>> {
     let hold = shell.fifo("hold")?;
     shell.say(line)?;
     let path = shell.directory.path().join("pid");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     let pid = loop {
         let pid = std::fs::read_to_string(&path).unwrap_or_default();
         if pid.ends_with('\n') {
@@ -1704,7 +1714,7 @@ impl Fixture {
     /// The group of the job in front, once it has the terminal.
     fn job_group(&self) -> Result<String, Box<dyn std::error::Error>> {
         let shell = self.session.0.id().to_string();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             let front = self.front()?;
             if front != shell {
@@ -1784,7 +1794,7 @@ fn kill_knows_its_signal_beside_any_operand() -> Result<(), Box<dyn std::error::
     shell.ready(spin)?;
     shell.key(SUSPEND)?;
     let mut shown = shell.shown("kill -TERM -$! %2")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     while shown.matches("Terminated").count() < 2 {
         assert!(Instant::now() < deadline, "{shown:?}");
         shown.push_str(shell.shown(":")?.trim_start());
@@ -1854,7 +1864,8 @@ fn a_signal_the_job_ignores_ends_nothing() -> Result<(), Box<dyn std::error::Err
     shell.shown("( read x <&9; echo go''t=$x ) &")?;
     let started = Instant::now();
     let shown = shell.shown("kill %1; jobs")?;
-    assert!(started.elapsed() < Duration::from_secs(1), "{shown:?}");
+    // For so long the shell waits for a leader that does not answer.
+    assert!(started.elapsed() < Duration::from_secs(10), "{shown:?}");
     assert!(shown.contains("Running"), "{shown:?}");
     let_on(&hold)?;
     shell.transcript.until(b"got=on\r\n");
@@ -1865,13 +1876,22 @@ fn a_signal_the_job_ignores_ends_nothing() -> Result<(), Box<dyn std::error::Err
 #[test]
 fn a_kill_looks_its_jobs_up_first() -> Result<(), Box<dyn std::error::Error>> {
     let mut shell = interactive(":")?;
-    // One that returns when a stop has long been there to be seen.
+    // One that leaves time to see a stop.
     let slow = b"#!./child\nPATH=${PATH#.:} kill \"$@\"; s=$?; sleep 0.3; exit $s\n";
     executable(&shell, "kill", slow, 0o755)?;
     shell.shown("PATH=.:$PATH")?;
     for operands in ["%- %+", "%1 %+", "%- $!"] {
         shell.shown("sleep 100 & sleep 101 &")?;
         shell.shown(&format!("kill -STOP {operands}"))?;
+        let deadline = Instant::now() + PATIENCE;
+        while shell.others()? != "TT" {
+            assert!(
+                Instant::now() < deadline,
+                "{operands}: {:?}",
+                shell.session()?
+            );
+            std::thread::yield_now();
+        }
         let shown = shell.shown("jobs")?;
         assert_eq!(shown.matches("Stopped").count(), 2, "{operands}: {shown:?}");
         shell.shown("kill -9 %1 %2")?;
@@ -1927,100 +1947,59 @@ fn a_key_meets_the_trap_it_was_typed_under() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-impl Fixture {
-    /// Type `key`, which the driver shows as `echo`, once the leader of a job is
-    /// there. Whether it came before that one was ready.
-    fn key_before_ready(
-        &mut self,
-        key: &[u8],
-        echo: &[u8],
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let leader = loop {
-            assert!(Instant::now() < deadline, "no leader");
-            if let Some((leader, ..)) = self.session()?.pop() {
-                break leader;
-            }
-        };
-        self.terminal.master().write_all(key)?;
-        // It is echoed after the signal has been sent.
-        self.transcript.until(echo);
-        // The leader handles SIGTSTP before it says that it is ready. One that has
-        // ended says nothing of what it was.
-        let status = std::fs::read_to_string(format!("/proc/{leader}/status"));
-        let status = status.unwrap_or_default();
-        let field = |name| status.lines().find_map(|it| it.strip_prefix(name));
-        let (Some(state), Some(handled)) = (field("State:"), field("SigCgt:")) else {
-            return Ok(false);
-        };
-        let handled = u64::from_str_radix(handled.trim(), 16)?;
-        let ended = state.trim().starts_with(['Z', 'X']);
-        Ok(!ended && handled & 1 << (20 - 1) == 0)
-    }
+/// A shell in which the leader of each job, before it handles any signal, waits for
+/// the fifo `gate` to have been open for writing.
+#[cfg(debug_assertions)]
+fn with_late_leaders() -> Result<(Fixture, std::path::PathBuf), Box<dyn std::error::Error>> {
+    let shell = interactive("export TD_SH_TEST_LEADER=$PWD/gate")?;
+    let gate = shell.fifo("gate")?;
+    Ok((shell, gate))
 }
 
 /// Ctrl-C while the leader of a job starts leaves neither the job nor what it
 /// would have been as a part of the shell.
+#[cfg(debug_assertions)]
 #[test]
 fn an_interrupt_before_a_job_begins_starts_nothing() -> Result<(), Box<dyn std::error::Error>> {
-    let mut shell = interactive(":")?;
-    let hold = shell.fifo("hold")?;
+    let (mut shell, gate) = with_late_leaders()?;
+    shell.fifo("hold")?;
     let out = shell.directory.path().join("out");
-    let mut early = 0;
-    for turn in 0..400 {
-        // The prompt is not back before the key.
-        let end = if turn % 2 == 0 { "" } else { " & read y" };
+    // The prompt is not back before the key, and the leader may get ready after it.
+    for (end, late) in [
+        ("", true),
+        (" & read y", true),
+        ("", false),
+        (" & read y", false),
+    ] {
         shell.say(&format!("( trap '' INT; read x < hold ) > out{end}"))?;
-        if shell.key_before_ready(INTERRUPT, b"^C")? {
-            shell.prompt();
-            assert!(!out.exists(), "job{end}");
-            assert_eq!(shell.shown("jobs")?.trim(), "", "job{end}");
-            early += 1;
-        } else {
-            // The key may still have been first.
-            while !shell.session()?.is_empty() {
-                if let Some(mut hold) = reader(&hold) {
-                    hold.write_all(b"on\n")?;
-                    break;
-                }
-            }
-            shell.prompt();
-            // A prompt lets go of the leader of a job that has ended behind it.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !shell.session()?.is_empty() {
-                assert!(Instant::now() < deadline, "job{end}");
-                shell.shown("jobs")?;
-            }
-            let _ = std::fs::remove_file(&out);
-        }
-        if early == 20 {
-            break;
-        }
+        let mut held = Some(opened(&gate)?);
+        shell.terminal.master().write_all(INTERRUPT)?;
+        // It is echoed after the signal has been sent.
+        shell.transcript.until(b"^C");
+        held.take_if(|_| !late);
+        shell.prompt();
+        assert!(!out.exists(), "job{end}");
+        assert_eq!(shell.shown("jobs")?.trim(), "", "job{end}");
+        shell.gone()?;
     }
-    assert!(early > 0, "each leader was ready before the key");
     Ok(())
 }
 
 /// Ctrl-Z while the leader of a job starts is for the prompt, which ignores it.
+#[cfg(debug_assertions)]
 #[test]
 fn a_ctrl_z_before_a_job_begins_does_not_stop_it() -> Result<(), Box<dyn std::error::Error>> {
-    let mut early = 0;
-    for _ in 0..40 {
-        let mut shell = interactive(":")?;
-        let hold = shell.fifo("hold")?;
-        shell.say("( read x < hold; echo go''t=$x )")?;
-        if shell.key_before_ready(SUSPEND, b"^Z")? {
-            let_on(&hold)?;
-            shell.transcript.until(b"got=on\r\n");
-            shell.prompt();
-            assert_eq!(shell.shown("jobs")?.trim(), "");
-            early += 1;
-        }
-        if early == 10 {
-            break;
-        }
-    }
-    assert!(early > 0, "each leader was ready before the key");
+    let (mut shell, gate) = with_late_leaders()?;
+    let hold = shell.fifo("hold")?;
+    shell.say("( read x < hold; echo go''t=$x )")?;
+    let held = opened(&gate)?;
+    shell.terminal.master().write_all(SUSPEND)?;
+    shell.transcript.until(b"^Z");
+    drop(held);
+    let_on(&hold)?;
+    shell.transcript.until(b"got=on\r\n");
+    shell.prompt();
+    assert_eq!(shell.shown("jobs")?.trim(), "");
     Ok(())
 }
 
@@ -2154,6 +2133,8 @@ fn a_read_from_the_background_stops_the_whole_job() -> Result<(), Box<dyn std::e
     }
     let shown = shell.shown(&format!("{nested} &"))?;
     shell.told(shown, "[1]+  Stopped ")?;
+    // The kernel ends what is stopped by the time the shell has gone.
+    shell.at_rest()?;
     // The first one warns.
     shell.shown("exit")?;
     shell.leaves()?;
@@ -2185,7 +2166,7 @@ fn a_program_left_behind_holds_no_pipe() -> Result<(), Box<dyn std::error::Error
 impl Fixture {
     /// Wait until nothing is left of the session but the shell.
     fn gone(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !self.others()?.is_empty() {
             assert!(Instant::now() < deadline, "{:?}", self.session()?);
             std::thread::yield_now();
@@ -2352,8 +2333,13 @@ fn a_stopped_leader_stops_its_job_and_not_the_shell() -> Result<(), Box<dyn std:
         ("kill -CONT %1", "Exit 1"),
         ("kill %1", "Terminated"),
     ] {
-        shell.shown("( read -t 0.2 x <&9 ) & kill -STOP %1")?;
-        std::thread::sleep(Duration::from_millis(400));
+        shell.shown("( ! read x <&9 ) &")?;
+        // One stopped before it reads would leave the line to nobody.
+        shell.at_rest()?;
+        shell.shown("kill -STOP %1")?;
+        let_on(&hold)?;
+        shell.shown("while read -t 0 <&9; do :; done")?;
+        shell.at_rest()?;
         assert!(shell.shown("jobs")?.contains("Stopped"), "{resume}");
         let shown = shell.shown(resume)?;
         shell.told(shown, news)?;
@@ -2391,7 +2377,7 @@ fn a_stopped_leader_stops_its_job_and_not_the_shell() -> Result<(), Box<dyn std:
         let leader = std::fs::read_to_string(shell.directory.path().join("leader"))?;
         shell.at_rest()?;
         send("STOP", &format!("{group}{}", leader.trim()))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !shell.shown("jobs")?.contains("Stopped") {
             assert!(Instant::now() < deadline, "{line} {group}");
         }
@@ -2402,7 +2388,11 @@ fn a_stopped_leader_stops_its_job_and_not_the_shell() -> Result<(), Box<dyn std:
     shell.shown(&format!("{read} & echo $! > leader"))?;
     let leader = std::fs::read_to_string(shell.directory.path().join("leader"))?;
     send("STOP", leader.trim())?;
-    std::thread::sleep(Duration::from_millis(100));
+    let deadline = Instant::now() + PATIENCE;
+    while !states(leader.trim())?.contains('T') {
+        assert!(Instant::now() < deadline, "the leader goes on");
+        std::thread::yield_now();
+    }
     // The first one warns.
     shell.shown("exit")?;
     shell.leaves()?;

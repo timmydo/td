@@ -4,7 +4,9 @@
 //!
 //! And what a line makes of jobs that have changed since the prompt, in `lines.txt`.
 
-use super::{let_on, started, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, SUSPEND};
+use super::{
+    let_on, started, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, PATIENCE, SUSPEND,
+};
 use std::io::Write as _;
 use std::time::Duration;
 
@@ -116,7 +118,12 @@ impl Run<'_> {
         let mut shown = Vec::new();
         loop {
             self.shell.at_rest()?;
-            let more = self.shell.transcript.within(QUIET);
+            let mut more = self.shell.transcript.within(QUIET);
+            if more.is_empty() {
+                // What the clock woke may have yet to run on a busy machine.
+                self.shell.at_rest()?;
+                more = self.shell.transcript.within(Duration::ZERO);
+            }
             if more.is_empty() {
                 return Ok(shown);
             }
@@ -312,7 +319,7 @@ impl Run<'_> {
         if self.paste("exit")? {
             self.shell.say("exit")?;
         }
-        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        let limit = std::time::Instant::now() + PATIENCE;
         self.prompts = false;
         while self.shell.session.0.try_wait()?.is_none() {
             if std::time::Instant::now() > limit {
