@@ -152,7 +152,7 @@ impl std::fmt::Display for System {
 
 /// How far the last update of this machine is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Told {
+pub(super) struct Told {
     job: u64,
     word: &'static str,
     commit: Option<Id>,
