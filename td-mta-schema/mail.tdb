@@ -427,8 +427,6 @@ table submission_routes {
     primary key (account, submission_id),
     foreign key (account, submission_id) references submissions
         on delete cascade(1),
-    index submission_routes_destination
-        (account, route_name, destination, submission_id),
     check (len(submitting_profile) >= 1),
     check (len(route_name) >= 1),
 }

@@ -185,7 +185,6 @@ expiry. There is no per-account claim receipt ledger.
 | `route_health_fail` | 16 / 64 / 32 / 16 / 16 / 16 / 3 / 4 / 5 / 8 / 4 / 5 | the reasons a route fails for, and the two that shut it | - | n/a | n/a | `queue::a_failure_names_one_of_td_mta_s_reasons` (3, 4, 5, 8) |
 | `route_health_reset` | 16 / 64 / 32 / 16 / 16 / 16 / 4 / 1,001 | an accepted recipient, and the walk of a submission's 1,000 | - | n/a | n/a | `queue::route_health_is_written_as_postgres_writes_it` (4) |
 | `route_health_repair` | 16 / 64 / 32 | the arguments' lengths | - | n/a | n/a | none |
-| `route_health_retire` | 16 / 64 / 32 / 64 / 32 / 20,001 | the scan of the route's open submissions, whole at 10,000 queued (`queue_submissions`' ceiling) | 1 | past the queue ceiling Budget at every retirement | n/a | `queue::the_route_owner_s_upkeep_is_postgres_s` |
 
 ### Accounts, devices, configuration, folders, keywords and logs
 
@@ -281,7 +280,6 @@ short or partial.
 | `retention_candidates` | 16 / 16 / 129 / 65 / 101 | attempt scan, 64 candidates plus one and the source scan | 1 | resume partial pages by token, then use the extra row's completion time and id even if all 64 were deferred | n/a | `lifecycle::retention_candidates_are_postgres_s` (65) |
 | `submission_attempt_ids` | 16 / 16 / 65 | 64 attempts and a lookahead | 1 | the page ends; at 65 defer just this submission | replan after attempts_reclaim | `lifecycle::retention_passes_a_submission_with_excess_attempt_history` (65), including reclamation |
 | `notice_candidates` | 16 / 16 / 64 / 10,001 | 64 candidates a page, and the walk over 10,000 queued submissions | 1 | the page ends | n/a | `lifecycle::notice_candidates_and_recipients_are_postgres_s` (64) |
-| `route_open_submission` | 16 / 64 / 32 / 20,001 | the walk over 10,000 queued submissions | 1 | the page ends partial and continues | n/a | none |
 | `acme_slots`, `acme_generations`, `service_certificate_generations` | 16; 17; 17 | 16 ACME slots, and 16 generations and one more | 1 | the page is whole | n/a | `service::acme_claims_are_postgres_s` (acme_slots 16) |
 | `log_page` | 100 | a page of 100 events | 1 | the page ends | n/a | `service::log_pages_are_postgres_s` (100) |
 | `recovery_accounts`, `recovery_pending` | 16 / 4,096; 16 / 16 / 2 / 3 / 7 / 4,096 | a recovery page of 4,096 | 1 | the page ends | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (recovery_pending 4,096) |
@@ -390,7 +388,7 @@ not change. Sustained coverage refers to the td-db port.
 | Recipients a submission | 1,000 | `format::row::MAX_RECIPIENTS`; `receive_deliver` takes 1,000 a delivery | 1 | `tooManyRecipients` with `maxRecipients` | fewer recipients | not mutated here |
 | Recipients a claim | 100 | publish_inner's; `attempt_claim`'s `ordinals` | 1 | a further attempt, no refusal | n/a | not mutated here |
 | Retention batch | 64 / 2,048 / 64 MiB | submissions, recipients and bytes a pass; `postgres_submission_retention` | 1 | a later retention pass takes the rest | n/a | not mutated here |
-| Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `route_health_retire`'s `scan 20001`, `route_open_submission`'s `scan 20001` and `notice_candidates`' `scan 10001` rely on | 2 | `overQuota` on EmailSubmission/set create | the end of a queued message: delivery, a stored report or cancellation | not mutated here |
+| Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `notice_candidates`' `scan 10001` relies on | 2 | `overQuota` on EmailSubmission/set create | the end of a queued message: delivery, a stored report or cancellation | not mutated here |
 | Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` on td-db |
 
 ## Category 3
@@ -425,11 +423,10 @@ not change. Sustained coverage refers to the td-db port.
   continuing. An operation requiring one snapshot must refuse if it
   cannot stay within the limit.
 - **Scans whose bound rests on a cap.** A command walking past its
-  `scan` aborts Budget at every send. These hold only while the cap
-  under them holds; rows past it, from an import, a restore or a
-  raised configuration ceiling, make the statement fail at every
-  publication of its kind:
-  - `route_health_retire` (20,001), on 10,000 queued submissions.
+  `scan` aborts Budget at every send, so no command's scan may rest on
+  a cap the configuration sets or on how many rows an account happens
+  to keep: what a scan walks is held by a key's own check, by the
+  length of an argument, or by the same transaction.
 
   A capped delete with a check or a foreign key after it fails the
   same way when rows pass its `limit`: `bindings_clear`'s 537 and 48
@@ -447,9 +444,9 @@ not change. Sustained coverage refers to the td-db port.
   key hold every submission, an imported or restored one included, to
   1,000 recipients, so the walks are whole while the check stands.
 
-  The queries `route_open_submission` (20,001) and `notice_candidates`
-  (10,001) rest on the same 10,000; a query past its scan ends its
-  page partial and continues, so they slow rather than fail.
+  The query `notice_candidates` (10,001) rests on the queue's 10,000
+  submissions; a query past its scan ends its page partial and
+  continues, so it slows rather than fails.
 
 ## Parent deletion
 

@@ -3092,7 +3092,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("route_health_repair", "relay owner"),
     ("route_owner_page", "relay owner"),
     ("route_owners_retire", "relay owner"),
-    ("route_health_retire", "relay owner"),
     ("expired_leases", "frontend relay owner"),
     ("lease_reclaim", "frontend relay owner"),
     ("upload_publish", "frontend owner"),
@@ -3166,7 +3165,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("interpretation_put", "owner"),
     ("search_put", "owner"),
     ("search_drop", "owner"),
-    ("route_open_submission", "frontend relay owner"),
 ];
 
 #[test]

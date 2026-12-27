@@ -3528,43 +3528,6 @@ command route_owners_retire(account bytes(16), route text(64), names [text(64); 
     }
 }
 
--- Its second and third, one health row a call, after route_owners_retire
--- (td-mta names the candidates route_health_keys found): `DELETE FROM
--- td_mta.route_health h WHERE .. h.repair_generation IS NULL AND
--- (h.next_at IS NULL OR h.next_at<=$4) AND NOT (h.route_name=$2 AND
--- h.destination=$3) AND NOT EXISTS(owner of that route and destination,
--- another route name than $2) AND NOT EXISTS(active attempt) AND NOT
--- EXISTS(uncompleted submission routed there)`. An account holds at most
--- 10,000 submissions (its queue_submissions cap's ceiling, limits.rs), so
--- a route's scan of
--- 20,001 is whole: by submission_routes_destination, an index entry and
--- its row are two visits, and the cursor's end.
-command route_health_retire(account bytes(16), route text(64),
-                            destination bytes(32), name text(64),
-                            target bytes(32))
-        for relay, owner {
-    delete from route_health
-        where account = $account and route_name = $name
-            and destination = $target and repair_generation is null
-            and (next_at is null or next_at <= now())
-            and not ($name = $route and $target = $destination)
-            and not exists(select generation from route_owners as o
-                where o.account = $account and o.route_name = $name
-                    and o.destination = $target and o.route_name != $route)
-            and not exists(select attempt_id from submission_attempts as a
-                using active_route_attempt
-                where a.account = $account and a.route_name = $name
-                    and a.active and a.destination = $target)
-            and not exists(select submission_id from submission_routes as r
-                using submission_routes_destination
-                where r.account = $account and r.route_name = $name
-                    and r.destination = $target
-                    and exists(select id from submissions as s
-                        where s.account = $account and s.id = r.submission_id
-                            and s.completed_at is null)
-                scan 20001);
-}
-
 -- ---- the queue's lifecycle and uploads (slice 4d, second part) ------------
 --
 -- postgres_uploads' publication and lease reclamation,
@@ -4204,9 +4167,7 @@ query submission_attempt_ids(account bytes(16), submission bytes(16))
 -- reservation's foreign key refuses its delete). One gone since the
 -- snapshot passes: attempts_reclaim runs after relay_hold, which does
 -- not advance the sequence, and takes the same inactive attempts; the
--- deletes then find nothing. Its acceptance receipt and its health
--- receipts of action 1 and 3 deleted, then the attempt, as
--- attempts_reclaim deletes one.
+-- deletes then find nothing.
 command attempts_retire(account bytes(16), next u64,
                         attempts [bytes(16); 64])
         for relay, owner {
@@ -5613,32 +5574,4 @@ command search_drop(epoch bytes(16), account bytes(16), blob bytes(16))
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     delete from blob_search where account = $account and blob_id = $blob;
-}
-
--- postgres_queue_candidates::idle_query's first disjunct, which the
--- sweep found without a statement: `SELECT EXISTS(SELECT 1 FROM
--- td_mta.submissions s JOIN td_mta.submission_routes r ON .. WHERE
--- s.account=$1 AND r.route_name=$2 AND r.destination=$3 AND
--- s.completed_at IS NULL) OR ..`, as the route's first open submission
--- by submission_routes_destination; the open test is an exists, so it
--- filters before the limit. Its other disjuncts are 4d's
--- notice_candidates from all zeros (`completed_at IS NOT NULL AND
--- notification=1`) and route_active_attempt (`.. AND destination=$3
--- AND active`: td-mta compares the returned destination with the
--- binding's), read in the same snapshot between check_locked's two
--- samples; td-mta ORs the three. An account holds at most 10,000
--- submissions, an index entry and its row each, so the walk is whole
--- at 20,001 visits (the exists' gets are its own lookups); a page cut
--- by its storage reads continues by token.
-query route_open_submission(account bytes(16), route text(64),
-                            destination bytes(32))
-        for frontend, relay, owner {
-    select r.submission_id from submission_routes as r
-        using submission_routes_destination
-    where r.account = $account and r.route_name = $route
-        and r.destination = $destination
-        and exists(select id from submissions as s
-            where s.account = r.account and s.id = r.submission_id
-                and s.completed_at is null)
-    limit 1 scan 20001
 }
