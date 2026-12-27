@@ -31,12 +31,23 @@ type Fate = dyn Fn(usize) -> Option<Cut> + Send + Sync;
 
 pub struct Relay {
     dir: TempDir,
+    socket: PathBuf,
+    over: Arc<AtomicBool>,
     /// How many transactions still lose their connection.
     pub cuts: Arc<AtomicUsize>,
     /// How many pages the store was asked for.
     pub pages: Arc<AtomicUsize>,
     /// How many uploads it was sent.
     pub uploads: Arc<AtomicUsize>,
+}
+
+/// Without this each test would leave a thread behind, with its stack and heap.
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
+        // Wakes the thread that waits for a client.
+        let _ = UnixStream::connect(&self.socket);
+    }
 }
 
 impl Relay {
@@ -58,8 +69,11 @@ impl Relay {
         role: Role,
         fate: impl Fn(usize) -> Option<Cut> + Send + Sync + 'static,
     ) -> Self {
+        let dir = TempDir::new("store-relay").unwrap();
         let relay = Self {
-            dir: TempDir::new("store-relay").unwrap(),
+            socket: dir.path().join(role.name()).join("socket"),
+            over: Arc::default(),
+            dir,
             cuts: Arc::default(),
             pages: Arc::default(),
             uploads: Arc::default(),
@@ -73,9 +87,12 @@ impl Relay {
         let store = run.join(name).join("socket");
         let fate: Arc<(AtomicUsize, Box<Fate>)> = Arc::new((AtomicUsize::new(0), Box::new(fate)));
         let counts = (relay.pages.clone(), relay.uploads.clone());
-        // Ends with the test's process.
+        let over = relay.over.clone();
         std::thread::spawn(move || {
             for client in listener.incoming() {
+                if over.load(Ordering::SeqCst) {
+                    break;
+                }
                 let (client, fate) = (client.unwrap(), fate.clone());
                 let counts = counts.clone();
                 let store = UnixStream::connect(&store).unwrap();
