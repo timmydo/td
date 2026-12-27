@@ -261,6 +261,7 @@ impl Snapshot {
 #[allow(clippy::unwrap_used)]
 pub(super) mod tests {
     use super::*;
+    use crate::repository::ssh::pace::SlowDisk;
     use td_fs::TempDir;
 
     struct Steps<'a>(&'a mut Vec<u8>, usize);
@@ -433,6 +434,13 @@ pub(super) mod tests {
                 .unwrap();
             assert!(out.1 <= 65_536, "one step of {} bytes", out.1);
             assert!(sent == expected);
+            // A disk that takes ten minutes for each chunk ends neither the
+            // check of all, nor of a suffix.
+            let mut slow = SlowDisk::new();
+            pin().write_entries(&head, &mut slow).ok().unwrap();
+            pin().verify_since(&head, 0, &mut slow).ok().unwrap();
+            pin().verify_checkpoint(&head, &mut slow).ok().unwrap();
+            assert!(slow.1 >= 20, "{} chunks", slow.1);
         }
     }
 

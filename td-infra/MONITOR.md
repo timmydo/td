@@ -49,7 +49,10 @@ two aliases, thresholds and observations.
   in one snapshot. Both must be current at the same acknowledged
   generation and tip. Pending, sending, retry, divergence, a refused
   rewrite of main and restore all need attention. Even a short
-  publication in flight can trip this check. The report contains no
+  publication in flight can trip this check. One that stays `sending` or
+  `retry` over several samples with the same `primary_ack` or
+  `backup_ack` has a destination that does not answer
+  ([a stalled send](../td-forge/OPERATOR.md)). The report contains no
   binding hashes or recovery tokens. It describes recorded publication
   and makes no remote Git comparison.
 - `builders` checks `builder-status` between two identical `builders`

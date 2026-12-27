@@ -1085,3 +1085,73 @@ fn publish_queue_is_bound_ordered_and_restartable() {
         assert_eq!(f.run(&log).lines().count(), 4);
     }
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_send_lasts_and_is_tried_again_after_it_stood_still() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, base) = start("sha1", "branch");
+    let mut noise = vec![0; 13 << 20];
+    let mut random = fs::File::open("/dev/urandom").unwrap();
+    std::io::Read::read_exact(&mut random, &mut noise).unwrap();
+    fs::write(f.scratch.join("noise"), noise).unwrap();
+    f.git(&["add", "noise"]);
+    let plan = landed(&f, &base, 3, "noise");
+    bare(&f, "peer", "sha1");
+    // Greets and then says nothing, or takes the pack with pauses that are
+    // together longer than one wait may be.
+    let script = f.scratch.join("destination");
+    let recv = receiver();
+    let greet = format!("{recv} --advertise-refs peer; exec sleep 600");
+    let part = "sleep 3; head -c 5000000";
+    let slow = format!("rm slow; {{ {part}; {part}; sleep 3; cat; }} | {recv} peer");
+    let text = format!(
+        "#!/bin/sh\nif [ -e held ]; then {greet}; fi\nif [ -e slow ]; then {slow}; exit; fi\nexec {recv} peer\n"
+    );
+    fs::write(&script, text).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let script = script.to_str().unwrap();
+    let mut add = [
+        "add-mirror",
+        "repo",
+        "peer",
+        &plan.ticket,
+        &plan.tip,
+        "-",
+        "--",
+        script,
+    ];
+    f.run(&add);
+    let status = || f.run(&["mirror-status", "repo", "peer"]);
+    *add.first_mut().unwrap() = "publish";
+    *add.get_mut(5).unwrap() = "0";
+
+    fs::write(f.scratch.join("held"), "").unwrap();
+    let r = f
+        .command(&add)
+        .env("TD_FORGE_TEST_PATIENCE", "2")
+        .output()
+        .unwrap();
+    let said = String::from_utf8(r.stderr).unwrap();
+    assert!(!r.status.success());
+    for part in [
+        "this exchange with a mirror is ended",
+        "the forge waited 2 seconds",
+        "publication unconfirmed",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(status().starts_with("peer retry 0 "));
+    fs::remove_file(f.scratch.join("held")).unwrap();
+
+    fs::write(f.scratch.join("slow"), "").unwrap();
+    *add.get_mut(5).unwrap() = "1";
+    let r = f
+        .command(&add)
+        .env("TD_FORGE_TEST_PATIENCE", "8")
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(!f.scratch.join("slow").exists());
+    assert!(status().starts_with("peer current "));
+}

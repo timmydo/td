@@ -145,7 +145,14 @@ ssh operator add-mirror backup "$ticket" "$result" -
 ssh operator mirrors
 ```
 
-The supervisor restarts preparation and publication on boot. Inspect
+The supervisor restarts preparation and publication on boot. A send that
+stands still for ten minutes ends and is tried again by itself, from the
+start, after at most a minute. **Publication status** then shows "Last
+try TIME, failed: the destination did not confirm the update", and
+"Sending since TIME" once the next try runs, so a destination that never
+answers alternates between the two, and "main at" stays behind.
+`/var/log/svc/forge-primary.log`, or `forge-backup.log`, says how long the
+publisher waited and how much moved. Inspect
 `mirror-status` and `mirror-log` before intervening in a stalled send.
 For an interrupted send or a resolved divergence, use
 `ssh operator publish NAME TICKET RESULT ATTEMPT` with the next ticket

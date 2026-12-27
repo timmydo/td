@@ -1077,7 +1077,8 @@ still ends, with the reason on stderr and exit status 1:
   eleven hours of waiting. A small request has the 600 seconds for all of
   its waiting;
 - when the forge's own work takes 600 seconds without a step: a database
-  answer, an object verified or a body inflated ("Work checks"). It ends
+  answer, an object verified, a body inflated or 64 KiB of a pack file
+  hashed ("Work checks"), so reading from a slow disk ends nothing. It ends
   a session whose database does not answer. The outcome of a push may
   then be unknown.
 
@@ -3862,8 +3863,19 @@ constructs a command from database or peer input. It runs the program
 directly with the operator environment except TD_FORGE_RUN, with
 stderr discarded. Use a trusted noninteractive transport, keep the
 working directory private and impose a supervisor deadline on the
-entire process group. There is no built-in timeout.
+entire process group.
 
+A send has no limit on its length and ends only when the destination
+stands still: when the publisher has waited 600 seconds for the transport
+while less than 4 MiB moved, as an exchange over SSH ends ("Private Git
+over SSH"). The publisher then says why on stderr, ends the program it
+started and records `retry` with the cause `transport`. The next attempt
+begins with a fresh discovery and sends all of its pack again, as Git's
+receive-pack keeps nothing of a pack that broke off. A destination that
+did take the update before is only observed. What the program itself
+started is not ended. The publisher's own work, such as verifying a large
+main, does not count and has no limit, not even if it hangs: only ending
+the publisher ends that.
 Read the historical main event and ordered pack references together
 and disconnect before starting the transport. Require the advertised
 main to match EXPECTED before sending any update. For an exact
@@ -5359,7 +5371,10 @@ activation use td's fixed paths.
   to write both destinations. Give each key access only to its intended
   repository. The transport forwards Git protocol bytes to one fixed
   receiver and frames the response with an explicit successful end.
-  A missing success record fails the attempt. Remote publication uses
+  A missing success record fails the attempt. The receiver has no limit of
+  its own: every second without a response it gives a sign of life, and one
+  that finds the publisher gone ends the send, so that the next can start.
+  Remote publication uses
   pinned SSH hosts. Local Git receivers provide a rehearsal on one disk
   and offer no protection from disk loss.
 * The optional review origin has a lowercase DNS name. It has the
@@ -5713,7 +5728,8 @@ hashes without counting), bytes inflated and bytes of bodies rebuilt
 from deltas. The forge counts database query round trips, the rows
 they return, transactions and the bytes of stored snapshots read into
 memory as one pack. No answer depends on the counts; an SSH exchange
-sees by them that its own work goes on ("Private Git over SSH").
+sees by them, and by the bytes of pack files it hashes, which are not
+reported, that its own work goes on ("Private Git over SSH").
 With `TD_FORGE_WORK` set the forge writes them on
 stderr as one `td-forge-work` line when it exits, and the review
 handler after each request; the totals are the process's so far.

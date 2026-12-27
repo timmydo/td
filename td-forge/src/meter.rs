@@ -9,6 +9,7 @@ static QUERIES: AtomicU64 = AtomicU64::new(0);
 static ROWS: AtomicU64 = AtomicU64::new(0);
 static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
 static JOINED: AtomicU64 = AtomicU64::new(0);
+static HASHED: AtomicU64 = AtomicU64::new(0);
 
 static REPORT: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("TD_FORGE_WORK").is_some());
@@ -28,6 +29,11 @@ pub(crate) fn joined(bytes: u64) {
     JOINED.fetch_add(bytes, Relaxed);
 }
 
+/// A chunk of a pack file read and hashed. Only `steps` counts these.
+pub(crate) fn hashed(bytes: usize) {
+    HASHED.fetch_add(bytes as u64, Relaxed);
+}
+
 /// A number that changes with every step of any of this work, by which an
 /// SSH exchange sees that its own goes on.
 pub(crate) fn steps() -> u64 {
@@ -39,6 +45,7 @@ pub(crate) fn steps() -> u64 {
         QUERIES.load(Relaxed),
         TRANSACTIONS.load(Relaxed),
         JOINED.load(Relaxed),
+        HASHED.load(Relaxed),
     ]
     .into_iter()
     .fold(0, u64::wrapping_add)

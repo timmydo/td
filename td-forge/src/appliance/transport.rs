@@ -7,13 +7,12 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::parent_id;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use td_alloc::format_into;
-
-const LIMIT: Duration = Duration::from_secs(600);
 
 struct Peer {
     socket: &'static str,
@@ -62,15 +61,28 @@ pub(super) fn public_key(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn receive(mut stream: UnixStream, mut out: impl Write) -> io::Result<()> {
+/// The length that a sign of life has in place of a frame's.
+const ALIVE: u16 = u16::MAX;
+/// How often the receiver gives one, which fails once the publisher has gone.
+const PULSE: Duration = Duration::from_secs(1);
+
+/// Pass the frames on. At each sign of life `wanted` says whether anybody
+/// still waits for them.
+fn receive(
+    mut stream: UnixStream,
+    mut out: impl Write,
+    wanted: impl Fn() -> bool,
+) -> io::Result<()> {
     let mut buf = [0; 16384];
     loop {
         let mut len = [0; 2];
         stream.read_exact(&mut len)?;
-        let n = usize::from(u16::from_be_bytes(len));
-        if n == 0 {
-            return Ok(());
-        }
+        let n = match u16::from_be_bytes(len) {
+            0 => return Ok(()),
+            ALIVE if wanted() => continue,
+            ALIVE => return Err(io::ErrorKind::BrokenPipe.into()),
+            n => usize::from(n),
+        };
         let bytes = buf.get_mut(..n).ok_or_else(invalid)?;
         stream.read_exact(bytes)?;
         out.write_all(bytes)?;
@@ -78,39 +90,31 @@ fn receive(mut stream: UnixStream, mut out: impl Write) -> io::Result<()> {
     }
 }
 
+/// Relay for the publisher, which ends this process once the destination
+/// stands still (DESIGN.md, "Publish a landing").
 pub(super) fn connect(name: &str) -> io::Result<()> {
+    let publisher = parent_id();
+    if publisher == 1 {
+        // It died before this looked, as init starts no relay.
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
     let stream = UnixStream::connect(peer(name)?.socket)?;
-    stream.set_read_timeout(Some(LIMIT))?;
     let mut writer = stream.try_clone()?;
     let input = thread::Builder::new().spawn(move || {
         let result = io::copy(&mut io::stdin().lock(), &mut writer);
         writer.shutdown(Shutdown::Write)?;
         result
     })?;
-    receive(stream, io::stdout().lock())?;
+    receive(stream, io::stdout().lock(), || parent_id() == publisher)?;
     thread::JoinHandle::join(input).map_err(|_| invalid())??;
     Ok(())
 }
 
-fn timed(
-    start: Instant,
-    timeout: Duration,
-    mut transfer: impl FnMut(Duration) -> io::Result<usize>,
-) -> io::Result<usize> {
-    loop {
-        let left = timeout
-            .checked_sub(start.elapsed())
-            .filter(|d| !d.is_zero())
-            .ok_or(io::ErrorKind::TimedOut)?;
-        match transfer(left) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
-    }
-}
-
-fn exchange(mut stream: UnixStream, cmd: &mut Command, timeout: Duration) -> io::Result<()> {
-    // Socket timeouts bound the relay even if a helper inherits stdout.
+/// One exchange. It has no limit of its own and lasts while its publisher is
+/// there, which alone knows whether it waits for the destination.
+fn exchange(mut stream: UnixStream, cmd: &mut Command) -> io::Result<()> {
+    // A socket's timeout gives the pulse, and ends the relay even if a
+    // helper inherits stdout.
     let (mut output, writer) = UnixStream::pair()?;
     let spawned = cmd
         .stdin(Stdio::from(OwnedFd::from(stream.try_clone()?)))
@@ -119,44 +123,36 @@ fn exchange(mut stream: UnixStream, cmd: &mut Command, timeout: Duration) -> io:
     // Command retains its Stdio even on spawn failure.
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
     let mut child = spawned?;
-    let start = Instant::now();
     let result = (|| {
-        let mut send = |mut part: &[u8]| -> io::Result<()> {
-            while !part.is_empty() {
-                let n = timed(start, timeout, |left| {
-                    stream.set_write_timeout(Some(left))?;
-                    stream.write(part)
-                })?;
-                if n == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                part = part.get(n..).ok_or_else(invalid)?;
-            }
-            Ok(())
-        };
+        output.set_read_timeout(Some(PULSE))?;
         let mut buf = [0; 16386];
         loop {
             let (header, data) = buf.split_at_mut(2);
-            let n = timed(start, timeout, |left| {
-                output.set_read_timeout(Some(left))?;
-                output.read(data)
-            })?;
-            if n == 0 {
-                break;
-            }
+            let n = match output.read(data) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    stream.write_all(&ALIVE.to_be_bytes())?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             header.copy_from_slice(&(n as u16).to_be_bytes());
-            send(buf.get(..n + 2).ok_or_else(invalid)?)?;
+            stream.write_all(buf.get(..n + 2).ok_or_else(invalid)?)?;
         }
+        let mut told = Instant::now();
         while child.try_wait()?.is_none() {
-            let left = timeout
-                .checked_sub(start.elapsed())
-                .ok_or(io::ErrorKind::TimedOut)?;
-            thread::sleep(left.min(Duration::from_millis(10)));
+            if told.elapsed() >= PULSE {
+                stream.write_all(&ALIVE.to_be_bytes())?;
+                told = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(10));
         }
         if !child.wait()?.success() {
             return Err(invalid());
         }
-        send(&[0, 0])
+        stream.write_all(&[0, 0])
     })();
     if result.is_err() {
         let _ = stream.shutdown(Shutdown::Both);
@@ -242,7 +238,7 @@ pub(super) fn serve(name: &str) -> io::Result<()> {
     let listener = UnixListener::bind(p.socket)?;
     fs::set_permissions(p.socket, Permissions::from_mode(0o660))?;
     for stream in listener.incoming() {
-        if let Err(error) = exchange(stream?, &mut cmd, LIMIT) {
+        if let Err(error) = exchange(stream?, &mut cmd) {
             let _ = writeln!(io::stderr().lock(), "{name} receive-pack failed ({error})");
         }
     }
@@ -277,37 +273,50 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_transfers_keep_the_deadline() {
-        let start = Instant::now();
-        let limit = Duration::from_secs(5);
-        let mut calls = 0;
-        let n = timed(start, limit, |left| {
-            assert!(left <= limit);
-            calls += 1;
-            if calls == 1 {
-                Err(io::ErrorKind::Interrupted.into())
-            } else {
-                Ok(17)
-            }
-        })
-        .unwrap();
-        assert_eq!((n, calls), (17, 2));
-        assert_eq!(
-            timed(start, Duration::ZERO, |_| Ok(1)).unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
+    fn a_failed_spawn_closes_the_client() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        assert!(exchange(server, &mut Command::new("/no/such/receive-pack")).is_err());
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
-    fn failed_spawn_and_stalled_peer_close_client() {
-        for bin in ["/no/such/receive-pack", "cat"] {
+    fn a_silent_destination_ends_with_its_publisher_and_not_before() {
+        // Both say nothing: one that reads, and one that has closed its
+        // output and goes on.
+        for script in ["exec sleep 600", "exec >&-; exec sleep 600"] {
             let (mut client, server) = UnixStream::pair().unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut cmd = Command::new(bin);
-            assert!(exchange(server, &mut cmd, Duration::from_millis(100)).is_err());
-            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+            let relay = thread::spawn(move || {
+                let mut cmd = Command::new("sh");
+                exchange(server, cmd.args(["-c", script]))
+            });
+            for _ in 0..3 {
+                let mut sign = [0; 2];
+                client.read_exact(&mut sign).unwrap();
+                assert_eq!(sign, ALIVE.to_be_bytes());
+            }
+            assert!(!relay.is_finished());
+            // It has no more to send, but still waits for the answer.
+            client.shutdown(Shutdown::Write).unwrap();
+            client.read_exact(&mut [0; 2]).unwrap();
+            drop(client);
+            let until = Instant::now() + Duration::from_secs(30);
+            while !relay.is_finished() {
+                assert!(Instant::now() < until, "{script}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(relay.join().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn signs_of_life_are_no_data_and_end_a_relay_nobody_wants() {
+        let frames = [&[0xff; 2][..], &[0, 2, b'h', b'i'], &[0xff; 2], &[0; 2]].concat();
+        for wanted in [true, false] {
+            let (mut server, client) = UnixStream::pair().unwrap();
+            server.write_all(&frames).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(receive(client, &mut out, || wanted).is_ok(), wanted);
+            assert_eq!(out, if wanted { &b"hi"[..] } else { b"" });
         }
     }
 
@@ -317,10 +326,10 @@ mod tests {
             let (mut a, b) = UnixStream::pair().unwrap();
             a.write_all(b"hello").unwrap();
             a.shutdown(Shutdown::Write).unwrap();
-            let result = exchange(b, &mut Command::new(cmd), Duration::from_secs(5));
+            let result = exchange(b, &mut Command::new(cmd));
             assert_eq!(result.is_ok(), ok, "{cmd}: {result:?}");
             let mut reply = Vec::new();
-            assert_eq!(receive(a, &mut reply).is_ok(), ok);
+            assert_eq!(receive(a, &mut reply, || true).is_ok(), ok);
             if ok {
                 assert_eq!(reply, b"hello")
             }

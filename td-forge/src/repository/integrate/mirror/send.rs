@@ -1,6 +1,6 @@
 //! Bind the database acknowledgement to a fresh observation of main.
 use super::*;
-use crate::read_packet;
+use crate::{read_packet, repository::ssh::pace};
 use std::process::{Command, Stdio};
 use td_git::{
     pack,
@@ -80,9 +80,10 @@ fn exchange(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = (|| -> Result<Result<Action, Failure>, Failure> {
-        let mut input = child.stdout.take().ok_or_else(invalid)?;
-        let mut output = child.stdin.take().ok_or_else(invalid)?;
+    let (piped, taken) = (child.stdout.take(), child.stdin.take());
+    let transfer = |peer: &pace::Peer| -> Result<Result<Action, Failure>, Failure> {
+        let mut input = peer.paced(piped.ok_or_else(invalid)?);
+        let mut output = peer.paced(taken.ok_or_else(invalid)?);
         let mut buf = [0; MAX_PAYLOAD];
         let mut d = Discovery::new(tip);
         loop {
@@ -132,7 +133,24 @@ fn exchange(
         }
         crate::require_eof(input).map_err(transport_error)?;
         Ok(Ok(action))
-    })();
+    };
+    let peer = pace::Peer::new();
+    let result = std::thread::scope(|scope| {
+        let (_running, over) = std::sync::mpsc::channel();
+        let (watched, child) = (&peer, &mut child);
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            // Its own work that hangs cannot be ended from here.
+            if let Some(stop) = pace::stopped(watched, &over, false) {
+                // What reads from it and writes to it then fails.
+                let _ = child.kill();
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-forge: this exchange with a mirror is ended: {stop}"
+                );
+            }
+        })?;
+        transfer(&peer)
+    });
     if !matches!(result, Ok(Ok(_))) {
         let _ = child.kill();
     }

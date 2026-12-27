@@ -643,6 +643,7 @@ impl Objects {
             let bytes = buf.get_mut(..n).ok_or_else(invalid)?;
             file.read_exact(bytes)?;
             sha.update(bytes);
+            crate::meter::hashed(n);
             out.write_all(bytes)?;
             left -= n;
         }

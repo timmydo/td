@@ -2,6 +2,7 @@
 //! off a client whose clone goes on, only one on standing still.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 /// The seconds an exchange waits for its peer while that moves less than
@@ -17,21 +18,26 @@ const PART: u64 = 4 << 20;
 /// write how much it took.
 const STEP: usize = 64 << 10;
 
-/// The other end of this process's standard input and output.
-struct Peer {
+/// The other end of an exchange.
+pub(in crate::repository) struct Peer {
     waiting: AtomicBool,
     moved: AtomicU64,
 }
 
 impl Peer {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             waiting: AtomicBool::new(false),
             moved: AtomicU64::new(0),
         }
     }
+
+    pub fn paced<T>(&self, inner: T) -> Paced<'_, T> {
+        Paced { inner, peer: self }
+    }
 }
 
+/// That of this process's standard input and output.
 static PEER: Peer = Peer::new();
 
 /// A stream whose waits and bytes the watch sees.
@@ -77,14 +83,11 @@ impl<T: Write> Write for Paced<'_, T> {
 
 /// Standard input, for whatever an exchange reads from its peer.
 pub(in crate::repository) fn input() -> Paced<'static, io::StdinLock<'static>> {
-    Paced {
-        inner: io::stdin().lock(),
-        peer: &PEER,
-    }
+    PEER.paced(io::stdin().lock())
 }
 
 pub(super) fn output<T: Write>(inner: T) -> Paced<'static, T> {
-    Paced { inner, peer: &PEER }
+    PEER.paced(inner)
 }
 
 /// What a second's look finds.
@@ -107,6 +110,8 @@ enum End {
 struct Watch {
     // How long the peer may take. The own work always has `PATIENCE`.
     patience: u32,
+    // Whether own work without a step is an end at all.
+    work: bool,
     // Where the peer's current part began, and the waiting since.
     part: u64,
     waited: u32,
@@ -116,9 +121,10 @@ struct Watch {
 }
 
 impl Watch {
-    fn new(patience: u32) -> Self {
+    fn new(patience: u32, work: bool) -> Self {
         Self {
             patience,
+            work,
             part: 0,
             waited: 0,
             last: (0, 0),
@@ -131,18 +137,20 @@ impl Watch {
         if moved >= PART {
             self.part = now.moved;
             self.waited = 0;
+        } else if now.waiting {
+            self.waited += 1;
         }
         let last = (now.moved, now.worked);
         if now.waiting || last != self.last {
             self.last = last;
             self.still = 0;
+        } else {
+            self.still += 1;
         }
-        if now.waiting {
-            self.waited += 1;
-            return (self.waited >= self.patience).then_some(End::Peer(moved));
+        if self.waited >= self.patience {
+            return Some(End::Peer(moved));
         }
-        self.still += 1;
-        (self.still >= PATIENCE).then_some(End::Work)
+        (self.work && self.still >= PATIENCE).then_some(End::Work)
     }
 }
 
@@ -158,23 +166,55 @@ fn patience() -> u32 {
     PATIENCE
 }
 
-/// Watch this process's exchange, and end the process when it stands still.
-pub(super) fn watch() -> io::Result<()> {
-    let mut watch = Watch::new(patience());
-    std::thread::Builder::new().spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
+/// Why an exchange is ended.
+pub(in crate::repository) struct Stop {
+    end: End,
+    patience: u32,
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.end {
+            End::Peer(moved) => write!(
+                f,
+                "the forge waited {} seconds for the other end, which sent or took {moved} bytes in that time; at least {PART} keep an exchange open",
+                self.patience
+            ),
+            End::Work => write!(f, "the forge's own work stood still for {PATIENCE} seconds"),
+        }
+    }
+}
+
+/// Watch the exchange with `peer` until it stands still, or until the
+/// sender of `over` is dropped. Only who can end this process may ask for
+/// `End::Work` with `work`: nothing else ends work that hangs.
+pub(in crate::repository) fn stopped(peer: &Peer, over: &Receiver<()>, work: bool) -> Option<Stop> {
+    let patience = patience();
+    let mut watch = Watch::new(patience, work);
+    while over.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
         // An index that is rebuilt serves every later reader, each of whom
         // would start it again.
         if objects::rebuilding() {
             continue;
         }
         let end = watch.look(Look {
-            waiting: PEER.waiting.load(Relaxed),
-            moved: PEER.moved.load(Relaxed),
+            waiting: peer.waiting.load(Relaxed),
+            moved: peer.moved.load(Relaxed),
             worked: crate::meter::steps(),
         });
         if let Some(end) = end {
-            tell(end, watch.patience);
+            return Some(Stop { end, patience });
+        }
+    }
+    None
+}
+
+/// Watch this process's exchange, and end the process when it stands still.
+pub(super) fn watch() -> io::Result<()> {
+    std::thread::Builder::new().spawn(|| {
+        let (_open, over) = std::sync::mpsc::channel();
+        if let Some(stop) = stopped(&PEER, &over, true) {
+            tell(stop);
             std::process::exit(1)
         }
     })?;
@@ -182,25 +222,55 @@ pub(super) fn watch() -> io::Result<()> {
 }
 
 /// Say why. A peer that takes nothing may not take this either.
-fn tell(end: End, patience: u32) {
+fn tell(stop: Stop) {
     let said = std::thread::Builder::new().spawn(move || {
-        let mut err = io::stderr().lock();
-        let _ = match end {
-            End::Peer(moved) => writeln!(
-                err,
-                "td-forge: this exchange is ended: the forge waited {patience} seconds for the client, which sent or took {moved} bytes in that time; at least {PART} keep an exchange open"
-            ),
-            End::Work => writeln!(
-                err,
-                "td-forge: this exchange is ended: the forge's own work stood still for {PATIENCE} seconds; look at what is stored before you repeat a push, and tell the operator if it happens again"
-            ),
+        let advice = match stop.end {
+            End::Peer(_) => "",
+            End::Work => "; look at what is stored before you repeat a push, and tell the operator if it happens again",
         };
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "td-forge: this exchange is ended: {stop}{advice}");
     });
     for _ in 0..50 {
         if said.as_ref().map_or(true, |said| said.is_finished()) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Takes what is read from a disk so slow that each chunk has all of a
+/// watch's patience, and fails where that would end the exchange.
+#[cfg(test)]
+pub(in crate::repository) struct SlowDisk(Watch, pub usize);
+
+#[cfg(test)]
+impl SlowDisk {
+    pub fn new() -> Self {
+        Self(Watch::new(PATIENCE, true), 0)
+    }
+}
+
+#[cfg(test)]
+impl Write for SlowDisk {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let worked = crate::meter::steps();
+        self.1 += 1;
+        for _ in 0..PATIENCE {
+            let look = Look {
+                waiting: false,
+                moved: 0,
+                worked,
+            };
+            if self.0.look(look).is_some() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -211,7 +281,7 @@ mod tests {
 
     /// The second, of `seconds`, at which an exchange is ended.
     fn ended(seconds: u32, look: impl Fn(u64) -> Look) -> Option<(u32, End)> {
-        let mut watch = Watch::new(PATIENCE);
+        let mut watch = Watch::new(PATIENCE, true);
         (1..=seconds).find_map(|s| Some((s, watch.look(look(u64::from(s)))?)))
     }
 
@@ -228,8 +298,8 @@ mod tests {
         };
         assert_eq!(at(1_600_000), None);
         // Each part ends on a whole second.
-        assert_eq!(at(PART.div_ceil(599)), None);
-        let slow = PART / 601;
+        assert_eq!(at(PART.div_ceil(600)), None);
+        let slow = PART / 600;
         assert_eq!(at(slow), Some((600, End::Peer(slow * 600))));
     }
 
@@ -240,7 +310,7 @@ mod tests {
             moved: s.min(5000) * PART,
             worked: 0,
         });
-        assert_eq!(stops, Some((5599, End::Peer(0))));
+        assert_eq!(stops, Some((5600, End::Peer(0))));
         // One that never says anything, as before.
         let silent = |_| Look {
             waiting: true,
@@ -248,6 +318,21 @@ mod tests {
             worked: 0,
         };
         assert_eq!(ended(DAY, silent), Some((600, End::Peer(0))));
+    }
+
+    #[test]
+    fn a_part_that_came_is_never_the_reason() {
+        let mut watch = Watch::new(1, true);
+        let mut at = |moved| {
+            watch.look(Look {
+                waiting: true,
+                moved,
+                worked: 0,
+            })
+        };
+        assert_eq!(at(PART), None);
+        assert_eq!(at(2 * PART), None);
+        assert_eq!(at(3 * PART - 1), Some(End::Peer(PART - 1)));
     }
 
     #[test]
@@ -271,8 +356,27 @@ mod tests {
                 worked: 1 + s.min(until) / every,
             })
         };
-        assert_eq!(work(599, u64::MAX), None);
-        assert_eq!(work(1, 5000), Some((5599, End::Work)));
+        assert_eq!(work(600, u64::MAX), None);
+        assert_eq!(work(601, u64::MAX), Some((1201, End::Work)));
+        assert_eq!(work(1, 5000), Some((5600, End::Work)));
+    }
+
+    #[test]
+    fn work_that_nobody_can_end_is_no_end() {
+        let mut watch = Watch::new(PATIENCE, false);
+        let mut looks = |seconds: u32, waiting| {
+            (0..seconds).find_map(|_| {
+                watch.look(Look {
+                    waiting,
+                    moved: 0,
+                    worked: 0,
+                })
+            })
+        };
+        assert_eq!(looks(DAY, false), None);
+        // The wait for the peer counts all the same.
+        assert_eq!(looks(599, true), None);
+        assert_eq!(looks(1, true), Some(End::Peer(0)));
     }
 
     /// Notes at each step whether the peer is known to be waited for.
