@@ -10172,10 +10172,12 @@ mod tests {
         // td-setup spells td-authd's setup intake path, and td-install's
         // storage worker includes its consent codec. The portal names
         // authd's notebook credential intake path, and taskmgr names its
-        // settings intake for signals across workload accounts.
+        // settings intake for signals across workload accounts. A test of
+        // td-agent reads how authd words that no file of a workspace went.
         assert_eq!(
             readers_of("td-authd"),
             [
+                "td-agent",
                 "td-compositor",
                 "td-firstboot",
                 "td-install",
