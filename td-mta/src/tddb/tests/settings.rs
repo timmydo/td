@@ -75,6 +75,25 @@ fn certify(store: Store<'_>, machine: &Machine, slot: Option<u64>, revision: Opt
 }
 
 #[test]
+fn a_contact_address_with_quotes_is_part_of_a_configuration() {
+    let _alone = alone();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let store = Store {
+        schema: &mail,
+        run: &server.run(),
+        budget: &budget,
+    };
+    let line = r#"mx.example.test "a@\"b"@example.test https://ca.example.test/directory"#;
+    let machine = Machine::new(&budget, line, RESOLVERS, Listening::default()).unwrap();
+    let mut owner = Owner::open(store, soon()).unwrap();
+    let old = owner.selected().unwrap();
+    owner.select(&old, &old.text, &machine).unwrap();
+}
+
+#[test]
 fn an_empty_store_gets_a_configuration_step_by_step() {
     let _alone = alone();
     let budget = budget();

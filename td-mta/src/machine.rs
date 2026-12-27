@@ -25,6 +25,22 @@ impl Default for Listening {
     }
 }
 
+/// A string of the configuration: without its quotes, and with the
+/// characters escaped that would end it.
+struct Quoted<'a>(&'a str);
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for character in self.0.chars() {
+            if matches!(character, '"' | '\\') {
+                out.write_char('\\')?;
+            }
+            out.write_char(character)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct Machine {
     /// Names the certificate that these settings ask for, so that another
     /// name or authority gets another one.
@@ -68,6 +84,7 @@ impl Machine {
         }
         let mut add = |part: std::fmt::Arguments<'_>| write(&mut text, part);
         let Listening { smtp, https } = listening;
+        let (directory, contact) = (Quoted(directory), Quoted(contact));
         add(format_args!(
             "[acme]\ndirectory = \"{directory}\"\ncontact = \"{contact}\"\n\
              terms_accepted = true\n[certificate \"{certificate}\"]\nmode = \"acme\"\n\
