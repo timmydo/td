@@ -1324,10 +1324,13 @@ impl Holder {
         self,
         sh: &mut Shell,
         work: impl FnOnce(&mut Subshell) -> R<()> + Send + 'static,
-    ) -> io::Result<GroupJob> {
+    ) -> R<GroupJob> {
         let group = self.group();
         let mut child = process::fork_shell(sh);
-        let refused = child.allocation_refused;
+        // It would list no jobs.
+        if child.allocation_refused {
+            return Err(Sig::Allocation);
+        }
         child.concurrent = true;
         // Its trap table has it deaf where this shell is, until it changes that.
         child.interrupts = Interrupts::Job(group, group.interrupts());
@@ -1342,26 +1345,21 @@ impl Holder {
             let _over = over;
             let mut child = child;
             // This waits for the job to begin.
-            let result = crate::exec::interrupt_pending(&child)
-                .and_then(|()| work(&mut child))
-                .and_then(|()| {
-                    if refused {
-                        Err(Sig::Allocation)
-                    } else {
-                        Ok(())
-                    }
-                });
+            let result = crate::exec::interrupt_pending(&child).and_then(|()| work(&mut child));
             Outcome {
                 result,
                 status: child.status,
                 pipestatus: child.pipestatus(),
             }
-        })?;
-        Ok(GroupJob {
-            holder: self,
-            worker: Some(worker),
-            modes: None,
-        })
+        });
+        match worker {
+            Ok(worker) => Ok(GroupJob {
+                holder: self,
+                worker: Some(worker),
+                modes: None,
+            }),
+            Err(e) => Err(refused(sh, &e)),
+        }
     }
 }
 
@@ -1665,11 +1663,7 @@ fn run_in_front(
     sh.jobs
         .make_room(&sh.allowance)
         .map_err(|_| Sig::Allocation)?;
-    let started = holder.run(sh, move |child| work(child));
-    let mut job = match started {
-        Ok(job) => job,
-        Err(e) => return Err(refused(sh, &e)),
-    };
+    let mut job = holder.run(sh, move |child| work(child))?;
     let who = sh.listening();
     let step = job.foreground(false, who);
     // One that has yet to begin never will.
@@ -1695,7 +1689,7 @@ pub fn background(sh: &mut Shell, and_or: &AndOr, text: &str) -> R<Option<u32>> 
         .map_err(|_| Sig::Allocation)?;
     let and_or = and_or.clone();
     let (offer, offered) = crate::jobs::offer(&and_or, true);
-    let started = holder.run(sh, move |child| {
+    let job = holder.run(sh, move |child| {
         child.offer = offer;
         // The stages of a pipeline run where the list does, and a command below it.
         let commands = and_or.first.cmds.len();
@@ -1704,11 +1698,7 @@ pub fn background(sh: &mut Shell, and_or: &AndOr, text: &str) -> R<Option<u32>> 
             .is_empty()
             .then_some(child.run_depth + u32::from(commands == 1));
         crate::jobs::run(child, &and_or)
-    });
-    let job = match started {
-        Ok(job) => job,
-        Err(e) => return Err(refused(sh, &e)),
-    };
+    })?;
     job.holder.group().go(Stage::Behind);
     // One program is a job by itself, with a group that it leads.
     if let Ok((program, _)) = offered.recv() {
@@ -1902,9 +1892,10 @@ mod tests {
         assert_eq!(ignored(), (false, false));
     }
 
-    /// One that was refused its copy of the prompt's jobs would list none.
+    /// One that was refused its copy of the prompt's jobs would list none, so it does
+    /// nothing at all.
     #[test]
-    fn a_job_that_was_refused_memory_says_so() {
+    fn a_job_that_was_refused_memory_does_not_begin() {
         let mut sh = Shell::new_for_test();
         crate::exec::run_source(&mut sh, ": &").unwrap();
         sh.interactive = true;
@@ -1913,13 +1904,19 @@ mod tests {
                 let none = crate::allocation::Alloc::new(0);
                 sh.allowance = crate::exec::ShellAllowance(Some(std::sync::Arc::new(none)));
             }
-            let mut job = holder().run(&mut sh, |_| Ok(())).unwrap();
-            job.holder.group().go(Stage::Behind);
-            let step = in_time(move || job.wait(Interrupts::Deaf).ok().flatten());
-            let Some(Step::Done(outcome)) = step else {
-                panic!("no end");
-            };
-            assert_eq!(matches!(outcome.result, Err(Sig::Allocation)), refused);
+            let ran = std::sync::Arc::new(AtomicBool::new(false));
+            let here = std::sync::Arc::clone(&ran);
+            let job = holder().run(&mut sh, move |_| {
+                here.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            assert_eq!(matches!(job, Err(Sig::Allocation)), refused);
+            if let Ok(mut job) = job {
+                job.holder.group().go(Stage::Behind);
+                let step = in_time(move || job.wait(Interrupts::Deaf).ok().flatten());
+                assert!(matches!(step, Some(Step::Done(it)) if it.result.is_ok()));
+            }
+            assert_eq!(ran.load(Ordering::SeqCst), !refused);
         }
     }
 
