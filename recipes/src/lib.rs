@@ -31,6 +31,10 @@ fn write_stderr_line(text: &str) -> std::io::Result<()> {
 pub mod application;
 pub mod catalog;
 #[cfg(test)]
+mod check_key;
+#[cfg(test)]
+use td_engine::{embed_scan, sha256};
+#[cfg(test)]
 #[path = "../../td-authd/src/primary_account.rs"]
 mod primary_account;
 // The trees a local-source recipe's files name, for recipe tests.

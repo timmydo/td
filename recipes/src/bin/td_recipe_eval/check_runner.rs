@@ -2177,19 +2177,21 @@ fn hash_field(h: &mut crate::sha256::Sha256, bytes: &[u8]) {
 }
 
 /// The staged builder's engine fingerprint: what `td-builder
-/// engine-fingerprint` prints, the digest its build script took over the
+/// recipe-fingerprint` prints, the digest its build script took over the
 /// sources a build can execute — not its routing, check loop or gates, which
-/// no check runs — with the seed digest table it compiles in. The memo keys
+/// no check runs, nor the seed tables, which this program compiles in too:
+/// a key holds the rows of its closure (`seed_component`), and a builder
+/// with others for them refuses the seeds. The memo keys
 /// hold it in place of the binary's bytes, so an edit to that host tooling
 /// re-keys nothing. Fails closed on a builder that does not report one, or
 /// reports anything but a digest: a key with no builder in it would answer
 /// for every builder.
 fn builder_engine_fingerprint(tb: &Path) -> Result<String, String> {
     let out = Command::new(tb)
-        .arg("engine-fingerprint")
+        .arg("recipe-fingerprint")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("spawn {} engine-fingerprint: {e}", tb.display()))?;
+        .map_err(|e| format!("spawn {} recipe-fingerprint: {e}", tb.display()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let digest = stdout.trim();
     let is_digest = digest.len() == 64
@@ -2206,6 +2208,53 @@ fn builder_engine_fingerprint(tb: &Path) -> Result<String, String> {
         ));
     }
     Ok(digest.to_string())
+}
+
+/// A pin as a key holds it.
+fn hash_pin(h: &mut crate::sha256::Sha256, pin: &SourcePin) {
+    for field in [&pin.key, &pin.url, &pin.sha256, &pin.file] {
+        hash_field(h, field.as_bytes());
+    }
+    h.update(&[u8::from(pin.foreign())]);
+}
+
+/// One seed as a key holds it: what the recipe or the pins declare of it,
+/// and its row in either seed table, or that there is none.
+fn seed_component(seed: &SeedInput) -> Result<(String, String), String> {
+    let key = seed.key();
+    let digest = crate::seed_digests::expected(key)?;
+    let local = crate::local_source_roster::expected(key)?;
+    Ok((format!("seed {key}"), seed_value(seed, digest, local)?))
+}
+
+fn seed_value(
+    seed: &SeedInput,
+    digest: Option<&str>,
+    local: Option<(&str, Vec<&str>)>,
+) -> Result<String, String> {
+    digest_of(|h| {
+        match seed {
+            SeedInput::Source { pin, .. } => {
+                hash_field(h, b"source");
+                hash_pin(h, pin);
+            }
+            SeedInput::LocalSource { path, trees, .. } => {
+                hash_field(h, b"local-source");
+                hash_field(h, path.as_bytes());
+                hash_names(h, trees.iter().map(String::as_str));
+            }
+        }
+        hash_names(h, digest.into_iter());
+        hash_names(h, local.iter().map(|(path, _)| *path));
+        hash_names(h, local.iter().flat_map(|(_, trees)| trees.iter().copied()));
+        Ok(())
+    })
+}
+
+/// Some names, by their count and each.
+fn hash_names<'a>(h: &mut crate::sha256::Sha256, names: impl Iterator<Item = &'a str> + Clone) {
+    hash_field(h, &(names.clone().count() as u64).to_le_bytes());
+    names.for_each(|name| hash_field(h, name.as_bytes()));
 }
 
 /// The committed cargo locks and local-source dirs a closure reads at build
@@ -4575,9 +4624,10 @@ impl<'a> RecipeCheckRunner<'a> {
     /// and local-source trees the closure reads at build time, hashed as the
     /// build-run memo hashes them; the staged builder's engine fingerprint —
     /// the digest its build script took over the sources a build can
-    /// execute, `seed/seed-digests.txt` among them, and not over its
-    /// routing, check loop or gates, which no check runs, so an edit to
-    /// those re-keys nothing where the binary's bytes would; and the
+    /// execute, and not over its routing, check loop or gates, which no
+    /// check runs, so an edit to those re-keys nothing where the binary's
+    /// bytes would; each seed the closure takes, with its pin and its row of
+    /// the seed tables; the check's body; and the
     /// evaluator's OWN sources, as `build.rs` fingerprinted them when this
     /// binary was compiled, so the key names the assertions that run and not
     /// the tree at the moment of asking, and so an edit anywhere under
@@ -4602,14 +4652,17 @@ impl<'a> RecipeCheckRunner<'a> {
 
     /// The verdict key's inputs, each by name with its own digest, so a
     /// recorded pass can say which of them a later miss changed: `check`
-    /// (stem, index, script, runner); per closure recipe, `recipe STEM`
-    /// (its JSON) and `sources STEM` (`catalog::recipe_source_digest`, the
+    /// (stem, index, script, runner) and `check-body`, the sources of the
+    /// body that runner runs; per closure recipe, `recipe STEM`
+    /// (its JSON and pins) and `sources STEM` (`catalog::recipe_source_digest`, the
     /// recipe files and embeds its evaluation reads); `builder-engine`;
-    /// `seed-patches`; `lock PATH` and `local-source PATH` per repo input;
+    /// `seed KEY` per seed the closure takes; `lock PATH` and
+    /// `local-source PATH` per repo input;
     /// and the evaluator's own sources less the per-recipe files, in two
-    /// parts: `evaluator-checks`, a check's own content (check bodies,
-    /// source pins, evaluator-read recipe files, crate files the
-    /// shared modules compile in), and `evaluator`, the rest. In this order,
+    /// parts: `evaluator-checks`, a check's own content (the dispatch to the
+    /// bodies, the pins but for their rows, evaluator-read recipe files,
+    /// crate files the shared modules compile in), and `evaluator`, the
+    /// rest. In this order,
     /// the closure's in stem order.
     fn check_verdict_components(
         &self,
@@ -4640,13 +4693,19 @@ impl<'a> RecipeCheckRunner<'a> {
                 Ok(())
             })?,
         ));
+        if let Some(runner) = check.runner {
+            let body = crate::checks::body(runner);
+            let digest = catalog::check_body_digest(body)
+                .ok_or_else(|| format!("{stem}: no digest of the check body {body}"))?;
+            out.push(("check-body".to_string(), digest.to_string()));
+        }
         out.extend(self.closure_verdict_components(&check_roots(stem, check.runner))?);
         Ok(out)
     }
 
     /// The key components of building `roots`: each closure recipe's value and
-    /// source digest, the builder engine, the seed patches, the closure's
-    /// cargo locks and local sources, and the evaluator. A check's key is
+    /// source digest, the builder engine, the closure's seeds, cargo locks
+    /// and local sources, and the evaluator. A check's key is
     /// these beside its own.
     fn closure_verdict_components(&self, roots: &[&str]) -> Result<Vec<(String, String)>, String> {
         let mut out = Vec::new();
@@ -4661,6 +4720,10 @@ impl<'a> RecipeCheckRunner<'a> {
                 format!("recipe {}", node.stem),
                 digest_of(|h| {
                     hash_field(h, json.as_bytes());
+                    // The JSON leaves the pins out.
+                    for pin in node.recipe.source_pins.iter().flatten() {
+                        hash_pin(h, pin);
+                    }
                     Ok(())
                 })?,
             ));
@@ -4672,6 +4735,12 @@ impl<'a> RecipeCheckRunner<'a> {
             "builder-engine".to_string(),
             self.builder_engine_fingerprint()?,
         ));
+        // A run stages no other seed: it builds nothing outside the closure.
+        let mut seeds = classify_graph_inputs(&closure)?;
+        seeds.sort_by(|a, b| a.key().cmp(b.key()));
+        for seed in &seeds {
+            out.push(seed_component(seed)?);
+        }
         let (locks, local_sources) = closure_repo_inputs(&closure);
         for rel in &locks {
             out.push((
@@ -4686,9 +4755,10 @@ impl<'a> RecipeCheckRunner<'a> {
             ));
         }
         // The evaluator's sources in two parts: what is a check's own
-        // content though every key holds it (check bodies, source
-        // pins, recipe files the evaluator reads, crate files the shared
-        // modules compile in), which a branch run never defers, and its
+        // content though every key holds it (the dispatch to the bodies,
+        // the pins but for their rows, recipe files the evaluator reads,
+        // crate files the shared modules compile in), which a branch run
+        // never defers, and its
         // shared code, which it may.
         out.push((
             "evaluator-checks".to_string(),
@@ -7826,11 +7896,13 @@ mod tests {
         assert_eq!(
             asks,
             vec![
+                // A key holds the mark; it decides nothing.
+                "h.update(&[u8::from(pin.foreign())]);",
                 ".filter(|(_, recipe)| recipe.is_foreign())",
                 ".chain(source_pins::foreign_names())",
                 // The closure query's member rule. Listed rather than exempted:
                 // it asks the NODE it was handed, so a fixture can observe it,
-                // but an exact list is what stops a fourth read being added
+                // but an exact list is what stops another read being added
                 // where no test looks.
                 "if node.recipe.is_foreign() {",
             ],
@@ -11674,6 +11746,8 @@ chmod 755 '{}'
             "recipe uutils",
             "sources uutils",
             "lock recipes/locks/uutils/Cargo.lock",
+            "seed uutils-source",
+            "check-body",
         ] {
             assert!(names.contains(&name), "{name}: {names:?}");
         }
@@ -11681,7 +11755,54 @@ chmod 755 '{}'
             runner.check_verdict_key("rust-toolchain", 1).ok(),
             Some(verdict_key_of(&parts))
         );
+        // Another crate's seed is in no key but its own.
+        assert!(!names.contains(&"seed td-taskmgr-source"), "{names:?}");
         let _ = fs::remove_dir_all(&lw);
+    }
+
+    /// A seed's component is its pin or its declaration, and its row in each
+    /// table: a change of any of them is another value.
+    #[test]
+    fn a_seed_is_keyed_by_its_pin_and_its_rows() {
+        let source = |pin| SeedInput::Source {
+            key: "a".to_string(),
+            pin,
+        };
+        let of = |key: &str, sha: &str, file: &str| {
+            SourcePin::new(key, "https://a.example/a", sha, file)
+        };
+        let pin = |key: &str, sha: &str, file: &str| source(of(key, sha, file));
+        let moved = SourcePin::new("a", "https://b.example/a", "1", "a");
+        let tree = |path: &str, trees: &[&str]| SeedInput::LocalSource {
+            key: "a".to_string(),
+            path: path.to_string(),
+            trees: trees.iter().map(|tree| tree.to_string()).collect(),
+        };
+        let row = |path, trees: &[&'static str]| Some((path, trees.to_vec()));
+        let mut values = vec![
+            seed_value(&pin("a", "1", "a"), None, None),
+            seed_value(&pin("b", "1", "a"), None, None),
+            seed_value(&source(moved), None, None),
+            seed_value(&pin("a", "2", "a"), None, None),
+            seed_value(&pin("a", "1", "b"), None, None),
+            seed_value(&source(of("a", "1", "a").mark_foreign()), None, None),
+            seed_value(&pin("a", "1", "a"), Some("1-a"), None),
+            seed_value(&pin("a", "1", "a"), Some("2-a"), None),
+            seed_value(&tree("a", &[]), None, None),
+            seed_value(&tree("b", &[]), None, None),
+            seed_value(&tree("a", &["b"]), None, None),
+            seed_value(&tree("a", &["b", "c"]), None, None),
+            seed_value(&tree("a", &[]), None, row("a", &[])),
+            seed_value(&tree("a", &[]), None, row("b", &[])),
+            seed_value(&tree("a", &[]), None, row("a", &["b"])),
+        ]
+        .into_iter()
+        .collect::<Result<Vec<String>, String>>()
+        .unwrap();
+        let count = values.len();
+        values.sort();
+        values.dedup();
+        assert_eq!(values.len(), count);
     }
 
     /// `build_kernel` refuses a recipe its command may not build, and only a
@@ -12124,7 +12245,7 @@ chmod 755 '{}'
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// The builder's engine fingerprint is what its `engine-fingerprint` verb
+    /// The builder's engine fingerprint is what its `recipe-fingerprint` verb
     /// prints, and nothing else counts: a builder that lacks the verb, fails,
     /// or prints anything but a digest is an error, never a key with no
     /// builder in it.
@@ -12162,7 +12283,7 @@ chmod 755 '{}'
         };
         let good = script(
             "good",
-            &format!("[ \"$1\" = engine-fingerprint ] || exit 2\necho {digest}"),
+            &format!("[ \"$1\" = recipe-fingerprint ] || exit 2\necho {digest}"),
         );
         assert_eq!(builder_engine_fingerprint(&good).unwrap(), digest);
         // Trailing whitespace is the verb's newline, nothing more.

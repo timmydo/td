@@ -2302,7 +2302,7 @@ fn format_output(
                 ));
             }
             if runs_recipe_checks(&sel.targets) {
-                if defers_engine(changed) && !crate::forge_manifest::active() {
+                if !crate::forge_manifest::active() {
                     o.push_str(&format!(
                         "  recipe-checks defers to main each check whose key differs from a \
                          pass here only in the builder engine or evaluator ({} on the \
@@ -2310,17 +2310,10 @@ fn format_output(
                         td_engine::exit::CHECK_DEFER_ENV
                     ));
                 } else {
-                    o.push_str(match crate::forge_manifest::active() {
-                        true => {
-                            "  recipe-checks defers nothing: forge mode weighs deferral \
-                                 against main's passes alone, and imports none yet\n"
-                        }
-                        false => {
-                            "  recipe-checks defers nothing: the change touches seed/, \
-                                  whose tables a check's key holds only in its builder-engine \
-                                  component\n"
-                        }
-                    });
+                    o.push_str(
+                        "  recipe-checks defers nothing: forge mode weighs deferral \
+                         against main's passes alone, and imports none yet\n",
+                    );
                 }
             }
         }
@@ -4125,11 +4118,11 @@ fn self_check_command(root: &Path, selection: &Selection, changed: &[String]) ->
     if let Some(scope) = check_scope(root, changed, targets) {
         cmd.env(crate::check_loop::CHECK_SCOPE_ENV, scope.join(" "));
     }
-    // A branch run: an engine-only recipe check is left to main-integration,
-    // unless the branch itself changed what that component hides. Forge mode
-    // weighs deferral against main's passes alone, and imports none yet.
+    // A branch run: an engine-only recipe check is left to main-integration.
+    // What the branch changes of a check's content, a seed's row included,
+    // is in components that never defer. Forge mode weighs deferral against main's passes alone, and imports none yet.
     cmd.env_remove(td_engine::exit::CHECK_DEFER_ENV);
-    if defers_engine(changed) && !crate::forge_manifest::active() {
+    if !crate::forge_manifest::active() {
         cmd.env(td_engine::exit::CHECK_DEFER_ENV, "1");
     }
     Some(cmd)
@@ -8609,17 +8602,6 @@ fn runs_recipe_checks(targets: &[String]) -> bool {
     targets.iter().any(|t| t == "check" || t == "recipe-checks")
 }
 
-/// Whether a branch run over `changed` may defer engine-only recipe checks
-/// to main. Not when the branch itself changes the seed tables td-builder
-/// compiles in: the bootstrap root every post-cut check builds on reaches
-/// a check's key only inside its `builder-engine` component. The
-/// evaluator keeps a check's own content in a component of its own
-/// (`evaluator-checks`), which never defers, so it needs no path here; the
-/// same seed changes arriving from main are main's to run.
-fn defers_engine(changed: &[String]) -> bool {
-    !changed.iter().any(|p| p.starts_with("seed/"))
-}
-
 /// Where the recipe sources live, which the evaluator maps to the checks
 /// they reach by recipe rather than by crate.
 const RECIPE_SOURCES: &str = "recipes/";
@@ -10505,27 +10487,10 @@ mod tests {
         assert!(runs_recipe_checks(&paths(&["check-engine", "check"])));
         assert!(runs_recipe_checks(&paths(&["recipe-checks"])));
         assert!(!runs_recipe_checks(&paths(&["check-engine"])));
-        // A branch that changes the seed tables the builder-engine component
-        // hides defers nothing; the evaluator keeps check content in a
-        // component of its own, so its paths need no guard here.
-        assert!(defers_engine(&paths(&[
-            "builder/src/store.rs",
-            "engine/src/nar.rs",
-            "recipes/src/bin/td_recipe_eval/check_runner.rs",
-            "recipes/src/bin/td_recipe_eval/checks/tzdata.rs",
-            "recipes/src/recipes/zlib-x86-64.rs",
-            "td-sh/src/lib.rs",
-        ])));
-        for blocking in ["seed/seed-digests.txt", "seed/local-source-roster.txt"] {
-            assert!(
-                !defers_engine(&paths(&["builder/src/store.rs", blocking])),
-                "{blocking}"
-            );
-        }
         let pin = path_output(&root, "seed/seed-digests.txt");
         assert!(pin.contains(" recipe-checks "), "{pin}");
-        assert!(pin.contains("  recipe-checks defers nothing"), "{pin}");
-        assert!(!pin.contains("TD_CHECK_DEFER_ENGINE"), "{pin}");
+        // A seed's row is a component of its own, which never defers.
+        assert!(pin.contains("  recipe-checks defers to main"), "{pin}");
     }
 
     /// A target the manifest declares outside the walked directories is read

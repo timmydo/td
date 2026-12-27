@@ -84,6 +84,20 @@ pub fn recipe_source_digest(stem: &str) -> Option<&'static str> {
         .map(|(_, d)| *d)
 }
 
+/// The digest of a check body's sources as this binary was compiled, by its
+/// module (`checks::body`): its own file and those of the bodies it names.
+pub fn check_body_digest(module: &str) -> Option<&'static str> {
+    check_body_digests()
+        .iter()
+        .find(|(m, _)| *m == module)
+        .map(|(_, d)| *d)
+}
+
+/// Every check body's module and digest.
+pub fn check_body_digests() -> &'static [(&'static str, &'static str)] {
+    registry::check_body_digests()
+}
+
 /// The outline face's recipe, whose install plan `install-fonts-plan`
 /// prints first.
 pub use registry::jetbrains_mono_nerd_font as outline_face;
@@ -1132,8 +1146,9 @@ mod named_dirs_tests {
     }
 
     /// The evaluator's check-content part holds what a check asserts or
-    /// builds from though every key holds it — a check body, the source
-    /// pins, a recipe file the evaluator reads, a crate file a shared module
+    /// builds from though every key holds it — the dispatch to a body, the
+    /// source pins but for their rows, a recipe file the evaluator reads, a
+    /// crate file a shared module
     /// compiles in (tzdata#1 asserts td-civil's TZif reader) — and its
     /// shared code stays out of it, since a branch run may defer a change to
     /// that alone.
@@ -1142,8 +1157,7 @@ mod named_dirs_tests {
         let checks = registry::evaluator_check_fingerprint_files();
         let all = registry::evaluator_fingerprint_files();
         for content in [
-            "recipes/src/bin/td_recipe_eval/checks/tzdata.rs",
-            "recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs",
+            "recipes/src/bin/td_recipe_eval/checks/mod.rs",
             "recipes/src/recipes/jetbrains-mono-nerd-font.rs",
             "recipes/src/source_pins.rs",
         ] {
@@ -1170,9 +1184,112 @@ mod named_dirs_tests {
             assert!(all.contains(&shared), "{shared} not fingerprinted");
             assert!(!checks.contains(&shared), "{shared} is check content");
         }
+        // A body keys the checks that run it, with the bodies it names.
+        assert!(!all.iter().any(|f| f.ends_with("/checks/tzdata.rs")));
+        let bodies: Vec<&str> = registry::check_body_digests()
+            .iter()
+            .map(|(module, _)| *module)
+            .collect();
+        assert!(bodies.contains(&"tzdata") && !bodies.contains(&"native_boot"));
         // The boot harnesses are the oracles' alone.
         assert!(!checks.contains(&"recipes/src/bin/td_recipe_eval/checks/native_boot.rs"));
         assert!(checks.iter().all(|f| all.contains(f)));
+    }
+
+    /// Where the evaluator asks for a pin or a seed's row, and how often: a
+    /// check's key holds those of its closure alone, so none of the code a
+    /// check runs may ask for another. What `check_runner.rs` and `types.rs`
+    /// ask for are the names a graph or a recipe gives; the lists
+    /// `source_pins.rs` keeps beside its rows are in every key. The rest are
+    /// commands that no check runs: the lists of pins and of updates, a
+    /// fetch ahead of a run, and `install-fonts-plan`, for which the two font
+    /// recipes ask.
+    const PIN_QUESTIONS: &[&str] = &[
+        "bin/td-recipe-eval.rs source_pins::all 1",
+        "bin/td-recipe-eval.rs source_pins::build_root_pins 1",
+        "bin/td_recipe_eval/check_runner.rs local_source_roster::expected 2",
+        "bin/td_recipe_eval/check_runner.rs local_source_roster::parse 1",
+        "bin/td_recipe_eval/check_runner.rs seed_digests::expected 2",
+        "bin/td_recipe_eval/check_runner.rs seed_digests::require 1",
+        "bin/td_recipe_eval/check_runner.rs seed_digests::table_digest 1",
+        "bin/td_recipe_eval/check_runner.rs source_pin_for_key 2",
+        "bin/td_recipe_eval/check_runner.rs source_pins::CPU_MICROCODE 1",
+        "bin/td_recipe_eval/check_runner.rs source_pins::DEVICE_FIRMWARE 1",
+        "bin/td_recipe_eval/check_runner.rs source_pins::by_key 2",
+        "bin/td_recipe_eval/check_runner.rs source_pins::foreign_names 1",
+        "bin/td_recipe_eval/seed_digests.rs local_source_roster::expected 1",
+        "bin/td_recipe_eval/seed_digests.rs seed_digests::require 1",
+        "bin/td_recipe_eval/warm.rs source_pin_for_key 2",
+        "bin/td_recipe_eval/warm.rs source_pins::build_root_pins 1",
+        "recipes/jetbrains-mono-nerd-font.rs source_pins::by_key 1",
+        "recipes/noto-fonts.rs source_pins::by_key 1",
+        "source_watches.rs source_pins::versions 1",
+        "types.rs source_pin_for_key 3",
+        "types.rs source_pins::by_key 2",
+    ];
+
+    /// Every file of the check bodies, those below a body's directory too.
+    fn check_body_files(root: &std::path::Path) -> Vec<String> {
+        let bodies = registry::check_body_digests();
+        let mut files = Vec::new();
+        let mut found = std::collections::BTreeSet::new();
+        let mut pending = vec!["recipes/src/bin/td_recipe_eval/checks".to_string()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(root.join(&dir)).unwrap() {
+                let entry = entry.unwrap();
+                let file = format!("{dir}/{}", entry.file_name().to_str().unwrap());
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(file);
+                    continue;
+                }
+                let below = file.split_once("/checks/").unwrap().1;
+                let module = below.split(['/', '.']).next().unwrap();
+                if let Some((body, _)) = bodies.iter().find(|(body, _)| *body == module) {
+                    found.insert(*body);
+                    files.push(file);
+                }
+            }
+        }
+        assert_eq!(found.len(), bodies.len());
+        files
+    }
+
+    #[test]
+    fn a_check_asks_for_no_pin_but_its_closure_s() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let code = |file: &str| {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            td_engine::embed_scan::production_code(&text)
+        };
+        let word = |c: char| c == '_' || c.is_ascii_alphanumeric();
+        let mut asked: std::collections::BTreeMap<String, usize> = Default::default();
+        for file in registry::evaluator_fingerprint_files() {
+            let Some(name) = file.strip_prefix("recipes/src/") else {
+                continue;
+            };
+            let code = code(file);
+            for table in [
+                "source_pins::",
+                "seed_digests::",
+                "local_source_roster::",
+                "source_pin_for_key",
+            ] {
+                for after in code.split(table).skip(1) {
+                    let item = after.split(|c| !word(c)).next().unwrap();
+                    *asked.entry(format!("{name} {table}{item}")).or_default() += 1;
+                }
+            }
+        }
+        let asked: Vec<String> = asked.iter().map(|(q, n)| format!("{q} {n}")).collect();
+        assert_eq!(asked, PIN_QUESTIONS, "{asked:#?}");
+        for file in check_body_files(root) {
+            let code = code(&file);
+            for table in ["source_pin", "seed_digests", "local_source_roster"] {
+                assert!(!code.contains(table), "{file} asks {table}");
+            }
+        }
     }
 
     /// Every check's verdict key holds the evaluator fingerprint, so what

@@ -574,16 +574,23 @@ closure's recipe definitions with the sources they embed — the closure of
 the owning recipe and of any recipe its runner declares it also builds
 (`CheckRunner::extra_builds`; a check run refuses to build any other) —
 the seed patches, committed cargo locks and local-source trees, the
-builder's engine sources — what a build can execute, with the seed digest
-table AND the local-source roster it compiles in, and not its routing,
+builder's engine sources — what a build can execute, and not its routing,
 check loop, gates, isolated crypto-crate build or host commands
 (`install-apps`, `install-fonts`), which no check runs
 (`engine_set::HOST_ONLY`), nor the code that grants a build its memory and
-its count of jobs (`engine_set::SCHEDULES`) — and the evaluator's own
+its count of jobs (`engine_set::SCHEDULES`), nor the two seed tables it
+compiles in (`engine_set::SEED_TABLES`) — and the evaluator's own
 sources, with the script that builds it for the gate and the crate files
 its shared modules compile in (`catalog::shared_embeds`), each as
-fingerprinted when its binary was built (`td-builder engine-fingerprint`
+fingerprinted when its binary was built (`td-builder recipe-fingerprint`
 prints the builder's).
+Of a table the key holds what the check reads. Each seed its closure
+takes is a component, `seed KEY`: its source pin, and its row of
+`seed/seed-digests.txt` or `seed/local-source-roster.txt`, or that it has
+none. So another crate's row or pin re-keys nothing, and a test holds the
+evaluator to asking for no pin or row by any name but a graph's. A Rust
+check body is the component `check-body` of the checks whose runner
+dispatches to it (`checks::body`), with the bodies it names.
 A recipe file, and a file under `recipes/src/recipes` only recipes
 embed, is not in that fingerprint: it keys the checks whose closure holds
 a recipe that reads it, by that recipe's source digest (its own file,
@@ -636,15 +643,13 @@ key it is filed under counts. A change to anything else the check reads
 a local source — runs it, as does a check with no
 such pass. The evaluator's own sources key a check in two
 parts: `evaluator-checks`, what is a check's own content though every
-key holds it — the Rust check bodies under
-`recipes/src/bin/td_recipe_eval/checks/`, the source pins
-(which a recipe's build JSON names only by key), a recipe file the
+key holds it — the dispatch to the check bodies
+(`recipes/src/bin/td_recipe_eval/checks/mod.rs`), the source pins' file
+without its rows and tests, a recipe file the
 evaluator's code reads, and a crate file the shared modules compile in,
 such as the TZif reader tzdata#1 asserts — which never defers, and
-`evaluator`, the rest of its code, which may. The builder-engine
-component also hides the seed tables td-builder compiles in, so
-a branch whose diff touches `seed/` defers nothing, and the selection
-says so; the same changes arriving from main are main's to run. So a
+`evaluator`, the rest of its code, which may. A seed's pin and row are
+a component of their own, which never defers either. So a
 branch that touches only the builder engine, the evaluator's shared
 code or the engine crate runs none of the checks they alone reach, and
 one that changes a recipe or a check's body still runs the checks that

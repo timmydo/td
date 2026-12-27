@@ -106,27 +106,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out_dir.join("gate_registry.rs"), out)?;
 
-    let fingerprint = engine_source_fingerprint(Path::new(&manifest_dir))?;
-    println!("cargo:rustc-env=TD_BUILDER_ENGINE_FINGERPRINT={fingerprint}");
     let root = Path::new(&manifest_dir)
         .parent()
         .ok_or("builder crate has no parent directory")?;
+    let mut files = engine_sources(root, Path::new(&manifest_dir))?;
+    let engine = sources_digest(root, files.iter().cloned())?;
+    println!("cargo:rustc-env=TD_BUILDER_ENGINE_FINGERPRINT={engine}");
+    files.retain(|file| {
+        !engine_set::SEED_TABLES
+            .iter()
+            .any(|table| file.strip_prefix(root) == Ok(Path::new(table)))
+    });
+    let recipes = sources_digest(root, files.into_iter())?;
+    println!("cargo:rustc-env=TD_BUILDER_RECIPE_FINGERPRINT={recipes}");
     let judges = sources_digest(root, engine_set::STEP_JUDGES.iter().map(under(root)))?;
     println!("cargo:rustc-env=TD_BUILDER_JUDGE_FINGERPRINT={judges}");
     Ok(())
 }
 
-/// sha256 over the builder's ENGINE sources — every file under `src/` but
+/// The builder's ENGINE sources — every file under `src/` but
 /// those `engine_set` leaves out, this script, this crate's manifest,
 /// the engine crate's `src/` and manifest, the workspace manifest and lock,
 /// the repo's cargo config where present, since it shapes the binary as the
 /// manifests do, and the files those sources include from elsewhere
-/// (`engine_set::INCLUDED`) — as (path, file digest) pairs in path order.
-/// `td-builder engine-fingerprint` prints it, and the evaluator keys a recipe check's
-/// verdict memo and plan memo on it in place of the binary's bytes: an edit
-/// to the routing, the check loop or a gate re-keys nothing, an edit to any
-/// source a build can execute re-keys everything, and a binary reports the
-/// sources it was built from whatever the tree holds now. Every
+/// (`engine_set::INCLUDED`) — in path order. `td-builder
+/// engine-fingerprint` prints the digest of their paths and bytes, and
+/// `recipe-fingerprint` that of all but the seed tables, which the evaluator
+/// keys a recipe check's verdict memo and plan memo on in place of the
+/// binary's bytes: an edit to the routing, the check loop or a gate re-keys
+/// nothing, an edit to any source a build can execute re-keys everything,
+/// and a binary reports the sources it was built from whatever the tree
+/// holds now. Every
 /// fingerprinted file is declared to cargo, and every directory walked for
 /// its adds and removes, so an edit reruns this script; the walk does not
 /// enter a host-only directory (a gate added or removed still reruns this
@@ -134,10 +144,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// skipped, file or directory alike; any other symlink is an error, since
 /// the walk does not follow one and skipping it would fingerprint less than
 /// the compiler reads.
-fn engine_source_fingerprint(manifest_dir: &Path) -> Result<String, Box<dyn Error>> {
-    let root = manifest_dir
-        .parent()
-        .ok_or("builder crate has no parent directory")?;
+fn engine_sources(root: &Path, manifest_dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let mut files: Vec<PathBuf> = [
         "builder/build.rs",
         "builder/Cargo.toml",
@@ -171,7 +178,7 @@ fn engine_source_fingerprint(manifest_dir: &Path) -> Result<String, Box<dyn Erro
     let engine_src = root.join("engine/src");
     walk_sources(&engine_src, &engine_src, &|_, _| false, &mut files)?;
     files.sort();
-    sources_digest(root, files.into_iter())
+    Ok(files)
 }
 
 /// The path of an entry relative to the repo root.

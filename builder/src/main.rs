@@ -7467,7 +7467,7 @@ fn builds_nothing(verb_args: &[String]) -> bool {
         return true;
     };
     match verb.as_str() {
-        "engine-fingerprint" | "stop" | "check-host-stop" => true,
+        "engine-fingerprint" | "recipe-fingerprint" | "stop" | "check-host-stop" => true,
         "affected-checks" => !rest
             .iter()
             .any(|arg| matches!(arg.as_str(), "--run" | "--self-test")),
@@ -7542,11 +7542,15 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             println!("td-builder {} ok", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        // What the evaluator keys a recipe check's memos on in place of this
-        // binary's bytes: the digest `build.rs` took over the engine sources
-        // (see `engine_set`).
+        // The digest `build.rs` took over the engine sources, and what the
+        // evaluator keys a recipe check's memos on in place of this binary's
+        // bytes: the same less the seed tables (see `engine_set`).
         Some("engine-fingerprint") if args.len() == 2 => {
             println!("{}", env!("TD_BUILDER_ENGINE_FINGERPRINT"));
+            ExitCode::SUCCESS
+        }
+        Some("recipe-fingerprint") if args.len() == 2 => {
+            println!("{}", env!("TD_BUILDER_RECIPE_FINGERPRINT"));
             ExitCode::SUCCESS
         }
         // affected-checks — port of tools/affected-checks.sh (rust-migration C1):
@@ -9439,7 +9443,10 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 "       td-builder gate-crates <op> ...        # the host Cargo preflight roster"
             );
             eprintln!("       td-builder no-std [--manifest-path td-CRATE/Cargo.toml]");
-            eprintln!("       td-builder engine-fingerprint          # the engine-source digest the evaluator keys its memos on");
+            eprintln!(
+                "       td-builder engine-fingerprint          # the digest of the engine sources"
+            );
+            eprintln!("       td-builder recipe-fingerprint          # that of those a recipe check's memos are keyed on");
             eprintln!("       td-builder nar-hash PATH");
             eprintln!("       td-builder nar-dump PATH OUT");
             eprintln!("       td-builder nar-restore NARFILE DEST");
@@ -9578,6 +9585,7 @@ mod tests {
         for admitted in [
             &["td-builder"][..],
             &["td-builder", "engine-fingerprint"],
+            &["td-builder", "recipe-fingerprint"],
             &["td-builder", "stop"],
             &["/td/store/x-td-builder/bin/td-builder", "stop"],
             &["td-builder", "check-host-stop"],

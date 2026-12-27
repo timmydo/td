@@ -38,6 +38,11 @@ mod sha256;
 #[path = "../engine/src/embed_scan.rs"]
 #[allow(dead_code)]
 mod embed_scan;
+// What a check's key holds of the pins and the check bodies, which the
+// crate's own tests cover.
+#[path = "src/check_key.rs"]
+mod check_key;
+use check_key::{check_body_digests, without_pins, CheckBody};
 use embed_scan::{
     declares_out_of_line_module, embed_literals, has_computed_embed, has_embed_marker,
     impure_names, normalize_join, production_code, sibling_reads, strip_comments, td_dirs_embedded,
@@ -392,6 +397,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|f| format!("{f:?}"))
         .collect();
     writeln!(out, "    &[{}]", list.join(", "))?;
+    writeln!(out, "}}")?;
+
+    writeln!(
+        out,
+        "/// Each check body's digest: sha256 over its file and those of the"
+    )?;
+    writeln!(out, "/// bodies it names, as this binary was compiled.")?;
+    writeln!(
+        out,
+        "pub fn check_body_digests() -> &'static [(&'static str, &'static str)] {{"
+    )?;
+    writeln!(out, "    &[")?;
+    for (module, digest) in check_body_digests(&fingerprints.bodies) {
+        writeln!(out, "        ({module:?}, {digest:?}),")?;
+    }
+    writeln!(out, "    ]")?;
     writeln!(out, "}}")?;
 
     let out_path = PathBuf::from(env::var("OUT_DIR")?).join("registry.rs");
@@ -770,9 +791,12 @@ fn shared_file_entry(repo: &Path, file: &str) -> Result<String, Box<dyn Error>> 
 /// the walk does not follow one and skipping it would fingerprint less than
 /// the compiler reads.
 ///
-/// Exclude the boot harnesses (`HOST_CHECK_SOURCES`). What is a check's own content though every check's
-/// key holds it — the check bodies under `CHECK_BODIES`, the source pins
-/// (`PIN_TABLES`), a recipe file, fixture or probe the evaluator reads
+/// Exclude the boot harnesses (`HOST_CHECK_SOURCES`), a check body, which
+/// keys the checks that run it (`check_body_digests`), and the source pins'
+/// rows and tests (`without_pins`), of which rows a key holds its closure's. What is a
+/// check's own content though every check's key holds it — the dispatch to
+/// the bodies, the rest of `PIN_TABLES`, a recipe file, fixture or probe the
+/// evaluator reads
 /// (`evaluator_reads` under `RECIPE_EMBED_DIRS`; that set also names
 /// evaluator modules, which are shared code), and what a shared module
 /// compiles in from a crate (tzdata#1 asserts td-civil's and td-install's)
@@ -860,6 +884,7 @@ fn evaluator_source_fingerprint(
     let mut checks = sha256::Sha256::new();
     let mut listed = Vec::with_capacity(files.len());
     let mut check_listed = Vec::new();
+    let mut bodies = Vec::new();
     for file in &files {
         let rel = file
             .strip_prefix(root)?
@@ -869,8 +894,24 @@ fn evaluator_source_fingerprint(
         if per_recipe.contains(rel) || is_host_check_source(rel) {
             continue;
         }
-        let digest = sha256::sha256_file(file)
-            .map_err(|e| format!("fingerprint {}: {e}", file.display()))?;
+        let digest = if rel == SOURCE_PINS {
+            let text = without_pins(&fs::read_to_string(file)?)
+                .ok_or("the source pins are not one `const PINS` table")?;
+            let mut h = sha256::Sha256::new();
+            h.update(text.as_bytes());
+            sha256::to_base16(&h.finalize())
+        } else {
+            sha256::sha256_file(file).map_err(|e| format!("fingerprint {}: {e}", file.display()))?
+        };
+        if let Some(body) = rel.strip_prefix(CHECK_BODIES).filter(|f| *f != "mod.rs") {
+            let module = body.split(['/', '.']).next().unwrap_or(body);
+            bodies.push(CheckBody {
+                module: module.to_string(),
+                code: strip_comments(&fs::read_to_string(file)?),
+                digest: format!("{rel}\0{digest}\n"),
+            });
+            continue;
+        }
         let into = if rel.starts_with(CHECK_BODIES)
             || PIN_TABLES.contains(&rel)
             || (evaluator_reads.contains(rel)
@@ -894,6 +935,7 @@ fn evaluator_source_fingerprint(
         checks: sha256::to_base16(&checks.finalize()),
         listed,
         check_listed,
+        bodies,
     })
 }
 
@@ -902,9 +944,9 @@ fn evaluator_source_fingerprint(
 const CHECK_BODIES: &str = "recipes/src/bin/td_recipe_eval/checks/";
 
 /// The source and build-root pins: the URL, digest and commit a recipe builds
-/// from, which its build JSON names only by key, so they reach a check's
-/// key only through the evaluator's sources.
-const PIN_TABLES: &[&str] = &["recipes/src/source_pins.rs", "recipes/src/debian-root.lock"];
+/// from, which its build JSON names only by key.
+const PIN_TABLES: &[&str] = &[SOURCE_PINS, "recipes/src/debian-root.lock"];
+const SOURCE_PINS: &str = "recipes/src/source_pins.rs";
 
 /// The evaluator fingerprint's two parts (`evaluator_source_fingerprint`),
 /// with the files the recipe-check parts cover: all, and `checks`' alone.
@@ -913,6 +955,7 @@ struct EvaluatorFingerprints {
     checks: String,
     listed: Vec<String>,
     check_listed: Vec<String>,
+    bodies: Vec<CheckBody>,
 }
 
 fn walk_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {

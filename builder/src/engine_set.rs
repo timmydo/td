@@ -1,9 +1,10 @@
 //! The builder's ENGINE sources, for the memo key a recipe check is answered
 //! from: the files a build can execute. `build.rs` takes a digest over them
-//! at compile time, `td-builder engine-fingerprint` prints it, and the
-//! evaluator keys a check's verdict memo and plan memo on that rather than on
-//! the binary's bytes, so an edit to the host-only tooling below re-keys
-//! nothing while an edit to anything a build runs re-keys everything. The
+//! at compile time, `td-builder recipe-fingerprint` prints it less the seed
+//! tables (`SEED_TABLES`), and the evaluator keys a check's verdict memo and
+//! plan memo on that rather than on the binary's bytes, so an edit to the
+//! host-only tooling below re-keys nothing while an edit to anything a build
+//! runs re-keys everything. `td-builder engine-fingerprint` is the whole. The
 //! preflight verdict journal keys an uncoupled crate's plain Cargo legs on
 //! it the same way (`CHECKS.md`, "Preflight verdict journal"), so the code
 //! that spawns, judges and runs those legs is engine code too, and the
@@ -91,6 +92,12 @@ pub const INCLUDED: &[&str] = &[
     "td-encoding/src/invisible.rs",
     "td-inflate/src/gzip.rs",
 ];
+
+/// Those of `INCLUDED` that are tables of seeds, of which a recipe check
+/// asks for the rows of its own closure's alone. The evaluator compiles both
+/// in as well and keys a check on those rows, so `td-builder
+/// recipe-fingerprint` is the engine's without them.
+pub const SEED_TABLES: &[&str] = &["seed/local-source-roster.txt", "seed/seed-digests.txt"];
 
 /// The sources in this program that decide how a crate's Cargo step
 /// is built, run and judged, and so what its verdict depends on in it
@@ -222,6 +229,7 @@ mod tests {
     #[test]
     fn every_host_only_entry_exists() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(SEED_TABLES.iter().all(|table| INCLUDED.contains(table)));
         for entry in HOST_ONLY.iter().chain(SCHEDULES) {
             let path = src.join(entry.trim_end_matches('/'));
             match entry.strip_suffix('/') {
