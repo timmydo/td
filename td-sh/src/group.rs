@@ -1812,12 +1812,18 @@ mod tests {
     /// itself stays no longer than any other, and nor does the job's thread.
     #[test]
     fn a_stopped_holder_of_no_job_is_let_go_of() {
-        let holder = ready("printf r; kill -STOP $$; read a");
+        let holder = holder();
         let (group, pid) = (holder.group(), holder.id);
         in_time(move || {
             let stopped = move |_: &mut Subshell| {
+                // The job has begun, and what has the holder go on from here counts a turn.
+                let turn = group.state().turn;
+                let stop = format!("kill -STOP {pid}");
+                let stop = Command::new("/bin/sh").args(["-c", &stop]).status();
+                assert!(stop.unwrap().success());
                 let stat = format!("/proc/{pid}/stat");
-                while !std::fs::read_to_string(&stat).unwrap().contains(") T ") {
+                let goes = || !std::fs::read_to_string(&stat).unwrap().contains(") T ");
+                while goes() && group.state().turn == turn {
                     std::thread::yield_now();
                 }
                 Ok(())
