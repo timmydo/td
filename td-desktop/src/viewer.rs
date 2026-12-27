@@ -45,6 +45,28 @@ enum Update {
     End(String),
 }
 
+fn prompt_for_host(version: u32, mode: u8, data: &[u8]) -> Option<Request<'_>> {
+    let extended = version >= 9;
+    let (words, clip) = match mode {
+        3 => data.split_at_checked(td_desktop_protocol::MAX_PROMPT)?,
+        1 => (&[][..], data),
+        _ => return (extended || data.len() <= 256).then_some(Request::Prompt(data)),
+    };
+    if !extended && clip.len() > 384000 {
+        return None;
+    }
+    if mode == 3 && version >= td_desktop_protocol::CAPTION_VERSION {
+        if extended {
+            return Some(Request::Spoken(words, clip));
+        }
+        let (short, tail) = words.split_at_checked(512)?;
+        if tail.iter().all(|b| *b == 0) {
+            return Some(Request::Spoken(short, clip));
+        }
+    }
+    Some(Request::Voice(clip))
+}
+
 // One local compositor submission per connection. The SSH peer never
 // requests a recording and receives no microphone handle.
 fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<()> {
@@ -61,9 +83,12 @@ fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<(
         let mode = flags & 127;
         let len = u32::from_be_bytes([a, b, c, d]) as usize;
         if !matches!(mode, 1..=4)
-            || (mode == 3 && !td_desktop_protocol::valid_voice(len.saturating_sub(512)))
+            || (mode == 3
+                && !td_desktop_protocol::valid_voice(
+                    len.saturating_sub(td_desktop_protocol::MAX_PROMPT),
+                ))
             || (mode == 1 && !td_desktop_protocol::valid_voice(len))
-            || (matches!(mode, 2 | 4) && !(1..=256).contains(&len))
+            || (matches!(mode, 2 | 4) && !(1..=td_desktop_protocol::MAX_PROMPT).contains(&len))
         {
             return None;
         }
@@ -99,6 +124,7 @@ fn connect(
             td_desktop_protocol::PROMPT_VERSION,
             td_desktop_protocol::CAPTION_VERSION,
             td_desktop_protocol::RETURN_VERSION,
+            td_desktop_protocol::HISTORY_VERSION,
         ],
     )
     .map_err(diagnostic)?;
@@ -557,36 +583,24 @@ impl Viewer {
                     && !self
                         .link
                         .as_ref()
-                        .is_some_and(|l| l.version() >= td_desktop_protocol::VERSION)
+                        .is_some_and(|l| l.version() >= td_desktop_protocol::HISTORY_VERSION)
                 {
                     self.client
                         .set_title("td-desktop — update the remote host to use desktop history")?;
                     return Ok(());
                 }
+                let version = self.link.as_ref().map_or(0, Link::version);
+                let Some(request) = prompt_for_host(version, mode, &data) else {
+                    self.client
+                        .set_title("td-desktop — update the remote host for longer prompts")?;
+                    return Ok(());
+                };
                 // The local prompt owns keyboard focus until it hands us
                 // the request. The compositor has checked the selected tile.
                 if self.shown.is_some() && !self.paused {
                     self.client.set_title(&self.title)?;
                     self.answer = stream.map(|stream| ReturnPath { stream, next: None });
-                    self.submit(
-                        if mode == 3 {
-                            let Some((words, clip)) = data.split_first_chunk::<512>() else {
-                                return Ok(());
-                            };
-                            if self.link.as_ref().is_some_and(|l| {
-                                l.version() >= td_desktop_protocol::CAPTION_VERSION
-                            }) {
-                                Request::Spoken(words, clip)
-                            } else {
-                                Request::Voice(clip)
-                            }
-                        } else if mode == 1 {
-                            Request::Voice(&data)
-                        } else {
-                            Request::Prompt(&data)
-                        },
-                        None,
-                    )?;
+                    self.submit(request, None)?;
                 } else {
                     self.client
                         .set_title("td-desktop — prompt discarded, desktop unavailable")?;
@@ -962,6 +976,31 @@ impl App for Viewer {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn older_hosts_receive_only_prompts_and_caption_fields_they_support() {
+        let mut data = vec![0; td_desktop_protocol::MAX_PROMPT];
+        data.get_mut(..5).unwrap().copy_from_slice(b"hello");
+        data.extend([1; 3200]);
+        let (words, clip) = data.split_at(td_desktop_protocol::MAX_PROMPT);
+        assert_eq!(prompt_for_host(5, 3, &data), Some(Request::Voice(clip)));
+        assert_eq!(
+            prompt_for_host(8, 3, &data),
+            Some(Request::Spoken(words.get(..512).unwrap(), clip))
+        );
+        *data.get_mut(512).unwrap() = b'x';
+        let (words, clip) = data.split_at(td_desktop_protocol::MAX_PROMPT);
+        assert_eq!(prompt_for_host(8, 3, &data), Some(Request::Voice(clip)));
+        assert_eq!(
+            prompt_for_host(9, 3, &data),
+            Some(Request::Spoken(words, clip))
+        );
+        assert!(prompt_for_host(8, 2, &[b'a'; 257]).is_none());
+        assert!(prompt_for_host(9, 2, &[b'a'; 257]).is_some());
+        data.resize(td_desktop_protocol::MAX_PROMPT + 384002, 1);
+        assert!(prompt_for_host(8, 3, &data).is_none());
+        assert!(prompt_for_host(9, 3, &data).is_some());
+    }
+
     #[test]
     fn preferred_density_rounds_fractional_pixels_and_obeys_the_buffer_limit() {
         assert_eq!(

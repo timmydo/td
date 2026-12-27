@@ -915,25 +915,28 @@ supplies the picture, model, key, provider policy and spending account.
 `td-agent --remote HOST` still attaches a conversation window.
 
 On td, Super+A starts recording on the physical seat. Focus td-desktop
-to direct the prompt to the remote machine. Speak for up to 11.5 seconds.
+to direct the prompt to the remote machine. Speak for up to 60 seconds.
 Enter submits the recording. After a reply, press Enter on the empty
 input to record another turn, then Enter to send it. Over SSH use
 Super+A again on the viewer. The waveform shows recent mic levels.
-Speech to text is the default. Ctrl+M switches to direct audio while recording.
+Direct audio is the default. Use an audio-capable desktop model.
+Ctrl+M switches to speech to text while recording or holding a clip.
+The choice lasts for this compositor session.
 Typing switches to text and drops
 the clip. Escape cancels. Recording failures leave text available.
 
 The viewer's td-agent sends successive audio segments to its configured provider
 for captions while you speak, even if you later type or cancel. These
 requests can cost money on the viewer. The microphone streams in 200 ms
-blocks. Transcribe new speech in up to eight requests, preferring
-breaks between words. Provider latency and segment boundaries can
+blocks. Prefer breaks between words. A minute has 300 blocks and each
+live request before the final segment consumes at least four, so a
+recording can make up to 75 live caption requests. Provider latency and segment boundaries can
 delay updates or cut words. An all-zero question on collection marks a caption. Its
 only payload is a length-prefixed clip. No tools, desktop context or
 history accompany it. Live updates stay on the viewer. In speech-to-text mode, Enter sends
 the whole clip for a final transcription on the viewer, which can cost
 another request. Send the final transcript as a normal text question
-(up to 256 printable ASCII bytes). A failed transcription stops the turn.
+(up to 2048 printable ASCII bytes). A failed transcription stops the turn.
 The desktop model receives only text in this mode.
 
 In td-agent, use **Conversation → Desktop model…** on each machine.
@@ -942,18 +945,18 @@ the model must be able to read an image if it requests the screen.
 Both typed questions and recordings receive text replies on the card.
 Ctrl+H inside Super+A enables hands-free turns until you toggle it off,
 type, enter draft review, pause or close the prompt. Speak, then
-pause briefly to submit.
+pause for two seconds to submit.
 After a successful reply the viewer listens again and reads the answer
 aloud. Speaking again interrupts playback. This uses an audio level
 threshold, so background noise and speaker echo can trigger a turn.
-Use headphones. Quiet recordings rotate after about 12 seconds. The
+Use headphones. Quiet recordings rotate after about 60 seconds. The
 same clip limit applies to speech. There is no microphone capture
 during reasoning. A failure may need Enter to restart recording.
 
 The physical seat's broker decides when to submit, interrupt playback,
 restart a quiet clip or play a successful reply. It reads eight peak
 magnitudes per 200 ms block while hands-free is on. Two consecutive
-blocks with at least two peaks of magnitude 384 start speech. Four
+blocks with at least two peaks of magnitude 384 start speech. Ten
 quiet blocks end it. The broker handles these events locally even
 while a provider worker is busy. Merely enabling the mode requires no
 model reservation. A viewer keeps this channel on its own machine.
@@ -1045,7 +1048,7 @@ exchanges as the full window. These commands neither call the model nor
 append a turn. Only a follow-up submits the restored context. Escape
 closes the conversation. Opening Super+A again starts fresh.
 
-The window accepts up to 256 printable ASCII characters without
+The window accepts up to 2048 printable ASCII characters without
 attachments. Opening history never starts a request. Sending uses the
 desktop model and tools, with the last three successful text exchanges.
 A different open prompt, an unavailable seat or protected input can
@@ -1131,8 +1134,7 @@ In direct mode the submitted audio travels
 directly as base64 WAV in an `input_audio` part. Each follow-up model
 call receives the same clip. Audio stays in memory for the task and
 the displayed caption at submission takes its place in the log. This
-caption can be incomplete. Use `[Voice request]` when unavailable or,
-in the shorter model history, when it exceeds 256 bytes.
+caption can be incomplete. Use `[Voice request]` when unavailable.
 
 The same compositor render works across native and foreign clients.
 For example, tile td-mail beside td-news and ask which claims in the
@@ -1425,7 +1427,24 @@ without an image or window list. Nothing from the catalog goes to
 microphone captioning. Skills provide guidance and grant no additional
 actions. The broker never runs scripts from them.
 
-Each round is a fresh Chat Completions request. Offer `skill`, `search_td_source`,
+For SSH requests the answering model can call `ssh_aliases`. Supply
+`spoken` to compare a heard or transcribed name locally, ignoring
+case, spaces and punctuation. For example, “T D forge” can match
+`td-forge`. Ask the user about ambiguous destinations. Omit `spoken`
+to list aliases and use the returned `offset` for another page.
+The provider and conversation log see the returned names as untrusted
+data. The microphone caption provider gets no alias list. Preserve the
+original request. The lookup grants no authority to type or connect.
+
+The broker reads only the answering user's real `~/.ssh/config` in a
+real `.ssh` directory. Both must belong to the user or root and forbid
+group and other writes. Apply td-ssh's 1 MiB file bound. Extract only
+literal Host words starting with an ASCII letter or digit and containing
+letters, digits, dots, hyphens and underscores, up to 255 bytes. Skip
+patterns, comments and other directives. Never expand includes or send
+the config, key paths or credentials. Leave resolution to the SSH client.
+
+Each round is a fresh Chat Completions request. Offer `ssh_aliases`, `skill`, `search_td_source`,
 `read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,
 `app_navigate`, `app_search`, `mail_draft`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
@@ -1575,8 +1594,9 @@ should wake the broker, using the one-use launch indication in
 td-compositor/DESIGN.md. This wake carries no content and takes over
 no window. Each step reserves one turn against the desktop model's
 listed prices and all three spending limits, using the maximum desktop
-pixel count divided by 750 plus 28672 input tokens (including 2048 for
-desktop preferences), a token for each byte of the room for earlier
+pixel count divided by 750 plus 38400 input tokens (including 2048 for
+desktop preferences and 9728 for this question and three prior pairs),
+a token for each byte of the room for earlier
 exchanges, the latest reply's own output and the round's output limit
 (§5, "Output limits"): 16,384 tokens at the low effort a round is sent
 with, reasoning included, or 4,096 with the least history where a

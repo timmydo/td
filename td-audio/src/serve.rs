@@ -35,8 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SOCKET_PATH: &str = "/run/td-audio/native";
 
 const VOICE_PATH: &str = "/run/td-voice/record";
-#[cfg(test)]
-const CLIP_BYTES: usize = 12 * 16000 * 2;
+const CLIP_BYTES: usize = 60 * 16000 * 2;
 
 fn voice_listener() -> io::Result<UnixListener> {
     let path = Path::new(VOICE_PATH);
@@ -122,11 +121,15 @@ fn record_from<R: Read>(
     let mut begin = [0];
     stream.read_exact(&mut begin)?;
     let seconds = match begin {
-        [3] => 12,
+        [3] => 62,  // One minute plus time for the stop request.
         [4] => 302, // Five-minute memo plus time for the stop request.
         _ => return Ok(()),
     };
-    let limit = seconds as usize * 32000;
+    let limit = if begin == [3] {
+        CLIP_BYTES
+    } else {
+        seconds as usize * 32000
+    };
     stream.set_nonblocking(true)?;
     let start = Instant::now();
     let (mut file, shape) = open()?;
@@ -151,6 +154,10 @@ fn record_from<R: Read>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             _ => return Ok(()),
         }
+        if sent == limit {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
         match file.read(room) {
             Ok(0) => return Ok(()),
             Ok(n) => mono.downsample(
@@ -166,9 +173,7 @@ fn record_from<R: Read>(
             Err(e) => return Err(e),
         }
         // Stream 200 ms at a time. The final length starts with zero.
-        if sent + mono.bytes > limit {
-            return Ok(());
-        }
+        mono.bytes = mono.bytes.min(limit - sent);
         if mono.bytes >= 6400 {
             stream.set_nonblocking(false)?;
             stream.set_write_timeout(Some(Duration::from_millis(300)))?;
@@ -2681,7 +2686,7 @@ pub(crate) mod tests {
         assert_eq!(tail, [0, 0, 25, 2, 1, 1]);
     }
     #[test]
-    fn memo_streams_past_the_prompt_limit_in_bounded_space() {
+    fn prompt_keeps_a_full_minute_and_memo_streams_past_it_in_bounded_space() {
         struct Mic(usize);
         impl Read for Mic {
             fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
@@ -2694,26 +2699,29 @@ pub(crate) mod tests {
                 Ok(n)
             }
         }
-        let (mut client, stream) = UnixStream::pair().unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let size = CLIP_BYTES + 6400;
-        let worker = std::thread::spawn(move || {
-            record_from(stream, vec![0; 8192], 1.0, || Ok((Mic(size * 6), STEREO)))
-        });
-        client.write_all(&[4]).unwrap();
-        for _ in 0..size / 6400 {
-            let mut block = [0; 6401];
-            client.read_exact(&mut block).unwrap();
-            assert_eq!(block[0], 255);
-            assert!(block[1..].iter().all(|&b| b == 7));
+        for (mode, size) in [(3, CLIP_BYTES), (4, CLIP_BYTES + 6400)] {
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let worker = std::thread::spawn(move || {
+                record_from(stream, vec![0; 8192], 1.0, || {
+                    Ok((Mic((CLIP_BYTES + 6400) * 6), STEREO))
+                })
+            });
+            client.write_all(&[mode]).unwrap();
+            for _ in 0..size / 6400 {
+                let mut block = [0; 6401];
+                client.read_exact(&mut block).unwrap();
+                assert_eq!(block[0], 255);
+                assert!(block[1..].iter().all(|&b| b == 7));
+            }
+            client.write_all(&[1]).unwrap();
+            let mut length = [0; 4];
+            client.read_exact(&mut length).unwrap();
+            assert_eq!(u32::from_be_bytes(length) as usize, size);
+            worker.join().unwrap().unwrap();
         }
-        client.write_all(&[1]).unwrap();
-        let mut length = [0; 4];
-        client.read_exact(&mut length).unwrap();
-        assert_eq!(u32::from_be_bytes(length) as usize, size);
-        worker.join().unwrap().unwrap();
     }
 
     #[test]

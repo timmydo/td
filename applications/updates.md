@@ -548,12 +548,12 @@ td-inflate for content decoding. So:
    zero redirects, HTTPS, the path suffix `/realtime?intent=transcription`
    and only a bearer authorization header. Send a model ID of up to 128
    ASCII letters, digits, slashes, underscores, hyphens and dots, LF and
-   4,800 to 576,000 bytes of whole 24 kHz S16LE mono PCM samples. The
+   4,800 to 2,880,000 bytes of whole 24 kHz S16LE mono PCM samples. The
    stream worker uses the normal resolver and TLS transport, with a
    dedicated RFC 6455 handshake and no connection reuse. Only the worker
    constructs the transcription session, append and commit messages.
    Return one complete UTF-8 event per chunk, at most 64 KiB per event,
-   256 KiB in all, 512 events, 128 frames per event. The client drops
+   1 MiB in all, 2176 events, 128 frames per event. The client drops
    the stream on completion. The stream's worker and memory limits
    apply. Each origin read or write waits at most 12 seconds.
 

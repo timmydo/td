@@ -489,7 +489,7 @@ accept limit when idle. A single worker holds the capture device.
 Byte 3 starts a voice prompt, byte 4 starts a local memo and byte 1
 requests the final tail.
 Closing cancels. A mute interrupts capture even if cleared again in
-the same pass. The worker discards an unfinished prompt at 12 seconds or a
+the same pass. The worker discards an unfinished prompt at 62 seconds or a
 memo at 302 seconds, allowing two seconds for the stop request.
 
 **Which microphone.** A recording chooses its microphone when it starts
@@ -546,7 +546,7 @@ Every 200 ms write byte 255 followed by the next 6400 bytes of mono
 PCM. The final reply starts with the total byte count as a big-endian
 u32 (first byte zero) and contains only the unsent tail, shorter than
 one block. A clip contains at least 3200 bytes of little-endian PCM,
-at most 384000 for a prompt or 9664000 for a memo. The daemon retains
+at most 1920000 for a prompt or 9664000 for a memo. The daemon retains
 only the unsent tail across blocks. EOF without a complete reply means
 failure. The compositor owns the indicator, destination and cancellation
 (td-compositor/DESIGN.md, “Desktop questions” and “Sound Recorder”).

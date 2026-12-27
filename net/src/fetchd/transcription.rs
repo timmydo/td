@@ -77,6 +77,9 @@ pub(super) fn serve(
     forward(&mut reader, output, request.limit)
 }
 
+// One delta per transcript byte plus session and completion events.
+const MAX_EVENTS: usize = 2048 + 128;
+
 fn forward(
     conn: &mut BufReader<impl Read + Write>,
     output: &mut impl Write,
@@ -84,9 +87,9 @@ fn forward(
 ) -> io::Result<()> {
     let mut fault = Fault::Refused("too many transcription events".into());
     let mut data = [0; MAX_CHUNK];
-    for count in 0..=512 {
+    for count in 0..=MAX_EVENTS {
         match event(conn, &mut data) {
-            Ok(Some(_)) if count == 512 => break,
+            Ok(Some(_)) if count == MAX_EVENTS => break,
             Ok(Some(text)) if !text.is_empty() && text.len() as u64 <= left => {
                 left -= text.len() as u64;
                 writeln!(output, "chunk {}", text.len())?;
@@ -119,7 +122,7 @@ fn clip(body: &[u8]) -> Option<(&str, &[u8])> {
         && model
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
-        && (4800..=576000).contains(&pcm.len())
+        && (4800..=60 * 48000).contains(&pcm.len())
         && pcm.len().is_multiple_of(2))
     .then_some((model, pcm))
 }
@@ -398,21 +401,48 @@ mod tests {
     }
 
     #[test]
+    fn a_full_transcript_can_arrive_one_character_at_a_time() {
+        let mut data = Vec::new();
+        let delta = format!(
+            r#"{{"type":"conversation.item.input_audio_transcription.delta","event_id":"{}","delta":"a"}}"#,
+            "x".repeat(96)
+        );
+        let done = format!(
+            r#"{{"type":"conversation.item.input_audio_transcription.completed","transcript":"{}"}}"#,
+            "a".repeat(2048)
+        );
+        for text in std::iter::repeat_n(&delta, 2048).chain([&done]) {
+            data.extend_from_slice(&[129, 126]);
+            data.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            data.extend_from_slice(text.as_bytes());
+        }
+        data.extend_from_slice(&[136, 0]);
+        let mut out = Vec::new();
+        forward(
+            &mut BufReader::new(io::Cursor::new(data)),
+            &mut out,
+            td_fetch_protocol::protocol::MAX_TRANSCRIPTION_RESPONSE,
+        )
+        .unwrap();
+        assert!(out.ends_with(format!("{done}end\n").as_bytes()));
+    }
+
+    #[test]
     fn transcription_stream_terminals() {
-        for count in [512, 513] {
+        for count in [MAX_EVENTS, MAX_EVENTS + 1] {
             let mut data = [129, 1, 65].repeat(count);
             data.extend_from_slice(&[136, 0]);
             let mut reader = BufReader::new(io::Cursor::new(data));
             let mut out = Vec::new();
-            forward(&mut reader, &mut out, 600).unwrap();
-            let tail = if count == 512 {
+            forward(&mut reader, &mut out, (MAX_EVENTS + 1) as u64).unwrap();
+            let tail = if count == MAX_EVENTS {
                 "end\n"
             } else {
                 "error refused: too many transcription events\n"
             };
             assert_eq!(
                 String::from_utf8(out).unwrap(),
-                "chunk 1\nA".repeat(512) + tail
+                "chunk 1\nA".repeat(MAX_EVENTS) + tail
             );
         }
         for (data, limit, expected) in [
@@ -453,6 +483,11 @@ mod tests {
         ] {
             assert!(read(bad, &mut buf).is_err());
         }
+        let mut minute = b"m\n".to_vec();
+        minute.resize(2 + 60 * 48000, 0);
+        assert!(clip(&minute).is_some());
+        minute.extend([0, 0]);
+        assert!(clip(&minute).is_none());
         assert!(clip(b"bad\"name\nx").is_none());
     }
 }

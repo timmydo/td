@@ -1255,7 +1255,7 @@ impl Runtime {
             agent_capture_enabled: false,
             memo_ticker: false,
             agent_serial: 0,
-            voice_as_text: true,
+            voice_as_text: false,
             #[cfg(test)]
             next_mic: None,
             agent_launch: None,
@@ -8751,7 +8751,12 @@ impl Runtime {
                 let voice = !matches!(req, Request::Prompt(_));
                 let words = match req {
                     Request::Spoken(words, _) if crate::desktop_wire::valid_caption(words) => {
-                        Some(*words)
+                        let mut label = [0; td_agent_prompt::QUESTION];
+                        label
+                            .get_mut(..words.len())
+                            .ok_or_else(String::new)?
+                            .copy_from_slice(words);
+                        Some(label)
                     }
                     Request::Spoken(..) => return Ok(Reply::Unavailable),
                     _ => None,
@@ -8766,7 +8771,7 @@ impl Runtime {
                             || p.task.is_some()
                             || p.apps.is_some()
                             || p.card.draft.is_some()
-                            || p.card.question != [0; 256]
+                            || p.card.question != [0; td_agent_prompt::QUESTION]
                     })
                 {
                     return Ok(Reply::Unavailable);
@@ -11241,7 +11246,10 @@ mod tests {
         prompt.finish(b"Timed out");
         assert!(!prompt.card.success);
         assert_eq!(
-            prompt.card.history.map(|turn| (turn[0], turn[256])),
+            prompt
+                .card
+                .history
+                .map(|turn| (turn[0], turn[td_agent_prompt::QUESTION])),
             [(b'b', b'b'), (b'c', b'c'), (b'd', b'd')]
         );
     }
@@ -11251,10 +11259,10 @@ mod tests {
         use crate::desktop_wire::{Reply, Request};
         let (mut rt, _) = recorded(false);
         rt.enable_agent_capture();
-        let mut q = [0; 256];
+        let mut q = [0; td_agent_prompt::QUESTION];
         q[0] = b'x';
         let id = [b'a'; 32];
-        let empty = [[0; 768]; 3];
+        let empty = [[0; td_agent_prompt::TURN]; 3];
         assert!(!rt.resume_desktop(id, q, empty).unwrap());
         assert!(rt.prompt_mut().is_none());
         let (mut rt, _) = recorded(true);
@@ -11266,7 +11274,7 @@ mod tests {
         app_window(&mut rt, 1, "td-agent");
         let mut malformed = empty;
         malformed[2][2] = b'x';
-        malformed[2][256] = b'y';
+        malformed[2][td_agent_prompt::QUESTION] = b'y';
         assert!(!rt.resume_desktop(id, q, malformed).unwrap());
         let before = rt.vm_revision;
         rt.desktop_key(28, true).unwrap();
@@ -11363,7 +11371,7 @@ mod tests {
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            let mut prior = [[0; 768]; 3];
+            let mut prior = [[0; td_agent_prompt::TURN]; 3];
             td_agent_prompt::remember(&mut prior, b"previous", b"answer");
             let mut notice = [0; 512];
             td_agent_prompt::display(&mut notice, b"Resumed aaaa");
@@ -11374,7 +11382,7 @@ mod tests {
             client.write_all(prior.as_flattened()).unwrap();
             client.write_all(&notice).unwrap();
             crate::screenshot::deliver(server, &runtime).unwrap();
-            let mut response = [0; 257];
+            let mut response = [0; td_agent_prompt::QUESTION + 1];
             client.read_exact(&mut response).unwrap();
             assert_eq!(&response[..13], b"\x02/resume aaaa");
             let mut rt = runtime.into_inner().unwrap();
@@ -11383,8 +11391,14 @@ mod tests {
             }
             assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"Resumed aaaa");
             submit(&mut rt, b"next");
-            rt.show_history(serial, true, [b'f'; 32], [[0; 768]; 3], &notice)
-                .unwrap();
+            rt.show_history(
+                serial,
+                true,
+                [b'f'; 32],
+                [[0; td_agent_prompt::TURN]; 3],
+                &notice,
+            )
+            .unwrap();
             assert_eq!(rt.prompt_mut().unwrap().card.session, Some([b'a'; 32]));
             let (_, question, pixels, turns, _) = rt.take_agent_capture().unwrap();
             assert!(pixels.pixels.is_empty());
@@ -11436,7 +11450,7 @@ mod tests {
             .unwrap()
             .context
             .contains("Round 1/9"));
-        let mut record = [0; 1057];
+        let mut record = [0; td_agent_prompt::RECORD];
         let first = runtime.lock().unwrap().agent_serial;
         let (server, mut client) = UnixStream::pair().unwrap();
         client.write_all(&[21]).unwrap();
@@ -11453,10 +11467,11 @@ mod tests {
         receipt.read_exact(&mut record).unwrap();
         assert_eq!(record[0], 3);
         assert_eq!(record[33], b'a');
-        let mut body = [0; 256 + 3 * 768];
+        let mut body = [0; td_agent_prompt::QUESTION + 3 * td_agent_prompt::TURN];
         body[0] = b'b';
-        body[1792] = b'a';
-        body[2048..2053].copy_from_slice(b"first");
+        body[td_agent_prompt::QUESTION + 2 * td_agent_prompt::TURN] = b'a';
+        body[2 * (td_agent_prompt::QUESTION + td_agent_prompt::TURN)..][..5]
+            .copy_from_slice(b"first");
         let resume = |name| {
             let mut status = [0];
             request(13, name, &body).read_exact(&mut status).unwrap();
@@ -11477,14 +11492,20 @@ mod tests {
             let (id, q, image, history, _) = rt.collect_agent_capture(Some(next)).unwrap();
             assert_eq!(q[0], b'b');
             assert!(image.pixels.is_empty());
-            assert_eq!(&history[2][256..261], b"first");
+            assert_eq!(
+                &history[2][td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 5],
+                b"first"
+            );
             rt.answer_agent(id, b"second", true).unwrap();
             rt.screenshot(Cancel).unwrap();
         }
         receipt.read_exact(&mut record).unwrap();
         assert_eq!(record[0], 2);
         assert_eq!(&record[1..33], &[b'a'; 32]);
-        assert_eq!(&record[545..551], b"second");
+        assert_eq!(
+            &record[33 + td_agent_prompt::QUESTION..39 + td_agent_prompt::QUESTION],
+            b"second"
+        );
         let mut open = body;
         open[0] = 0;
         let mut status = [0];
@@ -11494,7 +11515,10 @@ mod tests {
             let mut rt = runtime.lock().unwrap();
             let prompt = rt.prompt_mut().unwrap();
             assert_eq!(prompt.card.session, Some([b'a'; 32]));
-            assert_eq!(&prompt.card.history[2][256..261], b"first");
+            assert_eq!(
+                &prompt.card.history[2][td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 5],
+                b"first"
+            );
             assert!(prompt.recording.is_none() && prompt.pending.is_none());
             assert!(!rt.agent_waiting());
             rt.screenshot(Cancel).unwrap();
@@ -11560,7 +11584,7 @@ mod tests {
         let first = fetch(9);
         assert_eq!(first[8], b'a');
         let start = 8
-            + 256
+            + td_agent_prompt::QUESTION
             + std::mem::size_of::<td_agent_prompt::ActionTargets>()
             + std::mem::size_of::<td_agent_prompt::History>()
             + 4;
@@ -11618,7 +11642,10 @@ mod tests {
         assert!(!rt.preview_agent(id + 1, b"stale").unwrap());
         assert!(rt.preview_agent(id, b"ans").unwrap());
         assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"ans");
-        assert_eq!(rt.prompt_mut().unwrap().card.history, [[0; 768]; 3]);
+        assert_eq!(
+            rt.prompt_mut().unwrap().card.history,
+            [[0; td_agent_prompt::TURN]; 3]
+        );
         assert!(rt.prompt_mut().unwrap().pending.is_some());
         rt.answer_agent(id, b"answer", true).unwrap();
         assert!(!rt.screenshot(ScreenshotAction::Pause).unwrap());
@@ -11627,7 +11654,8 @@ mod tests {
         assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"answer");
         assert_eq!(rt.prompt_mut().unwrap().card.history[2][0], b'a');
         assert_eq!(
-            &rt.prompt_mut().unwrap().card.history[2][256..262],
+            &rt.prompt_mut().unwrap().card.history[2]
+                [td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 6],
             b"answer"
         );
         assert!(rt.prompt_mut().unwrap().pending.is_none());
@@ -12319,7 +12347,7 @@ mod tests {
         }
         let p = rt.prompt_mut().unwrap();
         assert!(p.viewer.is_err() && p.recording.is_none());
-        assert_eq!(p.card.question, [0; 256]);
+        assert_eq!(p.card.question, [0; td_agent_prompt::QUESTION]);
         assert!(!rt.agent_waiting() && queue.program().is_none());
         for close in [Pause, Tab] {
             assert!(!rt.screenshot(close).unwrap());
@@ -12371,12 +12399,15 @@ mod tests {
             assert!(rt.preview_agent(id, b"open mail").unwrap());
             let p = rt.prompt_mut().unwrap();
             assert_eq!(&p.recording.as_ref().unwrap().words[..9], b"open mail");
-            assert_eq!(p.card.question, [0; 256]);
+            assert_eq!(p.card.question, [0; td_agent_prompt::QUESTION]);
             assert!(p.audio.is_empty() && p.card.answer().is_empty());
             rt.screenshot(ScreenshotAction::Type(b'x')).unwrap();
             assert!(!rt.agent_live(id));
             rt.answer_agent(id, b"stale", true).unwrap();
-            assert_eq!(rt.prompt_mut().unwrap().card.history, [[0; 768]; 3]);
+            assert_eq!(
+                rt.prompt_mut().unwrap().card.history,
+                [[0; td_agent_prompt::TURN]; 3]
+            );
             rt.screenshot(ScreenshotAction::Submit).unwrap();
             if remote {
                 let mut msg = [0; 6];
@@ -12451,6 +12482,7 @@ mod tests {
             let queue = app_launcher(&mut rt);
             rt.screenshot(Ask).unwrap();
             let mut mic = test_microphone(&mut rt, None);
+            rt.screenshot(VoiceMode).unwrap();
             rt.screenshot(Submit).unwrap();
             mic.read_exact(&mut [0]).unwrap();
             mic.write_all(&3200u32.to_be_bytes()).unwrap();
@@ -12468,7 +12500,7 @@ mod tests {
                     rt.answer_agent(
                         id,
                         match case {
-                            "long" => &[b'a'; 257],
+                            "long" => &[b'a'; td_agent_prompt::QUESTION + 1],
                             "empty" => b"",
                             _ => b"error",
                         },
@@ -12649,6 +12681,7 @@ mod tests {
         rt.screenshot(Ask).unwrap();
         let target = rt.voice_destination().unwrap();
         let mut mic = test_microphone(&mut rt, target);
+        rt.screenshot(VoiceMode).unwrap();
         rt.screenshot(Submit).unwrap();
         mic.read_exact(&mut [0]).unwrap();
         mic.write_all(&3200u32.to_be_bytes()).unwrap();
@@ -12665,7 +12698,23 @@ mod tests {
 
     #[test]
     fn desktop_voice_second_turn_transcribes_the_whole_clip_as_text() {
-        use std::io::Read;
+        use std::io::{Read, Write};
+        let deliver = |rt: Runtime, id: u64, op: u8, byte: u8, live: bool| {
+            let runtime = Mutex::new(rt);
+            let (server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+            client.write_all(&[op]).unwrap();
+            client.write_all(&id.to_be_bytes()).unwrap();
+            client
+                .write_all(&[byte; td_agent_prompt::QUESTION])
+                .unwrap();
+            crate::screenshot::deliver(server, &runtime).unwrap();
+            if op == 24 {
+                let mut ack = [0];
+                client.read_exact(&mut ack).unwrap();
+                assert_eq!(ack, [u8::from(live)]);
+            }
+            runtime.into_inner().unwrap()
+        };
         use ScreenshotAction::*;
         let (mut rt, _) = recorded(false);
         let queue = app_launcher(&mut rt);
@@ -12675,6 +12724,9 @@ mod tests {
         assert!(queue.program().is_some());
         assert_eq!(rt.agent_launch(), 1);
         let (id, ..) = rt.take_agent_capture().unwrap();
+        rt = deliver(rt, id, 24, b'z', false);
+        rt = deliver(rt, id, 23, b'z', false);
+        assert!(rt.agent_live(id));
         rt.answer_agent(id, b"Hello", true).unwrap();
         rt.screenshot(Submit).unwrap();
         // The test build has no physical microphone.
@@ -12685,8 +12737,6 @@ mod tests {
             .answer()
             .starts_with(b"Microphone unavailable"));
         let mut mic = test_microphone(&mut rt, None);
-        assert!(rt.voice_as_text);
-        rt.screenshot(VoiceMode).unwrap();
         assert!(!rt.voice_as_text);
         rt.screenshot(VoiceMode).unwrap();
         assert!(rt.voice_as_text);
@@ -12706,13 +12756,20 @@ mod tests {
         let (caption, pcm) = rt.take_caption().unwrap();
         assert_eq!(pcm.len(), 9600);
         assert_eq!(pcm[9599], 8);
-        rt.preview_agent(caption, b"open").unwrap();
+        rt = deliver(rt, caption, 24, b'p', true);
+        assert_eq!(
+            rt.prompt_mut().unwrap().recording.as_ref().unwrap().words,
+            [b'p'; td_agent_prompt::QUESTION]
+        );
         assert!(!rt.agent_waiting());
-        rt.answer_agent(caption, b"Open news", true).unwrap();
+        rt = deliver(rt, caption, 23, b'x', true);
         assert!(queue.program().is_some());
         let (_, question, image, history, _) = rt.take_agent_capture().unwrap();
-        assert_eq!(&question[..9], b"Open news");
-        assert_eq!(&history[2][256..261], b"Hello");
+        assert_eq!(question, [b'x'; td_agent_prompt::QUESTION]);
+        assert_eq!(
+            &history[2][td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 5],
+            b"Hello"
+        );
         assert!(image.pixels.is_empty() && rt.agent_audio().unwrap().is_empty());
     }
 
@@ -12731,7 +12788,7 @@ mod tests {
                 let queue = app_launcher(&mut rt);
                 app_window(&mut rt, 1, "td-news");
                 let pcm = [42; 3200];
-                let mut words = [0; 512];
+                let mut words = [0; td_agent_prompt::QUESTION];
                 words[..5].copy_from_slice(b"Hello");
                 if remote {
                     let req = if look {
@@ -12751,7 +12808,6 @@ mod tests {
                 } else {
                     rt.screenshot(ScreenshotAction::Ask).unwrap();
                     let mut mic = test_microphone(&mut rt, None);
-                    rt.screenshot(ScreenshotAction::VoiceMode).unwrap();
                     if look {
                         rt.prompt_mut().unwrap().recording.as_mut().unwrap().words = words;
                     }
@@ -12789,7 +12845,7 @@ mod tests {
                     assert_eq!(&returned[..5], b"Heard");
                     assert_eq!(rt.desktop_agent_answer(false, &mut returned), None);
                 }
-                let mut record = [0; 1057];
+                let mut record = [0; td_agent_prompt::RECORD];
                 receiver.read_exact(&mut record).unwrap();
                 assert_eq!(record[0], 3);
                 let label = if look {
@@ -12798,7 +12854,10 @@ mod tests {
                     b"[Voice request]"
                 };
                 assert_eq!(&record[33..33 + label.len()], label);
-                assert_eq!(&record[545..550], b"Heard");
+                assert_eq!(
+                    &record[33 + td_agent_prompt::QUESTION..38 + td_agent_prompt::QUESTION],
+                    b"Heard"
+                );
                 let p = rt.prompt_mut().unwrap();
                 assert_eq!(p.card.answer(), b"Heard");
                 assert!(p.audio.is_empty() && p.recording.is_none());
@@ -12822,7 +12881,6 @@ mod tests {
             assert_eq!(dest.unwrap().key, window);
             rt.screenshot(ScreenshotAction::Ask).unwrap();
             let mut mic = test_microphone(&mut rt, dest);
-            rt.screenshot(ScreenshotAction::VoiceMode).unwrap();
             rt.screenshot(ScreenshotAction::Submit).unwrap();
             mic.read_exact(&mut [0]).unwrap();
             mic.write_all(&3200u32.to_be_bytes()).unwrap();
@@ -13196,7 +13254,7 @@ mod tests {
             let (second, _, image, _, shown) = next(&mut rt);
             assert!(!image.pixels.is_empty() && shown.contains("td-news"));
             assert!(context.contains("Round 2/48\nResult done 0\n"));
-            assert_eq!(history, [[0; 768]; 3]);
+            assert_eq!(history, [[0; td_agent_prompt::TURN]; 3]);
             rt.tool_agent(first, b"OPEN mail").unwrap();
             assert!(rt.agent_live(second));
             rt.answer_agent(second, b"Visible headline", true).unwrap();
@@ -13438,11 +13496,13 @@ mod tests {
                     let (server, mut receipt) = std::os::unix::net::UnixStream::pair().unwrap();
                     rt.prompt_mut().unwrap().receipt = Some(([b'a'; 32], server));
                     rt.screenshot(Tab).unwrap();
-                    let mut record = [0; 1057];
+                    let mut record = [0; td_agent_prompt::RECORD];
                     std::io::Read::read_exact(&mut receipt, &mut record).unwrap();
                     assert_eq!(record[0], 1);
                     assert_eq!(record[33], b'x');
-                    assert!(record[545..].starts_with(b"Task interrupted"));
+                    assert!(
+                        record[33 + td_agent_prompt::QUESTION..].starts_with(b"Task interrupted")
+                    );
                 }
                 2 => {
                     rt.screenshot(PointerPress).unwrap();
@@ -14390,7 +14450,10 @@ mod tests {
             }
             assert!(pages.next().is_none());
             assert_eq!(rt.prompt_mut().unwrap().page.is_some(), keycode.is_some());
-            assert_eq!(rt.prompt_mut().unwrap().card.history, [[0; 768]; 3]);
+            assert_eq!(
+                rt.prompt_mut().unwrap().card.history,
+                [[0; td_agent_prompt::TURN]; 3]
+            );
             assert!(queue.program().is_none() && !rt.agent_waiting());
             rt.screenshot(Backspace).unwrap();
             assert!(rt.prompt_mut().unwrap().page.is_none());
@@ -14810,7 +14873,10 @@ mod tests {
         let p = rt.prompt_mut().unwrap();
         assert_eq!(p.card.answer(), b"Try it. ");
         assert_eq!(p.card.question[0], b'q');
-        assert_eq!(&p.card.history[2][256..264], b"Try it. ");
+        assert_eq!(
+            &p.card.history[2][td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 8],
+            b"Try it. "
+        );
         assert!(p.card.draft.is_none());
     }
 
@@ -28409,7 +28475,7 @@ mod tests {
                     &admission,
                     server,
                     &rt,
-                    &mut [0; crate::desktop_wire::MAX_REQUEST],
+                    &mut vec![0; crate::desktop_wire::MAX_REQUEST],
                 )
             });
             let small = Request::SizedFrame {
@@ -28495,7 +28561,7 @@ mod tests {
                     &admission,
                     server,
                     &rt,
-                    &mut [0; crate::desktop_wire::MAX_REQUEST],
+                    &mut vec![0; crate::desktop_wire::MAX_REQUEST],
                 );
             });
             let mut exchange = |request: Request<'_>| {

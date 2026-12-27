@@ -59,7 +59,7 @@ mod link {
                     _ => return Err(()),
                 }
             }
-            if data.len() > 4096 {
+            if data.len() > td_agent_prompt::PEAK_BYTES {
                 return Err(());
             }
             let [hi, lo] = (data.len() as u16).to_be_bytes();
@@ -560,7 +560,9 @@ impl ScreenshotAction {
     }
 }
 
-const BLOCKS: usize = crate::desktop_wire::MAX_VOICE / BLOCK_BYTES;
+const BLOCKS: usize = td_agent_prompt::VOICE_BLOCKS;
+const _: () = assert!(crate::desktop_wire::MAX_VOICE == BLOCKS * BLOCK_BYTES);
+const _: () = assert!(crate::desktop_wire::MAX_PROMPT == td_agent_prompt::QUESTION);
 
 pub(crate) struct Caption {
     pub id: u64,
@@ -636,7 +638,7 @@ pub(crate) struct Recording {
     confirmed: usize,
     pub failed: bool,
     pub caption: Option<Caption>,
-    pub words: [u8; 512],
+    pub words: [u8; td_agent_prompt::QUESTION],
     until: Instant,
     stop: SyncSender<()>,
     result: Receiver<Vec<u8>>,
@@ -679,7 +681,7 @@ impl Recording {
         let (levels, meter) = mpsc::sync_channel(BLOCKS);
         let (stop, commands) = mpsc::sync_channel(1);
         let (send, result) = mpsc::sync_channel(1);
-        let until = Instant::now() + Duration::from_secs(12);
+        let until = Instant::now() + Duration::from_secs(td_agent_prompt::VOICE_SECONDS as u64);
         thread::Builder::new()
             .spawn(move || {
                 let pcm =
@@ -689,7 +691,7 @@ impl Recording {
             .ok()?;
         Some(Self {
             viewer,
-            as_text: true,
+            as_text: false,
             transcribing: false,
             meter,
             peaks: [0; BLOCKS * WAVE_POINTS * 2],
@@ -704,7 +706,7 @@ impl Recording {
             confirmed: 0,
             failed: false,
             caption: None,
-            words: [0; 512],
+            words: [0; td_agent_prompt::QUESTION],
             until: until + Duration::from_secs(4),
             stop,
             result,
@@ -760,14 +762,7 @@ impl Recording {
                 match commands.recv_timeout(Duration::from_millis(10)) {
                     Ok(()) => stopping = true,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let margin = if mode == 3 {
-                            Duration::from_millis(500)
-                        } else {
-                            Duration::ZERO
-                        };
-                        stopping = Instant::now() + margin >= until
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => stopping = Instant::now() >= until,
                 }
                 if stopping {
                     stream.set_nonblocking(false).ok()?;
@@ -1721,7 +1716,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 drop(rt);
                 crate::control::write_answer(&mut stream, &[2], deadline)?;
                 crate::control::write_answer(&mut stream, &command, deadline)?;
-                let mut turns = [[0; 768]; 3];
+                let mut turns = [[0; td_agent_prompt::TURN]; 3];
                 let mut notice = [0; 512];
                 // The broker may need to replay a large conversation before answering.
                 let mut status = [0];
@@ -1746,8 +1741,8 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                     &notice,
                 );
             }
-            let mut question = [0; 256];
-            let mut turns = [[0; 768]; 3];
+            let mut question = [0; td_agent_prompt::QUESTION];
+            let mut turns = [[0; td_agent_prompt::TURN]; 3];
             receive(&mut stream, &mut question)?;
             receive(&mut stream, turns.as_flattened_mut())?;
             let lease = if request == [18] {
@@ -1784,7 +1779,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             }
             return Ok(());
         }
-        [3] | [4] | [6] | [7] | [11] | [14] | [20] => {
+        [3] | [4] | [6] | [7] | [11] | [14] | [20] | [23] | [24] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
             if matches!(request, [4] | [14] | [20]) {
@@ -1800,8 +1795,14 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 drop(rt);
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
             }
-            let mut answer = [0; 512];
-            let mut rest = answer.as_mut_slice();
+            let mut answer = [0; td_agent_prompt::QUESTION];
+            let size = if matches!(request, [23] | [24]) {
+                td_agent_prompt::QUESTION
+            } else {
+                512
+            };
+            let answer = answer.get_mut(..size).ok_or_else(String::new)?;
+            let mut rest = &mut *answer;
             while !rest.is_empty() {
                 if Instant::now() >= deadline {
                     return Ok(());
@@ -1815,23 +1816,37 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 }
                 rest = rest.get_mut(count..).ok_or_else(String::new)?;
             }
+            if matches!(request, [23] | [24]) {
+                let id = u64::from_be_bytes(id);
+                let mut rt = runtime.lock().map_err(|_| String::new())?;
+                let live = rt.caption().is_some_and(|c| c.id == id);
+                if request == [23] {
+                    if live {
+                        rt.answer_agent(id, answer, true)?;
+                    }
+                    return Ok(());
+                }
+                let shown = live && rt.preview_agent(id, answer)?;
+                drop(rt);
+                return crate::control::write_answer(&mut stream, &[u8::from(shown)], deadline);
+            }
             if request == [7] {
                 let live = runtime
                     .lock()
                     .map_err(|_| String::new())?
-                    .preview_agent(u64::from_be_bytes(id), &answer)?;
+                    .preview_agent(u64::from_be_bytes(id), answer)?;
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
             }
             if request == [11] {
                 return runtime.lock().map_err(|_| String::new())?.apply_tool(
                     u64::from_be_bytes(id),
-                    &answer,
+                    answer,
                     stream,
                 );
             }
             return runtime.lock().map_err(|_| String::new())?.answer_agent(
                 u64::from_be_bytes(id),
-                &answer,
+                answer,
                 request == [3],
             );
         }
@@ -1845,13 +1860,13 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         let speech = runtime.lock().map_err(|_| String::new())?.take_speech();
         if let Some((id, answer)) = speech {
             crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
-            crate::control::write_answer(&mut stream, &[255; 256], deadline)?;
+            crate::control::write_answer(&mut stream, &[255; td_agent_prompt::QUESTION], deadline)?;
             return crate::control::write_answer(&mut stream, &answer, deadline);
         }
         let caption = runtime.lock().map_err(|_| String::new())?.take_caption();
         if let Some((id, pcm)) = caption {
             crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
-            crate::control::write_answer(&mut stream, &[0; 256], deadline)?;
+            crate::control::write_answer(&mut stream, &[0; td_agent_prompt::QUESTION], deadline)?;
             crate::control::write_answer(&mut stream, &(pcm.len() as u32).to_be_bytes(), deadline)?;
             return crate::control::write_answer(&mut stream, &pcm, deadline);
         }
@@ -2223,7 +2238,7 @@ mod tests {
         let admission = crate::allocation::Alloc::UNLIMITED;
         let (client, _mic) = UnixStream::pair().unwrap();
         let mut r = Recording::begin(&admission, None, move || Some(client)).unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel(60);
+        let (tx, rx) = std::sync::mpsc::sync_channel(BLOCKS);
         r.snapshots = rx;
         let now = Instant::now();
         for value in [0, 0, 0, 0, 0, 0, 1] {
@@ -2239,7 +2254,7 @@ mod tests {
             assert_eq!(clip[0], 1);
         }
         r.sent();
-        for _ in 1..7 {
+        for _ in 1..td_agent_prompt::Segments::LIMIT - 1 {
             r.segments.sent();
         }
         assert!(r.latest(&admission, now).is_none());

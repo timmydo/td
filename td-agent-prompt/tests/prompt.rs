@@ -126,10 +126,10 @@ fn only_published_turns_adopt_an_id_and_only_successes_enter_history() {
         assert!(record[33..].starts_with(VOICE.as_bytes()));
         false
     });
-    assert_eq!(card.history, [[0; 768]; 3]);
+    assert_eq!(card.history, [[0; td_agent_prompt::TURN]; 3]);
     assert_eq!(card.session, None);
     for n in 1..=4 {
-        let mut words = [0; 512];
+        let mut words = [0; td_agent_prompt::QUESTION];
         words[..n * 100].fill(b'a' + n as u8);
         card.voice_request(Some(words));
         card.end_turn(
@@ -140,20 +140,20 @@ fn only_published_turns_adopt_an_id_and_only_successes_enter_history() {
             |record| {
                 assert_eq!(record[0], if n == 1 { 3 } else { 2 });
                 assert_eq!(record[1..33], id);
-                assert_eq!(record[33..545], words);
-                assert!(record[545..].starts_with(b"yes "));
+                assert_eq!(record[33..33 + td_agent_prompt::QUESTION], words);
+                assert!(record[33 + td_agent_prompt::QUESTION..].starts_with(b"yes "));
                 true
             },
         );
         assert_eq!(card.session, Some(id));
         assert!(card.shown_question().is_empty());
     }
-    let mut replay = [[0; 768]; 3];
+    let mut replay = [[0; td_agent_prompt::TURN]; 3];
     for n in 2..=4 {
         remember(&mut replay, &vec![b'a' + n as u8; n * 100], b"yes ");
     }
     assert_eq!(card.history, replay);
-    assert!(card.history[2].starts_with(VOICE.as_bytes()));
+    assert!(card.history[2].starts_with(&[b'e'; 400]));
 }
 
 fn view() -> View<'static> {
@@ -214,7 +214,7 @@ fn card_centers_the_title_and_keeps_paused_content_out_of_draws() {
 #[test]
 fn viewer_recording_draws_levels_and_captions_without_access_to_audio() {
     let card = Card::<()>::default();
-    let mut words = [0; 512];
+    let mut words = [0; td_agent_prompt::QUESTION];
     display(&mut words, b"hello");
     let recording = Microphone {
         words: &words,
@@ -245,4 +245,51 @@ fn viewer_recording_draws_levels_and_captions_without_access_to_audio() {
     assert!(lines[0].contains("Remote desktop"));
     assert!(lines[1].contains("Clipping"));
     assert!(lines.iter().any(|s| s == "hello"));
+}
+
+#[test]
+fn a_long_question_leaves_room_for_the_answer() {
+    let mut card = Card::<()>::default();
+    card.question.fill(b'x');
+    card.end_turn(b"last line", true, false, None, |_| false);
+    let mut visible = false;
+    card.paint((640, 480), view(), |op| {
+        if let Draw::Text((_, y), "last line", _, _) = op {
+            visible = y + 16 <= 480;
+        }
+    });
+    assert!(visible);
+}
+
+#[test]
+fn a_live_caption_leaves_room_for_the_last_hands_free_answer() {
+    let mut card = Card::<()>::default();
+    card.end_turn(&[b'a'; 512], true, false, None, |_| false);
+    let mut visible = 0;
+    card.paint(
+        (640, 480),
+        View {
+            hands_free: true,
+            recording: Some(Microphone {
+                words: &[b'x'; td_agent_prompt::QUESTION],
+                wave: &[100; WAVE_LENGTH],
+                received: true,
+                failed: false,
+                submitting: false,
+                held: false,
+                as_text: false,
+                remote: false,
+                transcribing: false,
+            }),
+            ..view()
+        },
+        |op| {
+            if let Draw::Text((_, y), text, _, (_, top, _, height)) = op {
+                if text.starts_with('a') && y + 16 <= top + height {
+                    visible += text.len();
+                }
+            }
+        },
+    );
+    assert_eq!(visible, 512);
 }

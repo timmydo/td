@@ -840,7 +840,7 @@ or its broker disconnects. A closed connection invalidates pending
 tools. This never permits a second simultaneous prompt.
 
 Super+A opens a keyboard prompt with the screenshot card's modal input,
-lock and secure attention lifetime. It takes up to 256 printable US ASCII
+lock and secure attention lifetime. It takes up to 2048 printable US ASCII
 bytes, Backspace edits and Escape closes. Enter submits nonblank input without a screenshot or window details.
 Only the model's get_screen call captures the public scene described below, at the current desktop geometry up to
 4096 × 2160 pixels in area. The prompt and any previous answer are
@@ -858,7 +858,7 @@ The td-agent conversation survives. A viewer attaching clears a paused local ses
 Super+A starts a microphone clip on opening an empty local prompt.
 Label a remote destination and center the TD-AGENT heading. Show the
 recent two seconds of microphone peaks, eight bars per 200 ms block,
-and flag very quiet input. Speech to text is the default. Refresh the waveform every 200 ms
+and flag very quiet input. Direct audio is the default. Refresh the waveform every 200 ms
 while recording, on the status sampler's thread.
 After a reply, Enter with no typed text starts a new recording on the
 physical seat. In a viewer use Super+A again on the viewer machine.
@@ -866,16 +866,16 @@ Ctrl+M while recording or holding a clip changes between direct audio
 and speech to text. Keep that choice for this compositor session.
 Reject a clip with no sample reaching magnitude 64 before submission.
 Typing cancels it and switches to text. Escape, a pointer
-press, Backspace or pausing discards it. The worker stops just before
-12 seconds and holds the clip for Enter for up to another minute.
+press, Backspace or pausing discards it. The worker stops at
+60 seconds and holds the clip for Enter for up to another minute.
 Closing cancels the worker. Stream 200 ms blocks to the physical seat.
 Send new speech for captions after a short pause or about one second
 of initial speech and 1.8 seconds thereafter. Keep at most one request
 active, accumulate new blocks while it runs and limit each recording to
-eight caption requests. Append each confirmed segment and replace only
+75 caption requests (at least four blocks per nonfinal segment). Append each confirmed segment and replace only
 its unfinished suffix during streaming. A request expires in ten seconds. A provider failure stops
 further caption requests for the clip. Use the normal wake,
-claim and liveness protocol. An empty 256-byte question precedes only
+claim and liveness protocol. An empty 2048-byte question precedes only
 the length and PCM. Show live updates on the recording card. Dropping
 the recording or submitting revokes the caption serial. Check the result on status ticks.
 The worker uses the separate
@@ -886,14 +886,13 @@ transcript that fits a typed question can start a task. Recheck the
 destination. Send text through the usual local or viewer path.
 In direct mode the model receives the original audio at each step. A spoken
 question uses the displayed caption in saved history, falling back to
-`[Voice request]` if absent. The rolling three-turn context also uses
-the marker if the caption exceeds 256 bytes.
+`[Voice request]` if absent. The rolling three-turn context holds the same label.
 
 Ctrl+H toggles hands-free submission on the physical seat inside the
 prompt. Start disabled. The physical seat's td-agent uses microphone
 levels to decide when to interrupt, submit and restart (td-agent/DESIGN.md,
 “Desktop questions”). Preserve the answer text.
-Give the local agent a speech serial on collection with a 256-byte
+Give the local agent a speech serial on collection with a 2048-byte
 all-255 marker and 512 padded answer bytes. Opcode 15 reports completion
 with the serial and one success byte. Revoke playback on speech, typing,
 toggle off, dismiss or expiry. The agent checks via opcode 4.
@@ -909,7 +908,7 @@ peer to the human Wayland client by process ID and pinned proc directory
 inode. Check the same focus, surface generation and app ID at delivery.
 Write one mode byte (1 for audio, 2 for text, 3 for audio with a
 caption), a big-endian u32 byte length and that many bytes to the viewer.
-Mode 3 prepends the 512 zero-padded caption bytes to the PCM. It registers again for the
+Mode 3 prepends the 2048 zero-padded caption bytes to the PCM. It registers again for the
 next prompt. The app ID is a claim. A human process can present its own viewer
 and receive requests directed there. The remote seat accepts
 the bounded request on its ordinary desktop connection and never opens a
@@ -1120,7 +1119,7 @@ All integers are big endian. After a fixed Agent launch, 1 consumes a
 ten-second launch indication and returns one byte (0 ordinary window,
 1 wake broker, 2 canceled). A simultaneous ordinary launch can consume
 the indication. Opcode 9 collects a live submission once or gets EOF.
-The response starts with a u64 request number and 256 zero-padded
+The response starts with a u64 request number and 2048 zero-padded
 question bytes. For an all-zero question the only remaining fields
 are a u32 clip length and mono PCM for captions. For desktop questions,
 send seventeen 32-byte comparison keys. The first covers the workspace
@@ -1131,7 +1130,7 @@ corresponding surface generations independently of placement or displayed
 content. Match native input by this identity and its advertised revision.
 Missing slots are zero. Use existing observations only.
 These broker-local keys confer no authority. Follow with
-three prior question and answer pairs of 256 and 512 zero-padded bytes
+three prior question and answer pairs of 2048 and 512 zero-padded bytes
 each in chronological order, unused pairs first, a u32 byte length
 and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero
 for text), the mono PCM bytes, then u32 width and height and packed
@@ -1144,7 +1143,8 @@ Keep that socket for a deferred result. Opcode 16 connects a separate
 channel for one local hands-free session. Return EOF unless a channel
 is needed. Acknowledge with byte 1, or 2 if a provider submission is
 also pending. Both channels are nonblocking after setup. Send one
-event at a time with an ASCII tag, u16 length and at most 4096 bytes.
+event at a time with an ASCII tag and u16 length. Allow 4800 bytes for
+300 waveform blocks and 4096 bytes for terminal text.
 Expect one ASCII decision byte within five seconds. W requests a new
 sample. Drop the channel on cancellation, disconnect or invalid reply.
 
@@ -1211,6 +1211,9 @@ one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
 bytes. Opcode 6 carries a failure in that format and leaves the model
 history unchanged. Only a matching live prompt accepts a reply. Processing the model
 request belongs to td-agent (its DESIGN.md, "Desktop questions").
+Opcode 23 delivers a completed caption with its serial and 2048
+zero-padded bytes. Opcode 24 previews the same field and returns the
+liveness byte. Accept both only for a live caption request.
 Opcode 7 takes the same fields as a reply. It previews text
 without committing history, acting or enabling copy. It returns the same liveness
 byte as opcode 4. Closing the session rejects later previews.
@@ -1230,13 +1233,13 @@ subscribed round with opcode 21 and the first serial, using the opcode
 9 reply format. Refuse a stale serial or an unsubscribed request for a
 subscribed round. Opcode 9 still collects speech, captions and requests
 without a subscription. On completion write a flags byte (bit 0 creates a log, bit 1
-marks a successful answer), the established or proposed ID and two
-512-byte zero-padded fields for question and answer. Drop the socket on
+marks a successful answer), the established or proposed ID, a 2048-byte question
+and a 512-byte answer, both zero-padded. Drop the socket on
 discard or Escape. Pausing an active task with Tab sends an interrupted
 status if subscribed. Captions alone have no subscriber.
 
 For a foreground /history or /resume submission, reply to opcode 17
-with 2 and the 256-byte command instead of subscribing. Never collect
+with 2 and the 2048-byte command instead of subscribing. Never collect
 it as a model prompt. Wait up to 30 seconds for a success byte (1 for
 success, 0 for failure). Read a 32-byte conversation ID, three prior
 pairs in opcode 9 format and a 512-byte status, all padded with zeros.
@@ -1249,7 +1252,7 @@ Version 7 continues to support the hands-free return path.
 
 Opcode 13 resumes a saved conversation from the full td-agent window.
 Any process with the primary human's authority can submit a desktop
-task this way. After the ID send a 256-byte question and three prior
+task this way. After the ID send a 2048-byte question and three prior
 pairs in opcode 9 format. An all-zero question opens the prompt with
 history, without recording or submitting. Return 1 on success, 0 on refusal.
 Check the ordinary seat and avoid replacing a different prompt or

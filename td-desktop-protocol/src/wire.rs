@@ -5,20 +5,25 @@ pub const VOICE_VERSION: u32 = 4;
 pub const PROMPT_VERSION: u32 = 5;
 pub const CAPTION_VERSION: u32 = 6;
 pub const RETURN_VERSION: u32 = 7;
-pub const VERSION: u32 = 8;
+pub const HISTORY_VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
+pub const MAX_PROMPT: usize = 2048;
 
 pub fn valid_prompt(text: &[u8]) -> bool {
-    (1..=256).contains(&text.len())
+    (1..=MAX_PROMPT).contains(&text.len())
         && text.iter().all(|b| (32..=126).contains(b))
         && text.iter().any(u8::is_ascii_graphic)
 }
 pub const MAX_TEXT: usize = 64 * 1024;
 pub const MAX_PIXELS: usize = 4096 * 2160;
 pub const MAX_REPLY: usize = 1 + 8 + 4 + MAX_PIXELS * 4;
-pub const MAX_VOICE: usize = 12 * 16000 * 2;
-pub const MAX_REQUEST: usize = 1 + 512 + MAX_VOICE;
+pub const MAX_VOICE: usize = 60 * 16000 * 2;
+pub const MAX_REQUEST: usize = 1 + MAX_PROMPT + MAX_VOICE;
 
-pub fn valid_caption(words: &[u8; 512]) -> bool {
+pub fn valid_caption(words: &[u8]) -> bool {
+    if !matches!(words.len(), 512 | MAX_PROMPT) {
+        return false;
+    }
     let len = words.iter().position(|b| *b == 0).unwrap_or(words.len());
     let (text, pad) = words.split_at(len);
     text.iter().all(|b| (32..=126).contains(b))
@@ -57,7 +62,7 @@ pub struct Position {
 pub enum Request<'a> {
     Voice(&'a [u8]),
     /// Displayed caption for the log, followed by the actual voice input.
-    Spoken(&'a [u8; 512], &'a [u8]),
+    Spoken(&'a [u8], &'a [u8]),
     Prompt(&'a [u8]),
     Frame,
     /// Linux evdev keycode, as sent by wl_keyboard.key, and its transition.
@@ -168,8 +173,9 @@ impl<'a> Request<'a> {
                 }
                 return Ok(Self::Voice(bytes));
             }
-            [12] => {
-                let (words, pcm) = bytes.split_first_chunk::<512>().ok_or(Invalid)?;
+            [op @ (12 | 14)] => {
+                let width = if op == 12 { 512 } else { MAX_PROMPT };
+                let (words, pcm) = bytes.split_at_checked(width).ok_or(Invalid)?;
                 if valid_caption(words) && valid_voice(pcm.len()) {
                     return Ok(Self::Spoken(words, pcm));
                 }
@@ -240,7 +246,7 @@ impl<'a> Request<'a> {
             Self::Frame => emit(&[&[1]]),
             Self::Voice(pcm) if valid_voice(pcm.len()) => emit(&[&[10, 1], pcm]),
             Self::Spoken(words, pcm) if valid_caption(words) && valid_voice(pcm.len()) => {
-                emit(&[&[12], words, pcm])
+                emit(&[&[if words.len() == 512 { 12 } else { 14 }], words, pcm])
             }
             Self::Prompt(text) if valid_prompt(text) => emit(&[&[11], text]),
             Self::Key { code, down } => {

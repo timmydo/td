@@ -28,7 +28,8 @@ pub struct Segments {
 
 impl Segments {
     /// Captions one recording may ask for.
-    pub const LIMIT: u8 = 8;
+    // The shortest segment takes four blocks. Allow the last partial one.
+    pub const LIMIT: u8 = crate::VOICE_BLOCKS.div_ceil(4) as u8;
 
     pub fn exhausted(&self) -> bool {
         self.sent >= Self::LIMIT
@@ -67,7 +68,7 @@ impl Segments {
 
 /// Show `text` after the first `confirmed` bytes of `words`, and answer how
 /// many are confirmed now: `done` confirms what it adds.
-pub fn add_caption(words: &mut [u8; 512], confirmed: usize, text: &[u8], done: bool) -> usize {
+pub fn add_caption(words: &mut [u8], confirmed: usize, text: &[u8], done: bool) -> usize {
     let Some(out) = words.get_mut(confirmed..) else {
         return confirmed;
     };

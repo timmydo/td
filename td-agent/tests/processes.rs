@@ -1217,13 +1217,16 @@ fn desktop_history_reopens_in_a_window_and_rejects_an_oversized_question() {
         matches!(told.last(),Some(View::Replay(Some(of),_,events,_)) if of == &id && matches!(&events[0].kind,Kind::User{text,..} if text=="hello"))
     );
     SHOWN.with(|shown| *shown.borrow_mut() = Some(id));
-    ask(&window, &Request::Send("a".repeat(257), Vec::new()));
+    ask(
+        &window,
+        &Request::Send("a".repeat(td_agent_prompt::QUESTION + 1), Vec::new()),
+    );
     let told = told_until(&window, |v| matches!(v, View::GiveBack(..)));
     assert!(
-        matches!(told.last(),Some(View::GiveBack(text,_,reason)) if text.len()==257 && reason.contains("256"))
+        matches!(told.last(),Some(View::GiveBack(text,_,reason)) if text.len()==td_agent_prompt::QUESTION + 1 && reason.contains("2048"))
     );
     let log = std::fs::read_to_string(state.root().join("serve.log")).unwrap();
-    assert!(!log.contains(&"a".repeat(257)));
+    assert!(!log.contains(&"a".repeat(td_agent_prompt::QUESTION + 1)));
 }
 
 /// A window at the far end of `td-agent attach` is told all there is, starts a

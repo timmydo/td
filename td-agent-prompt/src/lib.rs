@@ -18,15 +18,21 @@ pub use paint::{Draw, Microphone, Progress, View, WAVE_LENGTH};
 pub use watch::{WatchTarget, WATCH_TARGETS};
 
 pub const CELL_WIDTH: usize = 8;
-pub const RECORD: usize = 1 + 32 + 512 + 512;
+/// One minute of speech at 200 words/minute leaves ten bytes per word.
+pub const QUESTION: usize = 2048;
+pub const TURN: usize = QUESTION + 512;
+pub const RECORD: usize = 1 + 32 + TURN;
+pub const VOICE_SECONDS: usize = 60;
+pub const VOICE_BLOCKS: usize = VOICE_SECONDS * 5;
+pub const PEAK_BYTES: usize = VOICE_BLOCKS * 16;
 pub const VOICE: &str = "[Voice request]";
-pub type History = [[u8; 768]; 3];
+pub type History = [[u8; TURN]; 3];
 
 /// Broker-local keys for the workspace layout, eight views and eight native surfaces.
 pub type ActionTargets = [[u8; 32]; 1 + 8 + 8];
 
 /// Reserved prompt commands never enter a provider request.
-pub fn history_command(question: &[u8; 256]) -> Option<&str> {
+pub fn history_command(question: &[u8; QUESTION]) -> Option<&str> {
     let text = core::str::from_utf8(question.split(|b| *b == 0).next()?)
         .ok()?
         .trim();
@@ -39,7 +45,7 @@ pub fn history_command(question: &[u8; 256]) -> Option<&str> {
 
 /// Used by both live turns and replay from the agent's conversation log.
 pub fn remember(history: &mut History, question: &[u8], answer: &[u8]) {
-    let question = if question.len() > 256 {
+    let question = if question.len() > QUESTION {
         VOICE.as_bytes()
     } else {
         question
@@ -50,7 +56,7 @@ pub fn remember(history: &mut History, question: &[u8], answer: &[u8]) {
     history.rotate_left(1);
     if let Some(turn) = history.last_mut() {
         turn.fill(0);
-        let (q, a) = turn.split_at_mut(256);
+        let (q, a) = turn.split_at_mut(QUESTION);
         if let (Some(q), Some(a)) = (q.get_mut(..question.len()), a.get_mut(..answer.len())) {
             q.copy_from_slice(question);
             a.copy_from_slice(answer);
@@ -190,10 +196,10 @@ fn columns(width: usize) -> usize {
 }
 
 pub struct Card<T> {
-    pub question: [u8; 256],
+    pub question: [u8; QUESTION],
     answer: [u8; 512],
-    submitted: [u8; 256],
-    spoken: [u8; 512],
+    submitted: [u8; QUESTION],
+    spoken: [u8; QUESTION],
     pub history: History,
     pub session: Option<[u8; 32]>,
     pub paused: bool,
@@ -206,11 +212,11 @@ pub struct Card<T> {
 impl<T> Default for Card<T> {
     fn default() -> Self {
         Self {
-            question: [0; 256],
+            question: [0; QUESTION],
             answer: [0; 512],
-            submitted: [0; 256],
-            spoken: [0; 512],
-            history: [[0; 768]; 3],
+            submitted: [0; QUESTION],
+            spoken: [0; QUESTION],
+            history: [[0; TURN]; 3],
             session: None,
             paused: false,
             success: false,
@@ -222,13 +228,13 @@ impl<T> Default for Card<T> {
 }
 
 impl<T> Card<T> {
-    pub fn voice_request(&mut self, transcript: Option<[u8; 512]>) {
-        self.spoken = transcript.unwrap_or([0; 512]);
+    pub fn voice_request(&mut self, transcript: Option<[u8; QUESTION]>) {
+        self.spoken = transcript.unwrap_or([0; QUESTION]);
         display(&mut self.question, VOICE.as_bytes());
     }
 
     pub fn plan(&self, key: Key, input: Input) -> Plan {
-        let empty = self.question == [0; 256]
+        let empty = self.question == [0; QUESTION]
             && self.draft.is_none()
             && !input.pending
             && !input.page
@@ -358,7 +364,7 @@ impl<T> Card<T> {
     }
 
     pub fn shown_question(&self) -> &[u8] {
-        let q = if self.question == [0; 256] && !self.answer().is_empty() {
+        let q = if self.question == [0; QUESTION] && !self.answer().is_empty() {
             &self.submitted
         } else {
             &self.question
@@ -395,7 +401,7 @@ impl<T> Card<T> {
             let (flags, tail) = record.split_at_mut(1);
             flags.fill(u8::from(self.session.is_none()) | (u8::from(success) << 1));
             let (name, tail) = tail.split_at_mut(32);
-            let (q, a) = tail.split_at_mut(512);
+            let (q, a) = tail.split_at_mut(QUESTION);
             name.copy_from_slice(&id);
             q.copy_from_slice(&label);
             a.copy_from_slice(&self.answer);
@@ -414,7 +420,7 @@ impl<T> Card<T> {
         }
         self.spoken.fill(0);
         self.submitted = if !answered || audio {
-            [0; 256]
+            [0; QUESTION]
         } else {
             self.question
         };

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Channel {
     socket: UnixStream,
-    frame: [u8; 4099],
+    frame: [u8; 3 + td_agent_prompt::PEAK_BYTES],
     used: usize,
 }
 
@@ -18,7 +18,7 @@ impl Channel {
         socket.set_nonblocking(true).ok()?;
         Some(Self {
             socket,
-            frame: [0; 4099],
+            frame: [0; 3 + td_agent_prompt::PEAK_BYTES],
             used: 0,
         })
     }
@@ -73,7 +73,10 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
         return Some(b'P'); // Play the answer and listen again.
     }
     let (blocks, rest) = peaks.as_chunks::<16>();
-    if !matches!(kind, b'V' | b'H') || !rest.is_empty() || blocks.len() > 60 {
+    if !matches!(kind, b'V' | b'H')
+        || !rest.is_empty()
+        || blocks.len() > td_agent_prompt::VOICE_BLOCKS
+    {
         return None;
     }
     let (mut sound, mut quiet, mut speaking) = (0, 0, false);
@@ -96,7 +99,7 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
     }
     Some(match (speaking, kind) {
         (true, b'H') => b'S',
-        (true, _) if quiet >= 4 => b'S',
+        (true, _) if quiet >= 10 => b'S',
         (true, _) => b'I',
         (false, b'H') => b'R',
         _ => b'W',
@@ -951,13 +954,17 @@ mod tests {
         assert_eq!(voice_turn(b'H', &levels), Some(b'R'));
         levels.extend(sound);
         assert_eq!(voice_turn(b'H', &levels), Some(b'S'));
-        for _ in 0..4 {
+        for _ in 0..10 {
             assert_eq!(voice_turn(b'V', &levels), Some(b'I'));
             levels.extend([0; 16]);
         }
         assert_eq!(voice_turn(b'V', &levels), Some(b'S'));
         assert_eq!(voice_turn(b'A', &[]), Some(b'P'));
         assert!(voice_turn(b'V', &[0; 17]).is_none());
+        levels.resize(td_agent_prompt::PEAK_BYTES, 0);
+        assert_eq!(voice_turn(b'V', &levels), Some(b'S'));
+        levels.extend([0; 16]);
+        assert!(voice_turn(b'V', &levels).is_none());
     }
 
     #[test]

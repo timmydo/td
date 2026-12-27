@@ -14,7 +14,7 @@ pub enum Draw<'a> {
 }
 
 pub struct Microphone<'a> {
-    pub words: &'a [u8; 512],
+    pub words: &'a [u8; crate::QUESTION],
     pub wave: &'a [u16; WAVE_LENGTH],
     pub received: bool,
     pub failed: bool,
@@ -78,7 +78,7 @@ impl<T> Card<T> {
     pub fn idle_heading(&self, remote: bool, page: bool) -> &'static str {
         if remote {
             "TD-AGENT   Remote desktop"
-        } else if self.question == [0; 256] && !self.answer().is_empty() && !page {
+        } else if self.question == [0; crate::QUESTION] && !self.answer().is_empty() && !page {
             if self.success {
                 "TD-AGENT   Answer"
             } else {
@@ -130,6 +130,15 @@ impl<T> Card<T> {
         let words = view.recording.as_ref().map_or(&[][..], |r| {
             r.words.split(|b| *b == 0).next().unwrap_or_default()
         });
+        // Keep the latest dictated words, the answer and the controls visible.
+        let room = height.saturating_sub(81) / 19;
+        let tail =
+            |text: &'_ [u8], lines: usize| text.len().saturating_sub(lines.saturating_mul(columns));
+        let lines = room.saturating_sub(answer.len().div_ceil(columns)).max(1);
+        let question = question.get(tail(question, lines)..).unwrap_or_default();
+        let words = words
+            .get(tail(words, lines.saturating_sub(4).max(1))..)
+            .unwrap_or_default();
         let rows = self.draft.as_ref().map_or_else(
             || {
                 if view.recording.is_some() {
@@ -210,7 +219,7 @@ impl<T> Card<T> {
                 } else if recording.submitting {
                     "Stopping microphone..."
                 } else if recording.held {
-                    "MIC OFF   Recording ready"
+                    "MIC OFF   60s limit reached   Enter to send"
                 } else if !recording.received {
                     "MIC ON   Waiting for sound..."
                 } else if recording.wave.iter().any(|p| *p >= 32000) {
@@ -218,7 +227,7 @@ impl<T> Card<T> {
                 } else if recording.wave.iter().all(|p| *p < 64) {
                     "MIC ON   Very quiet   Check microphone"
                 } else {
-                    "MIC ON   Listening   Up to 11.5s"
+                    "MIC ON   Listening   Up to 60s"
                 },
                 accent,
             );
@@ -366,7 +375,10 @@ impl<T> Card<T> {
                 }
                 None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
                 None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
-                None if self.question != [0; 256] => "Enter send   Tab pause   Esc end",
+                None if self.question.last().is_some_and(|b| *b != 0) => {
+                    "Question full   Enter send   Backspace edit"
+                }
+                None if self.question != [0; crate::QUESTION] => "Enter send   Tab pause   Esc end",
                 None if view.page => "Tab pause   Esc end",
                 None if view.local_mic && self.success => {
                     "Enter voice   Ctrl+T review   Ctrl+C copy   Esc end"

@@ -11,7 +11,7 @@ fn valid_field(field: &[u8]) -> bool {
 
 fn valid_history(history: &td_agent_prompt::History) -> bool {
     history.iter().all(|turn| {
-        let (q, a) = turn.split_at(256);
+        let (q, a) = turn.split_at(td_agent_prompt::QUESTION);
         turn.iter().all(|b| *b == 0) || (valid_field(q) && valid_field(a))
     })
 }
@@ -102,7 +102,7 @@ impl Runtime {
                 || p.task.is_some()
                 || p.apps.is_some()
                 || p.card.draft.is_some()
-                || p.card.question != [0; 256]
+                || p.card.question != [0; td_agent_prompt::QUESTION]
         }) {
             return;
         }
@@ -156,7 +156,7 @@ impl Runtime {
         if p.recording.is_none()
             && (!p.card.success
                 || p.card.answer().is_empty()
-                || p.card.question != [0; 256]
+                || p.card.question != [0; td_agent_prompt::QUESTION]
                 || p.task.is_some()
                 || p.pending.is_some())
         {
@@ -404,7 +404,7 @@ impl Runtime {
         true
     }
 
-    pub(super) fn caption(&mut self) -> Option<&mut crate::screenshot::Caption> {
+    pub(crate) fn caption(&mut self) -> Option<&mut crate::screenshot::Caption> {
         if !self.agent_scene_available() {
             return None;
         }
@@ -495,7 +495,7 @@ impl Runtime {
             .recording
             .take()
             .map(|r| r.words)
-            .filter(crate::desktop_wire::valid_caption);
+            .filter(|words| crate::desktop_wire::valid_caption(words));
         if let Some(target) = viewer {
             self.forward_prompt(target, 1, pcm, spoken);
         } else if self.submit_voice(pcm, spoken).is_err() {
@@ -511,7 +511,7 @@ impl Runtime {
         target: crate::commit::Target,
         mode: u8,
         pcm: Vec<u8>,
-        spoken: Option<[u8; 512]>,
+        spoken: Option<[u8; td_agent_prompt::QUESTION]>,
     ) {
         let hands = self
             .scene
@@ -580,7 +580,7 @@ impl Runtime {
     pub(super) fn submit_voice(
         &mut self,
         pcm: Vec<u8>,
-        spoken: Option<[u8; 512]>,
+        spoken: Option<[u8; td_agent_prompt::QUESTION]>,
     ) -> Result<(), String> {
         let p = self.prompt_mut().ok_or_else(String::new)?;
         p.finish(&[]);
@@ -829,7 +829,7 @@ impl Runtime {
                 .is_some_and(|(_, until, pixels)| Instant::now() < *until && pixels.is_some())
     }
 
-    pub(crate) fn history_request(&mut self) -> Option<(u64, [u8; 256])> {
+    pub(crate) fn history_request(&mut self) -> Option<(u64, [u8; td_agent_prompt::QUESTION])> {
         if !self.agent_scene_available() {
             return None;
         }
@@ -949,19 +949,19 @@ impl Runtime {
     pub(crate) fn resume_desktop(
         &mut self,
         session: [u8; 32],
-        question: [u8; 256],
-        history: [[u8; 768]; 3],
+        question: [u8; td_agent_prompt::QUESTION],
+        history: [[u8; td_agent_prompt::TURN]; 3],
     ) -> Result<bool, String> {
         self.start_desktop(session, question, history, None)
     }
     pub(crate) fn start_desktop(
         &mut self,
         session: [u8; 32],
-        question: [u8; 256],
-        history: [[u8; 768]; 3],
+        question: [u8; td_agent_prompt::QUESTION],
+        history: [[u8; td_agent_prompt::TURN]; 3],
         lease: Option<std::os::unix::net::UnixStream>,
     ) -> Result<bool, String> {
-        let open_only = question == [0; 256];
+        let open_only = question == [0; td_agent_prompt::QUESTION];
         let managed = lease.is_some();
         if managed && (open_only || self.prompt_mut().is_some()) {
             return Ok(false);
@@ -979,7 +979,7 @@ impl Runtime {
                     || p.pending.is_some()
                     || p.apps.is_some()
                     || p.card.draft.is_some()
-                    || p.card.question != [0; 256]
+                    || p.card.question != [0; td_agent_prompt::QUESTION]
             })
         {
             return Ok(false);
@@ -1037,7 +1037,13 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn take_agent_capture(
         &mut self,
-    ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3], String)> {
+    ) -> Option<(
+        u64,
+        [u8; td_agent_prompt::QUESTION],
+        Capture,
+        [[u8; td_agent_prompt::TURN]; 3],
+        String,
+    )> {
         self.collect_agent_capture(None)
     }
 
@@ -1050,7 +1056,13 @@ impl Runtime {
     pub(crate) fn collect_agent_capture(
         &mut self,
         first: Option<u64>,
-    ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3], String)> {
+    ) -> Option<(
+        u64,
+        [u8; td_agent_prompt::QUESTION],
+        Capture,
+        [[u8; td_agent_prompt::TURN]; 3],
+        String,
+    )> {
         if !self.agent_waiting() {
             return None;
         }

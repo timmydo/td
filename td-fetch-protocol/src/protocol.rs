@@ -17,6 +17,8 @@ pub const MAX_REQUEST_BODY: u64 = 32 * 1024 * 1024;
 /// The most the service reads back for a client that asked for no less; a
 /// feed, a mailbox page or an attachment, not an archive.
 pub const MAX_RESPONSE_BODY: u64 = 64 * 1024 * 1024;
+/// Allow JSON overhead even when each transcription delta is one letter.
+pub const MAX_TRANSCRIPTION_RESPONSE: u64 = 1024 * 1024;
 /// Redirects followed for GET, at most; a client may ask for as many or
 /// fewer with `redirects N`, to follow them itself, and more is refused
 /// whatever the method. POST follows none: a redirected body is a

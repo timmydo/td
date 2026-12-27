@@ -168,7 +168,12 @@ fn reply_status_text_and_unknown_discriminants() {
 #[test]
 fn desktop_prompts_accept_printable_text_or_one_bounded_clip() {
     let pcm = vec![0; td_desktop_protocol::MAX_VOICE];
-    let mut words = [b'x'; 512];
+    let legacy = [b'x'; 512];
+    let old = Request::Spoken(&legacy, pcm.get(..3200).unwrap());
+    let bytes = old.with_bytes(|f| f.concat()).unwrap();
+    assert_eq!(bytes.first(), Some(&12));
+    assert_eq!(Request::decode(&bytes), Ok(old));
+    let mut words = [b'x'; td_desktop_protocol::MAX_PROMPT];
     let spoken = Request::Spoken(&words, &pcm);
     let mut message = spoken.with_bytes(|f| f.concat()).unwrap();
     assert_eq!(message.len(), MAX_REQUEST);
@@ -177,12 +182,18 @@ fn desktop_prompts_accept_printable_text_or_one_bounded_clip() {
     assert!(Request::decode(&message).is_err());
     words.fill(b' ');
     assert!(Request::Spoken(&words, &pcm).with_bytes(|_| ()).is_err());
-    let request = Request::Prompt(b"Open news");
+    let request = Request::Prompt(&[b'x'; td_desktop_protocol::MAX_PROMPT]);
     assert_eq!(
         Request::decode(&request.with_bytes(|f| f.concat()).unwrap()),
         Ok(request)
     );
-    for bad in [b"".as_slice(), b" ", b"ab\0c", b"x\ny", &[b'x'; 257]] {
+    for bad in [
+        b"".as_slice(),
+        b" ",
+        b"ab\0c",
+        b"x\ny",
+        &[b'x'; td_desktop_protocol::MAX_PROMPT + 1],
+    ] {
         assert!(Request::Prompt(bad).with_bytes(|_| ()).is_err());
     }
     for bad_mode in [0, 2] {

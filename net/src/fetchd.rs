@@ -912,8 +912,8 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
         && (!stream
             || redirects != Some(0)
             || transcription::endpoint(&url).is_err()
-            || !(4802..=576_129).contains(&body_len)
-            || limit > 262144
+            || !(4802..=60 * 48000 + 129).contains(&body_len)
+            || limit > td_fetch_protocol::protocol::MAX_TRANSCRIPTION_RESPONSE
             || !matches!(headers.as_slice(),[(name,value)] if name=="authorization"&&value.starts_with("Bearer ")&&value.bytes().all(|b|b==b' '||b.is_ascii_graphic())))
     {
         return Err(Fault::Refused("invalid transcription request".into()));

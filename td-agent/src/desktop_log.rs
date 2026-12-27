@@ -112,7 +112,7 @@ impl Receipt {
         let mut accepted = [0];
         socket.read_exact(&mut accepted).ok()?;
         if accepted == [2] {
-            let mut question = [0; 256];
+            let mut question = [0; td_agent_prompt::QUESTION];
             if socket.read_exact(&mut question).is_ok() {
                 let _ = answer_history(&mut socket, state, rows, &question);
             }
@@ -261,7 +261,9 @@ fn save(state: &StateDir, bytes: &[u8; RECORD], mut turn: Turn) -> Result<Row, S
     let admission = td_alloc::Alloc::UNLIMITED;
     let ([flags], rest) = bytes.split_first_chunk::<1>().ok_or_else(String::new)?;
     let (name, rest) = rest.split_first_chunk::<32>().ok_or_else(String::new)?;
-    let (question, answer) = rest.split_first_chunk::<512>().ok_or_else(String::new)?;
+    let (question, answer) = rest
+        .split_first_chunk::<{ td_agent_prompt::QUESTION }>()
+        .ok_or_else(String::new)?;
     let id = Id::parse_in(&admission, field(name)?)
         .map_err(|_| String::new())?
         .ok_or_else(String::new)?;
@@ -433,7 +435,7 @@ fn save(state: &StateDir, bytes: &[u8; RECORD], mut turn: Turn) -> Result<Row, S
 }
 
 fn history(events: &[Event]) -> History {
-    let mut turns = [[0; 768]; 3];
+    let mut turns = [[0; td_agent_prompt::TURN]; 3];
     let mut question = None;
     for event in events {
         match &event.kind {
@@ -473,10 +475,10 @@ fn answer_history(
     socket: &mut impl Write,
     state: &StateDir,
     rows: &[Row],
-    question: &[u8; 256],
+    question: &[u8; td_agent_prompt::QUESTION],
 ) -> std::io::Result<()> {
     let mut session = [0; 32];
-    let mut turns = [[0; 768]; 3];
+    let mut turns = [[0; td_agent_prompt::TURN]; 3];
     let mut message = [0; 512];
     let command = td_agent_prompt::history_command(question).unwrap_or_default();
     let result = select_history(state, rows, command);
@@ -585,10 +587,10 @@ pub(crate) fn dispatch(
     managed: bool,
 ) -> Result<UnixStream, &'static str> {
     let text = text.trim().as_bytes();
-    if text.len() > 256 || !text.iter().all(|b| (32..=126).contains(b)) {
-        return Err("Desktop questions take up to 256 printable ASCII characters.");
+    if text.len() > td_agent_prompt::QUESTION || !text.iter().all(|b| (32..=126).contains(b)) {
+        return Err("Desktop questions take up to 2048 printable ASCII characters.");
     }
-    let mut question = [0; 256];
+    let mut question = [0; td_agent_prompt::QUESTION];
     question
         .get_mut(..text.len())
         .ok_or("Desktop question too long.")?
@@ -646,7 +648,8 @@ mod tests {
         record[0] = 3;
         record[1..33].fill(b'a');
         record[33..38].copy_from_slice(b"Hello");
-        record[545..547].copy_from_slice(b"Hi");
+        record[33 + td_agent_prompt::QUESTION..35 + td_agent_prompt::QUESTION]
+            .copy_from_slice(b"Hi");
         let a = save(&state, &record, Turn::default()).unwrap();
         record[5..33].fill(b'b');
         record[33..38].copy_from_slice(b"Other");
@@ -661,13 +664,15 @@ mod tests {
         managed.title = "managed".into();
         let rows = [chat, archived, managed, b, a];
         let mut reply = Vec::new();
-        let mut question = [0; 256];
+        let mut question = [0; td_agent_prompt::QUESTION];
         question[..8].copy_from_slice(b"/history");
         answer_history(&mut reply, &state, &rows, &question).unwrap();
         assert_eq!(reply.remove(0), 1);
-        assert_eq!(reply.len(), 32 + 3 * 768 + 512);
-        assert!(reply[..32 + 3 * 768].iter().all(|b| *b == 0));
-        let list = field(&reply[32 + 3 * 768..]).unwrap();
+        assert_eq!(reply.len(), 32 + 3 * td_agent_prompt::TURN + 512);
+        assert!(reply[..32 + 3 * td_agent_prompt::TURN]
+            .iter()
+            .all(|b| *b == 0));
+        let list = field(&reply[32 + 3 * td_agent_prompt::TURN..]).unwrap();
         assert!(list.contains("aaaabbbb Other") && list.contains("aaaaaaaa Hello"));
         assert!(!list.contains("managed"));
         assert_eq!(list.matches("Hello").count(), 1);
@@ -683,7 +688,10 @@ mod tests {
         answer_history(&mut reply, &state, &rows, &question).unwrap();
         assert_eq!(reply.remove(0), 1);
         assert_eq!(&reply[..32], rows[3].id.as_str().as_bytes());
-        assert_eq!(&reply[32 + 1536..32 + 1541], b"Other");
+        assert_eq!(
+            &reply[32 + 2 * td_agent_prompt::TURN..37 + 2 * td_agent_prompt::TURN],
+            b"Other"
+        );
         assert_eq!(store::read_log(&state, &rows[3].id).unwrap().len(), 4);
         state.delete(&rows[3].id).unwrap();
         assert!(select_history(&state, &rows, "/resume aaaab").is_err());
@@ -701,14 +709,16 @@ mod tests {
         record[0] = 3;
         record[1..33].fill(b'a');
         record[33..38].copy_from_slice(b"Hello");
-        record[545..547].copy_from_slice(b"Hi");
+        record[33 + td_agent_prompt::QUESTION..35 + td_agent_prompt::QUESTION]
+            .copy_from_slice(b"Hi");
         let row = save(&state, &record, Turn::default()).unwrap();
         assert_eq!(row.state, RowState::Closed);
         assert!(row.title.contains("Desktop") && row.title.contains("Hello"));
         assert!(state.desktop(&row.id).unwrap());
         assert_eq!(state.list().0.len(), 1);
         record[0] = 0;
-        record[545..550].copy_from_slice(b"Error");
+        record[33 + td_agent_prompt::QUESTION..38 + td_agent_prompt::QUESTION]
+            .copy_from_slice(b"Error");
         // Force the first refusal even when no other test forks.
         let (writer, _) = Conversation::open(&state, &row.id, None, store::LOCK_WAIT).unwrap();
         let mut held = Some(writer);
@@ -721,23 +731,33 @@ mod tests {
         })
         .unwrap();
         record[0] = 2;
-        record[33..545].fill(b'x');
-        record[545..550].copy_from_slice(b"Again");
+        record[33..33 + td_agent_prompt::QUESTION].fill(b'x');
+        record[33 + td_agent_prompt::QUESTION..38 + td_agent_prompt::QUESTION]
+            .copy_from_slice(b"Again");
         reopen(&record, |bytes| save(&state, bytes, Turn::default())).unwrap();
         let events = store::read_log(&state, &row.id).unwrap();
         assert_eq!(events.len(), 12);
         assert!(
-            matches!(&events[8].kind,Kind::User{text,pictures,..} if pictures.is_empty() && text.len()==512)
+            matches!(&events[8].kind,Kind::User{text,pictures,..} if pictures.is_empty() && text.len()==td_agent_prompt::QUESTION)
         );
         let prior = history(&events);
-        record[545..].fill(b' ');
+        record[33 + td_agent_prompt::QUESTION..].fill(b' ');
         reopen(&record, |bytes| save(&state, bytes, Turn::default())).unwrap();
         assert_eq!(history(&store::read_log(&state, &row.id).unwrap()), prior);
-        assert_eq!(prior[0], [0; 768]);
+        assert_eq!(prior[0], [0; td_agent_prompt::TURN]);
         assert_eq!(&prior[1][..5], b"Hello");
-        assert_eq!(&prior[1][256..258], b"Hi");
-        assert_eq!(&prior[2][..15], b"[Voice request]");
-        assert_eq!(&prior[2][256..261], b"Again");
+        assert_eq!(
+            &prior[1][td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 2],
+            b"Hi"
+        );
+        assert_eq!(
+            &prior[2][..td_agent_prompt::QUESTION],
+            &[b'x'; td_agent_prompt::QUESTION]
+        );
+        assert_eq!(
+            &prior[2][td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 5],
+            b"Again"
+        );
         state.delete(&row.id).unwrap();
         assert!(save(&state, &record, Turn::default()).is_err());
         assert!(state.list().0.is_empty());
@@ -832,7 +852,8 @@ mod tests {
         bytes[0] = 3;
         bytes[1..33].fill(b'a');
         bytes[33..38].copy_from_slice(b"Hello");
-        bytes[545..547].copy_from_slice(b"Hi");
+        bytes[33 + td_agent_prompt::QUESTION..35 + td_agent_prompt::QUESTION]
+            .copy_from_slice(b"Hi");
         sender.write_all(b"N").unwrap();
         sender.write_all(&bytes).unwrap();
         let mut extra = false;
@@ -867,7 +888,10 @@ mod tests {
         assert!(
             matches!(&events[8].kind,Kind::Assistant {content,reasoning,..} if content.as_deref()==Some(&long) && reasoning.as_deref()==Some("say so"))
         );
-        assert_eq!(&history(&events)[2][256..258], b"Hi");
+        assert_eq!(
+            &history(&events)[2][td_agent_prompt::QUESTION..td_agent_prompt::QUESTION + 2],
+            b"Hi"
+        );
         assert!(instructions.take_activity(17).steps.is_empty());
     }
 

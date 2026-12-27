@@ -690,7 +690,7 @@ pub fn transcribe(url: &str, authorization: &str, body: &[u8]) -> Result<Stream,
         url,
         &[("authorization", authorization)],
         body,
-        Some(262144),
+        Some(protocol::MAX_TRANSCRIPTION_RESPONSE),
         Some(0),
         None,
     )

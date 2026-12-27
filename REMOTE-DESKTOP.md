@@ -119,11 +119,11 @@ On an installed td viewer, focus the viewer and press Super+A. Check
 that the card says remote desktop. The viewer microphone starts and
 the viewer's td-agent sends audio to its configured provider for live
 captions before Enter. Type to discard the recording and use text.
-Ctrl+M toggles direct audio and speech to text. In speech-to-text
+Direct audio is the default. Ctrl+M switches to speech to text. In speech-to-text
 mode, the viewer transcribes the full clip at Enter and forwards only
 the resulting text. For another recording use Super+A on the viewer.
 In direct audio mode, Enter sends the clip and any displayed caption
-to a version 6 host. The host saves the caption in the desktop
+to a version 6 or newer host within its size limits. The host saves the caption in the desktop
 conversation and passes the audio to its model. Escape discards the
 prompt. Already sent caption audio cannot be recalled. The host's
 td-agent handles the request and can ask for the host screen.
@@ -149,6 +149,12 @@ picture to fit the window. Both modes start the same SSH helper,
 The `td-desktop-protocol` codec uses `core` alone. Its encoders lend the
 validated fields, including the original text or pixel slice, to the
 transport in wire order. The transport owns framing, allocation and I/O.
+Version 9 accepts up to 60 seconds (1920000 PCM bytes) and up to 2048
+printable ASCII bytes of prompt text. Request 14 carries a 2048-byte
+zero-padded caption followed by PCM. Retain request 12 for shorter
+caption fields. For an older host, the viewer reports a prompt beyond
+the host's limits in the window title and sends nothing. If only the
+caption is too long, it can send the audio alone.
 Version 8 lets the viewer forward history commands as text in request
 11. The destination handles them locally. Version 7 adds request 13
 followed by one byte, 0 to poll for a forwarded desktop answer and 1
