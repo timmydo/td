@@ -359,6 +359,9 @@ pub struct Shell {
     /// Count of command substitutions performed, used to decide the exit status of
     /// an assignment-only command (`x=$(cmd)` takes the last substitution's status).
     pub cmdsubst_count: u64,
+    /// The program that had this shell's place as its last act was ended by a signal,
+    /// and so was this shell.
+    pub killed: bool,
     /// Nesting depth of `errexit`-suppressed contexts (an `if`/`while`/`until`
     /// condition). Non-zero means a failing command must NOT trigger `set -e`, and
     /// it propagates into compounds nested inside the condition.
@@ -837,6 +840,7 @@ impl Shell {
             loop_depth: 0,
             run_depth: 0,
             cmdsubst_count: 0,
+            killed: false,
             errexit_suppressed: 0,
             interactive: false,
             interrupts: Interrupts::Fatal,
@@ -985,6 +989,7 @@ impl Shell {
             loop_depth: 0,
             run_depth: 0,
             cmdsubst_count: 0,
+            killed: false,
             errexit_suppressed: 0,
             interactive: false,
             interrupts: Interrupts::Fatal,
@@ -1675,6 +1680,67 @@ pub fn end_interrupted_line(sh: &mut Shell, code: i32) {
     }
 }
 
+/// How a shell ended. It is said once, as the shell ends: what comes later does not
+/// belong to the status.
+#[derive(Clone, Copy)]
+pub struct End {
+    pub status: i32,
+    /// A signal ended the shell, or the program in its place.
+    pub killed: bool,
+    /// An interrupt ended it, by itself or by a child that died of one, which is for
+    /// the shell around it too.
+    pub interrupted: bool,
+}
+
+impl End {
+    pub fn left(status: i32) -> Self {
+        Self {
+            status,
+            killed: false,
+            interrupted: false,
+        }
+    }
+
+    /// The end of `sh`, whose commands came to `result`, or what else ends it.
+    pub fn of(sh: &Shell, result: R<()>) -> R<Self> {
+        let (status, interrupted) = match result {
+            Ok(()) => (sh.status, false),
+            Err(Sig::Interrupt(code)) => (code, true),
+            Err(sig) => return Err(sig),
+        };
+        Ok(Self {
+            status,
+            killed: sh.killed || interrupted && sh.listening().pending(),
+            interrupted,
+        })
+    }
+}
+
+/// End the shell environment of `sh`, whose commands came to `result`. An interrupt
+/// skips its EXIT trap, or ends it in there.
+pub fn end_environment(sh: &mut Shell, result: R<()>) -> R<End> {
+    // Its owner may only drop it, and publish what they both write to.
+    let refused = |sh: &mut Shell| {
+        sh.allocation_status();
+        Err(Sig::Allocation)
+    };
+    let status = match End::of(sh, result) {
+        Ok(end) if end.interrupted => return Ok(end),
+        Ok(end) => end.status,
+        // A `return` has nowhere left to return to, and its operand is the status.
+        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
+        Err(Sig::Allocation) => return refused(sh),
+        // A stray break or continue goes no further.
+        Err(_) => sh.status,
+    };
+    let status = finish_environment(sh, status);
+    if sh.allocation_refused {
+        return refused(sh);
+    }
+    sh.set_status(status);
+    End::of(sh, interrupt_pending(sh))
+}
+
 /// Observe any remaining substitution workers once their owner releases its descriptors.
 pub fn finish_environment(sh: &mut Shell, status: i32) -> i32 {
     let status = if sh.allocation_refused {
@@ -1699,6 +1765,8 @@ fn run_exit_trap(sh: &mut Shell, status: i32) -> i32 {
         return status;
     };
     sh.set_status(status);
+    // The shell has yet to leave with that: no program of the action is its last.
+    sh.last_at = None;
     // The trap RUNS, which is the whole difference between this and a signal
     // death and is what the stdout rule beside it already gives. Its own first
     // command would otherwise meet the pending flag and return 141 having done

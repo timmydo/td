@@ -1753,6 +1753,48 @@ fn the_key_does_not_stop_a_nested_shell() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// A job that a signal ended leaves the terminal as it was before the job, any other
+/// as the job had set it, whatever its status.
+#[test]
+fn a_job_that_a_signal_ended_leaves_the_terminal_as_it_was(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // It ends the `$( … )` alone.
+    const IGNORED: &str =
+        "trap '' INT; exit 143 $(trap - INT; ./child -c 'kill -INT 0; read x < hold')";
+    for (end, status, echoes) in [
+        ("exit 143", 143, false),
+        ("./child -c 'kill -TERM $$'", 143, true),
+        (
+            "trap \"./child -c 'kill -INT 0; read x < hold'\" EXIT",
+            130,
+            true,
+        ),
+        (IGNORED, 143, false),
+    ] {
+        let mut shell = interactive(":")?;
+        shell.fifo("hold")?;
+        // A prompt that is killed leaves the terminal without an echo.
+        shell.shown(&format!("( ./child; {end} )"))?;
+        shell.shown("echo $$ > pid")?;
+        let prompt = std::fs::read_to_string(shell.directory.path().join("pid"))?;
+        let mut kill = std::process::Command::new("kill");
+        assert!(kill.args(["-KILL", prompt.trim()]).status()?.success());
+        shell.prompt();
+        let shown = shell.shown("echo status=$?")?;
+        assert!(shown.contains(&format!("status={status}\r\n")), "{shown:?}");
+        shell.ready("echo REA''DY; read x < /dev/tty; echo got=$x")?;
+        shell.at_rest()?;
+        shell.say("typed")?;
+        let shown = shell.transcript.through(b"got=typed\r\n");
+        assert_eq!(
+            position(&shown, b"typed\r\ngot=").is_some(),
+            echoes,
+            "{end}"
+        );
+    }
+    Ok(())
+}
+
 /// The lines of a paste that a key or an error kept from running are counted.
 #[test]
 fn the_lines_a_paste_lost_are_told() -> Result<(), Box<dyn std::error::Error>> {

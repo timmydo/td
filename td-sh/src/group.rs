@@ -51,7 +51,7 @@
 //! with no holder (`jobs::Offer`).
 
 use crate::ast::AndOr;
-use crate::exec::{Shell, Sig, Var, R};
+use crate::exec::{End, Shell, Sig, Var, R};
 use crate::fd_exec::{Child, Modes, TerminalJob};
 use crate::interrupt::{Interrupted, Interrupts, Worker, TICK, TICK_MS};
 use crate::process::{self, Subshell};
@@ -964,6 +964,10 @@ impl Program {
         }
     }
 
+    pub fn is_placed(&self) -> bool {
+        self.placed
+    }
+
     /// Wait for it to end, reporting each stop.
     pub fn wait(self, program: &mut Child) -> io::Result<ExitStatus> {
         let group = self.member.group();
@@ -1325,7 +1329,7 @@ impl Holder {
     fn run(
         self,
         sh: &mut Shell,
-        work: impl FnOnce(&mut Subshell) -> R<()> + Send + 'static,
+        work: impl FnOnce(&mut Subshell) -> R<End> + Send + 'static,
     ) -> R<GroupJob> {
         let group = self.group();
         let mut child = process::fork_shell(sh);
@@ -1347,10 +1351,12 @@ impl Holder {
             let _over = over;
             let mut child = child;
             // This waits for the job to begin.
-            let result = crate::exec::interrupt_pending(&child).and_then(|()| work(&mut child));
+            let end = match crate::exec::interrupt_pending(&child) {
+                Ok(()) => work(&mut child),
+                early => End::of(&child, early),
+            };
             Outcome {
-                result,
-                status: child.status,
+                end,
                 pipestatus: child.pipestatus(),
             }
         });
@@ -1386,18 +1392,21 @@ impl Drop for Over {
 
 /// How a job's work ended.
 pub struct Outcome {
-    pub result: R<()>,
-    pub status: i32,
+    pub end: R<End>,
     pipestatus: Option<Var>,
 }
 
 impl Outcome {
     pub fn code(&self) -> i32 {
-        match self.result {
-            Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Interrupt(code)) => code,
-            Err(Sig::Allocation) => 1,
-            _ => self.status,
+        match self.end {
+            Ok(end) => end.status,
+            Err(Sig::Exit(code) | Sig::Abort(code)) => code,
+            Err(_) => 1,
         }
+    }
+
+    pub fn killed(&self) -> bool {
+        self.end.as_ref().is_ok_and(|end| end.killed)
     }
 }
 
@@ -1447,12 +1456,15 @@ impl GroupJob {
         }
         let worker = self.worker.take().ok_or(io::ErrorKind::NotFound)?;
         let mut outcome = worker.finish().unwrap_or(Outcome {
-            result: Ok(()),
-            status: 128,
+            end: Ok(End::left(128)),
             pipestatus: None,
         });
         if let Ok(Some(signal)) = self.ended_by() {
-            outcome.result = Err(Sig::Interrupt(128 + signal));
+            outcome.end = Ok(End {
+                status: 128 + signal,
+                killed: true,
+                interrupted: true,
+            });
         }
         Ok(Some(Step::Done(outcome)))
     }
@@ -1633,7 +1645,9 @@ impl GroupJob {
                 self.modes = Modes::now().ok();
                 false
             }
-            Ok(Step::Done(outcome)) => outcome.result.is_ok() && outcome.code() < 128,
+            Ok(Step::Done(outcome)) => {
+                matches!(outcome.end, Ok(end) if !end.killed && !end.interrupted)
+            }
             Err(_) => false,
         };
         if !keep {
@@ -1702,7 +1716,10 @@ fn run_in_front(
     sh.jobs
         .make_room(&sh.allowance)
         .map_err(|_| Sig::Allocation)?;
-    let mut job = holder.run(sh, move |child| work(child))?;
+    let mut job = holder.run(sh, move |child| {
+        let result = work(child);
+        End::of(child, result)
+    })?;
     let who = sh.listening();
     let step = job.foreground(false, who);
     // One that has yet to begin never will.
@@ -1736,7 +1753,7 @@ pub fn background(sh: &mut Shell, and_or: &AndOr, text: &str) -> R<Option<u32>> 
             .rest
             .is_empty()
             .then_some(child.run_depth + u32::from(commands == 1));
-        crate::jobs::run(child, &and_or)
+        Ok(crate::jobs::run(child, &and_or))
     })?;
     job.holder.group().go(Stage::Behind);
     // One program is a job by itself, with a group that it leads.
@@ -1770,13 +1787,14 @@ pub fn finish(sh: &mut Shell, step: Step) -> R<()> {
             }
             let code = outcome.code();
             sh.set_status(code);
-            match outcome.result {
-                Err(Sig::Interrupt(_))
-                    if code != 128 + i32::from(SIGINT) || !process::dies_of_interrupt(sh) =>
+            let interrupt = 128 + i32::from(SIGINT);
+            match outcome.end {
+                Ok(end)
+                    if end.interrupted && code == interrupt && process::dies_of_interrupt(sh) =>
                 {
-                    Ok(())
+                    Err(Sig::Interrupt(code))
                 }
-                result => result,
+                end => end.map(|_| ()),
             }
         }
     }
@@ -1829,7 +1847,7 @@ mod tests {
         for holder in [holder(), ready(again)] {
             let pid = holder.id;
             let code = in_time(move || {
-                let mut job = holder.run(&mut Shell::new(), |_| Ok(())).unwrap();
+                let mut job = holder.run(&mut Shell::new(), |_| Ok(End::left(0))).unwrap();
                 loop {
                     job.go_on().unwrap();
                     if let Ok(Some(Step::Done(outcome))) = job.look(0) {
@@ -2011,7 +2029,7 @@ mod tests {
         let killed = || {
             let holder = holder();
             let (id, group) = (holder.id, holder.group());
-            let mut job = holder.run(&mut Shell::new(), |_| Ok(())).unwrap();
+            let mut job = holder.run(&mut Shell::new(), |_| Ok(End::left(0))).unwrap();
             // It stops before it does anything.
             group.state().stage = Stage::Stopped(SIGTSTP.into());
             send("KILL", id);
@@ -2129,7 +2147,7 @@ mod tests {
                 while goes() && group.state().turn == turn {
                     std::thread::yield_now();
                 }
-                Ok(())
+                Ok(End::left(0))
             };
             let job = holder.run(&mut Shell::new(), stopped).unwrap();
             job.holder.group().go(Stage::Behind);
@@ -2222,13 +2240,13 @@ mod tests {
             let here = std::sync::Arc::clone(&ran);
             let job = holder().run(&mut sh, move |_| {
                 here.store(true, Ordering::SeqCst);
-                Ok(())
+                Ok(End::left(0))
             });
             assert_eq!(matches!(job, Err(Sig::Allocation)), refused);
             if let Ok(mut job) = job {
                 job.holder.group().go(Stage::Behind);
                 let step = in_time(move || job.wait(Interrupts::Deaf).ok().flatten());
-                assert!(matches!(step, Some(Step::Done(it)) if it.result.is_ok()));
+                assert!(matches!(step, Some(Step::Done(it)) if it.code() == 0));
             }
             assert_eq!(ran.load(Ordering::SeqCst), !refused);
         }

@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::{plan_redirection, AndOr, Cmd, List, Plan, PlanError, Redir, Sep, Stage, STDOUT};
 use crate::exec::{
-    self, Ignorer, Shell, Sig, EACCES, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, R,
+    self, End, Ignorer, Shell, Sig, EACCES, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR,
+    R,
 };
 use crate::fd_exec::Gate;
 use crate::interrupt::{Interrupted, Interrupts, Worker};
@@ -926,12 +927,9 @@ fn read_file(sh: &Shell, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// Why a stage did not simply return a status.
+/// Why a stage has no end of its own.
 enum StageError {
     Allocation,
-    /// The interrupt that ended it, carried back to be re-raised on the joining
-    /// thread where the enclosing shell's own disposition decides.
-    Interrupted(i32),
     /// The OS refused a thread for it, so this stage never ran at all.
     Unstarted(String),
 }
@@ -1057,10 +1055,10 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
         }
     }
 
-    // Each stage answers with its status, or with the interrupt that ended it,
-    // and the last with the interrupts it has answered.
+    // Each stage answers with how it ended, and the last with the interrupts it has
+    // answered.
     let mut answered = sh.interrupts;
-    let outcomes: Vec<Result<i32, StageError>> = std::thread::scope(|scope| {
+    let outcomes: Vec<Result<End, StageError>> = std::thread::scope(|scope| {
         let handles: Vec<_> = stages
             .into_iter()
             .zip(cmds)
@@ -1083,27 +1081,8 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
                     // re-raised on the joining thread, where the enclosing
                     // shell's own disposition is what decides.
                     let result = exec::run_command(&mut stage, &staged.cmd);
-                    let answered = stage.answered();
-                    let status = match result {
-                        Ok(()) => stage.status,
-                        // A `return` ends the stage's subshell with its code,
-                        // which `pipefail` must see as any other status.
-                        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
-                        // A stage killed by a signal never reaches an EXIT trap,
-                        // so this returns before `run_exit_trap` rather than
-                        // through it.
-                        Err(Sig::Interrupt(code)) => {
-                            return (Err(StageError::Interrupted(code)), answered)
-                        }
-                        Err(Sig::Allocation) => return (Err(StageError::Allocation), answered),
-                        Err(_) => stage.status,
-                    };
-                    let code = exec::finish_environment(&mut stage, status);
-                    if stage.allocation_refused {
-                        (Err(StageError::Allocation), answered)
-                    } else {
-                        (Ok(code), answered)
-                    }
+                    let end = exec::end_environment(&mut stage, result);
+                    (end.map_err(|_| StageError::Allocation), stage.answered())
                 })
             })
             .collect();
@@ -1119,11 +1098,14 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
                 // command that never happened.
                 Err(e) => Err(StageError::Unstarted(exec::strerror(&e))),
                 Ok(handle) => match handle.join() {
-                    Ok((outcome, who)) => {
-                        answered = who;
+                    Ok((outcome, its)) => {
+                        answered = its;
                         outcome
                     }
-                    Err(_) => Err(StageError::Interrupted(128)),
+                    Err(_) => Ok(End {
+                        interrupted: true,
+                        ..End::left(128)
+                    }),
                 },
             })
             .collect()
@@ -1162,13 +1144,13 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
         _ => outcomes.len().saturating_sub(1),
     };
     let interrupted = outcomes.iter().skip(earlier).find_map(|o| match o {
-        Err(StageError::Interrupted(code)) => Some(*code),
+        Ok(end) if end.interrupted => Some(end.status),
         _ => None,
     });
     // Eight bits, as `set_status` stores it: an `exit 256` stage is a 0, so it
     // must not be the failure `pipefail` picks over an earlier real one.
-    let status_of = |o: &Result<i32, StageError>| match o {
-        Ok(code) | Err(StageError::Interrupted(code)) => *code & 0xff,
+    let status_of = |o: &Result<End, StageError>| match o {
+        Ok(end) => end.status & 0xff,
         Err(StageError::Unstarted(_)) => 126,
         Err(StageError::Allocation) => 1,
     };
@@ -1183,6 +1165,8 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
         outcomes.last().map_or(0, status_of)
     };
     sh.set_pipestatus(outcomes.iter().map(status_of))?;
+    let killed = matches!(outcomes.last(), Some(Ok(end)) if end.killed);
+    sh.killed = sh.is_last() && killed;
     if let Some(code) = interrupted {
         if dies_of_interrupt(sh) {
             return Err(Sig::Interrupt(code));
@@ -1204,27 +1188,15 @@ pub fn run_subshell(sh: &mut Shell, body: &List, redirs: &[Redir]) -> R<()> {
     if let (true, Some(member), Some(own)) = (sh.is_last(), &mut child.group, &mut sh.group) {
         own.hand_part(member);
     }
-    let status = match apply_redirs(&mut child, redirs) {
-        Ok(RedirOutcome::Applied(_saved)) => match exec::run_whole(&mut child, body) {
-            Ok(()) => child.status,
-            // A `return` ends the subshell with its code, as a pipeline
-            // stage's does (ash and bash both report it).
-            Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
-            // An interrupt is NOT the subshell's to keep: the terminal signals
-            // the whole foreground group, so a forked one would have died with
-            // its parent rather than reporting a status to it.
-            Err(Sig::Interrupt(code)) => return leave_clone(sh, child, code),
-            // break/continue/return that escape a subshell are confined to it.
-            Err(Sig::Allocation) => return Err(Sig::Allocation),
-            Err(_) => child.status,
-        },
+    let result = match apply_redirs(&mut child, redirs) {
+        Ok(RedirOutcome::Applied(_saved)) => exec::run_whole(&mut child, body),
         // A failed redirection skips the subshell body, and reports the fatal
         // status the child would have died of rather than the 1 `apply_redirs`
         // left — see `FATAL_REDIR_ERROR`. It also trips `set -e` where a brace
         // group's does not: ash's parser leaves a subshell's redirections on the
         // `NSUBSHELL` node instead of wrapping it in an `NREDIR`, and `NSUBSHELL`
         // reaches `checkexit`.
-        Ok(RedirOutcome::Failed) => FATAL_REDIR_ERROR,
+        Ok(RedirOutcome::Failed) => Err(Sig::Exit(FATAL_REDIR_ERROR)),
         // Anything FATAL in a target word is confined to the subshell here, and
         // that is a DIVERGENCE rather than the rule: ash calls `expredir` in
         // `evalsubshell` BEFORE it forks, so it ends the whole shell where this
@@ -1234,17 +1206,18 @@ pub fn run_subshell(sh: &mut Shell, body: &List, redirs: &[Redir]) -> R<()> {
         // where ash exits 2. Left as it is rather than fixed in passing: hoisting
         // the classification into the parent is the two-phase split, not a line.
         // bash and zsh side with td-sh on both, so ash is alone in the shape.
-        Err(Sig::Exit(code) | Sig::Abort(code)) => code,
-        Err(Sig::Interrupt(code)) => return leave_clone(sh, child, code),
-        Err(Sig::Allocation) => return Err(Sig::Allocation),
-        Err(_) => child.status,
+        Err(sig) => Err(sig),
     };
-    sh.interrupts.adopt(child.answered());
-    let status = exec::finish_environment(&mut child, status);
-    if child.allocation_refused {
-        return Err(Sig::Allocation);
+    let end = exec::end_environment(&mut child, result)?;
+    sh.killed = sh.is_last() && end.killed;
+    // An interrupt is NOT the subshell's to keep: the terminal signals
+    // the whole foreground group, so a forked one would have died with
+    // its parent rather than reporting a status to it.
+    if end.interrupted {
+        return leave_clone(sh, child, end.status);
     }
-    sh.set_status(status);
+    sh.interrupts.adopt(child.answered());
+    sh.set_status(end.status);
     Ok(())
 }
 
@@ -1912,6 +1885,7 @@ pub fn fork_shell(sh: &mut Shell) -> Subshell {
         loop_depth: 0,
         run_depth: sh.run_depth,
         cmdsubst_count: sh.cmdsubst_count,
+        killed: false,
         errexit_suppressed: sh.errexit_suppressed,
         interactive: false,
         interrupts: sh.interrupts,
@@ -1999,25 +1973,17 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
     child.capture = Some(Arc::clone(&buf));
     child.fds.set(1, Fd::WriteBuf(buf.clone()));
     let outcome = exec::run_list(&mut child, &list);
-    let status = match outcome {
-        Ok(()) => child.status,
-        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
-        // `x=$(sleep 100)` interrupted is the enclosing script's interrupt too,
-        // for the same reason a subshell's is: one signal, one process group.
-        // When it does not come out, the substitution ends with whatever it had
-        // already written -- which is what a killed fork's pipe would hold.
-        Err(Sig::Interrupt(code)) => {
-            leave_clone(sh, child, code)?;
-            return read_capture(sh, &buf);
-        }
-        Err(Sig::Allocation) => return Err(Sig::Allocation),
-        Err(_) => child.status,
-    };
-    sh.interrupts.adopt(child.answered());
-    let status = exec::finish_environment(&mut child, status);
-    if child.allocation_refused {
-        return Err(Sig::Allocation);
+    // Never in the place of `sh`, which has only the status from it.
+    let end = exec::end_environment(&mut child, outcome)?;
+    // `x=$(sleep 100)` interrupted is the enclosing script's interrupt too,
+    // for the same reason a subshell's is: one signal, one process group.
+    // When it does not come out, the substitution ends with whatever it had
+    // already written -- which is what a killed fork's pipe would hold.
+    if end.interrupted {
+        leave_clone(sh, child, end.status)?;
+        return read_capture(sh, &buf);
     }
+    sh.interrupts.adopt(child.answered());
     // BEFORE the buffer is read, because dropping the clone is what joins the
     // background jobs it started and they write into that same buffer:
     // `x=$( { sleep .1; echo hi; } & )` is `hi` in bash, whose substitution reads
@@ -2026,7 +1992,7 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
     drop(child);
     exec::interrupt_pending(sh)?;
     // Command substitution updates $? of the enclosing shell.
-    sh.set_status(status);
+    sh.set_status(end.status);
     read_capture(sh, &buf)
 }
 
@@ -2273,20 +2239,11 @@ pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<Str
         std::thread::Builder::new().stack_size(SHELL_THREAD_STACK),
         move || {
             let mut child = child;
-            let status = match exec::run_list(&mut child, &list) {
-                Ok(()) => child.status,
-                // `Return` sits with them for `jobs::spawn`'s reason: a body IS
-                // the end of a shell environment, so a `return` inside one has
-                // nowhere left to return to and its operand is the status.
-                Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
-                // Not re-raised: there is no caller left on this thread, and the
-                // body took no interrupt guard, so the signal that ended it
-                // reached the whole process anyway.
-                Err(Sig::Interrupt(code)) => code,
-                Err(Sig::Allocation) => child.allocation_status(),
-                Err(_) => child.status,
-            };
-            exec::finish_environment(&mut child, status);
+            let result = exec::run_list(&mut child, &list);
+            // There is no caller left on this thread for its status, nor for an
+            // interrupt: the body took no guard, so the signal that ended it
+            // reached the whole process anyway.
+            let _ = exec::end_environment(&mut child, result);
             child.allocation_refused
         },
     );
@@ -3034,6 +2991,8 @@ fn run_external(
     let interrupt_guard = InterruptibleChild::hold(sh);
     let who = sh.listening();
 
+    // The shell is what the program is.
+    let placed = place.as_ref().is_some_and(crate::group::Program::is_placed);
     let status = if controlled {
         let mut task = crate::fd_exec::TerminalJob::new(child, gate);
         let result = task.foreground(false, who);
@@ -3062,7 +3021,10 @@ fn run_external(
     drop(interrupt_guard);
 
     match status {
-        Ok(status) => job_status(sh, status),
+        Ok(status) => {
+            sh.killed = placed && status.signal().is_some();
+            job_status(sh, status)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(Interrupted.into()),
         Err(e) => {
@@ -3708,6 +3670,33 @@ mod tests {
             }
             assert!(complete, "{body}");
         }
+    }
+
+    /// Also where the shell that opened it is dropped, as after an interrupt.
+    #[test]
+    fn a_process_substitution_refuses_partial_capture() {
+        let mut complete = false;
+        for attempts in 0..160 {
+            let capture =
+                std::sync::Arc::new(std::sync::Mutex::new(super::CaptureBuffer::default()));
+            let mut sh = exec::Shell::new_for_test();
+            sh.fds.set(2, super::Fd::WriteBuf(capture.clone()));
+            sh.capture = Some(capture.clone());
+            sh.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
+                crate::allocation::Alloc::new(attempts),
+            )));
+            let body = "printf pre >&2; a=(more); printf done >&2";
+            let opened = super::open_procsub(&mut sh, body, false, 1);
+            drop(sh);
+            let capture = capture.lock().unwrap();
+            if opened.is_ok() && !capture.refused {
+                let shown = String::from_utf8_lossy(&capture.bytes);
+                assert_eq!(shown, "predone", "with allowance {attempts}");
+                complete = true;
+                break;
+            }
+        }
+        assert!(complete);
     }
 
     /// A `time` report the allowance refused ends the shell, however the

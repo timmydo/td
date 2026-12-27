@@ -87,9 +87,9 @@
 
 use crate::allocation::{self, FormatError, Reservations};
 use crate::ast::{AndOr, Cmd};
-use crate::exec::{self, Sig, R};
+use crate::exec::{self, End, Sig};
 use crate::fd_exec::{Child, TerminalJob};
-use crate::group::{GroupJob, Pause, Program, Step};
+use crate::group::{GroupJob, Outcome, Pause, Program, Step};
 use crate::interrupt::{Interrupted, Interrupts, Worker};
 use crate::process::{self, Subshell};
 use std::io::ErrorKind;
@@ -148,43 +148,56 @@ impl Offer {
 }
 
 pub enum Started {
-    Thread(Worker<i32>),
+    Thread(Worker<Ended>),
     Process(Child),
     /// The program of this PID, which the thread does nothing but wait for.
-    Watched(u32, Worker<i32>),
+    Watched(u32, Worker<Ended>),
 }
 
 enum Task {
-    Thread(Worker<i32>),
+    Thread(Worker<Ended>),
     /// Shares the shell's process group, so it cannot be brought to the
     /// foreground.
     Process(Child),
     /// A program in the group of the job that this shell is a part of. The thread
     /// waits for it, so that the job knows when it stops, and may outlive the shell.
-    Watched(Worker<i32>),
+    Watched(Worker<Ended>),
     Terminal(TerminalJob),
     Group(GroupJob),
-    Done(i32),
+    /// With this status, and whether a signal ended it.
+    Done(i32, bool),
     /// Another shell's, running or stopped by a signal when it was `seen`.
     Seen(Option<i32>),
 }
 
+impl From<Outcome> for Task {
+    fn from(outcome: Outcome) -> Self {
+        Self::Done(outcome.code(), outcome.killed())
+    }
+}
+
 impl Task {
+    fn done(status: std::process::ExitStatus) -> Self {
+        let (code, killed) = ended(status);
+        Self::Done(code, killed)
+    }
+
     /// The signal that stopped it, while it is stopped.
     fn stopped(&self) -> Option<i32> {
         match self {
             Self::Group(job) => job.stopped(),
             Self::Terminal(job) => job.stopped,
             Self::Seen(stopped) => *stopped,
-            Self::Thread(_) | Self::Watched(_) | Self::Process(_) | Self::Done(_) => None,
+            Self::Thread(_) | Self::Watched(_) | Self::Process(_) | Self::Done(..) => None,
         }
     }
 
     /// Collect a thread, which has ended or is about to.
     fn settle(&mut self) {
-        match std::mem::replace(self, Self::Done(128)) {
+        match std::mem::replace(self, Self::Done(128, false)) {
             Self::Thread(worker) | Self::Watched(worker) => {
-                *self = Self::Done(worker.finish().unwrap_or(128));
+                let (code, killed) = worker.finish().unwrap_or((128, false));
+                *self = Self::Done(code, killed);
             }
             other => *self = other,
         }
@@ -247,7 +260,7 @@ struct Job {
 impl Job {
     fn state(&self) -> Heard {
         match &self.task {
-            Task::Done(_) => Heard::Done,
+            Task::Done(..) => Heard::Done,
             _ if self.stopped.is_some() => Heard::Stopped,
             _ => Heard::Running,
         }
@@ -270,8 +283,14 @@ impl Job {
     }
 }
 
-/// What ended a job that did not leave with 0, in bash's words. A shell run by
-/// the job reports a signal as this same status.
+/// A status, and whether it is that of an end by a signal.
+type Ended = (i32, bool);
+
+fn ended(status: std::process::ExitStatus) -> Ended {
+    (status_code(status), status.signal().is_some())
+}
+
+/// What ended a job that has this status by a signal, in bash's words.
 fn ending(code: i32) -> Option<&'static str> {
     Some(match code.checked_sub(128)? {
         1 => "Hangup",
@@ -360,7 +379,7 @@ impl Jobs {
                 number: job.number,
                 id: job.id,
                 task: match &job.task {
-                    Task::Done(code) => Task::Done(*code),
+                    Task::Done(code, killed) => Task::Done(*code, *killed),
                     _ => Task::Seen(job.stopped),
                 },
                 stopped: job.stopped,
@@ -396,7 +415,7 @@ impl Jobs {
                 number if number == previous => 2,
                 _ => 3,
             },
-            Task::Thread(_) | Task::Watched(_) | Task::Process(_) | Task::Done(_) => 5,
+            Task::Thread(_) | Task::Watched(_) | Task::Process(_) | Task::Done(..) => 5,
         };
         self.marks = foremost(self.jobs.iter().map(|job| (job.number, rank(job))));
     }
@@ -428,19 +447,19 @@ impl Jobs {
                 }
                 Task::Process(child) => {
                     if let Ok(Some(status)) = child.poll() {
-                        job.task = Task::Done(status_code(status));
+                        job.task = Task::done(status);
                     }
                 }
                 Task::Terminal(task) => {
                     if let Ok(Some(status)) = task.observe(true) {
                         if task.exited.is_some() {
-                            job.task = Task::Done(status_code(status));
+                            job.task = Task::done(status);
                         }
                     }
                 }
                 Task::Group(group) => {
                     if let Ok(Some(Step::Done(outcome))) = group.look(0) {
-                        job.task = Task::Done(outcome.code());
+                        job.task = outcome.into();
                     }
                 }
                 _ => {}
@@ -457,7 +476,7 @@ impl Jobs {
         let collected = self
             .jobs
             .iter()
-            .filter(|j| matches!(j.task, Task::Done(_)))
+            .filter(|j| matches!(j.task, Task::Done(..)))
             .count();
         let mut excess = collected.saturating_sub(REMEMBERED);
         // Oldest first, and only the ones already collected: a job still
@@ -466,7 +485,7 @@ impl Jobs {
         // other two it gives the number back.
         let mut freed = Vec::new();
         self.jobs.retain(|j| {
-            if matches!(j.task, Task::Done(_)) && excess > 0 {
+            if matches!(j.task, Task::Done(..)) && excess > 0 {
                 excess -= 1;
                 freed.push(j.number);
                 return false;
@@ -732,7 +751,7 @@ impl Jobs {
         while let Some(at) = self.jobs.iter().position(|job| job.heard == Heard::Done) {
             let job = self.jobs.remove(at);
             self.release(job.number);
-            if let (Some(id), Task::Done(code)) = (job.id, job.task) {
+            if let (Some(id), Task::Done(code, _)) = (job.id, job.task) {
                 if self.forgotten.len() >= REMEMBERED {
                     self.forgotten.pop_front();
                 }
@@ -799,7 +818,7 @@ impl Jobs {
                 }
                 Task::Group(group) if group.stopped().is_none() => {
                     if let Some(Step::Done(outcome)) = group.wait(who)? {
-                        job.task = Task::Done(outcome.code());
+                        job.task = outcome.into();
                     }
                 }
                 _ => {}
@@ -818,7 +837,7 @@ impl Jobs {
             Task::Watched(_)
             | Task::Process(_)
             | Task::Terminal(_)
-            | Task::Done(_)
+            | Task::Done(..)
             | Task::Seen(_) => false,
         })
     }
@@ -845,22 +864,24 @@ impl Jobs {
                 if task.exited.is_none() {
                     return Ok(Some(status));
                 }
-                job.task = Task::Done(status);
+                job.task = Task::Done(status, false);
             }
-            Task::Process(child) => job.task = Task::Done(wait_process(child, who)?),
+            Task::Process(child) => job.task = Task::Done(wait_process(child, who)?, false),
             Task::Group(group) => match group.wait(who)? {
-                Some(Step::Done(outcome)) => job.task = Task::Done(outcome.code()),
+                Some(Step::Done(outcome)) => job.task = outcome.into(),
                 Some(Step::Stopped(signal)) => return Ok(Some(128 + signal)),
                 None => return Ok(None),
             },
             Task::Thread(worker) | Task::Watched(worker) => worker.wait(who)?,
-            Task::Done(_) | Task::Seen(_) => {}
+            Task::Done(..) | Task::Seen(_) => {}
         }
         let job = self.jobs.remove(at);
         self.release(job.number);
         Ok(match job.task {
-            Task::Done(code) => Some(code),
-            Task::Thread(worker) | Task::Watched(worker) => Some(worker.finish().unwrap_or(128)),
+            Task::Done(code, _) => Some(code),
+            Task::Thread(worker) | Task::Watched(worker) => {
+                worker.finish().map_or(Some(128), |(code, _)| Some(code))
+            }
             Task::Process(_) | Task::Terminal(_) | Task::Group(_) | Task::Seen(_) => None,
         })
     }
@@ -935,7 +956,7 @@ impl Jobs {
             })?;
         match self.jobs.get(at).map(|job| &job.task) {
             Some(Task::Terminal(_) | Task::Group(_)) => Ok(at),
-            Some(Task::Done(_)) => Err("job has terminated"),
+            Some(Task::Done(..)) => Err("job has terminated"),
             _ => Err("job is not under terminal control"),
         }
     }
@@ -1060,11 +1081,11 @@ fn describe(
     let mark = mark(marks, number);
     let scripted = job.text.is_empty();
     let state = match &job.task {
-        Task::Done(0) => allocation::string_in(room, "Done"),
-        Task::Done(code) if scripted => {
+        Task::Done(0, _) => allocation::string_in(room, "Done"),
+        Task::Done(code, _) if scripted => {
             allocation::format_in(room, format_args!("Done({code})")).map_err(|_| allocation::Error)
         }
-        Task::Done(code) => match ending(*code) {
+        Task::Done(code, killed) => match ending(*code).filter(|_| *killed) {
             Some(name) => allocation::string_in(room, name),
             None => allocation::format_in(room, format_args!("Exit {code}"))
                 .map_err(|_| allocation::Error),
@@ -1082,7 +1103,7 @@ fn describe(
     .map_err(|_| FormatError::Allocation)?;
     let text = &job.text;
     let after = match job.task {
-        Task::Done(_) => "",
+        Task::Done(..) => "",
         _ if job.stopped.is_some() => "",
         _ => " &",
     };
@@ -1221,21 +1242,25 @@ mod tests {
     const SLOW: &str = "i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done";
 
     /// A thread says it has ended just before the system can tell, so one waited
-    /// for is joined and not looked at.
+    /// for is joined and not looked at. Its status is no end by a signal.
     #[test]
     fn a_joined_table_holds_only_statuses() {
         for _ in 0..5000 {
             let mut jobs = Jobs::new();
-            for code in [3, 4] {
-                let worker = Worker::start(std::thread::Builder::new(), move || code).unwrap();
+            for code in [3, 143] {
+                let worker =
+                    Worker::start(std::thread::Builder::new(), move || (code, false)).unwrap();
                 jobs.add(None, Task::Thread(worker), String::new());
             }
             jobs.join_threads(Interrupts::Fatal).unwrap();
             let kept = jobs.jobs.iter().map(|job| match job.task {
-                Task::Done(code) => Some(code),
+                Task::Done(code, killed) => Some((code, killed)),
                 _ => None,
             });
-            assert_eq!(kept.collect::<Vec<_>>(), [Some(3), Some(4)]);
+            assert_eq!(
+                kept.collect::<Vec<_>>(),
+                [Some((3, false)), Some((143, false))]
+            );
         }
     }
 
@@ -1270,7 +1295,7 @@ mod tests {
     fn a_reused_pid_answers_for_the_later_job() {
         let mut jobs = Jobs::new();
         jobs.forgotten.push_back((7, 1));
-        jobs.remember(7, Task::Done(2), String::new());
+        jobs.remember(7, Task::Done(2, false), String::new());
         let mut wait = || jobs.wait_id(7, Interrupts::Deaf).ok().flatten();
         assert_eq!((wait(), wait()), (Some(2), None));
     }
@@ -1711,16 +1736,13 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
     let worker = Worker::start(
         std::thread::Builder::new().stack_size(process::SHELL_THREAD_STACK),
         move || {
-            let status = match run(&mut child, &and_or) {
-                Err(Sig::Interrupt(code)) => code,
-                _ => child.status,
-            };
+            let status = run(&mut child, &and_or).status;
             // With the descriptors it has open: a pipe among them ends with the
             // program.
             drop(child);
             match watched.recv() {
-                Ok((mut program, place)) => place.wait(&mut program).map_or(127, status_code),
-                Err(_) => status,
+                Ok((mut program, place)) => place.wait(&mut program).map_or((127, false), ended),
+                Err(_) => (status, false),
             }
         },
     )
@@ -1742,36 +1764,22 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
     })
 }
 
-/// Run `and_or` as the whole of a job, in the clone that is its shell, and leave
-/// the job's status in it. An interrupt comes back too: it does not end the
-/// shell that started the job, but a job that `fg` has brought forward is what
-/// the operator interrupted.
-pub fn run(child: &mut Subshell, and_or: &AndOr) -> R<()> {
+/// Run `and_or` as the whole of a job, in the clone that is its shell. An interrupt
+/// does not end the shell that started the job, but a job that `fg` has brought
+/// forward is what the operator interrupted.
+pub fn run(child: &mut Subshell, and_or: &AndOr) -> End {
     // NOT `run_and_or`: `&`'s operand is a node ash treats specially when it is
     // a bare compound carrying redirections. See
     // `process::run_background_operand`.
-    let result = process::run_background_operand(child, and_or);
-    let status = match result {
-        // `Return` is here beside them because a job IS the end of a shell
-        // environment: `f() { return 7 & }` has nowhere left to return TO, so 7
-        // is the job's status, which is what bash reports. Falling into the
-        // catch-all read `child.status`, which `return` never sets, and lost
-        // the 7.
-        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code) | Sig::Interrupt(code)) => code,
-        Err(Sig::Allocation) => child.allocation_status(),
-        _ => child.status,
+    let result = match process::run_background_operand(child, and_or) {
+        // The EXIT trap RUNS even for an interrupt, where that of a stage or a subshell
+        // does not, but not if the job itself has got the signal. Else the interrupt is
+        // inferred from a CHILD of the job dying, and the job itself is ending normally
+        // with 130 -- nothing killed it, so its trap is owed.
+        Err(Sig::Interrupt(code)) if !child.killed && !child.listening().pending() => {
+            Err(Sig::Exit(code))
+        }
+        result => result,
     };
-    // The EXIT trap RUNS even for that interrupt, where `run_pipeline` returns
-    // before it for an interrupted stage. The two agree on the rule and differ
-    // on the facts: a stage's interrupt is a signal that reached this process,
-    // so the stage is a shell environment ending in a signal DEATH and POSIX
-    // runs no trap for one. A job's is inferred from a CHILD of the job dying,
-    // and the job itself is ending normally with 130 -- nothing killed it, so
-    // its trap is owed.
-    let status = exec::finish_environment(child, status);
-    child.set_status(status);
-    match result {
-        Err(Sig::Interrupt(_)) => Err(Sig::Interrupt(status)),
-        _ => Ok(()),
-    }
+    exec::end_environment(child, result).unwrap_or(End::left(1))
 }

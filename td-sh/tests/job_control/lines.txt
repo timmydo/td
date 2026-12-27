@@ -20,7 +20,13 @@
 #         and td-sh knows at once what a `kill` of the line stopped
 #   last  the last command of a `( … )` is run as the subshell in bash too, but not
 #         with a redirection after another command, nor beside one with `&`
-#   exec  bash runs no EXIT trap after an `exec` that fails
+#   exec  bash runs no EXIT trap after an `exec` that fails, nor in the `{ … }` that
+#         ends a pipeline with `&`
+#   own   a program that alone gets a SIGINT and dies of it ends a `( … )` that would
+#         go on in bash, as if it had been a Ctrl-C
+#   trap  bash runs the EXIT trap of a shell that a signal ends
+#   read  Ctrl-C ends the shell that reads a `$( … )` in bash, also where what runs in
+#         there ignores it
 
 # The job that a spec names
 ( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; kill %+; is $p Z = ?0 1+Terminated 2+Running
@@ -226,3 +232,83 @@ trap '' TTIN; ( read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
 ( while :; do :; done ) > hold & exec 3< hold; kill -HUP %1; read x <&3 = ?1 1+Hangup
 ( while :; do :; done ) > hold & exec 3< hold; kill -ABRT %1; read x <&3 = ?1 1+Aborted
 ( : > up; read x < hold; : > done ) & until [ -e up ]; do :; done; kill -TSTP %1; echo 1<> hold; sleep 0.3; [ -e done ] = ?1 1+Stopped 1+Stopped ! told: 1+Stopped ?1 1+Stopped
+
+# A status is a signal only where one ended the shell, or the program in its place
+./child -c 'exit 143' & / jobs = 1+Exit ?0
+( exit 143 ) & / jobs = 1+Exit ?0
+: | ( exit 143 ) & / jobs = 1+Exit ?0
+{ ./child -c 'exit 143'; } & / jobs = 1+Exit ?0
+: | ./child -c 'kill -ABRT $$' & / jobs = 1+Aborted ?0
+{ ./child -c 'kill -ABRT $$'; } & / jobs = 1+Exit ?0
+( ./child -c 'kill -ABRT $$' ) & / jobs = 1+Aborted ?0
+( :; ./child -c 'kill -ABRT $$' ) & / jobs = 1+Aborted ?0
+( ./child -c 'kill -ABRT $$'; : ) & / jobs = 1+Done ?0
+( ./child -c 'kill -TERM $$' ) & / jobs = 1+Terminated ?0
+{ ./child -c 'kill -TERM $$'; } & / jobs = 1+Exit ?0
+( trap '' HUP; ./child -c 'kill -TERM $$' ) & / jobs = 1+Terminated ?0
+( trap '' INT; ./child -c 'kill -TERM $$' ) & / jobs = 1+Terminated ?0
+( trap : EXIT; ./child -c 'kill -TERM $$' ) & / jobs = 1+Exit ?0
+( trap : EXIT; exec ./child -c 'kill -TERM $$' ) & / jobs = 1+Terminated ?0
+trap '' INT; ( ./child -c 'kill -TERM $$' ) & / jobs = 1+Terminated ?0
+trap '' INT; ( exec ./child -c 'kill -TERM $$' ) & / jobs = 1+Terminated ?0
+trap '' INT; { exec ./child -c 'kill -TERM $$'; } & / jobs = 1+Terminated ?0
+trap '' INT; : | ./child -c 'kill -ABRT $$' & / jobs = 1+Aborted ?0
+./child -c 'kill -ABRT $$' | exit 134 & / jobs = 1+Exit ?0
+( ( exec ./child -c 'kill -ABRT $$' ); exit 134 ) & / jobs = 1+Exit ?0
+( read x < hold ) & / kill -INT %1 / jobs = 1+Interrupt ?0
+{ trap 'exit 143' EXIT; read x < hold; } & / kill -INT %1 / jobs = 1+Interrupt ?0
+
+# An EXIT trap says what a shell leaves with, but not after a signal that ends the shell
+# before it or in it
+{ trap 'exit 143' EXIT; ./child -c 'echo $$ > pid; read x < hold'; } & / kill -INT $(cat pid) / jobs = 1+Exit ?0
+{ trap 'exit 129' EXIT; ./child -c 'echo $$ > pid; read x < hold'; } & / kill -INT $(cat pid) / jobs = 1+Exit ?0
+{ trap 'exit 3' EXIT; ./child -c 'echo $$ > pid; read x < hold'; } & / kill -INT $(cat pid); wait %1 = ?3 ! told: 1+Exit ?3
+( trap 'exit 3' EXIT; ./child -c 'echo $$ > pid; read x < hold' ) & / kill -INT $(cat pid); wait %1 = ?130 ! own: 1+Exit ?3
+( ./child -c 'echo $$ > pid; read x < hold'; : ) & / kill -INT $(cat pid) / jobs = 1+Exit ?0 ! own: 1+Done ?0
+( ./child -c 'echo $$ > pid; read x < hold' ) & / kill -INT $(cat pid) / jobs = 1+Interrupt ?0
+( trap 'exit 143' EXIT; : ) & / jobs = 1+Exit ?0
+( trap 'exit 3' EXIT; read x < hold ) & / kill %1 / jobs = 1+Terminated ?0
+{ trap 'exit 143' EXIT; ./bad; } & / jobs = 1+Exit ?0
+( trap 'read y < hold' EXIT; exit 3 ) & / echo on > hold / jobs = 1+Exit ?0
+( trap 'read y < hold' EXIT; exit 0 ) & / kill %1 / jobs = 1+Terminated ?0
+{ trap 'read y < hold' EXIT; exit 0; } & / kill %1 / jobs = 1+Terminated ?0
+( trap 'read y < hold' EXIT; exit 0 ) & / kill -HUP %1 / jobs = 1+Hangup ?0
+{ trap 'read y < hold' EXIT; exit 0; } & / kill -HUP %1 / jobs = 1+Hangup ?0
+( trap 'read y < hold' EXIT; exit 0 ) & / kill -INT %1 / jobs = 1+Interrupt ?0
+{ trap 'read y < hold' EXIT; exit 0; } & / kill -INT %1 / jobs = 1+Interrupt ?0
+( trap 'read y < hold; exit 3' EXIT; : ) & / kill %1 / jobs = 1+Terminated ?0
+( trap 'read y < hold' EXIT; ./child -c 'exit 3' ) & / kill %1 / jobs = 1+Terminated ?0
+: | ( trap 'read y < hold' EXIT; exit 0 ) & / kill %1 / jobs = 1+Terminated ?0
+: | ( trap 'read y < hold' EXIT; exit 0 ) & / kill -INT %1 / jobs = 1+Interrupt ?0
+( ( trap 'read y < hold' EXIT; exit 0 ) ) & / kill %1 / jobs = 1+Terminated ?0
+( ( trap 'read y < hold' EXIT; exit 0 ); : ) & / kill %1 / jobs = 1+Terminated ?0
+( x=$( trap 'read y < hold' EXIT; exit 0 ) ) & / kill %1 / jobs = 1+Terminated ?0
+( trap "trap '' TERM; read y < hold" EXIT; exit 0 ) & / kill %1 / echo on > hold / jobs = 1+Done ?0
+( trap '' TERM; trap 'read y < hold' EXIT; exit 143 ) & / kill %1 / echo on > hold / jobs = 1+Exit ?0
+( trap "./child -c 'read y < hold'" EXIT; exit 0 ) & / kill %1 / jobs = 1+Terminated ?0
+{ trap "./child -c 'read y < hold'" EXIT; exit 0; } & / kill %1 / jobs = 1+Terminated ?0
+( trap "./child -c 'kill -TERM \$\$'" EXIT; exit 3 ) & / jobs = 1+Exit ?0
+( trap "exec ./child -c 'kill -TERM \$\$'" EXIT; exit 3 ) & / jobs = 1+Terminated ?0
+( trap 'read y < hold' EXIT; exit 0 ) / ^C / echo "?$?" = ?130 ?0
+{ trap 'read y < hold' EXIT; exit 0; } | cat / ^C / echo "?$?" = ?130 ?0
+{ trap 'read x < hold' EXIT; :; } & / fg / ^C / jobs = ?0
+( trap 'read x < hold' EXIT; : ) / ^Z / bg / kill -INT %1 / jobs = 1+Stopped 1+Interrupt ?0
+: | ( trap 'read x < hold' EXIT; : ) / ^Z / bg / kill -INT %1 / jobs = 1+Stopped 1+Interrupt ?0
+: | { trap 'read x < hold' EXIT; :; } & / kill -INT %1 / jobs = 1+Interrupt ?0 ! exec: 1+Done ?0
+
+# What ends a `$( … )`, or a program of a job, has not ended the job
+( trap '' INT; exit 143 $(trap - INT; read y < hold) ) & / kill -INT %1 / jobs = 1+Exit ?0
+( trap '' INT; x=$(trap - INT; read y < hold) ) & / kill -INT %1 / jobs = 1+Exit ?0
+: | ( trap '' INT; x=$(trap - INT; read y < hold) ) & / kill -INT %1 / jobs = 1+Exit ?0
+{ ./child -c 'echo $$ > pid; read x < hold'; } & ( until read _ _ _ _ g _ _ f _ < /proc/$(cat pid)/stat && [ $g -eq $f ]; do :; done; kill -INT $(cat pid) ) 2> err & fg %1; echo "?on=$?" = ?on=130 ?0 2+Done ! told: 2 Done ?on=130 ?0
+
+# A signal that ends a shell keeps its EXIT trap from running: all of it, not a part
+{ trap 'echo a > out; echo b > out2' EXIT; read x < hold; } & / kill -INT %1 / jobs; [ -e out ]; echo "?$?"; [ -e out2 ] = 1+Interrupt ?1 ?1 ! trap: 1+Interrupt ?0 ?0
+{ trap 'echo a > out; echo b > out2' EXIT; read x < hold; } & / kill %1 / jobs; [ -e out ]; echo "?$?"; [ -e out2 ] = 1+Terminated ?1 ?1 ! trap: 1+Terminated ?0 ?0
+( trap 'echo a > out; echo b > out2' EXIT; read x < hold ) & / kill %1 / jobs; [ -e out ]; echo "?$?"; [ -e out2 ] = 1+Terminated ?1 ?1 ! trap: 1+Terminated ?0 ?0
+{ ./child -c 'read x < hold' < <(trap 'echo a > out; echo b > out2' EXIT; read x < hold); } & / kill -INT %1 / jobs; [ -e out ]; echo "?$?"; [ -e out2 ] = 1+Interrupt ?1 ?1 ! trap: 1+Interrupt ?0 ?0
+
+# An interrupt that the EXIT trap ignores is not one for the shell around it
+( ( trap "trap '' INT; read y" EXIT; : ); echo "?s=$?" ) / ^C / on / echo "?$?" = ?s=0 ?0 ?0
+( x=$( trap "trap '' INT; read y" EXIT; : ); echo "?s=$?" ) / ^C / on / echo "?$?" = ?s=0 ?0 ?0 ! read: ?130 ?0
+( x=$( trap '' INT; read y ); echo "?s=$?" ) / ^C / on / echo "?$?" = ?s=0 ?0 ?0 ! read: ?130 ?0
