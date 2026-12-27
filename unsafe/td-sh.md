@@ -424,6 +424,8 @@ answered too.
 A job of a prompt with a group of its own keeps a count of its own, which
 the holder's reports advance, and its programs get SIGINT and SIGQUIT at
 their defaults: the terminal sends the keys to the foreground group alone.
+A Ctrl-C typed while a part of the job that a thread runs is stopped, or about
+to be, is counted once the job goes on, as a stopped process gets its SIGINT.
 A program counts as having had the key once it is in the group. A key that
 came while it was joining is taken for its own if `/proc/PID/status` says
 that it catches or ignores SIGINT, and for the list's otherwise. The keys go

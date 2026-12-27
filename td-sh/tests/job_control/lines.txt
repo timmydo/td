@@ -139,6 +139,8 @@ cat & is $! T / exit / [[ -n a ]] / exit = 1+Stopped refused left
 ( ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / ^C / jobs = ?0
 { ./child -c 'trap "" TSTP; read x < hold'; :; } | cat / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 { read x < hold; :; } | ./child -c 'trap "" TSTP; read x < hold' / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+{ read x < /dev/tty; :; } | ./child -c 'trap "" TSTP; read x < hold' / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+{ read x < /dev/tty; :; } | ./child -c 'trap "" TSTP; trap "sleep 0.1; exit 1" INT; read x < hold' / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 { echo a; read x < hold; echo b; } | ./child -c 'trap "" TSTP; cat > /dev/null' / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 ./child -c 'trap "" TSTP; read x < hold' | { read x < hold; : ; } / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 ( ./child -c 'trap "" TSTP; read x < hold' & read x < hold; : ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
@@ -163,10 +165,12 @@ f() { ./child -c 'trap "" TSTP; read x < hold'; } / ( f ) / ^Z / jobs = 1+Stoppe
 ( : ; ./child -c 'trap "" TSTP; read x < hold' 2> /dev/null ) / ^Z / ^C / jobs = ?0 ! last: 1+Stopped 1+Stopped ?0 1+Stopped
 
 # A read of the terminal that is refused
-( trap '' TTIN; read x < /dev/tty ) & / : = ?0 1+Exit
-trap '' TTIN; ( read x < /dev/tty ) & / : = ?0 1+Exit
+( trap '' TTIN; read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
+trap '' TTIN; ( read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
 ( trap '' TTIN; read x < /dev/tty; read x < hold ) & / : = ?0 1+Running
-( read x < /dev/tty ) & / : = ?0 1+Stopped 1+Stopped
+( read x < /dev/tty ) & wait %1 = ?149 1+Stopped 1+Stopped ! told: 1+Stopped ?149 1+Stopped
 ( trap '' TTIN; read x < /dev/tty ) & / : / fg = 1+Exit ?1
 ( exec 3> /dev/tty; read -u 3 x ) = ?1
-( exec 3> /dev/tty; read -u 3 x ) & / : = ?0 1+Exit
+( exec 3> /dev/tty; read -u 3 x ) & wait %1 = ?1 ! told: 1+Exit ?1
+( trap '' TTIN; read x < /dev/tty ) / ^Z / bg; wait %1 = 1+Stopped ?1 ! told: 1+Stopped 1+Exit ?1
+( trap '' TTIN; read -t 100 x < /dev/tty ) / ^Z / bg; wait %1 = 1+Stopped ?1 ! told: 1+Stopped 1+Exit ?1

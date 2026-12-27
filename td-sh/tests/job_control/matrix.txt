@@ -73,6 +73,9 @@
 #           it does so in some runs, and has the same as here in the others
 #   start   what the shell is started ignoring it ignores for good, and so does a
 #           shell that it starts. The prompt of bash hears Ctrl-C nevertheless
+#
+# Not in the table: Ctrl-\ ends a program of the job, and td-sh goes on with what
+# follows it. In bash the subshell or the stage ends too.
 
 program here none none reads KILL = rest=137 more ?0
 program here none none reads TERM = rest=143 more ?0

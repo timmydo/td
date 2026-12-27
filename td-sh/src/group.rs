@@ -387,6 +387,8 @@ struct State {
     /// A stop meant for the whole job that is not over yet: since when, and by
     /// which signal.
     suspended: Option<(Instant, i32)>,
+    /// A Ctrl-C that is yet to be counted: see `holds_back`.
+    interrupted: bool,
     /// How many `Pause`s hold the job where it is, and how many programs are
     /// about to start.
     paused: u32,
@@ -424,6 +426,7 @@ impl State {
             stage: Stage::Held,
             over: false,
             suspended: None,
+            interrupted: false,
             programs: 0,
             stopped: 0,
             parts: 0,
@@ -562,6 +565,12 @@ impl State {
         self.stopped_by().is_some() || self.suspended.is_some()
     }
 
+    /// Whether a part that a thread runs is stopped, or about to be. As with a
+    /// process, a Ctrl-C then waits until it goes on, and ends no wait of the job's.
+    fn holds_back(&self) -> bool {
+        self.stopped_by().is_some() || self.suspended.is_some() && self.parts > 0 && !self.killed()
+    }
+
     /// Whether the job's threads may do more.
     fn runs(&self) -> bool {
         matches!(self.stage, Stage::Front | Stage::Behind) && !self.stopping() && self.paused == 0
@@ -611,9 +620,18 @@ impl Group {
     }
 
     /// Under the lock, which one that waits holds until it does.
-    fn interrupt(&self, _: &mut State) {
-        self.interrupts.fetch_add(1, Ordering::SeqCst);
-        self.changed.notify_all();
+    fn interrupt(&self, state: &mut State) {
+        state.interrupted = true;
+        self.count(state);
+    }
+
+    /// Have the job's threads see a Ctrl-C that nothing holds back any more.
+    fn count(&self, state: &mut State) {
+        if state.interrupted && !state.holds_back() {
+            state.interrupted = false;
+            self.interrupts.fetch_add(1, Ordering::SeqCst);
+            self.changed.notify_all();
+        }
     }
 
     /// The holder is no more, or is not to be: what the job's threads have left to
@@ -699,10 +717,11 @@ impl Group {
         drop(self.caught_up());
     }
 
-    /// Wait until the job has the terminal, for a thread that reads it. From the
-    /// background that stops the job until it is brought forward, and is refused
-    /// once the job is over.
-    fn reach_front(&self, who: Interrupts) -> io::Result<MutexGuard<'_, State>> {
+    /// Wait until the job has the terminal, for a thread that reads it, as the
+    /// kernel serves the group in front alone. From the background that stops the
+    /// job until it is brought forward. It is refused where the thread's shell
+    /// `ignores` SIGTTIN, and once the job is over.
+    fn reach_front(&self, who: Interrupts, ignores: bool) -> io::Result<MutexGuard<'_, State>> {
         let mut state = self.state();
         state.parked += 1;
         state.weigh();
@@ -717,6 +736,9 @@ impl Group {
                 if state.stage == Stage::Front {
                     break Ok(());
                 }
+                if ignores {
+                    break Err(io::Error::from_raw_os_error(EIO));
+                }
                 state.halt(SIGTTIN);
                 if let Some(leader) = &state.leader {
                     let _ = leader.child.stop_group_for_input();
@@ -726,12 +748,6 @@ impl Group {
         };
         state.parked = state.parked.saturating_sub(1);
         reached.map(|()| state)
-    }
-
-    /// Whether the kernel would refuse a read of the terminal to a program that
-    /// `ignores` SIGTTIN, as the group in front alone gets one.
-    fn refuses(&self, ignores: bool) -> bool {
-        ignores && self.state().stage == Stage::Behind
     }
 
     /// Whether a thread of the job can read `terminal`, waiting up to `timeout_ms`
@@ -746,14 +762,11 @@ impl Group {
     ) -> bool {
         let mut left = timeout_ms;
         loop {
-            // One that is refused can still wait.
-            if !self.refuses(ignores) {
-                match self.reach_front(who) {
-                    Ok(state) if !matches!(state.typed, Typed::Byte(_) | Typed::End) => {}
-                    _ => return true,
-                }
-            } else if who.pending() {
-                return true;
+            match self.reach_front(who, ignores) {
+                Ok(state) if !matches!(state.typed, Typed::Byte(_) | Typed::End) => {}
+                // Whether there is any is answered to one that is refused it too.
+                Err(e) if timeout_ms == 0 && e.raw_os_error() == Some(EIO) => {}
+                _ => return true,
             }
             // Anyone may ask that of a terminal.
             if sys::poll_readable(terminal, left.min(TICK_MS)) != Ok(false) {
@@ -770,11 +783,8 @@ impl Group {
     pub fn read(&self, who: Interrupts, ignores: bool, terminal: RawFd) -> io::Result<Option<u8>> {
         let mut refused = false;
         loop {
-            while !self.refuses(ignores) && !self.readable(who, ignores, terminal, TICK_MS) {}
-            if self.refuses(ignores) {
-                return Err(io::Error::from_raw_os_error(EIO));
-            }
-            let mut state = self.reach_front(who)?;
+            while !self.readable(who, ignores, terminal, TICK_MS) {}
+            let mut state = self.reach_front(who, ignores)?;
             if state.typed == Typed::Nothing {
                 match state.send(FETCH) {
                     Sent::Yes => state.typed = Typed::Awaited,
@@ -826,6 +836,7 @@ impl Group {
         state.stopped = 0;
         state.placed_stopped = 0;
         state.suspended = None;
+        self.count(&mut state);
         state.resume();
         drop(state);
         self.changed.notify_all();
@@ -1047,6 +1058,7 @@ impl Member {
             state.parts = state.parts.saturating_sub(1);
             // What it left to others can go on after a stop that they lived through.
             state.weigh();
+            self.group.count(&mut state);
             drop(state);
             self.group.changed.notify_all();
         }

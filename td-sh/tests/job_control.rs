@@ -670,6 +670,7 @@ impl Fixture {
         while quiet < 3 {
             assert!(Instant::now() < deadline, "the shells do not come to rest");
             quiet += 1;
+            let (mut starts, mut stopped) = (false, false);
             for process in std::fs::read_dir("/proc")? {
                 let Ok(threads) = std::fs::read_dir(process?.path().join("task")) else {
                     continue;
@@ -680,10 +681,21 @@ impl Fixture {
                     // After the name: the state, the parent, the group, the session.
                     let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
                     let state = fields.next();
-                    if fields.nth(2) == Some(&session) && !matches!(state, Some("S" | "T" | "Z")) {
-                        quiet = 0;
+                    if fields.nth(2) != Some(&session) {
+                        continue;
+                    }
+                    match state {
+                        Some("S" | "Z") => {}
+                        Some("T") => stopped = true,
+                        Some("D") => starts = true,
+                        _ => quiet = 0,
                     }
                 }
+            }
+            // A thread starts a program in that state, and stays in it where the
+            // program is stopped before its `exec`.
+            if starts && !stopped {
+                quiet = 0;
             }
         }
         Ok(())

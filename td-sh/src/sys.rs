@@ -1278,8 +1278,9 @@ mod tests {
     }
 
     /// `record` runs, returns through `restore` and leaves the thread as it was,
-    /// and only SIGINT counts. It also answers for `execve`: the recorder is not
-    /// inherited, so a program under it dies of the signal.
+    /// and counts SIGINT and SIGTSTP, each by itself, and SIGQUIT not at all. It
+    /// also answers for `execve`: the recorder is not inherited, so a program under
+    /// it dies of the signal.
     #[test]
     fn a_recorded_signal_is_counted_and_survived() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -1294,20 +1295,29 @@ mod tests {
                 .unwrap();
             assert!(sent.success(), "kill -{signal}");
         };
-        for signo in [2, 3] {
+        for signo in [2, 3, 20] {
             assert_eq!(
                 signal_set(signo, Disposition::Record).unwrap(),
                 Some(Disposition::Default)
             );
             assert_eq!(signal_get(signo).unwrap(), Some(Disposition::Record));
         }
-        let before = interrupts();
+        let before = (interrupts(), suspends());
         kill("QUIT", std::process::id());
         kill("INT", std::process::id());
-        while interrupts() == before {
+        while interrupts() == before.0 {
             std::thread::yield_now();
         }
-        assert_eq!(interrupts(), before.wrapping_add(1));
+        assert_eq!(
+            (interrupts(), suspends()),
+            (before.0.wrapping_add(1), before.1)
+        );
+        kill("TSTP", std::process::id());
+        while suspends() == before.1 {
+            std::thread::yield_now();
+        }
+        let once = (before.0.wrapping_add(1), before.1.wrapping_add(1));
+        assert_eq!((interrupts(), suspends()), once);
         let mut reader = std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .spawn()
