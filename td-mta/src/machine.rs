@@ -3,11 +3,14 @@
 //! and the DNS servers it asks (SERVER.md, "Configuration").
 use crate::{
     acme::order::Settings,
-    config::{outbound::MAX_RESOLVERS, values},
+    config::{
+        outbound::{resolver_address, MAX_RESOLVERS},
+        values,
+    },
     ports::Error,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use td_alloc::{push_in, string_in, write_fmt_in, Budget};
+use td_alloc::{format_into, push_in, string_in, write_fmt_in, Budget};
 
 /// Where the two listening services listen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,7 +137,8 @@ impl Machine {
     }
 }
 
-/// The server a line names, which may have a port other than 53.
+/// The server a line names, which may have a port other than 53. None if a
+/// configuration cannot name it.
 fn nameserver(line: &str) -> Option<SocketAddr> {
     let mut words = line.split_ascii_whitespace();
     if words.next() != Some("nameserver") {
@@ -142,7 +146,9 @@ fn nameserver(line: &str) -> Option<SocketAddr> {
     }
     let word = words.next()?;
     let usual = word.parse().map(|server| SocketAddr::new(server, 53));
-    usual.or_else(|_| word.parse()).ok()
+    let server: SocketAddr = usual.or_else(|_| word.parse()).ok()?;
+    let mut text = [0; 64];
+    resolver_address(format_into(&mut text, format_args!("{server}")).ok()?)
 }
 
 #[cfg(test)]
@@ -189,7 +195,23 @@ mod tests {
             .map(|n| format!("nameserver 2001:db8::{n}\n"))
             .collect();
         assert_eq!(count(&many), MAX_RESOLVERS);
-        let none = machine(LINE, "# nameserver 192.0.2.1\nnameserver fe80::1%eth0\n");
-        assert_eq!(none.err(), Some(Error::NotFound));
+        for unusable in [
+            "# nameserver 192.0.2.1",
+            "nameserver",
+            "nameserver dns.example.test",
+            "nameserver fe80::1%eth0",
+            "nameserver 192.0.2.1:0",
+            "nameserver [fe80::1%2]:53",
+            "nameserver 0.0.0.0",
+            "nameserver 255.255.255.255",
+            "nameserver ff02::fb",
+            "nameserver ::192.0.2.1",
+            "nameserver ::ffff:192.0.2.1",
+            "nameserver [::ffff:192.0.2.1]:53",
+        ] {
+            let none = machine(LINE, unusable).err();
+            assert_eq!(none, Some(Error::NotFound), "{unusable}");
+            assert_eq!(count(&format!("{unusable}\nnameserver 192.0.2.1\n")), 1);
+        }
     }
 }

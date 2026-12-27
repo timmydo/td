@@ -186,18 +186,7 @@ impl Builder {
     ) -> Result<(), Error> {
         self.operation(arena, at, |this, arena| {
             values::profile_name(name).map_err(|_| err(Code::Profile, Some(at)))?;
-            let address =
-                endpoint::numeric_endpoint(address).map_err(|_| err(Code::Endpoint, Some(at)))?;
-            let ip = address.ip();
-            let invalid_destination = ip.is_unspecified()
-                || ip.is_multicast()
-                || match ip {
-                    std::net::IpAddr::V4(ip) => ip.is_broadcast(),
-                    std::net::IpAddr::V6(ip) => ip.to_ipv4().is_some() && !ip.is_loopback(),
-                };
-            if invalid_destination {
-                return Err(err(Code::Endpoint, Some(at)));
-            }
+            let address = resolver_address(address).ok_or_else(|| err(Code::Endpoint, Some(at)))?;
             let view = arena.borrowed_view().map_err(|_| invariant())?;
             for slot in this.resolvers.get(..this.count).ok_or_else(invariant)? {
                 let slot = slot.as_ref().ok_or_else(invariant)?;
@@ -300,6 +289,18 @@ impl Builder {
             owner: self.owner,
         })
     }
+}
+/// The address and port of a DNS server, if one can be there.
+pub(crate) fn resolver_address(input: &str) -> Option<SocketAddr> {
+    let address = endpoint::numeric_endpoint(input).ok()?;
+    let ip = address.ip();
+    let nowhere = ip.is_unspecified()
+        || ip.is_multicast()
+        || match ip {
+            std::net::IpAddr::V4(ip) => ip.is_broadcast(),
+            std::net::IpAddr::V6(ip) => ip.to_ipv4().is_some() && !ip.is_loopback(),
+        };
+    (!nowhere).then_some(address)
 }
 fn store(arena: &mut text::Builder<'_>, input: &str, at: Location) -> Result<text::Span, Error> {
     let handle = arena
