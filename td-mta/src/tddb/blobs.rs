@@ -80,13 +80,15 @@ pub(super) fn find(
     let Some((found, used)) = found else {
         return Ok(None);
     };
+    if used {
+        return Ok(Some(found));
+    }
     // The store's clock decides, which the upload got its time from.
     let now = db.now().map_err(snapshot::Error::Client)?;
-    let own = used
-        || singleton(db, "blob_lease", &args, |row| {
-            Ok(id(row, 0)? == *device.as_bytes() && time(row, 1)? > now)
-        })?
-        .unwrap_or(false);
+    let own = singleton(db, "blob_lease", &args, |row| {
+        Ok(id(row, 0)? == *device.as_bytes() && time(row, 1)? > now)
+    })?
+    .unwrap_or(false);
     Ok(own.then_some(found))
 }
 

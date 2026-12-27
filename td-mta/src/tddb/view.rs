@@ -256,6 +256,14 @@ pub(super) fn successor(id: [u8; 16]) -> Option<[u8; 16]> {
         .map(u128::to_be_bytes)
 }
 
+/// The key after `(at, id)` in the store's order.
+pub(super) fn next_key((at, id): (i64, [u8; 16])) -> Option<(i64, [u8; 16])> {
+    match successor(id) {
+        Some(id) => Some((at, id)),
+        None => Some((at.checked_add(1)?, [0; 16])),
+    }
+}
+
 impl View<'_, '_> {
     pub(crate) fn identity(&self) -> ViewIdentity {
         self.identity
@@ -1141,13 +1149,9 @@ impl Range {
     /// Start after `last`, and return the least id to accept at the new
     /// lower end, or none when nothing is left.
     fn resume(&mut self, (at, id): (i64, [u8; 16])) -> Option<[u8; 16]> {
-        let next = successor(id);
-        self.lower = if next.is_some() {
-            at
-        } else {
-            at.checked_add(1)?
-        };
-        (!self.is_empty()).then_some(next.unwrap_or_default())
+        let (at, id) = next_key((at, id))?;
+        self.lower = at;
+        (!self.is_empty()).then_some(id)
     }
 }
 

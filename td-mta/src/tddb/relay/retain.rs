@@ -6,7 +6,7 @@ use crate::{
     tddb::{
         change::{Calls, Id, Plan},
         service::{capacity, id},
-        view::{successor, time},
+        view::{next_key, time},
         RoleSocket,
     },
 };
@@ -165,8 +165,8 @@ fn oldest<'r>(
                 });
             }
         }
-        match (extent, successor(last.1)) {
-            (Extent::Cut, Some(next)) => (since, first) = (last.0, next),
+        match (extent, next_key(last)) {
+            (Extent::Cut, Some(next)) => (since, first) = next,
             _ => return Ok(Old::Nothing),
         }
     }

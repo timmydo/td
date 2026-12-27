@@ -28,7 +28,7 @@ use td_mta_schema::snapshot::singleton;
 const ATTACHMENTS: DraftError = DraftError::Input(draft_input::Error::Property("attachments"));
 const FOLDER: DraftError = DraftError::Input(draft_input::Error::Property("mailboxIds"));
 
-/// How long the store may take over one draft.
+/// How long reading one draft of a mail program may take.
 const CREATE_MS: u64 = 10_000;
 
 fn store(error: Error) -> DraftError {

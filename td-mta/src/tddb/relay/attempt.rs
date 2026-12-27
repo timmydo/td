@@ -24,7 +24,7 @@ use crate::{
     tddb::{
         change::{Calls, Id},
         service::{capacity, id, sequence_within, uint},
-        view::{digest, read_body, successor, time},
+        view::{digest, next_key, read_body, time},
         RoleSocket,
     },
     tls_io::TlsWireStorage,
@@ -484,7 +484,7 @@ pub(super) fn first_due(
             Ok(())
         })?;
         if extent == Extent::Cut {
-            after = successor(last.1).map(|from| (last.0, from));
+            after = next_key(last);
         }
     }
     Ok(first)
