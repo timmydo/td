@@ -2843,6 +2843,23 @@ fn session_loop(line: Line, plan: &Plan, guard: Option<TerminalGuard>) -> Result
     // meanwhile is no command for the shell that ran this.
     let kept =
         lifeline.is_some() && session.exit_code.is_none() && outcome.as_ref().is_err_and(line_lost);
+    let mut look = |event| match event {
+        Event::Packet { payload, .. } if lost => {
+            dropped_output |= matches!(
+                payload.first(),
+                Some(&(msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA))
+            );
+            closed |= payload.first() == Some(&msg::CHANNEL_CLOSE);
+            if let Some(found) = ExitReport::in_packet(&payload) {
+                report = Some(found);
+            }
+        }
+        Event::TransportEnded(error) if lost => transport_end = Some(error),
+        Event::SinkBroken { error, .. } if error.kind() != io::ErrorKind::BrokenPipe => {
+            stdout_failure = Some(error);
+        }
+        _ => {}
+    };
     finish_output(
         || {
             if let Some(guard) = session.guard.as_mut().filter(|_| !kept) {
@@ -2855,24 +2872,13 @@ fn session_loop(line: Line, plan: &Plan, guard: Option<TerminalGuard>) -> Result
             escaped: &escaped,
             patience: FAREWELL_WRITE,
         },
-        &mut |event| match event {
-            Event::Packet { payload, .. } if lost => {
-                dropped_output |= matches!(
-                    payload.first(),
-                    Some(&(msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA))
-                );
-                closed |= payload.first() == Some(&msg::CHANNEL_CLOSE);
-                if let Some(found) = ExitReport::in_packet(&payload) {
-                    report = Some(found);
-                }
-            }
-            Event::TransportEnded(error) if lost => transport_end = Some(error),
-            Event::SinkBroken { error, .. } if error.kind() != io::ErrorKind::BrokenPipe => {
-                stdout_failure = Some(error);
-            }
-            _ => {}
-        },
+        &mut look,
     );
+    // The write that the reader's shutdown broke can be back before the reader has said
+    // why.
+    while let Some(event) = receiver.recv_until_ended() {
+        look(event);
+    }
     // The sinks are closed by now, so output in that queue has nowhere to go, and a
     // success on top of it would say the command's output had all arrived.
     if let Some(error) = stdout_failure {

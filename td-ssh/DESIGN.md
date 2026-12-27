@@ -564,8 +564,9 @@ lookup and recording, as OpenSSH does, so a hashed pin cannot be missed by case;
 Exit status is the remote status, or 255 for a local or protocol failure, and 255
 after a `~.`. A status already received stands if the connection is then lost: the
 reader shuts the socket down when it ends, so that a write the core is blocked in ends
-too, and the way out looks through what was queued behind that write for an
-`exit-status` or `exit-signal` before dropping it. Only the last of those counts, so a
+too, and the way out waits for the reader to say why it ended, which it does next,
+and looks through what was queued behind that write for an `exit-status` or
+`exit-signal` before dropping it. Only the last of those counts, so a
 peer's flood costs no memory. If output was queued with it, that output is lost and
 the status does not stand: the client says so and exits 255, since a success would
 claim all of it arrived.

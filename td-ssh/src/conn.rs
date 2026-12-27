@@ -104,6 +104,8 @@ pub struct Flow {
     state: Mutex<FlowState>,
     changed: Condvar,
     arrivals: AtomicU64,
+    /// The reader has ended the connection, and the core has yet to take why.
+    end_due: AtomicBool,
 }
 
 struct FlowState {
@@ -123,6 +125,7 @@ impl Flow {
             }),
             changed: Condvar::new(),
             arrivals: AtomicU64::new(0),
+            end_due: AtomicBool::new(false),
         })
     }
 
@@ -272,7 +275,17 @@ impl EventReceiver {
         Ok(event)
     }
 
+    /// The next event while the reader has ended the connection and why is yet to be
+    /// taken. It sends that next, and waits for no more than room to.
+    pub fn recv_until_ended(&self) -> Option<Event> {
+        let due = self.flow.end_due.load(Ordering::SeqCst);
+        due.then(|| self.recv().ok()).flatten()
+    }
+
     fn taken(&self, event: &Event) {
+        if matches!(event, Event::TransportEnded(_)) {
+            self.flow.end_due.store(false, Ordering::SeqCst);
+        }
         let cost = event.cost();
         if cost > 0 {
             self.flow.release(cost);
@@ -394,6 +407,7 @@ pub fn spawn_reader<R: Read + Send + 'static>(
             Err(error) => {
                 // A protocol error leaves the core a socket to say so on.
                 if matches!(error, Error::Io(_)) {
+                    events.flow().end_due.store(true, Ordering::SeqCst);
                     at_end();
                 }
                 let _ = events.send(Event::TransportEnded(error));
@@ -1661,6 +1675,30 @@ mod tests {
             Ok(Event::TransportEnded(Error::Io(_)))
         ));
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    /// A core whose write that broke finds no end queued yet, and what comes before it.
+    #[test]
+    fn an_end_that_is_yet_to_be_queued_is_waited_for() {
+        let (events, receiver) = event_channel();
+        assert!(receiver.recv_until_ended().is_none());
+        let (told, closed) = sync_channel(1);
+        let wire = framed(&[msg::IGNORE]);
+        let _keys = spawn_reader(PacketReader::new(Cursor::new(wire)), events, move || {
+            told.send(()).unwrap();
+            // Long enough that a look at the queue would be over before the end is in it.
+            thread::sleep(Duration::from_millis(50));
+        });
+        closed.recv_timeout(PATIENCE).unwrap();
+        assert!(matches!(
+            receiver.recv_until_ended(),
+            Some(Event::Packet { .. })
+        ));
+        assert!(matches!(
+            receiver.recv_until_ended(),
+            Some(Event::TransportEnded(Error::Io(_)))
+        ));
+        assert!(receiver.recv_until_ended().is_none());
     }
 
     /// A protocol error is the core's to send a `DISCONNECT` about.
