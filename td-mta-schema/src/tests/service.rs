@@ -501,6 +501,30 @@ fn acme_claims_are_exclusive() {
     });
 }
 
+#[test]
+fn a_certificate_no_service_shows_is_forgotten() {
+    with_world(32, |m, _, e, _| {
+        let mut rows = vec![];
+        for slot in 0..16 {
+            let profile = format!("p{slot}");
+            seed_acme(m, e, &mut rows, slot, &profile, A_OWNER, NOW + 1000);
+        }
+        // As many bindings as there can be, one of them to the last.
+        for login in ["td_mta_frontend", "td_mta_receive", "td_mta_relay"] {
+            let names = (0..16).map(|n| txt(&format!("a{n}"))).collect::<Vec<_>>();
+            let mut names = names;
+            if login == "td_mta_relay" {
+                names[15] = txt("p15");
+            }
+            let bind = vec![s(login), a(id(VERSION)), A::Arr(names)];
+            ok(m.txn(e, OWNER, &[("s7_certificate_bindings", bind)]));
+        }
+        ok(m.txn(e, OWNER, &[("acme_forget", vec![s("p3")])]));
+        let kept = m.query(e, OWNER, "acme_slots", &[]);
+        assert_eq!(kept, [[V::U(3), txt("p3")], [V::U(15), txt("p15")]]);
+    });
+}
+
 fn save_call(profile: &str, owner: u8, revision: u64, state: &[u8]) -> Call {
     (
         "acme_save",

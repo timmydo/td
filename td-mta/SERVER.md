@@ -410,7 +410,8 @@ does in the store before it does it, so a restart goes on where it ended and
 asks for nothing twice. It renews about halfway through the certificate's life
 and tries again after a failure, at first after a minute and later after up to
 six hours, or when the authority says. The other services use a new certificate
-within 30 seconds.
+within 30 seconds. The name can change as often as it has to: accepting the
+terms for a new one forgets every certificate but the one shown until then.
 
 The server accepts no mail and serves no client before it has a certificate. A
 failed renewal keeps the current certificate, notes the reason in the

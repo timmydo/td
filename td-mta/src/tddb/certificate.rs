@@ -94,8 +94,11 @@ fn known(
 impl Owner<'_> {
     /// Agree to the terms of the machine's certificate authority, which is
     /// asked for nothing before. The configuration is selected again so that
-    /// the services may read the certificate.
+    /// the services may read the certificate. Of those before it only the one
+    /// they show now stays.
     pub fn accept_terms(&mut self, machine: &Machine) -> Result<(), Failure> {
+        let own = [Arg::Value(Value::Text(&machine.certificate))];
+        self.change(&[("acme_forget", &own)])?;
         let (known, used) = self.read(|db| {
             let mut used = 0u16;
             snapshot::known(db, "acme_slots", &[], (16, 1), |row| {

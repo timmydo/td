@@ -3472,6 +3472,18 @@ command acme_publish(profile text(64), owner bytes(16), revision u64,
         where profile = $profile;
 }
 
+-- Forgets the certificates that no service shows, but for `profile`,
+-- which is about to be claimed: the table has room for 16. The bindings
+-- of three logins are 48 at most, so each scan is whole.
+command acme_forget(profile text(64)) for owner {
+    delete from acme_profiles
+        where profile != $profile
+            and not exists(select login from certificate_bindings as b
+                where b.profile = acme_profiles.profile
+                scan 49)
+        limit 16 scan 17;
+}
+
 -- ---- service materials --------------------------------------------------
 --
 -- Each service reads the materials and certificates bound to its own

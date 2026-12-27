@@ -430,3 +430,33 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     let pause = known.next_ms - authority.given_up.unwrap();
     assert!((60_000..90_000).contains(&pause), "{pause}");
 }
+
+/// Each new host name, contact or authority is a set of names of its own.
+#[test]
+fn the_server_can_change_its_name_as_often_as_it_likes() {
+    let _configuration = crate::config::preimage::tests::lock();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    let names: Vec<_> = (0..20)
+        .map(|number| machine(&budget, &format!("mx{number}.example.test")))
+        .collect();
+    for name in &names {
+        owner.accept_terms(name).unwrap();
+    }
+    let kept: Vec<_> = names
+        .iter()
+        .map(|name| owner.certificate(name).unwrap().is_some())
+        .collect();
+    // The services show the last but one until they have seen the change.
+    assert_eq!(kept.iter().position(|kept| *kept), Some(18));
+    assert!(kept[19]);
+}

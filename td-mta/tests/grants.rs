@@ -54,6 +54,8 @@ const SHARED: Shared = &[
         "certificate",
         &[
             ("acme_claim", "acme"),
+            // Accepting the terms.
+            ("acme_forget", ""),
             ("acme_profile", "acme"),
             ("acme_publish", "acme"),
             ("acme_save", "acme"),

@@ -2834,6 +2834,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("acme_claim", "acme owner"),
     ("acme_save", "acme owner"),
     ("acme_publish", "acme owner"),
+    ("acme_forget", "owner"),
     ("service_certificate", "frontend receive"),
     ("service_certificate_generations", "frontend receive"),
     ("service_material", "relay"),
