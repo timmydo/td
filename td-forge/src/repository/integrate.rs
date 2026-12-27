@@ -12,6 +12,7 @@ mod large;
 mod light;
 mod mirror;
 pub(super) use mirror::check_name;
+mod notes;
 pub(super) mod opinion;
 mod order;
 mod overrides;

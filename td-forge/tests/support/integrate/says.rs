@@ -318,3 +318,74 @@ fn an_older_pass_with_no_landing_in_sight_leads_to_its_log() {
         "{html}"
     );
 }
+
+/// A landing pass on a machine too small for what main would then hold.
+#[cfg(debug_assertions)]
+fn land_without_room(line: &Line) {
+    let mut pass = line.f.command(LAND);
+    let r = pass.env("TD_FORGE_TEST_MEMORY", "1").output().unwrap();
+    assert!(r.status.success() && r.stdout.is_empty(), "{r:?}");
+}
+
+// Only a debug build takes the allowed memory from the environment.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires host Git"]
+fn a_full_repository_is_named_where_an_approved_pr_waits_for_room() {
+    const FULL: &str = "but the repository is full: ";
+    const DO: &str = "once the operator makes room with repack-main or more memory";
+    let line = three("branch");
+    let notes = || {
+        let names = fs::read_dir(line.f.scratch.join("repo")).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with("no-room-")).count()
+    };
+    line.check("pass");
+    line.approve(TOPIC);
+    line.approve(OTHER);
+    let own = format!("Checks passed, {FULL}lands {DO}");
+    let behind = format!("Waiting for approved PRs that passed, {FULL}they land {DO}");
+    let says = |topic: &str| {
+        let row = row(&view(&line.f, ""), topic).to_owned();
+        [visible(&page(&line, topic)), row]
+    };
+    assert_eq!(told(&line, TOPIC)[1], "Checks passed: lands in its turn");
+    assert!(order::said(&line.f, OTHER)
+        .starts_with("Waiting for approved PRs that are checked or land"));
+    for _ in 0..2 {
+        land_without_room(&line);
+        assert_eq!(notes(), 1);
+        assert_eq!(told(&line, TOPIC), ["1", &own]);
+        assert!(order::said(&line.f, OTHER).starts_with(&behind));
+        for text in says(TOPIC) {
+            assert!(text.contains(&own), "{text}");
+        }
+        for text in says(OTHER) {
+            assert!(text.contains(&behind), "{text}");
+        }
+    }
+    // What keeps it back before that is told first.
+    line.f.run(&["pause-landing", "repo"]);
+    assert_eq!(told(&line, TOPIC)[1], "Automatic landing is paused");
+    line.f.run(&["resume-landing", "repo"]);
+    act(&line.f, "hold-landing", TOPIC);
+    assert!(!order::said(&line.f, OTHER).contains(FULL));
+    act(&line.f, "release-landing", TOPIC);
+    // Once there is room it lands, and nothing is left behind.
+    assert_eq!(line.land(), [TOPIC]);
+    assert_eq!(notes(), 0);
+    line.approve(THIRD);
+    line.check("pass");
+    land_without_room(&line);
+    for (topic, place, with) in [(OTHER, "1", "third"), (THIRD, "2", "other")] {
+        let own = format!("Passed together with 1 other approved PR, {FULL}lands {DO}");
+        assert_eq!(told(&line, topic), [place, &own]);
+        let own = format!("{FULL}lands {DO}");
+        let [page, row] = says(topic);
+        let whole = format!("Passed together with work/{with}, {own}");
+        assert!(page.contains(&whole), "{page}");
+        assert!(row.contains(&own), "{row}");
+    }
+    assert_eq!(line.land(), [OTHER, THIRD]);
+    assert_eq!(notes(), 0);
+}

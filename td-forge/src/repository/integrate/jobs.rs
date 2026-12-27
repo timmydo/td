@@ -421,7 +421,7 @@ fn claim(
                 // It waits, and no other for it.
                 Err(e) => {
                     if group.is_none() && large::is(&e) {
-                        large::note(path, ticket)?;
+                        notes::LARGE.set(path, ticket)?;
                     }
                     let key = group.map_or(ticket, |_| GROUP);
                     retries.failed(admission, key, key, Instant::now());

@@ -29,6 +29,9 @@ const GIVEN_UP: &str =
     "Check ended twice without a result: lands once a new push or a retry passes";
 const SEARCHED: &str = "Failed together with others, which are checked in halves to find why";
 const FIX: &str = "Waiting for a fix: a review asks for one";
+/// What follows that the checks passed, where there is no room.
+pub(in super::super) const NO_ROOM: &str = ", but the repository is full: \
+lands once the operator makes room with repack-main or more memory";
 
 impl Mark {
     /// Whether only a review keeps it out of the line.
@@ -101,6 +104,10 @@ impl Mark {
                 _ if self.reviewing() => Waits {
                     then,
                     ..says("Waiting for another review")
+                },
+                (_, None) if self.no_room => Waits {
+                    then: NO_ROOM,
+                    ..says("Checks passed")
                 },
                 (_, None) => says("Checks passed: lands in its turn"),
                 _ if self.consent.searched.is_some() => says(SEARCHED),

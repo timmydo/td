@@ -394,7 +394,9 @@ The forge keeps main small enough to verify whole in half of its
 machine's memory ([How large main may
 grow](DESIGN.md#how-large-main-may-grow)). Past that every push and
 landing that adds to it is refused with `the repository is full` and the
-sizes. Nothing is lost, and reading goes on. See how far it is:
+sizes. Nothing is lost, and reading goes on. Approved PRs say on their
+pages that they wait for room. Once there is some they land by themselves,
+the first within five minutes. See how far it is:
 
 ```sh
 ssh operator main-size

@@ -153,6 +153,8 @@ pub(super) struct Plan {
     above: Vec<u64>,
     /// The line waits for those of it that are checked or land now.
     under_way: bool,
+    /// Some of those cannot land, as the repository is full.
+    no_room: bool,
     /// Some of the line land or are prepared now, which takes seconds.
     pub(super) settling: bool,
     /// An update waits for the running full checks, and no other starts.
@@ -181,6 +183,8 @@ impl Patience {
 pub(super) enum Said {
     /// The approved PRs that are checked or land now.
     Line,
+    /// The same, where the repository is full.
+    Room,
     /// The restart that an installed update waits for.
     Restart,
     /// A builder, after so many other checks.
@@ -192,6 +196,10 @@ impl std::fmt::Display for Said {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Line => "Waiting for approved PRs that are checked or land now",
+            Self::Room => {
+                "Waiting for approved PRs that passed, but the repository is full: \
+                 they land once the operator makes room with repack-main or more memory"
+            }
             Self::Restart => "Waiting for the forge to restart",
             Self::Turn(0) => "Waiting for a builder: it is next",
             Self::Turn(1) => "Waiting for a builder: 1 check goes first",
@@ -302,7 +310,7 @@ impl Push {
         landing: bool,
     ) -> Result<Self, Failure> {
         let large = match (&found, &item.prepared) {
-            (Some(_), Some(p)) => large::noted(root, &p.ticket)?,
+            (Some(_), Some(p)) => notes::LARGE.has(root, &p.ticket)?,
             _ => false,
         };
         Ok(Self {
@@ -370,6 +378,9 @@ impl Plan {
             why: Vec::new(),
             above: Vec::new(),
             under_way: landing && group::under_way(items, marks),
+            no_room: marks
+                .iter()
+                .any(|m| m.no_room && matches!(m.place, Place::Nth(_))),
             settling: landing && group::settling(items, marks),
             restart: restart::held(),
         };
@@ -438,6 +449,7 @@ impl Plan {
             why: Vec::new(),
             above: Vec::new(),
             under_way: false,
+            no_room: false,
             settling: false,
             restart: false,
         })
@@ -475,7 +487,10 @@ impl Plan {
             return Some(Said::Restart);
         }
         if self.waits(own) {
-            return Some(Said::Line);
+            return Some(match self.no_room {
+                true => Said::Room,
+                false => Said::Line,
+            });
         }
         let run = |s: &Step| s.together.filter(|_| s.kind != Kind::Record);
         let own = run(own);
@@ -810,6 +825,7 @@ mod tests {
         let mut plan = Plan {
             above: Vec::new(),
             under_way: false,
+            no_room: false,
             settling: false,
             restart: false,
             steps: vec![
@@ -848,6 +864,12 @@ mod tests {
         }
         assert_eq!(said(0), "Waiting for a builder: 1 check goes first");
         assert_eq!(said(2), "Waiting for a builder: 2 checks go first");
+        // What passed may lack the room to land.
+        plan.no_room = true;
+        let said = |n| plan.say(n).map(|s| s.to_string()).unwrap_or_default();
+        for (at, full) in [(1, true), (4, true), (0, false), (2, false), (3, false)] {
+            assert_eq!(said(at).contains("the repository is full"), full, "{at}");
+        }
     }
 
     #[test]

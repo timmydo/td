@@ -63,6 +63,7 @@ fn waits(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> 
         Some(group) if mark.gate.allowed && !mark.gate.wait => {
             let others = group.more.saturating_add(1);
             let (did, then) = match group.check.state {
+                "pass" if mark.no_room => ("Passed", standing::NO_ROOM),
                 "pass" => ("Passed", "; landing"),
                 _ => ("Checked", ""),
             };

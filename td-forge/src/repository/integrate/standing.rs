@@ -15,7 +15,7 @@ pub(super) use policy::{
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
 use td_git::pack::{Error, Revision};
-pub(super) use waits::PART;
+pub(super) use waits::{NO_ROOM, PART};
 
 /// One active standing approval.
 pub(super) struct Consent {
@@ -166,6 +166,8 @@ pub(super) struct Mark {
     pub(super) place: Place,
     /// The open group it is in, once told.
     pub(super) group: Option<group::Together>,
+    /// It could land but for the room, once looked at.
+    pub(super) no_room: bool,
 }
 
 /// The full check a candidate has not passed on the main it lands on,
@@ -263,6 +265,7 @@ impl Mark {
             part: false,
             place: Place::Out,
             group: None,
+            no_room: false,
         }
     }
 }
@@ -275,6 +278,7 @@ pub(super) fn marks(
     items: &[queue::Item],
 ) -> Result<(Pause, Vec<Mark>), Failure> {
     let short = |_| Failure::Refs(refs::Error::Allocation);
+    let root = directory(path)?;
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
@@ -304,6 +308,9 @@ pub(super) fn marks(
             line::order(&mut list);
             if !list.is_empty() {
                 group::tell(admission, db, &mut list)?;
+            }
+            for mark in &mut list {
+                mark.see_room(&root)?;
             }
             Ok((pause(db)?, list))
         })
@@ -1336,9 +1343,12 @@ fn one(
     if retries.waits(&consent.id, &ticket, Instant::now()) {
         return Ok(false);
     }
+    // One of a group keeps back the rest.
+    let noted = ready.vouched.map_or(ticket, |_| ready.proof.key);
     match attempt(admission, path, consent, &ready, out) {
         Err(e) if waits(&e) => {
             report(&consent.topic, "landing", &e);
+            note_room(path, &consent.topic, &noted, e.is_full());
             let now = Instant::now();
             let failed = retries.landing(admission, &consent.id, &ticket, now, &e);
             if ready.vouched.is_some() && failed {
@@ -1346,7 +1356,22 @@ fn one(
             }
             Ok(false)
         }
-        result => result,
+        Ok(landed) => {
+            note_room(path, &consent.topic, &noted, false);
+            Ok(landed)
+        }
+        displaced => displaced,
+    }
+}
+
+/// Leave for the pages whether the last try found no room.
+fn note_room(path: &Path, topic: &str, id: &[u8; 32], none: bool) {
+    let done = match none {
+        true => notes::NO_ROOM.set(path, id),
+        false => notes::NO_ROOM.clear(path, id),
+    };
+    if let Err(e) = done {
+        report(topic, "noting the room for", &e);
     }
 }
 

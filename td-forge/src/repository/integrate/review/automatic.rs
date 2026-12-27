@@ -43,8 +43,12 @@ pub(super) fn names<'a>(
     Ok(())
 }
 
-/// What the branch's group does.
-fn together(page: &mut Page<'_, impl Reservations>, group: &group::Together) -> Render {
+/// What the branch's group does. `no_room` says why one that passed waits.
+fn together(
+    page: &mut Page<'_, impl Reservations>,
+    group: &group::Together,
+    no_room: bool,
+) -> Render {
     let (did, then) = match (group.check.state, &group.first) {
         ("pass", None) => ("Passed", "; landing"),
         (_, None) => ("Checking", ""),
@@ -58,7 +62,7 @@ fn together(page: &mut Page<'_, impl Reservations>, group: &group::Together) -> 
         1 => page.text(" and 1 other")?,
         n => page.markup(format_args!(" and {n} others"))?,
     }
-    page.text(then)
+    page.text(if no_room { standing::NO_ROOM } else { then })
 }
 
 /// What landing a PR by hand costs the other approved ones.
@@ -137,7 +141,7 @@ fn words(
         page.text("Automatic landing is off: ")?;
         off(page, switch.policy)?;
     } else if let (true, Some(group)) = (mark.gate.allowed && !mark.gate.wait, &mark.group) {
-        together(page, group)?;
+        together(page, group, mark.no_room)?;
     } else {
         let waits = mark.wanting(state);
         page.markup(format_args!("{waits}"))?;

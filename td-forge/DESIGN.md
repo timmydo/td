@@ -928,6 +928,15 @@ same statuses, and no candidate is noted as too large for it: that too says
 nothing of the branch. An automatic landing stays approved and is tried
 again, and a [group](#a-group) that passed stays open for it.
 
+Only the process that lands knows of such a refusal. For the pages and
+`checks` it leaves the empty file `no-room-ID` in the repository's directory,
+ID being the candidate's ticket or the group's key. The next try that ends
+otherwise removes it, so once there is room it can stand for up to five
+minutes more, the longest wait between two tries. While it is there, the
+approved PR, or each of the group, says that the repository is full and what
+the operator can do, and so does what waits behind them in the line. Such
+files go after 30 days, when another is written.
+
 Reading, `fsck`, `repack-main`, exports and restores are never refused
 for this: a forge moved to a smaller machine still serves what it has.
 An unlanded result a stacked PR goes on is not judged either, as main

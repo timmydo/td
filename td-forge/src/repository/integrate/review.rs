@@ -1324,6 +1324,7 @@ fn detail<W: Write>(
                 let told = group::tell(page.admission, db, mark.as_mut_slice())?;
                 if let Some(mark) = &mut mark {
                     mark.part = part;
+                    mark.see_room(&directory(path)?)?;
                 }
                 let next = mark.as_ref().and_then(|m| m.group.as_ref());
                 let next = next.is_some_and(|g| g.next);

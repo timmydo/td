@@ -101,6 +101,18 @@ impl Mark {
     fn lands(&self) -> bool {
         self.check() == "pass" && self.may()
     }
+
+    /// Read whether the last try to land it, or the next of its group, found
+    /// no room.
+    pub(super) fn see_room(&mut self, root: &File) -> Result<(), Failure> {
+        let passed = match &self.group {
+            Some(group) => (group.check.state == "pass").then_some(group.key),
+            None => self.ticket.filter(|_| self.lands()),
+        };
+        let noted = passed.map(|id| notes::NO_ROOM.has(root, &id));
+        self.no_room = noted.transpose()?.unwrap_or(false);
+        Ok(())
+    }
 }
 
 /// Whether some of the line are checked or about to land, whose landing
@@ -270,7 +282,7 @@ fn chain<'a>(
             continue;
         };
         // With it the group would be too large as well.
-        if large::noted(&root, &ticket)? {
+        if notes::LARGE.has(&root, &ticket)? {
             continue;
         }
         let id = ticket;
