@@ -10,7 +10,10 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-const RESULT: u64 = 512 * 1024;
+/// Room on the job's disk for the guest's reply and, in its last sector, the
+/// word that it is whole. The file is sparse.
+const RESULT: u64 = 8 << 20;
+const _: () = assert!(4 + record::LIMIT + 32 + passes::ANSWERS_LIMIT + 512 <= RESULT as usize);
 const COMMIT: &[u8] = b"td-forge guest 1\n";
 // After it, what became of the data disk, or nothing: it holds what the
 // check built and is whole, or the guest could not mount it.
@@ -1803,6 +1806,16 @@ mod tests {
         file.seek(SeekFrom::Start(INPUT + 4))?;
         file.write_all(b"x")?;
         assert!(read().is_err());
+        // The longest report, and the answers of 5000 steps after it.
+        let report = vec![b'r'; record::LIMIT];
+        let steps = format!("pass {}\n", "a".repeat(64)).repeat(5000);
+        file.seek(SeekFrom::Start(INPUT))?;
+        transfer::send(&mut file, &report)?;
+        file.write_all(&Sha256::digest(&report))?;
+        file.write_all(steps.as_bytes())?;
+        assert!(
+            read().is_ok_and(|(data, answers, _)| data == report && answers == steps.as_bytes())
+        );
         file.seek(SeekFrom::Start(INPUT))?;
         file.write_all(&u32::MAX.to_be_bytes())?;
         assert!(read().is_err());

@@ -477,10 +477,15 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     }
     // Standard input is the manifest pipe; only ready gets a copy of it.
     let manifest = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let mut limit = [0; 20];
+    let limit =
+        format_into(&mut limit, format_args!("{}", record::MANIFEST)).map_err(|_| invalid())?;
     let mut cmd = Command::new(BUILDER);
     cmd.env("RUSTC", "/toolchain/bin/rustc")
         .env("TD_CHECK_FORGE_LIVE_LOG", "1")
         .env("TD_CHECK_FORGE", "1")
+        // A builder from before the name writes 64 KiB at most.
+        .env("TD_CHECK_FORGE_MANIFEST_BYTES", limit)
         .stdin(Stdio::from(manifest));
     cmd.current_dir("repo")
         .args(["ready", "--forge", "--base", job.against]);

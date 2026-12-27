@@ -109,8 +109,17 @@ fn timings(page: &mut Page<'_, impl Reservations>, manifest: &[u8]) -> Result<()
     let t = ready::manifest_totals(manifest);
     page.text(
         "<h2>Where the time went</h2><p>From the builder's manifest. Times of \
-         checks that ran side by side add up past the whole run.</p><dl>",
+         checks that ran side by side add up past the whole run.</p>",
     )?;
+    let omitted = ready::manifest_omitted(manifest);
+    if omitted > 0 {
+        page.markup(format_args!(
+            "<p id=\"omitted\"><strong>{omitted} answers are missing from the manifest.</strong> \
+             What follows counts without them. If the check failed, a step among them may be \
+             why.</p>"
+        ))?;
+    }
+    page.text("<dl>")?;
     for (title, millis) in [
         ("Whole ready", t.ready_ms),
         ("Preflight steps", t.preflights_ms),
@@ -203,6 +212,12 @@ end 3 0\n";
         }
         let (slowest, next) = (html.find("cargo test"), html.find("store-gc"));
         assert!(slowest.is_some() && next.is_some() && slowest < next);
+        assert!(!html.contains("missing from the manifest"), "{html}");
+        let cut = String::from_utf8_lossy(manifest).replace("end 3 0", "end 3 31");
+        page.body.clear();
+        assert!(timings(&mut page, cut.as_bytes()).is_ok());
+        let html = String::from_utf8_lossy(&page.body);
+        assert!(html.contains("31 answers are missing"), "{html}");
     }
 
     #[test]

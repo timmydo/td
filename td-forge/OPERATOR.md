@@ -1242,7 +1242,7 @@ it.
 
 The first job builds a read-only root image under `SCRATCH/guest-image`.
 Every job boots a writable clone and gets a separate sparse 64 GiB
-input disk plus a 512 KiB reply area. Only the used blocks take space.
+input disk plus an 8 MiB reply area. Only the used blocks take space.
 Neither the candidate nor its Git history enters the reusable image.
 Keep input trees immutable and install an update as a new tree. The worker
 then builds a new image by itself.

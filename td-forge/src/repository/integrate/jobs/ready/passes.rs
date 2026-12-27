@@ -18,8 +18,9 @@ pub(super) const LENT: &str = ".td-build-cache/forge-passes";
 const LENT_MAGIC: &[u8] = b"td-forge-passes 1\n";
 /// What it writes: a line `pass KEY` or `fail KEY` each.
 pub(super) const ANSWERS: &str = ".td-build-cache/forge-answers";
-/// The most of it a guest's reply carries.
-pub(super) const ANSWERS_LIMIT: usize = 128 * 1024;
+/// The most of it a guest's reply carries, which the worker holds in memory.
+/// A step's answer takes 70 bytes.
+pub(super) const ANSWERS_LIMIT: usize = 1 << 20;
 /// Some thirty checks of everything.
 const LINES: usize = 16 * 1024;
 /// Longer than any line of a list.

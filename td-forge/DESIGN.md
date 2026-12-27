@@ -1786,8 +1786,13 @@ journal, memo or tool slot the run could have written
 process passes a pipe as `host-sandbox`'s standard input, the one
 descriptor it passes on; the helper gives it to ready alone, with
 Git and `cp` reading `/dev/null`. Ready writes the run's per-check
-manifest there, at most 64 KiB, which the outer process reads beside
-the log and refuses past that bound. An exit of one means ready did
+manifest there, which the outer process reads beside the log and refuses
+past 4 MiB. It tells ready so in `TD_CHECK_FORGE_MANIFEST_BYTES`. Who
+reads a report holds it in memory, and code under check can fill the
+manifest, so there is a bound; 30,000 answers fit. A builder that does not
+know the name keeps to 64 KiB. A manifest says itself how many answers it
+lacks, and then the end of a failed check's log and the report's page say
+that a failed step may be among them. An exit of one means ready did
 not pass. This includes internal check host and provisioning errors
 which ready also maps to one. A passing run whose manifest ready could
 not write is an abnormal exit; a failing one still exits one. Inspect
@@ -1874,7 +1879,7 @@ as the non-root owner of the staged work directory. Inside the guest
 that adapter invokes the same Linux job sandbox, with a private log
 pipe for submitted code. The adapter writes one length-prefixed ready
 report and its SHA-256 to a private file. After successful exit PID 1
-unmounts the input filesystem, writes the reply into a reserved 512 KiB
+unmounts the input filesystem, writes the reply into a reserved 8 MiB
 tail beyond that filesystem and syncs. It then writes the completion
 marker in the last sector, syncs and powers off.
 
@@ -2022,7 +2027,7 @@ For a check whose claim says attempt 1 the worker writes the passes to
 `passes` on the job's disk, for a later attempt an empty list, and for a
 result check none. The adapter puts the list into the fresh checkout after
 Git, where `ready` reads it (`CHECKS.md`, "Reused passes"). After the run it
-reads the answers there, at most 128 KiB, and appends them to its reply
+reads the answers there, at most 1 MiB (15,000 steps), and appends them to its reply
 behind the report's digest. The worker takes them in under the store's lock
 only when the report is the answer to its job and the check had a verdict
 ("Room on the disk"). It writes the new list beside the old one and
@@ -2438,7 +2443,7 @@ the retained report. Send only that prerequisite to the assigned
 worker. Verify its digest and contents independently on the worker.
 In response send optional [live log frames](#live-check-logs), then
 a u32 length, the new report and EOF. Bound each
-report to 256 KiB plus 3072 bytes plus the 64 KiB manifest. Upgrade the
+report to 256 KiB plus 3072 bytes plus the 4 MiB manifest. Upgrade the
 server before the workers: it accepts both report versions. Verify the
 exact claim, bundle hash, output framing, digest of
 an uncut log, and the manifest's digest and the run its header names.

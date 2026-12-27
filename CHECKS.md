@@ -756,7 +756,8 @@ it to the pipe on its standard input, the one descriptor `host-sandbox`
 passes on. The check host starts with standard input on `/dev/null`, so
 no check inherits the pipe. A pass whose manifest cannot be written is
 no verdict: `ready` exits 2. A failure stands without one. The manifest
-is ASCII text of at most 64 KiB:
+is ASCII text of at most the bytes that the adapter names in
+`TD_CHECK_FORGE_MANIFEST_BYTES`, or 64 KiB for an adapter that names none:
 
 ```text
 td-ready-manifest 1
@@ -790,9 +791,11 @@ preflight step. `phase` entries time `ready` as a whole, the check
 targets (beside the preflights or after them), stage0 and evaluator
 placement, the cold placement, `recipe-rs`, the warm step and the
 sandbox gates. Fields are printable ASCII without tabs, at most 512
-bytes. OMITTED counts lines past the bound and malformed ones. A process
-writes no line at all for an answer whose fields break these rules, so
-that one is missing uncounted.
+bytes. The `phase` entries come first and then those that failed, so that a
+manifest that fills loses others. OMITTED counts the lines past the bound
+and the malformed ones, such as the one a process writes for an answer whose
+fields break these rules; of a run file over 8 MiB, all that follows counts
+as one. A manifest that omits something is no whole account of its run.
 
 Where the time went shows in three places. The end of `ready`'s output,
 and so of the report's log, carries a `forge timings` summary: each

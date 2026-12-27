@@ -21,12 +21,15 @@ use td_engine::allocation::{self, Alloc};
 /// The run file, relative to the checkout.
 pub(crate) const ENTRIES: &str = ".td-build-cache/forge-manifest-entries";
 pub(crate) const MAGIC: &str = "td-ready-manifest 1\n";
-/// The manifest's bound, as the report's section carries it.
-pub(crate) const LIMIT: usize = 64 * 1024;
+/// The most bytes of a manifest that the adapter takes, which it names here.
+const LIMIT_ENV: &str = "TD_CHECK_FORGE_MANIFEST_BYTES";
+/// What one takes that names none.
+const UNNAMED: usize = 64 * 1024;
 /// Room kept for the closing line.
 const TRAILER: usize = 64;
-/// What the client reads of the run file.
-const ENTRIES_LIMIT: u64 = 1 << 20;
+/// What the client reads of the run file into memory. Code under check can
+/// write the file too; some 60,000 answers fit.
+const ENTRIES_LIMIT: usize = 8 << 20;
 const FIELD_LIMIT: usize = 512;
 const LINE_LIMIT: usize = 6 * FIELD_LIMIT;
 const SLOWEST: usize = 20;
@@ -220,7 +223,8 @@ fn regular(file: &std::fs::File) -> std::io::Result<()> {
 
 fn record_at(root: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
     let mut buf = [0; LINE_LIMIT];
-    let bytes = line(entry, &mut buf).ok_or(std::io::ErrorKind::InvalidInput)?;
+    // An answer that no line can carry still counts as omitted.
+    let bytes = line(entry, &mut buf).unwrap_or(b"?\n");
     // Only the client creates the file, so a stray mode bit cannot grow it
     // across runs.
     let mut file = std::fs::OpenOptions::new()
@@ -250,7 +254,8 @@ pub(crate) fn reset(root: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// The run file's bytes, at most `ENTRIES_LIMIT` of them.
+/// The run file's bytes, at most `ENTRIES_LIMIT` of them. If it has more, a
+/// line that is no entry follows, so that something counts as omitted.
 pub(crate) fn read_entries(
     admission: &Alloc,
     root: &Path,
@@ -262,10 +267,10 @@ pub(crate) fn read_entries(
         .open(entries_path(root, &mut [0; 4096])?)?;
     regular(&file)?;
     let mut chunk = [0; 8192];
-    let mut input = file.take(ENTRIES_LIMIT);
+    let mut input = file.take(ENTRIES_LIMIT as u64);
     loop {
         let n = match input.read(&mut chunk) {
-            Ok(0) => return Ok(()),
+            Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -274,6 +279,11 @@ pub(crate) fn read_entries(
         allocation::extend_from_slice_in(admission, out, bytes)
             .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     }
+    if input.into_inner().read(&mut [0; 1])? > 0 {
+        allocation::extend_from_slice_in(admission, out, b"\nmore\n")
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    }
+    Ok(())
 }
 
 /// What binds a manifest to the run that wrote it.
@@ -289,10 +299,21 @@ pub(crate) struct Header<'a> {
     pub recorder: &'a str,
 }
 
+/// How long a manifest may be for the adapter that said `named`.
+fn limit(named: Option<&str>) -> std::io::Result<usize> {
+    match named {
+        None => Ok(UNNAMED),
+        Some(text) => text
+            .parse()
+            .map_err(|_| std::io::Error::other("no such bound of a manifest")),
+    }
+}
+
 /// The manifest: the header, every well-formed entry that fits in
-/// `LIMIT`, and `end KEPT OMITTED`.
+/// `limit`, and `end KEPT OMITTED`.
 pub(crate) fn assemble(
     admission: &Alloc,
+    limit: usize,
     header: &Header<'_>,
     entries: &[u8],
     out: &mut Vec<u8>,
@@ -314,19 +335,23 @@ pub(crate) fn assemble(
     .map_err(|_| std::io::ErrorKind::InvalidInput)?;
     allocation::extend_from_slice_in(admission, out, head.as_bytes()).map_err(oom)?;
     let (mut kept, mut omitted) = (0u64, 0u64);
-    // Phases first, so the run's own times survive a manifest that fills.
-    for phases in [true, false] {
+    // What a manifest that fills must not lose comes first: the run's own
+    // times, then what failed.
+    for turn in 0..3 {
         for raw in entries.split(|b| *b == b'\n') {
             if raw.is_empty() {
                 continue;
             }
             let entry = std::str::from_utf8(raw).ok().and_then(parse_line);
-            if entry.is_some_and(|e| (e.kind == Kind::Phase) != phases)
-                || (entry.is_none() && phases)
-            {
+            let own = match entry {
+                Some(e) if e.kind == Kind::Phase => 0,
+                Some(e) if e.answer == Answer::Fail => 1,
+                _ => 2,
+            };
+            if own != turn {
                 continue;
             }
-            if entry.is_none() || out.len() + raw.len() + 1 + TRAILER > LIMIT {
+            if entry.is_none() || out.len() + raw.len() + 1 + TRAILER > limit {
                 omitted += 1;
                 continue;
             }
@@ -651,12 +676,15 @@ fn write(root: &Path, against: &Hex, mut sink: std::fs::File) -> std::io::Result
     let tree = git_hex(root, &["rev-parse", "--verify", "HEAD^{tree}"])
         .ok_or_else(|| std::io::Error::other("git cannot name HEAD's tree"))?;
     let builder = self_digest()?;
+    let named = std::env::var_os(LIMIT_ENV);
+    let limit = limit(named.as_deref().map(|n| n.to_str().unwrap_or_default()))?;
     let mut entries = Vec::new();
     let admission = Alloc::UNLIMITED;
     read_entries(&admission, root, &mut entries)?;
     let mut manifest = Vec::new();
     assemble(
         &admission,
+        limit,
         &Header {
             tree: tree.text(),
             against: against.text(),
@@ -814,7 +842,10 @@ mod tests {
             line(&entry(Kind::Phase, "gates", Answer::None, 7), &mut buf).unwrap(),
         );
         let mut out = Vec::new();
-        assemble(&Alloc::UNLIMITED, &header, &entries, &mut out).unwrap();
+        let assemble = |limit, header: &Header<'_>, entries: &[u8], out: &mut Vec<u8>| {
+            super::assemble(&Alloc::UNLIMITED, limit, header, entries, out)
+        };
+        assemble(UNNAMED, &header, &entries, &mut out).unwrap();
         let text = std::str::from_utf8(&out).unwrap();
         assert_eq!(
             text,
@@ -828,10 +859,10 @@ mod tests {
             tree: "a\nb",
             ..header
         };
-        assert!(assemble(&Alloc::UNLIMITED, &bad, &entries, &mut Vec::new()).is_err());
+        assert!(assemble(UNNAMED, &bad, &entries, &mut Vec::new()).is_err());
         // Past the bound entries are counted, not written.
         let mut many = Vec::new();
-        for _ in 0..2000 {
+        for _ in 0..5000 {
             many.extend_from_slice(
                 line(
                     &entry(Kind::Cargo, &"c".repeat(100), Answer::Pass, 1),
@@ -840,17 +871,29 @@ mod tests {
                 .unwrap(),
             );
         }
-        // The run's last phase, written after every check, still survives.
-        many.extend_from_slice(
-            line(&entry(Kind::Phase, "ready", Answer::None, 9), &mut buf).unwrap(),
-        );
+        // What failed last, and the run's own time after it, still survive.
+        for last in [
+            entry(Kind::Gate, "store-gc", Answer::Fail, 1),
+            entry(Kind::Phase, "ready", Answer::None, 9),
+        ] {
+            many.extend_from_slice(line(&last, &mut buf).unwrap());
+        }
         let mut out = Vec::new();
-        assemble(&Alloc::UNLIMITED, &header, &many, &mut out).unwrap();
-        assert!(out.len() <= LIMIT);
+        assemble(UNNAMED, &header, &many, &mut out).unwrap();
+        assert!(out.len() <= UNNAMED);
         let text = std::str::from_utf8(&out).unwrap();
         let kept = entries_of(text).count();
-        assert!(text.ends_with(&format!("end {kept} {}\n", 2001 - kept)));
-        assert!(entries_of(text).any(|e| e.kind == Kind::Phase && e.name == "ready"));
+        assert!(kept < 5002);
+        assert!(text.ends_with(&format!("end {kept} {}\n", 5002 - kept)));
+        let names: Vec<_> = entries_of(text).map(|e| e.name).take(2).collect();
+        assert_eq!(names, ["ready", "store-gc"]);
+        // An adapter that takes more gets them all.
+        let named = limit(Some("4194304")).unwrap();
+        let mut out = Vec::new();
+        assemble(named, &header, &many, &mut out).unwrap();
+        assert!(out.ends_with(b"\nend 5002 0\n"));
+        assert_eq!(limit(None).unwrap(), UNNAMED);
+        assert!(limit(Some("")).is_err());
     }
 
     #[test]
@@ -860,21 +903,25 @@ mod tests {
         assert!(record_at(root.path(), &e).is_err());
         reset(root.path()).unwrap();
         record_at(root.path(), &e).unwrap();
-        record_at(root.path(), &e).unwrap();
+        let long = "g".repeat(FIELD_LIMIT + 1);
+        record_at(root.path(), &entry(Kind::Gate, &long, Answer::Fail, 1)).unwrap();
         let mut bytes = Vec::new();
         read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
-        assert_eq!(
-            bytes
-                .split(|b| *b == b'\n')
-                .filter(|l| !l.is_empty())
-                .count(),
-            2
-        );
+        assert_eq!(bytes, b"gate\tg\tpass\t-\t1\t-\tthis\n?\n");
         // A new run starts from nothing an earlier one, or its code, left.
         reset(root.path()).unwrap();
         let mut bytes = Vec::new();
         read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
         assert!(bytes.is_empty());
+        // One that is longer than what is read says that it goes on.
+        let text = "cargo\ta\tpass\t-\t1\t-\tthis\n";
+        let whole = text.repeat(ENTRIES_LIMIT / text.len());
+        for (more, ends) in [("", text), (text, "\nmore\n")] {
+            std::fs::write(root.path().join(ENTRIES), format!("{whole}{more}")).unwrap();
+            let mut bytes = Vec::new();
+            read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
+            assert!(bytes.ends_with(ends.as_bytes()), "{more:?}");
+        }
     }
 
     #[test]

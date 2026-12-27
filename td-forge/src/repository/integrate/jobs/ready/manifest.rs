@@ -38,6 +38,17 @@ pub(in crate::repository::integrate) fn entries(
         })
 }
 
+/// How many answers of the run it has not, as it says itself.
+pub(in crate::repository::integrate) fn omitted(manifest: &[u8]) -> u64 {
+    let last = manifest.strip_suffix(b"\n").unwrap_or(manifest);
+    let last = last.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+    std::str::from_utf8(last)
+        .ok()
+        .and_then(|last| last.strip_prefix("end ")?.split_once(' '))
+        .and_then(|(_, omitted)| omitted.parse().ok())
+        .unwrap_or(0)
+}
+
 /// A detail word in milliseconds: `compile=1234`, or `build=40.1` seconds.
 fn detail_millis(detail: &str, word: &str) -> u64 {
     let value = detail
@@ -106,8 +117,9 @@ pub(super) fn log(manifest: &[u8]) {
     let t = totals(manifest);
     let _ = writeln!(
         io::stderr().lock(),
-        "td-forge: timings manifest_bytes={} checks={} reused={} deferred={} ready_ms={} preflights_ms={} cargo_ms={} cargo_compile_ms={} gates_ms={} recipe_checks_ms={} recipe_build_ms={}",
+        "td-forge: timings manifest_bytes={} omitted={} checks={} reused={} deferred={} ready_ms={} preflights_ms={} cargo_ms={} cargo_compile_ms={} gates_ms={} recipe_checks_ms={} recipe_build_ms={}",
         manifest.len(),
+        omitted(manifest),
         t.checks,
         t.reused,
         t.deferred,
@@ -152,5 +164,7 @@ end 6 0\n";
             }
         );
         assert_eq!(totals(b""), Totals::default());
+        assert_eq!((omitted(manifest), omitted(b"")), (0, 0));
+        assert_eq!(omitted(b"cargo\tend 1 2\nend 6 31\n"), 31);
     }
 }

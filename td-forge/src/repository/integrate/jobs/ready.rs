@@ -8,7 +8,8 @@ mod log;
 mod manifest;
 pub(in crate::repository::integrate) use clean::{Finding, Verdict, LIMIT as FINDING_LIMIT};
 pub(in crate::repository::integrate) use manifest::{
-    entries as manifest_entries, totals as manifest_totals, Entry as ManifestEntry,
+    entries as manifest_entries, omitted as manifest_omitted, totals as manifest_totals,
+    Entry as ManifestEntry,
 };
 mod passes;
 mod pins;

@@ -91,10 +91,17 @@ impl Failures {
 
     fn write(&self, manifest: &[u8], out: &mut impl Write) -> io::Result<()> {
         let failed = || manifest::entries(manifest).filter(|e| e.answer == "fail");
-        if self.kept == 0 && failed().next().is_none() {
+        let omitted = manifest::omitted(manifest);
+        if self.kept == 0 && omitted == 0 && failed().next().is_none() {
             return Ok(());
         }
         writeln!(out, "\n================ What failed ================")?;
+        if omitted > 0 {
+            writeln!(
+                out,
+                "{omitted} answers are missing from the run's manifest. A step that failed can be one of them."
+            )?;
+        }
         for entry in failed() {
             writeln!(out, "{}: {}", entry.kind, entry.name)?;
         }
@@ -172,6 +179,16 @@ cargo\tcargo test --workspace\tfail\tk\t4\t-\tthis\nend 3 0\n";
             b"\n================ What failed ================\n\
               Tests the output names as failed:\n  a\n"
         );
+    }
+
+    #[test]
+    fn a_manifest_that_was_cut_says_so() {
+        let cut = String::from_utf8_lossy(MANIFEST).replace("end 3 0", "end 3 31");
+        let text = summary(b"", cut.as_bytes(), SUMMARY);
+        let text = String::from_utf8_lossy(&text).into_owned();
+        assert!(text.contains("\n31 answers are missing from"), "{text}");
+        assert!(text.ends_with("cargo: cargo test --workspace\n"));
+        assert!(!summary(b"", b"end 0 1\n", SUMMARY).is_empty());
     }
 
     #[test]
