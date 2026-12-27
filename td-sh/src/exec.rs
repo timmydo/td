@@ -224,7 +224,7 @@ fn name_job(sh: &Shell, name: &mut String, text: &str) -> R<()> {
         let c = if c.is_control() { ' ' } else { c };
         push_str_in(&sh.allowance, name, c.encode_utf8(&mut [0; 4])).map_err(oom)?;
     }
-    if line.len() < text.len() {
+    if text.contains('\n') {
         push_str_in(&sh.allowance, name, " ...").map_err(oom)?;
     }
     Ok(())
@@ -704,9 +704,10 @@ impl Shell {
         result
     }
 
-    /// Whether what runs now is the last thing that this shell does.
+    /// Whether what runs now is the last thing that this shell does, which then has
+    /// its place in a job. A trap has the shell stay to run it.
     pub fn is_last(&self) -> bool {
-        self.last_at == Some(self.run_depth)
+        self.last_at == Some(self.run_depth) && self.traps.values().all(String::is_empty)
     }
 
     /// Whether this is a prompt's own shell, whose jobs the operator is told of.
@@ -1749,7 +1750,7 @@ fn run_text(sh: &mut Shell, src: &str) -> R<()> {
 }
 
 pub fn run_list(sh: &mut Shell, list: &List) -> R<()> {
-    if sh.is_last() {
+    if sh.last_at == Some(sh.run_depth) {
         // It is the body of that, and the shell stays for it.
         sh.last_at = None;
     }

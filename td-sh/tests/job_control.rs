@@ -1137,6 +1137,14 @@ fn a_job_is_told_of_by_number_and_command() -> Result<(), Box<dyn std::error::Er
         "[1]+  Exit 3                  ./child -c 'exit 3'\r\n",
     )?;
     assert_eq!(shell.shown("jobs")?.trim(), "");
+
+    // A word of a function's command that ends in a space is all on its line.
+    shell.shown("f() { ./child -c 'echo REA\"\"DY; read a' 'x '; }")?;
+    shell.ready("f")?;
+    let shown = shell.key(SUSPEND)?;
+    assert!(shown.contains("; read a x\r\n"), "{shown:?}");
+    let shown = shell.shown("kill %1")?;
+    shell.told(shown, "Terminated")?;
     Ok(())
 }
 

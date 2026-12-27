@@ -764,8 +764,6 @@ impl Group {
         loop {
             match self.reach_front(who, ignores) {
                 Ok(state) if !matches!(state.typed, Typed::Byte(_) | Typed::End) => {}
-                // Whether there is any is answered to one that is refused it too.
-                Err(e) if timeout_ms == 0 && e.raw_os_error() == Some(EIO) => {}
                 _ => return true,
             }
             // Anyone may ask that of a terminal.
@@ -818,6 +816,11 @@ impl Group {
                 Typed::Nothing | Typed::Awaited => {}
             }
         }
+    }
+
+    /// Whether the holder has read what no thread has taken yet.
+    pub fn has_typed(&self) -> bool {
+        matches!(self.state().typed, Typed::Byte(_) | Typed::End)
     }
 
     fn has_read(&self, typed: Typed) {

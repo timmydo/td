@@ -406,12 +406,14 @@ pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> 
         }
     };
     let who = sh.listening();
-    if let Some(job) = terminal_job(sh, fd, raw) {
+    let job = terminal_job(sh, fd, raw);
+    // To ask whether there is any input is not to read, and stops no job.
+    if let Some(job) = job.filter(|_| timeout_ms != 0) {
         return Ok(
             !opened_to_read(sh, raw) || job.readable(who, sh.job_ignores(SIGTTIN), raw, timeout_ms)
         );
     }
-    who.readable_within(raw, timeout_ms)
+    Ok(job.is_some_and(crate::group::Group::has_typed) || who.readable_within(raw, timeout_ms)?)
 }
 
 /// A descriptor saved by `apply_redirs` so `restore_redirs` can put it back.
@@ -2945,9 +2947,7 @@ fn run_external(
     }
     // One that has already come would not reach the child.
     exec::interrupt_pending(sh)?;
-    // A trap has the shell stay for it.
-    let trapless = sh.traps.values().all(String::is_empty);
-    let last = replacing || sh.is_last() && trapless;
+    let last = replacing || sh.is_last();
     let place = match &mut sh.group {
         Some(member) if !controlled && !alone => match member.enter(last) {
             Some(place) => Some(place),

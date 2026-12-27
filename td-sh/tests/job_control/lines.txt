@@ -150,6 +150,7 @@ f() { ./child -c 'trap "" TSTP; read x < hold'; } / ( f ) / ^Z / jobs = 1+Stoppe
 ( : && ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / ^C / jobs = ?0
 { exec ./child -c 'trap "" TSTP; read x < hold'; } | cat / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 ( trap : EXIT; ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( trap : EXIT; ( ./child -c 'trap "" TSTP; read x < hold' ) ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 ( ( ./child -c 'trap "" TSTP; read x < hold' ) ) / ^Z / ^C / jobs = ?0
 ( x=$(./child -c 'trap "" TSTP; read x < hold') ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 : && ./child -c 'trap "" TSTP; read x < hold' & / fg / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
@@ -174,3 +175,7 @@ trap '' TTIN; ( read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
 ( exec 3> /dev/tty; read -u 3 x ) & wait %1 = ?1 ! told: 1+Exit ?1
 ( trap '' TTIN; read x < /dev/tty ) / ^Z / bg; wait %1 = 1+Stopped ?1 ! told: 1+Stopped 1+Exit ?1
 ( trap '' TTIN; read -t 100 x < /dev/tty ) / ^Z / bg; wait %1 = 1+Stopped ?1 ! told: 1+Stopped 1+Exit ?1
+
+# A question whether the terminal has any input
+( exec 3> /dev/tty; read -t 0 -u 3 ) = ?1
+( read -t 0 < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
