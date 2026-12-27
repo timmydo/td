@@ -942,6 +942,10 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         let waiting = place.told("status", b"").1;
         let oldest = waiting["oldest_unsent_minutes"].as_u64().unwrap();
         assert!(oldest <= begun.elapsed().as_secs() / 60, "{waiting}");
+        assert!(waiting.get("network_time_last_heard").is_none());
+        assert_eq!(waiting["fullest_account_percent"], json!(0), "{waiting}");
+        let fullest = waiting["fullest_account"].as_str().unwrap();
+        assert!(PEOPLE.contains(&fullest), "{waiting}");
         // They go to whichever smart host is set when they are sent.
         place.done(&format!("{set}-two"), &secrets);
         let (well, backup) = place.operator("backup", b"");
@@ -1166,6 +1170,20 @@ fn a_restore_leaves_a_server_alone_that_got_an_account_meanwhile() {
         place.done(&format!("account-create {}", PEOPLE[0]), b"");
     };
     restore(&made, "in-use");
+
+    // The time service has heard nothing since the machine started.
+    let old = "last-sync 2026-01-01T00:00:00Z 0f7b1a52-0000-4000-8000-000000000002 5\n";
+    for (told, last) in [
+        (old, "2026-01-01T00:00:00Z"),
+        ("last-sync never\n", "never"),
+    ] {
+        std::fs::write(place.file("time"), told).unwrap();
+        assert!(found("no-network-time"));
+        let line = place.told("status", b"").1;
+        assert_eq!(line["network_time_last_heard"], json!(last));
+    }
+    place.hear(0);
+
     let known = place.done("account-list", b"");
     assert_eq!(known["accounts"].as_array().unwrap().len(), 1);
     // Whoever signs in has to write the name as it was made.

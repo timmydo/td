@@ -1,9 +1,10 @@
 //! What the operator sees of a store that works.
 use super::{
-    owner::Owner,
-    service::{capacity, client_error, id, selection, uint},
+    owner::{complete, Owner, Selected},
+    service::{capacity, client_error, id, selection, uint, Quotas},
+    settings::parse,
 };
-use crate::{ids::AccountId, ports::Error};
+use crate::{ids::AccountId, machine::Machine, ports::Error};
 use td_alloc::{push_in, string_in};
 use td_db_client::wire::Arg;
 use td_db_types::Value;
@@ -22,6 +23,13 @@ pub struct Queue {
 
 /// How long an event is kept, as `log_sweep` has it.
 const LOGGED_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The account that has used most of what it may hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Full {
+    pub account: AccountId,
+    pub percent: u64,
+}
 
 /// One event of the application log.
 pub struct Logged {
@@ -49,6 +57,48 @@ impl Owner<'_> {
                 push_in(budget, &mut accounts, account).map_err(capacity)
             })?;
             Ok(accounts)
+        })
+    }
+
+    /// The account that is fullest under the configuration `selected`. None
+    /// if there is no account, or no configuration that can be read.
+    pub fn fullest(
+        &mut self,
+        selected: &Selected,
+        machine: &Machine,
+    ) -> Result<Option<Full>, Error> {
+        let budget = self.store.budget;
+        let whole = complete(budget, &selected.text).map_err(|_| Error::Capacity)?;
+        let Ok(loaded) = parse(budget, &whole, machine) else {
+            return Ok(None);
+        };
+        let quotas = Quotas::of(loaded.candidate().resources().admission());
+        self.fullest_of(quotas)
+    }
+
+    pub(super) fn fullest_of(&mut self, quotas: Quotas) -> Result<Option<Full>, Error> {
+        let known = self.accounts()?;
+        self.read(|db| {
+            let mut fullest = None;
+            for account in known {
+                let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
+                let used = singleton(db, "account_usage", &args, |row| {
+                    Ok([
+                        (uint(row, 0)?, quotas.body_bytes),
+                        (uint(row, 1)?, quotas.blob_count),
+                    ])
+                })?;
+                let shares = used.ok_or(snapshot::Error::Integrity)?;
+                let shares = shares.map(|(used, most)| {
+                    let percent = u128::from(used) * 100 / u128::from(most.max(1));
+                    u64::try_from(percent).unwrap_or(u64::MAX)
+                });
+                let percent = shares.into_iter().max().unwrap_or(0);
+                if fullest.is_none_or(|before: Full| before.percent < percent) {
+                    fullest = Some(Full { account, percent });
+                }
+            }
+            Ok(fullest)
         })
     }
 

@@ -1,5 +1,6 @@
 //! Bytes a device uploads and downloads.
 use super::*;
+use super::{super::Owner, settings::soon};
 use crate::{https_download, https_upload};
 
 const LINE: &str = "text/plain; charset=utf-8";
@@ -208,4 +209,28 @@ fn a_message_with_a_large_attachment_is_kept_whole() {
     let blob = shown["list"][0]["blobId"].as_str().unwrap();
     let whole = download(&site, &site.password, blob).unwrap();
     assert!(whole.ends_with(&mail.as_bytes()[mail.len() - 13_000_000..]));
+}
+
+#[test]
+fn the_fullest_account_is_known_before_it_refuses_anything() {
+    let site = Site::new();
+    for part in 0..7u8 {
+        upload(site.service(), &site.password, &[part; 1000]).unwrap();
+    }
+    let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
+    let mut percent = |body_bytes, blob_count| {
+        let quotas = Quotas {
+            body_bytes,
+            blob_count,
+            ..site.quotas
+        };
+        let full = owner.fullest_of(quotas).unwrap().unwrap();
+        assert_eq!(full.account, ALICE);
+        full.percent
+    };
+    assert_eq!(percent(10_000, 100), 70);
+    assert_eq!(percent(100_000, 10), 70);
+    assert_eq!(percent(7001, 100), 99);
+    assert_eq!(percent(3500, 0), 700);
+    assert_eq!(percent(u64::MAX, u64::MAX), 0);
 }

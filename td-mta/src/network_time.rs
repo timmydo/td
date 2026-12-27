@@ -51,6 +51,15 @@ pub fn usable(status: &Path) -> bool {
     look(status).usable
 }
 
+/// When the time service last heard the time, before a start of the machine
+/// or after it.
+pub fn last(status: &Path) -> Option<i64> {
+    let status = text(status)?;
+    let mut lines = status.lines();
+    let heard = lines.find_map(|line| line.strip_prefix("last-sync "))?;
+    td_civil::parse_rfc3339(heard.split(' ').next()?)?.checked_mul(1000)
+}
+
 /// This machine's own time in milliseconds.
 pub fn machine() -> i64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);

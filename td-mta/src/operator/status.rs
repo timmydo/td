@@ -1,5 +1,7 @@
 //! Whether the mail server is well, and what its domains need in DNS.
-use super::{backup, date, edits, json_text, network_time, ports, Answer, Context, Refusal};
+use super::{
+    backup, date, edits, json_text, network_time, ports, Answer, Context, Options, Refusal,
+};
 use std::{
     fmt::Write as _,
     io::{self, Read, Write},
@@ -106,8 +108,14 @@ impl Report {
             self.attention.push_str(&format!("{comma}\"{what}\""));
         }
     }
-    fn clock(&mut self, clock: &network_time::Heard) {
+    fn clock(&mut self, clock: &network_time::Heard, options: &Options) {
         self.field("network_time", format_args!("{}", clock.time.is_some()));
+        if clock.time.is_none() {
+            let last = network_time::last(&options.time);
+            let last = last.map(date);
+            let last = last.as_deref().unwrap_or("never");
+            self.field("network_time_last_heard", format_args!("\"{last}\""));
+        }
         self.attend(clock.time.is_none(), "no-network-time");
         self.attend(!clock.usable, "machine-clock");
     }
@@ -132,12 +140,13 @@ impl Context<'_> {
         let mut owner = match self.owner() {
             // The store waits for the clock too, and this says why.
             Err(_) if !clock.usable => {
-                report.clock(&clock);
+                report.clock(&clock, self.options);
                 return Ok(report.answer());
             }
             owner => owner?,
         };
-        let has = edits::has(&owner.selected()?.text)?;
+        let selected = owner.selected()?;
+        let has = edits::has(&selected.text)?;
         report.attend(!has.smart_host, "no-smart-host");
         report.attend(!has.account, "no-account");
 
@@ -167,8 +176,21 @@ impl Context<'_> {
         report.field("held_routes", format_args!("{}", queue.held));
         report.attend(queue.held > 0, "route-repair");
 
-        // Without it mail is still sent, but nothing is given up or removed.
-        report.clock(&clock);
+        // One that is full takes no mail.
+        if let Some(full) = owner.fullest(&selected, &self.machine)? {
+            let mut address = String::new();
+            edits::addresses(&selected.text, |own, account| {
+                if address.is_empty() && account == full.account {
+                    address = json_text(own);
+                }
+            })?;
+            report.field("fullest_account", format_args!("\"{address}\""));
+            report.field("fullest_account_percent", format_args!("{}", full.percent));
+            report.attend(full.percent >= 80, "account-nearly-full");
+        }
+
+        // Without it mail is still sent, but nothing is given up.
+        report.clock(&clock, self.options);
         // The store's clock never goes back. After it ran ahead it stands
         // still, and so does every wait for a next attempt.
         let clock = clock.time.unwrap_or_else(network_time::machine);

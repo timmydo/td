@@ -500,8 +500,10 @@ receives as soon as the restore is done.
 
 `status` reports what each service said last, the certificate's remaining
 days, how long the oldest message has waited to be sent, whether the smart host
-was refused, whether the time service has heard the time from the network, how
-full the store and its disk are and when the last backup was given out.
+was refused, whether the time service has heard the time from the network, and
+when it last did if not, which account is fullest and how full it is in
+percent, how full the store and its disk are and when the last backup was
+given out.
 `attention` names what needs a person, and the command fails if it names
 anything. The machine that pulls the backups runs it on a schedule and raises
 the alert. The server sends no mail about itself: a mail server that is down
@@ -528,8 +530,9 @@ which updates, reboots and changed settings do not explain.
 | `certificate-renewal` | the certificate ends within two weeks: as before |
 | `unsent-mail` | a message waits for more than four hours: `logs` says why |
 | `route-repair` | `smart-host-set` with the right password, or `route-repair` |
-| `no-network-time` | mail comes and goes, but nothing is given up or removed; see the time service |
 | `machine-clock` | nothing works before the clock is known, ten minutes after a start at most. If it stays, the clock runs ahead or is more than a day off: put the clock of the machine's host right, then restart the machine. While the store is not open, `status` says only this, and `no-network-time` if the time service heard none |
+| `no-network-time` | mail comes and goes, but what cannot be sent is never given up; `network_time_last_heard` says since when; see the time service |
+| `account-nearly-full` | an account has used four fifths of what it may hold, and a full one takes no mail: delete mail there, and empty its Trash |
 | `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
 | `services` | a service is silent, unreachable, does not get past its start, starts again and again, or cannot reach the store: `services` says which one, and its file in `/var/log/svc` why |
 | `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |

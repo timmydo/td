@@ -37,7 +37,7 @@ mod upkeep;
 pub(crate) mod view;
 pub use api::Api;
 pub use certificate::{Certificate, Issuance, Step};
-pub use health::{Logged, Queue};
+pub use health::{Full, Logged, Queue};
 pub use index::Pass;
 pub use owner::{Device, Failure, NewAccount, Owner, Selected};
 pub use receive::{Backend, Limits};
