@@ -72,6 +72,11 @@ impl<'a> Case<'a> {
             "list" => format!("{{ {body}; }}"),
             "first" => format!("{{ {body}; }} | cat"),
             "last" => format!(": | {{ {body}; }}"),
+            "sub-prog" => "( ./child body )".to_owned(),
+            "first-prog" => "./child body | cat".to_owned(),
+            "last-prog" => ": | ./child body".to_owned(),
+            "sub-then" => "( ./child body; : )".to_owned(),
+            "first-then" => "{ ./child body; :; } | cat".to_owned(),
             "subst" => format!("echo \"$( {body} )\""),
             "own-amp" => "echo \"$( ./child body & )\"".to_owned(),
             "sub-amp" => "( ./child body & wait )".to_owned(),
@@ -229,7 +234,7 @@ impl Run<'_> {
                 "^Z-fg" | "^Z-bg" | "^Z-kill" | "^Z-exit" => {
                     self.shell.terminal.master().write_all(SUSPEND)?;
                 }
-                "TERM" | "KILL" => {
+                "TERM" | "KILL" | "TTIN" | "TTOU" => {
                     let group = self.shell.leader()?;
                     let sent = std::process::Command::new("/bin/sh")
                         .args(["-c", &format!("kill -{event} -{group}")])

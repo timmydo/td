@@ -61,10 +61,11 @@ the thread may read. The job's programs join the group with
 `CommandExt::process_group`. A program that joined after a Ctrl-Z was typed
 is sent the SIGTSTP it missed. A thread that reads the terminal while the job
 is in the background has the group sent SIGTTIN, as the kernel does where a
-program reads. The terminal goes to the holder's group until the job stops or
-ends. The holder is killed and waited for once no program can join its group
-any more. Where no holder can be started, and in every script, these lists
-share the shell's group.
+program reads, or fails with `EIO` where its shell ignores that signal. The
+terminal goes to the holder's group until the job stops or ends. The holder is
+killed and waited for once no program can join its group any more. Where no
+holder can be started, and in every script, these lists share the shell's
+group.
 
 Anybody who may signal the holder can stop or kill it, so the shell waits for
 nothing that it alone can give. Every 50 ms of a wait it reads the holder's

@@ -432,6 +432,8 @@ impl TerminalJob {
     pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
         let gate = self.gate.take();
+        // Held until the handover, a program cannot have stopped before it.
+        let early = resume || gate.is_none();
         let shell_modes = Modes::now()?;
         if let Some(modes) = self.modes.as_ref().filter(|_| resume) {
             modes.set()?;
@@ -458,7 +460,7 @@ impl TerminalJob {
             // A running background reader, or a program launched without a
             // gate, may have reached the tty just before the handover and
             // already stopped for tty I/O.
-            if matches!(status.stopped_signal(), Some(21 | 22)) {
+            if early && matches!(status.stopped_signal(), Some(21 | 22)) {
                 self.resume()?;
                 status = self.observe(false)?.ok_or(io::ErrorKind::Other)?;
             }

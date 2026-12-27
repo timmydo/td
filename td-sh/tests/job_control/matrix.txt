@@ -9,6 +9,11 @@
 #           list      { BODY; }
 #           first     { BODY; } | cat
 #           last      : | { BODY; }
+#           sub-prog    ( ./child FILE )
+#           first-prog  ./child FILE | cat
+#           last-prog   : | ./child FILE
+#           sub-then    ( ./child FILE; : )
+#           first-then  { ./child FILE; :; } | cat
 #           subst     echo "$( BODY )"
 #         and, for what is nested in a job:
 #           sub-amp    ( ./child FILE & wait )
@@ -49,7 +54,7 @@
 # The answers are those of bash 5.2. Where td-sh means to differ, its own comes
 # first, then a word and what bash says:
 #
-#   paste   a key that ends or stops a job drops the rest of the line and of the
+#   paste   a key that ends a job or a stop of it drops the rest of the line and the
 #           paste, which were written to follow it; bash runs both after Ctrl-Z,
 #           and the paste after Ctrl-C
 #   trap    the command of a trap for a signal is not run, and the signal does
@@ -58,8 +63,10 @@
 #           line it is part of does not get one. Nor is a nested `( )`, which then is
 #           not left either
 #   whole   a job is one: a stage's or a `$( )`'s trap speaks for all of it, that of a
-#           subshell nested in it for none, and it is stopped or over when
-#           every program of it is
+#           subshell nested in it for none, and it is over when every program of it
+#           is. It is stopped then too, or where one is by SIGTTIN or SIGTTOU
+#   sent    a SIGTTIN or SIGTTOU from elsewhere does nothing to a job that has no
+#           program for it to stop
 #   async   a command with `&` that is no job of its own ignores Ctrl-C, in a `$( )`
 #           of the prompt too
 #   kill    a stopped job is over, and bash leaves it stopped. After `STOP+kill`
@@ -446,7 +453,7 @@ sub-amp here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! p
 sub-amp here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
 sub-amp here none none waits end = got=on end=0 rest=0 more ?0
 sub-amp here none term0 waits TERM = rest=143 more ?0 left=S got=on end=0
-sub-amp here none tstp0 waits ^Z-fg = on got=on end=0 ?148 Stopped /fg rest=0 ?0 ! whole: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-amp here none tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 sub-amp here term0 none waits TERM = on got=on end=0 rest=0 more ?0
 sub-amp here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
 sub-amp later none none waits ^C = ?130 left=S got=on end=0 ! paste: more ?0 left=S got=on end=0
@@ -494,7 +501,7 @@ sub-pipe here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! 
 sub-pipe here none none waits ^Z-kill = ?148 Stopped /kill ?0 ! paste: rest=148 more ?0 Stopped /kill ?0
 sub-pipe here none none waits end = got=on end=0 rest=0 more ?0
 sub-pipe here none term0 waits TERM = on rest=143 more ?0 ! whole: rest=143 more ?0 left=S
-sub-pipe here none tstp0 waits ^Z-fg = on ?148 Stopped /fg got=on end=0 rest=0 ?0 ! whole: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-pipe here none tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 sub-pipe here term0 none waits TERM = on got=on end=0 rest=0 more ?0
 sub-pipe here tstp0 none waits ^Z-fg = on got=on end=0 rest=0 more ?0
 sub-pipe later none none waits ^C = ?130 ! paste: more ?0
@@ -732,3 +739,57 @@ subshell here TSTP0+tstp- tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
 subshell here TSTP0+tstp0 tstp- waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 subst here INT0 none reads ^C = on got=typed end=0 rest=0 more ?0 ! start: on more ?0
 subst here INT0 none waits ^C = on got=on end=0 rest=0 more ?0 ! start: on more ?0
+
+# A program that ignores the signal, by itself in a place where bash runs it as the
+# subshell or not, and one that does not
+first here none none runs TTIN = ?149 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg ran end=0 rest=0 ?0
+first here none none waits TTOU = ?150 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=150 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-prog here none int0 waits ^C = on ?130 ! paste: on rest=130 more ?0
+first-prog here none none waits TERM = rest=143 more ?0
+first-prog here none none waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-prog here none none waits ^C = ?130 ! paste: more ?0
+first-prog here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-prog here none term0 waits TERM = on rest=143 more ?0
+first-prog here none tstp0 waits ^Z-fg = on ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: on rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-prog here none ttin0 waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! whole: on rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-then here none int0 waits ^C = on ?130 ! paste: on more ?0
+first-then here none none waits TERM = rest=143 more ?0
+first-then here none none waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-then here none none waits ^C = ?130 ! paste: more ?0
+first-then here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-then here none term0 waits TERM = on rest=143 more ?0 ! whole: rest=143 more ?0 left=S
+first-then here none tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+first-then here none ttin0 waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last here none none runs TTIN = ?149 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg ran end=0 rest=0 ?0
+last here none none waits TTOU = on got=on end=0 rest=0 more ?0 ! sent: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last-prog here none int0 waits ^C = on got=on end=0 rest=0 more ?0
+last-prog here none none waits TERM = rest=143 more ?0
+last-prog here none none waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last-prog here none none waits ^C = ?130 ! paste: more ?0
+last-prog here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=128 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+last-prog here none term0 waits TERM = on got=on end=0 rest=143 more ?0 ! whole: on got=on end=0 rest=0 more ?0
+last-prog here none tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+last-prog here none ttin0 waits TTIN = on got=on end=0 rest=0 more ?0
+program here none none waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+program here none ttin0 waits TTIN = on got=on end=0 rest=0 more ?0
+sub-prog here none int0 waits ^C = on got=on end=0 rest=0 more ?0
+sub-prog here none none waits TERM = rest=143 more ?0
+sub-prog here none none waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-prog here none none waits ^C = ?130 ! paste: more ?0
+sub-prog here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-prog here none term0 waits TERM = on got=on end=0 rest=143 more ?0 ! whole: on got=on end=0 rest=0 more ?0
+sub-prog here none tstp0 waits ^Z-fg = on got=on end=0 rest=0 more ?0
+sub-prog here none ttin0 waits TTIN = on got=on end=0 rest=0 more ?0
+sub-then here none int0 waits ^C = on got=on end=0 rest=0 more ?0
+sub-then here none none runs TTIN = ?149 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg ran end=0 rest=0 ?0
+sub-then here none none waits TERM = rest=143 more ?0
+sub-then here none none waits TTIN = ?149 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-then here none none waits TTOU = ?150 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=150 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-then here none none waits ^C = ?130 ! paste: more ?0
+sub-then here none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-then here none term0 waits TERM = on got=on end=0 rest=143 more ?0 ! whole: rest=143 more ?0 left=S got=on end=0
+sub-then here none tstp0 waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+sub-then here none ttin0 waits TTIN = on got=on end=0 rest=0 more ?0 ! sent: rest=149 more ?0 Stopped /fg got=on end=0 rest=0 ?0
+subshell here none none runs TTIN = ?149 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=149 more ?0 Stopped /fg ran end=0 rest=0 ?0
+subshell here none none runs TTOU = ?150 Stopped /fg ran end=0 rest=0 ?0 ! paste: rest=150 more ?0 Stopped /fg ran end=0 rest=0 ?0
+subshell here none none waits TTOU = on got=on end=0 rest=0 more ?0 ! sent: rest=150 more ?0 Stopped /fg got=on end=0 rest=0 ?0

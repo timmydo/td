@@ -9,8 +9,15 @@
 //!
 //! - The keys signal the group. The holder counts Ctrl-C and Ctrl-Z and reports
 //!   each, since the shell's own group no longer gets them.
-//! - A job is STOPPED once every program of it is, or on Ctrl-Z where none is
-//!   running. Its threads wait at their next command until it goes on.
+//! - A job is STOPPED once every program of it is, and its threads then wait at
+//!   their next command until it goes on.
+//! - A stop sent to the whole group, as Ctrl-Z is, stops the job as it would one of
+//!   forked shells, whatever its programs make of the signal. The shell waits for
+//!   the job's PARTS: the stages of a pipeline, or else its one subshell or list. A
+//!   part that a thread runs is stopped by it, though a program that this one
+//!   started goes on. A program has the PLACE of a part where that is all it does,
+//!   as a stage by itself or the last command of `( … )`. One that goes on keeps
+//!   the job in front until it ends. `State::weigh` alone decides that.
 //! - A thread that reads the terminal itself (`read`) has the holder read it, a
 //!   byte at a time, as the terminal serves the group in front alone. Where that
 //!   is not the job's, the job stops, and the group is sent the signal that the
@@ -377,8 +384,9 @@ struct State {
     stage: Stage,
     /// The job's thread has ended. What it left in the background can go on.
     over: bool,
-    /// Ctrl-Z was typed and has not stopped the job yet.
-    suspended: bool,
+    /// A stop meant for the whole job that is not over yet: since when, and by
+    /// which signal.
+    suspended: Option<(Instant, i32)>,
     /// How many `Pause`s hold the job where it is, and how many programs are
     /// about to start.
     paused: u32,
@@ -389,6 +397,11 @@ struct State {
     /// The programs running or about to, and how many of them are stopped.
     programs: u32,
     stopped: u32,
+    /// The parts of the job that a thread runs, the programs that have the place of
+    /// one, and how many of these are stopped.
+    parts: u32,
+    placed: u32,
+    placed_stopped: u32,
     /// The signal that stopped the last of them.
     signal: i32,
     /// Counts the times the job was continued: a program that stopped in an
@@ -410,9 +423,12 @@ impl State {
             leader: None,
             stage: Stage::Held,
             over: false,
-            suspended: false,
+            suspended: None,
             programs: 0,
             stopped: 0,
+            parts: 0,
+            placed: 0,
+            placed_stopped: 0,
             signal: 0,
             turn: 0,
             paused: 0,
@@ -443,14 +459,35 @@ impl State {
         }
     }
 
-    /// Stop the job if every program of it is stopped. One that is stopped for
-    /// the terminal is enough: the kernel means the whole group by it, and
-    /// misses only a program that had yet to join.
+    /// Stop the job where a stop of it is over. Every program of it is stopped, or
+    /// one for the terminal: the kernel means the whole group by that, and misses
+    /// only a program that had yet to join. Or each part of it is, whose other
+    /// programs may ignore the signal.
     fn weigh(&mut self) {
         let tty = matches!(self.signal, SIGTTIN | SIGTTOU);
         if self.stopped > 0 && (tty || self.stopped == self.programs) {
             self.halt(self.signal);
         }
+        let Some((since, signal)) = self.suspended else {
+            return;
+        };
+        if self.parts == 0 && self.placed == 0 {
+            // Every part answered for itself, and has ended.
+            self.suspended = None;
+        }
+        // One that handles the signal, to put the terminal right before it stops,
+        // has a `TICK` for that.
+        let left = self.stage == Stage::Front && self.programs > 0 && since.elapsed() < TICK;
+        let parts = self.parts + self.placed_stopped;
+        if parts > 0 && self.placed == self.placed_stopped && !left {
+            self.halt(signal);
+        }
+    }
+
+    /// `signal` was sent to the whole group, and is one that stops the job.
+    fn suspend(&mut self, signal: i32) {
+        self.suspended.get_or_insert((Instant::now(), signal));
+        self.weigh();
     }
 
     /// A part of the job has said `now` of `signo` and no longer `before`.
@@ -522,19 +559,12 @@ impl State {
     }
 
     fn stopping(&self) -> bool {
-        self.stopped_by().is_some() || self.suspended
+        self.stopped_by().is_some() || self.suspended.is_some()
     }
 
     /// Whether the job's threads may do more.
     fn runs(&self) -> bool {
         matches!(self.stage, Stage::Front | Stage::Behind) && !self.stopping() && self.paused == 0
-    }
-
-    /// Stop it where Ctrl-Z found only the shell's threads to stop.
-    fn suspend(&mut self) {
-        if self.suspended && self.programs == 0 {
-            self.halt(i32::from(SIGTSTP));
-        }
     }
 
     /// SIGCONT for the group.
@@ -629,7 +659,7 @@ impl Group {
     fn passed(&self) -> MutexGuard<'_, State> {
         let mut state = self.state();
         state.parked += 1;
-        state.suspend();
+        state.weigh();
         while !state.runs() && !state.killed() {
             state = self.wait(state);
         }
@@ -675,7 +705,7 @@ impl Group {
     fn reach_front(&self, who: Interrupts) -> io::Result<MutexGuard<'_, State>> {
         let mut state = self.state();
         state.parked += 1;
-        state.suspend();
+        state.weigh();
         let reached = loop {
             if who.pending() || state.killed() {
                 break Err(io::ErrorKind::Interrupted.into());
@@ -698,14 +728,32 @@ impl Group {
         reached.map(|()| state)
     }
 
+    /// Whether the kernel would refuse a read of the terminal to a program that
+    /// `ignores` SIGTTIN, as the group in front alone gets one.
+    fn refuses(&self, ignores: bool) -> bool {
+        ignores && self.state().stage == Stage::Behind
+    }
+
     /// Whether a thread of the job can read `terminal`, waiting up to `timeout_ms`
-    /// for that. An interrupt answers `true`: `read` returns at once and says so.
-    pub fn readable(&self, who: Interrupts, terminal: RawFd, timeout_ms: i32) -> bool {
+    /// for that; its shell may be one that `ignores` SIGTTIN. An interrupt answers
+    /// `true`: `read` returns at once and says so.
+    pub fn readable(
+        &self,
+        who: Interrupts,
+        ignores: bool,
+        terminal: RawFd,
+        timeout_ms: i32,
+    ) -> bool {
         let mut left = timeout_ms;
         loop {
-            match self.reach_front(who) {
-                Ok(state) if !matches!(state.typed, Typed::Byte(_) | Typed::End) => {}
-                _ => return true,
+            // One that is refused can still wait.
+            if !self.refuses(ignores) {
+                match self.reach_front(who) {
+                    Ok(state) if !matches!(state.typed, Typed::Byte(_) | Typed::End) => {}
+                    _ => return true,
+                }
+            } else if who.pending() {
+                return true;
             }
             // Anyone may ask that of a terminal.
             if sys::poll_readable(terminal, left.min(TICK_MS)) != Ok(false) {
@@ -719,10 +767,13 @@ impl Group {
     }
 
     /// The next byte of `terminal`, or `None` at the end of its input.
-    pub fn read(&self, who: Interrupts, terminal: RawFd) -> io::Result<Option<u8>> {
+    pub fn read(&self, who: Interrupts, ignores: bool, terminal: RawFd) -> io::Result<Option<u8>> {
         let mut refused = false;
         loop {
-            while !self.readable(who, terminal, TICK_MS) {}
+            while !self.refuses(ignores) && !self.readable(who, ignores, terminal, TICK_MS) {}
+            if self.refuses(ignores) {
+                return Err(io::Error::from_raw_os_error(EIO));
+            }
             let mut state = self.reach_front(who)?;
             if state.typed == Typed::Nothing {
                 match state.send(FETCH) {
@@ -773,7 +824,8 @@ impl Group {
         }
         state.turn = state.turn.wrapping_add(1);
         state.stopped = 0;
-        state.suspended = false;
+        state.placed_stopped = 0;
+        state.suspended = None;
         state.resume();
         drop(state);
         self.changed.notify_all();
@@ -824,6 +876,8 @@ pub struct Program {
     /// `starting`.
     leader: u32,
     starting: bool,
+    /// It has the place of a `Part`.
+    placed: bool,
 }
 
 impl Program {
@@ -885,6 +939,7 @@ impl Program {
             let status = status.ok_or(io::ErrorKind::Other)?;
             if stopped_in.take() == Some(state.turn) {
                 state.stopped = state.stopped.saturating_sub(1);
+                state.placed_stopped = state.placed_stopped.saturating_sub(self.placed.into());
             }
             if let Some(signal) = status.stopped_signal() {
                 if state.killed() {
@@ -894,6 +949,7 @@ impl Program {
                 }
                 stopped_in = Some(state.turn);
                 state.stopped += 1;
+                state.placed_stopped += u32::from(self.placed);
                 state.signal = signal;
                 state.weigh();
             } else if !status.continued() {
@@ -910,10 +966,9 @@ impl Drop for Program {
     fn drop(&mut self) {
         let mut state = self.started();
         state.programs = state.programs.saturating_sub(1);
+        state.placed = state.placed.saturating_sub(self.placed.into());
         state.weigh();
-        if state.parked > 0 {
-            state.suspend();
-        }
+        self.member.group().changed.notify_all();
     }
 }
 
@@ -932,6 +987,8 @@ pub struct Member {
     group: &'static Group,
     /// How many shells of the job there are around the one that has it.
     depth: u8,
+    /// The shell that has it stands for one of the processes the job would be.
+    part: bool,
     said: Said,
 }
 
@@ -946,6 +1003,7 @@ impl Member {
                 return Some(Self {
                     group,
                     depth: 0,
+                    part: false,
                     said: UNSAID,
                 });
             }
@@ -962,7 +1020,35 @@ impl Member {
         Self {
             group: self.group,
             depth: self.depth.saturating_add(1),
+            part: false,
             said: UNSAID,
+        }
+    }
+
+    /// Have the shell that has this stand for one of the processes the job would be.
+    pub fn take_part(&mut self) {
+        if !std::mem::replace(&mut self.part, true) {
+            self.group.state().parts += 1;
+        }
+    }
+
+    /// Have the shell of `other` stand for what that of this did.
+    pub fn hand_part(&mut self, other: &mut Self) {
+        if self.part {
+            other.take_part();
+            self.leave_part();
+        }
+    }
+
+    /// What it stood for is over, or others stand for it.
+    pub fn leave_part(&mut self) {
+        if std::mem::take(&mut self.part) {
+            let mut state = self.group.state();
+            state.parts = state.parts.saturating_sub(1);
+            // What it left to others can go on after a stop that they lived through.
+            state.weigh();
+            drop(state);
+            self.group.changed.notify_all();
         }
     }
 
@@ -980,19 +1066,26 @@ impl Member {
     }
 
     /// Count a program that is about to start, so that the job is not taken for
-    /// stopped while it is on its way. `None` where the job has been killed.
-    pub fn enter(&self) -> Option<Program> {
+    /// stopped while it is on its way. The shell does nothing after one that is
+    /// `last`, which then has its place. `None` where the job has been killed.
+    pub fn enter(&mut self, last: bool) -> Option<Program> {
         let mut state = self.group.passed();
         if state.killed() {
             return None;
         }
         let leader = state.leader.as_ref()?.child.id();
+        let placed = last && std::mem::take(&mut self.part);
+        if placed {
+            state.parts = state.parts.saturating_sub(1);
+            state.placed += 1;
+        }
         state.programs += 1;
         state.starting += 1;
         Some(Program {
             member: self.share(),
             leader,
             starting: true,
+            placed,
         })
     }
 
@@ -1017,6 +1110,7 @@ impl Drop for Member {
                 self.group.state().heed(signo, said, None);
             }
         }
+        self.leave_part();
         loop {
             let held = self.group.held.load(Ordering::SeqCst);
             if held == 1 {
@@ -1131,6 +1225,7 @@ impl Holder {
             if !said.map_err(io::Error::other)? {
                 let mut state = group.state();
                 group.look_at_holder(&mut state);
+                state.weigh();
                 // A stop held up whatever is on its way for a whole `TICK`.
                 if wait_ms > 0 && state.starting > 0 && state.stopping() {
                     state.nudge();
@@ -1162,8 +1257,9 @@ impl Holder {
                 [SUSPEND] if !settling => {
                     let mut state = group.state();
                     // What a job that is over left behind goes on.
-                    state.suspended |= !state.ignored.stop.now && !state.over;
-                    state.suspend();
+                    if !state.ignored.stop.now && !state.over {
+                        state.suspend(i32::from(SIGTSTP));
+                    }
                 }
                 _ => {}
             }
@@ -1180,7 +1276,10 @@ impl Holder {
         child.concurrent = true;
         // Its trap table has it deaf where this shell is, until it changes that.
         child.interrupts = Interrupts::Job(group, group.interrupts());
-        child.group = Some(self.member.share());
+        let mut member = self.member.share();
+        member.take_part();
+        child.group = Some(member);
+        child.last_at = Some(child.run_depth);
         let over = Over(self.member.share());
         let builder = std::thread::Builder::new().stack_size(process::SHELL_THREAD_STACK);
         let worker = Worker::start(builder, move || {
@@ -1215,7 +1314,7 @@ impl Drop for Over {
             state = group.wait(state);
         }
         state.over = true;
-        state.suspended = false;
+        state.suspended = None;
         state.tell();
         drop(state);
         group.changed.notify_all();
@@ -1396,13 +1495,16 @@ impl GroupJob {
         Ok(())
     }
 
-    /// The group was sent `signo`, a stop that its holder does not report. Where
-    /// there are programs it is they who stop the job.
-    pub fn stop(&self, signo: u8) {
+    /// The group was sent `signo`, a stop. Ctrl-Z's the holder reports.
+    pub fn stop(&mut self, signo: u8) {
+        if signo == SIGTSTP {
+            let _ = self.catch_up(false);
+            return;
+        }
         let mut state = self.holder.group().state();
         let ignored = state.ignored.slot(signo).is_some_and(|part| part.wanted());
-        if state.programs == 0 && !ignored {
-            state.halt(i32::from(signo));
+        if !ignored && !state.over {
+            state.suspend(i32::from(signo));
         }
     }
 
@@ -1459,7 +1561,7 @@ impl GroupJob {
         } else {
             self.holder.group().go(Stage::Front);
         }
-        let mut again = true;
+        let mut again = resume;
         loop {
             match self.look(TICK_MS)? {
                 // It reached for the terminal just before it was given it.
@@ -1527,6 +1629,12 @@ pub fn background(sh: &mut Shell, and_or: &AndOr, text: &str) -> R<Option<u32>> 
     let (offer, offered) = crate::jobs::offer(&and_or, true);
     let started = holder.run(sh, move |child| {
         child.offer = offer;
+        // The stages of a pipeline run where the list does, and a command below it.
+        let commands = and_or.first.cmds.len();
+        child.last_at = and_or
+            .rest
+            .is_empty()
+            .then_some(child.run_depth + u32::from(commands == 1));
         crate::jobs::run(child, &and_or)
     });
     let job = match started {

@@ -885,7 +885,7 @@ impl Jobs {
 
     /// Have a job stopped whose group was sent `signo`, which stops one.
     pub fn stop(&mut self, number: u32, signo: u8) {
-        if let Some(Task::Group(group)) = self.numbered_mut(number).map(|job| &job.task) {
+        if let Some(Task::Group(group)) = self.numbered_mut(number).map(|job| &mut job.task) {
             group.stop(signo);
         }
     }

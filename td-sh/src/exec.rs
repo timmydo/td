@@ -305,6 +305,9 @@ pub struct Shell {
     /// becomes. Dropped as soon as the command turns out to need this thread, or
     /// may keep it from an answer, since the shell that wrote `&` waits for one.
     pub offer: Option<crate::jobs::Offer>,
+    /// The `run_depth` of the last thing that this shell does, once that is known to
+    /// be the last: a program there has the shell's place in a job.
+    pub last_at: Option<u32>,
     /// In a clone of a prompt's shell, the prompt's jobs as they were, for
     /// `jobs` alone: `kill $(jobs -p)`, `jobs | grep …`.
     pub outer_jobs: Option<crate::jobs::Jobs>,
@@ -701,6 +704,11 @@ impl Shell {
         result
     }
 
+    /// Whether what runs now is the last thing that this shell does.
+    pub fn is_last(&self) -> bool {
+        self.last_at == Some(self.run_depth)
+    }
+
     /// Whether this is a prompt's own shell, whose jobs the operator is told of.
     pub fn prompts(&self) -> bool {
         self.interactive && !self.cloned
@@ -836,6 +844,7 @@ impl Shell {
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
             offer: None,
+            last_at: None,
             outer_jobs: None,
             procsubs: crate::process::ProcSubs::default(),
             procsub_seq: 0,
@@ -983,6 +992,7 @@ impl Shell {
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
             offer: None,
+            last_at: None,
             outer_jobs: None,
             procsubs: crate::process::ProcSubs::default(),
             procsub_seq: 0,
@@ -1739,7 +1749,24 @@ fn run_text(sh: &mut Shell, src: &str) -> R<()> {
 }
 
 pub fn run_list(sh: &mut Shell, list: &List) -> R<()> {
-    for (and_or, sep) in &list.items {
+    if sh.is_last() {
+        // It is the body of that, and the shell stays for it.
+        sh.last_at = None;
+    }
+    run_items(sh, &list.items)
+}
+
+/// Run `list`, which is all that `sh` does.
+pub fn run_whole(sh: &mut Shell, list: &List) -> R<()> {
+    let before = list.items.len().saturating_sub(1);
+    let (before, last) = list.items.split_at_checked(before).unwrap_or_default();
+    run_items(sh, before)?;
+    sh.last_at = Some(sh.run_depth.saturating_add(1));
+    run_items(sh, last)
+}
+
+fn run_items(sh: &mut Shell, items: &[(AndOr, Sep)]) -> R<()> {
+    for (and_or, sep) in items {
         if *sep == Sep::Bg {
             // `-n` starts no job either: ash's `nflag` test is above the whole
             // of `evaltree`'s switch, `case NBACKGND` included. It is asked
@@ -1842,7 +1869,12 @@ fn run_operand(sh: &mut Shell, pipe: &Pipeline, is_last: bool) -> R<()> {
     if exempt {
         sh.errexit_suppressed += 1;
     }
+    let last_at = sh.last_at;
+    if exempt || pipe.time.is_some() {
+        sh.last_at = None;
+    }
     let result = run_pipeline(sh, pipe);
+    sh.last_at = last_at;
     if exempt {
         sh.errexit_suppressed = sh.errexit_suppressed.saturating_sub(1);
     }

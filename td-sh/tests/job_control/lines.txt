@@ -15,7 +15,10 @@
 # Where bash answers differently, its answer follows a `!` and why:
 #
 #   told  bash tells of a job when a program of the line ends or is waited for,
-#         and td-sh at the prompt; what a subshell lists is told with that in bash
+#         and td-sh at the prompt; what a subshell lists is told with that in bash,
+#         and td-sh knows at once what a `kill` of the line stopped
+#   last  the last command of a `( … )` is run as the subshell in bash too, but not
+#         with a redirection after another command, nor beside one with `&`
 
 # The job that a spec names
 ( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; kill %+; is $p Z = ?0 1+Terminated 2+Running
@@ -130,3 +133,40 @@ cat & is $! T / jobs; exit = 1+Stopped 1+Stopped left
 sleep 100 & / ^D = left
 sleep 100 & / exit = left
 cat & is $! T / exit / [[ -n a ]] / exit = 1+Stopped refused left
+
+# A stop that a program ignores
+( ./child -c 'trap "" TSTP; read x < hold'; : ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / ^C / jobs = ?0
+{ ./child -c 'trap "" TSTP; read x < hold'; :; } | cat / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+{ read x < hold; :; } | ./child -c 'trap "" TSTP; read x < hold' / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+{ echo a; read x < hold; echo b; } | ./child -c 'trap "" TSTP; cat > /dev/null' / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+./child -c 'trap "" TSTP; read x < hold' | { read x < hold; : ; } / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( ./child -c 'trap "" TSTP; read x < hold' & read x < hold; : ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( ./child -c 'trap "" TSTP; read x < hold' & ./child -c 'read x < hold'; : ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+f() { ./child -c 'trap "" TSTP; read x < hold'; } / ( f ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( ! ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( : && ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / ^C / jobs = ?0
+{ exec ./child -c 'trap "" TSTP; read x < hold'; } | cat / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( trap : EXIT; ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( ( ./child -c 'trap "" TSTP; read x < hold' ) ) / ^Z / ^C / jobs = ?0
+( x=$(./child -c 'trap "" TSTP; read x < hold') ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+: && ./child -c 'trap "" TSTP; read x < hold' & / fg / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( ./child -c 'trap "" TTIN; read x < hold'; : ) & / kill -TTIN %1 / : = 1+Stopped ?0 1+Stopped ! told: ?0 1+Stopped 1+Stopped
+( ./child -c 'trap "" TTIN; read x < hold' ) & / kill -TTIN %1 / : = ?0 1+Running
+( ./child -c 'trap "" TTOU; read x < hold'; : ) & / kill -TTOU %1 / : = 1+Stopped ?0 1+Stopped ! told: ?0 1+Stopped 1+Stopped
+( ./child -c 'trap "" TSTP; read x < hold'; : ) & / kill -TSTP %1; jobs / : = 1+Stopped ?0 1+Stopped ! told: 1+Running ?0 1+Stopped 1+Stopped
+( ./child -c 'trap "" TSTP; read x < hold' ) & / kill -TSTP %1; jobs / : = 1+Running ?0 1+Running
+( read x < hold ) & / kill -TSTP %1; jobs / : = 1+Stopped ?0 1+Stopped ! told: 1+Running ?0 1+Stopped 1+Stopped
+( ./child -c 'trap "" TSTP; read x < hold'; : ) / ^Z / bg / jobs / fg / ^Z / jobs = 1+Stopped 1+Running 1+Stopped 1+Stopped ?0 1+Stopped
+( : ; ./child -c 'trap "" TSTP; read x' < hold ) / ^Z / ^C / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
+( : & ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / ^C / jobs = ?0 ! last: 1+Stopped 1+Stopped ?0 1+Stopped
+( : ; ./child -c 'trap "" TSTP; read x < hold' 2> /dev/null ) / ^Z / ^C / jobs = ?0 ! last: 1+Stopped 1+Stopped ?0 1+Stopped
+
+# A read of the terminal that is refused
+( trap '' TTIN; read x < /dev/tty ) & / : = ?0 1+Exit
+trap '' TTIN; ( read x < /dev/tty ) & / : = ?0 1+Exit
+( trap '' TTIN; read x < /dev/tty; read x < hold ) & / : = ?0 1+Running
+( read x < /dev/tty ) & / : = ?0 1+Stopped 1+Stopped
+( trap '' TTIN; read x < /dev/tty ) & / : / fg = 1+Exit ?1
+( exec 3> /dev/tty; read -u 3 x ) = ?1
+( exec 3> /dev/tty; read -u 3 x ) & / : = ?0 1+Exit

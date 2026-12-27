@@ -254,7 +254,6 @@ fn write_waiting(sh: &Shell, mut sink: &File, bytes: &[u8]) -> std::io::Result<(
 /// `write_waiting` to a stream the shell was started with. One that was not
 /// opened for writing takes the text and drops it, as Rust's own handle does.
 fn write_inherited(sh: &Shell, sink: &File, bytes: &[u8]) -> std::io::Result<()> {
-    const EBADF: i32 = 9;
     match write_waiting(sh, sink, bytes) {
         Err(e) if e.raw_os_error() == Some(EBADF) => Ok(()),
         done => done,
@@ -332,7 +331,10 @@ pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
 fn read_open(sh: &Shell, fd: u32, mut open: &File, into: &mut [u8]) -> std::io::Result<usize> {
     let who = sh.listening();
     if let Some(job) = terminal_job(sh, fd, open.as_raw_fd()) {
-        let byte = job.read(who, open.as_raw_fd())?;
+        if !opened_to_read(sh, open.as_raw_fd()) {
+            return Err(std::io::Error::from_raw_os_error(EBADF));
+        }
+        let byte = job.read(who, sh.job_ignores(SIGTTIN), open.as_raw_fd())?;
         return Ok(into
             .iter_mut()
             .zip(byte)
@@ -348,6 +350,19 @@ fn read_open(sh: &Shell, fd: u32, mut open: &File, into: &mut [u8]) -> std::io::
 fn terminal_job(sh: &Shell, fd: u32, raw: RawFd) -> Option<&'static crate::group::Group> {
     let member = sh.group.as_ref()?;
     (sh.fds.is_terminal(fd) && crate::sys::controls(raw)).then(|| member.group())
+}
+
+/// Whether the descriptor `raw` can be read, where the job's holder reads what it
+/// names with one of its own.
+fn opened_to_read(sh: &Shell, raw: RawFd) -> bool {
+    let path = crate::allocation::format_in(&sh.allowance, format_args!("/proc/self/fdinfo/{raw}"));
+    let info = path
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let info = info.unwrap_or_default();
+    let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+    // The last digit has the access mode, 1 for write-only.
+    !flags.is_some_and(|flags| flags.trim().ends_with(['1', '5']))
 }
 
 /// Whether a read on `fd` would return without waiting, blocking up to
@@ -392,7 +407,9 @@ pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> 
     };
     let who = sh.listening();
     if let Some(job) = terminal_job(sh, fd, raw) {
-        return Ok(job.readable(who, raw, timeout_ms));
+        return Ok(
+            !opened_to_read(sh, raw) || job.readable(who, sh.job_ignores(SIGTTIN), raw, timeout_ms)
+        );
     }
     who.readable_within(raw, timeout_ms)
 }
@@ -1000,9 +1017,19 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
         .map(|_| {
             let mut stage = fork_shell(sh);
             stage.concurrent = true;
+            if sh.is_last() {
+                stage.last_at = Some(sh.run_depth.saturating_add(1));
+                if let Some(member) = &mut stage.group {
+                    member.take_part();
+                }
+            }
             stage
         })
         .collect();
+    if let (true, Some(member)) = (sh.is_last(), &mut sh.group) {
+        // It does nothing but wait for them.
+        member.leave_part();
+    }
     // Wire junction i: stage i's stdout to the write end, stage i+1's stdin to
     // the read end. The PARENT is deliberately given neither -- a copy there
     // would hold the pipe open after the producing stage ended, and the reader
@@ -1171,8 +1198,11 @@ pub fn run_subshell(sh: &mut Shell, body: &List, redirs: &[Redir]) -> R<()> {
     // (`unset x; (:) >${x:=/dev/null}; echo ${x-unset}` must print `unset`). The
     // clone is discarded afterward, so its fd table needs no restore.
     let mut child = fork_shell(sh);
+    if let (true, Some(member), Some(own)) = (sh.is_last(), &mut child.group, &mut sh.group) {
+        own.hand_part(member);
+    }
     let status = match apply_redirs(&mut child, redirs) {
-        Ok(RedirOutcome::Applied(_saved)) => match exec::run_list(&mut child, body) {
+        Ok(RedirOutcome::Applied(_saved)) => match exec::run_whole(&mut child, body) {
             Ok(()) => child.status,
             // A `return` ends the subshell with its code, as a pipeline
             // stage's does (ash and bash both report it).
@@ -1666,6 +1696,9 @@ impl Drop for InterruptibleChild {
 /// is what both references do -- only SIGINT unwinds a loop.
 const HELD: &[u8] = crate::interrupt::KEYS;
 
+const SIGTTIN: u8 = 21;
+const EBADF: i32 = 9;
+
 /// The signals that stop a job: SIGTSTP, SIGTTIN and SIGTTOU.
 pub(crate) const JOB_STOPS: &[u8] = &[20, 21, 22];
 
@@ -1888,6 +1921,7 @@ pub fn fork_shell(sh: &mut Shell) -> Subshell {
         // Fresh, never cloned: see the field's note.
         jobs: crate::jobs::Jobs::new(),
         offer: None,
+        last_at: None,
         outer_jobs: outer_jobs.unwrap_or_default(),
         // NOT carried into the clone, exactly as `jobs` is not: the end an
         // entry holds belongs to the shell that opened it, and a clone that
@@ -2611,9 +2645,9 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
     };
     let ends = signal.is_none() || is(&["TERM", "15", "HUP", "1", "KILL", "9"]);
     let resumes = is(&["CONT", "18"]);
-    // Of Ctrl-Z's the holder tells.
     let stops: &[(u8, &[&str])] = &[
         (19, &["STOP", "19"]),
+        (20, &["TSTP", "20"]),
         (21, &["TTIN", "21"]),
         (22, &["TTOU", "22"]),
     ];
@@ -2911,8 +2945,11 @@ fn run_external(
     }
     // One that has already come would not reach the child.
     exec::interrupt_pending(sh)?;
-    let place = match &sh.group {
-        Some(member) if !controlled && !alone => match member.enter() {
+    // A trap has the shell stay for it.
+    let trapless = sh.traps.values().all(String::is_empty);
+    let last = replacing || sh.is_last() && trapless;
+    let place = match &mut sh.group {
+        Some(member) if !controlled && !alone => match member.enter(last) {
             Some(place) => Some(place),
             None => return Err(crate::group::KILLED),
         },
