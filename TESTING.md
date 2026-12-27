@@ -343,6 +343,11 @@ in `TD_MTA_TEST_DB_SERVER`, and each test serves a fresh store of its own from
 its temporary directory. The mail server's other tests run against its native
 TLS peer, protocol transcripts and the statements' text.
 
+The wrapper fixes glibc's `MALLOC_MMAP_THRESHOLD_` at its starting value of
+128 KiB for td-mta's tests. Otherwise the threshold follows the largest block
+freed, and the heap of every service thread keeps blocks of many megabytes
+after their use, which `run-capped` counts against its ceiling.
+
 # TLS session contention harness
 
 td-crypto's session contention run is on demand, never in a gate or `ready`:

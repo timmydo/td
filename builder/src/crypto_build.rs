@@ -223,6 +223,10 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
                 &target,
             )?,
         );
+        // glibc raises this threshold to the largest block it frees, and the
+        // heap of every service thread then keeps such blocks: most of the
+        // test memory ceiling, for memory nobody uses.
+        cmd.env("MALLOC_MMAP_THRESHOLD_", "131072");
         // Match Cargo's embedded CLI paths to the fixture's canonical ones.
         cmd.env(crate::test_root::ENV, "mail")
             .env("CARGO_TARGET_DIR", &target);
