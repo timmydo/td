@@ -35,8 +35,6 @@ mod submissions;
 
 /// The most emails one query for their stored values takes.
 const EMAILS: usize = 16;
-/// The handles of bodies and texts one snapshot gives.
-const HANDLES: usize = 1024;
 /// The most bytes one read of a body takes.
 const PART: usize = 64 * 1024;
 
@@ -339,7 +337,7 @@ impl View<'_, '_> {
     fn turn(&mut self, count: usize, old: bool) -> Result<bool, Error> {
         self.check()?;
         self.handles += count;
-        if self.handles <= HANDLES && !old {
+        if self.handles <= self.service.schema.handles && !old {
             return Ok(false);
         }
         self.began = Instant::now();

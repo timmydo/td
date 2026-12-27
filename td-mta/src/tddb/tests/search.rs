@@ -290,15 +290,30 @@ fn the_start_of_a_message_too_large_for_the_index_is_found() {
 
 #[test]
 fn a_search_looks_at_any_number_of_messages() {
-    // One state of the store gives the texts of 1,024 messages, and the index
-    // names 4,096 at most.
-    const MAIL: usize = 4200;
-    let site = &Site::new();
+    let mut site = naming(64);
+    site.mail.handles = 33;
+    look_at_all(&site, 80);
+}
+
+/// With the limits there are. It is to be run by hand after a change of the
+/// search and takes 5 to 7 minutes on a machine that has other work.
+#[test]
+#[ignore = "takes minutes"]
+fn a_search_looks_at_more_messages_than_the_index_names() {
+    look_at_all(&Site::new(), 4200);
+}
+
+/// Search `count` messages, which are more than the index names for a term,
+/// and more than one snapshot gives the texts of.
+fn look_at_all(site: &Site, count: usize) {
+    assert!(count > site.mail.handles);
+    let relay = Relay::with(&site.run, Role::Frontend, |_| None);
+    let run = relay.run();
     std::thread::scope(|scope| {
         for first in 0..4 {
             scope.spawn(move || {
                 let place = ["harbour", "field", "wood", "hill"][first];
-                for number in (first..MAIL).step_by(4) {
+                for number in (first..count).step_by(4) {
                     let subject = format!("From: carol@sender.test\r\nSubject: Note {number}\r\n");
                     let mail = format!("{subject}\r\nПривет, {place}.\r\n");
                     deliver(site.service(), TO, &mail);
@@ -308,37 +323,36 @@ fn a_search_looks_at_any_number_of_messages() {
     });
     let found = |text: &str, position: usize| {
         let args = json!({"filter": {"text": text}, "position": position, "calculateTotal": true});
-        let answer = ask(site.service(), &site.phone, "Email/query", args);
+        let service = Service {
+            run: &run,
+            ..site.service()
+        };
+        let answer = ask(service, &site.phone, "Email/query", args);
         let ids = answer["ids"].as_array();
         let ids = ids.unwrap_or_else(|| panic!("{text}: {answer}")).len();
         (answer["total"].as_u64().unwrap() as usize, ids)
     };
-    assert_eq!(index(site), (MAIL as u64, 0));
+    assert_eq!(index(site), (count as u64, 0));
     // The index names these, cannot name them all, or knows nothing of two
     // letters.
-    assert_eq!(found("harbour", 1000), (MAIL / 4, 50));
+    assert_eq!(found("harbour", count / 4 - 10), (count / 4, 10));
     for text in ["note", "ПРИВЕТ", "no"] {
-        assert_eq!(found(text, 4100), (MAIL, 100), "{text}");
+        let before = relay.snapshots.load(Ordering::SeqCst);
+        assert_eq!(found(text, count - 30), (count, 30), "{text}");
+        let begun = relay.snapshots.load(Ordering::SeqCst) - before;
+        assert!(begun > count / site.mail.handles + 1, "{text}: {begun}");
     }
-    assert_eq!(found("note 1099", 0), (1, 1));
+    assert_eq!(found(&format!("note {}", count - 1), 0), (1, 1));
     // Mail that comes meanwhile does not put an end to it.
-    let done = &std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let sender = scope.spawn(move || {
-            for sent in 0..200 {
-                if done.load(Ordering::SeqCst) {
-                    return sent;
-                }
+        let sender = scope.spawn(|| {
+            for _ in 0..20 {
                 deliver(site.service(), TO, MESSAGE);
-                std::thread::sleep(Duration::from_millis(300));
             }
-            200
         });
-        for _ in 0..3 {
-            assert_eq!(found("note", 0), (MAIL, 256));
+        while !sender.is_finished() {
+            assert_eq!(found("note", 0), (count, count.min(256)));
         }
-        done.store(true, Ordering::SeqCst);
-        assert!(sender.join().unwrap() > 0);
     });
 }
 

@@ -36,6 +36,9 @@ pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
 pub struct MailSchema {
     schema: Schema<'static>,
     digest: [u8; 32],
+    /// The handles of bodies and texts one snapshot gives. Only a test sets
+    /// it lower.
+    handles: usize,
 }
 
 impl MailSchema {
@@ -53,6 +56,7 @@ impl MailSchema {
         Ok(Self {
             schema,
             digest: hash.finish()?,
+            handles: 1024,
         })
     }
 

@@ -39,6 +39,8 @@ pub struct Relay {
     pub pages: Arc<AtomicUsize>,
     /// How many uploads it was sent.
     pub uploads: Arc<AtomicUsize>,
+    /// How many snapshots were begun.
+    pub snapshots: Arc<AtomicUsize>,
 }
 
 /// Without this each test would leave a thread behind, with its stack and heap.
@@ -85,6 +87,7 @@ impl Relay {
             cuts: Arc::default(),
             pages: Arc::default(),
             uploads: Arc::default(),
+            snapshots: Arc::default(),
         };
         let name = Path::new(role.name());
         let own = relay.run().join(name);
@@ -94,8 +97,8 @@ impl Relay {
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
         let store = run.join(name).join("socket");
         let fate: Arc<(AtomicUsize, Box<Fate>)> = Arc::new((AtomicUsize::new(0), Box::new(fate)));
-        let counts = (relay.pages.clone(), relay.uploads.clone());
         let over = relay.over.clone();
+        let counts = [&relay.pages, &relay.uploads, &relay.snapshots].map(Arc::clone);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if over.load(Ordering::SeqCst) {
@@ -119,7 +122,7 @@ fn serve(
     client: UnixStream,
     store: UnixStream,
     (count, fate): &(AtomicUsize, Box<Fate>),
-    (pages, uploads): &(Arc<AtomicUsize>, Arc<AtomicUsize>),
+    [pages, uploads, snapshots]: &[Arc<AtomicUsize>; 3],
 ) {
     let lost = Arc::new(AtomicBool::new(false));
     let (from, to) = (store.try_clone().unwrap(), client.try_clone().unwrap());
@@ -140,6 +143,7 @@ fn serve(
         match kind {
             Kind::Query => pages.fetch_add(1, Ordering::SeqCst),
             Kind::BlobBegin => uploads.fetch_add(1, Ordering::SeqCst),
+            Kind::Begin => snapshots.fetch_add(1, Ordering::SeqCst),
             _ => 0,
         };
         let cut = match kind {
