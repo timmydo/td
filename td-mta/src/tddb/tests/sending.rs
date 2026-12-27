@@ -15,7 +15,7 @@ struct Queued {
     body: String,
 }
 
-fn both(submission: &str) -> [[u8; 16]; 2] {
+pub(super) fn both(submission: &str) -> [[u8; 16]; 2] {
     let id = wire::Id::parse(submission).unwrap().local::<SubmissionId>();
     [*ALICE.as_bytes(), *id.unwrap().as_bytes()]
 }

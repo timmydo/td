@@ -181,8 +181,9 @@ impl Worker<'_, '_> {
         replies: &mut Replies,
     ) -> Result<Reply, Broken> {
         let budget = self.service.budget;
-        // Read before connecting: later nothing may wait for the store.
-        let bytes = self.body(&taken.attempt).map_err(|_| Broken::PROTOCOL)?;
+        // Read before connecting: later nothing may wait for the store. If
+        // that fails it is not for anything the smart host said.
+        let bytes = self.body(&taken.attempt).map_err(|_| Broken::NETWORK)?;
         let mut cells = Buffer::filled(budget, CELLS, 0u8).map_err(|_| Broken::NETWORK)?;
         let scratch = scratch(&mut cells).ok_or(Broken::NETWORK)?;
         let clock = self.relay.clock.clone();

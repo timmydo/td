@@ -1,7 +1,7 @@
 //! Messages on their way from the queue to a smart host in this process.
 use super::{
     changes::{ask, emails},
-    sending::{cancel, drafted, hand_in, queue, states},
+    sending::{both, cancel, drafted, hand_in, queue, states},
     *,
 };
 use crate::{
@@ -927,6 +927,42 @@ fn a_store_that_is_slow_once_does_not_keep_a_message_from_being_given_up() {
     relay.network = &same;
     let mut nobody = Closed(Failure::Network);
     until(&site, &relay, &mut nobody, &id, |states| states == [5, 5]);
+}
+
+#[test]
+fn a_message_the_store_does_not_give_is_not_held_against_the_smart_host() {
+    let from = "where s.account = $account and s.id = $submission and s.completed_at is null
+}";
+    let site = Site::with(altered(from, &from.replace("is null", "is not null")));
+    let process = Process::new(1);
+    let id = message(&site);
+    let relay = process.relay(site.service());
+    drain(&relay, &mut Closed(Failure::Tls));
+    assert_eq!(reasons(&site, &id), [3, 3]);
+}
+
+/// Why each recipient is where it is.
+fn reasons(site: &Site, submission: &str) -> Vec<u64> {
+    let [account, submission] = both(submission);
+    let args = [
+        Value::Bytes(&account),
+        Value::Bytes(&submission),
+        Value::Uint(0),
+    ];
+    let args = args.map(Arg::Value);
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let mut found = Vec::new();
+    td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+        td_mta_schema::snapshot::rows(db, "notice_recipients", &args, |row| {
+            match row.get(7) {
+                Some(Value::Uint(reason)) => found.push(reason),
+                other => panic!("{other:?}"),
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+    found
 }
 
 #[test]
