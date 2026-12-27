@@ -60,6 +60,8 @@ pub(super) struct Text {
 pub(super) struct Found {
     /// The state the first page was read in. The others belong to it.
     identity: ViewIdentity,
+    /// The snapshot `open` was read in.
+    snapshot: u64,
     bounds: Bounds,
     term: String,
     /// None if they are too many to be told apart from all others.
@@ -101,6 +103,7 @@ impl View<'_, '_> {
                     let mut open = Vec::new();
                     Found {
                         identity: view.identity,
+                        snapshot: view.snapshot,
                         bounds,
                         term: td_alloc::string_in(view.budget, term).map_err(capacity)?,
                         list: view.find(&query, term, &mut open)?,
@@ -127,9 +130,12 @@ impl View<'_, '_> {
     }
 
     /// Whether the index has only a part of `email`, in which the last search
-    /// was told that the term is not.
+    /// was told that the term is not. In another snapshot it may have the part
+    /// since, and then only the part itself says whether the term is there.
     pub(crate) fn search_incomplete(&mut self, email: EmailId) -> Result<bool, Error> {
-        let open = |found: &Found| found.open.binary_search(email.as_bytes()).is_ok();
+        let open = |found: &Found| {
+            found.snapshot == self.snapshot && found.open.binary_search(email.as_bytes()).is_ok()
+        };
         if !self.found.as_ref().is_some_and(open) {
             return Ok(false);
         }
@@ -419,7 +425,8 @@ impl View<'_, '_> {
         }
         let charge = || spend(work, clock, 0, 1).map_err(SearchError::Storage);
         match SearchFields::decode_charged(&fields, charge) {
-            Ok(fields) => Ok(Some(fields)),
+            // A row that contradicts its text serves for nothing.
+            Ok(fields) => Ok(Some(fields).filter(|own| own.incomplete() == text.incomplete)),
             Err(SearchError::Storage(error)) => Err(error),
             Err(SearchError::StorageCapacity) => Err(Error::Capacity),
             Err(_) => Ok(None),

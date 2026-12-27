@@ -818,18 +818,23 @@ fn run_inner<'state, 'c, 's, 'sr, 'a>(
         implicit: None,
     };
     for (ordinal, token) in calls.iter().copied().enumerate() {
-        let result = loop {
-            let result = worker.method(&responses, ordinal, token, core, mail);
-            // A long reading goes on in a later state only if the account has
-            // not changed until then. Otherwise it begins again, once: then a
-            // state has room for all that one method may read.
-            let moved = worker.read.as_mut().is_some_and(|view| view.moved());
-            if !moved || result.is_ok() || worker.retention.failure().is_some() {
-                break result;
-            }
-            worker.retention.rollback_tail().map_err(Error::Storage)?;
-            worker.implicit = None;
+        let before = worker.retention.published_len();
+        let mut result = worker.method(&responses, ordinal, token, core, mail);
+        // A long reading goes on in a later state only if the account has not
+        // changed until then. Otherwise it begins again, once: then a state
+        // has room for all that one method may read.
+        let moved = |worker: &mut Worker<'_, '_, '_, '_, '_>| {
+            worker.read.as_mut().is_some_and(|view| view.moved())
         };
+        if moved(&mut worker) && result.is_err() && worker.retention.failure().is_none() {
+            // Its arguments are published again too.
+            worker.retention.withdraw(before).map_err(Error::Storage)?;
+            worker.implicit = None;
+            result = worker.method(&responses, ordinal, token, core, mail);
+            if moved(&mut worker) && result.is_err() {
+                result = Err(Error::StorageBusy);
+            }
+        }
         let (name, range) = match result {
             Ok(result) => result,
             Err(error) => {

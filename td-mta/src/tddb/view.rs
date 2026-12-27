@@ -67,6 +67,8 @@ pub(crate) struct View<'a, 's> {
     budget: &'a Budget,
     identity: ViewIdentity,
     end: Instant,
+    /// How many snapshots there were before this one.
+    snapshot: u64,
     /// The handles the snapshot has given, at most.
     handles: usize,
     /// The emails asked for last, those that do not exist left out.
@@ -110,6 +112,7 @@ impl Service<'_> {
                 budget: self.budget,
                 identity,
                 end,
+                snapshot: 0,
                 handles: 0,
                 emails: [None; EMAILS],
                 texts: None,
@@ -272,6 +275,8 @@ impl View<'_, '_> {
     /// `moved` says so: what began before has to be read again.
     fn room(&mut self, count: usize) -> Result<(), Error> {
         if self.turn(count)? {
+            // They are not asked for now.
+            self.handles = 0;
             self.found = None;
             self.moved = true;
             return Err(Error::Conflict);
@@ -309,6 +314,7 @@ impl View<'_, '_> {
             self.refused = true;
             return Err(Error::Forbidden);
         };
+        self.snapshot += 1;
         self.handles = count;
         // The handles of the texts were those of the last snapshot.
         self.texts = None;
@@ -957,7 +963,10 @@ impl BlobReader for Beginning<'_, '_, '_> {
     }
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
         let from = usize::try_from(offset).map_err(|_| Error::Invalid)?;
-        if offset >= self.length || output.is_empty() {
+        if offset > self.length {
+            return Err(Error::Invalid);
+        }
+        if offset == self.length || output.is_empty() {
             return Ok(0);
         }
         while self.have <= from {

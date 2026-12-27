@@ -338,6 +338,32 @@ fn a_message_cannot_say_that_the_index_has_only_a_part_of_it() {
     both();
 }
 
+#[test]
+fn a_message_that_comes_into_the_index_during_a_search_is_not_left_out() {
+    let site = Site::new();
+    let unread = "From: carol@sender.test\r\nSubject: Harbour\r\n\
+        Content-Type: message/partial\r\n\r\norchard\r\n";
+    deliver(site.service(), TO, unread);
+    let email = all(&site, EmailScope::All, true, 1).0[0];
+    view(&site, ALICE, |view| {
+        let found = view.search_candidates(newest(0, 10), Some("harbour"));
+        assert_eq!(found.unwrap().ids, [email]);
+        use_up(view, email);
+        assert_eq!(index(&site), (1, 0));
+        view.search_room().unwrap();
+        view.prefetch(&[email]).unwrap();
+        // The index has a part of it now, and the term is there.
+        assert_eq!(view.search_incomplete(email), Ok(false));
+    });
+    // In the state the search began in it needs not look again.
+    view(&site, ALICE, |view| {
+        let found = view.search_candidates(newest(0, 10), Some("orchard"));
+        assert_eq!(found.unwrap().ids, [email]);
+        view.prefetch(&[email]).unwrap();
+        assert_eq!(view.search_incomplete(email), Ok(true));
+    });
+}
+
 /// Both queries of the search give the first `most` texts and no more.
 fn naming(most: usize) -> Site {
     let texts = format!("limit {most} scan 4096");
@@ -404,10 +430,14 @@ fn a_long_reading_goes_on_as_long_as_the_account_is_the_same() {
         let failed = (0..1024).find_map(|_| view.body(email, whole).err());
         assert_eq!(failed, Some(Error::Conflict));
         assert!(view.moved());
-        // It begins again in the state there is now.
+        // It begins again in the state there is now, which has all of its
+        // room left.
         assert!(!view.moved());
         assert!(view.identity().committed_sequence > before.committed_sequence);
-        assert_eq!(view.body(email, whole), Ok(Some(length)));
+        deliver(site.service(), TO, MESSAGE);
+        for _ in 0..1024 {
+            assert_eq!(view.body(email, whole), Ok(Some(length)));
+        }
         email
     });
     // The device is looked at again too.
@@ -502,6 +532,35 @@ fn a_text_of_the_index_is_read_again_in_another_snapshot() {
         // of its own.
         view.search_room().unwrap();
         assert_eq!(there(view), Ok(true));
+    });
+}
+
+#[test]
+fn a_row_of_the_index_that_contradicts_its_text_is_not_believed() {
+    use crate::admission::work::{Charge, Meter};
+    let partly = "case when incomplete then false else true end as incomplete";
+    let lies = ("search_descriptors", "incomplete", partly);
+    let site = Site::with(limited(&[lies]));
+    let unread = "From: carol@sender.test\r\nContent-Type: message/partial\r\n\r\nNote\r\n";
+    for mail in [MESSAGE, unread] {
+        deliver(site.service(), TO, mail);
+    }
+    assert_eq!(index(&site), (2, 0));
+    let mail = all(&site, EmailScope::All, true, 2).0;
+    view(&site, ALICE, |view| {
+        let clock = RuntimeClock::new();
+        let end = clock.deadline_before(Instant::now() + Duration::from_secs(300));
+        let much = Charge {
+            io_bytes: 1 << 30,
+            records: 1 << 30,
+            ..Charge::default()
+        };
+        let mut work = Meter::new(end.unwrap(), much);
+        for email in mail {
+            view.prefetch(&[email]).unwrap();
+            let fields = view.search_fields(email, &mut work, &clock).unwrap();
+            assert!(fields.is_none());
+        }
     });
 }
 

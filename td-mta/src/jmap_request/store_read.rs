@@ -165,12 +165,15 @@ impl MailRead for View<'_, '_> {
         self.have_read(given, own.remaining());
         email_search::charge(work, clock, 1)?;
         let ended = own.stopped().is_some();
-        match read {
+        let error = match read {
+            Ok(read) => return Ok(read),
+            Err(Error::StorageCapacity | Error::ExecutionDeadline) if ended => Error::MessageCost,
+            Err(error) => error,
+        };
+        match error {
             // A message says what was found in it before its reading ended.
-            Err(Error::MessageInterpretation | Error::MessageCost) if search.matched() => Ok(true),
-            Err(_) if ended && search.matched() => Ok(true),
-            Err(_) if ended => Err(Error::MessageCost),
-            read => read,
+            Error::MessageInterpretation | Error::MessageCost if search.matched() => Ok(true),
+            error => Err(error),
         }
     }
     fn identity(&self) -> ports::ViewIdentity {

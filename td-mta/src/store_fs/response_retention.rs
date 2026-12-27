@@ -458,6 +458,16 @@ impl<'c, 's, 'sr, 'a> ResponseRetention<'c, 's, 'sr, 'a> {
         self.length = length;
         self.check()
     }
+    /// Discard what a method published after the first `length` bytes, before
+    /// the method begins again.
+    pub fn withdraw(&mut self, length: u64) -> Result<(), ports::Error> {
+        self.check()?;
+        if length > self.published {
+            return Err(ports::Error::Invalid);
+        }
+        self.published = length;
+        self.rollback_tail()
+    }
     /// Exact bounded reads of already published bytes, never provisional output.
     pub fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), ports::Error> {
         self.check()?;
@@ -608,6 +618,25 @@ mod tests {
     #[test]
     fn response_only_owner_refuses_a_retired_spool() {
         response_only_inner(true, |_, _, _| panic!("retired spool admitted"));
+    }
+    #[test]
+    fn a_method_that_begins_again_leaves_nothing_of_its_first_try() {
+        response_only(|owner, _, _| {
+            let mut kept = owner.retain_response(deadline()).unwrap();
+            kept.append(b"first").unwrap();
+            let before = kept.publish().unwrap();
+            for _ in 0..3 {
+                kept.append(b"arguments").unwrap();
+                assert_eq!(kept.publish().unwrap(), before + 9);
+                kept.append(b"half").unwrap();
+                kept.withdraw(before).unwrap();
+                assert_eq!((kept.published_len(), kept.len()), (before, before));
+            }
+            assert_eq!(kept.withdraw(before + 1), Err(ports::Error::Invalid));
+            let mut bytes = [0; 5];
+            kept.read_at(0, &mut bytes).unwrap();
+            assert_eq!(&bytes, b"first");
+        });
     }
     #[test]
     fn response_only_owner_preserves_caps_prepaid_output_and_cleanup() {
