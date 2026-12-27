@@ -30,6 +30,7 @@ impl View<'_, '_> {
         &mut self,
         submission: SubmissionId,
     ) -> Result<Option<SubmissionMetadata>, Error> {
+        self.fresh()?;
         let (identity, last) = (self.identity, self.last());
         let args = [identity.account.as_bytes(), submission.as_bytes()];
         let args = args.map(|id| Arg::Value(Value::Bytes(id)));
@@ -54,6 +55,7 @@ impl View<'_, '_> {
         &mut self,
         query: SubmissionQuery,
     ) -> Result<SubmissionPage, Error> {
+        self.fresh()?;
         self.keep(|view| view.read_submissions(query))
     }
 

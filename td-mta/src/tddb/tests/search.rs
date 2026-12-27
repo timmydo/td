@@ -5,7 +5,7 @@ use super::{
     relaying::{select, Stop},
     *,
 };
-use crate::smtp_receiving::Control;
+use crate::{ids::SubmissionId, smtp_receiving::Control, storage::read::SubmissionQuery};
 use td_mta_schema::snapshot;
 
 /// Fill the index, and say what the pass did.
@@ -562,8 +562,21 @@ fn a_reading_goes_on_past_the_age_of_a_snapshot() {
     site.store.start();
     let wait = || std::thread::sleep(Duration::from_millis(3100));
     let whole = |view: &mut View<'_, '_>| view.body(stays, |_| ());
-    let parts: [Part; 8] = [
+    let parts: [Part; 10] = [
         |view, _| view.mailboxes().map(drop),
+        |view, _| view.submission(SubmissionId::from_bytes([1; 16])).map(drop),
+        |view, _| {
+            let query = SubmissionQuery {
+                identity: IDENTITY,
+                after: 0,
+                before: i64::MAX,
+                ascending: false,
+                position: 0,
+                limit: 10,
+                calculate_total: false,
+            };
+            view.query_submissions(query).map(drop)
+        },
         |view, _| view.query(newest(0, 10)).map(drop),
         |view, email| view.prefetch(&[email]),
         |view, email| {
