@@ -1,8 +1,9 @@
 //! The processes of the mail server. Each waits until it can work, works
 //! under one configuration at a time, and goes on with the next one.
 use super::{
-    settings::selected, Api, Backend, Configuration, Host, Issuance, Limits, Patience, Relay,
-    Sending, SignIn, Step, Store, Unready, Unrecorded,
+    settings::{people, selected},
+    Api, Backend, Configuration, Host, Issuance, Limits, Patience, Relay, Sending, SignIn, Step,
+    Store, Unready, Unrecorded,
 };
 use crate::{
     acme::{
@@ -17,9 +18,7 @@ use crate::{
     https::{self, Https},
     https_api_storage::RequestMemory,
     https_upload,
-    identity_catalog::Catalog,
-    ids::{AccountId, BootId, IdentityId},
-    jmap_session::{Concurrency, Session},
+    ids::{AccountId, BootId},
     machine::Machine,
     network_time,
     observability::{self, Kind as Event},
@@ -41,7 +40,7 @@ use std::{
     time::{Duration, Instant},
 };
 use td_alloc::{push_in, Alloc, Budget};
-use td_crypto::{Entropy, Provider, SystemEntropy, TrustStore};
+use td_crypto::{Entropy, SystemEntropy, TrustStore};
 use td_mta_schema::write::Role;
 
 /// How long one visit to the store may take.
@@ -205,11 +204,10 @@ impl Process<'_> {
         )
         .map_err(|_| Error::Capacity)?;
         let memory = RequestMemory::new(resources)?;
-        let identities = candidate.identities().map_err(|_| Error::Corrupt)?;
+        let people = people(budget, resolved)?;
         let served = candidate.with_graph(|records, text| {
             let view = records.view(text).map_err(|_| Error::Corrupt)?;
             let origins = view.origins().map_err(|_| Error::Corrupt)?;
-            let origin = origins.iter().copied().next().ok_or(Error::Corrupt)?;
             let rows = view.listeners().map_err(|_| Error::Corrupt)?;
             let mut row = None;
             for index in 0..rows.len() {
@@ -219,50 +217,26 @@ impl Process<'_> {
             let row = row.ok_or(Error::Corrupt)?;
             let listener = https::BoundListener::new(listener.try_clone()?, row, policies)?;
 
-            let (mut users, mut prepared) = (Vec::new(), Vec::new());
-            for index in 0..identities.account_count() {
-                let account = identities.account_at(index).map_err(|_| Error::Corrupt)?;
-                let account = account.ok_or(Error::Corrupt)?;
-                let (id, username) = (account.id, account.username);
-                let concurrency = Concurrency {
-                    uploads: 1,
-                    requests: resources.https_body_workers(),
-                };
-                let session = Session::mail_submission(origin, account, resources, concurrency)?;
-                let catalog = Catalog::prepare_for_account(resolved.resolved_text(), id, &Provider)
-                    .map_err(|_| Error::Corrupt)?;
-                let mut addresses: Vec<(IdentityId, &str)> = Vec::new();
-                for index in 0..identities.len() {
-                    let identity = identities.identity(index).map_err(|_| Error::Corrupt)?;
-                    let identity = identity.ok_or(Error::Corrupt)?;
-                    if identity.account == id {
-                        let address = (identity.id, identity.email);
-                        push_in(budget, &mut addresses, address).map_err(capacity)?;
-                    }
-                }
-                push_in(budget, &mut users, (username, id)).map_err(capacity)?;
-                push_in(budget, &mut prepared, (id, session, catalog, addresses))
-                    .map_err(capacity)?;
-            }
-            let mut sendings = Vec::new();
-            for (_, _, catalog, addresses) in &prepared {
+            let (mut users, mut sendings) = (Vec::new(), Vec::new());
+            for person in &people {
+                push_in(budget, &mut users, (person.username, person.id)).map_err(capacity)?;
                 let sending = Sending {
-                    catalog,
-                    identities: addresses,
+                    catalog: &person.catalog,
+                    identities: &person.addresses,
                     profile: "web",
                     route: route.name(),
                 };
                 push_in(budget, &mut sendings, sending).map_err(capacity)?;
             }
             let mut apis = Vec::new();
-            for ((account, session, ..), sending) in prepared.iter().zip(&sendings) {
+            for (person, sending) in people.iter().zip(&sendings) {
                 let api = Api {
                     service,
-                    account: *account,
+                    account: person.id,
                     responses: &responses,
                     resources,
                     memory: &memory,
-                    session,
+                    session: &person.session,
                     sending: Some(sending),
                     response_maximum: plans.admission().disk().response_bytes,
                     admission: plans.admission(),

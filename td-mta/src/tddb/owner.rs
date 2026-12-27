@@ -4,13 +4,13 @@
 use super::{
     publish::{refusal, until, upload, Content, Stop},
     service::{at_epoch, epoch, id, selection, Store},
-    settings::{parse, text, Kind, SECRET},
+    settings::{parse, people, prepare, secret, text, Kind, Secret, Unready, SECRET},
     view::successor,
     RoleSocket,
 };
 use crate::{
     account_configuration::has,
-    config::material,
+    config::{material, materialize::ResolvedProfile, profile::Roles, storage::BuildError},
     device_credentials::operation::{prepare_creation, prepare_revocation, Creation},
     format::row::INITIAL_INBOX,
     ids::{AccountId, DeviceId, MaterialVersion, StoreEpoch},
@@ -18,13 +18,13 @@ use crate::{
     ports::Error,
 };
 use std::time::Instant;
-use td_alloc::{format_in, Buffer};
-use td_crypto::{Entropy, SystemEntropy};
+use td_alloc::{format_in, Budget, Buffer};
+use td_crypto::{Entropy, SystemEntropy, TrustStore};
 use td_db_client::wire::{AbortReason, Arg, CallIn};
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
-    snapshot::{self, Extent},
+    snapshot::{self, singleton, Extent},
     write::{Failure as Refused, Role, Writer},
 };
 
@@ -50,7 +50,7 @@ pub struct Selected {
 pub enum Failure {
     /// No service would accept the text, for this reason.
     Text(String),
-    /// The secret is empty, or longer than any that is needed.
+    /// The secret is empty, too long, or not of the kind asked for.
     Secret,
     /// Another command was faster. Nothing was changed.
     Superseded,
@@ -62,6 +62,26 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self::Store(error)
     }
+}
+
+/// A configuration with what stands for the parts it does not have yet, so
+/// that the rest can be checked.
+pub(super) fn complete(budget: &Budget, text: &[u8]) -> Result<Vec<u8>, Failure> {
+    let mut whole = Vec::new();
+    let mut add = |part: &[u8]| {
+        td_alloc::extend_from_slice_in(budget, &mut whole, part).map_err(|_| Error::Capacity)
+    };
+    add(text)?;
+    // A text that cannot be read is left for the parser, which says why.
+    if let Ok(has) = has(text) {
+        if !has.smart_host {
+            add(NO_HOST.as_bytes())?;
+        }
+        if !has.account {
+            add(NO_ACCOUNT.as_bytes())?;
+        }
+    }
+    Ok(whole)
 }
 
 /// One of an account's devices.
@@ -184,6 +204,7 @@ impl<'a> Owner<'a> {
 
     /// Store the certificates of who vouches for a smart host.
     pub fn authority(&mut self, certificates: &[u8]) -> Result<String, Failure> {
+        TrustStore::from_pem(certificates).map_err(|_| Failure::Secret)?;
         self.secret(Kind::Authority, certificates)
     }
 
@@ -236,31 +257,78 @@ impl<'a> Owner<'a> {
         Ok(AccountId::from_bytes(account))
     }
 
-    /// Check `text` as the services will read it, and select it instead of
-    /// `old`, with what each service may read for it.
+    /// Load `text` as the services will, with the secrets it names.
+    fn check(&mut self, text: &[u8], machine: &Machine) -> Result<ResolvedProfile, Failure> {
+        let budget = self.store.budget;
+        let refused = |why: std::fmt::Arguments<'_>| {
+            Failure::Text(format_in(budget, why).unwrap_or_default())
+        };
+        let whole = complete(budget, text)?;
+        let loaded = parse(budget, &whole, machine).map_err(|error| match error {
+            BuildError::Input(error) => refused(format_args!("{error}")),
+            error => refused(format_args!("{error}")),
+        })?;
+        let has = has(text).map_err(|_| Error::Invalid)?;
+        let roles = Roles::from_bits(Roles::JMAP | Roles::RELAY).ok_or(Error::Invalid)?;
+        // What was asked for last, and whether the store has it.
+        let mut asked = None;
+        let loaded = prepare(budget, loaded, roles, None, &mut |path, kind| {
+            if !has.smart_host {
+                return Secret::copy(budget, b"none");
+            }
+            asked = Some((kind, false));
+            let version = path.strip_prefix(SECRET).ok_or(Error::NotFound)?;
+            let version = MaterialVersion::parse(version).map_err(|_| Error::NotFound)?;
+            let found = self.read(|db| secret(db, budget, "material", version, kind))?;
+            let found = found.ok_or(Error::NotFound)?;
+            asked = Some((kind, true));
+            Ok(Secret::new(found))
+        });
+        let (configuration, _) = loaded.map_err(|unready| match (unready, asked) {
+            (Unready::Store(error), _) => error.into(),
+            (_, Some((kind, known))) => {
+                let what = match kind {
+                    Kind::Password => "password",
+                    Kind::Authority => "authority",
+                };
+                let why = if known {
+                    "cannot be used"
+                } else {
+                    "is not stored"
+                };
+                refused(format_args!("the smart host's {what} {why}"))
+            }
+            (_, None) => refused(format_args!("it names a file")),
+        })?;
+        let people = people(budget, &configuration).map_err(|error| match error {
+            Error::Invalid => refused(format_args!("td-mail cannot be shown one of its names")),
+            error => error.into(),
+        })?;
+        for person in people.iter().filter(|_| has.account) {
+            let args = [Arg::Value(Value::Bytes(person.id.as_bytes()))];
+            if self
+                .read(|db| singleton(db, "account_state", &args, |_| Ok(())))?
+                .is_none()
+            {
+                let id = person.id;
+                return Err(refused(format_args!("the store has no account {id}")));
+            }
+        }
+        drop(people);
+        Ok(configuration)
+    }
+
+    /// Select `text` instead of `old`, with what each service may read for
+    /// it, unless a service could not work with it.
     pub fn select(
         &mut self,
         old: &Selected,
         text: &[u8],
         machine: &Machine,
     ) -> Result<(), Failure> {
-        let budget = self.store.budget;
-        let mut filled = Vec::new();
-        let mut add = |part: &[u8]| {
-            td_alloc::extend_from_slice_in(budget, &mut filled, part).map_err(|_| Error::Capacity)
-        };
-        add(text)?;
-        let has = has(text).map_err(|_| Error::Invalid)?;
-        if !has.smart_host {
-            add(NO_HOST.as_bytes())?;
-        }
-        if !has.account {
-            add(NO_ACCOUNT.as_bytes())?;
-        }
-        let loaded = parse(budget, &filled, machine).map_err(|error| {
-            Failure::Text(format_in(budget, format_args!("{error}")).unwrap_or_default())
-        })?;
-        let relay = loaded.candidate().outbound().map_err(|_| Error::Corrupt)?;
+        let configuration = self.check(text, machine)?;
+        let outbound = configuration.candidate().outbound();
+        let relay = outbound.map_err(|_| Error::Corrupt)?;
         let relay = relay.relay().map_err(|_| Error::Corrupt)?;
         let mut secrets = [[0; 16]; 2];
         let mut used = 0;
@@ -268,6 +336,7 @@ impl<'a> Owner<'a> {
             .into_iter()
             .flatten()
         {
+            // It is not one of the store's while there is no smart host.
             let Some(version) = path.strip_prefix(SECRET) else {
                 continue;
             };

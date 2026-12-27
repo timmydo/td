@@ -93,6 +93,145 @@ fn a_contact_address_with_quotes_is_part_of_a_configuration() {
     owner.select(&old, &old.text, &machine).unwrap();
 }
 
+/// Put a secret into the store that no owner's command takes.
+fn stored(store: Store<'_>, epoch: StoreEpoch, kind: u64, bytes: &[u8]) -> String {
+    let mut db = connect(store.schema, store.run, Role::Owner, store.budget);
+    let mut id = [0; 16];
+    td_crypto::Entropy::fill(&mut SystemEntropy::try_new().unwrap(), &mut id).unwrap();
+    let mut hash = Provider.sha256().unwrap();
+    hash.update(bytes).unwrap();
+    let sum = hash.finish().unwrap();
+    db.blob_begin(bytes.len() as u64, &sum, 5000).unwrap();
+    db.blob_data(bytes).unwrap();
+    let content = db.blob_end().unwrap();
+    let row = [
+        Value::Bytes(&id),
+        Value::Uint(kind),
+        Value::Uint(bytes.len() as u64),
+        Value::Bytes(&sum),
+        Value::Blob(&content),
+        Value::Bytes(epoch.as_bytes()),
+    ];
+    call(&mut db, "material_add", &row).unwrap();
+    format!("/secret/{}", crate::ids::MaterialVersion::from_bytes(id))
+}
+
+#[test]
+fn what_no_service_could_load_is_not_selected() {
+    let _alone = alone();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let machine = machine(&budget, "mx.example.test");
+    let mut owner = Owner::open(store, soon()).unwrap();
+
+    let [authority, chain, _] = issued("smart-host.test");
+    let leaf = &chain[..chain.len() - authority.len()];
+    for junk in [&b""[..], b"no certificate", leaf, &authority[..100]] {
+        assert!(matches!(owner.authority(junk), Err(Unchanged::Secret)));
+    }
+    for junk in ["", "\n", "two\nlines", "pass\0word"] {
+        let refused = owner.password(junk.as_bytes());
+        assert!(matches!(refused, Err(Unchanged::Secret)), "{junk:?}");
+    }
+
+    let epoch = owner.epoch;
+    let password = owner.password(b"secret").unwrap();
+    let authority = owner.authority(&authority).unwrap();
+    let text = |password: &str, authority: Option<&str>, name: &str, account| {
+        let host = SmartHost {
+            host: "smart-host.test",
+            port: 587,
+            username: "example",
+            password,
+            authority,
+        };
+        let text = edits::smart_host(b"version = 1\n", &host).unwrap();
+        let text = edits::domain(&text, "example.test").unwrap();
+        let created = Edit::Create {
+            account,
+            identity: IDENTITY,
+            address: "alice@example.test",
+            name,
+            username: "alice@example.test",
+        };
+        edits::edit(&text, &created).unwrap()
+    };
+    let account = owner.create_account().unwrap();
+    let old = owner.selected().unwrap();
+    let good = text(&password, Some(&authority), "Alice", account);
+    owner.select(&old, &good, &machine).unwrap();
+    certify(store, &machine, Some(0), None);
+    let load = |role| Configuration::load(store, role, &machine, soon());
+    assert_eq!(SERVICES.map(|role| load(role).err()), [None; 3]);
+
+    // What replaces it, and what the reason speaks of.
+    let missing = format!("/secret/{}", "5".repeat(32));
+    let broken = [
+        stored(store, epoch, 1, b"two\nlines"),
+        stored(store, epoch, 4, b"no certificate"),
+    ];
+    let [bad_password, bad_authority] = &broken;
+    let other = AccountId::from_bytes([5; 16]);
+    let signed = String::from_utf8(good.clone()).unwrap().replace(
+        "email = \"alice@example.test\"\n",
+        "email = \"alice@example.test\"\ntext_signature_file = \"/signature\"\n",
+    );
+    let cases = [
+        (text(&missing, None, "", account), "password is not stored"),
+        (
+            text(&authority, None, "", account),
+            "password is not stored",
+        ),
+        (
+            text("/password", None, "", account),
+            "password is not stored",
+        ),
+        (text(bad_password, None, "", account), "password cannot"),
+        (
+            text(&password, Some(&missing), "", account),
+            "authority is not stored",
+        ),
+        (
+            text(&password, Some(&password), "", account),
+            "authority is not stored",
+        ),
+        (
+            text(&password, Some(bad_authority), "", account),
+            "authority cannot",
+        ),
+        (text(&password, None, "", other), "no account"),
+        (text(&password, None, "Al\u{fffe}ice", account), "names"),
+        (signed.into_bytes(), "file"),
+        (b"version = 1\nversion\n".to_vec(), "line 2"),
+    ];
+    let known = owner.selected().unwrap();
+    for (text, reason) in cases {
+        let case = String::from_utf8_lossy(&text).into_owned();
+        match owner.select(&known, &text, &machine) {
+            Err(Unchanged::Text(why)) => assert!(why.contains(reason), "{why}: {case}"),
+            other => panic!("{other:?}: {case}"),
+        }
+        assert_eq!(owner.selected().unwrap().text[..], good, "{case}");
+        assert_eq!(SERVICES.map(|role| load(role).err()), [None; 3], "{case}");
+    }
+
+    // Each kind of host that is accepted can be used, too.
+    for authority in [None, Some(authority.as_str())] {
+        let known = owner.selected().unwrap();
+        let text = text(&password, authority, "Alice", account);
+        owner.select(&known, &text, &machine).unwrap();
+        assert_eq!(SERVICES.map(|role| load(role).err()), [None; 3]);
+    }
+}
+
 #[test]
 fn an_empty_store_gets_a_configuration_step_by_step() {
     let _alone = alone();

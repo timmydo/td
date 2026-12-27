@@ -286,9 +286,10 @@ measured run before the first domain moves.
 
 The store holds one text with the domains, the accounts, their addresses and
 the smart host. Only operator commands write it. Each reads the selected text,
-makes its change, checks the whole result as the services will read it, and
-selects it, all together or not at all. When another command was faster,
-nothing is changed and the command says so.
+makes its change, loads the whole result as the services will, with the secrets
+it names, and selects it, all together or not at all. When a service could not
+work with it, or another command was faster, nothing is changed and the command
+says why.
 
 Passwords and the certificates of a smart host's own authority are stored
 apart from the text, which names them by number, and certificate keys with the

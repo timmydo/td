@@ -19,7 +19,9 @@ use crate::{
         syntax::MAX_INPUT_BYTES,
     },
     generations::{GenerationLease, GenerationSet},
-    ids::{MaterialVersion, StoreEpoch},
+    identity_catalog::Catalog,
+    ids::{AccountId, IdentityId, MaterialVersion, StoreEpoch},
+    jmap_session::{Concurrency, Session},
     machine::Machine,
     ports::Error,
     route::Route,
@@ -30,8 +32,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use td_alloc::{format_into, Budget, Buffer};
-use td_crypto::{ClockHandle, SystemEntropy};
+use td_alloc::{format_into, push_in, Budget, Buffer};
+use td_crypto::{ClockHandle, Provider, SystemEntropy};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mta_schema::{
@@ -80,15 +82,15 @@ impl From<Error> for Unready {
 }
 
 /// Bytes that are overwritten when they are no longer needed.
-struct Secret {
+pub(super) struct Secret {
     bytes: Buffer<u8>,
     read: usize,
 }
 impl Secret {
-    fn new(bytes: Buffer<u8>) -> Self {
+    pub(super) fn new(bytes: Buffer<u8>) -> Self {
         Self { bytes, read: 0 }
     }
-    fn copy(budget: &Budget, bytes: &[u8]) -> Result<Self, Error> {
+    pub(super) fn copy(budget: &Budget, bytes: &[u8]) -> Result<Self, Error> {
         let mut own = Buffer::filled(budget, bytes.len(), 0).map_err(|_| Error::Capacity)?;
         own.copy_from_slice(bytes);
         Ok(Self::new(own))
@@ -110,7 +112,7 @@ impl Read for Secret {
 }
 
 /// The certificate the store holds for the services, and its key.
-struct Certificate {
+pub(super) struct Certificate {
     generation: u64,
     settings: [u8; 32],
     chain: Buffer<u8>,
@@ -170,6 +172,135 @@ pub(super) fn selected<'a>(
     begun(store, &mut db, machine).map(|(service, _)| service)
 }
 
+/// What a service makes of a configuration, with the secrets that `secret`
+/// finds and the certificate `own` if it shows one. [`Owner::select`]
+/// refuses what this does.
+pub(super) fn prepare(
+    budget: &Budget,
+    loaded: Loaded,
+    roles: Roles,
+    mut own: Option<Certificate>,
+    secret: &mut dyn FnMut(&str, Kind) -> Result<Secret, Error>,
+) -> Result<(ResolvedProfile, GenerationLease<TlsPolicies>), Unready> {
+    let mut scratch =
+        Buffer::filled(budget, stream::SCRATCH_BYTES, 0).map_err(|_| Error::Capacity)?;
+    let mut failed = None;
+    let resolved =
+        materialize::read_service_text(loaded.serving(roles), &mut scratch, |reference| {
+            match reference.target() {
+                Target::RelayPassword => secret(reference.path(), Kind::Password),
+                _ => Err(Error::Invalid),
+            }
+        })
+        .map_err(|failure| match failure.error() {
+            materialize::Error::Input(error) => lacking(*error),
+            _ => Unready::Configuration,
+        })?;
+    let clock = TlsClockSource::new(Arc::new(RuntimeClock::new()));
+    let mut domain = GenerationSet::at_startup();
+    let policies = TlsPolicies::prepare_service(
+        domain.reserve()?,
+        &resolved,
+        Arc::new(ClockHandle::new(clock)),
+        |request| {
+            let found = match (request.kind(), own.as_mut()) {
+                (MaterialKind::RelayCa, _) => {
+                    let path = request.path().ok_or(Error::Invalid)?;
+                    secret(path, Kind::Authority)
+                }
+                (_, Some(own)) if request.managed_settings() != Some(own.settings) => {
+                    Err(Error::Tls)
+                }
+                (MaterialKind::Chain, Some(own)) => Secret::copy(budget, &own.chain),
+                (MaterialKind::Key, Some(own)) => Secret::copy(budget, &own.key.bytes),
+                _ => Err(Error::Invalid),
+            };
+            found.inspect_err(|error| failed = Some(*error))
+        },
+    )
+    .map_err(|_| match failed {
+        Some(Error::Tls) | None if !roles.relay() => Unready::Certificate,
+        Some(error) => lacking(error),
+        None => Unready::Configuration,
+    })?;
+    // Nothing was published before.
+    drop(
+        domain
+            .publish(policies)
+            .map_err(|refused| Unready::Store(refused.error()))?,
+    );
+    let policies = domain.current().ok_or(Error::Corrupt)?;
+    Ok((resolved, policies))
+}
+
+/// Why there is no service without something the store did not give.
+fn lacking(error: Error) -> Unready {
+    match error {
+        // It names what the store does not have.
+        Error::Invalid | Error::NotFound => Unready::Configuration,
+        error => Unready::Store(error),
+    }
+}
+
+/// An account as td-mail is shown it.
+pub(super) struct Person<'c> {
+    pub(super) id: AccountId,
+    pub(super) username: &'c str,
+    pub(super) session: Session,
+    pub(super) catalog: Catalog,
+    pub(super) addresses: Vec<(IdentityId, &'c str)>,
+}
+
+/// Everybody whom a configuration names. [`Owner::select`] refuses what
+/// this does.
+pub(super) fn people<'c>(
+    budget: &Budget,
+    configuration: &'c ResolvedProfile,
+) -> Result<Vec<Person<'c>>, Error> {
+    let capacity = |_| Error::Capacity;
+    let candidate = configuration.candidate();
+    let resources = candidate.resources().resources();
+    let identities = candidate.identities().map_err(|_| Error::Corrupt)?;
+    let concurrency = Concurrency {
+        uploads: 1,
+        requests: resources.https_body_workers(),
+    };
+    let found = candidate.with_graph(|records, text| {
+        let origins = records.view(text).and_then(|view| view.origins());
+        let origins = origins.map_err(|_| Error::Corrupt)?;
+        let origin = origins.iter().copied().next().ok_or(Error::Corrupt)?;
+        let mut people = Vec::new();
+        for index in 0..identities.account_count() {
+            let account = identities.account_at(index).map_err(|_| Error::Corrupt)?;
+            let account = account.ok_or(Error::Corrupt)?;
+            let (id, username) = (account.id, account.username);
+            let session = Session::mail_submission(origin, account, resources, concurrency)?;
+            let text = configuration.resolved_text();
+            let catalog =
+                Catalog::prepare_for_account(text, id, &Provider).map_err(|_| Error::Invalid)?;
+            let mut addresses = Vec::new();
+            for index in 0..identities.len() {
+                let identity = identities.identity(index).map_err(|_| Error::Corrupt)?;
+                let identity = identity.ok_or(Error::Corrupt)?;
+                if identity.account == id {
+                    let address = (identity.id, identity.email);
+                    push_in(budget, &mut addresses, address).map_err(capacity)?;
+                }
+            }
+            let person = Person {
+                id,
+                username,
+                session,
+                catalog,
+                addresses,
+            };
+            push_in(budget, &mut people, person).map_err(capacity)?;
+        }
+        Ok(people)
+    });
+    found.map_err(|_| Error::Corrupt)?
+}
+
 impl Configuration {
     /// Load what `role` needs, by `until`.
     pub fn load(
@@ -193,61 +324,15 @@ impl Configuration {
         let relay = relay.ok_or(Unready::Configuration)?;
         let route = Route::from_relay(store.budget, "smart-host", relay)
             .map_err(|_| Unready::Configuration)?;
-        let mut scratch =
-            Buffer::filled(store.budget, stream::SCRATCH_BYTES, 0).map_err(|_| Error::Capacity)?;
-        let mut failed = None;
-        let resolved =
-            materialize::read_service_text(loaded.serving(roles), &mut scratch, |reference| {
-                let kind = match reference.target() {
-                    Target::RelayPassword => Kind::Password,
-                    _ => return Err(Error::Invalid),
-                };
-                service.secret(&mut db, reference.path(), kind)
-            })
-            .map_err(|failure| match failure.error() {
-                materialize::Error::Input(error) => Unready::Store(*error),
-                _ => Unready::Configuration,
-            })?;
         let mut own = None;
         if !roles.relay() {
             let found = service.certificate(&mut db, &machine.certificate)?;
             own = Some(found.ok_or(Unready::Certificate)?);
         }
         let certificate = own.as_ref().map(|own| own.generation);
-        let clock = TlsClockSource::new(Arc::new(RuntimeClock::new()));
-        let mut domain = GenerationSet::at_startup();
-        let policies = TlsPolicies::prepare_service(
-            domain.reserve()?,
-            &resolved,
-            Arc::new(ClockHandle::new(clock)),
-            |request| {
-                let secret = match (request.kind(), own.as_mut()) {
-                    (MaterialKind::RelayCa, _) => {
-                        let path = request.path().ok_or(Error::Invalid)?;
-                        service.secret(&mut db, path, Kind::Authority)
-                    }
-                    (_, Some(own)) if request.managed_settings() != Some(own.settings) => {
-                        Err(Error::Tls)
-                    }
-                    (MaterialKind::Chain, Some(own)) => Secret::copy(store.budget, &own.chain),
-                    (MaterialKind::Key, Some(own)) => Secret::copy(store.budget, &own.key.bytes),
-                    _ => Err(Error::Invalid),
-                };
-                secret.inspect_err(|error| failed = Some(*error))
-            },
-        )
-        .map_err(|_| match failed {
-            Some(Error::Tls) | None if !roles.relay() => Unready::Certificate,
-            Some(error) => Unready::Store(error),
-            None => Unready::Configuration,
+        let (resolved, policies) = prepare(store.budget, loaded, roles, own, &mut |path, kind| {
+            service.secret(&mut db, path, kind)
         })?;
-        // Nothing was published before.
-        drop(
-            domain
-                .publish(policies)
-                .map_err(|refused| Unready::Store(refused.error()))?,
-        );
-        let policies = domain.current().ok_or(Error::Corrupt)?;
         Ok(Self {
             epoch: service.epoch,
             selection: service.selection,
@@ -371,7 +456,8 @@ pub(super) fn parse(
     let storage = Storage::try_new().map_err(|_| capacity())?;
     let scratch = Buffer::filled(budget, stream::SCRATCH_BYTES, 0);
     let mut scratch = scratch.map_err(|_| capacity())?;
-    let accounts = account_configuration::accounts(text).map_err(|_| capacity())?;
+    // What this cannot read, the parser refuses with the reason.
+    let accounts = account_configuration::accounts(text).unwrap_or_default();
     let mut line = [0; 64];
     let postmaster = match accounts.first() {
         Some(first) => format_into(
@@ -403,7 +489,7 @@ pub(super) fn text(
     checked(db, budget, row, MAX_INPUT_BYTES)
 }
 
-/// A secret of the given kind, if the caller may have it.
+/// A secret, if the store has one of the given kind that the caller may have.
 pub(super) fn secret(
     db: &mut Writer<'_, RoleSocket>,
     budget: &Budget,
@@ -414,11 +500,12 @@ pub(super) fn secret(
     let args = [Arg::Value(Value::Bytes(version.as_bytes()))];
     let row = singleton(db, statement, &args, |row| {
         if uint(row, 0)? != u64::from(kind as u8) {
-            return Err(snapshot::Error::Integrity);
+            return Ok(None);
         }
-        Ok((uint(row, 1)?, digest(row, 2)?, blob(row, 3)?))
+        Ok(Some((uint(row, 1)?, digest(row, 2)?, blob(row, 3)?)))
     })?;
-    row.map(|row| checked(db, budget, row, kind.most()))
+    row.flatten()
+        .map(|row| checked(db, budget, row, kind.most()))
         .transpose()
 }
 
