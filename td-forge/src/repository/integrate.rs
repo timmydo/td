@@ -590,6 +590,16 @@ struct Ground {
     floor: Option<Id>,
 }
 
+/// What a replay refuses of a push.
+struct Refused {
+    commit: Id,
+    /// The file in conflict; without one it is the commit's headers.
+    path: Option<Vec<u8>>,
+    /// The files, NUL after each, that main changed as well since the push
+    /// left it, as far as that is known.
+    both: Vec<u8>,
+}
+
 impl Request<'_> {
     /// Load what `against` names: main, or all of the PR below.
     fn ground(
@@ -623,6 +633,71 @@ impl Request<'_> {
             below: Some((ticket, lower, selected)),
             floor: self.floor,
         })
+    }
+
+    /// Replay the commits again and store nothing, to say what is in their
+    /// way. None if nothing is any more, or if it is no commit's.
+    fn refused(
+        &self,
+        admission: &impl Reservations,
+        path: &Path,
+    ) -> Result<Option<Refused>, Failure> {
+        use td_git::pack::{Error, ReplayError};
+        let (_, last, who) = self.parse()?;
+        let (objects, format, submission, ground) = connect(|db| {
+            let objects = Objects::open(path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                self.pin.require_active(db)?;
+                let submission =
+                    branch(admission, db, format, self.pin.name)?.ok_or(Failure::MissingBranch)?;
+                let ground = self.ground(admission, db, path, format, &submission)?;
+                Ok((objects, format, submission, ground))
+            })
+        })?;
+        let tip = checked_tip(format, self.pin.name, self.pin.tip, &submission)?;
+        let refused = objects.inspect(admission, &submission, tip, |topic| {
+            if let Some(id) = ground.floor {
+                topic.replay_after(id)?;
+            }
+            let replay = |target: &mut Reader<'_, _>| {
+                let mut commits = Vec::new();
+                Ok(
+                    match topic.landing_series(target, last, who, &mut commits) {
+                        Err(ReplayError::Conflict { commit, path }) => Some((commit, Some(path))),
+                        Err(ReplayError::ExtraHeaders(commit)) => Some((commit, None)),
+                        Err(ReplayError::Invalid(e)) => return Err(e.into()),
+                        _ => None,
+                    },
+                )
+            };
+            match &ground.below {
+                None => {
+                    let onto = checked_tip(format, MAIN, self.against, &ground.main)?;
+                    objects.inspect(admission, &ground.main, onto, replay)
+                }
+                Some((_, lower, selected)) => {
+                    stack::inspect_result(admission, lower, selected, replay)
+                }
+            }
+        })?;
+        let Some((commit, path)) = refused else {
+            return Ok(None);
+        };
+        let mut both = Vec::new();
+        // The comparison begins where the push left main.
+        if path.is_some() && ground.below.is_none() && ground.floor.is_none() {
+            let onto = checked_tip(format, MAIN, self.against, &ground.main)?;
+            objects.inspect(admission, &submission, tip, |topic| {
+                objects.inspect(admission, &ground.main, onto, |target| {
+                    match topic.review_overlap(target, &mut both) {
+                        Err(Error::Limit | Error::Exceeds(_)) => Ok(()),
+                        other => Ok(other?),
+                    }
+                })
+            })?;
+        }
+        Ok(Some(Refused { commit, path, both }))
     }
 
     /// The candidate's sequence, last commit and committer.

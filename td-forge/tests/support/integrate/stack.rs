@@ -5,6 +5,8 @@ use super::*;
 mod below;
 #[path = "by_name.rs"]
 mod by_name;
+#[path = "changes.rs"]
+mod changes;
 #[path = "moves.rs"]
 mod moves;
 #[path = "random.rs"]

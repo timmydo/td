@@ -116,6 +116,14 @@ impl<'a> Commit<'a> {
         })
     }
 
+    /// When it was committed, in seconds.
+    pub fn committed(&self) -> i64 {
+        let time = self.committer.rsplit(|b| *b == b' ').nth(1);
+        let time = time.and_then(|t| core::str::from_utf8(t).ok());
+        // Parsing the commit checked it.
+        time.and_then(|t| t.parse().ok()).unwrap_or_default()
+    }
+
     pub fn parents(&self) -> impl Iterator<Item = Id> + '_ {
         self.parents
             .chunks_exact(self.format.width() * 2 + 8)

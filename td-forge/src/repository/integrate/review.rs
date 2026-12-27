@@ -70,6 +70,8 @@ enum After {
     Builders,
     Pr(Id),
     Queue,
+    /// A push and what it changes.
+    Push(u64),
     /// The queue, at one PR.
     Row(Spot),
     Issue(u64),
@@ -86,6 +88,7 @@ impl std::fmt::Display for After {
             Self::File(key, step, file) => write!(f, "?pr={key}{and}step={step}{and}file={file}"),
             Self::Builders => f.write_str("?builders"),
             Self::Pr(key) => write!(f, "?pr={key}"),
+            Self::Push(revision) => write!(f, "?push={revision}"),
             Self::Queue => f.write_str("?"),
             Self::Row(spot) => write!(f, "?#{spot}"),
             // Its form went to another path than the page is at.
@@ -392,10 +395,22 @@ fn dispatch(
             destinations(&mut page, path, after)?;
         } else if query.is_empty() {
             inbox(&mut page, path, paired)?;
+        } else if let Some(query) = query.strip_prefix("push=") {
+            diff::push::show(&mut page, path, query, &mut stream)?;
         } else {
             let (token, view) = diff::parse(query)?;
             requested = Target::Ticket(Id::Sha256(token));
-            detail(&mut page, path, &token, view, paired, &mut stream)?;
+            match detail(&mut page, path, &token, view, paired, &mut stream) {
+                // The PR is over, or is prepared anew: what it changes is
+                // there to read, and what became of it.
+                Err(Failure::Refs(refs::Error::Stale) | Failure::MissingBranch)
+                    if stream.state == Sending::Buffered =>
+                {
+                    after = Some(After::Push(pushed(path, &token)?));
+                    return Ok("303 See Other");
+                }
+                other => other?,
+            }
         }
         page.text("</main></body></html>")?;
         Ok(status)
@@ -818,6 +833,16 @@ fn short(page: &mut Page<'_, impl Reservations>, id: Id) -> Render {
     page.text("</code>")
 }
 
+/// The candidate whose PR page opens: it stands, nothing is in the way of the
+/// push and no decision closed it.
+fn opens(item: &queue::Item) -> Option<&queue::Prepared> {
+    item.prepared.as_ref().filter(|p| {
+        item.blocked.is_none()
+            && !matches!(p.state, "stale" | "landed")
+            && item.disposition == "pending"
+    })
+}
+
 fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> Result<(), Failure> {
     let mut queue =
         queue::select(page.admission, path, queue::View::Blockers).map_err(|err| match err {
@@ -905,20 +930,15 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 r#"<article class="branch" id="{}"><div>"#,
                 Spot::of(&item.name)
             ))?;
-            let link = prepared.filter(|p| {
-                // The page opens only while the candidate stands, whatever
-                // word the row shows.
-                item.blocked.is_none()
-                    && !matches!(p.state, "stale" | "landed")
-                    && item.disposition == "pending"
-            });
-            if let Some(p) = link {
-                page.markup(format_args!("<a href=\"?pr={}\">", Id::Sha256(p.ticket)))?;
-            }
+            // The PR's page while it opens, else the changes as pushed.
+            let link = opens(item);
+            let to = match link {
+                Some(p) => diff::Of::Pr(Id::Sha256(p.ticket)),
+                None => diff::Of::Push(item.revision),
+            };
+            page.markup(format_args!("<a href=\"?{to}\">"))?;
             branch(page, &item.name)?;
-            if link.is_some() {
-                page.text("</a>")?;
-            }
+            page.text("</a>")?;
             // A push is told apart by its tip and when it was prepared.
             page.text("<small>")?;
             short(page, item.tip)?;
@@ -931,11 +951,16 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     overrides::Utc(p.prepared_ms)
                 ))?;
             }
-            if let Some(p) = prepared.filter(|_| link.is_none()) {
+            if link.is_none() {
                 page.markup(format_args!(
-                    r#"<br><a href="?history={}">Decision history</a>"#,
-                    Id::Sha256(p.ticket)
+                    r#"<br><a href="?{to}">Review the changes</a>"#
                 ))?;
+                if let Some(p) = prepared {
+                    page.markup(format_args!(
+                        r#" &middot; <a href="?history={}">Decision history</a>"#,
+                        Id::Sha256(p.ticket)
+                    ))?;
+                }
             }
             if let Some(below) = item.below() {
                 page.text(if state == "clash" {
@@ -1205,6 +1230,14 @@ fn sits(
         page.text(", which did not land.</p>")?;
     }
     Ok(())
+}
+
+/// The push that a candidate was prepared from.
+fn pushed(path: &Path, token: &[u8; 32]) -> Result<u64, Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        Ok(stack::lease(db, token)?.revision)
+    })
 }
 
 fn detail<W: Write>(

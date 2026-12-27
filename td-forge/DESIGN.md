@@ -835,6 +835,9 @@ the retained check reports with them.
   under main's name the trees of a group. Such a snapshot is no branch's
   current one: whoever reads it publishes its index, and it takes any number
   of increments without a checkpoint, which would write main's packs anew.
+  Under `refs/heads/draft/past-push` it covers the old push whose
+  [changes](#what-a-push-changes) were read last; a draft has no PR, so
+  nothing else is stored under a draft's name.
   The snapshot itself says that it has not landed. No branch name does, so
   none is reserved, and a branch of any name is stored like every other.
 - `verified-cuts-<manifest SHA-256>` covers the newest segment. In
@@ -4602,8 +4605,10 @@ Pass empty PATH_INFO or `/`. GET with no query lists the queue,
 grouping approved, passing, failed, blocked, checking, preparing, draft
 and previously decided submissions in that order. Jump links count each
 group. Show the applicable check stages and mark retries for eligible
-PRs, including prefixes. Displaced or decided PRs link to
-history only.
+PRs, including prefixes. The name of every branch leads to its changes: to
+the PR while that opens, else to what [the push changes](#what-a-push-changes),
+with "Review the changes" and, if it was ever prepared, "Decision history"
+below the name.
 A PR under a standing approval has a second line, such as "Lands when
 checks pass", with its place in [the line](#the-line), such as "2nd in
 line", and groups of its own: "Landing when ready", which comes before all
@@ -4618,7 +4623,9 @@ ticket `pr=TICKET` and its pages say "PR", while the CLI, database
 and wire keep "ticket". No `ticket=` query is accepted.
 Actions always require opening a current PR. GET with
 `pr=TICKET` reads the current preparation, policy and checks
-from one database snapshot. A displaced preparation returns 409.
+from one database snapshot. A PR that a push, a landing, a decision or
+another preparation has displaced leads with a 303 to what its push changes;
+only a POST to one answers 409.
 Show evidence digests and link retained ready reports by job from
 both current checks and historical approvals. GET with `report=JOB`
 verifies the registered file before displaying the original inputs,
@@ -4630,6 +4637,49 @@ all retained bytes. Manual and digest-only evidence stays external.
 Buffer each escaped page, up to 2 MiB, before sending it, except the
 PR and commit pages, which stream (below). Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
+
+#### What a push changes
+
+GET with `push=REVISION` shows the changes of any push of a branch as they
+were pushed, whether or not the forge could prepare them: of one that
+conflicts with main or with the PR below it, cannot be replayed, has nothing
+left to land, waits, is not prepared yet, is a draft, was closed by a
+decision, was replaced, was deleted or has landed. `&commit=N` and
+`&step=N&file=F` show a commit and a file, as for a PR. The page has no form
+and takes no comment: a decision needs the PR, which it links while that
+opens.
+
+First it says why the PR does not open and what comes next, in plain words,
+and whether an approval to land when ready lasts. For a conflict or headers
+that a replay cannot keep it tries that replay again, on the PR below if
+there is one, whose result it makes in memory too. It stores nothing of it,
+and names the commit and the file at which the replay stops; a later commit
+may have another conflict. For one on main it lists the other files of the
+push that main changed since as well, up to 64 KiB of them, so that the
+changes stay in sight.
+
+Then it says in one line what the changes are compared with, and shows the
+commits, the files and every change from there to the tip:
+
+- the last commit of the PR below, or the last of the push's own commits that
+  are on main, where the forge knows where [its own commits](#stacks) begin;
+- else the newest commit that the push shares with main. The walk to it goes
+  through merges, so a push that merged main in shows none of main's changes.
+  Of several such commits it takes the one committed last;
+- for one that landed, main as it was just before, on main's own copy of what
+  landed;
+- for an older push, the commit that it was prepared from. One of which only
+  the first commits landed counts as replaced or deleted, says so and shows
+  them all;
+- where nothing of the push is left to land, the commit before its last one.
+
+A push past the bounds of a replay, 1,024 commits or 16 MiB of them, or of
+one page's reads, says so in place of its changes. The commits of an older
+push are read from the branch's current snapshot, or main's, if that holds
+them. Otherwise its own snapshot is indexed in the background, as after an
+update, and the page reloads until it is. That index has a slot of its own,
+`verified-on-` of a draft's name, `refs/heads/draft/past-push`, so it
+displaces no branch's, and holds one old push at a time.
 
 GET with `log=JOB` shows the latest 32 KiB as untrusted escaped text.
 While the stream is open request a two-second browser refresh. Append

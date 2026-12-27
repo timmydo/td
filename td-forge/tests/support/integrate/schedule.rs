@@ -1007,7 +1007,7 @@ fn polling_retains_only_current_blockers() {
     let history = format!("history={}", p.ticket);
     assert!(page.contains("Merge conflict") && page.contains(r##"href="#blocked"><b>1</b>"##));
     assert!(page.contains(&format!("?{history}")) && !page.contains(&ticket));
-    review::get(&mut review::request(&f, &ticket), 409);
+    review::moved(&f, &ticket);
     let past = review::view(&f, &history);
     assert!(past.contains("No longer eligible") && !past.contains("<form"));
     f.db.restart();
@@ -1472,7 +1472,9 @@ fn a_draft_is_listed_apart_and_never_prepared() {
         let page = review::get(&mut review::request(&f, ""), 200);
         assert!(page.contains(r##"<a href="#draft"><b>1</b> Drafts</a>"##));
         assert!(
-            page.contains("\"><div><bdi>draft/topic</bdi><small>"),
+            page.contains(&format!(
+                "\"><div><a href=\"?push={revision}\"><bdi>draft/topic</bdi></a><small>"
+            )),
             "{page}"
         );
         assert!(!page.contains("?pr=") && !page.contains("?history="));

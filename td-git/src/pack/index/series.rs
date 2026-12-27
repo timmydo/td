@@ -79,6 +79,86 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         Ok(true)
     }
 
+    /// Read one commit held here.
+    pub fn revision(&mut self, id: Id) -> Result<Revision, Error> {
+        let body = self.lookup(id, Kind::Commit)?;
+        Ok(Revision { id, body })
+    }
+
+    /// Append what `tip`, a commit held here, has on top of the target, each
+    /// commit after its parents, and return the commit that is on top of. This
+    /// is for reading only: unlike a replay it goes through merges, to where
+    /// each side meets the target. Of several such commits it returns the one
+    /// committed last, and none if the two have no commit in common. The walk
+    /// ends at `floor` too, and without a target nowhere else.
+    pub fn own(
+        &mut self,
+        target: Option<&Reader<'_, A, H>>,
+        tip: Id,
+        floor: Option<Id>,
+        output: &mut Vec<Revision>,
+    ) -> Result<Option<Id>, Error> {
+        if target.is_some_and(|t| self.format.ne(&t.format)) {
+            return Err(Error::Tip);
+        }
+        let start = output.len();
+        let result = self.climb(target, tip, floor, output);
+        if result.is_err() {
+            output.truncate(start);
+        }
+        result
+    }
+
+    fn climb(
+        &mut self,
+        target: Option<&Reader<'_, A, H>>,
+        tip: Id,
+        floor: Option<Id>,
+        output: &mut Vec<Revision>,
+    ) -> Result<Option<Id>, Error> {
+        let (mut count, mut bytes) = (MAX_COMMITS, MAX_BODIES);
+        let mut seen: Vec<Id> = Vec::new();
+        // A commit comes back with its body once its parents are done.
+        let mut left: Vec<(Id, Option<Vec<u8>>)> = Vec::new();
+        let mut base: Option<(i64, Id)> = None;
+        push_in(self.admission, &mut left, (tip, None))?;
+        while let Some((id, body)) = left.pop() {
+            if let Some(body) = body {
+                push_in(self.admission, output, Revision { id, body })?;
+                continue;
+            }
+            let Err(at) = seen.binary_search(&id) else {
+                continue;
+            };
+            push_in(self.admission, &mut seen, id)?;
+            seen.get_mut(at..).ok_or(Error::Index)?.rotate_right(1);
+            let body = self.lookup(id, Kind::Commit)?;
+            bytes = bytes.checked_sub(body.len()).ok_or(Error::Limit)?;
+            let commit = Commit::parse(self.format, &body).ok_or(Error::Malformed(Kind::Commit))?;
+            let held = match target {
+                Some(target) => target.contains(id)?,
+                None => false,
+            };
+            if held || Some(id) == floor {
+                let when = commit.committed();
+                if base.is_none_or(|(latest, _)| when > latest) {
+                    base = Some((when, id));
+                }
+                continue;
+            }
+            count = count.checked_sub(1).ok_or(Error::Limit)?;
+            let first = left.len();
+            for parent in commit.parents() {
+                push_in(self.admission, &mut left, (parent, None))?;
+            }
+            // The first parent's side comes first.
+            left.get_mut(first..).ok_or(Error::Index)?.reverse();
+            push_in(self.admission, &mut left, (id, Some(body)))?;
+            left.get_mut(first..).ok_or(Error::Index)?.rotate_right(1);
+        }
+        Ok(base.map(|(_, id)| id))
+    }
+
     pub(super) fn review_walk(
         &mut self,
         target: &mut Reader<'_, A, H>,
@@ -551,6 +631,51 @@ mod tests {
         assert_eq!(list(&fixture(true), &target, 9), (true, vec![id(1)]));
         let same = TIP.reader(&a, &full, None, digest).unwrap();
         assert_eq!(list(&full, &same, 9), (false, vec![id(1)]));
+    }
+
+    #[test]
+    fn own_commits_go_through_a_merge_to_the_latest_shared_one() {
+        let a = Alloc::UNLIMITED;
+        // 1 merges 2, which is on 3, and 3 itself.
+        let (line, merge) = (fixture(false), fixture(true));
+        let mut base = Vec::new();
+        whole(&mut base, 1, &body(3, false));
+        whole(&mut base, 2, &[]);
+        let raw = pack(2, &base);
+        let name = id(3).to_string();
+        let bottom = Tip { id: &name, ..TIP };
+        let target = bottom.reader(&a, &raw, None, digest).unwrap();
+        let walk = |data: &[u8], onto: Option<&Reader<'_, Alloc, _>>, tip, floor| {
+            let mut out = Vec::new();
+            let mut topic = TIP.reader(&a, data, None, digest).unwrap();
+            let base = topic.own(onto, tip, floor, &mut out).unwrap();
+            (base, out.iter().map(|r| r.id).collect::<Vec<_>>())
+        };
+        for data in [&line, &merge] {
+            // Parents first, each commit once.
+            let all = (Some(id(3)), vec![id(2), id(1)]);
+            assert_eq!(walk(data, Some(&target), id(1), None), all);
+            assert_eq!(walk(data, None, id(1), Some(id(3))), all);
+            let one = (Some(id(3)), vec![id(2)]);
+            assert_eq!(walk(data, Some(&target), id(2), None), one);
+            let none = (Some(id(3)), vec![]);
+            assert_eq!(walk(data, Some(&target), id(3), None), none);
+            // Without a commit to stop at, all of it is its own.
+            let whole = (None, vec![id(3), id(2), id(1)]);
+            assert_eq!(walk(data, None, id(1), None), whole);
+        }
+        assert_eq!(
+            walk(&line, Some(&target), id(1), Some(id(2))),
+            (Some(id(2)), vec![id(1)])
+        );
+        let mut topic = TIP.reader(&a, &line, None, digest).unwrap();
+        topic.work.remaining = 0;
+        let mut out = vec![Revision {
+            id: id(7),
+            body: vec![42],
+        }];
+        assert!(topic.own(Some(&target), id(1), None, &mut out).is_err());
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

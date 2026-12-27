@@ -1230,6 +1230,61 @@ impl Objects {
         Ok(installed.branch)
     }
 
+    /// Read a result that has not landed, as `put_unlanded` would keep it,
+    /// from `base` and the pack in memory. It stores nothing.
+    pub(super) fn inspect_over<A: Reservations, T>(
+        &self,
+        admission: &A,
+        (base, base_ref): (&Head, &str),
+        tip: td_git::Tip<'_>,
+        incoming: &[u8],
+        inspect: impl FnOnce(&mut Reader<'_, A>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let timed_tip = tip.time_bounded();
+        let update = timed_tip.increment(incoming, hash)?;
+        let (snapshot, size) = self.pin(admission, base, update.base_limit())?;
+        let size = size as usize;
+        let read = |at: usize, dst: &mut [u8]| snapshot.read_at(at, dst);
+        let header = (&snapshot.prefix, size);
+        let index = match self.cache(admission, base, base_ref, &snapshot)? {
+            Some(cache) => update.extend_index(admission, base.id, header, &cache, &read, hash)?,
+            None => None,
+        };
+        // The caller has just read `base` by its index, so another snapshot's
+        // took the slot since. Reading again puts it back.
+        let index = index.ok_or(Failure::Indexing)?;
+        // The index stays with this snapshot, so any name binds the two.
+        let digest = snapshot.binding;
+        let bytes = index.encode(admission, &digest, Sha256::digest)?;
+        drop(index);
+        let cache = pack::CachedIndex { digest, bytes };
+        let entries = |prefix: &[u8; 12]| prefix.last_chunk().map(|n| u32::from_be_bytes(*n));
+        let added = incoming.first_chunk().and_then(entries);
+        let count = entries(&snapshot.prefix)
+            .zip(added)
+            .and_then(|(a, b)| a.checked_add(b))
+            .ok_or_else(invalid)?;
+        let mut prefix = *b"PACK\0\0\0\x02\0\0\0\0";
+        *prefix.last_chunk_mut().ok_or_else(invalid)? = count.to_be_bytes();
+        // The new entries follow the old ones, where those had a trailer.
+        let end = size - snapshot.width;
+        let read = |at: usize, dst: &mut [u8]| {
+            let Some(at) = at.checked_sub(end) else {
+                return snapshot.read_at(at, dst);
+            };
+            let from = incoming.get(prefix.len() + at..);
+            let bytes = from.and_then(|b| b.get(..dst.len()));
+            dst.copy_from_slice(bytes.ok_or(pack::Error::Read)?);
+            Ok(())
+        };
+        let size = end + incoming.len() - prefix.len();
+        let hash: fn(Format, &[u8]) -> Id = hash;
+        let mut reader = tip
+            .indexed_reader(admission, &prefix, size, &cache, &read, hash)?
+            .ok_or_else(invalid)?;
+        inspect(&mut reader)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stack_on(
         &self,

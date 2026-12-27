@@ -202,6 +202,19 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         self.changes(old, tree, output)
     }
 
+    /// Append the raw changes from one commit held here to another. Without
+    /// the first, every path of the second is new.
+    pub fn diff_between(
+        &mut self,
+        base: Option<Id>,
+        id: Id,
+        output: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let old = base.map(|id| self.commit_tree(id)).transpose()?;
+        let new = self.commit_tree(id)?;
+        self.changes(old, new, output)
+    }
+
     /// Append one NUL-terminated ID and its raw changes per commit.
     /// A failed range or tree walk leaves the caller's prefix intact.
     pub fn diff_series(&mut self, base: Id, output: &mut Vec<u8>) -> Result<(), Error> {

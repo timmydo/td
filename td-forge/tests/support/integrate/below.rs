@@ -174,7 +174,10 @@ fn links(pile: &Pile, html: &str) {
     for part in html.split("href=\"?").skip(1) {
         let (query, _) = part.split_once('"').unwrap();
         let query = query.split('#').next().unwrap();
-        if query.starts_with("pr=") || query.starts_with("history=") {
+        if ["pr=", "push=", "history="]
+            .iter()
+            .any(|q| query.starts_with(q))
+        {
             view(&pile.f, &query.replace("&amp;", "&"));
         }
     }

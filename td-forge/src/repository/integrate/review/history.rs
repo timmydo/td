@@ -102,13 +102,13 @@ pub(super) fn problem(
     message: &str,
     key: Target,
 ) -> Result<(), Failure> {
-    let mut buf = [0; 512];
+    let mut buf = [0; 1024];
     let queue = "<a href=\"?\">Queue</a>";
     let body = match key {
         Target::Ticket(key) => format_into(
             &mut buf,
             format_args!(
-                "{FIT}{message} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"
+                "{FIT}{message} <a href=\"?pr={key}\">Review the changes</a> &middot; <a href=\"?history={key}\">Decision history</a> &middot; {queue}"
             ),
         ),
         Target::Notice(text, Some(key)) => format_into(
@@ -270,6 +270,11 @@ fn render(
         let (mark, landing) = marked(page.admission, db, path, lease.topic.as_str(), token)?;
         let mark = (mark.as_ref(), landing);
         landing_badge(page, state, candidate, Some(token), Some(&checks), mark)?;
+    }
+    if matches!(state, "landed" | "stale") {
+        page.markup(format_args!(
+            r#"<p><a href="?push={revision}">Review the changes</a></p>"#
+        ))?;
     }
     waiver(db, page, token)?;
     let stood = automatic::history(db, page, token)?;
@@ -488,16 +493,25 @@ pub(super) fn push_number(
         position = Some((topic, number(&row, 1)?));
         Ok(())
     })?;
-    let Some((topic, revision)) = position else {
-        return Ok(None);
-    };
+    match position {
+        Some((topic, revision)) => nth_push(db, &topic, revision),
+        None => Ok(None),
+    }
+}
+
+/// Which submitted push of its branch this one was.
+pub(super) fn nth_push(
+    db: &mut Db<'_>,
+    topic: &str,
+    revision: u64,
+) -> Result<Option<u64>, Failure> {
     // `submissions` pages 64 pushes at a time in generation order.
     let (mut after, mut count) = (0, 0u64);
     for _ in 0..PUSHES {
         let (mut rows, mut found, mut last) = (0usize, false, after);
         db.query(
             "submissions",
-            &[Arg::Value(Text(&topic)), Arg::Value(Uint(after))],
+            &[Arg::Value(Text(topic)), Arg::Value(Uint(after))],
             |row| {
                 rows += 1;
                 last = number(&row, 0)?;

@@ -994,17 +994,30 @@ pub(super) struct Climb<'a> {
     pub(super) who: Committer<'a>,
 }
 
+/// What a replay of a branch makes: its last commit, that one's tree and the
+/// pack of what is new, which follows `header` in `bundle`.
+struct Replayed {
+    id: Id,
+    tree: Id,
+    bundle: Vec<u8>,
+    header: usize,
+}
+
+impl Replayed {
+    fn pack(&self) -> Result<&[u8], Failure> {
+        Ok(self.bundle.get(self.header..).ok_or_else(invalid)?)
+    }
+}
+
 impl Climb<'_> {
-    /// Replay them onto `head`, whose index is cached under `from`, and make
-    /// `head` the result, cached under `to`. Returns the result's tree.
-    pub(super) fn onto(
+    /// Replay them onto `head`, whose index is cached under `from`.
+    fn replay(
         &self,
-        admission: &(impl Reservations + Sync),
+        admission: &impl Reservations,
         objects: &Objects,
-        head: &mut Head,
+        head: &Head,
         from: &str,
-        to: &str,
-    ) -> Result<Id, Failure> {
+    ) -> Result<Replayed, Failure> {
         let format = self.tip.format();
         let mut buf = [0; 64];
         let onto = td_git::Tip::from_ref(format, schedule::hex(&mut buf, head.id)?, from)
@@ -1025,14 +1038,68 @@ impl Climb<'_> {
         })?;
         let mut buf = [0; 256];
         let header = td_git::pack::candidate_header(&mut buf, format, head.id, id)?;
-        let incoming = data.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
-        let mut buf = [0; 64];
-        let tip =
-            td_git::Tip::from_ref(format, schedule::hex(&mut buf, id)?, to).ok_or_else(invalid)?;
-        let (_, pack) = objects.put_unlanded(admission, head, from, tip, incoming)?;
-        climb(admission, head, id, pack.digest)?;
-        Ok(tree)
+        if !data.starts_with(header.as_bytes()) {
+            return Err(invalid().into());
+        }
+        Ok(Replayed {
+            id,
+            tree,
+            header: header.len(),
+            bundle: data,
+        })
     }
+
+    /// Replay them onto `head`, whose index is cached under `from`, and make
+    /// `head` the result, cached under `to`. Returns the result's tree.
+    pub(super) fn onto(
+        &self,
+        admission: &(impl Reservations + Sync),
+        objects: &Objects,
+        head: &mut Head,
+        from: &str,
+        to: &str,
+    ) -> Result<Id, Failure> {
+        let made = self.replay(admission, objects, head, from)?;
+        let mut buf = [0; 64];
+        let id = schedule::hex(&mut buf, made.id)?;
+        let tip = td_git::Tip::from_ref(self.tip.format(), id, to).ok_or_else(invalid)?;
+        let (_, pack) = objects.put_unlanded(admission, head, from, tip, made.pack()?)?;
+        climb(admission, head, made.id, pack.digest)?;
+        Ok(made.tree)
+    }
+}
+
+/// The replay that made a candidate.
+fn again<'a>(ticket: &'a Ticket, submission: &'a Head) -> Result<Climb<'a>, Failure> {
+    Ok(Climb {
+        tip: checked_tip(ticket.format, &ticket.topic, &ticket.tip, submission)?,
+        submission,
+        floor: Some(ticket.source),
+        through: ticket.through,
+        who: Committer::parse(&ticket.who).ok_or_else(invalid)?,
+    })
+}
+
+/// Read a branch's unlanded result, which is made in memory: nothing is
+/// stored of it.
+pub(super) fn inspect_result<A: Reservations, T>(
+    admission: &A,
+    ticket: &Ticket,
+    selected: &Selected,
+    inspect: impl FnOnce(&mut Reader<'_, A>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let (objects, target) = (&selected.objects, &selected.target);
+    let from = ticket.onto.as_str();
+    let made = again(ticket, &selected.submission)?
+        .replay(admission, objects, target, from)
+        .map_err(remade)?;
+    if made.id != ticket.result {
+        return Err(Failure::CandidateMismatch);
+    }
+    let mut buf = [0; 64];
+    let id = schedule::hex(&mut buf, made.id)?;
+    let tip = td_git::Tip::from_ref(ticket.format, id, &ticket.topic).ok_or_else(invalid)?;
+    objects.inspect_over(admission, (target, from), tip, made.pack()?, inspect)
 }
 
 /// A branch's unlanded result as a snapshot another PR goes on, and the pack
@@ -1048,15 +1115,7 @@ pub(super) fn result(
         target: mut head,
     } = selected;
     let to = named(&ticket.topic)?;
-    let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
-    let climb = Climb {
-        tip: checked_tip(ticket.format, &ticket.topic, &ticket.tip, &submission)?,
-        submission: &submission,
-        floor: Some(ticket.source),
-        through: ticket.through,
-        who,
-    };
-    climb
+    again(ticket, &submission)?
         .onto(
             admission,
             &objects,

@@ -211,7 +211,7 @@ fn displaced_approval_is_unlinked() {
         assert!(page.contains(value));
     }
     f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
-    get(&mut request(&f, &key), 409);
+    moved(&f, &key);
     let displaced = get(&mut request(&f, ""), 200);
     assert!(displaced.contains("Waiting for preparation"));
     assert!(displaced.contains(&format!("?history={}", p.ticket)));
@@ -219,7 +219,7 @@ fn displaced_approval_is_unlinked() {
         let page = get(&mut request(&f, ""), 200);
         assert!(!page.contains("Prefix") && !page.contains(&key));
         f.run(&["mark-review", "repo", TOPIC, &pin, &n.to_string(), state]);
-        get(&mut request(&f, &key), 409);
+        moved(&f, &key);
     }
 }
 
@@ -313,7 +313,7 @@ fn review_queue_and_pr() {
         let pin = format!("3:{tip}");
         let queue = get(&mut request(&f, ""), 200);
         assert!(
-            queue.contains("<bdi>work/topic</bdi><small><code>")
+            queue.contains("<a href=\"?push=3\"><bdi>work/topic</bdi></a><small><code>")
                 && queue.contains("<span class=\"badge\">Waiting for preparation</span>"),
             "{queue}"
         );
@@ -378,9 +378,9 @@ fn review_queue_and_pr() {
         let passed = format!("<a href=\"?{key}#checks\" class=\"badge good\">Checks passed</a>");
         assert!(queue.contains(&passed), "{queue}");
         prepare(&f, &pin, &base, &tip, "1");
-        get(&mut request(&f, &key), 409);
+        moved(&f, &key);
         f.submit("second");
-        get(&mut request(&f, &key), 409);
+        moved(&f, &key);
     }
 }
 
@@ -424,7 +424,7 @@ fn prepared_topics_have_adjacent_history_across_pushes() {
     assert!(current.contains(&format!("?history={}\">Previous preparation", next.ticket)));
     assert!(!current.contains("Next push") && !current.contains("Latest preparation"));
     assert!(!current.contains(&before.ticket));
-    get(&mut request(&f, &format!("pr={}", first.ticket)), 409);
+    moved(&f, &format!("pr={}", first.ticket));
 }
 
 #[test]
@@ -521,7 +521,7 @@ fn reviewed_commits_and_paths_are_the_replay() {
         let summary = get(&mut request(&f, &format!("pr={}", prefix.ticket)), 200);
         assert!(summary.contains("Prefix only") && !summary.contains("second"));
         assert!(summary.contains("1 commit") && !summary.contains("2 commits"));
-        get(&mut request(&f, &at(1, 1)), 409);
+        moved(&f, &at(1, 1));
     }
 }
 
@@ -829,7 +829,7 @@ fn retargeted_review_uses_proposed_ids() {
     let pin = format!("3:{tip}");
     let old = prepare(&f, &pin, &base, &tip, "0");
     let onto = advance_main(&f, &base, 5);
-    get(&mut request(&f, &format!("pr={}", old.ticket)), 409);
+    moved(&f, &format!("pr={}", old.ticket));
     let p = prepare(&f, &pin, &onto, &tip, "1");
     assert_ne!(p.tip, tip);
     let key = format!("pr={}", p.ticket);
@@ -903,6 +903,14 @@ pub(super) fn see_other(output: std::process::Output) -> String {
 /// Post a form that succeeds and return where it leads.
 pub(super) fn done(f: &Fixture, body: &str) -> String {
     see_other(send(&mut submit(f, body), body))
+}
+
+/// The page that the link to a PR which is over leads to: what its push
+/// changes.
+pub(super) fn moved(f: &Fixture, query: &str) -> String {
+    let to = see_other(request(f, query).output().unwrap());
+    assert!(to.starts_with("push="), "{to}");
+    follow(f, &to)
 }
 
 /// The page a redirect leads to, as the browser then reads it.
@@ -1292,7 +1300,7 @@ fn racing_prefix_decision_applies_to_the_whole_submission() {
         f.reject(&["prepare", "repo", TOPIC, &pin, &base, &last, WHO, "1"]);
         let html = get(&mut request(&f, ""), 200);
         assert!(html.contains("Rejected") && html.contains(&last[..12]));
-        get(&mut request(&f, &key), 409);
+        moved(&f, &key);
     }
 }
 
@@ -1423,7 +1431,7 @@ fn history_recovers_a_lost_landing_response() {
     assert_eq!(done(&f, &land), history);
     f.db.restart();
     assert!(post(&f, &land, 409).contains(&history));
-    assert!(get(&mut request(&f, &key), 409).contains(&history));
+    assert!(moved(&f, &key).contains(&history));
     let page = read(&f);
     for value in [
         &tip,

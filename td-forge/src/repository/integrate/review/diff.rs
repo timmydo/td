@@ -4,11 +4,46 @@ use crate::html::MAX_PAGE;
 use stat::Stat;
 use td_encoding::visible::{parts, Part};
 use td_git::object::{Commit, Committer};
+pub(super) mod push;
 
 #[derive(Clone, Copy)]
 pub(super) struct FileChoice {
     pub(super) step: usize,
     pub(super) file: usize,
+}
+
+/// Whose changes a page shows: those of a prepared PR, or of a push as it is.
+#[derive(Clone, Copy)]
+pub(super) enum Of {
+    Pr(Id),
+    Push(u64),
+}
+
+impl std::fmt::Display for Of {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pr(key) => write!(f, "pr={key}"),
+            Self::Push(revision) => write!(f, "push={revision}"),
+        }
+    }
+}
+
+impl Of {
+    /// The link from a commit's or file's page to the whole.
+    fn back(self) -> &'static str {
+        match self {
+            Self::Pr(_) => "Back to PR",
+            Self::Push(_) => "Back to all changes",
+        }
+    }
+
+    /// The link on from the last page to the decision, which only a PR has.
+    fn decide(self, page: &mut Page<'_, impl Reservations>) -> Render {
+        match self {
+            Self::Pr(_) => page.markup(format_args!(r#"<a href="?{self}#decision">Decision</a>"#)),
+            Self::Push(_) => Ok(()),
+        }
+    }
 }
 
 /// What a PR query selects: the PR page, one commit's page or one
@@ -22,18 +57,25 @@ pub(super) enum View {
 
 pub(super) fn parse(query: &str) -> Result<([u8; 32], View), Failure> {
     let tail = query.strip_prefix("pr=").ok_or(Failure::Usage)?;
-    let number = |s: &str| usize::try_from(revision_number(s)?).map_err(|_| Failure::Usage);
-    let (token, view) = if let Some((id, s)) = tail.split_once("&step=") {
-        let (step, rest) = s.split_once("&file=").ok_or(Failure::Usage)?;
-        let step = usize::try_from(previous_number(step)?).map_err(|_| Failure::Usage)?;
-        let (file, view) = file_view(rest)?;
-        (id, View::File(FileChoice { step, file }, view))
-    } else if let Some((id, n)) = tail.split_once("&commit=") {
-        (id, View::Commit(number(n)?))
-    } else {
-        (tail, View::Pr)
-    };
-    Ok((checks::digest(token)?, view))
+    let (id, view) = View::parse(tail)?;
+    Ok((checks::digest(id)?, view))
+}
+
+impl View {
+    /// What names the PR or push, and what of it to show.
+    fn parse(tail: &str) -> Result<(&str, Self), Failure> {
+        let number = |s: &str| usize::try_from(revision_number(s)?).map_err(|_| Failure::Usage);
+        if let Some((id, s)) = tail.split_once("&step=") {
+            let (step, rest) = s.split_once("&file=").ok_or(Failure::Usage)?;
+            let step = usize::try_from(previous_number(step)?).map_err(|_| Failure::Usage)?;
+            let (file, view) = file_view(rest)?;
+            return Ok((id, Self::File(FileChoice { step, file }, view)));
+        }
+        Ok(match tail.split_once("&commit=") {
+            Some((id, n)) => (id, Self::Commit(number(n)?)),
+            None => (tail, Self::Pr),
+        })
+    }
 }
 
 /// `FILE` and what of it to show.
@@ -93,18 +135,15 @@ impl Side<'_> {
         }
     }
 
-    fn read<A: Reservations>(
+    fn read(
         &self,
         format: Format,
-        first: &mut Reader<'_, A>,
-        second: &mut Reader<'_, A>,
+        source: &mut impl Source,
+        new: bool,
     ) -> Result<Vec<u8>, Failure> {
-        let Some(id) = self.blob(format)? else {
-            return Ok(Vec::new());
-        };
-        match first.read_blob(id) {
-            Err(Error::Missing) => Ok(second.read_blob(id)?),
-            other => Ok(other?),
+        match self.blob(format)? {
+            Some(id) => source.blob(id, new),
+            None => Ok(Vec::new()),
         }
     }
 }
@@ -196,8 +235,7 @@ impl<'a> Change<'a> {
         &self,
         page: &mut Page<'_, A>,
         format: Format,
-        topic: &mut Reader<'_, A>,
-        onto: &mut Reader<'_, A>,
+        source: &mut impl Source,
         (file, view): (lines::File, lines::View),
     ) -> Result<bool, Failure> {
         page.text("<h2><bdi>")?;
@@ -225,8 +263,8 @@ impl<'a> Change<'a> {
             page.text("<p>No content change.</p>")?;
             return Ok(false);
         }
-        let old = self.old.read(format, onto, topic)?;
-        let new = self.new.read(format, topic, onto)?;
+        let old = self.old.read(format, source, false)?;
+        let new = self.new.read(format, source, true)?;
         Ok(lines::show(page, &old, &new, file, view)? && self.path.len() <= feedback::PATH_LIMIT)
     }
 
@@ -696,14 +734,14 @@ impl Entry<'_> {
     /// A section's heading: its paths and stat linking the section, and
     /// a link to the file's own page, where line comments are made; then
     /// the file types, where they say more than the stat.
-    fn header(&self, page: &mut Page<'_, impl Reservations>, key: Id, step: usize) -> Render {
+    fn header(&self, page: &mut Page<'_, impl Reservations>, key: Of, step: usize) -> Render {
         let file = self.file;
         page.markup(format_args!(
             "<section class=\"file\" id=\"f{file}\"><h3><a href=\"#f{file}\">"
         ))?;
         self.paths(page, true)?;
         page.markup(format_args!(
-            " <a class=\"view\" href=\"?pr={key}&amp;step={step}&amp;file={file}\">View file</a></h3>"
+            " <a class=\"view\" href=\"?{key}&amp;step={step}&amp;file={file}\">View file</a></h3>"
         ))?;
         if self.change.typed() {
             page.text("<p>")?;
@@ -721,12 +759,12 @@ impl Entry<'_> {
         format: Format,
         source: &mut impl Source,
         budget: &mut stat::PageBudget,
-        key: Id,
+        key: Of,
         step: usize,
     ) -> Result<(), Failure> {
         self.header(page, key, step)?;
-        let file = lines::File::Pr {
-            key,
+        let file = lines::File::In {
+            of: key,
             step,
             file: self.file,
         };
@@ -796,7 +834,7 @@ fn full<A: Reservations, W: Write>(
     listing: &Listing<'_>,
     format: Format,
     source: &mut impl Source,
-    key: Id,
+    key: Of,
     step: usize,
     listed: usize,
     ending: &[u8],
@@ -842,7 +880,7 @@ fn full<A: Reservations, W: Write>(
         let left = count.saturating_sub(k);
         let s = if left == 1 { "" } else { "s" };
         page.markup(format_args!(
-            "<p class=\"cut\">The changes of {left} more file{s} are not shown: a page holds at most 2 MiB. <a href=\"?pr={key}&amp;step={step}&amp;file={file}\">Open the first on its own page</a>, which links the next.</p>"
+            "<p class=\"cut\">The changes of {left} more file{s} are not shown: a page holds at most 2 MiB. <a href=\"?{key}&amp;step={step}&amp;file={file}\">Open the first on its own page</a>, which links the next.</p>"
         ))?;
     }
     Ok(page.add(ending)?)
@@ -852,7 +890,7 @@ fn summary(
     page: &mut Page<'_, impl Reservations>,
     combined: &Listing<'_>,
     series: &[td_git::pack::Revision],
-    key: Id,
+    key: Of,
 ) -> Result<(), Failure> {
     let (mut added, mut modified, mut deleted, mut types) = (0usize, 0usize, 0usize, 0usize);
     let (mut renamed, mut links, mut modules, mut executable) = (0usize, 0usize, 0usize, 0usize);
@@ -877,9 +915,14 @@ fn summary(
     }
     let files = totals.files;
     let commits = series.len();
+    // A push's page says above what it is compared with.
+    let against = match key {
+        Of::Pr(_) => " against main",
+        Of::Push(_) => "",
+    };
     let plural = |n| if n == 1 { "" } else { "s" };
     page.markup(format_args!(
-        r#"<section class="overview" aria-label="Change summary"><strong>{commits} commit{} · {files} file{} against main</strong>
+        r#"<section class="overview" aria-label="Change summary"><strong>{commits} commit{} · {files} file{}{against}</strong>
         <br>{added} added · {modified} modified · {deleted} deleted · {renamed} renamed · {types} type change{}"#,
         plural(commits), plural(files), plural(types)
     ))?;
@@ -894,7 +937,7 @@ fn summary(
     let mut room = MESSAGES_ESCAPED;
     for (i, revision) in series.iter().take(SERIES_LINKS).enumerate() {
         page.markup(format_args!(
-            r#"<li><a href="?pr={key}&amp;commit={}"><bdi>"#,
+            r#"<li><a href="?{key}&amp;commit={}"><bdi>"#,
             i + 1
         ))?;
         let message = message(&revision.body).ok();
@@ -914,22 +957,27 @@ fn summary(
     page.text("</ol>")?;
     if commits > SERIES_LINKS {
         page.markup(format_args!(
-            r#"<a href="?pr={key}&amp;commit={}">{} more in series</a>"#,
+            r#"<a href="?{key}&amp;commit={}">{} more in series</a>"#,
             SERIES_LINKS + 1,
             commits - SERIES_LINKS
         ))?;
     }
     page.text(
         r##"</section><nav class="groups" aria-label="Review sections">
-        <a href="#files">Files</a><a href="#changes">Changes</a>
-        <a href="#checks">Checks</a><a href="#decision">Decision</a></nav>"##,
+        <a href="#files">Files</a><a href="#changes">Changes</a>"##,
     )?;
-    Ok(())
+    if let Of::Pr(_) = key {
+        page.text(
+            r##"
+        <a href="#checks">Checks</a><a href="#decision">Decision</a>"##,
+        )?;
+    }
+    Ok(page.text("</nav>")?)
 }
 
 fn file_links(
     page: &mut Page<'_, impl Reservations>,
-    key: Id,
+    key: Of,
     choice: FileChoice,
     next: bool,
 ) -> Render {
@@ -937,51 +985,52 @@ fn file_links(
     page.text(r#"<nav class="groups" aria-label="File navigation">"#)?;
     if file > 1 {
         page.markup(format_args!(
-            r#"<a href="?pr={key}&amp;step={step}&amp;file={}">Previous file</a>"#,
+            r#"<a href="?{key}&amp;step={step}&amp;file={}">Previous file</a>"#,
             file - 1
         ))?;
     }
     if step == 0 {
         page.markup(format_args!(
-            r#"<a href="?pr={key}#f{file}">Back to PR</a>"#
+            r#"<a href="?{key}#f{file}">{}</a>"#,
+            key.back()
         ))?;
     } else {
         page.markup(format_args!(
-            r#"<a href="?pr={key}&amp;commit={step}#f{file}">Back to commit {step}</a>"#
+            r#"<a href="?{key}&amp;commit={step}#f{file}">Back to commit {step}</a>"#
         ))?;
     }
     if next {
         page.markup(format_args!(
-            r#"<a href="?pr={key}&amp;step={step}&amp;file={}">Next file</a>"#,
+            r#"<a href="?{key}&amp;step={step}&amp;file={}">Next file</a>"#,
             file + 1
         ))?;
     } else {
-        page.markup(format_args!(r#"<a href="?pr={key}#decision">Decision</a>"#))?;
+        key.decide(page)?;
     }
     page.text("</nav>")
 }
 
 fn commit_links(
     page: &mut Page<'_, impl Reservations>,
-    key: Id,
+    key: Of,
     step: usize,
     count: usize,
 ) -> Render {
     page.text(r#"<nav class="groups" aria-label="Commit navigation">"#)?;
     if step > 1 {
         page.markup(format_args!(
-            r#"<a href="?pr={key}&amp;commit={}">Previous commit</a>"#,
+            r#"<a href="?{key}&amp;commit={}">Previous commit</a>"#,
             step - 1
         ))?;
     }
-    page.markup(format_args!(r#"<a href="?pr={key}">Back to PR</a>"#))?;
+    page.markup(format_args!(r#"<a href="?{key}">{}</a>"#, key.back()))?;
     if step < count {
         page.markup(format_args!(
-            r#"<a href="?pr={key}&amp;commit={}">Next commit</a>"#,
+            r#"<a href="?{key}&amp;commit={}">Next commit</a>"#,
             step + 1
         ))?;
     } else {
-        page.markup(format_args!(r#"<a href="?pr={key}#decision">Decision</a>"#))?;
+        key.decide(page)?;
     }
     page.text("</nav>")
 }
@@ -1024,8 +1073,9 @@ pub(super) fn anchor<'a>(
         if partner.is_some() || change.old.id == change.new.id || change.path.len() > path.len() {
             return Err(Failure::Usage);
         }
-        let old = change.old.read(ticket.format, onto, topic)?;
-        let new = change.new.read(ticket.format, topic, onto)?;
+        let mut source = Closures { topic, onto };
+        let old = change.old.read(ticket.format, &mut source, false)?;
+        let new = change.new.read(ticket.format, &mut source, true)?;
         let (before, after) = lines::pair(&old, &new).map_err(|_| Failure::Usage)?;
         let (value, oid) = match side {
             "old" => (before, change.old.id),
@@ -1058,6 +1108,7 @@ pub(super) fn file<A: Reservations>(
     let pair = ticket.pair(selected)?;
     let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
     let admission = page.admission;
+    let of = Of::Pr(key);
     pair.inspect(admission, |topic, onto| {
         let (mut series, mut raw) = (Vec::new(), Vec::new());
         topic
@@ -1084,9 +1135,9 @@ pub(super) fn file<A: Reservations>(
             None
         };
         let (change, partner, next) = select(admission, ticket.format, &mut input, choice)?;
-        file_links(page, key, choice, next)?;
+        file_links(page, of, choice, next)?;
         if let Some((source, commit)) = commit {
-            heading(page, choice.step, source, commit, true)?;
+            heading(page, choice.step, Some(source), commit, true)?;
         } else {
             page.text("<h2>Combined diff against main</h2>")?;
         }
@@ -1097,8 +1148,13 @@ pub(super) fn file<A: Reservations>(
             }
             None => {
                 let FileChoice { step, file } = choice;
-                let file = lines::File::Pr { key, step, file };
-                change.preview(page, ticket.format, topic, onto, (file, view))?
+                let file = lines::File::In { of, step, file };
+                change.preview(
+                    page,
+                    ticket.format,
+                    &mut Closures { topic, onto },
+                    (file, view),
+                )?
             }
         };
         if commentable {
@@ -1106,7 +1162,7 @@ pub(super) fn file<A: Reservations>(
                 feedback::form(page, key, choice, count)?;
             }
         }
-        file_links(page, key, choice, next)?;
+        file_links(page, of, choice, next)?;
         Ok(())
     })
 }
@@ -1168,6 +1224,7 @@ pub(super) fn pr<A: Reservations, W: Write>(
     let pair = ticket.pair(selected)?;
     let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
     let admission = page.admission;
+    let key = Of::Pr(key);
     pair.inspect(admission, |topic, onto| {
         let (mut series, mut raw) = (Vec::new(), Vec::new());
         let base =
@@ -1230,6 +1287,7 @@ pub(super) fn commit<A: Reservations, W: Write>(
     let pair = ticket.pair(selected)?;
     let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
     let admission = page.admission;
+    let key = Of::Pr(key);
     pair.inspect(admission, |topic, onto| {
         let (mut series, mut raw) = (Vec::new(), Vec::new());
         topic
@@ -1257,7 +1315,7 @@ pub(super) fn commit<A: Reservations, W: Write>(
         );
         listing.measure(admission, &mut counter)?;
         commit_links(page, key, step, series.len())?;
-        heading(page, step, source, commit, false)?;
+        heading(page, step, Some(source), commit, false)?;
         page.text("<h2 id=\"files\">Files</h2>")?;
         let listed = diffstat(page, &listing)?;
         page.text("<h2 id=\"changes\">Changes</h2>")?;
@@ -1286,11 +1344,12 @@ fn original(format: Format, input: &mut &[u8]) -> Result<Id, Failure> {
 }
 
 /// A commit's message, shown on its own page and folded on a file
-/// page, then its IDs and headers in details.
+/// page, then its IDs and headers in details. `source` is the pushed commit
+/// that a replay made it from.
 fn heading(
     page: &mut Page<'_, impl Reservations>,
     step: usize,
-    source: Id,
+    source: Option<Id>,
     commit: &td_git::pack::Revision,
     folded: bool,
 ) -> Render {
@@ -1307,11 +1366,17 @@ fn heading(
         page.text("</details>")?;
     }
     page.text("<details><summary>Commit details</summary><dl>")?;
+    let name = match source {
+        Some(source) => {
+            page.markup(format_args!(
+                "<dt>Submitted</dt><dd><code>{source}</code></dd>"
+            ))?;
+            "Proposed"
+        }
+        None => "Commit",
+    };
     page.markup(format_args!(
-        "<dt>Submitted</dt><dd><code>{source}</code></dd>"
-    ))?;
-    page.markup(format_args!(
-        "<dt>Proposed</dt><dd><code>{}</code></dd></dl>",
+        "<dt>{name}</dt><dd><code>{}</code></dd></dl>",
         commit.id
     ))?;
     page.text("<pre class=\"commit\">")?;
@@ -1416,7 +1481,7 @@ mod tests {
         let html = rendered(|page| {
             let mut raw: &[u8] = b"";
             let combined = Listing::read(page.admission, Format::Sha1, &mut raw)?;
-            summary(page, &combined, &series, Id::Sha256([0; 32]))
+            summary(page, &combined, &series, Of::Pr(Id::Sha256([0; 32])))
         });
         let (_, list) = html.split_once("<ol id=\"commits\">").unwrap();
         let (list, rest) = list.split_once("</ol>").unwrap();
@@ -1456,7 +1521,7 @@ mod tests {
             rendered(|page| {
                 let mut raw: &[u8] = b"";
                 let combined = Listing::read(page.admission, Format::Sha1, &mut raw)?;
-                summary(page, &combined, &series, Id::Sha256([0; 32]))
+                summary(page, &combined, &series, Of::Pr(Id::Sha256([0; 32])))
             })
         };
         let one = show(&["Subject\n\nWhy <b>\n\nMore\n".into()]);
@@ -1639,7 +1704,7 @@ mod tests {
         page.body.resize(page.body.len() + padding, b' ');
         let mut out = Vec::new();
         let mut stream = Stream::new(&mut out);
-        let key = Id::Sha256([0; 32]);
+        let key = Of::Pr(Id::Sha256([0; 32]));
         let source = &mut counter.source;
         let result = full(
             &mut page,
@@ -1676,8 +1741,8 @@ mod tests {
     }
 
     fn own_page(file: usize) -> lines::File {
-        let (key, step) = (Id::Sha256([0; 32]), 0);
-        lines::File::Pr { key, step, file }
+        let (of, step) = (Of::Pr(Id::Sha256([0; 32])), 0);
+        lines::File::In { of, step, file }
     }
 
     /// What a section says of a file past the page's or reader's bounds.
@@ -2061,7 +2126,7 @@ mod tests {
         let listed = diffstat(&mut page, &listing).unwrap();
         let mut out = Vec::new();
         let mut stream = Stream::new(&mut out);
-        let key = Id::Sha256([0; 32]);
+        let key = Of::Pr(Id::Sha256([0; 32]));
         let source = &mut counter.source;
         let ending = ENDING.as_bytes();
         full(

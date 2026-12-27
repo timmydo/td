@@ -363,19 +363,29 @@ pub(super) fn mark(
     ticket: &[u8; 32],
     gate: opinion::Gate,
 ) -> Result<Option<Mark>, Failure> {
+    match of_branch(admission, db, topic)? {
+        Some(consent) => Mark::load(db, consent, ticket, gate).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The branch's standing approval, whether or not its current push is
+/// prepared.
+pub(super) fn of_branch(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    topic: &str,
+) -> Result<Option<Consent>, Failure> {
     let epoch = db.ready.store_epoch;
     let mut found = None;
     db.query("standing_for", &[Arg::Value(Text(topic))], |r| {
         found = Consent::read(admission, &r, &epoch)?;
         Ok(())
     })?;
-    match found {
-        Some(mut consent) => {
-            consent.compare(admission, db)?;
-            Mark::load(db, consent, ticket, gate).map(Some)
-        }
-        None => Ok(None),
+    if let Some(consent) = &mut found {
+        consent.compare(admission, db)?;
     }
+    Ok(found)
 }
 
 /// The standing approval under which a candidate landed by itself.

@@ -106,19 +106,26 @@ impl Display for View {
     }
 }
 
-/// The page that shows one file by itself: of a PR's diff, or of what
+/// The page that shows one file by itself: of a PR's or push's diff, or of what
 /// changed since an approval.
 #[derive(Clone, Copy)]
 pub(super) enum File {
-    Pr { key: Id, step: usize, file: usize },
-    Since { key: Id, file: usize },
+    In {
+        of: diff::Of,
+        step: usize,
+        file: usize,
+    },
+    Since {
+        key: Id,
+        file: usize,
+    },
 }
 
 impl Display for File {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Pr { key, step, file } => {
-                write!(f, "?pr={key}&amp;step={step}&amp;file={file}")
+            Self::In { of, step, file } => {
+                write!(f, "?{of}&amp;step={step}&amp;file={file}")
             }
             Self::Since { key, file } => write!(f, "?since={key}&amp;file={file}"),
         }
@@ -629,7 +636,7 @@ enum Style {
 impl Style {
     fn file(self) -> usize {
         let (Self::Section(file) | Self::Page(file)) = self;
-        let (File::Pr { file, .. } | File::Since { file, .. }) = file;
+        let (File::In { file, .. } | File::Since { file, .. }) = file;
         file
     }
 
@@ -976,8 +983,8 @@ mod tests {
 
     static ALLOC: Alloc = Alloc::UNLIMITED;
     const KEY: Id = Id::Sha256([0; 32]);
-    const FILE: File = File::Pr {
-        key: KEY,
+    const FILE: File = File::In {
+        of: diff::Of::Pr(KEY),
         step: 0,
         file: 7,
     };

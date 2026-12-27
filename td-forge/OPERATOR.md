@@ -672,7 +672,9 @@ identity='I. Example <i@example.org>'
 
 The forge supplies a UTC timestamp. It keeps a live preparation,
 including a selected prefix, until its inputs change. Look for
-conflicts or unsupported histories in the private review queue.
+conflicts or unsupported histories in the private review queue: such a PR's
+name and **Review the changes** lead to what was pushed, why it cannot land,
+the file in conflict and what comes next.
 The scheduler skips unchanged blockers. Use `prepare-queue` again
 to retry them immediately. The unattended form, `prepare-live`, also
 lands candidates under a [standing approval](#land-when-ready).
@@ -2228,6 +2230,11 @@ a disposable repository first.
    [the task feedback action](#return-line-comments-to-a-workspace).
    To reopen the same revision, mark it pending with the CLI and
    prepare a new ticket.
+
+Every branch in the queue leads to its changes, also a draft and one that
+conflicts, waits, was closed or is not prepared yet. Where the PR itself does
+not open the page shows the push as it is and names the commit it is compared
+with. The link to a PR that has landed or was replaced leads there too.
 
 On a conflict, reopen the queue. If a reply is lost, reopen the old
 review link and follow **Decision history** before trying again.
