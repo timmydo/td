@@ -66,6 +66,9 @@ impl Service<'_> {
             read_body(db, &next.body, &next.row.digest, &mut bytes)?;
             Ok(Some((next, bytes)))
         })?;
+        // The store closes a connection that is silent for as long as reading
+        // a message may take.
+        drop(db);
         let Some((next, bytes)) = read else {
             return Ok(false);
         };
@@ -79,6 +82,7 @@ impl Service<'_> {
             search::prepare_start(&mut pin, job)?
         };
         drop(bytes);
+        let mut db = self.connect(Role::Owner, job, entropy)?;
         if self.index(&mut db, &next, &text, job)? {
             pass.added += 1;
         } else {

@@ -386,13 +386,13 @@ impl<'s> Schema<'s> {
     }
 
     /// How many rows of its first table a query gives at most, or none for
-    /// a command and for a query without a limit.
+    /// a command, for a query without a limit and for one that counts.
     pub fn limit(&self, statement: u16) -> Option<u32> {
         let Body::Query(select) = self.a.statements.get(usize::from(statement))?.body else {
             return None;
         };
-        let limit = self.a.selects.get(select as usize)?.bounds.limit;
-        Some(limit).filter(|limit| *limit > 0)
+        let select = self.a.selects.get(select as usize)?;
+        Some(select.bounds.limit).filter(|limit| *limit > 0 && !select.count)
     }
 
     /// A role's declaration index.

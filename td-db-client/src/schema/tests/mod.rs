@@ -249,6 +249,15 @@ fn inferred_types_and_resolutions() {
     assert_eq!(named("v", None), "i");
     assert_eq!(named("t", Some("i")), "i");
     assert_eq!(named("id", Some("o")), "o");
+    // Only a query that lists rows has a limit to them.
+    for (query, limit) in [
+        ("select v from u limit 3", Some(3)),
+        ("select count(*) from u limit 1", None),
+    ] {
+        let src = with(&format!("query k() for r {{ {query} }}"));
+        let s = ok(&src);
+        assert_eq!(s.limit(s.statement("k").unwrap()), limit, "{query}");
+    }
     // Joins keep their own bounds, before `on`, and paths.
     let src = with(
         "query k(p bytes(16)) for r { select a.v from t as a join u as b using by_t \

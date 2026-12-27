@@ -11,7 +11,7 @@ use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mta_schema::snapshot::{self, Extent};
 
-/// The rows after which a page of changes ends.
+/// The most rows of a page of changes.
 const PAGE: usize = 128;
 /// The most records one answer reads. A reader further behind asks again.
 const POLLS: usize = 4096;
@@ -38,7 +38,7 @@ impl View<'_, '_> {
         let mut changes = Changes {
             view: self,
             page: [None; PAGE],
-            next: PAGE,
+            next: 0,
             last: false,
         };
         let mut cursor = Cursor::new(&mut changes, kind, since, maximum)?;
@@ -112,12 +112,13 @@ impl History for Changes<'_, '_, '_> {
     }
 
     fn read_change(&mut self, after: ChangeCursor, kind: ObjectType) -> Result<ChangeStep, Error> {
-        if self.next == PAGE && !self.last {
+        let mut record = self.page.get(self.next).copied().flatten();
+        if record.is_none() && !self.last {
             let page = &mut self.page;
             self.last = self.view.keep(|view| view.change_page(after, kind, page))?;
             self.next = 0;
+            record = self.page.first().copied().flatten();
         }
-        let record = self.page.get(self.next).copied().flatten();
         Ok(record.map_or(ChangeStep::Complete, |record| {
             self.next += 1;
             ChangeStep::Record(record)

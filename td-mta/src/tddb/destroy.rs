@@ -97,6 +97,10 @@ impl Deletions {
             anchors += 1;
             Ok(())
         })?;
+        let recipients = items
+            .iter()
+            .try_fold(0u64, |sum, item| sum.checked_add(item.recipients))
+            .ok_or(snapshot::Error::Integrity)?;
         let mut plan = Self {
             results,
             folders: Vec::new(),
@@ -105,7 +109,7 @@ impl Deletions {
             counts: DestroyBatch {
                 emails: items.len() as u64,
                 anchors,
-                recipients: items.iter().map(|item| item.recipients).sum(),
+                recipients,
                 ..DestroyBatch::default()
             },
             items,

@@ -161,6 +161,20 @@ fn folders_whose_names_are_too_long_together_are_refused() {
 }
 
 #[test]
+fn every_change_is_told_however_few_the_store_gives_at_once() {
+    let few = ("change_page", "limit 128", "limit 3");
+    let site = Site::with(limited(&[few]));
+    let since = folders(&site)["state"].clone();
+    for number in 0..8 {
+        folder(&site, &format!("Folder {number}"));
+    }
+    let args = json!({"sinceState": since});
+    let answer = ask(site.service(), &site.phone, "Mailbox/changes", args);
+    assert_eq!(answer["created"].as_array().unwrap().len(), 8, "{answer}");
+    assert_eq!(answer["hasMoreChanges"], json!(false));
+}
+
+#[test]
 fn two_devices_make_a_folder_of_one_name_once() {
     let site = Site::new();
     for round in 0..8 {

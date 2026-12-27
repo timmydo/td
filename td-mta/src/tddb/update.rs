@@ -128,7 +128,11 @@ impl Updates {
         found.sort_unstable();
         emails.query(db, "flag_keywords", account, (2, 1), |row| {
             sequence_within(row, 2, last)?;
-            let slot = usize::from(row.get(1) == Some(Value::Text(FLAGGED)));
+            let slot = match row.get(1) {
+                Some(Value::Text(SEEN)) => 0,
+                Some(Value::Text(FLAGGED)) => 1,
+                _ => return Err(snapshot::Error::Integrity),
+            };
             let email = id(row, 0)?;
             let at = found.binary_search_by_key(&email, |(id, _)| *id);
             let marks = at.ok().and_then(|at| found.get_mut(at));
