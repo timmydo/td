@@ -7543,6 +7543,8 @@ mod tests {
     fn snapshots_on_many_threads_match_the_model() {
         const READERS: usize = 4;
         const GROUPS: usize = 300;
+        // A quarter of the store, far more than one group takes.
+        const ROOM: u64 = 512;
         let s = sim(41);
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
@@ -7604,6 +7606,21 @@ mod tests {
             let mut model = new_model();
             let mut tag = 0;
             for i in 0..GROUPS {
+                // A reader that the machine lets wait pins what each
+                // group releases. It lets go two checkpoints later. Not on
+                // a refusal, which could take one transaction out of a
+                // group whose later ones build on it.
+                let since = std::time::Instant::now();
+                while space_of(&e).usable() < ROOM {
+                    assert!(
+                        since.elapsed() < std::time::Duration::from_secs(60),
+                        "no reader let go: {:?}",
+                        space_of(&e)
+                    );
+                    e.checkpoint().unwrap();
+                    checkpoints.fetch_add(1, SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let g = random_group(&mut rng, &model, &mut tag);
                 let o = run(&mut e, &g).unwrap();
                 // One publication per call, each recorded below.

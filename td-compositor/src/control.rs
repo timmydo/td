@@ -3708,15 +3708,16 @@ mod tests {
     fn capture_reader_bounds_stalled_and_oversized_replies() {
         let (mut reader, _writer) = UnixStream::pair().unwrap();
         assert!(read_capture(&mut reader, Instant::now() + Duration::from_millis(20)).is_err());
+        // Its size alone ends this one, however slowly a busy machine
+        // passes 96 MiB on.
+        let long = Duration::from_secs(120);
         let (mut reader, mut writer) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
-            writer
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            writer.set_write_timeout(Some(long)).unwrap();
             let _ = writer.write_all(&vec![0u8; MAX_CAPTURE_BYTES + 1]);
         });
         assert_eq!(
-            read_capture(&mut reader, Instant::now() + Duration::from_secs(2)),
+            read_capture(&mut reader, Instant::now() + long),
             Err(ControlFailure::Unreachable(
                 "control reply exceeds byte limit".into()
             ))
