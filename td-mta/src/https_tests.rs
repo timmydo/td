@@ -263,7 +263,7 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                 resources: &resource,
                 timeouts: &timeouts,
                 clock: clock.clone(),
-                ready: &ready,
+                ready: &|| ready.store(true, Ordering::Release),
             };
             std::thread::scope(|scope| {
                 use std::io::{Read, Write};
@@ -616,7 +616,7 @@ fn stopped_upload_receipt(late: Option<bool>) {
                 resources: &resource,
                 timeouts: &timeouts,
                 clock: clock.clone(),
-                ready: &ready,
+                ready: &|| ready.store(true, Ordering::Release),
             };
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| server.run(&control));
@@ -781,7 +781,7 @@ fn download_failures_release_shared_slot_and_shutdown_joins_streaming() {
                 resources: &resource,
                 timeouts: &timeouts,
                 clock: clock.clone(),
-                ready: &ready,
+                ready: &|| ready.store(true, Ordering::Release),
             };
 
             std::thread::scope(|scope| {
@@ -1148,7 +1148,7 @@ fn account_and_allowed_origin_select_private_session_and_backend() {
         let listeners = [BoundListener::new(socket, row, &lease).unwrap()];
         let server = Https { backends: &[&first, &second, &first_alias, &second_alias], listeners: &listeners, policies: &lease,
             handshakes: &handshakes, authentication: &Accounts, origins: &[Origin::parse(&origin_text).unwrap(), Origin::parse(&alias_text).unwrap()],
-            resources: &resource, timeouts: &timeouts, clock: clock.clone(), ready: &ready };
+            resources: &resource, timeouts: &timeouts, clock: clock.clone(), ready: &|| ready.store(true, Ordering::Release) };
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| server.run(&control));
             let stop = Stop(&control);
@@ -1390,7 +1390,7 @@ fn exercise_body_pool(transfers: u64) {
             backends: &[&backend], listeners: &listeners, policies: &lease,
             handshakes: &handshakes, authentication: &devices,
             origins: &[Origin::parse(&origin_text).unwrap()], resources: &resource,
-            timeouts: &timeouts, clock: clock.clone(), ready: &ready,
+            timeouts: &timeouts, clock: clock.clone(), ready: &|| ready.store(true, Ordering::Release),
         };
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| server.run(&control));
@@ -1569,7 +1569,7 @@ fn push_budget(streams_first: bool) {
             backends: &[&backend], listeners: &listeners, policies: &lease,
             handshakes: &handshakes, authentication: &authentication,
             origins: &[Origin::parse(&origin_text).unwrap()], resources: &resource,
-            timeouts: &timeouts, clock: clock.clone(), ready: &ready,
+            timeouts: &timeouts, clock: clock.clone(), ready: &|| ready.store(true, Ordering::Release),
         };
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| server.run(&control));

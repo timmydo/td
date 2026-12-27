@@ -155,7 +155,10 @@ impl Process<'_> {
                 }
                 .run_with_resolvers(
                     &under.control,
-                    || self.ready(under, observability::Listener::Smtp),
+                    || {
+                        self.ready(under, observability::Listener::Smtp);
+                        Ok(())
+                    },
                     &resolvers,
                 )
             });
@@ -277,7 +280,6 @@ impl Process<'_> {
                 accounts: &users,
                 clock,
             };
-            self.ready(under, observability::Listener::Jmap)?;
             Https {
                 listeners: &[listener],
                 policies,
@@ -288,7 +290,7 @@ impl Process<'_> {
                 timeouts: plans.timeouts(),
                 clock: clock.clone(),
                 backends: &backends,
-                ready: &AtomicBool::new(false),
+                ready: &|| self.ready(under, observability::Listener::Jmap),
             }
             .run(control)
         });
@@ -411,12 +413,11 @@ impl Process<'_> {
         })
     }
 
-    fn ready(&self, under: &Under<'_>, protocol: observability::Listener) -> Result<(), Error> {
+    fn ready(&self, under: &Under<'_>, protocol: observability::Listener) {
         under
             .control
             .log(Event::ListenerReady { protocol }, None, None);
         (self.say)(Said::Ready);
-        Ok(())
     }
 
     /// Prepare and work until told to stop. Work that ends as forbidden met

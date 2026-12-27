@@ -448,7 +448,8 @@ pub struct Https<'a> {
     pub timeouts: &'a TimeoutPlan,
     pub clock: Arc<dyn Clock>,
     pub backends: &'a [&'a dyn https_upload::Backend],
-    pub ready: &'a AtomicBool,
+    /// Told once, when clients are taken from now on.
+    pub ready: &'a (dyn Fn() + Sync),
 }
 impl Https<'_> {
     fn backend_origin<'b>(
@@ -1057,7 +1058,7 @@ impl Https<'_> {
         for listener in self.listeners {
             listener.check_certificate(self.policies, self.clock.sample()?.utc_ms)?;
         }
-        self.ready.store(true, Ordering::Release);
+        (self.ready)();
         let mut attempts = Attempts::default();
         let mut peers = [None; crate::limits::MAX_HTTPS_SLOTS];
         let peers = peers.get_mut(..slots.len()).ok_or(Error::Invalid)?;
