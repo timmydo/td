@@ -742,6 +742,25 @@ fn a_full_account_or_another_configuration_takes_no_mail() {
 }
 
 #[test]
+fn a_message_for_a_full_account_is_not_uploaded() {
+    let site = Site::new();
+    let relay = Relay::with(&site.run, Role::Receive, |_| None);
+    let through = relay.run();
+    let uploads = || relay.uploads.load(Ordering::SeqCst);
+    let to = ["alice@example.test"];
+    let mut service = site.service();
+    service.run = &through;
+    deliver(service, &to, MESSAGE);
+    let before = uploads();
+    assert!(before > 0);
+    // Only the message itself shows that it is larger than what is left.
+    service.quotas.body_bytes = usage(&site)[0] + 10;
+    let reply = send(service, &to, MESSAGE, None, 30_000);
+    assert!(reply.starts_with("452 "), "{reply}");
+    assert_eq!(uploads(), before);
+}
+
+#[test]
 fn what_became_of_a_change_is_not_asked_where_nothing_can_answer() {
     let mut site = Site::new();
     let run = site.run.clone();

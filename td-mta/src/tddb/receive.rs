@@ -375,17 +375,24 @@ impl Delivery<'_> {
     fn attempt(&self, meter: &mut Meter, entropy: &mut SystemEntropy) -> Result<Commits, Stop> {
         let service = &self.backend.service;
         let mut db = service.connect(Role::Receive, self.job, entropy)?;
-        let body = self.upload(&mut db, meter, (&self.content.bytes, &self.digest))?;
+        let mut body = None;
         let mut notice = None;
         loop {
             let places = service.read(&mut db, |db| self.places(db))?;
             if places.iter().all(|place| place.full) {
                 return Err(Error::Quota.into());
             }
+            // The store takes them once, and only for somebody who has room.
+            let content = (self.content.bytes.as_slice(), &self.digest);
+            let handle = match body {
+                Some(handle) => handle,
+                None => self.upload(&mut db, meter, content)?,
+            };
+            body = Some(handle);
             if notice.is_none() && places.iter().any(|place| place.full) {
                 notice = Some(self.notice(&mut db, meter)?);
             }
-            match self.write(&mut db, &places, &body, notice.as_ref())? {
+            match self.write(&mut db, &places, &handle, notice.as_ref())? {
                 Ok(()) => return self.commits(&places),
                 Err(Refused::Aborted {
                     reason: AbortReason::Constraint(abort::STALE),
@@ -516,6 +523,7 @@ impl Delivery<'_> {
         let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
         let most = (MAX_MAILBOXES, 1);
         known(db, "receive_mailbox_names", &args, most, |row| {
+            sequence_within(row, 3, old)?;
             match (row.get(1), row.get(2)) {
                 (Some(Value::Text(name)), Some(parent)) => {
                     names.see(name, parent.is_null());
