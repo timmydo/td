@@ -200,6 +200,8 @@ struct Worker<'r, 's> {
     /// The relay's, but for the configuration once a message is under way.
     service: Service<'s>,
     db: Option<Writer<'s, RoleSocket>>,
+    /// Counts the connections. An upload is gone with the one it was sent on.
+    link: u64,
     entropy: SystemEntropy,
     lease: Option<Lease>,
     /// When the lease was last known to be good, and when it was last asked.
@@ -222,6 +224,7 @@ impl<'r, 's> Worker<'r, 's> {
             relay,
             service: relay.service,
             db: None,
+            link: 0,
             entropy: SystemEntropy::try_new()?,
             lease: None,
             held: now,
@@ -239,6 +242,7 @@ impl<'r, 's> Worker<'r, 's> {
         if let Some(db) = self.db.take() {
             return Ok(db);
         }
+        self.link += 1;
         let end = Instant::now() + CONNECTION;
         self.service.connect(Role::Relay, end, &mut self.entropy)
     }
@@ -476,18 +480,35 @@ impl<'r, 's> Worker<'r, 's> {
     fn commit<P: Step>(
         &mut self,
         content: Option<Content<'_>>,
+        plan: impl FnMut(&mut Writer<'_, RoleSocket>, &Now) -> Result<P, snapshot::Error>,
+    ) -> Result<P, Halt> {
+        let done = self.decide(content, plan);
+        if content.is_some() && done.is_err() {
+            // The store keeps few unused uploads of one connection.
+            self.db = None;
+        }
+        done
+    }
+
+    fn decide<P: Step>(
+        &mut self,
+        content: Option<Content<'_>>,
         mut plan: impl FnMut(&mut Writer<'_, RoleSocket>, &Now) -> Result<P, snapshot::Error>,
     ) -> Result<P, Halt> {
         let relay = self.relay;
         let budget = self.service.budget;
+        let mut sent = None;
         let end = Instant::now() + self.relay.patience.change;
         while Instant::now() < end {
             let lease = self.lease.ok_or(Halt::Lost)?;
-            let handle = match content {
-                None => None,
-                Some(content) => {
+            let handle = match (content, sent) {
+                (None, _) => None,
+                (_, Some((link, handle))) if link == self.link && self.db.is_some() => Some(handle),
+                (Some(content), _) => {
                     let content = (content.bytes, &content.digest);
-                    Some(self.with(|_, db| upload(db, content, end, |_| Ok(())))?)
+                    let handle = self.with(|_, db| upload(db, content, end, |_| Ok(())))?;
+                    sent = Some((self.link, handle));
+                    Some(handle)
                 }
             };
             let read = self.read(|db, now| {
@@ -508,6 +529,10 @@ impl<'r, 's> Worker<'r, 's> {
                     return Err(Halt::Lost);
                 }
             };
+            if sent.is_some_and(|(link, _)| link != self.link) {
+                // The connection was closed before the read.
+                continue;
+            }
             let mut calls = Calls::new(budget, handle.as_ref())?;
             plan.calls(&mut calls)?;
             if calls.is_empty() {

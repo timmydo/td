@@ -1071,6 +1071,58 @@ fn a_full_account_gets_a_short_report() {
 }
 
 #[test]
+fn a_report_is_stored_however_often_the_account_changes_meanwhile() {
+    // Before which of its next changes the account changes, from the right: the
+    // claim of the route is the first. The long report is refused at the second
+    // where there is no room for it, and then the short one is made.
+    for (room, changes, uploads) in [(None, 0b111111, 1), (Some(2), 0b11101, 2)] {
+        let site = Arc::new(Site::new());
+        let process = Process::new(1);
+        let id = message(&site);
+        let answer = |heard: Heard<'_>| match heard {
+            Heard::Rcpt(_) => Some("550 no such user".to_owned()),
+            heard => polite(heard),
+        };
+        let left = Arc::new(AtomicUsize::new(0));
+        let run = site.run.clone();
+        let between = {
+            let (site, left) = (site.clone(), left.clone());
+            Relay::with(&run, Role::Relay, move |_| {
+                let next =
+                    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |bits| Some(bits >> 1));
+                if next.unwrap() & 1 == 1 {
+                    deliver(site.service(), &["alice@example.test"], MESSAGE);
+                }
+                None
+            })
+        };
+        let through = between.run();
+        std::thread::scope(|scope| {
+            let mut host = SmartHost::new(scope, &answer);
+            let mut service = site.service();
+            service.run = &through;
+            if let Some(room) = room {
+                service.quotas.blob_count = room;
+            }
+            let relay = process.relay(service);
+            assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+            assert_eq!(states(&site, &id), [5, 5]);
+            assert_eq!(reports(&site), [""; 0]);
+            let before = between.uploads.load(Ordering::SeqCst);
+            left.store(changes, Ordering::SeqCst);
+            assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+            assert_eq!(left.load(Ordering::SeqCst), 0);
+            let sent = between.uploads.load(Ordering::SeqCst) - before;
+            assert_eq!(sent, uploads);
+        });
+        let reports = reports(&site);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].contains("550 no"), room.is_none());
+        assert_eq!(queue(&site), [0, 0]);
+    }
+}
+
+#[test]
 fn what_was_sent_long_ago_is_forgotten() {
     // It was over 31 days before it was.
     let past = "update submissions set completed_at = $at - 2678400000,";
