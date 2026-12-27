@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use td_json::{json, Json, ObjectBuilder, ToJson};
 
 /// The whole of td-mail's transport is td's fetch service. It holds the TLS
@@ -15,21 +17,22 @@ const METADATA_GET_BATCH_MAX: usize = 256;
 /// account between reading the message's folder and deleting it.
 const STATE_TRIES: usize = 4;
 
-// An oversized or incomplete reconciliation remains uncertain; it never
-// authorizes another send. Each get stays below td-mta's object limit.
-const RECONCILIATION_MAX: usize = 4096;
+// An incomplete reconciliation remains uncertain; it never authorizes
+// another send. However much a folder took in the window, it is listed a
+// page at a time and its messages asked for in batches, each below td-mta's
+// object limit, and only the ids are kept.
 
 fn reconciliation_incomplete() -> JmapError {
     JmapError::Api(
-        "incomplete or changing submission reconciliation; send outcome remains unknown".into(),
+        "the server's lists of mail changed or were cut short while they were read, so the send's outcome remains unknown; try again".into(),
     )
 }
 
 fn reconciliation_page(
     body: &Json,
-    ids: &mut Vec<String>,
+    ids: &mut BTreeSet<String>,
     state: &mut Option<String>,
-    total: &mut Option<u64>,
+    total: &mut Option<usize>,
 ) -> Result<bool, JmapError> {
     let next_state = body
         .get("queryState")
@@ -39,7 +42,7 @@ fn reconciliation_page(
     let next_total = body
         .get("total")
         .and_then(Json::as_u64)
-        .filter(|n| *n <= RECONCILIATION_MAX as u64)
+        .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(reconciliation_incomplete)?;
     let page = body
         .get("ids")
@@ -49,8 +52,8 @@ fn reconciliation_page(
         || state.as_deref().is_some_and(|s| s != next_state)
         || total.is_some_and(|n| n != next_total)
         || page.len() > 256
-        || ids.len() + page.len() > next_total as usize
-        || (page.is_empty() && ids.len() < next_total as usize)
+        || page.len() > next_total.saturating_sub(ids.len())
+        || (page.is_empty() && ids.len() < next_total)
     {
         return Err(reconciliation_incomplete());
     }
@@ -59,14 +62,13 @@ fn reconciliation_page(
             .as_str()
             .filter(|id| valid_id(id))
             .ok_or_else(reconciliation_incomplete)?;
-        if ids.iter().any(|previous| previous == id) {
+        if !ids.insert(id.into()) {
             return Err(reconciliation_incomplete());
         }
-        ids.push(id.into());
     }
     *state = Some(next_state.into());
     *total = Some(next_total);
-    Ok(ids.len() == next_total as usize)
+    Ok(ids.len() == next_total)
 }
 
 fn reconciliation_filing_fields(body: &Json) -> Result<(), JmapError> {
@@ -113,7 +115,7 @@ fn reconciliation_submissions(
     if !missing.is_empty() || list.len() != ids.len() {
         return Err(reconciliation_incomplete());
     }
-    let mut remaining: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut remaining: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
     let mut submissions = Vec::new();
     for item in list {
         let id = item
@@ -2091,7 +2093,7 @@ impl JmapClient {
             "urn:ietf:params:jmap:core",
             "urn:ietf:params:jmap:submission",
         ];
-        let mut ids = Vec::new();
+        let mut ids = BTreeSet::new();
         let mut state = None;
         let mut total = None;
         loop {
@@ -2113,6 +2115,7 @@ impl JmapClient {
                 break;
             }
         }
+        let ids: Vec<String> = ids.into_iter().collect();
         let mut submissions = Vec::new();
         for batch in ids.chunks(self.max_objects_in_get.min(50)) {
             let response = self.call(JmapRequest {
@@ -2132,15 +2135,17 @@ impl JmapClient {
         Ok(submissions)
     }
 
-    /// Complete the recorded folder's bounded recovery window before absence
+    /// The messages of the recorded folder's recovery window whose Message-ID
+    /// is `message_id`. The window is read to its end before absence
     /// can authorize a retry. Ordinary mailbox browsing may remain paginated.
     pub fn filing_between(
         &self,
         mailbox: &str,
         since: &str,
         until: &str,
+        message_id: &str,
     ) -> Result<Vec<Email>, JmapError> {
-        let mut ids = Vec::new();
+        let mut ids = BTreeSet::new();
         let mut state = None;
         let mut total = None;
         loop {
@@ -2165,15 +2170,21 @@ impl JmapClient {
                 break;
             }
         }
-        self.get_email_filing(&ids)
+        let ids: Vec<String> = ids.into_iter().collect();
+        self.get_email_filing(&ids, message_id)
     }
 
-    /// The messages' filing: keywords, mailboxes and Message-IDs.
-    pub fn get_email_filing(&self, ids: &[String]) -> Result<Vec<Email>, JmapError> {
-        if ids.len() > RECONCILIATION_MAX || ids.iter().any(|id| !valid_id(id)) {
+    /// The filing, keywords, mailboxes and Message-IDs, of those of the
+    /// messages whose Message-ID is `message_id`; all of them must answer.
+    pub fn get_email_filing(
+        &self,
+        ids: &[String],
+        message_id: &str,
+    ) -> Result<Vec<Email>, JmapError> {
+        if ids.iter().any(|id| !valid_id(id)) {
             return Err(reconciliation_incomplete());
         }
-        let ids: std::collections::BTreeSet<&String> = ids.iter().collect();
+        let ids: BTreeSet<&String> = ids.iter().collect();
         let ids: Vec<&String> = ids.into_iter().collect();
         let mut emails = Vec::new();
         for batch in ids.chunks(self.max_objects_in_get.min(50)) {
@@ -2191,8 +2202,7 @@ impl JmapClient {
             let body = self.reconciliation_response(&response, "Email/get")?;
             reconciliation_filing_fields(body)?;
             let result = EmailGetResponse::from_json(body).map_err(JmapError::Parse)?;
-            let mut remaining: std::collections::BTreeSet<&str> =
-                batch.iter().map(|id| id.as_str()).collect();
+            let mut remaining: BTreeSet<&str> = batch.iter().map(|id| id.as_str()).collect();
             if !result.not_found.is_empty() || result.list.len() != batch.len() {
                 return Err(reconciliation_incomplete());
             }
@@ -2200,7 +2210,13 @@ impl JmapClient {
                 if !remaining.remove(email.id.as_str()) {
                     return Err(reconciliation_incomplete());
                 }
-                emails.push(email);
+                if email
+                    .message_id
+                    .as_ref()
+                    .is_some_and(|held| held.iter().any(|held| held == message_id))
+                {
+                    emails.push(email);
+                }
             }
         }
         Ok(emails)
@@ -2634,7 +2650,7 @@ mod tests {
 
     #[test]
     fn reconciliation_requires_complete_stable_pages_and_gets() {
-        let mut ids = Vec::new();
+        let mut ids = BTreeSet::new();
         let mut state = None;
         let mut total = None;
         let first: Vec<String> = (0..256).map(|n| format!("s{n}")).collect();
@@ -2665,7 +2681,7 @@ mod tests {
             &mut total
         )
         .unwrap());
-        assert_eq!(ids.last().map(String::as_str), Some("last"));
+        assert!(ids.len() == 257 && ids.contains("last"));
         let wanted = vec!["last".into()];
         assert!(reconciliation_submissions(
             &json!({"list":[{"id":"last","emailId":"email"}],"notFound":[]}),

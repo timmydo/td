@@ -3746,12 +3746,6 @@ fn settle_lost_send(
     let since = td_civil::format_rfc3339_utc(lost.since.saturating_sub(SLACK));
     let until = td_civil::format_rfc3339_utc(lost.since.saturating_add(SLACK));
     let identity_id = lost.identity_id.as_str();
-    let carries = |email: &Email| {
-        email
-            .message_id
-            .as_ref()
-            .is_some_and(|ids| ids.contains(&lost.message_id))
-    };
     let filing = |copy: &Email| {
         let mut names: Vec<&str> = copy
             .mailbox_ids
@@ -3778,8 +3772,10 @@ fn settle_lost_send(
         .map_err(asking)?;
     if !submissions.is_empty() {
         let ids: Vec<String> = submissions.iter().map(|(_, id)| id.clone()).collect();
-        let emails = client.get_email_filing(&ids).map_err(asking)?;
-        if let Some(email) = emails.iter().find(|email| carries(email)) {
+        let emails = client
+            .get_email_filing(&ids, &lost.message_id)
+            .map_err(asking)?;
+        if let Some(email) = emails.first() {
             let submission_id = submissions
                 .iter()
                 .find(|(_, id)| *id == email.id)
@@ -3812,15 +3808,14 @@ fn settle_lost_send(
     if let Some(sent) = sent.filter(|sent| *sent != create_in) {
         looked_in.push(sent);
     }
-    let mut emails = Vec::new();
+    let mut copies = Vec::new();
     for mailbox in looked_in {
-        emails.extend(
+        copies.extend(
             client
-                .filing_between(mailbox, &since, &until)
+                .filing_between(mailbox, &since, &until, &lost.message_id)
                 .map_err(asking)?,
         );
     }
-    let copies: Vec<&Email> = emails.iter().filter(|email| carries(email)).collect();
     if let Some(went) = copies
         .iter()
         .find(|copy| !copy.keywords.get("$draft").copied().unwrap_or(false))

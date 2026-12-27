@@ -953,7 +953,7 @@ impl MockJmapServer {
         let mut guard = self.state.lock().expect("state lock");
         let email = guard.created.last().expect("created").0.clone();
         let template = guard.emails.get(&email).expect("stored email").clone();
-        for n in 0..300 {
+        for n in 0..4_200 {
             let mut copy = template.clone();
             copy.id = format!("filing-history-{n}");
             copy.message_id = Some(format!("<filing-history-{n}@example.com>"));
