@@ -84,11 +84,21 @@ pub(super) fn run(path: &Path, mut args: impl Iterator<Item = OsString>) -> Resu
     }
     let mut buf = [0; REASON];
     let reason = joined(args, &mut buf)?;
+    waive(path, &ticket, result, reason)
+}
+
+/// Override one candidate's checks as the operator.
+pub(super) fn waive(
+    path: &Path,
+    ticket: &[u8; 32],
+    result: &str,
+    reason: &str,
+) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         let epoch = db.ready.store_epoch;
         let args = call_args(
-            &ticket,
+            ticket,
             &epoch,
             result,
             CLI_ACTOR,

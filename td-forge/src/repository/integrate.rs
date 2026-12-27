@@ -1,6 +1,8 @@
 //! Local protected main and operator integration policy.
 use super::*;
 mod builders;
+mod by_name;
+pub(crate) use by_name::Stop;
 mod documents;
 mod jobs;
 pub(crate) use jobs::{managed, ready, worker};
@@ -209,6 +211,25 @@ pub(crate) fn run(
     if matches!(command, "comment" | "request-changes" | "feedback") {
         return review::feedback::run(admission, command, path, args, out);
     }
+    if command == "land-now" {
+        return by_name::land_now(admission, path, args, out);
+    }
+    // Their first word is a ticket, or else a branch.
+    let mut args = args.peekable();
+    if by_name::COMMANDS.contains(&command)
+        && args
+            .peek()
+            .is_some_and(|s| arg(s).is_ok_and(|s| checks::digest(s).is_err()))
+    {
+        let name = args.next().ok_or(Failure::Usage)?;
+        let mut buf = [0; overrides::REASON];
+        let reason = match command {
+            "override-checks" => overrides::joined(args, &mut buf)?,
+            _ if args.next().is_some() => return Err(Failure::Usage),
+            _ => "",
+        };
+        return by_name::decide(admission, path, command, arg(&name)?, reason, out);
+    }
     if standing::COMMANDS.contains(&command) {
         return standing::run(admission, command, path, args, out);
     }
@@ -377,10 +398,8 @@ pub(crate) fn run(
                 evidence: checks::digest(arg(&e)?)?,
             }
         };
-        if pass != Pass::NONE {
-            land::admit_pass(admission, path, &ticket)?;
-        }
         return approve(
+            admission,
             path,
             &ticket,
             result,
@@ -769,6 +788,14 @@ impl Pass {
         evidence: [0; 32],
     };
 
+    /// The latest result of a check, if there is one.
+    fn of(check: Option<&Check>) -> Self {
+        Self {
+            attempt: check.map_or(0, |c| c.attempt),
+            evidence: check.and_then(|c| c.evidence).unwrap_or([0; 32]),
+        }
+    }
+
     fn guard<'a>(
         &'a self,
         ticket: &'a [u8; 32],
@@ -799,12 +826,16 @@ fn approval_args<'a>(guard: [Arg<'a>; 5], record: &'a Pass) -> [Arg<'a>; 7] {
 }
 
 fn approve(
+    admission: &impl Reservations,
     path: &Path,
     ticket: &[u8; 32],
     result: &str,
     full: Pass,
     record: Pass,
 ) -> Result<(), Failure> {
+    if full != Pass::NONE {
+        land::admit_pass(admission, path, ticket)?;
+    }
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         let epoch = db.ready.store_epoch;

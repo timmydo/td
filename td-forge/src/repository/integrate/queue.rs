@@ -400,9 +400,23 @@ pub(super) fn select(
     path: &Path,
     view: View<'_>,
 ) -> Result<Queue, Failure> {
+    Ok(with(admission, path, view, |_, _| Ok(()))?.0)
+}
+
+/// The queue, and what `then` reads of the same moment.
+pub(super) fn with<T>(
+    admission: &impl Reservations,
+    path: &Path,
+    view: View<'_>,
+    then: impl FnOnce(&mut Db<'_>, &Queue) -> Result<T, Failure>,
+) -> Result<(Queue, T), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| load(admission, db, view))
+        db.snapshot(|db| {
+            let queue = load(admission, db, view)?;
+            let more = then(db, &queue)?;
+            Ok((queue, more))
+        })
     })
 }
 

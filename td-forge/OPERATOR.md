@@ -1829,6 +1829,33 @@ push or preparation needs a new override, and nothing lands until you
 approve and land.
 `landing-log` marks such a landing with `0 - override`.
 
+To land several branches like that, name them in the order in which they
+are to land, and give the reason after `--`:
+
+```sh
+ssh operator land-now work/first work/second:1a2b3c4d5e work/third -- Passed on the old forge
+```
+
+For each it overrides the checks, approves and lands, and prints a line for
+each step. In between it waits until the forge has prepared the next one on
+the new main. Name a PR on another after the one below it. With a colon and
+at least 7 digits of a commit, a newer push of that branch is refused;
+without them it takes the newest push and prints which one that is. A wrong
+name or push ends it before anything lands. Later it stops at the first
+branch that cannot land, as for a conflict, says why, and lists those it did
+not try. Repeat the same command once that is settled, or after a lost
+connection: it goes on from where it stopped. It also lands a branch whose
+review asks to wait, and says so
+([landing by name](DESIGN.md#landing-by-name)).
+
+`override-checks`, `approve`, `land` and `land-when-ready` take a branch's
+name too, in place of the ticket and what follows it:
+
+```sh
+ssh operator land-when-ready work/first
+ssh operator override-checks work/first Landed on the old forge
+```
+
 In the browser, open the review and expand **Land without checks**.
 Enter the reason and confirm: this overrides, approves and lands the
 displayed commits together. A PR overridden over SSH shows

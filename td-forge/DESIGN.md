@@ -2969,6 +2969,58 @@ an ended attempt. A local
 report is refused. The same watch enforces the deadline of "Lost
 jobs": past it the endpoint cancels its job as lost and exits.
 
+### Landing by name
+
+`approve`, `land` and `land-when-ready` take NAME[:TIP] in place of the
+ticket and all that follows it, and `override-checks` takes
+NAME[:TIP] REASON... . They then decide on the current candidate of that
+branch and print its name, what was done and the first 12 digits of the
+push, or say why not, also where the branch has no candidate yet. NAME may
+omit `refs/heads/`; a first word of 64 hexadecimal digits is a ticket. TIP
+is at least 7 digits of the push it means, and any other newest push
+refuses. So few digits guard against a push that nobody noticed, not
+against one made to match: give all digits for that.
+
+`land-now REPO NAME[:TIP]... -- REASON...` lands several branches without
+checks, in the order given. It adds no authority. For each branch it runs
+the transactions of `override-checks`, `approve` and `land`, each on its
+own and under all its guards, and it has no more rights than these: it is a
+command of the operator's key, and no agent, builder or reviewer can ask for
+it. As with any landing by hand, a review that asks to wait does not stop
+it. It says so, and the landing log records `held`. Where the current checks
+pass it skips the override and approves that pass; a pass that a replay by
+lines [does not carry over](#standing-approval) is refused as it is by hand.
+
+Before anything lands it looks up every name and push in one snapshot, so a
+wrong name, a name given twice, a deleted branch or a newer push ends it
+with nothing done. Without a TIP it takes the newest push at that moment. It
+prints the push of each branch and stays with it: a push that comes later
+stops it.
+
+A branch whose candidate is not on the current main waits for the
+preparation loop, since each landing moves main under the others; the next
+PR of a [stack](#stacks) can land at once. The wait has no total limit. It
+ends when the forge gets no further for 10 minutes: when main did not move,
+the branch got no candidate, and of the pushes that were open when main last
+moved none was prepared. A replay takes seconds and rebuilding an index
+minutes. Later pushes do not count, so the wait ends.
+
+It stops at the first branch that cannot land and says why: a conflict with
+main, history that a replay cannot take, an open PR below it that has not
+landed, a decision of the owner on that push, a draft, or a failed
+transaction that nothing explains. A transaction that something overtook is
+looked at again; the same refusal twice stops it. It names those it did not
+try and fails. A branch whose commits main has already is passed over.
+
+Each line is written once its step is done, and each step is taken only
+after the line before it could be written. While it waits it says so every
+20 seconds, and a line follows the wait before anything is decided. So once
+the forge knows that the connection is lost, the command ends at its next
+line, and decides nothing more even if a candidate comes. What was done
+stays done. The same command then goes on: it passes over what landed, and
+takes up an override or an approval of a candidate that is still current.
+Two of them at once land each branch once.
+
 ### Landing policy
 
 Whether anything lands by itself is a reviewed choice of the repository,

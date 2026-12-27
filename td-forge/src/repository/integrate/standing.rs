@@ -1493,6 +1493,18 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
     Ok(out.flush()?)
 }
 
+/// The operator's approval of a candidate's branch.
+pub(super) fn consent(
+    admission: &impl Reservations,
+    path: &Path,
+    ticket: &[u8; 32],
+    result: &str,
+) -> Result<(), Failure> {
+    create(admission, path, ticket, result, overrides::CLI_ACTOR)?
+        .map(|_| ())
+        .map_err(|refused| Failure::Review(refused.why()))
+}
+
 pub(super) const COMMANDS: &[&str] = &[
     "land-when-ready",
     "cancel-landing",
@@ -1518,9 +1530,7 @@ pub(super) fn run(
         ("land-when-ready", (Some(ticket), Some(result), None)) => {
             let result = arg(result)?;
             let ticket = seen(arg(ticket)?, result)?;
-            create(admission, path, &ticket, result, overrides::CLI_ACTOR)?
-                .map(|_| ())
-                .map_err(|refused| Failure::Review(refused.why()))
+            consent(admission, path, &ticket, result)
         }
         ("cancel-landing", (Some(id), None, None)) => {
             cancel(path, &checks::digest(arg(id)?)?, overrides::CLI_ACTOR)

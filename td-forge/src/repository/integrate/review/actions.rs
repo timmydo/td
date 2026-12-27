@@ -104,7 +104,7 @@ pub(in super::super) fn audit(
 }
 
 /// Page states the owner may land without checks.
-pub(super) const OVERRIDABLE: &[&str] = &[
+pub(in crate::repository::integrate) const OVERRIDABLE: &[&str] = &[
     "unchecked",
     "running",
     "fail",
@@ -113,13 +113,6 @@ pub(super) const OVERRIDABLE: &[&str] = &[
     "canceled",
 ];
 
-fn bound(check: Option<&Check>) -> Pass {
-    Pass {
-        attempt: check.map_or(0, |c| c.attempt),
-        evidence: check.and_then(|c| c.evidence).unwrap_or([0; 32]),
-    }
-}
-
 fn binding<'a>(
     buf: &'a mut [u8; 512],
     token: &[u8; 32],
@@ -127,8 +120,8 @@ fn binding<'a>(
     state: &str,
     checks: &Checks,
 ) -> Result<&'a str, Error> {
-    let full = bound(Some(&checks.full));
-    let record = bound(checks.record.as_ref());
+    let full = Pass::of(Some(&checks.full));
+    let record = Pass::of(checks.record.as_ref());
     format_into(
         buf,
         format_args!(
@@ -398,8 +391,8 @@ pub(super) fn submit(
             } else if action == "approve-land" {
                 land::Intent::ApproveAndLand {
                     actor,
-                    full: bound(Some(&checks.full)),
-                    record: bound(checks.record.as_ref()),
+                    full: Pass::of(Some(&checks.full)),
+                    record: Pass::of(checks.record.as_ref()),
                 }
             } else {
                 land::Intent::Approved(Some(actor))

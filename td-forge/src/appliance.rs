@@ -374,6 +374,7 @@ const FORWARDED: &[&str] = &[
     "main-size",
     "repack-main",
     "land",
+    "land-now",
     "landing-log",
     "landing-policy",
     "land-when-ready",
