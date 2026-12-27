@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use td_db_client::wire::{Head, Kind, HEAD};
@@ -29,6 +29,9 @@ pub enum Cut {
 /// What to do with a transaction, given how many there were before it.
 type Fate = dyn Fn(usize) -> Option<Cut> + Send + Sync;
 
+/// An answer, after how many more queries it comes.
+pub type Instead = Mutex<Option<(usize, Vec<u8>)>>;
+
 pub struct Relay {
     dir: TempDir,
     socket: PathBuf,
@@ -41,6 +44,8 @@ pub struct Relay {
     pub uploads: Arc<AtomicUsize>,
     /// How many uploads still lose their connection.
     pub broken: Arc<AtomicUsize>,
+    /// What a query gets instead of the store's answer.
+    pub instead: Arc<Instead>,
     /// How many snapshots were begun.
     pub snapshots: Arc<AtomicUsize>,
 }
@@ -90,6 +95,7 @@ impl Relay {
             pages: Arc::default(),
             uploads: Arc::default(),
             broken: Arc::default(),
+            instead: Arc::default(),
             snapshots: Arc::default(),
         };
         let name = Path::new(role.name());
@@ -108,15 +114,16 @@ impl Relay {
             &relay.broken,
         ];
         let counts = counts.map(Arc::clone);
+        let instead = relay.instead.clone();
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if over.load(Ordering::SeqCst) {
                     break;
                 }
                 let (client, fate) = (client.unwrap(), fate.clone());
-                let counts = counts.clone();
+                let (counts, instead) = (counts.clone(), instead.clone());
                 let store = UnixStream::connect(&store).unwrap();
-                std::thread::spawn(move || serve(client, store, &fate, &counts));
+                std::thread::spawn(move || serve(client, store, &fate, &counts, &instead));
             }
         });
         relay
@@ -132,6 +139,7 @@ fn serve(
     store: UnixStream,
     (count, fate): &(AtomicUsize, Box<Fate>),
     [pages, uploads, snapshots, broken]: &[Arc<AtomicUsize>; 4],
+    instead: &Instead,
 ) {
     let lost = Arc::new(AtomicBool::new(false));
     let (from, to) = (store.try_clone().unwrap(), client.try_clone().unwrap());
@@ -155,6 +163,18 @@ fn serve(
             Kind::Begin => snapshots.fetch_add(1, Ordering::SeqCst),
             _ => 0,
         };
+        if kind == Kind::Query {
+            let mut instead = instead.lock().unwrap();
+            match &mut *instead {
+                Some((0, answer)) => {
+                    from.write_all(answer).unwrap();
+                    *instead = None;
+                    continue;
+                }
+                Some((more, _)) => *more -= 1,
+                None => {}
+            }
+        }
         let cut = match kind {
             Kind::Txn => fate(count.fetch_add(1, Ordering::SeqCst)),
             _ => None,

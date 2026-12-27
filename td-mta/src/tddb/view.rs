@@ -1,6 +1,6 @@
 //! One account's mail, as one snapshot of the store shows it.
 use super::{
-    service::{capacity, id, read_error, sequence_within, uint, Service},
+    service::{capacity, id, read_error, sequence_within, transient, uint, Service},
     RoleSocket,
 };
 use crate::{
@@ -94,7 +94,9 @@ pub(crate) struct View<'a, 's> {
 
 impl Service<'_> {
     /// Show `read` the mail of `account`, if the device may see it. What
-    /// `read` returns is worth something only if this succeeds.
+    /// `read` returns is worth something only if this succeeds. If the store
+    /// was busy or a limit was met it does, and says so itself: a request of
+    /// several methods then has the answers of the others.
     pub(crate) fn view<V>(
         &self,
         account: AccountId,
@@ -105,7 +107,8 @@ impl Service<'_> {
     ) -> Result<V, Error> {
         let mut db = self.connect(Role::Frontend, end, entropy)?;
         let began = Instant::now();
-        self.read(&mut db, |db| {
+        let mut told = None;
+        let shown = self.read(&mut db, |db| {
             let identity = identity(db, self.epoch, account)?;
             if !admitted(db, account, device)? {
                 return Ok(None);
@@ -134,12 +137,20 @@ impl Service<'_> {
             };
             let value = read(&mut view);
             match view.failed {
+                // The connection is not used after a failure.
+                Some(error) if transient(read_error(error)) => {
+                    told = Some(value);
+                    Err(error)
+                }
                 Some(error) => Err(error),
                 None if view.refused => Ok(None),
                 None => Ok(Some(value)),
             }
-        })?
-        .ok_or(Error::Forbidden)
+        });
+        match told {
+            Some(value) => Ok(value),
+            None => shown?.ok_or(Error::Forbidden),
+        }
     }
 }
 

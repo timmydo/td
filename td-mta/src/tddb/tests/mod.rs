@@ -54,7 +54,10 @@ use std::{
 };
 use td_alloc::{Alloc, Budget};
 use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
-use td_db_client::{client, wire::Arg, wire::CallIn};
+use td_db_client::{
+    client,
+    wire::{AbortReason, Answer, Arg, CallIn},
+};
 use td_db_types::Value;
 use td_json::{json, Json};
 use td_mta_schema::write::{Failure, Role, Writer};
@@ -774,6 +777,45 @@ fn a_lost_connection_stores_the_message_once() {
     assert!(reply.starts_with("451 "), "{reply}");
 }
 
+#[test]
+fn a_method_the_store_fails_leaves_the_answers_of_the_others() {
+    let mut site = Site::new();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let relay = Relay::with(&site.run, Role::Frontend, |_| None);
+    site.run = relay.run();
+    let args = json!({"accountId": local(ALICE)});
+    let first = json!([["Mailbox/get", args, "0"]]);
+    let whole = jmap(&site, first).remove(0);
+    let asked = relay.pages.load(Ordering::SeqCst);
+    let stopped = |reason| wire_answer(Answer::Aborted { reason, call: 0 });
+    let busy = ("serverUnavailable", "storageBusy");
+    let limit = ("serverFail", "storageWorkLimit");
+    for (answer, (kind, reason)) in [
+        (wire_answer(Answer::Busy("queries")), busy),
+        (stopped(AbortReason::Handles), limit),
+        (stopped(AbortReason::Budget), limit),
+    ] {
+        *relay.instead.lock().unwrap() = Some((asked, answer));
+        let calls = json!([
+            ["Mailbox/get", args, "0"],
+            ["Email/query", args, "1"],
+            ["Core/echo", {"a": 1}, "2"],
+        ]);
+        let answers = jmap(&site, calls);
+        assert!(relay.instead.lock().unwrap().is_none());
+        assert_eq!(answers[0]["list"], whole["list"]);
+        let error = json!({"type": kind, "description": reason});
+        assert_eq!(answers[1], error);
+        assert_eq!(answers[2], json!({"a": 1}));
+    }
+}
+
+fn wire_answer(answer: Answer<'_>) -> Vec<u8> {
+    let mut frame = vec![0; 1024];
+    let length = answer.encode(&mut frame).unwrap();
+    frame.truncate(length);
+    frame
+}
 #[test]
 fn one_request_asks_for_as_many_emails_as_two_methods_may() {
     let site = Site::new();
