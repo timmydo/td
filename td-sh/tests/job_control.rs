@@ -2077,8 +2077,9 @@ fn a_reset_trap_stops_nothing_of_the_prompts_own() -> Result<(), Box<dyn std::er
         (":", ": \"$(trap - TSTP)\";"),
     ] {
         shell.shown(typed)?;
+        let end = if within.contains('{') { "; }" } else { "" };
         shell.say(&format!(
-            "echo \"$({within} ./child -c 'echo REA\"\"DY >&2; read x < hold; echo go\"\"t')\""
+            "echo \"$({within} ./child -c 'echo REA\"\"DY >&2; read x < hold; echo go\"\"t'{end})\""
         ))?;
         let typed = format!("{typed}, {within}");
         shell.transcript.until(b"READY\r\n");
@@ -2112,4 +2113,145 @@ fn leaving_waits_for_no_job_that_is_over() -> Result<(), Box<dyn std::error::Err
     ));
     assert!(!shown.contains("Waiting"), "{shown:?}");
     Ok(())
+}
+
+/// `signal` for a process or, after a `-`, for a group, from outside the shell.
+fn send(signal: &str, to: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let line = format!("kill -{signal} -- {to}");
+    let sent = std::process::Command::new("/bin/sh")
+        .args(["-c", &line])
+        .status()?;
+    sent.success().then_some(()).ok_or(line.into())
+}
+
+/// The leader of a job's group is a process that anybody can stop. A job whose
+/// leader is stopped is a stopped one, and holds nobody up.
+#[test]
+fn a_stopped_leader_stops_its_job_and_not_the_shell() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    // Its last command ends while it is stopped.
+    for (resume, news) in [
+        ("fg; echo sta''tus=$?", "status=1\r\n"),
+        ("bg", "Exit 1"),
+        ("kill -CONT %1", "Exit 1"),
+        ("kill %1", "Terminated"),
+    ] {
+        shell.shown("( read -t 0.2 x <&9 ) & kill -STOP %1")?;
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(shell.shown("jobs")?.contains("Stopped"), "{resume}");
+        let shown = shell.shown(resume)?;
+        shell.told(shown, news)?;
+        assert_eq!(shell.shown("jobs")?.trim(), "", "{resume}");
+    }
+    // So does the program that its shell became, and which is killed.
+    let last = "( exec ./child -c 'echo $$ > last; read x <&9' )";
+    shell.shown(&format!("{last} & while [ ! -s last ]; do :; done"))?;
+    shell.shown("kill -STOP %1")?;
+    let last = std::fs::read_to_string(shell.directory.path().join("last"))?;
+    send("KILL", last.trim())?;
+    shell.at_rest()?;
+    shell.shown("jobs")?;
+    let shown = shell.shown("fg; echo sta''tus=$?")?;
+    shell.told(shown, "status=137\r\n")?;
+    shell.gone()?;
+    let read = "( read x <&9; echo go''t=$x )";
+    let program = "( ./child -c 'read x <&9; echo go\"\"t=$x'; : )";
+    for (line, group) in [(read, ""), (read, "-"), (program, ""), (program, "-")] {
+        // In front.
+        shell.say(line)?;
+        let leader = shell.job_group()?;
+        shell.at_rest()?;
+        send("STOP", &format!("{group}{leader}"))?;
+        shell.prompt();
+        assert!(shell.shown("jobs")?.contains("Stopped"), "{line} {group}");
+        shell.say("fg")?;
+        shell.job_group()?;
+        shell.at_rest()?;
+        let_on(&hold)?;
+        shell.transcript.until(b"got=on\r\n");
+        shell.prompt();
+        // Behind, and then ended.
+        shell.shown(&format!("{line} & echo $! > leader"))?;
+        let leader = std::fs::read_to_string(shell.directory.path().join("leader"))?;
+        shell.at_rest()?;
+        send("STOP", &format!("{group}{}", leader.trim()))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shell.shown("jobs")?.contains("Stopped") {
+            assert!(Instant::now() < deadline, "{line} {group}");
+        }
+        let shown = shell.shown("kill %1")?;
+        shell.told(shown, "Terminated")?;
+        shell.gone()?;
+    }
+    shell.shown(&format!("{read} & echo $! > leader"))?;
+    let leader = std::fs::read_to_string(shell.directory.path().join("leader"))?;
+    send("STOP", leader.trim())?;
+    std::thread::sleep(Duration::from_millis(100));
+    // The first one warns.
+    shell.shown("exit")?;
+    shell.leaves()?;
+    shell.gone()
+}
+
+/// A stopped leader reads nothing, and a job that has much to say to it goes on
+/// without.
+#[test]
+fn a_leader_that_does_not_listen_blocks_nobody() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let talk = "( while :; do trap '' TERM; trap - TERM; done )";
+    shell.shown(&format!("{talk} & echo $! > leader"))?;
+    let leader = std::fs::read_to_string(shell.directory.path().join("leader"))?;
+    send("STOP", leader.trim())?;
+    // More than a pipe holds.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(shell.shown("jobs")?.contains("Stopped"));
+    shell.shown("bg")?;
+    assert!(shell.shown("jobs")?.contains("Running"));
+    let shown = shell.shown("kill -KILL %1")?;
+    shell.told(shown, "Killed")?;
+    Ok(())
+}
+
+/// Where the leader alone was killed, Ctrl-Z ends what is left of the job: there
+/// is no job to stop any more, and nothing else would give the prompt back.
+#[test]
+fn a_job_without_its_leader_cannot_be_stopped() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    shell.fifo("hold")?;
+    shell.shown("exec 9<> hold")?;
+    shell.say("( ./child -c 'read x <&9'; echo mis''sed )")?;
+    let leader = shell.job_group()?;
+    shell.at_rest()?;
+    send("KILL", &leader)?;
+    shell.at_rest()?;
+    shell.key(SUSPEND)?;
+    assert!(shell.shown("echo sta''tus=$?")?.contains("status=137"));
+    shell.gone()
+}
+
+/// A program can be stopped between joining its job's group and becoming the
+/// program, while the thread that starts it waits for that.
+#[test]
+fn a_stop_while_a_program_starts_stops_the_job() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let mut ways = [SUSPEND, b"STOP"].into_iter().cycle();
+    shell.say("( while :; do ./child -c 'echo g\"\"o'; done )")?;
+    for _ in 0..150 {
+        // The job goes on, and is about to start the next.
+        shell.transcript.until(b"go\r\n");
+        match ways.next() {
+            Some(b"STOP") => send("STOP", &format!("-{}", shell.leader()?))?,
+            _ => shell.terminal.master().write_all(SUSPEND)?,
+        }
+        shell.prompt();
+        shell.say("fg")?;
+        shell.transcript.until(b"; done )\r\n");
+    }
+    shell.transcript.until(b"go\r\n");
+    shell.key(SUSPEND)?;
+    let shown = shell.shown("kill %1")?;
+    shell.told(shown, "Terminated")?;
+    shell.gone()
 }

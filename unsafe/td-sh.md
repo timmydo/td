@@ -32,10 +32,11 @@ caller and restores the prior eight-byte mask. The exact-child
 (WUNTRACED | WCONTINUED, 10) or poll background changes
 (WUNTRACED | WNOHANG | WCONTINUED, 11). A stopped child stays waitable.
 `fg` restores its terminal modes and foreground ownership before resuming
-it. `bg` resumes it in place. Three signals can be sent: SIGCONT (18) and
-SIGTTIN (21) to the negative group ID of an owned unreaped child whose PID
-exceeds one, and SIGTSTP (20) to one owned unreaped child. A program
-started with `&` at a prompt leads a group in the same way.
+it. `bg` resumes it in place. Four signals can be sent: SIGCONT (18),
+SIGTSTP (20) and SIGTTIN (21) to the negative group ID of an owned unreaped
+child whose PID exceeds one, and SIGKILL (9) and SIGTSTP to one owned
+unreaped child. A program started with `&` at a prompt leads a group in the
+same way.
 
 `wait4`, `kill` and a handover of the terminal to a child take no PID. They
 are methods of `sys::OwnChild`, which only a spawn makes, and once its own
@@ -60,9 +61,20 @@ may read. The job's programs join the group with
 is sent the SIGTSTP it missed. A thread that reads the terminal while the job
 is in the background has the group sent SIGTTIN, as the kernel does where a
 program reads. The terminal goes to the holder's group until the job stops or
-ends. The holder is waited for once no program can join its group any more, or
-a signal has ended it. Where no holder can be started, and in every script,
-these lists share the shell's group.
+ends. The holder is killed and waited for once no program can join its group
+any more. Where no holder can be started, and in every script, these lists
+share the shell's group.
+
+Anybody who may signal the holder can stop or kill it, so the shell waits for
+nothing that it alone can give. Every 50 ms of a wait it reads the holder's
+state from `/proc/PID/stat`, which it opens when it starts the holder, and
+which, unlike `wait4`, does not collect one that has ended. A stopped holder
+makes its job a stopped one. An answer that does not come is given up after ten
+seconds, and a byte is not written to a full pipe. A program that a signal
+stops after it has joined the group and before its `exec` blocks the thread
+that starts it. The group is then sent SIGCONT, and SIGTSTP again once the
+program has started if the job is to be stopped. Once a signal has ended the
+holder, a program of the job that stops is killed.
 
 An interactive shell that owns its terminal ignores SIGTSTP and SIGTTOU:
 the keys stop its jobs and not itself. Its children get the default back as

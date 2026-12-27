@@ -465,6 +465,18 @@ impl OwnChild {
         fd_result(syscall4(SYS_KILL, (-group) as usize, 21, 0, 0)).map(drop)
     }
 
+    /// SIGTSTP for it, as Ctrl-Z sends.
+    pub(super) fn suspend_group(&self) -> std::io::Result<()> {
+        let group = self.group()?;
+        fd_result(syscall4(SYS_KILL, (-group) as usize, 20, 0, 0)).map(drop)
+    }
+
+    /// SIGKILL for this child alone, which it cannot outlast even when stopped.
+    pub(super) fn kill(&self) -> std::io::Result<()> {
+        let pid = self.unreaped()?;
+        fd_result(syscall4(SYS_KILL, pid as usize, 9, 0, 0)).map(drop)
+    }
+
     /// SIGTSTP for this child alone.
     pub(super) fn suspend(&self) -> std::io::Result<()> {
         let pid = self.unreaped()?;
@@ -1002,6 +1014,8 @@ mod tests {
             child.resume_group(),
             child.stop_group_for_input(),
             child.suspend(),
+            child.suspend_group(),
+            child.kill(),
             child.bring_forward(),
         ] {
             assert_eq!(refused.unwrap_err().raw_os_error(), ESRCH);

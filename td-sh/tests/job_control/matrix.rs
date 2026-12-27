@@ -2,7 +2,7 @@
 //! front, what it and the prompt do with the signal, and what it is doing. The
 //! answers are in `matrix.txt`, whose head says how to read them.
 
-use super::{interactive, let_on, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, SUSPEND};
+use super::{let_on, started, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, SUSPEND};
 use std::io::Write as _;
 use std::time::Duration;
 
@@ -49,11 +49,16 @@ impl<'a> Case<'a> {
         let act = match self.doing {
             "reads" => "read x < /dev/tty; echo got=$x",
             "waits" => "read x <&9; echo got=$x",
+            "last" => "read x <&9",
             "runs" => "./child ran",
             other => return Err(other.into()),
         };
         let trap = Self::trap(self.job);
-        Ok(format!("{trap}echo REA\"\"DY >&2; {act}; echo end=$?"))
+        let end = match self.doing {
+            "last" => "",
+            _ => "; echo end=$?",
+        };
+        Ok(format!("{trap}echo REA\"\"DY >&2; {act}{end}"))
     }
 
     fn line(&self) -> Outcome<String> {
@@ -81,6 +86,7 @@ impl<'a> Case<'a> {
         };
         Ok(match self.front {
             "&fg" => format!("{job} & fg"),
+            "back" if self.event == "kill" => format!("{job} & kill %1"),
             "later" | "back" => format!("{job} &"),
             _ => job,
         })
@@ -181,7 +187,10 @@ impl Run<'_> {
             doing,
             ..
         } = *self.case;
-        let trap = Case::trap(self.case.prompt);
+        let trap = match self.case.prompt {
+            prompt if prompt.chars().any(|it| it.is_uppercase()) => String::new(),
+            prompt => Case::trap(prompt),
+        };
         self.prompt(&format!("exec 9<> hold; {trap}:"))?;
         let mut line = self.case.line()?;
         if matches!(front, "later" | "back") {
@@ -189,9 +198,20 @@ impl Run<'_> {
             line = "fg".to_owned();
         }
         if front == "back" {
-            // One that reads the terminal has stopped by itself.
-            if doing != "reads" {
-                self.go_on()?;
+            match event {
+                "STOP+kill" => self.prompt("kill -STOP %1; kill %1")?,
+                "kill" => {}
+                _ if event.starts_with("STOP-") => {
+                    self.prompt("kill -STOP %1")?;
+                    if event != "STOP-bg" {
+                        // It is there when the job goes on.
+                        let_on(&self.hold)?;
+                    }
+                    self.settle()?;
+                }
+                // One that reads the terminal has stopped by itself.
+                _ if doing != "reads" => self.go_on()?,
+                _ => {}
             }
         } else {
             // What follows it on the line, and in the paste.
@@ -221,11 +241,11 @@ impl Run<'_> {
                 self.go_on()?;
             }
         }
-        for resume in [if event == "^Z-bg" { "bg" } else { "fg" }, "fg"] {
+        for resume in [if event.ends_with("-bg") { "bg" } else { "fg" }, "fg"] {
             if !self.state()? {
                 break;
             }
-            if matches!(event, "^Z-kill" | "^Z-exit") {
+            if event.ends_with("-kill") || event.ends_with("-exit") {
                 self.end()?;
                 break;
             }
@@ -270,7 +290,7 @@ impl Run<'_> {
 
     /// End the stopped job with `kill`, or leave it.
     fn end(&mut self) -> Outcome<()> {
-        if self.case.event == "^Z-kill" {
+        if self.case.event.ends_with("-kill") {
             self.said.push("/kill".to_owned());
             self.prompt("kill %1")?;
             self.state()?;
@@ -307,7 +327,14 @@ fn lines() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 fn answer(words: &str) -> Outcome<String> {
     let case = Case::parse(words).ok_or("six words name a case")?;
-    let shell = interactive(":")?;
+    // In capitals, what the shell is started with.
+    let inherited = case.prompt.chars().any(|it| it.is_uppercase());
+    let setup = if inherited {
+        Case::trap(case.prompt)
+    } else {
+        String::new()
+    };
+    let shell = started(&format!("{setup}:"), "exec ./child")?;
     std::fs::write(shell.directory.path().join("ran"), "read x <&9; echo ran\n")?;
     std::fs::write(shell.directory.path().join("body"), case.body()?)?;
     let run = Run {

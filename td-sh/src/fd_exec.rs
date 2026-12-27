@@ -329,6 +329,11 @@ impl Child {
         self.process.suspend()
     }
 
+    /// End it, whatever state it is in.
+    pub(super) fn kill(&self) -> io::Result<()> {
+        self.process.kill()
+    }
+
     /// Whether a thread of this shell has to copy what the process writes.
     pub(super) fn is_captured(&self) -> bool {
         !self.drains.is_empty()

@@ -32,6 +32,14 @@
 //! share in the group (`Member`), and the last to let go of it ends the holder.
 //! Until then its PID is the group's and nothing else's.
 //!
+//! ANYBODY CAN STOP OR KILL THE HOLDER, so nothing waits for it alone. Where the
+//! shell listens to it, it also asks the kernel how it is (`look_at_holder`): a
+//! holder that is stopped makes a stopped job, and one that is no more a killed
+//! one. An answer that does not come within `PATIENCE` is done without, which can
+//! cost a job the right status and not the shell its prompt. What is sent to it is
+//! dropped or sent later where its pipe is full. To end it takes SIGKILL, which no
+//! stop holds up.
+//!
 //! An `&` list that turns out to be one program is that program's job instead,
 //! with no holder (`jobs::Offer`).
 
@@ -41,15 +49,17 @@ use crate::fd_exec::{Child, Modes, TerminalJob};
 use crate::interrupt::{Interrupted, Interrupts, Worker, TICK, TICK_MS};
 use crate::process::{self, Subshell};
 use crate::sys;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// The argv[0] that makes a re-executed shell a holder.
 const HOLDER: &str = "td-sh-holder";
@@ -162,6 +172,10 @@ fn hold() -> Option<()> {
 const O_NONBLOCK: i32 = 0o4000;
 const EIO: i32 = 5;
 
+/// How long to do without an answer of a holder that is not stopped. It has nothing
+/// to do but answer, so this is a machine that has not run it for so long.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
 /// What a thread of a job ends with whose holder is no more. `GroupJob::look` has
 /// the signal.
 pub const KILLED: Sig = Sig::Interrupt(128 + SIGTERM);
@@ -212,6 +226,7 @@ struct Ignore {
     /// One that ignores it is enough.
     ignoring: u32,
     heeding: u32,
+    /// What the holder has been told.
     now: bool,
 }
 
@@ -231,6 +246,10 @@ impl Ignore {
         } else {
             &mut self.heeding
         }
+    }
+
+    fn wanted(&self) -> bool {
+        self.ignoring > 0 || self.heeding == 0 && self.given
     }
 }
 
@@ -278,15 +297,71 @@ struct Leader {
     child: sys::OwnChild,
     /// Its stdin, with which it ends.
     gate: PipeWriter,
+    /// Its `/proc/PID/stat`: `wait4` could not ask whether it is stopped without
+    /// collecting one that has ended, whose PID has to stay the group's.
+    stat: Option<File>,
+}
+
+/// What became of a byte for the holder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Yes,
+    /// It has yet to read a pipe full of them.
+    Full,
+    /// The holder is no more.
+    Gone,
 }
 
 impl Leader {
+    fn new(child: sys::OwnChild, gate: PipeWriter) -> Self {
+        let mut path = [0; 32];
+        let mut rest = path.as_mut_slice();
+        let written = write!(rest, "/proc/{}/stat", child.id());
+        let unused = rest.len();
+        let path = path.get(..path.len() - unused).filter(|_| written.is_ok());
+        let stat = path.and_then(|path| File::open(OsStr::from_bytes(path)).ok());
+        Self { child, gate, stat }
+    }
+
+    /// By a signal, which it cannot report.
+    fn is_stopped(&self) -> bool {
+        let mut stat = [0; 64];
+        let read = self.stat.as_ref().map(|it| it.read_at(&mut stat, 0));
+        let Some(Ok(read)) = read else {
+            return false;
+        };
+        // The state comes after the name, in brackets of its own.
+        let stat = stat.get(..read).unwrap_or_default();
+        let name = stat.iter().rposition(|byte| *byte == b')');
+        name.and_then(|end| stat.get(end + 2)) == Some(&b'T')
+    }
+
     fn end(self) {
-        let Self { mut child, gate } = self;
-        drop(gate);
-        // It may have been stopped with SIGSTOP.
-        let _ = child.resume_group();
+        let Self { mut child, .. } = self;
+        let _ = child.kill();
         let _ = child.wait(sys::Wait::Exit);
+    }
+
+    fn send(&mut self, what: u8) -> Sent {
+        // The state is locked, so no other thread fills the pipe meanwhile.
+        if sys::poll_writable(self.gate.as_raw_fd(), 0) == Ok(false) {
+            return Sent::Full;
+        }
+        match self.gate.write_all(&[what]) {
+            Ok(()) => Sent::Yes,
+            Err(_) => Sent::Gone,
+        }
+    }
+
+    /// How it ended, or `None` while it has not.
+    fn ended(&mut self) -> Option<Option<i32>> {
+        match self.child.wait(sys::Wait::PollJob) {
+            Ok(Some(status)) if status.stopped_signal().is_none() && !status.continued() => {
+                Some(status.signal())
+            }
+            Ok(_) => None,
+            Err(_) => Some(None),
+        }
     }
 }
 
@@ -301,6 +376,9 @@ struct State {
     /// about to start.
     paused: u32,
     starting: u32,
+    /// The group was sent SIGCONT for one of these, and may have programs that go on
+    /// when they should not.
+    nudged: bool,
     /// The programs running or about to, and how many of them are stopped.
     programs: u32,
     stopped: u32,
@@ -332,6 +410,7 @@ impl State {
             turn: 0,
             paused: 0,
             starting: 0,
+            nudged: false,
             parked: 0,
             asked: 0,
             answered: 0,
@@ -340,14 +419,12 @@ impl State {
         }
     }
 
-    /// `false` where the holder is no more.
-    fn send(&mut self, what: u8) -> bool {
-        let sent = self.leader.as_mut().map(|it| it.gate.write_all(&[what]));
-        matches!(sent, Some(Ok(())))
+    fn send(&mut self, what: u8) -> Sent {
+        self.leader.as_mut().map_or(Sent::Gone, |it| it.send(what))
     }
 
     /// Wake the thread that waits for the job, by way of the holder: it waits for
-    /// what that one says.
+    /// what that one says, and looks for itself every `TICK`.
     fn tell(&mut self) {
         self.send(CHANGE);
     }
@@ -381,25 +458,43 @@ impl State {
         if let Some(now) = now {
             *part.count(now) += 1;
         }
-        let ignore = part.ignoring > 0 || part.heeding == 0 && part.given;
-        if std::mem::replace(&mut part.now, ignore) != ignore {
-            match (i32::from(signo), ignore) {
+        self.inform();
+    }
+
+    /// Tell the holder what it is to ignore, as far as it does not know.
+    fn inform(&mut self) {
+        for (signo, _) in UNSAID {
+            let Some(part) = self.ignored.slot(signo).copied() else {
+                continue;
+            };
+            let ignore = part.wanted();
+            if part.now == ignore {
+                continue;
+            }
+            let sent = match (i32::from(signo), ignore) {
                 (SIGTERM, true) => self.send(TERM_OFF),
                 (SIGTERM, false) => self.send(TERM_ON),
                 (SIGHUP, true) => self.send(HUP_OFF),
                 (SIGHUP, false) => self.send(HUP_ON),
-                _ => true,
+                // That one it reports.
+                _ => Sent::Yes,
             };
+            if sent != Sent::Full {
+                if let Some(part) = self.ignored.slot(signo) {
+                    part.now = ignore;
+                }
+            }
         }
     }
 
     /// Have the holder answer, which it does after reporting what it has got. The
-    /// number of the question, or `None` where the holder is no more.
-    fn ask(&mut self) -> Option<u32> {
-        self.send(ASK).then(|| {
+    /// question has the number that `asked` then is.
+    fn ask(&mut self) -> Sent {
+        let sent = self.send(ASK);
+        if sent == Sent::Yes {
             self.asked = self.asked.wrapping_add(1);
-            self.asked
-        })
+        }
+        sent
     }
 
     fn has_answered(&self, asked: u32) -> bool {
@@ -441,6 +536,13 @@ impl State {
             let _ = leader.child.resume_group();
         }
     }
+
+    /// Get a program on its way that a signal has stopped since it joined the group
+    /// and before its `exec`, which the thread that starts it waits for.
+    fn nudge(&mut self) {
+        self.resume();
+        self.nudged = true;
+    }
 }
 
 impl Group {
@@ -461,6 +563,12 @@ impl Group {
         self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The same for a `TICK` at most.
+    fn wait_a_tick<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let waited = self.changed.wait_timeout(state, TICK);
+        waited.unwrap_or_else(|e| e.into_inner()).0
+    }
+
     pub fn interrupts(&self) -> u32 {
         self.interrupts.load(Ordering::SeqCst)
     }
@@ -472,10 +580,37 @@ impl Group {
     }
 
     /// The holder is no more, or is not to be: what the job's threads have left to
-    /// do goes with it.
+    /// do goes with it. Its programs may have been spared, and a job that is no more
+    /// is not stopped.
     fn die(&self, state: &mut State) {
         state.stage = Stage::Killed;
+        state.resume();
         self.interrupt(state);
+    }
+
+    /// Have the kernel say of the holder what it cannot: that it is stopped, and with
+    /// it the job. That it is no more its pipe says.
+    fn look_at_holder(&self, state: &mut State) -> bool {
+        let stopped = state.leader.as_ref().is_some_and(Leader::is_stopped);
+        if stopped {
+            state.halt(SIGSTOP);
+        }
+        stopped
+    }
+
+    /// Wait until no program is on its way into the group, or for `PATIENCE`.
+    fn arrived(&self) -> MutexGuard<'_, State> {
+        let limit = Instant::now() + PATIENCE;
+        let mut look = Instant::now() + TICK;
+        let mut state = self.state();
+        while state.starting > 0 && Instant::now() < limit {
+            if Instant::now() >= look {
+                state.nudge();
+                look = Instant::now() + TICK;
+            }
+            state = self.wait_a_tick(state);
+        }
+        state
     }
 
     /// Wait here while the job has yet to begin, is stopped, is to stop, or is
@@ -500,12 +635,23 @@ impl Group {
     fn caught_up(&self) -> MutexGuard<'_, State> {
         let mut state = self.state();
         if state.stage == Stage::Front {
-            let Some(asked) = state.ask() else {
-                self.die(&mut state);
-                return state;
-            };
-            while state.stage == Stage::Front && !state.has_answered(asked) {
-                state = self.wait(state);
+            match state.ask() {
+                Sent::Yes => {}
+                // It has not heard of any key for long.
+                Sent::Full => return state,
+                Sent::Gone => {
+                    self.die(&mut state);
+                    return state;
+                }
+            }
+            let (asked, limit) = (state.asked, Instant::now() + PATIENCE);
+            // The thread that waits for the job takes in the answer, or that the
+            // holder is stopped, which stops the job.
+            while state.stage == Stage::Front
+                && !state.has_answered(asked)
+                && Instant::now() < limit
+            {
+                state = self.wait_a_tick(state);
             }
         }
         state
@@ -567,14 +713,25 @@ impl Group {
             while !self.readable(who, terminal, TICK_MS) {}
             let mut state = self.reach_front(who)?;
             if state.typed == Typed::Nothing {
-                if !state.send(FETCH) {
-                    self.die(&mut state);
-                    continue;
+                match state.send(FETCH) {
+                    Sent::Yes => state.typed = Typed::Awaited,
+                    Sent::Full => {
+                        drop(self.wait_a_tick(state));
+                        continue;
+                    }
+                    Sent::Gone => {
+                        self.die(&mut state);
+                        continue;
+                    }
                 }
-                state.typed = Typed::Awaited;
             }
-            while state.typed == Typed::Awaited && !state.killed() && !state.over {
-                state = self.wait(state);
+            // An answer to one that has left is there for the next.
+            while state.typed == Typed::Awaited && !state.killed() && !state.over && !who.pending()
+            {
+                state = self.wait_a_tick(state);
+            }
+            if state.typed == Typed::Awaited && who.pending() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
             // One that came just before a stop is still the job's.
             match std::mem::replace(&mut state.typed, Typed::Nothing) {
@@ -680,10 +837,15 @@ impl Program {
     pub fn joined(&mut self, program: &Child) {
         drop(self.started());
         // Under the lock, as `Group::go` sends its SIGCONT.
-        let state = self.member.group().caught_up();
+        let mut state = self.member.group().caught_up();
+        // The others go on with it after a nudge.
+        let nudged = std::mem::take(&mut state.nudged);
         if state.stopping() {
             // A second SIGTSTP goes unnoticed in a program that is stopped.
-            let _ = program.suspend();
+            let _ = match &state.leader {
+                Some(leader) if nudged => leader.child.suspend_group(),
+                _ => program.suspend(),
+            };
         }
     }
 
@@ -707,6 +869,11 @@ impl Program {
                 state.stopped = state.stopped.saturating_sub(1);
             }
             if let Some(signal) = status.stopped_signal() {
+                if state.killed() {
+                    // Nobody could have it go on.
+                    let _ = program.kill();
+                    continue;
+                }
                 stopped_in = Some(state.turn);
                 state.stopped += 1;
                 state.signal = signal;
@@ -808,11 +975,8 @@ impl Member {
     /// next command, so that a signal to the group reaches the whole job, and
     /// ends it before it does more.
     fn pause(&self) -> Pause {
-        let mut state = self.group.state();
-        state.paused += 1;
-        while state.starting > 0 {
-            state = self.group.wait(state);
-        }
+        self.group.state().paused += 1;
+        drop(self.group.arrived());
         Pause(self.share())
     }
 }
@@ -865,12 +1029,11 @@ impl Holder {
         }
         let mut command = Command::new(process::SELF_EXE);
         command.arg0(HOLDER).env_clear().current_dir("/");
-        Self::lead(&mut command, |signo| {
-            sh.traps.get(&signo).is_some_and(String::is_empty)
-        })
+        let ignores = |signo| sh.traps.get(&signo).is_some_and(String::is_empty);
+        Self::lead(&mut command, sh.listening(), ignores)
     }
 
-    fn lead(command: &mut Command, ignores: impl Fn(u8) -> bool) -> Option<Self> {
+    fn lead(command: &mut Command, who: Interrupts, ignores: impl Fn(u8) -> bool) -> Option<Self> {
         let member = Member::claim()?;
         let (hold, gate) = io::pipe().ok()?;
         let (report, tell) = io::pipe().ok()?;
@@ -893,11 +1056,21 @@ impl Holder {
                 part.now = part.given;
             }
         }
-        state.leader = Some(Leader { child, gate });
+        state.leader = Some(Leader::new(child, gate));
         drop(state);
         let mut holder = Self { member, id, report };
         // Until then a key would end it.
-        while sys::poll_readable(holder.report.as_raw_fd(), TICK_MS) == Ok(false) {}
+        let limit = Instant::now() + PATIENCE;
+        while sys::poll_readable(holder.report.as_raw_fd(), TICK_MS) == Ok(false) {
+            // Dropped, it is killed, and there is no job.
+            if who.pending() || Instant::now() >= limit {
+                return None;
+            }
+            let mut state = group.state();
+            if group.look_at_holder(&mut state) {
+                state.resume();
+            }
+        }
         let mut ready = [0];
         let read = holder.report.read(&mut ready);
         (matches!(read, Ok(1)) && ready == [READY]).then_some(holder)
@@ -907,26 +1080,37 @@ impl Holder {
         self.member.group()
     }
 
-    /// Take in what it has reported, waiting up to `wait_ms` for it. `resuming`
-    /// says that the job goes on, and is not to stop for the Ctrl-Z that stopped
-    /// it.
-    fn hear(&mut self, mut wait_ms: i32, resuming: bool) -> io::Result<()> {
+    /// Take in what it has reported, waiting up to `wait_ms` for it. `settling`
+    /// says that a job is about to go on, and is not to stop for the Ctrl-Z that
+    /// stopped it.
+    fn hear(&mut self, mut wait_ms: i32, settling: bool) -> io::Result<()> {
         let group = self.group();
-        let state = group.state();
+        let mut state = group.state();
         if state.killed() {
             // It says no more. The job is over once its programs are.
             if wait_ms > 0 && !state.over {
-                drop(group.changed.wait_timeout(state, TICK));
+                drop(group.wait_a_tick(state));
             }
             return Ok(());
         }
+        state.inform();
         drop(state);
-        while sys::poll_readable(self.report.as_raw_fd(), wait_ms).map_err(io::Error::other)? {
+        loop {
+            let said = sys::poll_readable(self.report.as_raw_fd(), wait_ms);
+            if !said.map_err(io::Error::other)? {
+                let mut state = group.state();
+                group.look_at_holder(&mut state);
+                // A stop held up whatever is on its way for a whole `TICK`.
+                if wait_ms > 0 && state.starting > 0 && state.stopping() {
+                    state.nudge();
+                }
+                return Ok(());
+            }
             wait_ms = 0;
             let mut event = [0];
             if self.report.read(&mut event)? == 0 {
                 group.die(&mut group.state());
-                break;
+                return Ok(());
             }
             match event {
                 [READY] => {
@@ -944,7 +1128,7 @@ impl Holder {
                 [END] => group.has_read(Typed::End),
                 [NOTHING] => group.has_read(Typed::Nothing),
                 [REFUSED] => group.has_read(Typed::Refused),
-                [SUSPEND] if !resuming => {
+                [SUSPEND] if !settling => {
                     let mut state = group.state();
                     // What a job that is over left behind goes on.
                     state.suspended |= !state.ignored.stop.now && !state.over;
@@ -953,7 +1137,6 @@ impl Holder {
                 _ => {}
             }
         }
-        Ok(())
     }
 
     fn run(
@@ -995,6 +1178,11 @@ impl Drop for Over {
     fn drop(&mut self) {
         let group = self.0.group();
         let mut state = group.state();
+        group.look_at_holder(&mut state);
+        // A stopped job does not end, whatever its last command was in the middle of.
+        while state.stopped_by().is_some() {
+            state = group.wait(state);
+        }
         state.over = true;
         state.suspended = false;
         state.tell();
@@ -1076,21 +1264,23 @@ impl GroupJob {
     fn ended_by(&mut self) -> io::Result<Option<i32>> {
         self.catch_up(false)?;
         let group = self.holder.group();
-        let mut state = group.state();
         // What the job left behind can be about to join the group.
-        while state.starting > 0 {
-            state = group.wait(state);
-        }
+        let mut state = group.arrived();
         if !state.killed() {
             return Ok(None);
         }
-        let leader = state.leader.as_mut();
-        let status = leader.map(|it| it.child.wait(sys::Wait::Exit));
-        let signal = status
-            .transpose()?
-            .flatten()
-            .and_then(|status| status.signal());
-        Ok(Some(signal.unwrap_or(SIGTERM)))
+        // Its pipe has ended, and so has it, or is about to.
+        let limit = Instant::now() + PATIENCE;
+        while state.starting == 0 && Instant::now() < limit {
+            match state.leader.as_mut().and_then(Leader::ended) {
+                None if state.leader.is_some() => {}
+                signal => return Ok(Some(signal.flatten().unwrap_or(SIGTERM))),
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(1));
+            state = group.state();
+        }
+        Ok(Some(SIGTERM))
     }
 
     /// Until the job stops or ends, or `None` where it cannot be asked.
@@ -1116,36 +1306,55 @@ impl GroupJob {
 
     /// Let a stopped job go on in the background.
     pub fn go_on(&mut self) -> io::Result<()> {
+        self.settle()?;
         self.go(Stage::Behind)
+    }
+
+    /// Take in what the holder has to say of the time before the job goes on: the
+    /// Ctrl-Z that stopped it is not to do so again, as one from now on is.
+    fn settle(&mut self) -> io::Result<()> {
+        self.holder.hear(0, true)?;
+        self.catch_up(true)
     }
 
     fn go(&mut self, to: Stage) -> io::Result<()> {
         self.holder.group().go(to);
-        self.catch_up(true)
+        self.catch_up(false)
     }
 
     /// Hear all the holder has to say before it answers. A signal that ends it,
-    /// sent before this, has done so by then.
-    fn catch_up(&mut self, resuming: bool) -> io::Result<()> {
+    /// sent before this, has done so by then. A stopped one says nothing until the
+    /// job goes on.
+    fn catch_up(&mut self, settling: bool) -> io::Result<()> {
         let group = self.holder.group();
-        let mut state = group.state();
-        if state.stopped_by().is_none() {
-            // It alone may have been stopped with SIGSTOP.
-            state.resume();
-        }
-        let Some(asked) = state.ask() else {
-            group.die(&mut state);
-            return Ok(());
-        };
-        drop(state);
-        loop {
-            let state = group.state();
-            if state.killed() || state.has_answered(asked) {
+        let limit = Instant::now() + PATIENCE;
+        let mut asked = None;
+        while Instant::now() < limit {
+            let mut state = group.state();
+            if state.killed() || asked.is_some_and(|asked| state.has_answered(asked)) {
                 return Ok(());
             }
+            if group.look_at_holder(&mut state) {
+                if state.stopped_by().is_some() {
+                    return Ok(());
+                }
+                // The job is over.
+                state.resume();
+            }
+            if asked.is_none() {
+                match state.ask() {
+                    Sent::Yes => asked = Some(state.asked),
+                    Sent::Full => {}
+                    Sent::Gone => {
+                        group.die(&mut state);
+                        return Ok(());
+                    }
+                }
+            }
             drop(state);
-            self.holder.hear(TICK_MS, resuming)?;
+            self.holder.hear(TICK_MS, settling)?;
         }
+        Ok(())
     }
 
     /// SIGSTOP was sent to the group, and no holder reports that one. Where there
@@ -1164,6 +1373,9 @@ impl GroupJob {
 
     /// Give the job the terminal and wait until it stops or ends.
     pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<Step> {
+        if resume {
+            self.settle()?;
+        }
         let shell_modes = Modes::now()?;
         if let Err(error) = self.hand_over(resume, who) {
             let _ = sys::take_terminal();
@@ -1338,9 +1550,56 @@ mod tests {
     /// A holder whose shell is the unit test's: it says it is ready and leaves
     /// at the end of its input, as the real one does.
     fn holder() -> Holder {
+        led_by("printf r; read a").unwrap()
+    }
+
+    fn led_by(script: &str) -> Option<Holder> {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "printf r; read a"]);
-        Holder::lead(&mut command, |_| false).unwrap()
+        command.args(["-c", script]);
+        Holder::lead(&mut command, Interrupts::Deaf, |_| false)
+    }
+
+    /// What became of `work` within ten seconds.
+    fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(say.send(work())));
+        said.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// A signal can stop a holder before it has its handlers. One that never says
+    /// that it is ready is no holder.
+    #[test]
+    fn a_holder_that_does_not_begin_holds_nobody_up() {
+        assert!(in_time(
+            || led_by("kill -STOP $$; printf r; read a").is_some()
+        ));
+        assert!(in_time(|| led_by("read a").is_none()));
+    }
+
+    /// `holder` answers nothing. The job goes on and ends all the same, and so does
+    /// one whose holder is stopped once more each time it goes on.
+    #[test]
+    fn a_holder_that_does_not_answer_holds_nobody_up() {
+        let again = "printf r; while :; do kill -STOP $$; done";
+        for holder in [holder(), led_by(again).unwrap()] {
+            let pid = holder.id;
+            let code = in_time(move || {
+                let mut job = holder.run(&Shell::new(), |_| Ok(())).unwrap();
+                loop {
+                    job.go_on().unwrap();
+                    if let Ok(Some(Step::Done(outcome))) = job.look(0) {
+                        break outcome.code();
+                    }
+                }
+            });
+            assert_eq!(code, 0);
+            let gone = std::path::PathBuf::from(format!("/proc/{pid}"));
+            in_time(move || {
+                while gone.exists() {
+                    std::thread::yield_now();
+                }
+            });
+        }
     }
 
     /// Each stage has its own say about a signal, and its end takes back no other's.

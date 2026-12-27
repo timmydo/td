@@ -1686,7 +1686,7 @@ mod confinement {
         let name = concat!("syscall", "4");
         assert_eq!(
             code.matches(name).count(),
-            22,
+            24,
             "unexpected raw syscall site"
         );
         assert_eq!(
@@ -1714,7 +1714,9 @@ mod confinement {
             "SYS_DUP3,src.as_raw_fd()asusize,destasusize,0,0,",
             "SYS_WAIT4,self.pidasusize,(&mutstatusas*muti32)asusize,options,0,",
             "SYS_KILL,(-group)asusize,18,0,0)",
+            "SYS_KILL,(-group)asusize,20,0,0)",
             "SYS_KILL,(-group)asusize,21,0,0)",
+            "SYS_KILL,pidasusize,9,0,0)",
             "SYS_KILL,pidasusize,20,0,0)",
             "SYS_RT_SIGPROCMASK,0,(&moreas*constu64)asusize,(&mutpreviousas*mutu64)asusize,SIGSETSIZE,",
             "SYS_RT_SIGPROCMASK,2,(&previousas*constu64)asusize,0,SIGSETSIZE,",
@@ -1746,7 +1748,6 @@ mod confinement {
             "letchild=command.spawn()?;letpid=i32::try_from(child.id())",
             "End::Unseen=>Ok(self.pid),_=>Err(",
             "self.unreaped().and_then(|pid|matchpid{..=1=>Err(",
-            "letpid=self.unreaped()?;",
             "hand_terminal(self.group()?)}",
             "letown=i32::try_from(std::process::id())",
             "hand_terminal(own)}",
@@ -1756,7 +1757,8 @@ mod confinement {
             assert_eq!(squeezed.matches(pin).count(), 1, "{pin}");
         }
         for (name, count) in [
-            ("letgroup=self.group()?;", 2),
+            ("letgroup=self.group()?;", 3),
+            ("letpid=self.unreaped()?;", 2),
             ("Self{pid,end:End::Unseen,}", 1),
             ("OwnChild{", 2),
             ("hand_terminal(", 3),
