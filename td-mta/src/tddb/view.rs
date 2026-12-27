@@ -68,7 +68,7 @@ pub(crate) struct View<'a, 's> {
     end: Instant,
     /// When the snapshot was asked for, and how long it serves.
     began: Instant,
-    serves: Duration,
+    pub(super) serves: Duration,
     /// How many snapshots there were before this one.
     snapshot: u64,
     /// The handles the snapshot has given, at most.
@@ -84,6 +84,8 @@ pub(crate) struct View<'a, 's> {
     searched: Option<Reached>,
     /// Set once a search had to read a message.
     reading: Option<search::Reading>,
+    /// `search_room` was asked for what `prefetch` reads next.
+    ready: bool,
     moved: bool,
     failed: Option<snapshot::Error>,
     /// The device or the configuration is no longer admitted.
@@ -125,6 +127,7 @@ impl Service<'_> {
                 reached: None,
                 searched: None,
                 reading: None,
+                ready: false,
                 moved: false,
                 failed: None,
                 refused: false,
@@ -309,6 +312,12 @@ impl View<'_, '_> {
     /// search finds what its first state had, but for what was removed since,
     /// and has to answer with that state, after which a client asks.
     pub(crate) fn search_room(&mut self) -> Result<(), Error> {
+        self.search_turn()?;
+        self.ready = true;
+        Ok(())
+    }
+
+    fn search_turn(&mut self) -> Result<(), Error> {
         self.turn(2 * EMAILS, self.old())?;
         // Those handles are asked for one by one.
         self.handles -= 2 * EMAILS;
@@ -685,7 +694,11 @@ impl View<'_, '_> {
 
     /// Read the stored values of at most 16 emails ahead of their use.
     pub(crate) fn prefetch(&mut self, ids: &[EmailId]) -> Result<(), Error> {
-        self.fresh()?;
+        // A search has just looked at the snapshot's age, and goes on where
+        // this would not.
+        if !std::mem::take(&mut self.ready) {
+            self.fresh()?;
+        }
         self.keep(|view| view.read_emails(ids))
     }
 

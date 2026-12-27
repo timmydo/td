@@ -79,7 +79,7 @@ impl View<'_, '_> {
         if query.position == 0 {
             self.fresh()?;
         } else {
-            self.search_room()?;
+            self.search_turn()?;
         }
         let Some(term) = term else {
             self.found = None;

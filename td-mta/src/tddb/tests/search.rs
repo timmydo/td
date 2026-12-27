@@ -610,6 +610,13 @@ fn a_reading_goes_on_past_the_age_of_a_snapshot() {
         assert!(view.prefetched(stays));
         assert_eq!(whole(view), Ok(Some(())));
         assert!(!view.moved());
+        // Nor does it matter that the snapshot is old just after it looked.
+        view.search_room().unwrap();
+        let serves = std::mem::replace(&mut view.serves, Duration::ZERO);
+        deliver(site.service(), TO, MESSAGE);
+        view.prefetch(&[stays]).unwrap();
+        assert!(view.prefetched(stays));
+        view.serves = serves;
         // Nothing else does.
         deliver(site.service(), TO, MESSAGE);
         wait();
