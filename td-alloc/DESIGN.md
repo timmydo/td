@@ -109,6 +109,9 @@ on the allocating budget if finite. An ancestor refusal restores any
 partial decrements; an allocator refusal consumes the admitted attempt.
 Sharing a budget across threads shares these counters. When all ancestors
 and the allocating budget have unlimited attempts, growth skips counter updates.
+`Budget::is_spent` tells, without spending an attempt, whether the budget or an
+ancestor has none left, so a caller that goes on after a want of bytes can tell
+it from the end of its allowance.
 
 Every byte budget owns its allowance. `Budget::new` admits unlimited
 attempts. `Budget::root_in` takes the caller's separate reservation

@@ -143,6 +143,29 @@ fn every_allocator_refusal_returns_admission() {
 }
 
 #[test]
+fn a_spent_allowance_is_told_from_a_want_of_bytes_without_an_attempt() {
+    let one = Budget::with_reservation_limit(4096, 1).unwrap();
+    // A want of bytes, with the attempt still there however often it is asked.
+    assert!(BudgetVec::filled(&one, 8192, 0u8).is_err());
+    assert!(!one.is_spent() && !one.is_spent());
+    let bytes = BudgetVec::filled(&one, 16, 0u8).unwrap();
+    assert!(one.is_spent());
+    // An attempt spent does not come back with its bytes.
+    drop(bytes);
+    assert!(one.is_spent());
+
+    let root = Budget::with_reservation_limit(65536, 2).unwrap();
+    let child = root.child(4096).unwrap();
+    assert!(!child.is_spent());
+    drop(BudgetVec::filled(&root, 16, 0u8).unwrap());
+    // The parent's end is the child's, which has no allowance of its own.
+    assert!(root.is_spent() && child.is_spent());
+
+    let unlimited = Budget::new(4096).unwrap();
+    assert!(!unlimited.is_spent() && !unlimited.child(1024).unwrap().is_spent());
+}
+
+#[test]
 fn zero_sized_values_overalignment_and_overflow() {
     #[derive(Clone, Copy)]
     #[repr(align(256))]

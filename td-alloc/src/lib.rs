@@ -78,6 +78,12 @@ impl Alloc {
         }
         Ok(())
     }
+
+    /// Whether no attempt is left.
+    #[allow(dead_code)] // Mounted helpers have no budgets.
+    pub(super) fn is_spent(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Relaxed) == 0
+    }
 }
 
 impl Reservations for Alloc {

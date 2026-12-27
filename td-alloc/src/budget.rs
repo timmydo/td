@@ -130,6 +130,14 @@ impl Budget {
     pub fn used(&self) -> usize {
         self.0.get().used.load(Ordering::Relaxed)
     }
+    /// Whether this budget or one above it has no allocation attempt left:
+    /// a refusal then is the allowance's, whatever else is short. Asking
+    /// spends no attempt.
+    pub fn is_spent(&self) -> bool {
+        let state = self.0.get();
+        state.limited_chain
+            && (state.attempts.is_spent() || state.parent.as_ref().is_some_and(Self::is_spent))
+    }
     // A sizing hint only: concurrent admission can change any node after its
     // load. Storage must still acquire the complete replacement charge.
     pub(crate) fn remaining(&self) -> usize {
