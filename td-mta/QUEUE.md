@@ -49,9 +49,12 @@ emailId/threadId in the submission.
 The row codec checks field widths and basic combinations. The transaction
 validator additionally enforces this table. Reply fields hold actual SMTP
 replies from the latest attempt that produced an applicable reply, normalized
-by RFC 8621 §7; they are not local error messages. Keep previous replies while
-a new attempt has not produced an applicable reply. A new RCPT reply replaces
-rcptReply and clears dataReply; a new final DATA reply then fills dataReply.
+by RFC 8621 §7; they are not local error messages. The replies of one attempt
+share 128 KiB of a transaction to the td-db store: with more than 16 recipients
+only the beginning of a long reply is kept, 655 bytes of it for 100. Keep
+previous replies while a new attempt has not produced an applicable reply. A
+new RCPT reply replaces rcptReply and clears dataReply; a new final DATA reply
+then fills dataReply.
 A MAIL refusal clears rcptReply and fills dataReply for its attempted batch;
 a DATA-command refusal fills dataReply for its accepted RCPT subset. Only
 negative MAIL/DATA-command replies use that message-level fallback, never a

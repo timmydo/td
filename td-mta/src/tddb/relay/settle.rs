@@ -2,6 +2,7 @@
 //! (QUEUE.md, "Attempt and restart transitions").
 use super::{health, wire::Reply, Halt, Lease, Now, Relay, Step, Worker};
 use crate::{
+    format::row::MAX_SMTP_REPLY,
     ids::{AttemptId, BootId, RouteClaimId},
     ports::Error,
     queue_clock::retry::retry_delay,
@@ -36,6 +37,9 @@ const FINAL: u64 = 4;
 const TEMPORARY: u64 = 1;
 const PERMANENT: u64 = 2;
 const UNCERTAIN: u64 = 9;
+/// The bytes of all that a smart host says about one message which are kept.
+/// The recipients of one attempt share them, 655 or more for each answer.
+const REPLIES: usize = 128 * 1024;
 
 /// An attempt as the store has it.
 #[derive(Clone, Copy, Debug)]
@@ -178,9 +182,14 @@ impl Plan for Settlement<'_> {
                 ],
             )?;
         }
+        // Whole they may be more than one transaction takes.
+        let most = MAX_SMTP_REPLY.min(REPLIES / 2 / self.next.len().max(1));
+        let text = |text: &'a Option<Cow<'_, str>>| {
+            let start = |text: &'a str| text.get(..text.floor_char_boundary(most));
+            let text = text.as_deref().and_then(start);
+            text.map_or(Value::Null, Value::Text)
+        };
         for next in &self.next {
-            let text =
-                |text: &'a Option<Cow<'_, str>>| text.as_deref().map_or(Value::Null, Value::Text);
             calls.add(
                 "recipient_settle",
                 &[

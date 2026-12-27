@@ -303,6 +303,42 @@ fn each_recipient_gets_its_own_answer_and_the_sender_a_report() {
 }
 
 #[test]
+fn long_answers_for_many_recipients_are_kept_in_part() {
+    const MANY: usize = 100;
+    let site = Site::new();
+    let process = Process::new(1);
+    let to: Vec<_> = (0..MANY).map(|n| format!("r{n}@sender.test")).collect();
+    let mail = format!(
+        "From: alice@example.test\r\nTo: {}\r\nSubject: Lunch\r\n\r\nNoon?\r\n",
+        to.join(",\r\n ")
+    );
+    deliver(site.service(), &["alice@example.test"], &mail);
+    let email = emails(&site).remove(0);
+    let sent = hand_in(site.service(), &site.password, &email, json!({}));
+    let id = sent["created"]["s"]["id"].as_str().unwrap();
+    let long = |code: u16| {
+        let line = |n| format!("{code}-{n} {}\r\n", "no ".repeat(150));
+        let lines: String = (0..8).map(line).collect();
+        format!("{lines}{code} no")
+    };
+    let answer = |heard: Heard<'_>| match heard {
+        Heard::Rcpt(_) => Some(long(250)),
+        Heard::Message(_) => Some(long(554)),
+        heard => polite(heard),
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = process.relay(site.service());
+        until(&site, &relay, &mut host, id, |states| states == [5; MANY]);
+        drain(&relay, &mut host);
+    });
+    let [report] = &reports(&site)[..] else {
+        panic!("no report");
+    };
+    assert!(report.contains("554 0 n"), "{report}");
+}
+
+#[test]
 fn a_refused_message_waits_or_fails() {
     let site = Site::new();
     let process = Process::new(1);
