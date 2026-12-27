@@ -752,6 +752,33 @@ fn main_takes_over_an_old_index_in_the_current_format() {
     f.run(&["set-main", "repo", "refs/heads/work/b", &a, "why"]);
     assert_eq!(main_tip(&f), b);
     assert!(branch_index(&f, MAIN) == written, "after a move");
+
+    // A branch of one pack, whose index goes by the pack's digest.
+    f.git(&["-C", "client", "checkout", "-q", "-b", "solo"]);
+    let c = commit(&f, "c");
+    f.git(&["-C", "client", "bundle", "create", "-q", "../solo", "solo"]);
+    f.run(&["update-refs", "repo", "refs/heads/solo", "-", "solo"]);
+    let roots = || -> Vec<_> {
+        let all = indexes(&f).into_iter();
+        let root = |p: &std::path::PathBuf| p.to_str().unwrap().contains("/verified-root-");
+        all.filter(root)
+            .map(|p| (fs::read(&p).unwrap(), p))
+            .collect()
+    };
+    let written = roots();
+    previous_format(&f);
+    assert!(roots() != written);
+    let before = roots();
+    f.run(&["set-main", "repo", "refs/heads/solo", &b, "why"]);
+    assert_eq!(main_tip(&f), c);
+    let changed: Vec<_> = roots()
+        .into_iter()
+        .filter(|r| !before.contains(r))
+        .collect();
+    assert!(
+        changed.len() == 1 && changed.iter().all(|r| written.contains(r)),
+        "after a move to one pack"
+    );
 }
 
 /// A renewal that fails is tried once for a snapshot, not at every read,
@@ -776,7 +803,9 @@ fn a_failed_renewal_is_not_tried_again() {
 
     let handler = Handler::start(&f);
     let query = format!("pr={pr}");
-    let count = |what: &str| handler.log.lock().unwrap().matches(what).count();
+    // A copy, as a panic with the lock held would lose the handler's end.
+    let log = || handler.log.lock().unwrap().clone();
+    let count = |what: &str| log().matches(what).count();
     let mut names = 0;
     // One renewal at a time: each request may start the next branch's.
     for _ in 0..100 {
@@ -790,14 +819,14 @@ fn a_failed_renewal_is_not_tried_again() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert_eq!(names, 2, "{}", handler.log.lock().unwrap());
+    assert_eq!(names, 2, "{}", log());
     for _ in 0..5 {
         assert!(handler.get(&query).contains("work/a"));
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     for name in ["main", "work/a"] {
         let started = count(&format!("indexing refs/heads/{name} in the background"));
-        assert_eq!(started, 1, "{name}: {}", handler.log.lock().unwrap());
+        assert_eq!(started, 1, "{name}: {}", log());
     }
 }
 

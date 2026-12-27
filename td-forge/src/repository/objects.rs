@@ -998,10 +998,18 @@ impl Objects {
         if failed() {
             return;
         }
-        let again = self.cache(admission, head, tip.reference(), snapshot);
-        if matches!(again, Ok(Some(index)) if index.outdated() && index.matches_binding()) {
+        if self.outdated(head, tip.reference(), snapshot) {
             let _ = self.spawn_rebuild(admission, lock, head, tip, binding);
         }
+    }
+
+    /// Whether a snapshot's stored index is in the previous format, by its
+    /// first bytes, as the caller still holds the whole.
+    fn outdated(&self, head: &Head, name: &str, snapshot: &Snapshot) -> bool {
+        let mut start = [0; pack::CachedIndex::BINDING];
+        self.open_cache(slot(head, name, snapshot))
+            .and_then(|(mut file, _)| file.read_exact(&mut start))
+            .is_ok_and(|()| pack::CachedIndex::outdated_for(&start, &snapshot.binding))
     }
 
     fn spawn_rebuild(
@@ -1357,7 +1365,8 @@ impl Objects {
         self.bound_index(admission, head, tip, &snapshot)
     }
 
-    /// The branch's cached index, for a ref that adopts its exact packs.
+    /// The branch's cached index, for a ref that adopts its exact packs to
+    /// store under its own name. None if there is none to store.
     pub(super) fn adopted_index(
         &self,
         admission: &impl Reservations,
@@ -1368,7 +1377,15 @@ impl Objects {
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
-        self.bound_index(admission, head, tip, &snapshot)
+        let index = self.bound_index(admission, head, tip, &snapshot)?;
+        if snapshot.bodies.0.len() > 1 {
+            return Ok(index);
+        }
+        // A single pack has one index for every ref on it, main too.
+        if let Some(bytes) = index {
+            let _ = self.save_index(Slot::Root(&head.digest), &bytes);
+        }
+        Ok(None)
     }
 
     /// Store `head`'s closure as one standalone pack: its root's seed as

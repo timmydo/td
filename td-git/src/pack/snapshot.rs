@@ -45,6 +45,17 @@ pub struct CachedIndex {
 }
 
 impl CachedIndex {
+    /// The bytes that tell the format and the snapshot.
+    pub const BINDING: usize = MAGIC.len() + 32;
+
+    /// Whether an index that starts with these bytes is `digest`'s in the
+    /// previous format.
+    pub fn outdated_for(start: &[u8], digest: &[u8; 32]) -> bool {
+        start
+            .strip_prefix(PREVIOUS)
+            .is_some_and(|v| v.starts_with(digest))
+    }
+
     /// Cheap filter before copying a cache. This does not verify the
     /// checksum, object format or contents. Readers still open a view.
     pub fn matches_binding(&self) -> bool {
@@ -74,9 +85,9 @@ impl CachedIndex {
         let (data, checksum) = self.bytes.split_last_chunk::<CHECKSUM>()?;
         let (tip, half) = (tip.as_bytes(), TOTALS / 2);
         let after = data.get(MAGIC.len() + self.digest.len()..)?;
-        if hash(Format::Sha256, data).as_bytes() != checksum
-            || !after.starts_with(tip)
+        if !after.starts_with(tip)
             || after.len() < tip.len() + TOTALS + 4
+            || hash(Format::Sha256, data).as_bytes() != checksum
         {
             return None;
         }
@@ -424,6 +435,12 @@ mod tests {
     fn an_index_is_taken_over_in_the_current_format() {
         let a = Alloc::UNLIMITED;
         let sum = |data: &[u8]| mix(Format::Sha256, data).as_bytes().try_into().unwrap();
+        let start = [PREVIOUS.as_slice(), &[9; 32]].concat();
+        assert_eq!(start.len(), CachedIndex::BINDING);
+        assert!(CachedIndex::outdated_for(&start, &[9; 32]));
+        assert!(!CachedIndex::outdated_for(&start, &[8; 32]));
+        let start = [MAGIC.as_slice(), &[9; 32]].concat();
+        assert!(!CachedIndex::outdated_for(&start, &[9; 32]));
         for (tip, id) in [
             (Id::Sha1([5; 20]), Id::Sha1([1; 20])),
             (Id::Sha256([5; 32]), Id::Sha256([1; 32])),
