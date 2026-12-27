@@ -22,6 +22,7 @@ mod restart;
 mod review;
 pub(crate) mod reviewer;
 mod schedule;
+mod second;
 mod set_main;
 mod size;
 mod stack;
@@ -850,6 +851,8 @@ struct Check {
     lost: u64,
     // `retry-check` put it back, and no builder has taken it since.
     asked: bool,
+    /// It failed once, and the forge runs or ran it a second time.
+    second: bool,
 }
 
 impl Check {
@@ -862,6 +865,7 @@ impl Check {
             job: None,
             lost: 0,
             asked: false,
+            second: false,
         };
         db.query(
             "latest",
@@ -879,6 +883,12 @@ impl Check {
                 if matches!(check.state, "pass" | "fail") {
                     check.evidence = Some(bytes(&r, 2)?);
                     check.finished_ms = number(&r, 3)?;
+                }
+                check.second = stack::flag(&r, 6)?;
+                // Neither a failure yet nor anything a decision may name.
+                if stack::flag(&r, 5)? {
+                    check.state = "again";
+                    check.evidence = None;
                 }
                 Ok(())
             },
@@ -908,6 +918,19 @@ impl Check {
             )?;
         }
         Ok(check)
+    }
+
+    /// The state the store has.
+    fn stored(&self) -> &'static str {
+        match self.state {
+            "again" => "fail",
+            state => state,
+        }
+    }
+
+    /// Whether the forge hands it out by itself.
+    fn due(&self) -> bool {
+        matches!(self.state, "unchecked" | "canceled" | "again")
     }
 
     /// Its builder was lost too often: only a retry runs it again.

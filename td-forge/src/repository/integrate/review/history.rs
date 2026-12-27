@@ -243,10 +243,16 @@ fn render(
         short(page, result)?;
         page.text(".")?;
         page.text(opinions::landed(db, token)?)?;
-        grouped = automatic::checked(db, page, token)?;
+        let group = automatic::checked(db, page, token)?;
         page.markup(format_args!(
             "</p><details><summary>Commit ID</summary><code>{result}</code></details>"
         ))?;
+        grouped = group.is_some();
+        match &group {
+            Some((state, Some(first))) => again::tell(page, first, state)?,
+            Some(_) => {}
+            None => alone(db, page, revision, token, &context, &checks.full)?,
+        }
     } else if state == "stale" {
         match decisions.iter().flatten().find(|d| d.closes) {
             Some(d) => page.markup(format_args!(
@@ -321,6 +327,30 @@ fn render(
         })?;
     }
     page.text("<p>CLI actions have no browser identity.</p>")?;
+    Ok(())
+}
+
+/// What failed first in a check that this branch landed on by itself: its own,
+/// or the one on the main it landed on.
+fn alone(
+    db: &mut Db<'_>,
+    page: &mut Page<'_, impl Reservations>,
+    revision: u64,
+    token: &[u8; 32],
+    context: &[u8; 32],
+    full: &Check,
+) -> Result<(), Failure> {
+    // An override may stand for a check that never passed.
+    if full.state != "pass" {
+        return Ok(());
+    }
+    if let Some(first) = second::First::of(page.admission, db, revision, context, full)? {
+        again::tell(page, &first, full.state)?;
+    }
+    let main = second::First::on_main(page.admission, db, revision, (token, context), full)?;
+    if let Some((first, state)) = main {
+        again::tell(page, &first, state)?;
+    }
     Ok(())
 }
 

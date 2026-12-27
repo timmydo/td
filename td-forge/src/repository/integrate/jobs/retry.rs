@@ -13,11 +13,6 @@ const NOTHING: Failure = Failure::Review(
      see queue",
 );
 
-/// Why a group's branch is not what was checked.
-const GONE: &str =
-    "was pushed again, decided, landed or put on another main since, or its approval \
-                    ended: that check is over";
-
 /// Hand the check that a job ran to the next builder that is free for it.
 pub(super) fn run(
     admission: &impl Reservations,
@@ -104,10 +99,9 @@ fn landing(
             let mut line = standing::line(admission, db)?;
             let members = group::members(admission, db, key)?;
             // A builder is given only what is in the line.
-            let mut out = members.iter().find_map(|member| {
-                let mark = line.iter().find(|m| member.is(m));
-                Some((&member.topic, mark.map_or(Some(GONE), |m| m.out())?))
-            });
+            let mut out = members
+                .iter()
+                .find_map(|member| Some((&member.topic, member.out(&line)?)));
             if members.is_empty() {
                 if !standing::again(&mut line, &retry.ticket, key) {
                     return Err(NOTHING);

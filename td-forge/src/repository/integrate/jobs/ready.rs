@@ -14,6 +14,7 @@ pub(in crate::repository::integrate) use manifest::{
 mod passes;
 mod pins;
 mod progress;
+pub(in crate::repository::integrate) use failures::{HEADING as FAILED_TESTS, MORE as MORE_TESTS};
 pub(super) use kvm::limit as monitor_limit;
 pub(super) use kvm::size as guest_size;
 pub(crate) use kvm::{guest, init};

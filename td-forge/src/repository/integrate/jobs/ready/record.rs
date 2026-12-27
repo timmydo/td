@@ -38,6 +38,8 @@ pub(in crate::repository::integrate) struct Request<'a> {
     pub scope: &'a str,
     pub attempt: u64,
     pub prior: Option<(u64, [u8; 32])>,
+    /// The report of the run that failed, if this is the second one.
+    pub first: Option<[u8; 32]>,
     pub format: Format,
 }
 
@@ -74,11 +76,18 @@ impl<'a> Request<'a> {
         let attempt = positive(field()?)?;
         let full = field()?;
         let proof = field()?;
-        let prior = match stage {
-            "full" if full == "0" && proof == "-" && matches!(scope, "candidate" | "split") => None,
-            "record" if scope == "split" && key == ticket => {
-                Some((positive(full)?, digest(proof)?))
+        let known = match (full, proof) {
+            ("0", "-") => None,
+            _ => Some((positive(full)?, digest(proof)?)),
+        };
+        let (prior, first) = match (stage, known) {
+            ("full", None) if matches!(scope, "candidate" | "split") => (None, None),
+            ("full", Some((first, report)))
+                if matches!(scope, "candidate" | "split") && first < attempt =>
+            {
+                (None, Some(report))
             }
+            ("record", Some(_)) if scope == "split" && key == ticket => (known, None),
             _ => return Err(invalid().into()),
         };
         if fields.next().is_some()
@@ -105,6 +114,7 @@ impl<'a> Request<'a> {
             scope,
             attempt,
             prior,
+            first,
             format,
         })
     }
@@ -345,6 +355,31 @@ mod tests {
             &record,
             &current.replace(&format!("{tip} split"), &format!("{base} split")),
         ));
+    }
+
+    #[test]
+    fn a_full_check_may_name_the_run_that_failed_before_it() {
+        let sha = "a".repeat(64);
+        let tip = "b".repeat(40);
+        let base = "c".repeat(40);
+        let claim = |stage: &str, end: &str| {
+            format!("{sha} {stage} {sha} refs/heads/work/example 1:{tip} {base} {tip} {base} {tip} {tip} split {sha} {sha} {end}")
+        };
+        let first = |line: &str| Request::parse(line).map(|r| (r.first, r.prior)).ok();
+        let run = Some([0xaa; 32]);
+        assert_eq!(first(&claim("full", "2 0 -")), Some((None, None)));
+        assert_eq!(
+            first(&claim("full", &format!("2 1 {sha}"))),
+            Some((run, None))
+        );
+        assert_eq!(
+            first(&claim("record", &format!("2 1 {sha}"))),
+            Some((None, Some((1, [0xaa; 32]))))
+        );
+        // Not itself, a later one or half a name.
+        for end in [&format!("2 2 {sha}"), &format!("2 0 {sha}"), "2 1 -"] {
+            assert_eq!(first(&claim("full", end)), None, "{end}");
+        }
     }
 
     #[test]

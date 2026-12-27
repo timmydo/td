@@ -74,7 +74,7 @@ impl Mark {
     pub(super) fn pending(&self) -> bool {
         matches!(
             self.state,
-            "unchecked" | "running" | "canceled" | "await-record" | "pass" | "stacked"
+            "unchecked" | "running" | "canceled" | "again" | "await-record" | "pass" | "stacked"
         )
     }
 }

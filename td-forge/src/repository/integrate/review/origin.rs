@@ -9,6 +9,8 @@ pub(super) struct Origin {
     main: Id,
     result: Id,
     tree: Id,
+    /// The run of the same check that failed first.
+    first: Option<second::First>,
 }
 
 pub(super) fn read(
@@ -23,6 +25,7 @@ pub(super) fn read(
         return Ok(None);
     }
     let mut origin = None;
+    let mut second = false;
     db.query(
         "job_origin",
         &[
@@ -31,6 +34,7 @@ pub(super) fn read(
             Arg::Value(Uint(attempt)),
         ],
         |r| {
+            second = stack::flag(&r, 5)?;
             let main = text(&r, 2)?;
             let parse = |s: &str| Id::from_hex(format, s).ok_or_else(invalid);
             origin = Some(Origin {
@@ -41,11 +45,15 @@ pub(super) fn read(
                 main: parse(main)?,
                 result: parse(text(&r, 3)?)?,
                 tree: parse(text(&r, 4)?)?,
+                first: None,
             });
             Ok(())
         },
     )?;
     if let Some(o) = &mut origin {
+        if second {
+            o.first = second::First::read(admission, db, revision, key)?;
+        }
         if let Id::Sha256(job) = o.job {
             o.retained = ready::report_digest(db, &job)?.is_some();
             db.query("job_builder", &[Arg::Value(Bytes(&job))], |r| {
@@ -57,6 +65,12 @@ pub(super) fn read(
         }
     }
     Ok(origin)
+}
+
+impl Origin {
+    pub(super) fn first(&self) -> Option<&second::First> {
+        self.first.as_ref()
+    }
 }
 
 pub(super) fn show(

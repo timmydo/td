@@ -115,8 +115,8 @@ fn timings(page: &mut Page<'_, impl Reservations>, manifest: &[u8]) -> Result<()
     if omitted > 0 {
         page.markup(format_args!(
             "<p id=\"omitted\"><strong>{omitted} answers are missing from the manifest.</strong> \
-             What follows counts without them. If the check failed, a step among them may be \
-             why.</p>"
+             What follows counts without them. If the check failed, a step among them may be why, \
+             so it gets no second run by itself.</p>"
         ))?;
     }
     page.text("<dl>")?;

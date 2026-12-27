@@ -532,7 +532,8 @@ fn stage(
     let mut place = [0; 4096];
     if let Some(machine) = machine {
         let place = child_path(root, passes::INPUT, &mut place)?;
-        passes::lend(Path::new(&config.scratch), machine, job.attempt, place)?;
+        let lends = passes::lends(&config.reports, job);
+        passes::lend(Path::new(&config.scratch), machine, lends, place)?;
     }
     File::create_new(child_path(root, "request", &mut [0; 4096])?)?
         .write_all(job.line.as_bytes())?;

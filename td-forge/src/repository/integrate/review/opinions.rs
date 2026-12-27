@@ -245,7 +245,7 @@ pub(super) fn wants(gate: Gate) -> Option<&'static str> {
 /// What a PR without a standing approval still waits for.
 pub(super) fn waits(page: &mut Page<'_, impl Reservations>, state: &str, gate: Gate) -> Render {
     let checks = match state {
-        "unchecked" | "running" | "canceled" | "await-record" => Some("its checks"),
+        "unchecked" | "running" | "canceled" | "again" | "await-record" => Some("its checks"),
         "fail" => Some("checks that pass"),
         "stacked" => Some("the PR below"),
         _ => None,

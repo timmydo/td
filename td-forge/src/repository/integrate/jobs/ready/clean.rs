@@ -626,7 +626,7 @@ mod tests {
         let mut lent = || -> io::Result<bool> {
             nth += 1;
             let place = scratch.join(format!("lent-{nth}"));
-            passes::lend(scratch, &machine, 1, &place)?;
+            passes::lend(scratch, &machine, true, &place)?;
             Ok(fs::read_to_string(place)?.contains(&key))
         };
         assert!(lent()?);

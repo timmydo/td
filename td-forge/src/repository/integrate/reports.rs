@@ -3,6 +3,20 @@
 use super::*;
 use std::os::fd::AsRawFd;
 
+fn leaf<'a>(buf: &'a mut [u8; 128], dir: &File, digest: &[u8; 32]) -> Result<&'a Path, Failure> {
+    let path = format_into(
+        buf,
+        format_args!("/proc/self/fd/{}/{}", dir.as_raw_fd(), Id::Sha256(*digest)),
+    )
+    .map_err(|_| invalid())?;
+    Ok(Path::new(path))
+}
+
+/// Whether the directory has this one.
+pub(super) fn held(dir: &File, digest: &[u8; 32]) -> bool {
+    leaf(&mut [0; 128], dir, digest).is_ok_and(|path| std::fs::symlink_metadata(path).is_ok())
+}
+
 pub(super) fn load(
     admission: &impl Reservations,
     dir: &File,
@@ -10,12 +24,8 @@ pub(super) fn load(
     limit: usize,
 ) -> Result<Vec<u8>, Failure> {
     let mut buf = [0; 128];
-    let path = format_into(
-        &mut buf,
-        format_args!("/proc/self/fd/{}/{}", dir.as_raw_fd(), Id::Sha256(*digest)),
-    )
-    .map_err(|_| invalid())?;
-    let (mut file, meta) = td_fs::open_real_file(Path::new(path), "report")?;
+    let path = leaf(&mut buf, dir, digest)?;
+    let (mut file, meta) = td_fs::open_real_file(path, "report")?;
     if meta.len() > limit as u64 {
         return Err(invalid().into());
     }

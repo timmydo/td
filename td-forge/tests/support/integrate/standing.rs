@@ -16,6 +16,8 @@ mod reads;
 mod retry;
 #[path = "says.rs"]
 mod says;
+#[path = "second.rs"]
+mod second;
 #[path = "stack.rs"]
 mod stack;
 

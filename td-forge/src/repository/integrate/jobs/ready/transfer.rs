@@ -69,8 +69,19 @@ fn request(header: &[u8]) -> Result<Request<'_>, Failure> {
     )
 }
 
+/// A report the forge took.
+pub(in crate::repository::integrate::jobs) struct Taken {
+    pub report: bridge::Report,
+    /// Its size, if it was kept.
+    pub size: Option<u64>,
+    /// What failed, if that may have been by chance.
+    pub account: Option<second::Account>,
+}
+
 pub(in crate::repository::integrate::jobs) struct Transfer {
     prior: Vec<u8>,
+    /// The report of the run that failed, for a second one.
+    first: Vec<u8>,
     bundle: [u8; 32],
     log: Option<log::Log>,
 }
@@ -120,6 +131,8 @@ impl Transfer {
     }
 
     pub fn prepare(
+        admission: &impl Reservations,
+        path: &Path,
         job: &Job<'_>,
         prior: Vec<u8>,
         header: &[u8],
@@ -132,8 +145,16 @@ impl Transfer {
                 return Err(invalid().into());
             }
         }
+        let first = match &job.first {
+            Some(first) => {
+                let store = Objects::open(path, &job.queue.ready.store_id, false)?;
+                load_report(admission, &store, &first.job, &first.evidence)?
+            }
+            None => Vec::new(),
+        };
         Ok(Self {
             prior,
+            first,
             bundle: Sha256::digest(bundle),
             log: None,
         })
@@ -147,12 +168,19 @@ impl Transfer {
         send(out, &self.prior)
     }
 
-    fn verify(&self, header: &[u8], data: &[u8]) -> Result<&'static str, Failure> {
+    fn verify<'a>(&self, header: &[u8], data: &'a [u8]) -> Result<Record<'a>, Failure> {
         let report = Record::parse(data)?;
         if report.request.line != request(header)?.line || report.bundle != self.bundle {
             return Err(invalid().into());
         }
-        Ok(report.verdict)
+        // What failed must have run again: a pass of another run is none.
+        if report.verdict == "pass"
+            && !self.first.is_empty()
+            && !second::ran(&Record::parse(&self.first)?, &report)
+        {
+            return Err(invalid().into());
+        }
+        Ok(report)
     }
 
     pub fn accept(
@@ -163,20 +191,31 @@ impl Transfer {
         header: &[u8],
         mut input: impl Read,
         keep: impl FnOnce() -> bool,
-    ) -> Result<(bridge::Report, Option<u64>), Failure> {
+    ) -> Result<Taken, Failure> {
         let data = progress::receive_reply(admission, &mut input, self.log.take())?;
         crate::require_eof(input)?;
-        let verdict = self.verify(header, &data)?;
+        let record = self.verify(header, &data)?;
+        let verdict = record.verdict;
         if !keep() {
             let evidence = Sha256::digest(&data);
-            return Ok((bridge::Report { verdict, evidence }, None));
+            return Ok(Taken {
+                report: bridge::Report { verdict, evidence },
+                size: None,
+                account: None,
+            });
         }
         let store = Objects::open(path, &job.queue.ready.store_id, false)?;
         let evidence = reports::retain(admission, store.external(), &data)?;
-        Ok((
-            bridge::Report { verdict, evidence },
-            Some(data.len() as u64),
-        ))
+        // A key has one second run.
+        let account = match job.prerequisite.is_none() && !job.seconded {
+            true => second::Account::of(admission, &record)?,
+            false => None,
+        };
+        Ok(Taken {
+            report: bridge::Report { verdict, evidence },
+            size: Some(data.len() as u64),
+            account,
+        })
     }
 }
 
@@ -237,6 +276,7 @@ mod tests {
         );
         let transfer = Transfer {
             prior,
+            first: Vec::new(),
             bundle: [0xaa; 32],
             log: None,
         };

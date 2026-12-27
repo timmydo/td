@@ -42,17 +42,19 @@ impl Documents {
     }
 }
 
-/// Whether raw changes, each a line and a path that end in NUL, are all of
-/// documents.
-fn unchecked(raw: &[u8]) -> bool {
+/// The path of each raw change, which is a line and a path that end in NUL,
+/// or None for what is no change.
+pub(super) fn paths(raw: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
     let mut words = raw.strip_suffix(b"\0").unwrap_or(raw).split(|b| *b == 0);
-    while let Some(change) = words.next() {
-        let path = words.next().filter(|_| change.starts_with(b":"));
-        if !path.is_some_and(documents::unchecked) {
-            return false;
-        }
-    }
-    true
+    std::iter::from_fn(move || {
+        let change = words.next()?;
+        Some(words.next().filter(|_| change.starts_with(b":")))
+    })
+}
+
+/// Whether raw changes are all of documents.
+fn unchecked(raw: &[u8]) -> bool {
+    paths(raw).all(|path| path.is_some_and(documents::unchecked))
 }
 
 #[cfg(test)]

@@ -20,8 +20,12 @@ this file is a new suite and asks for a new protect-main.
   its own. The disk brings build outputs, never a verdict.
 - A selected step that passed in an earlier check on the same machine is not
   run again if nothing it reads has changed, by the key the trusted
-  td-builder gives it. A failure is never reused, and a repeated attempt
-  runs every step.
+  td-builder gives it. A failure is never reused, and an attempt that a
+  person repeats runs every step.
+- A full check that failed only in steps that run tests may be run once more
+  by the forge itself, on the same tree in a new guest. Every step that failed
+  runs again. A check that fails once and passes on the second run counts
+  as passed, and the page says so.
 - Main itself may be checked from an empty disk at any time, and that disk
   then takes the place of the earlier one.
 - A machine without room for a check gives no verdict.

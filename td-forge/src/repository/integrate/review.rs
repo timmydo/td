@@ -6,6 +6,7 @@ mod capacity;
 pub(super) use actions::{audit, commit, commit_both};
 mod diff;
 pub(super) use diff::{field, Change, Side};
+mod again;
 pub(super) mod feedback;
 mod history;
 mod issues;
@@ -520,6 +521,7 @@ fn label(state: &str) -> &'static str {
         "unchecked" => "Waiting for a builder",
         "running" => "Check running",
         "fail" => "Check failed",
+        "again" => "Failed once, runs again",
         "await-record" => "Result check waiting",
         "overridden" => "Checks overridden",
         "canceled" => "Check canceled",
@@ -610,7 +612,7 @@ fn status(
         "pass" => return (label(state), lead(record.or(full))),
         "await-record" => (true, record.map_or("unchecked", |r| r.state), record),
         "fail" if failed.is_some() => (true, state, failed),
-        "running" | "canceled" | "unchecked" | "fail" => (candidate, state, full),
+        "running" | "canceled" | "unchecked" | "fail" | "again" => (candidate, state, full),
         _ => return (label(state), key.map_or(Lead::Nowhere, Lead::History)),
     };
     // An operator's retry leaves an attempt that no job has had yet.
@@ -619,7 +621,7 @@ fn status(
         _ => step,
     };
     let words = match (result, step) {
-        (false, "running" | "fail" | "canceled") => label(step),
+        (_, "again") | (false, "running" | "fail" | "canceled") => label(step),
         (false, _) => label("unchecked"),
         (true, "running") => "Result check running",
         (true, "fail") => "Result check failed",
@@ -756,7 +758,7 @@ pub(super) fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static st
         "fail" => "failed",
         "conflict" | "clash" | "nonlinear" | "headers" | "empty" => "blocked",
         "stacked" | "waits" => "stack",
-        "running" | "await-record" | "unchecked" | "canceled" => "checks",
+        "running" | "await-record" | "unchecked" | "canceled" | "again" => "checks",
         "changes" | "deferred" | "rejected" => "held",
         _ => "prepare",
     };
@@ -781,6 +783,7 @@ fn progress(check: &Check, checks: &Checks, ticket: &[u8; 32]) -> (&'static str,
     match check.state {
         "pass" => ("Passed", lead),
         "fail" => ("Failed", lead),
+        "again" => (label("again"), lead),
         "running" => ("Running", lead),
         "canceled" if !check.asked => ("Canceled", lead),
         _ if checks.overridden => ("Not run", Lead::Pr(Id::Sha256(*ticket), "#decision")),
@@ -1049,6 +1052,9 @@ fn check_info(
     if check.attempt > 0 && !check.asked {
         origin::summary(page, token, source.as_ref(), check.state == "pass")?;
     }
+    if let Some(first) = source.as_ref().and_then(origin::Origin::first) {
+        again::tell(page, first, check.state)?;
+    }
     page.markup(format_args!("<details><summary>Check details</summary><dl><dt>Attempt</dt><dd>{}</dd><dt>Check key</dt><dd><code>{}</code></dd>",check.attempt, Id::Sha256(*key)))?;
     if let Some(evidence) = check.evidence {
         page.markup(format_args!(
@@ -1278,6 +1284,15 @@ fn detail<W: Write>(
                     let origin =
                         origin::read(page.admission, db, format, m.revision, key, attempt)?;
                     main = Some((m, origin, false));
+                } else if let Some((first, state)) = second::First::on_main(
+                    page.admission,
+                    db,
+                    revision,
+                    (token, &context),
+                    &checks.full,
+                )? {
+                    notes.text("<p>The check on the current main:</p>")?;
+                    again::tell(&mut notes, &first, state)?;
                 }
             }
             Ok((context, checks, state, policy, full, record))
@@ -1329,7 +1344,10 @@ fn detail<W: Write>(
         landing = !pause.paused && rules == standing::Policy::Valid;
         let on_main = main.as_ref().map(|(m, ..)| m.check.state);
         let due = on_main.or(Some(state).filter(|s| *s != "pass"));
-        let waits = matches!(due, Some("unchecked" | "canceled" | "await-record"));
+        let waits = matches!(
+            due,
+            Some("unchecked" | "canceled" | "again" | "await-record")
+        );
         if waits {
             let seen = order::Look::new(page.admission, path)?;
             if let Some(mark) = &mut mark {
@@ -1820,6 +1838,7 @@ mod tests {
             job: claimed.then_some([job; 32]),
             lost: 0,
             asked: false,
+            second: false,
         }
     }
 

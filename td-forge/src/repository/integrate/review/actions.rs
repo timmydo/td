@@ -104,8 +104,14 @@ pub(in super::super) fn audit(
 }
 
 /// Page states the owner may land without checks.
-pub(super) const OVERRIDABLE: &[&str] =
-    &["unchecked", "running", "fail", "await-record", "canceled"];
+pub(super) const OVERRIDABLE: &[&str] = &[
+    "unchecked",
+    "running",
+    "fail",
+    "again",
+    "await-record",
+    "canceled",
+];
 
 fn bound(check: Option<&Check>) -> Pass {
     Pass {
@@ -261,6 +267,7 @@ fn parse(value: &str) -> Result<[u8; 32], Failure> {
             | "running"
             | "unchecked"
             | "fail"
+            | "again"
             | "await-record"
             | "canceled"
             | "overridden"
@@ -271,7 +278,7 @@ fn parse(value: &str) -> Result<[u8; 32], Failure> {
         let state = field()?;
         if !(matches!(
             state,
-            "pass" | "running" | "unchecked" | "fail" | "canceled"
+            "pass" | "running" | "unchecked" | "fail" | "again" | "canceled"
         ) || (record && state == "none"))
         {
             return Err(Failure::Usage);

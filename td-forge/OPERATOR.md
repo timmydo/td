@@ -1718,7 +1718,10 @@ result and [agents' reviews](#let-an-agent-review) allow it. When several
 approved branches need a check, your builders check up to eight of them
 together, and one pass lands them all, in order; the list shows
 `await-group` for each. A branch approved meanwhile joins the next group.
-If the group fails, each of its branches is checked by itself, so the good
+A check that fails once and passes on the second run counts as passed, and
+the PR's page says so and names what failed first
+([a second run](DESIGN.md#a-second-run)). If the group fails, each of its
+branches is checked by itself, so the good
 ones still land. The check starts over when you land another branch by
 hand, except the group's next one, and when a branch of the group is
 pushed, held, canceled or told to wait

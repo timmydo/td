@@ -71,7 +71,7 @@ impl Machine {
             "forge",
             &format!(
                 "IFS= read -r ask\ncase $ask in\n\
-                 'td-forge check 4') echo work >> {0} ;;\n\
+                 'td-forge check 9') echo work >> {0} ;;\n\
                  'td-forge check 7') head -c 34 > /dev/null; IFS= read -r found\n\
                  echo \"$found\" >> {0}; cat > /dev/null ;;\nesac",
                 text("asked")

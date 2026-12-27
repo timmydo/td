@@ -230,13 +230,23 @@ fn next<'b>(input: &mut impl BufRead, buf: &'b mut [u8; LINE]) -> io::Result<Opt
 /// The lent list's name on the job's disk.
 pub(super) const INPUT: &str = "passes";
 
-/// Writes to `place` what check `attempt` need not run again: nothing but
-/// for a first one, as a repeated one is to say more than the last, and
-/// nothing to any while the clean check of main has no verdict. A list
-/// that cannot be read costs its time, not the check.
-pub(super) fn lend(scratch: &Path, machine: &Id, attempt: u64, place: &Path) -> io::Result<()> {
+/// Whether a check is lent what earlier ones passed. A first one is. One
+/// that a person repeats is not, as it is to say more than the last. The
+/// second run is where the first one ran: its failures are struck from this
+/// list, and only this one.
+pub(super) fn lends(reports: &File, job: &Request<'_>) -> bool {
+    match &job.first {
+        None => job.attempt == 1,
+        Some(first) => reports::held(reports, first),
+    }
+}
+
+/// Writes to `place` what a check need not run again: nothing unless it
+/// `lends`, and nothing to any while the clean check of main has no verdict.
+/// A list that cannot be read costs its time, not the check.
+pub(super) fn lend(scratch: &Path, machine: &Id, lends: bool, place: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(File::create_new(place)?);
-    if attempt == 1 && !clean::off(scratch) {
+    if lends && !clean::off(scratch) {
         let mut buf = [0; 4096];
         let lent = Store::open(scratch, machine, &mut buf).and_then(|store| store.lend(&mut out));
         if let Err(e) = lent {
@@ -360,12 +370,33 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_attempt_is_lent_an_empty_list() -> io::Result<()> {
+    fn a_second_run_is_lent_passes_where_the_first_one_ran() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("forge-reports")?;
+        let reports = File::open(dir.path())?;
+        let (tip, base, key) = ("b".repeat(40), "c".repeat(40), "a".repeat(64));
+        let lends = |end: &str| {
+            let line = format!("{key} full {key} refs/heads/work/example 1:{tip} {base} {tip} {base} {tip} {tip} split {key} {key} {end}");
+            Request::parse(&line)
+                .map(|job| super::lends(&reports, &job))
+                .ok()
+        };
+        let second = format!("2 1 {key}");
+        assert_eq!(lends("1 0 -"), Some(true));
+        assert_eq!(lends("2 0 -"), Some(false));
+        assert_eq!(lends(&second), Some(false));
+        fs::write(dir.join(&key), "")?;
+        assert_eq!(lends(&second), Some(true));
+        assert_eq!(lends("2 0 -"), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_check_that_is_to_run_everything_is_lent_an_empty_list() -> io::Result<()> {
         let m = Machine::new()?;
         m.keep(ONE, &format!("pass {A}\n"))?;
-        for (attempt, lent) in [(1, m.lent()?), (2, "td-forge-passes 1\n".into())] {
-            let place = m.0.join(attempt.to_string());
-            lend(m.0.path(), &m.1, attempt, &place)?;
+        for (lends, lent) in [(true, m.lent()?), (false, "td-forge-passes 1\n".into())] {
+            let place = m.0.join(lends.to_string());
+            lend(m.0.path(), &m.1, lends, &place)?;
             assert_eq!(fs::read_to_string(place)?, lent);
         }
         assert!(m.lent()?.contains(A));

@@ -474,7 +474,8 @@ mod tests {
                         "{reads}\n#[test] fn probe() {{ use std::io::Write; \
                          std::fs::OpenOptions::new().create(true).append(true)\
                          .open({out}{name}\")).unwrap().write_all(b\"r\\n\").unwrap(); \
-                         assert!(!std::path::Path::new({out}red-{name}\")).exists()); }}\n"
+                         if std::path::Path::new({out}red-{name}\")).exists() \
+                         {{ std::process::exit(101); }} }}\n"
                     ),
                 );
                 fixture.write(

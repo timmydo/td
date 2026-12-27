@@ -9,7 +9,7 @@ const NAMES: &[&str] = &[TOPIC, OTHER, THIRD];
 pub(super) struct Line {
     pub(super) f: Fixture,
     pub(super) base: String,
-    bridge: String,
+    pub(super) bridge: String,
 }
 
 /// Push a commit that writes `file`, a branch's first one on `base`.
@@ -97,8 +97,11 @@ impl Line {
         said.split_whitespace().map(str::to_owned).collect()
     }
 
-    /// Start a group's check and leave it running: its fields.
-    pub(super) fn start(&self) -> Vec<String> {
+    /// Start the next check and leave it running: its fields, or nothing where
+    /// none is due.
+    pub(super) fn begin(&self) -> Vec<String> {
+        let job = self.f.scratch.join("bridge.job");
+        let _ = fs::remove_file(&job);
         // A program that gives no verdict leaves its attempt.
         let dir = self.f.scratch.path().to_str().unwrap();
         let args = [
@@ -111,9 +114,17 @@ impl Line {
             "exit",
             EVIDENCE,
         ];
-        self.f.reject(&args);
-        let said = fs::read_to_string(self.f.scratch.join("bridge.job")).unwrap();
+        let done = self.f.command(&args).output().unwrap().status.success();
+        let said = fs::read_to_string(job).unwrap_or_default();
+        assert_eq!(done, said.is_empty());
         said.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Start a group's check and leave it running: its fields.
+    pub(super) fn start(&self) -> Vec<String> {
+        let job = self.begin();
+        assert!(!job.is_empty(), "a check is due");
+        job
     }
 
     /// End that check.

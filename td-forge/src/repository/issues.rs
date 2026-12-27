@@ -297,6 +297,71 @@ pub(super) fn file(area: &str, draft: &Draft<'_>, by: By<'_>) -> Result<u64, Fai
     })
 }
 
+/// The description with a line more, without its first lines that begin with
+/// `- ` where it has no room.
+fn with_line(admission: &impl Reservations, old: &str, line: &str) -> Result<String, Failure> {
+    let short = |_| Failure::Refs(refs::Error::Allocation);
+    let mut text = String::new();
+    let mut over = (old.len() + 1 + line.len()).saturating_sub(MAX_DESCRIPTION);
+    for part in old.split_inclusive('\n') {
+        match over > 0 && part.starts_with("- ") {
+            true => over = over.saturating_sub(part.len()),
+            false => td_alloc::push_str_in(admission, &mut text, part).map_err(short)?,
+        }
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        td_alloc::push_str_in(admission, &mut text, "\n").map_err(short)?;
+    }
+    td_alloc::push_str_in(admission, &mut text, line).map_err(short)?;
+    Ok(text)
+}
+
+/// Add a line, which begins with `- `, to the open issue of this title, or
+/// file one that begins with `about`. Where the description is full its
+/// first lines of that kind go.
+pub(super) fn note(
+    admission: &impl Reservations,
+    title: &str,
+    about: &str,
+    line: &str,
+    by: By<'_>,
+) -> Result<(), Failure> {
+    let short = |_| Failure::Refs(refs::Error::Allocation);
+    // Somebody may change it between the two steps.
+    for _ in 0..4 {
+        let mut known = None;
+        connect(|db| {
+            let mut number = None;
+            let ended = stale(db)?;
+            db.query("issues", &[ended], |r| {
+                if text(&r, 3)? == title {
+                    number = Some(self::number(&r, 0)?);
+                }
+                Ok(())
+            })?;
+            let Some(number) = number else { return Ok(()) };
+            db.query("issue", &[Arg::Value(Uint(number)), ended], |r| {
+                known = Some((
+                    (number, self::number(&r, 0)?),
+                    td_alloc::string_in(admission, text(&r, 3)?).map_err(short)?,
+                    td_alloc::string_in(admission, text(&r, 5)?).map_err(short)?,
+                ));
+                Ok(())
+            })
+        })?;
+        let Some((at, area, old)) = known else {
+            let text = with_line(admission, about, line)?;
+            return file("other", &Draft::new(title, &text)?, by).map(drop);
+        };
+        let text = with_line(admission, &old, line)?;
+        match edit(at, &area, &Draft::new(title, &text)?, by) {
+            Err(Failure::Issue(Refused::Changed | Refused::Closed)) => {}
+            result => return result,
+        }
+    }
+    Err(Refused::Changed.into())
+}
+
 pub(super) fn edit(
     (number, version): (u64, u64),
     area: &str,
@@ -1006,6 +1071,22 @@ pub(crate) const COMMANDS: &[&str] = &[
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_more_takes_the_place_of_the_oldest() {
+        let add = |old: &str, line: &str| {
+            with_line(&td_alloc::Alloc::UNLIMITED, old, line)
+                .ok()
+                .unwrap()
+        };
+        assert_eq!(add("Why.\n", "- one\n"), "Why.\n- one\n");
+        assert_eq!(add("Why.\n- one", "- two\n"), "Why.\n- one\n- two\n");
+        // Its only line goes, and what is left fills the room to the byte.
+        let why = "w".repeat(MAX_DESCRIPTION - 7);
+        let text = add(&format!("{why}\n- one"), "- two\n");
+        assert_eq!(text, format!("{why}\n- two\n"));
+        assert_eq!(text.len(), MAX_DESCRIPTION);
+    }
 
     #[test]
     fn a_text_is_a_title_then_a_description() {

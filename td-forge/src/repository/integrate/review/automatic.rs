@@ -26,25 +26,30 @@ fn place(page: &mut Page<'_, impl Reservations>, mark: &Mark) -> Render {
 /// The names of branches as a sentence has them.
 pub(super) fn names<'a>(
     page: &mut Page<'_, impl Reservations>,
-    names: impl ExactSizeIterator<Item = &'a str>,
+    names: impl Iterator<Item = &'a str>,
 ) -> Render {
-    let last = names.len().saturating_sub(1);
-    for (at, name) in names.enumerate() {
-        page.text(match at {
-            0 => "",
-            _ if at == last => " and ",
-            _ => ", ",
+    let mut names = names.peekable();
+    let mut before = "";
+    while let Some(name) = names.next() {
+        let last = names.peek().is_none();
+        page.text(match before {
+            "" => "",
+            _ if last => " and ",
+            between => between,
         })?;
         branch(page, name)?;
+        before = ", ";
     }
     Ok(())
 }
 
 /// What the branch's group does.
 fn together(page: &mut Page<'_, impl Reservations>, group: &group::Together) -> Render {
-    let (did, then) = match group.check.state {
-        "pass" => ("Passed", "; landing"),
-        _ => ("Checking", ""),
+    let (did, then) = match (group.check.state, &group.first) {
+        ("pass", None) => ("Passed", "; landing"),
+        (_, None) => ("Checking", ""),
+        ("pass", _) => ("Failed once, passed when it ran again,", "; landing"),
+        (_, Some(_)) => ("Failed once, checked again", ""),
     };
     page.markup(format_args!("{did} together with "))?;
     branch(page, &group.with)?;
@@ -267,7 +272,12 @@ pub(super) fn panel(
     let key = Id::Sha256(*token);
     page.text(r#"<div class="overview" id="standing"><strong>"#)?;
     words(page, mark, switch, state)?;
-    page.text("</strong><p>Approved to land when ready by ")?;
+    page.text("</strong>")?;
+    let group = mark.group.as_ref();
+    if let Some((group, first)) = group.and_then(|g| Some((g, g.first.as_ref()?))) {
+        again::tell(page, first, group.check.state)?;
+    }
+    page.text("<p>Approved to land when ready by ")?;
     approval(page, &mark.consent)?;
     page.text(". That lasts, whatever is pushed, until the PR lands, its branch is deleted or you end it.")?;
     if !mark.same {
@@ -812,15 +822,15 @@ pub(super) fn landed(
     Ok(found)
 }
 
-/// The other branches a landed one was checked with, and that check.
-/// Whether there were any.
+/// The other branches a landed one was checked with, and that check: its state
+/// and its first run, if it had two.
 pub(super) fn checked(
     db: &mut Db<'_>,
     page: &mut Page<'_, impl Reservations>,
     ticket: &[u8; 32],
-) -> Result<bool, Failure> {
-    let Some((members, check)) = group::of_landing(page.admission, db, ticket)? else {
-        return Ok(false);
+) -> Result<Option<(&'static str, Option<second::First>)>, Failure> {
+    let Some((members, check, first)) = group::of_landing(page.admission, db, ticket)? else {
+        return Ok(None);
     };
     page.text(" Checked together: ")?;
     names(page, members.iter().map(|m| m.topic.as_str()))?;
@@ -831,5 +841,5 @@ pub(super) fn checked(
         ))?;
     }
     page.text(".")?;
-    Ok(true)
+    Ok(Some((check.state, first)))
 }

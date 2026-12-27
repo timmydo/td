@@ -457,8 +457,10 @@ fn a_long_check_is_still_found_after_many_short_ones() {
 
 /// A ready worker's connection, by hand.
 pub(in super::super) struct Peer {
-    child: std::process::Child,
-    tx: Option<std::process::ChildStdin>,
+    /// The bytes of the bundle that came with a job.
+    size: u64,
+    pub(in super::super) child: std::process::Child,
+    pub(in super::super) tx: Option<std::process::ChildStdin>,
     rx: std::process::ChildStdout,
 }
 
@@ -481,6 +483,7 @@ impl Peer {
         tx.write_all(&[0xaa; 32]).unwrap();
         let rx = child.stdout.take().unwrap();
         Self {
+            size: 0,
             child,
             tx: Some(tx),
             rx,
@@ -497,6 +500,7 @@ impl Peer {
             if len > 0 {
                 let mut size = [0; 8];
                 self.rx.read_exact(&mut size).unwrap();
+                self.size = u64::from_be_bytes(size);
                 let mut line = vec![0; len.into()];
                 self.rx.read_exact(&mut line).unwrap();
                 return Some(String::from_utf8(line).unwrap());
@@ -504,6 +508,32 @@ impl Peer {
             self.tx.as_mut().unwrap().write_all(b"+").unwrap();
         }
         None
+    }
+
+    /// The prior report and the bundle that follow a job's line.
+    pub(in super::super) fn rest(&mut self) -> (Vec<u8>, Vec<u8>) {
+        use std::io::Read;
+        let mut size = [0; 4];
+        self.rx.read_exact(&mut size).unwrap();
+        let mut prior = vec![0; u32::from_be_bytes(size) as usize];
+        self.rx.read_exact(&mut prior).unwrap();
+        let mut bundle = vec![0; usize::try_from(self.size).unwrap()];
+        self.rx.read_exact(&mut bundle).unwrap();
+        (prior, bundle)
+    }
+
+    /// Send a report. The forge's receipt, or nothing where it refused it.
+    pub(in super::super) fn send(&mut self, report: &[u8]) -> String {
+        use std::io::{Read, Write};
+        let mut tx = self.tx.take().unwrap();
+        let size = u32::try_from(report.len()).unwrap().to_be_bytes();
+        tx.write_all(&size).unwrap();
+        tx.write_all(report).unwrap();
+        drop(tx);
+        let mut receipt = String::new();
+        self.rx.read_to_string(&mut receipt).unwrap();
+        let _ = self.child.wait();
+        receipt
     }
 }
 

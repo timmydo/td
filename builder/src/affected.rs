@@ -5706,7 +5706,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "5beb94db9a6389830f5767dedabfbba22b18b76874783d8cfe2d5bf7896ff93a";
+    "3fd0a23e402deaed7b05ce519e9e2631a3886f48a1f1b7493944c174cfa3d72d";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -16555,15 +16555,16 @@ mod tests {
         fs::write(root.join(".cargo/config.toml"), "").unwrap();
         fs::write(root.join("builder/src/x.rs"), "").unwrap();
         fs::write(root.join("td-dep/src/lib.rs"), "").unwrap();
-        // Each probe counts its runs in out/, which the tree ignores.
+        // Each probe counts its runs in out/, which the tree ignores. A red one
+        // exits: what reads this output takes a failed test for one of ours.
         let probe = |name: &str, extra: &str| {
             format!(
                 "{extra}\n#[test] fn probe() {{ use std::io::Write; \
                  std::fs::OpenOptions::new().create(true).append(true)\
                  .open(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../out/{name}\")).unwrap()\
                  .write_all(b\"r\\n\").unwrap(); \
-                 assert!(!std::path::Path::new(concat!(env!(\"CARGO_MANIFEST_DIR\"), \
-                 \"/../out/red-{name}\")).exists()); }}\n"
+                 if std::path::Path::new(concat!(env!(\"CARGO_MANIFEST_DIR\"), \
+                 \"/../out/red-{name}\")).exists() {{ std::process::exit(101); }} }}\n"
             )
         };
         fs::write(root.join("td-js/src/lib.rs"), probe("js", "")).unwrap();

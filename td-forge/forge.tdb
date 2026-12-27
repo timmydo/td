@@ -1,4 +1,4 @@
-store forge version 24;
+store forge version 25;
 
 role forge;
 abort moved = 1;
@@ -361,6 +361,20 @@ table lost_attempts {
     attempt u64,
     lost_ms u64,
     primary key (revision, context, attempt),
+    foreign key (revision, context, attempt) references attempts,
+}
+
+-- A red full check that the forge runs once more by itself, once for a key.
+-- `attempt` is the one that failed, and `failed` what in it, a line each. It
+-- is `over` once a person had the check run: no run after that is the second.
+table second_runs {
+    revision u64,
+    context bytes(32),
+    attempt u64,
+    failed text(4096),
+    over bool default false,
+    primary key (revision, context),
+    unique index by_attempt (revision, context, attempt),
     foreign key (revision, context, attempt) references attempts,
 }
 
@@ -1260,8 +1274,32 @@ query active_submission(name text(211), revision u64, tip text(64)) for forge {
 }
 
 query latest(revision u64, context bytes(32)) for forge {
-    select attempt, state, evidence, finished_ms, asked from attempts using by_current
+    select attempt, state, evidence, finished_ms, asked,
+        exists(select s.attempt from second_runs as s
+            where s.revision = $revision and s.context = $context and s.attempt = attempts.attempt),
+        exists(select s.attempt from second_runs as s
+            where s.revision = $revision and s.context = $context)
+    from attempts using by_current
     where revision = $revision and context = $context and latest = true
+}
+
+query second_run(revision u64, context bytes(32)) for forge {
+    select s.attempt, a.evidence, j.job, s.failed, a.finished_ms
+    from second_runs as s
+        join attempts as a on a.revision = s.revision and a.context = s.context and a.attempt = s.attempt
+        join check_jobs as j on j.revision = s.revision and j.context = s.context and j.attempt = s.attempt
+    where s.revision = $revision and s.context = $context and s.over = false
+}
+
+-- In the transaction that records the failure.
+command run_again(job bytes(32), failed text(4096)) for forge {
+    require one check_jobs using by_job where job = $job and stage = 'full' else stale;
+    let j = select revision, context, attempt from check_jobs using by_job where job = $job;
+    require one attempts where revision = j.revision and context = j.context
+        and attempt = j.attempt and latest = true and state = 'fail' else stale;
+    require none second_runs where revision = j.revision and context = j.context else stale;
+    insert second_runs (revision, context, attempt, failed)
+        values (j.revision, j.context, j.attempt, $failed);
 }
 
 query check_history(revision u64, context bytes(32), after u64) for forge {
@@ -1281,6 +1319,7 @@ command start_check(name text(211), revision u64, tip text(64),
     update attempts set latest = false,
         state = case when state = 'running' then 'superseded' else state end
         where revision = $revision and context = $context and attempt = $previous;
+    update second_runs set over = true where revision = $revision and context = $context;
     insert attempts (revision, context, attempt, state)
         values ($revision, $context, $previous + 1, 'running');
 }
@@ -1309,12 +1348,14 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
-    -- On main, or in the group that this very transaction opened there.
+    -- On main, or in the group that is open there.
     require one repository where singleton = 1 and (exists(select name from branches as m
             where m.name = 'refs/heads/main' and m.tip = c.against)
-        or (exists(select g.key from check_groups as g where g.key = $context and g.open = true)
-            and exists(select m.key from check_group_members as m
-                where m.key = $context and m.ticket = $ticket scan 8))) else stale;
+        or exists(select m.key from check_group_members as m
+            where m.key = $context and m.ticket = $ticket scan 8)) else stale;
+    require none check_group_members where key = $context
+        and not exists(select g.key from check_groups as g join branches as m on m.name = 'refs/heads/main'
+            where g.key = $context and g.open = true and g.tip = m.tip) scan 9 else stale;
     require one protection where singleton = 1 and version = c.policy else stale;
     require none approvals where ticket = $ticket else stale;
     require none overrides where ticket = $ticket else stale;
@@ -1342,8 +1383,26 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
          or ($expected = 'canceled' and
             $prior_job = x'0000000000000000000000000000000000000000000000000000000000000000' and
             exists(select attempt from attempts where revision = c.revision and context = $context
-                and attempt = $previous and latest = true and state = 'canceled'))) else stale;
+                and attempt = $previous and latest = true and state = 'canceled'))
+         or ($expected = 'fail' and
+            $prior_job = x'0000000000000000000000000000000000000000000000000000000000000000' and
+            exists(select attempt from second_runs where revision = c.revision and context = $context
+                and attempt = $previous))) else stale;
+    -- Each of them is what it was when it joined, which for a second run is
+    -- long ago.
+    require none check_group_members where key = $context
+        and not exists(select a.id from consents as a
+            join branches as b on b.name = a.topic
+            join candidates as k using by_ticket on k.ticket = check_group_members.ticket
+            where a.id = check_group_members.consent and a.active = true and a.held = false
+                and b.submission = k.revision and b.tip = k.tip and b.prepared = k.sequence
+                and b.decision = k.decision and b.disposition = 'pending'
+                and not exists(select o.ticket from approvals as o where o.ticket = k.ticket)
+                and not exists(select o.ticket from overrides as o where o.ticket = k.ticket)) scan 9 else stale;
     require none attempts where revision = c.revision and context = $context and attempt > $previous else stale;
+    -- Only a person names the job before.
+    update second_runs set over = true where revision = c.revision and context = $context
+        and $prior_job != x'0000000000000000000000000000000000000000000000000000000000000000';
     update attempts set latest = false,
         state = case when state = 'running' then 'superseded' else state end
         where revision = c.revision and context = $context and attempt = $previous;
@@ -1462,6 +1521,7 @@ command retry_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         where revision = j.revision and context = j.context and attempt = j.attempt;
     insert attempts (revision, context, attempt, state, asked)
         values (j.revision, j.context, j.attempt + 1, 'canceled', true);
+    update second_runs set over = true where revision = j.revision and context = j.context;
     -- A group's branches may be checked together again: at most one group is
     -- open, and that is this one no longer.
     update check_groups set open = false where key = j.context;
@@ -1577,8 +1637,10 @@ query check_report(job bytes(32)) for forge {
 }
 
 query job_origin(revision u64, context bytes(32), attempt u64) for forge {
-    select j.job, j.ticket, c.against, c.result, c.tree from check_jobs as j
-        join candidates as c using by_ticket on c.ticket = j.ticket
+    select j.job, j.ticket, c.against, c.result, c.tree,
+        exists(select s.attempt from second_runs as s
+            where s.revision = $revision and s.context = $context)
+    from check_jobs as j join candidates as c using by_ticket on c.ticket = j.ticket
     where j.revision = $revision and j.context = $context and j.attempt = $attempt
 }
 

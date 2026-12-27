@@ -50,6 +50,12 @@ struct Job<'a> {
     group: Option<&'a group::Formed>,
     // `retry-check` put it back.
     asked: bool,
+    // The run that failed, if this is the second one the forge gives it.
+    first: Option<second::First>,
+    // Its one second run was given before, or is now.
+    seconded: bool,
+    // Whether the worker is told of that run.
+    told: bool,
 }
 
 impl Job<'_> {
@@ -78,8 +84,10 @@ impl Job<'_> {
         slot: Option<&pool::Slot<'_>>,
     ) -> Result<bool, Failure> {
         let opening = match self.group {
-            Some(group) => Some(group.opening(admission, self.queue.policy.version)?),
-            None => None,
+            Some(group) if !group.open => {
+                Some(group.opening(admission, self.queue.policy.version)?)
+            }
+            _ => None,
         };
         let full = self.prerequisite.unwrap_or(Pass {
             attempt: 0,
@@ -131,8 +139,12 @@ impl Job<'_> {
                     pool::eligible(
                         self.asked || self.prior != [0; 32],
                         self.prepared.prepared_ms,
-                        self.prerequisite
-                            .map(|_| self.prepared.checks.full.finished_ms),
+                        match &self.first {
+                            Some(first) => Some(first.finished_ms),
+                            None => self
+                                .prerequisite
+                                .map(|_| self.prepared.checks.full.finished_ms),
+                        },
                     ),
                     calls,
                 )
@@ -169,9 +181,11 @@ impl Job<'_> {
             Id::Sha256(*self.context()),
             self.attempt
         )?;
-        match self.prerequisite {
+        let first = self.first.as_ref().filter(|_| self.told);
+        let first = first.map(|f| (f.attempt, f.evidence));
+        match first.or(self.prerequisite.map(|p| (p.attempt, p.evidence))) {
             None => writeln!(out, "0 -")?,
-            Some(full) => writeln!(out, "{} {}", full.attempt, Id::Sha256(full.evidence))?,
+            Some((attempt, evidence)) => writeln!(out, "{attempt} {}", Id::Sha256(evidence))?,
         }
         out.flush()
     }
@@ -182,10 +196,19 @@ enum Route<'a> {
     Worker(&'a [u8], Option<ready::Transfer>),
 }
 
+/// What the worker of a slot understands.
+#[derive(Clone, Copy)]
+struct Peer {
+    /// Whole reports, not verdicts.
+    proven: bool,
+    /// What a second run is.
+    second: bool,
+}
+
 enum Dispatch<'a> {
     Print,
     Offer,
-    Pool(&'a pool::Slot<'a>, bool),
+    Pool(&'a pool::Slot<'a>, Peer),
     One(&'a [OsString]),
     AllFull(&'a [OsString]),
     AllRecords(&'a [OsString]),
@@ -343,10 +366,10 @@ fn claim(
             (None, Kind::Record, _) => continue,
             (None, ..) => (&checks.full, None),
         };
-        if retry.is_some_and(|r| selected.state != r.state) {
+        let expected = selected.stored();
+        if retry.is_some_and(|r| expected != r.state) {
             continue;
         }
-        let expected = retry.map_or(selected.state, |r| r.state);
         let program = match dispatch {
             Dispatch::Print | Dispatch::Offer | Dispatch::Pool(..) => None,
             Dispatch::One(argv) => Some(argv),
@@ -361,6 +384,13 @@ fn claim(
         }
         let mut id = [0; 32];
         td_primitives::random::fill(&mut id).map_err(|_| io::Error::other("job ID"))?;
+        // A retry is a person's: it runs everything and is no second run.
+        let first = match exact.map_or(&prepared.context, |e| &e.key) {
+            key if selected.second && retry.is_none() && prerequisite.is_none() => {
+                connect(|db| second::First::read(admission, db, item.revision, key))?
+            }
+            _ => None,
+        };
         let job = Job {
             attempt: selected.attempt.checked_add(1).ok_or_else(invalid)?,
             prior: retry.map_or([0; 32], |r| r.job),
@@ -373,13 +403,16 @@ fn claim(
             prerequisite,
             exact,
             group,
+            first,
+            seconded: selected.second,
+            told: matches!(dispatch, Dispatch::Pool(_, peer) if peer.second),
         };
         let mut buf = [0; pull::HEADER];
         let input = if matches!(dispatch, Dispatch::Print) {
             None
         } else {
             let packed = packed.take();
-            let proven = matches!(dispatch, Dispatch::Pool(_, true));
+            let proven = matches!(dispatch, Dispatch::Pool(_, peer) if peer.proven);
             match input(admission, path, &job, program, proven, packed, &mut buf) {
                 Ok(Some(input)) => Some(input),
                 Ok(None) => continue,
@@ -481,7 +514,7 @@ fn input<'a>(
         None => {
             let header = pull::frame(job, bundle.len(), buf)?;
             let transfer = prior
-                .map(|prior| ready::Transfer::prepare(job, prior, header, &bundle))
+                .map(|prior| ready::Transfer::prepare(admission, path, job, prior, header, &bundle))
                 .transpose()?;
             Route::Worker(header, transfer)
         }
@@ -496,6 +529,7 @@ fn finish(
     verdict: &str,
     proof: &[u8; 32],
     retained: Option<u64>,
+    again: Option<&str>,
 ) -> Result<(), Failure> {
     if !matches!(verdict, "pass" | "fail") {
         return Err(Failure::Usage);
@@ -515,23 +549,34 @@ fn finish(
             Arg::Value(Bytes(proof)),
             Arg::Value(Uint(checks::timestamp_ms())),
         ];
-        let Some(size) = retained else {
-            return apply(db, "complete_check", args);
-        };
-        if !db.txn(&[
-            CallIn {
-                statement: db.statement("complete_check")?,
-                args,
-            },
-            CallIn {
-                statement: db.statement("keep_report")?,
-                args: &[
-                    Arg::Value(Bytes(job)),
-                    Arg::Value(Bytes(proof)),
-                    Arg::Value(Uint(size)),
-                ],
-            },
-        ])? {
+        // One transaction, or a failure that is to run again would read as
+        // one that is not meanwhile.
+        let keep = [
+            Arg::Value(Bytes(job)),
+            Arg::Value(Bytes(proof)),
+            Arg::Value(Uint(retained.unwrap_or_default())),
+        ];
+        let second = [
+            Arg::Value(Bytes(job)),
+            Arg::Value(Text(again.unwrap_or_default())),
+        ];
+        let mut calls = [CallIn {
+            statement: db.statement("complete_check")?,
+            args,
+        }; 3];
+        let more: [(bool, &str, &[Arg<'_>]); 2] = [
+            (retained.is_some(), "keep_report", &keep),
+            (again.is_some(), "run_again", &second),
+        ];
+        let mut count = 1;
+        for (_, name, args) in more.into_iter().filter(|(due, ..)| *due) {
+            if let Some(call) = calls.get_mut(count) {
+                let statement = db.statement(name)?;
+                *call = CallIn { statement, args };
+                count += 1;
+            }
+        }
+        if !db.txn(calls.get(..count).ok_or_else(invalid)?)? {
             return Err(refs::Error::Stale.into());
         }
         Ok(())
@@ -687,11 +732,15 @@ pub(super) fn run(
             return Err(Failure::Usage);
         }
         let request = pull::accept(&suite, if ready { pull::READY } else { pull::LIVE })?;
-        if retry.is_some() && !matches!(request, pull::Request::Work) {
+        if retry.is_some() && !matches!(request, pull::Request::Work { .. }) {
             return Err(Failure::Usage);
         }
+        let peer = Peer {
+            proven: ready,
+            second: matches!(request, pull::Request::Work { second: true }),
+        };
         match request {
-            pull::Request::Work | pull::Request::Light => {}
+            pull::Request::Work { .. } | pull::Request::Light => {}
             pull::Request::Reconcile(job) => {
                 return pull::standing(path, arg(&first)?, &job, out);
             }
@@ -733,7 +782,7 @@ pub(super) fn run(
                     path,
                     &suite,
                     retry.as_ref(),
-                    Dispatch::Pool(&slot, ready),
+                    Dispatch::Pool(&slot, peer),
                     &mut seen,
                     &mut out,
                 )?;
@@ -752,7 +801,7 @@ pub(super) fn run(
         };
         let suite = checks::digest(arg(&suite)?)?;
         schedule::committer(arg(&first)?, &mut [0; 1024])?;
-        let pull::Request::Work = pull::accept(&suite, pull::MAGIC)? else {
+        let pull::Request::Work { .. } = pull::accept(&suite, pull::MAGIC)? else {
             return Err(invalid().into());
         };
         schedule::prepare(
@@ -817,6 +866,7 @@ pub(super) fn run(
             &checks::digest(arg(&first)?)?,
             arg(&verdict)?,
             &checks::digest(arg(&proof)?)?,
+            None,
             None,
         ),
         ("job-log", Some(pin), Some(key), None) => log(

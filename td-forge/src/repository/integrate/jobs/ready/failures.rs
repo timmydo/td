@@ -10,6 +10,10 @@ const NAMES: usize = 4096;
 /// The longest summary.
 pub(super) const SUMMARY: usize = 16 * 1024;
 
+/// What stands before the names, each after two spaces.
+pub(in crate::repository::integrate) const HEADING: &str = "Tests the output names as failed:";
+pub(in crate::repository::integrate) const MORE: &str = "and more";
+
 /// The failed tests an output names, each once, in the order they came.
 pub(super) struct Failures {
     line: [u8; LINE],
@@ -109,14 +113,14 @@ impl Failures {
             return Ok(());
         }
         // A check's own fixtures can print such a line and pass.
-        writeln!(out, "Tests the output names as failed:")?;
+        writeln!(out, "{HEADING}")?;
         for name in kept(&self.names, self.kept) {
             out.write_all(b"  ")?;
             out.write_all(name)?;
             out.write_all(b"\n")?;
         }
         if self.more {
-            writeln!(out, "  and more")?;
+            writeln!(out, "  {MORE}")?;
         }
         Ok(())
     }

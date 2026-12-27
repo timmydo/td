@@ -21,6 +21,8 @@ const RECONCILE: &[u8] = b"td-forge check 5\n";
 const FULL: &[u8] = b"td-forge check 6\n";
 // A ready worker with a small slot for the checks that end in seconds.
 const LIGHT: &[u8] = b"td-forge check 8\n";
+// A ready worker that knows what a second run is.
+const SECOND: &[u8] = b"td-forge check 9\n";
 // A ready worker saying what a clean check of main found.
 const CLEAN: &[u8] = b"td-forge check 7\n";
 // Seconds between looks for room, and heartbeats between them in an idle slot.
@@ -52,16 +54,16 @@ fn hello(input: &mut impl Read) -> io::Result<()> {
 
 /// What a ready connection asks for.
 pub(super) enum Request {
-    Work,
+    Work {
+        /// It can be told of a check's first run.
+        second: bool,
+    },
     /// Only the checks that end in seconds.
     Light,
     /// The forge's standing for a job the worker's slot still marks.
     Reconcile([u8; 32]),
     /// Nothing: the machine has too little disk space, in GiB.
-    Full {
-        free: u16,
-        needed: u16,
-    },
+    Full { free: u16, needed: u16 },
     /// Nothing: a clean check has ended, and what it found follows.
     Clean,
 }
@@ -73,12 +75,14 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     let full = protocol == READY && requested == FULL;
     let light = protocol == READY && requested == LIGHT;
     let clean = protocol == READY && requested == CLEAN;
+    let second = protocol == READY && requested == SECOND;
     // Existing workers can still return a single report during a server-first rollout.
     if requested != protocol
         && !reconcile
         && !full
         && !light
         && !clean
+        && !second
         && !(protocol == READY && requested == *b"td-forge check 3\n")
     {
         return Err(invalid().into());
@@ -100,7 +104,10 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
         crate::require_eof(input)?;
         return Ok(Request::Reconcile(job));
     }
-    Ok(if light { Request::Light } else { Request::Work })
+    Ok(match light {
+        true => Request::Light,
+        false => Request::Work { second },
+    })
 }
 
 /// What a clean check found, after its request.
@@ -331,7 +338,7 @@ pub(super) fn frame<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn offer(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     job: Job<'_>,
     header: &[u8],
@@ -365,21 +372,34 @@ pub(super) fn offer(
     // Retain a ready report only while it can still be recorded: a
     // discarded one would stay an unreferenced file.
     let open = || !matches!(state(path, &job), Ok(Some(false)));
-    let (report, retained) = watch(path, &job, slot, || {
+    let (report, retained, mut account) = watch(path, &job, slot, || {
         Ok::<_, Failure>(match transfer {
             Some(t) => {
-                let (report, len) = t
+                let taken = t
                     .accept(admission, path, &job, header, io::stdin().lock(), open)
                     .map_err(|_| Failure::CheckTransport(id))?;
-                (report, len.map_or(Retained::Dropped, Retained::Kept))
+                let kept = taken.size.map_or(Retained::Dropped, Retained::Kept);
+                (taken.report, kept, taken.account)
             }
             None => (
                 bridge::read(io::stdin().lock(), id).ok_or(Failure::CheckTransport(id))?,
                 Retained::Bridge,
+                None,
             ),
         })
     })
     .inspect_err(|_| lose(path, &job))?;
+    let again = match &mut account {
+        None => None,
+        // The failure stands whatever keeps the forge from judging it.
+        Some(account) => account
+            .again(admission, path, &job.prepared.ticket, job.group)
+            .unwrap_or_else(|e| {
+                note(&job, "cannot tell whether it may have failed by chance:");
+                let _ = crate::report(&e, &mut io::stderr().lock());
+                None
+            }),
+    };
     let result = match retained {
         Retained::Dropped => None,
         Retained::Bridge => Some(finish(
@@ -389,6 +409,7 @@ pub(super) fn offer(
             report.verdict,
             &report.evidence,
             None,
+            None,
         )),
         Retained::Kept(size) => Some(finish(
             path,
@@ -397,8 +418,12 @@ pub(super) fn offer(
             report.verdict,
             &report.evidence,
             Some(size),
+            again,
         )),
     };
+    if let (Some(Ok(())), "pass", Some(first)) = (&result, report.verdict, &job.first) {
+        second::file(admission, first, &job.item.name);
+    }
     // The attempt ended while the worker ran: take the report, keep no
     // verdict, and say so, so the worker clears its slot.
     let discard = |out| {
@@ -680,7 +705,7 @@ fn exchange(
 ) -> Result<Option<Delivered>, Failure> {
     output.write_all(match runner {
         Runner::Ready(_) if connection.mode.light() => LIGHT,
-        Runner::Ready(_) => READY,
+        Runner::Ready(_) => SECOND,
         Runner::Program(_) if connection.live => LIVE,
         _ => MAGIC,
     })?;

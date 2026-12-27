@@ -135,7 +135,10 @@ group they land in and for main. The worker holds one list for its machine,
 - No check gets any while a clean check of main that had the machine to itself
   has ended without a verdict and none has passed since (below).
 - The second and each later attempt at a check gets an empty list and runs
-  everything, as a person who asks for a retry wants to see it run.
+  everything, as a person who asks for a retry wants to see it run. The one
+  exception is the forge's own second run of a red check (`DESIGN.md`, "A
+  second run"): the machine that ran the first run lends its list, which has no
+  pass for what failed in it.
 - The list holds for one state of the machine: the guest's image, kernel
   and monitor, the worker's program and the suite. With another of these it
   starts empty. It keeps the newest 16384 answers.
@@ -152,11 +155,12 @@ can lack that check's outputs. The next check that needs them builds them.
 ### Flaky tests
 
 A test that fails now and then can pass once and then be reused, so fewer
-runs see it fail. It is found in three ways. Each change of anything it
+runs see it fail. It is found in four ways. Each change of anything it
 reads runs it again. A failure on inputs that had passed before is counted
 as `contradicted` in the worker's log, and the step then runs in every check
-until its inputs change. The clean check of main runs all of them and shows
-such a failure on the queue page.
+until its inputs change. A red check that passes on its second run names it on
+the PR's page and files an issue. The clean check of main runs all of them and
+shows such a failure on the queue page.
 
 ## A wrong output does not live for ever
 

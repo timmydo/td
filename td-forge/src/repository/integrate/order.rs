@@ -271,7 +271,7 @@ fn next(item: &Item, mark: Option<&Mark>) -> Option<Found> {
     } else {
         (Kind::Exact, &mark?.waits.as_ref()?.check)
     };
-    matches!(check.state, "unchecked" | "canceled").then(|| Found {
+    check.due().then(|| Found {
         kind,
         lost: check.given_up(),
         asked: check.asked,
@@ -342,8 +342,10 @@ impl Plan {
         let root = directory(path)?;
         let mut pushes = Vec::new();
         for item in items {
-            // A group's check stands for the full ones of its branches.
-            let grouped = mark(item).is_some_and(|m| m.group.is_some());
+            // A group's check stands for the full ones of its branches. For
+            // its second run any of theirs has the turn.
+            let group = mark(item).and_then(|m| m.group.as_ref());
+            let grouped = group.is_some_and(|g| !g.runs_again());
             let found = next(item, mark(item)).filter(|f| !grouped || f.kind == Kind::Record);
             let push = Push::new(&root, items, item, mark(item), found, landing)?;
             td_alloc::push_in(admission, &mut pushes, (push, found)).map_err(short)?;

@@ -1409,7 +1409,9 @@ suite digest. Refuse a configuration mismatch. Go through the current
 pending tickets in [their order](#the-order-of-checks). Claim at
 most one unchecked key, returning nothing if none can be claimed. A key
 whose latest attempt an [override](#check-override) canceled counts as
-unchecked for a later ticket. Skip an overridden ticket. Never retry, supersede ongoing work,
+unchecked for a later ticket, and so does one that waits for its [second
+run](#a-second-run). Skip an overridden ticket. Never retry otherwise,
+supersede ongoing work,
 approve or land. Concurrent callers can dispatch different jobs.
 The start, unique random job ID and ticket association commit together
 under the active pin, epoch, policy, decision, preparation and main.
@@ -1652,6 +1654,82 @@ worker then waits for a [retry](#retry-a-check) naming the last job, or for
 an override. Jobs from `claim-check` and `run-check` have no endpoint
 and are never lost. Recovery never reads a worker's local state and
 never infers a verdict.
+
+### A second run
+
+A check that fails once and passes on the second run counts as passed, and
+the page says so. Some tests fail now and then with nothing wrong in what
+is checked, and one such failure costs every branch of a group its landing.
+
+The forge decides on a second run when a full check's red report arrives.
+It gives one, and one only for a key, where
+
+- the report has its whole manifest. A guest that was lost, ran out of time
+  or could not be set up leaves none, or no report at all; those are "Lost
+  jobs" or failures. Where the manifest says that answers are missing, one of
+  them may be a failure that is not one of chance;
+- every step that failed runs tests: a crate's or the workspace's
+  `cargo test`, the native compositor's or a cryptographic crate's tests, or
+  a recipe check. Clippy, formatting and the other gates give the same
+  answer each time, so one of them among the failures ends it;
+- the owner waits for the pass. The check is [a group's](#a-group), or that of
+  one branch with a [standing approval](#standing-approval), be it on hold;
+- for one branch, it changes no file of a crate whose tests failed. The step's
+  name says the crate: the directory of its manifest, or for the workspace
+  everything but Markdown outside the `td-*` directories. A failed recipe
+  check counts as the branch's own, since only the builder knows all it reads.
+  The push that was checked is what counts: a check in split mode goes on when
+  main moves, and its second run is then that of the candidate on the new main.
+
+The last rule does not hold for a group, whose pages name the branches that
+change the crate instead. A red group costs all its branches their
+landing, and halving would not find a rare fault either, as each half passes
+with the same chance. One branch's failure costs that branch alone, and its
+author is the one who can tell whether the change made a test race. A step
+runs only where the change touches something it reads, so every failure may
+be the change's own; the crate is where the forge draws the line.
+
+The first attempt stays a failure with its report. The transaction that
+records it adds a row to `second_runs`: the key, the attempt, and the
+branches, steps and tests to name, in this order, at most 4096 bytes, after
+which it says `more`. So the names of tests, which submitted code writes,
+crowd out no branch. While that attempt is the latest the check reads `again`.
+It is neither passed nor failed, keeps its branch in the line and its group open,
+and is handed out at the line's turn without a retry. The group's second run
+is put together from the stored branches and must come to the same key;
+where it does not, the group ends without having failed. It is given out only
+while each of them has a place in [the line](#the-line), and the claim's
+transaction refuses it where main or a branch's push, approval, hold or
+decision is another than when the group was put together. Once one is on hold
+or a review of it asks to wait or is awaited, the next landing pass ends the
+group; the same branches, put together again, get the second run still due.
+Once the second run has failed, the check has. If it is lost, "Lost jobs"
+applies, and what is handed out after that is still the second run. A
+person's retry, by `retry-check` or run by hand, takes its place, runs
+everything and compares nothing. No page calls it a second run.
+
+The steps that failed must run again and pass. A worker that greets with
+`td-forge check 9` is told of the first run: FULL_ATTEMPT and
+FULL_EVIDENCE of its full job name the failed attempt and its report. If its
+REPORTS holds that report, it ran the first run, so its list of passes has
+none for what failed, and it lends the list ("Reused passes"). Any other
+worker lends nothing, so everything runs. The forge reads both reports and
+takes a pass only where each step that failed first has the answer `pass`, not
+`reused` and not missing. Else the report is refused, as one that fails
+verification.
+
+The PR pages of every branch concerned and the record of its landing name
+what failed first and link to that run's log, for one branch as for a group,
+and for its own check as for the one on the main it landed on. The names of
+tests are what the output said. After the pass the forge files an
+issue "Fails by chance" for each step, or adds a line to the open one of
+that title; the oldest such lines go when the description is full. If the
+tracker refuses, the endpoint says so on stderr and the check stays passed.
+
+A fault that shows only now and then in new code can pass this way. It is
+named on the page, its step has no pass on the list of the worker that saw it,
+so every later check there runs it, and the clean check of main runs all
+("The clean check").
 
 ### Check transport
 
@@ -2024,8 +2102,9 @@ the oldest first, at most 16384. A list of another machine or form lends
 nothing and is replaced by the next check's.
 
 For a check whose claim says attempt 1 the worker writes the passes to
-`passes` on the job's disk, for a later attempt an empty list, and for a
-result check none. The adapter puts the list into the fresh checkout after
+`passes` on the job's disk, also for [a second run](#a-second-run) of what it
+ran first. It writes an empty list for any other attempt and none for a
+result check. The adapter puts the list into the fresh checkout after
 Git, where `ready` reads it (`CHECKS.md`, "Reused passes"). After the run it
 reads the answers there, at most 1 MiB (15,000 steps), and appends them to its reply
 behind the report's digest. The worker takes them in under the store's lock
@@ -2432,9 +2511,10 @@ available. Never retry an outstanding assignment implicitly. A lost
 receipt or a missing base can leave a running attempt. Require
 operator inspection before restarting a failed worker.
 
-Send `td-forge check 4` and LF with the raw suite digest. Upgrade
-the server first. It also accepts the report-only version 3 greeting
-from installed workers. Keep the
+Send `td-forge check 9` and LF with the raw suite digest. Upgrade
+the server first: one from before refuses that greeting. It also accepts
+`td-forge check 4` from a worker that knows no [second
+run](#a-second-run), and the report-only version 3 greeting. Keep the
 live protocol's challenge and assignment frames. Between claim
 and bundle insert a big-endian u32 byte length and the retained
 full report (length zero for full work). Before claiming a record
@@ -2713,7 +2793,7 @@ or nothing for an unknown or standalone job.
 A full check takes a builder's slot for an hour or more. So that a check of
 seconds never waits for it, a ready worker offers one slot more where its
 machine has the memory ("Guest size"). It sends `td-forge check 8` and LF
-instead of `td-forge check 4`; all that follows is the same. It is given
+instead of `td-forge check 9`; all that follows is the same. It is given
 only:
 
 - result checks;
@@ -2802,8 +2882,9 @@ retry or choose a job, approve, publish or change policy.
 `candidate-status REPO TICKET` reads one snapshot and prints
 `STATE ATTEMPT EVIDENCE APPROVED_ATTEMPT APPROVED_EVIDENCE`.
 Use 0 for an absent attempt and `-` for absent evidence. A current
-candidate starts with its check state (`unchecked`, `running`, `fail`
-or `pass`). Only `approved` binds an explicit operator approval, to
+candidate starts with its check state (`unchecked`, `running`, `fail`,
+`pass`, or `again` with no evidence after a failure that gets a [second
+run](#a-second-run)). Only `approved` binds an explicit operator approval, to
 the current pass or, as attempt 0, to the ticket's check override.
 `overridden` marks an unapproved ticket under a
 [check override](#check-override), and `canceled` a check attempt the
@@ -3174,7 +3255,8 @@ the approval binds. The same transaction moves the group on, also when a
 branch lands by hand, and ends its check once the last one has. So a
 restart between two landings loses nothing.
 
-If the check fails, two attempts of it were lost, or a landing on its pass
+If the check fails, and its [second run](#a-second-run) if it is given one,
+if two attempts of it were lost, or if a landing on its pass
 failed three times, the pass closes the
 group, and each of its branches that has not landed is checked by itself,
 one on another PR once it is on main, until it is pushed again: the good
@@ -4486,9 +4568,10 @@ is a verdict on a submission, not necessarily a machine fault.
 
 Capture forge wall time in milliseconds at preparation, assignment
 and verdict, in the transactions recording those events. Queue time
-starts at preparation or the required full pass, whichever is later,
-and includes dispatch preparation. Explicit retries have no queue
-sample. Run time spans assignment to verdict, including transport.
+starts at preparation, the required full pass or the end of a second run's
+first, whichever is later, and includes dispatch preparation. Explicit
+retries have no queue sample. Run time spans assignment to verdict,
+including transport.
 Show mean durations with sample counts. Omit missing and reversed
 intervals. Clock adjustments can skew results. No timestamp influences
 eligibility, slot selection or approval.
@@ -4562,7 +4645,7 @@ LANDED_MS`: whose standing approval of which candidate, and when it
 landed. Given
 a [set-main](#set-main) ID it prints that entry instead.
 
-A review whose checks are unchecked, running, failed, canceled or
+A review whose checks are unchecked, running, failed, to run again, canceled or
 awaiting the result check offers "Land without checks" with a required
 reason. Its POST carries the displayed binding and the reason under
 the same session, origin and freshness rules, and commits the

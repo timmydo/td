@@ -168,6 +168,7 @@ fn record(path: &Path, job: Job<'_>, report: Report, out: impl Write) -> Result<
         report.verdict,
         &report.evidence,
         None,
+        None,
     )
     .inspect_err(|_| {
         let _ = writeln!(
