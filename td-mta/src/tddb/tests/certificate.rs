@@ -35,6 +35,8 @@ pub(super) struct Authority<'a> {
     pub root: Vec<u8>,
     /// Answer the next exchange with this status, and an hour to wait.
     busy: Option<u16>,
+    /// When the next exchange was given up, if it is to be.
+    given_up: Option<i64>,
 }
 
 impl<'a> Authority<'a> {
@@ -47,6 +49,7 @@ impl<'a> Authority<'a> {
             orders: 0,
             root: Vec::new(),
             busy: None,
+            given_up: None,
         }
     }
 
@@ -123,6 +126,11 @@ impl Exchange for Authority<'_> {
             content_type: None,
             body: Vec::new(),
         };
+        if let Some(at) = &mut self.given_up {
+            std::thread::sleep(Duration::from_millis(200));
+            *at = RuntimeClock::new().sample().unwrap().utc_ms;
+            return Err(acme::Error::Deadline);
+        }
         if let Some(status) = self.busy.take() {
             answer.status = status;
             answer.retry_after = Some("3600".into());
@@ -251,4 +259,19 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     assert!(known.next_ms > now + 3_500_000);
     assert_eq!(work.step(&mut authority), Ok(Step::Wait));
     assert_eq!(authority.orders, 1);
+
+    // One that does not answer is left alone for a minute after that.
+    let third = super::settings::machine(&budget, "smtp.example.test");
+    let work = Issuance {
+        machine: &third,
+        ..work
+    };
+    authority.machine = &third;
+    owner.accept_terms(&third).unwrap();
+    authority.given_up = Some(0);
+    let failed = work.step(&mut authority);
+    assert_eq!(failed, Ok(Step::Failed(acme::Error::Deadline)));
+    let known = owner.certificate(&third).unwrap().unwrap();
+    let pause = known.next_ms - authority.given_up.unwrap();
+    assert!((60_000..90_000).contains(&pause), "{pause}");
 }

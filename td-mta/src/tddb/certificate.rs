@@ -222,7 +222,7 @@ impl<'a> Issuance<'a> {
         }
         let mut held = self.claim(&again)?;
         let mut state = again.known.state;
-        state.failed(now);
+        state.failed(again.now);
         if let acme::Error::RetryAt(at) = error {
             state.next_ms = state.next_ms.max(at);
         }
