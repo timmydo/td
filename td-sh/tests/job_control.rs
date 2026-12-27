@@ -1034,16 +1034,18 @@ impl Fixture {
     }
 }
 
+/// The fifo at `path`, where something reads it.
+fn reader(path: &Path) -> Option<std::fs::File> {
+    const O_NONBLOCK: i32 = 0o4000;
+    let mut fifo = std::fs::OpenOptions::new();
+    fifo.write(true).custom_flags(O_NONBLOCK).open(path).ok()
+}
+
 /// Write a line to the fifo at `path` once something reads it.
 fn let_on(path: &Path) -> std::io::Result<()> {
-    const O_NONBLOCK: i32 = 0o4000;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let fifo = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(O_NONBLOCK)
-            .open(path);
-        if let Ok(mut fifo) = fifo {
+        if let Some(mut fifo) = reader(path) {
             return fifo.write_all(b"on\n");
         }
         assert!(Instant::now() < deadline, "nothing reads {path:?}");
@@ -1855,6 +1857,177 @@ fn a_kill_looks_its_jobs_up_first() -> Result<(), Box<dyn std::error::Error>> {
         shell.shown("kill -9 %1 %2")?;
         shell.shown("jobs")?;
     }
+    Ok(())
+}
+
+/// A key is for a job as it was when the key was typed, even where the job changes
+/// or loses its trap before it hears of the key.
+#[test]
+fn a_key_meets_the_trap_it_was_typed_under() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let go = shell.directory.path().join("go");
+    let until = "echo REA''DY >&2; while [ ! -f go ]; do :; done";
+    for (name, key, echo) in [("INT", INTERRUPT, b"^C"), ("TSTP", SUSPEND, b"^Z")] {
+        // What ignores it, does so no more and goes on.
+        let mut lines = vec![
+            (
+                format!("( trap '' {name}; {until}; trap - {name}; echo go''t )"),
+                true,
+            ),
+            (
+                format!("( trap '' {name}; {until}; trap : {name}; echo go''t )"),
+                true,
+            ),
+            // It is not ignored until it has come.
+            (format!("( {until}; trap '' {name}; echo go''t )"), false),
+        ];
+        // The part that ignores it ends.
+        lines.push(if name == "INT" {
+            (format!("( ( trap '' INT; {until} ); echo go''t )"), true)
+        } else {
+            (format!("{{ trap '' TSTP; {until}; }} | {{ while [ ! -f go ]; do :; done; echo go''t; }}"), true)
+        });
+        for _ in 0..40 {
+            for (line, keeps) in &lines {
+                shell.ready(line)?;
+                shell.terminal.master().write_all(key)?;
+                // The driver echoes the key after it has sent the signal.
+                shell.transcript.until(echo);
+                std::fs::write(&go, b"")?;
+                let shown = shell.prompt();
+                assert_eq!(shown.contains("got"), *keeps, "{line}: {shown:?}");
+                if !keeps && name == "TSTP" {
+                    assert!(shell.shown("fg")?.contains("got\r\n"));
+                }
+                assert_eq!(shell.shown("jobs")?.trim(), "", "{line}");
+                std::fs::remove_file(&go)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Fixture {
+    /// Type `key`, which the driver shows as `echo`, once the leader of a job is
+    /// there. Whether it came before that one was ready.
+    fn key_before_ready(
+        &mut self,
+        key: &[u8],
+        echo: &[u8],
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let leader = loop {
+            assert!(Instant::now() < deadline, "no leader");
+            if let Some((leader, ..)) = self.session()?.pop() {
+                break leader;
+            }
+        };
+        self.terminal.master().write_all(key)?;
+        // It is echoed after the signal has been sent.
+        self.transcript.until(echo);
+        // The leader handles SIGTSTP before it says that it is ready. One that has
+        // ended says nothing of what it was.
+        let status = std::fs::read_to_string(format!("/proc/{leader}/status"));
+        let status = status.unwrap_or_default();
+        let field = |name| status.lines().find_map(|it| it.strip_prefix(name));
+        let (Some(state), Some(handled)) = (field("State:"), field("SigCgt:")) else {
+            return Ok(false);
+        };
+        let handled = u64::from_str_radix(handled.trim(), 16)?;
+        let ended = state.trim().starts_with(['Z', 'X']);
+        Ok(!ended && handled & 1 << (20 - 1) == 0)
+    }
+}
+
+/// Ctrl-C while the leader of a job starts leaves neither the job nor what it
+/// would have been as a part of the shell.
+#[test]
+fn an_interrupt_before_a_job_begins_starts_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    let out = shell.directory.path().join("out");
+    let mut early = 0;
+    for turn in 0..400 {
+        // The prompt is not back before the key.
+        let end = if turn % 2 == 0 { "" } else { " & read y" };
+        shell.say(&format!("( trap '' INT; read x < hold ) > out{end}"))?;
+        if shell.key_before_ready(INTERRUPT, b"^C")? {
+            shell.prompt();
+            assert!(!out.exists(), "job{end}");
+            assert_eq!(shell.shown("jobs")?.trim(), "", "job{end}");
+            early += 1;
+        } else {
+            // The key may still have been first.
+            while !shell.session()?.is_empty() {
+                if let Some(mut hold) = reader(&hold) {
+                    hold.write_all(b"on\n")?;
+                    break;
+                }
+            }
+            shell.prompt();
+            // A prompt lets go of the leader of a job that has ended behind it.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !shell.session()?.is_empty() {
+                assert!(Instant::now() < deadline, "job{end}");
+                shell.shown("jobs")?;
+            }
+            let _ = std::fs::remove_file(&out);
+        }
+        if early == 20 {
+            break;
+        }
+    }
+    assert!(early > 0, "each leader was ready before the key");
+    Ok(())
+}
+
+/// Ctrl-Z while the leader of a job starts is for the prompt, which ignores it.
+#[test]
+fn a_ctrl_z_before_a_job_begins_does_not_stop_it() -> Result<(), Box<dyn std::error::Error>> {
+    let mut early = 0;
+    for _ in 0..40 {
+        let mut shell = interactive(":")?;
+        let hold = shell.fifo("hold")?;
+        shell.say("( read x < hold; echo go''t=$x )")?;
+        if shell.key_before_ready(SUSPEND, b"^Z")? {
+            let_on(&hold)?;
+            shell.transcript.until(b"got=on\r\n");
+            shell.prompt();
+            assert_eq!(shell.shown("jobs")?.trim(), "");
+            early += 1;
+        }
+        if early == 10 {
+            break;
+        }
+    }
+    assert!(early > 0, "each leader was ready before the key");
+    Ok(())
+}
+
+/// Ctrl-C between two operands of `kill` leaves the second alone.
+#[test]
+fn an_interrupted_kill_goes_no_further() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let slow = b"#!./child\nPATH=${PATH#.:} kill \"$@\"; echo sent; read y\n";
+    executable(&shell, "kill", slow, 0o755)?;
+    shell.shown("PATH=.:$PATH; sleep 100 & sleep 101 &")?;
+    shell.say("kill -STOP %1 %2")?;
+    shell.transcript.until(b"sent\r\n");
+    shell.key(INTERRUPT)?;
+    assert!(shell.shown("echo sta''tus=$?")?.contains("status=130"));
+    let shown = shell.shown("jobs")?;
+    assert!(shown.contains("[1]+  Stopped"), "{shown:?}");
+    assert!(shown.contains("[2]-  Running"), "{shown:?}");
+    Ok(())
+}
+
+/// What `bg` has to say of a job that runs is no output.
+#[test]
+fn bg_complains_of_a_running_job() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let said = "bg: job 1 already in background";
+    assert!(shell.shown("sleep 100 & bg %1 > /dev/null")?.contains(said));
+    assert!(!shell.shown("bg %1 2> /dev/null")?.contains(said));
     Ok(())
 }
 

@@ -48,6 +48,12 @@ sleep 100 & sleep 101 & p=$!; sleep 102 & kill %2; is $p Z; kill %- = ?1 2-Termi
 sleep 100 & sleep 101 & p=$!; sleep 102 & q=$!; kill %+ %-; is $p Z; is $q Z = ?0 2-Terminated 3+Terminated 1+Running
 sleep 100 & sleep 101 & p=$!; sleep 102 & q=$!; kill %- %+; is $p Z; is $q Z = ?0 2-Terminated 3+Terminated 1+Running
 
+# A stop from the terminal of a job without a program
+( read x < hold ) & / kill -22 %1 / kill -CONT %1; kill -STOP %1 / : = 1+Stopped 1+Stopped ?0 1+Stopped ! told: ?0 1+Stopped 1+Stopped
+( read x < hold ) & / kill -TTIN %1 / : = 1+Stopped ?0 1+Stopped ! told: ?0 1+Stopped 1+Stopped
+( trap '' TTIN; read x < hold ) & / kill -TTIN %1 / : = ?0 1+Running
+trap '' TTOU; ( read x < hold ) & / kill -TTOU %1 / : = ?0 1+Running
+
 # What a copy of the shell lists
 ( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; echo "$(jobs)" = 1+Stopped 2-Running ?0 1+Stopped 1+Stopped 2-Running
 cat & p=$!; sleep 100 & is $p T; ( jobs ) = 1+Stopped 2-Running ?0 1+Stopped 1+Stopped 2-Running ! told: 1+Stopped ?0 1+Stopped 2-Running
@@ -69,6 +75,8 @@ sleep 100 & p=$!; sleep 101 & q=$!; sleep 102 & kill -STOP %2; is $q T / kill -S
 sleep 100 & sleep 101 & / fg %1 / ^C / jobs = 2+Running ?0 2+Running
 sleep 100 & sleep 101 & / fg %1 / ^Z / bg / jobs = 1+Stopped 1+sleep 1-Running 2+Running ?0 1-Running 2+Running
 sleep 100 & sleep 101 & / fg %1 / ^Z / jobs = 1+Stopped 1+Stopped 2-Running ?0 1+Stopped 2-Running
+sleep 100 & sleep 101 & / kill -STOP %1 / : / kill -STOP %2 / : / bg %+ %- = 1+Stopped 2+Stopped 2+sleep ?0 1+Stopped 2-Running
+sleep 100 & sleep 101 & / kill -STOP %1 / : / kill -STOP %2 / : / bg %- %+ = 1+Stopped 2+Stopped 1-sleep 2+sleep ?0 1-Running 2+Running
 sleep 100 & sleep 101 & sleep 102 & / fg %1 / ^Z / fg %2 / ^Z / jobs / bg / jobs / bg / jobs = 1+Stopped 2+Stopped 1-Stopped 2+Stopped 3 Running 2+sleep 1+Stopped 2 Running 3-Running 1+sleep 1 Running 2-Running 3+Running ?0 1 Running 2-Running 3+Running
 sleep 100 & sleep 101 & p=$!; kill %+; is $p Z; jobs %+ %- = 2+Terminated 1+Running ?0 1+Running
 sleep 100 & sleep 101 & p=$!; kill %+; is $p Z; jobs = 1-Running 2+Terminated ?0 1+Running

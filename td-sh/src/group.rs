@@ -260,6 +260,9 @@ struct Ignored {
     term: Ignore,
     /// Ctrl-Z.
     stop: Ignore,
+    /// SIGTTIN and SIGTTOU, which only `GroupJob::stop` asks about.
+    input: Ignore,
+    output: Ignore,
 }
 
 impl Ignored {
@@ -268,6 +271,8 @@ impl Ignored {
             hangup: Ignore::new(),
             term: Ignore::new(),
             stop: Ignore::new(),
+            input: Ignore::new(),
+            output: Ignore::new(),
         }
     }
 
@@ -275,6 +280,8 @@ impl Ignored {
         match i32::from(signo) {
             SIGHUP => Some(&mut self.hangup),
             SIGTERM => Some(&mut self.term),
+            SIGTTIN => Some(&mut self.input),
+            SIGTTOU => Some(&mut self.output),
             _ if signo == SIGTSTP => Some(&mut self.stop),
             _ => None,
         }
@@ -657,6 +664,11 @@ impl Group {
         state
     }
 
+    /// Take in every key typed so far.
+    pub fn hear_keys(&self) {
+        drop(self.caught_up());
+    }
+
     /// Wait until the job has the terminal, for a thread that reads it. From the
     /// background that stops the job until it is brought forward, and is refused
     /// once the job is over.
@@ -906,14 +918,21 @@ impl Drop for Program {
 }
 
 /// What one part of a job has said of the signals that its holder can ignore.
-const UNSAID: [(u8, Option<bool>); 3] = [(1, None), (15, None), (SIGTSTP, None)];
+const UNSAID: Said = [
+    (1, None),
+    (15, None),
+    (SIGTSTP, None),
+    (21, None),
+    (22, None),
+];
+type Said = [(u8, Option<bool>); 5];
 
 /// A share in a `Group`, which is free again once the last is dropped.
 pub struct Member {
     group: &'static Group,
     /// How many shells of the job there are around the one that has it.
     depth: u8,
-    said: [(u8, Option<bool>); 3],
+    said: Said,
 }
 
 impl Member {
@@ -991,6 +1010,10 @@ impl Drop for Member {
     fn drop(&mut self) {
         for (signo, said) in self.said {
             if said.is_some() {
+                // A Ctrl-Z that came first met what this part said of it.
+                if signo == SIGTSTP {
+                    self.group.hear_keys();
+                }
                 self.group.state().heed(signo, said, None);
             }
         }
@@ -1028,14 +1051,17 @@ struct Holder {
 
 impl Holder {
     /// `None` where this shell has no terminal to share out, or no room for one
-    /// more job: what would be the job then runs as part of the shell.
-    fn start(sh: &Shell) -> Option<Self> {
+    /// more job: what would be the job then runs as part of the shell. After a
+    /// Ctrl-C meanwhile there is to be neither.
+    fn start(sh: &Shell) -> R<Option<Self>> {
         if cfg!(test) || !sh.prompts() || !sys::owns_terminal() {
-            return None;
+            return Ok(None);
         }
         let mut command = Command::new(process::SELF_EXE);
         command.arg0(HOLDER).env_clear().current_dir("/");
-        Self::lead(&mut command, sh.listening(), |signo| sh.job_ignores(signo))
+        let holder = Self::lead(&mut command, sh.listening(), |signo| sh.job_ignores(signo));
+        crate::exec::interrupt_pending(sh)?;
+        Ok(holder)
     }
 
     fn lead(command: &mut Command, who: Interrupts, ignores: impl Fn(u8) -> bool) -> Option<Self> {
@@ -1370,12 +1396,13 @@ impl GroupJob {
         Ok(())
     }
 
-    /// SIGSTOP was sent to the group, and no holder reports that one. Where there
-    /// are programs it is they who stop the job.
-    pub fn stop(&self) {
+    /// The group was sent `signo`, a stop that its holder does not report. Where
+    /// there are programs it is they who stop the job.
+    pub fn stop(&self, signo: u8) {
         let mut state = self.holder.group().state();
-        if state.programs == 0 {
-            state.halt(SIGSTOP);
+        let ignored = state.ignored.slot(signo).is_some_and(|part| part.wanted());
+        if state.programs == 0 && !ignored {
+            state.halt(i32::from(signo));
         }
     }
 
@@ -1453,7 +1480,7 @@ pub fn foreground(
     sh: &mut Shell,
     work: impl FnOnce(&mut Shell) -> R<()> + Send + 'static,
 ) -> R<()> {
-    match Holder::start(sh) {
+    match Holder::start(sh)? {
         Some(holder) => run_in_front(sh, holder, work),
         None => work(sh),
     }
@@ -1489,7 +1516,7 @@ fn run_in_front(
 /// Start `and_or` as a background job of a prompt, answering its id. `None`
 /// where it cannot be one.
 pub fn background(sh: &mut Shell, and_or: &AndOr, text: &str) -> R<Option<u32>> {
-    let Some(holder) = Holder::start(sh) else {
+    let Some(holder) = Holder::start(sh)? else {
         return Ok(None);
     };
     let text = crate::allocation::string_in(&sh.allowance, text).map_err(|_| Sig::Allocation)?;

@@ -53,10 +53,11 @@ events before it, and ends at end of file. One such byte asks it to read one
 from `/dev/tty`, which it opens itself, non-blocking: a thread of the job
 that reads the terminal has it do so, as only the group in front may. It
 ignores SIGTTIN, so the kernel refuses that read once the prompt is in front
-again. Four others have it ignore SIGTERM or SIGHUP, or take the default
-back, as a `trap` of the job's own shell says. `TIOCGPGRP` answers on the
-session's own terminal alone, which tells it from any other that the thread
-may read. The job's programs join the group with
+again; one that something other than the shell sends to the group stops the
+programs of the job alone. Four others have it ignore SIGTERM or SIGHUP, or
+take the default back, as a `trap` of the job's own shell says. `TIOCGPGRP`
+answers on the session's own terminal alone, which tells it from any other that
+the thread may read. The job's programs join the group with
 `CommandExt::process_group`. A program that joined after a Ctrl-Z was typed
 is sent the SIGTSTP it missed. A thread that reads the terminal while the job
 is in the background has the group sent SIGTTIN, as the kernel does where a

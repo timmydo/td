@@ -128,10 +128,12 @@ fn bg(sh: &mut Shell, argv: &[String]) -> R<()> {
                     format_args!("[{number}]{mark} {} &\n", sh.jobs.text(at)),
                 )
             }
-            Ok((_, _, number, _)) => format_in(
-                &sh.allowance,
-                format_args!("job {number} already in background\n"),
-            ),
+            Ok((_, _, number, _)) => {
+                let line = format_args!("job {number} already in background");
+                let line = format_in(&sh.allowance, line).map_err(|_| Sig::Allocation)?;
+                err_line(sh, &line);
+                continue;
+            }
             Err(why) => {
                 no_job(sh, spec, why)?;
                 code = 1;
@@ -2058,8 +2060,8 @@ fn trap(sh: &mut Shell, argv: &[String]) -> R<()> {
             continue;
         };
         match action {
-            None | Some("-") => sh.change_traps(|traps| traps.remove(&signo)),
-            Some(a) => sh.change_traps(|traps| traps.insert(signo, a.to_string())),
+            None | Some("-") => sh.change_traps(|traps| traps.remove(&signo))?,
+            Some(a) => sh.change_traps(|traps| traps.insert(signo, a.to_string()))?,
         };
         // The table is written first, so `trap` reports what was asked for even
         // when the kernel would not take it -- dash records unconditionally too.

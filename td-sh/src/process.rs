@@ -14,7 +14,7 @@
 //! The backing fd in the interpreter's /proc entry can have a different number.
 //! Process substitution names its pipe by PID (see `dev_fd_path`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -1667,7 +1667,7 @@ impl Drop for InterruptibleChild {
 const HELD: &[u8] = crate::interrupt::KEYS;
 
 /// The signals that stop a job: SIGTSTP, SIGTTIN and SIGTTOU.
-const JOB_STOPS: &[u8] = &[20, 21, 22];
+pub(crate) const JOB_STOPS: &[u8] = &[20, 21, 22];
 
 /// The signal a terminal's interrupt character raises. The one definition in
 /// the crate: `main.rs` reads it to decide whether the editor may treat Ctrl-C
@@ -2611,7 +2611,13 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
     };
     let ends = signal.is_none() || is(&["TERM", "15", "HUP", "1", "KILL", "9"]);
     let resumes = is(&["CONT", "18"]);
-    let stops = is(&["STOP", "19"]);
+    // Of Ctrl-Z's the holder tells.
+    let stops: &[(u8, &[&str])] = &[
+        (19, &["STOP", "19"]),
+        (21, &["TTIN", "21"]),
+        (22, &["TTOU", "22"]),
+    ];
+    let stop = stops.iter().find(|(_, names)| is(names));
     let named = sh.jobs.named(&sh.allowance, operands);
     let named = named.map_err(|_| Sig::Allocation)?;
     let mut operands = operands.iter().zip(named).peekable();
@@ -2649,8 +2655,8 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
             sh.jobs.end(number);
         } else if resumes {
             sh.jobs.go_on(number);
-        } else if stops {
-            sh.jobs.stop(number);
+        } else if let Some((signo, _)) = stop {
+            sh.jobs.stop(number, *signo);
         }
         // Not before the job knows, or its threads would do more.
         drop(pause);
@@ -2969,7 +2975,8 @@ fn run_external(
 
     if replacing {
         // A failed launch still runs the shell's EXIT trap.
-        sh.change_traps(BTreeMap::clear);
+        sh.hear_keys();
+        sh.traps.clear();
     }
 
     // A script stops listening to Ctrl-C for exactly as long as the child is
@@ -3380,7 +3387,8 @@ mod tests {
                 sh.interrupts = interrupts;
                 sh.concurrent = true;
                 if ignored {
-                    sh.change_traps(|traps| traps.insert(super::SIGINT, String::new()));
+                    let set = sh.change_traps(|traps| traps.insert(super::SIGINT, String::new()));
+                    assert!(set.is_ok());
                 }
                 let went = super::job_status(&mut sh, std::process::ExitStatus::from_raw(2));
                 assert_eq!(

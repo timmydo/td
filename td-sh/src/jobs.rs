@@ -519,6 +519,8 @@ impl Jobs {
             let old = self.jobs.remove(at);
             self.release(old.number);
         }
+        // Else `wait` could answer for the job that had it.
+        self.forgotten.retain(|(id, _)| *id != pid);
         self.add(Some(pid), task, text);
     }
 
@@ -881,10 +883,10 @@ impl Jobs {
         };
     }
 
-    /// Have a job stopped whose group was sent SIGSTOP.
-    pub fn stop(&mut self, number: u32) {
+    /// Have a job stopped whose group was sent `signo`, which stops one.
+    pub fn stop(&mut self, number: u32, signo: u8) {
         if let Some(Task::Group(group)) = self.numbered_mut(number).map(|job| &job.task) {
-            group.stop();
+            group.stop(signo);
         }
     }
 
@@ -1222,6 +1224,16 @@ mod tests {
              [ \"$a\" != \"$b\" ] && echo distinct\n\
              wait $b; echo $?\nwait $a; echo $?");
         assert_eq!(out, "distinct\n9\n7\n");
+    }
+
+    /// The kernel can give a PID again. Its status is then that of the later job.
+    #[test]
+    fn a_reused_pid_answers_for_the_later_job() {
+        let mut jobs = Jobs::new();
+        jobs.forgotten.push_back((7, 1));
+        jobs.remember(7, Task::Done(2), String::new());
+        let mut wait = || jobs.wait_id(7, Interrupts::Deaf).ok().flatten();
+        assert_eq!((wait(), wait()), (Some(2), None));
     }
 
     /// Ids are not REUSED once a job is collected, so a `$!` kept across a

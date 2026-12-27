@@ -649,7 +649,7 @@ impl Shell {
     pub fn job_ignores(&self, signo: u8) -> bool {
         match self.ignorer(signo) {
             Some(Ignorer::Trap) => true,
-            Some(Ignorer::Start) => !crate::builtin::STOPS.contains(&signo),
+            Some(Ignorer::Start) => !process::JOB_STOPS.contains(&signo),
             Some(Ignorer::JobControl) | None => false,
         }
     }
@@ -662,13 +662,23 @@ impl Shell {
         }
     }
 
-    /// Change the trap table. An interrupt that a clone counted while this shell
-    /// ignored SIGINT was never for it, so it listens afresh once it no longer does.
-    pub fn change_traps<T>(&mut self, change: impl FnOnce(&mut BTreeMap<u8, String>) -> T) -> T {
+    /// Take in every key typed so far, before what this shell ignores changes: a
+    /// job hears of them late. An interrupt that it ignored, or that a clone
+    /// counted meanwhile, was never for it.
+    pub fn hear_keys(&mut self) {
+        if let Some(job) = &self.group {
+            job.group().hear_keys();
+        }
         if self.listening() == Interrupts::Deaf {
             self.interrupts.settle();
         }
-        change(&mut self.traps)
+    }
+
+    /// Change the trap table, where no key from before that ends this shell.
+    pub fn change_traps<T>(&mut self, change: impl FnOnce(&mut BTreeMap<u8, String>) -> T) -> R<T> {
+        self.hear_keys();
+        interrupt_pending(self)?;
+        Ok(change(&mut self.traps))
     }
 
     /// Where the command about to run stands in the unit typed.
@@ -741,12 +751,11 @@ impl Shell {
     }
 
     /// What this clone, having run its commands, leaves its parent to answer.
-    pub fn answered(&self) -> Interrupts {
-        let mut answered = self.interrupts;
+    pub fn answered(&mut self) -> Interrupts {
         if self.listening() == Interrupts::Deaf {
-            answered.settle();
+            self.hear_keys();
         }
-        answered
+        self.interrupts
     }
 
     pub fn new() -> Self {
