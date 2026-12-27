@@ -65,10 +65,25 @@ impl Limit {
         self.origin.as_str()
     }
 
-    /// Whether the page's policies let it ask `url`; `redirected` when
-    /// another answer led there.
+    /// `url` as the page's policies have it asked.
+    pub fn asked(&self, url: Url) -> Url {
+        self.resources.upgraded(url)
+    }
+
+    /// Whether the page's policies let it ask `url`, as `asked` gives it;
+    /// `redirected` when another answer led there.
     pub fn admits(&self, url: &Url, redirected: bool) -> bool {
         url.https && self.resources.admits(self.kind, url, redirected)
+    }
+
+    /// Whether what it asks over `http` is asked over `https`.
+    pub fn upgrades(&self) -> bool {
+        self.resources.upgrades()
+    }
+
+    #[cfg(test)]
+    pub fn left(&self) -> usize {
+        self.attempts.load(Ordering::Relaxed)
     }
 
     pub fn collected(&self) -> bool {
@@ -89,7 +104,7 @@ mod tests {
     fn only_complete_collections_count_and_they_never_refill() {
         let page = Budget::new(16 << 10).unwrap();
         let url = Url::parse("https://example.org/").unwrap();
-        let resources = Resources::of(&page, url.clone(), std::iter::empty()).unwrap();
+        let resources = Resources::of(&page, &url, std::iter::empty()).unwrap();
         let resources = BudgetShared::new(&page, resources).unwrap();
         let bound = (&resources, Resource::Image);
         let limit = Limit::new(&url, &page, bound, 2, false).unwrap();

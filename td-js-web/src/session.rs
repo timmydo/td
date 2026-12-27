@@ -34,15 +34,17 @@ enum Source {
 }
 
 /// Where a page's script references lead, to say whose they are.
-struct Origins {
+struct Origins<'a> {
+    rules: Option<&'a Resources>,
     page: Option<td_url::Url>,
     /// The base element's, else `page`.
-    base: Option<td_url::Url>,
+    base: Option<BudgetShared<td_url::Url>>,
 }
 
-impl Origins {
+impl Origins<'_> {
     fn source(&self, src: &str) -> Option<td_url::Url> {
-        crate::script::resolve(self.base.as_ref().or(self.page.as_ref())?, src)
+        let url = crate::script::resolve(self.base.as_deref().or(self.page.as_ref())?, src)?;
+        Some(asked(self.rules, url))
     }
 
     fn away(&self, source: Option<&td_url::Url>) -> Option<LeftOut> {
@@ -50,14 +52,22 @@ impl Origins {
     }
 }
 
+/// `url` as the page's rules have it asked.
+fn asked(rules: Option<&Resources>, url: td_url::Url) -> td_url::Url {
+    match rules {
+        Some(rules) => rules.upgraded(url),
+        None => url,
+    }
+}
+
 /// Why the element's `src` is not to be asked for. `away` is what is told
-/// of another origin's; `pinned` that the host checks digests.
+/// of another origin's; the host checks digests under `rules` alone.
 fn refused(
     e: &Element,
     (script, src): (&Script<'_>, &str),
     policies: &[Option<&Policy>],
     away: Option<LeftOut>,
-    pinned: bool,
+    rules: Option<&Resources>,
 ) -> Option<LeftOut> {
     let mut policies = policies.iter().flatten();
     let nonce = e.script_nonce();
@@ -75,9 +85,15 @@ fn refused(
     let anonymous = e
         .attribute("crossorigin")
         .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("anonymous"));
-    let at = super::url::canonical_document(src).filter(|at| at.https);
+    let at = super::url::canonical_document(src).map(|at| asked(rules, at));
     match at {
-        Some(at) if pinned && !script.asynchronous && script.kind == Kind::Classic && anonymous => {
+        Some(at)
+            if at.https
+                && rules.is_some()
+                && !script.asynchronous
+                && script.kind == Kind::Classic
+                && anonymous =>
+        {
             (!policies.all(|p| p.pinned(nonce, at.origin()))).then_some(LeftOut::Policy)
         }
         _ => site(LeftOut::Form),
@@ -92,8 +108,7 @@ pub struct Prepared {
     sources: BudgetVec<Source>,
     graph: Option<Graph>,
     address: Option<BudgetString>,
-    base: Option<NodeId>,
-    no_base: bool,
+    base: Option<BudgetShared<td_url::Url>>,
     local_forms: bool,
     cursor: usize,
     requested: Option<usize>,
@@ -101,7 +116,9 @@ pub struct Prepared {
     document_cookie: bool,
     strings: bool,
     connect: bool,
-    resources: Option<BudgetShared<Resources>>,
+    rules: Option<BudgetShared<Resources>>,
+    /// What loads without running may be asked of any site.
+    passive: bool,
     inline_imports: bool,
     workers: Option<workers::Pool>,
     has_policy: bool,
@@ -161,12 +178,19 @@ impl Prepared {
     /// origin. None without external admission. The host must ask it
     /// about every hop, and hold each hop to HTTPS and public reach.
     pub fn resources(&self) -> Option<&BudgetShared<Resources>> {
-        self.resources.as_ref()
+        self.rules.as_ref().filter(|_| self.passive)
+    }
+
+    /// What the page's policies say of its base, its forms and the
+    /// `https` form of what it asks. None without policy admission. The
+    /// host must judge each form's target and every redirect of it.
+    pub fn rules(&self) -> Option<&BudgetShared<Resources>> {
+        self.rules.as_ref()
     }
 
     /// Whether inline style elements may initiate such requests too.
     pub fn inline_style_imports(&self) -> bool {
-        self.resources.is_some() && self.inline_imports
+        self.passive && self.inline_imports
     }
 
     pub fn budget(&self) -> &Budget {
@@ -179,14 +203,16 @@ impl Prepared {
         self.document_cookie = true;
     }
 
-    /// The host must restrict form navigations and every redirect to this origin.
+    /// Whether some policy keeps every form at the page's own origin.
+    /// `rules` judges its targets.
     pub fn local_forms(&self) -> bool {
         self.local_forms
     }
 
-    /// Unresolved, untrusted base reference from the original document.
-    pub fn base(&self) -> Option<&str> {
-        self.doc.node(self.base?)?.element()?.attribute("href")
+    /// The base of the original document, judged; none where its address
+    /// is that.
+    pub fn base(&self) -> Option<&BudgetShared<td_url::Url>> {
+        self.base.as_ref()
     }
 
     /// Borrow one untrusted reference. An unanswered request reports an
@@ -650,10 +676,25 @@ impl Session {
             has_base |= e.name.as_str() == "base";
         }
         let policies = [header, Some(&meta)];
-        let no_base = policies.iter().flatten().any(|p| p.no_base());
         let local_forms = policies.iter().flatten().any(|p| p.local_forms());
-        let base = if has_base && !no_base {
-            dom::page_base(&doc, host, |_| {})?.map(|(id, _)| id)
+        let page = url.and_then(super::url::canonical_document);
+        let rules = page
+            .as_ref()
+            .filter(|_| digest.is_some())
+            .map(|page| {
+                let policies = policies.iter().flatten().copied();
+                let rules = Resources::of(script, page, policies)?;
+                Ok::<_, Termination>(BudgetShared::new(script, rules)?)
+            })
+            .transpose()?;
+        let base = if has_base {
+            dom::page_base(&doc, host)?
+                .and_then(|(_, href)| match rules.as_deref() {
+                    Some(rules) => rules.base(page.as_ref()?, href),
+                    None => page.as_ref()?.base(href),
+                })
+                .map(|base| BudgetShared::new(script, base))
+                .transpose()?
         } else {
             None
         };
@@ -661,11 +702,9 @@ impl Session {
             .iter()
             .flatten()
             .fold(0, |mask, p| mask | p.hashes());
-        let page = url.and_then(super::url::canonical_document);
         let origins = Origins {
-            base: base
-                .and_then(|id| doc.node(id)?.element()?.attribute("href"))
-                .and_then(|base| crate::script::resolve(page.as_ref()?, base)),
+            rules: rules.as_deref(),
+            base: base.as_ref().map(BudgetShared::try_clone).transpose()?,
             page,
         };
         let mut sources = BudgetVec::new(script)?;
@@ -690,7 +729,7 @@ impl Session {
                 Some(away.unwrap_or(LeftOut::Form))
             } else {
                 candidate.src.and_then(|src| {
-                    refused(e, (&candidate, src), &policies, away, digest.is_some())
+                    refused(e, (&candidate, src), &policies, away, rules.as_deref())
                 })
             };
             if let Some(why) = why {
@@ -765,28 +804,19 @@ impl Session {
         }
         if let Some(graph) = &mut graph {
             graph.dependencies = policies.iter().flatten().all(|p| p.external(None));
+            graph.upgrades = rules.as_ref().is_some_and(|r| r.upgrades());
         }
         if digest.is_some() {
             doc.hide_nonces()?;
         }
-        let page = url.filter(|_| digest.is_some() && external);
-        let resources = page
-            .and_then(super::url::canonical_document)
-            .map(|page| {
-                let policies = policies.iter().flatten().copied();
-                Ok::<_, Termination>(BudgetShared::new(
-                    script,
-                    Resources::of(script, page, policies)?,
-                )?)
-            })
-            .transpose()?;
         Ok(Some(Prepared {
             sockets: None,
             workers: None,
             has_policy,
             strings: policies.iter().flatten().all(|p| p.strings()),
             connect: policies.iter().flatten().all(|p| p.connect()),
-            resources,
+            passive: rules.is_some() && external,
+            rules,
             inline_imports: policies.iter().flatten().all(|p| p.inline_imports()),
             doc,
             limits,
@@ -794,7 +824,6 @@ impl Session {
             graph,
             address: url.map(|s| BudgetString::copy(script, s)).transpose()?,
             base,
-            no_base,
             local_forms,
             cursor: 0,
             requested: None,
@@ -814,7 +843,7 @@ impl Session {
         let mut graph = page.graph.take();
         if let Some(loader) = &mut graph {
             loader.check()?;
-            loader.set_base(page.base())?;
+            loader.set_base(page.base.take());
         }
         let Prepared {
             site,
@@ -833,6 +862,7 @@ impl Session {
             pool.configure(options, site);
         }
         let fetch = fetch.filter(|_| connect);
+        let upgrades = page.rules.as_ref().is_some_and(|r| r.upgrades());
         let mut session = Session {
             page: Page::new_inner(
                 doc,
@@ -847,16 +877,17 @@ impl Session {
                     fetch,
                     document_cookie,
                     address,
+                    rules: page.rules,
                 },
             )?,
             graph: None,
             importing: None,
             exceptions: 0,
         };
-        session.page.dom.no_base = page.no_base;
         session.page.dom.strings = strings;
         if let Some(queue) = &mut session.page.dom.fetch {
             queue.same_origin_only = page.has_policy;
+            queue.upgrades = upgrades;
         }
         session.page.dom.dynamic_import = graph.as_ref().is_some_and(Graph::dynamic);
         if let Some(loader) = graph.as_ref().filter(|g| g.active()) {
@@ -1299,6 +1330,14 @@ impl Session {
 
     pub fn dirty(&self) -> bool {
         self.page.dirty()
+    }
+
+    /// The base that the page's `base` element makes, as its policies have
+    /// it; none without one, where the page's address now is the base. A
+    /// host joins what a snapshot names to this, not to what the element
+    /// says.
+    pub fn base(&self) -> Result<Option<BudgetShared<td_url::Url>>, Termination> {
+        Ok(self.page.dom.base()?)
     }
 
     pub fn snapshot(&mut self, tree: &Budget) -> Result<Document, Termination> {

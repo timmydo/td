@@ -8,6 +8,8 @@ use crate::controls::{self, Control, Public};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::{parse_with_budget, Document, Namespace, NodeId, NodeKind};
 use td_html::html5::{ParseError, ParseLimits, MAX_TREE_BYTES};
+use td_std::borrow::Cow;
+use td_url::Url;
 
 /// A node with no rank: outside the tree, as a template's contents are.
 pub const NONE: u32 = u32::MAX;
@@ -74,6 +76,9 @@ struct Tables {
     pictures: BudgetVec<NodeId>,
     past: usize,
     base: Option<NodeId>,
+    /// The base as the page's session judged it, none without a `base`
+    /// element. Not set for a page without a session: the element says it.
+    judged: Option<Option<BudgetShared<Url>>>,
     title: BudgetString,
     /// The form controls with a `form` attribute, in tree order, each
     /// with the form it names (`Tree::named_owner`).
@@ -303,7 +308,7 @@ fn linked(element: &td_html::document::Element) -> bool {
         && (kind.trim().is_empty() || essence.eq_ignore_ascii_case("text/css"))
         && element
             .attribute("href")
-            .is_some_and(|href| !href.trim().is_empty())
+            .is_some_and(|href| !href.trim_matches(|c: char| c <= ' ').is_empty())
 }
 
 /// Whether an `img` names a picture to fetch: a `src` that is not blank,
@@ -637,7 +642,7 @@ impl Tree {
             },
         )?;
         let document = BudgetShared::new(page, document)?;
-        Self::over(document, source, page, false, interactive, |_| None)
+        Self::over(document, source, page, false, interactive, None, |_| None)
     }
 
     /// Adopt an immutable copy of the scripting-enabled HTML document. The caller
@@ -653,13 +658,24 @@ impl Tree {
         page: &Budget,
         mut values: impl FnMut(NodeId) -> Option<Public<'a>>,
     ) -> Result<Self, Refusal> {
-        Self::from_snapshot_with_edits(document, page, |id| values(id).map(|v| (v, false)))
+        Self::over(
+            BudgetShared::new(page, document)?,
+            Source::Markup,
+            page,
+            true,
+            true,
+            None,
+            |id| values(id).map(|v| (v, false)),
+        )
     }
 
     /// Also preserve whether the last text assignment was a user edit.
+    /// `base` is the base as the page's session judged it, none without a
+    /// `base` element.
     pub fn from_snapshot_with_edits<'a>(
         document: Document,
         page: &Budget,
+        base: Option<BudgetShared<Url>>,
         values: impl FnMut(NodeId) -> Option<(Public<'a>, bool)>,
     ) -> Result<Self, Refusal> {
         Self::over(
@@ -668,6 +684,7 @@ impl Tree {
             page,
             true,
             true,
+            Some(base),
             values,
         )
     }
@@ -678,6 +695,7 @@ impl Tree {
         page: &Budget,
         scripting: bool,
         interactive: bool,
+        judged: Option<Option<BudgetShared<Url>>>,
         mut values: impl FnMut(NodeId) -> Option<(Public<'a>, bool)>,
     ) -> Result<Self, Refusal> {
         let count = document.len();
@@ -843,6 +861,7 @@ impl Tree {
             pictures,
             past,
             base,
+            judged,
             title: text,
             named,
         };
@@ -1037,8 +1056,34 @@ impl Tree {
         html_element(&self.document, id)?.attribute("alt")
     }
 
-    /// The first `<base href>`, as written.
-    pub fn base(&self) -> Option<&str> {
+    /// What the page's references are joined to, `page` its address.
+    pub fn base<'a>(&'a self, page: &'a Url) -> Cow<'a, Url> {
+        if let Some(judged) = &self.tables.judged {
+            return Cow::Borrowed(judged.as_deref().unwrap_or(page));
+        }
+        let base = self.written_base().and_then(|href| page.base(href));
+        base.map_or(Cow::Borrowed(page), Cow::Owned)
+    }
+
+    /// The base of a document that has no address, as a message has none:
+    /// its `base` element's, if that is an absolute URL.
+    pub fn absolute_base(&self) -> Option<Url> {
+        Url::parse(self.written_base()?.trim_matches(|c: char| c <= ' ')).ok()
+    }
+
+    /// Whether both join a reference to the same base. What was loaded
+    /// under one stays under the other, whatever the page's address is by
+    /// then. Two trees that nothing judged are taken to be at one address.
+    pub fn same_base(&self, other: &Self) -> bool {
+        match (&self.tables.judged, &other.tables.judged) {
+            (Some(a), Some(b)) => a.as_deref() == b.as_deref(),
+            (None, None) => self.written_base() == other.written_base(),
+            _ => false,
+        }
+    }
+
+    /// The first `base` element's `href`, for a tree that nothing judged.
+    fn written_base(&self) -> Option<&str> {
         html_element(&self.document, self.tables.base?)?.attribute("href")
     }
 
@@ -1113,7 +1158,7 @@ impl Tree {
                 .iter()
                 .all(|name| self.attribute(id, name) == other.attribute(id, name))
         };
-        self.base() == other.base()
+        self.same_base(other)
             && self.past() == other.past()
             && self.pictures() == other.pictures()
             && self.pictures().iter().all(|&id| {
@@ -1686,7 +1731,7 @@ pub(crate) mod tests {
             .snapshot_with_fragments(&memory, &[(host, root)], Some(base), &mut fuel)
             .unwrap();
         let page = Tree::from_snapshot(projection, &memory).unwrap();
-        assert_eq!(page.base(), Some("/real/"));
+        assert_eq!(page.written_base(), Some("/real/"));
         assert_eq!(crate::controls::form_owner(&page, a), None);
         assert_eq!(crate::controls::form_owner(&page, b), None);
         let mut controls = crate::controls::owned(&page, form);
@@ -1818,7 +1863,7 @@ pub(crate) mod tests {
              <input id=i href=h>",
         );
         assert_eq!(tree.title(), "A title");
-        assert_eq!(tree.base(), Some("/x/"));
+        assert_eq!(tree.written_base(), Some("/x/"));
         let document = tree.document();
         let mut last = None;
         let mut at = Some(document.root());
@@ -2163,6 +2208,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_was_loaded_depends_on_the_judged_base_and_not_on_its_text() {
+        let b = Budget::new(64 << 20).unwrap();
+        let judged = |href: &str, base: Option<&str>| {
+            let markup =
+                format!("<base href={href}><link rel=stylesheet href=s.css><img src=p.png>");
+            let document = td_html::document::parse(&markup).unwrap();
+            let base = base.map(|at| BudgetShared::new(&b, Url::parse(at).unwrap()).unwrap());
+            Tree::from_snapshot_with_edits(document, &b, base, |_| None).unwrap()
+        };
+        let (one, two) = ("https://a.test/one/", "https://a.test/two/");
+        let first = judged("sub/", Some(one));
+        for (other, same) in [
+            (judged("sub/", Some(one)), true),
+            (judged("sub/", Some(two)), false),
+            (judged("sub/", None), false),
+            (judged("/one/", Some(one)), true),
+        ] {
+            assert_eq!(first.same_images(&other), same);
+            assert_eq!(crate::gather::Sheets::same_sources(&first, &other), same);
+        }
+    }
+
+    #[test]
     fn an_image_set_depends_on_its_sources_and_base() {
         let source="<base href=/x/><picture><source type=image/png srcset=p.png sizes=33vw><img src=y></picture><p>word";
         let first = tree(source);
@@ -2281,7 +2349,7 @@ pub(crate) mod tests {
         assert_eq!(tree.pictures().len(), 2);
         assert_eq!(ids, ["o"]);
         assert_eq!(tree.sheets(), [by_id(&tree, "s")]);
-        assert_eq!((tree.base(), tree.title()), (None, ""));
+        assert_eq!((tree.written_base(), tree.title()), (None, ""));
         assert_eq!(tree.link(by_id(&tree, "fa")), None);
         let outer = by_id(&tree, "oa");
         assert_eq!(tree.link(outer), Some(outer));

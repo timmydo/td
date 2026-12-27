@@ -17,7 +17,7 @@ use crate::subresource::Arrivals;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
 use td_js_web::script::Resources;
 use td_page::fonts::Measure;
-use td_page::gather::{Refused, Sheets};
+use td_page::gather::{Refused, Scripted, Sheets};
 use td_page::memory::Resident;
 use td_page::page::Want;
 use td_page::pipeline::{self, Again, Page, Parsed, Refusal};
@@ -676,7 +676,10 @@ impl Gathered {
                 return None;
             }
             let allowed = self.url.https && prepared.resources().is_some();
-            let inline = prepared.inline_style_imports();
+            let scripted = Scripted {
+                inline_imports: prepared.inline_style_imports(),
+                upgrades: prepared.rules().is_some_and(|rules| rules.upgrades()),
+            };
             let layout = script::Layout::startup(&self.budget, self.markup.len(), fonts, self.want);
             let Some((script, tree)) =
                 script::start(prepared, layout, stopped, grant, &self.url, encoding)
@@ -700,7 +703,7 @@ impl Gathered {
                     &self.url,
                     encoding,
                     &self.budget,
-                    inline,
+                    scripted,
                 ));
             }
             self.draft = Draft::Tree(tree, Some(script));

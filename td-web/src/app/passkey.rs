@@ -473,11 +473,18 @@ fn owns_response(tree: &td_page::tree::Tree, form: NodeId) -> Option<NodeId> {
 }
 
 impl App {
+    /// Whether the page confines its forms to its origin, and each of its
+    /// policies lets one go to its root, where a key's answer is sent.
+    pub(super) fn keys_allowed(&self) -> bool {
+        let root = || td_url::resolve(self.current.doc.url.as_ref()?, "/").ok();
+        self.local_forms() && root().is_some_and(|to| self.form_target(to).is_some())
+    }
+
     pub(super) fn offer_key(&mut self, request: PasskeyRequest, mut target: NodeId) -> Option<()> {
         if self.window_blurred
             || self.control.is_some()
             || self.loading.is_some()
-            || !self.local_forms()
+            || !self.keys_allowed()
             || self.current.pending.is_some()
         {
             return None;
@@ -562,7 +569,7 @@ impl App {
         if self.window_blurred
             || self.loading.is_some()
             || self.current.pending.is_some()
-            || !self.local_forms()
+            || !self.keys_allowed()
             || form != answer.form
         {
             return None;
@@ -582,7 +589,7 @@ impl App {
             form,
             None,
             &self.current.forms.displayed(tree),
-            (url, &self.fetched_base()?),
+            (url, &self.base()?),
             (self.renderer.budget(), 0),
         )
         .ok()?

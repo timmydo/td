@@ -160,6 +160,7 @@ impl Exchange {
         else {
             return None;
         };
+        let url = if req.upgrades { url.upgraded() } else { url };
         if !doc.https || !url.https {
             return None;
         }

@@ -99,6 +99,7 @@ struct Grants<'a> {
     fetch: Option<&'a Budget>,
     document_cookie: bool,
     address: Option<td_alloc::BudgetString>,
+    rules: Option<td_alloc::BudgetShared<script::Resources>>,
 }
 
 pub struct Page {
@@ -242,10 +243,12 @@ impl Page {
         }
         dom.document_cookie = grants.document_cookie;
         dom.address = grants.address;
+        dom.rules = grants.rules;
         dom.workers = grants.workers;
         if let Some(url) = dom.address.as_ref().filter(|_| host.has_history()) {
             dom.history = Some(history::History::new(host, url)?);
         }
+        dom.settle_base(host, |_| {})?;
         let mut env = Environment {
             dom: &mut dom,
             host,
@@ -426,6 +429,10 @@ impl Page {
             }
             env.dom.discard_sweep();
             self.collecting.take().ok_or(Fault::Corrupt.into())
+        });
+        let result = result.and_then(|outcome| {
+            self.dom.settle_base(host, |_| {})?;
+            Ok(outcome)
         });
         // The task includes its entire microtask checkpoint.
         if result != Ok(Outcome::Suspended) {

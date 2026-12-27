@@ -908,7 +908,10 @@ impl Pictures {
         access: Option<subresource::assets::Access>,
     ) -> Result<Option<Self>, BudgetError> {
         let nodes = tree.pictures();
-        let icon = icon::find(tree, url);
+        let icon = icon::find(tree, url, |url| match &access {
+            Some(access) => access.asked(url),
+            None => url,
+        });
         if nodes.is_empty() && !backgrounds && icon.is_none() {
             return Ok(None);
         }
@@ -1239,7 +1242,10 @@ impl Pictures {
                 return;
             }
             let url = match td_url::resolve(asker.base, src) {
-                Ok(Reference::Fetch { url, .. }) => url,
+                Ok(Reference::Fetch { url, .. }) => match self.inbox.access.as_ref() {
+                    Some(limit) => limit.asked(url),
+                    None => url,
+                },
                 Ok(Reference::Other { .. }) | Err(_) => {
                     self.refuse_ask(at, replacing, Why::Skipped);
                     continue;
@@ -1314,6 +1320,12 @@ impl Pictures {
         self.ask_backdrops(asker);
     }
 
+    /// The requests a page with script may still make for pictures.
+    #[cfg(test)]
+    pub fn attempts_left(&self) -> Option<usize> {
+        self.inbox.access.as_ref().map(|access| access.left())
+    }
+
     /// The background pictures wanted asked for, in the order the
     /// layouts named them, while slots last, as an `img`'s are: each a
     /// picture of density 1, its place in the inbox after the inline
@@ -1347,7 +1359,11 @@ impl Pictures {
                 continue;
             };
             if self.inbox.access.as_ref().is_some_and(|access| {
-                self.inbox.icon_origin(place) != Some(access.origin()) || !access.take()
+                let admitted = Url::parse(backdrop.url.as_str())
+                    .is_ok_and(|url| access.admits(&access.asked(url), false));
+                self.inbox.icon_origin(place) != Some(access.origin())
+                    || !admitted
+                    || !access.take()
             }) {
                 self.mark_backdrop(at, State::Refused(Why::Skipped));
                 continue;
@@ -2786,8 +2802,14 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
                     let policy = match icon {
-                        Some(origin) => Some(RequestPolicy::local(origin, true).judged(&judge)),
-                        None => access.map(|a| RequestPolicy::passive(a.origin(), &judge)),
+                        Some(origin) => Some(
+                            RequestPolicy::local(origin, true)
+                                .judged(&judge)
+                                .upgrading(access.is_some_and(|a| a.upgrades())),
+                        ),
+                        None => access.map(|a| {
+                            RequestPolicy::passive(a.origin(), &judge).upgrading(a.upgrades())
+                        }),
                     };
                     fetch::subresource_request(
                         &screen, fetcher, &cookies, &site, foreign, url, ask, &gone, policy,

@@ -126,6 +126,15 @@ const BOOKKEEPING: usize = MAX_ENTRIES * core::mem::size_of::<Entry>()
 /// their bookkeeping.
 pub const MAX_HELD: usize = MAX_TEXTS + BOOKKEEPING;
 
+/// How a page with script has its sheets asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct Scripted {
+    /// Its `style` elements' imports are asked for.
+    pub inline_imports: bool,
+    /// An `http` sheet is asked for over `https`.
+    pub upgrades: bool,
+}
+
 /// A page's sheets as they are gathered: an entry for each sheet linked
 /// or imported and each `style` element that imports, in the order they
 /// were found; the page's other `style` elements are its tree's. In
@@ -146,7 +155,7 @@ pub struct Sheets {
     /// The page is `https`: an `http` sheet under it is mixed content.
     https: bool,
     /// A page with script: no `data:` sheet is taken.
-    network_only: bool,
+    scripted: Option<Scripted>,
     /// The sheets linked and imported so far.
     taken: usize,
     tally: Tally,
@@ -172,7 +181,7 @@ impl Sheets {
         encoding: Encoding,
         page: &Budget,
     ) -> Result<Self, BudgetError> {
-        Self::collect(tree, url, encoding, page, false, true)
+        Self::collect(tree, url, encoding, page, None)
     }
 
     /// Collect links and imports to be fetched only. A scripted host
@@ -183,14 +192,14 @@ impl Sheets {
         url: &Url,
         encoding: Encoding,
         page: &Budget,
-        inline_imports: bool,
+        scripted: Scripted,
     ) -> Result<Self, BudgetError> {
-        Self::collect(tree, url, encoding, page, true, inline_imports)
+        Self::collect(tree, url, encoding, page, Some(scripted))
     }
 
     /// Equality of all inputs taken from a snapshot during collection.
     pub fn same_sources(old: &Tree, new: &Tree) -> bool {
-        old.base() == new.base()
+        old.same_base(new)
             && old.sheets() == new.sheets()
             && old.sheets().iter().all(|&id| {
                 old.sheet(id) == new.sheet(id)
@@ -205,16 +214,15 @@ impl Sheets {
         url: &Url,
         encoding: Encoding,
         page: &Budget,
-        network_only: bool,
-        inline_imports: bool,
+        scripted: Option<Scripted>,
     ) -> Result<Self, BudgetError> {
-        let base = tree.base().and_then(|href| Url::join(url, href).ok());
-        let base = base.as_ref().unwrap_or(url);
+        let base = tree.base(url);
+        let base = base.as_ref();
         let texts = page.child(MAX_HELD.saturating_add(Budget::metadata_bytes()))?;
         let mut sheets = Self {
             entries: td_alloc::BudgetVec::with_capacity(&texts, MAX_ENTRIES)?,
             imports: td_alloc::BudgetVec::with_capacity(&texts, MAX_SHEET_FETCHES)?,
-            network_only,
+            scripted,
             texts,
             page: page.try_clone()?,
             encoding,
@@ -230,7 +238,7 @@ impl Sheets {
             match tree.sheet(id) {
                 // One that imports nothing is read from the tree.
                 Some(Sheet::Inline { text, .. }) if imports_in(text) > 0 => {
-                    if !inline_imports {
+                    if scripted.is_some_and(|s| !s.inline_imports) {
                         sheets.tally.skipped += imports_in(text) + unapplied_in(text);
                         continue;
                     }
@@ -349,7 +357,7 @@ impl Sheets {
             return Ok(());
         }
         self.taken += 1;
-        let data = (!self.network_only)
+        let data = (self.scripted.is_none())
             .then(|| data_url(href, &self.page))
             .flatten();
         if let Some(data) = data {
@@ -374,13 +382,19 @@ impl Sheets {
         }
         let reference = match base {
             Some(base) => td_url::resolve(base, href),
-            None => Url::parse(href.trim()).map(|url| Reference::Fetch {
+            None => Url::parse(href.trim_matches(|c: char| c <= ' ')).map(|url| Reference::Fetch {
                 url,
                 fragment: None,
             }),
         };
         let url = match reference {
-            Ok(Reference::Fetch { url, .. }) => url,
+            Ok(Reference::Fetch { url, .. }) => {
+                if self.scripted.is_some_and(|s| s.upgrades) {
+                    url.upgraded()
+                } else {
+                    url
+                }
+            }
             Ok(Reference::Other { .. }) | Err(_) => {
                 self.refuse(Refused::Failed);
                 return Ok(());
@@ -1463,7 +1477,11 @@ mod tests {
             <style>@import 'https://example.com/sheet';</style>
             <link rel=stylesheet href='/only.css' integrity=x>";
         let tree = Tree::parse(markup, Source::Markup, &b).unwrap();
-        let mut sheets = Sheets::for_script(&tree, &url, Encoding::Utf8, &b, true).unwrap();
+        let mut scripted = Scripted {
+            inline_imports: true,
+            upgrades: false,
+        };
+        let mut sheets = Sheets::for_script(&tree, &url, Encoding::Utf8, &b, scripted).unwrap();
         for (at_link, from, text) in [
             (false, "https://example.com/sheet", "p{}"),
             (
@@ -1480,6 +1498,9 @@ mod tests {
         }
         assert!(!sheets.unsettled());
         assert_eq!(sheets.tally().failed + sheets.tally().skipped, 2);
+        scripted.upgrades = true;
+        let sheets = Sheets::for_script(&tree, &url, Encoding::Utf8, &b, scripted).unwrap();
+        assert_eq!(sheets.wanted().unwrap().1, "https://example.org/mixed.css");
     }
 
     #[test]

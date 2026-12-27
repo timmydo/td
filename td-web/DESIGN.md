@@ -2418,11 +2418,35 @@ and writes standard padded base64 with td-encoding into a stack buffer
 of 44, 64 or 88 bytes respectively.
 The ordinary origin, redirect, blocking, MIME and decoding checks
 still apply. A policy cannot enable string compilation or override
-the site switch. On a scripted page, `base-uri 'none'` suppresses the link base
-even after DOM changes. With `form-action 'self'` the browser checks
-the target against the document origin and refuses every redirect
-outside that origin, including when resending a retained POST. Other
-lists for either directive disable script. This subset does not enforce CSP on ordinary browsing.
+the site switch. This subset does not enforce CSP on ordinary browsing.
+On a page with script the browser also applies:
+
+- `base-uri`: the first `base` element with an `href` counts only when
+  every policy allows its URL, at startup and after each DOM change.
+  Refused, it leaves the page's
+  address as the base; no later `base` takes its place. The engine
+  judges the base and hands on the URL it judged
+  (`StoredSession::base`, `Tree::base`), never the text, so links,
+  forms, pictures, sheets, fonts, icons, scripts and `baseURI` have one
+  and the same.
+- `form-action`: every policy must allow a form's target and each
+  redirect of its navigation, for a GET as for a POST. A refused form
+  is not sent and the status row says so. The lists go with the
+  navigation (`fetch::Forms`), past the page, to a retry, a parked tab
+  and a retained POST sent again, and so does the upgrade below. The
+  saved session has no place for them, so it leaves out a tab whose
+  form's navigation was cut short. A security key is offered, and its
+  answer sent, only where every policy lets a form go to the root of
+  the page's origin.
+- `upgrade-insecure-requests`: scripts, imports, sheets, pictures,
+  fonts, `fetch`, `XMLHttpRequest` and forms that name `http` are asked
+  over `https`, each redirect too, before any other rule judges them. A
+  link is upgraded only to the page's own host and port, the schemes' own
+  ports counting as one. An address of
+  this machine is left as it is. The byte the upgrade adds leaves no
+  address at the length limit on `http`: it is asked over `https` or not
+  at all. A form so upgraded needs no prompt before it is sent. A host
+  without `https` fails; nothing falls back to `http`.
 
 See td-js-web/DESIGN.md for the script queue,
 exceptions, DOMContentLoaded and promise checkpoints. If admission,
@@ -2539,7 +2563,7 @@ another origin's answer only when CORS grants the page's origin:
 whether a digest fits would tell a script of bytes it cannot read.
 "Other sites on a page with script", below, holds for the rest.
 
-An edit reuses the collected sheets only while the base and all
+An edit reuses the collected sheets only while the base as judged and all
 sheet inputs remain unchanged (`Sheets::same_sources`). A change
 to the list or those inputs drops the collected set for the rest
 of the document's lifetime. Suppressing author styles with F9 keeps
@@ -4996,9 +5020,17 @@ generated text with the rest of the link.
 
 **Links** are `a` and `area` elements with an `href` (td-dom's rule),
 joined against the page's base: the first `<base href>` in tree order,
-joined against the page's URL, else that URL. A fragment's or replaced
-box's link is its nearest such ancestor, a generated fragment's its
-originating element's, and a point's link that of
+joined against the page's address, else that address. On a page with
+script the element is joined, and judged, once: when it comes to be the
+first, against the address the page has then (HTML, "frozen base URL"); a
+script can write no `href`. A move in the page's history leaves it, and
+all the page names, where it was, and loads nothing again. Another base,
+if its text is the same too, drops the sheets, as a changed sheet link
+does, and loads pictures, fonts and icons again. Without a `base`
+element links and forms are joined against the address now, and what the
+page loads against the address it was fetched from. A fragment's or
+replaced box's link is its nearest such ancestor, a generated fragment's
+its originating element's, and a point's link that of
 the fragment or replaced box under it; an image with no link opens its
 candidate chosen (above, "Subresources"), else its `src`, on a click,
 and the status row names it while the pointer is over it. `Tab` goes through the links
@@ -6096,12 +6128,11 @@ has the keys; a navigation begun lets it go): `Enter` sends it, any other key do
 not; any other input but the pointer's moving (a paste, a press, the
 wheel) lets it go unsent, and a key once the prompt is gone is the
 window's. On a scripted page reached over `https`, every submission
-to plain `http` waits so, including one to this machine. When control
-bindings arrive a password's `value` reads empty to
-the script of a page not reached over `https`, whatever its `type`
-becomes, so no script carries away what this wait guards; the wait is
+to plain `http` waits so, including one to this machine. The wait is
 judged as a submission is sent, a script's included, by the form's
-controls and target then (td-js/DESIGN.md, "Pages and frames").
+controls and target then. No script reads a password field, on any page
+(above; td-js/DESIGN.md, "Pages and frames"), so none carries away what
+this wait guards.
 Line breaks in every entry's name and value are CR LF,
 as HTML's "create an entry" makes them; an option disabled by its
 group is never sent; a `multiple` select sends the person's choice

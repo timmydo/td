@@ -575,6 +575,10 @@ impl StoredSession {
     pub fn dirty(&self) -> bool {
         self.inner.dirty()
     }
+    pub fn base(&self) -> Result<Option<BudgetShared<td_url::Url>>, Termination> {
+        self.inner.base()
+    }
+
     pub fn snapshot(&mut self, tree: &Budget) -> Result<Document, Termination> {
         self.inner.snapshot(tree)
     }

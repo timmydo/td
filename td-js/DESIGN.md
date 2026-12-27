@@ -2199,9 +2199,11 @@ http-equiv>` policy and enforces, as CSP3 has them:
 - `connect-src` for `fetch` and `XMLHttpRequest`, falling back to
   `default-src`;
 - `base-uri`: a `<base>` whose URL it does not allow leaves the
-  document's base URL as it was;
+  document's address as its base URL;
 - `form-action`: a submission whose target, or a redirect's, it does
-  not allow is not sent.
+  not allow is not sent;
+- `upgrade-insecure-requests`: what the page asks over `http`, its
+  forms and links to its own host among it, is asked over `https`.
 
 A directive that governs script and td-web does not enforce
 (`require-trusted-types-for` and `trusted-types`, until Trusted Types

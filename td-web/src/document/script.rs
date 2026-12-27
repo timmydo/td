@@ -175,6 +175,7 @@ fn snapshot(
     page: &Budget,
     previous: Option<&Tree>,
 ) -> Option<BudgetShared<Tree>> {
+    let base = session.base().ok()?;
     let document = match previous.map(Tree::document) {
         Some(old) => session.snapshot_over(old.budget(), Some(old)),
         None => {
@@ -189,6 +190,7 @@ fn snapshot(
         document,
         page,
         previous,
+        base,
         |id| Some((public(session.control(id)?), session.edited_text(id))),
         |id| surface(session, id),
     )
@@ -206,10 +208,11 @@ fn project<'a>(
     document: Document,
     page: &Budget,
     previous: Option<&Tree>,
+    base: Option<BudgetShared<td_url::Url>>,
     control: impl FnMut(NodeId) -> Option<(td_page::controls::Public<'a>, bool)>,
     surface: impl FnMut(NodeId) -> Option<td_page::canvas::Canvas<'a>>,
 ) -> Option<BudgetShared<Tree>> {
-    let mut tree = Tree::from_snapshot_with_edits(document, page, control).ok()?;
+    let mut tree = Tree::from_snapshot_with_edits(document, page, base, control).ok()?;
     if let Some(previous) = previous {
         tree.restore_interaction(previous, page).ok()?;
     }
@@ -229,6 +232,8 @@ pub struct Watch {
 
 pub struct Script {
     pub local_forms: bool,
+    /// What the page's policies say of its base, forms and links.
+    pub rules: Option<BudgetShared<Resources>>,
     pub site: Option<crate::sites::Document>,
     #[cfg(test)]
     pub refit_work: Option<u64>,
@@ -304,6 +309,8 @@ pub(super) fn start(
     encoding: Encoding,
 ) -> Option<(Script, BudgetShared<Tree>)> {
     let local_forms = prepared.local_forms();
+    let shared = |rules: Option<&BudgetShared<Resources>>| rules.map(|r| r.try_clone()).transpose();
+    let rules = shared(prepared.rules()).ok()?;
     let (route, site, _scope) = if let Some(pool) = grant.sites.take() {
         let navigation = grant.navigation.take()?;
         if navigation.load(Ordering::SeqCst) {
@@ -333,11 +340,7 @@ pub(super) fn start(
     let mut cookies = cookie::Document::new(url, &budget).ok()?;
     let mut host = Clock::new(epoch, stopped, &grant.activity);
     let page = layout.page;
-    let resources = prepared
-        .resources()
-        .map(BudgetShared::try_clone)
-        .transpose()
-        .ok()?;
+    let resources = shared(prepared.resources()).ok()?;
     let limit = |kind, attempts, inline| {
         let resources = resources.as_ref()?;
         Limit::new(url, page, (resources, kind), attempts, inline)
@@ -397,6 +400,7 @@ pub(super) fn start(
     Some((
         Script {
             local_forms,
+            rules,
             site,
             #[cfg(test)]
             refit_work: Some(crate::pictures::FIT_WORK),

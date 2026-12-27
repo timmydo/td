@@ -10,7 +10,7 @@ mod nodes;
 mod style;
 mod sweep;
 use controls::{Controls, Field};
-use td_alloc::{BudgetString, BudgetVec};
+use td_alloc::{BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_css::selectors::{Element, MatchBudget, SelectorList};
 use td_html::document::{
     mutable::{Fuel, MutableDocument, MutationError},
@@ -18,6 +18,16 @@ use td_html::document::{
 };
 use td_html::html5::{ParseLimits, MAX_WORK};
 use td_js::{Binding, BindingError, Fault, Host, Reply, StrView, Termination};
+
+/// What the first `base` with an `href` gives the page, judged when it
+/// came to be the first (HTML, "frozen base URL").
+struct Base {
+    id: NodeId,
+    /// None for a page without an address.
+    url: Option<BudgetShared<td_url::Url>>,
+    /// The page's address then, as it was written, if that is the base.
+    own: Option<BudgetString>,
+}
 
 pub(super) struct Dom {
     pub tree: MutableDocument,
@@ -53,7 +63,13 @@ pub(super) struct Dom {
     pub document_cookie: bool,
     pub history: Option<super::history::History>,
     pub address: Option<BudgetString>,
-    pub no_base: bool,
+    pub rules: Option<td_alloc::BudgetShared<crate::script::Resources>>,
+    base: Option<Base>,
+    /// Each `base` with an `href`, all of them the parser's: a script can
+    /// move and remove one, but write no `href`.
+    bases: BudgetVec<NodeId>,
+    /// `tree.moves()` when `base` was last looked at.
+    settled: Option<u64>,
     pub sockets: Option<super::socket::Queue>,
     pub workers: Option<super::workers::Pool>,
     pub fetch: Option<super::fetch::Queue>,
@@ -158,9 +174,13 @@ impl Dom {
     pub fn new(doc: Document, limits: ParseLimits, seed: [u64; 2]) -> Result<Self, Termination> {
         let mut ids = BudgetVec::filled(doc.budget(), doc.len(), None)?;
         let mut controls = Controls::new(doc.budget())?;
+        let mut bases = BudgetVec::new(doc.budget())?;
         for (id, node) in doc.nodes() {
             if let Some(e) = node.element() {
                 controls.register(id, e)?;
+                if base_href(e).is_some() {
+                    bases.try_push(id)?;
+                }
             }
             if id == doc.root() || node.element().is_some() {
                 *ids.get_mut(id.index()).ok_or(Fault::Corrupt)? = Some(id);
@@ -207,7 +227,10 @@ impl Dom {
             document_cookie: false,
             history: None,
             address: None,
-            no_base: false,
+            rules: None,
+            base: None,
+            bases,
+            settled: None,
         })
     }
 
@@ -242,29 +265,138 @@ impl Dom {
         previous: Option<&Document>,
         shared: bool,
     ) -> Result<Document, MutationError> {
-        let mut publication = if !self.shadows.is_empty() {
-            let base = if self.no_base {
-                None
-            } else {
-                walk(self.tree.document(), self.tree.root(), true).find_map(|(id, node)| {
-                    let e = node.element()?;
-                    (e.namespace == Namespace::Html
-                        && e.name.as_str() == "base"
-                        && e.attribute("href").is_some())
-                    .then_some(id)
-                })
-            };
+        let snapshot = if !self.shadows.is_empty() {
+            let base = self.base.as_ref().map(|base| base.id);
             self.tree
                 .snapshot_with_fragments(memory, &self.shadows, base, &mut Fuel::new(MAX_WORK))
         } else if shared {
             self.tree.snapshot_over(memory, previous)
         } else {
             self.tree.snapshot(memory)
-        }?;
-        if self.no_base && self.shadows.is_empty() {
-            publication.suppress_base()?;
+        };
+        Ok(snapshot?)
+    }
+
+    /// The page's address, as its history has it now.
+    fn address(&self) -> Option<&str> {
+        let entry = self.history.as_ref().and_then(|h| h.state());
+        entry.map(|s| s.url).or(self.address.as_deref())
+    }
+
+    /// The first `base` with an `href`, the only one that counts. `look`
+    /// is told of each step.
+    fn first_base(
+        &self,
+        mut look: impl FnMut() -> Result<(), Termination>,
+    ) -> Result<Option<NodeId>, Termination> {
+        let document = self.tree.document();
+        let root = self.tree.root();
+        let mut only = None;
+        for &base in self.bases.iter() {
+            look()?;
+            let mut at = document.node(base).and_then(|node| node.parent());
+            while let Some(node) = at.filter(|id| *id != root).and_then(|id| document.node(id)) {
+                look()?;
+                // As `walk` enters no foreign subtree.
+                let foreign = |e: &td_html::document::Element| e.namespace != Namespace::Html;
+                at = node
+                    .parent()
+                    .filter(|_| !node.element().is_some_and(foreign));
+            }
+            if at != Some(root) {
+                continue;
+            }
+            if only.is_none() {
+                only = Some(base);
+                continue;
+            }
+            // Two are in the document: the tree says which is the first.
+            for (id, node) in walk(document, root, true) {
+                look()?;
+                if node.element().and_then(base_href).is_some() {
+                    return Ok(Some(id));
+                }
+            }
+            break;
         }
-        Ok(publication)
+        Ok(only)
+    }
+
+    /// Judge the page's base if another element has come to count. Called
+    /// before each binding and after each slice, so always before the
+    /// page gets another address.
+    pub fn settle_base(
+        &mut self,
+        host: &mut dyn Host,
+        mut charge: impl FnMut(u32),
+    ) -> Result<(), Termination> {
+        let moves = Some(self.tree.moves());
+        if self.settled == moves {
+            return Ok(());
+        }
+        let mut looked = 0u32;
+        let first = self.first_base(|| {
+            charge(1);
+            looked = looked.wrapping_add(1);
+            if looked % 1024 == 0 {
+                check(host)?;
+            }
+            Ok(())
+        })?;
+        self.settled = moves;
+        if first == self.base.as_ref().map(|base| base.id) {
+            return Ok(());
+        }
+        self.base = first.map(|id| self.judge_base(id)).transpose()?;
+        Ok(())
+    }
+
+    /// What `id` gives the page: its own address where the `href` is
+    /// refused or no address. What is handed on is the address judged, so
+    /// that nothing reads the text a second time.
+    fn judge_base(&self, id: NodeId) -> Result<Base, Termination> {
+        let b = self.tree.budget();
+        let mut base = Base {
+            id,
+            url: None,
+            own: None,
+        };
+        let href = self.tree.node(id).and_then(|n| base_href(n.element()?));
+        let own = self.address();
+        let page = own
+            .map(super::history::without_hash)
+            .and_then(super::url::canonical_document);
+        let (Some(href), Some(own), Some(page)) = (href, own, page) else {
+            return Ok(base);
+        };
+        let judged = match self.rules.as_deref() {
+            Some(rules) => rules.base(&page, href),
+            None => page.base(href),
+        };
+        if judged.is_none() {
+            base.own = Some(BudgetString::copy(b, own)?);
+        }
+        base.url = Some(BudgetShared::new(b, judged.unwrap_or(page))?);
+        Ok(base)
+    }
+
+    /// The subtree of `id` was taken out and put in: a base in it, which
+    /// may still be the first, came to be so again.
+    fn moved_base(&mut self, id: NodeId) {
+        let Some(base) = self.base.as_ref() else {
+            return;
+        };
+        let parent = |id: &NodeId| self.tree.node(*id)?.parent();
+        if core::iter::successors(Some(base.id), parent).any(|at| at == id) {
+            self.base = None;
+            self.settled = None;
+        }
+    }
+
+    /// The page's base, none without a `base` element.
+    pub fn base(&self) -> Result<Option<BudgetShared<td_url::Url>>, BudgetError> {
+        let url = self.base.as_ref().and_then(|base| base.url.as_ref());
+        url.map(BudgetShared::try_clone).transpose()
     }
 
     pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
@@ -620,22 +752,19 @@ fn walk(
     })
 }
 
+/// The `href` that makes an element a page's base, if it is the first.
+fn base_href(e: &td_html::document::Element) -> Option<&str> {
+    let base = e.namespace == Namespace::Html && e.name.as_str() == "base";
+    e.attribute("href").filter(|_| base)
+}
+
 pub(super) fn page_base<'d>(
     doc: &'d Document,
     host: &mut dyn Host,
-    mut charge: impl FnMut(u32),
 ) -> Result<Option<(NodeId, &'d str)>, Termination> {
     for (id, node) in walk(doc, doc.root(), true) {
-        charge(1);
         check(host)?;
-        let Some(e) = node
-            .element()
-            .filter(|e| e.namespace == Namespace::Html && e.name.as_str() == "base")
-        else {
-            continue;
-        };
-        charge(e.attributes.len() as u32);
-        if let Some(href) = e.attribute("href") {
+        if let Some(href) = node.element().and_then(base_href) {
             return Ok(Some((id, href)));
         }
     }
@@ -677,6 +806,7 @@ impl Host for Environment<'_> {
     fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
         let dom = &mut self.dom;
         dom.trim();
+        dom.settle_base(self.host, |n| call.charge(n))?;
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
         if dom.swept || dom.sweeping != is(b"sweep") {
@@ -852,33 +982,20 @@ impl Host for Environment<'_> {
             return Ok(Reply::Bool(dom.history.is_some()));
         }
         if is(b"history") {
-            return dom
-                .history
-                .as_mut()
+            let history = dom.history.as_mut();
+            return history
                 .ok_or(BindingError::Type("History unavailable"))?
                 .call(self.host, call);
         }
-        if is(b"documentURL") || is(b"baseURI") {
-            let address = dom
-                .history
-                .as_ref()
-                .and_then(|h| h.state())
-                .map(|s| s.url)
-                .or(dom.address.as_deref());
-            if is(b"documentURL") {
-                return Ok(address.map_or(Reply::Null, Reply::Text));
-            }
-            let Some(address) = address else {
-                return Ok(Reply::Null);
+        if is(b"documentURL") {
+            return Ok(dom.address().map_or(Reply::Null, Reply::Text));
+        }
+        if is(b"baseURI") {
+            return match &dom.base {
+                Some(Base { own: Some(own), .. }) => Ok(Reply::Text(own.as_str())),
+                Some(Base { url: Some(url), .. }) => super::url::base(url, call, &mut dom.scratch),
+                _ => Ok(dom.address().map_or(Reply::Null, Reply::Text)),
             };
-            if dom.no_base {
-                return Ok(Reply::Text(address));
-            }
-            if let Some((_, href)) = page_base(dom.tree.document(), self.host, |n| call.charge(n))?
-            {
-                return super::url::base(address, href, call, &mut dom.scratch);
-            }
-            return Ok(Reply::Text(address));
         }
         if is(b"blob") {
             return super::blob::call(self.host, call, &mut dom.scratch);

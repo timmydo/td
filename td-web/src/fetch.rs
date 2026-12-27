@@ -10,6 +10,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
+use td_alloc::{Budget, BudgetShared};
+use td_js_web::script::{Resource, Resources};
 use td_js_web::FetchMethod;
 use td_url::{Reference, Url};
 
@@ -141,23 +143,82 @@ pub struct Body<'a> {
     pub media: &'a str,
 }
 
+/// What the policies of a form's page say of where it may go, kept in the
+/// window's budget past that page.
+pub struct Forms(Option<BudgetShared<Resources>>);
+
+impl Forms {
+    /// None where the policies say nothing. Without the memory to keep
+    /// them, every redirect is refused.
+    pub fn of(budget: &Budget, rules: &Resources) -> Option<Self> {
+        match rules.forms(budget) {
+            Ok(None) => None,
+            Ok(Some(rules)) => Some(Self(BudgetShared::new(budget, rules).ok())),
+            Err(_) => Some(Self(None)),
+        }
+    }
+
+    /// The same rules, not copied. Past the count of shares every redirect
+    /// is refused.
+    fn share(&self) -> Self {
+        Self(self.0.as_ref().and_then(|rules| rules.try_clone().ok()))
+    }
+
+    /// Where a form's hop to `url` goes; none where it may not.
+    fn hop(&self, url: Url) -> Option<Url> {
+        let rules = self.0.as_ref()?;
+        let url = rules.upgraded(url);
+        rules.admits(Resource::Form, &url, true).then_some(url)
+    }
+}
+
+impl PartialEq for Forms {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(one), Some(other)) => BudgetShared::ptr_eq(one, other),
+            (one, other) => one.is_none() && other.is_none(),
+        }
+    }
+}
+
+impl Eq for Forms {}
+
+impl std::fmt::Debug for Forms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Forms")
+    }
+}
+
 /// The cookie context and network reach of a navigation. Replaying a
 /// POST or restoring a GET from a saved session preserves both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Resent {
     /// Keep the form's redirect restriction across retries and parking.
-    pub local_form: bool,
+    pub forms: Option<Forms>,
     pub context: Context,
     pub public: bool,
     /// A POST a redirect tainted, which names `null` sent again.
     pub tainted: bool,
 }
 
+impl Resent {
+    pub fn share(&self) -> Self {
+        Self {
+            forms: self.forms(),
+            ..*self
+        }
+    }
+
+    pub fn forms(&self) -> Option<Forms> {
+        self.forms.as_ref().map(Forms::share)
+    }
+}
+
 impl From<Context> for Resent {
     fn from(context: Context) -> Self {
         Self {
             context,
-            local_form: false,
+            forms: None,
             public: false,
             tainted: false,
         }
@@ -631,7 +692,7 @@ fn reply_of(
 /// A document as it arrived: the URL that answered, after redirects, and
 /// the fragment the last redirect named, which wins over the one the
 /// navigation named unless a cross-origin hop has since dropped it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Loaded {
     pub url: Url,
     pub fragment: Option<String>,
@@ -846,7 +907,7 @@ fn follow(
                         if let Some(access) = cache.filter(|_| hops == 0) {
                             access.get(
                                 &text,
-                                (first, cookies.cache_epoch()),
+                                (first.share(), cookies.cache_epoch()),
                                 cookie.is_empty() && available,
                                 stopped,
                                 load,
@@ -878,13 +939,13 @@ fn follow(
                         reply,
                         off_site: false,
                         posted: post.map(|_| Resent {
-                            local_form: first.local_form,
+                            forms: first.forms(),
                             context,
                             public,
                             tainted,
                         }),
                         resume: post.is_none().then_some(Resent {
-                            local_form: false,
+                            forms: None,
                             context: hop,
                             public,
                             tainted: false,
@@ -915,12 +976,15 @@ fn follow(
                 url: next,
                 fragment: named,
             }) => {
+                let next = match &first.forms {
+                    Some(forms) => forms
+                        .hop(next)
+                        .ok_or("form redirect blocked by content security policy")?,
+                    None => next,
+                };
                 // A later reload may expose this address to a script even
                 // when scripting is disabled on the first visit.
                 if next.origin() != url.origin() {
-                    if first.local_form {
-                        return Err("form redirect blocked by content security policy".into());
-                    }
                     inherit_fragment = false;
                     fragment = None;
                 }
@@ -1057,6 +1121,8 @@ pub struct RequestPolicy<'a> {
     origin: &'a str,
     others: Others,
     admits: Option<Judge<'a>>,
+    /// An `http` hop is asked over `https`.
+    upgrades: bool,
     reject_redirects: bool,
     stream: Option<&'a Cell<Option<td_fetch_client::Download>>>,
     method: FetchMethod,
@@ -1069,6 +1135,7 @@ impl<'a> RequestPolicy<'a> {
             origin,
             others: Others::Refused,
             admits: None,
+            upgrades: false,
             reject_redirects,
             stream: None,
             method: FetchMethod::Get,
@@ -1082,6 +1149,11 @@ impl<'a> RequestPolicy<'a> {
             admits: Some(admits),
             ..self
         }
+    }
+
+    /// The same request, each `http` hop asked over `https` if `upgrades`.
+    pub fn upgrading(self, upgrades: bool) -> Self {
+        Self { upgrades, ..self }
     }
 
     /// A picture or style sheet of a page with script, from any origin
@@ -1140,6 +1212,7 @@ impl<'a> RequestPolicy<'a> {
                 Others::Granting
             },
             admits: None,
+            upgrades: request.upgrades,
             reject_redirects: request.reject_redirects,
             stream: (request.allow_stream && request.method == FetchMethod::Get).then_some(stream),
             method: request.method,
@@ -1277,6 +1350,15 @@ fn grants_origin(reply: &Reply, origin: &str) -> bool {
     fields.next().is_none() && (value == "*" || value == origin)
 }
 
+/// `url` as a request under `bound` asks it.
+fn asked(bound: &Option<RequestPolicy<'_>>, url: Url) -> Url {
+    if bound.is_some_and(|b| b.upgrades) {
+        url.upgraded()
+    } else {
+        url
+    }
+}
+
 /// A subresource and whether reaching it followed any redirect.
 #[allow(clippy::too_many_arguments)]
 pub fn subresource_request(
@@ -1294,7 +1376,7 @@ pub fn subresource_request(
         public: true,
         ..ask
     };
-    let mut url = url;
+    let mut url = asked(&bound, url);
     let mut on_site =
         !foreign && site.holds(&url) && bound.is_none_or(|b| url.origin() == b.origin);
     let mut crossed = false;
@@ -1308,6 +1390,7 @@ pub fn subresource_request(
         if late || stopped() {
             return Err(Failure::Stopped);
         }
+        url = asked(&bound, url);
         let cross = crossed || bound.is_some_and(|b| url.origin() != b.origin);
         let granted = cross && bound.is_some_and(|b| b.others == Others::Granting);
         if cross && bound.is_none_or(|b| b.others == Others::Refused) {
@@ -1810,7 +1893,7 @@ pub mod tests {
         let at = "https://example.org/log";
         let table = Table::default().redirect(at, "/next");
         let first = Resent {
-            local_form: false,
+            forms: None,
             context: Context::CrossSiteNavigation,
             public: true,
             tainted: false,
@@ -2180,7 +2263,7 @@ pub mod tests {
         assert_eq!(
             loaded.posted,
             Some(Resent {
-                local_form: false,
+                forms: None,
                 context: Context::CrossSiteNavigation,
                 public: true,
                 tainted: false,
@@ -2202,7 +2285,7 @@ pub mod tests {
         assert_eq!(
             loaded.posted,
             Some(Resent {
-                local_form: false,
+                forms: None,
                 context: Context::SameSite,
                 public: false,
                 tainted: false,

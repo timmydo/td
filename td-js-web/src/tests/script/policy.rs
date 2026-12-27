@@ -110,7 +110,6 @@ fn hash_fallback_first_duplicate_and_keyword_rules() {
         "script-src 'unsafe-inline', script-src 'nonce-xyz'",
         "script-src 'unsafe-inline'; require-trusted-types-for 'script'",
         "sandbox allow-scripts",
-        "form-action 'none'",
         "",
     ] {
         assert!(prepare(html, &[field]).is_none(), "{field}")
@@ -142,7 +141,61 @@ fn forge_navigation_policy_is_intersected_before_script_release() {
         "base-uri",
         "form-action https:",
     ] {
-        assert!(prepare(html, &[&hash, extra]).is_none(), "{extra}");
+        let q = prepare(html, &[&hash, extra]).unwrap();
+        assert!(q.local_forms() && q.base().is_none(), "{extra}");
+    }
+    let q = prepare("<script>void 0</script>", &["form-action 'self' *"]).unwrap();
+    assert!(!q.local_forms());
+}
+
+#[test]
+fn only_the_first_base_counts_and_only_where_the_policy_lets_it() {
+    let read = "<p id=x></p><script>const x=document.getElementById('x');
+        const said=()=>x.textContent+=' '+document.baseURI;said();
+        for(let i=0;i<2;i++){document.querySelector('base').remove();said()}</script>";
+    for (policy, href, seen) in [
+        (
+            "script-src 'unsafe-inline'",
+            "https://evil.test/",
+            " https://evil.test/ https://app.test/second/ https://cdn.test/own/",
+        ),
+        (
+            "base-uri 'self'; script-src 'unsafe-inline'",
+            "https://evil.test/",
+            " https://app.test/ https://app.test/second/ https://app.test/",
+        ),
+        (
+            "base-uri 'self' cdn.test; script-src 'unsafe-inline'",
+            "https://evil.test/",
+            " https://app.test/ https://app.test/second/ https://cdn.test/own/",
+        ),
+        (
+            "base-uri cdn.test/own/; script-src 'unsafe-inline'",
+            "/first/",
+            " https://app.test/ https://app.test/ https://cdn.test/own/",
+        ),
+    ] {
+        let html = format!(
+            "<base href='{href}'><base href=/second/><base href=https://cdn.test/own/>{read}"
+        );
+        let page = prepare(&html, &[policy]).unwrap();
+        let admitted = !seen.starts_with(" https://app.test/ ");
+        assert_eq!(page.base().is_some(), admitted, "{policy}");
+        let options = EngineOptions {
+            hash_key: [1, 2],
+            stress: false,
+            verify: true,
+            print: false,
+        };
+        let mut session = page.start(options, &mut Clock::default()).unwrap();
+        let published = session.snapshot(&Budget::new(8 << 20).unwrap()).unwrap();
+        assert_eq!(first(&published, by_id(&published, "x")), seen, "{policy}");
+        let last = seen.rsplit(' ').next();
+        assert_eq!(
+            session.base().unwrap().map(|url| url.text()).as_deref(),
+            last,
+            "{policy}"
+        );
     }
 }
 
@@ -222,7 +275,7 @@ fn nonce_admitted_async_entry_keeps_base_without_granting_imports() {
     q.enable_dynamic_import(1);
     let mut s = start_graph(q).unwrap();
     let mut req = s.take_import().unwrap().unwrap();
-    assert_eq!(req.base(), Some("/pkg/"));
+    assert_eq!(req.base().unwrap().text(), "https://app.test/pkg/");
     req.reject();
     assert!(s.deliver_import(&mut Clock::default(), req).unwrap());
 }

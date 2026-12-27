@@ -1,5 +1,5 @@
-//! CSP3 source lists for what a scripted page loads without running it:
-//! pictures, style sheets and fonts.
+//! CSP3 source lists for what a scripted page asks for without running
+//! it: pictures, style sheets and fonts, its base and where its forms go.
 use super::Policy;
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_js::Termination;
@@ -10,6 +10,10 @@ pub enum Resource {
     Image,
     Style,
     Font,
+    /// The URL a `base` element names.
+    Base,
+    /// Where a form is sent.
+    Form,
 }
 
 /// One policy's effective lists, its fallbacks applied. None is a kind the
@@ -19,13 +23,28 @@ pub(super) struct Lists {
     pub image: Option<BudgetString>,
     pub style: Option<BudgetString>,
     pub font: Option<BudgetString>,
+    pub base: Option<BudgetString>,
+    pub form: Option<BudgetString>,
 }
 
-/// What every enforced policy of one page allows it to load. It outlives
-/// the parse, for the requests made once scripts have run.
+impl Lists {
+    fn of(&self, kind: Resource) -> Option<&str> {
+        match kind {
+            Resource::Image => self.image.as_deref(),
+            Resource::Style => self.style.as_deref(),
+            Resource::Font => self.font.as_deref(),
+            Resource::Base => self.base.as_deref(),
+            Resource::Form => self.form.as_deref(),
+        }
+    }
+}
+
+/// What every enforced policy of one page allows it to ask for. It
+/// outlives the parse, for the requests made once scripts have run.
 pub struct Resources {
     page: Url,
     lists: BudgetVec<Lists>,
+    upgrades: bool,
 }
 
 impl Resources {
@@ -33,10 +52,11 @@ impl Resources {
     /// once one has refused a field.
     pub fn of<'a>(
         b: &Budget,
-        page: Url,
+        page: &Url,
         policies: impl Iterator<Item = &'a Policy>,
     ) -> Result<Self, Termination> {
         let mut lists = BudgetVec::new(b)?;
+        let mut upgrades = false;
         let copy = |list: &Option<BudgetString>| {
             list.as_ref()
                 .map(|list| BudgetString::copy(b, list))
@@ -49,34 +69,107 @@ impl Resources {
                     image: Some(BudgetString::new(b)?),
                     style: Some(BudgetString::new(b)?),
                     font: Some(BudgetString::new(b)?),
+                    base: Some(BudgetString::new(b)?),
+                    form: Some(BudgetString::new(b)?),
                 })?;
                 continue;
             }
+            upgrades |= policy.upgrades();
             for from in policy.lists() {
                 lists.try_push(Lists {
                     image: copy(&from.image)?,
                     style: copy(&from.style)?,
                     font: copy(&from.font)?,
+                    base: copy(&from.base)?,
+                    form: copy(&from.form)?,
                 })?;
             }
         }
-        Ok(Self { page, lists })
+        Ok(Self {
+            page: copy_url(b, page)?,
+            lists,
+            upgrades,
+        })
+    }
+
+    /// What a form's navigation keeps of these once the page is gone, in
+    /// `b`: the lists of where it may go, and whether it is upgraded.
+    /// None where neither says anything.
+    pub fn forms(&self, b: &Budget) -> Result<Option<Self>, Termination> {
+        if !self.upgrades && !self.judges(Resource::Form) {
+            return Ok(None);
+        }
+        let mut lists = BudgetVec::new(b)?;
+        for list in self.lists.iter().filter_map(|lists| lists.form.as_ref()) {
+            lists.try_push(Lists {
+                form: Some(BudgetString::copy(b, list)?),
+                ..Lists::default()
+            })?;
+        }
+        Ok(Some(Self {
+            page: copy_url(b, &self.page)?,
+            lists,
+            upgrades: self.upgrades,
+        }))
+    }
+
+    /// Whether a policy has a list for `kind`.
+    pub fn judges(&self, kind: Resource) -> bool {
+        self.lists.iter().any(|lists| lists.of(kind).is_some())
     }
 
     /// Whether every policy lets the page ask `url`. Judge each redirect
     /// anew: `redirected` leaves out the paths of the lists, as CSP3 has
     /// it, so that no answer tells a page where another site redirects.
+    /// An address `upgraded` changes is judged as changed.
     pub fn admits(&self, kind: Resource, url: &Url, redirected: bool) -> bool {
         self.lists.iter().all(|lists| {
-            let list = match kind {
-                Resource::Image => &lists.image,
-                Resource::Style => &lists.style,
-                Resource::Font => &lists.font,
-            };
-            list.as_ref()
+            lists
+                .of(kind)
                 .is_none_or(|list| matches(list, &self.page, url, redirected))
         })
     }
+
+    /// The base that the `href` of a `base` element gives `page`, the
+    /// page's address now; none where it does not count.
+    pub fn base(&self, page: &Url, href: &str) -> Option<Url> {
+        page.base(href)
+            .filter(|url| self.admits(Resource::Base, url, false))
+    }
+
+    /// Whether the page's own requests and forms go to `https` instead of
+    /// `http`, redirects too.
+    pub fn upgrades(&self) -> bool {
+        self.upgrades
+    }
+
+    /// `url` as the page's requests and forms ask it.
+    pub fn upgraded(&self, url: Url) -> Url {
+        if self.upgrades {
+            url.upgraded()
+        } else {
+            url
+        }
+    }
+
+    /// `url` as a link the page followed asks it: only its own host is
+    /// known to answer there.
+    pub fn followed(&self, url: Url) -> Url {
+        if url.same_host(&self.page) && url.other_port() == self.page.other_port() {
+            self.upgraded(url)
+        } else {
+            url
+        }
+    }
+}
+
+fn copy_url(b: &Budget, url: &Url) -> Result<Url, Termination> {
+    url.copy_with(|len| {
+        let mut text = Default::default();
+        td_alloc::reserve_string_in(b, &mut text, len).ok()?;
+        Some(text)
+    })
+    .ok_or(Termination::OutOfMemory)
 }
 
 /// CSP3 "Does url match source list in origin with redirect count?". An
@@ -92,7 +185,14 @@ fn expression(one: &str, page: &Url, url: &Url, redirected: bool) -> Option<bool
         return Some(true);
     }
     if one.eq_ignore_ascii_case("'self'") {
-        return Some(url.origin() == page.origin());
+        // A page over `http` is itself over `https` too.
+        return Some(
+            url.origin() == page.origin()
+                || !page.https
+                    && url.https
+                    && url.same_host(page)
+                    && url.other_port() == page.other_port(),
+        );
     }
     let (scheme, rest) = match one.split_once("://") {
         Some((scheme, rest)) => (Some(scheme), rest),
@@ -155,9 +255,8 @@ fn host_matches(pattern: &str, host: &str) -> Option<bool> {
 }
 
 fn port_matches(port: Option<&str>, url: &Url) -> Option<bool> {
-    let default = if url.https { 443 } else { 80 };
     match port {
-        None => Some(url.destination.port == default),
+        None => Some(url.other_port().is_none()),
         Some("*") => Some(true),
         Some(port) => {
             if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {

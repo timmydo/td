@@ -131,7 +131,9 @@ pub(super) fn saved(
         ),
         // GET only. A POST answer is eligible only while held.
         Payload::Get(first, screen) => {
-            match fetch::download(screen, fetcher, cookies, url, *first, &|| state.stopped()) {
+            match fetch::download(screen, fetcher, cookies, url, first.share(), &|| {
+                state.stopped()
+            }) {
                 Ok((loaded, stream)) if save::complete(loaded.reply.status) => {
                     let reply = loaded.reply;
                     let disposition = reply

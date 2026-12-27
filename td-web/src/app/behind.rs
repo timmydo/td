@@ -62,7 +62,7 @@ impl App {
         if entry.source || entry.posted.is_some() {
             return None;
         }
-        let first = entry.resume?;
+        let first = entry.resume.as_ref()?.share();
         let budget = &self.window_budget;
         let url = copy_url(budget, &entry.url)?;
         let site = td_alloc::string_in(budget, &url.destination.host).ok()?;

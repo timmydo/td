@@ -275,6 +275,10 @@ impl Fonts {
             for source in readable {
                 let joined = subresource::join_in_sheet(joined_against.as_deref(), source.url());
                 if let Some(Reference::Fetch { url, .. }) = joined {
+                    let url = match access.as_ref() {
+                        Some(a) => a.asked(url),
+                        None => url,
+                    };
                     if access.as_ref().is_some_and(|a| !a.admits(&url, false)) {
                         continue;
                     }
@@ -588,7 +592,10 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         url,
                         ask,
                         &gone,
-                        access.map(|a| fetch::RequestPolicy::granted(a.origin(), &judge)),
+                        access.map(|a| {
+                            fetch::RequestPolicy::granted(a.origin(), &judge)
+                                .upgrading(a.upgrades())
+                        }),
                     )
                 }
                 Err(_) => Err(Failure::Fetch),

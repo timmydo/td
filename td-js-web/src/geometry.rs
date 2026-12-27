@@ -148,6 +148,11 @@ impl<'a> LayoutSource<'a> {
         self.0.project(memory, previous, true)
     }
 
+    /// The page's judged base; none without a `base` element.
+    pub fn base(&self) -> Result<Option<td_alloc::BudgetShared<td_url::Url>>, Termination> {
+        Ok(self.0.base()?)
+    }
+
     pub fn canvas(&self, node: NodeId) -> Option<crate::Canvas<'a>> {
         self.0.canvases.as_ref()?.read(self.0.tree.document(), node)
     }

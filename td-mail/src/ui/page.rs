@@ -1178,11 +1178,8 @@ impl Paged {
         let laid = self.page.laid.as_deref().ok_or("no page is laid out")?;
         let &(node, _) = laid.links().get(at).ok_or("no such link")?;
         let tree = laid.tree();
-        let href = tree.href(node).ok_or("the link names no target")?.trim();
-        let base = tree
-            .base()
-            .and_then(|base| td_url::Url::parse(base.trim()).ok());
-        let (url, fragment) = match base {
+        let href = tree.href(node).ok_or("the link names no target")?;
+        let (url, fragment) = match tree.absolute_base() {
             Some(base) => fetched(&self.budget, td_url::resolve(&base, href)?)?,
             None => {
                 let https = td_url::Url::parse(NO_BASE_HTTPS)?;

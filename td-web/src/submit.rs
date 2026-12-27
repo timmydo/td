@@ -587,35 +587,6 @@ fn multipart_from(
     Err(Refusal::Boundary)
 }
 
-/// Whether `url`'s host is this machine's: `localhost` itself,
-/// a loopback IPv4 address or `::1`, to which a password sent
-/// unencrypted is not
-/// asked about.
-pub fn local(url: &Url) -> bool {
-    let host = url
-        .destination
-        .host
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    // A loopback IPv4 address, written as one: four octets, the first
-    // 127; a DNS name whose first label is `127` is not.
-    let octet = |o: &str| {
-        !o.is_empty()
-            && o.len() <= 3
-            && o.bytes().all(|b| b.is_ascii_digit())
-            && o.parse::<u16>().is_ok_and(|n| n <= 255)
-    };
-    let (mut count, mut all) = (0usize, true);
-    for o in host.split('.') {
-        count += 1;
-        all &= octet(o);
-    }
-    let loopback_v4 = count == 4 && all && host.split('.').next() == Some("127");
-    // `localhost` alone: td's hosts file maps it, not names under it,
-    // which the network's resolver may answer.
-    host.eq_ignore_ascii_case("localhost") || loopback_v4 || host == "::1"
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
@@ -959,24 +930,5 @@ mod tests {
             "x".repeat(MAX_URL)
         );
         assert_eq!(sent(&long, None).err(), Some(Refusal::TooLong));
-    }
-
-    #[test]
-    fn this_machines_hosts_are_local() {
-        for (url, is) in [
-            ("http://localhost/", true),
-            ("http://LocalHost:8080/", true),
-            ("http://app.localhost/", false),
-            ("http://127.evil.example/", false),
-            ("http://127.0.0.1.nip.io/", false),
-            ("http://127.1.2.3/", true),
-            ("http://127.0.0.1/", true),
-            ("http://[::1]/", true),
-            ("http://example.org/", false),
-            ("http://notlocalhost/", false),
-            ("http://10.0.0.1/", false),
-        ] {
-            assert_eq!(local(&Url::parse(url).unwrap()), is, "{url}");
-        }
     }
 }

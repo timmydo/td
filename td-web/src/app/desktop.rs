@@ -158,9 +158,10 @@ impl Snapshot {
         before: &td_page::tree::Tree,
         after: &td_page::tree::Tree,
     ) -> bool {
-        self.links.iter().flatten().any(|link| {
-            before.base() != after.base() || before.href(link.node) != after.href(link.node)
-        })
+        self.links
+            .iter()
+            .flatten()
+            .any(|link| !before.same_base(after) || before.href(link.node) != after.href(link.node))
     }
 }
 

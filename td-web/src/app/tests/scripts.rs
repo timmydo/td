@@ -58,6 +58,7 @@ mod controls;
 mod foreign;
 mod geometry;
 mod left_out;
+mod policy;
 mod resources;
 mod sheets;
 mod submission;
@@ -918,11 +919,14 @@ fn script_admission_precedes_every_external_request() {
         (true, 200, &policy, ""),
         (true, 200, HTML, "<meta http-equiv=content-security-policy>"),
         (true, 200, HTML, "<base href='https://elsewhere.example/'>"),
-        (true, 200, HTML, "<base href='javascript:'>"),
     ] {
         let (_, table) = visit(enabled, status, headers, &format!("{markup}{tail}"));
         assert_eq!(table.urls(), [HERE]);
     }
+    // Such a base is none, and the page's own address stands.
+    let html = format!("{markup}<base href='javascript:'>");
+    let (_, table) = visit(true, 200, HTML, &html);
+    assert_eq!(table.urls(), [HERE, "https://example.org/x.js"]);
     let (mut app, table) = visit(
         true,
         200,

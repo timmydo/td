@@ -361,7 +361,7 @@ impl Out {
     /// A link's opening tag, its `href` joined against `base`: an
     /// address td-web fetches written whole, another as written.
     fn link(&mut self, element: &Element, base: &Url) {
-        let href = element.attribute("href").unwrap_or_default().trim();
+        let href = element.attribute("href").unwrap_or_default();
         self.whole(|out| {
             out.put("<a");
             out.id(element);

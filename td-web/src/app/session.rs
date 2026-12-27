@@ -10,11 +10,15 @@ const ACTIVE: u8 = 2;
 const CROSS_SITE: u8 = 4;
 const PUBLIC: u8 = 8;
 
-fn entry_to_save(entry: &Entry) -> Option<(&Url, Option<&str>, fetch::Resent)> {
+fn entry_to_save(entry: &Entry) -> Option<(&Url, Option<&str>, &fetch::Resent)> {
     if entry.posted.is_some() || entry.source {
         return None;
     }
-    Some((&entry.url, entry.fragment.as_deref(), entry.resume?))
+    Some((
+        &entry.url,
+        entry.fragment.as_deref(),
+        entry.resume.as_ref()?,
+    ))
 }
 
 impl App {
@@ -61,7 +65,7 @@ impl App {
         self.message = Some(Cow::Borrowed(message));
     }
 
-    fn active_to_save(&self) -> Option<(&Url, Option<&str>, fetch::Resent)> {
+    fn active_to_save(&self) -> Option<(&Url, Option<&str>, &fetch::Resent)> {
         if let Some(load) = self
             .loading
             .as_ref()
@@ -70,7 +74,7 @@ impl App {
             return (load.posted.is_none() && !load.source).then_some((
                 &load.url,
                 load.fragment.as_deref(),
-                load.request,
+                &load.request,
             ));
         }
         let shown = self
@@ -86,11 +90,11 @@ impl App {
         Some((
             shown.visible_url()?,
             shown.fragment.as_deref(),
-            shown.doc.resume?,
+            shown.doc.resume.as_ref()?,
         ))
     }
 
-    fn session_rows(&self, mut emit: impl FnMut(&[u8], &[u8])) {
+    pub(super) fn session_rows(&self, mut emit: impl FnMut(&[u8], &[u8])) {
         for (at, tab) in self.tabs.iter().enumerate() {
             let address = match tab {
                 Some(tab) => tab.here.as_ref().and_then(entry_to_save),
@@ -99,8 +103,8 @@ impl App {
             let Some((url, fragment, request)) = address else {
                 continue;
             };
-            // The session format cannot carry a form's redirect restriction.
-            if request.local_form {
+            // The session format cannot carry the rules of a form's page.
+            if request.forms.is_some() {
                 continue;
             }
             let mut flags = if self.tabs.pinned(at) { PIN } else { 0 };
@@ -241,7 +245,7 @@ fn restored(budget: &Budget, value: &[u8], flags: u8) -> Option<Parked> {
         encoding: None,
         context,
         resume: Some(fetch::Resent {
-            local_form: false,
+            forms: None,
             context,
             public: flags & PUBLIC != 0,
             tainted: false,

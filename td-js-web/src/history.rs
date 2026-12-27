@@ -28,7 +28,7 @@ pub(super) struct History {
     pending: BudgetVec<Motion>,
 }
 
-fn without_hash(url: &str) -> &str {
+pub(super) fn without_hash(url: &str) -> &str {
     url.split_once('#').map_or(url, |(base, _)| base)
 }
 

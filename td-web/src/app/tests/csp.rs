@@ -235,15 +235,16 @@ fn forge_policy_blocks_bases_and_foreign_form_destinations() {
             );
             assert!(app.current.doc.script.is_some());
             assert!(page_text(&app).contains(DOC), "{}", page_text(&app));
-            assert_eq!(laid(&app).tree().base(), None);
+            let page = Url::parse(DOC).unwrap();
+            assert_eq!(*laid(&app).tree().base(&page), page);
             app.submit_form(by_id(&app, "f"), Some(by_id(&app, "b")));
             assert!(app.current.pending.is_none());
             if allowed {
-                assert!(app.loading.as_ref().unwrap().request.local_form);
+                assert!(app.loading.as_ref().unwrap().request.forms.is_some());
             }
             settle(&mut app);
             if allowed {
-                assert!(app.current.doc.resume.unwrap().local_form);
+                assert!(app.current.doc.resume.as_ref().unwrap().forms.is_some());
                 app.reload();
                 settle(&mut app);
                 assert_eq!(table.urls().len(), 3);
@@ -280,7 +281,7 @@ fn interrupted_local_form_keeps_its_redirect_rule_across_tabs() {
     assert!(app.new_tab(false));
     app.show_tab(0);
     settle(&mut app);
-    assert!(app.current.doc.resume.unwrap().local_form);
+    assert!(app.current.doc.resume.as_ref().unwrap().forms.is_some());
     assert!(table
         .urls()
         .iter()
@@ -295,9 +296,8 @@ fn policy_refusal_precedes_any_external_request() {
     let many = "script-src *, ".repeat(33);
     for extra in [
         "sandbox allow-scripts",
-        "base-uri 'self'",
         "trusted-types",
-        "form-action 'none'",
+        "require-sri-for script",
         "",
         large.as_str(),
         many.as_str(),

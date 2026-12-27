@@ -22,27 +22,13 @@ pub(super) fn canonical_document(value: &str) -> Option<Url> {
         .filter(|url| value.strip_prefix(url.origin()) == Some(url.path_and_query()))
 }
 
-// Match td-web's link base. A bad first base falls back to the document
-// URL without considering later elements.
+/// The text of a page's judged base.
 pub(super) fn base<'a>(
-    address: &'a str,
-    href: &str,
+    url: &Url,
     call: &mut Binding<'_>,
     out: &'a mut BudgetString,
 ) -> Result<Reply<'a>, BindingError> {
-    if href.len() > MAX_URL {
-        return Ok(Reply::Text(address));
-    }
-    call.charge((address.len() + href.len()) as u32);
-    let Ok(url) = Url::parse(address.split_once('#').map_or(address, |(url, _)| url))
-        .and_then(|doc| Url::join(&doc, href))
-    else {
-        return Ok(Reply::Text(address));
-    };
-    // Normalization can add a slash before a query.
-    if url.origin().len() + url.path_and_query().len() > MAX_URL {
-        return Ok(Reply::Text(address));
-    }
+    call.charge((url.origin().len() + url.path_and_query().len()) as u32);
     out.clear();
     out.try_push_str(url.origin()).map_err(Termination::from)?;
     out.try_push_str(url.path_and_query())

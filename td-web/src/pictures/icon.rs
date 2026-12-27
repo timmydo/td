@@ -46,7 +46,7 @@ fn candidates(tree: &Tree) -> Option<impl Iterator<Item = &str>> {
         {
             return None;
         }
-        let href = e.attribute("href")?.trim();
+        let href = e.attribute("href")?.trim_matches(|c: char| c <= ' ');
         (!href.is_empty() && href.len() <= 2048).then_some(href)
     });
     Some(candidates.take(8))
@@ -60,25 +60,19 @@ pub(crate) fn same_sources(before: &Tree, after: &Tree) -> bool {
         .eq(candidates(after).into_iter().flatten())
 }
 
-pub(super) fn find(tree: &Tree, page: &Url) -> Option<Url> {
+/// `asked` gives the address asked for a named one instead.
+pub(super) fn find(tree: &Tree, page: &Url, asked: impl Fn(Url) -> Url) -> Option<Url> {
     if !page.https {
         return None;
     }
     let mut candidates = candidates(tree)?.peekable();
     candidates.peek()?;
-    let base = match tree.base() {
-        Some(href) => match td_url::resolve(page, href).ok()? {
-            Reference::Fetch { url, .. } => Some(url),
-            Reference::Other { .. } => return None,
-        },
-        None => None,
-    };
+    let base = tree.base(page);
     candidates.find_map(|href| {
-        let Reference::Fetch { url, .. } =
-            td_url::resolve(base.as_ref().unwrap_or(page), href).ok()?
-        else {
+        let Reference::Fetch { url, .. } = td_url::resolve(&base, href).ok()? else {
             return None;
         };
+        let url = asked(url);
         (url.origin() == page.origin()).then_some(url)
     })
 }

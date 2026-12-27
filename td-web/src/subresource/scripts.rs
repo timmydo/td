@@ -3,7 +3,7 @@ use super::{blocking, cookies, fetch, Ask, Blocking, Kind, Screen, Site, Slots, 
 use crate::left_out::Reason;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use td_alloc::BudgetString;
+use td_alloc::{BudgetShared, BudgetString};
 use td_charset::Encoding;
 use td_js_web::{
     script::{check_strict_response, resolve, LeftOut, Loss, ModuleSource},
@@ -111,18 +111,27 @@ struct Loader<'a> {
     // An import worker already holds one slot for its graph.
     slots: Option<&'a Slots>,
     page: &'a Url,
-    base: Option<&'a Url>,
+    base: &'a Url,
     encoding: Encoding,
     deadline: Instant,
     stopped: &'a AtomicBool,
     attempts: usize,
     tally: &'a Tally,
+    upgrades: bool,
 }
 
 /// Why a script is not had, and the address refused, if that is why.
 type Refused = (Loss, Option<Url>);
 
 impl Loader<'_> {
+    fn asked(&self, url: Url) -> Url {
+        if self.upgrades {
+            url.upgraded()
+        } else {
+            url
+        }
+    }
+
     /// Whether `supply` took the script at `url`.
     fn load(
         &mut self,
@@ -131,6 +140,7 @@ impl Loader<'_> {
         pin: Option<Pin>,
         supply: impl FnOnce(&Url, &str) -> bool,
     ) -> Result<bool, Refused> {
+        let url = self.asked(url);
         let foreign = url.origin() != self.page.origin();
         if let Err(why) = self.home(&url) {
             if pin.is_none() {
@@ -176,7 +186,7 @@ impl Loader<'_> {
             url,
             ask,
             &|| self.cancelled(),
-            Some(policy),
+            Some(policy.upgrading(self.upgrades)),
         ) {
             Ok((loaded, _)) => loaded,
             Err(fetch::Failure::Blocked) => return Err((Loss::Blocked, None)),
@@ -254,9 +264,9 @@ impl ModuleSource for Loader<'_> {
                 parent = Url::parse(text).map_err(|_| Loss::Failed)?;
                 &parent
             }
-            None => self.base.ok_or(Loss::Failed)?,
+            None => self.base,
         };
-        let url = resolve(base, reference).ok_or(Loss::Failed)?;
+        let url = self.asked(resolve(base, reference).ok_or(Loss::Failed)?);
         if let Err(why) = self.home(&url) {
             out.clear();
             let _ = out.try_push_str(url.origin());
@@ -323,14 +333,11 @@ pub(super) fn gather(
         text.as_str(),
         site.host(),
     );
-    let resolved;
-    let base = match prepared.base() {
-        None => Some(page),
-        Some(reference) => {
-            resolved = resolve(page, reference);
-            resolved.as_ref()
-        }
+    let Ok(judged) = prepared.base().map(BudgetShared::try_clone).transpose() else {
+        return;
     };
+    let base = judged.as_deref().unwrap_or(page);
+    let upgrades = prepared.rules().is_some_and(|rules| rules.upgrades());
     let mut loader = Loader {
         screen,
         fetcher: fetcher.as_ref(),
@@ -344,33 +351,32 @@ pub(super) fn gather(
         stopped,
         attempts: 0,
         tally,
+        upgrades,
     };
-    if let Some(base) = base {
-        while !loader.cancelled() {
-            let Some((node, reference, integrity)) = prepared.next_with_integrity() else {
-                break;
-            };
-            let asked = match integrity {
-                Some(value) => match (Pin::parse(value), Url::parse(reference)) {
-                    (Some(pin), Ok(url)) => Ok((url, Some(pin))),
-                    (Some(_), Err(_)) => Err(Loss::Failed),
-                    (None, _) => Err(Loss::Left(LeftOut::Form)),
-                },
-                None => resolve(base, reference)
-                    .map(|url| (url, None))
-                    .ok_or(Loss::Failed),
-            };
-            let came = asked.map_err(|why| (why, None)).and_then(|(url, pin)| {
-                loader.load(url, encoding, pin, |at, body| {
-                    blocking::page_text(at, prepared.budget())
-                        .is_ok_and(|text| prepared.supply_at(node, body, &text))
-                })
-            });
-            match came {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err((why, at)) => loader.lost(why, at.as_ref().map(Url::origin)),
-            }
+    while !loader.cancelled() {
+        let Some((node, reference, integrity)) = prepared.next_with_integrity() else {
+            break;
+        };
+        let asked = match integrity {
+            Some(value) => match (Pin::parse(value), Url::parse(reference)) {
+                (Some(pin), Ok(url)) => Ok((url, Some(pin))),
+                (Some(_), Err(_)) => Err(Loss::Failed),
+                (None, _) => Err(Loss::Left(LeftOut::Form)),
+            },
+            None => resolve(base, reference)
+                .map(|url| (url, None))
+                .ok_or(Loss::Failed),
+        };
+        let came = asked.map_err(|why| (why, None)).and_then(|(url, pin)| {
+            loader.load(url, encoding, pin, |at, body| {
+                blocking::page_text(at, prepared.budget())
+                    .is_ok_and(|text| prepared.supply_at(node, body, &text))
+            })
+        });
+        match came {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err((why, at)) => loader.lost(why, at.as_ref().map(Url::origin)),
         }
     }
     // Prepared retains any termination. Session startup checks it before
@@ -399,15 +405,11 @@ pub(super) fn import(
         return None;
     }
     let site = Site::of(page, request.budget()).ok()?;
+    let upgrades = request.upgrades();
     let screen = Screen::subresource(blocking, Some(tally), Kind::Script, text, site.host());
-    let resolved;
-    let base = match request.base() {
-        None => Some(page),
-        Some(reference) => {
-            resolved = resolve(page, reference);
-            resolved.as_ref()
-        }
-    };
+    let judged = request.base().map(BudgetShared::try_clone);
+    let judged = judged.transpose().ok()?;
+    let base = judged.as_deref().unwrap_or(page);
     let mut loader = Loader {
         screen,
         fetcher: fetcher.as_ref(),
@@ -421,6 +423,7 @@ pub(super) fn import(
         stopped,
         attempts: 0,
         tally,
+        upgrades,
     };
     let gathered = request.gather(&mut loader);
     let late = overdue(gathered, deadline);

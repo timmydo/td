@@ -137,26 +137,50 @@ fn module_graph_and_dom_skip_foreign_bases() {
     };
     assert!(graph("https://site/#fragment").is_none());
     let queue = graph("https://[::1]:8443/?").unwrap();
-    assert_eq!(queue.base(), Some("/usable"));
+    assert_eq!(queue.base().unwrap().text(), "https://[::1]:8443/usable");
     check_queue(queue);
 }
 
 #[test]
-fn link_base_walk_accounts_for_visits_and_observes_cancellation() {
+fn link_base_walk_takes_the_first_and_observes_cancellation() {
     let p = page(
         "<p>abc</p><base id=b href='/used'><base href='/ignored'>",
         false,
     );
     let mut host = Clock::default();
-    let mut units = 0;
-    let base = dom::page_base(p.document(), &mut host, |n| units += n).unwrap();
+    let base = dom::page_base(p.document(), &mut host).unwrap();
     assert_eq!(base.map(|(_, href)| href), Some("/used"));
-    assert!(units >= 6);
     host.stop = true;
-    let mut spent = 0;
-    assert!(matches!(
-        dom::page_base(p.document(), &mut host, |n| spent += n),
-        Err(Termination::Cancelled)
-    ));
-    assert!(spent < units);
+    let cancelled = dom::page_base(p.document(), &mut host);
+    assert!(matches!(cancelled, Err(Termination::Cancelled)));
+}
+
+/// Two bases, none of them in the document, cost no walk of it. With
+/// both in it the walk that tells the first can be stopped.
+#[test]
+fn looking_for_the_first_of_two_bases_is_bounded() {
+    use td_html::document::mutable::Fuel;
+    let paragraphs = "<p>.".repeat(4096);
+    let markup = format!("{paragraphs}<i id=x></i><base id=a href=a/><base id=b href=b/>");
+    let mut p = page(&markup, false);
+    let [x, a, b] = ["x", "a", "b"].map(|id| by_id(p.document(), id));
+    let remove = |p: &mut Page, id| {
+        let parent = p.document().node(id).unwrap().parent().unwrap();
+        let fuel = &mut Fuel::new(64);
+        p.dom.tree.remove_child(parent, id, fuel).unwrap();
+    };
+    let mut host = Clock::default();
+    remove(&mut p, x);
+    host.stop = true;
+    let stopped = p.dom.settle_base(&mut host, |_| {});
+    assert_eq!(stopped, Err(Termination::Cancelled));
+    host.stop = false;
+    let mut looked = 0;
+    p.dom.settle_base(&mut host, |n| looked += n).unwrap();
+    assert!(looked > 4096, "{looked}");
+    remove(&mut p, a);
+    remove(&mut p, b);
+    looked = 0;
+    p.dom.settle_base(&mut host, |n| looked += n).unwrap();
+    assert_eq!(looked, 2);
 }

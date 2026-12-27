@@ -108,6 +108,7 @@ impl<'a> Layout<'a> {
             document,
             self.page,
             self.previous,
+            view.base()?,
             |id| Some((super::public(view.control(id)?), view.edited_text(id))),
             |id| {
                 if stopped.load(Ordering::SeqCst) {
@@ -493,7 +494,8 @@ mod tests {
         );
         let page = Budget::new(128 << 20).unwrap();
         let script = page.child(SCRIPT).unwrap();
-        let previous = Tree::parse(&source, Source::Markup, &page).unwrap();
+        let previous = td_html::document::parse(&source).unwrap();
+        let previous = Tree::from_snapshot_with_edits(previous, &page, None, |_| None).unwrap();
         let markup = BudgetShared::new(&page, BudgetString::copy(&page, &source).unwrap()).unwrap();
         let stopped = AtomicBool::new(false);
         let activity = Activity::new(Instant::now());

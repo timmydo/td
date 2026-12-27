@@ -277,17 +277,37 @@ offers integrity-bearing sources.
 A denied element stays out of both queues. If connect-src or its
 default disallows the origin, no Fetch binding is installed. String
 compilation requires the host grant and unsafe-eval when script-src
-or its default is present. The exact directive `base-uri 'none'` suppresses the base for
-startup requests, script URL resolution and every published snapshot,
-including one that acquires a base dynamically. For `form-action 'self'`
-the browser must apply `Prepared::local_forms` to the initial target
-and all redirects for the life of the script document. Both directives
-use the first occurrence in each policy. Other lists for either,
-a sandbox header, Trusted Types, require-sri-for or a
-transport upgrade or mixed-content rule disables script for this
-page. A script can change the link base even when no base element
-exists at startup. A meta sandbox is ignored. Unsupported syntax can refuse the
-page. Other directives do not supply script permissions.
+or its default is present. A sandbox header, Trusted Types or
+require-sri-for disables script for this page. A meta sandbox is
+ignored. Unsupported syntax can refuse the page. Other directives do
+not supply script permissions.
+
+`Prepared::rules` gives the page's base-uri and form-action lists
+beside those of `resources`, matched the same way. Neither falls back
+to default-src, and both use the first occurrence in each policy. The
+engine applies base-uri itself: to startup requests, script URL
+resolution, `baseURI` and what it hands on, also for a base acquired
+dynamically. Only the first `base` with an `href` is
+judged, once, against the address, without its fragment, that the
+document has when that element comes to be the first: at startup, or as
+scripts take out, put in or move it or one before it, also in one call
+and to the same place. A script can write no `href`, so none changes. A
+move in the history leaves the base as it was. The URL judged is what is
+handed on, parsed: `Prepared::base` and `ImportRequest::base` give it or none,
+where the document's address is the base, and `StoredSession::base` and
+`LayoutSource::base` give that address too, or none without a `base`
+element. A snapshot keeps the element, so a host takes the base for one
+from there and does not read the element's `href`. The host applies
+form-action to the initial target and all redirects of a form's
+navigation; `Resources::forms` is what it keeps for one that outlives
+the page. `Prepared::local_forms` tells of a list of exactly `'self'`.
+
+Under upgrade-insecure-requests `Resources::upgrades` holds, and
+`FetchRequest` and `ImportRequest` say so too. The host asks every
+`http` address over `https`, each hop, before it judges it
+(`Resources::upgraded`), and a link followed only at the page's own
+host and port (`Resources::followed`). block-all-mixed-content adds
+nothing: no HTTPS page is granted an `http` request.
 
 The host counts the script elements of the markup that do not run by
 exception: `PageHost::scripts` gives how many there are (`Step::Found`,
@@ -329,7 +349,9 @@ hop, telling whether a redirect led there. The host also holds each hop to
 HTTPS and public reach. Every policy must allow the URL.
 
 A list is matched as CSP3 has it ("Does url match source list"): the
-wildcard; schemes, `http` standing for `https` too; `'self'`; and
+wildcard; schemes, `http` standing for `https` too; `'self'`, the
+page's origin and, for a page over `http`, its `https` one, on the same
+port named or on the two schemes' own; and
 hosts with an optional scheme, leading `*.` for one label or more,
 port or `:*`, and path. A path ending in a slash names all below it,
 any other itself alone, percent-decoded piece by piece; after a
@@ -551,11 +573,14 @@ Node.baseURI, including on the document and detached nodes, uses
 the current document tree. As for td-web links, take the first HTML
 base with href outside foreign subtrees, ignoring detached template
 contents. Both the original script queue and the live base getter use
-this selection rule. For baseURI, join the reference against the
-current address without its fragment with td-url's Url::join. A missing or invalid
-reference, or either input or serialization over 2048 bytes,
-gives the document address.
-The walk charges the engine and checks host cancellation. The base
+this selection rule. The reference is joined as above, by td-url's
+`Url::base`, which reads it as `td_url::resolve` does. Without a `base`
+element the base is the document address, its fragment included; an
+invalid or refused reference, or either input or serialization over
+2048 bytes, gives that address too, as it was, fragment and all, when
+the element came to be the first. An admitted base is given without the
+fragment of its reference. Reading the base walks nothing; finding
+another first one charges the engine for its steps. The base
 does not change the fetched address, the fixed script queue, or any
 authority over storage, cookies and network requests.
 

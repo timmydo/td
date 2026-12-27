@@ -201,7 +201,8 @@ fn prepared_classics_accept_only_the_current_source_once() {
     let mut prepared = Session::prepare_classics(html, &memory, &mut h, true)
         .unwrap()
         .unwrap();
-    assert_eq!(prepared.base(), Some("/a/"));
+    // It has no address to join one to.
+    assert!(prepared.base().is_none());
     let (failed, reference) = prepared.next_source().unwrap();
     assert_eq!(reference, "missing");
     let (current, reference) = prepared.next_source().unwrap();
@@ -738,7 +739,7 @@ fn check_dynamic_namespace(isolate: bool) {
     let mut host = Clock::default();
     for _ in 0..2 {
         let mut req = session.take_import().unwrap().unwrap();
-        assert_eq!(req.base(), Some("/base/"));
+        assert_eq!(req.base().unwrap().text(), "https://app.test/base/");
         assert!(session.take_import().unwrap().is_none());
         req.gather(&mut source).unwrap();
         req.gather(&mut source).unwrap();

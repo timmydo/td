@@ -152,6 +152,8 @@ pub type Arrivals = [Option<Arrived>; MAX_SUBRESOURCES];
 
 /// What a sheet's fetch thread answers, each holding its slot until it is
 /// taken, so no page has more answers waiting than there are slots.
+/// Held by value: the mailbox has one place a slot for them.
+#[allow(clippy::large_enum_variant)]
 enum Answer {
     Came(Arrived),
     Refused(usize, Refused, Slot),
@@ -263,10 +265,12 @@ pub(crate) fn sheet_foreign(from: SheetBase, sheets: Option<&Sheets>) -> bool {
 pub(crate) fn join_in_sheet(sheet: Option<&Url>, text: &str) -> Option<Reference> {
     match sheet {
         Some(base) => td_url::resolve(base, text).ok(),
-        None => Url::parse(text.trim()).ok().map(|url| Reference::Fetch {
-            url,
-            fragment: None,
-        }),
+        None => Url::parse(text.trim_matches(|c: char| c <= ' '))
+            .ok()
+            .map(|url| Reference::Fetch {
+                url,
+                fragment: None,
+            }),
     }
 }
 
@@ -431,9 +435,12 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         url,
                         ask,
                         &gone,
-                        grant.as_ref().map(|g| match g.shared {
-                            true => RequestPolicy::granted(&g.origin, &judge),
-                            false => RequestPolicy::passive(&g.origin, &judge),
+                        grant.as_ref().map(|g| {
+                            let policy = match g.shared {
+                                true => RequestPolicy::granted(&g.origin, &judge),
+                                false => RequestPolicy::passive(&g.origin, &judge),
+                            };
+                            policy.upgrading(g.resources.upgrades())
                         }),
                     )
                 }

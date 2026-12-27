@@ -619,7 +619,11 @@ impl Dom {
                 } else {
                     Some(self.resolve(reference)?)
                 };
-                self.tree.insert_before(id, node, before, fuel)
+                let done = self.tree.insert_before(id, node, before, fuel);
+                if done.is_ok() {
+                    self.moved_base(node);
+                }
+                done
             }
             Remove => {
                 let child = self.resolve(call.number(2)?)?;
@@ -689,6 +693,7 @@ impl Dom {
                         matches!(n.kind(), NodeKind::DocumentFragment) && n.first_child().is_none()
                     });
                     self.tree.append_child(root, id, fuel).map_err(edit)?;
+                    self.moved_base(id);
                     moved |= !fresh && !empty;
                 }
                 root
@@ -706,7 +711,9 @@ impl Dom {
                     self.tree.insert_before(parent, node, first, fuel)
                 }
             }
-            .map_err(edit)
+            .map_err(edit)?;
+            self.moved_base(node);
+            Ok(())
         })();
         if result.is_err() {
             call.charge(count);

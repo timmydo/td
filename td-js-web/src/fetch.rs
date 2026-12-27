@@ -90,6 +90,8 @@ pub struct FetchRequest {
     pub body: Option<FetchBody>,
     pub credentials: FetchCredentials,
     pub same_origin_only: bool,
+    /// Ask an `http` address, and each redirect to one, over `https`.
+    pub upgrades: bool,
     pub reject_redirects: bool,
     /// An ordinary Fetch GET. The host may still supply a complete response.
     pub allow_stream: bool,
@@ -120,6 +122,7 @@ pub(super) struct Queue {
     pending: BudgetVec<Pending>,
     // Policies only describe same-origin connect permission.
     pub(super) same_origin_only: bool,
+    pub(super) upgrades: bool,
 }
 
 struct Pending {
@@ -144,6 +147,7 @@ impl Queue {
         Ok(Self {
             pending: td_alloc::BudgetVec::with_capacity(budget, SLOTS)?,
             same_origin_only: false,
+            upgrades: false,
         })
     }
 
@@ -336,6 +340,7 @@ impl Queue {
             body,
             credentials,
             same_origin_only,
+            upgrades: self.upgrades,
             reject_redirects,
             allow_stream,
         };

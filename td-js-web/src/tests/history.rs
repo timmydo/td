@@ -200,3 +200,212 @@ fn history_addresses_keep_module_identity_and_require_a_grant() {
     assert!(!plain.traverse(&mut clock, 1).unwrap());
     assert!(!plain.fragment(&mut clock, "test").unwrap());
 }
+
+fn under(policy: &str, markup: &str) -> (Site, Session) {
+    let mut site = Site::default();
+    let b = Budget::new(32 << 20).unwrap();
+    let mut read = crate::script::Policy::new(&b).unwrap();
+    assert!(read.header(policy));
+    let page = Session::prepare_with_policy(
+        markup,
+        &b,
+        &mut site,
+        true,
+        "https://app.test/a/home",
+        Some(&read),
+        |_, _| false,
+    )
+    .unwrap()
+    .unwrap();
+    let options = EngineOptions {
+        print: false,
+        hash_key: [17, 20],
+        verify: true,
+        stress: false,
+    };
+    let page = page.start(options, &mut site).unwrap();
+    (site, page)
+}
+
+#[test]
+fn a_fragment_does_not_cost_a_page_its_base() {
+    let (_, mut page) = under(
+        "base-uri 'self'; script-src 'unsafe-inline'",
+        "<base href=/second/><p id=x>.</p><script>
+            document.getElementById('x').firstChild.data=location.hash+' '+document.baseURI
+        </script>",
+    );
+    let published = page.snapshot(&Budget::new(8 << 20).unwrap()).unwrap();
+    let seen = first(&published, by_id(&published, "x"));
+    assert_eq!(seen, "#old%20id https://app.test/second/");
+    assert_eq!(
+        page.base().unwrap().unwrap().text(),
+        "https://app.test/second/"
+    );
+}
+
+/// The address that a base is joined to and judged at is the page's when
+/// the element came to count, in the page or by script.
+#[test]
+fn a_move_leaves_the_base_until_the_element_changes() {
+    for (policy, first, then) in [
+        ("img-src *", "/a/sub/", "/ok/new/"),
+        ("base-uri https://app.test/ok/", "/a/home", "/ok/new/"),
+        ("base-uri https://app.test/a/", "/a/sub/", "/ok/page"),
+    ] {
+        let (mut site, mut page) = under(
+            &format!("{policy}; script-src 'unsafe-inline'"),
+            "<base href=sub/><base href=new/><script>
+                const steps=[()=>history.pushState({},'','/ok/page'),
+                    ()=>document.querySelector('base').remove(),
+                    ()=>history.replaceState({},'','/other/')];
+                const go=()=>{if(steps.length){steps.shift()();setTimeout(go,0)}};
+                setTimeout(go,0)</script>",
+        );
+        let base = |page: &Session| page.base().unwrap().unwrap().path_and_query().to_owned();
+        let publish = |page: &mut Session| {
+            page.snapshot(&Budget::new(8 << 20).unwrap()).unwrap();
+        };
+        publish(&mut page);
+        assert_eq!(base(&page), first, "{policy}");
+        for (edited, now) in [(false, first), (true, then), (false, then)] {
+            page.run_due_timer(&mut site).unwrap();
+            let at = (page.errors(), page.history().unwrap().url.to_owned());
+            let said = format!("{policy} {at:?}");
+            assert_eq!(
+                (page.dirty(), base(&page)),
+                (edited, now.to_owned()),
+                "{said}"
+            );
+            publish(&mut page);
+        }
+        assert!(page.traverse(&mut site, -1).unwrap());
+        assert_eq!(base(&page), then, "{policy}");
+    }
+}
+
+/// The base belongs to the address the page has when its element comes
+/// to be the first, however it does; a script can write no `href`.
+#[test]
+fn a_base_that_comes_to_count_again_is_judged_again() {
+    const ANY: &str = "img-src *";
+    const OLD: &str = "base-uri https://app.test/a/";
+    const NEW: &str = "base-uri https://app.test/ok/";
+    let kept = [
+        (ANY, "/a/sub/"),
+        (OLD, "/a/sub/"),
+        (NEW, "/a/home#old%20id"),
+    ];
+    let again = [(ANY, "/ok/sub/"), (OLD, "/ok/page"), (NEW, "/ok/sub/")];
+    let other = [(ANY, "/ok/other/"), (OLD, "/ok/page"), (NEW, "/ok/other/")];
+    for (change, all) in [
+        ("", kept),
+        ("b.remove()", kept),
+        ("h.append(b)", kept),
+        ("try{a.setAttribute('href','sub/')}catch{}", kept),
+        ("try{a.removeAttribute('href')}catch{}", kept),
+        (
+            "try{h.insertAdjacentHTML('afterbegin','<base href=x/>')}catch{}",
+            kept,
+        ),
+        ("a.remove();h.prepend(a)", again),
+        ("h.prepend(a)", again),
+        ("h.insertBefore(a,h.firstChild)", again),
+        ("h.replaceChildren(a)", again),
+        ("h.append(a,b)", again),
+        ("h.remove();document.documentElement.prepend(h)", again),
+        ("document.documentElement.prepend(h)", again),
+        ("h.prepend(b);b.remove()", again),
+        ("h.prepend(b);h.append(b)", again),
+        ("a.remove()", other),
+        ("h.prepend(b)", other),
+        ("h.append(b,a)", other),
+    ] {
+        for (policy, at) in all {
+            let (_, mut page) = under(
+                &format!("{policy}; script-src 'unsafe-inline'"),
+                &format!(
+                    "<head><base id=a href=sub/><base id=b href=other/><body><p id=x>.</p>
+                    <script>const [a,b]=['a','b'].map(id=>document.getElementById(id));
+                        const h=document.head;
+                        history.pushState({{}},'','/ok/page');{change};
+                        document.getElementById('x').firstChild.data=document.baseURI</script>"
+                ),
+            );
+            let said = format!("{policy} {change}");
+            assert_eq!(page.errors(), 0, "{said}");
+            let published = page.snapshot(&Budget::new(8 << 20).unwrap()).unwrap();
+            let at = format!("https://app.test{at}");
+            assert_eq!(first(&published, by_id(&published, "x")), at, "{said}");
+            let base = page.base().unwrap().unwrap();
+            assert_eq!(base.text(), crate::history::without_hash(&at), "{said}");
+        }
+    }
+}
+
+/// Without a base the address is the base, its fragment too, and a base
+/// refused or no address leaves it the same.
+#[test]
+fn an_address_that_is_the_base_keeps_its_fragment() {
+    for base in ["", "<base href=//cdn.test/>", "<base href=javascript:x>"] {
+        let (_, mut page) = under(
+            "base-uri 'self'; script-src 'unsafe-inline'",
+            &format!(
+                "{base}<p id=x>.</p><script>document.getElementById('x').firstChild.data=
+                    document.baseURI+' '+(document.baseURI===location.href)</script>"
+            ),
+        );
+        let published = page.snapshot(&Budget::new(8 << 20).unwrap()).unwrap();
+        let seen = first(&published, by_id(&published, "x"));
+        assert_eq!(seen, "https://app.test/a/home#old%20id true", "{base}");
+    }
+}
+
+/// The spellings that one reader took for another site's address and
+/// another for a path of the page's own.
+#[test]
+fn a_base_is_handed_on_as_the_address_judged() {
+    let own = "https://app.test/a/";
+    for (href, base) in [
+        (
+            "\u{a0}https://cdn.test/d/",
+            Some("%C2%A0https://cdn.test/d/"),
+        ),
+        (
+            "\u{3000}https://cdn.test/d/",
+            Some("%E3%80%80https://cdn.test/d/"),
+        ),
+        ("ht\ttps://cdn\n.test/d/", None),
+        ("//cdn.test/d/", None),
+        (" \n d/\t", Some("d/")),
+    ] {
+        let markup = format!(
+            "<base href='{href}'><p id=x>.</p><script>
+                document.getElementById('x').firstChild.data=document.baseURI</script>"
+        );
+        let (_, mut page) = under("base-uri 'self'; script-src 'unsafe-inline'", &markup);
+        // Refused, the page's own address is the base, with its fragment
+        // where it is read as a text.
+        let fragment = if base.is_none() { "#old%20id" } else { "" };
+        let base = format!("{own}{}", base.unwrap_or("home"));
+        assert_eq!(page.base().unwrap().unwrap().text(), base, "{href:?}");
+        let published = page.snapshot(&Budget::new(8 << 20).unwrap()).unwrap();
+        let seen = first(&published, by_id(&published, "x"));
+        assert_eq!(seen, format!("{base}{fragment}"), "{href:?}");
+    }
+}
+
+#[test]
+fn a_base_is_judged_as_the_host_resolves_it() {
+    for (href, admitted) in [
+        ("/second/#top", true),
+        ("/a b/", true),
+        ("https://cdn.test/#top", false),
+        (&"a".repeat(2049), false),
+    ] {
+        let markup = format!("<base href='{href}'><script>1</script>");
+        let (_, page) = under("base-uri 'self'; script-src 'unsafe-inline'", &markup);
+        let own = page.base().unwrap().unwrap().text() == "https://app.test/a/home";
+        assert_eq!(own, !admitted, "{href}");
+    }
+}

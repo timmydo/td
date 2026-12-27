@@ -201,9 +201,25 @@ impl Url {
         Self::parse_within(&self.joined(location)?, max)
     }
 
+    /// The base a document at this address has for the `href` of its
+    /// `base` element, read as `resolve` reads any; none where that gives
+    /// no address, and then this one is the base.
+    pub fn base(&self, href: &str) -> Option<Self> {
+        // `resolve` copies it before it looks at the length.
+        if href.len() > MAX_URL {
+            return None;
+        }
+        match resolve(self, href).ok()? {
+            Reference::Fetch { url, .. } => {
+                (url.origin.len() + url.path.len() <= MAX_URL).then_some(url)
+            }
+            Reference::Other { .. } => None,
+        }
+    }
+
     /// `location` joined against this URL, as text.
     fn joined(&self, location: &str) -> Result<String, String> {
-        let location = location.trim();
+        let location = location.trim_matches(|c: char| c <= ' ');
         // `http:/x` or `https:x` is read differently by each parser; only
         // a scheme followed by `//` is taken as one.
         // A scheme begins with a letter (WHATWG), so `2024:notes` is a
@@ -309,6 +325,24 @@ fn parse_parts(text: &str, max: usize, names: Names) -> Result<Parts, String> {
     parse_after_scheme(scheme_is_https(scheme)?, rest, names)
 }
 
+/// `port`, none where it is the scheme's own.
+fn other_port(https: bool, port: u16) -> Option<u16> {
+    (port != if https { 443 } else { 80 }).then_some(port)
+}
+
+/// The port is named unless it is the scheme's.
+fn origin_text(https: bool, destination: &Destination) -> String {
+    let port = match other_port(https, destination.port) {
+        None => String::new(),
+        Some(port) => format!(":{port}"),
+    };
+    format!(
+        "{}://{}{port}",
+        if https { "https" } else { "http" },
+        destination.host
+    )
+}
+
 /// The authority, path and query after `scheme://`, already checked as
 /// `check_text` checks them.
 fn parse_after_scheme(https: bool, rest: &str, names: Names) -> Result<Parts, String> {
@@ -339,16 +373,7 @@ fn parse_after_scheme(https: bool, rest: &str, names: Names) -> Result<Parts, St
     };
     let destination = Destination::parse_with(&with_port, names)
         .map_err(|_| format!("{authority:?} is not a host with an optional port"))?;
-    let port = if destination.port == default {
-        String::new()
-    } else {
-        format!(":{}", destination.port)
-    };
-    let origin = format!(
-        "{}://{}{port}",
-        if https { "https" } else { "http" },
-        destination.host
-    );
+    let origin = origin_text(https, &destination);
     let tail = tail.split('#').next().unwrap_or_default();
     let (path, query) = match tail.split_once('?') {
         Some((path, query)) => (path, Some(query)),
@@ -540,6 +565,47 @@ impl Url {
     /// device.
     pub fn same_host(&self, other: &Url) -> bool {
         self.destination.host == other.destination.host
+    }
+
+    /// The port, none where it is the scheme's own, as the URL standard
+    /// has it: so the ports of addresses of two schemes compare.
+    pub fn other_port(&self) -> Option<u16> {
+        other_port(self.https, self.destination.port)
+    }
+
+    /// Whether the host is this machine's: `localhost` itself, a loopback
+    /// IPv4 address or `::1`.
+    pub fn is_local(&self) -> bool {
+        let host = self.destination.host.as_str();
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        // A loopback IPv4 address, written as one: four octets, the first
+        // 127; a DNS name whose first label is `127` is not.
+        let v4 = host
+            .parse::<core::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback());
+        // `localhost` alone: td's hosts file maps it, not names under it,
+        // which the network's resolver may answer.
+        v4 || host.eq_ignore_ascii_case("localhost") || host == "::1"
+    }
+
+    /// The address asked at instead, as a page's
+    /// `upgrade-insecure-requests` has it: the same over `https`. One of
+    /// this machine, which needs no certificate, stays as it is. It can be
+    /// a byte longer than `parse` takes, and is still no `http` address.
+    pub fn upgraded(self) -> Self {
+        if self.https || self.is_local() {
+            return self;
+        }
+        let mut destination = self.destination;
+        if destination.port == 80 {
+            destination.port = 443;
+        }
+        Self {
+            https: true,
+            origin: origin_text(true, &destination),
+            destination,
+            path: self.path,
+        }
     }
 }
 
@@ -1153,6 +1219,21 @@ mod tests {
     }
 
     #[test]
+    fn a_port_is_none_where_it_is_the_schemes_own() {
+        for (url, port) in [
+            ("http://a.test/", None),
+            ("http://a.test:80/", None),
+            ("http://a.test:443/", Some(443)),
+            ("https://a.test/", None),
+            ("https://a.test:443/", None),
+            ("https://a.test:80/", Some(80)),
+            ("https://[::1]:8080/", Some(8080)),
+        ] {
+            assert_eq!(Url::parse(url).unwrap().other_port(), port, "{url}");
+        }
+    }
+
+    #[test]
     fn a_host_is_the_same_whatever_the_scheme() {
         let plain = Url::parse("http://192.0.2.1/").unwrap();
         let secure = Url::parse("https://192.0.2.1:8443/setup").unwrap();
@@ -1165,6 +1246,33 @@ mod tests {
         match reference {
             Reference::Fetch { url, fragment } => (url.text(), fragment),
             Reference::Other { scheme } => panic!("{scheme} is not fetched"),
+        }
+    }
+
+    #[test]
+    fn a_location_and_a_base_lose_only_ascii_space_at_their_ends() {
+        let page = Url::parse("https://example.org/docs/page").unwrap();
+        for space in ["\u{a0}", "\u{3000}"] {
+            let text = format!("{space}https://other.org/d/");
+            assert!(page.join(&text).is_err(), "{text:?}");
+            let base = page.base(&text).unwrap();
+            assert_eq!(base.origin(), page.origin(), "{text:?}");
+        }
+        for text in [" //other.org/d/\n", "\u{1}ht\ttps://other\n.org/d/ "] {
+            let base = page.base(text).unwrap();
+            assert_eq!(base.text(), "https://other.org/d/", "{text:?}");
+        }
+        assert_eq!(
+            page.join(" //other.org/d/\n").unwrap().path_and_query(),
+            "/d/"
+        );
+        for text in [
+            "data:,x",
+            "ftp://other.org/",
+            "https://",
+            &"a".repeat(MAX_URL),
+        ] {
+            assert_eq!(page.base(text), None, "{text:.20}");
         }
     }
 
@@ -1283,5 +1391,45 @@ mod tests {
         }
         assert!(address(" \t").unwrap_err().contains("no address"));
         assert!(address("exa mple.org").is_err());
+    }
+
+    #[test]
+    fn this_machines_hosts_are_local() {
+        for (url, is) in [
+            ("http://localhost/", true),
+            ("http://LocalHost:8080/", true),
+            ("http://app.localhost/", false),
+            ("http://127.evil.example/", false),
+            ("http://127.0.0.1.nip.io/", false),
+            ("http://127.1.2.3/", true),
+            ("http://127.0.0.1/", true),
+            ("http://[::1]/", true),
+            ("http://example.org/", false),
+            ("http://notlocalhost/", false),
+            ("http://10.0.0.1/", false),
+        ] {
+            assert_eq!(Url::parse(url).unwrap().is_local(), is, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_insecure_address_is_upgraded_in_place() {
+        for (url, upgraded) in [
+            ("http://example.org/a?b", "https://example.org/a?b"),
+            ("http://example.org:80/", "https://example.org/"),
+            ("http://example.org:443/", "https://example.org/"),
+            ("http://example.org:8080/", "https://example.org:8080/"),
+            ("https://example.org:80/", "https://example.org:80/"),
+            ("http://localhost:8080/", "http://localhost:8080/"),
+        ] {
+            let got = Url::parse(url).unwrap().upgraded();
+            assert_eq!(got.text(), upgraded);
+            assert_eq!(got, Url::parse(upgraded).unwrap());
+        }
+        // Never left as it is for its length.
+        let longest = format!("{:a<MAX_URL$}", "http://example.org/");
+        let got = Url::parse(&longest).unwrap().upgraded();
+        assert!(got.https);
+        assert_eq!(got.text().len(), MAX_URL + 1);
     }
 }

@@ -212,11 +212,11 @@ fn static_import_uses_the_document_base_and_refuses_bare_specifiers() {
 }
 
 #[test]
-fn invalid_and_foreign_bases_limit_static_imports_and_module_entries() {
+fn an_invalid_base_is_none_and_a_foreign_one_limits_modules() {
     const ENTRY: &str = "https://example.org/absolute.js";
     const LIB: &str = "https://example.org/lib.js";
     for (base, expected) in [
-        ("javascript:", ".inline"),
+        ("javascript:", ".inlineEL"),
         ("https://other.example/", ".inlineEL"),
     ] {
         let markup = format!(
@@ -240,7 +240,10 @@ fn invalid_and_foreign_bases_limit_static_imports_and_module_entries() {
         settle(&mut app);
         assert_eq!(page_text(&app).trim(), expected);
         if base == "javascript:" {
-            assert_eq!(table.urls(), [PAGE]);
+            // The page's own address is the base then.
+            let near = |name| format!("https://example.org/{name}");
+            let own = [near("relative.js"), near("other.js")];
+            assert!(own.iter().all(|url| table.urls().contains(url)));
         } else {
             assert_eq!(table.urls(), [PAGE, ENTRY, LIB]);
         }

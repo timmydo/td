@@ -1,6 +1,7 @@
 //! A page may request one same-origin GET during a live click. Resolve
 //! only from the final published document, never from renderer strings.
-use super::{Action, App, NodeId};
+use super::{Action, App, Cow, NodeId};
+use crate::app::{Chooser, Motion, FORM_BLOCKED};
 use td_page::{
     controls,
     tree::{Tree, NONE},
@@ -111,7 +112,7 @@ impl App {
         }
         let (Some(page), Some(base), Some(url)) = (
             self.current.doc.page(),
-            self.fetched_base(),
+            self.base(),
             self.current.doc.url.as_ref(),
         ) else {
             return;
@@ -126,10 +127,15 @@ impl App {
         ) else {
             return;
         };
-        if !entries.password
-            && matches!(&reference,Reference::Fetch{url:to,..} if to.origin()==url.origin())
-        {
-            self.form_get(reference);
+        let own = |to: &Reference| matches!(to, Reference::Fetch { url: to, .. } if to.origin() == url.origin());
+        let was_own = own(&reference);
+        if entries.password {
+            return;
+        }
+        match self.form_target(reference) {
+            Some(to) if was_own || own(&to) => self.follow_as(to, Chooser::Page, Motion::Form),
+            Some(_) => {}
+            None => self.message = Some(Cow::Borrowed(FORM_BLOCKED)),
         }
     }
 }

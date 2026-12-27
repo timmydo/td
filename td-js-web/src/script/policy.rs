@@ -16,7 +16,7 @@ pub struct Policy {
     bytes_left: usize,
     keys_left: usize,
     strings: bool,
-    no_base: bool,
+    upgrades: bool,
     local_forms: bool,
     connect: bool,
     inline_imports: bool,
@@ -108,7 +108,7 @@ impl Policy {
             bytes_left: MAX_BYTES,
             keys_left: MAX_KEYS,
             strings: true,
-            no_base: false,
+            upgrades: false,
             local_forms: false,
             connect: true,
             inline_imports: true,
@@ -192,13 +192,15 @@ impl Policy {
                 base.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("form-action") {
                 forms.get_or_insert(list);
+            } else if name.eq_ignore_ascii_case("upgrade-insecure-requests") {
+                self.upgrades = true;
+            } else if name.eq_ignore_ascii_case("block-all-mixed-content") {
+                // td-web asks no `http` for an `https` page at all.
             } else if name.eq_ignore_ascii_case("sandbox") && !meta
                 || [
                     "require-trusted-types-for",
                     "trusted-types",
                     "require-sri-for",
-                    "upgrade-insecure-requests",
-                    "block-all-mixed-content",
                 ]
                 .iter()
                 .any(|s| name.eq_ignore_ascii_case(s))
@@ -206,13 +208,7 @@ impl Policy {
                 return None;
             }
         }
-        if base.is_some_and(|v| !v.eq_ignore_ascii_case("'none'"))
-            || forms.is_some_and(|v| !v.eq_ignore_ascii_case("'self'"))
-        {
-            return None;
-        }
-        self.no_base |= base.is_some();
-        self.local_forms |= forms.is_some();
+        self.local_forms |= forms.is_some_and(|v| v.eq_ignore_ascii_case("'self'"));
         self.strings &= script
             .or(default)
             .is_none_or(|list| has(list, "'unsafe-eval'"));
@@ -224,6 +220,9 @@ impl Policy {
             image: copy(images.or(default)).ok()?,
             style: copy(style).ok()?,
             font: copy(fonts.or(default)).ok()?,
+            // Neither falls back to `default-src`.
+            base: copy(base).ok()?,
+            form: copy(forms).ok()?,
         };
         self.lists.try_push(lists).ok()?;
         // Do not authorize imports on behalf of an inline element
@@ -311,8 +310,8 @@ impl Policy {
     pub(crate) fn valid(&self) -> bool {
         self.valid
     }
-    pub(crate) fn no_base(&self) -> bool {
-        self.no_base
+    pub(crate) fn upgrades(&self) -> bool {
+        self.upgrades
     }
     pub(crate) fn local_forms(&self) -> bool {
         self.local_forms

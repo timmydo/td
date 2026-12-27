@@ -23,11 +23,12 @@ pub(crate) struct Graph {
     units: BudgetVec<Unit>,
     pub(super) external: bool,
     pub(super) dependencies: bool,
+    pub(super) upgrades: bool,
     bytes_left: usize,
     shared: bool,
     requests_left: usize,
     attempts: Option<usize>,
-    base: Option<BudgetString>,
+    base: Option<BudgetShared<td_url::Url>>,
     classics: BudgetVec<BudgetString>,
     pending: BudgetVec<Pending>,
     gathered: Option<Result<(), Termination>>,
@@ -101,6 +102,7 @@ impl Graph {
             units: BudgetVec::new(b)?,
             external,
             dependencies: true,
+            upgrades: false,
             bytes_left: MAX_BYTES,
             shared: false,
             requests_left: MAX_REQUESTS,
@@ -475,13 +477,10 @@ impl Graph {
         Ok(())
     }
 
-    pub(super) fn set_base(&mut self, base: Option<&str>) -> Result<(), Termination> {
+    pub(super) fn set_base(&mut self, base: Option<BudgetShared<td_url::Url>>) {
         if self.active() {
-            self.base = base
-                .map(|s| BudgetString::copy(self.document.budget(), s))
-                .transpose()?;
+            self.base = base;
         }
-        Ok(())
     }
 
     // Keep classic referrers outside the module identity space.
@@ -517,6 +516,11 @@ impl ImportRequest {
         self.reference.is_none() && self.target.is_none() && self.classic.is_none()
     }
 
+    /// Whether an `http` source is asked for over `https`.
+    pub fn upgrades(&self) -> bool {
+        self.graph.upgrades
+    }
+
     pub fn budget(&self) -> &Budget {
         self.graph.document.budget()
     }
@@ -527,9 +531,10 @@ impl ImportRequest {
         self.element.is_some() && self.target.is_none() && self.classic.is_none()
     }
 
-    /// The original, untrusted base element reference if present.
-    pub fn base(&self) -> Option<&str> {
-        self.graph.base.as_deref()
+    /// The base of the original document, judged; none where its address
+    /// is that.
+    pub fn base(&self) -> Option<&BudgetShared<td_url::Url>> {
+        self.graph.base.as_ref()
     }
 
     /// Resolve and gather static dependencies on a host worker. Skipping

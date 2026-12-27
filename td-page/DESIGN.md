@@ -187,8 +187,8 @@ same omitted and late sheet counts as a fresh author layout.
 `pipeline::styled_with_pictures` also accepts a settled set of inline
 images for display. A host omitting background images can
 carry this set across a DOM edit if `Tree::same_images` holds. It
-checks the base, ordered node identities and all image candidate
-inputs, including each picture's preceding sources. Inline SVG
+checks the base as it was judged, ordered node identities and all image
+candidate inputs, including each picture's preceding sources. Inline SVG
 requires equal node contents and links throughout the drawing.
 The equality walk is iterative and the drawing roots are disjoint.
 
@@ -372,10 +372,10 @@ that same chain, charging the caller for each visit.
 `Sheets::for_script` collects styles and their imports for the
 caller's own network checks. It omits data URLs. `Sheets::link` names
 the link whose attributes say how a sheet is fetched. The caller
-decides whether an inline element
-can import styles. For successive snapshots of this same document
+decides (`Scripted`) whether an inline element can import styles and
+whether an `http` sheet is wanted from `https`. For successive snapshots of this same document
 and the same encoding, `Sheets::same_sources` permits reuse only
-with the same base, ordered sheet identities, link references,
+with the same base as it was judged, ordered sheet identities, link references,
 integrity and crossorigin attributes, inline texts and media queries.
 
 `Tree::from_snapshot_with_controls` also asks the caller for live values

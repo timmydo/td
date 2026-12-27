@@ -177,7 +177,7 @@ impl Posted {
         Some(Self {
             body,
             once: self.once,
-            resent: self.resent,
+            resent: self.resent.share(),
         })
     }
 
@@ -220,7 +220,7 @@ impl Entry {
             },
             encoding: self.encoding,
             context: self.context,
-            resume: self.resume,
+            resume: self.resume.as_ref().map(fetch::Resent::share),
             source: self.source,
         })
     }
@@ -364,6 +364,8 @@ const _: () = assert!(MAX_TABS == 32, "TABS_FULL names the bound");
 /// What it says when the window's budget refuses to keep a tab.
 const NO_ROOM_FOR_TAB: &str = "no memory to keep the tab; it stays shown";
 
+const FORM_BLOCKED: &str = "form blocked by content security policy";
+
 /// The prompt a form carrying a password over plain http waits under.
 const PASSWORD_PROMPT: &str =
     "this form sends a password unencrypted (http): Enter sends it, any other key does not";
@@ -492,7 +494,7 @@ enum Motion {
     /// while it loads. Converted to New when starting the fetch.
     Chosen,
     /// Converted to New when starting the fetch.
-    LocalForm,
+    Form,
     Back,
     Forward,
     Reload,
@@ -1317,7 +1319,7 @@ fn arrive(
             fetcher,
             &sheets.cookies,
             copy_url(renderer.budget(), &url)?,
-            sheets.request,
+            sheets.request.share(),
             &gone,
             &mut navigation,
         )
@@ -1326,7 +1328,7 @@ fn arrive(
             &screen,
             fetcher,
             &sheets.cookies,
-            (url.clone(), sheets.request),
+            (url.clone(), sheets.request.share()),
             &gone,
             post,
             (sheets.cache.take().as_ref(), &mut navigation),
@@ -2484,7 +2486,7 @@ impl App {
         // Fetched again, it is decoded in the encoding the person chose
         // for the page, if they did.
         let encoding = self.current.encoding;
-        let resume = self.current.doc.resume;
+        let resume = self.current.doc.resume.as_ref().map(fetch::Resent::share);
         if !self.new_tab(true) {
             return;
         }
@@ -2727,14 +2729,20 @@ impl App {
         held: Option<(Vec<u8>, u16)>,
         behind: Option<behind::Job>,
     ) {
-        let local_form = motion == Motion::LocalForm
-            || entry.resume.is_some_and(|r| r.local_form)
-            || entry.posted.as_ref().is_some_and(|p| p.resent.local_form);
+        let forms = if motion == Motion::Form {
+            self.form_rules()
+        } else {
+            let sent = entry.posted.as_ref().map(|p| &p.resent);
+            [entry.resume.as_ref(), sent]
+                .into_iter()
+                .flatten()
+                .find_map(|r| r.forms())
+        };
         let chosen = matches!(
             motion,
             Motion::Chosen | Motion::Back | Motion::Forward | Motion::Reload
         );
-        let motion = if matches!(motion, Motion::LocalForm | Motion::Chosen) {
+        let motion = if matches!(motion, Motion::Form | Motion::Chosen) {
             Motion::New
         } else {
             motion
@@ -2761,9 +2769,10 @@ impl App {
             source,
         } = entry;
         let request = fetch::Resent {
-            local_form,
+            forms,
             context,
-            public: (restores || motion == Motion::Refresh) && resume.is_some_and(|r| r.public),
+            public: (restores || motion == Motion::Refresh)
+                && resume.as_ref().is_some_and(|r| r.public),
             tainted: false,
         };
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
@@ -2820,7 +2829,7 @@ impl App {
                 cookies: self.cookies.try_clone().ok()?,
                 blocking: self.blocking.try_clone().ok()?,
                 tally: tally.try_clone().ok()?,
-                request,
+                request: request.share(),
                 slots: self.slots.try_clone().ok()?,
                 wait: self.style_wait,
                 encoding,
@@ -3015,7 +3024,8 @@ impl App {
         // rule even though no body is retained on the error page.
         if !reader
             && doc.resume.is_none()
-            && (loading.posted.is_none() || (loading.request.local_form && doc.posted.is_none()))
+            && (loading.posted.is_none()
+                || (doc.posted.is_none() && loading.request.forms.is_some()))
         {
             doc.resume = Some(loading.request);
         }
@@ -3028,7 +3038,7 @@ impl App {
             }
         };
         match loading.motion {
-            Motion::New | Motion::Chosen | Motion::LocalForm => {
+            Motion::New | Motion::Chosen | Motion::Form => {
                 if let Some(here) = here {
                     push_bounded(&mut self.back, here);
                 }
@@ -3063,13 +3073,13 @@ impl App {
         // The answer to a POST keeps its form's body for its entry, with
         // how the POST that answered went; one a redirect made a GET's
         // does not.
-        if let Some(resent) = self.current.doc.posted {
+        if let Some(resent) = &self.current.doc.posted {
             // Release file and passkey bodies after this navigation.
             self.current.posted = posted.map(|posted| {
                 Posted {
                     once: posted.once,
                     body: posted.body,
-                    resent,
+                    resent: resent.share(),
                 }
                 .kept()
             });
@@ -3513,7 +3523,7 @@ impl App {
             encoding: self.current.encoding,
             // Fetched again, a page shown is the person's choice.
             context: Context::SameSite,
-            resume: self.current.doc.resume,
+            resume: self.current.doc.resume.as_ref().map(fetch::Resent::share),
             source: self.current.doc.source,
         })
     }
@@ -3539,7 +3549,7 @@ impl App {
             Motion::Forward => self.forward.last(),
             Motion::New
             | Motion::Chosen
-            | Motion::LocalForm
+            | Motion::Form
             | Motion::Reload
             | Motion::Refresh
             | Motion::Reader => None,
@@ -3559,7 +3569,7 @@ impl App {
             Motion::Forward => self.forward.pop(),
             Motion::New
             | Motion::Chosen
-            | Motion::LocalForm
+            | Motion::Form
             | Motion::Reload
             | Motion::Refresh
             | Motion::Reader => None,
@@ -3702,8 +3712,9 @@ impl App {
         }
         self.redraw = true;
         self.current.refresh = None;
-        if let (Some(entry), Some(resume)) = (self.entry(), self.current.doc.resume) {
-            self.load_restoring(entry, Motion::Refresh, false, resume.context);
+        let context = self.current.doc.resume.as_ref().map(|r| r.context);
+        if let (Some(entry), Some(context)) = (self.entry(), context) {
+            self.load_restoring(entry, Motion::Refresh, false, context);
             if self.loading.is_none() {
                 self.arm_refresh();
             }
@@ -4180,9 +4191,9 @@ impl App {
             None => None,
         };
         let first = fetch::Resent {
-            local_form: doc.resume.is_some_and(|r| r.local_form),
+            forms: doc.resume.as_ref().and_then(|r| r.forms()),
             context: Context::SameSite,
-            public: doc.resume.is_some_and(|request| request.public),
+            public: doc.resume.as_ref().is_some_and(|request| request.public),
             tainted: false,
         };
         self.start_save(admission, url, held, first, false);
@@ -4194,7 +4205,7 @@ impl App {
             return;
         }
         let first = fetch::Resent {
-            local_form: false,
+            forms: None,
             context: self.context_for(&url, by),
             public: by == Chooser::Page
                 && self
@@ -4821,24 +4832,23 @@ impl App {
         }
     }
 
-    /// The base links are joined against: the first `<base href>` joined
-    /// against the page's URL, else that URL.
+    /// The base that links and forms are joined to: the page's `base`
+    /// element's, else its address now.
     fn base(&self) -> Option<Url> {
-        Some(self.join_base(self.current.visible_url()?))
+        Some(self.base_at(self.current.visible_url()?))
     }
 
+    /// The base of what the page loads: that of its `base` element too,
+    /// else the address it came from.
     fn fetched_base(&self) -> Option<Url> {
-        Some(self.join_base(self.current.doc.url.as_ref()?))
+        Some(self.base_at(self.current.doc.url.as_ref()?))
     }
 
-    fn join_base(&self, url: &Url) -> Url {
-        let base = self
-            .current
-            .doc
-            .page()
-            .and_then(|page| page.tree.base())
-            .and_then(|href| url.join(href).ok());
-        base.unwrap_or_else(|| url.clone())
+    fn base_at(&self, url: &Url) -> Url {
+        match self.current.doc.page() {
+            Some(page) => page.tree.base(url).into_owned(),
+            None => url.clone(),
+        }
     }
 
     /// Whether laid link `link` names a new browsing context: its
@@ -4865,10 +4875,21 @@ impl App {
         let href = laid.tree().href(node)?;
         if self.current.doc.own_list {
             // A list td-web wrote has no URL; its links are absolute.
-            return Some(td_url::address(href.trim()));
+            return Some(td_url::address(href));
         }
         let base = self.base()?;
-        Some(td_url::resolve(&base, href.trim()))
+        Some(td_url::resolve(&base, href).map(|to| self.link_from_page(to)))
+    }
+
+    /// `to` as the page's policies have a link to it followed.
+    fn link_from_page(&self, to: Reference) -> Reference {
+        match (to, self.rules()) {
+            (Reference::Fetch { url, fragment }, Some(rules)) => Reference::Fetch {
+                url: rules.followed(url),
+                fragment,
+            },
+            (to, _) => to,
+        }
     }
 
     /// An image's address as written: the candidate its pictures chose,
@@ -4889,7 +4910,7 @@ impl App {
         let target = (|| {
             let src = self.image_address(image)?;
             let base = self.base()?;
-            Some(td_url::resolve(&base, src.trim()))
+            Some(td_url::resolve(&base, src).map(|to| self.link_from_page(to)))
         })();
         match target {
             Some(Ok(reference)) if behind => self.open_tab(reference, false, Chooser::Page),
@@ -5056,7 +5077,7 @@ impl App {
     /// not resolve.
     fn src_shown(&self, image: NodeId) -> Option<ShownAddress<'_>> {
         let src = self.image_address(image)?;
-        match td_url::resolve(&self.base()?, src.trim()) {
+        match td_url::resolve(&self.base()?, src).map(|to| self.link_from_page(to)) {
             Ok(Reference::Fetch { url, .. }) => Some(ShownAddress::Fetched(url, None)),
             _ => Some(ShownAddress::Written(src.trim())),
         }
@@ -5635,7 +5656,7 @@ impl App {
         }
         let (Some(page), Some(base), Some(url)) = (
             self.current.doc.page(),
-            self.fetched_base(),
+            self.base(),
             self.current.doc.url.as_ref(),
         ) else {
             return;
@@ -5650,32 +5671,33 @@ impl App {
             (url, &base),
             (self.renderer.budget(), self.current.forms.files_total()),
         );
-        if self.local_forms() {
-            if let Ok(
-                crate::submit::Submission::Get(reference, _)
-                | crate::submit::Submission::Post(reference, _, _),
-            ) = &made
-            {
-                if !matches!(reference, Reference::Fetch {url: to,..} if to.origin() == url.origin())
-                {
-                    self.message = Some(Cow::Borrowed("form blocked by content security policy"));
-                    return;
-                }
+        use crate::submit::Submission;
+        let made = made.map(|submission| match submission {
+            Submission::Get(to, entries) => {
+                self.form_target(to).map(|to| Submission::Get(to, entries))
             }
-        }
+            Submission::Post(to, body, entries) => self
+                .form_target(to)
+                .map(|to| Submission::Post(to, body, entries)),
+            Submission::Nowhere => Some(Submission::Nowhere),
+        });
+        let Some(made) = made.transpose() else {
+            self.message = Some(Cow::Borrowed(FORM_BLOCKED));
+            return;
+        };
         let downgrade = url.https && self.current.doc.script.is_some();
         let exposed = |entries: &td_page::controls::Entries, to: &Url| {
-            !to.https && (downgrade || (entries.password && !crate::submit::local(to)))
+            !to.https && (downgrade || (entries.password && !to.is_local()))
         };
         let pending = match made {
-            Ok(crate::submit::Submission::Get(reference, entries)) => {
+            Ok(Submission::Get(reference, entries)) => {
                 let bare = match &reference {
                     Reference::Fetch { url, .. } => exposed(&entries, url),
                     Reference::Other { .. } => false,
                 };
                 Pending::Get(reference).wait_if(bare)
             }
-            Ok(crate::submit::Submission::Post(reference, body, entries)) => {
+            Ok(Submission::Post(reference, body, entries)) => {
                 let Reference::Fetch { url: to, fragment } = reference else {
                     return;
                 };
@@ -5689,7 +5711,7 @@ impl App {
                 };
                 Pending::Post(to, fragment, body, context).wait_if(bare)
             }
-            Ok(crate::submit::Submission::Nowhere) => return,
+            Ok(Submission::Nowhere) => return,
             Err(refusal) => {
                 self.message = Some(Cow::Borrowed(refusal.says()));
                 return;
@@ -5773,39 +5795,40 @@ impl App {
             .is_some_and(|s| s.local_forms)
     }
 
-    fn form_get(&mut self, reference: Reference) {
-        if self.local_forms() {
-            if !matches!(&reference, Reference::Fetch{url,..} if self.current.doc.url.as_ref().is_some_and(|from| from.origin()==url.origin()))
-            {
-                self.message = Some(Cow::Borrowed("form blocked by content security policy"));
-                return;
+    /// What the page's policies say of its base, forms and links.
+    fn rules(&self) -> Option<&td_js_web::script::Resources> {
+        self.current.doc.script.as_ref()?.rules.as_deref()
+    }
+
+    fn form_rules(&self) -> Option<fetch::Forms> {
+        fetch::Forms::of(self.renderer.budget(), self.rules()?)
+    }
+
+    /// Where the page's policies send a form that names `to`; none where
+    /// they do not let it go.
+    fn form_target(&self, to: Reference) -> Option<Reference> {
+        use td_js_web::script::Resource;
+        let Some(rules) = self.rules() else {
+            return Some(to);
+        };
+        match to {
+            Reference::Fetch { url, fragment } => {
+                let url = rules.upgraded(url);
+                let admitted = rules.admits(Resource::Form, &url, false);
+                admitted.then_some(Reference::Fetch { url, fragment })
             }
-            self.follow_as(reference, Chooser::Page, Motion::LocalForm);
-        } else {
-            self.follow(reference, Chooser::Page);
+            other => (!rules.judges(Resource::Form)).then_some(other),
         }
     }
 
     /// Does what waited on the person.
     fn do_pending(&mut self, pending: Pending) {
         match pending {
-            Pending::Get(reference) => self.form_get(reference),
+            Pending::Get(reference) => self.follow_as(reference, Chooser::Page, Motion::Form),
             Pending::Post(url, fragment, body, context) => {
-                let local_form = self.local_forms();
-                if local_form
-                    && self
-                        .current
-                        .doc
-                        .url
-                        .as_ref()
-                        .is_none_or(|from| from.origin() != url.origin())
-                {
-                    self.message = Some(Cow::Borrowed("form blocked by content security policy"));
-                    return;
-                }
                 // Its first hop asked as a link the page followed is.
                 let resent = fetch::Resent {
-                    local_form,
+                    forms: self.form_rules(),
                     context,
                     public: false,
                     tainted: false,
