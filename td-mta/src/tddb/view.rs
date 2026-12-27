@@ -25,7 +25,7 @@ use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mta_schema::{
-    snapshot::{self, rows, singleton},
+    snapshot::{self, known, rows, singleton, Extent},
     write::{Role, Writer},
 };
 
@@ -36,9 +36,6 @@ mod search;
 const EMAILS: usize = 16;
 /// The handles of bodies and texts one snapshot gives.
 const HANDLES: usize = 1024;
-/// The rows after which an email page and a count of emails end.
-const PAGE: u64 = 256;
-const COUNT_PAGE: u64 = 4096;
 /// The most bytes one read of a body takes.
 const PART: usize = 64 * 1024;
 
@@ -483,8 +480,8 @@ impl View<'_, '_> {
             *arg = Arg::Value(value);
             used += 1;
         }
-        let (mut seen, mut end, mut more) = (0, None, true);
-        rows(
+        let (mut end, mut more) = (None, true);
+        let extent = snapshot::page(
             self.db,
             name,
             args.get(..used).ok_or(snapshot::Error::Integrity)?,
@@ -492,12 +489,11 @@ impl View<'_, '_> {
                 sequence_within(row, 2, last)?;
                 let next = (time(row, 1)?, id(row, 0)?);
                 end = Some(next);
-                seen += 1;
                 more = more && take(next);
                 Ok(())
             },
         )?;
-        Ok(end.filter(|_| more && seen == list.page))
+        Ok(end.filter(|_| more && extent == Extent::Cut))
     }
 
     fn ascending(
@@ -584,24 +580,24 @@ impl View<'_, '_> {
         loop {
             let (mut seen, mut last) = (0, None);
             let (lower, upper) = (Value::Time(range.lower), Value::Time(range.upper));
-            if let Some(mailbox) = mailbox {
+            let extent = if let Some(mailbox) = mailbox {
                 let mailbox = Value::Bytes(mailbox.as_bytes());
                 let args = [account, mailbox, lower, upper, Value::Bytes(&after)].map(Arg::Value);
-                rows(self.db, "email_total_in", &args, |row| {
+                snapshot::page(self.db, "email_total_in", &args, |row| {
                     seen += 1;
                     last = Some((0, id(row, 0)?));
                     Ok(())
-                })?;
+                })?
             } else {
                 let args = [account, lower, Value::Bytes(&after), upper].map(Arg::Value);
-                rows(self.db, "email_total", &args, |row| {
+                snapshot::page(self.db, "email_total", &args, |row| {
                     seen += 1;
                     last = Some((time(row, 0)?, id(row, 1)?));
                     Ok(())
-                })?;
-            }
+                })?
+            };
             total += seen;
-            let Some(last) = last.filter(|_| seen == COUNT_PAGE) else {
+            let Some(last) = last.filter(|_| extent == Extent::Cut) else {
                 return Ok(total);
             };
             // A folder's emails come by id alone, all others by time first.
@@ -636,7 +632,7 @@ impl View<'_, '_> {
             Arg::Array(keys),
         ];
         let mut free = self.emails.iter_mut();
-        rows(self.db, "email_metadata", &args, |row| {
+        known(self.db, "email_metadata", &args, (ids.len(), 1), |row| {
             for column in [4, 8, 9] {
                 sequence_within(row, column, last)?;
             }
@@ -696,13 +692,13 @@ impl View<'_, '_> {
             let (identity, last) = (view.identity, view.last());
             let account = Value::Bytes(identity.account.as_bytes());
             let key = Value::Bytes(thread.as_bytes());
-            let known = singleton(
+            let state = singleton(
                 view.db,
                 "thread_state",
                 &[account, key].map(Arg::Value),
                 |row| sequence_within(row, 0, last),
             )?;
-            if known.is_none() {
+            if state.is_none() {
                 return Ok(None);
             }
             let mut list = ThreadEmails {
@@ -723,7 +719,8 @@ impl View<'_, '_> {
                 return Ok(Some(list));
             };
             let args = [account, key, Value::Time(range.lower), Value::Bytes(&from)];
-            rows(view.db, "thread_emails", &args.map(Arg::Value), |row| {
+            let args = args.map(Arg::Value);
+            let extent = snapshot::page(view.db, "thread_emails", &args, |row| {
                 sequence_within(row, 2, last)?;
                 list.has_more = list.emails.len() == maximum;
                 if !list.has_more {
@@ -734,6 +731,7 @@ impl View<'_, '_> {
                 }
                 Ok(())
             })?;
+            list.has_more |= extent == Extent::Cut;
             Ok(Some(list))
         })
     }
@@ -763,7 +761,7 @@ impl View<'_, '_> {
                 Value::Bytes(&from),
             ]
             .map(Arg::Value);
-            rows(view.db, "email_mailboxes_after", &args, |row| {
+            let extent = snapshot::page(view.db, "email_mailboxes_after", &args, |row| {
                 sequence_within(row, 1, last)?;
                 sequence_within(row, 2, last)?;
                 more = values.len() == maximum;
@@ -772,7 +770,7 @@ impl View<'_, '_> {
                 }
                 Ok(())
             })?;
-            Ok((values, more))
+            Ok((values, more || extent == Extent::Cut))
         })
     }
 
@@ -795,7 +793,7 @@ impl View<'_, '_> {
                 Value::Text(after.unwrap_or_default()),
             ]
             .map(Arg::Value);
-            rows(view.db, "email_keywords_after", &args, |row| {
+            let extent = snapshot::page(view.db, "email_keywords_after", &args, |row| {
                 sequence_within(row, 1, last)?;
                 more = values.len() == maximum;
                 if !more {
@@ -804,7 +802,7 @@ impl View<'_, '_> {
                 }
                 Ok(())
             })?;
-            Ok((values, more))
+            Ok((values, more || extent == Extent::Cut))
         })
     }
 
@@ -830,10 +828,9 @@ impl View<'_, '_> {
             let signatures = &mut results.dkim.signatures;
             td_alloc::reserve_vec_exact(admission, signatures, dkim::MAX_SIGNATURES)
                 .map_err(capacity)?;
-            rows(view.db, "email_signatures", &args, |row| {
-                if signatures.len() == dkim::MAX_SIGNATURES
-                    || uint(row, 1)? != signatures.len() as u64
-                {
+            let most = (dkim::MAX_SIGNATURES, 1);
+            known(view.db, "email_signatures", &args, most, |row| {
+                if uint(row, 1)? != signatures.len() as u64 {
                     return Err(snapshot::Error::Integrity);
                 }
                 signatures.push(decode_signature(admission, row)?);
@@ -1002,8 +999,6 @@ struct List {
     tie: &'static str,
     /// The folder or identity all of the list belongs to.
     within: Option<[u8; 16]>,
-    /// The rows after which a page ends.
-    page: u64,
 }
 impl List {
     fn emails(mailbox: Option<MailboxId>) -> Self {
@@ -1021,7 +1016,6 @@ impl List {
             descending,
             tie,
             within: mailbox.map(|mailbox| *mailbox.as_bytes()),
-            page: PAGE,
         }
     }
 }

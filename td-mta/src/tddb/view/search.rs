@@ -2,7 +2,7 @@
 //! the store's index, and the text kept there to match a query against.
 use super::{
     super::service::{capacity, id, sequence_within, uint},
-    digest, successor, time, Bounds, Range, View, COUNT_PAGE, EMAILS, PAGE, PART,
+    digest, successor, time, Bounds, Range, View, EMAILS, PART,
 };
 use crate::{
     admission::work::{Charge, Meter, Stop},
@@ -18,7 +18,7 @@ use crate::{
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mime::time::Deadline;
-use td_mta_schema::snapshot::{self, rows};
+use td_mta_schema::snapshot::{self, known, Extent};
 
 const VERSION: Value<'static> = Value::Uint(SearchFields::VERSION as u64);
 /// The longest term the index takes.
@@ -192,31 +192,19 @@ impl View<'_, '_> {
         let Some(range) = Range::of(query.after, query.before) else {
             return Ok(Some(Vec::new()));
         };
-        let account = self.identity.account;
-        let args = [Value::Bytes(account.as_bytes()), VERSION, Value::Text(term)];
-        let mut texts = 0u64;
-        rows(
-            self.db,
-            "search_candidate_blobs",
-            &args.map(Arg::Value),
-            |_| {
-                texts += 1;
-                Ok(())
-            },
-        )?;
-        // The index leaves out what comes after as many as this.
-        if texts >= COUNT_PAGE {
+        let mut list = Vec::new();
+        if self.indexed(mailbox, range, term, &mut list)? == Extent::Cut {
             return Ok(None);
         }
-        let mut list = Vec::new();
-        self.indexed(mailbox, range, term, &mut list)?;
         self.unindexed(mailbox, range, &mut list)?;
         list.sort_unstable();
         list.dedup();
         // What the index has only a part of may hold the term all the same.
-        // It gives no more than 4,096 of these, which are as many as counted.
         let mut parts = Vec::new();
-        self.indexed(mailbox, range, SearchFields::INCOMPLETE_MARK, &mut parts)?;
+        let mark = SearchFields::INCOMPLETE_MARK;
+        if self.indexed(mailbox, range, mark, &mut parts)? == Extent::Cut {
+            return Ok(None);
+        }
         parts.sort_unstable();
         parts.dedup();
         parts.retain(|part| list.binary_search(part).is_err());
@@ -234,14 +222,29 @@ impl View<'_, '_> {
         Ok(Some(list))
     }
 
+    /// The emails whose text the index has with `term` in it. Of too many
+    /// texts it names only some, and then this lists nothing.
     fn indexed(
         &mut self,
         mailbox: Option<MailboxId>,
         range: Range,
         term: &str,
         list: &mut Vec<(i64, Id)>,
-    ) -> Result<(), snapshot::Error> {
-        let (budget, known) = (self.budget, self.last());
+    ) -> Result<Extent, snapshot::Error> {
+        let account = self.identity.account;
+        let args = [Value::Bytes(account.as_bytes()), VERSION, Value::Text(term)];
+        let args = args.map(Arg::Value);
+        let mut texts = 0usize;
+        let extent = snapshot::page(self.db, "search_candidate_blobs", &args, |_| {
+            texts += 1;
+            Ok(())
+        })?;
+        if extent == Extent::Cut {
+            return Ok(extent);
+        }
+        let (budget, last) = (self.budget, self.last());
+        // The same texts, each with its first emails.
+        let most = Some((texts, TOGETHER));
         let names = ("search_candidates", "search_candidates_in");
         let rest = [
             VERSION,
@@ -250,9 +253,9 @@ impl View<'_, '_> {
             Value::Time(range.upper),
         ];
         let mut held: Vec<(Id, Id)> = Vec::new();
-        self.matching(names, mailbox, &rest, |row| {
+        let extent = self.matching(names, mailbox, &rest, most, |row| {
             let email = id(row, 1)?;
-            sequence_within(row, 3, known)?;
+            sequence_within(row, 3, last)?;
             td_alloc::push_in(budget, &mut held, (id(row, 0)?, email)).map_err(capacity)?;
             td_alloc::push_in(budget, list, (time(row, 2)?, email)).map_err(capacity)
         })?;
@@ -276,7 +279,7 @@ impl View<'_, '_> {
                 }
             }
         }
-        Ok(())
+        Ok(extent)
     }
 
     /// The emails whose text the index does not have yet.
@@ -312,25 +315,26 @@ impl View<'_, '_> {
         list: &mut Vec<(i64, Id)>,
     ) -> Result<Option<Id>, snapshot::Error> {
         let (budget, known) = (self.budget, self.last());
-        let (mut seen, mut last) = (0, None);
-        self.matching(names, mailbox, rest, |row| {
+        let mut last = None;
+        let extent = self.matching(names, mailbox, rest, None, |row| {
             sequence_within(row, 2, known)?;
             let email = id(row, 0)?;
-            seen += 1;
             last = Some(email);
             td_alloc::push_in(budget, list, (time(row, 1)?, email)).map_err(capacity)
         })?;
-        Ok(last.filter(|_| seen == PAGE))
+        Ok(last.filter(|_| extent == Extent::Cut))
     }
 
-    /// Ask for the emails of the account, or of one of its folders.
+    /// Ask for the emails of the account, or of one of its folders, a page of
+    /// them or at most as many as are known to be all.
     fn matching(
         &mut self,
         names: (&str, &str),
         mailbox: Option<MailboxId>,
         rest: &[Value<'_>],
+        most: Option<(usize, usize)>,
         take: impl FnMut(Row<'_>) -> Result<(), snapshot::Error>,
-    ) -> Result<(), snapshot::Error> {
+    ) -> Result<Extent, snapshot::Error> {
         let account = self.identity.account;
         let mut args = [Arg::Value(Value::Null); 6];
         let values = std::iter::once(Value::Bytes(account.as_bytes()))
@@ -343,7 +347,10 @@ impl View<'_, '_> {
         }
         let name = if mailbox.is_some() { names.1 } else { names.0 };
         let args = args.get(..used).ok_or(snapshot::Error::Integrity)?;
-        rows(self.db, name, args, take)
+        match most {
+            None => snapshot::page(self.db, name, args, take),
+            Some(most) => known(self.db, name, args, most, take).map(|()| Extent::Whole),
+        }
     }
 
     /// The text the index keeps of an email, or none if it has none that
@@ -422,7 +429,7 @@ impl View<'_, '_> {
             Arg::Value(VERSION),
         ];
         let mut free = texts.iter_mut();
-        rows(self.db, "search_descriptors", &args, |row| {
+        known(self.db, "search_descriptors", &args, (used, 1), |row| {
             let (Some(Value::Bytes(sum)), Some(Value::Blob(fields)), Some(Value::Bytes(expected))) =
                 (row.get(2), row.get(3), row.get(4))
             else {

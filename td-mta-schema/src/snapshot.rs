@@ -20,7 +20,8 @@ pub enum Error {
     Blocked,
     /// The store contradicts itself or its schema.
     Integrity,
-    /// The caller's memory budget is spent.
+    /// The caller's memory budget is spent, or a query has more rows than
+    /// its limit lets through.
     Capacity,
     /// The connection cannot be used again.
     Client(ClientError),
@@ -73,14 +74,72 @@ fn admitted<T: Transport>(db: &mut Writer<'_, T>, expected: &[u8; 16]) -> Result
     }
 }
 
-/// Every row of a query, however many pages the store cuts it into.
-pub fn rows<T: Transport>(
+/// Whether a query gave all its rows.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Whole,
+    /// There were as many as its limit, so there may be more.
+    Cut,
+}
+
+/// The rows of a query up to its limit, and whether that may have cut them.
+///
+/// The limit counts rows of the query's first table. A query that joins
+/// others has to test in its `where` what a join may drop, or a cut of it
+/// goes unseen here.
+pub fn page<T: Transport>(
     db: &mut Writer<'_, T>,
     name: &str,
     args: &[Arg<'_>],
     mut take: impl FnMut(Row<'_>) -> Result<(), Error>,
+) -> Result<Extent, Error> {
+    let limit = db.statement(name).and_then(|query| db.limit(query));
+    let mut seen = 0u64;
+    pages(db, name, args, |row| {
+        seen += 1;
+        take(row).map(|()| true)
+    })?;
+    Ok(match limit {
+        Some(limit) if seen >= u64::from(limit) => Extent::Cut,
+        _ => Extent::Whole,
+    })
+}
+
+/// Every row of a query. If its limit may have cut them, this fails: a list
+/// that lacks some is never taken for the whole one.
+pub fn rows<T: Transport>(
+    db: &mut Writer<'_, T>,
+    name: &str,
+    args: &[Arg<'_>],
+    take: impl FnMut(Row<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    pages(db, name, args, |row| take(row).map(|()| true))
+    match page(db, name, args, take)? {
+        Extent::Whole => Ok(()),
+        Extent::Cut => Err(Error::Capacity),
+    }
+}
+
+/// Every row of a query that cannot have many, because it asks for the rows
+/// of some keys or of a set the store keeps small: at most `most.0` of its
+/// first table, and `most.1` that joined tables give for one of them. This
+/// fails if the limit is lower than that, and if there are more.
+pub fn known<T: Transport>(
+    db: &mut Writer<'_, T>,
+    name: &str,
+    args: &[Arg<'_>],
+    most: (usize, usize),
+    mut take: impl FnMut(Row<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let limit = db.statement(name).and_then(|query| db.limit(query));
+    if limit.is_some_and(|limit| (limit as usize) < most.0) {
+        return Err(Error::Capacity);
+    }
+    let mut left = most.0.saturating_mul(most.1);
+    pages(db, name, args, |row| {
+        left = left.checked_sub(1).ok_or(Error::Integrity)?;
+        take(row).map(|()| true)
+    })
 }
 
 /// The first row of a query. The pages behind it are not asked for.
@@ -133,12 +192,12 @@ pub fn singleton<T: Transport, V>(
     mut decode: impl FnMut(Row<'_>) -> Result<V, Error>,
 ) -> Result<Option<V>, Error> {
     let mut seen = None;
-    rows(db, name, args, |row| {
+    pages(db, name, args, |row| {
         if seen.is_some() {
             return Err(Error::Integrity);
         }
         seen = Some(decode(row)?);
-        Ok(())
+        Ok(true)
     })?;
     Ok(seen)
 }

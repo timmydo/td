@@ -9,7 +9,7 @@ use crate::{
 };
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
-use td_mta_schema::snapshot::{self, rows};
+use td_mta_schema::snapshot::{self, Extent};
 
 /// The rows after which a page of changes ends.
 const PAGE: usize = 128;
@@ -68,7 +68,7 @@ impl View<'_, '_> {
         .map(Arg::Value);
         *page = [None; PAGE];
         let mut free = page.iter_mut();
-        rows(self.db, "change_page", &args, |row| {
+        let extent = snapshot::page(self.db, "change_page", &args, |row| {
             let slot = free.next().ok_or(snapshot::Error::Integrity)?;
             let read = record(row)?;
             if read.change.kind != kind || read.cursor.sequence.number() > last {
@@ -77,7 +77,7 @@ impl View<'_, '_> {
             *slot = Some(read);
             Ok(())
         })?;
-        Ok(free.next().is_some())
+        Ok(extent == Extent::Whole)
     }
 }
 

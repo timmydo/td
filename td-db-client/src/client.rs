@@ -384,6 +384,11 @@ impl<'s, T: Transport> Client<'s, T> {
         self.s.statement(name)
     }
 
+    /// The `limit` of a query, if it has one.
+    pub fn limit(&self, statement: u16) -> Option<u32> {
+        self.s.limit(statement)
+    }
+
     /// Start a call: no answer yet, and the connection usable.
     fn open(&mut self) -> Result<(), Error> {
         self.answered = false;

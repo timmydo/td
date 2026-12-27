@@ -59,7 +59,7 @@ impl Deletions {
         let count = emails.len();
         let mut items = with_capacity(budget, count)?;
         let ids = Ids::new(budget, count, emails.iter().map(|email| email.as_bytes()))?;
-        ids.query(db, "destroy_rows", account, |row| {
+        ids.query(db, "destroy_rows", account, (1, 1), |row| {
             for column in [1, 3, 5] {
                 sequence_within(row, column, last)?;
             }
@@ -85,7 +85,7 @@ impl Deletions {
             }
         }));
         let mut anchors = 0;
-        ids.query(db, "email_anchors", account, |row| {
+        ids.query(db, "email_anchors", account, (1, 2), |row| {
             sequence_within(row, 1, last)?;
             let email = id(row, 0)?;
             let at = items.binary_search_by_key(&email, |item| item.email);
@@ -149,7 +149,9 @@ impl Deletions {
         for part in self.items.chunks_mut(WORDED) {
             let emails = Ids::new(budget, WORDED, part.iter().map(|item| &item.email))?;
             let mut words = [0u64; WORDED];
-            emails.query(db, "email_keywords", account, |row| {
+            // One more than an email may have.
+            let each = (1, KEYWORDS as usize + 1);
+            emails.query(db, "email_keywords", account, each, |row| {
                 sequence_within(row, 2, last)?;
                 let email = id(row, 0)?;
                 let own = part

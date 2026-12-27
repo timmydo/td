@@ -51,9 +51,12 @@ fn each_text_is_added_to_the_index_once() {
 #[test]
 fn the_index_does_not_read_on_behind_the_next_text() {
     // The store looks at four texts for one answer, not at 4,096.
-    let (one, other) = ("limit 17 scan 4096", "limit 17 scan 4");
-    assert!(td_mta_schema::SCHEMA.contains(one));
-    let mut site = Site::with(td_mta_schema::SCHEMA.replace(one, other).leak());
+    let few = (
+        "search_prepare_blobs",
+        "limit 17 scan 4096",
+        "limit 17 scan 4",
+    );
+    let mut site = Site::with(limited(&[few]));
     let relay = Relay::with(&site.run, Role::Owner, |_| None);
     let asked = |site: &Site| {
         let mut entropy = SystemEntropy::try_new().unwrap();
@@ -279,6 +282,43 @@ fn a_search_looks_at_any_number_of_messages() {
         done.store(true, Ordering::SeqCst);
         assert!(sender.join().unwrap() > 0);
     });
+}
+
+/// Both queries of the search give the first `most` texts and no more.
+fn naming(most: usize) -> Site {
+    let texts = format!("limit {most} scan 4096");
+    let emails = format!("limit {most} scan 256");
+    Site::with(limited(&[
+        ("search_candidate_blobs", "limit 4096 scan 4096", &texts),
+        ("search_candidates", "limit 4096 scan 256", &emails),
+    ]))
+}
+
+#[test]
+fn a_search_counts_every_message_that_has_no_whole_text_in_the_index() {
+    let site = naming(3);
+    for _ in 0..5 {
+        let unread = "From: carol@sender.test\r\nContent-Type: message/partial\r\n\r\nNote\r\n";
+        deliver(site.service(), TO, unread);
+    }
+    let lunch = "From: carol@sender.test\r\n\r\nAt the harbour.\r\n";
+    deliver(site.service(), TO, lunch);
+    let mail = emails(&site);
+    assert_eq!(find_some(&site, &mail, "harbour"), (vec![5], 5));
+    assert_eq!(index(&site), (6, 0));
+    assert_eq!(find_some(&site, &mail, "harbour"), (vec![5], 5));
+}
+
+#[test]
+fn a_search_finds_more_messages_than_the_index_names() {
+    let site = naming(3);
+    for count in 1..=5 {
+        deliver(site.service(), TO, MESSAGE);
+        assert_eq!(index(&site), (1, 0));
+        let mail = emails(&site);
+        let all: Vec<_> = (0..count).collect();
+        assert_eq!(find(&site, &mail, json!({"text": "noon"})), all);
+    }
 }
 
 #[test]

@@ -9,7 +9,7 @@ use td_alloc::Budget;
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mta_schema::{
-    snapshot::{self, rows},
+    snapshot::{self, known},
     write::Writer,
 };
 
@@ -35,19 +35,26 @@ impl<'a> Ids<'a> {
         self.0.is_empty()
     }
 
-    /// Every row of a query that takes only the account and these ids.
+    /// Every row of a query that takes only the account and these ids. For
+    /// one of them it has at most `each.0` rows of its first table, and for
+    /// one of those `each.1` of the others.
     pub(super) fn query(
         &self,
         db: &mut Writer<'_, RoleSocket>,
         name: &str,
         account: AccountId,
+        each: (usize, usize),
         take: impl FnMut(Row<'_>) -> Result<(), snapshot::Error>,
     ) -> Result<(), snapshot::Error> {
         if self.is_empty() {
             return Ok(());
         }
-        let account = Value::Bytes(account.as_bytes());
-        rows(db, name, &[Arg::Value(account), Arg::Array(&self.0)], take)
+        let args = [
+            Arg::Value(Value::Bytes(account.as_bytes())),
+            Arg::Array(&self.0),
+        ];
+        let most = (self.0.len().saturating_mul(each.0), each.1);
+        known(db, name, &args, most, take)
     }
 }
 
@@ -68,7 +75,9 @@ pub(super) fn memberships(
     held: &mut Vec<Pair>,
 ) -> Result<(), snapshot::Error> {
     held.clear();
-    emails.query(db, "email_memberships", account, |row| {
+    // One more than an email may have.
+    let each = (1, MAX_MAILBOXES + 1);
+    emails.query(db, "email_memberships", account, each, |row| {
         sequence_within(row, 2, last)?;
         sequence_within(row, 3, last)?;
         td_alloc::push_in(budget, held, (id(row, 0)?, id(row, 1)?)).map_err(capacity)

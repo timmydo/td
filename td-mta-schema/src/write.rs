@@ -129,6 +129,11 @@ impl<'s, T: Transport> Writer<'s, T> {
         self.client.statement(name)
     }
 
+    /// The `limit` of a query, if it has one.
+    pub fn limit(&self, statement: u16) -> Option<u32> {
+        self.client.limit(statement)
+    }
+
     pub fn begin(&mut self, max_age_ms: u32) -> Result<Snapshot, Error> {
         self.client.begin(max_age_ms)
     }

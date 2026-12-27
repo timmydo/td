@@ -270,6 +270,66 @@ pub(super) fn set(site: &Site, password: &DevicePassword, args: Json) -> Json {
     ask(site.service(), password, "Email/set", args)
 }
 
+#[test]
+fn a_list_that_the_store_may_have_cut_is_never_taken_for_the_whole() {
+    use snapshot::{known, page, Extent};
+    let three = |name| (name, "limit 257", "limit 3");
+    let lists = [
+        three("mailbox_list"),
+        three("thread_emails"),
+        ("email_mailboxes_after", "limit 257", "limit 1"),
+        ("email_keywords_after", "limit 257", "limit 2"),
+    ];
+    let site = Site::with(limited(&lists));
+    let count = |read: &mut dyn FnMut(&mut Writer<'_, RoleSocket>, &[Arg<'_>])| {
+        let mut db = connect(&site.mail, &site.run, Role::Frontend, &site.budget);
+        let account = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
+        snapshot::service(&mut db, 5000, &EPOCH, |db| {
+            read(db, &account);
+            Ok(())
+        })
+        .unwrap();
+    };
+    let list = "mailbox_list";
+    folder(&site, "More");
+    count(&mut |db, account| {
+        assert_eq!(page(db, list, account, |_| Ok(())), Ok(Extent::Whole));
+        assert_eq!(snapshot::rows(db, list, account, |_| Ok(())), Ok(()));
+        assert_eq!(known(db, list, account, (2, 1), |_| Ok(())), Ok(()));
+        let fewer = known(db, list, account, (1, 1), |_| Ok(()));
+        assert_eq!(fewer, Err(snapshot::Error::Integrity));
+        let beyond = known(db, list, account, (4, 1), |_| Ok(()));
+        assert_eq!(beyond, Err(snapshot::Error::Capacity));
+    });
+    deliver(site.service(), TO, MESSAGE);
+    for reply in ["second@", "third@", "fourth@"] {
+        let to = "References: <first@sender.test>\r\n";
+        let mail = MESSAGE.replace("first@", reply);
+        deliver(site.service(), TO, &format!("{to}{mail}"));
+    }
+    let first = all(&site, EmailScope::All, true, 1024).0[0];
+    let email = local(first);
+    let update = json!({"keywords/$seen": true, "keywords/$flagged": true});
+    let done = set(&site, &site.password, json!({"update": {&email: update}}));
+    assert_eq!(done["updated"], json!({email: null}));
+    folder(&site, "Friends");
+    count(&mut |db, account| {
+        assert_eq!(page(db, list, account, |_| Ok(())), Ok(Extent::Cut));
+        let rows = snapshot::rows(db, list, account, |_| Ok(()));
+        assert_eq!(rows, Err(snapshot::Error::Capacity));
+    });
+    view(&site, ALICE, |view| {
+        view.prefetch(&[first]).unwrap();
+        let thread = view.email(first).unwrap().unwrap().thread;
+        let emails = view.thread_emails(thread, None, 256).unwrap().unwrap();
+        assert_eq!((emails.emails.len(), emails.has_more), (3, true));
+        let (folders, more) = view.email_mailboxes(first, None, 256).unwrap();
+        assert_eq!((folders.len(), more), (1, true));
+        let (words, more) = view.email_keywords(first, None, 256).unwrap();
+        assert_eq!((words.len(), more), (2, true));
+    });
+}
+
 /// Where `email` is, how it is marked, and the state this was read in.
 fn seen(site: &Site, email: &str) -> (Json, Json, Json) {
     let args = json!({"ids": [email], "properties": ["mailboxIds", "keywords"]});

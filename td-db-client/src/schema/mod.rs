@@ -385,6 +385,16 @@ impl<'s> Schema<'s> {
         u16::try_from(i).ok()
     }
 
+    /// How many rows of its first table a query gives at most, or none for
+    /// a command and for a query without a limit.
+    pub fn limit(&self, statement: u16) -> Option<u32> {
+        let Body::Query(select) = self.a.statements.get(usize::from(statement))?.body else {
+            return None;
+        };
+        let limit = self.a.selects.get(select as usize)?.bounds.limit;
+        Some(limit).filter(|limit| *limit > 0)
+    }
+
     /// A role's declaration index.
     pub fn role(&self, name: &str) -> Option<u8> {
         u8::try_from(find(self.src, self.a.roles.iter().copied(), name)?).ok()

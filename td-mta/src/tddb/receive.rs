@@ -33,7 +33,7 @@ use td_db_client::{
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
-    snapshot::{self, rows, singleton},
+    snapshot::{self, known, singleton},
     write::{Failure as Refused, Role, Writer},
 };
 
@@ -514,7 +514,8 @@ impl Delivery<'_> {
         }
         let mut names = JunkNames::default();
         let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
-        rows(db, "receive_mailbox_names", &args, |row| {
+        let most = (MAX_MAILBOXES, 1);
+        known(db, "receive_mailbox_names", &args, most, |row| {
             match (row.get(1), row.get(2)) {
                 (Some(Value::Text(name)), Some(parent)) => {
                     names.see(name, parent.is_null());

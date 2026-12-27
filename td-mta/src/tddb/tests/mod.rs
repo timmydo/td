@@ -201,6 +201,21 @@ impl Site {
     }
 }
 
+/// The schema with other limits: in each query named, the first text of the
+/// two is replaced by the second.
+fn limited(queries: &[(&str, &str, &str)]) -> &'static str {
+    let mut schema = String::from(td_mta_schema::SCHEMA);
+    for (name, limit, other) in queries {
+        let start = schema.find(&format!("\nquery {name}(")).unwrap();
+        let end = start + schema[start..].find("\n}").unwrap();
+        let query = &schema[start..end];
+        assert_eq!(query.matches(limit).count(), 1, "{name}");
+        let query = query.replace(limit, other);
+        schema.replace_range(start..end, &query);
+    }
+    schema.leak()
+}
+
 fn routing<V>(run: impl FnOnce(&Routing<'_>) -> V) -> V {
     let (mut text, mut domains) = ([0; 1024], [DomainSlot::EMPTY; 1]);
     let mut aliases = [AliasSlot::EMPTY; 2];

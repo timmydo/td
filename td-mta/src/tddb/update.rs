@@ -120,13 +120,13 @@ impl Updates {
         let mut found = with_capacity(budget, updates.len())?;
         let emails = updates.iter().map(|update| update.email.as_bytes());
         let emails = Ids::new(budget, updates.len(), emails)?;
-        emails.query(db, "emails_changed", account, |row| {
+        emails.query(db, "emails_changed", account, (1, 1), |row| {
             sequence_within(row, 1, last)?;
             found.push((id(row, 0)?, [false; 2]));
             Ok(())
         })?;
         found.sort_unstable();
-        emails.query(db, "flag_keywords", account, |row| {
+        emails.query(db, "flag_keywords", account, (2, 1), |row| {
             sequence_within(row, 2, last)?;
             let slot = usize::from(row.get(1) == Some(Value::Text(FLAGGED)));
             let email = id(row, 0)?;
@@ -139,7 +139,7 @@ impl Updates {
         let mut targets = with_capacity(budget, updates.len())?;
         let named = updates.iter().filter_map(|update| update.mailbox.as_ref());
         let named = Ids::new(budget, updates.len(), named.map(|id| id.as_bytes()))?;
-        named.query(db, "mailbox_rows", account, |row| {
+        named.query(db, "mailbox_rows", account, (1, 1), |row| {
             sequence_within(row, 6, last)?;
             targets.push(id(row, 0)?);
             Ok(())
