@@ -107,10 +107,11 @@ fn slot<'a>(base: &'a Head, name: &'a str, snapshot: &Snapshot) -> Slot<'a> {
 static DEFERRED: AtomicBool = AtomicBool::new(false);
 static FAILED: std::sync::Mutex<[Option<[u8; 32]>; 8]> = std::sync::Mutex::new([None; 8]);
 
-// How many index rebuilds this process runs.
+// How many index rebuilds this process runs or waits its turn for.
 static REBUILDING: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether this process is rebuilding an index. Ending it then would
+/// Whether this process is rebuilding an index or waits for a rebuild,
+/// which goes on where this process does not see it. Ending it then would
 /// lose the work, and every later reader would start it again.
 pub(crate) fn rebuilding() -> bool {
     REBUILDING.load(Ordering::Relaxed) > 0
@@ -964,6 +965,7 @@ impl Objects {
         // Its own open file description: the lock excludes other threads.
         let lock = File::open(path)?;
         if !DEFERRED.load(Ordering::Relaxed) {
+            let _turn = Rebuilding::start();
             timed("await-rebuild", || lock.lock())?;
             return Ok(lock);
         }

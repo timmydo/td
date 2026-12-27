@@ -1,6 +1,7 @@
 //! Work counts for the work checks (DESIGN.md, "Work checks"). With
 //! `TD_FORGE_WORK` set the process reports them on stderr as it ends,
-//! and the review handler after each request; nothing else reads them.
+//! and the review handler after each request. An SSH exchange sees by them
+//! that its own work goes on.
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -25,6 +26,22 @@ pub(crate) fn transaction() {
 /// `bytes` of a stored snapshot read into memory as one pack.
 pub(crate) fn joined(bytes: u64) {
     JOINED.fetch_add(bytes, Relaxed);
+}
+
+/// A number that changes with every step of any of this work, by which an
+/// SSH exchange sees that its own goes on.
+pub(crate) fn steps() -> u64 {
+    let git = td_git::meter::counts();
+    [
+        git.verified,
+        git.inflated,
+        git.reconstructed,
+        QUERIES.load(Relaxed),
+        TRANSACTIONS.load(Relaxed),
+        JOINED.load(Relaxed),
+    ]
+    .into_iter()
+    .fold(0, u64::wrapping_add)
 }
 
 /// The process's totals so far, as one line.

@@ -1096,3 +1096,74 @@ fn an_agent_whose_push_does_not_fit_is_told_and_the_log_says_so() {
     git_ssh(&f, &push, true);
     assert!(f.run(&["show-ref", "repo"]).contains(&tip));
 }
+
+#[test]
+fn an_exchange_lasts_while_it_moves_and_ends_when_it_stands_still() {
+    let (f, base) = fixture("sha1");
+    f.git(&["checkout", "-q", "-b", "work/topic"]);
+    let mut noise = vec![0; 13 << 20];
+    let mut random = fs::File::open("/dev/urandom").unwrap();
+    random.read_exact(&mut noise).unwrap();
+    fs::write(f.scratch.join("noise"), noise).unwrap();
+    f.git(&["add", "noise"]);
+    f.git(&["commit", "-q", "-m", "noise"]);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    let mut writer = git_command(f.scratch.path(), f.db.run())
+        .args(["pack-objects", "-q", "--stdout", "--revs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(writer.stdin.take().unwrap(), "{tip}\n^{base}").unwrap();
+    let pack = writer.wait_with_output().unwrap().stdout;
+
+    let start = |service: &str, patience: &str| {
+        f.command(&["ssh", "repo", "td.git", "alpha"])
+            .env("SSH_ORIGINAL_COMMAND", format!("{service} 'td.git'"))
+            .env("TD_FORGE_TEST_PATIENCE", patience)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let packet = |text: String| format!("{:04x}{text}", text.len() + 4);
+    let zero = "0".repeat(40);
+    let order = packet(format!("{zero} {tip} {TOPIC}\0report-status\n")) + "0000";
+    let ended = |r: std::process::Output| {
+        assert!(!r.status.success());
+        let said = String::from_utf8(r.stderr).unwrap();
+        assert!(said.contains("the forge waited 2 seconds"), "{said}");
+    };
+
+    // Part of a push, and then nothing, with the connection still up.
+    let mut push = start("git-receive-pack", "2");
+    let mut held = push.stdin.take().unwrap();
+    held.write_all(order.as_bytes()).unwrap();
+    held.write_all(pack.get(..5 << 20).unwrap()).unwrap();
+    ended(push.wait_with_output().unwrap());
+    drop(held);
+    assert!(!f.run(&["show-ref", "repo"]).contains(TOPIC));
+
+    // All of it, with more time between its parts than one wait may take.
+    let mut push = start("git-receive-pack", "8");
+    let mut stdin = push.stdin.take().unwrap();
+    stdin.write_all(order.as_bytes()).unwrap();
+    for part in pack.chunks(pack.len().div_ceil(3)) {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        stdin.write_all(part).unwrap();
+    }
+    drop(stdin);
+    let r = push.wait_with_output().unwrap();
+    assert!(r.status.success(), "{r:?}");
+    assert!(f.run(&["show-ref", "repo"]).contains(&tip));
+
+    // A client that asks and then takes nothing.
+    let mut fetch = start("git-upload-pack", "2");
+    let mut stdin = fetch.stdin.take().unwrap();
+    let want = packet(format!("want {tip} ofs-delta\n")) + "0000" + &packet("done\n".into());
+    stdin.write_all(want.as_bytes()).unwrap();
+    let full = fetch.stdout.take().unwrap();
+    ended(fetch.wait_with_output().unwrap());
+    drop((full, stdin));
+}

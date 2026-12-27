@@ -829,7 +829,7 @@ impl<'a> Look<'a> {
 /// Standard input as text with line feeds alone.
 fn input(buf: &mut [u8], long: Refused) -> Result<&str, Failure> {
     let mut used = 0;
-    let mut stdin = io::stdin().lock();
+    let mut stdin = ssh::pace::input();
     while let Some(free) = buf.get_mut(used..).filter(|b| !b.is_empty()) {
         match stdin.read(free) {
             Ok(0) => break,

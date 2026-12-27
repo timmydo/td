@@ -1,7 +1,7 @@
-//! Process-wide counts of verification work. Nothing reads them to decide
-//! anything: the forge reports them on request for its work checks
+//! Process-wide counts of verification work. No verdict on an object
+//! depends on them: the forge reports them on request for its work checks
 //! (td-forge/DESIGN.md, "Work checks"), whose limits count work rather
-//! than time.
+//! than time, and sees by them that an exchange's work goes on.
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What this process has verified and decoded so far.

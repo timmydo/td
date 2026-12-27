@@ -5,6 +5,7 @@ use td_db_client::wire::Ready;
 
 use integrate::MAIN;
 pub(super) mod mail;
+pub(super) mod pace;
 pub(super) mod task;
 
 /// Main's tip as a branch's new starting point.
@@ -376,18 +377,11 @@ fn task_request(original: &str, project: &str) -> Result<Option<TaskRead>, Failu
     Ok(Some(request))
 }
 
-/// The command a key's session asks for, which then has 600 seconds: one
-/// process handles one exchange, and no database snapshot survives
-/// discovery. A rebuild of an index it started runs to its end first.
+/// The command a key's session asks for, watched from here on: one process
+/// handles one exchange, as long as that moves.
 fn asked() -> Result<String, Failure> {
     let original = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Failure::Usage)?;
-    std::thread::Builder::new().spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(600));
-        while objects::rebuilding() {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-        std::process::exit(1)
-    })?;
+    pace::watch()?;
     Ok(original)
 }
 
@@ -419,14 +413,14 @@ fn serve_reviewer(
         if op == "review-bundle" {
             return integrate::opinion::wanted::bundle(admission, path, words, out);
         }
-        let input = io::stdin().lock();
+        let input = pace::input();
         return integrate::opinion::post(admission, path, reviewer, words, input, out);
     }
     if parse(project, &original)? != Request::Fetch {
         return Err(Failure::AccessDenied);
     }
     let s = admit(admission, path, None)?;
-    let input = io::stdin().lock();
+    let input = pace::input();
     s.objects
         .upload_refs(admission, s.format, &s.refs, input, out)
 }
@@ -499,7 +493,7 @@ fn serve(
         main_at,
     } = admit(admission, path, Some(actor))?;
     let (grant, version) = grant.ok_or(Failure::AccessDenied)?;
-    let input = io::stdin().lock();
+    let input = pace::input();
     match request {
         Request::Fetch => objects.upload_refs(admission, format, &refs, input, out),
         Request::Push => receive::AgentPush {
@@ -553,12 +547,20 @@ pub(crate) fn run(
             arg(&grant)?,
             arg(&mode)?,
         ),
-        ("ssh", Some(project), Some(name), None, None, None) => {
-            serve(admission, path, arg(&project)?, arg(&name)?, out)
-        }
-        ("ssh-reviewer", Some(project), Some(name), None, None, None) => {
-            serve_reviewer(admission, path, arg(&project)?, arg(&name)?, out)
-        }
+        ("ssh", Some(project), Some(name), None, None, None) => serve(
+            admission,
+            path,
+            arg(&project)?,
+            arg(&name)?,
+            pace::output(out),
+        ),
+        ("ssh-reviewer", Some(project), Some(name), None, None, None) => serve_reviewer(
+            admission,
+            path,
+            arg(&project)?,
+            arg(&name)?,
+            pace::output(out),
+        ),
         _ => Err(Failure::Usage),
     }
 }

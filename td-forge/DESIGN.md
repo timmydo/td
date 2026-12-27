@@ -124,12 +124,10 @@ time proportional to the history, so no fixed byte total fits a branch
 that keeps growing. The forge time-bounds an index rebuild on a cache
 miss, a reader's verification on a cache miss, fsck, a mirror's full
 send, a landed bundle, repack-main, `install`, `import` and
-`verify-bundle`. The SSH exchange's ten-minute limit bounds those it
-runs, except an index rebuild, which runs to its end: ending it would
-have every later reader start it again. The operator's supervision
-bounds the rest. A reader that
-misses the cache publishes the index it rebuilds ("Inspecting
-submitted files"), so each snapshot pays once.
+`verify-bundle`. Those an SSH exchange runs go on while they verify
+objects ("Private Git over SSH"). The operator's supervision bounds the
+rest. A reader that misses the cache publishes the index it rebuilds
+("Inspecting submitted files"), so each snapshot pays once.
 The per-entry limits still hold.
 
 `Tip::verify_with` and `Tip::snapshot_index_with` accept a caller's
@@ -1063,8 +1061,29 @@ slash, and nothing after it. PROJECT and NAME use builder name syntax.
 No shell evaluation or client filesystem paths. Each exchange is
 pinned at admission to one database snapshot of main and every branch.
 Revocation prevents new sessions and pending writes.
-Bound the exchange to ten minutes, a running index rebuild excepted, and
-enforce storage, process, memory and connection limits at the host.
+Enforce storage, process, memory and connection limits at the host.
+
+An exchange has no limit on its length: a clone or a push that moves
+goes on, however large the repository and slow the line. One that stands
+still ends, with the reason on stderr and exit status 1:
+
+- when the forge has waited 600 seconds for the client, to read from it
+  or to write to it, while less than 4 MiB moved. Each 4 MiB begins the
+  count again, and time the forge itself works does not count. That is
+  7 KB a second, a modem's rate. While it waits an exchange holds no lock
+  and no database session. A clone keeps the pack files it sends open, so
+  one that a repack replaced still takes its disk space. A push holds what
+  has come of its pack in memory, at most 256 MiB, and so for no more than
+  eleven hours of waiting. A small request has the 600 seconds for all of
+  its waiting;
+- when the forge's own work takes 600 seconds without a step: a database
+  answer, an object verified or a body inflated ("Work checks"). It ends
+  a session whose database does not answer. The outcome of a push may
+  then be unknown.
+
+The second does not count while the exchange rebuilds an index, which
+serves every later reader, each of whom would start it again, or waits
+its turn for one, as the steps are then another process's.
 
 The forge is the one remote a trusted agent uses, named `origin`, with
 plain Git: `git fetch` reads main and every branch, and `git push origin
@@ -3263,7 +3282,7 @@ next, and posts reviews. Every other request is refused,
 a push included, and no other role can post one: an author's key never
 reviews its own work. That separates keys, not machines, since one
 machine may hold both. The forced command is `ssh-reviewer REPO PROJECT
-NAME`, with the session limit of `ssh`. It posts with
+NAME`, and it ends as an exchange of `ssh` does. It posts with
 
 ```text
 review PROJECT BRANCH TIP MAIN approve|comment|wait MODEL EFFORT
@@ -5693,8 +5712,9 @@ they resolved, advances, objects a resolution hashed (an indexed read
 hashes without counting), bytes inflated and bytes of bodies rebuilt
 from deltas. The forge counts database query round trips, the rows
 they return, transactions and the bytes of stored snapshots read into
-memory as one pack. Nothing reads the counts to
-decide anything. With `TD_FORGE_WORK` set the forge writes them on
+memory as one pack. No answer depends on the counts; an SSH exchange
+sees by them that its own work goes on ("Private Git over SSH").
+With `TD_FORGE_WORK` set the forge writes them on
 stderr as one `td-forge-work` line when it exits, and the review
 handler after each request; the totals are the process's so far.
 
