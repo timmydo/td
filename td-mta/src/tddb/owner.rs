@@ -147,17 +147,28 @@ impl<'a> Owner<'a> {
         read: impl FnOnce(&mut Writer<'_, RoleSocket>) -> Result<V, snapshot::Error>,
     ) -> Result<V, Error> {
         let epoch = self.epoch;
-        at_epoch(self.db()?, epoch, read)
+        let read = at_epoch(self.db()?, epoch, read);
+        self.kept(read)
     }
 
     fn upload(&mut self, content: Content<'_>) -> Result<[u8; 32], Error> {
         let end = self.end;
-        upload(
+        let content = upload(
             self.db()?,
             (content.bytes, &content.digest),
             end,
             |_| Ok(()),
-        )
+        );
+        self.kept(content)
+    }
+
+    /// After an error the next use connects again: the connection may be what
+    /// failed.
+    fn kept<V>(&mut self, outcome: Result<V, Error>) -> Result<V, Error> {
+        if outcome.is_err() {
+            self.db = None;
+        }
+        outcome
     }
 
     fn random(&mut self) -> Result<[u8; 16], Error> {
@@ -404,7 +415,8 @@ impl<'a> Owner<'a> {
 
     /// Let a new device sign in to `account`. Its password is not stored.
     pub fn create_device(&mut self, account: AccountId, label: &str) -> Result<Creation, Failure> {
-        let now = self.db()?.now().map_err(super::service::client_error)?;
+        let now = self.db()?.now().map_err(super::service::client_error);
+        let now = self.kept(now)?;
         let now = u64::try_from(now).map_err(|_| Error::Invalid)?;
         let new = prepare_creation(self.epoch, account, label, now).map_err(|_| Error::Invalid)?;
         self.change(&[(
@@ -513,7 +525,7 @@ impl<'a> Owner<'a> {
                 reason: AbortReason::Constraint(abort::STALE | abort::CONFLICT),
                 ..
             }) => Err(Failure::Superseded),
-            Err(refused) => Err(refusal(refused).into()),
+            Err(refused) => self.kept(Err(refusal(refused))).map_err(Failure::from),
         }
     }
 }

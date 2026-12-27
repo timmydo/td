@@ -375,17 +375,19 @@ impl Configuration {
         if self.service(store).superseded(&mut db)? {
             return Ok(true);
         }
+        let certificate = self.certificate;
+        if certificate.is_none() {
+            return Ok(false);
+        }
         at_epoch(&mut db, self.epoch, |db| {
             let mut newest = None;
-            if self.certificate.is_some() {
-                snapshot::rows(db, "service_certificate_generations", &[], |row| {
-                    if row.get(0) == Some(Value::Text(&machine.certificate)) {
-                        newest = Some(uint(row, 1)?);
-                    }
-                    Ok(())
-                })?;
-            }
-            Ok(newest != self.certificate)
+            snapshot::rows(db, "service_certificate_generations", &[], |row| {
+                if row.get(0) == Some(Value::Text(&machine.certificate)) {
+                    newest = Some(uint(row, 1)?);
+                }
+                Ok(())
+            })?;
+            Ok(newest != certificate)
         })
     }
 }

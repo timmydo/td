@@ -172,3 +172,18 @@ fn a_message_or_a_change_is_told_of_whatever_happens_after_it() {
     });
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[test]
+fn an_owner_goes_on_after_its_connection_was_lost() {
+    let site = Site::new();
+    let relay = Relay::with(&site.run, Role::Owner, |_| None);
+    let run = relay.run();
+    let mut owner = Owner::open(at(&site, &run).store, soon()).unwrap();
+    relay.broken.store(1, Ordering::SeqCst);
+    owner.password(b"secret").unwrap_err();
+    owner.password(b"secret").unwrap();
+    // What no store answers.
+    *relay.instead.lock().unwrap() = Some((0, vec![0xFF; 64]));
+    owner.devices(ALICE).unwrap_err();
+    assert_eq!(owner.devices(ALICE).unwrap().len(), 2);
+}
