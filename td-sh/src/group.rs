@@ -1366,11 +1366,6 @@ impl GroupJob {
         }
     }
 
-    /// Take in a signal that was sent to the group, and may have ended it.
-    pub fn struck(&mut self) -> io::Result<()> {
-        self.catch_up(false)
-    }
-
     /// Give the job the terminal and wait until it stops or ends.
     pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<Step> {
         if resume {

@@ -774,12 +774,12 @@ impl Jobs {
         }
     }
 
-    /// Let a job that is stopped go on where it is.
+    /// Let a job that is stopped, or is about to be, go on where it is.
     pub fn go_on(&mut self, at: usize) {
         // An error is a job that has gone by itself.
         let _ = match self.jobs.get_mut(at).map(|job| &mut job.task) {
             Some(Task::Terminal(task)) => task.resume(),
-            Some(Task::Group(group)) if group.stopped().is_some() => group.go_on(),
+            Some(Task::Group(group)) => group.go_on(),
             _ => Ok(()),
         };
     }
@@ -792,13 +792,9 @@ impl Jobs {
     }
 
     /// Let a job have the signal it was sent, which is to end it: a stopped one
-    /// gets it when it goes on, and one with threads has them told.
+    /// gets it when it goes on, and has perhaps not been seen to be one.
     pub fn end(&mut self, at: usize) {
         self.go_on(at);
-        if let Some(Task::Group(group)) = self.jobs.get_mut(at).map(|job| &mut job.task) {
-            // As in `go_on`.
-            let _ = group.struck();
-        }
         self.reap();
     }
 

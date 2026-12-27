@@ -61,7 +61,8 @@
 #           every program of it is
 #   async   a command with `&` that is no job of its own ignores Ctrl-C, in a `$( )`
 #           of the prompt too
-#   kill    a stopped job is over, and bash leaves it stopped
+#   kill    a stopped job is over, and bash leaves it stopped. After `STOP+kill`
+#           it does so in some runs, and has the same as here in the others
 
 program here none none reads KILL = rest=137 more ?0
 program here none none reads TERM = rest=143 more ?0
@@ -574,75 +575,111 @@ subst-amp here none none waits end = got=on end=0 rest=0 more ?0
 subst-amp later none none waits ^C = ?130 left=S ! async: on more ?0
 subst-amp later none none waits ^Z-fg = ?148 Stopped /fg got=on end=0 rest=0 ?0 ! paste: rest=148 more ?0 Stopped /fg got=on end=0 rest=0 ?0
 
+first back none none last STOP+kill = ?0
 first back none none last STOP-bg = ?0 Stopped /bg rest=0 ?0
 first back none none last STOP-exit = ?0 Stopped /exit
 first back none none last STOP-fg = ?0 Stopped /fg rest=0 ?0
 first back none none last STOP-kill = ?0 Stopped /kill ?0
+first back none none last kill = ?0
+first back none none reads kill = ?0
+first back none none runs STOP+kill = ?0
 first back none none runs STOP-bg = ?0 Stopped /bg rest=0 ran end=0 ?0
 first back none none runs STOP-exit = ?0 Stopped /exit
 first back none none runs STOP-fg = ?0 Stopped /fg ran end=0 rest=0 ?0
 first back none none runs STOP-kill = ?0 Stopped /kill ?0
+first back none none runs kill = ?0
+first back none none waits STOP+kill = ?0
 first back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 first back none none waits STOP-exit = ?0 Stopped /exit
 first back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 first back none none waits STOP-kill = ?0 Stopped /kill ?0
+first back none none waits kill = ?0
 
+last back none none last STOP+kill = ?0
 last back none none last STOP-bg = ?0 Stopped /bg rest=0 ?0
 last back none none last STOP-exit = ?0 Stopped /exit
 last back none none last STOP-fg = ?0 Stopped /fg rest=0 ?0
 last back none none last STOP-kill = ?0 Stopped /kill ?0
+last back none none last kill = ?0
+last back none none waits STOP+kill = ?0
 last back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 last back none none waits STOP-exit = ?0 Stopped /exit
 last back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 last back none none waits STOP-kill = ?0 Stopped /kill ?0
+last back none none waits kill = ?0
 
+list back none none last STOP+kill = ?0
 list back none none last STOP-bg = ?0 Stopped /bg rest=0 ?0
 list back none none last STOP-exit = ?0 Stopped /exit
 list back none none last STOP-fg = ?0 Stopped /fg rest=0 ?0
 list back none none last STOP-kill = ?0 Stopped /kill ?0
+list back none none last kill = ?0
+list back none none reads kill = ?0
+list back none none waits STOP+kill = ?0
 list back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 list back none none waits STOP-exit = ?0 Stopped /exit
 list back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 list back none none waits STOP-kill = ?0 Stopped /kill ?0
+list back none none waits kill = ?0
 
+program back none none last STOP+kill = ?0
 program back none none last STOP-bg = ?0 Stopped /bg rest=0 ?0
 program back none none last STOP-exit = ?0 Stopped /exit
 program back none none last STOP-fg = ?0 Stopped /fg rest=0 ?0
 program back none none last STOP-kill = ?0 Stopped /kill ?0
+program back none none last kill = ?0
+program back none none reads kill = ?0
+program back none none runs STOP+kill = ?0
 program back none none runs STOP-bg = ?0 Stopped /bg rest=0 ran end=0 ?0
 program back none none runs STOP-exit = ?0 Stopped /exit
 program back none none runs STOP-fg = ?0 Stopped /fg ran end=0 rest=0 ?0
 program back none none runs STOP-kill = ?0 Stopped /kill ?0
+program back none none runs kill = ?0
+program back none none waits STOP+kill = ?0
 program back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 program back none none waits STOP-exit = ?0 Stopped /exit
 program back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 program back none none waits STOP-kill = ?0 Stopped /kill ?0
+program back none none waits kill = ?0
 
+sub-amp back none none waits STOP+kill = ?0
 sub-amp back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 sub-amp back none none waits STOP-exit = ?0 Stopped /exit
 sub-amp back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 sub-amp back none none waits STOP-kill = ?0 Stopped /kill ?0
+sub-amp back none none waits kill = ?0
 
+sub-sub back none none waits STOP+kill = ?0
 sub-sub back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 sub-sub back none none waits STOP-exit = ?0 Stopped /exit
 sub-sub back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 sub-sub back none none waits STOP-kill = ?0 Stopped /kill ?0
+sub-sub back none none waits kill = ?0
 
+subshell back none none last STOP+kill = ?0
 subshell back none none last STOP-bg = ?0 Stopped /bg rest=0 ?0
 subshell back none none last STOP-exit = ?0 Stopped /exit
 subshell back none none last STOP-fg = ?0 Stopped /fg rest=0 ?0
 subshell back none none last STOP-kill = ?0 Stopped /kill ?0
+subshell back none none last kill = ?0
+subshell back none none reads kill = ?0
+subshell back none none runs STOP+kill = ?0
 subshell back none none runs STOP-bg = ?0 Stopped /bg rest=0 ran end=0 ?0
 subshell back none none runs STOP-exit = ?0 Stopped /exit
 subshell back none none runs STOP-fg = ?0 Stopped /fg ran end=0 rest=0 ?0
 subshell back none none runs STOP-kill = ?0 Stopped /kill ?0
+subshell back none none runs kill = ?0
+subshell back none none waits STOP+kill = ?0
 subshell back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 subshell back none none waits STOP-exit = ?0 Stopped /exit
 subshell back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 subshell back none none waits STOP-kill = ?0 Stopped /kill ?0
+subshell back none none waits kill = ?0
 
+subst back none none waits STOP+kill = ?0
 subst back none none waits STOP-bg = ?0 Stopped /bg rest=0 got=on end=0 ?0
 subst back none none waits STOP-exit = ?0 Stopped /exit
 subst back none none waits STOP-fg = ?0 Stopped /fg got=on end=0 rest=0 ?0
 subst back none none waits STOP-kill = ?0 Stopped /kill ?0
+subst back none none waits kill = ?0
 

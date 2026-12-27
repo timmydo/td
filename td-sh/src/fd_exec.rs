@@ -422,11 +422,10 @@ impl TerminalJob {
         Ok(status)
     }
 
+    /// SIGCONT also where no stop has been seen: it can have come since.
     pub fn resume(&mut self) -> io::Result<()> {
-        if self.stopped.is_some() {
-            self.child.process.resume_group()?;
-            self.stopped = None;
-        }
+        self.child.process.resume_group()?;
+        self.stopped = None;
         Ok(())
     }
 
