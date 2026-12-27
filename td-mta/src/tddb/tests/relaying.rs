@@ -10,7 +10,7 @@ use crate::{
     route_health::Failure,
     smtp_receiving::Control,
     smtp_relay_auth::{PLAIN_BYTES, RESPONSE_BYTES},
-    smtp_relay_connect::{open, Peer, Scratch},
+    smtp_relay_connect::{open, Peer, Scratch, Stage},
     smtp_wire::LINE_BYTES,
     tddb::relay::{
         attempt::{Connected, Smarthost, Unreachable},
@@ -1331,6 +1331,59 @@ fn a_relay_at_work_goes_round_the_accounts_until_it_is_told_to_stop() {
         let work = Outgoing::work(&relays(service), &mut host, &Control::default());
         assert_eq!(work, Err(Error::Forbidden));
     });
+}
+
+/// A smart host whose certificate is refused. The relay is told to stop then.
+struct Untrusted<'c>(&'c Control, Failed);
+impl Smarthost for Untrusted<'_> {
+    type Wire<'w>
+        = Box<[u8; TLS_WIRE_BYTES]>
+    where
+        Self: 'w;
+    fn connect<'w>(
+        &'w mut self,
+        _: &mut Hold<'_>,
+    ) -> Result<Connected<Self::Wire<'w>>, Unreachable> {
+        Err(Unreachable(Some(Failure::Tls)))
+    }
+    fn failed(&mut self) -> Option<Failed> {
+        self.0.stop();
+        Some(self.1)
+    }
+}
+
+#[test]
+fn a_smart_host_that_is_refused_is_in_the_log_with_the_reason() {
+    use crate::{application_log::Producer, observability as log};
+    let site = Site::new();
+    let process = Process::new(1);
+    let clock = Arc::new(crate::clock::RuntimeClock::new());
+    let (producer, written) = Producer::new(clock, 1, log::Severity::Info).unwrap();
+    let control = Control::with_logging(producer);
+    let refused = crate::tls_policy::TlsRefused {
+        peer: [192, 0, 2, 1].into(),
+        reason: td_crypto::TlsError::Protocol,
+    };
+    let failed = Failed {
+        stage: Stage::Handshake,
+        error: Error::Tls,
+        refused: Some(refused),
+    };
+    let relay = process.relay(site.service());
+    let mut host = Untrusted(&control, failed);
+    assert_eq!(Outgoing::work(&[relay], &mut host, &control), Ok(()));
+    let expected = [
+        log::Kind::RelayConnectionFailed {
+            stage: failed.stage,
+            error: Some(failed.error),
+        },
+        log::Kind::TlsFailed {
+            protocol: log::Protocol::Relay,
+            peer: refused.peer,
+            reason: refused.reason,
+        },
+    ];
+    assert_eq!(written.kinds(), expected);
 }
 
 /// Calls this after each turn of a relay.

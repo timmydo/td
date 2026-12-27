@@ -16,7 +16,7 @@ use crate::{
     smtp_wire::LINE_BYTES,
     tls_admission::HandshakePool,
     tls_io::{TlsWireStorage, TLS_WIRE_BYTES},
-    tls_policy::TlsPolicies,
+    tls_policy::{TlsPolicies, TlsRefused},
 };
 use std::sync::Arc;
 use td_alloc::{Budget, Buffer};
@@ -35,6 +35,8 @@ const SESSION_MS: u64 = 5 * 3_600_000;
 pub struct Failed {
     pub stage: Stage,
     pub error: Error,
+    /// The smart host's address and the reason, if TLS did not come about.
+    pub refused: Option<TlsRefused>,
 }
 
 /// The smart host of a configuration, and what its connections work with.
@@ -101,6 +103,7 @@ impl Smarthost for Host<'_> {
             *failed = Some(Failed {
                 stage: Stage::Admission,
                 error,
+                refused: None,
             });
             Unreachable(None)
         };
@@ -163,8 +166,12 @@ impl<'h, 'f> Stages<'h, 'f> {
             failure.error;
         // A stage ends by itself only while the smart host is silent.
         let silent = failure.error == connector::Error::Protocol(Error::Deadline);
-        let stage = failure.stage;
-        (Unreachable(failure.route(silent)), Failed { stage, error })
+        let failed = Failed {
+            stage: failure.stage,
+            error,
+            refused: failure.refused,
+        };
+        (Unreachable(failure.route(silent)), failed)
     }
 }
 

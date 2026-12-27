@@ -1,7 +1,7 @@
 //! The relay's process: one account after another until it is told to stop.
 use super::{attempt::Smarthost, Host, Relay, Turn};
 use crate::{
-    observability::{Kind, RelayStep},
+    observability::{Kind, Protocol, RelayStep},
     ports::Error,
     smtp_receiving::Control,
 };
@@ -43,6 +43,9 @@ impl Relay<'_> {
                         error: Some(failed.error),
                     };
                     control.log(kind, None, None);
+                    if let Some(refused) = failed.refused {
+                        control.log_tls(Protocol::Relay, refused, None);
+                    }
                 }
                 match turn {
                     Ok(turn) => done |= turn == Turn::Done,
