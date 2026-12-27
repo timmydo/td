@@ -272,6 +272,8 @@ pub(super) fn hear(status: &Path, ahead: i64) {
 struct Place {
     program: PathBuf,
     dir: TempDir,
+    /// Where the operator's commands find the store.
+    run: PathBuf,
     server: Server,
     listeners: [(&'static str, TcpListener); 3],
 }
@@ -297,6 +299,7 @@ impl Place {
         Self {
             program: program(),
             dir,
+            run: server.run(),
             server,
             listeners: ["receive", "web", "acme"].map(bound),
         }
@@ -311,7 +314,7 @@ impl Place {
     /// Begin an operator command.
     fn begin(&self, command: &str) -> Child {
         let mut operator = Command::new(&self.program);
-        operator.arg("operator").arg("--run").arg(self.server.run());
+        operator.arg("operator").arg("--run").arg(&self.run);
         operator.arg("--mail").arg(self.file("mail"));
         operator.arg("--resolvers").arg(self.file("resolv.conf"));
         operator.arg("--time").arg(self.file("time"));
@@ -951,6 +954,31 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             service.end();
         }
     });
+}
+
+#[test]
+fn an_account_that_got_no_password_is_told_of() {
+    let mut place = Place::new((Ipv4Addr::LOCALHOST, 53).into());
+    place.hear(0);
+    place.done("account-list", b"");
+    let run = place.server.run();
+    // The store takes ever more changes before it takes no other one.
+    for changes in 0..9 {
+        let relay = Relay::later(&run, Role::Owner, Cut::Before, changes, usize::MAX);
+        place.run = relay.run();
+        let address = format!("a{changes}@example.test");
+        let (well, line) = place.told(&format!("account-create {address}"), b"");
+        assert!(!well, "{line}");
+        place.run.clone_from(&run);
+        let known = place.done("account-list", b"").to_string();
+        let help = line["help"].as_str().unwrap();
+        assert_eq!(known.contains(&address), help.contains("device-create"));
+        if known.contains(&address) {
+            place.done(&format!("device-create {address} laptop"), b"");
+            return;
+        }
+    }
+    panic!("no account");
 }
 
 #[test]

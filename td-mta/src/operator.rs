@@ -440,6 +440,11 @@ impl<'a> Context<'a> {
         )?;
         owner.create_account(&old, &text, &self.machine, &new)?;
         self.device(&mut owner, account, address, "td-mail")
+            .map_err(|refusal| {
+                let help = "the account was made, but not its password: do not repeat this, \
+                            device-create ADDRESS LABEL makes one";
+                Refusal::new(refusal.stage, refusal.code, help)
+            })
     }
 
     fn accounts(&self) -> Result<Answer, Refusal> {

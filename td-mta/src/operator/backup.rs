@@ -196,7 +196,13 @@ impl Context<'_> {
         let mut out = io::stdout().lock();
         io::copy(&mut File::open(&copy)?, &mut out)?;
         out.flush()?;
-        fs::write(mark(options), b"")?;
+        // The copy is out and whole, which only `status` does not know then.
+        if let Err(error) = fs::write(mark(options), b"") {
+            let _ = writeln!(
+                io::stderr(),
+                "the backup is whole, but status cannot note it: {error}"
+            );
+        }
         Ok(())
     }
 
