@@ -750,7 +750,7 @@ fn landing_goes_on_after_a_restart_between_two_branches() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn after_a_failure_each_branch_is_checked_alone() {
+fn after_a_failure_the_good_land_and_the_bad_one_waits() {
     let line = Line::new("branch", FILES);
     let later = "refs/heads/work/later";
     line.push(later, "a/later.rs", "later\n");
@@ -928,7 +928,7 @@ fn a_branch_whose_group_failed_says_so() {
     let line = Line::new("branch", &[ONE, TWO]);
     line.check("fail");
     line.f.run(LAND);
-    let words = "Failed together with others; it is now checked by itself";
+    let words = "Failed together with others, which are checked in halves to find why";
     assert_eq!(view(&line.f, "").matches(words).count(), 2);
     let list = line.f.run(&["standing-approvals", "repo"]);
     assert!(!list.contains("await-group"), "{list}");

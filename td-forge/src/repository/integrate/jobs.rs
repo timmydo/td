@@ -564,9 +564,11 @@ fn finish(
             statement: db.statement("complete_check")?,
             args,
         }; 3];
-        let more: [(bool, &str, &[Arg<'_>]); 2] = [
+        let failed = verdict == "fail" && again.is_none();
+        let more: [(bool, &str, &[Arg<'_>]); 3] = [
             (retained.is_some(), "keep_report", &keep),
             (again.is_some(), "run_again", &second),
+            (failed, "explained", &[Arg::Value(Bytes(job))]),
         ];
         let mut count = 1;
         for (_, name, args) in more.into_iter().filter(|(due, ..)| *due) {

@@ -602,7 +602,8 @@ table check_group_members {
     revision u64,
     consent bytes(32),
     tree text(64),
-    -- The group's check failed: this push is checked by itself.
+    -- The group's check failed, and no smaller failure explains it: this push
+    -- is one of those searched for the bad one. A push has one such group.
     alone bool default false,
     primary key (key, position),
     index by_consent (consent, revision) where alone = true,
@@ -1522,12 +1523,44 @@ command retry_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
     insert attempts (revision, context, attempt, state, asked)
         values (j.revision, j.context, j.attempt + 1, 'canceled', true);
     update second_runs set over = true where revision = j.revision and context = j.context;
-    -- A group's branches may be checked together again: at most one group is
-    -- open, and that is this one no longer.
-    update check_groups set open = false where key = j.context;
-    let members = select position from check_group_members where key = j.context order by key limit 8;
+    -- A group's branches may be checked together again: it is open no longer,
+    -- nor is one with a branch of it, as a half, whose check ends without a
+    -- verdict, as `close_group` ends it. The search in it or in a smaller one
+    -- ends. One in a larger group, which this is a half of, goes on.
+    let members = select m.consent, m.revision, g.size from check_group_members as m
+        join check_groups as g on g.key = m.key
+        where m.key = j.context order by key limit 8;
     for m in members {
-        update check_group_members set alone = false where key = j.context and position = m.position;
+        let shares = select g.key, g.revision from check_groups as g using opened
+            where g.open = true and exists(select o.key from check_group_members as o
+                where o.key = g.key and o.consent = m.consent and o.revision = m.revision scan 8);
+        for h in shares {
+            update check_groups set open = false where key = h.key;
+            let last = select attempt from attempts using by_current
+                where revision = h.revision and context = h.key and latest = true and state = 'running';
+            for a in last {
+                update attempts set state = 'canceled'
+                    where revision = h.revision and context = h.key and attempt = a.attempt;
+            }
+        }
+        -- A branch alone has no group.
+        let running = select a.context, a.attempt from attempts as a using running
+            join check_jobs as r on r.revision = a.revision and r.context = a.context and r.attempt = a.attempt
+            where a.state = 'running' and a.revision = m.revision and r.stage = 'full' limit 8;
+        for a in running {
+            update attempts set state = 'canceled'
+                where revision = m.revision and context = a.context and attempt = a.attempt;
+        }
+        let smaller = select o.key from check_group_members as o using by_consent
+            join check_groups as g on g.key = o.key
+            where o.consent = m.consent and o.revision = m.revision and o.alone = true
+                and g.size <= m.size order by key limit 1;
+        for s in smaller {
+            let all = select position from check_group_members where key = s.key order by key limit 8;
+            for a in all {
+                update check_group_members set alone = false where key = s.key and position = a.position;
+            }
+        }
     }
 }
 
@@ -2469,7 +2502,8 @@ query group_members(key bytes(32)) for forge {
 }
 
 -- End a group. Its running check ends without a verdict, and is no lost
--- attempt. Where the check failed, the branches left are checked alone.
+-- attempt. Where the check failed, the bad branch is one of those left, and
+-- any larger group that they were searched in is explained.
 command close_group(key bytes(32), failed bool) for forge {
     require one check_groups where key = $key and open = true else stale;
     let g = select revision, landed from check_groups where key = $key;
@@ -2480,10 +2514,46 @@ command close_group(key bytes(32), failed bool) for forge {
         update attempts set state = 'canceled'
             where revision = g.revision and context = $key and attempt = a.attempt;
     }
-    let left = select position from check_group_members
+    let left = select position, consent, revision from check_group_members
         where key = $key and position > g.landed and $failed = true order by key limit 8;
     for m in left {
+        let larger = select key from check_group_members using by_consent
+            where consent = m.consent and revision = m.revision and alone = true order by key limit 1;
+        for l in larger {
+            let all = select position from check_group_members where key = l.key order by key limit 8;
+            for a in all {
+                update check_group_members set alone = false where key = l.key and position = a.position;
+            }
+        }
+    }
+    for m in left {
         update check_group_members set alone = true where key = $key and position = m.position;
+    }
+}
+
+-- The failed group that a push is searched in.
+query searched(consent bytes(32), revision u64) for forge {
+    select key from check_group_members using by_consent
+        where consent = $consent and revision = $revision and alone = true order by key limit 1
+}
+
+-- A branch failed by itself, which explains the group it was searched in.
+command explained(job bytes(32)) for forge {
+    let found = select ticket, revision from check_jobs using by_job where job = $job
+        and stage = 'full' and not exists(select key from check_groups where key = context);
+    for j in found {
+        let c = select topic from candidates using by_ticket where ticket = j.ticket;
+        let owner = select id from consents using standing where topic = c.topic and active = true;
+        for o in owner {
+            let group = select key from check_group_members using by_consent
+                where consent = o.id and revision = j.revision and alone = true order by key limit 1;
+            for g in group {
+                let all = select position from check_group_members where key = g.key order by key limit 8;
+                for a in all {
+                    update check_group_members set alone = false where key = g.key and position = a.position;
+                }
+            }
+        }
     }
 }
 

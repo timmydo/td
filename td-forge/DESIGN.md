@@ -1466,11 +1466,13 @@ waiting BRANCH REV:TIP KEY ATTEMPT
   branch, and says why and what lifts it. If it comes after the retry,
   the check waits or ends like one that was never retried. The queue, the
   PR's page and `checks` say why, and it goes on once that is lifted.
-- A group ends with the retry of its check. Its branches, also those that a
-  failure left to checks of their own, may then be checked together again,
-  with the others of the line. TICKET is the job's. A group of which a branch
-  has landed, was pushed again, was decided or lost its approval is not
-  retried.
+- A group ends with the retry of its check. The same transaction ends the
+  open group that one of its branches is in, as a half of it, also where that
+  waits for its second run, and the running full check of a single branch of
+  it: that is no lost attempt, and a later report of it decides nothing. The
+  group's branches may then be checked together again, with the others of the
+  line. TICKET is the job's. A group of which a branch has landed, was pushed
+  again, was decided or lost its approval is not retried.
 - A second retry of the same job is refused, since a later attempt stands.
   So is one after a push, a decision, an override or a move of main: the
   ticket, or the group, is no longer current. A push while the check waits
@@ -3201,10 +3203,11 @@ does onto main, a PR [on another](#stacks) with its own commits only. One
 that does not go there cleanly, or is too large for a check by itself, is
 left for later, with those on top of it. The
 group also ends where one more would pass the 64 increments of main's
-pack series, and before a branch whose last group failed. The very
-branches that failed together are not put together again. Its packs are
-installed like those of a landing that may yet be refused, and its bundle
-holds the commits of all, on main.
+pack series, and where the search for a bad branch begins or ends (below).
+Branches that failed together are not put together again on the same main:
+the first half of them is, or of that half. The group's packs are installed
+like those of a landing that may yet be refused, and its bundle holds the
+commits of all, on main.
 
 The job is a `full` one that names the group's last branch, with the
 group's RESULT and TREE. `ready` selects by everything the group changes
@@ -3258,13 +3261,42 @@ restart between two landings loses nothing.
 If the check fails, and its [second run](#a-second-run) if it is given one,
 if two attempts of it were lost, or if a landing on its pass
 failed three times, the pass closes the
-group, and each of its branches that has not landed is checked by itself,
-one on another PR once it is on main, until it is pushed again: the good
-ones land, and the bad one waits for a fix or a retry. An operator's retry of
-the group's check puts them together again. The bad one keeps back those on
-top of it and nobody else. Landings that failed for lack of room, memory or
-disk do not count: they say nothing of the branches, whose checks passed.
-The group and the line behind it then wait until there is some.
+group, and the bad branch is searched among those that have not landed. The
+next check covers the first half of them, rounded down, in the line's order:
+
+- If it passes, they land. The bad one is among the others, which are halved
+  next without a check of them all.
+- If it fails, they are halved in turn. Their failure explains the larger
+  group's, so its other branches are ordinary again and join the next group.
+- One branch is checked by itself, also the last one left. If that fails, it
+  waits for a fix or a retry and keeps back those on top of it and nobody else,
+  and the others that it was searched with are ordinary again. If two
+  attempts of its check are lost, that explains nothing and the search goes on
+  without it.
+
+A bad one among eight takes at most six checks with the first, where a check
+of each took nine. The search is kept in the store, as a mark on each member of
+the failed group (`check_group_members.alone`), and holds for that push under
+that standing approval. So a restart changes nothing. A branch that is
+pushed again, held or canceled is out of it, and the rest are still halved;
+one released from its hold is back. An operator's
+[retry](#retry-a-check) of a check in it, while main is where it was, undoes
+what that failure said and those of its own halves: the same branches are
+checked again. After an earlier half has landed, that check may cover more: a
+half that failed since has made the branches behind it ordinary, and all of
+them never failed together on the new main, so they are checked with it. A
+branch approved meanwhile stands
+where the line has it and is never put into a half: behind the branches
+searched it waits for them, before them it is checked first. A half is always
+the first of the line, so a PR goes into one only with those below it.
+
+Landings that failed for lack of room, memory or disk do not count: they say
+nothing of the branches, whose checks passed. The group and the line behind
+it then wait until there is some.
+
+At most eight branches go into a group because each reader of its members in
+`forge.tdb` stops there, as do the checks of its tables and `group::MOST`. A
+stack has a limit of its own (`stack::MOST`).
 
 `automatic_landings` names the group a landing rests on.
 
@@ -4715,8 +4747,8 @@ badge is the group's check and leads to its log, whose page names every
 branch. While that check would start over, the decision says so beside the
 buttons: "3 PRs have been checked together for 50 min. Landing this one
 starts that check over." The next PR of the group has no such line. After
-a failure each says "Failed together with others; it is now checked by
-itself", and a landed one's history names those it was checked with.
+a failure each says "Failed together with others, which are checked in halves
+to find why", and a landed one's history names those it was checked with.
 
 Landing any PR by hand moves main, so the decision also says how many other
 approved PRs then need the full check on the new one: all that are not on

@@ -31,7 +31,7 @@ fn hex(bytes: [u8; 32]) -> String {
 
 impl Job {
     /// The check that is due, which some worker is given at once.
-    fn take(f: &Fixture, greeting: u8) -> Self {
+    pub(super) fn take(f: &Fixture, greeting: u8) -> Self {
         let job = Self::within(f, greeting, 30);
         let line = || f.run(&["standing-approvals", "repo"]);
         assert!(job.is_some(), "no check is due: {}", line());

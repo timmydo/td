@@ -381,11 +381,8 @@ fn a_push_says_that_two_groups_take_two_checks() {
         n => format!("Waiting for a builder: {n} checks go first"),
     };
     for (n, topic) in [D, A, B, C].iter().enumerate() {
-        // A group of one so far; the other two are checked alone for good.
-        let with = match *topic {
-            C | D => ". It is checked by itself",
-            _ => "",
-        };
+        // Halves of one, and a group of one so far.
+        let with = ". It is checked by itself";
         assert_eq!(said(&line.f, topic), first(n) + with, "{topic}");
     }
 }

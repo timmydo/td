@@ -136,8 +136,43 @@ pub(super) fn settling(items: &[queue::Item], line: &[Mark]) -> bool {
         .any(|m| !m.consent.held && (passed(m) || prepares(m)))
 }
 
-/// What the line's next full check is. A group ends before a branch that
-/// is to be checked alone, so newer branches do not overtake it.
+/// How many of the next `run` branches one check covers. Those of a group that
+/// failed are halved, as one of them is bad.
+fn share(run: usize, searched: bool) -> usize {
+    match searched {
+        true => (run / 2).max(1),
+        false => run.min(MOST),
+    }
+}
+
+/// The branches of the line, each with how many from it on are searched in the
+/// same group or in none.
+fn runs(line: &[Mark]) -> impl Iterator<Item = (&Mark, usize)> {
+    let line = || line.iter().filter(|m| matches!(m.place, Place::Nth(_)));
+    line().enumerate().map(move |(at, mark)| {
+        let same = |m: &&Mark| m.consent.searched == mark.consent.searched;
+        (mark, line().skip(at).take_while(same).count())
+    })
+}
+
+/// For each place of the line the number of the check that covers it, if
+/// those before it pass.
+pub(super) fn checks(admission: &impl Reservations, line: &[Mark]) -> Result<Vec<u64>, Failure> {
+    let mut list = Vec::new();
+    let (mut check, mut left) = (0, 0);
+    for (mark, run) in runs(line) {
+        if left == 0 {
+            check += 1;
+            left = share(run, mark.consent.searched.is_some());
+        }
+        left -= 1;
+        td_alloc::push_in(admission, &mut list, check).map_err(|_| refs::Error::Allocation)?;
+    }
+    Ok(list)
+}
+
+/// What the line's next full check is. A group ends where the search for a
+/// bad branch begins or ends, so newer branches do not overtake that.
 pub(super) fn next(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -171,15 +206,41 @@ pub(super) fn next(
     if under_way(&queue.items, line) {
         return Ok(Next::WAIT);
     }
-    let line = || line.iter().filter(|m| matches!(m.place, Place::Nth(_)));
-    let due = || line().take_while(|m| !m.consent.alone).filter(|m| m.may());
-    if due().count() < 2 {
+    let Some((first, run)) = runs(line).next() else {
         return Ok(Next::ALONE);
+    };
+    let mut most = share(run, first.consent.searched.is_some());
+    while most > 1 {
+        let due = runs(line).take(run).map(|(mark, _)| mark);
+        let chain = match chain(admission, path, queue, due, most)? {
+            Ok(chain) => chain,
+            Err(next) => return Ok(next),
+        };
+        let count = chain.members.len();
+        if count < 2 {
+            break;
+        }
+        if let Some(next) = chain.form(admission, path, queue)? {
+            return Ok(next);
+        }
+        // They failed together before, and a retry ended the search.
+        most = share(count, true);
     }
+    Ok(Next::ALONE)
+}
+
+/// Main with the first `most` of `due` on top, or what to do without.
+fn chain<'a>(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    queue: &queue::Queue,
+    due: impl Iterator<Item = &'a Mark>,
+    most: usize,
+) -> Result<Result<Chain, Next>, Failure> {
     let root = directory(path)?;
     let mut chain = None;
-    for mark in due() {
-        if chain.as_ref().is_some_and(Chain::full) {
+    for mark in due {
+        if chain.as_ref().is_some_and(|c: &Chain| c.full(most)) {
             break;
         }
         // One that is left out takes those on top of it along.
@@ -208,11 +269,11 @@ pub(super) fn next(
         if chain.is_none() {
             // Main moved since the queue was read.
             if selected.target.id != queue.main {
-                return Ok(Next::WAIT);
+                return Ok(Err(Next::WAIT));
             }
             // Fewer than two more fit.
             if selected.target.parts.len().saturating_add(2) > MAX_INCREMENTS {
-                return Ok(Next::ALONE);
+                return Ok(Err(Next::ALONE));
             }
             chain = Some(Chain {
                 head: selected.target,
@@ -225,10 +286,7 @@ pub(super) fn next(
             chain.add(admission, &ticket, &selected.submission, place)?;
         }
     }
-    match chain {
-        Some(chain) if chain.members.len() > 1 => chain.form(admission, path, queue),
-        _ => Ok(Next::ALONE),
-    }
+    Ok(chain.ok_or(Next::ALONE))
 }
 
 /// The open group's second run, on what the first one ran on. A group that
@@ -281,8 +339,8 @@ struct Chain {
 
 impl Chain {
     // One more would write main's packs anew.
-    fn full(&self) -> bool {
-        self.members.len() == MOST || self.head.parts.len() >= MAX_INCREMENTS
+    fn full(&self, most: usize) -> bool {
+        self.members.len() >= most || self.head.parts.len() >= MAX_INCREMENTS
     }
 
     /// Put a branch on top, unless it does not go there cleanly.
@@ -354,16 +412,16 @@ impl Chain {
         })
     }
 
+    /// None if these very branches failed together before.
     fn form(
         mut self,
         admission: &(impl Reservations + Sync),
         path: &Path,
         queue: &queue::Queue,
-    ) -> Result<Next, Failure> {
+    ) -> Result<Option<Next>, Failure> {
         let formed = self.formed(queue, false)?;
-        // These very branches failed together before.
         if formed.wanted.check.failed() {
-            return Ok(Next::ALONE);
+            return Ok(None);
         }
         // Put together again as it was when it passed.
         if formed.wanted.check.state == "pass" {
@@ -377,9 +435,9 @@ impl Chain {
                 opening.calls(admission, db, &mut calls)?;
                 db.txn(&calls)
             })?;
-            return Ok(Next::WAIT);
+            return Ok(Some(Next::WAIT));
         }
-        self.pack(admission, queue, formed)
+        self.pack(admission, queue, formed).map(Some)
     }
 
     fn pack(
@@ -788,7 +846,7 @@ pub(super) fn turn(admission: &impl Reservations, path: &Path) -> Result<Turn, F
     Ok(Turn::None)
 }
 
-/// End a group. After a failure its branches are checked by themselves.
+/// End a group. After a failure its branches are checked in halves.
 pub(super) fn close(path: &Path, key: &[u8; 32], failed: bool) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;

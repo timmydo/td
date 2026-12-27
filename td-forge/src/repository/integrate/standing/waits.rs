@@ -27,7 +27,7 @@ pub(in super::super) const PART: Waits = Waits {
 const THEN: &str = ". After that it needs the full check on the current main";
 const GIVEN_UP: &str =
     "Check ended twice without a result: lands once a new push or a retry passes";
-const ALONE: &str = "Failed together with others; it is now checked by itself";
+const SEARCHED: &str = "Failed together with others, which are checked in halves to find why";
 const FIX: &str = "Waiting for a fix: a review asks for one";
 
 impl Mark {
@@ -103,7 +103,7 @@ impl Mark {
                     ..says("Waiting for another review")
                 },
                 (_, None) => says("Checks passed: lands in its turn"),
-                _ if self.consent.alone => says(ALONE),
+                _ if self.consent.searched.is_some() => says(SEARCHED),
                 (_, Some(check)) if check.state == "running" => {
                     says("Its full check on the current main runs now")
                 }
@@ -114,7 +114,7 @@ impl Mark {
                     then,
                     ..says("Lands when checks pass and an agent's review allows it")
                 },
-                _ if self.consent.alone => says(ALONE),
+                _ if self.consent.searched.is_some() => says(SEARCHED),
                 _ if self.later => Waits {
                     then,
                     ..says("Waiting for its result check")

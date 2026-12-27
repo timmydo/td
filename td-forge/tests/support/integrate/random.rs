@@ -28,6 +28,11 @@ struct Play {
     log: Vec<String>,
 }
 
+/// Whether every check that has the commit fails.
+fn bad(subject: &str) -> bool {
+    subject.ends_with(": bad")
+}
+
 /// The file a commit writes, which every version of it writes.
 fn stem(subject: &str) -> &str {
     subject.split_once(':').unwrap().0
@@ -131,6 +136,16 @@ impl Play {
         self.pile.commit(topic, &file, &format!("{text}\n"));
     }
 
+    /// A new commit, which is bad now and then.
+    fn grow(&mut self, topic: &str) {
+        self.commits += 1;
+        let text = if self.any(6) == 0 { "bad" } else { "new" };
+        if text == "bad" {
+            self.log.push(format!("commit {} is bad", self.commits));
+        }
+        self.write(topic, self.commits, text);
+    }
+
     fn step(&mut self) {
         let n = self.any(Self::TOPICS.len());
         let topic = format!("refs/heads/work/{}", Self::TOPICS.get(n).unwrap());
@@ -150,16 +165,14 @@ impl Play {
             self.log.push(format!("{topic} begins at {at}"));
             self.pile.start(&topic, &at);
             if !split {
-                self.commits += 1;
-                self.write(&topic, self.commits, "new");
+                self.grow(&topic);
             }
             return self.push(&topic);
         };
         match self.any(16) {
             0..=2 => {
                 self.log.push(format!("{topic} grows"));
-                self.commits += 1;
-                self.write(&topic, self.commits, "new");
+                self.grow(&topic);
                 self.push(&topic);
             }
             3 => {
@@ -290,6 +303,7 @@ impl Play {
             let pr = self.pr(topic);
             assert!(self.seen.contains_key(&pr), "{pr:?} was not approved");
             let landed = self.subjects(&format!("{against}..{result}"));
+            assert!(!landed.iter().any(|s| bad(s)), "{pr:?} landed {landed:?}");
             let unseen = self.unseen(&pr, &landed);
             assert!(unseen.is_empty(), "{pr:?} landed {unseen:?}");
         }
@@ -310,20 +324,34 @@ impl Play {
         }
     }
 
-    /// The same as a builder: it is given a check at once, which passes.
+    /// End a check as the commits of its branches have it.
+    fn end(&self, job: &[String]) {
+        let rows = approvals(&self.pile);
+        let group = rows.iter().filter(|[_, state, _]| state == "await-group");
+        let mut group: Vec<_> = group.map(|[topic, ..]| topic.clone()).collect();
+        if group.is_empty() {
+            group.push(job.get(group::BRANCH).unwrap().clone());
+        }
+        let red = group
+            .iter()
+            .any(|t| self.pile.own(t).iter().any(|s| bad(s)));
+        self.pile.end(job, if red { "fail" } else { "pass" });
+    }
+
+    /// The same as a builder: it is given a check at once.
     fn built(&self) -> Vec<String> {
         let mut builder = order::Peer::of(&self.pile.f, "serve-builder", "z", 2);
         let job = builder.job(2).unwrap_or_default();
         let job: Vec<_> = job.split_whitespace().map(str::to_owned).collect();
         assert!(!job.is_empty(), "a check is due");
-        self.pile.end(&job, "pass");
+        self.end(&job);
         job
     }
 
-    /// Run the next check. The line goes first, and a push for which one is
-    /// due is never left out; a builder is not even told to wait, as all are
-    /// prepared.
-    fn check(&self, builder: bool) {
+    /// Run the next check, if there is one. The line goes first, and a push for
+    /// which one is due is never left out; a builder is not even told to wait,
+    /// as all are prepared.
+    fn check(&self, builder: bool) -> bool {
         let rows = approvals(&self.pile);
         let lined = |[_, _, place]: &[String; 3]| place.parse::<u64>().is_ok();
         let state = |r: &[String; 3], all: &[&str]| {
@@ -345,7 +373,13 @@ impl Play {
         let due = first.is_some() || !left.is_empty();
         let job = match builder && !lands && due {
             true => self.built(),
-            false => self.pile.check("pass"),
+            false => {
+                let job = self.pile.begin();
+                if !job.is_empty() {
+                    self.end(&job);
+                }
+                job
+            }
         };
         match job.get(group::BRANCH) {
             None => assert!(!due, "nobody checks {first:?} {left:?}"),
@@ -357,13 +391,20 @@ impl Play {
                 "{topic} goes before {first:?}"
             ),
         }
+        !job.is_empty()
     }
 
     /// Let everything land that may, and hold the forge to its rules.
     fn pass(&mut self) {
         let before = self.landed();
         let mut known = self.pile.f.run(&["landing-log", "repo"]).lines().count();
-        for round in 0..4 {
+        // Now and then more happens before the search for a bad one is over.
+        let rounds = if self.any(3) == 0 { 2 } else { 60 };
+        let mut quiet = 0;
+        for round in 0..rounds {
+            if quiet == 2 {
+                break;
+            }
             self.pile.prepare();
             self.show();
             self.holds();
@@ -378,8 +419,13 @@ impl Play {
                     }
                 }
             }
-            self.check(round == 0);
-            self.pile.f.run(LAND);
+            let ran = self.check(round == 0);
+            let landed = self.pile.f.run(LAND);
+            quiet = if ran || !landed.is_empty() {
+                0
+            } else {
+                quiet + 1
+            };
             known = self.allowed(known);
         }
         self.pile.prepare();
@@ -395,7 +441,7 @@ impl Play {
         }
         self.show();
         self.holds();
-        for (topic, held) in &self.open {
+        for (topic, held) in self.open.iter().filter(|_| quiet == 2) {
             self.whole(topic, held, &landed);
         }
     }
@@ -418,6 +464,7 @@ impl Play {
                     "No commits",
                     "Nothing",
                     "Its commits",
+                    "Check failed",
                     "empty",
                 ];
                 assert!(

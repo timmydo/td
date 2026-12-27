@@ -138,8 +138,7 @@ pub(super) struct Step {
     pub(super) kind: Kind,
     /// It is in the line.
     pub(super) lined: bool,
-    /// One check may cover it with the others of the line that have this
-    /// number: how many before it are to be checked alone.
+    /// The number of the check that covers it with others of the line.
     together: Option<u64>,
 }
 
@@ -374,6 +373,10 @@ impl Plan {
             settling: landing && group::settling(items, marks),
             restart: restart::held(),
         };
+        let covers = match landing {
+            true => group::checks(admission, marks)?,
+            false => Vec::new(),
+        };
         for (at, (item, (push, found))) in items.iter().zip(&pushes).enumerate() {
             let turn = push.turn();
             td_alloc::push_in(admission, &mut plan.why, (item.revision, turn.err()))
@@ -383,15 +386,10 @@ impl Plan {
                 Place::Nth(n) => Some(n),
                 _ => None,
             });
-            // A group ends before a branch that is checked alone.
-            let alone = |m: &&Mark| {
-                m.consent.alone && matches!((m.place, nth), (Place::Nth(m), Some(n)) if m < n)
-            };
-            let shares = landing && mark.is_some_and(|m| !m.consent.alone);
-            let run = nth.filter(|_| shares);
-            let run = run.map(|_| marks.iter().filter(alone).count() as u64);
-            if let (Err(Why::Below), false, Some(run)) = (turn, push.large, run) {
-                td_alloc::push_in(admission, &mut plan.above, run).map_err(short)?;
+            let covered = nth.and_then(|n| usize::try_from(n).ok()?.checked_sub(1));
+            let together = covered.and_then(|at| covers.get(at).copied());
+            if let (Err(Why::Below), false, Some(check)) = (turn, push.large, together) {
+                td_alloc::push_in(admission, &mut plan.above, check).map_err(short)?;
             }
             let (Ok(turn), Some(found)) = (turn, found) else {
                 continue;
@@ -408,7 +406,7 @@ impl Plan {
                 item: at,
                 kind: found.kind,
                 lined: nth.is_some(),
-                together: run,
+                together,
             };
             td_alloc::push_in(admission, &mut plan.steps, step).map_err(short)?;
         }

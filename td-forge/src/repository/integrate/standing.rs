@@ -39,8 +39,9 @@ pub(super) struct Consent {
     /// The candidate they saw last: the one approved, or released on.
     pub(super) seen: [u8; 32],
     front_ms: u64,
-    /// The check of a group with this push failed: it is checked alone.
-    pub(super) alone: bool,
+    /// The group whose failure this push may explain: its branches are
+    /// checked in halves.
+    pub(super) searched: Option<[u8; 32]>,
     /// The branch's current push.
     pub(super) revision: u64,
 }
@@ -71,7 +72,8 @@ impl Consent {
             foreign: stack::flag(r, 14)?,
             unseen: Vec::new(),
             seen: bytes(r, 12)?,
-            alone: stack::flag(r, 11)?,
+            // `compare` reads which.
+            searched: stack::flag(r, 11)?.then_some([0; 32]),
             front_ms: number(r, 9)?,
             revision: number(r, 10)?,
         }))
@@ -83,8 +85,16 @@ impl Consent {
 }
 
 impl Consent {
-    /// Compare what the current candidate took over with what the owner saw.
+    /// Compare what the current candidate took over with what the owner saw,
+    /// and name the group it is searched in.
     fn compare(&mut self, admission: &impl Reservations, db: &mut Db<'_>) -> Result<(), Failure> {
+        if let Some(group) = &mut self.searched {
+            let args = [Arg::Value(Bytes(&self.id)), Arg::Value(Uint(self.revision))];
+            db.query("searched", &args, |r| {
+                *group = bytes(&r, 0)?;
+                Ok(())
+            })?;
+        }
         if !self.foreign {
             return Ok(());
         }

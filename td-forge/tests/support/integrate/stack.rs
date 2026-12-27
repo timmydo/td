@@ -1555,7 +1555,7 @@ fn a_failed_pr_keeps_back_those_on_top_of_it() {
     let nothing = Vec::<String>::new();
     assert_eq!(named(&pile.check("fail")), Some(UPPER));
     assert_eq!(pile.line.land(), nothing);
-    // Each is checked by itself, the upper one only once it is on main.
+    // The lower one is the bad one, so nothing is held against the other.
     assert_eq!(named(&pile.check("fail")), Some(LOWER));
     assert_eq!(pile.line.land(), nothing);
     assert!(pile.check("pass").is_empty());
@@ -1564,10 +1564,30 @@ fn a_failed_pr_keeps_back_those_on_top_of_it() {
     pile.amend(LOWER, "a/lower.rs", "again\n");
     pile.prepare();
     opinion::review_on(&pile.f, LOWER, "approve", "");
-    assert_eq!(named(&pile.check("pass")), Some(LOWER));
-    assert_eq!(pile.line.land(), [LOWER]);
     assert_eq!(named(&pile.check("pass")), Some(UPPER));
-    assert_eq!(pile.line.land(), [UPPER]);
+    assert_eq!(pile.line.land(), [LOWER, UPPER]);
+}
+
+/// The PRs of a stack stay in order: one goes into a half only with those
+/// below it, and those on top of the bad one wait for it.
+#[test]
+#[ignore = "requires host Git"]
+fn a_stack_is_halved_from_below() {
+    const PEAK: &str = "refs/heads/work/a-peak";
+    let pile = Pile::two("branch");
+    for (topic, on) in [(TOP, UPPER), (PEAK, TOP)] {
+        pile.start(topic, &local(on));
+        pile.push(topic, &topic.replace("refs/heads/work", "a"), "new\n");
+    }
+    approved(&pile, &[LOWER, UPPER, TOP, PEAK]);
+    let nothing = Vec::<String>::new();
+    assert_eq!(named(&pile.check("fail")), Some(PEAK));
+    assert_eq!(pile.line.land(), nothing);
+    assert_eq!(named(&pile.check("pass")), Some(UPPER));
+    assert_eq!(pile.line.land(), [LOWER, UPPER]);
+    assert_eq!(named(&pile.check("fail")), Some(TOP));
+    assert_eq!(pile.line.land(), nothing);
+    assert!(pile.check("pass").is_empty());
 }
 
 #[test]
