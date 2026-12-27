@@ -75,7 +75,8 @@ pub struct Device {
 
 pub struct Owner<'a> {
     store: Store<'a>,
-    pub(super) db: Writer<'a, RoleSocket>,
+    /// None after it was lost, until the next use.
+    db: Option<Writer<'a, RoleSocket>>,
     entropy: SystemEntropy,
     pub epoch: StoreEpoch,
     end: Instant,
@@ -90,7 +91,7 @@ impl<'a> Owner<'a> {
         let known = epoch(&mut db)?;
         let mut owner = Self {
             store,
-            db,
+            db: Some(db),
             entropy,
             epoch: StoreEpoch::from_bytes([0; 16]),
             end,
@@ -100,14 +101,43 @@ impl<'a> Owner<'a> {
             None => {
                 let new = owner.random()?;
                 match owner.change(&[("store_install", &[Arg::Value(Value::Bytes(&new))])]) {
+                    Ok(()) => StoreEpoch::from_bytes(new),
                     // Another process was faster.
-                    Ok(()) | Err(Failure::Superseded) => {}
+                    Err(Failure::Superseded) => epoch(owner.db()?)?.ok_or(Error::Corrupt)?,
                     Err(error) => return Err(error),
                 }
-                epoch(&mut owner.db)?.ok_or(Error::Corrupt)?
             }
         };
         Ok(owner)
+    }
+
+    fn db(&mut self) -> Result<&mut Writer<'a, RoleSocket>, Error> {
+        if self.db.is_none() {
+            let db = self
+                .store
+                .connect(Role::Owner, self.end, &mut self.entropy)?;
+            self.db = Some(db);
+        }
+        self.db.as_mut().ok_or(Error::Invalid)
+    }
+
+    /// Read in one snapshot of the store this opened.
+    pub(super) fn read<V>(
+        &mut self,
+        read: impl FnOnce(&mut Writer<'_, RoleSocket>) -> Result<V, snapshot::Error>,
+    ) -> Result<V, Error> {
+        let epoch = self.epoch;
+        at_epoch(self.db()?, epoch, read)
+    }
+
+    fn upload(&mut self, content: Content<'_>) -> Result<[u8; 32], Error> {
+        let end = self.end;
+        upload(
+            self.db()?,
+            (content.bytes, &content.digest),
+            end,
+            |_| Ok(()),
+        )
     }
 
     fn random(&mut self) -> Result<[u8; 16], Error> {
@@ -118,7 +148,7 @@ impl<'a> Owner<'a> {
 
     pub fn selected(&mut self) -> Result<Selected, Error> {
         let budget = self.store.budget;
-        let found = at_epoch(&mut self.db, self.epoch, |db| {
+        let found = self.read(|db| {
             let Some(selection) = selection(db)? else {
                 return Ok(None);
             };
@@ -162,8 +192,12 @@ impl<'a> Owner<'a> {
             return Err(Failure::Secret);
         }
         let version = self.random()?;
+        let name = MaterialVersion::from_bytes(version);
+        // What can fail comes before the change.
+        let name = format_in(self.store.budget, format_args!("{SECRET}{name}"))
+            .map_err(|_| Error::Capacity)?;
         let own = Content::of(bytes)?;
-        let content = upload(&mut self.db, (bytes, &own.digest), self.end, |_| Ok(()))?;
+        let content = self.upload(own)?;
         let epoch = self.epoch;
         self.change(&[(
             "material_add",
@@ -177,9 +211,7 @@ impl<'a> Owner<'a> {
             ]
             .map(Arg::Value),
         )])?;
-        let version = MaterialVersion::from_bytes(version);
-        let name = format_in(self.store.budget, format_args!("{SECRET}{version}"));
-        Ok(name.map_err(|_| Error::Capacity)?)
+        Ok(name)
     }
 
     /// Create an account with its Inbox. No mail reaches it before a
@@ -248,7 +280,7 @@ impl<'a> Owner<'a> {
 
         let (version, operation) = (self.random()?, self.random()?);
         let own = Content::of(text)?;
-        let content = upload(&mut self.db, (text, &own.digest), self.end, |_| Ok(()))?;
+        let content = self.upload(own)?;
         let epoch = self.epoch;
         let (version, digest) = (Value::Bytes(&version), Value::Bytes(&own.digest));
         let epoch = Value::Bytes(epoch.as_bytes());
@@ -303,7 +335,7 @@ impl<'a> Owner<'a> {
 
     /// Let a new device sign in to `account`. Its password is not stored.
     pub fn create_device(&mut self, account: AccountId, label: &str) -> Result<Creation, Failure> {
-        let now = self.db.now().map_err(super::service::client_error)?;
+        let now = self.db()?.now().map_err(super::service::client_error)?;
         let now = u64::try_from(now).map_err(|_| Error::Invalid)?;
         let new = prepare_creation(self.epoch, account, label, now).map_err(|_| Error::Invalid)?;
         self.change(&[(
@@ -327,7 +359,7 @@ impl<'a> Owner<'a> {
     /// days included.
     pub fn devices(&mut self, account: AccountId) -> Result<Vec<Device>, Error> {
         let budget = self.store.budget;
-        at_epoch(&mut self.db, self.epoch, |db| {
+        self.read(|db| {
             let mut devices = Vec::new();
             let mut first = Some([0; 16]);
             while let Some(from) = first.take() {
@@ -386,22 +418,22 @@ impl<'a> Owner<'a> {
         Ok(true)
     }
 
-    /// Make one transaction of `calls`.
+    /// Make one transaction of `calls`. Nothing that can fail comes between
+    /// knowing what became of it and returning that.
     pub(super) fn change(&mut self, calls: &[(&'static str, &[Arg<'_>])]) -> Result<(), Failure> {
+        let (budget, end) = (self.store.budget, self.end);
+        let db = self.db()?;
         let mut all = Vec::new();
         for &(name, args) in calls {
-            let statement = self.db.statement(name).ok_or(Error::Corrupt)?;
-            td_alloc::push_in(self.store.budget, &mut all, CallIn { statement, args })
+            let statement = db.statement(name).ok_or(Error::Corrupt)?;
+            td_alloc::push_in(budget, &mut all, CallIn { statement, args })
                 .map_err(|_| Error::Capacity)?;
         }
-        match self.db.publish(&all, until(self.end), |_, _| ()) {
+        match db.publish(&all, until(end), |_, _| ()) {
             Ok(()) => Ok(()),
             Err(Refused::Unknown { pending, .. }) => {
-                let settled = self.store.settle(&pending, self.end, &mut self.entropy);
-                self.db = self
-                    .store
-                    .connect(Role::Owner, self.end, &mut self.entropy)?;
-                match settled {
+                self.db = None;
+                match self.store.settle(&pending, end, &mut self.entropy) {
                     Ok(()) => Ok(()),
                     Err(Stop::Again) => Err(Error::Busy.into()),
                     Err(Stop::Unknown) => Err(Failure::Unknown),

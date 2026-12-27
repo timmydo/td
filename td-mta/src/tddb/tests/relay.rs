@@ -46,6 +46,9 @@ pub struct Relay {
     pub broken: Arc<AtomicUsize>,
     /// What a query gets instead of the store's answer.
     pub instead: Arc<Instead>,
+    /// How many more frames get through once a transaction lost its
+    /// answer. The store is gone after them.
+    pub last: Arc<AtomicUsize>,
     /// How many snapshots were begun.
     pub snapshots: Arc<AtomicUsize>,
 }
@@ -96,6 +99,7 @@ impl Relay {
             uploads: Arc::default(),
             broken: Arc::default(),
             instead: Arc::default(),
+            last: Arc::new(AtomicUsize::new(usize::MAX)),
             snapshots: Arc::default(),
         };
         let name = Path::new(role.name());
@@ -112,6 +116,8 @@ impl Relay {
             &relay.uploads,
             &relay.snapshots,
             &relay.broken,
+            &relay.last,
+            &Arc::new(AtomicUsize::new(usize::MAX)),
         ];
         let counts = counts.map(Arc::clone);
         let instead = relay.instead.clone();
@@ -123,7 +129,7 @@ impl Relay {
                 let (client, fate) = (client.unwrap(), fate.clone());
                 let (counts, instead) = (counts.clone(), instead.clone());
                 let store = UnixStream::connect(&store).unwrap();
-                std::thread::spawn(move || serve(client, store, &fate, &counts, &instead));
+                std::thread::spawn(move || serve(client, store, &fate, &instead, &counts));
             }
         });
         relay
@@ -138,8 +144,8 @@ fn serve(
     client: UnixStream,
     store: UnixStream,
     (count, fate): &(AtomicUsize, Box<Fate>),
-    [pages, uploads, snapshots, broken]: &[Arc<AtomicUsize>; 4],
     instead: &Instead,
+    [pages, uploads, snapshots, broken, last, left]: &[Arc<AtomicUsize>; 6],
 ) {
     let lost = Arc::new(AtomicBool::new(false));
     let (from, to) = (store.try_clone().unwrap(), client.try_clone().unwrap());
@@ -175,6 +181,19 @@ fn serve(
                 None => {}
             }
         }
+        let count_down = |n: usize| {
+            if n == usize::MAX {
+                Some(n)
+            } else {
+                n.checked_sub(1)
+            }
+        };
+        if left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, count_down)
+            .is_err()
+        {
+            break;
+        }
         let cut = match kind {
             Kind::Txn => fate(count.fetch_add(1, Ordering::SeqCst)),
             _ => None,
@@ -190,6 +209,7 @@ fn serve(
         let now = cut.is_some();
         if now {
             lost.store(true, Ordering::SeqCst);
+            left.store(last.load(Ordering::SeqCst), Ordering::SeqCst);
         }
         if to.write_all(&frame).is_err() {
             break;

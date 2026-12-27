@@ -194,6 +194,57 @@ impl Exchange for Authority<'_> {
     }
 }
 
+fn nothing(machine: &Machine) -> Current {
+    Current {
+        names: machine.acme.names.clone(),
+        token: String::new(),
+        authorization: String::new(),
+        expires: Instant::now(),
+    }
+}
+
+#[test]
+fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
+    let _configuration = crate::config::preimage::tests::lock();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let mut owner = Owner::open(store, soon()).unwrap();
+    let mut certify = |name: &str, relay: &Relay| {
+        let machine = machine(&budget, name);
+        owner.accept_terms(&machine).unwrap();
+        let challenge = RwLock::new(nothing(&machine));
+        let run = relay.run();
+        let work = Issuance {
+            store: Store { run: &run, ..store },
+            machine: &machine,
+            challenge: &challenge,
+        };
+        let mut authority = Authority::new(&work);
+        authority.certify(&work);
+        let known = owner.certificate(&machine).unwrap().unwrap();
+        assert_eq!((known.generation, known.failures), (1, 0));
+        assert_eq!(authority.orders, 1);
+    };
+    // The store says each time that it has the change.
+    let every = Relay::new(&run, Role::Acme, Cut::After, usize::MAX);
+    certify("mx.example.test", &every);
+    let changes = usize::MAX - every.cuts.load(Ordering::SeqCst);
+    assert!(changes > 5, "{changes}");
+    // It says so of the certificate too, and then goes away.
+    let last = Relay::later(&run, Role::Acme, Cut::After, changes - 1, 1);
+    last.last.store(2, Ordering::SeqCst);
+    certify("mail.example.test", &last);
+    assert_eq!(last.cuts.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     let _configuration = crate::config::preimage::tests::lock();
@@ -208,12 +259,7 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
         budget: &budget,
     };
     let machine = machine(&budget, "mx.example.test");
-    let challenge = RwLock::new(Current {
-        names: machine.acme.names.clone(),
-        token: String::new(),
-        authorization: String::new(),
-        expires: Instant::now(),
-    });
+    let challenge = RwLock::new(nothing(&machine));
     let work = Issuance {
         store,
         machine: &machine,

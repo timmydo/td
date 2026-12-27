@@ -70,6 +70,7 @@ mod drafts;
 mod lasting;
 mod relay;
 mod relaying;
+mod reported;
 mod search;
 mod sending;
 mod settings;
