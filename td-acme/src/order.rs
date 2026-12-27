@@ -260,7 +260,8 @@ fn fresh_nonce(exchange: &mut impl Exchange, url: &str) -> Result<String, Error>
     response.nonce.ok_or(Error::Protocol)
 }
 /// Post with a nonce already at hand. An error leaves open whether the
-/// authority acted; any response is its answer.
+/// authority acted. Any response is its answer: that it did not act, if it
+/// wants no other request for a while.
 fn post(
     state: &State,
     exchange: &mut impl Exchange,
@@ -282,8 +283,16 @@ fn post(
                 problem.get("type").and_then(Json::as_str)
                     == Some("urn:ietf:params:acme:error:badNonce")
             });
-        nonce = match stale.then(|| fresh_nonce(exchange, nonce_url)) {
-            Some(Ok(nonce)) => nonce,
+        if !stale {
+            return Ok(response);
+        }
+        nonce = match exchange.exchange("HEAD", nonce_url, &[]) {
+            Ok(busy) if rate_limit(&busy).is_err() => return Ok(busy),
+            Ok(Response {
+                status: 200..=299,
+                nonce: Some(nonce),
+                ..
+            }) => nonce,
             _ => return Ok(response),
         };
     }

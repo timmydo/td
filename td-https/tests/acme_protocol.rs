@@ -524,6 +524,40 @@ fn refused_new_order_may_be_asked_for_again_and_a_lost_one_may_not() {
         assert_eq!(state.next_ms > now, !again, "{case}");
     }
 }
+/// Allows one nonce, and then refuses more for an hour.
+struct Hurried(Ca, bool);
+impl Exchange for Hurried {
+    fn exchange(&mut self, method: &str, url: &str, body: &[u8]) -> Result<Response, Error> {
+        if method == "HEAD" && std::mem::replace(&mut self.1, true) {
+            let mut busy = response(429, Json::Null);
+            busy.retry_after = Some("3600".into());
+            return Ok(busy);
+        }
+        self.0.exchange(method, url, body)
+    }
+}
+#[test]
+fn how_long_to_wait_for_another_nonce_is_told() {
+    for order in ["", "https://localhost/order"] {
+        let (settings, mut state, mut store, ca) = setup();
+        state.account = "https://localhost/account".into();
+        state.order = order.into();
+        store.save(&state, None).unwrap();
+        let asked = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut ca = Hurried(ca, false);
+        let result = acme::order::advance(&settings, &mut state, &mut ca, &mut store, NOW);
+        assert!(
+            matches!(result, Err(Error::RetryAt(at)) if at >= asked + 3_600_000),
+            "{order:?}: {result:?}"
+        );
+        // An order that was refused may be asked for again.
+        assert_eq!(state.order_started_ms, 0, "{order:?}");
+        assert_eq!(state.order, order);
+    }
+}
 #[test]
 fn order_that_cannot_end_in_a_certificate_is_given_up_as_a_failure() {
     let invalid = r#"{"status":"invalid","identifiers":[{"type":"dns","value":"localhost"}]}"#;
