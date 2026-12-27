@@ -471,15 +471,22 @@ impl Io for Noted {
 }
 
 /// TLS over the layer below it.
-struct Tls(StreamOwned<ClientConnection, Box<dyn Io>>);
+struct Tls<S: Read + Write = Box<dyn Io>>(StreamOwned<ClientConnection, S>);
 
-impl Read for Tls {
+#[cfg(test)]
+pub(super) fn tls_over(stream: StreamOwned<ClientConnection, impl Read + Write>) -> impl Read {
+    Tls(stream)
+}
+
+impl<S: Read + Write> Read for Tls<S> {
     /// rustls sends what waits before it reads. A peer that takes no
     /// more, or has closed, is read past that, or what it said in place of
     /// taking it would not be heard.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.0.read(buf);
-        if read.is_ok() || !self.0.conn.wants_write() {
+        // What it read and TLS refuses is the end, not a reason to read on.
+        let broken = matches!(&read, Err(error) if error.kind() == io::ErrorKind::InvalidData);
+        if read.is_ok() || broken || !self.0.conn.wants_write() {
             return read;
         }
         loop {

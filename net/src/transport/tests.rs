@@ -2149,6 +2149,7 @@ fn an_answer_in_place_of_the_body_is_heard() {
     // Far past what the sockets' buffers take unread.
     let large: u64 = 64 << 20;
     const ANSWER: usize = 300_000;
+    const HOLDS: Duration = Duration::from_secs(60);
     for (tls, holds) in [(false, true), (false, false), (true, true), (true, false)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2175,7 +2176,7 @@ fn an_answer_in_place_of_the_body_is_heard() {
             io::copy(&mut io::repeat(b'n').take(ANSWER as u64), &mut stream).unwrap();
             stream.flush().unwrap();
             if holds {
-                let _ = held.recv_timeout(Duration::from_secs(20));
+                let _ = held.recv_timeout(HOLDS);
             }
             end.send(()).unwrap();
         });
@@ -2186,7 +2187,6 @@ fn an_answer_in_place_of_the_body_is_heard() {
         };
         let target = at(host, port, "/up");
         let mut body = io::repeat(7).take(large);
-        let began = Instant::now();
         let response = client.send(
             Request {
                 method: "POST",
@@ -2196,8 +2196,8 @@ fn an_answer_in_place_of_the_body_is_heard() {
             },
             Timing {
                 deadline: None,
-                read: Some(Duration::from_secs(15)),
-                write: Some(Duration::from_secs(15)),
+                read: Some(2 * HOLDS),
+                write: Some(2 * HOLDS),
             },
         );
         let response = response.unwrap_or_else(|error| panic!("{tls} {holds}: {error}"));
@@ -2207,9 +2207,14 @@ fn an_answer_in_place_of_the_body_is_heard() {
             let length = body_of(response).unwrap().len();
             assert_eq!(length, ANSWER, "{tls} {holds}");
         }
-        assert!(began.elapsed() < Duration::from_secs(10), "{tls} {holds}");
+        // Heard while the origin held on, not once it or the write's own
+        // bound had ended.
+        let let_go = ended.try_recv().is_ok();
+        assert!(!(holds && let_go), "{tls}: only once it let go");
         drop(done);
-        ended.recv().unwrap();
+        if !let_go {
+            ended.recv().unwrap();
+        }
     }
 }
 
@@ -2528,4 +2533,42 @@ fn h2_is_offered_on_direct_https_alone() {
     let response = client.get("http://localhost/", soon()).unwrap();
     assert_eq!(body_of(response).unwrap(), b"local");
     assert!(local.join().unwrap().starts_with("GET / HTTP/1.1\r\n"));
+}
+
+/// A peer that breaks the protocol and takes no more is said to have
+/// broken it: the alert that waits to be sent does not hide that.
+#[test]
+fn a_broken_record_is_said_though_the_peer_takes_nothing() {
+    struct Peer {
+        takes: bool,
+        said: &'static [u8],
+    }
+    impl Read for Peer {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            // The hello is out: nothing more is taken.
+            self.takes = false;
+            self.said.read(out)
+        }
+    }
+    impl Write for Peer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match self.takes {
+                true => Ok(bytes.len()),
+                false => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let peer = Peer {
+        takes: true,
+        said: b"HTTP/1.1 400 Bad Request\r\n\r\n",
+    };
+    let config = with_roots(rustls::RootCertStore::empty()).unwrap();
+    let name = "example.org".try_into().unwrap();
+    let connection = rustls::ClientConnection::new(config, name).unwrap();
+    let mut tls = conn::tls_over(rustls::StreamOwned::new(connection, peer));
+    let error = tls.read(&mut [0; 16]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
 }
