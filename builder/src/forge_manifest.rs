@@ -11,15 +11,21 @@
 //! candidate runs can write that file too; the provenance rule covers it,
 //! as it covers the exit status.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
+use crate::host_bin::LAST_OUTPUT;
 use td_engine::allocation::{self, Alloc};
 
 /// The run file, relative to the checkout.
 pub(crate) const ENTRIES: &str = ".td-build-cache/forge-manifest-entries";
+/// The one beside it, of what the failed steps wrote last. Apart, so that no
+/// amount of it costs an answer.
+const SAID: &str = ".td-build-cache/forge-manifest-said";
+/// The most bytes of such a text: `\u{fffd}` for each byte.
+const SAID_LIMIT: usize = 8 * LAST_OUTPUT;
 pub(crate) const MAGIC: &str = "td-ready-manifest 1\n";
 /// The most bytes of a manifest that the adapter takes, which it names here.
 const LIMIT_ENV: &str = "TD_CHECK_FORGE_MANIFEST_BYTES";
@@ -27,8 +33,8 @@ const LIMIT_ENV: &str = "TD_CHECK_FORGE_MANIFEST_BYTES";
 const UNNAMED: usize = 64 * 1024;
 /// Room kept for the closing line.
 const TRAILER: usize = 64;
-/// What the client reads of the run file into memory. Code under check can
-/// write the file too; some 60,000 answers fit.
+/// What the client reads of a run file into memory. Code under check can
+/// write the files too; some 60,000 answers fit.
 const ENTRIES_LIMIT: usize = 8 << 20;
 const FIELD_LIMIT: usize = 512;
 const LINE_LIMIT: usize = 6 * FIELD_LIMIT;
@@ -180,6 +186,82 @@ pub(crate) fn record(root: &Path, entry: &Entry<'_>) {
     }
 }
 
+/// Keep the end of what a failed step wrote, for the entry of that kind and
+/// name. Best effort, as `record`.
+pub(crate) fn said(root: &Path, kind: Kind, name: &str, output: &[u8]) {
+    if active() {
+        let _ = said_line(&Alloc::UNLIMITED, kind, name, output)
+            .and_then(|line| append(root, SAID, line.as_bytes()));
+    }
+}
+
+/// `said` for a step whose output is in a file.
+pub(crate) fn said_in(root: &Path, kind: Kind, name: &str, output: &Path) {
+    if !active() {
+        return;
+    }
+    let mut end = [0; LAST_OUTPUT];
+    if let Ok(end) = end_of(output, &mut end) {
+        said(root, kind, name, end);
+    }
+}
+
+fn end_of<'b>(output: &Path, buf: &'b mut [u8]) -> std::io::Result<&'b [u8]> {
+    let mut file = std::fs::File::open(output)?;
+    let from = file.metadata()?.len().saturating_sub(buf.len() as u64);
+    file.seek(std::io::SeekFrom::Start(from))?;
+    let mut used = 0;
+    while let Some(rest) = buf.get_mut(used..).filter(|rest| !rest.is_empty()) {
+        match file.read(rest) {
+            Ok(0) => break,
+            Ok(read) => used += read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf.get(..used).unwrap_or_default())
+}
+
+/// `said KIND NAME TEXT` with tabs between, the text escaped as Rust writes a
+/// string: one ASCII line whatever it is, U+FFFD for what is not UTF-8.
+fn said_line(admission: &Alloc, kind: Kind, name: &str, output: &[u8]) -> std::io::Result<String> {
+    if !field_ok(name) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let oom = |_| std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+    let end = output
+        .get(output.len().saturating_sub(LAST_OUTPUT)..)
+        .unwrap_or_default();
+    let kind = word(KINDS, kind);
+    let mut line =
+        allocation::format_in(admission, format_args!("said\t{kind}\t{name}\t")).map_err(oom)?;
+    for part in end.utf8_chunks() {
+        let text = part.valid().escape_default();
+        let lost = match part.invalid() {
+            [] => "",
+            _ => "\\u{fffd}",
+        };
+        let text = format_args!("{text}{lost}");
+        allocation::write_fmt_in(admission, &mut line, text).map_err(oom)?;
+    }
+    allocation::write_fmt_in(admission, &mut line, format_args!("\n")).map_err(oom)?;
+    Ok(line)
+}
+
+/// Whether `said_line` can have written it. Code under check can write the
+/// file too.
+fn said_ok(raw: &[u8]) -> bool {
+    let fields = |line: &str| {
+        let mut fields = line.strip_prefix("said\t")?.split('\t');
+        lookup(KINDS, fields.next()?)?;
+        let name = field_ok(fields.next()?);
+        let text = fields.next()?;
+        let plain = text.bytes().all(|b| matches!(b, b' '..=b'~'));
+        Some(name && plain && text.len() <= SAID_LIMIT && fields.next().is_none())
+    };
+    std::str::from_utf8(raw).ok().and_then(fields) == Some(true)
+}
+
 /// A phase's wall time since `started`.
 pub(crate) fn phase(root: &Path, name: &str, started: std::time::Instant) {
     phase_detail(root, name, started.elapsed(), "-");
@@ -200,11 +282,11 @@ pub(crate) fn phase_detail(root: &Path, name: &str, took: std::time::Duration, d
     );
 }
 
-/// `root/ENTRIES`, spelled into `buf` rather than allocated.
-fn entries_path<'a>(root: &Path, buf: &'a mut [u8; 4096]) -> std::io::Result<&'a Path> {
+/// The run file `name` of `root`, spelled into `buf` rather than allocated.
+fn run_file<'a>(root: &Path, name: &str, buf: &'a mut [u8; 4096]) -> std::io::Result<&'a Path> {
     use std::os::unix::ffi::OsStrExt;
     let root = root.as_os_str().as_bytes();
-    let parts: &[&[u8]] = &[root, b"/", ENTRIES.as_bytes()];
+    let parts: &[&[u8]] = &[root, b"/", name.as_bytes()];
     let mut used = 0;
     for part in parts {
         let end = used + part.len();
@@ -217,7 +299,7 @@ fn entries_path<'a>(root: &Path, buf: &'a mut [u8; 4096]) -> std::io::Result<&'a
     Ok(Path::new(std::ffi::OsStr::from_bytes(path)))
 }
 
-/// The run file must be a regular file: a FIFO planted there opens without
+/// A run file must be a regular file: a FIFO planted there opens without
 /// blocking (O_NONBLOCK) and is refused here.
 fn regular(file: &std::fs::File) -> std::io::Result<()> {
     match file.metadata()?.is_file() {
@@ -229,21 +311,29 @@ fn regular(file: &std::fs::File) -> std::io::Result<()> {
 fn record_at(root: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
     let mut buf = [0; LINE_LIMIT];
     // An answer that no line can carry still counts as omitted.
-    let bytes = line(entry, &mut buf).unwrap_or(b"?\n");
+    append(root, ENTRIES, line(entry, &mut buf).unwrap_or(b"?\n"))
+}
+
+fn append(root: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     // Only the client creates the file, so a stray mode bit cannot grow it
     // across runs.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32 | O_APPEND)
-        .open(entries_path(root, &mut [0; 4096])?)?;
+        .open(run_file(root, name, &mut [0; 4096])?)?;
     regular(&file)?;
     file.write_all(bytes)
 }
 
-/// Start the run file empty.
+/// Start the run files empty.
 pub(crate) fn reset(root: &Path) -> std::io::Result<()> {
+    start(root, ENTRIES)?;
+    start(root, SAID)
+}
+
+fn start(root: &Path, name: &str) -> std::io::Result<()> {
     let mut buf = [0; 4096];
-    let path = entries_path(root, &mut buf)?;
+    let path = run_file(root, name, &mut buf)?;
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -259,17 +349,18 @@ pub(crate) fn reset(root: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// The run file's bytes, at most `ENTRIES_LIMIT` of them. If it has more, a
+/// A run file's bytes, at most `ENTRIES_LIMIT` of them. If it has more, a
 /// line that is no entry follows, so that something counts as omitted.
-pub(crate) fn read_entries(
+pub(crate) fn read_run_file(
     admission: &Alloc,
     root: &Path,
+    name: &str,
     out: &mut Vec<u8>,
 ) -> std::io::Result<()> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
-        .open(entries_path(root, &mut [0; 4096])?)?;
+        .open(run_file(root, name, &mut [0; 4096])?)?;
     regular(&file)?;
     let mut chunk = [0; 8192];
     let mut input = file.take(ENTRIES_LIMIT as u64);
@@ -315,12 +406,14 @@ fn limit(named: Option<&str>) -> std::io::Result<usize> {
 }
 
 /// The manifest: the header, every well-formed entry that fits in
-/// `limit`, and `end KEPT OMITTED`.
+/// `limit`, what failed steps said in the room these leave, and `end KEPT
+/// OMITTED`, which counts entries alone.
 pub(crate) fn assemble(
     admission: &Alloc,
     limit: usize,
     header: &Header<'_>,
     entries: &[u8],
+    said: &[u8],
     out: &mut Vec<u8>,
 ) -> std::io::Result<()> {
     let oom = |_| std::io::Error::from(std::io::ErrorKind::OutOfMemory);
@@ -363,6 +456,12 @@ pub(crate) fn assemble(
             allocation::extend_from_slice_in(admission, out, raw).map_err(oom)?;
             allocation::push_in(admission, out, b'\n').map_err(oom)?;
             kept += 1;
+        }
+    }
+    for raw in said.split(|b| *b == b'\n') {
+        if out.len() + raw.len() + 1 + TRAILER <= limit && said_ok(raw) {
+            allocation::extend_from_slice_in(admission, out, raw).map_err(oom)?;
+            allocation::push_in(admission, out, b'\n').map_err(oom)?;
         }
     }
     let tail = allocation::format_into(&mut buf, format_args!("end {kept} {omitted}\n"))
@@ -693,9 +792,11 @@ fn write(root: &Path, against: &Hex, mut sink: std::fs::File) -> std::io::Result
     let builder = self_digest()?;
     let named = std::env::var_os(LIMIT_ENV);
     let limit = limit(named.as_deref().map(|n| n.to_str().unwrap_or_default()))?;
-    let mut entries = Vec::new();
+    let (mut entries, mut said) = (Vec::new(), Vec::new());
     let admission = Alloc::UNLIMITED;
-    read_entries(&admission, root, &mut entries)?;
+    read_run_file(&admission, root, ENTRIES, &mut entries)?;
+    // Without it the manifest is as good.
+    let _ = read_run_file(&admission, root, SAID, &mut said);
     let mut manifest = Vec::new();
     assemble(
         &admission,
@@ -707,6 +808,7 @@ fn write(root: &Path, against: &Hex, mut sink: std::fs::File) -> std::io::Result
             recorder: crate::affected::PREFLIGHT_RECORDER_DIGEST,
         },
         &entries,
+        &said,
         &mut manifest,
     )?;
     let text = std::str::from_utf8(&manifest)
@@ -858,7 +960,7 @@ mod tests {
         );
         let mut out = Vec::new();
         let assemble = |limit, header: &Header<'_>, entries: &[u8], out: &mut Vec<u8>| {
-            super::assemble(&Alloc::UNLIMITED, limit, header, entries, out)
+            super::assemble(&Alloc::UNLIMITED, limit, header, entries, b"", out)
         };
         assemble(UNNAMED, &header, &entries, &mut out).unwrap();
         let text = std::str::from_utf8(&out).unwrap();
@@ -921,12 +1023,12 @@ mod tests {
         let long = "g".repeat(FIELD_LIMIT + 1);
         record_at(root.path(), &entry(Kind::Gate, &long, Answer::Fail, 1)).unwrap();
         let mut bytes = Vec::new();
-        read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
+        read_run_file(&Alloc::UNLIMITED, root.path(), ENTRIES, &mut bytes).unwrap();
         assert_eq!(bytes, b"gate\tg\tpass\t-\t1\t-\tthis\n?\n");
         // A new run starts from nothing an earlier one, or its code, left.
         reset(root.path()).unwrap();
         let mut bytes = Vec::new();
-        read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
+        read_run_file(&Alloc::UNLIMITED, root.path(), ENTRIES, &mut bytes).unwrap();
         assert!(bytes.is_empty());
         // One that is longer than what is read says that it goes on.
         let text = "cargo\ta\tpass\t-\t1\t-\tthis\n";
@@ -934,9 +1036,137 @@ mod tests {
         for (more, ends) in [("", text), (text, "\nmore\n")] {
             std::fs::write(root.path().join(ENTRIES), format!("{whole}{more}")).unwrap();
             let mut bytes = Vec::new();
-            read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
+            read_run_file(&Alloc::UNLIMITED, root.path(), ENTRIES, &mut bytes).unwrap();
             assert!(bytes.ends_with(ends.as_bytes()), "{more:?}");
         }
+    }
+
+    #[test]
+    fn what_a_failed_step_said_last_is_one_line_beside_the_entries() {
+        let admission = Alloc::UNLIMITED;
+        let said = |output: &[u8]| said_line(&admission, Kind::Cargo, "cargo test a", output);
+        assert_eq!(
+            said(b"a\n\tb\\n\r\x1b[1m \xce\xbb\xff'end").unwrap(),
+            "said\tcargo\tcargo test a\ta\\n\\tb\\\\n\\r\\u{1b}[1m \\u{3bb}\\u{fffd}\\'end\n"
+        );
+        assert_eq!(said(b"").unwrap(), "said\tcargo\tcargo test a\t\n");
+        assert!(said_line(&admission, Kind::Gate, "a\tb", b"").is_err());
+        // The end, which may begin inside a character.
+        let long = ["é".repeat(LAST_OUTPUT), "end".into()].concat();
+        let line = said(long.as_bytes()).unwrap();
+        assert!(line.starts_with("said\tcargo\tcargo test a\t\\u{fffd}\\u{e9}"));
+        assert!(line.ends_with("\\u{e9}end\n"));
+        assert_eq!(line.matches("\\u{e9}").count(), (LAST_OUTPUT - 4) / 2);
+        // The longest there is.
+        let line = said(&[0xff; LAST_OUTPUT + 1]).unwrap();
+        let line = line.strip_suffix('\n').unwrap();
+        assert!(said_ok(line.as_bytes()));
+        assert!(!said_ok(format!("{line}x").as_bytes()));
+    }
+
+    /// Code under check can write the run file.
+    #[test]
+    fn only_what_the_builder_can_have_said_is_copied() {
+        let header = Header {
+            tree: "aa",
+            against: "bb",
+            builder: "cc",
+            recorder: "dd",
+        };
+        let assemble = |said: &str| {
+            let (limit, mut out) = (4 << 20, Vec::new());
+            super::assemble(
+                &Alloc::UNLIMITED,
+                limit,
+                &header,
+                b"",
+                said.as_bytes(),
+                &mut out,
+            )
+            .unwrap();
+            assert!(out.len() <= limit);
+            String::from_utf8(out).unwrap()
+        };
+        let bare = assemble("");
+        for bad in [
+            "said\tgate\tfail\t-\t1\t-\tthis".to_owned(),
+            "said\tgate\tg\ttext\t".to_owned(),
+            "said\tgate\tg".to_owned(),
+            "said\tsaid\tg\ttext".to_owned(),
+            "said\tgate\t\ttext".to_owned(),
+            "said\tgate\tg\tλ".to_owned(),
+            "gate\tg\tfail\t-\t1\t-\tthis".to_owned(),
+            format!("said\tgate\t{}\ttext", "g".repeat(FIELD_LIMIT + 1)),
+            format!("said\tgate\tg\t{}", "\\u{".repeat(SAID_LIMIT)),
+        ] {
+            let bad = bad + "\n";
+            assert_eq!(assemble(&bad), bare, "{:.60}", bad);
+            let many = bad.repeat((8 << 20) / bad.len());
+            assert_eq!(assemble(&many), bare, "{:.60}", bad);
+        }
+    }
+
+    #[test]
+    fn what_steps_said_takes_only_the_room_that_entries_leave() {
+        let header = Header {
+            tree: "aa",
+            against: "bb",
+            builder: "cc",
+            recorder: "dd",
+        };
+        let mut buf = [0; LINE_LIMIT];
+        let failed = entry(Kind::Gate, "g", Answer::Fail, 1);
+        let failed = line(&failed, &mut buf).unwrap();
+        let assemble = |limit, entries: &[u8], said: &[u8]| {
+            let mut out = Vec::new();
+            super::assemble(&Alloc::UNLIMITED, limit, &header, entries, said, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let bare = assemble(UNNAMED, failed, b"");
+        let said = format!(
+            "said\tgate\tlong\t{}\nsaid\tgate\tg\ttext\\n\nforged\nsaid\tgate\t\x1b\t\nend 9 9\n",
+            "x".repeat(LAST_OUTPUT)
+        );
+        // Neither what does not fit nor what is no such line is an answer.
+        let whole = bare.replace("end ", "said\tgate\tg\ttext\\n\nend ");
+        assert_eq!(assemble(LAST_OUTPUT, failed, said.as_bytes()), whole);
+        assert!(whole.ends_with("\nend 1 0\n"));
+        assert!(assemble(UNNAMED, failed, said.as_bytes()).contains("said\tgate\tlong\tx"));
+        let many = failed.repeat(5000);
+        let full = assemble(LAST_OUTPUT, &many, b"");
+        let beside = assemble(LAST_OUTPUT, &many, said.as_bytes());
+        assert!(beside.len() <= LAST_OUTPUT && !full.ends_with(" 0\n"));
+        assert_eq!(beside.replace("said\tgate\tg\ttext\\n\n", ""), full);
+        assert_eq!(entries_of(&whole).count(), 1);
+    }
+
+    #[test]
+    fn a_steps_output_is_kept_from_its_file() {
+        let root = crate::test_temp::TempDir::new("forge-manifest-said").unwrap();
+        reset(root.path()).unwrap();
+        let log = root.path().join("log");
+        std::fs::write(&log, "x".repeat(3 * LAST_OUTPUT) + "end\n").unwrap();
+        let read = || {
+            let mut bytes = Vec::new();
+            read_run_file(&Alloc::UNLIMITED, root.path(), SAID, &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let mut buf = [0; LAST_OUTPUT];
+        let end = end_of(&log, &mut buf).unwrap();
+        assert!(end.len() == LAST_OUTPUT && end.ends_with(b"xend\n"));
+        assert_eq!(end_of(&log, &mut [0; 4]).unwrap(), b"end\n");
+        std::fs::write(&log, "short").unwrap();
+        assert_eq!(end_of(&log, &mut buf).unwrap(), b"short");
+        // Outside a forge run nothing is kept.
+        if !active() {
+            said_in(root.path(), Kind::Gate, "g", &log);
+            assert!(read().is_empty());
+        }
+        let line = said_line(&Alloc::UNLIMITED, Kind::Gate, "g", b"text\n").unwrap();
+        append(root.path(), SAID, line.as_bytes()).unwrap();
+        assert_eq!(read(), "said\tgate\tg\ttext\\n\n");
+        reset(root.path()).unwrap();
+        assert!(read().is_empty());
     }
 
     #[test]

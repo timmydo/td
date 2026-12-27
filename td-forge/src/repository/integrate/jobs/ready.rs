@@ -7,9 +7,11 @@ mod landed;
 mod log;
 mod manifest;
 pub(in crate::repository::integrate) use clean::{Finding, Verdict, LIMIT as FINDING_LIMIT};
+#[cfg(test)]
+pub(in crate::repository::integrate) use manifest::counted;
 pub(in crate::repository::integrate) use manifest::{
-    entries as manifest_entries, omitted as manifest_omitted, totals as manifest_totals,
-    Entry as ManifestEntry,
+    entries as manifest_entries, failed as failed_steps, omitted as manifest_omitted,
+    totals as manifest_totals, work, Entry as ManifestEntry, Failed,
 };
 mod passes;
 mod pins;

@@ -76,6 +76,9 @@ impl Job {
         for (step, answer) in steps {
             manifest += &format!("{step}\t{answer}\t-\t5\t-\tthis\n");
         }
+        for (step, _) in steps.iter().filter(|(_, a)| *a == "fail") {
+            manifest += &format!("said\t{step}\t{SAID}\n");
+        }
         manifest += &format!("end {} {omitted}\n", steps.len());
         let manifest = if steps.is_empty() { "" } else { &manifest };
         let report = format!(
@@ -125,6 +128,9 @@ fn page(line: &Line, topic: &str) -> String {
     let p = schedule::latest_on(&line.f, topic, &pin_on(&line.f, topic));
     visible(&view(&line.f, &format!("pr={}", p.ticket)))
 }
+
+/// What each failed step wrote last, as the manifest has it.
+const SAID: &str = "<b>\\n  left: \\'1\\'\\u{1b}\\n";
 
 /// The log of a check whose test `poll` failed.
 const LOG: &str = "\nTests the output names as failed:\n  poll\n\nend\n";
@@ -245,6 +251,18 @@ fn only_a_whole_account_of_failed_tests_calls_for_a_second_run() {
         "{report}"
     );
     assert!(report.contains("so it gets no second run"), "{report}");
+    let step = TESTS_Z.split_once('\t').unwrap().1;
+    let shown = view(&cut.f, &format!("report={id}"));
+    let part = format!("<code>{step}</code></h3><pre class=\"commit\">&lt;b&gt;\n  left: &#39;1");
+    assert!(shown.contains(&part), "{shown}");
+    let grant = ["set-agent", "repo", "agent", "0", A, "trusted-sha1"];
+    cut.f.run(&grant);
+    let mut ask = cut.f.command(&["ssh", "repo", "td.git", "agent"]);
+    ask.env("SSH_ORIGINAL_COMMAND", format!("check-output td.git {id}"));
+    let out = ask.output().unwrap().stdout;
+    let rule = "================";
+    let end = format!("{LOG}\n{rule} Last output of cargo: {step} {rule}\n<b>\n  left: '1'\\x1b\n");
+    assert!(String::from_utf8(out).unwrap().ends_with(&end));
     // The search for the bad branch asks for the verdict only.
     assert_eq!(cut.land(), Vec::<String>::new());
     let next = Job::take(&cut.f, NEW);

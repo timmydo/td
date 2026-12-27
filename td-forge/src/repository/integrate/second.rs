@@ -1,7 +1,7 @@
 //! One second run of a check that may have failed by chance (DESIGN.md, "A
 //! second run").
 use super::*;
-use jobs::ready::{self, manifest_entries as entries, ManifestEntry as Entry, Record};
+use jobs::ready::{self, failed_steps as failed, manifest_entries as entries, Failed, Record};
 
 /// What the store keeps of a failure.
 const KEPT: usize = 4096;
@@ -153,73 +153,106 @@ enum About<'a> {
 }
 
 /// None for a step that runs no tests, which does not fail by chance.
-fn about<'a>(step: &Entry<'a>) -> Option<About<'a>> {
-    if step.kind == "recipe-check" {
-        let (recipe, _) = step.name.rsplit_once('#')?;
+fn about<'a>(kind: &str, name: &'a str) -> Option<About<'a>> {
+    if kind == "recipe-check" {
+        let (recipe, _) = name.rsplit_once('#')?;
         return Some(About::Recipe(recipe));
     }
-    let tests = step.name.starts_with("cargo test ")
+    let tests = name.starts_with("cargo test ")
         || [
             " gate-crates crypto-cargo test ",
             " gate-crates native-compositor ",
         ]
         .iter()
-        .any(|verb| step.name.contains(verb));
-    if step.kind != "cargo" || !tests {
+        .any(|verb| name.contains(verb));
+    if kind != "cargo" || !tests {
         return None;
     }
-    if step.name.split(' ').any(|w| w == "--workspace") {
+    if name.split(' ').any(|w| w == "--workspace") {
         return Some(About::Workspace);
     }
-    let mut words = step.name.split(' ');
+    let mut words = name.split(' ');
     words.find(|w| *w == "--manifest-path")?;
     let dir = words.next()?.strip_suffix("/Cargo.toml")?;
     Some(About::Crate(dir))
 }
 
-impl About<'_> {
-    /// Whether a change of this path is one of what is tested.
-    fn has(&self, path: &[u8]) -> bool {
-        let below = |dir: &str| {
-            let rest = path.strip_prefix(dir.as_bytes());
-            rest.is_some_and(|rest| rest.starts_with(b"/"))
-        };
-        match self {
-            Self::Crate(dir) => below(dir),
-            // Its members and what they read stand beside the crates.
-            Self::Workspace => !path.starts_with(b"td-") && !path.ends_with(b".md"),
-            Self::Recipe(name) => {
-                let file = path.rsplit(|b| *b == b'/').next();
-                file.and_then(|file| file.strip_suffix(b".rs")) == Some(name.as_bytes())
-                    || below(name.strip_suffix("-test").unwrap_or(name))
-            }
-        }
-    }
+/// What failed steps test, in order, so that a path is looked up in it and
+/// not compared with each.
+#[derive(Default)]
+struct Tested<'a> {
+    workspace: bool,
+    dirs: Vec<&'a str>,
+    recipes: Vec<&'a str>,
 }
 
-/// The steps that failed, without the preflight and the gate that only sum
-/// up others.
-fn failed<'a>(manifest: &'a [u8]) -> impl Iterator<Item = Entry<'a>> {
-    let any = |kind: &str| entries(manifest).any(|e| e.kind == kind && e.answer == "fail");
-    let (cargo, recipe) = (any("cargo"), any("recipe-check"));
-    entries(manifest).filter(move |e| {
-        e.answer == "fail"
-            && !(cargo && (e.kind, e.name) == ("preflight", "cargo-test"))
-            && !(recipe && (e.kind, e.name) == ("gate", "recipe-checks"))
-    })
+impl<'a> Tested<'a> {
+    fn of(
+        admission: &impl Reservations,
+        steps: impl Iterator<Item = About<'a>>,
+    ) -> Result<Self, Failure> {
+        let mut all = Self::default();
+        let push = |to: &mut Vec<&'a str>, name| {
+            td_alloc::push_in(admission, to, name).map_err(|_| refs::Error::Allocation)
+        };
+        for about in steps {
+            match about {
+                About::Crate(dir) => push(&mut all.dirs, dir)?,
+                About::Workspace => all.workspace = true,
+                About::Recipe(name) => {
+                    push(&mut all.recipes, name)?;
+                    push(&mut all.dirs, name.strip_suffix("-test").unwrap_or(name))?;
+                }
+            }
+        }
+        all.dirs.sort_unstable();
+        all.recipes.sort_unstable();
+        Ok(all)
+    }
+
+    /// Whether a change of this path is one of what is tested.
+    fn has(&self, path: &[u8]) -> bool {
+        let among = |names: &[&str], name: &[u8]| {
+            let look = names.binary_search_by(|n| {
+                ready::work(1);
+                n.as_bytes().cmp(name)
+            });
+            look.is_ok()
+        };
+        // Its members and what they read stand beside the crates.
+        let workspace = !path.starts_with(b"td-") && !path.ends_with(b".md");
+        let file = path.rsplit(|b| *b == b'/').next();
+        let recipe = file.and_then(|file| file.strip_suffix(b".rs"));
+        let mut above = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+        (self.workspace && workspace)
+            || recipe.is_some_and(|name| among(&self.recipes, name))
+            || above.any(|(end, _)| path.get(..end).is_some_and(|dir| among(&self.dirs, dir)))
+    }
 }
 
 /// Whether every step that failed ran again and passed. One whose pass was
 /// earned by another run did not.
-pub(super) fn ran(first: &Record<'_>, second: &Record<'_>) -> bool {
-    let passed = |step: Entry<'_>| {
-        let mut same = entries(second.manifest)
-            .filter(|e| (e.kind, e.name) == (step.kind, step.name))
-            .peekable();
-        same.peek().is_some() && same.all(|e| e.answer == "pass")
+pub(super) fn ran(
+    admission: &impl Reservations,
+    first: &[u8],
+    second: &[u8],
+) -> Result<bool, Failure> {
+    let mut answers = Vec::new();
+    for e in entries(second) {
+        let answer = (e.kind, e.name, e.answer == "pass");
+        td_alloc::push_in(admission, &mut answers, answer).map_err(|_| refs::Error::Allocation)?;
+    }
+    // One that did not pass comes before the passes of its step.
+    answers.sort_unstable();
+    let passed = |step: &Failed<'_>| {
+        let at = answers.partition_point(|(kind, name, _)| {
+            ready::work(1);
+            (*kind, *name) < (step.kind, step.name)
+        });
+        answers.get(at) == Some(&(step.kind, step.name, true))
     };
-    let mut steps = failed(first.manifest).peekable();
-    steps.peek().is_some() && steps.all(passed)
+    let steps = failed(admission, first)?;
+    Ok(!steps.is_empty() && steps.iter().all(passed))
 }
 
 /// What the store keeps of a red report that calls for a second run, or None
@@ -239,11 +272,11 @@ impl Account {
         admission: &impl Reservations,
         report: &Record<'_>,
     ) -> Result<Option<Self>, Failure> {
-        let mut steps = failed(report.manifest).peekable();
+        let steps = failed(admission, report.manifest)?;
         if report.verdict != "fail"
             || ready::manifest_omitted(report.manifest) > 0
-            || steps.peek().is_none()
-            || steps.any(|step| about(&step).is_none())
+            || steps.is_empty()
+            || steps.iter().any(|s| about(s.kind, s.name).is_none())
         {
             return Ok(None);
         }
@@ -276,19 +309,22 @@ impl Account {
 
     /// What the store keeps, after the branches that are in it already. The
     /// names of tests come last, as submitted code writes them.
-    fn text(&mut self) -> Result<&str, Failure> {
-        for step in failed(&self.manifest) {
-            self.lines
-                .put("step", format_args!("{}: {}", step.kind, step.name));
+    fn text<'l>(
+        tests: &mut Lines,
+        lines: &'l mut Lines,
+        steps: &[Failed<'_>],
+    ) -> Result<&'l str, Failure> {
+        for step in steps {
+            lines.put("step", format_args!("{}: {}", step.kind, step.name));
         }
-        let more = self.tests.full;
-        for name in self.tests.text()?.lines() {
+        let more = tests.full;
+        for name in tests.text()?.lines() {
             if let Some(name) = name.strip_prefix("test ") {
-                self.lines.put("test", format_args!("{name}"));
+                lines.put("test", format_args!("{name}"));
             }
         }
-        self.lines.full |= more;
-        self.lines.text()
+        lines.full |= more;
+        lines.text()
     }
 
     /// Whether the candidate's branch changes what a failed step tests, as far
@@ -296,10 +332,10 @@ impl Account {
     /// main, the PRs below it and the branch are by now: a check outlives a
     /// move of main.
     fn changed(
-        &self,
         admission: &impl Reservations,
         path: &Path,
         ticket: &[u8; 32],
+        tested: &Tested<'_>,
     ) -> Result<bool, Failure> {
         let mut own = None;
         connect(|db| {
@@ -319,9 +355,7 @@ impl Account {
             let paths = Comparison::Paths;
             compare(admission, path, &topic, &push, &source, paths, out)
         })?;
-        let hit = failed(&self.manifest)
-            .filter_map(|step| about(&step))
-            .any(|about| light::paths(&raw).flatten().any(|path| about.has(path)));
+        let hit = light::paths(&raw).flatten().any(|path| tested.has(path));
         Ok(hit)
     }
 
@@ -333,10 +367,18 @@ impl Account {
         ticket: &[u8; 32],
         group: Option<&group::Formed>,
     ) -> Result<Option<&str>, Failure> {
+        let Self {
+            tests,
+            lines,
+            manifest,
+        } = self;
+        let steps = failed(admission, manifest)?;
+        let abouts = || steps.iter().map(|s| about(s.kind, s.name));
+        let tested = Tested::of(admission, abouts().flatten())?;
         if let Some(group) = group {
             for (ticket, topic) in group.branches() {
-                match self.changed(admission, path, ticket) {
-                    Ok(true) => self.lines.put("by", format_args!("{topic}")),
+                match Self::changed(admission, path, ticket, &tested) {
+                    Ok(true) => lines.put("by", format_args!("{topic}")),
                     Ok(false) => {}
                     // The pages lack a name. That is no reason to call the
                     // group's failure one of its branches'.
@@ -347,19 +389,18 @@ impl Account {
                     }
                 }
             }
-            return self.text().map(Some);
+            return Self::text(tests, lines, &steps).map(Some);
         }
         // On hold it waits for its second run too.
         if standing::mark_of(admission, path, ticket)?.is_none() {
             return Ok(None);
         }
         // Only the builder knows what else a recipe's check reads.
-        let unknown = failed(&self.manifest)
-            .any(|step| matches!(about(&step), None | Some(About::Recipe(_))));
-        if unknown || self.changed(admission, path, ticket)? {
+        let unknown = abouts().any(|about| matches!(about, None | Some(About::Recipe(_))));
+        if unknown || Self::changed(admission, path, ticket, &tested)? {
             return Ok(None);
         }
-        self.text().map(Some)
+        Self::text(tests, lines, &steps).map(Some)
     }
 }
 
@@ -369,14 +410,7 @@ struct Short<'a>(&'a str);
 impl std::fmt::Display for Short<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (kind, name) = self.0.split_once(": ").unwrap_or(("", self.0));
-        let step = Entry {
-            kind,
-            name,
-            answer: "fail",
-            millis: 0,
-            detail: "-",
-        };
-        match about(&step) {
+        match about(kind, name) {
             Some(About::Crate(dir)) if name.contains(" native-compositor ") => {
                 write!(f, "{dir}'s window tests")
             }
@@ -464,19 +498,9 @@ fn in_issue<'a, 'l>(
 mod tests {
     use super::*;
 
-    fn step<'a>(kind: &'a str, name: &'a str) -> Entry<'a> {
-        Entry {
-            kind,
-            name,
-            answer: "fail",
-            millis: 0,
-            detail: "-",
-        }
-    }
-
     #[test]
     fn a_step_is_about_the_crate_whose_tests_it_runs() {
-        let cargo = |name| about(&step("cargo", name)).map(|a| format!("{a:?}"));
+        let cargo = |name| about("cargo", name).map(|a| format!("{a:?}"));
         let one = Some(r#"Crate("td-one")"#.to_owned());
         for (name, want) in [
             (
@@ -507,9 +531,9 @@ mod tests {
         ] {
             assert_eq!(&cargo(name), want, "{name}");
         }
-        assert_eq!(about(&step("gate", "store-gc")), None);
-        assert_eq!(about(&step("preflight", "net-test")), None);
-        let recipe = about(&step("recipe-check", "td-one-test#1")).unwrap();
+        assert_eq!(about("gate", "store-gc"), None);
+        assert_eq!(about("preflight", "net-test"), None);
+        let recipe = about("recipe-check", "td-one-test#1").unwrap();
         assert_eq!(recipe, About::Recipe("td-one-test"));
         for (about, path, own) in [
             (About::Crate("td-one"), "td-one/src/main.rs", true),
@@ -523,15 +547,81 @@ mod tests {
             (About::Recipe("td-one-test"), "td-one/src/main.rs", true),
             (About::Recipe("td-one-test"), "other/td-one.rs", false),
         ] {
-            assert_eq!(about.has(path.as_bytes()), own, "{about:?} {path}");
+            let what = format!("{about:?} {path}");
+            let alloc = td_alloc::Alloc::UNLIMITED;
+            // Beside others, as each is looked up among all.
+            let others = ["a", "td-on", "td-one-", "z"].map(About::Crate);
+            let tested = Tested::of(&alloc, others.into_iter().chain([about]));
+            assert_eq!(tested.ok().unwrap().has(path.as_bytes()), own, "{what}");
         }
+    }
+
+    #[test]
+    fn each_step_that_failed_must_have_passed_again() {
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let line = |name: &str, answer: &str| format!("gate\t{name}\t{answer}\t-\t1\t-\tthis\n");
+        let first = line("a", "fail") + &line("b", "fail") + &line("c", "pass");
+        let ran = |second: &str| {
+            ran(&alloc, first.as_bytes(), second.as_bytes())
+                .ok()
+                .unwrap()
+        };
+        let passed = line("b", "pass") + &line("a", "pass");
+        assert!(ran(&passed));
+        assert!(ran(&(passed.clone()
+            + &line("c", "fail")
+            + &line("a", "pass"))));
+        assert!(!ran(&(passed.clone() + &line("a", "fail"))));
+        assert!(!ran(&(passed + &line("b", "reused"))));
+        assert!(!ran(&line("a", "pass")));
+        assert!(!ran(""));
+        assert!(!super::ran(&alloc, b"", line("a", "pass").as_bytes())
+            .ok()
+            .unwrap());
+    }
+
+    /// Submitted code can write a manifest of all the bytes it may have.
+    #[test]
+    fn a_hostile_manifest_costs_a_second_run_little_more_than_its_size() {
+        const SIZE: usize = 4 << 20;
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let all = |answer: &str| -> String {
+            let line = |i| format!("recipe-check\tr{i}#0\t{answer}\t-\t1\t-\tthis\n");
+            (0..100_000).map(line).collect()
+        };
+        let (first, second) = (all("fail"), all("pass"));
+        assert!(first.len() > SIZE - SIZE / 8 && first.len() <= SIZE);
+        let (hit, work) = ready::counted::during(|| {
+            assert!(ran(&alloc, first.as_bytes(), second.as_bytes())
+                .ok()
+                .unwrap());
+            let steps = failed(&alloc, first.as_bytes()).ok().unwrap();
+            let abouts = steps.iter().filter_map(|s| about(s.kind, s.name));
+            let tested = Tested::of(&alloc, abouts).ok().unwrap();
+            (0..10_000).any(|i| tested.has(format!("a/b/c/{i}.rs").as_bytes()))
+        });
+        assert!(!hit);
+        assert!(work < 6 * SIZE, "{work}");
+    }
+
+    /// `said` is what a step wrote, never a step.
+    #[test]
+    fn a_line_of_output_is_no_failed_step() {
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let line = "said\tgate\tfail\t-\t1\t-\tthis\n";
+        let manifest = line.repeat((4 << 20) / line.len());
+        let (steps, work) = ready::counted::during(|| failed(&alloc, manifest.as_bytes()));
+        assert!(steps.ok().unwrap().is_empty());
+        assert_eq!(entries(manifest.as_bytes()).count(), 0);
+        assert!(work <= manifest.len(), "{work}");
     }
 
     #[test]
     fn what_sums_up_other_steps_is_none_of_its_own() {
         let named = |text: &str| {
-            let steps = failed(text.as_bytes()).map(|e| e.name.to_owned());
-            steps.collect::<Vec<_>>()
+            let steps = failed(&td_alloc::Alloc::UNLIMITED, text.as_bytes());
+            let steps = steps.ok().unwrap();
+            steps.iter().map(|s| s.name.to_owned()).collect::<Vec<_>>()
         };
         let sums = "preflight\tcargo-test\tfail\tk\t1\t-\tthis\n\
 gate\trecipe-checks\tfail\tk\t1\t-\tthis\n";

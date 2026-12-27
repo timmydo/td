@@ -1785,6 +1785,10 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                 );
                 // Read before the log is discarded below.
                 let partial = outcome == Outcome::Passed && passed_partially(&log_path);
+                if outcome == Outcome::Failed {
+                    let kind = crate::forge_manifest::Kind::Gate;
+                    crate::forge_manifest::said_in(&cfg.root, kind, &g.name, &log_path);
+                }
                 // The whole check's /tmp is a private disk bind, not tmpfs,
                 // and each finished log is discarded immediately after its
                 // target-synchronized stream. This bounds both RAM and normal-

@@ -1927,6 +1927,17 @@ names as failed, at most 16 KiB in all and nothing where there are none.
 It is part of that stream, so the digest, the length and the live log
 cover it, and like the rest of the log it decides nothing. Elapsed time
 covers sandbox startup through exit. Treat the log as untrusted bytes.
+The steps of a check print beside each other, so the manifest of a failed
+one also has the end of what each failed step wrote. The report page shows
+it at that step, in the room that the rest of the page leaves and up to
+384 KiB: it stops at the first step that has no room and says how many are
+left. The end of the log gives way last. `check-output` prints it for all of
+them after the log. It is as untrusted as the log and decides nothing.
+Submitted code can write to the manifest's run files, so the forge reads a
+manifest once into a list of the steps that failed, each once by its kind
+and name and with the last valid `said` line for it, and the page,
+`check-output` and [the second run](#a-second-run) use that list. What they
+do is bounded by the size of the manifest, not by a product of its lines.
 Only the trusted outer process creates the response. Prior
 evidence must match the full digest, passing stage, attempt, suite,
 branch, revision, tip, source base and selection. Its builder may
@@ -2590,9 +2601,11 @@ While an installed update waits for the running checks, a line before the
 header says so ([A restart for an update](#a-restart-for-an-update)).
 `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
 SHOWN LENGTH`, BRANCH being the last of a group, and then the SHOWN bytes the report retains of the LENGTH
-the check wrote. Printable ASCII, tabs and line feeds are unchanged and
-every other byte is `\xNN`, so the reply is safe on a terminal. It is
-still text that submitted code chose: a reader treats it as data.
+the check wrote. After them comes the last output of each step that failed,
+where the report has it, under a line that names the step. Printable ASCII,
+tabs and line feeds are unchanged and every other byte is `\xNN`, so the
+reply is safe on a terminal. It is still text that submitted code chose: a
+reader treats it as data.
 
 A job that is unknown, unfinished or without a report gets one refusal. An
 agent has no request to start or retry a check, approve or land.

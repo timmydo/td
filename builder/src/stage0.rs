@@ -923,7 +923,9 @@ fn bootstrap_stage0(
     let build = provisioning_output(&mut build, false)
         .map_err(|e| format!("spawn {}: {e}", cargo.display()))?;
     drop(grant);
-    forward_to_stderr(&build);
+    if !crate::host_bin::forge_live_log() {
+        forward_to_stderr(&build);
+    }
     if !build.status.success() {
         return Err("the stage0 cargo build failed (see stderr)".to_string());
     }

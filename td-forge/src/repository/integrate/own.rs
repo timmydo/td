@@ -234,12 +234,63 @@ pub(in crate::repository) fn agent<'a>(
         record.length
     )?;
     escaped(record.log, &mut out)?;
+    last_outputs(&ready::failed_steps(admission, record.manifest)?, &mut out)?;
     Ok(out.flush()?)
+}
+
+/// What each step that failed wrote last, where the report has it.
+fn last_outputs(steps: &[ready::Failed<'_>], out: &mut impl Write) -> io::Result<()> {
+    for step in steps {
+        let Some(said) = step.said() else {
+            continue;
+        };
+        let rule = "================";
+        writeln!(
+            out,
+            "\n{rule} Last output of {}: {} {rule}",
+            step.kind, step.name
+        )?;
+        for c in said {
+            escaped(c.encode_utf8(&mut [0; 4]).as_bytes(), out)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::ready;
+
+    /// Submitted code can write the manifest.
+    #[test]
+    fn a_failed_step_s_last_output_is_printed_once() {
+        let step = "gate\tg\tfail\t-\t1\t-\tthis\n";
+        let said = |text: &str| format!("said\tgate\tg\t{}\n", text.repeat(1024));
+        let hostile = [
+            step.repeat((4 << 20) / step.len()) + &said("\\u{fffd}"),
+            step.to_owned() + &said("\\u{fffd}").repeat(511),
+            (0..60_000)
+                .map(|i| format!("gate\t{i}\tfail\t-\t1\t-\tthis\nsaid\tgate\t{i}\t\\u{{fffd}}\n"))
+                .collect(),
+        ];
+        for manifest in hostile {
+            let ((out, steps), work) = ready::counted::during(|| {
+                let alloc = td_alloc::Alloc::UNLIMITED;
+                let steps = ready::failed_steps(&alloc, manifest.as_bytes())
+                    .ok()
+                    .unwrap();
+                let mut out = Vec::new();
+                super::last_outputs(&steps, &mut out).unwrap();
+                (out, steps.len())
+            });
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(out.matches("Last output of").count(), steps);
+            assert!(out.len() < 2 * (4 << 20), "{}", out.len());
+            assert!(work < 3 * (4 << 20), "{work}");
+        }
+    }
+
     #[test]
     fn output_cannot_reach_a_terminal_as_control_codes() {
         let mut out = Vec::new();

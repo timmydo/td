@@ -15,8 +15,28 @@ pub(crate) fn forge_live_log() -> bool {
     std::env::var_os("TD_CHECK_FORGE_LIVE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// The end of a failed step's output that the forge's manifest keeps: a
+/// libtest binary's `failures:` section or a compiler's errors with room to
+/// spare.
+pub(crate) const LAST_OUTPUT: usize = 16 * 1024;
+
+/// Keep `part` as the end of an output, of which `end` holds at least the
+/// last `LAST_OUTPUT` bytes. Best effort.
+pub(crate) fn keep_end(admission: &td_engine::allocation::Alloc, end: &mut Vec<u8>, part: &[u8]) {
+    let _ = td_engine::allocation::extend_from_slice_in(admission, end, part);
+    if end.len() > 2 * LAST_OUTPUT {
+        end.drain(..end.len() - LAST_OUTPUT);
+    }
+}
+
+/// Whether a line tells how long Cargo compiled.
+fn finished(line: &[u8]) -> bool {
+    line.trim_ascii_start().starts_with(b"Finished `")
+}
+
 /// Forward preflight bytes as they arrive. Only libtest verdicts that need
-/// the completed stdout retain a copy. The caller configures stderr.
+/// the completed stdout retain a copy; of any other command that failed the
+/// output is its end. The caller configures stderr.
 pub(crate) fn live_cargo(
     admission: &td_engine::allocation::Alloc,
     command: &mut Command,
@@ -32,6 +52,7 @@ pub(crate) fn live_cargo(
     const FINISHED_KEPT: usize = 16 * 1024;
     let mut line = [0; 256];
     let mut used = 0;
+    let mut end = Vec::new();
     let streamed = (|| {
         let mut pipe = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
         let mut buf = [0; 8192];
@@ -49,6 +70,7 @@ pub(crate) fn live_cargo(
                     .map_err(|_| ErrorKind::OutOfMemory)?;
                 continue;
             }
+            keep_end(admission, &mut end, bytes);
             for &byte in bytes {
                 if byte != b'\n' && byte != b'\r' {
                     if let Some(slot) = line.get_mut(used) {
@@ -58,8 +80,7 @@ pub(crate) fn live_cargo(
                     continue;
                 }
                 let text = line.get(..used).unwrap_or_default();
-                let finished = text.trim_ascii_start().starts_with(b"Finished `");
-                if used <= line.len() && finished && stdout.len() < FINISHED_KEPT {
+                if used <= line.len() && finished(text) && stdout.len() < FINISHED_KEPT {
                     td_engine::allocation::extend_from_slice_in(admission, &mut stdout, text)
                         .and_then(|()| {
                             td_engine::allocation::push_in(admission, &mut stdout, b'\n')
@@ -72,6 +93,20 @@ pub(crate) fn live_cargo(
     })();
     let status = child.wait()?;
     streamed?;
+    if !status.success() && !retain {
+        // How long it compiled is still read from the output, and only once:
+        // of the lines kept above, those that the end has too go.
+        for line in end.rsplit(|b| matches!(b, b'\n' | b'\r')) {
+            let Some(rest) = stdout.strip_suffix(b"\n").filter(|_| finished(line)) else {
+                continue;
+            };
+            let Some(before) = rest.strip_suffix(line) else {
+                break;
+            };
+            stdout.truncate(before.len());
+        }
+        let _ = td_engine::allocation::extend_from_slice_in(admission, &mut stdout, &end);
+    }
     Ok(std::process::Output {
         status,
         stdout,
@@ -147,7 +182,6 @@ pub(crate) fn run_preflight_line(
         .unwrap_or_default();
         if live {
             eprint!("{text}");
-            return (1, Vec::new());
         }
         let mut bytes = Vec::new();
         let _ = td_engine::allocation::extend_from_slice_in(admission, &mut bytes, text.as_bytes());

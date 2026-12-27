@@ -2046,7 +2046,7 @@ enum CheckOutcome {
 }
 
 /// The verdict plus a bounded tail for grouped reporting. Forge streams
-/// bytes into the gate log as read and needs no replay at completion.
+/// bytes into the gate log as read, and its tail is for the manifest alone.
 struct FinishedCheck {
     /// The forge line's `memo=KEY` and phase times, when the check ran.
     forge: Option<CapturedLine>,
@@ -2099,8 +2099,7 @@ fn capture_check_output(
     mut live: Option<&mut dyn std::io::Write>,
     line_prefix: Option<&[u8]>,
 ) -> CapturedCheckOutput {
-    let mut tail =
-        std::collections::VecDeque::with_capacity(if live.is_some() { 0 } else { limit });
+    let mut tail = std::collections::VecDeque::with_capacity(limit);
     let mut chunk = [0u8; 8192];
     let mut scan_tail = Vec::new();
     let mut truncated = false;
@@ -2168,7 +2167,6 @@ fn capture_check_output(
         }
         if let Some(log) = &mut live {
             let _ = log.write_all(bytes).and_then(|_| log.flush());
-            continue;
         }
         let overflow = tail.len().saturating_add(bytes.len()).saturating_sub(limit);
         if overflow > 0 {
@@ -2235,6 +2233,11 @@ fn record_recipe_check(
             detail: crate::forge_manifest::field_or_dash(detail),
         },
     );
+    if answer == Answer::Fail {
+        let output = done.map_or_else(|e| e.as_bytes(), |d| &d.output);
+        let kind = crate::forge_manifest::Kind::RecipeCheck;
+        crate::forge_manifest::said(root, kind, name, output);
+    }
 }
 
 /// `memo=KEY setup=1.2 ...` as the key and the phase words.
@@ -2265,12 +2268,14 @@ fn report_finished_check(
     let _ = std::io::stdout().flush();
     match done {
         Ok(done) => {
-            if done.output_truncated {
-                let _ = std::io::stderr().write_all(
-                    b"[td-builder: earlier recipe-check output truncated at the memory-safe tail limit]\n",
-                );
+            if !crate::host_bin::forge_live_log() {
+                if done.output_truncated {
+                    let _ = std::io::stderr().write_all(
+                        b"[td-builder: earlier recipe-check output truncated at the memory-safe tail limit]\n",
+                    );
+                }
+                let _ = std::io::stderr().write_all(&done.output);
             }
-            let _ = std::io::stderr().write_all(&done.output);
             let _ = std::io::stderr().flush();
             match done.outcome {
                 CheckOutcome::Passed => println!(
@@ -2617,6 +2622,19 @@ fn run_recipe_checks_concurrently(
     Ok(out)
 }
 
+/// Put the end of `second` after that of `first`, `limit` bytes together, of
+/// which each gets half or what the other leaves. Whether any was cut.
+fn join_ends(first: &mut Vec<u8>, second: &mut Vec<u8>, limit: usize) -> bool {
+    let room = limit.saturating_sub(first.len()).max(limit / 2);
+    let less = second.len().saturating_sub(room);
+    second.drain(..less);
+    let room = limit.saturating_sub(second.len());
+    let cut = first.len().saturating_sub(room);
+    first.drain(..cut);
+    first.append(second);
+    less > 0 || cut > 0
+}
+
 fn run_recipe_check(
     eval: &Path,
     spec: &str,
@@ -2662,6 +2680,12 @@ fn run_recipe_check(
     // the host-gap one: a check that answered from its verdict memo, or that
     // a branch run left to main, says so there.
     let live = crate::host_bin::forge_live_log();
+    // What the manifest keeps, or all that is printed at the end.
+    let (kept, joined) = if live {
+        (crate::host_bin::LAST_OUTPUT, crate::host_bin::LAST_OUTPUT)
+    } else {
+        (RECIPE_CHECK_OUTPUT_BYTES, 2 * RECIPE_CHECK_OUTPUT_BYTES)
+    };
     let stdout_reader = child.stdout.take().and_then(|out| {
         std::thread::Builder::new()
             .name("recipe-check-stdout".to_string())
@@ -2672,7 +2696,7 @@ fn run_recipe_check(
                         td_engine::exit::CHECK_MEMO_SENTINEL.as_bytes(),
                         td_engine::exit::CHECK_DEFERRED_SENTINEL.as_bytes(),
                     ],
-                    RECIPE_CHECK_OUTPUT_BYTES,
+                    kept,
                     live.then_some(&mut std::io::stderr()),
                     Some(FORGE_LINE),
                 )
@@ -2690,7 +2714,7 @@ fn run_recipe_check(
             capture_check_output(
                 BufReader::new(err),
                 &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
-                RECIPE_CHECK_OUTPUT_BYTES,
+                kept,
                 live.then_some(&mut std::io::stderr()),
                 None,
             )
@@ -2705,8 +2729,8 @@ fn run_recipe_check(
             memoized = stdout.saw(0);
             deferred = stdout.saw(1);
             forge = stdout.line;
-            stderr.bytes.append(&mut stdout.bytes);
             stderr.truncated |= stdout.truncated;
+            stderr.truncated |= join_ends(&mut stderr.bytes, &mut stdout.bytes, joined);
         }
     }
     let status = child
@@ -4265,10 +4289,22 @@ mod tests {
         );
         assert_eq!(live, input);
         assert!(streamed.saw(0));
-        assert!(
-            !streamed.truncated && streamed.bytes.is_empty(),
-            "no replay"
-        );
+        assert_eq!(streamed.bytes, captured.bytes);
+
+        // Two streams share the room, and one gets what the other leaves.
+        for (first, second, ends, cut) in [
+            ("abc", "def", "abcdef", false),
+            ("abcdefgh", "", "abcdefgh", false),
+            ("abcdefghi", "", "bcdefghi", true),
+            ("", "abcdefghi", "bcdefghi", true),
+            ("abcdefgh", "xy", "cdefghxy", true),
+            ("ab", "stuvwxyz", "abuvwxyz", true),
+            ("abcdefgh", "stuvwxyz", "efghwxyz", true),
+        ] {
+            let [mut a, mut b] = [first, second].map(|s| s.as_bytes().to_vec());
+            assert_eq!(join_ends(&mut a, &mut b, 8), cut, "{first} {second}");
+            assert_eq!(a, ends.as_bytes(), "{first} {second}");
+        }
 
         // Several needles, each told apart, a short one split as well as a
         // long one; one absent stays unseen.

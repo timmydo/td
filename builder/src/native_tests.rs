@@ -303,6 +303,8 @@ pub(crate) fn run_cases(cmd: Command) -> Result<()> {
 struct Capture<'a> {
     jobs: crate::host_bin::BuildJobs<'a>,
     log: Option<&'a File>,
+    /// The end of what a streamed run's cases print.
+    end: Option<&'a std::cell::RefCell<Vec<u8>>>,
 }
 
 impl Capture<'_> {
@@ -378,7 +380,12 @@ fn run_cases_with(mut cmd: Command, capture: Option<Capture<'_>>) -> Result<()> 
             .ok_or("native cargo output limit")?;
         match capture.and_then(|c| c.log) {
             Some(mut log) => log.write_all(&line),
-            None if live => Ok(()),
+            None if live => {
+                if let Some(Ok(mut end)) = capture.and_then(|c| c.end).map(|e| e.try_borrow_mut()) {
+                    crate::host_bin::keep_end(&Alloc::UNLIMITED, &mut end, &line);
+                }
+                Ok(())
+            }
             None => std::io::stdout().write_all(&line),
         }
         .map_err(|e| format!("native cargo log: {e}"))?;
@@ -540,7 +547,15 @@ impl Compositor {
             return run(None, &mut NativeTimes::default());
         };
         if crate::host_bin::forge_live_log() {
-            return run(Some(Capture { jobs, log: None }), times);
+            let end = std::cell::RefCell::new(Vec::new());
+            let capture = Capture {
+                jobs,
+                log: None,
+                end: Some(&end),
+            };
+            let result = run(Some(capture), times);
+            *output = end.into_inner();
+            return result;
         }
         use std::os::unix::fs::OpenOptionsExt;
         let scratch = Scratch::directory(&root, |_, _| Ok(()))?;
@@ -556,6 +571,7 @@ impl Compositor {
             Some(Capture {
                 jobs,
                 log: Some(&log),
+                end: None,
             }),
             times,
         );
@@ -740,7 +756,13 @@ mod tests {
                 makeflags: Some("-j shared"),
                 libraries: None,
             };
-            Capture { jobs, log }.configure(&mut cmd, cases).unwrap();
+            Capture {
+                jobs,
+                log,
+                end: None,
+            }
+            .configure(&mut cmd, cases)
+            .unwrap();
             let value = |key: &str| {
                 cmd.get_envs()
                     .find(|(k, _)| *k == key)

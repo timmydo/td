@@ -5228,6 +5228,10 @@ fn run_cargo_groups_on(
                             }),
                             None,
                         );
+                        if got != 0 {
+                            let kind = crate::forge_manifest::Kind::Cargo;
+                            crate::forge_manifest::said(root, kind, &line, &output);
+                        }
                         if let (Some(journal), Some(run)) = (timings, run_id) {
                             Attempt {
                                 lane,
@@ -5860,7 +5864,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "0bdd1eaab574142d5be315c93820eb593a5ed78c346386c671f0776ccfb3f98d";
+    "851c57881e43b97efaf243a99107d0309a6514549028853f62c3daa5fc79f152";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -6335,12 +6339,12 @@ fn run_cargo_captured(
         Err(error) => {
             let reason = error_text(&error);
             let partial = !output.is_empty() && !output.ends_with(b"\n");
-            if crate::host_bin::forge_live_log()
-                || error.is_empty()
+            let lacks = error.is_empty()
                 || (partial && allocation::push_in(admission, &mut output, b'\n').is_err())
                 || allocation::extend_from_slice_in(admission, &mut output, reason.as_bytes())
-                    .is_err()
-            {
+                    .is_err();
+            // What is streamed is not printed again from `output`.
+            if lacks || crate::host_bin::forge_live_log() {
                 eprintln!("affected-checks: {manifest}: {reason}");
             }
             (1, output)
@@ -13349,6 +13353,49 @@ mod tests {
         assert_eq!(output.status.code(), Some(7));
         assert!(output.stdout.is_empty());
         assert!(std::fs::read(path)?.ends_with(b"tail\n"));
+        // A failure's output is its end, and names its compile time once.
+        for lines in [1, 9000] {
+            command = Command::new("sh");
+            command.args([
+                "-c",
+                "echo 'Finished `test` profile in 2s'; i=0; \
+                 while [ $i -lt $0 ]; do echo line $i; i=$((i+1)); done; exit 7",
+                &lines.to_string(),
+            ]);
+            let output =
+                crate::host_bin::live_cargo(&admission, &mut command, &mut log, false)?.stdout;
+            assert!(output.ends_with(format!("line {}\n", lines - 1).as_bytes()));
+            assert!(output.len() < 4 * crate::host_bin::LAST_OUTPUT);
+            assert_eq!(
+                crate::forge_manifest::cargo_compile_millis(&output),
+                Some(2000)
+            );
+        }
+        // So it does where a test prints words like Cargo's, and where only the
+        // later one of two such lines is in the end.
+        for (last, millis) in [
+            ("a test: Finished `x` in 9s", 2000),
+            ("Finished `x`", 2000),
+            ("Finished `test` profile in 3s", 5000),
+        ] {
+            command = Command::new("sh");
+            command.args([
+                "-c",
+                "echo 'Finished `test` profile in 2s'; i=0; \
+                 while [ $i -lt 9000 ]; do echo line $i; i=$((i+1)); done; echo \"$0\"; exit 7",
+                last,
+            ]);
+            let output =
+                crate::host_bin::live_cargo(&admission, &mut command, &mut log, false)?.stdout;
+            assert!(output.ends_with(format!("{last}\n").as_bytes()));
+            assert_eq!(
+                crate::forge_manifest::cargo_compile_millis(&output),
+                Some(millis),
+                "{last}"
+            );
+        }
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo tail; exit 7"]);
         let failure =
             crate::host_bin::live_cargo(&allocation::Alloc::new(0), &mut command, &mut log, true);
         assert!(failure.is_err_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory));
@@ -13363,7 +13410,11 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let root = crate::test_temp::TempDir::new("forge-live-group")?;
             let cmd = "echo first; echo second >&2; exit 7";
+            crate::forge_manifest::reset(&root)?;
             assert_eq!(run_cargo_groups_with(&root, &[cmd.into()], false, None), 7);
+            // Live or not, the manifest gets what the command wrote last.
+            let said = std::fs::read_to_string(root.join(".td-build-cache/forge-manifest-said"))?;
+            assert_eq!(said, format!("said\tcargo\t{cmd}\tfirst\\nsecond\\n\n"));
             return Ok(());
         }
         for mode in ["0", "1"] {
@@ -13375,6 +13426,7 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env("TD_CHECK_FORGE_LIVE_LOG", mode)
+                .env(td_engine::exit::CHECK_FORGE_ENV, "1")
                 .output()?;
             assert!(output.status.success(), "{output:?}");
             let log = String::from_utf8_lossy(&output.stdout);
@@ -18239,7 +18291,8 @@ mod tests {
                 report_guest_lanes(&dir, took, &ran);
                 let mut bytes = Vec::new();
                 let all = allocation::Alloc::UNLIMITED;
-                crate::forge_manifest::read_entries(&all, &dir, &mut bytes).unwrap();
+                let entries = crate::forge_manifest::ENTRIES;
+                crate::forge_manifest::read_run_file(&all, &dir, entries, &mut bytes).unwrap();
                 let text = String::from_utf8(bytes).unwrap();
                 if !forge {
                     assert_eq!(text, "");

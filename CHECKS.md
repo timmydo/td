@@ -782,6 +782,8 @@ builder BUILDER_SHA256
 recorder PREFLIGHT_RECORDER_DIGEST
 KIND<TAB>NAME<TAB>ANSWER<TAB>KEY<TAB>MILLIS<TAB>DETAIL<TAB>this
 ...
+said<TAB>KIND<TAB>NAME<TAB>TEXT
+...
 end KEPT OMITTED
 ```
 
@@ -819,6 +821,21 @@ manifest that fills loses others. OMITTED counts the lines past the bound
 and the malformed ones, such as the one a process writes for an answer whose
 fields break these rules; of a run file over 8 MiB, all that follows counts
 as one. A manifest that omits something is no whole account of its run.
+
+A `said` line holds the last 16 KiB of what the failed step of that KIND
+and NAME wrote. A recipe check's is half from each of its two streams where
+the run streams its log, as a worker's does, and else the end of both, with
+standard output last.
+TEXT is escaped as Rust writes a string, so that it is ASCII on one line,
+with `\u{fffd}` for what is not UTF-8. The processes append these lines to
+`.td-build-cache/forge-manifest-said`, a file of their own, and they get
+only the room that the entries leave, so none costs an answer; one that is
+missing is not counted in OMITTED. A line whose KIND is none of the above,
+whose NAME breaks the rules for a field, whose TEXT is longer than the 128
+KiB that 16 KiB can take escaped, or which has other than these four fields
+is not copied: code under check can write that file too. A failed preflight
+step that is no Cargo command has none, nor what a native-compositor command
+writes to standard error while its output is streamed.
 
 Where the time went shows in three places. The end of `ready`'s output,
 and so of the report's log, carries a `forge timings` summary: each

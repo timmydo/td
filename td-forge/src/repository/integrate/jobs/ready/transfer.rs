@@ -168,7 +168,12 @@ impl Transfer {
         send(out, &self.prior)
     }
 
-    fn verify<'a>(&self, header: &[u8], data: &'a [u8]) -> Result<Record<'a>, Failure> {
+    fn verify<'a>(
+        &self,
+        admission: &impl Reservations,
+        header: &[u8],
+        data: &'a [u8],
+    ) -> Result<Record<'a>, Failure> {
         let report = Record::parse(data)?;
         if report.request.line != request(header)?.line || report.bundle != self.bundle {
             return Err(invalid().into());
@@ -176,7 +181,11 @@ impl Transfer {
         // What failed must have run again: a pass of another run is none.
         if report.verdict == "pass"
             && !self.first.is_empty()
-            && !second::ran(&Record::parse(&self.first)?, &report)
+            && !second::ran(
+                admission,
+                Record::parse(&self.first)?.manifest,
+                report.manifest,
+            )?
         {
             return Err(invalid().into());
         }
@@ -194,7 +203,7 @@ impl Transfer {
     ) -> Result<Taken, Failure> {
         let data = progress::receive_reply(admission, &mut input, self.log.take())?;
         crate::require_eof(input)?;
-        let record = self.verify(header, &data)?;
+        let record = self.verify(admission, header, &data)?;
         let verdict = record.verdict;
         if !keep() {
             let evidence = Sha256::digest(&data);
@@ -282,7 +291,15 @@ mod tests {
         };
         let reply = format!("td-forge ready 1\n{line}pass {sha} {sha} {output} 0 1\n");
         let other = "d".repeat(64);
-        let verify = |reply: &str| transfer.verify(line.as_bytes(), reply.as_bytes()).is_ok();
+        let verify = |reply: &str| {
+            transfer
+                .verify(
+                    &td_alloc::Alloc::UNLIMITED,
+                    line.as_bytes(),
+                    reply.as_bytes(),
+                )
+                .is_ok()
+        };
         assert!(verify(&reply));
         // Main's builder can change between the full and the result check.
         assert!(verify(
