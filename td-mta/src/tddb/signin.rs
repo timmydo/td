@@ -70,6 +70,10 @@ impl Authenticator for SignIn<'_> {
         given: EventCredential<&[u8]>,
         deadline: Deadline,
     ) -> Result<EventObservation, Error> {
+        let served = |(_, account): &(&str, AccountId)| *account == principal.account;
+        if !self.accounts.iter().any(served) {
+            return Err(Error::Forbidden);
+        }
         let presented = match given {
             EventCredential::Password(bytes) => {
                 EventCredential::Password(Presented::parse(bytes).ok_or(Error::Forbidden)?)

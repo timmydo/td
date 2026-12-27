@@ -52,6 +52,9 @@ impl Backend for Api<'_, '_, '_> {
     }
 
     fn event_snapshot(&self, identity: ViewIdentity) -> Result<Snapshot, Error> {
+        if (identity.account, identity.epoch) != (self.account, self.service.epoch) {
+            return Err(Error::Forbidden);
+        }
         let identities = self
             .sending
             .map(|sending| sending.catalog.state(identity))

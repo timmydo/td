@@ -81,11 +81,12 @@ fn a_device_hears_of_changes_until_it_is_revoked() {
         }
         .observe_events(principal, credential, end)
     };
-    let shown = |identity| {
+    let snapshot = |identity| {
         web(site.service(), password, |api, _, _, _| {
-            api.event_snapshot(identity).unwrap()
+            api.event_snapshot(identity)
         })
     };
+    let shown = |identity| snapshot(identity).unwrap();
     let first = observe(principal, EventCredential::Password(password)).unwrap();
     let again = || {
         observe(
@@ -113,6 +114,21 @@ fn a_device_hears_of_changes_until_it_is_revoked() {
     ] {
         let refused = observe(principal, credential).err();
         assert_eq!(refused, Some(Error::Forbidden));
+    }
+    // Bob's own password does not help where Bob is not served.
+    let password = site.bobs.expose();
+    let bob = Principal {
+        account: BOB,
+        device: Presented::parse(password).unwrap().id(),
+    };
+    let refused = observe(bob, EventCredential::Password(password)).err();
+    assert_eq!(refused, Some(Error::Forbidden));
+    // What was observed of another account or store is not this one's.
+    let (mut account, mut epoch) = (first.identity, first.identity);
+    account.account = BOB;
+    epoch.epoch = StoreEpoch::from_bytes([8; 16]);
+    for other in [account, epoch] {
+        assert_eq!(snapshot(other).err(), Some(Error::Forbidden));
     }
     revoke(&site, &site.password);
     assert_eq!(again().err(), Some(Error::Forbidden));
