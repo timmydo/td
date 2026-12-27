@@ -233,6 +233,9 @@ struct Job {
     /// nothing can spell it.
     id: Option<u32>,
     task: Task,
+    /// The signal that had stopped it when the table last looked. A thread of the
+    /// job can stop it at any time, and one answer of the table goes by this.
+    stopped: Option<i32>,
     /// The command as it was typed at a prompt, or empty in a script, which
     /// keeps no text.
     text: String,
@@ -241,26 +244,10 @@ struct Job {
 
 impl Job {
     fn state(&self) -> Heard {
-        self.state_by(self.task.stopped())
-    }
-
-    /// Its state by what `Task::stopped` has said. A thread of the job can stop it
-    /// at any time, so one answer of the table is to ask each job once.
-    fn state_by(&self, stopped: Option<i32>) -> Heard {
         match &self.task {
             Task::Done(_) => Heard::Done,
-            _ if stopped.is_some() => Heard::Stopped,
+            _ if self.stopped.is_some() => Heard::Stopped,
             _ => Heard::Running,
-        }
-    }
-
-    /// Where it stands for the current job: a stopped one comes first, then a
-    /// running one with a group. Statuses and threads keep their order after
-    /// these, for the jobspecs of a script.
-    fn rank(&self, stopped: Option<i32>) -> u8 {
-        match &self.task {
-            Task::Terminal(_) | Task::Group(_) | Task::Seen(_) => u8::from(stopped.is_none()),
-            Task::Thread(_) | Task::Watched(_) | Task::Process(_) | Task::Done(_) => 2,
         }
     }
 }
@@ -309,11 +296,15 @@ pub struct Jobs {
     free: std::collections::BinaryHeap<std::cmp::Reverse<u32>>,
     /// The next number never yet handed out, used when `free` is empty.
     next_number: u32,
+    /// The current and the previous job. They change where a job starts, stops,
+    /// is sent on by `bg` or leaves the table, and not where one ends or is
+    /// killed: `%+` is the same job until the operator has heard of it.
+    marks: Marks,
     /// The statuses of jobs a prompt has reported and dropped, for `wait`.
     forgotten: std::collections::VecDeque<(u32, i32)>,
-    /// `refuse_exit` refused in this unit.
-    warned: bool,
-    /// It refused in the one before.
+    /// The simple command that runs is `exit` or `jobs`.
+    told: bool,
+    /// The one before it was.
     leaving: bool,
 }
 
@@ -323,8 +314,9 @@ impl Jobs {
             jobs: Vec::new(),
             free: std::collections::BinaryHeap::new(),
             next_number: 1,
+            marks: (None, None),
             forgotten: std::collections::VecDeque::new(),
-            warned: false,
+            told: false,
             leaving: false,
         }
     }
@@ -334,8 +326,10 @@ impl Jobs {
     }
 
     /// The table as another shell may list it, with nothing in it to wait for.
-    pub fn seen(&self, room: &impl Reservations) -> Result<Self, allocation::Error> {
+    pub fn seen(&mut self, room: &impl Reservations) -> Result<Self, allocation::Error> {
+        self.reap();
         let mut seen = Self::new();
+        seen.marks = self.marks;
         allocation::reserve_vec(room, &mut seen.jobs, self.jobs.len())?;
         for job in &self.jobs {
             seen.jobs.push(Job {
@@ -343,8 +337,9 @@ impl Jobs {
                 id: job.id,
                 task: match &job.task {
                     Task::Done(code) => Task::Done(*code),
-                    task => Task::Seen(task.stopped()),
+                    _ => Task::Seen(job.stopped),
                 },
+                stopped: job.stopped,
                 text: allocation::string_in(room, &job.text)?,
                 heard: job.heard,
             });
@@ -354,9 +349,31 @@ impl Jobs {
 
     /// Give a number back, so the lowest free one is reused -- which is what
     /// makes `%1` the first job again once the previous one has been collected.
-    /// Every path that takes a job out of the table goes through here.
+    /// Every path that takes a job out of the table goes through here once it has.
     fn release(&mut self, number: u32) {
         self.free.push(std::cmp::Reverse(number));
+        if [self.marks.0, self.marks.1].contains(&Some(number)) {
+            self.choose(None);
+        }
+    }
+
+    /// Choose the current and the previous job anew, where `latest` has just
+    /// stopped. A stopped job comes first, and of those one that was chosen before,
+    /// then a running one with a group. Statuses and threads keep their order
+    /// after these, for the jobspecs of a script.
+    fn choose(&mut self, latest: Option<u32>) {
+        let (current, previous) = self.marks;
+        let rank = |job: &Job| match &job.task {
+            Task::Terminal(_) | Task::Group(_) | Task::Seen(_) => match Some(job.number) {
+                _ if job.stopped.is_none() => 4,
+                number if number == latest => 0,
+                number if number == current => 1,
+                number if number == previous => 2,
+                _ => 3,
+            },
+            Task::Thread(_) | Task::Watched(_) | Task::Process(_) | Task::Done(_) => 5,
+        };
+        self.marks = foremost(self.jobs.iter().map(|job| (job.number, rank(job))));
     }
 
     /// Join the threads that have already ENDED, and forget the oldest
@@ -378,6 +395,7 @@ impl Jobs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain_mut(|child| matches!(child.poll(), Ok(None)));
+        let mut latest = None;
         for job in &mut self.jobs {
             match &mut job.task {
                 Task::Thread(handle) | Task::Watched(handle) if handle.is_finished() => {
@@ -402,6 +420,14 @@ impl Jobs {
                 }
                 _ => {}
             }
+            let stopped = job.task.stopped();
+            if stopped.is_some() && job.stopped.is_none() {
+                latest = Some(job.number);
+            }
+            job.stopped = stopped;
+        }
+        if latest.is_some() {
+            self.choose(latest);
         }
         let collected = self
             .jobs
@@ -504,20 +530,25 @@ impl Jobs {
             number,
             id,
             task,
+            stopped: None,
             text,
             heard: Heard::Running,
         });
+        self.choose(None);
     }
 
     /// The place in the table a `%…` jobspec names, or `None` if this shell has
     /// no such job: `%N`, `%%`/`%+` (the current job), `%-` (the previous one),
     /// and by its text `%name`, which it begins with, and `%?text`, which it
     /// has in it. A name two jobs answer to is neither's.
-    pub fn position(&self, spec: &str) -> Option<usize> {
+    ///
+    /// Which one that is depends on what the jobs have done, so it looks first.
+    pub fn position(&mut self, spec: &str) -> Option<usize> {
+        self.reap();
         let rest = spec.strip_prefix('%').filter(|rest| !rest.is_empty())?;
         let number = match rest {
-            "%" | "+" => self.marks().0?,
-            "-" => self.marks().1?,
+            "%" | "+" => self.marks.0?,
+            "-" => self.marks.1?,
             digits if digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse().ok()?,
             name => {
                 let within = name.strip_prefix('?').filter(|part| !part.is_empty());
@@ -536,30 +567,21 @@ impl Jobs {
         self.jobs.iter().position(|job| job.number == number)
     }
 
-    pub fn spec_id(&self, spec: &str) -> Option<u32> {
-        self.jobs.get(self.position(spec)?)?.id
+    pub fn spec_id(&mut self, spec: &str) -> Option<u32> {
+        let at = self.position(spec)?;
+        self.jobs.get(at)?.id
     }
 
-    /// The marks of the current and the previous job.
-    fn marks(&self) -> Marks {
-        let ranked = |job: &Job| (job.number, job.rank(job.task.stopped()));
-        foremost(self.jobs.iter().map(ranked))
-    }
-
-    /// The jobs in the order of their numbers, which reuse can leave the table out
-    /// of: collect `%2` of three, start a fourth, and it reads 1, 3, 2. Each is its
-    /// place and the signal that has stopped it, and the marks are by the same.
-    fn numbered(&self, room: &impl Reservations) -> Result<(Vec<Place>, Marks), FormatError> {
+    /// The places of the jobs in the order of their numbers, which reuse can leave
+    /// the table out of: collect `%2` of three, start a fourth, and it reads 1, 3, 2.
+    fn numbered(&self, room: &impl Reservations) -> Result<Vec<usize>, FormatError> {
         let refused = |_| FormatError::Allocation;
         let mut order = allocation::with_capacity_in(room, self.jobs.len()).map_err(refused)?;
-        for (at, job) in self.jobs.iter().enumerate() {
-            allocation::push_in(room, &mut order, (at, job.task.stopped())).map_err(refused)?;
+        for at in 0..self.jobs.len() {
+            allocation::push_in(room, &mut order, at).map_err(refused)?;
         }
-        let marks = foremost(
-            std::iter::zip(&self.jobs, &order).map(|(job, place)| (job.number, job.rank(place.1))),
-        );
-        order.sort_unstable_by_key(|place| self.jobs.get(place.0).map(|job| job.number));
-        Ok((order, marks))
+        order.sort_unstable_by_key(|at| self.jobs.get(*at).map(|job| job.number));
+        Ok(order)
     }
 
     /// One line per job, for the `jobs` builtin: the `%N` number, whether it is
@@ -572,12 +594,12 @@ impl Jobs {
         // `Running` for a job that had exited a fifth of a second earlier.
         self.reap();
         let mut out = String::new();
-        let (places, marks) = self.numbered(room)?;
-        for (at, stopped) in places {
+        let marks = self.marks;
+        for at in self.numbered(room)? {
             let Some(job) = self.jobs.get_mut(at) else {
                 continue;
             };
-            let state = job.state_by(stopped);
+            let state = job.state();
             if how.only.is_some_and(|only| only != job.number)
                 || how.running && state != Heard::Running
                 || how.stopped && state != Heard::Stopped
@@ -590,7 +612,7 @@ impl Jobs {
                 }
                 continue;
             }
-            describe(room, &mut out, job, stopped, marks, how.long)?;
+            describe(room, &mut out, job, marks, how.long)?;
             job.heard = state;
         }
         if how.forget {
@@ -608,14 +630,14 @@ impl Jobs {
         if self.jobs.iter().all(|job| job.heard == job.state()) {
             return Ok(out);
         }
-        let (places, marks) = self.numbered(room)?;
-        for (at, stopped) in places {
+        let marks = self.marks;
+        for at in self.numbered(room)? {
             let Some(job) = self.jobs.get_mut(at) else {
                 continue;
             };
-            let state = job.state_by(stopped);
+            let state = job.state();
             if job.heard != state && state != Heard::Running {
-                describe(room, &mut out, job, stopped, marks, false)?;
+                describe(room, &mut out, job, marks, false)?;
             }
             job.heard = state;
         }
@@ -639,17 +661,21 @@ impl Jobs {
     }
 
     /// Whether leaving now would hang up a stopped job that the operator has
-    /// not been told of. `leaving` is the prompt's: one refusal is enough.
+    /// not just been told of: one refusal is enough, or a listing.
     pub fn refuse_exit(&mut self) -> bool {
         self.reap();
-        let refuse = !self.leaving && self.jobs.iter().any(|job| job.state() == Heard::Stopped);
-        self.warned = refuse;
-        refuse
+        self.told = true;
+        !self.leaving && self.jobs.iter().any(|job| job.state() == Heard::Stopped)
     }
 
-    /// Whether the unit about to run comes straight after such a refusal.
-    pub fn next_unit(&mut self) {
-        self.leaving = std::mem::take(&mut self.warned);
+    /// The simple command that is about to run comes after another.
+    pub fn next_command(&mut self) {
+        self.leaving = std::mem::take(&mut self.told);
+    }
+
+    /// This one is `jobs`, which shows the operator what is stopped.
+    pub fn tell(&mut self) {
+        self.told = true;
     }
 
     /// `wait` with no operands: collect every job, discarding statuses. POSIX
@@ -757,8 +783,10 @@ impl Jobs {
         })
     }
 
-    /// The job with a process group of its own that `id` leads.
-    pub fn led_by(&self, id: u32) -> Option<usize> {
+    /// The job with a process group of its own that `id` leads. Once such a job has
+    /// ended the number is not its any more.
+    pub fn led_by(&mut self, id: u32) -> Option<usize> {
+        self.reap();
         let at = self.jobs.iter().position(|job| job.id == Some(id))?;
         let job = self.jobs.get(at)?;
         matches!(job.task, Task::Terminal(_) | Task::Group(_)).then_some(at)
@@ -777,10 +805,15 @@ impl Jobs {
 
     /// Let a job that is stopped, or is about to be, go on where it is.
     pub fn go_on(&mut self, at: usize) {
+        let Some(job) = self.jobs.get_mut(at) else {
+            return;
+        };
+        job.heard = Heard::Running;
+        job.stopped = None;
         // An error is a job that has gone by itself.
-        let _ = match self.jobs.get_mut(at).map(|job| &mut job.task) {
-            Some(Task::Terminal(task)) => task.resume(),
-            Some(Task::Group(group)) => group.go_on(),
+        let _ = match &mut job.task {
+            Task::Terminal(task) => task.resume(),
+            Task::Group(group) => group.go_on(),
             _ => Ok(()),
         };
     }
@@ -801,7 +834,6 @@ impl Jobs {
 
     /// The place of the job `fg` or `bg` is to act on.
     pub fn resumable(&mut self, spec: Option<&str>) -> Result<usize, &'static str> {
-        self.reap();
         let at = self
             .position(spec.unwrap_or("%+"))
             .ok_or(if spec.is_none() {
@@ -823,7 +855,7 @@ impl Jobs {
     /// `[1]+`, as `bg` begins its line.
     pub fn label(&self, at: usize) -> (u32, char) {
         let number = self.jobs.get(at).map_or(0, |job| job.number);
-        (number, mark(self.marks(), number))
+        (number, mark(self.marks, number))
     }
 
     /// The number of the job `id` names.
@@ -847,8 +879,10 @@ impl Jobs {
                         return Ok(Resumed::Already);
                     }
                     group.go_on().map_err(|_| "cannot continue job")?;
-                    job.heard = Heard::Running;
-                    return Ok(Resumed::Background(group.id()));
+                    let id = group.id();
+                    (job.heard, job.stopped) = (Heard::Running, None);
+                    self.choose(None);
+                    return Ok(Resumed::Background(id));
                 }
                 let step = match group.foreground(true, who) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {
@@ -867,8 +901,10 @@ impl Jobs {
                 return Ok(Resumed::Already);
             }
             task.resume().map_err(|_| "cannot continue job")?;
-            job.heard = Heard::Running;
-            return Ok(Resumed::Background(task.child.id()));
+            let id = task.child.id();
+            (job.heard, job.stopped) = (Heard::Running, None);
+            self.choose(None);
+            return Ok(Resumed::Background(id));
         }
         let status = match task.foreground(true, who) {
             Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(Resumed::Interrupted),
@@ -885,18 +921,17 @@ impl Jobs {
         if over {
             let job = self.jobs.remove(at);
             self.release(job.number);
-        } else if let Some(later) = self.jobs.get_mut(at..) {
+        } else if let Some(job) = self.jobs.get_mut(at) {
             // The newly suspended job becomes current without changing its number.
-            later.rotate_left(1);
+            job.stopped = job.task.stopped();
+            let number = job.number;
+            self.choose(Some(number));
         }
     }
 }
 
 /// The numbers of the current and the previous job.
 type Marks = (Option<u32>, Option<u32>);
-
-/// A job's place in the table, and the signal that has stopped it.
-type Place = (usize, Option<i32>);
 
 /// The two jobs of the lowest ranks, the later one first where two are equal, of
 /// the number and the rank of each in the table's order.
@@ -926,7 +961,6 @@ fn describe(
     room: &impl Reservations,
     out: &mut String,
     job: &Job,
-    stopped: Option<i32>,
     marks: Marks,
     long: bool,
 ) -> Result<(), FormatError> {
@@ -945,7 +979,7 @@ fn describe(
         },
         _ => allocation::string_in(
             room,
-            match stopped {
+            match job.stopped {
                 Some(21) if long => "Stopped (tty input)",
                 Some(22) if long => "Stopped (tty output)",
                 Some(_) => "Stopped",
@@ -957,7 +991,7 @@ fn describe(
     let text = &job.text;
     let after = match job.task {
         Task::Done(_) => "",
-        _ if stopped.is_some() => "",
+        _ if job.stopped.is_some() => "",
         _ => " &",
     };
     let args = |id: std::fmt::Arguments<'_>, out: &mut String| {

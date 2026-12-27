@@ -2817,6 +2817,7 @@ fn dispatch_simple(
     assigns: &[crate::ast::Assign],
     redirs: &[Redir],
 ) -> R<()> {
+    sh.jobs.next_command();
     // A function call runs in the current shell with the assignments applied for
     // its duration and the words as its positional parameters.
     if let Some(func) = argv.first().and_then(|name| sh.funcs.get(name)).cloned() {

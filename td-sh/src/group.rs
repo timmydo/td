@@ -1147,7 +1147,7 @@ impl Holder {
 
     fn run(
         self,
-        sh: &Shell,
+        sh: &mut Shell,
         work: impl FnOnce(&mut Subshell) -> R<()> + Send + 'static,
     ) -> io::Result<GroupJob> {
         let group = self.group();
@@ -1314,6 +1314,14 @@ impl GroupJob {
     pub fn go_on(&mut self) -> io::Result<()> {
         self.settle()?;
         self.go(Stage::Behind)
+    }
+
+    /// Wait until the job is over, though a stop reach it that nobody would hear
+    /// of: its one program has become a job by itself.
+    fn end(mut self) {
+        while let Ok(Some(Step::Stopped(_))) = self.wait(Interrupts::Deaf) {
+            let _ = self.go_on();
+        }
     }
 
     /// Take in what the holder has to say of the time before the job goes on: the
@@ -1495,7 +1503,7 @@ pub fn background(sh: &mut Shell, and_or: &AndOr, text: &str) -> R<Option<u32>> 
         child.offer = offer;
         crate::jobs::run(child, &and_or)
     });
-    let mut job = match started {
+    let job = match started {
         Ok(job) => job,
         Err(e) => return Err(refused(sh, &e)),
     };
@@ -1505,7 +1513,7 @@ pub fn background(sh: &mut Shell, and_or: &AndOr, text: &str) -> R<Option<u32>> 
         let id = program.id();
         sh.jobs
             .remember_terminal(TerminalJob::new(program, None), text);
-        let _ = job.wait(Interrupts::Deaf);
+        job.end();
         return Ok(Some(id));
     }
     let id = job.id();
@@ -1585,7 +1593,7 @@ mod tests {
         for holder in [holder(), led_by(again).unwrap()] {
             let pid = holder.id;
             let code = in_time(move || {
-                let mut job = holder.run(&Shell::new(), |_| Ok(())).unwrap();
+                let mut job = holder.run(&mut Shell::new(), |_| Ok(())).unwrap();
                 loop {
                     job.go_on().unwrap();
                     if let Ok(Some(Step::Done(outcome))) = job.look(0) {
@@ -1601,6 +1609,32 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A holder that something stops when its program has just become a job by
+    /// itself stays no longer than any other, and nor does the job's thread.
+    #[test]
+    fn a_stopped_holder_of_no_job_is_let_go_of() {
+        let holder = led_by("printf r; kill -STOP $$; read a").unwrap();
+        let (group, pid) = (holder.group(), holder.id);
+        in_time(move || {
+            let stopped = move |_: &mut Subshell| {
+                let stat = format!("/proc/{pid}/stat");
+                while !std::fs::read_to_string(&stat).unwrap().contains(") T ") {
+                    std::thread::yield_now();
+                }
+                Ok(())
+            };
+            let job = holder.run(&mut Shell::new(), stopped).unwrap();
+            job.holder.group().go(Stage::Behind);
+            job.end();
+        });
+        let gone = std::path::PathBuf::from(format!("/proc/{pid}"));
+        in_time(move || {
+            while group.held.load(Ordering::SeqCst) != 0 || gone.exists() {
+                std::thread::yield_now();
+            }
+        });
     }
 
     /// Each stage has its own say about a signal, and its end takes back no other's.

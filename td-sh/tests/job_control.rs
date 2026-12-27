@@ -8,10 +8,10 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::time::{Duration, Instant};
 use td_pty as pty;
 
-/// Ctrl-Z, the line discipline's default VSUSP character.
 #[path = "job_control/matrix.rs"]
 mod matrix;
 
+/// Ctrl-Z, the line discipline's default VSUSP character.
 const SUSPEND: &[u8] = &[0x1a];
 /// Ctrl-C, its default VINTR character.
 const INTERRUPT: &[u8] = &[0x03];
@@ -1396,7 +1396,7 @@ fn leaving_with_a_stopped_job_takes_two_tries() -> Result<(), Box<dyn std::error
         let shown = shell.key(leave)?;
         assert!(shown.contains("There are stopped jobs.\r\n"), "{shown:?}");
         // Another command in between has it said again.
-        shell.shown("jobs")?;
+        shell.shown(":")?;
         let shown = shell.key(leave)?;
         assert!(shown.contains("There are stopped jobs.\r\n"), "{shown:?}");
         shell.terminal.master().write_all(leave)?;

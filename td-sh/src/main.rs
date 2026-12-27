@@ -707,7 +707,6 @@ fn repl(sh: &mut Shell) -> i32 {
         match read {
             ReadResult::Interrupted => sh.set_status(130),
             ReadResult::Unit(Ok(list)) if !list.items.is_empty() => {
-                sh.jobs.next_unit();
                 sh.typed = Some(exec::Typed::new(source));
                 let next = exec::run_interactive_unit(sh, &list);
                 sh.typed = None;
@@ -731,7 +730,7 @@ fn repl(sh: &mut Shell) -> i32 {
             ReadResult::Unit(Ok(_)) => {}
         }
         if eof {
-            sh.jobs.next_unit();
+            sh.jobs.next_command();
             if !builtin::refuse_exit(sh) {
                 break;
             }

@@ -1,12 +1,15 @@
 //! What a key or a signal does to a job, by who runs it, how it came to the
 //! front, what it and the prompt do with the signal, and what it is doing. The
 //! answers are in `matrix.txt`, whose head says how to read them.
+//!
+//! And what a line makes of jobs that have changed since the prompt, in `lines.txt`.
 
 use super::{let_on, started, Fixture, INTERRUPT, PASTE_MARKS_OFF, PASTE_MARKS_ON, SUSPEND};
 use std::io::Write as _;
 use std::time::Duration;
 
 const TABLE: &str = include_str!("matrix.txt");
+const LINES: &str = include_str!("lines.txt");
 
 /// Longer than any wait of the shell that only a clock ends.
 const QUIET: Duration = Duration::from_millis(120);
@@ -103,18 +106,23 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Wait until nothing more happens, take in what was shown, and answer
-    /// whether the shell prompts.
-    fn settle(&mut self) -> Outcome<bool> {
+    /// What was shown by the time that nothing more happens.
+    fn shown(&mut self) -> Outcome<Vec<u8>> {
         let mut shown = Vec::new();
         loop {
             self.shell.at_rest()?;
             let more = self.shell.transcript.within(QUIET);
             if more.is_empty() {
-                break;
+                return Ok(shown);
             }
             shown.extend(more);
         }
+    }
+
+    /// Wait until nothing more happens, take in what was shown, and answer
+    /// whether the shell prompts.
+    fn settle(&mut self) -> Outcome<bool> {
+        let shown = self.shown()?;
         let last = |mark: &[u8]| shown.windows(mark.len()).rposition(|it| it == mark);
         let (on, off) = (last(PASTE_MARKS_ON), last(PASTE_MARKS_OFF));
         if on != off {
@@ -313,9 +321,9 @@ impl Run<'_> {
     }
 }
 
-/// The words of a line, and the answer it expects.
-fn lines() -> impl Iterator<Item = (&'static str, &'static str)> {
-    TABLE
+/// The words of a line of `table`, and the answer it expects.
+fn lines(table: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
+    table
         .lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| line.split_once(" = "))
@@ -347,9 +355,86 @@ fn answer(words: &str) -> Outcome<String> {
     run.answer()
 }
 
+/// Defines `is PID S`, which waits until the process is in state S, or no more.
+const IS: &str =
+    "is() { while read -r _ _ s _ < /proc/$1/stat && [ $s != $2 ]; do :; done 2> /dev/null; }";
+
+/// Ctrl-D.
+const END: &[u8] = &[0x04];
+
+/// What the typed `lines` show of the jobs.
+fn typed(lines: &str) -> Outcome<String> {
+    let case = Case::parse("- - - - - -").ok_or("six words name a case")?;
+    let shell = started(":", "exec ./child")?;
+    let mut run = Run {
+        case: &case,
+        hold: shell.fifo("hold")?,
+        shell,
+        said: Vec::new(),
+        prompts: true,
+    };
+    run.enter(IS)?;
+    let mut lines: Vec<String> = lines.split(" / ").map(|it| it.trim().to_owned()).collect();
+    let leaves = |line: &&mut String| line.contains("exit") || line.as_str() == "^D";
+    if let Some(last) = lines.last_mut().filter(|line| !leaves(line)) {
+        last.push_str("; echo \"?\"$?");
+        lines.extend([":".to_owned(), "jobs".to_owned()]);
+    }
+    for line in lines {
+        run.enter(&line)?;
+        if run.shell.session.0.try_wait()?.is_some() {
+            run.said.push("left".to_owned());
+            break;
+        }
+    }
+    Ok(run.said.join(" "))
+}
+
+impl Run<'_> {
+    /// Type `line`, or the key it names, and take in what that shows of the jobs.
+    fn enter(&mut self, line: &str) -> Outcome<()> {
+        let mut master = self.shell.terminal.master();
+        match line {
+            "^C" => master.write_all(INTERRUPT)?,
+            "^D" => master.write_all(END)?,
+            "^Z" => master.write_all(SUSPEND)?,
+            line => self.shell.say(line)?,
+        }
+        let shown = self.shown()?;
+        let shown = String::from_utf8_lossy(&shown);
+        for line in shown.split(['\r', '\n']) {
+            if line.contains("There are stopped jobs.") {
+                self.said.push("refused".to_owned());
+            } else if line.starts_with('?') {
+                self.said.push(line.to_owned());
+            } else if let Some((number, rest)) =
+                line.strip_prefix('[').and_then(|it| it.split_once(']'))
+            {
+                let (mark, state) = rest.split_at_checked(1).unwrap_or_default();
+                let state = state.split_whitespace().next().unwrap_or_default();
+                // One that starts has its PID there.
+                if state.starts_with(char::is_alphabetic) {
+                    self.said.push(format!("{number}{mark}{state}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn a_key_does_to_each_job_what_the_table_says() {
-    let next = std::sync::Mutex::new(lines());
+    check(TABLE, answer);
+}
+
+#[test]
+fn a_line_finds_the_jobs_as_they_are() {
+    check(LINES, typed);
+}
+
+/// Hold `answer` against each line of `table`.
+fn check(table: &'static str, answer: fn(&str) -> Outcome<String>) {
+    let next = std::sync::Mutex::new(lines(table));
     let wrong = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..12 {

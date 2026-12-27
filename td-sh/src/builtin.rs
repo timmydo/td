@@ -163,6 +163,7 @@ fn no_job(sh: &mut Shell, spec: Option<&String>, why: &str) -> R<()> {
 /// stage running `jobs` inherits no jobs. One of a prompt lists the prompt's, so
 /// that `kill $(jobs -p)` and `jobs | grep ...` do what they say.
 fn jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
+    sh.jobs.tell();
     let outer = sh.outer_jobs.take_if(|_| sh.jobs.is_empty());
     let Some(outer) = outer else {
         return list_jobs(sh, argv);
@@ -211,8 +212,6 @@ fn list_jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
             .list(&sh.allowance, how)
             .map_err(|_| Sig::Allocation)?;
     }
-    // As `wait` finds them: one that has ended has its last state.
-    sh.jobs.reap();
     let mut unknown = None;
     for spec in specs {
         let Some(at) = sh.jobs.position(spec) else {
@@ -297,8 +296,8 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
         // A `%…` jobspec resolves to an id, and only then joins -- so `wait %1`
         // and `wait $!` take exactly the same path and cannot disagree about
         // what a job's status was. A spelling this shell cannot resolve is the
-        // usage error dash reports rather than a silent 127: `%foo` names a
-        // COMMAND, and the command text is not kept.
+        // usage error dash reports rather than a silent 127, as is a `%name` in a
+        // script, which keeps no command text to find it in.
         if operand.starts_with('%') {
             let Some(id) = sh.jobs.spec_id(operand) else {
                 err_line(sh, &format!("{operand}: no such job"));
@@ -8143,7 +8142,7 @@ mod tests {
         let _ = sys::signal_set(2, sys::Disposition::Default);
         let mut sh = crate::exec::Shell::new();
         super::prime_signal_entries(&mut sh);
-        let mut trapping = crate::process::fork_shell(&sh);
+        let mut trapping = crate::process::fork_shell(&mut sh);
         let trapped = during(Box::new(move || {
             trapping.traps.insert(2, String::new());
             assert!(super::apply_disposition(&mut trapping, 2));
@@ -8153,7 +8152,7 @@ mod tests {
         drop(trapped);
 
         let _ = sys::signal_set(2, sys::Disposition::Default);
-        let mut leaving = crate::process::fork_shell(&sh);
+        let mut leaving = crate::process::fork_shell(&mut sh);
         leaving.traps.insert(2, String::new());
         assert!(super::apply_disposition(&mut leaving, 2));
         during(Box::new(move || {

@@ -1,0 +1,109 @@
+# What a line makes of jobs that have stopped or ended since the prompt. Each line
+# of this file is what is typed, and what is shown of the jobs:
+#
+#   line / line ... = answer
+#
+# `^C`, `^D` and `^Z` are keys. Where the last line is not to leave the shell it has
+# `echo ?$?` after it, and then come `:` and `jobs`. `is PID S` waits until the
+# kernel has the process in state S, T for a stopped one and Z for one that has
+# ended, of which the shell is not told.
+#
+# The answer has in order: a job of a notice or a listing, as its number, its mark
+# and its state, `refused` where the shell says "There are stopped jobs.", the
+# status with a `?`, and `left` where the shell has.
+#
+# Where bash answers differently, its answer follows a `!` and why:
+#
+#   told  bash tells of a job when a program of the line ends or is waited for,
+#         and td-sh at the prompt; what a subshell lists is told with that in bash
+
+# The job that a spec names
+( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; kill %+; is $p Z = ?0 1+Terminated 2+Running
+( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; wait %+ = ?147 1+Stopped 1+Stopped 2-Running ! told: 1+Stopped ?147 1+Stopped 2-Running
+cat & p=$!; sleep 100 & is $p T; jobs %+ = 1+Stopped ?0 1+Stopped 2-Running
+cat & p=$!; sleep 100 & is $p T; kill %+; is $p Z = ?0 1+Terminated 2+Running
+cat & p=$!; sleep 100 & is $p T; kill %cat; is $p Z = ?0 1+Terminated 2+Running
+cat & p=$!; sleep 100 & is $p T; wait %+ = ?149 1+Stopped 1+Stopped 2-Running ! told: 1+Stopped ?149 1+Stopped 2-Running
+cat & p=$!; sleep 100 & q=$!; is $p T; kill %-; is $q Z = ?0 1+Stopped 2-Terminated 1+Stopped
+sleep 100 & kill %1; is $! Z; kill $! = ?1 1+Terminated
+sleep 100 & kill %1; is $! Z; kill %+ = ?1 1+Terminated
+sleep 100 & kill %1; is $! Z; kill %1 = ?1 1+Terminated
+sleep 100 & kill %1; is $! Z; kill -CONT %1 = ?1 1+Terminated
+sleep 100 & kill %1; is $! Z; wait %1 = ?143 ! told: 1+Terminated ?143
+sleep 100 & p=$!; sleep 101 & kill %1; is $p Z; kill %- = ?1 1-Terminated 2+Running
+sleep 100 & p=$!; sleep 101 & kill -STOP %1; is $p T; kill %+; is $p Z = ?0 1+Terminated 2+Running
+sleep 100 & p=$!; sleep 101 & q=$!; kill %1; is $p Z; kill %+; is $q Z = ?0 1-Terminated 2+Terminated
+sleep 100 & p=$!; sleep 101 & q=$!; kill -STOP %1; is $p T; kill %+ %-; is $p Z; is $q Z = ?0 1+Terminated 2-Terminated
+sleep 100 & q=$!; sleep 101 & p=$!; kill %+; is $p Z; kill %-; is $q Z = ?0 1-Terminated 2+Terminated
+sleep 100 & sleep 101 & p=$!; kill %+; is $p Z; kill %+ = ?1 2+Terminated 1+Running
+sleep 100 & sleep 101 & p=$!; kill %+; is $p Z; wait %+ = ?143 1+Running ! told: 2+Terminated ?143 1+Running
+sleep 100 & sleep 101 & p=$!; sleep 102 & kill %2; is $p Z; kill %- = ?1 2-Terminated 1-Running 3+Running
+sleep 100 & sleep 101 & p=$!; sleep 102 & q=$!; kill %+ %-; is $p Z; is $q Z = ?0 2-Terminated 3+Terminated 1+Running
+sleep 100 & sleep 101 & p=$!; sleep 102 & q=$!; kill %- %+; is $p Z; is $q Z = ?0 2-Terminated 3+Terminated 1+Running
+
+# What a copy of the shell lists
+( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; echo "$(jobs)" = 1+Stopped 2-Running ?0 1+Stopped 1+Stopped 2-Running
+cat & p=$!; sleep 100 & is $p T; ( jobs ) = 1+Stopped 2-Running ?0 1+Stopped 1+Stopped 2-Running ! told: 1+Stopped ?0 1+Stopped 2-Running
+cat & p=$!; sleep 100 & is $p T; echo "$(jobs)" = 1+Stopped 2-Running ?0 1+Stopped 1+Stopped 2-Running
+cat & p=$!; sleep 100 & is $p T; jobs | ./child -c 'while read x; do echo "$x"; done' = 1+Stopped 2-Running ?0 1+Stopped 1+Stopped 2-Running ! told: 1+Stopped 2-Running 1+Stopped ?0 1+Stopped 2-Running
+sleep 100 & kill %1; is $! Z; ( jobs ) = 1+Terminated ?0 1+Terminated ! told: 1+Terminated ?0
+sleep 100 & kill %1; is $! Z; echo "$(jobs)" = 1+Terminated ?0 1+Terminated
+
+# The current and the previous job
+( while :; do :; done ) & p=$!; kill -STOP %1; is $p T / kill -CONT %1; kill -STOP %1; is $p T = 1+Stopped ?0 1+Stopped 1+Stopped
+sleep 100 & p=$!; kill -STOP %1; is $p T / bg; kill -STOP %1; is $p T = 1+Stopped 1+sleep ?0 1+Stopped 1+Stopped
+sleep 100 & p=$!; kill -STOP %1; is $p T / kill -CONT %1; kill -STOP %1; is $p T = 1+Stopped ?0 1+Stopped 1+Stopped
+sleep 100 & p=$!; sleep 101 & kill -STOP %1; is $p T / kill -CONT %1; jobs = 1+Stopped 1+Running 2-Running ?0 1+Running 2-Running
+sleep 100 & p=$!; sleep 101 & kill -STOP %1; is $p T / kill -CONT %1; sleep 102 & jobs = 1+Stopped 1 Running 2-Running 3+Running ?0 1 Running 2-Running 3+Running
+sleep 100 & p=$!; sleep 101 & kill -STOP %1; is $p T / sleep 102 & jobs = 1+Stopped 1+Stopped 2 Running 3-Running ?0 1+Stopped 2 Running 3-Running
+sleep 100 & p=$!; sleep 101 & q=$!; sleep 102 & kill -STOP %2; is $q T / kill -STOP %1; is $p T / kill %+; is $p Z = 2+Stopped 1+Stopped ?0 1+Terminated 2+Stopped 3-Running
+sleep 100 & sleep 101 & / fg %1 / ^C / jobs = 2+Running ?0 2+Running
+sleep 100 & sleep 101 & / fg %1 / ^Z / bg / jobs = 1+Stopped 1+sleep 1-Running 2+Running ?0 1-Running 2+Running
+sleep 100 & sleep 101 & / fg %1 / ^Z / jobs = 1+Stopped 1+Stopped 2-Running ?0 1+Stopped 2-Running
+sleep 100 & sleep 101 & sleep 102 & / fg %1 / ^Z / fg %2 / ^Z / jobs / bg / jobs / bg / jobs = 1+Stopped 2+Stopped 1-Stopped 2+Stopped 3 Running 2+sleep 1+Stopped 2 Running 3-Running 1+sleep 1 Running 2-Running 3+Running ?0 1 Running 2-Running 3+Running
+sleep 100 & sleep 101 & p=$!; kill %+; is $p Z; jobs = 1-Running 2+Terminated ?0 1+Running
+
+# Leaving
+cat & is $! T / ^D / : / ^D = 1+Stopped refused refused
+cat & is $! T / ^D / ^D = 1+Stopped refused left
+cat & is $! T / ^D / exit = 1+Stopped refused left
+cat & is $! T / command jobs / exit = 1+Stopped 1+Stopped left
+cat & is $! T / exit $(echo 3) / exit $(echo 3) = 1+Stopped refused left
+cat & is $! T / exit /  / exit = 1+Stopped refused left
+cat & is $! T / exit / ( exit ) / exit = 1+Stopped refused left
+cat & is $! T / exit / (( 1 )) / exit = 1+Stopped refused left
+cat & is $! T / exit / ) / exit = 1+Stopped refused left
+cat & is $! T / exit / /bin/true / exit = 1+Stopped refused refused
+cat & is $! T / exit / : $(exit) / exit = 1+Stopped refused refused
+cat & is $! T / exit / : / exit = 1+Stopped refused refused
+cat & is $! T / exit / : > /nonexistent/x / exit = 1+Stopped refused refused
+cat & is $! T / exit / ^C / exit = 1+Stopped refused left
+cat & is $! T / exit / ^D = 1+Stopped refused left
+cat & is $! T / exit / a=1 / exit = 1+Stopped refused left
+cat & is $! T / exit / bg / exit = 1+Stopped refused 1+cat refused 1+Stopped
+cat & is $! T / exit / command exit = 1+Stopped refused left
+cat & is $! T / exit / echo hi; exit = 1+Stopped refused refused
+cat & is $! T / exit / eval exit = 1+Stopped refused refused
+cat & is $! T / exit / exit 3 | : / exit = 1+Stopped refused left
+cat & is $! T / exit / exit = 1+Stopped refused left
+cat & is $! T / exit / f() { :; } / exit = 1+Stopped refused left
+cat & is $! T / exit / f() { exit; }; f = 1+Stopped refused refused
+cat & is $! T / exit / fg / ^Z / exit = 1+Stopped refused 1+Stopped refused
+cat & is $! T / exit / for i in 1; do exit; done = 1+Stopped refused left
+cat & is $! T / exit / if exit; then :; fi = 1+Stopped refused left
+cat & is $! T / exit / jobs / exit = 1+Stopped refused 1+Stopped left
+cat & is $! T / exit / jobs; : / exit = 1+Stopped refused 1+Stopped refused
+cat & is $! T / exit / sleep 100 & / exit = 1+Stopped refused left
+cat & is $! T / exit / wait %1 / exit = 1+Stopped refused refused
+cat & is $! T / exit / x=$(exit) / exit = 1+Stopped refused left
+cat & is $! T / exit / { exit; } = 1+Stopped refused left
+cat & is $! T / exit > /dev/null / exit = 1+Stopped refused left
+cat & is $! T / exit || exit = 1+Stopped refused left
+cat & is $! T / exit; exit = 1+Stopped refused left
+cat & is $! T / jobs / ^D = 1+Stopped 1+Stopped left
+cat & is $! T / jobs / exit = 1+Stopped 1+Stopped left
+cat & is $! T / jobs | cat / exit = 1+Stopped 1+Stopped refused
+cat & is $! T / jobs; exit = 1+Stopped 1+Stopped left
+sleep 100 & / ^D = left
+sleep 100 & / exit = left
+cat & is $! T / exit / [[ -n a ]] / exit = 1+Stopped refused left

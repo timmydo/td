@@ -1814,14 +1814,16 @@ impl std::ops::DerefMut for Subshell {
 /// spawned while evaluating an `if`/`while` condition (or a non-final `&&`/`||`
 /// operand) is still part of that suppressed context, so it must not exit on an
 /// inner failure either.
-pub fn fork_shell(sh: &Shell) -> Subshell {
+pub fn fork_shell(sh: &mut Shell) -> Subshell {
     // Taken before the clone, so the guard's life spans the child's.
     let mask = UmaskScope::capture();
-    let outer_jobs = match &sh.outer_jobs {
-        None if sh.prompts() => Some(sh.jobs.seen(&sh.allowance)),
-        outer => outer.as_ref().map(|jobs| jobs.seen(&sh.allowance)),
-    }
-    .transpose();
+    let prompts = sh.prompts();
+    let outer_jobs = sh
+        .outer_jobs
+        .as_mut()
+        .or(prompts.then_some(&mut sh.jobs))
+        .map(|jobs| jobs.seen(&sh.allowance))
+        .transpose();
     let shell = Shell {
         allowance: sh.allowance.share(),
         #[cfg(test)]
@@ -2556,7 +2558,7 @@ enum Target {
     Other,
 }
 
-fn target(sh: &Shell, word: &str) -> Target {
+fn target(sh: &mut Shell, word: &str) -> Target {
     if word.starts_with('%') {
         return sh.jobs.position(word).map_or(Target::NoJob, Target::Job);
     }
