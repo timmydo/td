@@ -654,6 +654,33 @@ fn changes_are_read_past_one_page_of_them() {
 }
 
 #[test]
+fn a_stored_keyword_that_no_client_could_set_fails_the_request() {
+    let site = Site::new();
+    for word in ["a\"b", "a\\b", "Ab", "a b", "ü"] {
+        deliver(site.service(), TO, MESSAGE);
+        let (ids, _) = all(&site, EmailScope::All, false, 1);
+        let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+        let statement = db.statement("keywords_add").unwrap();
+        let email = [Value::Bytes(ids[0].as_bytes())];
+        let last = view(&site, ALICE, |view| view.identity().committed_sequence);
+        let args = &[
+            Arg::Value(Value::Bytes(ALICE.as_bytes())),
+            Arg::Value(Value::Uint(last.number())),
+            Arg::Value(Value::Text(word)),
+            Arg::Array(&email),
+        ];
+        db.publish(&[CallIn { statement, args }], |_| 5000, |_, _| ())
+            .unwrap();
+        let account = local(ALICE);
+        let args =
+            json!({"accountId": account, "ids": [local(ids[0])], "properties": ["keywords"]});
+        let calls = json!([["Email/get", args, "a"]]);
+        let answer = request(site.service(), site.phone.expose(), calls);
+        assert_eq!(answer, Err(Error::Corrupt), "{word}");
+    }
+}
+
+#[test]
 fn an_email_with_too_many_keywords_is_refused_and_kept() {
     let site = Site::new();
     deliver(site.service(), &["alice@example.test"], MESSAGE);

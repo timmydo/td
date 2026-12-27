@@ -7,7 +7,7 @@ use crate::{
     device_credentials::Presented,
     dkim, dmarc,
     email_response::EmailMetadata,
-    format::{row::BlobRow, Sequence},
+    format::{key::Key, row::BlobRow, Sequence},
     ids::{AccountId, BlobId, DeviceId, EmailId, MailboxId, StoreEpoch, ThreadId},
     mailbox_response::MailboxCounts,
     ports::{BlobReader, Error, ThreadEmail, ThreadEmails, ViewIdentity},
@@ -74,7 +74,10 @@ pub(crate) struct View<'a, 's> {
     /// What the search index keeps of them, once that was asked for.
     texts: Option<[Option<search::Text>; EMAILS]>,
     found: Option<search::Found>,
+    /// For the state there is now.
     reached: Option<Reached>,
+    /// The same for a search, which goes on in another state.
+    searched: Option<Reached>,
     /// Set once a search had to read a message.
     reading: Option<search::Reading>,
     moved: bool,
@@ -112,6 +115,7 @@ impl Service<'_> {
                 texts: None,
                 found: None,
                 reached: None,
+                searched: None,
                 reading: None,
                 moved: false,
                 failed: None,
@@ -216,6 +220,16 @@ fn word<T>(
         .transpose()
 }
 
+/// Check when something in a list was changed, and in the list of a folder,
+/// whose rows have a column more, when it came to be there.
+fn listed_within(row: Row<'_>, column: usize, last: u64) -> Result<(), snapshot::Error> {
+    sequence_within(row, column, last)?;
+    if row.get(column + 1).is_some() {
+        sequence_within(row, column + 1, last)?;
+    }
+    Ok(())
+}
+
 /// The id after `id` in the store's order.
 pub(super) fn successor(id: [u8; 16]) -> Option<[u8; 16]> {
     u128::from_be_bytes(id)
@@ -258,7 +272,7 @@ impl View<'_, '_> {
     /// `moved` says so: what began before has to be read again.
     fn room(&mut self, count: usize) -> Result<(), Error> {
         if self.turn(count)? {
-            (self.found, self.reached) = (None, None);
+            self.found = None;
             self.moved = true;
             return Err(Error::Conflict);
         }
@@ -296,10 +310,12 @@ impl View<'_, '_> {
             return Err(Error::Forbidden);
         };
         self.handles = count;
+        // The handles of the texts were those of the last snapshot.
+        self.texts = None;
         let changed = std::mem::replace(&mut self.identity, now) != now;
         if changed {
             self.emails = [None; EMAILS];
-            self.texts = None;
+            self.reached = None;
         }
         Ok(changed)
     }
@@ -373,10 +389,19 @@ impl View<'_, '_> {
 
     /// Emails by received time, those of one time by id.
     pub(crate) fn query(&mut self, query: EmailQuery) -> Result<EmailPage, Error> {
-        self.keep(|view| view.read_query(query))
+        let reached = self.reached.take();
+        let (page, reached) = self.keep(|view| view.read_query(query, reached))?;
+        self.reached = reached;
+        Ok(page)
     }
 
-    fn read_query(&mut self, query: EmailQuery) -> Result<EmailPage, snapshot::Error> {
+    /// A page of the query, and where it ended. It goes on from `reached` if
+    /// that is where it begins.
+    fn read_query(
+        &mut self,
+        query: EmailQuery,
+        reached: Option<Reached>,
+    ) -> Result<(EmailPage, Option<Reached>), snapshot::Error> {
         if query.limit > MAX_EMAIL_PAGE {
             return Err(snapshot::Error::Capacity);
         }
@@ -390,16 +415,15 @@ impl View<'_, '_> {
         let mailbox = match query.scope {
             EmailScope::All => None,
             EmailScope::Mailbox(mailbox) => Some(mailbox),
-            EmailScope::Empty => return Ok(page),
+            EmailScope::Empty => return Ok((page, None)),
         };
         let Some(range) = Range::of(query.after, query.before) else {
-            return Ok(page);
+            return Ok((page, None));
         };
         if query.calculate_total {
             page.total = Some(self.count(mailbox, range)?);
         }
         let bounds = (query.scope, query.after, query.before, query.ascending);
-        let reached = self.reached.take();
         let behind = reached
             .filter(|reached| (reached.bounds, reached.position) == (bounds, query.position))
             .map(|reached| reached.last);
@@ -409,12 +433,12 @@ impl View<'_, '_> {
         let (entries, more) = self.window(&list, range, order, behind)?;
         page.ids = self.ids(&entries, EmailId::from_bytes)?;
         page.has_more = more;
-        self.reached = entries.last().map(|last| Reached {
+        let reached = entries.last().map(|last| Reached {
             bounds,
             position: query.position.saturating_add(entries.len() as u64),
             last: *last,
         });
-        Ok(page)
+        Ok((page, reached))
     }
 
     /// At most `limit` of what `list` has in `range`, `skip` of them left
@@ -486,7 +510,7 @@ impl View<'_, '_> {
             name,
             args.get(..used).ok_or(snapshot::Error::Integrity)?,
             |row| {
-                sequence_within(row, 2, last)?;
+                listed_within(row, 2, last)?;
                 let next = (time(row, 1)?, id(row, 0)?);
                 end = Some(next);
                 more = more && take(next);
@@ -795,9 +819,13 @@ impl View<'_, '_> {
             .map(Arg::Value);
             let extent = snapshot::page(view.db, "email_keywords_after", &args, |row| {
                 sequence_within(row, 1, last)?;
+                let keyword = text(row, 0)?.ok_or(snapshot::Error::Integrity)?;
+                // It goes into the answer as it is.
+                Key::Keyword(email, keyword)
+                    .validate_local()
+                    .map_err(|_| snapshot::Error::Integrity)?;
                 more = values.len() == maximum;
                 if !more {
-                    let keyword = text(row, 0)?.ok_or(snapshot::Error::Integrity)?;
                     values.push(td_alloc::string_in(budget, keyword).map_err(capacity)?);
                 }
                 Ok(())

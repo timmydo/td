@@ -427,6 +427,117 @@ fn a_long_reading_goes_on_as_long_as_the_account_is_the_same() {
     assert_eq!(read, Err(Error::Forbidden));
 }
 
+/// Read `email` until the snapshot has given nearly all of its handles, so
+/// that the next search has to look for room in another.
+fn use_up(view: &mut View<'_, '_>, email: EmailId) {
+    for _ in 0..1000 {
+        assert_eq!(view.body(email, |_| ()), Ok(Some(())));
+    }
+}
+
+fn newest(position: u64, limit: usize) -> EmailQuery {
+    EmailQuery {
+        scope: EmailScope::All,
+        after: None,
+        before: None,
+        ascending: false,
+        position,
+        limit,
+        calculate_total: false,
+    }
+}
+
+#[test]
+fn a_page_behind_another_belongs_to_the_state_it_is_read_in() {
+    let site = naming(3);
+    for _ in 0..5 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    assert_eq!(index(&site), (5, 0));
+    // The index names too many texts to list them, so in both searches the
+    // pages are of all there are.
+    for term in [None, Some("noon")] {
+        let (mail, _) = all(&site, EmailScope::All, false, 10);
+        view(&site, ALICE, |view| {
+            let first = view.search_candidates(newest(0, 2), term).unwrap();
+            assert_eq!(first.ids, mail[..2]);
+            assert_eq!(view.query(newest(0, 2)).unwrap().ids, mail[..2]);
+            let before = view.identity();
+            use_up(view, mail[0]);
+            deliver(site.service(), TO, MESSAGE);
+            view.search_room().unwrap();
+            assert_ne!(view.identity(), before);
+            // The query counts from the start of what there is now. The
+            // search leaves none out and gives none twice.
+            assert_eq!(view.query(newest(2, 2)).unwrap().ids, mail[1..3]);
+            let second = view.search_candidates(newest(2, 2), term).unwrap();
+            assert_eq!(second.ids, mail[2..4]);
+        });
+    }
+}
+
+#[test]
+fn a_text_of_the_index_is_read_again_in_another_snapshot() {
+    use crate::admission::work::{Charge, Meter};
+    let site = Site::new();
+    deliver(site.service(), TO, MESSAGE);
+    assert_eq!(index(&site), (1, 0));
+    let email = all(&site, EmailScope::All, true, 1).0[0];
+    view(&site, ALICE, |view| {
+        let clock = RuntimeClock::new();
+        let end = clock.deadline_before(Instant::now() + Duration::from_secs(300));
+        let much = Charge {
+            io_bytes: 1 << 30,
+            records: 1 << 30,
+            ..Charge::default()
+        };
+        let mut work = Meter::new(end.unwrap(), much);
+        let mut there = |view: &mut View<'_, '_>| {
+            let fields = view.search_fields(email, &mut work, &clock);
+            fields.map(|fields| fields.is_some())
+        };
+        assert_eq!(there(view), Ok(true));
+        use_up(view, email);
+        // The account is the same in the next snapshot, which gives handles
+        // of its own.
+        view.search_room().unwrap();
+        assert_eq!(there(view), Ok(true));
+    });
+}
+
+#[test]
+fn an_email_that_came_into_a_folder_after_the_last_change_is_damage() {
+    let changed = "m.changed as membership_changed";
+    let ahead = "m.changed + 1000 as membership_changed";
+    for (name, ascending, term) in [
+        ("email_page_asc_in", true, None),
+        ("email_page_desc_in", false, None),
+        ("search_candidates_in", true, Some("noon")),
+        ("search_unprepared_in", true, Some("noon")),
+    ] {
+        let site = Site::with(limited(&[(name, changed, ahead)]));
+        deliver(site.service(), TO, MESSAGE);
+        if name == "search_candidates_in" {
+            assert_eq!(index(&site), (1, 0));
+        }
+        let device = Presented::parse(site.phone.expose()).unwrap();
+        let mut entropy = SystemEntropy::try_new().unwrap();
+        let end = Instant::now() + Duration::from_secs(300);
+        let service = site.service();
+        let read = service.view(ALICE, &device, end, &mut entropy, |view| {
+            let folder = view.mailboxes().unwrap()[0].id;
+            let query = EmailQuery {
+                scope: EmailScope::Mailbox(folder),
+                ascending,
+                ..newest(0, 10)
+            };
+            let page = view.search_candidates(query, term);
+            page.map(|page| page.ids.len())
+        });
+        assert_eq!(read, Err(Error::Corrupt), "{name}");
+    }
+}
+
 #[test]
 fn a_list_shows_the_header_of_a_large_message_without_reading_the_rest() {
     use crate::ports::BlobReader;

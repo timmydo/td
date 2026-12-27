@@ -1,8 +1,8 @@
 //! Searching what messages say: the emails whose text may hold a term, from
 //! the store's index, and the text kept there to match a query against.
 use super::{
-    super::service::{capacity, id, sequence_within, uint},
-    digest, flag, successor, time, Bounds, Range, View, EMAILS, PART,
+    super::service::{capacity, id, uint},
+    digest, flag, listed_within, successor, time, Bounds, Range, View, EMAILS, PART,
 };
 use crate::{
     admission::work::{Charge, Meter, Stop},
@@ -85,7 +85,7 @@ impl View<'_, '_> {
     ) -> Result<EmailPage, Error> {
         let Some(term) = term else {
             self.found = None;
-            return self.query(query);
+            return self.keep(|view| view.search_all(query));
         };
         // What holds the term holds its beginning.
         let term = term.get(..term.floor_char_boundary(TERM)).unwrap_or(term);
@@ -110,11 +110,20 @@ impl View<'_, '_> {
             };
             let page = match &found.list {
                 Some(list) => view.cut(&query, list),
-                None => view.read_query(query),
+                None => view.search_all(query),
             };
             view.found = Some(found);
             page
         })
+    }
+
+    /// A page of all the query is about. It goes on where the last one ended
+    /// whatever has come or gone since.
+    fn search_all(&mut self, query: EmailQuery) -> Result<EmailPage, snapshot::Error> {
+        let reached = self.searched.take();
+        let (page, reached) = self.read_query(query, reached)?;
+        self.searched = reached;
+        Ok(page)
     }
 
     /// Whether the index has only a part of `email`, in which the last search
@@ -253,7 +262,7 @@ impl View<'_, '_> {
         let mut held: Vec<(Id, Id)> = Vec::new();
         let extent = self.matching(names, mailbox, &rest, most, |row| {
             let email = id(row, 1)?;
-            sequence_within(row, 3, last)?;
+            listed_within(row, 3, last)?;
             td_alloc::push_in(budget, &mut held, (id(row, 0)?, email)).map_err(capacity)?;
             td_alloc::push_in(budget, list, (time(row, 2)?, email)).map_err(capacity)
         })?;
@@ -315,7 +324,7 @@ impl View<'_, '_> {
         let (budget, known) = (self.budget, self.last());
         let mut last = None;
         let extent = self.matching(names, mailbox, rest, None, |row| {
-            sequence_within(row, 2, known)?;
+            listed_within(row, 2, known)?;
             let email = id(row, 0)?;
             last = Some(email);
             td_alloc::push_in(budget, list, (time(row, 1)?, email)).map_err(capacity)
