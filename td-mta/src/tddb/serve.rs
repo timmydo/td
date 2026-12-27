@@ -366,9 +366,12 @@ impl Process<'_> {
                     trust: &trust,
                     deadline: Instant::now() + ATTEMPT_DURATION,
                 };
-                let (new, pause) = match work.step(&mut authority) {
+                let step = work.step(&mut authority);
+                let failed = step.is_err();
+                let (new, pause) = match step {
                     Ok(Step::Terms) => (Some(Said::Terms), WAIT),
-                    // Whoever starts it learns how it is, whatever is due.
+                    // Whoever starts it learns how it is, whatever is due,
+                    // and so does who heard that it could not go on.
                     Ok(Step::Wait) if silent => {
                         let stands = work.certified().ok().map(|certified| match certified {
                             true => Said::Certified,
@@ -387,6 +390,8 @@ impl Process<'_> {
                     (self.say)(new);
                     silent = false;
                 }
+                // Nothing in the store says so, and it may be over by now.
+                silent |= failed;
                 said = new;
                 self.stop.pause(pause);
             }
