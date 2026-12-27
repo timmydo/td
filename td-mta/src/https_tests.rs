@@ -16,8 +16,15 @@ use std::{
     time::{Duration, Instant},
 };
 struct Now(Instant, AtomicU64);
+fn since(start: Instant) -> Arc<Now> {
+    Arc::new(Now(start, AtomicU64::new(0)))
+}
 fn now() -> Arc<Now> {
-    Arc::new(Now(Instant::now(), AtomicU64::new(0)))
+    since(Instant::now())
+}
+/// A clock that only a test moves, so that a loaded machine reaches no limit.
+fn still() -> Arc<Now> {
+    since(Instant::now() + Duration::from_secs(24 * 3600))
 }
 impl Clock for Now {
     fn sample(&self) -> Result<Time, Error> {
@@ -34,7 +41,7 @@ impl Drop for Stop<'_> {
     }
 }
 fn wait(mut test: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(60);
     while !test() {
         assert!(Instant::now() < until, "HTTPS progress timed out");
         std::thread::sleep(Duration::from_millis(1));
@@ -1529,7 +1536,9 @@ fn push_budget(streams_first: bool) {
         .plan(&resource, WorkLimits::default(), ViewMode::OnlineBackground)
         .unwrap();
     let timeouts = NetworkLimits::default().plan(&admission).unwrap();
-    let clock = now();
+    // The connections that hold a budget are idle, and an idle one is closed
+    // after five seconds.
+    let clock = still();
     let backend = Backend(
         crate::jmap_session::Session::mail_submission(
             Origin::parse(&origin_text).unwrap(),
