@@ -1896,7 +1896,8 @@ td-image-transfer/src/transfer.rs	allocating-conversion	1
 td-image-transfer/src/transfer.rs	allocation-macro	1
 td-image-transfer/src/transfer.rs	unchecked-growth-or-clone	10
 td-inflate/src/deflate.rs	allocating-constructor	1
-td-inflate/src/deflate.rs	allocation-macro	2
+td-inflate/src/deflate.rs	allocating-conversion	1
+td-inflate/src/deflate.rs	allocation-macro	1
 td-inflate/src/deflate.rs	unchecked-growth-or-clone	9
 td-inflate/src/gzip.rs	allocating-conversion	5
 td-inflate/src/gzip.rs	allocation-macro	4
@@ -4003,9 +4004,9 @@ td-util/src/free.rs	allocation-macro	2
 td-util/src/gen_init_cpio.rs	allocating-conversion	3
 td-util/src/gen_init_cpio.rs	allocation-macro	25
 td-util/src/gen_init_cpio.rs	unchecked-growth-or-clone	2
-td-util/src/gz.rs	allocating-conversion	3
-td-util/src/gz.rs	allocation-macro	15
-td-util/src/gz.rs	unchecked-growth-or-clone	2
+td-util/src/gz.rs	allocating-conversion	14
+td-util/src/gz.rs	allocation-macro	20
+td-util/src/gz.rs	unchecked-growth-or-clone	3
 td-util/src/hwcheck.rs	allocating-conversion	14
 td-util/src/hwcheck.rs	allocation-macro	21
 td-util/src/hwcheck.rs	heap-owner	1
@@ -4026,10 +4027,10 @@ td-util/src/ps.rs	unchecked-growth-or-clone	1
 td-util/src/sleep.rs	allocating-conversion	1
 td-util/src/sleep.rs	allocation-macro	3
 td-util/src/sleep.rs	unchecked-growth-or-clone	1
-td-util/src/tar.rs	allocating-constructor	1
+td-util/src/tar.rs	allocating-constructor	2
 td-util/src/tar.rs	allocating-conversion	12
-td-util/src/tar.rs	allocation-macro	29
-td-util/src/tar.rs	unchecked-growth-or-clone	9
+td-util/src/tar.rs	allocation-macro	28
+td-util/src/tar.rs	unchecked-growth-or-clone	8
 td-util/src/uname.rs	allocating-conversion	5
 td-util/src/uname.rs	allocation-macro	7
 td-util/src/uname.rs	unchecked-growth-or-clone	2

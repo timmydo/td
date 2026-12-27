@@ -233,6 +233,156 @@ mod streaming {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod gzip_stream_tests {
+    use crate::crc32::crc32;
+    use crate::*;
+    use td_std::string::ToString;
+    use td_std::vec;
+    use td_std::vec::Vec;
+    /// `input` decoded by the streaming reader, given `most` bytes a read
+    /// through a buffer of `buffer`.
+    fn streamed(input: &[u8], most: usize, buffer: usize) -> Result<Vec<u8>, GzipError> {
+        let mut rest = input;
+        let mut out = Vec::new();
+        decompress_gzip_streaming(
+            &allocation::Alloc::UNLIMITED,
+            |space: &mut [u8]| {
+                let count = most.min(space.len()).min(rest.len());
+                let (now, later) = rest.split_at(count);
+                space[..count].copy_from_slice(now);
+                rest = later;
+                Ok(count)
+            },
+            &mut vec![0; buffer],
+            &mut vec![0xaa; WINDOW_BYTES],
+            |bytes| {
+                assert!((1..=WINDOW_BYTES).contains(&bytes.len()));
+                out.extend_from_slice(bytes);
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Members of each block form, with every header field, their bytes
+    /// passing the window.
+    fn members() -> (Vec<u8>, Vec<u8>) {
+        let text: Vec<u8> = (0..90_000u32)
+            .flat_map(|i| (i / 7).to_string().into_bytes())
+            .collect();
+        let noise: Vec<u8> = (0..70_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let mut packed = Vec::new();
+        let mut plain = Vec::new();
+        for data in [&text[..], &noise, b"", b"a", &text[..WINDOW_BYTES]] {
+            packed.extend(crate::deflate::gzip(data, 6));
+            plain.extend_from_slice(data);
+        }
+        // Extra field, name, comment and header checksum.
+        let mut header = vec![0x1f, 0x8b, 8, 0x1e, 1, 2, 3, 4, 0, 3, 2, 0, 0, 9];
+        header.extend_from_slice(b"name\0comment\0");
+        let sum = (crc32(&header) & 0xffff) as u16;
+        header.extend_from_slice(&sum.to_le_bytes());
+        packed.extend(header);
+        packed.extend_from_slice(&crate::deflate::gzip(b"last", 6)[10..]);
+        plain.extend_from_slice(b"last");
+        (packed, plain)
+    }
+
+    #[test]
+    fn a_stream_read_in_parts_decodes_as_one_held_whole() {
+        let (packed, plain) = members();
+        assert_eq!(
+            decompress_bytes(&allocation::Alloc::UNLIMITED, &packed).unwrap(),
+            plain
+        );
+        for (most, buffer) in [(1, 1), (1, 9), (3, 64), (4096, 5), (1 << 20, 1 << 16)] {
+            assert_eq!(
+                streamed(&packed, most, buffer).unwrap(),
+                plain,
+                "{most} {buffer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_read_in_parts_refuses_what_one_held_whole_does() {
+        let member = crate::deflate::gzip(b"some bytes, some bytes", 6);
+        for end in 0..member.len() {
+            assert!(streamed(&member[..end], 7, 16).is_err(), "{end}");
+        }
+        for at in 0..member.len() {
+            let mut bad = member.clone();
+            bad[at] ^= 0x40;
+            let whole = decompress_bytes(&allocation::Alloc::UNLIMITED, &bad);
+            assert_eq!(
+                streamed(&bad, 5, 16).map_err(|e| e.to_string()),
+                whole,
+                "{at}"
+            );
+        }
+        let mut trailing = member.clone();
+        trailing.push(0);
+        assert!(streamed(&trailing, 7, 16).is_err());
+        // No room to read into is not a stream with nothing in it.
+        let why = streamed(&member, 7, 0).map_err(|e| e.to_string());
+        assert_eq!(why, Err("gzip input buffer is empty".into()));
+        // Refusals of the reader and of the sink end it with theirs.
+        let window = &mut vec![0; WINDOW_BYTES];
+        for (read, taken) in [(false, true), (true, false)] {
+            let mut rest = &member[..];
+            let stopped = decompress_gzip_streaming(
+                &allocation::Alloc::UNLIMITED,
+                |space: &mut [u8]| {
+                    if !read && rest.len() < 9 {
+                        return Err(RawError::Message("mine"));
+                    }
+                    let count = space.len().min(rest.len());
+                    space[..count].copy_from_slice(&rest[..count]);
+                    rest = &rest[count..];
+                    Ok(count)
+                },
+                &mut [0; 8],
+                window,
+                |_| {
+                    if taken {
+                        Ok(())
+                    } else {
+                        Err(RawError::Message("mine"))
+                    }
+                },
+            );
+            assert_eq!(stopped, Err(RawError::Message("mine").into()));
+        }
+    }
+
+    #[test]
+    fn a_stream_has_no_bound_of_members_or_blocks() {
+        // What a stream held whole is refused past.
+        const MEMBERS: usize = 4096;
+        const BLOCKS: usize = 1 << 20;
+        let member = crate::deflate::gzip(b"x", 6);
+        let packed = member.repeat(MEMBERS + 1);
+        assert_eq!(
+            decompress_bytes(&allocation::Alloc::UNLIMITED, &packed).unwrap_err(),
+            GzipError::MemberLimit.to_string()
+        );
+        assert_eq!(streamed(&packed, 4096, 4096).unwrap().len(), MEMBERS + 1);
+        // One more than its blocks, each a stored one of no bytes.
+        let mut blocks = member[..10].to_vec();
+        for _ in 0..=BLOCKS {
+            blocks.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+        }
+        blocks.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+        blocks.extend_from_slice(&[0; 8]);
+        assert!(decompress_bytes(&allocation::Alloc::UNLIMITED, &blocks).is_err());
+        assert_eq!(streamed(&blocks, 65_536, 65_536).unwrap(), b"");
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     /// The engine mounts `gzip.rs` beside std, naming alloc as `td_std`

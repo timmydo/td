@@ -16,17 +16,27 @@ pub fn extract_tar_reader<R: Read>(
     source_name: &str,
     dest: &Path,
 ) -> Result<(), String> {
-    extract_tar_reader_with_options(file, source_name, dest, MAX_TAR_ENTRY_BYTES, None, None)
+    extract_tar_reader_with_options(
+        file,
+        source_name,
+        dest,
+        Some(MAX_TAR_ENTRY_BYTES),
+        None,
+        None,
+    )
 }
 
 /// `cli_umask` enables interactive extraction: restrictive initial files,
 /// archived directory metadata, and final modes filtered by the caller's mask.
 /// None retains source preparation's historical metadata policy.
+/// `max_entry_bytes` is source preparation's bound on a file, with which its
+/// bounds on the entries and bytes of the whole archive hold. None is a
+/// person's own archive, which the disk bounds.
 pub fn extract_tar_reader_with_options<R: Read>(
     file: &mut R,
     source_name: &str,
     dest: &Path,
-    max_entry_bytes: u64,
+    max_entry_bytes: Option<u64>,
     cli_umask: Option<u32>,
     mut select: Option<&mut dyn FnMut(&Path) -> bool>,
 ) -> Result<(), String> {
@@ -67,7 +77,9 @@ pub fn extract_tar_reader_with_options<R: Read>(
         // Charge the header before reading its body or creating its path. In
         // particular, metadata records count too: hostile GNU/PAX headers
         // must not bypass the aggregate archive budget.
-        budget.account(&entry)?;
+        if max_entry_bytes.is_some() {
+            budget.account(&entry)?;
+        }
         match &entry.kind {
             EntryKind::LongName => {
                 pending_path =
@@ -382,14 +394,14 @@ impl Entry {
         if path.as_os_str().is_empty() {
             return Err("tar entry with empty path".into());
         }
-        let size = parse_octal(field(header, 124, 12)?)?;
+        let size = parse_size(field(header, 124, 12)?)?;
         let mode = u32::try_from(parse_octal(field(header, 100, 8)?)? & 0o7777)
             .map_err(|_| "tar mode did not fit u32".to_string())?;
         // mtime: octal seconds since the epoch. GNU base-256 encodes far-future
         // or negative times as high-bit bytes that are not octal; parse_octal
         // rejects those, and `.ok()` falls back to `None` (leave the file's
         // extraction-time mtime) rather than fail an otherwise-valid archive —
-        // the same octal-only limitation `size`/`mode` above already carry.
+        // the same octal-only limitation `mode` above already carries.
         let mtime = parse_octal(field(header, 136, 12)?).ok();
         let typeflag = *header
             .get(156)
@@ -455,6 +467,23 @@ fn tar_string(bytes: &[u8]) -> Result<String, String> {
     String::from_utf8(raw.to_vec()).map_err(|e| format!("tar path is not utf-8: {e}"))
 }
 
+/// A size: octal, or past the 8 GiB it holds GNU base-256, big-endian
+/// below the first byte's top bit (`tar_write`), whose next bit is a sign.
+fn parse_size(bytes: &[u8]) -> Result<u64, String> {
+    let Some((first, rest)) = bytes.split_first().filter(|(first, _)| **first & 0x80 != 0) else {
+        return parse_octal(bytes);
+    };
+    let mut size = u64::from(first & 0x7f);
+    for byte in rest {
+        size = size
+            .checked_mul(256)
+            .map(|size| size | u64::from(*byte))
+            .filter(|_| first & 0x40 == 0)
+            .ok_or("tar entry size is negative or past 64 bits")?;
+    }
+    Ok(size)
+}
+
 fn parse_octal(bytes: &[u8]) -> Result<u64, String> {
     let text = tar_string(bytes)?;
     let trimmed = text.trim();
@@ -485,10 +514,10 @@ fn validate_header_checksum(header: &[u8; BLOCK]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_entry_size(entry: &Entry, max_entry_bytes: u64) -> Result<(), String> {
+fn validate_entry_size(entry: &Entry, max_entry_bytes: Option<u64>) -> Result<(), String> {
     match &entry.kind {
         EntryKind::Regular => {
-            if entry.size > max_entry_bytes {
+            if let Some(max_entry_bytes) = max_entry_bytes.filter(|max| entry.size > *max) {
                 return Err(format!(
                     "tar entry {} is too large: {} bytes exceeds {} byte limit",
                     entry.path.display(),

@@ -8,7 +8,7 @@
 //! (td-std/DESIGN.md).
 
 use crate::allocation;
-use crate::crc32::crc32;
+use crate::crc32::{crc32, Crc32};
 use td_std::format;
 use td_std::string::{String, ToString};
 use td_std::vec::Vec;
@@ -387,50 +387,141 @@ fn require_input_size(len: usize) -> Result<(), usize> {
 }
 
 fn parse_gzip_header(input: &[u8], start: usize) -> Result<usize, GzipError> {
-    let fixed = range(input, start, 10)?;
-    if byte(fixed, 0)? != 0x1f || byte(fixed, 1)? != 0x8b {
+    let mut pos = start;
+    gzip_header(|| {
+        let byte = input.get(pos).copied();
+        pos += usize::from(byte.is_some());
+        Ok(byte)
+    })?;
+    Ok(pos)
+}
+
+/// Read one member's header, byte by byte from `next`, none at the end.
+fn gzip_header(mut next: impl FnMut() -> Result<Option<u8>, RawError>) -> Result<(), GzipError> {
+    const EOF: GzipError = GzipError::Message("unexpected EOF");
+    let mut crc = Crc32::new();
+    let mut byte = || -> Result<Option<u8>, GzipError> {
+        let byte = next()?;
+        if let Some(byte) = byte {
+            crc.update(&[byte]);
+        }
+        Ok(byte)
+    };
+    let mut fixed = [0u8; 10];
+    for slot in &mut fixed {
+        *slot = byte()?.ok_or(EOF)?;
+    }
+    let [magic, second, method, flags, ..] = fixed;
+    if magic != 0x1f || second != 0x8b {
         return Err("bad gzip magic".into());
     }
-    if byte(fixed, 2)? != 8 {
+    if method != 8 {
         return Err("gzip member is not DEFLATE-compressed".into());
     }
-    let flags = byte(fixed, 3)?;
     if flags & 0xe0 != 0 {
         return Err(GzipError::Flags(flags));
     }
-    let mut pos = start.checked_add(10).ok_or("gzip header offset overflow")?;
     if flags & 0x04 != 0 {
-        let xlen = usize::from(u16_le(input, pos)?);
-        pos = pos
-            .checked_add(2)
-            .and_then(|p| p.checked_add(xlen))
-            .ok_or("gzip extra field offset overflow")?;
-        let _ = range(input, start, pos.saturating_sub(start))?;
+        let len = u16::from_le_bytes([byte()?.ok_or(EOF)?, byte()?.ok_or(EOF)?]);
+        for _ in 0..len {
+            byte()?.ok_or(EOF)?;
+        }
     }
-    if flags & 0x08 != 0 {
-        pos = skip_zero_terminated(input, pos, "gzip original filename")?;
-    }
-    if flags & 0x10 != 0 {
-        pos = skip_zero_terminated(input, pos, "gzip comment")?;
+    for (flag, what) in [(0x08, "gzip original filename"), (0x10, "gzip comment")] {
+        if flags & flag != 0 {
+            while byte()?.ok_or(GzipError::Unterminated(what))? != 0 {}
+        }
     }
     if flags & 0x02 != 0 {
-        let got = u16_le(input, pos)?;
-        let header = range(input, start, pos.saturating_sub(start))?;
-        let want =
-            u16::try_from(crc32(header) & 0xffff).map_err(|_| "gzip header CRC did not fit u16")?;
+        let want = crc.finalize() as u16;
+        let mut byte = || next()?.ok_or(EOF);
+        let got = u16::from_le_bytes([byte()?, byte()?]);
         if got != want {
             return Err(GzipError::HeaderCrc(got, want));
         }
-        pos = pos
-            .checked_add(2)
-            .ok_or("gzip header CRC offset overflow")?;
     }
-    Ok(pos)
+    Ok(())
+}
+
+/// Decode a gzip stream of any length, its members one after another. The
+/// compressed bytes come from `read`, which fills the start of the buffer
+/// it is given and answers how many, 0 at the end; `buffer` holds them.
+/// The decoded bytes go to `sink` in runs of at most `WINDOW_BYTES`, which
+/// `window` holds. Nothing here bounds the whole: the memory is the two
+/// buffers, and the work follows the bytes read and made. A run reaches
+/// `sink` before its member's checksum is known, so what the caller makes
+/// of them counts only once this returns without an error. An empty `buffer`
+/// is refused: it could not be told from the end of the stream.
+pub fn decompress_gzip_streaming(
+    admission: &impl allocation::Reservations,
+    read: impl FnMut(&mut [u8]) -> Result<usize, RawError>,
+    buffer: &mut [u8],
+    window: &mut [u8],
+    mut sink: impl FnMut(&[u8]) -> Result<(), RawError>,
+) -> Result<(), GzipError> {
+    if buffer.is_empty() {
+        return Err("gzip input buffer is empty".into());
+    }
+    let ring = window
+        .get_mut(..WINDOW_BYTES)
+        .ok_or("DEFLATE window too short")?;
+    let mut bits = BitReader::over(Fed {
+        read,
+        buffer,
+        pos: 0,
+        end: 0,
+    });
+    let mut first = bits.next_aligned()?;
+    if first.is_none() {
+        return Err("empty gzip stream".into());
+    }
+    while first.is_some() {
+        gzip_header(|| match first.take() {
+            None => bits.next_aligned(),
+            byte => Ok(byte),
+        })?;
+        let mut crc = Crc32::new();
+        let mut out = Window {
+            ring: &mut *ring,
+            produced: 0,
+            sink: |_, produced: usize, ring: &[u8]| {
+                if !produced.is_multiple_of(WINDOW_BYTES) {
+                    return Ok(());
+                }
+                crc.update(ring);
+                sink(ring)
+            },
+        };
+        inflate(admission, &mut bits, &mut out, usize::MAX, usize::MAX)?;
+        let made = out.produced;
+        let rest = ring.get(..made % WINDOW_BYTES).unwrap_or_default();
+        crc.update(rest);
+        if !rest.is_empty() {
+            sink(rest)?;
+        }
+        bits.align_to_byte();
+        let mut trailer = [0u8; 8];
+        for slot in &mut trailer {
+            *slot = bits.next_aligned()?.ok_or("unexpected EOF")?;
+        }
+        let [a, b, c, d, size @ ..] = trailer;
+        let (want_crc, want_size) = (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(size));
+        let got_crc = crc.finalize();
+        if got_crc != want_crc {
+            return Err(GzipError::Crc(got_crc, want_crc));
+        }
+        // The size is kept modulo 2 to the 32 (RFC 1952 §2.3.1).
+        if made as u32 != want_size {
+            return Err(GzipError::Size(made as u32, want_size));
+        }
+        first = bits.next_aligned()?;
+    }
+    Ok(())
 }
 
 fn inflate(
     admission: &impl allocation::Reservations,
-    bits: &mut BitReader<'_>,
+    bits: &mut BitReader<impl Source>,
     out: &mut impl Output,
     max_output_bytes: usize,
     max_blocks: usize,
@@ -471,7 +562,7 @@ fn inflate(
 
 fn inflate_stored(
     admission: &impl allocation::Reservations,
-    bits: &mut BitReader<'_>,
+    bits: &mut BitReader<impl Source>,
     out: &mut impl Output,
     max_output_bytes: usize,
 ) -> Result<(), RawError> {
@@ -492,7 +583,7 @@ fn inflate_stored(
 
 fn inflate_huffman(
     admission: &impl allocation::Reservations,
-    bits: &mut BitReader<'_>,
+    bits: &mut BitReader<impl Source>,
     out: &mut impl Output,
     lit: &Huffman,
     dist: &Huffman,
@@ -560,7 +651,7 @@ const fn fixed_codes(literal: bool) -> Huffman {
 
 fn dynamic_trees(
     admission: &impl allocation::Reservations,
-    bits: &mut BitReader<'_>,
+    bits: &mut BitReader<impl Source>,
 ) -> Result<(Huffman, Huffman), RawError> {
     let hlit = usize::from(bits.read_bits(5)?)
         .checked_add(257)
@@ -664,7 +755,7 @@ fn push_repeated(
     Ok(())
 }
 
-fn decode_length(sym: u16, bits: &mut BitReader<'_>) -> Result<usize, RawError> {
+fn decode_length(sym: u16, bits: &mut BitReader<impl Source>) -> Result<usize, RawError> {
     let idx = usize::from(
         sym.checked_sub(257)
             .ok_or(RawError::Message("length symbol underflow"))?,
@@ -678,7 +769,7 @@ fn decode_length(sym: u16, bits: &mut BitReader<'_>) -> Result<usize, RawError> 
     Ok(base + usize::from(bits.read_bits(extra)?))
 }
 
-fn decode_distance(sym: u16, bits: &mut BitReader<'_>) -> Result<usize, RawError> {
+fn decode_distance(sym: u16, bits: &mut BitReader<impl Source>) -> Result<usize, RawError> {
     let idx = usize::from(sym);
     let base = *DIST_BASE
         .get(idx)
@@ -759,14 +850,15 @@ impl Output for Vec<u8> {
 }
 
 /// The caller's `ring`, `WINDOW_BYTES` of it, holding the history, and
-/// `sink` taking each byte as it is made.
+/// `sink` taking each byte as it is made, with the count made so far and
+/// the ring they stand in.
 struct Window<'r, F> {
     ring: &'r mut [u8],
     produced: usize,
     sink: F,
 }
 
-impl<F: FnMut(u8) -> Result<(), RawError>> Output for Window<'_, F> {
+impl<F: FnMut(u8, usize, &[u8]) -> Result<(), RawError>> Output for Window<'_, F> {
     fn produced(&self) -> usize {
         self.produced
     }
@@ -783,7 +875,7 @@ impl<F: FnMut(u8) -> Result<(), RawError>> Output for Window<'_, F> {
             .produced
             .checked_add(1)
             .ok_or(RawError::Message("DEFLATE output length overflow"))?;
-        (self.sink)(byte)
+        (self.sink)(byte, self.produced, self.ring)
     }
     fn duplicate(
         &mut self,
@@ -822,7 +914,7 @@ pub fn decompress_raw_prefix_streaming(
     input: &[u8],
     max_output_bytes: usize,
     window: &mut [u8],
-    sink: impl FnMut(u8) -> Result<(), RawError>,
+    mut sink: impl FnMut(u8) -> Result<(), RawError>,
 ) -> Result<(usize, usize), RawError> {
     let ring = window
         .get_mut(..WINDOW_BYTES)
@@ -836,7 +928,7 @@ pub fn decompress_raw_prefix_streaming(
     let mut out = Window {
         ring,
         produced: 0,
-        sink,
+        sink: |byte, _, _: &[u8]| sink(byte),
     };
     let mut bits = BitReader::new(input);
     inflate(
@@ -887,45 +979,115 @@ fn output_limit_error(max_output_bytes: usize) -> RawError {
     RawError::OutputLimit(max_output_bytes)
 }
 
-struct BitReader<'a> {
+/// Where the compressed bytes come from.
+trait Source {
+    /// The bytes at hand, unread.
+    fn rest(&self) -> &[u8];
+    /// Pass `count` of them, no more than there are.
+    fn pass(&mut self, count: usize);
+    /// Called with none at hand: fetch more, or leave none at the end.
+    fn fetch(&mut self) -> Result<(), RawError>;
+
+    fn next(&mut self) -> Result<Option<u8>, RawError> {
+        if self.rest().is_empty() {
+            self.fetch()?;
+        }
+        let byte = self.rest().first().copied();
+        if byte.is_some() {
+            self.pass(1);
+        }
+        Ok(byte)
+    }
+}
+
+/// The whole of the input, held by the caller.
+struct Slice<'a> {
     input: &'a [u8],
     pos: usize,
+}
+
+impl Source for Slice<'_> {
+    fn rest(&self) -> &[u8] {
+        self.input.get(self.pos..).unwrap_or_default()
+    }
+    fn pass(&mut self, count: usize) {
+        self.pos += count;
+    }
+    fn fetch(&mut self) -> Result<(), RawError> {
+        Ok(())
+    }
+}
+
+/// Input read through the caller's `buffer` a part at a time.
+struct Fed<'b, R> {
+    read: R,
+    buffer: &'b mut [u8],
+    pos: usize,
+    end: usize,
+}
+
+impl<R: FnMut(&mut [u8]) -> Result<usize, RawError>> Source for Fed<'_, R> {
+    fn rest(&self) -> &[u8] {
+        self.buffer.get(self.pos..self.end).unwrap_or_default()
+    }
+    fn pass(&mut self, count: usize) {
+        self.pos += count;
+    }
+    fn fetch(&mut self) -> Result<(), RawError> {
+        self.pos = 0;
+        self.end = 0;
+        let end = (self.read)(self.buffer)?;
+        if end > self.buffer.len() {
+            return Err(RawError::Message("DEFLATE input read past its buffer"));
+        }
+        self.end = end;
+        Ok(())
+    }
+}
+
+struct BitReader<S> {
+    source: S,
     bits: u64,
     bit_count: u8,
 }
 
-impl<'a> BitReader<'a> {
-    fn new(input: &'a [u8]) -> BitReader<'a> {
+impl<'a> BitReader<Slice<'a>> {
+    fn new(input: &'a [u8]) -> Self {
+        BitReader::over(Slice { input, pos: 0 })
+    }
+
+    fn byte_position(&self) -> usize {
+        // Unread whole bytes may belong to the next member or its envelope.
+        self.source.pos - usize::from(self.bit_count / 8)
+    }
+}
+
+impl<S: Source> BitReader<S> {
+    fn over(source: S) -> Self {
         BitReader {
-            input,
-            pos: 0,
+            source,
             bits: 0,
             bit_count: 0,
         }
     }
 
-    fn byte_position(&self) -> usize {
-        // Unread whole bytes may belong to the next member or its envelope.
-        self.pos - usize::from(self.bit_count / 8)
-    }
-
     // Called with fewer than 16 bits. Even a full refill leaves at
     // most 47 live bits, with the next field at the low end.
-    fn refill(&mut self) {
-        let Some(rest) = self.input.get(self.pos..) else {
-            return;
-        };
-        if let Some(next) = rest.first_chunk::<4>() {
+    fn refill(&mut self) -> Result<(), RawError> {
+        if let Some(next) = self.source.rest().first_chunk::<4>() {
             self.bits |= u64::from(u32::from_le_bytes(*next)) << self.bit_count;
             self.bit_count += 32;
-            self.pos += 4;
-        } else {
-            for &byte in rest {
-                self.bits |= u64::from(byte) << self.bit_count;
-                self.bit_count += 8;
-                self.pos += 1;
-            }
+            self.source.pass(4);
+            return Ok(());
         }
+        for _ in 0..4 {
+            let Some(byte) = self.source.next()? else {
+                break;
+            };
+            self.bits |= u64::from(byte) << self.bit_count;
+            self.bit_count += 8;
+        }
+        Ok(())
     }
 
     fn read_bits(&mut self, n: u8) -> Result<u16, RawError> {
@@ -933,7 +1095,7 @@ impl<'a> BitReader<'a> {
             return Err(RawError::Value("cannot read", n as usize));
         }
         if self.bit_count < n {
-            self.refill();
+            self.refill()?;
             if self.bit_count < n {
                 return Err(RawError::Message("truncated DEFLATE stream"));
             }
@@ -945,26 +1107,31 @@ impl<'a> BitReader<'a> {
     }
 
     fn align_to_byte(&mut self) {
-        self.pos = self.byte_position();
-        self.bits = 0;
-        self.bit_count = 0;
+        let part = self.bit_count % 8;
+        self.bits >>= part;
+        self.bit_count -= part;
     }
 
-    fn read_aligned_u8(&mut self) -> Result<u8, RawError> {
-        if self.bit_count != 0 {
+    /// The next byte, none at the input's end: first one a refill took
+    /// past the last field.
+    fn next_aligned(&mut self) -> Result<Option<u8>, RawError> {
+        if !self.bit_count.is_multiple_of(8) {
             return Err(RawError::Message(
                 "internal error: aligned read with pending bits",
             ));
         }
-        let b = *self
-            .input
-            .get(self.pos)
-            .ok_or(RawError::Message("truncated DEFLATE stored block"))?;
-        self.pos = self
-            .pos
-            .checked_add(1)
-            .ok_or(RawError::Message("DEFLATE byte position overflow"))?;
-        Ok(b)
+        if self.bit_count == 0 {
+            return self.source.next();
+        }
+        let byte = self.bits as u8;
+        self.bits >>= 8;
+        self.bit_count -= 8;
+        Ok(Some(byte))
+    }
+
+    fn read_aligned_u8(&mut self) -> Result<u8, RawError> {
+        self.next_aligned()?
+            .ok_or(RawError::Message("truncated DEFLATE stored block"))
     }
 
     fn read_aligned_u16(&mut self) -> Result<u16, RawError> {
@@ -1119,9 +1286,9 @@ impl Huffman {
         })
     }
 
-    fn decode(&self, bits: &mut BitReader<'_>) -> Result<u16, RawError> {
+    fn decode(&self, bits: &mut BitReader<impl Source>) -> Result<u16, RawError> {
         if bits.bit_count < SHORT_BITS {
-            bits.refill();
+            bits.refill()?;
         }
         let prefix = bits.bits as usize & (SHORT_CODES - 1);
         let entry = *self
@@ -1138,7 +1305,10 @@ impl Huffman {
         self.decode_with_steps(bits).map(|(symbol, _)| symbol)
     }
 
-    fn decode_with_steps(&self, bits: &mut BitReader<'_>) -> Result<(u16, usize), RawError> {
+    fn decode_with_steps(
+        &self,
+        bits: &mut BitReader<impl Source>,
+    ) -> Result<(u16, usize), RawError> {
         let mut code = 0u32;
         let mut first = 0u32;
         let mut symbol_base = 0usize;
@@ -1198,30 +1368,12 @@ fn range_from(input: &[u8], start: usize) -> Result<&[u8], &'static str> {
     input.get(start..).ok_or("range start out of bounds")
 }
 
-fn u16_le(input: &[u8], pos: usize) -> Result<u16, &'static str> {
-    let bytes = range(input, pos, 2)?;
-    Ok(u16::from(byte(bytes, 0)?) | (u16::from(byte(bytes, 1)?) << 8))
-}
-
 fn u32_le(input: &[u8], pos: usize) -> Result<u32, &'static str> {
     let bytes = range(input, pos, 4)?;
     Ok(u32::from(byte(bytes, 0)?)
         | (u32::from(byte(bytes, 1)?) << 8)
         | (u32::from(byte(bytes, 2)?) << 16)
         | (u32::from(byte(bytes, 3)?) << 24))
-}
-
-fn skip_zero_terminated(input: &[u8], pos: usize, what: &'static str) -> Result<usize, GzipError> {
-    let tail = range_from(input, pos)?;
-    for (offset, b) in tail.iter().enumerate() {
-        if *b == 0 {
-            return pos
-                .checked_add(offset)
-                .and_then(|p| p.checked_add(1))
-                .ok_or(GzipError::Message("gzip string offset overflow"));
-        }
-    }
-    Err(GzipError::Unterminated(what))
 }
 
 #[cfg(test)]
@@ -1597,7 +1749,7 @@ mod tests {
         let mut window = Window {
             ring: &mut ring,
             produced: WINDOW_BYTES - 1,
-            sink: |byte| {
+            sink: |byte, _: usize, _: &[u8]| {
                 output.push(byte);
                 Ok(())
             },
@@ -1726,8 +1878,10 @@ mod tests {
                     let pos = usize::from(pending / 8);
                     for n in pos..=tail.len() {
                         let reader = || BitReader {
-                            input: tail.get(..n).unwrap(),
-                            pos,
+                            source: Slice {
+                                input: tail.get(..n).unwrap(),
+                                pos,
+                            },
                             bits: value & ((1 << pending) - 1),
                             bit_count: pending,
                         };
@@ -1738,9 +1892,9 @@ mod tests {
                             reference.decode_with_steps(&mut slow).map(|p| p.0)
                         );
                         // Different refill points can buffer different amounts.
-                        let state = |r: &BitReader<'_>| {
+                        let state = |r: &BitReader<Slice<'_>>| {
                             let n = r.bit_count % 8;
-                            let unread = &r.input[r.byte_position()..r.pos];
+                            let unread = &r.source.input[r.byte_position()..r.source.pos];
                             assert_eq!(unread, &(r.bits >> n).to_le_bytes()[..unread.len()]);
                             (r.byte_position(), r.bits & ((1 << n) - 1), n)
                         };

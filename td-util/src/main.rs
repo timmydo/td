@@ -60,6 +60,7 @@ mod allocation;
 mod crc32;
 // td-inflate's DEFLATE encoder, for `gzip`.
 #[path = "../../td-inflate/src/deflate.rs"]
+#[allow(dead_code, reason = "gzip writes a member a part at a time")]
 mod deflate;
 mod diff;
 mod dmesg;
@@ -84,10 +85,6 @@ mod gz;
     )
 )]
 mod gzip;
-// The engine's bounded read of a gzip file, for `tar -z`.
-#[path = "../../engine/src/gzip_file.rs"]
-#[allow(dead_code)]
-mod gzip_file;
 mod hwcheck;
 mod less;
 #[path = "../../td-util-model/src/model_archive.rs"]
@@ -482,17 +479,13 @@ mod confinement {
             concat!("#[", "path=\"../../td-inflate/src/gzip.rs\"]"),
         ),
         (
-            "gzip_file.rs",
-            concat!("#[", "path=\"../../engine/src/gzip_file.rs\"]"),
-        ),
-        (
             "tar_write.rs",
             concat!("#[", "path=\"../../engine/src/tar_write.rs\"]"),
         ),
     ];
 
     #[test]
-    fn only_tar_reaches_the_shared_publication_wrappers() {
+    fn only_tar_and_gzip_reach_the_shared_publication_wrappers() {
         for (name, source) in sources() {
             let text = squeeze(&source);
             if name == "tar.rs" {
@@ -504,6 +497,16 @@ mod confinement {
                     assert_eq!(text.matches(call).count(), 1, "{call}");
                 }
                 assert_eq!(text.matches(concat!("td_", "fs::")).count(), 4);
+            } else if name == "gz.rs" {
+                for call in [
+                    concat!("td_", "fs::replace_stream(&directory,name,0o600,"),
+                    concat!("td_", "fs::rename_entry(&directory,staged,&directory,name)"),
+                ] {
+                    assert_eq!(text.matches(call).count(), 1, "{call}");
+                }
+                // Its tests' directory apart.
+                let text = text.replace(concat!("td_", "fs::TempDir"), "");
+                assert_eq!(text.matches(concat!("td_", "fs::")).count(), 2);
             } else {
                 assert!(
                     !text

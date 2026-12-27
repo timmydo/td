@@ -5,8 +5,8 @@ and td's DEFLATE encoder ("The encoder"),
 `no_std` over td-std (`td-std/DESIGN.md`) with td-alloc's reservations. The
 library exposes bounded byte decoders and opens no file: the engine's
 `gzip_file.rs` reads a whole gzip file, refusing input past
-`MAX_GZIP_INPUT_BYTES`, for builder source extraction, td-net's Debian
-root layer and td-util's `tar -z`, which mounts it.
+`MAX_GZIP_INPUT_BYTES`, for builder source extraction and td-net's Debian
+root layer.
 `decompress_bytes_with_limit` decodes gzip, including concatenated
 members; `decompress_zlib_with_limit` decodes HTTP deflate (RFC 1950 zlib
 framing, not the nonstandard raw-DEFLATE variant). Both verify framing and
@@ -25,6 +25,16 @@ on failure and retain any capacity. Report reservation refusal in
 the raw decoder and in member aggregation as
 `GzipError::Deflate(RawError::Allocation)`. The String adapter renders
 these diagnostics for existing callers.
+
+`decompress_gzip_streaming` decodes the members of a gzip stream of any
+length, for a file a person names, as td-util's gunzip and `tar -z` do. The
+caller's `read` fills a buffer it supplies, and its sink takes the output in
+runs of at most `WINDOW_BYTES` from the window it supplies; a run reaches the
+sink before its member's checksum is known, so nothing made of them counts
+until the decoder returns without an error. It holds those two buffers
+and a block's tables alone, so it bounds neither input, output, members nor
+blocks: its work follows the bytes read and made, and a caller that must
+bound them does so in `read` and its sink.
 
 `decompress_raw_prefix_checked` uses allocation-free `RawError` values.
 `decompress_raw_prefix_preallocated_checked` first reserves the caller's
@@ -64,7 +74,8 @@ stream through a caller's window with zero allocation allowance. Dynamic
 tables still charge the caller. The older String-returning entry points adapt these errors
 for existing callers and are outside the allocation-free error guarantee.
 
-Input is bounded at 257 MiB, gzip members at 4096 and DEFLATE blocks at
+In every decoder but the gzip stream's, input is bounded at 257 MiB, gzip
+members at 4096 and DEFLATE blocks at
 2^20 per decode, shared across gzip members. Huffman lookup is bounded by
 15 code bits. Each tree keeps a fixed 1 KiB table for codes of up
 to nine bits. Longer codes and holes use the bit reader. The reader
@@ -136,7 +147,14 @@ input byte plus 65,536 before every later search visits one, each
 comparing at most 258 bytes, and a block's codes take a fixed bound of
 Huffman builds over at most 288 symbols. Table positions restart every
 GiB of input so they fit a word. `compress` and `gzip` hold the whole
-output for td-png and td-util and are outside the caller-storage rule.
+output, for td-png and tests, and are outside the caller-storage rule.
+
+A stream past what a caller holds is made of parts, one call of
+`compress_part_into` each and all but the final one without `last`: such a
+part ends at a byte, in an empty stored block, and the next finds no match
+in it. td-util's gzip compresses 16 MiB at a time so, between
+`gzip_header` and the checksum and size it keeps itself; one part gives the
+bytes of `gzip`.
 
 On this repository's 5,359 tracked files (163 MB) at level 6 the
 encoder writes 54.8 MB of raw DEFLATE, as zlib's level 6 does within

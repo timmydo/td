@@ -373,11 +373,7 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "td-inflate/src/gzip.rs",
-        "td-builder source extraction, the bounded OSTree importer, target-static td-util's gunzip and zcat, and td-png's image data (raw DEFLATE)",
-    ),
-    (
-        "engine/src/gzip_file.rs",
-        "td-builder source extraction, td-feed's Debian root layer and target-static td-util's tar -z",
+        "td-builder source extraction, the bounded OSTree importer, target-static td-util's gunzip, zcat and tar -z, and td-png's image data (raw DEFLATE)",
     ),
     (
         "engine/src/gpt.rs",
@@ -2901,7 +2897,6 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_contains!("engine/src/crc32.rs", "target-static td-util");
     assert_contains!("engine/src/crc32.rs", "td-png's chunk CRCs");
     assert_contains!("td-inflate/src/gzip.rs", "td-png's image data");
-    assert_contains!("engine/src/gzip_file.rs", "target-static td-util's tar -z");
     assert_contains!("engine/src/gpt.rs", "target-static td-install");
     assert_contains!("engine/src/gpt.rs", "target-static td-boot");
     assert_contains!("engine/src/crc32.rs", "target-static td-boot");
@@ -2939,7 +2934,6 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "td-alloc/src/lib.rs",
         "td-calendar/src/gregorian.rs",
         "td-inflate/src/gzip.rs",
-        "engine/src/gzip_file.rs",
         "engine/src/gpt.rs",
         "engine/src/cpio.rs",
         "engine/src/fat.rs",

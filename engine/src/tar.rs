@@ -506,6 +506,72 @@ mod tests {
         assert_eq!(payload.payload, MAX_TAR_PAYLOAD_BYTES);
     }
 
+    /// A person's own archive, one entry of which passes the whole budget
+    /// of a source archive and the 8 GiB an octal size holds.
+    #[test]
+    fn a_persons_archive_has_no_bound_but_the_disk() {
+        let tmp = temp_dir("td-tar-personal-test");
+        let size = MAX_TAR_PAYLOAD_BYTES + 1;
+        let mut head = Vec::new();
+        crate::tar_write::write_header(
+            &mut head,
+            &crate::tar_write::Header {
+                name: b"disk.img",
+                typeflag: crate::tar_write::REGULAR,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                size,
+                mtime: 0,
+                link: b"",
+            },
+        )
+        .unwrap();
+        let archive = |max: Option<u64>| {
+            let mut seen = 0;
+            // Counted, and skipped rather than written.
+            let mut select = |path: &Path| {
+                assert_eq!(path, Path::new("disk.img"));
+                seen += 1;
+                false
+            };
+            let zeros = size.next_multiple_of(BLOCK as u64) + 2 * BLOCK as u64;
+            extract_tar_reader_with_options(
+                &mut head.as_slice().chain(io::repeat(0).take(zeros)),
+                "a.tar",
+                &tmp.join("out"),
+                max,
+                Some(0o022),
+                Some(&mut select),
+            )?;
+            Ok::<_, String>(seen)
+        };
+        assert_eq!(archive(None), Ok(1));
+        for max in [MAX_TAR_ENTRY_BYTES, u64::MAX] {
+            assert!(archive(Some(max)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_size_is_octal_or_base_256() {
+        assert_eq!(parse_size(b"77777777777\0"), Ok((1 << 33) - 1));
+        assert_eq!(
+            parse_size(&[0x80, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]),
+            Ok(1 << 33)
+        );
+        assert_eq!(
+            parse_size(&[0x80, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255]),
+            Ok(u64::MAX)
+        );
+        for bad in [
+            [0xff; 12],
+            [0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert!(parse_size(&bad).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn refuses_empty_partial_and_single_marker_archives() {
         let tmp = temp_dir("td-tar-truncated-header-test");

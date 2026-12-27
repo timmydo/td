@@ -82,16 +82,12 @@ fn refuses_traversal_and_existing_symlink_parents() {
 }
 
 #[test]
-fn refuses_bad_checksums_truncation_and_oversized_entries() {
+fn refuses_bad_checksums_and_truncation() {
     let d = TempDir::new("td-util-tar-malformed").unwrap();
     fs::create_dir(d.join("out")).unwrap();
     let mut bad_checksum = archive("bin/tool");
     bad_checksum[0] ^= 1;
-    for bytes in [
-        bad_checksum,
-        vec![0; 511],
-        header("huge", b'0', 1024 * 1024 * 1024 + 1, ""),
-    ] {
+    for bytes in [bad_checksum, vec![0; 511]] {
         fs::write(d.join("input.tar"), bytes).unwrap();
         let result = run(&d, &["tar", "-x", "-f", "input.tar", "-C", "out"]);
         assert!(!result.status.success(), "{result:?}");
@@ -114,6 +110,35 @@ fn refuses_bad_checksums_truncation_and_oversized_entries() {
         assert!(!result.status.success(), "{result:?}");
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.contains(&format!("read {unreadable}: ")), "{stderr}");
+    }
+}
+
+#[test]
+fn a_compressed_archive_may_come_from_a_pipe() {
+    use std::io::Write;
+    let d = TempDir::new("td-util-tar-pipe").unwrap();
+    fs::write(d.join("input.tar"), archive("bin/tool")).unwrap();
+    assert!(run(&d, &["gzip", "input.tar"]).status.success());
+    let good = fs::read(d.join("input.tar.gz")).unwrap();
+    let mut bad = good.clone();
+    let crc = bad.len() - 8;
+    bad[crc] ^= 1;
+    for (out, bytes, whole) in [("good", &good, true), ("bad", &bad, false)] {
+        fs::create_dir(d.join(out)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_td-util"))
+            .args(["tar", "-xzf", "/proc/self/fd/0", "-C", out])
+            .current_dir(&*d)
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let result = child.wait_with_output().unwrap();
+        // Damage is told all the same, if only at the end.
+        assert_eq!(result.status.success(), whole, "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(stderr.contains("decompress /proc/self/fd/0: "), !whole);
+        assert!(d.join(out).join("bin/tool").exists());
     }
 }
 
@@ -200,6 +225,15 @@ fn truncated_private_files_remain_private() {
         fs::metadata(d.join("out/secret")).unwrap().mode() & 0o077,
         0
     );
+    // No size a file states is refused as such: only the end is missed.
+    let mut bytes = header("large", b'0', 1024 * 1024 * 1024 + 1, "");
+    bytes.extend_from_slice(b"its first bytes");
+    fs::write(d.join("input.tar"), bytes).unwrap();
+    let result = run(&d, &["tar", "-xf", "input.tar", "-C", "out"]);
+    assert!(!result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!stderr.contains("limit"), "{stderr}");
+    assert_eq!(fs::read(d.join("out/large")).unwrap(), b"its first bytes");
 }
 
 /// A tree holding each kind `tar -c` stores, and the names past 100 bytes that
@@ -285,6 +319,35 @@ fn creates_archives_its_own_extraction_restores() {
             fs::metadata(d.join(&into).join("plain")).unwrap().ino()
         );
     }
+}
+
+#[test]
+fn compresses_and_restores_more_than_it_holds_at_a_time() {
+    let d = TempDir::new("td-util-tar-parts").unwrap();
+    fs::create_dir_all(d.join("t")).unwrap();
+    fs::create_dir(d.join("out")).unwrap();
+    // src/gz.rs, `PART`, is 16 MiB.
+    let data: Vec<u8> = (0..5u32 << 20)
+        .flat_map(|i| (i / 5).to_le_bytes())
+        .collect();
+    fs::write(d.join("t/large"), &data).unwrap();
+    for args in [
+        ["tar", "-czf", "a.tgz", "t", "", ""],
+        ["tar", "-xzf", "a.tgz", "-C", "out", ""],
+        ["tar", "-xzf", "a.tgz", "-C", "out", "t/large"],
+    ] {
+        let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+        let result = run(&d, &args);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        assert!(
+            fs::read(d.join("out/t/large")).is_ok_and(|read| read == data) || args[1] == "-czf"
+        );
+        let _ = fs::remove_dir_all(d.join("out/t"));
+    }
+    // A name that is not there ends the extraction, not the decoder first.
+    let result = run(&d, &["tar", "-xzf", "a.tgz", "-C", "out", "absent"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("member not found: absent"), "{stderr}");
 }
 
 /// Names, kinds and owners in an archive with no long names.

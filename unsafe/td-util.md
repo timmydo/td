@@ -71,11 +71,11 @@ repair. Its tests compare the result with an untouched PTY, opened through
 td-pty (`unsafe/td-pty.md`) as a test-only dependency because this roster
 has no PTY request.
 
-The tar publisher reaches two td-fs wrappers from td-editor's surface
-(`unsafe/td-editor.md`). It checks
-the previous and staged regular file with the size-only attribute query,
-and publishes a new archive name with descriptor-bound no-replace rename.
-The tar confinement test pins those call sites. The other build-tool
+The tar and gzip publishers reach td-fs wrappers from td-editor's surface
+(`unsafe/td-editor.md`). tar checks
+the previous and staged regular file with the size-only attribute query.
+Both publish a new name with descriptor-bound no-replace rename.
+The confinement test pins those call sites. The other build-tool
 applets walk, read, write and spawn through safe standard-library APIs.
 
 The checksum applets link td-primitives as a library. Its public
@@ -83,8 +83,7 @@ digest interface keeps SHA-256's CPU dispatch within the existing
 `unsafe/td-primitives.md` boundary. SHA-512 uses portable Rust.
 
 `main.rs` reaches the td-util-model applet algorithms, td-alloc, the
-engine's CRC, tar extractor, tar writer and bounded gzip file
-read, and td-inflate's decoder and encoder by
+engine's CRC, tar extractor and tar writer, and td-inflate's decoder and encoder by
 `#[path = "../../td-util-model/src/model_archive.rs"]`,
 `#[path = "../../td-util-model/src/model_printf.rs"]`,
 `#[path = "../../td-util-model/src/model_bytes.rs"]`,
@@ -97,7 +96,6 @@ read, and td-inflate's decoder and encoder by
 `#[path = "../../engine/src/crc32.rs"]`,
 `#[path = "../../engine/src/tar_extract.rs"]`,
 `#[path = "../../engine/src/tar_write.rs"]`,
-`#[path = "../../engine/src/gzip_file.rs"]`,
 `#[path = "../../td-inflate/src/deflate.rs"]` and
 `#[path = "../../td-inflate/src/gzip.rs"]`. These attributes are the
 only decoupling constructs the confinement scan admits, each pinned

@@ -1,7 +1,7 @@
 //! A gzip file read whole and decoded by td-inflate's decoder (`crate::gzip`),
 //! which opens no file: the bounded read lives here, beside
-//! `bzip2::decompress_file`, for builder source extraction, td-net's Debian
-//! root layer and td-util's `tar -z`, which mounts this file.
+//! `bzip2::decompress_file`, for builder source extraction and td-net's Debian
+//! root layer.
 
 use crate::allocation::{self, Reservations};
 use crate::gzip::{decompress_bytes_with_limit, MAX_GZIP_INPUT_BYTES, MAX_GZIP_OUTPUT_BYTES};

@@ -174,14 +174,29 @@ fn config(level: u8) -> Config {
     }
 }
 
-/// Raw DEFLATE of `input` at `level` 1 to 9 (0 is 1, past 9 is 9), handed
-/// to `sink` a run of bytes at a time. Nothing is allocated: the tables
-/// are the first `SCRATCH_WORDS` words of `scratch`, whose contents on
-/// entry do not matter. A sink's refusal stops the stream with it.
+/// Raw DEFLATE of `input`, one whole stream; as `compress_part_into`.
 pub fn compress_into<E, F: FnMut(&[u8]) -> Result<(), E>>(
     scratch: &mut [u32],
     level: u8,
     input: &[u8],
+    sink: &mut F,
+) -> Result<(), DeflateError<E>> {
+    compress_part_into(scratch, level, input, true, sink)
+}
+
+/// Raw DEFLATE of `input` at `level` 1 to 9 (0 is 1, past 9 is 9), handed
+/// to `sink` a run of bytes at a time. Nothing is allocated: the tables
+/// are the first `SCRATCH_WORDS` words of `scratch`, whose contents on
+/// entry do not matter. A sink's refusal stops the stream with it.
+///
+/// A stream past what a caller holds is made of parts, one call each, all
+/// but its final one without `last`: such a part ends at a byte, in an
+/// empty stored block, and the next one finds no match in it.
+pub fn compress_part_into<E, F: FnMut(&[u8]) -> Result<(), E>>(
+    scratch: &mut [u32],
+    level: u8,
+    input: &[u8],
+    last: bool,
     sink: &mut F,
 ) -> Result<(), DeflateError<E>> {
     let scratch = scratch
@@ -225,14 +240,19 @@ pub fn compress_into<E, F: FnMut(&[u8]) -> Result<(), E>>(
             dist: [0; DISTS],
         };
         let (end, count) = lz.block(at, tokens, &mut freq);
-        let last = end >= input.len();
+        let ends = end >= input.len();
         let raw = input.get(at..end).unwrap_or(&[]);
         let tokens = tokens.get(..count).unwrap_or(&[]);
-        block(&mut out, tokens, raw, &mut freq, last).map_err(DeflateError::Sink)?;
+        block(&mut out, tokens, raw, &mut freq, ends && last).map_err(DeflateError::Sink)?;
         at = end;
-        if last {
+        if ends {
             break;
         }
+    }
+    if !last {
+        out.put(0, 3).map_err(DeflateError::Sink)?;
+        out.align().map_err(DeflateError::Sink)?;
+        out.put(0xffff_0000, 32).map_err(DeflateError::Sink)?;
     }
     out.align().map_err(DeflateError::Sink)?;
     out.flush().map_err(DeflateError::Sink)
@@ -923,15 +943,20 @@ pub fn compress(data: &[u8], level: u8) -> Vec<u8> {
     out
 }
 
-/// A gzip member: no name, mtime 0, OS unix — the same bytes for the same
-/// input on any machine (`gzip -n`).
-pub fn gzip(data: &[u8], level: u8) -> Vec<u8> {
+/// A gzip member's header: no name, mtime 0, OS unix.
+pub fn gzip_header(level: u8) -> [u8; 10] {
     let xfl = match level {
         9 => 2,
         1 => 4,
         _ => 0,
     };
-    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 3];
+    [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 3]
+}
+
+/// A gzip member: the same bytes for the same input on any machine
+/// (`gzip -n`).
+pub fn gzip(data: &[u8], level: u8) -> Vec<u8> {
+    let mut out = gzip_header(level).to_vec();
     out.extend_from_slice(&compress(data, level));
     out.extend_from_slice(&crate::crc32::crc32(data).to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -945,7 +970,9 @@ mod tests {
 
     fn inflate(raw: &[u8], len: usize) -> Vec<u8> {
         let a = crate::allocation::Alloc::UNLIMITED;
-        crate::gzip::decompress_raw_exact(&a, raw, len, len).unwrap()
+        let (made, used) = crate::gzip::decompress_raw_prefix(&a, raw, len).unwrap();
+        assert_eq!((made.len(), used), (len, raw.len()));
+        made
     }
 
     fn roundtrip(data: &[u8], level: u8) -> usize {
@@ -1119,6 +1146,31 @@ mod tests {
         assert_eq!(len.iter().filter(|&&l| l == 1).count(), 2, "padded to two");
     }
 
+    #[test]
+    fn parts_make_one_stream() {
+        let data = source(4000);
+        let mut scratch = vec![0xffff_ffffu32; SCRATCH_WORDS];
+        for level in [1, 6, 9] {
+            for cuts in [&[][..], &[0], &[1, 1], &[70_000, 70_001, 90_000]] {
+                let mut out = Vec::new();
+                let mut at = 0;
+                for &cut in cuts.iter().chain([&data.len()]) {
+                    let mut sink = |part: &[u8]| -> Result<(), core::convert::Infallible> {
+                        out.extend_from_slice(part);
+                        Ok(())
+                    };
+                    let part = &data[at..cut];
+                    let last = cut == data.len();
+                    assert!(compress_part_into(&mut scratch, level, part, last, &mut sink).is_ok());
+                    at = cut;
+                }
+                assert_eq!(inflate(&out, data.len()), data, "{level} {cuts:?}");
+                if cuts.is_empty() {
+                    assert_eq!(out, compress(&data, level));
+                }
+            }
+        }
+    }
     #[test]
     fn output_is_deterministic_and_header_is_reproducible() {
         let data = b"the same input gives the same bytes";

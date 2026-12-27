@@ -3,14 +3,12 @@
 use crate::tar_write::{self, Header, DIRECTORY, REGULAR, SYMLINK};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_GZIP_BYTES: usize = 1024 * 1024 * 1024;
 /// What a file is copied through, allocated once per archive.
 const COPY_BUFFER: usize = 64 * 1024;
 /// open(2)'s flags on x86-64 Linux, raw for `custom_flags`: a file replaced by
@@ -27,8 +25,9 @@ are supported; unsupported options are errors.\n\
 Extraction:\n\
 Each MEMBER selects a relative name and its descendants. Missing names and\n\
 selected hard links fail. New implicit parents are private with MEMBER.\n\
-Limits: 1 GiB per file, 16 GiB total payload, 1 million entries.\n\
-Gzip limits: 257 MiB compressed, 1 GiB expanded (decoded in memory).\n\
+An archive may be of any size and count, as far as the disk holds it; a name may\n\
+be 1 MiB long. -z checks the whole archive before it extracts any of it, except\n\
+from a pipe, which can be read only once.\n\
 Modes honor the process umask; special permission bits are stripped.\n\
 Directory modes and mtimes are restored after extraction.\n\
 Paths may not escape the destination or traverse symlink ancestors.\n\
@@ -45,8 +44,6 @@ which extraction refuses. Names and targets past 100 bytes take GNU long-name re
 -C applies to every PATH and comes before them, and a PATH may not pass through a\n\
 symlink, which extraction refuses. A file that changes while it is stored is noted;\n\
 one that cannot be read ends the archive, as does a path past the kernel's limit.\n\
--z builds the archive in memory, refused past what extraction reads: 1 GiB expanded,\n\
-257 MiB compressed.\n\
 \n\
 A named regular archive is staged beside its destination and published whole. Existing\n\
 hard-linked files and files with extended attributes need a new destination name.\n\
@@ -139,30 +136,23 @@ fn extract(
         crate::model_archive::select_member(path.as_os_str().as_bytes(), members, &mut found)
     };
     let select = (!members.is_empty()).then_some(&mut include as &mut dyn FnMut(&Path) -> bool);
-    if gzip {
-        let bytes = crate::gzip_file::decompress_file_with_limit(
-            &admission,
-            Path::new(archive),
-            MAX_GZIP_BYTES,
-        )?;
+    let extract = |mut reader: &mut dyn Read| {
         crate::tar_extract::extract_tar_reader_with_options(
-            &mut Cursor::new(bytes),
+            &mut reader,
             archive,
             dest,
-            MAX_ENTRY_BYTES,
+            None,
             Some(mask),
             select,
-        )?;
+        )
+    };
+    if gzip {
+        // Before anything is written: a damaged archive leaves nothing.
+        let file = crate::gz::verified(archive)?;
+        crate::gz::read_through(file, archive, extract)?;
     } else {
         let file = File::open(archive).map_err(|e| format!("open {archive}: {e}"))?;
-        crate::tar_extract::extract_tar_reader_with_options(
-            &mut BufReader::new(file),
-            archive,
-            dest,
-            MAX_ENTRY_BYTES,
-            Some(mask),
-            select,
-        )?;
+        extract(&mut BufReader::new(file))?;
     }
     for (member, seen) in members.iter().zip(found) {
         if !seen {
@@ -317,7 +307,7 @@ fn create(
 }
 
 fn pack_archive(
-    mut output: &File,
+    output: &File,
     previous: Option<&Metadata>,
     gzip: bool,
     base: &Path,
@@ -332,23 +322,10 @@ fn pack_archive(
         changed: false,
     };
     if gzip {
-        let mut tar = Bounded {
-            bytes: Vec::new(),
-            limit: MAX_GZIP_BYTES,
-        };
-        packer.pack(&mut tar, base, names)?;
-        let compressed = crate::deflate::gzip(&tar.bytes, 6);
-        drop(tar);
-        if compressed.len() as u64 > crate::gzip::MAX_GZIP_INPUT_BYTES {
-            return Err(format!(
-                "-z made {} bytes, past the 257 MiB tar -x -z reads; leave out -z",
-                compressed.len()
-            ));
-        }
-        output
-            .write_all(&compressed)
-            .and_then(|()| output.flush())
+        let mut tar = crate::gz::Writer::new(BufWriter::with_capacity(COPY_BUFFER, output), 6)
             .map_err(written)?;
+        packer.pack(&mut tar, base, names)?;
+        tar.finish().map_err(written)?;
     } else {
         let mut output = BufWriter::with_capacity(COPY_BUFFER, output);
         packer.pack(&mut output, base, names)?;
@@ -559,28 +536,6 @@ fn header<W: Write>(
         link,
     };
     tar_write::write_header(out, &header).map_err(|e| format!("write archive: {e}"))
-}
-
-/// The archive `-z` compresses, held in memory up to what extraction expands.
-struct Bounded {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl Write for Bounded {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.bytes.len().saturating_add(data.len()) > self.limit {
-            return Err(io::Error::other(
-                "the archive passes -z's 1 GiB; leave out -z",
-            ));
-        }
-        self.bytes.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn process_umask() -> Result<u32, String> {

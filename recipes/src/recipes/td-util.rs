@@ -183,11 +183,6 @@ const ENGINE: &[(&str, &str, &str)] = &[
         include_str!("../../../td-inflate/src/gzip.rs"),
     ),
     (
-        "gzip_file",
-        "{src}/engine/src/gzip_file.rs",
-        include_str!("../../../engine/src/gzip_file.rs"),
-    ),
-    (
         "tar_write",
         "{src}/engine/src/tar_write.rs",
         include_str!("../../../engine/src/tar_write.rs"),

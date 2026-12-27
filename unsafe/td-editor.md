@@ -52,7 +52,7 @@ The td-util tar writer also queries the opened archive and staged file for
 attributes before replacing a regular archive. It uses the same size-only
 wrapper.
 
-The editor file adapter, td-util tar writer, td-ssh-keygen signature
+The editor file adapter, td-util tar and gzip writers, td-ssh-keygen signature
 publisher, td-db-server external object copier and td-forge public
 store initializer call `rename_entry`, borrowing opened source and
 destination directories and two literal Unix basenames. The forge
