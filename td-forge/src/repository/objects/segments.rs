@@ -176,6 +176,107 @@ mod tests {
         }
     }
 
+    /// What a client with side-band-64k is told at every step of the check,
+    /// or the failure's text, and the pack it gets.
+    fn told(suffix: Suffix<'_>) -> (Result<String, String>, Vec<u8>) {
+        let mut raw = Vec::new();
+        let mut out = sending::Channel::banded(&mut raw, false, std::time::Duration::ZERO);
+        let sent = suffix.send_with(&[], sending::EMPTY, &mut out);
+        let text = sending::tests::text(&raw);
+        let pack = sending::tests::packets(&raw).into_iter();
+        let pack = pack.filter(|(band, _)| *band == 1).flat_map(|(_, b)| b);
+        (
+            sent.map(|()| text.clone()).map_err(|_| text),
+            pack.collect(),
+        )
+    }
+
+    /// Whether no share is over 100 and only the last line says done.
+    fn closed_once(told: &str) -> bool {
+        let share = |line: &str| {
+            line.strip_prefix("Checking files: ")?
+                .strip_suffix('%')?
+                .parse()
+                .ok()
+        };
+        let Some(lines) = told.strip_suffix("\rChecking files: 100%, done.\n") else {
+            return false;
+        };
+        let shares: Option<Vec<u32>> = lines.split('\r').map(share).collect();
+        shares.is_some_and(|all| all.is_sorted() && all.last() == Some(&100))
+    }
+
+    /// A client's end that damages a file once the pack has begun.
+    struct Damaging<'a>(&'a mut Vec<u8>, &'a std::path::Path);
+
+    impl Write for Damaging<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut bytes = fs::read(self.1)?;
+            *bytes.last_mut().unwrap() = 0xee;
+            fs::write(self.1, bytes)?;
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn damage_is_never_told_as_done_and_ends_the_transfer() {
+        let dir = TempDir::new("forge-told").unwrap();
+        let objects = Objects {
+            packs: File::open(dir.path()).unwrap(),
+            root: File::open(dir.path()).unwrap(),
+        };
+        let id = "0101010101010101010101010101010101010101";
+        let tip = td_git::Tip::from_ref(Format::Sha1, id, "refs/heads/topic").unwrap();
+        let a = Alloc::UNLIMITED;
+        let save = |entry: u8| {
+            let mut bytes = [b"PACK\0\0\0\x02\0\0\0\x01".as_slice(), &[entry]].concat();
+            bytes.extend_from_slice(hash(Format::Sha1, &bytes).as_bytes());
+            objects.store_verified(tip, &bytes).ok().unwrap().1.digest
+        };
+        let head = Head {
+            integrated: None,
+            id: Id::Sha1([1; 20]),
+            digest: save(0),
+            series: 0,
+            parts: (1..=5).map(save).collect(),
+            bases: vec![Id::Sha1([1; 20]); 5],
+            unlanded: false,
+        };
+        let suffix = || Suffix {
+            snapshot: objects.pin(&a, &head, pack::MAX_SNAPSHOT).ok().unwrap().0,
+            head: &head,
+            tip,
+            start: Boundary::Series(1),
+        };
+        let (text, sent) = told(suffix());
+        assert!(closed_once(&text.unwrap()));
+        assert_eq!(sent.get(12..16), Some([2, 3, 4, 5].as_slice()));
+        let path = |digest: &[u8; 32]| dir.join(format!("{}", Hex(digest)));
+        for digest in head.parts.iter().skip(1) {
+            let sound = fs::read(path(digest)).unwrap();
+            let mut bad = sound.clone();
+            // An entry, as the trailer is part of the snapshot's binding.
+            *bad.get_mut(12).unwrap() ^= 0x40;
+            fs::write(path(digest), bad).unwrap();
+            let (text, sent) = told(suffix());
+            assert!(!text.unwrap_err().contains("done"));
+            assert!(sent.is_empty());
+            fs::write(path(digest), sound).unwrap();
+        }
+        // A whole transfer reads every file again on the way.
+        let last = path(head.parts.last().unwrap());
+        let (mut pinned, _) = objects.pin(&a, &head, pack::MAX_SNAPSHOT).ok().unwrap();
+        let mut sent = Vec::new();
+        let mut out = sending::Channel::plain(Damaging(&mut sent, &last));
+        let whole = pinned.send_whole(Format::Sha1, &head, sending::EMPTY, &mut out);
+        assert!(matches!(whole, Err(Failure::Pack(pack::Error::Checksum))));
+        // The header and six entries at most, and no trailer.
+        assert!(sent.starts_with(b"PACK") && sent.len() <= 18, "{sent:?}");
+    }
+
     #[test]
     fn carried_entries_stay_in_order_and_bind_to_the_pinned_files() {
         let dir = TempDir::new("forge-carry").unwrap();
@@ -253,12 +354,23 @@ mod tests {
             entries.push(round + 10);
             expected.extend_from_slice(&entries);
             let mut suffix = Vec::new();
-            pinned.verify_checkpoint(&head).ok().unwrap();
+            pinned.verify_checkpoint(&head, io::sink()).ok().unwrap();
             pinned
-                .send_entries(tip, cuts.cut(0), sending::EMPTY, &mut suffix)
+                .send_entries(tip, cuts.cut(0), &[], sending::EMPTY, &mut suffix)
                 .ok()
                 .unwrap();
             assert_eq!(suffix, pack(&entries));
+            let (snapshot, _) = objects.pin(&a, &head, pack::MAX_SNAPSHOT).ok().unwrap();
+            let start = Boundary::at(&head, Some(&cuts), 0).ok().unwrap();
+            let from_cut = Suffix {
+                snapshot,
+                head: &head,
+                tip,
+                start,
+            };
+            let (told, sent) = told(from_cut);
+            assert!(closed_once(&told.unwrap()));
+            assert_eq!(sent, suffix);
             let full = objects
                 .load_snapshot(&a, &head, pack::MAX_SNAPSHOT)
                 .ok()
@@ -268,7 +380,7 @@ mod tests {
             // entries of another after it.
             let send = |rest: &[u8], out: &mut Vec<u8>| {
                 let (mut pinned, _) = objects.pin(&a, &head, pack::MAX_SNAPSHOT)?;
-                pinned.send_whole(Format::Sha1, &head, rest, out)
+                pinned.send_whole(Format::Sha1, &head, rest, &mut sending::Channel::plain(out))
             };
             let mut sent = Vec::new();
             send(sending::EMPTY, &mut sent).ok().unwrap();
@@ -277,7 +389,7 @@ mod tests {
             let rest = pack(&[91, 92]);
             send(rest.get(..14).unwrap(), &mut sent).ok().unwrap();
             assert_eq!(sent, pack(&[expected.as_slice(), &[91, 92]].concat()));
-            // Damage ends the pack before its trailer.
+            // Nothing is sent of a damaged file.
             let path = dir.join(format!("{}", Hex(&newest)));
             let old = fs::read(&path).unwrap();
             let mut bad = old.clone();
@@ -285,7 +397,7 @@ mod tests {
             fs::write(&path, bad).unwrap();
             sent.clear();
             assert!(send(sending::EMPTY, &mut sent).is_err());
-            assert!(sent.len() <= full.len() - 20);
+            assert!(sent.is_empty());
             fs::write(&path, old).unwrap();
         }
         let path = dir.join(format!("{}", Hex(&head.digest)));

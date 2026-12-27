@@ -402,8 +402,8 @@ fn fetch_into(f: &Fixture, dir: &Path, ssh: bool) -> usize {
     loose(dir) - before
 }
 
-/// Main is sent while it is read, so damage shows in the middle of a
-/// clone: it must leave the client with no repository, not a wrong one.
+/// A clone of a main with a damaged file fails and leaves the client with
+/// no repository, not a wrong one.
 #[test]
 #[ignore = "requires host Git"]
 fn a_clone_ends_at_a_damaged_pack_and_leaves_nothing() {
@@ -436,6 +436,51 @@ fn a_clone_ends_at_a_damaged_pack_and_leaves_nothing() {
     }
     assert!(damaged > 1, "{damaged} packs of main");
     assert!(clone("again"));
+}
+
+/// The same pack comes in side-band-64k packets as without them: main
+/// whole, a stored suffix, what a selection finds and an empty pack.
+#[test]
+#[ignore = "requires host Git"]
+fn a_pack_is_the_same_with_and_without_side_band() {
+    let (f, base) = start("sha1", "branch");
+    f.run(&["set-agent", "repo", "alpha", "0", TOPIC, "trusted-sha1"]);
+    let tips = land_commits(&f, 0..5);
+    let tip = tips.last().unwrap();
+    let ask = |old: Option<&str>, caps: &str| {
+        let fetch = hold_fetch(&f.db, f.scratch.path(), MAIN);
+        let out = request_with(fetch, tip, old, caps);
+        assert!(out.status.success());
+        // The final line names the common commit, if there is one.
+        let last = old.map_or("0008NAK\n".into(), |id| format!("ACK {id}\n"));
+        let last = last.as_bytes();
+        let at = out.stdout.windows(last.len()).rposition(|w| w == last);
+        out.stdout.get(at.unwrap() + last.len()..).unwrap().to_vec()
+    };
+    for old in [None, Some(&base), tips.get(2), Some(tip)] {
+        let old = old.map(String::as_str);
+        let bare = ask(old, "ofs-delta");
+        assert!(bare.starts_with(b"PACK"));
+        for caps in [
+            "side-band-64k ofs-delta",
+            "side-band-64k no-progress ofs-delta",
+        ] {
+            let mut raw = ask(old, caps);
+            let mut pack = Vec::new();
+            loop {
+                let size = std::str::from_utf8(raw.get(..4).unwrap()).unwrap();
+                let size = usize::from_str_radix(size, 16).unwrap();
+                if size == 0 {
+                    assert_eq!(raw, b"0000");
+                    break;
+                }
+                assert_eq!(raw.get(4), Some(&1), "only the pack, as nothing took long");
+                pack.extend_from_slice(raw.get(5..size).unwrap());
+                raw.drain(..size);
+            }
+            assert!(pack == bare, "{old:?} {caps}");
+        }
+    }
 }
 
 /// The objects reachable from `tip` and not from `held`.

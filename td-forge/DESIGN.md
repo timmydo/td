@@ -5224,8 +5224,10 @@ newest segment against its SHA-256 and all subsequent increments, skip
 the already held entries and subtract their count before rebuilding
 the pack. Before sending any pack bytes verify
 the raw SHA-256 of every file in the negotiated suffix, including
-headers and trailers. Damage to an omitted file can go undetected
-until a full fetch or scrub.
+headers and trailers. That is the only check: unlike a full transfer, a
+suffix is not checked again on the way. A bundle's or a push's own header
+goes out once the files are checked and their sizes and counts add up.
+Damage to an omitted file can go undetected until a full fetch or scrub.
 
 Stream a single remaining increment unchanged. For several increments,
 send a new count, their compressed entries in order from the files and
@@ -5233,11 +5235,17 @@ a new Git trailer. Other branches wanted beside main add their own
 objects, selected in memory, before the trailer. Each offset delta still
 points within its original increment. Every external reference base
 is covered by the acknowledged boundary. Never search another branch.
-Stateful v0 offers no shallow, partial or sideband transfer. The
-request allows up to 1,048,576 packets of at most 1024 payload bytes
-each. A malformed request or I/O failure ends the session. Supervisors
-must impose session deadlines and concurrency limits before exposing
-this transport.
+Offer `side-band-64k` and `no-progress` there too. A client that asks
+for the first gets the pack in packets of that form, and hears from the
+forge at least every two seconds or so while the files are checked
+before the pack's first byte: text with the share read, or an empty
+packet if it asked for no progress. Such text ends with one line that
+says done, only after the check has succeeded. A client without it gets
+the bare pack, after a silence. Stateful v0 offers no shallow or partial
+transfer. The request allows up to 1,048,576 packets of at most 1024
+payload bytes each. A malformed request or I/O failure ends the session.
+Supervisors must impose session deadlines and concurrency limits before
+exposing this transport.
 
 ### Outbound push protocol
 

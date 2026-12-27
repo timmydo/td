@@ -1676,14 +1676,19 @@ fn hold_fetch(db: &Database, root: &Path, name: &str) -> std::process::Child {
     fetch
 }
 
-fn request_pack(
+fn request_pack(fetch: std::process::Child, id: &str, old: Option<&str>) -> std::process::Output {
+    request_with(fetch, id, old, "ofs-delta")
+}
+
+fn request_with(
     mut fetch: std::process::Child,
     id: &str,
     old: Option<&str>,
+    caps: &str,
 ) -> std::process::Output {
     use std::io::Write;
     let thin = if old.is_some() { "thin-pack " } else { "" };
-    let want = format!("want {id} {thin}ofs-delta\n");
+    let want = format!("want {id} {thin}{caps}\n");
     let mut input = fetch.stdin.take().unwrap();
     write!(input, "{:04x}{want}0000", want.len() + 4).unwrap();
     if let Some(old) = old {

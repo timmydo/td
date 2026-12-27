@@ -16,6 +16,7 @@ const REFUSALS: &str = "push-refusals.log";
 const MAX_LOG: u64 = 1 << 20;
 
 use room::Room;
+use sending::Channel;
 
 mod checkpoint;
 pub(crate) mod room;
@@ -220,30 +221,44 @@ pub(super) struct Suffix<'a> {
 impl Suffix<'_> {
     /// Send `header`, then the suffix as a pack.
     pub(super) fn send(self, header: &[u8], out: &mut impl Write) -> Result<(), Failure> {
-        self.send_with(header, sending::EMPTY, out)
+        self.send_with(header, sending::EMPTY, &mut Channel::plain(out))
     }
 
     // With the entries of `rest`, a pack without its trailer, at the end.
-    fn send_with(self, header: &[u8], rest: &[u8], out: &mut impl Write) -> Result<(), Failure> {
+    fn send_with(
+        self,
+        header: &[u8],
+        rest: &[u8],
+        out: &mut Channel<impl Write>,
+    ) -> Result<(), Failure> {
         let Self {
             mut snapshot,
             head,
             tip,
             start,
         } = self;
+        // These checks read each file whole, with its header and trailer.
+        let framing = (snapshot.prefix.len() + snapshot.width) as u64;
         let cut = match start {
             Boundary::Series(i) => {
-                timed("verify-suffix", || snapshot.verify_since(head, i))?;
+                let total = snapshot.stored(head.parts.len().saturating_sub(i), framing);
+                timed("verify-suffix", || {
+                    out.check(total, |out| snapshot.verify_since(head, i, out))
+                })?;
                 snapshot.drop_through(i)?;
                 None
             }
             Boundary::Checkpoint(cut) => {
-                timed("verify-checkpoint", || snapshot.verify_checkpoint(head))?;
+                let total = snapshot.stored(head.parts.len().saturating_add(1), framing);
+                timed("verify-checkpoint", || {
+                    out.check(total, |out| snapshot.verify_checkpoint(head, out))
+                })?;
                 Some(cut)
             }
         };
-        out.write_all(header)?;
-        timed("send-suffix", || snapshot.send_entries(tip, cut, rest, out))
+        timed("send-suffix", || {
+            snapshot.send_entries(tip, cut, header, rest, out)
+        })
     }
 }
 
@@ -295,7 +310,20 @@ impl Snapshot {
         Err(pack::Error::Read)
     }
 
-    fn verify_since(&mut self, head: &Head, base: usize) -> Result<(), Failure> {
+    /// The entry bytes of the newest `files` files, and `framing` more for
+    /// each.
+    fn stored(&self, files: usize, framing: u64) -> u64 {
+        let files = self.bodies.0.iter().take(files);
+        files.map(|f| f.limit().saturating_add(framing)).sum()
+    }
+
+    /// Check the parts after `base` whole; `out` gets what was read.
+    fn verify_since(
+        &mut self,
+        head: &Head,
+        base: usize,
+        mut out: impl Write,
+    ) -> Result<(), Failure> {
         if self.bodies.0.len() != self.root.packs().len() + head.parts.len()
             || head.parts.is_empty()
         {
@@ -313,21 +341,21 @@ impl Snapshot {
                 .and_then(|n| n.checked_add(self.prefix.len() + self.width))
                 .filter(|&n| n <= pack::MAX_SNAPSHOT)
                 .ok_or_else(invalid)?;
-            Objects::verify(file.get_mut(), digest, size, None, &mut io::sink())?;
+            Objects::verify(file.get_mut(), digest, size, None, &mut out)?;
         }
         Ok(())
     }
 
-    fn verify_checkpoint(&mut self, head: &Head) -> Result<(), Failure> {
+    fn verify_checkpoint(&mut self, head: &Head, mut out: impl Write) -> Result<(), Failure> {
         if !head.parts.is_empty() {
-            self.verify_since(head, 0)?;
+            self.verify_since(head, 0, &mut out)?;
         }
         // Every cached cut is relative to the newest segment.
         let digest = self.root.packs().last().ok_or_else(invalid)?;
         self.bodies.0.truncate(head.parts.len() + 1);
         let file = self.bodies.0.last_mut().ok_or_else(invalid)?;
         let len = 12 + file.limit() as usize + self.width;
-        Objects::verify(file.get_mut(), digest, len, None, &mut io::sink())
+        Objects::verify(file.get_mut(), digest, len, None, &mut out)
     }
 
     // The files are in reverse order. Drop the root and all increments
@@ -715,6 +743,7 @@ impl Objects {
         snapshot: &mut Snapshot,
         size: u64,
     ) -> Result<Vec<u8>, Failure> {
+        crate::meter::joined(size);
         let len = (size as usize)
             .checked_sub(snapshot.width)
             .ok_or_else(invalid)?;
@@ -736,8 +765,8 @@ impl Objects {
         snapshot: &mut Snapshot,
         size: u64,
     ) -> Result<Vec<u8>, Failure> {
-        crate::meter::joined(size);
         if snapshot.bodies.0.len() == 1 {
+            crate::meter::joined(size);
             let mut bytes =
                 td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
             let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?;
@@ -1361,7 +1390,7 @@ impl Objects {
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
-        snapshot.verify_since(head, start)?;
+        snapshot.verify_since(head, start, io::sink())?;
         self.bound_index(admission, head, tip, &snapshot)
     }
 
@@ -1614,32 +1643,28 @@ impl Objects {
             &mut fetch,
             (input, &mut out),
         )?;
-        let pack = match missing {
+        let mut out = Channel::new(out, &fetch);
+        match missing {
             None => return Ok(()),
-            Some(Main::Missing(pack)) => pack,
-            Some(Main::Since(i)) => {
-                return Suffix {
-                    snapshot,
-                    head,
-                    tip,
-                    start: Boundary::at(head, checkpoint.as_ref(), i)?,
-                }
-                .send(&[], &mut out)
+            Some(Main::Missing(pack)) => out.write_all(&pack)?,
+            Some(Main::Since(i)) => Suffix {
+                snapshot,
+                head,
+                tip,
+                start: Boundary::at(head, checkpoint.as_ref(), i)?,
             }
+            .send_with(&[], sending::EMPTY, &mut out)?,
             // The tip itself is held: an empty pack.
             Some(Main::Held) => {
                 let mut empty = Vec::new();
                 pack::Writer::new(admission, &mut empty, 64)?.finish(format, &hash)?;
-                empty
+                out.write_all(&empty)?;
             }
-            Some(Main::Whole) => {
-                return timed("send-full", || {
-                    snapshot.send_whole(format, head, sending::EMPTY, &mut out)
-                });
-            }
-        };
-        out.write_all(&pack)?;
-        Ok(out.flush()?)
+            Some(Main::Whole) => timed("send-full", || {
+                snapshot.send_whole(format, head, sending::EMPTY, &mut out)
+            })?,
+        }
+        Ok(out.finish()?)
     }
 
     /// Offer main first, then each other ref. Main travels as what the
@@ -1734,22 +1759,21 @@ impl Objects {
             .checked_sub(format.width())
             .and_then(|end| body.get(..end))
             .ok_or_else(invalid)?;
+        let mut out = Channel::new(out, &fetch);
         match stored {
             Some(Main::Whole) => timed("send-full", || {
                 snapshot.send_whole(format, head, rest, &mut out)
-            }),
+            })?,
             Some(Main::Since(i)) => Suffix {
                 snapshot,
                 head,
                 tip,
                 start: Boundary::at(head, checkpoint.as_ref(), i)?,
             }
-            .send_with(&[], rest, &mut out),
-            _ => {
-                out.write_all(&body)?;
-                Ok(out.flush()?)
-            }
+            .send_with(&[], rest, &mut out)?,
+            _ => out.write_all(&body)?,
         }
+        Ok(out.finish()?)
     }
 }
 
@@ -1981,7 +2005,7 @@ mod tests {
         };
         let since = |mut snapshot: Snapshot, base, out: &mut Vec<u8>| {
             snapshot.drop_through(base)?;
-            snapshot.send_entries(tip, None, sending::EMPTY, out)
+            snapshot.send_entries(tip, None, b"header", sending::EMPTY, out)
         };
         let mut out = Vec::new();
         for i in [2, usize::MAX] {
@@ -1991,18 +2015,18 @@ mod tests {
         assert!(since(make(pack::MAX_SNAPSHOT as u64 / 2), 0, &mut out).is_err());
         assert!(out.is_empty());
         assert!(since(make(3), 1, &mut out).is_ok());
-        assert_eq!(out, raw);
+        assert_eq!(out, [b"header".as_slice(), &raw].concat());
         out.clear();
         assert!(since(make(3), 0, &mut out).is_ok());
         let mut joined = b"PACK\0\0\0\x02\0\0\0\x02abcabc".to_vec();
         joined.extend_from_slice(hash(Format::Sha1, &joined).as_bytes());
-        assert_eq!(out, joined);
+        assert_eq!(out, [b"header".as_slice(), &joined].concat());
         // A file cut short ends the pack before its trailer.
         out.clear();
         let pinned = make(3);
         fs::write(&path, raw.get(..13).unwrap()).unwrap();
         assert!(since(pinned, 0, &mut out).is_err());
-        assert_eq!(out, b"PACK\0\0\0\x02\0\0\0\x02a");
+        assert_eq!(out, b"headerPACK\0\0\0\x02\0\0\0\x02a");
         out.clear();
         fs::write(&path, [0; 35]).unwrap();
         for i in 0..2 {
@@ -2104,11 +2128,11 @@ mod tests {
         for bad in [11, 13, 16, usize::MAX] {
             assert_eq!(single.read_at(bad, &mut buf), Err(pack::Error::Read));
         }
-        assert!(single.verify_since(&head, 0).is_err());
+        assert!(single.verify_since(&head, 0, io::sink()).is_err());
         let (mut all, _) = objects.pin(&a, &head, size).ok().unwrap();
         assert_eq!(all.prefix, *expected.first_chunk::<12>().unwrap());
-        assert!(all.verify_since(&head, 1).is_err());
-        assert!(all.verify_since(&head, 0).is_ok());
+        assert!(all.verify_since(&head, 1, io::sink()).is_err());
+        assert!(all.verify_since(&head, 0, io::sink()).is_ok());
         assert_eq!(Sha256::digest(&raw), standalone.digest);
         let root = dir.join(format!("{}", Hex(&standalone.digest)));
         for (field, value) in [(0, 0), (7, 4), (11, 0)] {

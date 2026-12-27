@@ -295,7 +295,7 @@ pub const MAX_COMMON: usize = 256;
 
 /// The capabilities a negotiating advertisement offers beyond
 /// ofs-delta, which every fetch requires.
-pub const NEGOTIATION: &str = "thin-pack multi_ack_detailed";
+pub const NEGOTIATION: &str = "thin-pack multi_ack_detailed side-band-64k no-progress";
 
 /// Upload-pack negotiation (gitprotocol-pack, gitprotocol-capabilities),
 /// answering as `git upload-pack` does. The caller's `known` decides
@@ -314,6 +314,8 @@ pub struct Fetch<'a> {
     offered: bool,
     thin: bool,
     detailed: bool,
+    sideband: bool,
+    silent: bool,
     common: Option<pack::Id>,
     round: usize,
     round_common: bool,
@@ -348,6 +350,8 @@ impl<'a> Fetch<'a> {
             offered,
             thin: false,
             detailed: false,
+            sideband: false,
+            silent: false,
             common: None,
             round: 0,
             round_common: false,
@@ -368,6 +372,16 @@ impl<'a> Fetch<'a> {
     /// Whether the client accepts deltas against objects it holds.
     pub fn thin(&self) -> bool {
         self.thin
+    }
+
+    /// Whether the client asked for the pack in side-band-64k packets.
+    pub fn sideband(&self) -> bool {
+        self.sideband
+    }
+
+    /// Whether the client shows no progress text to anyone.
+    pub fn silent(&self) -> bool {
+        self.silent
     }
 
     /// Whether the wants are complete and haves are being read.
@@ -516,6 +530,10 @@ impl<'a> Fetch<'a> {
                 self.thin = true;
             } else if cap == "multi_ack_detailed" && self.offered && !self.detailed {
                 self.detailed = true;
+            } else if cap == "side-band-64k" && self.offered && !self.sideband {
+                self.sideband = true;
+            } else if cap == "no-progress" && self.offered && !self.silent {
+                self.silent = true;
             } else if cap.strip_prefix("object-format=") == Some(self.format.name()) && !saw_format
             {
                 saw_format = true;
@@ -635,13 +653,20 @@ mod tests {
         assert_eq!(ask(&mut fetch, "done"), Some(Reply::Send(Final::Silent)));
         assert_eq!(seen, [lost, old, older, lost]);
         // A complete-pack offer refuses the negotiating capabilities.
-        for caps in ["thin-pack", "multi_ack_detailed", "multi_ack"] {
+        for caps in NEGOTIATION.split(' ').chain(["multi_ack", "side-band"]) {
             let line = format!("want {ID} ofs-delta {caps}");
             assert_eq!(say(&mut Fetch::new(tip), &held, &line), None, "{caps}");
+            let mut fetch = Fetch::negotiating(tip);
+            let taken = say(&mut fetch, &held, &line).is_some();
+            assert_eq!(taken, NEGOTIATION.split(' ').any(|c| c == caps), "{caps}");
+            assert_eq!(fetch.sideband(), caps == "side-band-64k");
+            assert_eq!(fetch.silent(), caps == "no-progress");
         }
         for repeated in [
             "thin-pack thin-pack",
             "multi_ack_detailed multi_ack_detailed",
+            "side-band-64k side-band-64k",
+            "no-progress no-progress",
         ] {
             let line = format!("want {ID} ofs-delta {repeated}");
             assert_eq!(say(&mut Fetch::negotiating(tip), &held, &line), None);
