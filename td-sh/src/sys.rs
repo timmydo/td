@@ -458,6 +458,12 @@ impl OwnChild {
         fd_result(syscall4(SYS_KILL, (-group) as usize, 18, 0, 0)).map(drop)
     }
 
+    /// SIGTERM for it.
+    pub(super) fn end_group(&self) -> std::io::Result<()> {
+        let group = self.group()?;
+        fd_result(syscall4(SYS_KILL, (-group) as usize, 15, 0, 0)).map(drop)
+    }
+
     /// SIGTTIN for it, as the kernel sends where one of the group reads the
     /// terminal from the background.
     pub(super) fn stop_group_for_input(&self) -> std::io::Result<()> {
@@ -1013,6 +1019,7 @@ mod tests {
         assert_eq!(ended.code(), Some(7));
         for refused in [
             child.resume_group(),
+            child.end_group(),
             child.stop_group_for_input(),
             child.suspend(),
             child.suspend_group(),

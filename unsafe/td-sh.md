@@ -32,11 +32,11 @@ caller and restores the prior eight-byte mask. The exact-child
 (WUNTRACED | WCONTINUED, 10) or poll background changes
 (WUNTRACED | WNOHANG | WCONTINUED, 11). A stopped child stays waitable.
 `fg` restores its terminal modes and foreground ownership before resuming
-it. `bg` resumes it in place. Four signals can be sent: SIGCONT (18),
-SIGTSTP (20) and SIGTTIN (21) to the negative group ID of an owned unreaped
-child whose PID exceeds one, and SIGKILL (9) and SIGTSTP to one owned
+it. `bg` resumes it in place. Five signals can be sent: SIGTERM (15),
+SIGCONT (18), SIGTSTP (20) and SIGTTIN (21) to the negative group ID of an owned
+unreaped child whose PID exceeds one, and SIGKILL (9) and SIGTSTP to one owned
 unreaped child. A program started with `&` at a prompt leads a group in the
-same way.
+same way. A prompt that leaves sends its stopped jobs SIGTERM and SIGCONT.
 
 `wait4`, `kill` and a handover of the terminal to a child take no PID. They
 are methods of `sys::OwnChild`, which only a spawn makes, and once its own

@@ -2432,6 +2432,8 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
         arg0.unwrap_or(program),
         argv.iter().skip(1).map(OsStr::new),
     );
+    // The shell leaves from here on, also where this fails.
+    sh.jobs.end_stopped();
     #[cfg(test)]
     sh.refuse_for_test();
     let ignored_stops = sh.ignores_stops;

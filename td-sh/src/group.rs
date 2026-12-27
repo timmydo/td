@@ -709,6 +709,8 @@ impl Group {
     /// Wait until every key typed so far has been heard of. Only a job in front
     /// gets any.
     fn caught_up(&self) -> MutexGuard<'_, State> {
+        #[cfg(test)]
+        tests::before_catching_up();
         let mut state = self.state();
         if state.stage == Stage::Front {
             match state.ask() {
@@ -722,8 +724,10 @@ impl Group {
             }
             let (asked, limit) = (state.asked, Instant::now() + PATIENCE);
             // The thread that waits for the job takes in the answer, or that the
-            // holder is stopped, which stops the job.
+            // holder is stopped, which stops the job. It hears no more of one that is
+            // over, and may wait for a program that is starting.
             while state.stage == Stage::Front
+                && !state.over
                 && !state.has_answered(asked)
                 && Instant::now() < limit
             {
@@ -866,6 +870,12 @@ impl Group {
         self.changed.notify_all();
     }
 
+    /// Whether a program is on its way to the job, which stops: no other comes after it.
+    fn stops_one(&self) -> bool {
+        let state = self.state();
+        state.starting > 0 && state.stopping() && !state.killed()
+    }
+
     /// The prompt has the terminal again.
     fn leave_front(&self) {
         let mut state = self.state();
@@ -923,23 +933,21 @@ impl Program {
         Ok(())
     }
 
-    fn started(&mut self) -> MutexGuard<'static, State> {
-        let group = self.member.group();
-        let mut state = group.state();
+    fn started(&mut self, state: &mut State) {
         if std::mem::take(&mut self.starting) {
             state.starting = state.starting.saturating_sub(1);
-            group.changed.notify_all();
+            self.member.group().changed.notify_all();
         }
-        state
     }
 
     /// `program` has joined the group. Give it the key that came just before, if
     /// that was Ctrl-Z; a Ctrl-C is counted by now. A signal that ended the job before
     /// that has missed it, so it is ended here.
     pub fn joined(&mut self, program: &Child) {
-        drop(self.started());
-        // Under the lock, as `Group::go` sends its SIGCONT.
+        // Under one lock, as `Group::go` sends its SIGCONT, and as a signal for the
+        // whole job waits until none is starting.
         let mut state = self.member.group().caught_up();
+        self.started(&mut state);
         // The others go on with it after a nudge.
         let nudged = std::mem::take(&mut state.nudged);
         if state.killed() {
@@ -999,11 +1007,13 @@ impl Program {
 
 impl Drop for Program {
     fn drop(&mut self) {
-        let mut state = self.started();
+        let group = self.member.group();
+        let mut state = group.state();
+        self.started(&mut state);
         state.programs = state.programs.saturating_sub(1);
         state.placed = state.placed.saturating_sub(self.placed.into());
         state.weigh();
-        self.member.group().changed.notify_all();
+        group.changed.notify_all();
     }
 }
 
@@ -1427,19 +1437,24 @@ impl GroupJob {
         self.holder.group().state().stopped_by()
     }
 
-    /// Look, for up to `wait_ms`, whether the job has stopped or ended.
+    /// Look, for up to `wait_ms`, whether the job has stopped or ended. How it ended is
+    /// answered once, whatever fails by then, and is the caller's to keep.
     pub fn look(&mut self, wait_ms: i32) -> io::Result<Option<Step>> {
         self.holder.hear(wait_ms, false)?;
         let group = self.holder.group();
-        let over = group.state().over;
-        if let Some(worker) = self.worker.take_if(|_| over) {
-            let mut outcome = worker.finish().map_err(|_| io::ErrorKind::Other)?;
-            if let Some(signal) = self.ended_by()? {
-                outcome.result = Err(Sig::Interrupt(128 + signal));
-            }
-            return Ok(Some(Step::Done(outcome)));
+        if !group.state().over {
+            return Ok(self.stopped().map(Step::Stopped));
         }
-        Ok(self.stopped().map(Step::Stopped))
+        let worker = self.worker.take().ok_or(io::ErrorKind::NotFound)?;
+        let mut outcome = worker.finish().unwrap_or(Outcome {
+            result: Ok(()),
+            status: 128,
+            pipestatus: None,
+        });
+        if let Ok(Some(signal)) = self.ended_by() {
+            outcome.result = Err(Sig::Interrupt(128 + signal));
+        }
+        Ok(Some(Step::Done(outcome)))
     }
 
     /// The signal that ended the holder of a job that is over, if one was sent: the
@@ -1468,8 +1483,9 @@ impl GroupJob {
 
     /// Until the job stops or ends, or `None` where it cannot be asked.
     pub fn wait(&mut self, who: Interrupts) -> Result<Option<Step>, Interrupted> {
+        let mut wait_ms = 0;
         loop {
-            match self.look(TICK_MS) {
+            match self.look(std::mem::replace(&mut wait_ms, TICK_MS)) {
                 Ok(None) => {}
                 step => return Ok(step.ok().flatten()),
             }
@@ -1487,9 +1503,31 @@ impl GroupJob {
         self.worker.as_ref().map(|_| (self.holder.id, pause))
     }
 
+    /// Whether it has been killed.
+    pub fn is_dead(&self) -> bool {
+        self.holder.group().is_dead()
+    }
+
+    /// End it, where it is stopped by now, and say whether it was. What its threads
+    /// have left to do ends with the shell.
+    pub fn leave(&mut self) -> bool {
+        // Not `look`, which would have to tell how it ended.
+        if self.holder.hear(0, false).is_err() || self.stopped().is_none() {
+            return false;
+        }
+        // One on its way would miss that, and could stop when nobody is left.
+        let _pause = self.holder.member.pause();
+        let state = self.holder.group().state();
+        if let Some(leader) = &state.leader {
+            let _ = leader.child.end_group();
+            let _ = leader.child.resume_group();
+        }
+        true
+    }
+
     /// Let a stopped job go on in the background.
     pub fn go_on(&mut self) -> io::Result<()> {
-        self.settle()?;
+        self.settle(Interrupts::Deaf)?;
         self.go(Stage::Behind)
     }
 
@@ -1502,9 +1540,18 @@ impl GroupJob {
     }
 
     /// Take in what the holder has to say of the time before the job goes on: the
-    /// Ctrl-Z that stopped it is not to do so again, as one from now on is.
-    fn settle(&mut self) -> io::Result<()> {
+    /// Ctrl-Z that stopped it is not to do so again, as one from now on is. An
+    /// interrupt leaves the job as it is.
+    fn settle(&mut self, who: Interrupts) -> io::Result<()> {
         self.holder.hear(0, true)?;
+        // One on its way has the whole group stopped once more when it has joined.
+        let limit = Instant::now() + PATIENCE;
+        while self.holder.group().stops_one() && Instant::now() < limit {
+            if who.pending() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.holder.hear(TICK_MS, true)?;
+        }
         self.catch_up(true)
     }
 
@@ -1569,7 +1616,7 @@ impl GroupJob {
     /// Give the job the terminal and wait until it stops or ends.
     pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<Step> {
         if resume {
-            self.settle()?;
+            self.settle(who)?;
         }
         let shell_modes = Modes::now()?;
         if let Err(error) = self.hand_over(resume, who) {
@@ -1739,6 +1786,7 @@ pub fn finish(sh: &mut Shell, step: Step) -> R<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use std::path::Path;
 
     /// A holder whose shell is the unit test's: it says it is ready and leaves
     /// at the end of its input, as the real one does.
@@ -1797,6 +1845,270 @@ mod tests {
                 }
             });
         }
+    }
+
+    thread_local! {
+        static BEFORE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Have what a test wants come to pass where this thread is about to catch up.
+    pub(super) fn before_catching_up() {
+        if let Some(it) = BEFORE.take() {
+            it();
+        }
+    }
+
+    /// Ends with the test, also where that fails.
+    struct Deaf(Child);
+
+    impl Drop for Deaf {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The same for a program that something else waits for.
+    struct Kills(u32);
+
+    impl Drop for Kills {
+        fn drop(&mut self) {
+            let line = format!("kill -KILL {}", self.0);
+            let _ = Command::new("/bin/sh").args(["-c", &line]).status();
+        }
+    }
+
+    /// A shell of its own, which `place` has the command for, that ignores `signo` by
+    /// now. It then removes each file `ask` in `dir`.
+    fn deaf(place: impl FnOnce(&mut Command), signo: i32, dir: &Path) -> Child {
+        let sh = Shell::new_for_test();
+        let mut command = Command::new("/bin/sh");
+        let line = format!("cd \"$1\"; trap '' {signo}; while :; do [ ! -e ask ] || rm ask; done");
+        command.args(["-c", &line, "sh"]).arg(dir);
+        place(&mut command);
+        let program = crate::fd_exec::spawn(&sh.allowance, &sh.fds, &sh.cwd, &mut command, None);
+        let program = program.unwrap();
+        let guard = Kills(program.id());
+        answers(dir);
+        std::mem::forget(guard);
+        program
+    }
+
+    /// Wait until the program in `dir` has shown that it runs.
+    fn answers(dir: &Path) {
+        let ask = dir.join("ask");
+        std::fs::write(&ask, "").unwrap();
+        in_time(move || {
+            while ask.exists() {
+                std::thread::yield_now();
+            }
+        });
+    }
+
+    fn is_stopped(id: u32) -> bool {
+        // The kernel tells the parent once every thread is.
+        let mut threads = std::fs::read_dir(format!("/proc/{id}/task")).unwrap();
+        threads.all(|it| {
+            let stat = std::fs::read_to_string(it.unwrap().path().join("stat"));
+            stat.is_ok_and(|stat| stat.contains(") T "))
+        })
+    }
+
+    fn send(signal: &str, id: u32) {
+        let line = format!("kill -{signal} {id}");
+        let sent = Command::new("/bin/sh").args(["-c", &line]).status();
+        assert!(sent.unwrap().success());
+    }
+
+    /// A program that is just joining a stopped job is not stopped after a shell that
+    /// leaves has ended the job.
+    #[test]
+    fn a_job_that_was_left_is_not_stopped_again() {
+        // The later one is nudged on its way.
+        for wait_ms in [1, 500] {
+            let holder = holder();
+            let group = holder.group();
+            let mut member = holder.member.share();
+            let mut job = GroupJob {
+                holder,
+                worker: None,
+                modes: None,
+            };
+            group.go(Stage::Behind);
+            let mut place = member.enter(false).unwrap();
+            let dir = td_fs::TempDir::new("td-sh-left").unwrap();
+            let program = Deaf(deaf(|it| place.enlist(it).unwrap(), SIGTERM, dir.path()));
+            group.state().halt(SIGTSTP.into());
+            let (say, said) = std::sync::mpsc::channel();
+            let leaves = std::thread::spawn(move || {
+                job.leave();
+                let _ = say.send(());
+                job
+            });
+            BEFORE.set(Some(Box::new(move || {
+                let _ = said.recv_timeout(Duration::from_millis(wait_ms));
+            })));
+            place.joined(&program.0);
+            let _job = leaves.join().unwrap();
+            answers(dir.path());
+        }
+    }
+
+    /// A shell that leaves ends each stopped job once, of either kind, and what lives
+    /// through that does not hold it up.
+    #[test]
+    fn a_job_is_left_once() {
+        let holder = holder();
+        let group = holder.group();
+        let mut member = holder.member.share();
+        group.go(Stage::Behind);
+        let mut place = member.enter(false).unwrap();
+        let dirs = [(); 2].map(|()| td_fs::TempDir::new("td-sh-once").unwrap());
+        let part = Deaf(deaf(
+            |it| place.enlist(it).unwrap(),
+            SIGTERM,
+            dirs[0].path(),
+        ));
+        place.joined(&part.0);
+        let lead = |it: &mut Command| {
+            it.process_group(0);
+        };
+        let leader = deaf(lead, SIGTERM, dirs[1].path());
+        let ids = [part.0.id(), leader.id()];
+        let guard = Kills(leader.id());
+        let mut jobs = crate::jobs::Jobs::new();
+        let job = GroupJob {
+            holder,
+            worker: None,
+            modes: None,
+        };
+        jobs.remember_group(job, String::new());
+        jobs.remember_terminal(TerminalJob::new(leader, None), String::new());
+        group.state().halt(SIGTSTP.into());
+        for again in [false, true] {
+            for id in ids {
+                send("STOP", id);
+                while !is_stopped(id) {
+                    std::thread::yield_now();
+                }
+            }
+            jobs.end_stopped();
+            if !again {
+                dirs.iter().for_each(|dir| answers(dir.path()));
+            }
+        }
+        let stopped = ids.map(is_stopped);
+        drop(guard);
+        // With its end, which would wait for one that was not left.
+        let waits = in_time(move || jobs.any_running());
+        assert_eq!((stopped, waits), ([true; 2], false));
+    }
+
+    /// One that something else has ended by the time is not left, and how it ended is
+    /// neither lost nor waited for twice.
+    #[test]
+    fn a_job_that_was_killed_is_not_left() {
+        let killed = || {
+            let holder = holder();
+            let (id, group) = (holder.id, holder.group());
+            let mut job = holder.run(&mut Shell::new(), |_| Ok(())).unwrap();
+            // It stops before it does anything.
+            group.state().stage = Stage::Stopped(SIGTSTP.into());
+            send("KILL", id);
+            let job = in_time(move || {
+                while !group.state().over {
+                    job.holder.hear(TICK_MS, false).unwrap();
+                }
+                job
+            });
+            (id, job)
+        };
+        let (id, job) = killed();
+        let mut jobs = crate::jobs::Jobs::new();
+        jobs.remember_group(job, String::new());
+        jobs.end_stopped();
+        let ended = in_time(move || {
+            let running = jobs.any_running();
+            (running, jobs.wait_id(id, Interrupts::Fatal))
+        });
+        assert_eq!(ended, (false, Ok(Some(137))));
+
+        let (_, mut job) = killed();
+        let steps = in_time(move || {
+            [(); 2].map(|()| match job.wait(Interrupts::Fatal) {
+                Ok(Some(Step::Done(outcome))) => Some(outcome.code()),
+                _ => None,
+            })
+        });
+        assert_eq!(steps, [Some(137), None]);
+    }
+
+    /// A program that joins a stopped job may have all of it stopped once more. That
+    /// is over before the job goes on.
+    #[test]
+    fn a_job_goes_on_after_what_was_on_its_way() {
+        // It has answered by the time it is asked.
+        let holder = ready("printf rrr; read a");
+        let group = holder.group();
+        let mut member = holder.member.share();
+        let mut job = GroupJob {
+            holder,
+            worker: None,
+            modes: None,
+        };
+        group.go(Stage::Behind);
+        let place = member.enter(false).unwrap();
+        group.state().halt(SIGTSTP.into());
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(place);
+        });
+        let since = Instant::now();
+        job.settle(Interrupts::Deaf).unwrap();
+        assert!(!group.stops_one() || since.elapsed() >= PATIENCE);
+        late.join().unwrap();
+    }
+
+    /// An interrupt ends that wait.
+    #[test]
+    fn an_interrupt_ends_the_wait_for_what_is_on_its_way() {
+        let holder = ready("printf rrr; read a");
+        let group = holder.group();
+        let mut member = holder.member.share();
+        let mut job = GroupJob {
+            holder,
+            worker: None,
+            modes: None,
+        };
+        group.go(Stage::Behind);
+        let _place = member.enter(false).unwrap();
+        group.state().halt(SIGTSTP.into());
+        let other = Member::claim().unwrap();
+        let who = Interrupts::Job(other.group(), other.group().interrupts());
+        other.group().interrupt(&mut other.group().state());
+        let since = Instant::now();
+        let settled = job.settle(who).map_err(|error| error.kind());
+        assert_eq!(settled, Err(io::ErrorKind::Interrupted));
+        assert!(since.elapsed() < PATIENCE / 5);
+        assert!(job.stopped().is_some());
+    }
+
+    /// A program that was left is no longer taken for stopped, before the kernel says.
+    #[test]
+    fn a_program_that_was_left_goes_on() {
+        let dir = td_fs::TempDir::new("td-sh-goes-on").unwrap();
+        let lead = |it: &mut Command| {
+            it.process_group(0);
+        };
+        let program = deaf(lead, SIGTERM, dir.path());
+        let id = program.id();
+        let _guard = Kills(id);
+        let mut job = TerminalJob::new(program, None);
+        send("STOP", id);
+        while !is_stopped(id) {
+            std::thread::yield_now();
+        }
+        assert_eq!((job.leave(), job.stopped), (true, None));
     }
 
     /// A holder that something stops when its program has just become a job by

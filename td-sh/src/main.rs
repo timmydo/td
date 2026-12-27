@@ -1684,7 +1684,7 @@ mod confinement {
         let name = concat!("syscall", "4");
         assert_eq!(
             code.matches(name).count(),
-            24,
+            25,
             "unexpected raw syscall site"
         );
         assert_eq!(
@@ -1711,6 +1711,7 @@ mod confinement {
             "SYS_FCNTL,fdasusize,F_SETFD,FD_CLOEXEC,0)",
             "SYS_DUP3,src.as_raw_fd()asusize,destasusize,0,0,",
             "SYS_WAIT4,self.pidasusize,(&mutstatusas*muti32)asusize,options,0,",
+            "SYS_KILL,(-group)asusize,15,0,0)",
             "SYS_KILL,(-group)asusize,18,0,0)",
             "SYS_KILL,(-group)asusize,20,0,0)",
             "SYS_KILL,(-group)asusize,21,0,0)",
@@ -1755,7 +1756,7 @@ mod confinement {
             assert_eq!(squeezed.matches(pin).count(), 1, "{pin}");
         }
         for (name, count) in [
-            ("letgroup=self.group()?;", 3),
+            ("letgroup=self.group()?;", 4),
             ("letpid=self.unreaped()?;", 2),
             ("Self{pid,end:End::Unseen,}", 1),
             ("OwnChild{", 2),

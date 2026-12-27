@@ -242,11 +242,12 @@ fn a_test_leaves_no_program_behind() -> Result<(), Box<dyn std::error::Error>> {
         }
         // `exit` straight after `jobs` leaves.
         shell.shown(":")?;
-        *id.lock().map_err(|_| "poisoned")? = shell.session.id();
         if leaves {
             shell.shown("exit")?;
             shell.leaves()?;
         }
+        // Last, so that a failure which is not the one below leaves none.
+        *id.lock().map_err(|_| "poisoned")? = shell.session.id();
         assert!(!fails, "as it is to");
         Ok(())
     };
@@ -255,7 +256,7 @@ fn a_test_leaves_no_program_behind() -> Result<(), Box<dyn std::error::Error>> {
         let ran = std::panic::catch_unwind(run);
         assert_eq!(ran.is_err(), fails, "{ran:?}");
         ran.unwrap_or(Ok(()))?;
-        let session = id.lock().map_err(|_| "poisoned")?.clone();
+        let session = std::mem::take(&mut *id.lock().map_err(|_| "poisoned")?);
         assert!(!session.is_empty());
         assert_eq!(living(&session)?, []);
     }
@@ -808,9 +809,10 @@ impl Fixture {
         while quiet < 3 {
             assert!(Instant::now() < deadline, "the shells do not come to rest");
             quiet += 1;
-            let (mut starts, mut stopped) = (false, false);
+            let (mut waiting, mut stopped_in) = (Vec::new(), Vec::new());
             for process in std::fs::read_dir("/proc")? {
-                let Ok(threads) = std::fs::read_dir(process?.path().join("task")) else {
+                let process = process?;
+                let Ok(threads) = std::fs::read_dir(process.path().join("task")) else {
                     continue;
                 };
                 for thread in threads.flatten() {
@@ -818,21 +820,24 @@ impl Fixture {
                     let stat = stat.unwrap_or_default();
                     // After the name: the state, the parent, the group, the session.
                     let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
-                    let state = fields.next();
-                    if fields.nth(2) != Some(&session) {
+                    let (state, parent) = (fields.next(), fields.next());
+                    if fields.nth(1) != Some(&session) {
                         continue;
                     }
                     match state {
                         Some("S" | "Z") => {}
-                        Some("T") => stopped = true,
-                        Some("D") => starts = true,
+                        Some("T") => stopped_in.extend(parent.map(str::to_owned)),
+                        Some("D") => waiting.push(process.file_name()),
                         _ => quiet = 0,
                     }
                 }
             }
             // A thread starts a program in that state, and stays in it where the
-            // program is stopped before its `exec`.
-            if starts && !stopped {
+            // program is stopped before its `exec`. Any other waits for a disk.
+            if !waiting
+                .iter()
+                .all(|it| stopped_in.iter().any(|parent| it == parent.as_str()))
+            {
                 quiet = 0;
             }
         }
@@ -1549,7 +1554,7 @@ fn a_background_program_outlives_the_shell() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// Leaving would hang up what is stopped, so the first try only says so.
+/// Leaving would end what is stopped, so the first try only says so.
 #[test]
 fn leaving_with_a_stopped_job_takes_two_tries() -> Result<(), Box<dyn std::error::Error>> {
     const END: &[u8] = &[0x04];
@@ -1565,6 +1570,152 @@ fn leaving_with_a_stopped_job_takes_two_tries() -> Result<(), Box<dyn std::error
         assert!(shown.contains("There are stopped jobs.\r\n"), "{shown:?}");
         shell.terminal.master().write_all(leave)?;
         shell.session.leaves()?;
+    }
+    Ok(())
+}
+
+/// `fg` waits for none of the programs that a running job goes on to start.
+#[test]
+fn a_busy_job_is_brought_forward_at_once() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let prompt = shell.front()?;
+    shell.shown("l() { while :; do ./child -c :; done; }")?;
+    shell.shown("( l & l & l & l & l & l & l & l; wait ) &")?;
+    let since = Instant::now();
+    shell.say("fg")?;
+    while shell.front()? == prompt {
+        assert!(since.elapsed() < Duration::from_secs(3), "not in front");
+        std::thread::yield_now();
+    }
+    shell.key(INTERRUPT)?;
+    Ok(())
+}
+
+/// The shell ends what is stopped with SIGTERM when it leaves, and what ignores that
+/// goes on. The shell's own part of such a job does nothing more.
+#[test]
+fn leaving_ends_what_is_stopped() -> Result<(), Box<dyn std::error::Error>> {
+    for (ignored, goes_on) in [("HUP", false), ("TERM", true)] {
+        let program = format!(
+            "./child -c 'trap \"\" {ignored}; echo REA\"\"DY; read a < hold; echo $a > said'"
+        );
+        for job in [
+            program.clone(),
+            format!("( {program}; : > went )"),
+            format!("{program} | cat"),
+        ] {
+            let mut shell = interactive(":")?;
+            let hold = shell.fifo("hold")?;
+            shell.ready(&job)?;
+            shell.key(SUSPEND)?;
+            shell.shown("exit")?;
+            shell.leaves()?;
+            if goes_on {
+                let_on(&hold)?;
+            }
+            shell.gone()?;
+            let made = |name| shell.directory.path().join(name).exists();
+            assert_eq!((made("said"), made("went")), (goes_on, false), "{job}");
+        }
+    }
+    Ok(())
+}
+
+/// So does one that a program replaces, before that has ended.
+#[test]
+fn a_program_in_place_of_the_shell_ends_what_is_stopped() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut shell = interactive(":")?;
+    let other = shell.fifo("other")?;
+    shell.ready("./child -c 'trap \"\" HUP; echo REA\"\"DY; read a'")?;
+    shell.key(SUSPEND)?;
+    shell.say("exec ./child -c 'echo GO\"\"ES; read a < other'")?;
+    shell.transcript.until(b"GOES\r\n");
+    shell.at_rest()?;
+    let others = shell.others()?;
+    assert!(!others.is_empty() && !others.contains('T'), "{others:?}");
+    let_on(&other)?;
+    shell.session.leaves()?;
+    shell.gone()?;
+    Ok(())
+}
+
+/// So does one that no program could replace, which waits for none of them.
+#[test]
+fn a_shell_that_failed_to_exec_leaves_at_once() -> Result<(), Box<dyn std::error::Error>> {
+    const DEAF: &str = "./child -c 'trap \"\" TERM; echo REA\"\"DY; read a < hold; echo $a > said'";
+    for job in [
+        DEAF.to_owned(),
+        format!("( {DEAF}; : )"),
+        format!("{DEAF} | cat"),
+    ] {
+        let mut shell = interactive(":")?;
+        let hold = shell.fifo("hold")?;
+        executable(&shell, "orphan", b"#!/nonexistent/interpreter\n", 0o755)?;
+        shell.ready(&job)?;
+        shell.key(SUSPEND)?;
+        shell.say("exec ./orphan")?;
+        shell.transcript.until(b"./orphan: not found\r\n");
+        shell.session.leaves()?;
+        let shown = shell.transcript.within(Duration::from_millis(100));
+        assert_eq!(String::from_utf8_lossy(&shown), "", "{job}");
+        let_on(&hold)?;
+        shell.gone()?;
+        assert!(shell.directory.path().join("said").exists(), "{job}");
+    }
+    Ok(())
+}
+
+/// A job is stopped or not by what it is when the shell ends the others, whatever has
+/// become of it since the prompt.
+#[test]
+fn leaving_looks_at_each_job_afresh() -> Result<(), Box<dyn std::error::Error>> {
+    const DEAF: &str =
+        "./child -c 'trap \"\" HUP; echo $$ > pid; echo REA\"\"DY; read a < hold; echo $a > said'";
+    // With every thread in the state `$2`: a stop is over, and the shell told, only then.
+    const SEND: &str = "kill -$1 $(cat pid); for t in /proc/$(cat pid)/task/*; do \
+        while read _ _ s _ < $t/stat && [ $s != $2 ]; do :; done; done\n";
+    for (job, signal, state, goes_on) in [
+        // Both by the EXIT trap, which comes after the last look for the prompt.
+        (DEAF.to_owned(), "CONT", "S", true),
+        (format!("{DEAF} &"), "STOP", "T", false),
+        // While the shell waits for that one, and for another one.
+        (format!("( {DEAF}; : ) &"), "", "", false),
+        (format!("{DEAF} & ( read b < other; : ) &"), "", "", false),
+    ] {
+        let mut shell = interactive(":")?;
+        let (hold, other) = (shell.fifo("hold")?, shell.fifo("other")?);
+        executable(&shell, "send", SEND.as_bytes(), 0o644)?;
+        shell.ready(&job)?;
+        if goes_on {
+            shell.key(SUSPEND)?;
+        }
+        shell.at_rest()?;
+        if signal.is_empty() {
+            shell.say("exit")?;
+            shell.transcript.until(b"Waiting for background jobs");
+            let pid = std::fs::read_to_string(shell.directory.path().join("pid"))?;
+            send("STOP", pid.trim())?;
+            // The first one the shell ends at once.
+            if job.contains("other") {
+                shell.at_rest()?;
+                assert!(shell.others()?.contains('T'), "{job}");
+                let_on(&other)?;
+            }
+        } else {
+            shell.shown(&format!("trap './child send {signal} {state}' EXIT"))?;
+            if goes_on {
+                shell.shown("exit")?;
+            }
+            shell.say("exit")?;
+        }
+        shell.session.leaves()?;
+        if goes_on {
+            let_on(&hold)?;
+        }
+        shell.gone()?;
+        let said = shell.directory.path().join("said").exists();
+        assert_eq!(said, goes_on, "{job}");
     }
     Ok(())
 }
@@ -2080,6 +2231,9 @@ fn an_interrupt_before_a_job_begins_starts_nothing() -> Result<(), Box<dyn std::
         ("", false),
         (" & read y", false),
     ] {
+        // What another test starts may hold the last one open until its `exec`.
+        std::fs::remove_file(&gate)?;
+        shell.fifo("gate")?;
         shell.say(&format!("( trap '' INT; read x < hold ) > out{end}"))?;
         let mut held = Some(opened(&gate)?);
         shell.terminal.master().write_all(INTERRUPT)?;
@@ -2551,9 +2705,11 @@ fn a_stop_while_a_program_starts_stops_the_job() -> Result<(), Box<dyn std::erro
     let mut shell = interactive(":")?;
     let mut ways = [SUSPEND, b"STOP"].into_iter().cycle();
     shell.say("( while :; do ./child -c 'echo g\"\"o'; done )")?;
+    // One that was on its way at the stop can still say so before the job goes on.
+    let goes_on = b"go\r\ngo\r\n";
     for _ in 0..150 {
         // The job goes on, and is about to start the next.
-        shell.transcript.until(b"go\r\n");
+        shell.transcript.until(goes_on);
         match ways.next() {
             Some(b"STOP") => send("STOP", &format!("-{}", shell.leader()?))?,
             _ => shell.terminal.master().write_all(SUSPEND)?,
@@ -2562,7 +2718,7 @@ fn a_stop_while_a_program_starts_stops_the_job() -> Result<(), Box<dyn std::erro
         shell.say("fg")?;
         shell.transcript.until(b"; done )\r\n");
     }
-    shell.transcript.until(b"go\r\n");
+    shell.transcript.until(goes_on);
     shell.key(SUSPEND)?;
     let shown = shell.shown("kill %1")?;
     shell.told(shown, "Terminated")?;

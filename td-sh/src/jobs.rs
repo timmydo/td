@@ -58,8 +58,8 @@
 //! `$!` is the PID of the process that leads the group. The prompt keeps the text
 //! of each job, tells of what stopped or ended before it prompts again, and then
 //! forgets what ended, except its status for `wait`. A stopped job does not hold
-//! the shell up when it leaves: the kernel hangs it up, and the first try to leave
-//! only warns.
+//! the shell up when it leaves: it is sent SIGTERM and SIGCONT, and the first try to
+//! leave only warns.
 //!
 //! WITHIN SUCH A JOB there is no job control: a program that `( … & )` starts is
 //! in the group of the whole, ignores Ctrl-C, stops and dies with the rest, and
@@ -240,6 +240,8 @@ struct Job {
     /// keeps no text.
     text: String,
     heard: Heard,
+    /// A shell that leaves has ended it, and waits for it no more.
+    left: bool,
 }
 
 impl Job {
@@ -249,6 +251,22 @@ impl Job {
             _ if self.stopped.is_some() => Heard::Stopped,
             _ => Heard::Running,
         }
+    }
+
+    /// It has been sent on. One that being left has killed only seems to be.
+    fn went_on(&mut self) {
+        (self.heard, self.stopped) = (Heard::Running, None);
+        self.left &= matches!(&self.task, Task::Group(group) if group.is_dead());
+    }
+
+    /// End it, once, for a shell that leaves, where it is stopped by now.
+    fn leave(&mut self) {
+        self.left = self.left
+            || match &mut self.task {
+                Task::Group(group) => group.leave(),
+                Task::Terminal(task) => task.leave(),
+                _ => false,
+            };
     }
 }
 
@@ -348,6 +366,7 @@ impl Jobs {
                 stopped: job.stopped,
                 text: allocation::string_in(room, &job.text)?,
                 heard: job.heard,
+                left: job.left,
             });
         }
         Ok(seen)
@@ -541,6 +560,7 @@ impl Jobs {
             stopped: None,
             text,
             heard: Heard::Running,
+            left: false,
         });
         self.choose(None);
     }
@@ -722,7 +742,7 @@ impl Jobs {
         }
     }
 
-    /// Whether leaving now would hang up a stopped job that the operator has
+    /// Whether leaving now would end a stopped job that the operator has
     /// not just been told of: one refusal is enough, or a listing.
     pub fn refuse_exit(&mut self) -> bool {
         self.reap();
@@ -771,7 +791,7 @@ impl Jobs {
     /// Wait for the jobs that cannot outlive this shell. Their statuses stay in
     /// the table.
     pub fn join_threads(&mut self, who: Interrupts) -> Result<(), Interrupted> {
-        for job in self.jobs.iter_mut().rev() {
+        for job in self.jobs.iter_mut().rev().filter(|job| !job.left) {
             match &mut job.task {
                 Task::Thread(worker) => {
                     worker.wait(who)?;
@@ -794,7 +814,7 @@ impl Jobs {
         self.reap();
         self.jobs.iter().any(|job| match &job.task {
             Task::Thread(_) => true,
-            Task::Group(group) => group.stopped().is_none(),
+            Task::Group(group) => !job.left && group.stopped().is_none(),
             Task::Watched(_)
             | Task::Process(_)
             | Task::Terminal(_)
@@ -873,14 +893,13 @@ impl Jobs {
         let Some(job) = self.numbered_mut(number) else {
             return;
         };
-        job.heard = Heard::Running;
-        job.stopped = None;
         // An error is a job that has gone by itself.
         let _ = match &mut job.task {
             Task::Terminal(task) => task.resume(),
             Task::Group(group) => group.go_on(),
             _ => Ok(()),
         };
+        job.went_on();
     }
 
     /// Have a job stopped whose group was sent `signo`, which stops one.
@@ -953,7 +972,7 @@ impl Jobs {
                     }
                     group.go_on().map_err(|_| "cannot continue job")?;
                     let id = group.id();
-                    (job.heard, job.stopped) = (Heard::Running, None);
+                    job.went_on();
                     self.choose(None);
                     return Ok(Resumed::Background(id));
                 }
@@ -963,7 +982,7 @@ impl Jobs {
                     }
                     step => step.map_err(|_| "cannot foreground job")?,
                 };
-                job.heard = Heard::Running;
+                job.went_on();
                 self.left(at, matches!(step, Step::Done(_)));
                 return Ok(Resumed::Group(step));
             }
@@ -975,7 +994,7 @@ impl Jobs {
             }
             task.resume().map_err(|_| "cannot continue job")?;
             let id = task.child.id();
-            (job.heard, job.stopped) = (Heard::Running, None);
+            job.went_on();
             self.choose(None);
             return Ok(Resumed::Background(id));
         }
@@ -983,8 +1002,8 @@ impl Jobs {
             Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(Resumed::Interrupted),
             status => status.map_err(|_| "cannot foreground job")?,
         };
-        job.heard = Heard::Running;
         let over = task.exited.is_some();
+        job.went_on();
         self.left(at, over);
         Ok(Resumed::Foreground(status))
     }
@@ -1134,6 +1153,13 @@ fn wait_terminal(task: &mut TerminalJob, who: Interrupts) -> Result<Option<i32>,
     }
 }
 
+impl Jobs {
+    /// End what is stopped, for a shell that leaves or that a program replaces.
+    pub fn end_stopped(&mut self) {
+        self.jobs.iter_mut().for_each(Job::leave);
+    }
+}
+
 /// A shell joins the threads it started, wherever it ends -- see the module note.
 ///
 /// On the table rather than at the exit paths so that it cannot be forgotten by
@@ -1142,19 +1168,24 @@ fn wait_terminal(task: &mut TerminalJob, who: Interrupts) -> Result<Option<i32>,
 /// holding that job.
 impl Drop for Jobs {
     fn drop(&mut self) {
-        for job in std::mem::take(&mut self.jobs) {
-            match job.task {
-                Task::Thread(handle) => drop(handle.finish()),
-                Task::Process(child) => orphan(child),
-                // A stopped one is the kernel's to hang up.
-                Task::Group(mut group) if group.stopped().is_none() => {
+        // One that stops while this waits for another is ended below.
+        for job in self.jobs.iter_mut().filter(|job| !job.left) {
+            match &mut job.task {
+                Task::Thread(worker) => {
+                    let _ = worker.wait(Interrupts::Fatal);
+                }
+                Task::Group(group) => {
                     let _ = group.wait(Interrupts::Fatal);
                 }
-                Task::Watched(_)
-                | Task::Group(_)
-                | Task::Terminal(_)
-                | Task::Done(_)
-                | Task::Seen(_) => {}
+                _ => {}
+            }
+        }
+        self.end_stopped();
+        for job in std::mem::take(&mut self.jobs) {
+            match job.task {
+                Task::Thread(worker) => drop(worker.finish()),
+                Task::Process(child) => orphan(child),
+                _ => {}
             }
         }
     }

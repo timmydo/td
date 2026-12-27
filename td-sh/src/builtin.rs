@@ -450,7 +450,7 @@ fn exit(sh: &mut Shell, argv: &[String]) -> R<()> {
     Err(Sig::Exit(code))
 }
 
-/// Have a prompt stay, once, where leaving it would hang up stopped jobs.
+/// Have a prompt stay, once, where leaving it would end stopped jobs.
 pub fn refuse_exit(sh: &mut Shell) -> bool {
     let refuse = sh.jobs.refuse_exit();
     if refuse {

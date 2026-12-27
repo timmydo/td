@@ -422,6 +422,17 @@ impl TerminalJob {
         Ok(status)
     }
 
+    /// End it, where it is stopped by now, and say whether it was.
+    pub fn leave(&mut self) -> bool {
+        while matches!(self.observe(true), Ok(Some(_))) && self.exited.is_none() {}
+        let stopped = self.stopped.is_some();
+        if stopped {
+            let _ = self.child.process.end_group();
+            let _ = self.resume();
+        }
+        stopped
+    }
+
     /// SIGCONT also where no stop has been seen: it can have come since.
     pub fn resume(&mut self) -> io::Result<()> {
         self.child.process.resume_group()?;

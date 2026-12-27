@@ -6,7 +6,8 @@
 # `^C`, `^D` and `^Z` are keys. Where the last line is not to leave the shell it has
 # `echo ?$?` after it, and then come `:` and `jobs`. `is PID S` waits until the
 # kernel has the process in state S, T for a stopped one and Z for one that has
-# ended, of which the shell is not told. `./bad` is a file that cannot be started.
+# ended, of which the shell is not told. A line has it where a prompt could come
+# before that or after. `./bad` is a file that cannot be started.
 #
 # The answer has in order: a job of a notice or a listing, as its number, its mark
 # and its state, `refused` where the shell says "There are stopped jobs.", the
@@ -26,7 +27,7 @@
 ( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; wait %+ = ?147 1+Stopped 1+Stopped 2-Running ! told: 1+Stopped ?147 1+Stopped 2-Running
 ./child -c 'sleep 0.1; false' & wait %- = ?1 ! told: 1+Exit ?1
 ./child -c 'sleep 0.1; false' & wait %1 %1 = ?127 ! told: 1+Exit ?127
-./child -c 'sleep 0.2; false' & ./child -c 'sleep 0.1' & wait %+ %- = ?1 ! told: 2+Done 1+Exit ?1
+./child -c 'sleep 0.1; false' & ./child -c 'sleep 0.05' & wait %+ %- = ?1 ! told: 2+Done 1+Exit ?1
 cat & p=$!; sleep 100 & is $p T; jobs %+ = 1+Stopped ?0 1+Stopped 2-Running
 cat & p=$!; sleep 100 & is $p T; kill %+; is $p Z = ?0 1+Terminated 2+Running
 cat & p=$!; sleep 100 & is $p T; kill %cat; is $p Z = ?0 1+Terminated 2+Running
@@ -102,7 +103,7 @@ cat & is $! T / exit / : > /nonexistent/x / exit = 1+Stopped refused refused
 cat & is $! T / exit / ^C / exit = 1+Stopped refused left
 cat & is $! T / exit / ^D = 1+Stopped refused left
 cat & is $! T / exit / a=1 / exit = 1+Stopped refused left
-cat & is $! T / exit / bg / exit = 1+Stopped refused 1+cat refused 1+Stopped
+cat & is $! T / exit / bg; is $! T / exit = 1+Stopped refused 1+cat 1+Stopped refused
 cat & is $! T / exit / command exit = 1+Stopped refused left
 cat & is $! T / exit / echo hi; exit = 1+Stopped refused refused
 cat & is $! T / exit / eval exit = 1+Stopped refused refused
@@ -118,6 +119,7 @@ cat & is $! T / exit / jobs; : / exit = 1+Stopped refused 1+Stopped refused
 cat & is $! T / exit / sleep 100 & / exit = 1+Stopped refused left
 cat & is $! T / exit / wait %1 / exit = 1+Stopped refused refused
 cat & is $! T / exit / x=$(exit) / exit = 1+Stopped refused left
+./child -c 'read x < hold' / ^Z / ( exit ) / x=$( exit ) / jobs = 1+Stopped 1+Stopped ?0 1+Stopped
 cat & is $! T / exit / { exit; } = 1+Stopped refused left
 cat & is $! T / exit > /dev/null / exit = 1+Stopped refused left
 cat & is $! T / exit abc / exit = 1+Stopped refused left
