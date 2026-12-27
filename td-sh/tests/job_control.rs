@@ -2257,3 +2257,15 @@ fn a_stop_while_a_program_starts_stops_the_job() -> Result<(), Box<dyn std::erro
     shell.told(shown, "Terminated")?;
     shell.gone()
 }
+
+/// `wait` for all jobs takes the statuses with it, of those too that the prompt
+/// has told of.
+#[test]
+fn a_wait_for_all_leaves_no_status() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let shown = shell.shown("( exit 3 ) &")?;
+    shell.told(shown, "Exit 3")?;
+    let shown = shell.shown("wait; wait $!; echo sta''tus=$?")?;
+    assert!(shown.contains("status=127\r\n"), "{shown:?}");
+    Ok(())
+}

@@ -653,9 +653,9 @@ impl Jobs {
     }
 
     /// `wait` with no operands: collect every job, discarding statuses. POSIX
-    /// gives this 0 whatever the jobs did, which is what "status is lost" in the
-    /// corpus's own comment means. The jobs that were not collected when an
-    /// interrupt ends it stay in the table.
+    /// gives this 0 whatever the jobs did, and leaves no id for a later `wait`,
+    /// which is what "status is lost" in the corpus's own comment means. The jobs
+    /// that were not collected when an interrupt ends it stay in the table.
     pub fn wait_all(&mut self, who: Interrupts) -> Result<(), Interrupted> {
         let mut at = self.jobs.len();
         while let Some(index) = at.checked_sub(1) {
@@ -666,6 +666,7 @@ impl Jobs {
             self.free.clear();
             self.next_number = 1;
         }
+        self.forgotten.clear();
         Ok(())
     }
 
