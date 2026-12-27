@@ -951,7 +951,7 @@ impl Session {
                     }))
                     .map_err(|e| match e {
                         crate::Error::Limit => {
-                            "Open refused: tab or text budget exhausted; existing tabs unchanged"
+                            "The editor keeps 64 tabs and 64 MiB of text; close one, then open this again. The open tabs are as they were"
                                 .to_string()
                         }
                         _ => format!("Open was not admitted ({e}); existing tabs unchanged"),
@@ -2479,7 +2479,7 @@ mod tests {
         assert!(h
             .complete()
             .unwrap_err()
-            .contains("tab or text budget exhausted"));
+            .contains("64 tabs and 64 MiB of text; close one"));
         assert_eq!(h.known.len(), 1);
         let tab = h.ui.editor().active().unwrap();
         h.ui.dispatch(Event::Close { tab, revision: 0 }).unwrap();

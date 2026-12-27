@@ -1695,7 +1695,7 @@ td-editor/src/directory.rs	allocation-macro	8
 td-editor/src/directory.rs	unchecked-growth-or-clone	4
 td-editor/src/files.rs	allocating-constructor	2
 td-editor/src/files.rs	allocating-conversion	12
-td-editor/src/files.rs	allocation-macro	12
+td-editor/src/files.rs	allocation-macro	15
 td-editor/src/files.rs	unchecked-growth-or-clone	19
 td-editor/src/main.rs	allocating-conversion	1
 td-editor/src/main.rs	unchecked-growth-or-clone	1

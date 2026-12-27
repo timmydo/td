@@ -1119,14 +1119,21 @@ impl Session {
             .ok_or_else(|| Failure::new(Kind::MissingAssociation, "unknown file association"))
     }
     fn admit(&self, old: usize, new: usize) -> Result<()> {
-        if new > text::MAX_FILE_BYTES
-            || self
-                .baseline_bytes()
-                .saturating_sub(old)
-                .saturating_add(new)
-                > self.budget
-        {
-            return Err(Failure::new(Kind::Limit, "saved baseline budget exceeded"));
+        if new > text::MAX_FILE_BYTES {
+            return Err(too_large(new as u64));
+        }
+        let kept = self.baseline_bytes().saturating_sub(old);
+        if kept.saturating_add(new) > self.budget {
+            return Err(Failure::new(
+                Kind::Limit,
+                format!(
+                    "the open files hold {} MiB and this one {}, over the {} the editor keeps in \
+                     memory; close another first",
+                    mib(kept as u64),
+                    mib(new as u64),
+                    mib(self.budget as u64)
+                ),
+            ));
         }
         Ok(())
     }
@@ -1146,7 +1153,10 @@ impl Session {
             return Ok(id);
         }
         if self.entries.len() >= MAX_FILES {
-            return Err(Failure::new(Kind::Limit, "file association limit exceeded"));
+            return Err(Failure::new(
+                Kind::Limit,
+                format!("{MAX_FILES} files are open, the most at once; close one first"),
+            ));
         }
         let next = self
             .next
@@ -1634,9 +1644,26 @@ fn open_regular_with(
     Ok(Some((file, Stamp::read(&after))))
 }
 
+/// MiB, rounded up.
+fn mib(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
+fn too_large(bytes: u64) -> Failure {
+    Failure::new(
+        Kind::Limit,
+        format!(
+            "this file holds {} MiB and the editor takes {}, in memory whole; use a terminal \
+             for it",
+            mib(bytes),
+            mib(text::MAX_FILE_BYTES as u64)
+        ),
+    )
+}
+
 fn read_stable(file: &File, stamp: &Stamp) -> Result<Vec<u8>> {
     if stamp.len > text::MAX_FILE_BYTES as u64 {
-        return Err(Failure::new(Kind::Limit, "file exceeds 16 MiB"));
+        return Err(too_large(stamp.len));
     }
     let mut bytes = Vec::with_capacity(stamp.len as usize);
     visit_bytes(file, stamp, |_, part| {
@@ -3339,11 +3366,21 @@ mod tests {
         assert_eq!(fs::read(&good).unwrap(), b"abc");
         session.save(id, b"12345".to_vec()).unwrap();
         assert_eq!(session.baseline_bytes(), 5);
+        let full = session.open(&large).unwrap_err();
+        assert!(full.detail.contains("close another first"), "{full}");
+        // At the bound of one file, and one byte past it.
+        let whole = directory.write("whole", &vec![b'x'; text::MAX_FILE_BYTES]);
+        let mut session = Session::default();
+        session.open(&whole).unwrap();
         let huge = File::create(directory.path("huge")).unwrap();
         huge.set_len(text::MAX_FILE_BYTES as u64 + 1).unwrap();
-        assert_eq!(
-            session.open(&directory.path("huge")).unwrap_err().kind,
-            Kind::Limit
+        let refused = session.open(&directory.path("huge")).unwrap_err();
+        assert_eq!(refused.kind, Kind::Limit);
+        assert!(
+            refused
+                .detail
+                .contains("holds 17 MiB and the editor takes 16"),
+            "{refused}"
         );
         directory.no_temporaries();
     }
