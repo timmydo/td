@@ -25,18 +25,18 @@
 //
 // What this does NOT close, stated so a reader does not trust a stronger property
 // than the code delivers: a peer that TRICKLES — one byte every 59 seconds — never
-// trips a per-read bound, and with no minimum-throughput floor it can still hold a
-// fetch indefinitely. Nor does either bound cover DNS: with no whole-exchange
-// deadline the transport resolves through a blocking `to_socket_addrs` outside
-// both, so a wedged resolver is its own hang. Both are real and neither is what was
-// observed; a throughput floor is a change of its own.
+// trips a per-read bound and can hold a fetch indefinitely. Nor does either bound
+// cover DNS: with no whole-exchange deadline the transport resolves through a
+// blocking `to_socket_addrs` outside both, so a wedged resolver is its own hang.
+// `get_object_to_file`, which has no deadline because an application may be of any
+// size, closes both: its connections are held to PACE and its lookups are bounded.
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::transport::{self, Redirects, Request, Timing};
+use crate::transport::{self, Pace, Redirects, Request, Timing};
 
 /// Long enough that a saturated link mid-tarball never trips it, short enough that a
 /// silent peer is noticed while an operator is still watching.
@@ -57,6 +57,12 @@ const MAX_URL_BYTES: usize = 8 * 1024;
 /// is bounded low on purpose: three attempts fail in about three minutes, which reads
 /// as a failure, where five would read as another hang.
 const ATTEMPTS: u32 = 3;
+
+/// What of the object a connection of `get_object_to_file` brings in ten minutes
+/// of waiting, or it is dropped and another is made. 220 bytes a second: the sixteen connections
+/// of one graph go on together over a line of 4 KiB a second.
+const PACE_BYTES: u64 = 128 * 1024;
+const PACE_TIME: Duration = Duration::from_secs(600);
 
 /// Pause before trying again. Not every retryable failure is a stall — a refused
 /// connection comes back at once, and three back-to-back attempts are three ways of
@@ -125,10 +131,12 @@ impl Agent {
 }
 
 /// How a transfer is timed: unbounded but read-timed (the idle agents),
-/// bounded by a deadline, or bounded and read-timed as well.
+/// bounded by a deadline, or bounded and read-timed as well; or read-timed
+/// and held to a pace, with no limit on the whole.
 #[derive(Clone, Copy)]
 enum Limit {
     Idle,
+    Paced(Pace),
     Before(Instant),
     BeforeReading(Instant),
 }
@@ -136,7 +144,7 @@ enum Limit {
 impl Limit {
     fn deadline(self) -> Option<Instant> {
         match self {
-            Limit::Idle => None,
+            Limit::Idle | Limit::Paced(_) => None,
             Limit::Before(deadline) | Limit::BeforeReading(deadline) => Some(deadline),
         }
     }
@@ -160,7 +168,11 @@ impl Limit {
     }
 
     fn agent(self, allow_redirects: bool) -> Result<Agent, String> {
-        Agent::new(self.timing()?, allow_redirects)
+        let mut agent = Agent::new(self.timing()?, allow_redirects)?;
+        if let Limit::Paced(pace) = self {
+            agent.client = agent.client.with_pace(pace).with_resolve(CONNECT_TIMEOUT);
+        }
+        Ok(agent)
     }
 }
 
@@ -261,65 +273,106 @@ fn stream_response(
             resp.status
         )));
     }
-    let mut output = File::create(path).map_err(|e| {
-        Attempt::Answered(format!("create streamed response {}: {e}", path.display()))
-    })?;
-    let mut reader = resp.into_body();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    let mut charged = 0u64;
-    let result = (|| {
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| Attempt::Transport(format!("read {url}: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            let count = u64::try_from(n).map_err(|_| {
-                Attempt::Answered(format!("{url}: response read count does not fit u64"))
-            })?;
-            total = total
-                .checked_add(count)
-                .ok_or_else(|| Attempt::Answered(format!("{url}: response byte count overflow")))?;
-            if total > max_bytes {
-                return Err(Attempt::Answered(format!(
-                    "{url}: response exceeds its {max_bytes}-byte limit"
-                )));
-            }
-            if let Some((counter, limit)) = aggregate {
-                let next_charged = charged.checked_add(count).ok_or_else(|| {
-                    Attempt::Answered(format!("{url}: aggregate response charge overflow"))
-                })?;
-                counter
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                        used.checked_add(count).filter(|next| *next <= limit)
-                    })
-                    .map_err(|used| {
-                        Attempt::Answered(format!(
-                            "{url}: aggregate response exceeds its {limit}-byte limit after {used}"
-                        ))
-                    })?;
-                charged = next_charged;
-            }
-            let chunk = buf.get(..n).ok_or_else(|| {
-                Attempt::Answered(format!("{url}: response read exceeded its buffer"))
-            })?;
-            output.write_all(chunk).map_err(|e| {
-                Attempt::Answered(format!("write streamed response {}: {e}", path.display()))
-            })?;
-        }
-        output.sync_all().map_err(|e| {
-            Attempt::Answered(format!("sync streamed response {}: {e}", path.display()))
-        })?;
-        Ok(total)
-    })();
+    let mut output = File::create(path).map_err(|e| unwritten("create", path, &e))?;
+    let mut total = 0;
+    let room = Room {
+        max_bytes,
+        aggregate,
+        stop: None,
+    };
+    let result = receive(resp.into_body(), url, path, &mut output, room, &mut total);
     if result.is_err() {
         if let Some((counter, _)) = aggregate {
-            counter.fetch_sub(charged, Ordering::AcqRel);
+            counter.fetch_sub(total, Ordering::AcqRel);
         }
     }
-    result
+    result.map(|()| total)
+}
+
+/// What the disk refused, with what to do when it is full.
+fn unwritten(step: &str, path: &Path, error: &std::io::Error) -> Attempt {
+    let advice = td_engine::ostree_deploy::full_disk_advice(error);
+    Attempt::Answered(format!(
+        "{step} streamed response {}: {error}{advice}",
+        path.display()
+    ))
+}
+
+/// What a transfer may take: the bytes of its file, a share of an account that
+/// other transfers draw on too, and a flag that ends it at its next read.
+#[derive(Clone, Copy)]
+struct Room<'a> {
+    max_bytes: u64,
+    aggregate: Option<(&'a AtomicU64, u64)>,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl Room<'_> {
+    fn go_on(&self, url: &str) -> Result<(), Attempt> {
+        match self.stop {
+            Some(stop) if stop.load(Ordering::Acquire) => Err(Attempt::Answered(format!(
+                "{url}: given up, since another transfer failed"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Append what `reader` gives to `output`, the file `path`. `total` counts what
+/// the file holds, which is what the account is charged with, also on failure.
+fn receive(
+    mut reader: impl Read,
+    url: &str,
+    path: &Path,
+    output: &mut File,
+    room: Room<'_>,
+    total: &mut u64,
+) -> Result<(), Attempt> {
+    let Room {
+        max_bytes,
+        aggregate,
+        ..
+    } = room;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        room.go_on(url)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| Attempt::Transport(format!("read {url}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let count = u64::try_from(n).map_err(|_| {
+            Attempt::Answered(format!("{url}: response read count does not fit u64"))
+        })?;
+        let next = total
+            .checked_add(count)
+            .ok_or_else(|| Attempt::Answered(format!("{url}: response byte count overflow")))?;
+        if next > max_bytes {
+            return Err(Attempt::Answered(format!(
+                "{url}: response exceeds its {max_bytes}-byte limit"
+            )));
+        }
+        let chunk = buf.get(..n).ok_or_else(|| {
+            Attempt::Answered(format!("{url}: response read exceeded its buffer"))
+        })?;
+        if let Some((counter, limit)) = aggregate {
+            counter
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(count).filter(|next| *next <= limit)
+                })
+                .map_err(|used| {
+                    Attempt::Answered(format!(
+                        "{url}: aggregate response exceeds its {limit}-byte limit after {used}"
+                    ))
+                })?;
+        }
+        *total = next;
+        output
+            .write_all(chunk)
+            .map_err(|e| unwritten("write", path, &e))?;
+    }
+    output.sync_all().map_err(|e| unwritten("sync", path, &e))
 }
 
 /// Registries whose blob URLs `get_to_file` fetches through the OCI
@@ -647,7 +700,203 @@ pub(crate) fn get_to_file_before(
     get_to_file_with_deadline(url, path, max_bytes, Some(deadline), None, true).map(|_| ())
 }
 
-/// Stream one immutable object under both byte budgets and an absolute graph
+/// Stream one immutable object, whose bytes its caller checks by their digest,
+/// under both byte budgets and without following a redirect. Nothing bounds the
+/// time of the whole: a connection that is silent for READ_TIMEOUT or brings less
+/// than PACE_BYTES of the object in PACE_TIME of waiting is dropped, and the next
+/// goes on from the bytes that came. ATTEMPTS in a row that bring less than
+/// PACE_BYTES together end it, and so does `stop` at the next read.
+pub(crate) fn get_object_to_file(
+    url: &str,
+    path: &Path,
+    max_bytes: u64,
+    aggregate: &AtomicU64,
+    max_aggregate: u64,
+    stop: Option<&AtomicBool>,
+) -> Result<u64, String> {
+    let room = Room {
+        max_bytes,
+        aggregate: Some((aggregate, max_aggregate)),
+        stop,
+    };
+    get_object_paced(url, path, room, Pace::new(PACE_BYTES, PACE_TIME), BACKOFF)
+}
+
+/// What the file of an object holds, and the size a server gave for the whole.
+#[derive(Default)]
+struct Held {
+    have: u64,
+    whole: Option<u64>,
+}
+
+fn get_object_paced(
+    url: &str,
+    path: &Path,
+    room: Room<'_>,
+    pace: Pace,
+    backoff: Duration,
+) -> Result<u64, String> {
+    let mut held = Held::default();
+    // How far it was, and when, as an attempt last brought enough: one that
+    // begins again and stops at the same place brings nothing.
+    let mut mark = 0;
+    let mut since = Instant::now();
+    let mut fruitless = 0;
+    let error = loop {
+        let once = room
+            .go_on(url)
+            .and_then(|()| Limit::Paced(pace).agent(false).map_err(Attempt::Answered))
+            .and_then(|agent| object_once(&agent, url, path, room, &mut held));
+        let failed = match once {
+            Ok(true) => return Ok(held.have),
+            Ok(false) => None,
+            Err(Attempt::Answered(error)) => break error,
+            Err(Attempt::Transport(error)) => Some(error),
+        };
+        if held.have >= pace.least().saturating_add(mark) {
+            mark = held.have;
+            since = Instant::now();
+            fruitless = 0;
+        } else if failed.is_some() || since.elapsed() >= pace.within() {
+            // Parts that come whole, however small, only fail by their pace.
+            fruitless += 1;
+        }
+        if fruitless >= ATTEMPTS {
+            let error =
+                failed.unwrap_or_else(|| format!("{url}: the server sends little at a time"));
+            break format!("{error} (after {ATTEMPTS} attempts that brought too little)");
+        }
+        if let Some(error) = failed {
+            eprintln!("td-net: {error} — going on from {} bytes", held.have);
+            std::thread::sleep(backoff);
+        }
+    };
+    if let Some((counter, _)) = room.aggregate {
+        counter.fetch_sub(held.have, Ordering::AcqRel);
+    }
+    Err(error)
+}
+
+/// The one `Content-Range` of `resp` after its unit, bytes; none if there are
+/// several, or another unit.
+fn content_range(resp: &Response) -> Option<&str> {
+    let mut values = resp.header_values("content-range");
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let (unit, range) = transport::header_text(value)?.split_once(' ')?;
+    unit.eq_ignore_ascii_case("bytes").then_some(range)
+}
+
+fn number(digits: &str) -> Option<u64> {
+    let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
+/// The first and last byte a 206 says it holds and the size of the whole
+/// (RFC 9110 §14.4), if they agree with each other.
+fn part(range: &str) -> Option<(u64, u64, u64)> {
+    let (places, whole) = range.split_once('/')?;
+    let (first, last) = places.split_once('-')?;
+    let (first, last, whole) = (number(first)?, number(last)?, number(whole)?);
+    (first <= last && last < whole).then_some((first, last, whole))
+}
+
+/// One connection's share of an object of which the file `path` holds some: the
+/// rest, the part of it the server chose to send, or the whole from a server that
+/// does not send parts. Whether the object is whole then.
+///
+/// An answer that does not fit what came is not joined to it: the file begins
+/// again, so the next attempt asks for the whole, which every server has.
+fn object_once(
+    agent: &Agent,
+    url: &str,
+    path: &Path,
+    room: Room<'_>,
+    held: &mut Held,
+) -> Result<bool, Attempt> {
+    let range = format!("bytes={}-", held.have);
+    let rest = [("range", range.as_str())];
+    let fields = if held.have > 0 { &rest[..] } else { &[] };
+    let resp = agent.get(url, fields).map_err(|e| failed(e, url))?;
+    let status = resp.status;
+    let again = |held: &mut Held| {
+        if let Some((counter, _)) = room.aggregate {
+            counter.fetch_sub(held.have, Ordering::AcqRel);
+        }
+        *held = Held::default();
+        File::create(path).map_err(|e| unwritten("create", path, &e))
+    };
+    let append = || {
+        let file = File::options().append(true).open(path);
+        file.map_err(|e| unwritten("open", path, &e))
+    };
+    // Nothing is left to send: all of it came, and only its end was lost.
+    if status == 416 && held.have > 0 {
+        let whole = content_range(&resp).and_then(|range| number(range.strip_prefix("*/")?));
+        if whole == Some(held.have) && held.whole.is_none_or(|told| told == held.have) {
+            append()?
+                .sync_all()
+                .map_err(|e| unwritten("sync", path, &e))?;
+            return Ok(true);
+        }
+        again(held)?;
+        return Err(Attempt::Transport(format!("{url}: status {status}")));
+    }
+    // A server or the cache before it that fails for a moment does not take
+    // back what it sent before.
+    if held.have > 0 && status >= 500 {
+        return Err(Attempt::Transport(format!("{url}: status {status}")));
+    }
+    let resp = answered(resp, url)?;
+    if (300..400).contains(&status) {
+        return Err(Attempt::Answered(format!(
+            "{url}: redirect status {status} is refused"
+        )));
+    }
+    if status == 206 {
+        let sent = content_range(&resp).and_then(part);
+        let fits = sent.filter(|(first, _, whole)| {
+            *first == held.have && held.whole.is_none_or(|told| told == *whole)
+        });
+        let Some((_, last, whole)) = fits else {
+            again(held)?;
+            return Err(Attempt::Transport(format!(
+                "{url}: the server sent another part than the one asked for"
+            )));
+        };
+        let before = held.have;
+        let mut output = if before > 0 { append()? } else { again(held)? };
+        held.whole = Some(whole);
+        // At least one byte, and none past what the server says it is.
+        let body = resp
+            .into_body()
+            .take(last.saturating_sub(before).saturating_add(1));
+        receive(body, url, path, &mut output, room, &mut held.have)?;
+        if held.have == before {
+            return Err(Attempt::Transport(format!(
+                "{url}: the server sent an empty part"
+            )));
+        }
+        return Ok(held.have == whole);
+    }
+    if !matches!(status, 200 | 203) {
+        return Err(Attempt::Transport(format!(
+            "{url}: status {status} brings no object"
+        )));
+    }
+    let length = resp
+        .header_values("content-length")
+        .next()
+        .and_then(|value| number(transport::header_text(value)?));
+    let mut output = again(held)?;
+    held.whole = length;
+    let body = resp.into_body();
+    receive(body, url, path, &mut output, room, &mut held.have)?;
+    Ok(true)
+}
+
+/// Stream one immutable object under both byte budgets and an absolute
 /// deadline. Failed attempts roll their reservation back before retrying, and
 /// redirect refusal remains active on the deadline-built agent.
 pub(crate) fn get_to_file_accounted_no_redirects_before(
@@ -925,6 +1174,460 @@ mod tests {
         );
         let _ = std::fs::remove_file(path);
         let _ = server.join();
+    }
+
+    /// Answer one connection after another with `answers`, each given the
+    /// connection and where the request asks to go on, and return those places.
+    fn serve_objects(
+        answers: Vec<fn(&mut std::net::TcpStream, u64)>,
+    ) -> (String, std::thread::JoinHandle<Vec<u64>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut places = Vec::new();
+            for answer in answers {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut octet = [0u8];
+                    conn.read_exact(&mut octet).unwrap();
+                    head.push(octet[0]);
+                }
+                let head = String::from_utf8(head).unwrap().to_lowercase();
+                let from = head
+                    .split_once("range: bytes=")
+                    .and_then(|(_, rest)| rest.split_once('-'))
+                    .map_or(0, |(from, _)| from.parse().unwrap());
+                places.push(from);
+                answer(&mut conn, from);
+            }
+            places
+        });
+        (url, server)
+    }
+
+    const OBJECT: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+    /// The whole object's head and its first ten bytes, then nothing.
+    fn ten_then_silence(conn: &mut std::net::TcpStream, _: u64) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            OBJECT.len()
+        );
+        conn.write_all(head.as_bytes()).unwrap();
+        conn.write_all(&OBJECT[..10]).unwrap();
+        // Ends when the client drops the connection.
+        let _ = conn.read(&mut [0u8]);
+    }
+
+    /// The same, then a byte now and then until the client drops the connection.
+    fn ten_then_a_trickle(conn: &mut std::net::TcpStream, _: u64) {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n";
+        conn.write_all(head.as_bytes()).unwrap();
+        for _ in 0..200 {
+            if conn.write_all(b"1\r\nz\r\n").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the client reads a trickle on and on");
+    }
+
+    fn the_rest(conn: &mut std::net::TcpStream, from: u64) {
+        let rest = &OBJECT[from as usize..];
+        let last = OBJECT.len() - 1;
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{last}/{}\r\n\r\n",
+            rest.len(),
+            OBJECT.len()
+        );
+        conn.write_all(head.as_bytes()).unwrap();
+        conn.write_all(rest).unwrap();
+    }
+
+    fn the_whole(conn: &mut std::net::TcpStream, _: u64) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            OBJECT.len()
+        );
+        conn.write_all(head.as_bytes()).unwrap();
+        conn.write_all(OBJECT).unwrap();
+    }
+
+    fn fetch_object(url: &str, path: &Path, used: &AtomicU64) -> Result<u64, String> {
+        fetch_paced(url, path, used, 1_000_000, 500)
+    }
+
+    /// Held to `least` bytes in `within` milliseconds.
+    fn fetch_paced(
+        url: &str,
+        path: &Path,
+        used: &AtomicU64,
+        least: u64,
+        within: u64,
+    ) -> Result<u64, String> {
+        let room = Room {
+            max_bytes: 1_000,
+            aggregate: Some((used, 2_000)),
+            stop: None,
+        };
+        let pace = Pace::new(least, Duration::from_millis(within));
+        get_object_paced(url, path, room, pace, Duration::ZERO)
+    }
+
+    /// An answer with this status, these fields and this body, which may end
+    /// short of its length.
+    fn say(conn: &mut std::net::TcpStream, status: &str, fields: &str, body: &[u8]) {
+        let head = format!("HTTP/1.1 {status}\r\n{fields}\r\n\r\n");
+        conn.write_all(head.as_bytes()).unwrap();
+        conn.write_all(body).unwrap();
+    }
+
+    /// At most ten bytes from `from` on, as a server that caps its parts sends.
+    fn ten_of_the_rest(conn: &mut std::net::TcpStream, from: u64) {
+        let end = (from as usize + 10).min(OBJECT.len());
+        let part = &OBJECT[from as usize..end];
+        let fields = format!(
+            "Content-Length: {}\r\nContent-Range: bytes {from}-{}/36",
+            part.len(),
+            end - 1
+        );
+        say(conn, "206 Partial Content", &fields, part);
+    }
+
+    #[test]
+    fn an_object_sent_in_smaller_parts_than_asked_for_is_gathered() {
+        let dir = td_fs::TempDir::new("td-http-capped").unwrap();
+        let path = dir.join("object");
+        let used = AtomicU64::new(5);
+        let whole = |answers: Vec<fn(&mut std::net::TcpStream, u64)>, asked: &[u64]| {
+            let (url, server) = serve_objects(answers);
+            assert_eq!(fetch_paced(&url, &path, &used, 1_000, 60_000), Ok(36));
+            assert_eq!(std::fs::read(&path).unwrap(), OBJECT);
+            assert_eq!(used.swap(5, Ordering::AcqRel), 5 + 36);
+            assert_eq!(server.join().unwrap(), asked);
+        };
+        whole(
+            vec![
+                |conn, _| say(conn, "200 OK", "Content-Length: 36", &OBJECT[..10]),
+                ten_of_the_rest,
+                ten_of_the_rest,
+                ten_of_the_rest,
+            ],
+            &[0, 10, 20, 30],
+        );
+        // Also when none was asked for, and past the number of the attempts:
+        // a part that comes whole is no failure.
+        whole(vec![ten_of_the_rest; 4], &[0, 10, 20, 30]);
+        // More body than the part it says is not taken for the next one.
+        whole(
+            vec![
+                |conn, _| say(conn, "200 OK", "Content-Length: 36", &OBJECT[..10]),
+                |conn, _| {
+                    let fields = "Content-Length: 20\r\nContent-Range: bytes 10-19/36";
+                    say(
+                        conn,
+                        "206 Partial Content",
+                        fields,
+                        &[&OBJECT[10..20], &[b'!'; 10]].concat(),
+                    );
+                },
+                the_rest,
+            ],
+            &[0, 10, 20],
+        );
+    }
+
+    #[test]
+    fn small_parts_that_take_their_time_end_the_tries() {
+        let dir = td_fs::TempDir::new("td-http-small").unwrap();
+        // More than are asked for; the server's thread ends with the tests.
+        let (url, _server) = serve_objects(vec![
+            |conn, from| {
+                std::thread::sleep(Duration::from_millis(100));
+                let byte = &OBJECT[from as usize..=from as usize];
+                let fields = format!("Content-Length: 1\r\nContent-Range: bytes {from}-{from}/36");
+                say(conn, "206 Partial Content", &fields, byte);
+            };
+            36
+        ]);
+        let used = AtomicU64::new(0);
+        let error = fetch_paced(&url, &dir.join("object"), &used, 1_000, 500).unwrap_err();
+        assert!(
+            error.contains("3 attempts that brought too little"),
+            "{error}"
+        );
+        assert_eq!(used.load(Ordering::Acquire), 0);
+
+        // Parts with nothing in them are not asked for on and on.
+        let (url, server) = serve_objects(vec![
+            |conn, _| {
+                let fields = "Transfer-Encoding: chunked\r\nContent-Range: bytes 0-9/36";
+                say(conn, "206 Partial Content", fields, b"0\r\n\r\n");
+            };
+            3
+        ]);
+        let error = fetch_paced(&url, &dir.join("object"), &used, 1_000, 60_000).unwrap_err();
+        assert!(error.contains("an empty part"), "{error}");
+        assert_eq!(server.join().unwrap(), [0; 3]);
+    }
+
+    #[test]
+    fn an_object_whose_end_alone_was_lost_is_whole() {
+        let dir = td_fs::TempDir::new("td-http-end").unwrap();
+        let path = dir.join("object");
+        let all_but_the_end = |conn: &mut std::net::TcpStream, _: u64| {
+            let body = [b"24\r\n", OBJECT, b"\r\n"].concat();
+            say(conn, "200 OK", "Transfer-Encoding: chunked", &body);
+        };
+        let (url, server) = serve_objects(vec![all_but_the_end, |conn, _| {
+            let fields = "Content-Length: 0\r\nContent-Range: bytes */36";
+            say(conn, "416 Range Not Satisfiable", fields, b"");
+        }]);
+        let used = AtomicU64::new(0);
+        assert_eq!(fetch_paced(&url, &path, &used, 1_000, 60_000), Ok(36));
+        assert_eq!(std::fs::read(&path).unwrap(), OBJECT);
+        assert_eq!(used.load(Ordering::Acquire), 36);
+        assert_eq!(server.join().unwrap(), [0, 36]);
+
+        // Of another size, it is another object: from the start again.
+        let (url, server) = serve_objects(vec![
+            all_but_the_end,
+            |conn, _| {
+                let fields = "Content-Length: 0\r\nContent-Range: bytes */35";
+                say(conn, "416 Range Not Satisfiable", fields, b"");
+            },
+            the_whole,
+        ]);
+        used.store(0, Ordering::Release);
+        assert_eq!(fetch_paced(&url, &path, &used, 1_000, 60_000), Ok(36));
+        assert_eq!(used.load(Ordering::Acquire), 36);
+        assert_eq!(server.join().unwrap(), [0, 36, 0]);
+    }
+
+    #[test]
+    fn a_failure_in_the_middle_keeps_what_came() {
+        let dir = td_fs::TempDir::new("td-http-middle").unwrap();
+        let path = dir.join("object");
+        for status in ["502 Bad Gateway", "204 No Content"] {
+            let failing: fn(&mut std::net::TcpStream, u64) = if status.starts_with("502") {
+                |conn, _| say(conn, "502 Bad Gateway", "Content-Length: 0", b"")
+            } else {
+                |conn, _| say(conn, "204 No Content", "Connection: close", b"")
+            };
+            let (url, server) = serve_objects(vec![
+                |conn, _| say(conn, "200 OK", "Content-Length: 36", &OBJECT[..10]),
+                failing,
+                the_rest,
+            ]);
+            let used = AtomicU64::new(0);
+            assert_eq!(fetch_paced(&url, &path, &used, 1_000, 60_000), Ok(36));
+            assert_eq!(std::fs::read(&path).unwrap(), OBJECT, "{status}");
+            assert_eq!(server.join().unwrap(), [0, 10, 10], "{status}");
+        }
+    }
+
+    #[test]
+    fn framing_around_the_bytes_does_not_keep_a_connection() {
+        let dir = td_fs::TempDir::new("td-http-padded").unwrap();
+        let (url, server) = serve_objects(vec![|conn, _| {
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            conn.write_all(head.as_bytes()).unwrap();
+            let chunk = format!("1;{}\r\nz\r\n", "a".repeat(4_000));
+            for _ in 0..400 {
+                if conn.write_all(chunk.as_bytes()).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("the client reads the padding on and on");
+        }]);
+        let used = AtomicU64::new(0);
+        // The later connections are refused: the server is gone.
+        let error = fetch_paced(&url, &dir.join("object"), &used, 1_000, 500).unwrap_err();
+        assert!(
+            error.contains("3 attempts that brought too little"),
+            "{error}"
+        );
+        assert_eq!(server.join().unwrap(), [0]);
+    }
+
+    #[test]
+    fn a_transfer_ends_when_it_is_told_to() {
+        let dir = td_fs::TempDir::new("td-http-stop").unwrap();
+        let path = dir.join("object");
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let (url, server) = serve_objects(vec![|conn, _| {
+            say(conn, "200 OK", "Content-Length: 900", &[b'z'; 10]);
+            // Told once some of it is there, and never silent after.
+            for sent in 0..890 {
+                STOP.store(sent > 10, Ordering::Release);
+                if conn.write_all(b"z").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }]);
+        let used = AtomicU64::new(5);
+        let room = Room {
+            max_bytes: 1_000,
+            aggregate: Some((&used, 2_000)),
+            stop: Some(&STOP),
+        };
+        let pace = Pace::new(1, Duration::from_secs(60));
+        let error = get_object_paced(&url, &path, room, pace, Duration::ZERO).unwrap_err();
+        assert!(error.contains("another transfer failed"), "{error}");
+        assert!(std::fs::read(&path).unwrap().len() < 900);
+        assert_eq!(used.load(Ordering::Acquire), 5);
+        assert_eq!(server.join().unwrap(), [0]);
+    }
+
+    #[test]
+    fn a_content_range_is_read_strictly() {
+        assert_eq!(part("10-19/36"), Some((10, 19, 36)));
+        assert_eq!(part("0-0/1"), Some((0, 0, 1)));
+        for odd in [
+            "10-19/*",
+            "*/36",
+            "19-10/36",
+            "10-36/36",
+            "10-19",
+            "-19/36",
+            "10-/36",
+            "+1-2/36",
+            "10 -19/36",
+            "10-19/36,",
+            "10-19/",
+            "0-1/18446744073709551616",
+        ] {
+            assert_eq!(part(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn an_object_goes_on_from_what_came_when_its_connection_stands_still() {
+        let dir = td_fs::TempDir::new("td-http-object").unwrap();
+        let path = dir.join("object");
+        for (rest, name) in [(the_rest as fn(&mut _, _), "a part"), (the_whole, "whole")] {
+            let (url, server) = serve_objects(vec![ten_then_silence, rest]);
+            let used = AtomicU64::new(5);
+            assert_eq!(fetch_object(&url, &path, &used), Ok(36), "{name}");
+            assert_eq!(std::fs::read(&path).unwrap(), OBJECT, "{name}");
+            assert_eq!(used.load(Ordering::Acquire), 5 + 36, "{name}");
+            assert_eq!(server.join().unwrap(), [0, 10], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_only_trickles_is_dropped_and_the_tries_end() {
+        let dir = td_fs::TempDir::new("td-http-trickle").unwrap();
+        let path = dir.join("object");
+        let (url, server) = serve_objects(vec![ten_then_a_trickle]);
+        let used = AtomicU64::new(5);
+        // The later connections are refused: the server is gone.
+        let error = fetch_object(&url, &path, &used).unwrap_err();
+        assert!(
+            error.contains("3 attempts that brought too little"),
+            "{error}"
+        );
+        assert_eq!(server.join().unwrap(), [0]);
+        assert_eq!(used.load(Ordering::Acquire), 5);
+
+        // Each brings the same ten bytes of a file that goes on nowhere.
+        let (url, server) = serve_objects(vec![ten_then_silence; 3]);
+        let error = fetch_object(&url, &path, &used).unwrap_err();
+        assert!(error.contains("at least 1000000 keep it open"), "{error}");
+        assert_eq!(server.join().unwrap(), [0, 10, 10]);
+        assert_eq!(used.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn attempts_that_bring_enough_are_not_counted() {
+        let dir = td_fs::TempDir::new("td-http-steps").unwrap();
+        let path = dir.join("object");
+        let mut answers: Vec<fn(&mut std::net::TcpStream, u64)> = vec![
+            |conn, from| {
+                let from = from as usize;
+                let head = if from == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 36\r\n\r\n".to_string()
+                } else {
+                    format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-35/36\r\n\r\n",
+                    36 - from
+                )
+                };
+                conn.write_all(head.as_bytes()).unwrap();
+                conn.write_all(&OBJECT[from..from + 5]).unwrap();
+            };
+            6
+        ];
+        answers.push(the_rest);
+        let (url, server) = serve_objects(answers);
+        let used = AtomicU64::new(0);
+        assert_eq!(fetch_paced(&url, &path, &used, 5, 30_000), Ok(36));
+        assert_eq!(std::fs::read(&path).unwrap(), OBJECT);
+        assert_eq!(server.join().unwrap(), [0, 5, 10, 15, 20, 25, 30]);
+    }
+
+    #[test]
+    fn another_part_than_the_one_asked_for_is_not_joined_to_what_came() {
+        let dir = td_fs::TempDir::new("td-http-part").unwrap();
+        let path = dir.join("object");
+        const PART: &str = "206 Partial Content";
+        let others: &[fn(&mut std::net::TcpStream, u64)] = &[
+            |conn, _| the_rest(conn, 11),
+            // No range, two, of another unit, of no size and of another size.
+            |conn, _| say(conn, PART, "Content-Length: 26", &OBJECT[10..]),
+            |conn, _| {
+                let one = "Content-Range: bytes 10-35/36";
+                let fields = format!("Content-Length: 26\r\n{one}\r\n{one}");
+                say(conn, PART, &fields, &OBJECT[10..]);
+            },
+            |conn, _| {
+                let fields = "Content-Length: 26\r\nContent-Range: items 10-35/36";
+                say(conn, PART, fields, &OBJECT[10..]);
+            },
+            |conn, _| {
+                let fields = "Content-Length: 26\r\nContent-Range: bytes 10-35/*";
+                say(conn, PART, fields, &OBJECT[10..]);
+            },
+            |conn, _| {
+                let fields = "Content-Length: 27\r\nContent-Range: bytes 10-36/37";
+                say(conn, PART, fields, &[&OBJECT[10..], b"!"].concat());
+            },
+        ];
+        for (at, other) in others.iter().enumerate() {
+            let used = AtomicU64::new(0);
+            let (url, server) = serve_objects(vec![ten_then_silence, *other, the_whole]);
+            assert_eq!(fetch_object(&url, &path, &used), Ok(36), "{at}");
+            assert_eq!(std::fs::read(&path).unwrap(), OBJECT, "{at}");
+            assert_eq!(server.join().unwrap(), [0, 10, 0], "{at}");
+            assert_eq!(used.load(Ordering::Acquire), 36, "{at}");
+        }
+        // One that sends no other ends the tries.
+        let (url, server) = serve_objects(vec![|conn, _| the_rest(conn, 11); 3]);
+        let used = AtomicU64::new(0);
+        let error = fetch_object(&url, &path, &used).unwrap_err();
+        assert!(error.contains("another part"), "{error}");
+        assert_eq!(server.join().unwrap(), [0; 3]);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_full_disk_in_the_download_says_what_to_do() {
+        let (url, server) = serve_objects(vec![the_whole]);
+        let used = AtomicU64::new(0);
+        let error = fetch_object(&url, Path::new("/dev/full"), &used).unwrap_err();
+        assert!(
+            error.contains("write streamed response /dev/full"),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("; free some space on this disk and try again"),
+            "{error}"
+        );
+        assert_eq!(server.join().unwrap(), [0]);
+        assert_eq!(used.load(Ordering::Acquire), 0);
     }
 
     #[test]

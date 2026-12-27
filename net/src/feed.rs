@@ -52,7 +52,7 @@ const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(30 * 60);
 const SOURCE_CONSUMER_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub(crate) const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const FEED_NO_DAEMON_ENV: &str = "TD_FEED_NO_DAEMON";
 /// The td-operated mirror of pinned source bytes (net/MIRROR.md). Optional:

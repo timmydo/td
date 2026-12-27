@@ -1370,6 +1370,7 @@ application's payload. Each has the same layout:
   lock                        one writer at a time
   objects/<commit>/           `applications/packages.md#the-firefox-deploy-tree-proof` object graph caches, one per commit
   deploy/<commit>/files/      materialized trees: the application's, or the runtime's
+  deploy/<commit>/size        the regular-file bytes of that tree, measured once
   generations/<n>/selection   what the generation selects
   current -> generations/<n>  what td-app ready offers
   previous -> generations/<m> the generation before it
@@ -1491,8 +1492,10 @@ runtime account and a foreign `HOME` as `update` does:
   at each stage: `resolve`, `fetch`, `materialize`, `validate`,
   `publish`, `collect`, and `revalidate`, `remove` or `delete-data` for
   the verbs below. A pointer that a concurrent check moves between its
-  link and its selection is read again, and a deploy collected during
-  the size walk reports `-`. A check that fails once it holds the lock
+  link and its selection is read again. A deploy's size is the one
+  recorded beside it; one without a record is walked, until the next
+  check records it, and reports `-` if it is collected meanwhile. A
+  check that fails once it holds the lock
   writes `refused`; one that completes clears it. td-app answers only for
   a Flathub name; root synthesizes an image application's record, the
   three lines through `kind=image` (td-authd/DESIGN.md).
@@ -1780,7 +1783,9 @@ integration tier's warm, `td-recipe-eval warm system-x86-64 --flathub`,
 runs `td-feed export flathub`, which resolves each application's install
 refs (for Firefox, the Platform, application and GL.default) against
 Flathub under rules 1–2, fetches its graph, and publishes the graph, its
-detached metadata and last the ref into the feed, and the guest
+detached metadata and last the ref into the feed (a feed takes no file over
+16 GiB, and a graph that holds one is refused before any of it is
+published), and the guest
 re-verifies everything, signature included, under all five rules before
 admitting it. td-app asks a provisioned feed first for each ref and asks
 Flathub when the feed lacks it; a ref the feed serves takes its commit,

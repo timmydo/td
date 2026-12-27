@@ -16,14 +16,20 @@ use std::sync::Arc;
 const MAX_NAMESPACE_PATH_BYTES: usize = 4096;
 const MAX_TREE_ENTRIES: usize = 262_144;
 const MAX_LINK_TRAVERSALS: usize = 64;
+/// ELF files, whose paths and links are all held. Any other file is only
+/// an entry of the tree.
 const MAX_LOADER_OBJECTS: usize = 32_768;
 const MAX_LOADER_EDGES: usize = 262_144;
 const MAX_LOADER_STATE_BYTES: usize = 64 * 1024 * 1024;
+/// The ELF files together, which are read whole one after another: this
+/// bounds the time, at some ten browser engines.
 const MAX_LOADER_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_RPATH_ANCESTORS: usize = 64;
 const MAX_RPATH_ANCESTRY_BYTES: usize = 64 * 1024;
 const MAX_SHEBANG_BYTES: usize = 256;
-const MAX_DYNAMIC_ELF_BYTES: u64 = crate::ostree::MAX_ARCHIVE_FILE_BYTES as u64;
+/// One ELF file is read whole. Browser engines, the largest known, are some
+/// 200 MiB.
+const MAX_DYNAMIC_ELF_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DYNAMIC_STRING_BYTES: usize = 64 * 1024;
 const MAX_DYNAMIC_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -537,12 +543,15 @@ fn collect_payload_files(
                 }
                 pending.push((virtual_path, physical_path));
             } else if metadata.file_type().is_file() {
-                if files.len() >= MAX_LOADER_OBJECTS {
-                    return Err(format!(
-                        "dynamic application tree exceeds {MAX_LOADER_OBJECTS} regular files"
-                    ));
+                // The loader reads nothing else, however much the tree holds.
+                if crate::elf::has_magic(&physical_path)? {
+                    if files.len() >= MAX_LOADER_OBJECTS {
+                        return Err(format!(
+                            "dynamic application tree exceeds {MAX_LOADER_OBJECTS} ELF files"
+                        ));
+                    }
+                    files.push((virtual_path, physical_path));
                 }
-                files.push((virtual_path, physical_path));
             } else if metadata.file_type().is_symlink() {
                 if let ResolveOutcome::Missing(normalized) = namespace.resolve(&virtual_path)? {
                     if !optional_targets
@@ -609,7 +618,7 @@ fn account_loader_file_bytes(total: &mut u64, bytes: u64) -> Result<(), String> 
         .ok_or("dynamic application loader-file aggregate overflows")?;
     if *total > MAX_LOADER_FILE_BYTES {
         return Err(format!(
-            "dynamic application loader files exceed {MAX_LOADER_FILE_BYTES} aggregate bytes"
+            "dynamic application ELF files exceed {MAX_LOADER_FILE_BYTES} aggregate bytes"
         ));
     }
     Ok(())
@@ -1748,6 +1757,58 @@ mod tests {
                 .unwrap_err();
         assert!(error.contains("alias /sbin"), "{error}");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_elf_files_count_toward_the_loader_limits() {
+        let root = scratch("large");
+        let package = root.join("package");
+        let runtime = root.join("runtime");
+        let app = package.join("files");
+        let usr = runtime.join("files");
+        fixture_dirs(&app, &["", "bin", "lib", "share"]);
+        fixture_dirs(&usr, &["", "bin", "lib", "lib64", "sbin"]);
+        let entry = app.join("bin/game");
+        fs::write(&entry, b"#!/bin/bash\nexit 0\n").unwrap();
+        make_executable(&entry);
+        let bash = usr.join("bin/bash");
+        let elf = crate::elf_synth::synth_needed_elf(&[], true);
+        fs::write(&bash, &elf).unwrap();
+        make_executable(&bash);
+        let check = || {
+            let paths = ["/app/lib".to_string()];
+            validate_dynamic_application(&package, "/app/bin/game", &runtime, &paths, &[], 0)
+        };
+
+        // Sparse: 6 GiB of assets take no disk.
+        let assets = app.join("share/assets");
+        write_provider(assets.clone(), b"PACK");
+        let resize = |bytes| {
+            let file = fs::File::options().write(true).open(&assets).unwrap();
+            file.set_len(bytes).unwrap();
+        };
+        resize(6 * 1024 * 1024 * 1024);
+        check().unwrap();
+        // The entry is a script, so these are all the application's own.
+        let object = app.join("share/0");
+        write_provider(object.clone(), b"data");
+        for number in 1..=MAX_LOADER_OBJECTS {
+            fs::hard_link(&object, app.join(format!("share/{number}"))).unwrap();
+        }
+        check().unwrap();
+
+        fs::write(&object, &elf).unwrap();
+        let error = check().unwrap_err();
+        assert!(error.contains("exceeds 32768 ELF files"), "{error}");
+        for number in 1..=MAX_LOADER_OBJECTS {
+            fs::remove_file(app.join(format!("share/{number}"))).unwrap();
+        }
+        check().unwrap();
+
+        fs::write(&assets, &elf).unwrap();
+        resize(MAX_DYNAMIC_ELF_BYTES + 1);
+        let error = check().unwrap_err();
+        assert!(error.contains("dynamic ELF limit"), "{error}");
     }
 
     #[test]

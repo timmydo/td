@@ -677,6 +677,27 @@ pub(crate) fn reject_unmodeled_loader_objects(
     Ok(())
 }
 
+/// Whether the file begins as an ELF file does; no more of it is read.
+pub fn has_magic(path: &Path) -> Result<bool, String> {
+    open_magic(path).map(|(_, elf)| elf)
+}
+
+/// The file, read past its magic, and whether that is ELF's.
+fn open_magic(path: &Path) -> Result<(std::fs::File, bool), String> {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(
+            |mut file| match std::io::Read::read_exact(&mut file, &mut magic) {
+                Ok(()) => Ok((file, magic == EI_MAG)),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    Ok((file, false))
+                }
+                Err(error) => Err(error),
+            },
+        )
+        .map_err(|error| format!("read {}: {error}", path.display()))
+}
+
 pub fn runtime_link_search_bounded(
     path: &Path,
     limits: RuntimeLinkLimits,
@@ -689,11 +710,21 @@ pub fn runtime_link_search_bounded(
     {
         return Err("dynamic linkage limits must all be nonzero".into());
     }
-    let mut file =
-        std::fs::File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let (file, elf) = open_magic(path)?;
     let metadata = file
         .metadata()
         .map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if !elf {
+        return Ok(RuntimeLinkSearch {
+            file_bytes: metadata.len(),
+            kind: RuntimeElfKind::NotElf,
+            executable: false,
+            interpreter: None,
+            run_paths: Vec::new(),
+            run_path_kind: RuntimeRunPathKind::None,
+            needed: Vec::new(),
+        });
+    }
     if metadata.len() > limits.file_bytes {
         return Err(format!(
             "{} exceeds the {}-byte dynamic ELF limit",
@@ -701,35 +732,8 @@ pub fn runtime_link_search_bounded(
             limits.file_bytes
         ));
     }
-    let mut magic = [0u8; 4];
-    match std::io::Read::read_exact(&mut file, &mut magic) {
-        Ok(()) if magic == EI_MAG => {}
-        Ok(()) => {
-            return Ok(RuntimeLinkSearch {
-                file_bytes: metadata.len(),
-                kind: RuntimeElfKind::NotElf,
-                executable: false,
-                interpreter: None,
-                run_paths: Vec::new(),
-                run_path_kind: RuntimeRunPathKind::None,
-                needed: Vec::new(),
-            });
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Ok(RuntimeLinkSearch {
-                file_bytes: metadata.len(),
-                kind: RuntimeElfKind::NotElf,
-                executable: false,
-                interpreter: None,
-                run_paths: Vec::new(),
-                run_path_kind: RuntimeRunPathKind::None,
-                needed: Vec::new(),
-            });
-        }
-        Err(error) => return Err(format!("read {}: {error}", path.display())),
-    }
-    let mut bytes = magic.to_vec();
-    // Four bytes are already in `magic`; `file_bytes - 3` reads one byte
+    let mut bytes = EI_MAG.to_vec();
+    // Four bytes are already read; `file_bytes - 3` reads one byte
     // beyond the admitted size so concurrent growth is detected without an
     // unbounded read.
     std::io::Read::read_to_end(
@@ -1289,6 +1293,14 @@ mod tests {
         ] {
             assert!(runtime_link_search_bounded(&file, limited).is_err());
         }
+
+        // What is not ELF is not read, so its size is no matter.
+        let other = std::fs::File::create(&file).unwrap();
+        other.set_len(limits.file_bytes + 1).unwrap();
+        assert_eq!(
+            runtime_link_search_bounded(&file, limits).unwrap().kind,
+            RuntimeElfKind::NotElf
+        );
 
         let mut invalid_version = bytes.clone();
         invalid_version[6] = 0;

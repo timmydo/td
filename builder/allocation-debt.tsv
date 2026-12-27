@@ -197,7 +197,7 @@ engine/src/dynamic_application.rs	heap-owner	5
 engine/src/dynamic_application.rs	unchecked-growth-or-clone	35
 engine/src/elf.rs	allocating-constructor	1
 engine/src/elf.rs	allocating-conversion	11
-engine/src/elf.rs	allocation-macro	68
+engine/src/elf.rs	allocation-macro	67
 engine/src/elf.rs	unchecked-growth-or-clone	6
 engine/src/elf_edit.rs	allocating-constructor	1
 engine/src/elf_edit.rs	allocating-conversion	2
@@ -246,11 +246,11 @@ engine/src/native_cache.rs	allocating-conversion	1
 engine/src/native_cache.rs	allocation-macro	1
 engine/src/native_cache.rs	unchecked-growth-or-clone	2
 engine/src/ostree.rs	allocating-constructor	9
-engine/src/ostree.rs	allocating-conversion	33
-engine/src/ostree.rs	allocation-macro	77
+engine/src/ostree.rs	allocating-conversion	31
+engine/src/ostree.rs	allocation-macro	76
 engine/src/ostree.rs	unchecked-growth-or-clone	22
 engine/src/ostree_deploy.rs	allocating-constructor	1
-engine/src/ostree_deploy.rs	allocating-conversion	31
+engine/src/ostree_deploy.rs	allocating-conversion	32
 engine/src/ostree_deploy.rs	allocation-macro	55
 engine/src/ostree_deploy.rs	unchecked-growth-or-clone	13
 engine/src/permissions.rs	allocating-conversion	10
@@ -285,8 +285,8 @@ engine/src/xz.rs	allocating-conversion	58
 engine/src/xz.rs	allocation-macro	34
 engine/src/xz.rs	unchecked-growth-or-clone	8
 net/src/app.rs	allocating-constructor	1
-net/src/app.rs	allocating-conversion	110
-net/src/app.rs	allocation-macro	106
+net/src/app.rs	allocating-conversion	114
+net/src/app.rs	allocation-macro	108
 net/src/app.rs	heap-owner	2
 net/src/app.rs	unchecked-growth-or-clone	27
 net/src/base64.rs	allocating-constructor	1
@@ -331,7 +331,8 @@ net/src/git_remote.rs	allocation-macro	65
 net/src/git_remote.rs	heap-owner	2
 net/src/git_remote.rs	unchecked-growth-or-clone	55
 net/src/http.rs	allocating-conversion	5
-net/src/http.rs	allocation-macro	38
+net/src/http.rs	allocation-macro	45
+net/src/http.rs	unchecked-growth-or-clone	1
 net/src/launch.rs	allocating-conversion	19
 net/src/launch.rs	allocation-macro	22
 net/src/launch.rs	unchecked-growth-or-clone	7
@@ -343,8 +344,8 @@ net/src/openpgp.rs	allocating-conversion	11
 net/src/openpgp.rs	allocation-macro	22
 net/src/openpgp.rs	unchecked-growth-or-clone	10
 net/src/ostree.rs	allocating-constructor	5
-net/src/ostree.rs	allocating-conversion	74
-net/src/ostree.rs	allocation-macro	112
+net/src/ostree.rs	allocating-conversion	69
+net/src/ostree.rs	allocation-macro	114
 net/src/ostree.rs	unchecked-growth-or-clone	23
 net/src/release/cache.rs	allocating-conversion	12
 net/src/release/cache.rs	unchecked-growth-or-clone	7
@@ -417,7 +418,7 @@ net/src/test_https.rs	allocation-macro	62
 net/src/test_https.rs	heap-owner	6
 net/src/test_https.rs	unchecked-growth-or-clone	38
 net/src/transport/conn.rs	allocating-conversion	5
-net/src/transport/conn.rs	allocation-macro	3
+net/src/transport/conn.rs	allocation-macro	4
 net/src/transport/conn.rs	heap-owner	5
 net/src/transport/h2.rs	allocating-constructor	1
 net/src/transport/h2.rs	allocating-conversion	17
@@ -1899,8 +1900,7 @@ td-inflate/src/deflate.rs	allocating-constructor	1
 td-inflate/src/deflate.rs	allocating-conversion	1
 td-inflate/src/deflate.rs	allocation-macro	1
 td-inflate/src/deflate.rs	unchecked-growth-or-clone	9
-td-inflate/src/gzip.rs	allocating-conversion	5
-td-inflate/src/gzip.rs	allocation-macro	4
+td-inflate/src/gzip.rs	allocating-conversion	4
 td-inflate/src/gzip.rs	heap-owner	1
 td-inflate/src/gzip.rs	unchecked-growth-or-clone	4
 td-init/src/bootmenu.rs	allocating-conversion	4

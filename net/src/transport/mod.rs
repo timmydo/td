@@ -30,7 +30,7 @@ use td_h1::response::{Asked, Framing, Parsed};
 mod conn;
 pub(crate) mod h2;
 
-pub(crate) use conn::{Conn, Family};
+pub(crate) use conn::{Conn, Family, Pace};
 use conn::{Deadline, Negotiated};
 
 /// Open a dedicated HTTP/1.1 TLS connection for an upgrade. There is no
@@ -253,6 +253,8 @@ pub(crate) struct Client {
     lookup: conn::Lookup,
     /// The longest a name lookup may take, within the deadline.
     resolve: Option<Duration>,
+    /// The least a connection brings while it is waited for, if any.
+    pace: Option<Pace>,
     /// The default `user-agent`, or none sent.
     user_agent: Option<String>,
     /// The addresses connected to, in place of the platform's lookup.
@@ -285,6 +287,7 @@ impl Client {
             family: conn::Family::Any,
             lookup: conn::platform_lookup,
             resolve: None,
+            pace: None,
             user_agent: Some(USER_AGENT.to_string()),
             resolver: None,
             unix: None,
@@ -382,6 +385,15 @@ impl Client {
     pub(crate) fn with_resolve(self, bound: Duration) -> Client {
         Client {
             resolve: Some(bound),
+            ..self
+        }
+    }
+
+    /// Hold every connection to `pace` (`Pace`). HTTP/2 connections are held to
+    /// their deadlines alone (`h2_route`).
+    pub(crate) fn with_pace(self, pace: Pace) -> Client {
+        Client {
+            pace: Some(pace),
             ..self
         }
     }
@@ -567,6 +579,7 @@ impl Client {
             until: deadline.0,
             read: timing.read,
             write: timing.write,
+            pace: self.pace,
         };
         let asked = if method == "HEAD" {
             Asked::Head
@@ -792,6 +805,7 @@ impl Client {
                 until: Some(setup_until),
                 read: timing.read,
                 write: timing.write,
+                pace: self.pace,
             },
         ))
     }
@@ -836,6 +850,7 @@ impl Client {
                 until: deadline.0,
                 read: timing.read,
                 write: timing.write,
+                pace: self.pace,
             },
         ))
     }
@@ -1336,6 +1351,16 @@ fn short() -> io::Error {
 
 impl Read for Body {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let made = self.decoded(buf)?;
+        if let Some(conn) = &self.conn {
+            conn.brought(made)?;
+        }
+        Ok(made)
+    }
+}
+
+impl Body {
+    fn decoded(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }

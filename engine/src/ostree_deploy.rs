@@ -9,20 +9,19 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Take, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use crate::nar::{O_NOFOLLOW, O_NONBLOCK};
 use crate::ostree::{
-    self, ArchiveFileKind, Checksum, Dirtree, GraphLimits, ObjectKey, ObjectKind, GRAPH_LIMITS,
+    self, ArchiveFileKind, ArchiveFileReader, Checksum, Dirtree, GraphLimits, ObjectKey,
+    ObjectKind, GRAPH_LIMITS,
 };
 
-const REGULAR_TYPE: u32 = 0o100000;
-const SYMLINK_TYPE: u32 = 0o120000;
-const FILE_TYPE_MASK: u32 = 0o170000;
 const EMLINK: i32 = 31;
 const EINVAL: i32 = 22;
 const ENOSYS: i32 = 38;
@@ -320,7 +319,8 @@ fn object_path(cache: &Path, key: ObjectKey) -> Result<PathBuf, String> {
     Ok(cache.join(key.relative_path()?))
 }
 
-fn read_object(cache: &Path, key: ObjectKey, budget: &mut Budget) -> Result<Vec<u8>, String> {
+/// One cached object, opened as what was admitted and read no further than it.
+fn open_object(cache: &Path, key: ObjectKey, budget: &mut Budget) -> Result<Take<File>, String> {
     let path = object_path(cache, key)?;
     let metadata = fs::symlink_metadata(&path)
         .map_err(|error| format!("stat OSTree object {}: {error}", path.display()))?;
@@ -333,21 +333,44 @@ fn read_object(cache: &Path, key: ObjectKey, budget: &mut Budget) -> Result<Vec<
             path.display()
         ));
     }
-    let capacity = usize::try_from(metadata.len())
-        .map_err(|_| format!("OSTree object {} is too large for memory", path.display()))?;
-    let mut bytes = Vec::with_capacity(capacity);
-    File::open(&path)
-        .map_err(|error| format!("open OSTree object {}: {error}", path.display()))?
-        .take(key.kind.max_transfer()?.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read OSTree object {}: {error}", path.display()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+    budget.admit_object(key, metadata.len())?;
+    open_admitted(&path, metadata.len())
+}
+
+/// Open `path`, which was a regular file of `length` bytes when it was
+/// admitted and must be one still.
+fn open_admitted(path: &Path, length: u64) -> Result<Take<File>, String> {
+    let named = |error| format!("open OSTree object {}: {error}", path.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .map_err(named)?;
+    let opened = file.metadata().map_err(named)?;
+    if !opened.is_file() || opened.len() != length {
         return Err(format!(
-            "OSTree object {} changed while reading",
+            "OSTree object {} changed while opening",
             path.display()
         ));
     }
-    budget.admit_object(key, metadata.len())?;
+    Ok(file.take(length))
+}
+
+/// One metadata object whole.
+fn read_object(cache: &Path, key: ObjectKey, budget: &mut Budget) -> Result<Vec<u8>, String> {
+    let mut file = open_object(cache, key, budget)?;
+    let length = file.limit();
+    let capacity =
+        usize::try_from(length).map_err(|_| "OSTree object is too large for memory".to_string())?;
+    let mut bytes = Vec::with_capacity(capacity);
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("read OSTree object {}: {error}", key.checksum.to_hex()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != length {
+        return Err(format!(
+            "OSTree object {} changed while reading",
+            key.checksum.to_hex()
+        ));
+    }
     Ok(bytes)
 }
 
@@ -586,29 +609,49 @@ fn make_directories(root: &Path, paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn write_regular_blob(path: &Path, contents: &[u8], executable: bool) -> Result<(), String> {
+/// Create the deploy file `path` with what `write` gives it. `write` fails
+/// with its own words; the staging tree it stands in is then removed.
+fn write_regular_blob(
+    path: &Path,
+    executable: bool,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(path)
-        .map_err(|error| format!("create deploy file {}: {error}", path.display()))?;
-    file.write_all(contents)
-        .map_err(|error| format!("write deploy file {}: {error}", path.display()))?;
+        .map_err(|error| {
+            let advice = full_disk_advice(&error);
+            format!("create deploy file {}: {error}{advice}", path.display())
+        })?;
+    write(&mut file)?;
     fs::set_permissions(
         path,
         fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
     )
     .map_err(|error| format!("chmod deploy file {}: {error}", path.display()))?;
     set_epoch(&file, path)?;
-    file.sync_all()
-        .map_err(|error| format!("sync deploy file {}: {error}", path.display()))
+    file.sync_all().map_err(|error| write_error(path, &error))
+}
+
+fn write_error(path: &Path, error: &std::io::Error) -> String {
+    let advice = full_disk_advice(error);
+    format!("write deploy file {}: {error}{advice}", path.display())
+}
+
+/// What to do about `error` when the disk is full, to follow its own words.
+pub fn full_disk_advice(error: &std::io::Error) -> &'static str {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        "; free some space on this disk and try again"
+    } else {
+        ""
+    }
 }
 
 fn link_regular_blob_with<Link>(
     blob: &Path,
     destination: &Path,
-    contents: &[u8],
     executable: bool,
     link: Link,
 ) -> Result<(), String>
@@ -618,7 +661,13 @@ where
     match link(blob, destination) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(EMLINK) => {
-            write_regular_blob(destination, contents, executable)
+            write_regular_blob(destination, executable, |file| {
+                let mut from = File::open(blob)
+                    .map_err(|error| format!("open deploy file {}: {error}", blob.display()))?;
+                std::io::copy(&mut from, file)
+                    .map(drop)
+                    .map_err(|error| write_error(destination, &error))
+            })
         }
         Err(error) => Err(format!(
             "link deploy file {} to {}: {error}",
@@ -628,13 +677,8 @@ where
     }
 }
 
-fn link_regular_blob(
-    blob: &Path,
-    destination: &Path,
-    contents: &[u8],
-    executable: bool,
-) -> Result<(), String> {
-    link_regular_blob_with(blob, destination, contents, executable, |source, target| {
+fn link_regular_blob(blob: &Path, destination: &Path, executable: bool) -> Result<(), String> {
+    link_regular_blob_with(blob, destination, executable, |source, target| {
         fs::hard_link(source, target)
     })
 }
@@ -654,21 +698,24 @@ fn materialize_files(
     let mut symlinks = 0usize;
     for (checksum, paths) in references {
         let key = ObjectKey::new(ObjectKind::File, checksum);
-        let bytes = read_object(cache, key, budget)?;
-        let logical = ostree::archive_file_logical_size(&bytes)?;
-        budget.admit_decoded(logical, paths.len())?;
-        let archive = ostree::decode_archive_file_verified(checksum, &bytes)?;
-        match archive.kind {
-            ArchiveFileKind::Regular(contents) => {
-                if archive.mode & FILE_TYPE_MASK != REGULAR_TYPE {
-                    return Err("authenticated OSTree regular file has inconsistent mode".into());
-                }
+        let file = open_object(cache, key, budget)?;
+        let archive = ArchiveFileReader::open(file)?;
+        budget.admit_decoded(archive.logical_size(), paths.len())?;
+        match archive.kind() {
+            ArchiveFileKind::Regular(_) => {
                 let blob = staging.blobs.join(checksum.to_hex());
-                let executable = archive.mode & 0o111 != 0;
-                write_regular_blob(&blob, &contents, executable)?;
+                let executable = archive.mode() & 0o111 != 0;
+                write_regular_blob(&blob, executable, |file| {
+                    archive
+                        .verify(checksum, |part| {
+                            file.write_all(part)
+                                .map_err(|error| write_error(&blob, &error))
+                        })
+                        .map(drop)
+                })?;
                 for task in paths {
                     let destination = staging.tree.join(&task.path);
-                    link_regular_blob(&blob, &destination, &contents, executable)?;
+                    link_regular_blob(&blob, &destination, executable)?;
                     regular_files = regular_files
                         .checked_add(1)
                         .ok_or_else(|| "OSTree regular-file count overflow".to_string())?;
@@ -677,9 +724,7 @@ fn materialize_files(
                     .map_err(|error| format!("remove deploy blob {}: {error}", blob.display()))?;
             }
             ArchiveFileKind::Symlink(target) => {
-                if archive.mode & FILE_TYPE_MASK != SYMLINK_TYPE {
-                    return Err("authenticated OSTree symlink has inconsistent mode".into());
-                }
+                archive.verify(checksum, |_| Ok(()))?;
                 for task in paths {
                     validate_symlink_target(root, &task.path, &target)?;
                     let destination = staging.tree.join(&task.path);
@@ -1035,7 +1080,7 @@ mod tests {
         let mut archive = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
         archive.extend_from_slice(&[0; 4]);
         archive.extend_from_slice(&header);
-        if mode & FILE_TYPE_MASK == REGULAR_TYPE {
+        if mode & 0o170000 == 0o100000 {
             archive.extend_from_slice(&raw_stored(contents));
         }
 
@@ -1185,6 +1230,39 @@ mod tests {
             fs::write(path, bytes).unwrap();
         }
         cache
+    }
+
+    #[test]
+    fn an_object_that_changed_after_its_admission_is_not_opened() {
+        let root = test_root("changed-object");
+        let path = root.join("object");
+        fs::write(&path, b"four").unwrap();
+        let mut whole = Vec::new();
+        let mut file = open_admitted(&path, 4).unwrap();
+        // What is appended to the open file is not read.
+        fs::write(&path, b"four and more").unwrap();
+        file.read_to_end(&mut whole).unwrap();
+        assert_eq!(whole, b"four");
+
+        let changed = |length| open_admitted(&path, length).unwrap_err();
+        assert!(changed(4).contains("changed while opening"));
+        assert!(changed(14).contains("changed while opening"));
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let error = open_admitted(&link, 13).unwrap_err();
+        assert!(error.contains("open OSTree object"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_says_what_to_do() {
+        const ENOSPC: i32 = 28;
+        let error = |errno| {
+            let error = std::io::Error::from_raw_os_error(errno);
+            write_error(Path::new("/deploy/file"), &error)
+        };
+        assert!(error(ENOSPC).ends_with("; free some space on this disk and try again"));
+        assert!(!error(EINVAL).contains("free some space"));
     }
 
     #[test]
@@ -1349,9 +1427,12 @@ mod tests {
         let root = test_root("hard-link-fallback");
         let blob = root.join("blob");
         let destination = root.join("copy");
-        write_regular_blob(&blob, b"fallback", true).unwrap();
+        write_regular_blob(&blob, true, |file| {
+            file.write_all(b"fallback").map_err(|e| e.to_string())
+        })
+        .unwrap();
 
-        link_regular_blob_with(&blob, &destination, b"fallback", true, |_, _| {
+        link_regular_blob_with(&blob, &destination, true, |_, _| {
             Err(std::io::Error::from_raw_os_error(EMLINK))
         })
         .unwrap();
@@ -1664,6 +1745,31 @@ mod tests {
                 .file_name()
                 .to_string_lossy()
                 .starts_with(".td-ostree-materialize-")));
+
+        // A file is on the disk before its checksum tells; it goes again.
+        let (file, mut file_bytes) = archive_file(0o100644, "", &[7; 60_000]);
+        let at = file_bytes.len() - 1;
+        file_bytes[at] ^= 1;
+        let fixture_file = self::fixture(exact_ref, vec![("file".into(), file, file_bytes)]);
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let cache_file = write_fixture(&other, &fixture_file);
+        let error = materialize(
+            &cache_file,
+            exact_ref,
+            &fixture_file.commit.to_hex(),
+            &fixture_file.content.to_hex(),
+            &other.join("deploy"),
+            rename_absent,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.contains("OSTree file checksum mismatch"), "{error}");
+        let left: Vec<_> = fs::read_dir(&other)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(left, [cache_file]);
 
         let commit_path =
             object_path(&cache, ObjectKey::new(ObjectKind::Commit, fixture.commit)).unwrap();

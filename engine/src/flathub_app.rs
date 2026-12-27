@@ -349,6 +349,8 @@ pub const CACHE_ENTRIES: &[&str] = &[
 ];
 /// A deploy's tree, below `deploy/<commit>/`.
 pub const FILES: &str = "files";
+/// The regular-file bytes of that tree, in decimal, beside it.
+pub const SIZE: &str = "size";
 
 pub const MAX_STATE_BYTES: usize = 4096;
 const SELECTION_FORMAT: &str = "format=1";

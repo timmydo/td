@@ -18,10 +18,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use td_engine::ostree::{
-    self, ArchiveFileKind, Checksum, Commit, DirectoryEntry, Dirtree, GraphLimits, ObjectKey,
-    ObjectKind, GRAPH_LIMITS, MAX_ARCHIVE_FILE_BYTES, MAX_GRAPH_DECODED_BYTES, MAX_GRAPH_OBJECTS,
+    self, ArchiveFileKind, ArchiveFileReader, Checksum, Commit, DirectoryEntry, Dirtree,
+    GraphLimits, ObjectKey, ObjectKind, GRAPH_LIMITS, MAX_GRAPH_DECODED_BYTES, MAX_GRAPH_OBJECTS,
     MAX_GRAPH_PATHS, MAX_GRAPH_TOTAL_PATH_BYTES, MAX_GRAPH_TRANSFER_BYTES,
 };
+use td_engine::sha256::{to_base16, Sha256};
 
 const MAX_FETCH_WORKERS: usize = 16;
 const MAX_FILE_FETCH_WORKERS: usize = 8;
@@ -31,7 +32,6 @@ const OWNER_NAME: &str = "td-ostree-cache.v1";
 const OWNER_STAGING_NAME: &str = "td-ostree-cache.v1.staging";
 const RESERVATION_NAME: &str = "reservation";
 const MAX_OWNER_BYTES: u64 = 4 * 1024;
-const MAX_GRAPH_FETCH_TIME: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AcquireSpec {
@@ -125,8 +125,9 @@ struct FetchPolicy<'a> {
     feed: Option<&'a str>,
     mode: FetchMode,
     limits: GraphLimits,
-    deadline: Option<Instant>,
     progress: Option<&'a Progress>,
+    /// Set when one worker fails, which ends the others' downloads.
+    stop: Option<&'a AtomicBool>,
 }
 
 /// One graph acquisition's progress, for a reader on another thread: the
@@ -295,6 +296,27 @@ fn read_regular_with_metadata(
     max_bytes: u64,
     metadata: &fs::Metadata,
 ) -> Result<Vec<u8>, String> {
+    let file = open_regular_with_metadata(path, max_bytes, metadata)?;
+    let capacity = usize::try_from(metadata.len())
+        .map_err(|_| format!("OSTree object {} is too large for memory", path.display()))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+        return Err(format!(
+            "OSTree object {} changed while reading",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn open_regular_with_metadata(
+    path: &Path,
+    max_bytes: u64,
+    metadata: &fs::Metadata,
+) -> Result<fs::File, String> {
     if !metadata.file_type().is_file() {
         return Err(format!(
             "OSTree object {} is not a regular file",
@@ -319,50 +341,31 @@ fn read_regular_with_metadata(
             path.display()
         ));
     }
-    let capacity = usize::try_from(metadata.len())
-        .map_err(|_| format!("OSTree object {} is too large for memory", path.display()))?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+    Ok(file)
+}
+
+/// One cached file object, to be read a part at a time and no further than
+/// the size it was admitted with: only `ArchiveFileReader::verify` tells
+/// whether it is the one asked for.
+fn open_file_object(path: &Path, transfer_bytes: u64) -> Result<std::io::Take<fs::File>, String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if transfer_bytes != metadata.len() {
         return Err(format!(
-            "OSTree object {} changed while reading",
+            "OSTree object {} changed between admission and authentication",
             path.display()
         ));
     }
-    Ok(bytes)
+    let file = open_regular_with_metadata(path, ObjectKind::File.max_transfer()?, &metadata)?;
+    Ok(file.take(transfer_bytes))
 }
 
-fn authenticate_object(
-    key: ObjectKey,
-    bytes: &[u8],
-) -> Result<(u64, Option<FileNodeKind>), String> {
+fn authenticate_object(key: ObjectKey, bytes: &[u8]) -> Result<(), String> {
     match key.kind {
-        ObjectKind::Commit => {
-            let _ = ostree::parse_commit_verified(key.checksum, bytes)?;
-            Ok((0, None))
-        }
-        ObjectKind::Dirtree => {
-            let _ = ostree::parse_dirtree_verified(key.checksum, bytes)?;
-            Ok((0, None))
-        }
-        ObjectKind::Dirmeta => {
-            let _ = ostree::parse_dirmeta_verified(key.checksum, bytes)?;
-            Ok((0, None))
-        }
-        ObjectKind::File => {
-            let file = ostree::decode_archive_file_verified(key.checksum, bytes)?;
-            let (size, kind) = match file.kind {
-                ArchiveFileKind::Regular(contents) => (contents.len(), FileNodeKind::Regular),
-                ArchiveFileKind::Symlink(target) => (target.len(), FileNodeKind::Symlink),
-            };
-            Ok((
-                u64::try_from(size)
-                    .map_err(|_| "OSTree file payload size does not fit u64".to_string())?,
-                Some(kind),
-            ))
-        }
+        ObjectKind::Commit => ostree::parse_commit_verified(key.checksum, bytes).map(drop),
+        ObjectKind::Dirtree => ostree::parse_dirtree_verified(key.checksum, bytes).map(drop),
+        ObjectKind::Dirmeta => ostree::parse_dirmeta_verified(key.checksum, bytes).map(drop),
+        ObjectKind::File => Err("OSTree file object is not metadata".into()),
     }
 }
 
@@ -407,16 +410,13 @@ fn prepare_object(
         Ok(_) | Err(_) => {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("mkdir {}: {error}", parent.display()))?;
-            let deadline = policy
-                .deadline
-                .ok_or_else(|| "OSTree network fetch has no absolute graph deadline".to_string())?;
-            let downloaded = crate::http::get_to_file_accounted_no_redirects_before(
+            let downloaded = crate::http::get_object_to_file(
                 &object_url(spec, key, policy.feed)?,
                 &path,
                 max_transfer,
                 transfer_budget,
                 policy.limits.transfer_bytes,
-                deadline,
+                policy.stop,
             )?;
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|error| format!("stat {}: {error}", path.display()))?;
@@ -471,13 +471,13 @@ fn finish_object(
             path.display()
         ));
     }
-    let (payload_bytes, file_kind) = authenticate_object(key, &bytes)?;
+    authenticate_object(key, &bytes)?;
     seal_fetched_object(&path, mode)?;
     Ok(ObjectRecord {
         key,
         transfer_bytes,
-        payload_bytes,
-        file_kind,
+        payload_bytes: 0,
+        file_kind: None,
     })
 }
 
@@ -491,14 +491,9 @@ fn finish_file_object(
     limits: GraphLimits,
 ) -> Result<ObjectRecord, String> {
     let path = object_path(root, key)?;
-    let bytes = read_regular_bounded(&path, key.kind.max_transfer()?)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != transfer_bytes {
-        return Err(format!(
-            "OSTree object {} changed between admission and authentication",
-            path.display()
-        ));
-    }
-    let payload_bytes = ostree::archive_file_logical_size(&bytes)?;
+    let file = open_file_object(&path, transfer_bytes)?;
+    let archive = ArchiveFileReader::open(file)?;
+    let payload_bytes = archive.logical_size();
     let logical = payload_bytes
         .checked_mul(references)
         .ok_or_else(|| "OSTree graph decoded byte count overflow".to_string())?;
@@ -511,17 +506,17 @@ fn finish_file_object(
             limits.decoded_bytes
         ));
     }
-    let (authenticated_bytes, file_kind) = authenticate_object(key, &bytes)?;
-    if authenticated_bytes != payload_bytes {
-        return Err("OSTree archive admission and authentication sizes disagree".into());
-    }
+    let file_kind = match archive.verify(key.checksum, |_| Ok(()))?.kind {
+        ArchiveFileKind::Regular(_) => FileNodeKind::Regular,
+        ArchiveFileKind::Symlink(_) => FileNodeKind::Symlink,
+    };
     *decoded_bytes = next;
     seal_fetched_object(&path, mode)?;
     Ok(ObjectRecord {
         key,
         transfer_bytes,
         payload_bytes,
-        file_kind,
+        file_kind: Some(file_kind),
     })
 }
 
@@ -536,12 +531,13 @@ fn fetch_object(
     finish_object(root, key, transfer_bytes, policy.mode)
 }
 
-fn record_worker_error(error: &Mutex<Option<String>>, message: String) {
+/// Keep the first failure, then end the others: what those say of being ended
+/// comes after it.
+fn fail_workers(error: &Mutex<Option<String>>, stop: &AtomicBool, message: String) {
     if let Ok(mut slot) = error.lock() {
-        if slot.is_none() {
-            *slot = Some(message);
-        }
+        slot.get_or_insert(message);
     }
+    stop.store(true, Ordering::Release);
 }
 
 fn fetch_objects(
@@ -559,6 +555,10 @@ fn fetch_objects(
     }
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let policy = FetchPolicy {
+        stop: Some(&stop),
+        ..policy
+    };
     let results = Mutex::new(Vec::with_capacity(keys.len()));
     let error = Mutex::new(None);
     let workers = keys.len().min(MAX_FETCH_WORKERS);
@@ -579,17 +579,16 @@ fn fetch_objects(
                             Progress::fetched(policy.progress);
                         }
                         Err(_) => {
-                            stop.store(true, Ordering::Release);
-                            record_worker_error(
+                            fail_workers(
                                 &error,
+                                &stop,
                                 "OSTree fetch result lock was poisoned".into(),
                             );
                             return;
                         }
                     },
                     Err(message) => {
-                        stop.store(true, Ordering::Release);
-                        record_worker_error(&error, message);
+                        fail_workers(&error, &stop, message);
                         return;
                     }
                 }
@@ -633,6 +632,10 @@ fn fetch_file_objects(
     }
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let policy = FetchPolicy {
+        stop: Some(&stop),
+        ..policy
+    };
     let prepared = Mutex::new(Vec::with_capacity(keys.len()));
     let error = Mutex::new(None);
     let workers = keys.len().min(MAX_FILE_FETCH_WORKERS);
@@ -653,17 +656,16 @@ fn fetch_file_objects(
                             Progress::fetched(policy.progress);
                         }
                         Err(_) => {
-                            stop.store(true, Ordering::Release);
-                            record_worker_error(
+                            fail_workers(
                                 &error,
+                                &stop,
                                 "OSTree file fetch result lock was poisoned".into(),
                             );
                             return;
                         }
                     },
                     Err(message) => {
-                        stop.store(true, Ordering::Release);
-                        record_worker_error(&error, message);
+                        fail_workers(&error, &stop, message);
                         return;
                     }
                 }
@@ -689,9 +691,8 @@ fn fetch_file_objects(
     prepared.sort_by_key(|(key, _)| *key);
 
     let mut records = Vec::with_capacity(prepared.len());
-    // Archive authentication can hold both a 257 MiB transfer and a 256 MiB
-    // decoded file. Keep that work serial even though the constant-memory HTTP
-    // downloads above are concurrent.
+    // One at a time: a graph past its decoded bound then ends at the first
+    // file past it, with no later one read.
     for (key, transfer_bytes) in prepared {
         let references = references
             .get(&key.checksum)
@@ -931,17 +932,10 @@ fn build_graph(
 /// An upstream Flathub fetch also requires Flathub's signature on the pinned
 /// commit. Feed transport and cache reuse fetch none; the reviewed commit
 /// checksum is the only authority there.
-fn require_flathub_signature(
-    spec: &AcquireSpec,
-    root: &Path,
-    policy: FetchPolicy<'_>,
-) -> Result<(), String> {
+fn require_flathub_signature(spec: &AcquireSpec, root: &Path) -> Result<(), String> {
     if !spec.signed {
         return Ok(());
     }
-    let deadline = policy
-        .deadline
-        .ok_or_else(|| "OSTree network fetch has no absolute graph deadline".to_string())?;
     let commit_path = object_path(root, ObjectKey::new(ObjectKind::Commit, spec.commit))?;
     let commit_bytes = read_regular_bounded(&commit_path, ObjectKind::Commit.max_transfer()?)?;
     let checksum = spec.commit.to_hex();
@@ -950,10 +944,8 @@ fn require_flathub_signature(
     let download = root.join("commitmeta.download");
     let limit = ostree::MAX_COMMITMETA_BYTES as u64;
     let budget = AtomicU64::new(0);
-    let fetched = crate::http::get_to_file_accounted_no_redirects_before(
-        &url, &download, limit, &budget, limit, deadline,
-    )
-    .and_then(|_| read_regular_bounded(&download, limit));
+    let fetched = crate::http::get_object_to_file(&url, &download, limit, &budget, limit, None)
+        .and_then(|_| read_regular_bounded(&download, limit));
     let _ = fs::remove_file(&download);
     let commitmeta = fetched?;
     let now = std::time::SystemTime::now()
@@ -1002,20 +994,12 @@ fn build_graph_from(
     feed: Option<&str>,
     progress: Option<&Progress>,
 ) -> Result<(GraphStats, String), String> {
-    let deadline = match mode {
-        FetchMode::FetchMissing => Some(
-            Instant::now()
-                .checked_add(MAX_GRAPH_FETCH_TIME)
-                .ok_or_else(|| "OSTree graph deadline overflow".to_string())?,
-        ),
-        FetchMode::CacheOnly => None,
-    };
     let policy = FetchPolicy {
         feed,
         mode,
         limits,
-        deadline,
         progress,
+        stop: None,
     };
     let own_budget = AtomicU64::new(0);
     let transfer_budget = match progress {
@@ -1036,7 +1020,7 @@ fn build_graph_from(
     )?;
     let commit = parse_cached_commit(root, spec.commit)?;
     if policy.feed.is_none() && policy.mode == FetchMode::FetchMissing {
-        require_flathub_signature(spec, root, policy)?;
+        require_flathub_signature(spec, root)?;
     }
 
     add_new_objects(
@@ -1335,8 +1319,7 @@ fn parse_manifest(
             return Err("OSTree graph object kind and file node kind disagree".into());
         }
         let max_payload = if kind == ObjectKind::File {
-            u64::try_from(MAX_ARCHIVE_FILE_BYTES)
-                .map_err(|_| "OSTree file payload limit does not fit u64".to_string())?
+            MAX_GRAPH_DECODED_BYTES
         } else {
             0
         };
@@ -1874,13 +1857,22 @@ pub(crate) fn export_feed(
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| format!("decode {}: {error}", manifest_path.display()))?;
     let (_, objects) = parse_manifest(spec, text)?;
+    feed_serves(spec, &objects)?;
     for record in objects {
         let source = object_path(destination, record.key)?;
-        let bytes = read_regular_bounded(&source, record.key.kind.max_transfer()?)?;
-        authenticate_object(record.key, &bytes)?;
         // filez identity hashes decoded content; the sidecar seals transport bytes.
-        let checksum = crate::feed::hex_sha256(&bytes);
-        drop(bytes);
+        let checksum = if record.key.kind == ObjectKind::File {
+            let mut sealed = Sealed {
+                file: open_file_object(&source, record.transfer_bytes)?,
+                hasher: Sha256::new(),
+            };
+            ArchiveFileReader::open(&mut sealed)?.verify(record.key.checksum, |_| Ok(()))?;
+            to_base16(&sealed.hasher.finalize())
+        } else {
+            let bytes = read_regular_bounded(&source, record.key.kind.max_transfer()?)?;
+            authenticate_object(record.key, &bytes)?;
+            crate::feed::hex_sha256(&bytes)
+        };
         // Reopen through the shared locked publisher; its checksum gates source races.
         crate::feed::export_verified_file(
             &source,
@@ -1889,6 +1881,36 @@ pub(crate) fn export_feed(
         )?;
     }
     Ok(stats)
+}
+
+/// Whether the feed can serve every object, asked before the first is
+/// exported: the feed takes no file over its own bound.
+fn feed_serves(spec: &AcquireSpec, objects: &[ObjectRecord]) -> Result<(), String> {
+    let most = crate::feed::MAX_ARTIFACT_BYTES;
+    match objects.iter().find(|record| record.transfer_bytes > most) {
+        None => Ok(()),
+        Some(record) => Err(format!(
+            "{} cannot go through a feed: its file {} has {} bytes and a feed serves at most {} GiB in one file; nothing was exported, install it from its repository without a feed",
+            spec.exact_ref,
+            record.key.checksum.to_hex(),
+            record.transfer_bytes,
+            most >> 30
+        )),
+    }
+}
+
+/// A file that hashes the bytes read of it.
+struct Sealed {
+    file: std::io::Take<File>,
+    hasher: Sha256,
+}
+
+impl Read for Sealed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.hasher.update(buffer.get(..count).unwrap_or_default());
+        Ok(count)
+    }
 }
 
 /// Acquire and transactionally publish an exact deploy graph.
@@ -2787,6 +2809,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_manifest_holds_a_graph_up_to_the_disk_bounds_and_none_past_them() {
+        let (spec, _) = synthetic_graph("app/org.example.Fixture/x86_64/stable");
+        let manifest = |payload_bytes, transfer_bytes| {
+            let key = ObjectKey::new(ObjectKind::File, spec.commit);
+            let record = ObjectRecord {
+                key,
+                transfer_bytes,
+                payload_bytes,
+                file_kind: Some(FileNodeKind::Regular),
+            };
+            let stats = GraphStats {
+                objects: 1,
+                paths: 1,
+                directories: 0,
+                regular_files: 1,
+                symlinks: 0,
+                path_bytes: 4,
+                decoded_bytes: payload_bytes,
+                transfer_bytes,
+            };
+            parse_manifest(
+                &spec,
+                &render_manifest(&spec, stats, &BTreeMap::from([(key, record)])),
+            )
+        };
+        let (decoded, transfer) = (MAX_GRAPH_DECODED_BYTES, MAX_GRAPH_TRANSFER_BYTES);
+        // One file may be all of it.
+        assert!(manifest(decoded, transfer).is_ok());
+        assert!(manifest(decoded + 1, transfer).is_err());
+        assert!(manifest(decoded, transfer + 1).is_err());
+    }
+
+    #[test]
     fn acquisition_walks_authenticates_publishes_and_then_reuses() {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let exact_ref = "app/org.example.Fixture/x86_64/stable";
@@ -2933,6 +2988,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_export_refuses_a_file_the_feed_could_not_serve() {
+        let (spec, _) = synthetic_graph("app/org.example.Fixture/x86_64/stable");
+        let record = |transfer_bytes| ObjectRecord {
+            key: ObjectKey::new(ObjectKind::File, spec.commit),
+            transfer_bytes,
+            payload_bytes: 1,
+            file_kind: Some(FileNodeKind::Regular),
+        };
+        let most = crate::feed::MAX_ARTIFACT_BYTES;
+        assert!(feed_serves(&spec, &[record(1), record(most)]).is_ok());
+        let error = feed_serves(&spec, &[record(1), record(most + 1)]).unwrap_err();
+        assert!(error.contains("org.example.Fixture"), "{error}");
+        assert!(error.contains("install it from its repository"), "{error}");
+    }
+
+    #[test]
     fn whole_graph_limit_helpers_fail_at_small_boundaries() {
         let one = GraphLimits {
             objects: 1,
@@ -2986,12 +3057,86 @@ pub(crate) mod tests {
                 feed: None,
                 mode: FetchMode::CacheOnly,
                 limits: GRAPH_LIMITS,
-                deadline: None,
                 progress: None,
+                stop: None,
             },
         )
         .unwrap_err();
         assert!(error.contains("metadata fetch batch contains a file"));
+    }
+
+    #[test]
+    fn a_failed_file_ends_the_downloads_beside_it() {
+        let (mut spec, _) = synthetic_graph("app/org.example.Fixture/x86_64/stable");
+        let digit = |digit: &str| Checksum::from_hex(&digit.repeat(64)).unwrap();
+        let keys = ["a", "b"].map(|name| ObjectKey::new(ObjectKind::File, digit(name)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        spec.repository = format!("http://{}/repo", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Both are asked for before either is answered.
+            let mut asked: Vec<_> = (0..2)
+                .map(|_| {
+                    let (mut connection, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0u8];
+                        connection.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    let slow = String::from_utf8(request).unwrap().contains("/aa/");
+                    (slow, connection)
+                })
+                .collect();
+            asked.sort_by_key(|(slow, _)| !slow);
+            let [(true, slow), (false, missing)] = asked.as_mut_slice() else {
+                panic!("not the two files");
+            };
+            slow.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n")
+                .unwrap();
+            missing
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            // Never silent, and not done in the time of this test.
+            (0..2_000).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                slow.write_all(b"z").is_err()
+            })
+        });
+        let root = td_fs::TempDir::new("td-ostree-sibling").unwrap();
+        let transferred = AtomicU64::new(0);
+        let error = fetch_file_objects(
+            &spec,
+            &root,
+            &keys,
+            &BTreeMap::new(),
+            &transferred,
+            &mut 0,
+            FetchPolicy {
+                feed: None,
+                mode: FetchMode::FetchMissing,
+                limits: GRAPH_LIMITS,
+                progress: None,
+                stop: None,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("status 404"), "{error}");
+        assert!(server.join().unwrap(), "the download beside it went on");
+        assert_eq!(transferred.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_file_object_is_read_no_further_than_its_admitted_size() {
+        let root = td_fs::TempDir::new("td-ostree-grown").unwrap();
+        let path = root.join("object");
+        fs::write(&path, b"admitted").unwrap();
+        let mut object = open_file_object(&path, 8).unwrap();
+        let mut grown = OpenOptions::new().append(true).open(&path).unwrap();
+        grown.write_all(b" and more").unwrap();
+        let mut read = Vec::new();
+        object.read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"admitted");
+        assert!(open_file_object(&path, 8).is_err());
     }
 
     #[test]

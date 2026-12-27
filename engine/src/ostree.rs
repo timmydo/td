@@ -7,7 +7,9 @@
 //! framing offsets are always little-endian.
 
 use crate::{gzip, sha256};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::io::Read;
 
 pub const CHECKSUM_BYTES: usize = 32;
 pub const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
@@ -18,16 +20,22 @@ pub const MAX_COMMIT_ARRAY_ENTRIES: usize = 4_096;
 pub const MAX_COMMITMETA_BYTES: usize = 64 * 1024;
 pub const MAX_COMMIT_SIGNATURES: usize = 16;
 pub const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
-pub const MAX_ARCHIVE_INPUT_BYTES: usize = 257 * 1024 * 1024;
-pub const MAX_ARCHIVE_FILE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_ARCHIVE_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_SYMLINK_TARGET_BYTES: usize = 4 * 1024 - 1;
+/// The objects and paths of one graph, which are held in memory while it is
+/// walked: some 200 MiB at both bounds.
 pub const MAX_GRAPH_OBJECTS: usize = 300_000;
 pub const MAX_GRAPH_PATHS: usize = 262_144;
 pub const MAX_GRAPH_PATH_BYTES: usize = 4_095;
 pub const MAX_GRAPH_TOTAL_PATH_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_GRAPH_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_GRAPH_DECODED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// What one application or runtime may bring over the network and to the
+/// disk, any one of its files included. Files are streamed, so none of it is
+/// held in memory. The commit fixes the contents of every file but not how
+/// large it is, so this is how much a server that lies about a size can make
+/// td write before the checksum tells: room for a game of tens of GiB, and
+/// less than would fill a usual disk.
+pub const MAX_GRAPH_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub const MAX_GRAPH_DECODED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const MAX_GRAPH_DEPTH: usize = 256;
 
 /// Resource policy shared by OSTree acquisition and materialization.
@@ -136,7 +144,7 @@ impl ObjectKind {
 
     pub fn max_transfer(self) -> Result<u64, String> {
         let limit = match self {
-            Self::File => MAX_ARCHIVE_INPUT_BYTES,
+            Self::File => return Ok(MAX_GRAPH_TRANSFER_BYTES),
             Self::Commit | Self::Dirtree | Self::Dirmeta => MAX_METADATA_BYTES,
         };
         u64::try_from(limit).map_err(|_| "OSTree object limit does not fit u64".to_string())
@@ -324,9 +332,10 @@ pub struct ArchiveFile {
     pub kind: ArchiveFileKind,
 }
 
+/// A regular file by its size, or a symlink by its target.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ArchiveFileKind {
-    Regular(Vec<u8>),
+    Regular(u64),
     Symlink(String),
 }
 
@@ -337,15 +346,6 @@ struct ArchiveHeader {
     gid: u32,
     mode: u32,
     target: String,
-}
-
-/// Read the logical payload size declared by one structurally valid archive-z2
-/// object without inflating it. This is an admission aid, not authentication;
-/// callers must still use [`decode_archive_file_verified`] before trusting the
-/// object or its contents.
-pub fn archive_file_logical_size(bytes: &[u8]) -> Result<u64, String> {
-    let (header, body) = parse_archive_envelope(bytes)?;
-    admitted_archive_logical_size(&header, body)
 }
 
 pub fn verify_object(expected: Checksum, bytes: &[u8], what: &str) -> Result<(), String> {
@@ -663,105 +663,155 @@ fn parse_dirmeta(bytes: &[u8]) -> Result<Dirmeta, String> {
     Ok(Dirmeta { uid, gid, mode })
 }
 
-/// Decode and authenticate one archive-z2 `.filez` regular file or symlink.
+/// One archive-z2 `.filez` regular file or symlink, its header read and
+/// structurally admitted from `read`, nothing of it authenticated.
 ///
 /// Archive bytes are transport encoding, so their SHA-256 is not the object
 /// identity. The identity covers OSTree's canonical uncompressed content
-/// header followed by regular-file contents. Symlinks have no content body.
-pub fn decode_archive_file_verified(
-    expected: Checksum,
-    bytes: &[u8],
-) -> Result<ArchiveFile, String> {
-    let (header, body) = parse_archive_envelope(bytes)?;
-    let _ = admitted_archive_logical_size(&header, body)?;
+/// header followed by regular-file contents, which [`Self::verify`] reads.
+/// Symlinks have no content body.
+#[derive(Debug)]
+pub struct ArchiveFileReader<R> {
+    header: ArchiveHeader,
+    size: u64,
+    read: R,
+}
 
-    let kind = match header.mode & FILE_TYPE_MASK {
-        REGULAR_TYPE => {
-            let size = usize::try_from(header.size)
-                .map_err(|_| "archive file size does not fit usize".to_string())?;
-            let contents = gzip::decompress_raw_exact(
-                &crate::allocation::Alloc::UNLIMITED,
-                body,
-                size,
-                MAX_ARCHIVE_FILE_BYTES,
-            )
-            .map_err(|error| format!("archive file payload: {error}"))?;
-            verify_archive_content(expected, &header, &contents)?;
-            ArchiveFileKind::Regular(contents)
-        }
-        SYMLINK_TYPE => {
-            verify_archive_content(expected, &header, &[])?;
-            ArchiveFileKind::Symlink(header.target.clone())
-        }
-        kind => {
+impl<R: Read> ArchiveFileReader<R> {
+    pub fn open(mut read: R) -> Result<Self, String> {
+        let mut prefix = [0u8; 8];
+        exact(&mut read, &mut prefix, "archive header length")?;
+        let header_len = usize::try_from(u32_be(&prefix, 0, "archive header length")?)
+            .map_err(|_| "archive header length does not fit usize".to_string())?;
+        if header_len == 0 || header_len > MAX_ARCHIVE_HEADER_BYTES {
             return Err(format!(
-                "archive file mode {:#o} has refused file type {kind:#o}",
+                "archive header size must be in 1..={MAX_ARCHIVE_HEADER_BYTES} bytes"
+            ));
+        }
+        require_zero_padding(&prefix, 4, 8, "archive header alignment")?;
+        let mut header = [0u8; MAX_ARCHIVE_HEADER_BYTES];
+        let header = header
+            .get_mut(..header_len)
+            .ok_or("archive header length is out of bounds")?;
+        exact(&mut read, header, "archive header")?;
+        let header = parse_archive_header(header)?;
+        if header.mode & !ALLOWED_MODE_BITS != 0 {
+            return Err(format!(
+                "archive file mode {:#o} carries undefined bits",
                 header.mode
             ));
         }
-    };
+        if header.mode & SPECIAL_PERMISSION_BITS != 0 {
+            return Err(format!(
+                "archive file mode {:#o} carries setid or sticky permission bits",
+                header.mode
+            ));
+        }
+        let size = admitted_archive_logical_size(&header)?;
+        if header.mode & FILE_TYPE_MASK == SYMLINK_TYPE && some(&mut read, &mut [0])? != 0 {
+            return Err("archive symlink carries a content body".into());
+        }
+        Ok(Self { header, size, read })
+    }
 
-    Ok(ArchiveFile {
-        uid: header.uid,
-        gid: header.gid,
-        mode: header.mode,
-        kind,
-    })
+    /// The payload size the header declares: for admission, before
+    /// [`Self::verify`] finds out whether it is true.
+    pub fn logical_size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn mode(&self) -> u32 {
+        self.header.mode
+    }
+
+    pub fn kind(&self) -> ArchiveFileKind {
+        if self.header.mode & FILE_TYPE_MASK == SYMLINK_TYPE {
+            ArchiveFileKind::Symlink(self.header.target.clone())
+        } else {
+            ArchiveFileKind::Regular(self.size)
+        }
+    }
+
+    /// Hand a regular file's contents to `sink` a part at a time and
+    /// authenticate the object. No part is authentic before this returns
+    /// without an error, so on one the caller drops what it kept.
+    pub fn verify(
+        mut self,
+        expected: Checksum,
+        mut sink: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<ArchiveFile, String> {
+        let kind = self.kind();
+        let mut hasher = sha256::Sha256::new();
+        hasher.update(&canonical_content_header(&self.header)?);
+        if let ArchiveFileKind::Regular(size) = kind {
+            let size = usize::try_from(size)
+                .map_err(|_| "archive file size does not fit usize".to_string())?;
+            // The caller's own words, which the decoder's error cannot carry.
+            let why = Cell::new(None);
+            let stopped = |error| {
+                why.set(Some(error));
+                gzip::RawError::Message("stopped")
+            };
+            let read = &mut self.read;
+            let result = gzip::decompress_raw_exact(
+                &crate::allocation::Alloc::UNLIMITED,
+                |buffer| some(read, buffer).map_err(stopped),
+                &mut [0; 32 * 1024],
+                &mut [0; gzip::WINDOW_BYTES],
+                size,
+                |run| {
+                    hasher.update(run);
+                    sink(run).map_err(stopped)
+                },
+            );
+            if let Some(error) = why.take() {
+                return Err(error);
+            }
+            result.map_err(|error| format!("archive file payload: {error}"))?;
+        }
+        let actual = hasher.finalize();
+        if actual != expected.0 {
+            return Err(format!(
+                "OSTree file checksum mismatch: expected {}, got {}",
+                expected.to_hex(),
+                sha256::to_base16(&actual)
+            ));
+        }
+        Ok(ArchiveFile {
+            uid: self.header.uid,
+            gid: self.header.gid,
+            mode: self.header.mode,
+            kind,
+        })
+    }
 }
 
-fn parse_archive_envelope(bytes: &[u8]) -> Result<(ArchiveHeader, &[u8]), String> {
-    require_archive_input_size(bytes.len())?;
-    let header_len = usize::try_from(u32_be(bytes, 0, "archive header length")?)
-        .map_err(|_| "archive header length does not fit usize".to_string())?;
-    if header_len == 0 || header_len > MAX_ARCHIVE_HEADER_BYTES {
-        return Err(format!(
-            "archive header size must be in 1..={MAX_ARCHIVE_HEADER_BYTES} bytes"
-        ));
+/// The start of `buffer` filled by one read, or 0 at the end.
+fn some(read: &mut impl Read, buffer: &mut [u8]) -> Result<usize, String> {
+    loop {
+        match read.read(buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result.map_err(|error| format!("read archive file: {error}")),
+        }
     }
-    require_zero_padding(bytes, 4, 8, "archive header alignment")?;
-    let header_end = 8usize
-        .checked_add(header_len)
-        .ok_or_else(|| "archive header end overflow".to_string())?;
-    let header = parse_archive_header(slice(bytes, 8, header_end, "archive header")?)?;
-    let body = slice(bytes, header_end, bytes.len(), "archive body")?;
-
-    if header.mode & !ALLOWED_MODE_BITS != 0 {
-        return Err(format!(
-            "archive file mode {:#o} carries undefined bits",
-            header.mode
-        ));
-    }
-    if header.mode & SPECIAL_PERMISSION_BITS != 0 {
-        return Err(format!(
-            "archive file mode {:#o} carries setid or sticky permission bits",
-            header.mode
-        ));
-    }
-
-    Ok((header, body))
 }
 
-fn admitted_archive_logical_size(header: &ArchiveHeader, body: &[u8]) -> Result<u64, String> {
+fn exact(read: &mut impl Read, bytes: &mut [u8], what: &str) -> Result<(), String> {
+    read.read_exact(bytes)
+        .map_err(|error| format!("read {what}: {error}"))
+}
+
+fn admitted_archive_logical_size(header: &ArchiveHeader) -> Result<u64, String> {
     match header.mode & FILE_TYPE_MASK {
         REGULAR_TYPE => {
             if !header.target.is_empty() {
                 return Err("regular archive file carries a symlink target".into());
-            }
-            let size = usize::try_from(header.size)
-                .map_err(|_| "archive file size does not fit usize".to_string())?;
-            if size > MAX_ARCHIVE_FILE_BYTES {
-                return Err(format!(
-                    "archive file payload declares {size} bytes; limit is {MAX_ARCHIVE_FILE_BYTES}"
-                ));
             }
             Ok(header.size)
         }
         SYMLINK_TYPE => {
             if header.size != 0 {
                 return Err("archive symlink declares a nonzero content size".into());
-            }
-            if !body.is_empty() {
-                return Err("archive symlink carries a content body".into());
             }
             if header.target.is_empty() || header.target.len() > MAX_SYMLINK_TARGET_BYTES {
                 return Err(format!(
@@ -776,15 +826,6 @@ fn admitted_archive_logical_size(header: &ArchiveHeader, body: &[u8]) -> Result<
             header.mode
         )),
     }
-}
-
-fn require_archive_input_size(size: usize) -> Result<(), String> {
-    if size == 0 || size > MAX_ARCHIVE_INPUT_BYTES {
-        return Err(format!(
-            "archive file size must be in 1..={MAX_ARCHIVE_INPUT_BYTES} bytes"
-        ));
-    }
-    Ok(())
 }
 
 fn parse_archive_header(bytes: &[u8]) -> Result<ArchiveHeader, String> {
@@ -816,26 +857,6 @@ fn parse_archive_header(bytes: &[u8]) -> Result<ArchiveHeader, String> {
         mode,
         target,
     })
-}
-
-fn verify_archive_content(
-    expected: Checksum,
-    header: &ArchiveHeader,
-    contents: &[u8],
-) -> Result<(), String> {
-    let canonical_header = canonical_content_header(header)?;
-    let mut hasher = sha256::Sha256::new();
-    hasher.update(&canonical_header);
-    hasher.update(contents);
-    let actual = hasher.finalize();
-    if actual != expected.0 {
-        return Err(format!(
-            "OSTree file checksum mismatch: expected {}, got {}",
-            expected.to_hex(),
-            sha256::to_base16(&actual)
-        ));
-    }
-    Ok(())
 }
 
 fn canonical_content_header(header: &ArchiveHeader) -> Result<Vec<u8>, String> {
@@ -1580,6 +1601,23 @@ pub(crate) mod tests {
         );
     }
 
+    /// An archive file read and authenticated, with its contents.
+    fn decode_archive_file_verified(
+        expected: Checksum,
+        bytes: &[u8],
+    ) -> Result<(ArchiveFile, Vec<u8>), String> {
+        let mut contents = Vec::new();
+        let file = ArchiveFileReader::open(bytes)?.verify(expected, |part| {
+            contents.extend_from_slice(part);
+            Ok(())
+        })?;
+        Ok((file, contents))
+    }
+
+    fn archive_file_logical_size(bytes: &[u8]) -> Result<u64, String> {
+        Ok(ArchiveFileReader::open(bytes)?.logical_size())
+    }
+
     #[test]
     fn pinned_firefox_regular_filez_authenticates_after_raw_inflate() {
         let bytes = fixture_hex(include_str!(
@@ -1594,14 +1632,12 @@ pub(crate) mod tests {
         );
         assert_eq!(archive_file_logical_size(&bytes).unwrap(), 908);
 
-        let decoded = decode_archive_file_verified(expected, &bytes).unwrap();
+        let (decoded, contents) = decode_archive_file_verified(expected, &bytes).unwrap();
 
         assert_eq!(decoded.uid, 0);
         assert_eq!(decoded.gid, 0);
         assert_eq!(decoded.mode, 0o100644);
-        let ArchiveFileKind::Regular(contents) = decoded.kind else {
-            panic!("Firefox metadata decoded as a symlink");
-        };
+        assert_eq!(decoded.kind, ArchiveFileKind::Regular(908));
         assert_eq!(contents.len(), 908);
         let text = std::str::from_utf8(&contents).unwrap();
         assert!(text.starts_with("[Application]\nname=org.mozilla.firefox\n"));
@@ -1622,7 +1658,8 @@ pub(crate) mod tests {
         );
         assert_eq!(archive_file_logical_size(&bytes).unwrap(), 25);
 
-        let decoded = decode_archive_file_verified(expected, &bytes).unwrap();
+        let (decoded, contents) = decode_archive_file_verified(expected, &bytes).unwrap();
+        assert!(contents.is_empty());
 
         assert_eq!(decoded.mode, 0o120777);
         assert_eq!(
@@ -1658,7 +1695,7 @@ pub(crate) mod tests {
         trailing.push(0);
         assert!(decode_archive_file_verified(expected, &trailing)
             .unwrap_err()
-            .contains("consumed"));
+            .contains("ends before its input"));
 
         let wrong = Checksum::from_hex(&"00".repeat(CHECKSUM_BYTES)).unwrap();
         assert!(decode_archive_file_verified(wrong, &fixture)
@@ -1678,16 +1715,59 @@ pub(crate) mod tests {
         let over_declared = archive_file(909, 0o100644, 0, "", Vec::new(), raw);
         assert!(decode_archive_file_verified(expected, &over_declared)
             .unwrap_err()
-            .contains("output is 908 bytes; expected 909"));
+            .contains("output ends early, at 908"));
 
         let under_declared = archive_file(907, 0o100644, 0, "", Vec::new(), raw);
         assert!(decode_archive_file_verified(expected, &under_declared)
             .unwrap_err()
-            .contains("exceeds declared 907 bytes"));
+            .contains("output exceeds 907 byte"));
+    }
+
+    /// No size of its own bounds a file, and no more of one than a run is
+    /// held: the graph's totals and the disk are what it meets.
+    #[test]
+    fn a_large_file_passes_through_a_part_at_a_time() {
+        let empty_raw = [0x03, 0x00];
+        let large = 3 * 1024 * 1024 * 1024;
+        let header = archive_file(large, 0o100644, 0, "", Vec::new(), &empty_raw);
+        let file = ArchiveFileReader::open(&header[..]).unwrap();
+        assert_eq!(file.logical_size(), large);
+
+        // Stored blocks of 60,000 bytes.
+        let contents: Vec<u8> = (0..300_000u32).map(|n| (n * 7 + n / 251) as u8).collect();
+        let mut raw = Vec::new();
+        for (at, block) in contents.chunks(60_000).enumerate() {
+            raw.push(u8::from(at == 4));
+            raw.extend_from_slice(&60_000u16.to_le_bytes());
+            raw.extend_from_slice(&(!60_000u16).to_le_bytes());
+            raw.extend_from_slice(block);
+        }
+        let bytes = archive_file(300_000, 0o100644, 0, "", Vec::new(), &raw);
+        let mut hasher = sha256::Sha256::new();
+        let header = ArchiveFileReader::open(&bytes[..]).unwrap().header;
+        hasher.update(&canonical_content_header(&header).unwrap());
+        hasher.update(&contents);
+        let expected = Checksum(hasher.finalize());
+        let mut made = Vec::new();
+        ArchiveFileReader::open(&bytes[..])
+            .unwrap()
+            .verify(expected, |part| {
+                assert!(part.len() <= gzip::WINDOW_BYTES);
+                made.extend_from_slice(part);
+                Ok(())
+            })
+            .unwrap();
+        assert!(made == contents);
+
+        // What the caller's own writing met is what it hears.
+        let full = ArchiveFileReader::open(&bytes[..])
+            .unwrap()
+            .verify(expected, |_| Err("the disk is full".into()));
+        assert_eq!(full.unwrap_err(), "the disk is full");
     }
 
     #[test]
-    fn archive_filez_refuses_xattrs_devices_special_bits_and_oversize() {
+    fn archive_filez_refuses_xattrs_devices_special_bits_and_a_long_header() {
         let any = Checksum([0; CHECKSUM_BYTES]);
         let empty_raw = [0x03, 0x00];
 
@@ -1715,22 +1795,6 @@ pub(crate) mod tests {
         assert!(decode_archive_file_verified(any, &undefined)
             .unwrap_err()
             .contains("undefined bits"));
-
-        let oversized = archive_file(
-            u64::try_from(MAX_ARCHIVE_FILE_BYTES).unwrap() + 1,
-            0o100644,
-            0,
-            "",
-            Vec::new(),
-            &empty_raw,
-        );
-        assert!(decode_archive_file_verified(any, &oversized)
-            .unwrap_err()
-            .contains("limit is"));
-
-        assert!(require_archive_input_size(0).is_err());
-        assert!(require_archive_input_size(MAX_ARCHIVE_INPUT_BYTES).is_ok());
-        assert!(require_archive_input_size(MAX_ARCHIVE_INPUT_BYTES + 1).is_err());
 
         let mut oversized_header = vec![0; 8];
         oversized_header[..4].copy_from_slice(
@@ -1832,11 +1896,12 @@ pub(crate) mod tests {
             &[0x03, 0x00],
         );
 
-        let decoded = decode_archive_file_verified(expected, &bytes).unwrap();
+        let (decoded, contents) = decode_archive_file_verified(expected, &bytes).unwrap();
+        assert!(contents.is_empty());
 
         assert_eq!(decoded.uid, header.uid);
         assert_eq!(decoded.gid, header.gid);
-        assert_eq!(decoded.kind, ArchiveFileKind::Regular(Vec::new()));
+        assert_eq!(decoded.kind, ArchiveFileKind::Regular(0));
     }
 
     #[test]

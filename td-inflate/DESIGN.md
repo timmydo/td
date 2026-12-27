@@ -36,6 +36,11 @@ and a block's tables alone, so it bounds neither input, output, members nor
 blocks: its work follows the bytes read and made, and a caller that must
 bound them does so in `read` and its sink.
 
+`decompress_raw_exact` does the same with one raw stream, for a caller that
+knows its size: the stream makes exactly `expected` bytes and ends where
+its input does, or it is an error. Those bytes are its bound; the engine
+decodes an OSTree file object so.
+
 `decompress_raw_prefix_checked` uses allocation-free `RawError` values.
 `decompress_raw_prefix_preallocated_checked` first reserves the caller's
 validated output bound once, for formats such as PNG that know it. Nonzero
@@ -74,8 +79,8 @@ stream through a caller's window with zero allocation allowance. Dynamic
 tables still charge the caller. The older String-returning entry points adapt these errors
 for existing callers and are outside the allocation-free error guarantee.
 
-In every decoder but the gzip stream's, input is bounded at 257 MiB, gzip
-members at 4096 and DEFLATE blocks at
+In every decoder but `decompress_gzip_streaming` and
+`decompress_raw_exact`, input is bounded at 257 MiB, gzip members at 4096 and DEFLATE blocks at
 2^20 per decode, shared across gzip members. Huffman lookup is bounded by
 15 code bits. Each tree keeps a fixed 1 KiB table for codes of up
 to nine bits. Longer codes and holes use the bit reader. The reader

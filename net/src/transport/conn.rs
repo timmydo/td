@@ -193,6 +193,72 @@ pub(super) struct Bounds {
     pub(super) until: Option<Instant>,
     pub(super) read: Option<Duration>,
     pub(super) write: Option<Duration>,
+    /// The least of a body raw reads bring while they are waited for.
+    pub(super) pace: Option<Pace>,
+}
+
+/// The least a connection brings of its bodies while it is waited for:
+/// `least` octets in each `within` of waiting, those of the exchange's start
+/// included. Only what a body's reader is given counts, so neither heads,
+/// chunk framing nor the padding of TLS keeps a connection. The time its
+/// reader does something else is not counted, and a transfer that goes on has
+/// no limit on its length.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pace {
+    least: u64,
+    within: Duration,
+    /// In the present part: the octets it brought and how long it was
+    /// waited for.
+    moved: u64,
+    waited: Duration,
+}
+
+impl Pace {
+    pub(crate) const fn new(least: u64, within: Duration) -> Pace {
+        Pace {
+            least,
+            within,
+            moved: 0,
+            waited: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn least(&self) -> u64 {
+        self.least
+    }
+
+    /// How long the present part may still be waited for.
+    fn left(&self) -> io::Result<Duration> {
+        self.within
+            .checked_sub(self.waited)
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the connection brought {} bytes in {} seconds of waiting; at least {} keep it open",
+                        self.moved,
+                        self.within.as_secs(),
+                        self.least
+                    ),
+                )
+            })
+    }
+
+    pub(crate) fn within(&self) -> Duration {
+        self.within
+    }
+
+    fn waited(&mut self, waited: Duration) {
+        self.waited = self.waited.saturating_add(waited);
+    }
+
+    fn brought(&mut self, octets: usize) {
+        self.moved = self.moved.saturating_add(octets as u64);
+        if self.moved >= self.least {
+            *self = Pace::new(self.least, self.within);
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Bounds>>;
@@ -285,8 +351,29 @@ impl Read for Armed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let bounds = self.bounds()?;
         let left = Self::left(bounds)?;
-        self.socket.set_read_timeout(sooner(left, bounds.read))?;
-        self.socket.read(buf)
+        let Some(mut pace) = bounds.pace else {
+            self.socket.set_read_timeout(sooner(left, bounds.read))?;
+            return self.socket.read(buf);
+        };
+        let patience = pace.left()?;
+        let patience = sooner(left, bounds.read).map_or(patience, |bound| bound.min(patience));
+        self.socket.set_read_timeout(Some(patience))?;
+        let asked = Instant::now();
+        let read = self.socket.read(buf);
+        let timed_out = matches!(&read, Err(error) if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        // A socket may time out a little before the time it was given.
+        let least = if timed_out { patience } else { Duration::ZERO };
+        pace.waited(asked.elapsed().max(least));
+        if let Ok(mut bounds) = self.bounds.lock() {
+            bounds.pace = Some(pace);
+        }
+        if timed_out {
+            pace.left()?;
+        }
+        read
     }
 }
 
@@ -526,6 +613,16 @@ impl Conn {
         self.set(|held| *held = bounds)
     }
 
+    /// Count `octets` of a body, given to its reader, towards the pace.
+    pub(super) fn brought(&self, octets: usize) -> io::Result<()> {
+        self.set(|bounds| {
+            if let Some(pace) = &mut bounds.pace {
+                pace.brought(octets);
+            }
+        })
+        .map_err(|_| io::Error::other("the connection's bounds are unavailable"))
+    }
+
     /// Whether this connection can carry another exchange (`Io::idle`).
     pub(super) fn idle(&mut self) -> bool {
         self.io.idle()
@@ -545,5 +642,66 @@ impl Write for Conn {
 
     fn flush(&mut self) -> io::Result<()> {
         self.io.flush()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pace_counts_only_what_a_part_of_the_waiting_brings() {
+        let second = Duration::from_secs(1);
+        let mut pace = Pace::new(100, 10 * second);
+        let note = |pace: &mut Pace, octets| {
+            pace.waited(second);
+            pace.brought(octets);
+        };
+        // A slow steady transfer goes on for ever: ten parts of the time here.
+        for _ in 0..100 {
+            note(&mut pace, 11);
+            assert!(pace.left().is_ok());
+        }
+        // One that brings a little less than it must ends after one part,
+        // whatever came before it.
+        let mut pace = Pace::new(100, 10 * second);
+        note(&mut pace, 1_000_000);
+        for waited in 1..10 {
+            note(&mut pace, 9);
+            assert_eq!(pace.left().unwrap(), (10 - waited) * second);
+        }
+        note(&mut pace, 9);
+        let error = pace.left().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            "the connection brought 90 bytes in 10 seconds of waiting; at least 100 keep it open"
+        );
+    }
+
+    /// A nonblocking socket times out at once, the earliest there is.
+    #[test]
+    fn a_wait_that_ends_early_still_counts_whole() {
+        let second = Duration::from_secs(1);
+        let read = |bound| {
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let mut armed = Armed {
+                socket: Socket::Unix(socket),
+                bounds: Arc::new(Mutex::new(Bounds {
+                    read: Some(bound),
+                    pace: Some(Pace::new(100, 10 * second)),
+                    ..Bounds::default()
+                })),
+            };
+            armed.read(&mut [0; 8]).unwrap_err()
+        };
+        assert_eq!(
+            read(60 * second).to_string(),
+            "the connection brought 0 bytes in 10 seconds of waiting; at least 100 keep it open"
+        );
+        // The bound of one read is not the pace's.
+        assert_eq!(read(second).kind(), io::ErrorKind::WouldBlock);
     }
 }

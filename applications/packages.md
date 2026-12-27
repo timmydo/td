@@ -537,11 +537,13 @@ It also verifies OSTree's root-tree/root-metadata content checksum from the
 pin; no mutable ref or summary is resolved.
 
 The archive decoder accepts only OSTree's `(tuuuusa(ayay))` archive-z2
-regular-file and symlink headers. It bounds the transfer, header, decoded file
-and symlink target at 257 MiB, 8 KiB, 256 MiB and 4095 bytes respectively;
+regular-file and symlink headers. It bounds the header at 8 KiB and a symlink
+target at 4095 bytes; a file's transfer and decoded size have no bound but the
+graph's, because the decoder streams: it holds two 32 KiB buffers whatever the
+file's size, and what it hands on is authentic only once the whole is read. It
 refuses xattrs, devices, special or undefined mode bits, body-bearing symlinks
 and target-bearing regular files; and admits only one exact raw-DEFLATE
-stream with at most 1,048,576 blocks. Archive transport bytes are not the
+stream. Archive transport bytes are not the
 content identity. td reconstructs OSTree's canonical uncompressed
 `(uuuusa(ayay))` header, hashes that header plus regular-file contents, and
 compares it with the tree-reachable checksum. The gzip inflater is the
@@ -556,19 +558,28 @@ commit. HTTPS object requests refuse redirects; the loopback-only HTTP test
 exception parses an exact authority and refuses userinfo. It walks only the
 authenticated `files/` subtree and admits at most
 300,000 unique objects, 262,144 paths, 4095 bytes per path, 64 MiB of aggregate
-path text, 2 GiB of unique transfer, 2 GiB of logical decoded payload and 256
-directory levels. Each file's structurally admitted size, multiplied by its
+path text, 64 GiB of unique transfer, 64 GiB of logical decoded payload and 256
+directory levels. The counts and path text are held in memory while the graph is
+walked. The bytes only pass through to the disk: the signed commit fixes every
+file's contents but not how large they are, so their bound is what a server that
+lies about a size can make td write before the checksum tells. Each file's
+structurally admitted size, multiplied by its
 tree reference count, is charged before inflation, so a graph crossing the
 logical limit does not perform unbounded decompression work. Metadata objects
 download and authenticate with at most 16 workers. File objects use at most
-eight constant-memory downloads followed by serial archive authentication,
-because one archive authentication can hold a 257 MiB transfer and a 256 MiB
-decoded file. One graph acquisition also has a 12-hour request deadline;
-the platform's blocking DNS resolver cannot be interrupted, but an overdue
-lookup is rejected when it returns. Applying the deadline does not re-enable
-redirects. Object bytes and their fanout directories are synchronized before
-publication. Only a fully authenticated graph and canonical completion
-manifest is renamed into the cache. Reuse performs a complete read-only offline
+eight constant-memory downloads followed by serial archive authentication. No
+time bounds a graph or a file, so a large one on a slow line goes on while it
+moves. A connection that is silent for 60 seconds, or brings less than 128 KiB
+of a file in ten minutes of waiting for it, is dropped; framing and padding
+around the file's bytes do not count. The next asks for the rest of the file,
+and three in a row that bring less than 128 KiB together end the acquisition.
+A server may send the rest in several parts. A part that does not say it begins
+where the bytes that came end, in a file of the same size, is not joined to
+them: the file begins again. When one file fails, the downloads beside it end
+at their next read. A name lookup is waited for 30 seconds. Redirects are
+refused. Object bytes and their fanout directories are synchronized before
+publication. Only a fully authenticated graph and canonical completion manifest
+is renamed into the cache. Reuse performs a complete read-only offline
 authentication and tree walk; missing, malformed or same-size corrupted
 objects are diagnosed before a fresh exact replacement is downloaded.
 
@@ -595,7 +606,9 @@ manifest as authority, re-authenticates the commit and every reachable
 metadata/file object, repeats the acquisition graph bounds, and walks
 only `files/`. Unique regular objects are decoded once into private
 staging and hard-linked to authenticated paths while the filesystem
-link-count ceiling permits it. Later references receive independent
+link-count ceiling permits it. An object is opened without following a
+link, must still have the size that was admitted, and is read no further.
+Later references receive independent
 files with the same canonical content, mode and timestamp. Symlinks are
 created only after their path resolves within the closed namespace
 roster above. Target existence is checked only after the selected app,
@@ -693,8 +706,9 @@ accepts the
 bounded `#!/bin/bash` launcher only because `/bin/bash` resolves through the
 modeled `/bin -> /usr/bin` alias in the selected runtime, then closes Bash's
 own ELF graph. Other package scripts are inert data during admission. A direct
-entry must instead be an executable x86-64 ELF. It walks all
-regular files in the authenticated application tree, parses every ELF
+entry must instead be an executable x86-64 ELF. It walks the
+authenticated application tree, reads the first four bytes of every
+regular file and no more of one that is not ELF, parses every ELF
 interpreter, `DT_NEEDED` and run path, and recursively admits regular x86-64
 ELF providers only after their resolved paths remain below the reviewed
 `/app/lib`, `/app/lib/firefox` and 25.08 runtime library directories. The
@@ -706,17 +720,19 @@ to themselves, so package symlinks cannot widen one to `/app` or `/usr`.
 The namespace resolver follows at most 64 links in kernel component order,
 so a symlink is followed before a later `..` is applied. It models all four
 `/usr` aliases, refuses entry-parent indirection, escapes and direct or
-indirect `/run/host` paths, and bounds the application walk, unique loader
-objects and loader edges at 262,144, 32,768 and 262,144 respectively. Parsed
-objects are cached by resolved path and their declared file sizes share a
-2 GiB aggregate ceiling. Retained loader-state paths and RPATH ancestry share
+indirect `/run/host` paths, and bounds the entries of the application walk,
+its ELF files with the runtime's that they reach, and loader edges at
+262,144, 32,768 and 262,144 respectively. ELF files are cached by resolved
+path and their sizes share a 2 GiB aggregate ceiling, since each is read
+whole; a file that is not ELF counts only as an entry, whatever its size.
+Retained loader-state paths and RPATH ancestry share
 a separate 64 MiB aggregate ceiling. Each
 foreign ELF is admitted before allocation at 512 MiB, 262,144 dynamic-table
 entries and references, 64 KiB per dynamic string and 16 MiB of aggregate
 dynamic text. `PT_DYNAMIC` must be aligned and carry its `DT_NULL` terminator
 inside the declared file range. The ELF byte ceiling also bounds signed
-native-release downloads; OSTree retains its separate 256 MiB decoded-object
-ceiling. Interpreter paths must be absolute.
+native-release downloads.
+Interpreter paths must be absolute.
 Token-bearing `DT_NEEDED` names and duplicate run-path tags refuse. Required
 providers must have the
 executable entry point or shared-object ELF role, version, header table and

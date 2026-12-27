@@ -9,7 +9,6 @@
 
 use crate::allocation;
 use crate::crc32::{crc32, Crc32};
-use td_std::format;
 use td_std::string::{String, ToString};
 use td_std::vec::Vec;
 
@@ -333,39 +332,57 @@ fn decompress_raw_prefix_storage(
     Ok((output, bits.byte_position(), blocks))
 }
 
-/// Inflate exactly one raw DEFLATE stream with one exact decoded size.
+/// Inflate one raw DEFLATE stream of exactly `expected` bytes, which ends
+/// where its input does. The input comes from `read` through `buffer` and
+/// the output goes to `sink` in runs, as `decompress_gzip_streaming` has
+/// them, so nothing of either is held: what the caller makes of the runs
+/// counts only once this returns without an error.
 pub fn decompress_raw_exact(
     admission: &impl allocation::Reservations,
-    input: &[u8],
-    expected_output_bytes: usize,
-    max_output_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if expected_output_bytes > max_output_bytes {
-        return Err(format!(
-            "raw DEFLATE output declares {expected_output_bytes} bytes; limit is {max_output_bytes}"
-        ));
+    read: impl FnMut(&mut [u8]) -> Result<usize, RawError>,
+    buffer: &mut [u8],
+    window: &mut [u8],
+    expected: usize,
+    mut sink: impl FnMut(&[u8]) -> Result<(), RawError>,
+) -> Result<(), RawError> {
+    if buffer.is_empty() {
+        return Err(RawError::Message("DEFLATE input buffer is empty"));
     }
-    let (output, consumed) = match decompress_raw_prefix(admission, input, expected_output_bytes) {
-        Err(error) if error == output_limit_error(expected_output_bytes).to_string() => {
-            return Err(format!(
-                "raw DEFLATE output exceeds declared {expected_output_bytes} bytes"
-            ));
-        }
-        result => result?,
+    let ring = window
+        .get_mut(..WINDOW_BYTES)
+        .ok_or(RawError::Message("DEFLATE window too short"))?;
+    let mut bits = BitReader::over(Fed {
+        read,
+        buffer,
+        pos: 0,
+        end: 0,
+    });
+    let mut out = Window {
+        ring: &mut *ring,
+        produced: 0,
+        sink: |_, produced: usize, ring: &[u8]| {
+            if !produced.is_multiple_of(WINDOW_BYTES) {
+                return Ok(());
+            }
+            sink(ring)
+        },
     };
-    if consumed != input.len() {
-        return Err(format!(
-            "raw DEFLATE stream consumed {consumed} of {} bytes",
-            input.len()
+    inflate(admission, &mut bits, &mut out, expected, usize::MAX)?;
+    let made = out.produced;
+    if made != expected {
+        return Err(RawError::Value("raw DEFLATE output ends early, at", made));
+    }
+    let rest = ring.get(..made % WINDOW_BYTES).unwrap_or_default();
+    if !rest.is_empty() {
+        sink(rest)?;
+    }
+    bits.align_to_byte();
+    if bits.next_aligned()?.is_some() {
+        return Err(RawError::Message(
+            "raw DEFLATE stream ends before its input",
         ));
     }
-    if output.len() != expected_output_bytes {
-        return Err(format!(
-            "raw DEFLATE output is {} bytes; expected {expected_output_bytes}",
-            output.len()
-        ));
-    }
-    Ok(output)
+    Ok(())
 }
 
 struct InputLimit(&'static str, usize);
@@ -1617,53 +1634,75 @@ mod tests {
         assert_eq!(consumed, raw.len());
     }
 
+    /// The exact stream's output, read `part` bytes at a time.
+    fn exact(raw: &[u8], expected: usize, part: usize) -> Result<Vec<u8>, String> {
+        let mut rest = raw;
+        let mut made = Vec::new();
+        decompress_raw_exact(
+            &allocation::Alloc::UNLIMITED,
+            |buffer| {
+                let (now, later) = rest.split_at(rest.len().min(buffer.len()));
+                buffer[..now.len()].copy_from_slice(now);
+                rest = later;
+                Ok(now.len())
+            },
+            &mut vec![0; part],
+            &mut vec![0; WINDOW_BYTES],
+            expected,
+            |run| {
+                assert!((1..=WINDOW_BYTES).contains(&run.len()));
+                made.extend_from_slice(run);
+                Ok(())
+            },
+        )?;
+        Ok(made)
+    }
+
     #[test]
-    fn exact_raw_stream_refuses_wrong_sizes_limits_and_trailing_bytes() {
+    fn exact_raw_streams_are_given_in_runs_that_are_never_empty() {
+        for len in [0, 1, WINDOW_BYTES, WINDOW_BYTES + 1] {
+            // One stored block.
+            let data = vec![7u8; len];
+            let size = len as u16;
+            let mut raw = vec![1];
+            raw.extend(size.to_le_bytes());
+            raw.extend((!size).to_le_bytes());
+            raw.extend_from_slice(&data);
+            assert_eq!(exact(&raw, len, 64).unwrap(), data, "{len}");
+        }
+        // No room to read into is not a stream that has ended.
+        let why = exact(&[3, 0], 0, 0).unwrap_err();
+        assert!(why.contains("input buffer is empty"), "{why}");
+    }
+
+    #[test]
+    fn exact_raw_stream_refuses_wrong_sizes_and_trailing_bytes() {
         let raw = hex_bytes("cb48cdc9c957c84027b900");
-        assert_eq!(
-            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 24, 24).unwrap(),
-            b"hello hello hello hello\n"
-        );
-
-        let under_declared =
-            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 23, 24).unwrap_err();
-        assert!(
-            under_declared.contains("exceeds declared 23 bytes"),
-            "got: {under_declared}"
-        );
-
-        let over_declared =
-            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 25, 25).unwrap_err();
-        assert!(
-            over_declared.contains("output is 24 bytes; expected 25"),
-            "got: {over_declared}"
-        );
-
-        let over_limit =
-            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 24, 23).unwrap_err();
-        assert!(over_limit.contains("limit is 23"), "got: {over_limit}");
-
-        let mut trailing = raw;
-        trailing.push(0);
-        let trailing_error =
-            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &trailing, 24, 24).unwrap_err();
-        assert!(
-            trailing_error.contains("consumed 11 of 12"),
-            "got: {trailing_error}"
-        );
+        for part in [1, 3, 64] {
+            assert_eq!(exact(&raw, 24, part).unwrap(), b"hello hello hello hello\n");
+            for (raw, expected, why) in [
+                (raw.clone(), 23, "output exceeds 23 byte"),
+                (raw.clone(), 25, "output ends early, at 24"),
+                ([&raw[..], &[0]].concat(), 24, "ends before its input"),
+                (raw[..raw.len() - 1].to_vec(), 24, "truncated"),
+                (Vec::new(), 0, "truncated"),
+            ] {
+                let error = exact(&raw, expected, part).unwrap_err();
+                assert!(error.contains(why), "got: {error}");
+            }
+        }
     }
 
     #[test]
     fn raw_stream_refuses_reserved_hlit_before_building_trees() {
-        let error = decompress_raw_exact(&allocation::Alloc::UNLIMITED, &[0xf5], 0, 0).unwrap_err();
+        let error = exact(&[0xf5], 0, 8).unwrap_err();
 
         assert!(error.contains("reserved DEFLATE HLIT value 287"));
     }
 
     #[test]
     fn raw_stream_refuses_reserved_hdist_before_building_trees() {
-        let error =
-            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &[0x05, 0x1e], 0, 0).unwrap_err();
+        let error = exact(&[0x05, 0x1e], 0, 8).unwrap_err();
 
         assert!(error.contains("reserved DEFLATE HDIST value 31"));
     }

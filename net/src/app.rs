@@ -44,7 +44,7 @@ use td_engine::flathub_app::{
     GlExtension, Part, Progress, Refusal, RuntimeGenerationStatus, RuntimeSelection, RuntimeStatus,
     Selection, Stage, Status, ADMITTED, CACHE_DIR, CACHE_ENTRIES, CHECKED, CURRENT, DEPLOY, FILES,
     GENERATIONS, LOCK, OBJECTS, PREVIOUS, PROGRESS, REFUSED, RUNTIME_ACCOUNT, RUNTIME_STORE,
-    RUNTIME_UID, SELECTION, WORK,
+    RUNTIME_UID, SELECTION, SIZE, WORK,
 };
 use td_engine::ostree::{self, Checksum, Commit, ObjectKey, ObjectKind};
 
@@ -53,8 +53,8 @@ use crate::ostree::AcquireSpec;
 const RESOLVE_TIME: Duration = Duration::from_secs(10 * 60);
 /// A ref file is 64 hex digits and a newline.
 const MAX_REF_BYTES: u64 = 65;
-/// Part of every checks digest: raise it when rule 5's validator changes
-/// what it admits, so selections it never saw are validated again.
+/// Part of every checks digest: raise it when rule 5's validator refuses
+/// what it admitted before, so older selections are validated again.
 const CHECKS_VERSION: &str = "td-app-checks-1";
 /// Every directory td-app lists holds a handful of entries; more is damage.
 const MAX_LISTED_ENTRIES: usize = 4096;
@@ -1287,6 +1287,9 @@ fn checked_run(
         let outcome = outcome?;
         write_state(&cache.join(CHECKED), &format!("{now}\n"))?;
         clear_refusal(cache)?;
+        if let Err(error) = record_sizes(cache) {
+            eprintln!("td-app: {error}");
+        }
         Ok(outcome)
     })();
     if let Err(error) = &outcome {
@@ -1618,6 +1621,29 @@ fn deploy_bytes(files: &Path) -> Result<u64, String> {
     Ok(bytes)
 }
 
+/// Measure each complete deploy once, for the many times `status` tells
+/// it. One without the record is measured each time, so failing to write
+/// one fails no check.
+fn record_sizes(cache: &Path) -> Result<(), String> {
+    for (commit, deploy) in list(&cache.join(DEPLOY))? {
+        if !deployed(cache, &commit) || recorded_size(&deploy).is_some() {
+            continue;
+        }
+        let bytes = deploy_bytes(&deploy.join(FILES))?;
+        let path = deploy.join(SIZE);
+        // An application's account reads the runtime store's.
+        let readable = |file: &File| file.set_permissions(fs::Permissions::from_mode(0o644));
+        crate::td_fs_replace::replace_with(&path, format!("{bytes}\n").as_bytes(), 0o600, readable)
+            .map_err(|error| format!("write {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn recorded_size(deploy: &Path) -> Option<u64> {
+    let text = read_text(&deploy.join(SIZE)).ok().flatten()?;
+    text.strip_suffix('\n')?.parse().ok()
+}
+
 /// A pointer as `status` reads it without the lock: a check can move it
 /// and collect the generation it named between the link and the
 /// selection, so a missing selection is read again from the link.
@@ -1644,10 +1670,11 @@ fn read_pointer_settled<T>(
 const POINTER_ATTEMPTS: usize = 3;
 
 fn deploy_status(cache: &Path, row: &Admitted) -> DeployStatus {
-    // Deployed before and after the walk: a tree collected meanwhile has
+    // Deployed before and after a walk: a tree collected meanwhile has
     // no size rather than a partial one.
+    let deploy = deploy_path(cache, &row.commit);
     let bytes = deployed(cache, &row.commit)
-        .then(|| deploy_bytes(&deploy_path(cache, &row.commit).join(FILES)).ok())
+        .then(|| recorded_size(&deploy).or_else(|| deploy_bytes(&deploy.join(FILES)).ok()))
         .flatten()
         .filter(|_| deployed(cache, &row.commit));
     DeployStatus {
@@ -4152,6 +4179,29 @@ mod tests {
         assert_eq!(current.application.bytes, Some(3));
         assert_eq!(current.runtime.row.commit, runtime);
         assert_eq!(current.runtime.bytes, Some(4));
+        // Each size is recorded once and read by every status; a deploy
+        // without a record is measured, and has one after the next check.
+        for (cache, commit, bytes) in [
+            (fixture.cache(), &app, "3\n"),
+            (fixture.runtime_cache(), &runtime, "4\n"),
+        ] {
+            let record = cache.join(DEPLOY).join(commit).join(SIZE);
+            assert_eq!(fs::read_to_string(&record).unwrap(), bytes);
+            assert_eq!(mode(&record), 0o644);
+        }
+        let record = fixture.cache().join(DEPLOY).join(&app).join(SIZE);
+        let measured = || {
+            let current = fixture.status(source()).current.unwrap();
+            current.application.bytes
+        };
+        fs::write(&record, "30000000000\n").unwrap();
+        assert_eq!(measured(), Some(30_000_000_000));
+        for damaged in ["", "3", "-3\n", "three\n"] {
+            fs::write(&record, damaged).unwrap();
+            assert_eq!(measured(), Some(3), "{damaged:?}");
+        }
+        fs::remove_file(&record).unwrap();
+        assert_eq!(measured(), Some(3));
         assert_eq!(installed.previous, None);
         assert_eq!(installed.checked, Some(NOW));
         assert_eq!(installed.refused, None);
@@ -4166,6 +4216,7 @@ mod tests {
         app_commit(&fixture, b"app", 20);
         fixture.update(source(), NOW + 6).unwrap();
         assert_eq!(fixture.status(source()).refused, None);
+        assert_eq!(fs::read_to_string(&record).unwrap(), "3\n");
 
         // A changed declaration reads as installed but stale, and a missing
         // deploy has no size.

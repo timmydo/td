@@ -183,7 +183,7 @@ pub const O_NOFOLLOW: i32 = 0o400_000;
 
 /// `O_NONBLOCK` on Linux/x86-64: opening what was a regular file never waits
 /// on what replaced it.
-const O_NONBLOCK: i32 = 0o4_000;
+pub(crate) const O_NONBLOCK: i32 = 0o4_000;
 
 /// `O_DIRECTORY` on Linux/x86-64, beside `O_NOFOLLOW` where a directory this
 /// made is opened to set its mode, and pinned by a test as that is.
