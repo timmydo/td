@@ -346,7 +346,7 @@ and where it says so more memory or disk.
 | What | At most | It protects | Beyond it | Seen before |
 | --- | --- | --- | --- | --- |
 | The whole store | its disk, and 256 GiB | | new mail waits at its senders, for days if need be; reading, deleting and searching go on | `store-nearly-full`, when the disk has no room for a backup or four fifths are used |
-| One account | the whole store | | as above | as above |
+| One account | the whole store | | as above | `account-nearly-full` |
 | Folders of an account | 10,000 | the size of one answer | `overQuota`; mail comes as before | |
 | One message, in or out | 50 MiB as it is sent, so about 36 MB of attachments | memory: four arrive at once | the sender gets it back at once; td-mail is told `maxSizeUpload` before it tries | the limit is announced to senders and to td-mail |
 | Attachments uploaded in a day | 1 GiB an account; td-mail takes files of at most 32 MiB | the disk | refused (HTTP 507) until the oldest is a day old | |

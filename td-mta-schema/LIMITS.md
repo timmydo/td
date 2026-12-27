@@ -368,32 +368,51 @@ mutation check does not change.
 | Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `notice_candidates`' `scan 10001` relies on | 2 | `overQuota` on EmailSubmission/set create | the end of a queued message: delivery, a stored report or cancellation | not mutated here |
 | Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` |
 
-## What only grows
+## What can fill
 
 A count that only rises, or a table that only fills, must never be what ends
-the mail. Each one there is, what lowers it, and what happens if that stands
-still for a year. `tddb/tests/lasting.rs` in td-mta runs mail through a store
-whose every number of 1,024 and 256 is 4, many times over, and shows that what
-is over leaves no row behind. Receiving a message keeps no record of its own:
-its recipients' rows go with the email.
+the mail. Bookkeeping refuses and repeats nothing: it goes in the transaction
+that adds more of it, or its number follows from something that has a limit of
+its own. The table lists everything the store keeps. `src/tests/limits.rs`
+compares it with `mail.tdb` and with every guard of `statements.tdb` that
+refuses for room (`quota`, `capacity`, `busy`, `rate_limited`), so that nothing
+new can come without a row here. `tddb/tests/lasting.rs` in td-mta runs mail
+through a store whose every number of 1,024 and 256 is 4, with failures and
+repairs and without the network's time, and shows that nothing is refused or
+sent twice and that what is over leaves no row behind.
 
-| What grows | With what | What lowers it, and who does it | A year without that |
-| --- | --- | --- | --- |
-| accounts.sequence, td-db's commit, log and object numbers, application_log_state.next_id | every change | nothing: 64 bits, a million a second for 500,000 years | - |
-| changes | every change | upkeep, every 30 seconds, down to the last 50,000 of an account | the table grows in the store; mail goes on; `services` shows upkeep silent |
-| submissions, recipients, submission_attempts, a sent body | a message sent | the relay, a step a round and all of it every ten minutes, 30 days after the end | the store grows; the queue does not, since a message leaves it when it is accepted |
-| leases and the bodies of uploads | an upload | the next upload, or the relay, a day later | the account's day of uploads stays used until the next upload clears it |
-| submission_expiry_receipts | a message given up | the next message given up or sent, 64 at a time, after an hour | nothing refers to them |
-| application_logs | an event | the ring's 65,536 places, 600 a minute, 30 days | the oldest are written over |
-| devices | a device made | revoked ones: the next creation, after 30 days | they count for nothing |
-| config_materials | a password or certificate set | the next selection | a few rows |
-| config_versions | an operator's change | nothing: one text of at most 192 KiB each | - |
-| route_owners, route_health | a name of a smart host | nothing: one row a name | - |
-| route_health.failure_count and td-mta's own failure counts | a failure | a success; they stop at their type's end | the longest wait, an hour, stays the longest |
-| acme_profiles | a set of the certificate's names | `accept-terms`, but for the one that the services show | a few rows |
-| blob_search, threads, thread_anchors, mailbox_threads | a message | go with the message | - |
-| td-db's operation receipts | every write | td-db-server's writer, 1,024 a step, after an hour | the store grows by about 100 bytes a write |
-| The trigram index's document numbers and its total | a message | document numbers are not used again, 32 bits; the total falls when parts are merged | past 2^32 word parts, three to four million messages, the merges stop: mail still comes, searching slows |
+Only giving up on a message that could not be sent waits for the network's
+time. Everything else here that goes by age goes by the store's own clock.
+
+| What is kept | Its room, and what refuses past it | What adds | What removes, and when that does not run | When it is full |
+| --- | --- | --- | --- | --- |
+| accounts | 64-bit sequence: `publish_begin`, `receive_deliver`, `receive_notice`, `attempt_claim`, `relay_begin`; as many as the configuration names | every change counts up; `account-create` | nothing; a million changes a second last 500,000 years | - |
+| blobs, account_usage, blob_search | the account's bytes and bodies: `receive_deliver`, `receive_notice`, `draft_create`, `submission_publish`, `upload_publish`, `notice_publish` | a message in, a draft, an upload, a sent copy | the person's deleting; what is sent, 30 days after its end; an upload, below. The copy in a folder and the one sent are one body | receiving answers 452, writing `overQuota`; before that `status` says `account-nearly-full` |
+| emails, memberships, keywords, threads, thread_anchors, mailbox_threads, mailbox_counts, smtp_receipt_recipients, email_authentication, email_dkim_signatures | none of their own: a message has a bounded number of each, and one request `keywords_add`, `keywords_remove` | a message | the message's deleting | - |
+| mailboxes | 10,000 an account, counted by td-mta; `mailbox_create` for an id that was used, `account_folder` for a role that was given | a folder made; an account made | the person's deleting; those with a role stay | `overQuota`; mail comes as before |
+| leases | the account's bytes of uploads a day: `upload_publish` | an upload | a day later, by the store's clock: each upload removes some, one that finds no room all, and the relay every ten minutes | an upload answers 507 until the first is a day old |
+| submissions, recipients, submission_routes | the account's queue, messages and bytes that wait: `submission_publish` | a message handed in | the queue is left when the smart host has taken it for all, when it is taken back, or when the report to its sender is stored, at the latest after five days, which waits for the network's time; the rows go 30 days after the end | `overQuota` on handing in; before that `unsent-mail`, and `no-network-time` |
+| submission_attempts, attempt_final_reservations | one under way for a route: `attempt_claim` | a try | the relay: an hour after the end, 64 a time, and all with the message; a relay that starts settles what another left | the relay waits for its own try |
+| submission_expiry_receipts | none; `submission_retire` waits for those of its message | a message given up | the next message given up or sent, 64 at a time, after an hour | a message is forgotten an hour later |
+| queue_expiry_progress | one row, one batch a second: `expiry_batch_publish` | giving up | - | the relay sends meanwhile, and goes on giving up a second later |
+| route_owners | one row a route, one relay at a time: `route_claim` | the relay's start | the lease ends after 30 seconds without its relay | another relay waits |
+| route_health | one row a route | the first failure | a success clears it; its count stops at its type's end | the longest wait, an hour, stays the longest |
+| changes | none | every change | upkeep, every 30 seconds, down to the last 50,000 of an account | the store grows while upkeep is away, which `services` shows |
+| devices | 256 that may be used, an account: `device_create` | `device-create` | `device-revoke`; the row goes with the next one made after 30 days | the command says so |
+| config_materials, material_bindings, certificate_bindings | none: what one configuration names | a password or certificate set | the next selection | - |
+| config_versions, config_selection | none: a text of at most 192 KiB | an operator's change | nothing | - |
+| acme_profiles | 16 sets of the certificate's names | `accept-terms` for a new one | the same command first forgets all but the one the services show | - |
+| application_logs, application_log_state | a ring of 65,536, and 600 a minute | an event | the oldest is written over; 30 days | events past 600 a minute are counted, not kept |
+| store_identity, runtime_barrier, services | one row, one row, one a service | setting up | - | - |
+
+What td-db keeps for it all:
+
+| What is kept | Its room | What adds | What removes | When it is full |
+| --- | --- | --- | --- | --- |
+| The store's file | `max-size`, and the disk | everything | what is removed gives its room back to the store | receiving answers 451 and the sender tries again; before that `status` says `store-nearly-full` |
+| Commit, log and object numbers | 64 bits | every change | nothing | - |
+| Operation receipts | none | every write | td-db-server's writer, 1,024 a step, after an hour | the store grows by about 100 bytes a write |
+| The trigram index's document numbers and its total | 32 bits | a message | document numbers are not used again; the total falls when parts are merged | past 2^32 word parts, three to four million messages, the merges stop: mail still comes, searching slows |
 
 ## Category 3
 

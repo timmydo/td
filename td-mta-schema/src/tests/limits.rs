@@ -579,3 +579,60 @@ fn the_ratchet_reads_its_sources() {
     assert!(!stale(&rows("| `a` | 1,024 / 1,025 |\n"), &src).is_empty());
     assert!(!stale(&rows("| `a` | 1,025 / 1,024 / 1,024 |\n"), &src).is_empty());
 }
+
+/// The rows of LIMITS.md's list of what can fill: what each keeps, and the
+/// statements that refuse when it is full.
+fn fills(limits: &str) -> Vec<(Vec<&str>, Vec<&str>)> {
+    let section = limits.split("\n## What can fill\n").nth(1).unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    let table = section.split("\n| What is kept |").nth(1).unwrap();
+    let rows = table
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with('|'));
+    rows.map(|row| {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let named = cells[2].split('`').skip(1).step_by(2).collect();
+        (cells[1].split(", ").collect(), named)
+    })
+    .collect()
+}
+
+/// Every statement that may refuse because something is full.
+fn guarded(tdb: &str) -> Vec<&str> {
+    let mut name = "";
+    let mut found = Vec::new();
+    for line in tdb.lines() {
+        let line = line.split("--").next().unwrap();
+        if let Some(rest) = line.strip_prefix("command ") {
+            name = rest.split('(').next().unwrap();
+        }
+        let full = ["quota", "capacity", "busy", "rate_limited"];
+        let refuses = |code: &&str| line.contains(&format!("else {code};"));
+        if full.iter().any(|code| refuses(&code)) && !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn everything_that_can_fill_says_what_empties_it() {
+    let rows = fills(LIMITS);
+    let mut listed: Vec<_> = rows.iter().flat_map(|row| row.0.clone()).collect();
+    listed.sort();
+    let mut tables: Vec<_> = include_str!("../../mail.tdb")
+        .lines()
+        .filter_map(|line| line.strip_prefix("table ")?.split(' ').next())
+        .collect();
+    tables.sort();
+    assert!(tables.len() > 30);
+    assert_eq!(listed, tables);
+    let mut named: Vec<_> = rows.iter().flat_map(|row| row.1.clone()).collect();
+    named.sort();
+    named.dedup();
+    assert_eq!(named, guarded(STATEMENTS));
+    let tdb = "command a() {\n  x\n        else quota;\n}\ncommand b() {\n  -- else busy;\n}\n";
+    assert_eq!(guarded(tdb), ["a"]);
+}
