@@ -166,6 +166,17 @@ f() { ./child -c 'trap "" TSTP; read x < hold'; } / ( f ) / ^Z / jobs = 1+Stoppe
 ( : & ./child -c 'trap "" TSTP; read x < hold' ) / ^Z / ^C / jobs = ?0 ! last: 1+Stopped 1+Stopped ?0 1+Stopped
 ( : ; ./child -c 'trap "" TSTP; read x < hold' 2> /dev/null ) / ^Z / ^C / jobs = ?0 ! last: 1+Stopped 1+Stopped ?0 1+Stopped
 
+# A job that ignores Ctrl-C ends with its group all the same
+( trap '' INT; read x < hold ) & / kill %1 / jobs = 1+Terminated ?0
+( trap '' INT; read x < hold ) & / kill -9 %1 / jobs = 1+Killed ?0
+( trap '' INT; read -t 100 x 1<> hold <&1 ) & / kill %1 / jobs = 1+Terminated ?0
+( trap '' INT; { read x < hold; } & wait ) & / kill %1 / jobs = 1+Terminated ?0
+( trap '' INT; exec 8<> hold; while :; do echo 0123456789 >&8; done ) & / kill -HUP %1 / jobs = 1+Hangup ?0
+trap '' INT; ( read x < hold ) & / kill %1 / jobs = 1+Terminated ?0
+trap '' INT; read x < hold | cat & / kill %1 / jobs = 1+Terminated ?0
+trap '' INT; ( echo "$( sleep 100 )" > out ) & / kill -9 %1 / jobs / [ -e out ] = 1+Killed ?1
+trap '' INT; ( echo "$( read x < hold )" > out ) & / kill %1 / jobs / [ -e out ] = 1+Terminated ?1
+
 # A read of the terminal that is refused
 ( trap '' TTIN; read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
 trap '' TTIN; ( read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1

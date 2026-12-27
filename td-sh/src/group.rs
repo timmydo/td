@@ -64,7 +64,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -221,6 +221,7 @@ pub struct Group {
     /// How many `Member`s name it; one that nothing names is free.
     held: AtomicU32,
     interrupts: AtomicU32,
+    dead: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -613,6 +614,7 @@ impl Group {
         Self {
             held: AtomicU32::new(0),
             interrupts: AtomicU32::new(0),
+            dead: AtomicBool::new(false),
             state: Mutex::new(State::new()),
             changed: Condvar::new(),
         }
@@ -630,6 +632,11 @@ impl Group {
     fn wait_a_tick<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
         let waited = self.changed.wait_timeout(state, TICK);
         waited.unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Whether the job has been killed, for who may hold the lock.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
     }
 
     pub fn interrupts(&self) -> u32 {
@@ -656,6 +663,7 @@ impl Group {
     /// is not stopped.
     fn die(&self, state: &mut State) {
         state.stage = Stage::Killed;
+        self.dead.store(true, Ordering::SeqCst);
         state.resume();
         self.interrupt(state);
     }
@@ -1031,6 +1039,7 @@ impl Member {
                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
             if free.is_ok() {
                 *group.state() = State::new();
+                group.dead.store(false, Ordering::SeqCst);
                 return Some(Self {
                     group,
                     depth: 0,
@@ -1838,6 +1847,30 @@ mod tests {
                 std::thread::yield_now();
             }
         });
+    }
+
+    /// A part of a job that no interrupt is for still ends with the job.
+    #[test]
+    fn a_deaf_part_of_a_killed_job_waits_no_more() {
+        let job = Member::claim().unwrap();
+        let group = job.group();
+        let who = Interrupts::Job(group, group.interrupts());
+        let deaf = [who.deafened(), who.for_job(), who.for_job().deafened()];
+        for who in deaf {
+            assert_eq!(who, Interrupts::DeafIn(group));
+            assert!(who.is_deaf() && who.abandons() && !who.pending());
+        }
+        group.interrupt(&mut group.state());
+        assert!(who.pending() && !deaf.iter().any(|who| who.pending()));
+        group.die(&mut group.state());
+        assert!(deaf.iter().all(|who| who.pending()));
+        drop(job);
+        // The next one in its place is another.
+        assert!(!Member::claim().unwrap().group().is_dead());
+        for who in [Interrupts::Fatal, Interrupts::listening(), Interrupts::Deaf] {
+            assert_eq!(who.deafened(), Interrupts::Deaf);
+        }
+        assert_eq!(Interrupts::Fatal.for_job(), Interrupts::Fatal);
     }
 
     /// Each stage has its own say about a signal, and its end takes back no other's.

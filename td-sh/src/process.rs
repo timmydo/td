@@ -940,13 +940,14 @@ enum StageError {
 /// to its prompt. That is what decides both raising one from a dead child and
 /// letting one out of a clone: under `trap '' INT`, or a SIGINT ignored on entry,
 /// the signal would have done nothing to this shell and there is no death to stand
-/// in for.
+/// in for. The end of the job that the shell is in ends it too.
 ///
 /// Asked of the shell and never of the kernel, whose disposition is one for every
 /// thread: a stage or a job changes its traps without moving it, and a standing
 /// guard has it say `Ignore` of a shell that is only busy.
 pub(super) fn dies_of_interrupt(sh: &Shell) -> bool {
-    sh.listening() != Interrupts::Deaf
+    let who = sh.listening();
+    !who.is_deaf() || who.pending()
 }
 
 /// End an in-process clone an interrupt reached, and answer whether the interrupt
@@ -1521,7 +1522,7 @@ fn spawn_uninherited(
         {
             continue;
         }
-        let spared = sh.interrupts == Interrupts::Deaf && HELD.contains(&sig);
+        let spared = sh.interrupts.is_deaf() && HELD.contains(&sig);
         let wanted = match sh.ignorer(sig) {
             // Neither is a controlled child's.
             Some(Ignorer::JobControl | Ignorer::Start) if controlled => {

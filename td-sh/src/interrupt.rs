@@ -42,6 +42,9 @@ pub enum Interrupts {
     /// A job of an interactive shell, or a shell under `trap '' INT`. The
     /// foreground's interrupt is not for it.
     Deaf,
+    /// The same within a job that has a group of its own: nothing but the end of
+    /// that ends its waits.
+    DeafIn(&'static Group),
 }
 
 /// The terminal's keys, withheld from the thread the process starts with, which
@@ -80,18 +83,36 @@ impl Interrupts {
         match self {
             Self::Abandon(seen) => Some((seen, sys::interrupts())),
             Self::Job(group, seen) => Some((seen, group.interrupts())),
-            Self::Fatal | Self::Deaf => None,
+            Self::Fatal | Self::Deaf | Self::DeafIn(_) => None,
         }
     }
 
-    /// Whether this shell gives up a wait for an interrupt.
+    /// Whether this shell gives up a wait for an interrupt, or for the end of its
+    /// job.
     pub fn abandons(self) -> bool {
-        self.counts().is_some()
+        self.counts().is_some() || matches!(self, Self::DeafIn(_))
     }
 
-    /// Whether an interrupt has come that this shell has not answered.
+    /// Whether an interrupt has come that this shell has not answered, or its job
+    /// has been killed.
     pub fn pending(self) -> bool {
-        self.counts().is_some_and(|(seen, come)| seen != come)
+        match self {
+            Self::DeafIn(group) => group.is_dead(),
+            _ => self.counts().is_some_and(|(seen, come)| seen != come),
+        }
+    }
+
+    /// Whether an interrupt is not for this shell.
+    pub fn is_deaf(self) -> bool {
+        matches!(self, Self::Deaf | Self::DeafIn(_))
+    }
+
+    /// What such a shell has while it ignores SIGINT.
+    pub fn deafened(self) -> Self {
+        match self {
+            Self::Job(group, _) | Self::DeafIn(group) => Self::DeafIn(group),
+            Self::Fatal | Self::Abandon(_) | Self::Deaf => Self::Deaf,
+        }
     }
 
     /// Count every interrupt so far as answered.
@@ -124,7 +145,7 @@ impl Interrupts {
     pub fn for_job(self) -> Self {
         match self {
             Self::Fatal => Self::Fatal,
-            Self::Abandon(_) | Self::Job(..) | Self::Deaf => Self::Deaf,
+            _ => self.deafened(),
         }
     }
 
@@ -142,7 +163,7 @@ impl Interrupts {
     /// can be seen to die, but this process counts when a thread of it next runs.
     pub fn catch_up(self) {
         for _ in 0..TICK.as_millis() {
-            if self.pending() || !self.abandons() {
+            if self.pending() || self.counts().is_none() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));

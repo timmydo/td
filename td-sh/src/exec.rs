@@ -657,10 +657,10 @@ impl Shell {
         }
     }
 
-    /// What a wait in this shell gives up for: nothing where it ignores SIGINT.
+    /// What a wait in this shell gives up for: no interrupt where it ignores SIGINT.
     pub fn listening(&self) -> Interrupts {
         match self.ignorer(process::SIGINT) {
-            Some(_) => Interrupts::Deaf,
+            Some(_) => self.interrupts.deafened(),
             None => self.interrupts,
         }
     }
@@ -672,7 +672,7 @@ impl Shell {
         if let Some(job) = &self.group {
             job.group().hear_keys();
         }
-        if self.listening() == Interrupts::Deaf {
+        if self.listening().is_deaf() {
             self.interrupts.settle();
         }
     }
@@ -761,7 +761,7 @@ impl Shell {
 
     /// What this clone, having run its commands, leaves its parent to answer.
     pub fn answered(&mut self) -> Interrupts {
-        if self.listening() == Interrupts::Deaf {
+        if self.listening().is_deaf() {
             self.hear_keys();
         }
         self.interrupts
