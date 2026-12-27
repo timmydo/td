@@ -1104,6 +1104,17 @@ impl Member {
         })
     }
 
+    /// The program that `place` is for has not started: the shell goes on, and
+    /// stands again for what it did.
+    pub fn take_back(&mut self, mut place: Program) {
+        if std::mem::take(&mut place.placed) {
+            let mut state = self.group.state();
+            state.placed = state.placed.saturating_sub(1);
+            state.parts += 1;
+            self.part = true;
+        }
+    }
+
     /// Have every program of the job in its group and its threads wait at their
     /// next command, so that a signal to the group reaches the whole job, and
     /// ends it before it does more.
@@ -1288,6 +1299,7 @@ impl Holder {
     ) -> io::Result<GroupJob> {
         let group = self.group();
         let mut child = process::fork_shell(sh);
+        let refused = child.allocation_refused;
         child.concurrent = true;
         // Its trap table has it deaf where this shell is, until it changes that.
         child.interrupts = Interrupts::Job(group, group.interrupts());
@@ -1302,7 +1314,15 @@ impl Holder {
             let _over = over;
             let mut child = child;
             // This waits for the job to begin.
-            let result = crate::exec::interrupt_pending(&child).and_then(|()| work(&mut child));
+            let result = crate::exec::interrupt_pending(&child)
+                .and_then(|()| work(&mut child))
+                .and_then(|()| {
+                    if refused {
+                        Err(Sig::Allocation)
+                    } else {
+                        Ok(())
+                    }
+                });
             Outcome {
                 result,
                 status: child.status,
@@ -1510,10 +1530,15 @@ impl GroupJob {
         Ok(())
     }
 
+    /// The group was sent a signal that the holder reports, or that ends it.
+    pub fn hear(&mut self) {
+        let _ = self.catch_up(false);
+    }
+
     /// The group was sent `signo`, a stop. Ctrl-Z's the holder reports.
     pub fn stop(&mut self, signo: u8) {
         if signo == SIGTSTP {
-            let _ = self.catch_up(false);
+            self.hear();
             return;
         }
         let mut state = self.holder.group().state();
@@ -1813,6 +1838,27 @@ mod tests {
         assert_eq!(ignored(), (true, false));
         drop(third);
         assert_eq!(ignored(), (false, false));
+    }
+
+    /// One that was refused its copy of the prompt's jobs would list none.
+    #[test]
+    fn a_job_that_was_refused_memory_says_so() {
+        let mut sh = Shell::new_for_test();
+        crate::exec::run_source(&mut sh, ": &").unwrap();
+        sh.interactive = true;
+        for refused in [false, true] {
+            if refused {
+                let none = crate::allocation::Alloc::new(0);
+                sh.allowance = crate::exec::ShellAllowance(Some(std::sync::Arc::new(none)));
+            }
+            let mut job = holder().run(&mut sh, |_| Ok(())).unwrap();
+            job.holder.group().go(Stage::Behind);
+            let step = in_time(move || job.wait(Interrupts::Deaf).ok().flatten());
+            let Some(Step::Done(outcome)) = step else {
+                panic!("no end");
+            };
+            assert_eq!(matches!(outcome.result, Err(Sig::Allocation)), refused);
+        }
     }
 
     /// Where the terminal cannot be handed over, as here for want of one, the job

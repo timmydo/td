@@ -376,6 +376,7 @@ fn typed(lines: &str) -> Outcome<String> {
         said: Vec::new(),
         prompts: true,
     };
+    super::executable(&run.shell, "bad", b"#!/none\n", 0o755)?;
     run.enter(IS)?;
     let mut lines: Vec<String> = lines.split(" / ").map(|it| it.trim().to_owned()).collect();
     let leaves = |line: &&mut String| line.contains("exit") || line.as_str() == "^D";

@@ -2693,6 +2693,8 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
             sh.jobs.go_on(number);
         } else if let Some((signo, _)) = stop {
             sh.jobs.stop(number, *signo);
+        } else {
+            sh.jobs.hear(number);
         }
         // Not before the job knows, or its threads would do more.
         drop(pause);
@@ -2948,7 +2950,7 @@ fn run_external(
     // One that has already come would not reach the child.
     exec::interrupt_pending(sh)?;
     let last = replacing || sh.is_last();
-    let place = match &mut sh.group {
+    let mut place = match &mut sh.group {
         Some(member) if !controlled && !alone => match member.enter(last) {
             Some(place) => Some(place),
             None => return Err(crate::group::KILLED),
@@ -2961,7 +2963,7 @@ fn run_external(
         None if alone => Lead::Behind,
         None => Lead::Shared,
     };
-    let (mut spawned, mut gate) = launch(sh, program, resolved.as_os_str(), word, &args, lead)?;
+    let mut launched = launch(sh, program, resolved.as_os_str(), word, &args, lead);
     // A file the kernel will not execute -- no `#!`, not an ELF -- is a
     // script for THIS shell, as POSIX asks and ash does: `tryexec`
     // (ash.c:8267) re-executes its own binary with the script as its first
@@ -2973,18 +2975,23 @@ fn run_external(
     // first, where ash has none, so a script found under an empty PATH
     // entry and named like an option (`-c`) is still a script. A shell
     // started as `bash` keeps that name, for a script written to it.
-    if spawned
-        .as_ref()
-        .is_err_and(|e| e.raw_os_error() == Some(ENOEXEC))
+    if matches!(&launched, Ok((Err(e), _)) if e.raw_os_error() == Some(ENOEXEC))
         && runs_as_script(&resolved)
     {
         let name = script_name(sh, program, path, &resolved);
         let mut script: Vec<&OsStr> = vec![OsStr::new("--"), OsStr::new(&name)];
         script.extend(args.iter().copied());
         let shell = if sh.bash { "bash" } else { "sh" };
-        (spawned, gate) = launch(sh, program, OsStr::new(SELF_EXE), shell, &script, lead)?;
+        launched = launch(sh, program, OsStr::new(SELF_EXE), shell, &script, lead);
     }
 
+    if !matches!(launched, Ok((Ok(_), _))) {
+        // An EXIT trap is still to come.
+        if let (Some(member), Some(place)) = (&mut sh.group, place.take()) {
+            member.take_back(place);
+        }
+    }
+    let (spawned, gate) = launched?;
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
@@ -2996,7 +3003,6 @@ fn run_external(
         }
     };
 
-    let mut place = place;
     if let Some(place) = &mut place {
         place.joined(&child);
     }

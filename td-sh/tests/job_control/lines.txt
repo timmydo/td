@@ -6,7 +6,7 @@
 # `^C`, `^D` and `^Z` are keys. Where the last line is not to leave the shell it has
 # `echo ?$?` after it, and then come `:` and `jobs`. `is PID S` waits until the
 # kernel has the process in state S, T for a stopped one and Z for one that has
-# ended, of which the shell is not told.
+# ended, of which the shell is not told. `./bad` is a file that cannot be started.
 #
 # The answer has in order: a job of a notice or a listing, as its number, its mark
 # and its state, `refused` where the shell says "There are stopped jobs.", the
@@ -19,6 +19,7 @@
 #         and td-sh knows at once what a `kill` of the line stopped
 #   last  the last command of a `( … )` is run as the subshell in bash too, but not
 #         with a redirection after another command, nor beside one with `&`
+#   exec  bash runs no EXIT trap after an `exec` that fails
 
 # The job that a spec names
 ( while :; do :; done ) & p=$!; sleep 101 & kill -STOP %1; is $p T; kill %+; is $p Z = ?0 1+Terminated 2+Running
@@ -179,3 +180,20 @@ trap '' TTIN; ( read x < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
 # A question whether the terminal has any input
 ( exec 3> /dev/tty; read -t 0 -u 3 ) = ?1
 ( read -t 0 < /dev/tty ) & wait %1 = ?1 ! told: 1+Exit ?1
+
+# An EXIT trap after an `exec` that failed: what runs it is still the job
+( trap 'read x < hold' EXIT; exec ./bad ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped ! exec: ?0
+: | ( trap 'read x < hold' EXIT; exec ./bad ) / ^Z / jobs = 1+Stopped 1+Stopped ?0 1+Stopped ! exec: ?0
+( trap 'read x < hold' EXIT; exec ./bad ) & / kill -TSTP %1 / jobs = 1+Stopped 1+Stopped ?0 1+Stopped ! exec: 1+Exit ?0
+( trap 'read x < hold' EXIT; exec ./bad ) & / kill -TTIN %1 / jobs = 1+Stopped 1+Stopped ?0 1+Stopped ! exec: 1+Exit ?0
+( trap 'read x < hold' EXIT; exec ./bad ) & / kill -TTOU %1 / jobs = 1+Stopped 1+Stopped ?0 1+Stopped ! exec: 1+Exit ?0
+
+# A signal that ends or stops the job, before the shell looks at its jobs
+( while :; do :; done ) > hold & exec 3< hold; kill -INT %1; read x <&3 = ?1 1+Interrupt
+( while :; do :; done ) > hold & exec 3< hold; kill -2 %1; read x <&3 = ?1 1+Interrupt
+( while :; do :; done ) > hold & exec 3< hold; kill -SIGINT %1; read x <&3 = ?1 1+Interrupt
+( while :; do :; done ) > hold & exec 3< hold; kill -s INT %1; read x <&3 = ?1 1+Interrupt
+( while :; do :; done ) > hold & exec 3< hold; kill -TERM %1; read x <&3 = ?1 1+Terminated
+( while :; do :; done ) > hold & exec 3< hold; kill -HUP %1; read x <&3 = ?1 1+Hangup
+( while :; do :; done ) > hold & exec 3< hold; kill -ABRT %1; read x <&3 = ?1 1+Aborted
+( : > up; read x < hold; : > done ) & until [ -e up ]; do :; done; kill -TSTP %1; echo 1<> hold; sleep 0.3; [ -e done ] = ?1 1+Stopped 1+Stopped ! told: 1+Stopped ?1 1+Stopped

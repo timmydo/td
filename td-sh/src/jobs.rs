@@ -890,6 +890,14 @@ impl Jobs {
         }
     }
 
+    /// Have a job take in a signal its group was sent, which it handles or which
+    /// ends it.
+    pub fn hear(&mut self, number: u32) {
+        if let Some(Task::Group(group)) = self.numbered_mut(number).map(|job| &mut job.task) {
+            group.hear();
+        }
+    }
+
     /// Let a job have the signal it was sent, which is to end it: a stopped one
     /// gets it when it goes on, and has perhaps not been seen to be one.
     pub fn end(&mut self, number: u32) {
