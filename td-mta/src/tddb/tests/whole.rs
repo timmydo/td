@@ -24,7 +24,7 @@ use std::{
     os::{
         fd::OwnedFd,
         unix::{
-            fs::DirBuilderExt,
+            fs::{DirBuilderExt, MetadataExt},
             net::{UnixListener, UnixStream},
         },
     },
@@ -202,8 +202,48 @@ impl Drop for Over<'_> {
     }
 }
 
+/// The program, which cargo built beside these tests. For the tests of the
+/// library alone it builds none, and leaves an old one as it is.
+fn program() -> PathBuf {
+    let help = "run all tests of td-mta once, which builds its program";
+    let tests = std::env::current_exe().unwrap();
+    let program = tests.ancestors().nth(2).unwrap().join("td-mta");
+    let file = std::fs::metadata(&program).expect(help);
+    let built = file.modified().unwrap();
+    // Cargo keeps a list of sources by the program's other name, and one by
+    // the library in it, which is the last that was built.
+    let (mut main, mut library) = (None, None);
+    for entry in std::fs::read_dir(tests.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(other) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if other.ino() == file.ino() {
+            main = Some(path.with_extension("d"));
+        } else if name.starts_with("libtd_mta-") && name.ends_with(".rlib") {
+            let list = path.with_file_name(name.trim_start_matches("lib"));
+            library = library.max(Some((other.modified().unwrap(), list.with_extension("d"))));
+        }
+    }
+    let (_, library) = library.expect(help);
+    for list in [main.expect(help), library] {
+        let list = std::fs::read_to_string(list).unwrap();
+        let (_, sources) = list.lines().next().unwrap().split_once(": ").unwrap();
+        for source in sources.split_ascii_whitespace() {
+            let changed = std::fs::metadata(source).and_then(|file| file.modified());
+            assert!(
+                changed.is_ok_and(|changed| changed <= built),
+                "the program was built from another {source}: {help}"
+            );
+        }
+    }
+    program
+}
+
 /// The machine the server runs on: its files and its listeners.
 struct Place {
+    program: PathBuf,
     dir: TempDir,
     run: PathBuf,
     listeners: [(&'static str, TcpListener); 3],
@@ -226,6 +266,7 @@ impl Place {
             (role, listener)
         };
         Self {
+            program: program(),
             dir,
             run,
             listeners: ["receive", "web", "acme"].map(bound),
@@ -256,9 +297,7 @@ impl Place {
 
     /// Start one process the way its unit does.
     fn serve(&self, role: &'static str) -> Service {
-        let tests = std::env::current_exe().unwrap();
-        let program = tests.ancestors().nth(2).unwrap().join("td-mta");
-        let mut command = Command::new(program);
+        let mut command = Command::new(&self.program);
         command.args(["serve", role, "--run"]).arg(&self.run);
         command.arg("--mail").arg(self.file("mail"));
         command.arg("--resolvers").arg(self.file("resolv.conf"));
@@ -646,12 +685,16 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         }
         assert!(world.taken(0).is_empty());
         server.stop();
-        server.start();
         let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));
+        let acme = place.serve("acme");
+        for service in &services {
+            service.says("waiting-for-store");
+        }
+        acme.says("certificate-failed");
+        server.start();
         for service in &services {
             service.says("ready");
         }
-        let acme = place.serve("acme");
         acme.says("certified");
         acme.end();
 
