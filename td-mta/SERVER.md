@@ -29,8 +29,8 @@ to. Until `td-mta serve` runs on td-db:
   report what changed, search, mark, move and delete messages, and make and
   remove folders. It does not yet keep drafts, take uploads, send, report
   submissions, renew certificates or offer operator commands. No process
-  fills the search index yet, so a search over more than about a hundred
-  messages is refused;
+  fills the search index yet, so a search reads messages themselves, and
+  those that it has no allowance left for it cannot search;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 

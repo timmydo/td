@@ -457,6 +457,7 @@ fn a_list_shows_the_header_of_a_large_message_without_reading_the_rest() {
             assert_eq!(pin.read_at(0, &mut bytes), Ok(24));
             assert!(bytes.starts_with(b"Return-Path:"));
             assert_eq!(pin.read_at(99_990, &mut bytes), Ok(10));
+            assert_eq!(pin.read_at(100_000, &mut []), Ok(0));
             pin.read_at(100_000, &mut bytes)
         });
         assert_eq!(read, Ok(Some(Err(Error::Capacity))));

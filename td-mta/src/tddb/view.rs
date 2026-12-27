@@ -929,7 +929,7 @@ impl BlobReader for Beginning<'_, '_, '_> {
     }
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
         let from = usize::try_from(offset).map_err(|_| Error::Invalid)?;
-        if offset >= self.length {
+        if offset >= self.length || output.is_empty() {
             return Ok(0);
         }
         while self.have <= from {
