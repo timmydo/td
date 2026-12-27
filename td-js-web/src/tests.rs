@@ -9,8 +9,16 @@ struct Clock {
     ms: u64,
     strings: bool,
     canvas: bool,
+    left_out: Vec<(crate::script::LeftOut, String)>,
+    steps: Vec<crate::script::Step>,
 }
 impl PageHost for Clock {
+    fn scripts(&mut self, step: crate::script::Step) {
+        script::left_out::step(&mut self.steps, step);
+    }
+    fn left_out(&mut self, why: crate::script::LeftOut, source: Option<&td_url::Url>) {
+        script::left_out::record(&mut self.left_out, why, source);
+    }
     fn has_canvas(&self) -> bool {
         self.canvas
     }

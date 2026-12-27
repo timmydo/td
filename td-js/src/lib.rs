@@ -42,7 +42,7 @@ pub use heap::{
     MIN_HEADROOM,
 };
 pub use interp::{
-    serve_binding, Argument, Binding, BindingError, Callback, Engine, EngineOptions, Host,
+    serve_binding, Argument, Begun, Binding, BindingError, Callback, Engine, EngineOptions, Host,
     ModuleLoader, Outcome, Reply, BINDING_BYTES, CHECK_EVERY, FUEL_ALLOC, FUEL_BACK_EDGE,
     FUEL_CALL, FUEL_PLAIN, FUEL_PROPERTY, MAX_FRAMES, MAX_NATIVE_DEPTH, SLICE_FUEL,
 };

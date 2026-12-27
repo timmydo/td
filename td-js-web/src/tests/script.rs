@@ -407,6 +407,7 @@ struct Modules {
     cancel_after: Option<usize>,
 }
 
+use crate::script::Loss;
 impl crate::script::ModuleSource for Modules {
     fn resolve(
         &mut self,
@@ -414,7 +415,7 @@ impl crate::script::ModuleSource for Modules {
         name: &str,
         entry: bool,
         url: &mut td_alloc::BudgetString,
-    ) -> bool {
+    ) -> Result<(), Loss> {
         if entry {
             assert!(from.is_none());
         } else {
@@ -433,14 +434,14 @@ impl crate::script::ModuleSource for Modules {
             assert_eq!(from, Some("https://app.test/assets/main"));
         }
         url.try_push_str(name.trim_start_matches("./")).unwrap();
-        true
+        Ok(())
     }
     fn fetch(
         &mut self,
         name: &str,
         url: &mut td_alloc::BudgetString,
         body: &mut td_alloc::BudgetString,
-    ) -> bool {
+    ) -> Result<(), Loss> {
         self.requests.push(name.into());
         url.try_push_str("https://app.test/assets/").unwrap();
         url.try_push_str(if name == "redirect" { "direct" } else { name })
@@ -458,7 +459,7 @@ impl crate::script::ModuleSource for Modules {
                 output.textContent += 'l';"#
             }
             "direct"|"redirect"=>"if(import.meta.url!=='https://app.test/assets/direct')throw 1;output.textContent+='x'",
-            "large"=>{body.try_push_str(&" ".repeat((4<<20)+1)).unwrap();return true},
+            "large"=>{body.try_push_str(&" ".repeat((4<<20)+1)).unwrap();return Ok(())},
             "from-classic" => {
                 r#"const m=await import('./main');
                if(m!==globalThis.ns) throw 2;
@@ -469,17 +470,17 @@ impl crate::script::ModuleSource for Modules {
             "child" => "import './parent';import './absent'",
             "syntax" => "import './unreachable';const =",
             "throws" => "output.textContent+='t';throw 1",
-            _ => return false,
+            _ => return Err(Loss::Failed),
         };
         body.try_push_str(text).unwrap();
-        true
+        Ok(())
     }
     fn fetch_classic(
         &mut self,
         name: &str,
         url: &mut td_alloc::BudgetString,
         body: &mut td_alloc::BudgetString,
-    ) -> bool {
+    ) -> Result<(), Loss> {
         self.requests.push(name.into());
         if name == "lazy" {
             url.try_push_str("https://app.test/pkg/classic").unwrap();
@@ -487,10 +488,10 @@ impl crate::script::ModuleSource for Modules {
                 "import('./from-classic').catch(()=>output.textContent+='c');throw 1",
             )
             .unwrap();
-            return true;
+            return Ok(());
         }
         if name != "classic" {
-            return false;
+            return Err(Loss::Failed);
         }
         url.try_push_str("https://app.test/pkg/").unwrap();
         url.try_push_str(name).unwrap();
@@ -498,7 +499,7 @@ impl crate::script::ModuleSource for Modules {
             "output.textContent+='a';Promise.resolve().then(()=>output.textContent+='b')",
         )
         .unwrap();
-        true
+        Ok(())
     }
 
     fn cancelled(&self) -> bool {
@@ -1078,6 +1079,7 @@ fn async_elements_delay_window_load_and_imports_do_not() {
     assert!(session.take_import().unwrap().is_none());
 }
 
+pub(super) mod left_out;
 mod policy;
 mod sources;
 

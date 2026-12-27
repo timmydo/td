@@ -2,15 +2,15 @@
 //! first task so DOM changes cannot add code to this queue.
 use super::{
     dom,
-    script::{classify, trim, InlineHash, Kind, Policy, Resources},
+    script::{classify, trim, InlineHash, Kind, LeftOut, Policy, Resources, Script, Step},
     workers, Control, KeyEvent, Page, PageHost, Task, WorkerScript,
 };
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_html::{
-    document::{parse_with_options, Document, Namespace, NodeId, ParseOptions},
+    document::{parse_with_options, Document, Element, Namespace, NodeId, ParseOptions},
     html5::{ParseError, ParseLimits},
 };
-use td_js::{EngineOptions, Fault, Outcome, Termination};
+use td_js::{Begun, EngineOptions, Fault, Outcome, Termination};
 
 pub(crate) mod modules;
 use modules::Graph;
@@ -31,6 +31,57 @@ enum Source {
     Module(NodeId, usize),
     RemoteModule(NodeId),
     Missing(NodeId),
+}
+
+/// Where a page's script references lead, to say whose they are.
+struct Origins {
+    page: Option<td_url::Url>,
+    /// The base element's, else `page`.
+    base: Option<td_url::Url>,
+}
+
+impl Origins {
+    fn source(&self, src: &str) -> Option<td_url::Url> {
+        crate::script::resolve(self.base.as_ref().or(self.page.as_ref())?, src)
+    }
+
+    fn away(&self, source: Option<&td_url::Url>) -> Option<LeftOut> {
+        LeftOut::away(source?, self.page.as_ref()?)
+    }
+}
+
+/// Why the element's `src` is not to be asked for. `away` is what is told
+/// of another origin's; `pinned` that the host checks digests.
+fn refused(
+    e: &Element,
+    (script, src): (&Script<'_>, &str),
+    policies: &[Option<&Policy>],
+    away: Option<LeftOut>,
+    pinned: bool,
+) -> Option<LeftOut> {
+    let mut policies = policies.iter().flatten();
+    let nonce = e.script_nonce();
+    let site = |why| Some(away.unwrap_or(why));
+    if e.attribute("charset").is_some() {
+        return site(LeftOut::Form);
+    }
+    if e.attribute("integrity").is_none() {
+        return if policies.all(|p| p.external(nonce)) {
+            None
+        } else {
+            site(LeftOut::Policy)
+        };
+    }
+    let anonymous = e
+        .attribute("crossorigin")
+        .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("anonymous"));
+    let at = super::url::canonical_document(src).filter(|at| at.https);
+    match at {
+        Some(at) if pinned && !script.asynchronous && script.kind == Kind::Classic && anonymous => {
+            (!policies.all(|p| p.pinned(nonce, at.origin()))).then_some(LeftOut::Policy)
+        }
+        _ => site(LeftOut::Form),
+    }
 }
 
 /// A parsed tree and its fixed list of scripts. No code has run.
@@ -563,12 +614,21 @@ impl Session {
             }
             Err(_) => return Ok(None),
         };
+        let elements = crate::script::elements(&doc);
+        host.scripts(Step::Found(elements));
+        // A page whose policy does not read runs nothing.
+        let unread = |host: &mut dyn PageHost| {
+            if elements > 0 {
+                host.left_out(LeftOut::Rules, None);
+            }
+            Ok(None)
+        };
         let (header, digest) = match admission {
             Admission::Enforced(policy, digest) => (policy, Some(digest)),
             _ => (None, None),
         };
         if header.is_some_and(|p| !p.valid()) {
-            return Ok(None);
+            return unread(host);
         }
         let mut meta = Policy::new(script)?;
         let mut has_base = false;
@@ -584,7 +644,7 @@ impl Session {
             {
                 has_policy = true;
                 if digest.is_none() || !meta.meta(e.attribute("content").unwrap_or_default()) {
-                    return Ok(None);
+                    return unread(host);
                 }
             }
             has_base |= e.name.as_str() == "base";
@@ -601,6 +661,13 @@ impl Session {
             .iter()
             .flatten()
             .fold(0, |mask, p| mask | p.hashes());
+        let page = url.and_then(super::url::canonical_document);
+        let origins = Origins {
+            base: base
+                .and_then(|id| doc.node(id)?.element()?.attribute("href"))
+                .and_then(|base| crate::script::resolve(page.as_ref()?, base)),
+            page,
+        };
         let mut sources = BudgetVec::new(script)?;
         let mut has_external = false;
         for (id, node) in dom::descendants(&doc, doc.root()) {
@@ -609,41 +676,28 @@ impl Session {
             let Some(candidate) = classify(e) else {
                 continue;
             };
-            if candidate.asynchronous && !asynchronous
+            if crate::script::vacant(&doc, id, &candidate) {
+                continue;
+            }
+            let source = candidate.src.and_then(|src| origins.source(src));
+            let away = origins.away(source.as_ref());
+            let why = if candidate.src.is_some() && !external {
+                Some(away.unwrap_or(LeftOut::Insecure))
+            } else if candidate.asynchronous && !asynchronous
                 || candidate.kind == Kind::Module
                     && (url.is_none() || !external_modules && candidate.src.is_some())
             {
+                Some(away.unwrap_or(LeftOut::Form))
+            } else {
+                candidate.src.and_then(|src| {
+                    refused(e, (&candidate, src), &policies, away, digest.is_some())
+                })
+            };
+            if let Some(why) = why {
+                host.left_out(why, source.as_ref());
                 continue;
             }
             let nonce = e.script_nonce();
-            if let Some(src) = candidate.src {
-                if !external || e.attribute("charset").is_some() {
-                    continue;
-                }
-                if e.attribute("integrity").is_some() {
-                    if digest.is_none()
-                        || candidate.asynchronous
-                        || candidate.kind != Kind::Classic
-                        || !e
-                            .attribute("crossorigin")
-                            .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("anonymous"))
-                    {
-                        continue;
-                    }
-                    let Some(at) = super::url::canonical_document(src).filter(|at| at.https) else {
-                        continue;
-                    };
-                    if !policies
-                        .iter()
-                        .flatten()
-                        .all(|p| p.pinned(nonce, at.origin()))
-                    {
-                        continue;
-                    }
-                } else if !policies.iter().flatten().all(|p| p.external(nonce)) {
-                    continue;
-                }
-            }
             if (candidate.kind == Kind::Module || candidate.asynchronous) && graph.is_none() {
                 graph = Some(Graph::new(
                     script,
@@ -678,6 +732,7 @@ impl Session {
             if !body.is_empty() {
                 let hash = InlineHash::compute(hashes, body.as_bytes(), digest);
                 if !policies.iter().flatten().all(|p| p.inline(nonce, &hash)) {
+                    host.left_out(LeftOut::Policy, None);
                     continue;
                 }
                 if candidate.asynchronous {
@@ -821,7 +876,7 @@ impl Session {
                             .page
                             .step(host, Task::Script(body.as_bytes(), referrer), SLICE)?;
                     drop(body);
-                    session.finish(host, out)?;
+                    session.element(host, out)?;
                 }
                 Source::Module(_, id) => {
                     let loader = graph.as_ref().ok_or(Fault::Corrupt)?;
@@ -829,7 +884,7 @@ impl Session {
                         session
                             .page
                             .step(host, Task::Graph(loader, Some(id), false), SLICE)?;
-                    session.finish(host, out)?;
+                    session.element(host, out)?;
                 }
                 Source::Missing(node) | Source::RemoteModule(node) => {
                     let out = session
@@ -846,6 +901,9 @@ impl Session {
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;
         session.dispatched(host, out)?;
         session.graph = graph.filter(Graph::active);
+        host.scripts(Step::Waiting(
+            session.graph.as_ref().map_or(0, Graph::pending),
+        ));
         if let Some(g) = &mut session.graph {
             g.release_inline()?;
         }
@@ -886,6 +944,19 @@ impl Session {
         }
         self.discard_detached_edits();
         Ok(result)
+    }
+
+    /// Finish the turn of a script element and tell how it went, as the
+    /// engine that ran it says. A page without `https` is not given what
+    /// its modules import.
+    fn element(&mut self, host: &mut dyn PageHost, out: Outcome) -> Result<(), Termination> {
+        self.finish(host, out)?;
+        match self.page.engine.begun() {
+            Begun::Yes => host.scripts(Step::Ran),
+            Begun::Unresolved => host.left_out(LeftOut::Insecure, None),
+            Begun::No => {}
+        }
+        Ok(())
     }
 
     fn discard_detached_edits(&mut self) {

@@ -864,6 +864,8 @@ struct Current {
     /// What the page had blocked, its navigation's hops and its
     /// subresources; none for a page no navigation brought.
     tally: Option<Tally>,
+    /// What of it the status row was last drawn for.
+    told: usize,
     /// A file input whose files the person is choosing, dropped with the
     /// page.
     picking: Option<Picking>,
@@ -903,6 +905,7 @@ impl Current {
             posted: None,
             encoding: None,
             tally: None,
+            told: 0,
             measure: None,
             relayout: None,
             again: false,
@@ -2853,7 +2856,8 @@ impl App {
                     &sheets.cookies,
                     self.clock.epoch,
                 )
-                .and_then(|grant| {
+                .and_then(|mut grant| {
+                    grant.tally = Some(tally.try_clone().ok()?);
                     let watch = grant.activity.try_clone().ok()?;
                     let permit = self.script_sites.permit(grant)?;
                     activity = Some(watch);
@@ -7322,6 +7326,14 @@ impl App {
                 "{blocked} {requests} blocked; Ctrl+Shift+B lets the site's through"
             ));
         }
+        if let Some(said) = self
+            .current
+            .tally
+            .as_ref()
+            .and_then(|tally| tally.scripts().status())
+        {
+            add_part(format_args!("{said}"));
+        }
         if let Some(url) = doc.url.as_ref() {
             let host = url.destination.host.as_str();
             let room = |before: &str| {
@@ -7853,6 +7865,9 @@ impl Handler for App {
         let slow = self.warn_script();
         self.redraw |= self.slow != slow;
         self.slow = slow;
+        let told = self.current.tally.as_ref().map_or(0, Tally::told);
+        self.redraw |= self.current.told != told;
+        self.current.told = told;
         // A poll may have moved the focus or given the page the keys
         // (a relayout, a link from outside, the control seam): the
         // editor follows.

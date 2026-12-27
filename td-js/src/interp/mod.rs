@@ -134,6 +134,17 @@ pub enum Outcome {
     Suspended,
 }
 
+/// How far the last script or module came towards its first statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begun {
+    /// Its text, or that of a module it needs, does not compile or link.
+    No,
+    /// It, or a module it needs, imports what the loader does not have.
+    Unresolved,
+    /// It ran, to its end or not.
+    Yes,
+}
+
 /// A frame of the interpreter's stack.
 pub(crate) struct Frame {
     pub(crate) continuation: Option<ObjRef>,
@@ -467,6 +478,7 @@ pub struct Engine {
     running: bool,
     /// A completed script whose checkpoint may still be suspended.
     draining: Option<Outcome>,
+    begun: Begun,
     dead: Option<Termination>,
 }
 
@@ -516,6 +528,7 @@ impl Engine {
             joining: [Value::UNDEFINED; MAX_NATIVE_DEPTH as usize + 1],
             running: false,
             draining: None,
+            begun: Begun::No,
             dead: None,
         };
         engine.make_realm().map_err(|e| match e {
@@ -572,6 +585,11 @@ impl Engine {
         self.heap.rooted(&self.result)
     }
 
+    /// Of the last script or module; no other task changes it.
+    pub fn begun(&self) -> Begun {
+        self.begun
+    }
+
     /// Whether a task is suspended, waiting for `resume`.
     pub fn suspended(&self) -> bool {
         self.running
@@ -598,6 +616,7 @@ impl Engine {
         fuel: u64,
     ) -> Result<Outcome, Termination> {
         self.idle()?;
+        self.begun = Begun::No;
         if let Err(e) = self.check_host(host) {
             return self.finish(Err(e));
         }
@@ -710,6 +729,7 @@ impl Engine {
         if let Err(e) = started {
             return self.finish(Err(e));
         }
+        self.begun = Begun::Yes;
         self.running = true;
         self.slice(host, fuel)
     }

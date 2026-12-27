@@ -2,7 +2,7 @@
 use super::run::{engine, Opts, TestHost};
 use super::sha256::{to_base16, Sha256};
 use crate::interp::I;
-use crate::{Engine, ErrorKind, Outcome, ParseErrorKind as K, Termination};
+use crate::{Begun, Engine, ErrorKind, Outcome, ParseErrorKind as K, Termination};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -347,11 +347,12 @@ fn execute(
         names: std::cell::RefCell::new(vec![name]),
         entry: script.as_bytes(),
     };
-    let (mut out, link_error) = if module {
-        e.run_graph(&mut host, &loader, 0, SLICE)?
+    let mut out = if module {
+        e.run_module(&mut host, &loader, 0, SLICE)?
     } else {
-        (e.run_script(&mut host, script.as_bytes(), SLICE)?, false)
+        e.run_script(&mut host, script.as_bytes(), SLICE)?
     };
+    let link_error = module && e.begun() != Begun::Yes;
     out = finish(&mut e, &mut host, out, &mut resumes)?;
     let entry = if module && out == Outcome::Normal && e.result()?.object().is_some() {
         Some(e.heap.root(e.result()?)?)

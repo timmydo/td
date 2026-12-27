@@ -1,7 +1,9 @@
 //! The page scheduler owns the document and its host grants. A route
 //! moves all execution, including setup and workers, to a site child.
 use td_alloc::{Budget, BudgetVec, Buffer};
-use td_js::{Argument, EngineOptions, Fault, Host, ModuleLoader, Outcome, StrView, Termination};
+use td_js::{
+    Argument, Begun, EngineOptions, Fault, Host, ModuleLoader, Outcome, StrView, Termination,
+};
 
 mod child;
 pub use child::{Child, Peer};
@@ -136,6 +138,7 @@ pub(super) struct Remote {
     suspended: bool,
     cleanup: bool,
     yes: bool,
+    begun: Begun,
     name: BudgetVec<u16>,
     parent: Option<Option<usize>>,
 }
@@ -243,6 +246,12 @@ impl Remote {
         if yes && outcome != Some(Outcome::Normal) {
             return Err(BAD);
         }
+        let begun = match input.byte()? {
+            0 => Begun::No,
+            1 => Begun::Unresolved,
+            2 => Begun::Yes,
+            _ => return Err(BAD),
+        };
         let pending = if op == PENDING && input.flag()? {
             let parent = input.opt()?;
             if input.0.len() > 4 + 2 * MAX_URL {
@@ -255,6 +264,7 @@ impl Remote {
         input.end()?;
         self.cleanup = cleanup;
         self.yes = yes;
+        self.begun = begun;
         self.suspended = outcome == Some(Outcome::Suspended);
         if let Some((parent, name)) = pending {
             self.name = name;
@@ -296,6 +306,7 @@ impl Engine {
             suspended: false,
             cleanup: false,
             yes: false,
+            begun: Begun::No,
             name: BudgetVec::new(b)?,
             parent: None,
         };
@@ -318,6 +329,13 @@ impl Engine {
         match self {
             Self::Local(e) => e.result().ok().and_then(|v| v.as_bool()) == Some(true),
             Self::Site(r) => r.yes,
+        }
+    }
+    /// Only the engine that ran it knows.
+    pub(super) fn begun(&self) -> Begun {
+        match self {
+            Self::Local(e) => e.begun(),
+            Self::Site(r) => r.begun,
         }
     }
     pub(super) fn clear_result(&mut self) -> Result<()> {

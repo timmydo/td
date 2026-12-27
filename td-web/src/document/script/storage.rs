@@ -2,7 +2,7 @@
 //! or requests a clear even while a page's task is running.
 use super::{AtomicBool, Budget, BudgetShared, Mutex, Ordering, Renderer};
 use crate::{document::Dropped, tabs::MAX_TABS};
-use td_js_web::Storage;
+use td_js_web::{script::Step, Storage};
 
 const STORAGE: usize = 16 << 20;
 
@@ -29,6 +29,10 @@ pub struct Grant {
     pub(crate) history: bool,
     pub(crate) fragment: Option<td_alloc::BudgetString>,
     pub(crate) policy: Option<td_js_web::script::Policy>,
+    /// The page's, for its `scripts`.
+    pub(crate) tally: Option<crate::blocking::Tally>,
+    /// Those of the session this one is for.
+    pub(super) scripts: Option<crate::blocking::Scripts>,
     pub(super) cookies: crate::cookies::Shared,
     tab: BudgetShared<AtomicBool>,
     backend: BudgetShared<Backend>,
@@ -47,6 +51,13 @@ struct Data {
 }
 
 impl Window {
+    /// Have a page's scripts run as every real build has them.
+    #[cfg(test)]
+    pub fn isolate(&mut self, root: &Budget) {
+        self.sites = crate::sites::Pool::threaded(root);
+        assert!(self.sites.is_some());
+    }
+
     pub fn grant(
         &mut self,
         root: &Budget,
@@ -54,9 +65,9 @@ impl Window {
         cookies: &crate::cookies::Shared,
         epoch: std::time::Instant,
     ) -> Option<Grant> {
-        // The libtest executable has no child entry. The compositor
+        // Unless a test isolates, it runs scripts itself. The compositor
         // suite drives the shipping executable with live processes.
-        let sites = if cfg!(test) {
+        let sites = if cfg!(test) && self.sites.is_none() {
             None
         } else {
             if self.sites.is_none() {
@@ -98,6 +109,8 @@ impl Window {
             history: false,
             fragment: None,
             policy: None,
+            tally: None,
+            scripts: None,
             cookies: cookies.try_clone().ok()?,
             backend: backend.try_clone().ok()?,
             tab: tab.as_ref()?.0.try_clone().ok()?,
@@ -307,10 +320,30 @@ impl Grant {
                 .transpose()
                 .ok()?,
             policy: None,
+            tally: None,
+            scripts: match &self.tally {
+                Some(tally) => Some(crate::blocking::Scripts(tally.try_clone().ok()?)),
+                None => None,
+            },
             cookies: self.cookies.try_clone().ok()?,
             tab: self.tab.try_clone().ok()?,
             backend: self.backend.try_clone().ok()?,
         })
+    }
+
+    pub(super) fn told(&self) -> Option<&crate::blocking::Tally> {
+        self.scripts.as_ref().map(|scripts| &scripts.0)
+    }
+
+    /// Counts the scripts of a page shown without, as `document` has them,
+    /// where they were not read to run.
+    pub fn unread(&self, document: &td_html::document::Document) {
+        if let Some(scripts) = self.tally.as_ref().map(|tally| tally.scripts()) {
+            if !scripts.is_read() {
+                scripts.step(Step::Found(td_js_web::script::elements(document)));
+                scripts.end();
+            }
+        }
     }
 
     pub(super) fn with<T>(&self, run: impl FnOnce(&mut Storage, u64) -> Option<T>) -> Option<T> {
@@ -337,6 +370,28 @@ impl Grant {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_page_whose_scripts_were_not_read_counts_those_it_is_shown_without() {
+        let root = Budget::new(64 << 20).unwrap();
+        let cookies = crate::cookies::Cookies::shared(&root, &root).unwrap();
+        let grant = Window::default().grant(&root, &mut None, &cookies, std::time::Instant::now());
+        let mut grant = grant.unwrap();
+        let tally = crate::blocking::Tally::new(&root).unwrap();
+        grant.tally = Some(tally.try_clone().unwrap());
+        let markup = "<script>1</script><script src=/a.js></script><script></script>
+            <p><noscript><script src=/b.js></script></noscript>";
+        let document = td_html::document::parse(markup).unwrap();
+        // Read, then given up: the count is not taken again.
+        for already in [false, true] {
+            if already {
+                tally.scripts().step(Step::Found(1));
+            }
+            grant.unread(&document);
+            drop(grant.for_session());
+            assert_eq!(tally.told(), if already { 1 } else { 2 });
+        }
+    }
 
     #[test]
     fn database_writes_are_atomic_and_clearing_beats_an_old_grant() {

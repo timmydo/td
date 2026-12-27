@@ -274,6 +274,18 @@ fn viewport(
 }
 
 impl PageHost for Clock<'_> {
+    fn scripts(&mut self, step: td_js_web::script::Step) {
+        if let Some(tally) = self.tally {
+            tally.scripts().step(step);
+        }
+    }
+
+    fn left_out(&mut self, why: td_js_web::script::LeftOut, source: Option<&td_url::Url>) {
+        if let Some(tally) = self.tally {
+            tally.leave(why.into(), 1, source.map(td_url::Url::origin));
+        }
+    }
+
     fn databases(&self) -> Option<&dyn td_js_web::Databases> {
         self.disk.as_ref().map(|d| d as &dyn td_js_web::Databases)
     }

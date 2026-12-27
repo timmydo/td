@@ -33,6 +33,10 @@ impl Graph {
         Ok(())
     }
 
+    pub(in crate::session) fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
     pub(in crate::session) fn waiting(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -54,33 +58,50 @@ impl ImportRequest {
         source: &mut dyn ModuleSource,
         reference: &str,
     ) -> Result<(), Termination> {
+        if let Err(failure) = self.gather_classic(source, reference)? {
+            self.graph.tell(source, &failure);
+        }
+        Ok(())
+    }
+
+    fn gather_classic(
+        &mut self,
+        source: &mut dyn ModuleSource,
+        reference: &str,
+    ) -> Result<Result<(), Failure>, Termination> {
         let graph = &mut self.graph;
         let b = graph.document.budget();
         let mut url = BudgetString::new(b)?;
-        if graph.classics.len() >= MAX_EXTERNAL
-            || reference.len() > MAX_URL
-            || !source.resolve(None, reference, true, &mut url)
-            || url.is_empty()
-            || url.len() > MAX_URL
-        {
-            return Ok(());
+        if graph.classics.len() >= MAX_EXTERNAL {
+            return Ok(Err(Failure::own(Loss::Many)));
+        }
+        if reference.len() > MAX_URL {
+            return Ok(Err(Failure::own(Loss::Failed)));
+        }
+        if let Err(why) = source.resolve(None, reference, true, &mut url) {
+            return Ok(Err(Failure::of(why, url)));
+        }
+        if url.is_empty() || url.len() > MAX_URL {
+            return Ok(Err(Failure::own(Loss::Failed)));
         }
         let attempts = graph.attempts.as_mut().ok_or(Fault::Corrupt)?;
         if *attempts == 0 {
-            return Ok(());
+            return Ok(Err(Failure::own(Loss::Many)));
         }
         check(source)?;
         *attempts -= 1;
         let mut response = BudgetString::new(b)?;
         let mut body = BudgetString::new(b)?;
-        if source.fetch_classic(&url, &mut response, &mut body)
-            && !response.is_empty()
-            && response.len() <= MAX_URL
-            && body.len() <= MAX_BYTES
-        {
-            self.classic = Some((body, response));
+        let came = source.fetch_classic(&url, &mut response, &mut body);
+        check(source)?;
+        if let Err(why) = came {
+            return Ok(Err(Failure::of(why, response)));
         }
-        check(source)
+        if response.is_empty() || response.len() > MAX_URL || body.len() > MAX_BYTES {
+            return Ok(Err(Failure::own(Loss::Failed)));
+        }
+        self.classic = Some((body, response));
+        Ok(Ok(()))
     }
 }
 
@@ -108,8 +129,9 @@ impl Session {
             None
         };
         if let Some(out) = outcome {
-            self.finish(host, out)?;
+            self.element(host, out)?;
         }
+        host.scripts(Step::Waiting(graph.pending()));
         if self.page.dom.pending_scripts.pop() != Some(element.node) {
             return Err(Fault::Corrupt.into());
         }

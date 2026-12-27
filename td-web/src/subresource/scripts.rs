@@ -1,31 +1,35 @@
 //! Gather scripts on the navigation thread or an import worker.
-use super::{
-    blocking, cookies, fetch, Ask, Blocking, Kind, Reference, Screen, Site, Slots, Tally, Url, TICK,
-};
+use super::{blocking, cookies, fetch, Ask, Blocking, Kind, Screen, Site, Slots, Tally, Url, TICK};
+use crate::left_out::Reason;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use td_alloc::BudgetString;
 use td_charset::Encoding;
 use td_js_web::{
-    script::{check_strict_response, ModuleSource},
+    script::{check_strict_response, resolve, LeftOut, Loss, ModuleSource},
     ImportRequest, Prepared,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
+
+/// How long the scripts of `page` have to come.
+fn wait(page: &Url) -> Duration {
+    if cfg!(test) && page.destination.host == "late.example" {
+        return Duration::ZERO;
+    }
+    WAIT
+}
+
+/// Whether the time ran out before all came. It can also run out just
+/// after, which costs no script.
+fn overdue(gathered: Result<(), td_js::Termination>, deadline: Instant) -> bool {
+    gathered.is_err() && Instant::now() >= deadline
+}
+
 pub(crate) const MAX_SOURCES: usize = 32;
 const MAX_SOURCE: u64 = 4 << 20;
 // Each navigation has at most one script request in flight.
 const _: () = assert!(crate::app::MAX_WORKERS <= 4);
-
-fn resolve(base: &Url, reference: &str) -> Option<Url> {
-    if reference.len() > td_url::MAX_URL {
-        return None;
-    }
-    match td_url::resolve(base, reference).ok()? {
-        Reference::Fetch { url, .. } => Some(url),
-        _ => None,
-    }
-}
 
 pub(super) fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
     check_strict_response(
@@ -106,30 +110,43 @@ struct Loader<'a> {
     site: &'a Site,
     // An import worker already holds one slot for its graph.
     slots: Option<&'a Slots>,
-    origin: &'a str,
+    page: &'a Url,
     base: Option<&'a Url>,
     encoding: Encoding,
     deadline: Instant,
     stopped: &'a AtomicBool,
     attempts: usize,
+    tally: &'a Tally,
 }
 
+/// Why a script is not had, and the address refused, if that is why.
+type Refused = (Loss, Option<Url>);
+
 impl Loader<'_> {
+    /// Whether `supply` took the script at `url`.
     fn load(
         &mut self,
         url: Url,
         encoding: Encoding,
         pin: Option<Pin>,
         supply: impl FnOnce(&Url, &str) -> bool,
-    ) -> Option<bool> {
-        let foreign = url.origin() != self.origin;
-        if self.attempts >= MAX_SOURCES || !url.https || foreign != pin.is_some() {
-            return None;
+    ) -> Result<bool, Refused> {
+        let foreign = url.origin() != self.page.origin();
+        if let Err(why) = self.home(&url) {
+            if pin.is_none() {
+                return Err((why, Some(url)));
+            }
+        }
+        if !foreign && pin.is_some() {
+            return Err((Loss::Left(LeftOut::Form), None));
+        }
+        if self.attempts >= MAX_SOURCES {
+            return Err((Loss::Many, None));
         }
         self.attempts += 1;
         let _slot = loop {
             if self.cancelled() {
-                return None;
+                return Err((Loss::Late, None));
             }
             let Some(slots) = self.slots else {
                 break None;
@@ -146,11 +163,11 @@ impl Loader<'_> {
             deadline: Some(self.deadline),
         };
         let policy = if foreign {
-            fetch::RequestPolicy::pinned_classic(self.origin)
+            fetch::RequestPolicy::pinned_classic(self.page.origin())
         } else {
-            fetch::RequestPolicy::local(self.origin, false)
+            fetch::RequestPolicy::local(self.page.origin(), false)
         };
-        let (loaded, _) = fetch::subresource_request(
+        let loaded = match fetch::subresource_request(
             &self.screen,
             self.fetcher,
             self.cookies,
@@ -160,13 +177,28 @@ impl Loader<'_> {
             ask,
             &|| self.cancelled(),
             Some(policy),
-        )
-        .ok()?;
-        let text = source(&loaded.reply, encoding)?;
-        if pin.is_some_and(|p| !p.verifies(&loaded.reply.body)) {
-            return None;
+        ) {
+            Ok((loaded, _)) => loaded,
+            Err(fetch::Failure::Blocked) => return Err((Loss::Blocked, None)),
+            Err(fetch::Failure::Away(url)) => {
+                return Err((self.home(&url).err().unwrap_or(Loss::Failed), Some(url)))
+            }
+            Err(fetch::Failure::Mixed) => return Err((Loss::Left(LeftOut::Insecure), None)),
+            Err(_) if self.cancelled() => return Err((Loss::Late, None)),
+            Err(_) => return Err((Loss::Failed, None)),
+        };
+        let text = source(&loaded.reply, encoding)
+            .filter(|_| pin.is_none_or(|p| p.verifies(&loaded.reply.body)))
+            .ok_or((Loss::Failed, None))?;
+        if self.cancelled() {
+            return Err((Loss::Late, None));
         }
-        (!self.cancelled()).then(|| supply(&loaded.url, text))
+        Ok(supply(&loaded.url, text))
+    }
+
+    /// Whether `url` is of the page's origin.
+    fn home(&self, url: &Url) -> Result<(), Loss> {
+        LeftOut::away(url, self.page).map_or(Ok(()), |why| Err(Loss::Left(why)))
     }
 
     fn copy(
@@ -175,15 +207,23 @@ impl Loader<'_> {
         encoding: Encoding,
         final_url: &mut BudgetString,
         body: &mut BudgetString,
-    ) -> bool {
-        let Ok(url) = Url::parse(url) else {
-            return false;
-        };
-        self.load(url, encoding, None, |at, text| {
+    ) -> Result<(), Loss> {
+        let at = Url::parse(url).map_err(|_| Loss::Failed)?;
+        let came = self.load(at, encoding, None, |at, text| {
             body.clear();
             serialize(at, final_url) && body.try_push_str(text).is_ok()
-        })
-        .unwrap_or(false)
+        });
+        match came {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Loss::Failed),
+            Err((why, at)) => {
+                final_url.clear();
+                if let Some(at) = at {
+                    let _ = final_url.try_push_str(at.origin());
+                }
+                Err(why)
+            }
+        }
     }
 }
 
@@ -203,32 +243,44 @@ impl ModuleSource for Loader<'_> {
         reference: &str,
         _entry: bool,
         out: &mut BudgetString,
-    ) -> bool {
-        if self.cancelled() || reference.contains('#') {
-            return false;
+    ) -> Result<(), Loss> {
+        if self.cancelled() {
+            return Err(Loss::Late);
         }
         let parent;
         let base = match referrer {
             Some(text) => {
-                let Ok(url) = Url::parse(text) else {
-                    return false;
-                };
                 // A pinned classic can have a foreign base. Check the resolved target.
-                parent = url;
+                parent = Url::parse(text).map_err(|_| Loss::Failed)?;
                 &parent
             }
-            None => {
-                let Some(base) = self.base else {
-                    return false;
-                };
-                base
-            }
+            None => self.base.ok_or(Loss::Failed)?,
         };
-        resolve(base, reference)
-            .is_some_and(|url| url.origin() == self.origin && serialize(&url, out))
+        let url = resolve(base, reference).ok_or(Loss::Failed)?;
+        if let Err(why) = self.home(&url) {
+            out.clear();
+            let _ = out.try_push_str(url.origin());
+            return Err(why);
+        }
+        if reference.contains('#') || !serialize(&url, out) {
+            return Err(Loss::Failed);
+        }
+        Ok(())
     }
 
-    fn fetch(&mut self, url: &str, final_url: &mut BudgetString, body: &mut BudgetString) -> bool {
+    fn lost(&mut self, why: Loss, origin: Option<&str>) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        self.tally.leave(why.into(), 1, origin);
+    }
+
+    fn fetch(
+        &mut self,
+        url: &str,
+        final_url: &mut BudgetString,
+        body: &mut BudgetString,
+    ) -> Result<(), Loss> {
         self.copy(url, Encoding::Utf8, final_url, body)
     }
 
@@ -237,7 +289,7 @@ impl ModuleSource for Loader<'_> {
         url: &str,
         final_url: &mut BudgetString,
         body: &mut BudgetString,
-    ) -> bool {
+    ) -> Result<(), Loss> {
         self.copy(url, self.encoding, final_url, body)
     }
 }
@@ -257,7 +309,7 @@ pub(super) fn gather(
     if !page.https {
         return;
     }
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + wait(page);
     let Ok(site) = Site::of(page, prepared.budget()) else {
         return;
     };
@@ -285,44 +337,48 @@ pub(super) fn gather(
         cookies,
         site: &site,
         slots: Some(slots),
-        origin: page.origin(),
+        page,
         base,
         encoding,
         deadline,
         stopped,
         attempts: 0,
+        tally,
     };
     if let Some(base) = base {
-        while loader.attempts < MAX_SOURCES && !loader.cancelled() {
+        while !loader.cancelled() {
             let Some((node, reference, integrity)) = prepared.next_with_integrity() else {
                 break;
             };
-            let (url, pin) = if let Some(value) = integrity {
-                let Some(pin) = Pin::parse(value) else {
-                    continue;
-                };
-                let Ok(url) = Url::parse(reference) else {
-                    continue;
-                };
-                (url, Some(pin))
-            } else {
-                let Some(url) = resolve(base, reference) else {
-                    continue;
-                };
-                (url, None)
+            let asked = match integrity {
+                Some(value) => match (Pin::parse(value), Url::parse(reference)) {
+                    (Some(pin), Ok(url)) => Ok((url, Some(pin))),
+                    (Some(_), Err(_)) => Err(Loss::Failed),
+                    (None, _) => Err(Loss::Left(LeftOut::Form)),
+                },
+                None => resolve(base, reference)
+                    .map(|url| (url, None))
+                    .ok_or(Loss::Failed),
             };
-            if loader.load(url, encoding, pin, |at, body| {
-                blocking::page_text(at, prepared.budget())
-                    .is_ok_and(|text| prepared.supply_at(node, body, &text))
-            }) == Some(false)
-            {
-                break;
+            let came = asked.map_err(|why| (why, None)).and_then(|(url, pin)| {
+                loader.load(url, encoding, pin, |at, body| {
+                    blocking::page_text(at, prepared.budget())
+                        .is_ok_and(|text| prepared.supply_at(node, body, &text))
+                })
+            });
+            match came {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err((why, at)) => loader.lost(why, at.as_ref().map(Url::origin)),
             }
         }
     }
     // Prepared retains any termination. Session startup checks it before
     // execution so the renderer can still fall back to the original markup.
-    let _ = prepared.gather_modules(&mut loader);
+    let gathered = prepared.gather_modules(&mut loader);
+    if overdue(gathered, deadline) {
+        tally.scripts().late();
+    }
     prepared.enable_dynamic_import(MAX_SOURCES.saturating_sub(loader.attempts));
 }
 
@@ -352,19 +408,38 @@ pub(super) fn import(
             resolved.as_ref()
         }
     };
-    request
-        .gather(&mut Loader {
-            screen,
-            fetcher: fetcher.as_ref(),
-            cookies,
-            site: &site,
-            slots: None,
-            origin: page.origin(),
-            base,
-            encoding,
-            deadline,
-            stopped,
-            attempts: 0,
-        })
-        .ok()
+    let mut loader = Loader {
+        screen,
+        fetcher: fetcher.as_ref(),
+        cookies,
+        site: &site,
+        slots: None,
+        page,
+        base,
+        encoding,
+        deadline,
+        stopped,
+        attempts: 0,
+        tally,
+    };
+    let gathered = request.gather(&mut loader);
+    let late = overdue(gathered, deadline);
+    if late && request.unsupplied() && !stopped.load(Ordering::SeqCst) {
+        tally.leave(Reason::Late, 1, None);
+    }
+    gathered.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_that_all_came_are_not_overdue_though_the_time_is_up() {
+        let now = Instant::now();
+        let failed = Err(td_js::Termination::Cancelled);
+        assert!(overdue(failed, now));
+        assert!(!overdue(Ok(()), now));
+        assert!(!overdue(failed, now + WAIT));
+    }
 }

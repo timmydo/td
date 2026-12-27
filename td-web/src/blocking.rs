@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use crate::left_out::{self, Reason};
 use td_adblock::{pinned, Filters, Hit, Kind, Verdict};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
 use td_url::Url;
@@ -136,21 +137,54 @@ impl Blocking {
     }
 }
 
-/// What a page had blocked, its navigation's hops and its subresources,
-/// counted as each is refused.
-pub struct Tally(BudgetShared<AtomicUsize>);
+/// What a page went without: what it had blocked, its navigation's hops
+/// and its subresources, counted as each is refused, and its scripts not
+/// run.
+pub struct Tally(BudgetShared<Told>);
+
+#[derive(Default)]
+struct Told {
+    blocked: AtomicUsize,
+    scripts: left_out::Scripts,
+}
 
 impl Tally {
     pub fn new(budget: &Budget) -> Result<Self, BudgetError> {
-        BudgetShared::new(budget, AtomicUsize::new(0)).map(Self)
+        BudgetShared::new(budget, Told::default()).map(Self)
     }
 
     pub fn try_clone(&self) -> Result<Self, BudgetError> {
         self.0.try_clone().map(Self)
     }
 
+    /// What was blocked.
     pub fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.0.blocked.load(Ordering::SeqCst)
+    }
+
+    pub fn scripts(&self) -> &left_out::Scripts {
+        &self.0.scripts
+    }
+
+    /// The reason `why` that `count` scripts do not run, one of them from
+    /// `origin`.
+    pub fn leave(&self, why: Reason, count: usize, origin: Option<&str>) {
+        self.scripts().add(why, count, origin, self.0.budget());
+    }
+
+    /// All counted, which tells a change.
+    pub fn told(&self) -> usize {
+        self.count().saturating_add(self.scripts().told())
+    }
+}
+
+/// Held with a page's scripts from before they are read: once it goes,
+/// on whichever path, none of them runs any more.
+pub struct Scripts(pub Tally);
+
+impl Drop for Scripts {
+    fn drop(&mut self) {
+        self.0.scripts().end();
     }
 }
 
@@ -231,7 +265,7 @@ impl<'a> Screen<'a> {
             return None;
         };
         if let Some(tally) = self.tally {
-            tally.0.fetch_add(1, Ordering::SeqCst);
+            tally.0.blocked.fetch_add(1, Ordering::SeqCst);
         }
         Some(hit)
     }

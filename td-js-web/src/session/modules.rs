@@ -5,7 +5,7 @@ use super::{
     Termination, SLICE,
 };
 mod elements;
-use crate::script::{Kind, ModuleSource};
+use crate::script::{Kind, LeftOut, Loss, ModuleSource, Step};
 use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
@@ -38,7 +38,26 @@ struct Unit {
     response: Option<BudgetString>,
     body: BudgetString,
     edges: BudgetVec<Edge>,
-    failed: bool,
+    failed: Option<Failure>,
+}
+
+/// Why a unit, or what an element names, cannot run.
+enum Failure {
+    /// The refused origin, if that is why.
+    Own(Loss, Option<BudgetString>),
+    /// A unit it needs, which failed before it.
+    Through(usize),
+}
+
+impl Failure {
+    fn own(why: Loss) -> Self {
+        Self::Own(why, None)
+    }
+
+    fn of(why: Loss, origin: BudgetString) -> Self {
+        let named = why == Loss::Left(LeftOut::Site) && !origin.is_empty();
+        Self::Own(why, named.then_some(origin))
+    }
 }
 
 struct Edge {
@@ -107,7 +126,7 @@ impl Graph {
             response: None,
             edges: BudgetVec::new(body.budget())?,
             body,
-            failed: false,
+            failed: None,
         })?;
         Ok(id)
     }
@@ -116,14 +135,46 @@ impl Graph {
         self.units.get(id).ok_or(Fault::Corrupt.into())
     }
 
+    /// Tells `source` of an element that does not run.
+    fn tell(&self, source: &mut dyn ModuleSource, failure: &Failure) {
+        let mut failure = failure;
+        loop {
+            match failure {
+                Failure::Own(why, origin) => return source.lost(*why, origin.as_deref()),
+                Failure::Through(id) => match self.units.get(*id).and_then(|u| u.failed.as_ref()) {
+                    Some(first) => failure = first,
+                    None => return source.lost(Loss::Failed, None),
+                },
+            }
+        }
+    }
+
     fn gather(
         &mut self,
         doc: &Document,
         entries: &mut [Source],
         source: &mut dyn ModuleSource,
     ) -> Result<(), Termination> {
+        let result = self.gather_entries(doc, entries, source);
+        for slot in entries {
+            if let Source::Module(node, id) = *slot {
+                if let Some(failure) = &self.unit(id)?.failed {
+                    self.tell(source, failure);
+                    *slot = Source::RemoteModule(node);
+                }
+            }
+        }
+        result
+    }
+
+    fn gather_entries(
+        &mut self,
+        doc: &Document,
+        entries: &mut [Source],
+        source: &mut dyn ModuleSource,
+    ) -> Result<(), Termination> {
         check(source)?;
-        for slot in entries.iter_mut() {
+        for slot in entries {
             if let Source::RemoteModule(node) = *slot {
                 let reference = doc
                     .node(node)
@@ -132,23 +183,17 @@ impl Graph {
                     .and_then(|s| s.src)
                     .ok_or(Fault::Corrupt)?;
                 if self.requests_left == 0 {
-                    break;
+                    source.lost(Loss::Many, None);
+                    continue;
                 }
                 self.requests_left -= 1;
-                if let Some(id) = self.load(source, None, reference, true)? {
-                    *slot = Source::Module(node, id);
+                match self.load(source, None, reference, true)? {
+                    Ok(id) => *slot = Source::Module(node, id),
+                    Err(failure) => self.tell(source, &failure),
                 }
             }
         }
-        self.discover(source, 0)?;
-        for slot in entries {
-            if let Source::Module(node, id) = *slot {
-                if self.unit(id)?.failed {
-                    *slot = Source::RemoteModule(node);
-                }
-            }
-        }
-        Ok(())
+        self.discover(source, 0)
     }
 
     fn discover(&mut self, source: &mut dyn ModuleSource, start: usize) -> Result<(), Termination> {
@@ -164,7 +209,7 @@ impl Graph {
             let id = next;
             next += 1;
             let unit = self.unit(id)?;
-            if unit.failed {
+            if unit.failed.is_some() {
                 continue;
             }
             if let Err(e) =
@@ -179,7 +224,7 @@ impl Graph {
             }
             let mut names = BudgetVec::new(b)?;
             let mut seen = BudgetVec::filled(b, ast.atom_count(), false)?;
-            let mut failed = false;
+            let mut failed = None;
             for &atom in ast.module().ok_or(Fault::Corrupt)?.requests() {
                 let slot = seen.get_mut(atom.0 as usize).ok_or(Fault::Corrupt)?;
                 if *slot {
@@ -192,25 +237,33 @@ impl Graph {
                     || !specifier(name.iter().copied(), &mut reference)?
                     || reference.len() > MAX_URL
                 {
-                    failed = true;
+                    failed = Some(Failure::own(Loss::Failed));
                     break;
                 }
                 names.try_push(atom)?;
             }
-            if !failed {
+            if failed.is_none() {
                 self.requests_left -= names.len();
+                let mut through = None;
                 for &atom in names.iter() {
                     let name = ast.atom(atom);
                     specifier(name.iter().copied(), &mut reference)?;
-                    let Some(target) = self.load(source, Some(id), &reference, false)? else {
-                        failed = true;
-                        break;
+                    let target = match self.load(source, Some(id), &reference, false)? {
+                        Ok(target) => target,
+                        Err(failure) => {
+                            failed = Some(failure);
+                            break;
+                        }
                     };
+                    if through.is_none() && self.unit(target)?.failed.is_some() {
+                        through = Some(Failure::Through(target));
+                    }
                     let mut key = td_alloc::BudgetVec::with_capacity(b, name.len())?;
                     key.try_extend_from_slice(name)?;
                     let unit = self.units.get_mut(id).ok_or(Fault::Corrupt)?;
                     unit.edges.try_push(Edge { name: key, target })?;
                 }
+                failed = through.or(failed);
             }
             let unit = self.units.get_mut(id).ok_or(Fault::Corrupt)?;
             unit.failed = failed;
@@ -225,13 +278,14 @@ impl Graph {
             let mut changed = false;
             for id in (start..self.units.len()).rev() {
                 let unit = self.unit(id)?;
-                if !unit.failed
-                    && unit
-                        .edges
-                        .iter()
-                        .any(|e| self.units.get(e.target).is_none_or(|u| u.failed))
-                {
-                    self.units.get_mut(id).ok_or(Fault::Corrupt)?.failed = true;
+                if unit.failed.is_some() {
+                    continue;
+                }
+                let lost = |e: &&Edge| self.units.get(e.target).is_none_or(|u| u.failed.is_some());
+                // Units come in the order they are asked for, edges by name.
+                if let Some(target) = unit.edges.iter().filter(lost).map(|e| e.target).min() {
+                    let unit = self.units.get_mut(id).ok_or(Fault::Corrupt)?;
+                    unit.failed = Some(Failure::Through(target));
                     changed = true;
                 }
             }
@@ -239,7 +293,8 @@ impl Graph {
                 break;
             }
         }
-        for unit in self.units.iter_mut().skip(start).filter(|u| u.failed) {
+        let failed = self.units.iter_mut().skip(start);
+        for unit in failed.filter(|u| u.failed.is_some()) {
             unit.response = None;
             unit.body = BudgetString::new(b)?;
             unit.edges = BudgetVec::new(b)?;
@@ -253,10 +308,13 @@ impl Graph {
         parent: Option<usize>,
         reference: &str,
         entry: bool,
-    ) -> Result<Option<usize>, Termination> {
+    ) -> Result<Result<usize, Failure>, Termination> {
         check(source)?;
-        if (!entry && !self.dependencies) || reference.len() > MAX_URL {
-            return Ok(None);
+        if !entry && !self.dependencies {
+            return Ok(Err(Failure::own(Loss::Left(LeftOut::Policy))));
+        }
+        if reference.len() > MAX_URL {
+            return Ok(Err(Failure::own(Loss::Failed)));
         }
         let b = self.document.budget();
         let mut request = BudgetString::new(b)?;
@@ -270,53 +328,59 @@ impl Graph {
             Some(id) => self.unit(id)?.response.as_deref(),
             None => None,
         };
-        if !source.resolve(referrer, reference, entry, &mut request)
-            || request.is_empty()
-            || request.len() > MAX_URL
-        {
-            return Ok(None);
+        if let Err(why) = source.resolve(referrer, reference, entry, &mut request) {
+            return Ok(Err(Failure::of(why, request)));
+        }
+        if request.is_empty() || request.len() > MAX_URL {
+            return Ok(Err(Failure::own(Loss::Failed)));
         }
         if let Some(i) = self
             .units
             .iter()
             .position(|u| u.request.as_deref() == Some(request.as_str()))
         {
-            return Ok(Some(i));
+            return Ok(Ok(i));
         }
         let id = self.units.len();
         if id == MAX_UNITS
             || self.units.iter().filter(|u| u.request.is_some()).count() == MAX_EXTERNAL
         {
-            return Ok(None);
+            return Ok(Err(Failure::own(Loss::Many)));
         }
         check(source)?;
         if let Some(attempts) = &mut self.attempts {
             if *attempts == 0 {
-                return Ok(None);
+                return Ok(Err(Failure::own(Loss::Many)));
             }
             *attempts -= 1;
         }
         let mut response = BudgetString::new(b)?;
         let mut body = BudgetString::new(b)?;
-        let failed = !source.fetch(&request, &mut response, &mut body)
-            || response.is_empty()
-            || response.len() > MAX_URL
-            || body.len() > self.bytes_left;
+        let mut came = source.fetch(&request, &mut response, &mut body);
+        if came.is_ok()
+            && (response.is_empty() || response.len() > MAX_URL || body.len() > self.bytes_left)
+        {
+            came = Err(Loss::Failed);
+        }
         check(source)?;
-        if failed {
+        let (response, failed) = match came {
+            Ok(()) => (Some(response), None),
+            Err(why) => (None, Some(Failure::of(why, response))),
+        };
+        if failed.is_some() {
             body = BudgetString::new(b)?;
         } else {
             self.bytes_left -= body.len();
         }
-        self.shared |= !failed;
+        self.shared |= failed.is_none();
         self.units.try_push(Unit {
             request: Some(request),
-            response: (!failed).then_some(response),
+            response,
             body,
             failed,
             edges: BudgetVec::new(b)?,
         })?;
-        Ok(Some(id))
+        Ok(Ok(id))
     }
 }
 
@@ -349,7 +413,7 @@ impl ModuleLoader for Graph {
 
     fn source(&self, id: usize) -> Option<&[u8]> {
         let unit = self.units.get(id)?;
-        (!unit.failed).then_some(unit.body.as_bytes())
+        unit.failed.is_none().then_some(unit.body.as_bytes())
     }
 
     fn url(&self, id: usize) -> Option<&str> {
@@ -457,6 +521,12 @@ impl ImportRequest {
         self.graph.document.budget()
     }
 
+    /// Whether this is a script element whose source, or a module it
+    /// needs, did not come. Told once gathered.
+    pub fn unsupplied(&self) -> bool {
+        self.element.is_some() && self.target.is_none() && self.classic.is_none()
+    }
+
     /// The original, untrusted base element reference if present.
     pub fn base(&self) -> Option<&str> {
         self.graph.base.as_deref()
@@ -484,27 +554,41 @@ impl ImportRequest {
         if self.element.is_some_and(|e| e.kind == Kind::Classic) {
             return self.load_classic(source, &reference);
         }
+        match self.gather_module(source, reference)? {
+            Ok(id) => self.target = Some(id),
+            Err(failure) if self.element.is_some() => self.graph.tell(source, &failure),
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    fn gather_module(
+        &mut self,
+        source: &mut dyn ModuleSource,
+        reference: BudgetString,
+    ) -> Result<Result<usize, Failure>, Termination> {
         let graph = &mut self.graph;
         let id = if self.element.is_some_and(|e| e.inline) {
             if graph.units.len() >= MAX_UNITS {
-                return Ok(());
+                return Ok(Err(Failure::own(Loss::Many)));
             }
             graph.inline(reference)?
         } else {
-            let Some(id) = graph.load(source, self.parent, &reference, self.element.is_some())?
-            else {
-                return Ok(());
-            };
-            id
+            match graph.load(source, self.parent, &reference, self.element.is_some())? {
+                Ok(id) => id,
+                Err(failure) => return Ok(Err(failure)),
+            }
         };
         if self.start < graph.units.len() {
             graph.discover(source, self.start)?;
         }
         check(source)?;
-        if !graph.unit(id)?.failed {
-            self.target = Some(id);
-        }
-        Ok(())
+        let failed = graph.unit(id)?.failed.is_some();
+        Ok(if failed {
+            Err(Failure::Through(id))
+        } else {
+            Ok(id)
+        })
     }
 
     /// Cancel even an already gathered answer. Discard additions but
@@ -606,8 +690,8 @@ impl Graph {
         word(out, self.units.len())?;
         for (i, unit) in self.units.iter().enumerate() {
             string(out, self.url(i).ok_or(Fault::Corrupt)?.as_bytes())?;
-            put(out, &[(!unit.failed) as u8])?;
-            if !unit.failed {
+            put(out, &[unit.failed.is_none() as u8])?;
+            if unit.failed.is_none() {
                 string(out, unit.body.as_bytes())?;
             }
             word(out, unit.edges.len())?;

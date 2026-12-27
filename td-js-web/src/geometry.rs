@@ -196,6 +196,13 @@ impl ResolvedStyle<'_> {
 }
 
 pub trait PageHost: Host {
+    /// Which script elements run.
+    fn scripts(&mut self, _step: crate::script::Step) {}
+
+    /// The reason a script element does not run, and its source where it
+    /// has one that resolves.
+    fn left_out(&mut self, _why: crate::script::LeftOut, _source: Option<&td_url::Url>) {}
+
     /// The same persistence policy applies to every session of a Storage.
     fn databases(&self) -> Option<&dyn crate::Databases> {
         None

@@ -178,6 +178,7 @@ impl Link<'_> {
                 self.spend(e, e.ast.atom(spec).len())?;
                 let text = e.ast.atom(spec);
                 let Some(dep) = self.loader.resolve(id, text) else {
+                    e.begun = Begun::Unresolved;
                     return Err(e.module_error("Cannot resolve module"));
                 };
                 *slot = Some(dep);
@@ -928,30 +929,20 @@ impl Engine {
         entry: usize,
         fuel: u64,
     ) -> Result<Outcome, Termination> {
-        Ok(self.run_graph(host, loader, entry, fuel)?.0)
-    }
-
-    /// Also identify errors raised before the first module body.
-    pub(crate) fn run_graph(
-        &mut self,
-        host: &mut dyn Host,
-        loader: &dyn ModuleLoader,
-        entry: usize,
-        fuel: u64,
-    ) -> Result<(Outcome, bool), Termination> {
         if let Some(t) = self.dead {
             return Err(t);
         }
         if self.running {
             return Err(Fault::Corrupt.into());
         }
+        self.begun = Begun::No;
         if let Err(e) = self.check_host(host) {
-            return Ok((self.finish(Err(e))?, true));
+            return self.finish(Err(e));
         }
         self.begin_slice(fuel);
         let scope = match self.heap.open_scope() {
             Ok(scope) => scope,
-            Err(t) => return Ok((self.finish(Err(Abrupt::Term(t)))?, true)),
+            Err(t) => return self.finish(Err(Abrupt::Term(t))),
         };
         let result = BudgetVec::new(&self.heap.budget)
             .map_err(|_| Abrupt::Term(Termination::OutOfMemory))
@@ -966,24 +957,25 @@ impl Engine {
                 .prepare(self, entry)
             });
         if let Err(t) = self.heap.close_scope(&scope) {
-            return Ok((self.finish(Err(Abrupt::Term(t)))?, true));
+            return self.finish(Err(Abrupt::Term(t)));
         }
         match result {
             Err(err) => {
                 let outcome = self.finish(Err(err))?;
                 if self.imports.target.is_some() {
-                    return Ok((self.import_jobs(host, outcome)?, true));
+                    return self.import_jobs(host, outcome);
                 }
-                Ok((outcome, true))
-            }
-            Ok(()) if self.heap.frames.is_empty() => {
-                let completed = self.after_modules(Value::UNDEFINED);
-                let outcome = self.finish(completed)?;
-                Ok((self.import_jobs(host, outcome)?, false))
+                Ok(outcome)
             }
             Ok(()) => {
+                self.begun = Begun::Yes;
+                if self.heap.frames.is_empty() {
+                    let completed = self.after_modules(Value::UNDEFINED);
+                    let outcome = self.finish(completed)?;
+                    return self.import_jobs(host, outcome);
+                }
                 self.running = true;
-                Ok((self.run_slice(host)?, false))
+                self.run_slice(host)
             }
         }
     }

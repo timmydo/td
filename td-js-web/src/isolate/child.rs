@@ -162,7 +162,7 @@ impl Child {
                 engine,
                 callback: None,
             })?;
-            return put(out, &[0, 0, 0]);
+            return put(out, &[0; 4]);
         }
         let realm = self.realms.get_mut(index.ok_or(BAD)?).ok_or(BAD)?;
         let engine = &mut realm.engine;
@@ -248,7 +248,15 @@ impl Child {
             Some(Outcome::Suspended) => 3,
         };
         let yes = code == 1 && engine.result().ok().and_then(|v| v.as_bool()) == Some(true);
-        put(out, &[code, engine.cleanup_pending() as u8, yes as u8])?;
+        let begun = match engine.begun() {
+            Begun::No => 0,
+            Begun::Unresolved => 1,
+            Begun::Yes => 2,
+        };
+        put(
+            out,
+            &[code, engine.cleanup_pending() as u8, yes as u8, begun],
+        )?;
         if op == PENDING {
             if let Some((id, name)) = engine.pending_import()? {
                 put(out, &[1])?;

@@ -970,7 +970,7 @@ const UNENCRYPTED: &str =
     "the form was redirected from https to plain http, unencrypted: it is not sent again";
 
 /// Why a subresource was not had.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Failure {
     /// The service refused it, or the fetch failed.
     Fetch,
@@ -978,6 +978,9 @@ pub enum Failure {
     Mixed,
     /// Past `MAX_REDIRECTS`, or to a `location` td-web does not take.
     Redirect,
+    /// A hop to this one of another origin, where only the page's own is
+    /// taken.
+    Away(Url),
     /// Its page stopped, or its deadline passed, before a hop: no more
     /// is asked.
     Stopped,
@@ -1308,7 +1311,7 @@ pub fn subresource_request(
         let cross = crossed || bound.is_some_and(|b| url.origin() != b.origin);
         let granted = cross && bound.is_some_and(|b| b.others == Others::Granting);
         if cross && bound.is_none_or(|b| b.others == Others::Refused) {
-            return Err(Failure::Redirect);
+            return Err(Failure::Away(url));
         }
         if site.https() && !url.https {
             return Err(Failure::Mixed);

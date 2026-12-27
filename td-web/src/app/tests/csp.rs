@@ -336,7 +336,12 @@ fn a_refused_header_allocation_cannot_restore_script_access() {
             )
             .get(DOC, Ask::navigation(true), "")
             .unwrap();
-        assert_eq!(script::admit(&reply, &refused, grant).is_some(), expected);
+        // One refused takes no further field, and its page runs nothing.
+        let runs = script::admit(&reply, &refused, grant).is_some_and(|mut grant| {
+            let policy = grant.policy.as_mut();
+            policy.is_none_or(|policy| policy.header("script-src *"))
+        });
+        assert_eq!(runs, expected);
     }
 }
 

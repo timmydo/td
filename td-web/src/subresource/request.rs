@@ -6,6 +6,7 @@ use super::{
     Kind, Reference, Screen, Site, Slot, Slots, Tally, Url,
 };
 use crate::document::{Dropped, Renderer};
+use crate::left_out::Reason;
 use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -25,7 +26,7 @@ pub struct Request {
     exchange: BudgetShared<Exchange>,
     started: bool,
     refused: bool,
-    blocked_before_start: Option<usize>,
+    lost: bool,
 }
 
 pub(crate) struct Exchange {
@@ -272,7 +273,7 @@ impl Request {
             exchange,
             started: false,
             refused,
-            blocked_before_start: None,
+            lost: false,
         }))
     }
 
@@ -280,10 +281,33 @@ impl Request {
         self.exchange.stopped.store(true, Ordering::SeqCst);
     }
 
-    pub fn tally_changed(&self, tally: Option<&Tally>) -> bool {
-        self.blocked_before_start
-            .zip(tally)
-            .is_some_and(|(before, now)| before != now.count())
+    /// Tells once of a script element given up before its request.
+    fn lose(&mut self, why: Reason, tally: Option<&Tally>) {
+        let (Job::Import(import, _), Some(tally)) = (&self.exchange.request, tally) else {
+            return;
+        };
+        if self.lost || self.exchange.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        self.lost = true;
+        let element = import
+            .try_lock()
+            .is_ok_and(|import| import.as_ref().is_some_and(|import| import.unsupplied()));
+        if element {
+            tally.leave(why, 1, None);
+        }
+    }
+
+    /// Past its deadline or stopped: whether it goes back to its session
+    /// now, as an import does that no worker holds.
+    fn expired(&mut self, tally: Option<&Tally>) -> Option<bool> {
+        if !self.exchange.gone() {
+            return None;
+        }
+        if !self.started {
+            self.lose(Reason::Late, tally);
+        }
+        Some(!matches!(self.exchange.request, Job::Import(..)) || !self.started)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,19 +324,19 @@ impl Request {
         if self.exchange.answer.get().is_some() {
             return true;
         }
-        if self.exchange.gone() {
-            return !matches!(self.exchange.request, Job::Import(..)) || !self.started;
+        if let Some(ready) = self.expired(tally) {
+            return ready;
         }
         if !self.started {
             if self.refused {
                 // Let a ready timer run before another immediate failure.
+                self.lose(Reason::Many, tally);
                 let _ = self.exchange.answer.set(None);
                 return false;
             }
             let Some(slot) = slots.take_script() else {
                 return false;
             };
-            self.blocked_before_start = tally.map(Tally::count);
             self.started = true;
             if self
                 .spawn(renderer, page, slot, fetcher, blocking, tally, cookies)
@@ -525,7 +549,7 @@ mod tests {
             .unwrap(),
             started: true,
             refused: false,
-            blocked_before_start: None,
+            lost: false,
         };
         let response = Fetched {
             url: BudgetString::copy(&b, "https://example.org/stream").unwrap(),
@@ -566,5 +590,51 @@ mod tests {
         assert!(!feed.cancelled());
         window.cancel();
         assert!(feed.cancelled());
+    }
+
+    #[test]
+    fn an_async_script_that_never_had_a_slot_is_told_once_as_late() {
+        for (stopped, told) in [(false, 1), (true, 0)] {
+            let b = td_alloc::Budget::new(48 << 20).unwrap();
+            let mut prepared = td_js_web::Session::prepare_async_scripts(
+                "<script async src=/a.js></script><script>1</script>",
+                &b,
+                &mut Clock,
+                true,
+                "https://example.org/",
+            )
+            .unwrap()
+            .unwrap();
+            prepared.enable_dynamic_import(4);
+            let options = td_js::EngineOptions {
+                hash_key: [5, 8],
+                stress: false,
+                verify: false,
+                print: false,
+            };
+            let mut session = prepared.start(options, &mut Clock).unwrap();
+            let import = session.take_import().unwrap().unwrap();
+            let mut request = Request {
+                exchange: BudgetShared::new(
+                    &b,
+                    Exchange {
+                        request: Job::Import(Mutex::new(Some(import)), Encoding::Utf8),
+                        stopped: AtomicBool::new(stopped),
+                        deadline: Instant::now(),
+                        answer: OnceLock::new(),
+                    },
+                )
+                .unwrap(),
+                started: false,
+                refused: false,
+                lost: false,
+            };
+            let tally = Tally::new(&b).unwrap();
+            tally.scripts().step(td_js_web::script::Step::Found(2));
+            for _ in 0..2 {
+                assert_eq!(request.expired(Some(&tally)), Some(true));
+                assert_eq!(tally.told(), told);
+            }
+        }
     }
 }

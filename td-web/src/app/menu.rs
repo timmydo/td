@@ -21,6 +21,8 @@ enum Details {
     Downloads,
     Site {
         origin: td_alloc::BudgetString,
+        /// Lines on the scripts not run.
+        left: String,
         confirm: Option<Clear>,
     },
 }
@@ -383,9 +385,11 @@ impl App {
                         .into_iter(),
                     ),
                     Details::Downloads => self.download_details(canvas, header),
-                    Details::Site { origin, confirm } => {
-                        self.site_details(canvas, header, origin.as_str(), *confirm)
-                    }
+                    Details::Site {
+                        origin,
+                        left,
+                        confirm,
+                    } => self.site_details(canvas, header, origin.as_str(), left, *confirm),
                 }
             }
         }
@@ -471,7 +475,10 @@ impl App {
         if let Ok(Outcome::Activated(action)) = result {
             self.message = None;
             self.track_field();
-            if let Some(Details::Site { origin, confirm }) = details {
+            if let Some(Details::Site {
+                origin, confirm, ..
+            }) = details
+            {
                 if self
                     .site_url()
                     .is_some_and(|url| url.origin() == origin.as_str())

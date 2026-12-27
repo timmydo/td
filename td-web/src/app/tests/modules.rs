@@ -455,7 +455,7 @@ fn a_terminated_module_graph_discards_the_queue_and_falls_back_to_markup() {
             _: &str,
             _: bool,
             _: &mut td_alloc::BudgetString,
-        ) -> bool {
+        ) -> Result<(), td_js_web::script::Loss> {
             panic!("resolved after cancellation")
         }
         fn fetch(
@@ -463,7 +463,7 @@ fn a_terminated_module_graph_discards_the_queue_and_falls_back_to_markup() {
             _: &str,
             _: &mut td_alloc::BudgetString,
             _: &mut td_alloc::BudgetString,
-        ) -> bool {
+        ) -> Result<(), td_js_web::script::Loss> {
             panic!("fetched after cancellation")
         }
         fn cancelled(&self) -> bool {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::script::Policy;
 
-fn digest(text: &[u8], out: &mut crate::script::InlineHash) -> bool {
+pub(super) fn digest(text: &[u8], out: &mut crate::script::InlineHash) -> bool {
     let crate::script::InlineHash::Sha256(out) = out else {
         return false;
     };

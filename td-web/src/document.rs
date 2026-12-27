@@ -409,6 +409,12 @@ impl Document {
                         }
                         Err(_) => Err(Refusal::Limit("memory")),
                     };
+                    if let (Some(grant), Ok(parsed)) = (script.filter(|_| run), &parsed) {
+                        grant.unread(match parsed {
+                            Parsed::Page(page) => page.tree.document(),
+                            Parsed::Tree { tree, .. } => tree.document(),
+                        });
+                    }
                     match parsed {
                         Ok(Parsed::Page(page)) => Ok(page),
                         Ok(Parsed::Tree { tree, markup }) => {
@@ -768,6 +774,9 @@ impl Gathered {
             .page()
             .is_some_and(|p| p.tree.source() == td_page::tree::Source::Markup && p.markup.is_some())
         {
+            if let Some(script) = &script {
+                script.begun();
+            }
             doc.script = script;
         }
         Some(doc)

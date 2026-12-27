@@ -300,9 +300,12 @@ loader will never refer to those identities again.
 Traversal compiles each identity once with an explicit stack. Named
 and star exports converge to direct bindings, with explicit exports
 taking precedence. Missing and ambiguous imports fail before any
-body runs. A graph admits at most 1024 modules and four million
-units of linkage work including lookups and ordering export names.
-These limits and the heap budget bound synchronous linking.
+body runs. `Engine::begun` says whether the last script or module got
+to run at all, and tells an import the loader does not have from text
+that does not compile or link. A graph admits at most 1024 modules and
+four million units of linkage work including lookups and ordering
+export names. These limits and the heap budget bound synchronous
+linking.
 
 Each body gets a private environment. Declaration prologues run
 first across the graph so cycles see hoisted functions and the

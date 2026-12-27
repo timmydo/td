@@ -81,13 +81,64 @@ impl App {
         };
         let cols = self.detail_columns();
         let lines = origin.len().div_ceil(cols) + explanation(confirm).len();
-        if lines > td_ui::chrome::PANEL_ROWS
-            || self.surface.height / (ROW * self.surface.scale.value()) < items.len() + lines + 3
-        {
+        let window = (self.surface.height / (ROW * self.surface.scale.value()))
+            .saturating_sub(items.len() + 3);
+        let rows = window.min(td_ui::chrome::PANEL_ROWS);
+        if lines > rows {
             self.message = Some(Cow::Borrowed("enlarge the window to show this origin"));
             return;
         }
-        self.details_menu(items, Details::Site { origin, confirm });
+        let left = match confirm {
+            None => self.scripts_left_out(rows - lines, window < td_ui::chrome::PANEL_ROWS),
+            Some(_) => String::new(),
+        };
+        self.details_menu(
+            items,
+            Details::Site {
+                origin,
+                left,
+                confirm,
+            },
+        );
+    }
+
+    /// What the site information says of the scripts not run, a line each,
+    /// in at most `rows`; only a `small` window has more when enlarged.
+    fn scripts_left_out(&self, rows: usize, small: bool) -> String {
+        let mut text = String::new();
+        let Some(tally) = &self.current.tally else {
+            return text;
+        };
+        let mut all = 0;
+        tally.scripts().each(&mut |_| all += 1);
+        let shown = if all > rows {
+            rows.saturating_sub(1)
+        } else {
+            all
+        };
+        let mut at = 0;
+        tally.scripts().each(&mut |line| {
+            if at < shown {
+                // No memory for a line leaves it out.
+                let _ = td_alloc::write_fmt_in(
+                    &self.window_budget,
+                    &mut text,
+                    format_args!("{line}\n"),
+                );
+            }
+            at += 1;
+        });
+        if shown < all && rows > 0 {
+            let _ = td_alloc::write_fmt_in(
+                &self.window_budget,
+                &mut text,
+                format_args!(
+                    "and more{}",
+                    if small { "; enlarge the window" } else { "" }
+                ),
+            );
+        }
+        text
     }
 
     pub(super) fn site_details(
@@ -95,6 +146,7 @@ impl App {
         canvas: &mut dyn Canvas,
         header: Rect,
         origin: &str,
+        left: &str,
         confirm: Option<Clear>,
     ) {
         let lines = origin
@@ -104,7 +156,11 @@ impl App {
         self.paint_details(
             canvas,
             header,
-            explanation(confirm).iter().copied().chain(lines),
+            explanation(confirm)
+                .iter()
+                .copied()
+                .chain(lines)
+                .chain(left.lines()),
         );
     }
 

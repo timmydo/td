@@ -1,7 +1,7 @@
 //! Classify parser-inserted scripts and check response media types.
 //! The caller supplies policy fields and owns all network authority.
 use td_h1::{is_forbidden_control, is_token, trim_ows};
-use td_html::document::{Element, Namespace};
+use td_html::document::{Document, Element, Namespace, NodeId};
 mod policy;
 mod sources;
 pub use policy::{InlineHash, Policy};
@@ -29,6 +29,104 @@ pub struct Script<'a> {
     pub src: Option<&'a str>,
     pub mode: Mode,
     pub asynchronous: bool,
+}
+
+/// Why a script element of the page's markup is never offered to the
+/// host. Told once for each, as the markup is prepared
+/// (`PageHost::left_out`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftOut {
+    /// A policy of the page holds a rule this crate does not know, so none
+    /// of its scripts runs. Told once for the page.
+    Rules,
+    /// Another origin's, not admitted by a digest.
+    Site,
+    /// The page's own policy does not allow it.
+    Policy,
+    /// External, where the page or its source is not over `https`.
+    Insecure,
+    /// It asks for a charset, or a check of its digest, that is not
+    /// supported.
+    Form,
+}
+
+impl LeftOut {
+    /// What is told of a source at `url` that is not of the origin of
+    /// `page`, whichever rule also refuses it: the page's own host over
+    /// another scheme is no other site.
+    pub fn away(url: &td_url::Url, page: &td_url::Url) -> Option<Self> {
+        (url.origin() != page.origin()).then(|| {
+            if url.same_host(page) && url.https != page.https {
+                Self::Insecure
+            } else {
+                Self::Site
+            }
+        })
+    }
+}
+
+/// Why a script element offered to the host did not get its source, or a
+/// module it needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loss {
+    Left(LeftOut),
+    /// The host blocks the request, and counts it itself.
+    Blocked,
+    /// It did not come, or not as a script.
+    Failed,
+    Late,
+    /// Past the requests a page may make.
+    Many,
+}
+
+/// What a host learns to count the script elements that do not run: all
+/// it is not told the running of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// How many the markup has. An empty one is none.
+    Found(usize),
+    /// One ran, to its end or until it threw.
+    Ran,
+    /// How many are still to have their turn; before this, all.
+    Waiting(usize),
+}
+
+/// The script elements of a parsed page, empty ones and those of a
+/// `noscript` aside.
+pub fn elements(doc: &Document) -> usize {
+    crate::dom::descendants(doc, doc.root())
+        .filter(|(id, node)| {
+            let script = node.element().and_then(classify);
+            script.is_some_and(|script| !vacant(doc, *id, &script)) && !fallback(doc, *id)
+        })
+        .count()
+}
+
+/// Only a parse without scripting has elements in a `noscript`. In the
+/// head it moves a script out of one, and that is the page's own then.
+fn fallback(doc: &Document, id: NodeId) -> bool {
+    let parent = |id: NodeId| doc.node(id).and_then(|node| node.parent());
+    core::iter::successors(parent(id), |id| parent(*id))
+        .filter_map(|id| doc.node(id)?.element())
+        .any(|e| e.namespace == Namespace::Html && e.name.as_str() == "noscript")
+}
+
+/// Whether it has neither a source nor a text: nothing is lost with it.
+pub(crate) fn vacant(doc: &Document, id: NodeId, script: &Script<'_>) -> bool {
+    let mut texts = doc.children(id).filter_map(|(_, child)| child.text());
+    script.src.is_none() && texts.all(str::is_empty)
+}
+
+/// What a script `reference` asks for; none if it is no URL to fetch.
+pub fn resolve(base: &td_url::Url, reference: &str) -> Option<td_url::Url> {
+    // `td_url::resolve` copies it before it looks at the length.
+    if reference.len() > td_url::MAX_URL {
+        return None;
+    }
+    match td_url::resolve(base, reference).ok()? {
+        td_url::Reference::Fetch { url, .. } => Some(url),
+        td_url::Reference::Other { .. } => None,
+    }
 }
 
 const TYPES: &[&str] = &[
@@ -195,21 +293,23 @@ fn check<'a>(
 /// enforces its own transfer, time and request limits.
 pub trait ModuleSource {
     /// Write a canonical request URL. None uses the document base.
-    /// Only a script element's src sets entry.
+    /// Only a script element's src sets entry. A refusal for its origin
+    /// writes that origin instead.
     fn resolve(
         &mut self,
         referrer: Option<&str>,
         reference: &str,
         entry: bool,
         url: &mut td_alloc::BudgetString,
-    ) -> bool;
-    /// Supply an admitted final URL and decoded JavaScript.
+    ) -> Result<(), Loss>;
+    /// Supply an admitted final URL and decoded JavaScript. A refusal for
+    /// the origin of a redirect writes that origin as the URL.
     fn fetch(
         &mut self,
         url: &str,
         final_url: &mut td_alloc::BudgetString,
         body: &mut td_alloc::BudgetString,
-    ) -> bool;
+    ) -> Result<(), Loss>;
     /// Supply a classic using the document's encoding rules. Denied
     /// unless the caller explicitly supports async classic scripts.
     fn fetch_classic(
@@ -217,8 +317,12 @@ pub trait ModuleSource {
         _url: &str,
         _final_url: &mut td_alloc::BudgetString,
         _body: &mut td_alloc::BudgetString,
-    ) -> bool {
-        false
+    ) -> Result<(), Loss> {
+        Err(Loss::Failed)
     }
+    /// A script element does not run, for the first reason met in its
+    /// source and the modules it needs; `origin` is the refused one. Told
+    /// once for each element gathered.
+    fn lost(&mut self, _why: Loss, _origin: Option<&str>) {}
     fn cancelled(&self) -> bool;
 }

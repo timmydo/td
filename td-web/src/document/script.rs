@@ -83,6 +83,7 @@ struct Clock<'a> {
     layout: Option<Layout<'a>>,
     history: bool,
     fragment: Option<&'a str>,
+    tally: Option<&'a crate::blocking::Tally>,
 }
 impl<'a> Clock<'a> {
     fn new(epoch: Instant, stopped: &'a AtomicBool, activity: &'a Activity) -> Self {
@@ -95,6 +96,7 @@ impl<'a> Clock<'a> {
             layout: None,
             history: false,
             fragment: None,
+            tally: None,
         }
     }
 }
@@ -271,8 +273,10 @@ pub(super) fn prepare(
     url: &td_url::Url,
     grant: &Grant,
 ) -> Option<(td_js_web::Prepared, Grant)> {
+    let session = grant.for_session()?;
     let budget = page.child(SCRIPT).ok()?;
     let mut host = Clock::new(Instant::now(), stopped, &grant.activity);
+    host.tally = session.told();
     let document = crate::blocking::page_text(url, &budget).ok()?;
     let mut prepared = Session::prepare_with_policy(
         markup,
@@ -287,7 +291,8 @@ pub(super) fn prepare(
     if url.https && !prepared.has_external() {
         prepared.enable_dynamic_import(crate::subresource::MAX_SOURCES);
     }
-    Some((prepared, grant.for_session()?))
+    drop(host);
+    Some((prepared, session))
 }
 
 pub(super) fn start(
@@ -340,6 +345,7 @@ pub(super) fn start(
     let images = limit(Resource::Image, 64, false);
     let fonts = limit(Resource::Font, 16, prepared.inline_style_imports());
     host.layout = Some(layout);
+    host.tally = grant.told();
     host.history = grant.history;
     host.fragment = grant.fragment.as_deref();
     host.cookie = Some(cookies.access(&grant.cookies));
@@ -597,6 +603,15 @@ impl Script {
         self.live.is_some()
     }
 
+    /// The page is shown as its scripts made it.
+    pub fn begun(&self) {
+        if let Some(running) = self.live.as_ref().and_then(|live| live.try_lock().ok()) {
+            if let Some(tally) = running.grant.told() {
+                tally.scripts().begin();
+            }
+        }
+    }
+
     pub fn stop(&mut self, renderer: &Renderer) {
         for limit in [&self.images, &self.fonts].into_iter().flatten() {
             limit.stop();
@@ -714,6 +729,7 @@ impl Task {
         if matches!(self.event, Event::Observe) {
             layout.use_published(clean);
         }
+        host.tally = grant.told();
         host.layout = Some(layout);
         if host.cancelled() {
             return None;

@@ -29,6 +29,7 @@ struct State {
     generation: AtomicU64,
     displayed: AtomicU64,
     registry: Mutex<Registry>,
+    launch: fn() -> Option<Connection>,
 }
 
 impl State {
@@ -85,6 +86,20 @@ impl Connection {
         let child = Process::spawn_with_timeouts(frame::POLL, frame::POLL).ok()?;
         child.set_timeout(frame::POLL).ok()?;
         Some(Self::Child(child))
+    }
+
+    #[cfg(test)]
+    fn thread() -> Option<Self> {
+        let (here, there) = std::os::unix::net::UnixStream::pair().ok()?;
+        for stream in [&here, &there] {
+            stream.set_read_timeout(Some(frame::POLL)).ok()?;
+            stream.set_write_timeout(Some(frame::POLL)).ok()?;
+        }
+        let mut writer = there.try_clone().ok()?;
+        std::thread::spawn(move || {
+            child::serve_parts(there, &mut writer, crate::realms::Server::new(), || {})
+        });
+        Some(Self::Mock(here, true))
     }
 
     fn io(&mut self) -> &mut dyn Duplex {
@@ -183,6 +198,17 @@ impl Site {
 
 impl Pool {
     pub fn new(memory: &Budget) -> Option<Self> {
+        Self::launching(memory, Connection::spawn)
+    }
+
+    /// The test executable has no child entry: a thread serves in place
+    /// of each process, over the same protocol.
+    #[cfg(test)]
+    pub fn threaded(memory: &Budget) -> Option<Self> {
+        Self::launching(memory, Connection::thread)
+    }
+
+    fn launching(memory: &Budget, launch: fn() -> Option<Connection>) -> Option<Self> {
         let sites = td_alloc::BudgetVec::with_capacity(memory, SITES).ok()?;
         Some(Self(
             BudgetShared::new(
@@ -191,6 +217,7 @@ impl Pool {
                     generation: AtomicU64::new(1),
                     displayed: AtomicU64::new(0),
                     registry: Mutex::new(Registry { next: 0, sites }),
+                    launch,
                 },
             )
             .ok()?,
@@ -228,7 +255,7 @@ impl Pool {
     }
 
     pub fn open(&self, url: &Url) -> Option<Document> {
-        self.open_using(url, Connection::spawn)
+        self.open_using(url, self.0.launch)
     }
 
     fn open_using(

@@ -37,8 +37,9 @@ and 64-bit fuel count. The parent supplies admitted module graphs with
 their resolved edges. Imports return a referrer and UTF-16 specifier
 for the ordinary host checks. Callback registration keeps a single
 private root per realm. No heap reference crosses the channel. Each
-message fits 16 MiB. The child reports the outcome, cleanup flag and
-boolean result. Failed exchanges terminate the task.
+message fits 16 MiB. The child reports the outcome, cleanup flag,
+boolean result and whether its last script or module began
+(`td_js::Begun`). Failed exchanges terminate the task.
 
 ## Content channel
 
@@ -287,6 +288,36 @@ transport upgrade or mixed-content rule disables script for this
 page. A script can change the link base even when no base element
 exists at startup. A meta sandbox is ignored. Unsupported syntax can refuse the
 page. Other directives do not supply script permissions.
+
+The host counts the script elements of the markup that do not run by
+exception: `PageHost::scripts` gives how many there are (`Step::Found`,
+empty ones and those of a `noscript` aside), then each that ran
+(`Step::Ran`), and how many still wait for their turn, which only async
+ones do once the page has started (`Step::Waiting`). All others do not
+run, whichever way the preparation, the gathering or the start ended.
+Only the engine that ran an element says so (`Begun`), the same for the
+local one and a site's. An element that throws has run; one whose text,
+or that of a module it needs, does not compile has not, nor a module
+that is not given what it imports.
+
+What is told of the reason is the best known, and a path that ends early
+may tell none. The preparation tells it of an element it does not offer
+(`PageHost::left_out`, `script::LeftOut`), with its source where that
+resolves: forbidden by a policy, external where the page or its source is
+not over `https`, or with an attribute not supported here. If such an
+element's source is of another origin, that is told instead, except of a
+digest a policy forbids; another origin's source that nothing here
+refuses is offered, and it is the host that refuses it. The page's own
+host over another scheme is not another site's: `LeftOut::away` alone
+judges that, for the preparation as for the host. Of a page whose policy
+does not read, that is told once.
+
+Of an element offered, `ModuleSource::lost` tells the first reason met
+(`script::Loss`) in its source and the modules it needs. The module graph
+keeps the reason with the module that failed, and one that needs it fails
+through it, so that a second element that names either is told the same
+without another request. A refusal for its origin, of the reference or of
+a redirect, names that origin.
 
 `Prepared::resources` lets this host load startup sheets, pictures and
 fonts (`script::Resources`). It holds each policy's effective lists:

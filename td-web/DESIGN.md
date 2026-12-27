@@ -1241,8 +1241,9 @@ browsing, bookmark import and export, and downloads. The panel names
 the current privacy mode and startup script policy.
 
 **Site information.** `Ctrl+I` or Site information in the menu shows
-the final origin, the JavaScript choice for its scheme and host and the
-blocking choice for its host. Both controls use the shortcut paths,
+the final origin, the JavaScript choice for its scheme and host, the
+blocking choice for its host and the scripts that did not run ("Scripts
+not run"). Both controls use the shortcut paths,
 including their reload and the global `--no-script` restriction.
 Clearing site storage needs a separate confirmation with Cancel
 selected. It forgets local and session storage and IndexedDB for that
@@ -2595,6 +2596,34 @@ trial with the switch off. Pictures and sheets come first, before any
 such script runs. Passwords stay hidden from all scripts
 (td-js/DESIGN.md, "Pages and frames"). Frames get a design of their
 own afterwards.
+
+**Scripts not run.** Every script element of the page's markup counts as
+not run until it is told to have run (`left_out`), so none is missed,
+whichever way the page went: a time run out, no memory, a thread not
+started, a page shown without the work of its scripts, where even those
+that ran count. An async one still to come counts once the page's
+scripts are stopped. Not counted are an empty element, one in `noscript`,
+and those of a page whose scripts td-web does not start at all: one not
+answered with 200, not `text/html`, read in an encoding the person chose,
+or cut short.
+
+The count is exact: a script ran only if the engine that was to run it
+says so. The reason is the best known, and "did not load or run" where
+a path gave none, or the text does not compile: it is another site's;
+the page's policy forbids it; it is a separate file and the page or the
+file is without `https`; it has an attribute td-web does not support; it
+did not load, is no script or is over 4 MiB; it did not come within 30
+seconds; or it is past the 32 script files of a page. A module that lacks
+an import has the reason that import was not had. A script the filter
+lists block counts as a blocked request alone, and a refused `import()`
+is the script's to handle. When a policy holds a rule td-web does not
+know, nothing runs and that is said instead, if the page has a script.
+
+The status row gives the count, and how many are other sites', after
+the blocked requests. It leaves out those the page's policy forbids,
+which are no loss. The site information (`Ctrl+I`) gives a line for
+each reason and names up to three of the other sites' hosts, which is
+what its 13 rows hold. The counts live in the page's `Tally`.
 
 Settled images with unchanged inputs and fonts with unchanged sheet
 sources remain available across tasks. A task uses these resources

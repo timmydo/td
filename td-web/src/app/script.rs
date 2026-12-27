@@ -82,8 +82,10 @@ pub(super) fn admit(reply: &Reply, budget: &td_alloc::Budget, mut grant: Grant) 
             if grant.policy.is_none() {
                 grant.policy = Some(td_js_web::script::Policy::new(budget).ok()?);
             }
+            // One that does not read stays refused, and so does the page.
+            // Its markup is parsed all the same, to say so if it has a script.
             if !grant.policy.as_mut()?.header(value) {
-                return None;
+                break;
             }
         }
     }
@@ -497,7 +499,6 @@ impl App {
                     return;
                 };
                 request.handoff(&mut script.downloads);
-                self.redraw |= request.tally_changed(self.current.tally.as_ref());
                 Event::Request(request)
             }
             Some(Turn::Timer) => Event::Timer,

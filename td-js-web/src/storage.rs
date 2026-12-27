@@ -589,6 +589,14 @@ impl StoredSession {
 }
 
 impl crate::PageHost for Access<'_> {
+    fn scripts(&mut self, step: crate::script::Step) {
+        self.host.scripts(step);
+    }
+
+    fn left_out(&mut self, why: crate::script::LeftOut, source: Option<&td_url::Url>) {
+        self.host.left_out(why, source);
+    }
+
     fn task_phase(&mut self, phase: crate::TaskPhase) {
         self.host.task_phase(phase);
     }

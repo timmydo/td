@@ -14,9 +14,17 @@ use td_js_web::isolate::{Child, Link, Peer, Service};
 
 pub const TRANSPORT: usize = 64 << 20;
 
-struct Server {
+pub(crate) struct Server {
     child: Option<Child>,
     epoch: Instant,
+}
+impl Server {
+    pub(crate) fn new() -> Self {
+        Self {
+            child: None,
+            epoch: Instant::now(),
+        }
+    }
 }
 struct EngineHost<'a, 'b> {
     epoch: Instant,
@@ -81,15 +89,7 @@ impl Handler for Server {
     }
 }
 pub fn enter() {
-    td_web_content::enter(|channel| {
-        crate::sites::serve(
-            channel,
-            Server {
-                child: None,
-                epoch: Instant::now(),
-            },
-        )
-    })
+    td_web_content::enter(|channel| crate::sites::serve(channel, Server::new()))
 }
 
 pub enum Stop {

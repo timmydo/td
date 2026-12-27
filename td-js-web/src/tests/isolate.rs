@@ -192,11 +192,11 @@ fn site_cannot_override_a_host_stop_or_sweep_during_setup() {
                     assert!(service(req, &mut out).is_none());
                 }
                 let status: &[u8] = if setup {
-                    &[0, 0, 0]
+                    &[0, 0, 0, 0]
                 } else if key == 0 {
                     &[6]
                 } else {
-                    &[1, 0, 0]
+                    &[1, 0, 0, 2]
                 };
                 Buffer::copy(&b, status).ok()
             },

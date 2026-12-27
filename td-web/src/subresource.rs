@@ -455,6 +455,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                     Failure::Fetch
                     | Failure::Mixed
                     | Failure::Redirect
+                    | Failure::Away(_)
                     | Failure::Policy
                     | Failure::Blocked,
                 ) => Answer::Refused(at, Refused::Failed, slot),

@@ -1,5 +1,5 @@
 use super::run::{engine, Opts, TestHost};
-use crate::{ModuleLoader, Outcome, Termination};
+use crate::{Begun, ModuleLoader, Outcome, Termination};
 
 struct Graph<'a>(&'a [(&'a str, &'a str)]);
 impl ModuleLoader for Graph<'_> {
@@ -103,6 +103,32 @@ fn star_resolution_identity_and_order() {
         "d\nb\nc\na\n",
         Outcome::Normal,
     );
+}
+
+#[test]
+fn an_engine_says_whether_its_last_script_or_module_began() {
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost::default();
+    assert_eq!(e.begun(), Begun::No);
+    for (src, begun) in [
+        (&[("a", "1")][..], Begun::Yes),
+        (&[("a", "throw 1")], Begun::Yes),
+        (&[("a", ")")], Begun::No),
+        (&[("a", "import 'b'")], Begun::Unresolved),
+        (
+            &[("a", "import 'b'"), ("b", "import 'c'")],
+            Begun::Unresolved,
+        ),
+        (&[("a", "import 'b'"), ("b", ")")], Begun::No),
+        (&[("a", "import {x} from 'b'"), ("b", "")], Begun::No),
+    ] {
+        e.run_module(&mut h, &Graph(src), 0, 10000).unwrap();
+        assert_eq!(e.begun(), begun, "{src:?}");
+    }
+    for (src, begun) in [("1", Begun::Yes), (")", Begun::No), ("throw 1", Begun::Yes)] {
+        e.run_script(&mut h, src.as_bytes(), 10000).unwrap();
+        assert_eq!(e.begun(), begun, "{src}");
+    }
 }
 
 #[test]
