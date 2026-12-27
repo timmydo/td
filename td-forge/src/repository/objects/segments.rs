@@ -255,7 +255,7 @@ mod tests {
             let mut suffix = Vec::new();
             pinned.verify_checkpoint(&head).ok().unwrap();
             pinned
-                .send_entries(&a, tip, cuts.cut(0), &[], &mut suffix)
+                .send_entries(tip, cuts.cut(0), sending::EMPTY, &mut suffix)
                 .ok()
                 .unwrap();
             assert_eq!(suffix, pack(&entries));
@@ -264,6 +264,29 @@ mod tests {
                 .ok()
                 .unwrap();
             assert_eq!(full, pack(&expected));
+            // Sent from the files it is the same pack, also with the
+            // entries of another after it.
+            let send = |rest: &[u8], out: &mut Vec<u8>| {
+                let (mut pinned, _) = objects.pin(&a, &head, pack::MAX_SNAPSHOT)?;
+                pinned.send_whole(Format::Sha1, &head, rest, out)
+            };
+            let mut sent = Vec::new();
+            send(sending::EMPTY, &mut sent).ok().unwrap();
+            assert_eq!(sent, full);
+            sent.clear();
+            let rest = pack(&[91, 92]);
+            send(rest.get(..14).unwrap(), &mut sent).ok().unwrap();
+            assert_eq!(sent, pack(&[expected.as_slice(), &[91, 92]].concat()));
+            // Damage ends the pack before its trailer.
+            let path = dir.join(format!("{}", Hex(&newest)));
+            let old = fs::read(&path).unwrap();
+            let mut bad = old.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            fs::write(&path, bad).unwrap();
+            sent.clear();
+            assert!(send(sending::EMPTY, &mut sent).is_err());
+            assert!(sent.len() <= full.len() - 20);
+            fs::write(&path, old).unwrap();
         }
         let path = dir.join(format!("{}", Hex(&head.digest)));
         let mut raw = fs::read(&path).unwrap();

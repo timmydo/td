@@ -20,6 +20,7 @@ use room::Room;
 mod checkpoint;
 pub(crate) mod room;
 mod segments;
+mod sending;
 
 fn verify_root(
     admission: &(impl Reservations + Sync),
@@ -217,49 +218,32 @@ pub(super) struct Suffix<'a> {
 }
 
 impl Suffix<'_> {
-    pub(super) fn send(
-        self,
-        admission: &impl Reservations,
-        header: &[u8],
-        out: &mut impl Write,
-    ) -> Result<(), Failure> {
-        let Self {
-            mut snapshot,
-            head,
-            tip,
-            start,
-        } = self;
-        match start {
-            Boundary::Series(i) => {
-                timed("verify-suffix", || snapshot.verify_since(head, i))?;
-                snapshot.send_since(admission, tip, i, header, out)
-            }
-            Boundary::Checkpoint(cut) => {
-                timed("verify-checkpoint", || snapshot.verify_checkpoint(head))?;
-                snapshot.send_entries(admission, tip, Some(cut), header, out)
-            }
-        }
+    /// Send `header`, then the suffix as a pack.
+    pub(super) fn send(self, header: &[u8], out: &mut impl Write) -> Result<(), Failure> {
+        self.send_with(header, sending::EMPTY, out)
     }
 
-    // The suffix as a verified pack without its trailer.
-    fn body(self, admission: &impl Reservations) -> Result<Vec<u8>, Failure> {
+    // With the entries of `rest`, a pack without its trailer, at the end.
+    fn send_with(self, header: &[u8], rest: &[u8], out: &mut impl Write) -> Result<(), Failure> {
         let Self {
             mut snapshot,
             head,
             tip,
             start,
         } = self;
-        match start {
+        let cut = match start {
             Boundary::Series(i) => {
                 timed("verify-suffix", || snapshot.verify_since(head, i))?;
                 snapshot.drop_through(i)?;
-                snapshot.entries(admission, tip, None)
+                None
             }
             Boundary::Checkpoint(cut) => {
                 timed("verify-checkpoint", || snapshot.verify_checkpoint(head))?;
-                snapshot.entries(admission, tip, Some(cut))
+                Some(cut)
             }
-        }
+        };
+        out.write_all(header)?;
+        timed("send-suffix", || snapshot.send_entries(tip, cut, rest, out))
     }
 }
 
@@ -348,18 +332,6 @@ impl Snapshot {
 
     // The files are in reverse order. Drop the root and all increments
     // covered by the acknowledged tip, keeping the pinned descriptors.
-    fn send_since(
-        mut self,
-        admission: &impl Reservations,
-        tip: td_git::Tip<'_>,
-        base: usize,
-        header: &[u8],
-        out: &mut impl Write,
-    ) -> Result<(), Failure> {
-        self.drop_through(base)?;
-        self.send_entries(admission, tip, None, header, out)
-    }
-
     fn drop_through(&mut self, base: usize) -> Result<(), Failure> {
         let files = &mut self.bodies.0;
         let keep = base
@@ -371,38 +343,18 @@ impl Snapshot {
         Ok(())
     }
 
-    fn send_entries(
-        mut self,
-        admission: &impl Reservations,
-        tip: td_git::Tip<'_>,
-        cut: Option<checkpoint::Cut>,
-        header: &[u8],
-        out: &mut impl Write,
-    ) -> Result<(), Failure> {
-        let (len, count) = self.tally(tip, cut)?;
-        if let (None, [only]) = (cut, self.bodies.0.as_mut_slice()) {
-            only.get_mut().rewind()?;
-            out.write_all(header)?;
-            let width = tip.format().width();
-            return Ok(copy_exact(only.get_mut(), (len + width) as u64, out)?);
+    // Every file's entries, oldest first, each checked against its digest.
+    fn write_entries(&mut self, head: &Head, mut out: impl Write) -> Result<(), Failure> {
+        if self.bodies.0.len() != self.root.packs().len() + head.parts.len() {
+            return Err(invalid().into());
         }
-        let bytes = self.fill(admission, len, count)?;
-        let trailer = hash(tip.format(), &bytes);
-        out.write_all(header)?;
-        out.write_all(&bytes)?;
-        out.write_all(trailer.as_bytes())?;
-        Ok(out.flush()?)
-    }
-
-    // The remaining segments as one pack without its trailer.
-    fn entries(
-        mut self,
-        admission: &impl Reservations,
-        tip: td_git::Tip<'_>,
-        cut: Option<checkpoint::Cut>,
-    ) -> Result<Vec<u8>, Failure> {
-        let (len, count) = self.tally(tip, cut)?;
-        self.fill(admission, len, count)
+        let digests = self.root.packs().iter().chain(&head.parts);
+        for (file, digest) in self.bodies.0.iter_mut().rev().zip(digests) {
+            let length = file.limit() as usize;
+            file.get_mut().rewind()?;
+            Objects::verify(file.get_mut(), digest, length, Some(self.width), &mut out)?;
+        }
+        Ok(())
     }
 
     // Check each remaining segment and position it after its prefix.
@@ -449,20 +401,6 @@ impl Snapshot {
                 .ok_or_else(invalid)?;
         }
         Ok((len, count))
-    }
-
-    fn fill(
-        mut self,
-        admission: &impl Reservations,
-        len: usize,
-        count: u32,
-    ) -> Result<Vec<u8>, Failure> {
-        let mut bytes = td_alloc::filled_vec(admission, len, 0).map_err(pack::Error::from)?;
-        let mut dst = bytes.as_mut_slice();
-        dst.write_all(b"PACK\0\0\0\x02")?;
-        dst.write_all(&count.to_be_bytes())?;
-        self.bodies.read_exact(dst)?;
-        Ok(bytes)
     }
 }
 
@@ -780,25 +718,12 @@ impl Objects {
         let len = (size as usize)
             .checked_sub(snapshot.width)
             .ok_or_else(invalid)?;
-        if snapshot.bodies.0.len() != snapshot.root.packs().len() + head.parts.len() {
-            return Err(invalid().into());
-        }
         let mut bytes =
             td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
         bytes.truncate(len);
         let mut out = bytes.as_mut_slice();
         out.write_all(&snapshot.prefix)?;
-        let digests = snapshot.root.packs().iter().chain(&head.parts);
-        for (file, digest) in snapshot.bodies.0.iter_mut().rev().zip(digests) {
-            let length = file.limit() as usize;
-            Self::verify(
-                file.get_mut(),
-                digest,
-                length,
-                Some(snapshot.width),
-                &mut out,
-            )?;
-        }
+        snapshot.write_entries(head, &mut out)?;
         if !out.is_empty() {
             return Err(invalid().into());
         }
@@ -811,6 +736,7 @@ impl Objects {
         snapshot: &mut Snapshot,
         size: u64,
     ) -> Result<Vec<u8>, Failure> {
+        crate::meter::joined(size);
         if snapshot.bodies.0.len() == 1 {
             let mut bytes =
                 td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
@@ -1314,10 +1240,10 @@ impl Objects {
             })?;
         };
         drop(lock);
-        admit(Room::of(
-            size.saturating_add(incoming.len() as u64),
-            index.graph(),
-        ))?;
+        // Of two packs' headers and trailers a snapshot has one.
+        let framing = 12 + snapshot.width as u64;
+        let added = (incoming.len() as u64).saturating_sub(framing);
+        admit(Room::of(size.saturating_add(added), index.graph()))?;
         if checkpoint {
             let (branch, binding) = timed("store-checkpoint", || {
                 self.checkpoint(admission, base, &mut snapshot, tip, incoming)
@@ -1465,8 +1391,11 @@ impl Objects {
         let replaced = self.stored_size(head)?;
         let seed = root.packs().first().ok_or_else(invalid)?;
         // A result as large as what it replaces is not stored, so it may
-        // hold less than that.
-        let most = usize::try_from(replaced.saturating_sub(1)).map_err(|_| invalid())?;
+        // hold less than that, nor more than a snapshot may: many packs
+        // hold a few KiB of headers and trailers beyond theirs.
+        let most = usize::try_from(replaced.saturating_sub(1))
+            .map_err(|_| invalid())?
+            .min(pack::MAX_SNAPSHOT);
         // A missing index is rebuilt from the whole snapshot in memory, so
         // the new pack begins only once that is done.
         let packed = self.inspect(admission, head, tip, |reader| {
@@ -1678,7 +1607,7 @@ impl Objects {
                     tip,
                     start: Boundary::at(head, checkpoint.as_ref(), i)?,
                 }
-                .send(admission, &[], &mut out)
+                .send(&[], &mut out)
             }
             // The tip itself is held: an empty pack.
             Some(Main::Held) => {
@@ -1687,17 +1616,9 @@ impl Objects {
                 empty
             }
             Some(Main::Whole) => {
-                if snapshot.bodies.0.len() == 1 {
-                    let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?.get_mut();
-                    timed("verify-full", || {
-                        Self::verify(file, &head.digest, size as usize, None, &mut io::sink())
-                    })?;
-                    file.rewind()?;
-                    return Ok(copy_exact(file, size, &mut out)?);
-                }
-                timed("assemble-full", || {
-                    Self::assemble(admission, head, &mut snapshot, size)
-                })?
+                return timed("send-full", || {
+                    snapshot.send_whole(format, head, sending::EMPTY, &mut out)
+                });
             }
         };
         out.write_all(&pack)?;
@@ -1747,37 +1668,21 @@ impl Objects {
             &mut fetch,
             (input, &mut out),
         )?;
-        let mut body = match part {
+        // What is selected is built in memory. What is stored is sent from
+        // its files, so only the branches' own objects join it here.
+        let mut body = Vec::new();
+        let stored = match part {
             None => return Ok(()),
-            Some(Main::Held) => {
-                let mut empty =
-                    td_alloc::with_capacity_in(admission, 12).map_err(pack::Error::from)?;
-                td_alloc::extend_from_slice_in(admission, &mut empty, b"PACK\0\0\0\x02\0\0\0\0")
+            Some(Main::Missing(pack)) => {
+                body = pack;
+                let end = body.len().checked_sub(format.width()).ok_or_else(invalid)?;
+                body.truncate(end);
+                None
+            }
+            Some(part) => {
+                td_alloc::extend_from_slice_in(admission, &mut body, sending::EMPTY)
                     .map_err(pack::Error::from)?;
-                empty
-            }
-            Some(Main::Missing(mut pack)) => {
-                let end = pack.len().checked_sub(format.width()).ok_or_else(invalid)?;
-                pack.truncate(end);
-                pack
-            }
-            Some(Main::Since(i)) => Suffix {
-                snapshot,
-                head,
-                tip,
-                start: Boundary::at(head, checkpoint.as_ref(), i)?,
-            }
-            .body(admission)?,
-            Some(Main::Whole) => {
-                let mut whole = timed("assemble-full", || {
-                    Self::assemble(admission, head, &mut snapshot, size)
-                })?;
-                let body = usize::try_from(size)
-                    .ok()
-                    .and_then(|n| n.checked_sub(format.width()))
-                    .ok_or_else(invalid)?;
-                whole.truncate(body);
-                whole
+                Some(part)
             }
         };
         let mut writer = pack::Writer::snapshot(admission, &mut body, pack::MAX_SNAPSHOT)?;
@@ -1807,8 +1712,27 @@ impl Objects {
             })?;
         }
         writer.finish(format, &hash)?;
-        out.write_all(&body)?;
-        Ok(out.flush()?)
+        let rest = body
+            .len()
+            .checked_sub(format.width())
+            .and_then(|end| body.get(..end))
+            .ok_or_else(invalid)?;
+        match stored {
+            Some(Main::Whole) => timed("send-full", || {
+                snapshot.send_whole(format, head, rest, &mut out)
+            }),
+            Some(Main::Since(i)) => Suffix {
+                snapshot,
+                head,
+                tip,
+                start: Boundary::at(head, checkpoint.as_ref(), i)?,
+            }
+            .send_with(&[], rest, &mut out),
+            _ => {
+                out.write_all(&body)?;
+                Ok(out.flush()?)
+            }
+        }
     }
 }
 
@@ -2038,30 +1962,34 @@ mod tests {
             binding: [0; 32],
             width: 20,
         };
-        let a = Alloc::UNLIMITED;
+        let since = |mut snapshot: Snapshot, base, out: &mut Vec<u8>| {
+            snapshot.drop_through(base)?;
+            snapshot.send_entries(tip, None, sending::EMPTY, out)
+        };
         let mut out = Vec::new();
-        assert!(matches!(
-            make(3).send_since(&Alloc::new(0), tip, 0, b"header", &mut out),
-            Err(Failure::Pack(pack::Error::Allocation))
-        ));
         for i in [2, usize::MAX] {
-            assert!(make(3).send_since(&a, tip, i, &[], &mut out).is_err());
+            assert!(since(make(3), i, &mut out).is_err());
         }
-        assert!(make(pack::MAX_SNAPSHOT as u64 - 12)
-            .send_since(&a, tip, 1, &[], &mut out)
-            .is_err());
+        // Two files this long are past the snapshot limit.
+        assert!(since(make(pack::MAX_SNAPSHOT as u64 / 2), 0, &mut out).is_err());
         assert!(out.is_empty());
-        assert!(make(3)
-            .send_since(&Alloc::new(0), tip, 1, b"header", &mut out)
-            .is_ok());
-        assert_eq!(out.strip_prefix(b"header"), Some(raw.as_slice()));
+        assert!(since(make(3), 1, &mut out).is_ok());
+        assert_eq!(out, raw);
+        out.clear();
+        assert!(since(make(3), 0, &mut out).is_ok());
+        let mut joined = b"PACK\0\0\0\x02\0\0\0\x02abcabc".to_vec();
+        joined.extend_from_slice(hash(Format::Sha1, &joined).as_bytes());
+        assert_eq!(out, joined);
+        // A file cut short ends the pack before its trailer.
         out.clear();
         let pinned = make(3);
         fs::write(&path, raw.get(..13).unwrap()).unwrap();
-        assert!(pinned.send_since(&a, tip, 0, b"header", &mut out).is_err());
+        assert!(since(pinned, 0, &mut out).is_err());
+        assert_eq!(out, b"PACK\0\0\0\x02\0\0\0\x02a");
+        out.clear();
         fs::write(&path, [0; 35]).unwrap();
         for i in 0..2 {
-            assert!(make(3).send_since(&a, tip, i, b"header", &mut out).is_err());
+            assert!(since(make(3), i, &mut out).is_err());
         }
         assert!(out.is_empty());
     }

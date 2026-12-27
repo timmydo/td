@@ -48,6 +48,7 @@ struct Work {
     queries: u64,
     rows: u64,
     transactions: u64,
+    joined: u64,
 }
 
 impl Work {
@@ -71,6 +72,7 @@ impl Work {
             queries: get("queries"),
             rows: get("rows"),
             transactions: get("transactions"),
+            joined: get("joined"),
         };
         Some((get("pid"), work))
     }
@@ -85,6 +87,7 @@ impl Work {
             queries: f(self.queries, other.queries),
             rows: f(self.rows, other.rows),
             transactions: f(self.transactions, other.transactions),
+            joined: f(self.joined, other.joined),
         }
     }
 
@@ -884,6 +887,8 @@ fn warm_clone_and_review_pages_are_bounded() {
     // bytes): the packs go out as stored, never inflated (8 MB).
     limits.at_most("the clone", "bytes inflated", w.inflated, 4 << 10);
     limits.at_most("the clone", "bytes reconstructed", w.reconstructed, 0);
+    // Main goes out from its files, so its size costs no memory.
+    limits.at_most("the clone", "bytes joined in memory", w.joined, 0);
     let counts = f.git(&["-C", "fresh", "count-objects", "-v"]);
     let line = counts.lines().find_map(|l| l.strip_prefix("in-pack: "));
     let sent: u64 = line.unwrap().parse().unwrap();

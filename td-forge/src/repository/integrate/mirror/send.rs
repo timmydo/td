@@ -31,14 +31,12 @@ impl Source {
             None => None,
         };
         if let Some(suffix) = suffix {
-            return suffix
-                .send(admission, header, &mut out)
-                .map_err(|e| match e {
-                    Failure::Io(err) if err.kind() == io::ErrorKind::BrokenPipe => {
-                        Failure::MirrorTransport
-                    }
-                    other => other,
-                });
+            return suffix.send(header, &mut out).map_err(|e| match e {
+                Failure::Io(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    Failure::MirrorTransport
+                }
+                other => other,
+            });
         }
         let pack = self
             .objects

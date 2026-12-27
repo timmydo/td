@@ -402,6 +402,42 @@ fn fetch_into(f: &Fixture, dir: &Path, ssh: bool) -> usize {
     loose(dir) - before
 }
 
+/// Main is sent while it is read, so damage shows in the middle of a
+/// clone: it must leave the client with no repository, not a wrong one.
+#[test]
+#[ignore = "requires host Git"]
+fn a_clone_ends_at_a_damaged_pack_and_leaves_nothing() {
+    let (f, _) = start("sha1", "branch");
+    f.run(&["set-agent", "repo", "alpha", "0", TOPIC, "trusted-sha1"]);
+    land_commits(&f, 0..2);
+    let clone = |name: &str| {
+        let out = channel(f.scratch.path(), f.db.run(), &f.scratch.join("repo"))
+            .args(["clone", "-q", "--bare", "host:td.git", name])
+            .output()
+            .unwrap();
+        let made = f.scratch.join(name).exists();
+        assert_eq!(made, out.status.success(), "{out:?}");
+        made
+    };
+    assert!(clone("whole"));
+    let packs = repo_entry(f.scratch.path(), "objects-");
+    let mut damaged = 0;
+    for entry in fs::read_dir(packs).unwrap() {
+        let path = entry.unwrap().path();
+        let sound = fs::read(&path).unwrap();
+        let mut bytes = sound.clone();
+        // In the pack's own trailer, which is not sent: only the file's
+        // digest tells.
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        damaged += usize::from(!clone("damaged"));
+        fs::write(&path, sound).unwrap();
+        let _ = fs::remove_dir_all(f.scratch.join("damaged"));
+    }
+    assert!(damaged > 1, "{damaged} packs of main");
+    assert!(clone("again"));
+}
+
 /// The objects reachable from `tip` and not from `held`.
 fn lacking(f: &Fixture, held: &str, tip: &str) -> usize {
     let range = format!("{held}..{tip}");
@@ -523,6 +559,19 @@ fn a_full_forge_refuses_growth_with_its_sizes_and_keeps_reading() {
 
     // An edit that is rebuilt on another landing, so main itself grows.
     let main = fetch_main(&f);
+    let push = |branch: &str, memory: &str| {
+        let receive =
+            format!(r#"--receive-pack={MEMORY}={memory} "$TD_FORGE_TEST" receive-pack {branch}"#);
+        std::process::Command::new("git")
+            .current_dir(f.scratch.path())
+            .args(["push", &receive, "./repo", &format!("HEAD:{branch}")])
+            .env("TD_FORGE_TEST", SERVER)
+            .env("TD_FORGE_RUN", f.db.run())
+            .output()
+            .unwrap()
+    };
+    let twin = "refs/heads/work/twin";
+    f.run(&["fork-ref", "repo", MAIN, &main, twin]);
     for branch in [TOPIC, OTHER] {
         f.run(&["fork-ref", "repo", MAIN, &main, branch]);
         f.git(&["checkout", "-q", "-B", "next", &main]);
@@ -530,19 +579,8 @@ fn a_full_forge_refuses_growth_with_its_sizes_and_keeps_reading() {
         fs::write(f.scratch.join(name), "more\n").unwrap();
         f.git(&["add", name]);
         f.git(&["commit", "-q", "-m", name]);
-        let (url, dest) = ("./repo", format!("HEAD:{branch}"));
-        let receive = |memory: &str| {
-            format!(r#"--receive-pack={MEMORY}={memory} "$TD_FORGE_TEST" receive-pack {branch}"#)
-        };
         // Its branch cannot grow while the forge is full.
-        let args = ["push", &receive(&needed), url, &dest];
-        let r = std::process::Command::new("git")
-            .current_dir(f.scratch.path())
-            .args(args)
-            .env("TD_FORGE_TEST", SERVER)
-            .env("TD_FORGE_RUN", f.db.run())
-            .output()
-            .unwrap();
+        let r = push(branch, &needed);
         let said = String::from_utf8(r.stderr).unwrap();
         assert!(!r.status.success());
         for part in ["(repository full)", "of memory to verify", "repack-main"] {
@@ -570,6 +608,10 @@ fn a_full_forge_refuses_growth_with_its_sizes_and_keeps_reading() {
     let plan = approve_branch(&f, OTHER, &tip(OTHER));
     refused(&plan);
     f.run(&plan.land());
+    // The same commits on the same main fit just where the landed ones do.
+    let needed = size("100000000000")("memory_needed_bytes");
+    assert!(!push(twin, &(needed - 1).to_string()).status.success());
+    assert!(push(twin, &needed.to_string()).status.success());
     let plan = approve_branch(&f, TOPIC, &tip(TOPIC));
     let before = refused(&plan);
     // Reading and repacking what is stored need no room for more.

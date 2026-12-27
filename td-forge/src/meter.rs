@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static QUERIES: AtomicU64 = AtomicU64::new(0);
 static ROWS: AtomicU64 = AtomicU64::new(0);
 static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
+static JOINED: AtomicU64 = AtomicU64::new(0);
 
 static REPORT: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("TD_FORGE_WORK").is_some());
@@ -21,6 +22,11 @@ pub(crate) fn transaction() {
     TRANSACTIONS.fetch_add(1, Relaxed);
 }
 
+/// `bytes` of a stored snapshot read into memory as one pack.
+pub(crate) fn joined(bytes: u64) {
+    JOINED.fetch_add(bytes, Relaxed);
+}
+
 /// The process's totals so far, as one line.
 pub(crate) fn report() {
     if !*REPORT {
@@ -33,7 +39,7 @@ pub(crate) fn report() {
     if let Ok(line) = td_alloc::format_into(
         &mut [0; 512],
         format_args!(
-            "td-forge-work pid={} complete={} complete-entries={} incremental={} verified={} inflated={} reconstructed={} queries={} rows={} transactions={}\n",
+            "td-forge-work pid={} complete={} complete-entries={} incremental={} verified={} inflated={} reconstructed={} queries={} rows={} transactions={} joined={}\n",
             std::process::id(),
             git.complete,
             git.complete_entries,
@@ -44,6 +50,7 @@ pub(crate) fn report() {
             QUERIES.load(Relaxed),
             ROWS.load(Relaxed),
             TRANSACTIONS.load(Relaxed),
+            JOINED.load(Relaxed),
         ),
     ) {
         let _ = err.write_all(line.as_bytes());

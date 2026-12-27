@@ -945,7 +945,7 @@ fn render(
         let mut buf = [0; 256];
         let header = td_git::pack::candidate_header(&mut buf, pair.tip.format(), base, last)?;
         return timed("landing-bundle-reuse", || {
-            suffix.send(admission, header.as_bytes(), &mut out)
+            suffix.send(header.as_bytes(), &mut out)
         });
     }
     pair.inspect(admission, |topic, onto| {

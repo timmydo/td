@@ -273,25 +273,73 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 pub(crate) fn sha1_of_parts(parts: &[&[u8]]) -> [u8; 20] {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(cpu) = crate::accel::ShaNi::detect() {
-        return sha1_with(parts, |h, block| cpu.compress1(h, block));
+    let mut hash = Sha1::new();
+    for part in parts {
+        hash.update(part);
     }
-    sha1_with(parts, compress1_software)
+    hash.finalize()
 }
 
+/// SHA-1 of data that is never held whole, as a Git pack that is sent
+/// while it is read. The rule of [`sha1`] holds; it is no `Digest`.
+pub struct Sha1 {
+    h: [u32; 5],
+    blocks: Blocks<64>,
+}
+
+impl Default for Sha1 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha1 {
+    pub const fn new() -> Self {
+        Self {
+            h: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
+            blocks: Blocks::new(),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(cpu) = crate::accel::ShaNi::detect() {
+            return self.update_with(data, |h, block| cpu.compress1(h, block));
+        }
+        self.update_with(data, compress1_software);
+    }
+
+    pub fn finalize(self) -> [u8; 20] {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(cpu) = crate::accel::ShaNi::detect() {
+            return self.finalize_with(|h, block| cpu.compress1(h, block));
+        }
+        self.finalize_with(compress1_software)
+    }
+
+    fn update_with(&mut self, data: &[u8], compress: impl Fn(&mut [u32; 5], &[u8; 64])) {
+        let Self { h, blocks } = self;
+        blocks.absorb(data, &mut |block| compress(h, block));
+    }
+
+    fn finalize_with(self, compress: impl Fn(&mut [u32; 5], &[u8; 64])) -> [u8; 20] {
+        let Self { mut h, blocks } = self;
+        blocks.pad(8, &mut |block| compress(&mut h, block));
+        let mut out = [0; 20];
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+            *bytes = word.to_be_bytes();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
 fn sha1_with(parts: &[&[u8]], compress: impl Fn(&mut [u32; 5], &[u8; 64])) -> [u8; 20] {
-    let mut h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
-    let mut blocks = Blocks::<64>::new();
+    let mut hash = Sha1::new();
     for part in parts {
-        blocks.absorb(part, &mut |block| compress(&mut h, block));
+        hash.update_with(part, &compress);
     }
-    blocks.pad(8, &mut |block| compress(&mut h, block));
-    let mut out = [0; 20];
-    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
-        *bytes = word.to_be_bytes();
-    }
-    out
+    hash.finalize_with(compress)
 }
 
 fn compress1_software(h: &mut [u32; 5], block: &[u8; 64]) {
@@ -448,7 +496,7 @@ const IV512: [u64; 8] = [
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
-    use super::{sha1, Blocks, Digest, Sha256, Sha384, Sha512};
+    use super::{sha1, Blocks, Digest, Sha1, Sha256, Sha384, Sha512};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -520,6 +568,13 @@ mod tests {
         splits::<Sha256>();
         splits::<Sha384>();
         splits::<Sha512>();
+        let data: Vec<u8> = (0..600u32).map(|i| (i * 7) as u8).collect();
+        for at in 0..data.len() {
+            let mut hash = Sha1::new();
+            hash.update(&data[..at]);
+            hash.update(&data[at..]);
+            assert_eq!(hash.finalize(), sha1(&data), "split at {at}");
+        }
     }
 }
 

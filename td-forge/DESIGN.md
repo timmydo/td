@@ -460,11 +460,13 @@ pack bytes. Read `increments` in generation order for that series,
 stopping at the event generation for a historical view.
 
 The ordered raw pack digests identify the snapshot. Derive the combined
-entry count from the pinned files. Send a standalone root unchanged.
-For a full transfer of a series, check every file against its SHA-256
-while assembling its compressed entries between a version 2 pack
-header and a fresh Git trailer. Buffer this pack, as large as the
-snapshot, before sending any pack bytes.
+entry count from the pinned files. A full transfer is one version 2
+pack: a header with that count, each file's compressed entries in
+order, and a Git trailer. Read, hash and send it in steps of 64 KiB, so
+that neither the snapshot's size nor a slow client costs memory. Check
+each file against its SHA-256 before sending any pack bytes, since Git
+keeps remains of a pack that breaks off during a fetch, and once more on
+the way. Damage found only then ends the transfer before the trailer.
 
 After 64 increments the next advance resets the series with a
 checkpoint. Keep the original standalone pack and group 65 advances
@@ -938,10 +940,6 @@ grows only when it lands.
 last is the share taken of the nearer limit: the memory, or the 2 GiB
 a snapshot may hold. The [monitor](../td-infra/MONITOR.md) alerts
 at 75.
-
-A full transfer over SSH, or of more than one stored pack, also holds
-the snapshot in memory until the client has read it, one copy per
-client. The limit does not count those.
 
 ### Local branch pushes
 
@@ -5230,8 +5228,9 @@ headers and trailers. Damage to an omitted file can go undetected
 until a full fetch or scrub.
 
 Stream a single remaining increment unchanged. For several increments,
-assemble their compressed entries in order in memory and write a new
-count and Git trailer. Each offset delta still
+send a new count, their compressed entries in order from the files and
+a new Git trailer. Other branches wanted beside main add their own
+objects, selected in memory, before the trailer. Each offset delta still
 points within its original increment. Every external reference base
 is covered by the acknowledged boundary. Never search another branch.
 Stateful v0 offers no shallow, partial or sideband transfer. The
@@ -5685,7 +5684,8 @@ verifications (a resolution with no verified base) and the entries
 they resolved, advances, objects a resolution hashed (an indexed read
 hashes without counting), bytes inflated and bytes of bodies rebuilt
 from deltas. The forge counts database query round trips, the rows
-they return and transactions. Nothing reads the counts to
+they return, transactions and the bytes of stored snapshots read into
+memory as one pack. Nothing reads the counts to
 decide anything. With `TD_FORGE_WORK` set the forge writes them on
 stderr as one `td-forge-work` line when it exits, and the review
 handler after each request; the totals are the process's so far.
@@ -5724,8 +5724,8 @@ format. The scenarios and what each limit allows:
   the 512-commit selection: at most a sixteenth more objects than it
   lacks, by Git's own count of the pack it receives, and no complete
   verification.
-- A full clone over warm indexes: nothing verified or rebuilt, at most
-  4 KiB inflated, and exactly main's closure sent.
+- A full clone over warm indexes: nothing verified, rebuilt or joined
+  in memory, at most 4 KiB inflated, and exactly main's closure sent.
 - The queue, PR, commit, history, builders, publication and log pages:
   each under a pinned count of queries and rows for a queue of six PRs,
   a little above today's, and the warm read bounds.

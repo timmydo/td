@@ -290,9 +290,7 @@ impl Chain {
             .ok_or_else(invalid)?;
         let mut buf = [0; 256];
         let header = td_git::pack::candidate_header(&mut buf, format, queue.main, result)?;
-        let bundle = jobs::collect(admission, |out| {
-            suffix.send(admission, header.as_bytes(), out)
-        })?;
+        let bundle = jobs::collect(admission, |out| suffix.send(header.as_bytes(), out))?;
         Ok(Next {
             wait: false,
             group: Some((formed, bundle)),

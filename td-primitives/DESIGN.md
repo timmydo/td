@@ -44,7 +44,7 @@ instructions a runtime check found.
 | Module | Algorithms | Consumer need |
 |---|---|---|
 | `sha` | SHA-256, SHA-384, SHA-512 (FIPS 180-4) | TLS transcripts and signatures. TLS forks its transcript. td-forge also uses SHA-256 for Git packs and object IDs |
-| `sha` | SHA-1, as one function and not a `Digest` | OpenPGP v4 fingerprints, SSH's hashed `known_hosts`, td-forge's offline checks of SHA-1 Git packs and object IDs, and td-fetchd's WebSocket opening challenge (RFC 6455). No signature can be built on it, and no HMAC but the one below |
+| `sha` | SHA-1, as one function and as `Sha1` for data sent while it is read, neither a `Digest` | OpenPGP v4 fingerprints, SSH's hashed `known_hosts`, td-forge's offline checks of SHA-1 Git packs and object IDs and the trailers of packs it sends, and td-fetchd's WebSocket opening challenge (RFC 6455). No signature can be built on it, and no HMAC but the one below |
 | `hmac` | HMAC (RFC 2104) | TLS key schedules. HKDF and the TLS 1.2 PRF are not here: rustls derives both from it |
 | `hmac` | `hmac_sha1`, one function | td-ssh's reading of hashed `known_hosts` entries, whose format defines it. SHA-1 still is no `Digest` |
 | `hmac` | `pbkdf2_sha256`: PBKDF2-HMAC-SHA-256 (RFC 8018 5.2), up to 1024 bytes of output | td-postgres's SCRAM-SHA-256 client (RFC 7677), whose `Hi` it is. It has no cap on iterations: a database server chooses them, so the caller that reads them sets one |
@@ -89,7 +89,7 @@ chroot with no device nodes and reads them from a descriptor it already holds.
 |---|---|---|---|
 | `aes_ni` | Bitsliced AES and integer GHASH, for AES-GCM, `aes256_ctr` and `aes128_cfb` | AES-NI and PCLMULQDQ, with SSSE3 and SSE4.1 | Once per key |
 | `chacha_avx2` | One ChaCha20 block at a time, for both AEADs' bulk | AVX2 | Once per message |
-| `sha_ni` | SHA-1 and SHA-256 compression | The SHA extensions, with SSSE3 and SSE4.1 | Once per SHA-1 digest or SHA-256 block |
+| `sha_ni` | SHA-1 and SHA-256 compression | The SHA extensions, with SSSE3 and SSE4.1 | Once per piece of SHA-1 input or SHA-256 block |
 
 `accel.rs` holds all of the crate's `unsafe`. Key expansion stays software on every
 path, so AES has one schedule to check, and the hardware path loads the result.
