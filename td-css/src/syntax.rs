@@ -359,13 +359,21 @@ impl Rule {
     }
 
     pub fn declarations(&self) -> Result<Parsed<BudgetVec<Declaration>>, Error> {
-        declarations(
-            self.block
-                .as_ref()
-                .map(|v| v.as_slice())
-                .unwrap_or_default(),
-            self.prelude.budget(),
-        )
+        let mut source = self.block().unwrap_or_default();
+        let memory = self.prelude.budget();
+        if self.name.is_some() {
+            return declarations(source, memory);
+        }
+        let mut output = BudgetVec::new(memory)?;
+        let mut errors = 0;
+        while !source.is_empty() {
+            let (run, _) = style_run(&mut source)?;
+            errors += append_declarations(run, &mut output, memory)?;
+        }
+        Ok(Parsed {
+            value: output,
+            errors,
+        })
     }
 }
 
@@ -1013,12 +1021,83 @@ pub(crate) fn trim(mut values: &[Component]) -> &[Component] {
     values
 }
 
+pub(crate) struct Nested<'a> {
+    pub name: Option<&'a str>,
+    pub prelude: &'a [Component],
+    pub block: Option<&'a [Component]>,
+}
+
+/// Take one declaration run and the rule that follows it. Braces in a
+/// custom property's value stay in the declaration. Other blocks are
+/// already single components, so inner separators never split a run.
+pub(crate) fn style_run<'a>(
+    source: &mut &'a [Component],
+) -> Result<(&'a [Component], Option<Nested<'a>>), Error> {
+    let values = *source;
+    let mut start = 0;
+    while let Some(first) = values.get(start) {
+        if first.whitespace() || first.delim(';') {
+            start += 1;
+            continue;
+        }
+        let name = match first {
+            Component::Token(Token::AtKeyword(n)) => Some(n.as_str()),
+            _ => None,
+        };
+        let tail = values.get(start..).ok_or(Error::InvalidContext)?;
+        let custom = first.ident().is_some_and(|n| n.starts_with("--"))
+            && tail
+                .iter()
+                .skip(1)
+                .find(|c| !c.whitespace())
+                .is_some_and(|c| c.delim(':'));
+        let end = tail
+            .iter()
+            .position(|c| {
+                c.delim(';') || !custom && matches!(c, Component::Block { kind: '{', .. })
+            })
+            .unwrap_or(tail.len());
+        let block = match tail.get(end) {
+            Some(Component::Block { kind: '{', values }) => Some(values.as_slice()),
+            _ => None,
+        };
+        if block.is_some() || name.is_some() {
+            let prelude = tail
+                .get(usize::from(name.is_some())..end)
+                .ok_or(Error::InvalidContext)?;
+            *source = tail.get(end + 1..).unwrap_or_default();
+            return Ok((
+                values.get(..start).ok_or(Error::InvalidContext)?,
+                Some(Nested {
+                    name,
+                    prelude,
+                    block,
+                }),
+            ));
+        }
+        start += end + 1;
+    }
+    *source = &[];
+    Ok((values, None))
+}
+
 pub(crate) fn declarations(
     values: &[Component],
     memory: &Budget,
 ) -> Result<Parsed<BudgetVec<Declaration>>, Error> {
-    let mut source = values;
     let mut output = BudgetVec::new(memory)?;
+    let errors = append_declarations(values, &mut output, memory)?;
+    Ok(Parsed {
+        value: output,
+        errors,
+    })
+}
+
+fn append_declarations(
+    mut source: &[Component],
+    output: &mut BudgetVec<Declaration>,
+    memory: &Budget,
+) -> Result<usize, Error> {
     let mut errors = 0usize;
     while let Some((first, rest)) = source.split_first() {
         let current = source;
@@ -1077,10 +1156,7 @@ pub(crate) fn declarations(
             important,
         })?;
     }
-    Ok(Parsed {
-        value: output,
-        errors,
-    })
+    Ok(errors)
 }
 
 pub fn parse_declarations(input: &str) -> Result<Parsed<BudgetVec<Declaration>>, Error> {

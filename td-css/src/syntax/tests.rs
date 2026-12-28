@@ -224,6 +224,20 @@ fn balanced_components_hide_separators_and_recover_at_eof() {
 }
 
 #[test]
+fn nesting_excludes_child_rules_but_keeps_following_declarations() {
+    let source =
+        "p{--kit:{a:b};color:red; &:focus{margin:0} padding:1em; span{color:red} display:none}";
+    let sheet = parse_stylesheet(source).unwrap();
+    let declarations = sheet.value()[0].declarations().unwrap();
+    assert_eq!(declarations.errors(), 0);
+    let mut names = declarations.value().iter().map(Declaration::name);
+    for name in ["--kit", "color", "padding", "display"] {
+        assert_eq!(names.next(), Some(name));
+    }
+    assert_eq!(names.next(), None);
+}
+
+#[test]
 fn declaration_recovery_and_importance_are_at_top_level() {
     let parsed = parse_declarations(
         "bad value; 12: red; color: red ! ImPoRtAnT ;

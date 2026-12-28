@@ -19,9 +19,9 @@ the logical selector functions and attribute flags in
 [Selectors Level 4, 22 January 2026](https://www.w3.org/TR/2026/WD-selectors-4-20260122/),
 [Cascade Level 4](https://www.w3.org/TR/2022/CR-css-cascade-4-20220113/),
 and [Cascade Level 5 §6.4](https://www.w3.org/TR/css-cascade-5/#layer-order).
-The style-rule body uses declaration-list parsing rather than the
-style-block entry point that also admits nesting. Rules inside style
-rules are not interpreted as nested selectors.
+Style rules use the [CSS Nesting Level 1](https://www.w3.org/TR/css-nesting-1/)
+subset below. Their bodies may mix declarations, child rules and
+groups. Inline style remains a declaration list.
 
 Input is already decoded UTF-8 (`&str`). Encoding sniffing and decoding
 bytes belong to the caller. Preprocessing folds CRLF, CR and form feed to
@@ -112,8 +112,38 @@ and attribute `i`/`s`. `:is` and `:where` discard invalid list members;
 `:not` and ordinary lists are strict. Forgiving functions still require
 Syntax's `<any-value>`: bad strings, bad URLs and unmatched closers,
 including inside nested components, invalidate the function. An empty
-forgiving list matches nothing. Each may hold complex selectors. `:has`, relative selectors,
-nesting `&`, and the column combinator are unsupported.
+forgiving list matches nothing. Each may hold complex selectors.
+`:has` and the column combinator are unsupported.
+
+### Nesting
+
+Each member of a nested selector list may refer to the parent rule
+with `&`, including inside a logical function. Without a reference,
+a descendant relation is implicit. A leading child or sibling
+combinator starts at the parent. Each reference tests the parent's
+selector list against the current element and takes the greatest
+specificity of that list, like `:is()`. It cannot select a parent
+pseudo-element. Relative selectors and `&` outside nested style rules
+remain unsupported. No selector text is interpolated.
+
+A nested `@media`, `@supports` or `@layer` group inherits the parent
+selectors unchanged. Runs of declarations before and after child
+rules retain their order, exact parent specificity and pseudo-element
+targets. A brace block inside a custom property remains part of the
+value. `Rule::declarations` reports the direct declarations alone.
+An invalid child selector discards that child.
+
+Immutable lists are shared across declaration runs and references.
+Each stores maximum specificity, state use and depth so inspecting
+an ancestor never expands a product of selector lists. The index
+can use a child's own keys. A bare parent reference takes the
+universal bucket and matches with the same per-element work budget.
+Each run contributes a compiled rule. Children spend the visited
+rule and group depth bounds, including in inactive lists. A parent
+reference spends one logical nesting level in addition to the depth
+of its parent list.
+
+### Specificity and matching
 
 Specificity is an ordered `(ids, classes, types)` tuple, never a decimal
 encoding. Attribute and ordinary pseudo-class selectors count as classes.
@@ -1239,10 +1269,10 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_TOKEN_BYTES | 16 KiB per decoded token string or numeric representation |
 | MAX_TOKENS | 131,072 emitted tokens per input, whitespace included |
 | MAX_NESTING | 32 function/block levels, also on skipped syntax |
-| MAX_RULES | 8,192 rules per parsed syntax rule list |
+| MAX_RULES | 8,192 rules per syntax rule list or children per style block |
 | MAX_COMPILED_RULES | 16,384 active compiled rules per style set |
-| MAX_GROUP_RULES | 32,768 visited rules across top-level and media/supports/layer lists per style set, inactive lists included |
-| MAX_GROUP_DEPTH | 16 nested media/supports/layer groups |
+| MAX_GROUP_RULES | 32,768 visited rules across top-level, nested style and media/supports/layer lists per style set, inactive lists included |
+| MAX_GROUP_DEPTH | 16 levels of child styles and media/supports/layer groups |
 | MAX_CONDITION_PARTS | 2,048 component values, whitespace and nested contents included, per condition prelude or public query |
 | MAX_CONDITION_DEPTH | 16 nested blocks/functions per condition |
 | MAX_MEDIA_QUERIES | 64 comma-list members per media prelude or query |
@@ -1253,7 +1283,7 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_DECLARATIONS | 32,768 declarations per list, expanded declarations per style set, and expanded inline declarations per compute call; `background` expands to seven (above) |
 | MAX_SELECTORS | 256 selector-list members, including nested lists |
 | MAX_SELECTOR_PARTS | 1,024 simple selectors and combinators per parsed list |
-| MAX_SELECTOR_DEPTH | 8 nested logical functions |
+| MAX_SELECTOR_DEPTH | 8 levels of logical functions and parent references combined |
 | MAX_COMPOUNDS | 64 compounds per complex selector |
 | MAX_MATCH_STEPS | 150,000 selector tests, tree hops, inspected string bytes, index lookups, gathered bucket entries, every four attributes a lookup may compare and every four bytes a case-insensitive substring test searches, per public match or compute call |
 | MAX_INDEX_ENTRIES | 262,144 rule-to-bucket entries per style set |

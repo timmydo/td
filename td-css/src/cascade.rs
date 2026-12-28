@@ -144,7 +144,7 @@ impl core::fmt::Debug for Refused {
 
 #[derive(Debug)]
 struct Rule {
-    selectors: SelectorList,
+    selectors: BudgetShared<SelectorList>,
     declarations: BudgetVec<ValueDeclaration>,
     custom: BudgetVec<CustomDeclaration>,
     origin: Origin,
@@ -823,6 +823,23 @@ struct Mark {
     layers: (usize, usize),
 }
 
+#[derive(Clone, Copy)]
+struct Context {
+    origin: Origin,
+    layer: u32,
+    depth: usize,
+    active: bool,
+}
+impl Context {
+    fn child(mut self) -> Result<Self, Error> {
+        if self.depth == MAX_GROUP_DEPTH {
+            return Err(Error::Limit("MAX_GROUP_DEPTH"));
+        }
+        self.depth += 1;
+        Ok(self)
+    }
+}
+
 struct Compiler<'a> {
     output: StyleSet,
     layers: layers::Layers,
@@ -914,10 +931,12 @@ impl<'a> Compiler<'a> {
         };
         self.add(
             syntax::parse_stylesheet_with_budget(sheet.source, memory)?.into_inner(),
-            sheet.origin,
-            layer,
-            0,
-            active,
+            Context {
+                origin: sheet.origin,
+                layer,
+                depth: 0,
+                active,
+            },
         )
     }
 
@@ -943,104 +962,192 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn add(
+    fn visit(&mut self) -> Result<(), Error> {
+        if self.walked == MAX_GROUP_RULES {
+            return Err(self.exceeded("MAX_GROUP_RULES"));
+        }
+        self.walked += 1;
+        Ok(())
+    }
+
+    fn group(
         &mut self,
-        rules: BudgetVec<syntax::Rule>,
-        origin: Origin,
-        layer: u32,
-        depth: usize,
-        active: bool,
-    ) -> Result<(), Error> {
+        context: Context,
+        name: &str,
+        prelude: &[syntax::Component],
+        statement: bool,
+    ) -> Result<Option<Context>, Error> {
+        let memory = self.output.rules.budget();
+        let mut inner = context;
+        let condition = if name.eq_ignore_ascii_case("layer") {
+            let Some(layer) = self.layers.declare(
+                context.origin,
+                context.layer,
+                prelude,
+                statement,
+                context.active,
+            )?
+            else {
+                return Ok(None);
+            };
+            inner.layer = layer;
+            true
+        } else if name.eq_ignore_ascii_case("media") {
+            conditions::media(prelude, self.environment, memory)?
+        } else if name.eq_ignore_ascii_case("supports") {
+            conditions::supports(prelude, memory)?
+        } else {
+            return Ok(None);
+        };
+        if statement {
+            return Ok(None);
+        }
+        inner.active &= condition;
+        Ok(Some(inner.child()?))
+    }
+
+    fn add(&mut self, rules: BudgetVec<syntax::Rule>, context: Context) -> Result<(), Error> {
         let memory = self.output.rules.budget().try_clone()?;
         let mut header = layers::Header::default();
+        let Context {
+            origin,
+            layer,
+            depth,
+            active,
+        } = context;
         for rule in rules {
-            if self.walked == MAX_GROUP_RULES {
-                return Err(self.exceeded("MAX_GROUP_RULES"));
-            }
-            self.walked += 1;
+            self.visit()?;
             if active && depth == 0 && self.layers.at_import(origin, &mut header, &rule) {
                 self.layers
                     .import_rule(origin, layer, &rule, self.environment, &memory)?;
-                continue;
-            }
-            if let Some(name) = &rule.name {
-                let mut child = layer;
-                let condition = if name.eq_ignore_ascii_case("layer") {
-                    let Some(nested) = self.layers.declare(origin, layer, &rule, active)? else {
-                        continue;
-                    };
-                    child = nested;
-                    true
-                } else if name.eq_ignore_ascii_case("media") {
-                    conditions::media(&rule.prelude, self.environment, &memory)?
-                } else if name.eq_ignore_ascii_case("supports") {
-                    conditions::supports(&rule.prelude, &memory)?
-                } else {
-                    if active && name.eq_ignore_ascii_case("font-face") {
-                        self.face(&rule, origin, layer, &memory)?;
+            } else if let Some(name) = &rule.name {
+                if active && name.eq_ignore_ascii_case("font-face") {
+                    self.face(&rule, origin, layer, &memory)?;
+                } else if let Some(inner) =
+                    self.group(context, name, &rule.prelude, rule.block.is_none())?
+                {
+                    if let Some(block) = rule.block {
+                        self.add(syntax::rule_list(block, 0, false)?.into_inner(), inner)?;
                     }
-                    continue;
-                };
-                if let Some(block) = rule.block {
-                    if depth == MAX_GROUP_DEPTH {
-                        return Err(Error::Limit("MAX_GROUP_DEPTH"));
-                    }
-                    self.add(
-                        syntax::rule_list(block, 0, false)?.into_inner(),
-                        origin,
-                        child,
-                        depth + 1,
-                        active && condition,
-                    )?;
                 }
-                continue;
+            } else if let Some(block) = rule.block() {
+                self.qualified(context, &rule.prelude, block, None)?;
             }
-            if !active {
-                continue;
-            }
-            let selectors = match SelectorList::from_components(&rule.prelude, &memory) {
-                Ok(s) => s,
-                Err(Error::InvalidSelector) => continue,
-                Err(e) => return Err(e),
-            };
-            let mut declarations = BudgetVec::new(&memory)?;
-            let mut custom = BudgetVec::new(&memory)?;
-            for declaration in rule.declarations()?.value() {
-                if let Some(value) = variables::parse(declaration, &memory)? {
-                    if self.declarations == MAX_DECLARATIONS {
-                        return Err(self.exceeded("MAX_DECLARATIONS"));
-                    }
-                    self.declarations += 1;
-                    custom.try_push(value)?;
-                    continue;
-                }
-                for value in values::parse_declaration(declaration, self.sheet, &memory)? {
-                    if self.declarations == MAX_DECLARATIONS {
-                        return Err(self.exceeded("MAX_DECLARATIONS"));
-                    }
-                    self.declarations += 1;
-                    declarations.try_push(value)?;
-                }
-            }
-            if self.output.rules.len() == MAX_COMPILED_RULES {
-                return Err(self.exceeded("MAX_COMPILED_RULES"));
-            }
-            if let Err(error) = self
-                .output
-                .index
-                .admit_rule(self.output.rules.len(), &selectors)
-            {
-                self.total = true;
-                return Err(error);
-            }
-            self.output.rules.try_push(Rule {
-                selectors,
-                declarations,
-                custom,
-                origin,
-                layer,
-            })?;
         }
+        Ok(())
+    }
+
+    fn qualified(
+        &mut self,
+        context: Context,
+        prelude: &[syntax::Component],
+        body: &[syntax::Component],
+        parent: Option<&BudgetShared<SelectorList>>,
+    ) -> Result<(), Error> {
+        if !context.active {
+            return self.style(context, body, None);
+        }
+        let memory = self.output.rules.budget();
+        let selectors = match SelectorList::for_rule(prelude, parent, memory) {
+            Ok(s) if !s.is_empty() => BudgetShared::new(memory, s)?,
+            Ok(_) | Err(Error::InvalidSelector) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        self.style(context, body, Some(&selectors))
+    }
+
+    // Keep declaration runs on either side of a child in cascade order.
+    // A nested group inherits the exact selector list (including pseudos).
+    fn style(
+        &mut self,
+        context: Context,
+        mut body: &[syntax::Component],
+        selectors: Option<&BudgetShared<SelectorList>>,
+    ) -> Result<(), Error> {
+        let mut children = 0;
+        let mut count = 0;
+        loop {
+            let (run, next) = syntax::style_run(&mut body)?;
+            if context.active && (!syntax::trim(run).is_empty() || children == 0 && next.is_none())
+            {
+                let declarations = syntax::declarations(run, self.output.rules.budget())?;
+                count += declarations.value().len();
+                if count > MAX_DECLARATIONS {
+                    return Err(Error::Limit("MAX_DECLARATIONS"));
+                }
+                self.emit(
+                    context,
+                    selectors.ok_or(Error::InvalidContext)?,
+                    declarations.value(),
+                )?;
+            }
+            let Some(rule) = next else {
+                return Ok(());
+            };
+            if children == crate::MAX_RULES {
+                return Err(Error::Limit("MAX_RULES"));
+            }
+            children += 1;
+            self.visit()?;
+            if let Some(name) = rule.name {
+                if let Some(inner) =
+                    self.group(context, name, rule.prelude, rule.block.is_none())?
+                {
+                    if let Some(block) = rule.block {
+                        self.style(inner, block, selectors)?;
+                    }
+                }
+            } else if let Some(block) = rule.block {
+                self.qualified(context.child()?, rule.prelude, block, selectors)?;
+            }
+        }
+    }
+
+    fn emit(
+        &mut self,
+        context: Context,
+        selectors: &BudgetShared<SelectorList>,
+        input: &[syntax::Declaration],
+    ) -> Result<(), Error> {
+        let Context { origin, layer, .. } = context;
+        let memory = self.output.rules.budget().try_clone()?;
+        let mut declarations = BudgetVec::new(&memory)?;
+        let mut custom = BudgetVec::new(&memory)?;
+        for declaration in input {
+            if let Some(value) = variables::parse(declaration, &memory)? {
+                if self.declarations == MAX_DECLARATIONS {
+                    return Err(self.exceeded("MAX_DECLARATIONS"));
+                }
+                self.declarations += 1;
+                custom.try_push(value)?;
+                continue;
+            }
+            for value in values::parse_declaration(declaration, self.sheet, &memory)? {
+                if self.declarations == MAX_DECLARATIONS {
+                    return Err(self.exceeded("MAX_DECLARATIONS"));
+                }
+                self.declarations += 1;
+                declarations.try_push(value)?;
+            }
+        }
+        if self.output.rules.len() == MAX_COMPILED_RULES {
+            return Err(self.exceeded("MAX_COMPILED_RULES"));
+        }
+        if let Err(error) = self
+            .output
+            .index
+            .admit_rule(self.output.rules.len(), selectors)
+        {
+            self.total = true;
+            return Err(error);
+        }
+        self.output.rules.try_push(Rule {
+            selectors: selectors.try_clone()?,
+            declarations,
+            custom,
+            origin,
+            layer,
+        })?;
         Ok(())
     }
 }

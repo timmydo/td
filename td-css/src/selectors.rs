@@ -2,7 +2,7 @@
 use crate::syntax::Text;
 use crate::syntax::{self, Component, Number, Token};
 use crate::Error;
-use td_alloc::{Budget, BudgetVec};
+use td_alloc::{Budget, BudgetShared, BudgetVec};
 
 pub const MAX_SELECTORS: usize = 256;
 pub const MAX_SELECTOR_PARTS: usize = 1024;
@@ -110,6 +110,10 @@ impl Specificity {
 #[derive(Debug)]
 pub struct SelectorList {
     selectors: BudgetVec<Complex>,
+    maximum: Specificity,
+    states: u32,
+    depth: usize,
+    nested: bool,
 }
 
 #[derive(Debug)]
@@ -137,6 +141,7 @@ enum Combinator {
 #[derive(Debug)]
 enum Simple {
     Universal,
+    Parent(Parent),
     Type(Text),
     Id(Text),
     Class(Text),
@@ -195,6 +200,7 @@ enum Operator {
 impl Simple {
     fn specificity(&self) -> Specificity {
         match self {
+            Self::Parent(parent) => parent.specificity,
             Self::Universal => Specificity::default(),
             Self::Type(_) => Specificity {
                 types: 1,
@@ -217,7 +223,29 @@ impl Simple {
     }
 }
 
+// Never format an ancestor once per '&' in its descendants.
+struct Parent {
+    list: BudgetShared<SelectorList>,
+    specificity: Specificity,
+}
+
+impl core::fmt::Debug for Parent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("&")
+    }
+}
+
+impl Parent {
+    fn reference(&self) -> Result<Simple, Error> {
+        Ok(Simple::Parent(Self {
+            list: self.list.try_clone()?,
+            specificity: self.specificity,
+        }))
+    }
+}
+
 struct CompileBudget {
+    parent: Option<Parent>,
     memory: Budget,
     members: usize,
     parts: usize,
@@ -327,16 +355,55 @@ fn compound_keys<'a>(part: &'a Part, keys: &mut BudgetVec<IndexKey<'a>>) -> Resu
     Ok(true)
 }
 impl SelectorList {
-    pub(crate) fn uses_state(&self, state: State) -> bool {
-        self.selectors.iter().any(|selector| {
-            selector.parts.iter().any(|part| {
-                part.simples.iter().any(|simple| match simple {
-                    Simple::State(value) => *value == state,
-                    Simple::Logical { list, .. } => list.uses_state(state),
-                    _ => false,
-                })
-            })
+    fn compiled(selectors: BudgetVec<Complex>) -> Result<Self, Error> {
+        let mut states = 0;
+        let mut depth = 0;
+        let mut nested = false;
+        for simple in selectors
+            .iter()
+            .flat_map(|s| &s.parts)
+            .flat_map(|p| &p.simples)
+        {
+            let inner = match simple {
+                Simple::State(value) => {
+                    states |= 1 << (*value as u8);
+                    continue;
+                }
+                Simple::Logical { list, .. } => {
+                    nested |= list.nested;
+                    list
+                }
+                Simple::Parent(parent) => {
+                    nested = true;
+                    &*parent.list
+                }
+                _ => continue,
+            };
+            states |= inner.states;
+            depth = depth.max(inner.depth + 1);
+        }
+        if depth > MAX_SELECTOR_DEPTH {
+            return Err(Error::Limit("MAX_SELECTOR_DEPTH"));
+        }
+        Ok(Self {
+            maximum: selectors
+                .iter()
+                .map(|s| s.specificity)
+                .max()
+                .unwrap_or_default(),
+            selectors,
+            states,
+            depth,
+            nested,
         })
+    }
+
+    pub(crate) fn uses_state(&self, state: State) -> bool {
+        self.states & (1 << (state as u8)) != 0
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.selectors.is_empty()
     }
 
     fn append_index_keys<'a>(&'a self, keys: &mut BudgetVec<IndexKey<'a>>) -> Result<bool, Error> {
@@ -377,11 +444,27 @@ impl SelectorList {
         Self::from_components(components.value(), memory)
     }
     pub(crate) fn from_components(values: &[Component], memory: &Budget) -> Result<Self, Error> {
+        Self::for_rule(values, None, memory)
+    }
+
+    pub(crate) fn for_rule(
+        values: &[Component],
+        parent: Option<&BudgetShared<Self>>,
+        memory: &Budget,
+    ) -> Result<Self, Error> {
+        let parent = match parent {
+            Some(list) => Some(Parent {
+                list: list.try_clone()?,
+                specificity: list.maximum,
+            }),
+            None => None,
+        };
         parse_list(
             values,
             false,
             0,
             &mut CompileBudget {
+                parent,
                 members: 0,
                 parts: 0,
                 memory: memory.try_clone()?,
@@ -462,7 +545,7 @@ fn parse_list(
             Err(error) => return Err(error),
         }
     }
-    Ok(SelectorList { selectors })
+    SelectorList::compiled(selectors)
 }
 
 fn any_value(values: &[Component]) -> bool {
@@ -517,7 +600,23 @@ fn parse_complex(
             return Err(Error::Limit("MAX_COMPOUNDS"));
         }
         let mut simples = BudgetVec::new(&budget.memory)?;
+        let leading = depth == 0
+            && parts.is_empty()
+            && budget.parent.is_some()
+            && cursor
+                .peek()
+                .is_some_and(|c| c.delim('>') || c.delim('+') || c.delim('~'));
         match cursor.peek() {
+            _ if leading => {
+                budget.part()?;
+                simples.try_push(
+                    budget
+                        .parent
+                        .as_ref()
+                        .ok_or(Error::InvalidContext)?
+                        .reference()?,
+                )?;
+            }
             Some(Component::Token(Token::Ident(name))) => {
                 budget.part()?;
                 simples.try_push(Simple::Type(syntax::lower_text(&budget.memory, name)?))?;
@@ -532,6 +631,15 @@ fn parse_complex(
         }
         loop {
             let simple = match cursor.peek() {
+                Some(value) if value.delim('&') => {
+                    budget.part()?;
+                    let _ = cursor.take();
+                    budget
+                        .parent
+                        .as_ref()
+                        .ok_or(Error::InvalidSelector)?
+                        .reference()?
+                }
                 Some(Component::Token(Token::Hash { value, id: true })) => {
                     budget.part()?;
                     let _ = cursor.take();
@@ -593,6 +701,34 @@ fn parse_complex(
         parts.try_push(Part { simples, relation })?;
         let spaced = cursor.space();
         if cursor.end() {
+            if depth == 0 && budget.parent.is_some() {
+                let explicit = parts
+                    .iter()
+                    .flat_map(|p| &p.simples)
+                    .any(|simple| match simple {
+                        Simple::Parent(_) => true,
+                        Simple::Logical { list, .. } => list.nested,
+                        _ => false,
+                    });
+                if !explicit {
+                    if parts.len() == MAX_COMPOUNDS {
+                        return Err(Error::Limit("MAX_COMPOUNDS"));
+                    }
+                    budget.part()?;
+                    budget.part()?;
+                    let parent = budget.parent.as_ref().ok_or(Error::InvalidContext)?;
+                    specificity = specificity.add(parent.specificity);
+                    let mut simples = BudgetVec::new(&budget.memory)?;
+                    simples.try_push(parent.reference()?)?;
+                    let first = parts.first_mut().ok_or(Error::InvalidContext)?;
+                    first.relation = Some(Combinator::Descendant);
+                    parts.try_push(Part {
+                        simples,
+                        relation: None,
+                    })?;
+                    parts.rotate_right(1);
+                }
+            }
             break;
         }
         // A pseudo-element ends its selector: td takes no pseudo-class after
@@ -1210,6 +1346,7 @@ fn matches_simple<E: Element>(
     budget.step()?;
     Ok(match simple {
         Simple::Universal => true,
+        Simple::Parent(parent) => parent.list.test(element, budget)?,
         Simple::Type(name) => checked(element.tag_name(), budget)?.eq_ignore_ascii_case(name),
         Simple::Id(name) => attribute(element, "id", budget)? == Some(name.as_str()),
         Simple::Class(name) => attribute(element, "class", budget)?

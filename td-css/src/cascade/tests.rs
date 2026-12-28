@@ -963,7 +963,7 @@ fn inactive_at_rules_and_invalid_selector_lists_never_leak_styles() {
         Some(&blue())
     );
     assert_eq!(
-        compute("p{color:red; &{color:blue}}", "").get(Property::Color),
+        compute("p{color:red; &:unknown{color:blue}}", "").get(Property::Color),
         Some(&red())
     );
 }
@@ -1234,6 +1234,139 @@ fn conditional_variables_do_not_masquerade_as_supported_coverage() {
             non_negative: true
         }))
     );
+}
+
+#[cfg(test)]
+mod nesting {
+    use super::*;
+
+    #[test]
+    fn toolkit_rules_keep_order_specificity_and_the_index() {
+        let mut nodes = tree();
+        nodes[2].states = vec![crate::selectors::State::Hover];
+        let e = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        for css in [
+            "div{ & > p.hot {color:red} }",
+            "div{ p {color:red} }",
+            "div{ > p {color:red} }",
+            "p{ #container & {color:red} }",
+            "p{ &:is(.hot,.cold){color:red} }",
+            "p{ :is(&.first) {color:red} }",
+            "div:hover{ & > p{ &.first{color:red} } }",
+            ".hot, #missing { &.first{color:red} } .hot.first{color:blue}",
+            ".hot{ && {color:red} } .hot{color:blue}",
+            "p{ color:blue; &{color:red} }",
+            "p{ &{color:blue} color:red }",
+            "p{ --kit:{a:b}; &{--ink:red} color:var(--ink) }",
+            "p{ @media screen{color:red} @media print{color:blue} }",
+            "@layer theme{ div{ @supports (display:block) { p{color:red} } } }",
+            "p{ @layer kit{&{color:red!important}} color:blue!important }",
+            "p{ &:unknown{color:blue} color:red }",
+            "div{ .bad, &.nope{color:blue} & > p, .other {color:red} }",
+            "p{ & + p{color:blue} &.first{color:red} }",
+        ] {
+            let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
+            let indexed = set.compute(&e, None, 16., "").unwrap();
+            assert_eq!(indexed.get(Property::Color), Some(&red()), "{css}");
+            let mut reference = Work {
+                unindexed: true,
+                ..Work::new(&crate::memory().unwrap()).unwrap()
+            };
+            assert_eq!(
+                indexed,
+                set.compute_inner(&e, None, 16., "", &mut reference)
+                    .unwrap(),
+                "{css}"
+            );
+            assert_eq!(
+                set.uses_state(crate::selectors::State::Hover),
+                css.contains(":hover")
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_nested_groups_obey_the_same_walk_depth() {
+        let deep = format!(
+            "@media print{{p{{{}color:blue{}}}}}",
+            "@supports(display:block){".repeat(MAX_GROUP_DEPTH),
+            "}".repeat(MAX_GROUP_DEPTH),
+        );
+        assert!(matches!(
+            StyleSet::new(&[(Origin::Author, &deep)]),
+            Err(Error::Limit("MAX_GROUP_DEPTH"))
+        ));
+    }
+
+    #[test]
+    fn a_nested_group_carries_pseudos_but_an_ampersand_matches_elements_only() {
+        use crate::selectors::PseudoElement::Before;
+        let memory = crate::memory().unwrap();
+        let nodes = tree();
+        let e = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        let css = "p { &::before {content:'x'; color:blue;
+                          @media screen {color:red}
+                          & {color:blue!important}
+                   } }";
+        let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
+        let own = set.compute(&e, None, 16., "").unwrap();
+        let before = set
+            .compute_pseudo_with_stats_and_budget(
+                &e,
+                Before,
+                &own,
+                16.,
+                &mut ComputeStats::default(),
+                &memory,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.get(Property::Color), Some(&red()));
+    }
+
+    #[test]
+    fn nested_depth_is_bounded_and_a_bad_sheet_rolls_back() {
+        let nested = |n| format!("p{{{}color:red{}}}", "&{".repeat(n), "}".repeat(n));
+        let good = nested(crate::selectors::MAX_SELECTOR_DEPTH);
+        let bad = nested(crate::selectors::MAX_SELECTOR_DEPTH + 1);
+        let (_, refused) = StyleSet::from_sheets(
+            &[
+                Sheet::new(Origin::Author, &bad),
+                Sheet::new(Origin::Author, &good),
+            ],
+            &Environment::default(),
+            &crate::memory().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refused.len(), 1);
+        let first = refused.iter().next().unwrap();
+        assert_eq!(
+            (first.index, first.error),
+            (0, Error::Limit("MAX_SELECTOR_DEPTH"))
+        );
+        assert_eq!(compute(&good, "").get(Property::Color), Some(&red()));
+    }
+
+    #[test]
+    fn repeated_parent_matching_spends_the_same_element_budget() {
+        let css = format!("p{{{}color:red{}}}", "&&&&&{".repeat(8), "}".repeat(8));
+        let nodes = tree();
+        let e = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        let set = StyleSet::new(&[(Origin::Author, &css)]).unwrap();
+        assert!(matches!(
+            set.compute(&e, None, 16., ""),
+            Err(Error::Limit("MAX_MATCH_STEPS"))
+        ));
+    }
 }
 
 #[test]

@@ -149,11 +149,12 @@ impl Layers {
         &mut self,
         origin: Origin,
         parent: u32,
-        rule: &syntax::Rule,
+        prelude: &[Component],
+        statement: bool,
         active: bool,
     ) -> Result<Option<u32>, Error> {
-        let parts = syntax::trim(&rule.prelude);
-        if rule.block.is_none() {
+        let parts = syntax::trim(prelude);
+        if statement {
             let paths = || parts.split(|c| c.delim(',')).map(syntax::trim);
             if active && paths().all(valid) {
                 for path in paths() {
