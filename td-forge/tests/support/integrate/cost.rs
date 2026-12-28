@@ -1205,6 +1205,71 @@ fn stacks_are_found_once() {
     limits.finish();
 }
 
+/// The page of what landed reads as much with sixty landings as with twenty.
+#[test]
+#[ignore = "requires host Git"]
+fn the_landed_page_does_not_grow_with_the_landings() {
+    let f = forge();
+    let mut base = main_tip(&f);
+    let mut limits = Limits::new("landed-page");
+    let mut done = 0;
+    for total in [20, 60] {
+        for n in done..total {
+            let name = format!("n{n}");
+            // One file each time, so that main's trees stay as large.
+            ssh(&f, &["-C", "client", "fetch", "-q", "origin"]);
+            let topic = format!("work/{name}");
+            f.git(&[
+                "-C",
+                "client",
+                "checkout",
+                "-q",
+                "-b",
+                &topic,
+                "origin/main",
+            ]);
+            fs::write(f.scratch.join("client/seed"), &name).unwrap();
+            f.git(&["-C", "client", "commit", "-q", "-am", &name]);
+            push(&f);
+            let tip = f.git(&["-C", "client", "rev-parse", "HEAD"]);
+            base = land(&f, &name, &tip, &base);
+        }
+        done = total;
+        // The first view counts each landing's lines, and later ones do not.
+        for view in ["first", "next"] {
+            let name = &format!("{view} view of {total} landings");
+            let (html, w) = page(&f, "landed", 200);
+            assert_eq!(html.matches("<section class=\"landing\">").count(), 16);
+            assert_eq!(html.matches("1 file <span").count(), 16);
+            // A step back through the generations is one query, and a landing
+            // four or five.
+            limits.at_most(name, "queries", w.queries, 80); // 73
+                                                            // The two steps return 32 landings each, whatever is used.
+            limits.at_most(name, "rows", w.rows, 120); // 73 to 114
+            limits.at_most(name, "transactions", w.transactions, 0);
+            limits.at_most(name, "complete verifications", w.complete, 0);
+            limits.at_most(name, "objects verified", w.verified, 200);
+            limits.at_most(name, "bytes inflated", w.inflated, 256 << 10);
+            // The trees on both sides of 16 landings, each along a chain of
+            // at most 50 bodies of about 2 KiB.
+            limits.at_most(name, "bytes reconstructed", w.reconstructed, 3 << 19);
+        }
+        // The next pages go on where one ends, to the first landing.
+        let (mut html, mut count) = (page(&f, "landed", 200).0, 0);
+        loop {
+            count += html.matches("<section class=\"landing\">").count();
+            let Some((_, next)) = html.split_once("<a href=\"?landed=") else {
+                break;
+            };
+            let next = format!("landed={}", next.split_once('"').unwrap().0);
+            html = page(&f, &next, 200).0;
+        }
+        // With the one that the fixture lands.
+        assert_eq!(count, total + 1);
+    }
+    limits.finish();
+}
+
 /// The issue pages with the list full of the longest texts, on the paired
 /// site: what a page asks the store for does not depend on what it finds.
 #[test]

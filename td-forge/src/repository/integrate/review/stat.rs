@@ -51,6 +51,11 @@ impl PageBudget {
         Self::new(now.checked_add(PAGE_TIME).unwrap_or(now))
     }
 
+    /// Whether nothing was asked of it yet.
+    pub(super) fn untouched(&self) -> bool {
+        !self.closed && (self.files, self.bytes, self.steps) == (PAGE_FILES, PAGE_BYTES, PAGE_STEPS)
+    }
+
     /// Admit one more file whose blobs need reading. The clock applies
     /// only past a floor of work, so a small page counts everything
     /// however loaded the host is.
@@ -114,6 +119,47 @@ impl Totals {
             }
             Stat::Unread | Stat::Uncounted => self.excluded += 1,
             Stat::Opaque(_) | Stat::Submodule => (),
+        }
+    }
+
+    /// Whether every file's lines were counted.
+    pub(super) fn complete(&self) -> bool {
+        self.excluded == 0
+    }
+
+    /// As a note keeps them.
+    pub(super) fn record<'b>(&self, buf: &'b mut [u8; 96]) -> Result<&'b [u8], Failure> {
+        let line = format_args!(
+            "{} {} {} {}\n",
+            self.files, self.added, self.removed, self.excluded
+        );
+        Ok(format_into(buf, line).map_err(|_| invalid())?.as_bytes())
+    }
+
+    /// What `record` wrote, or None for anything else.
+    pub(super) fn parse(text: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(text).ok()?.strip_suffix('\n')?;
+        let mut numbers = text.split(' ').map(|n| n.parse().ok());
+        let mut next = || numbers.next().flatten();
+        let totals = Self {
+            files: next()?,
+            added: next()?,
+            removed: next()?,
+            excluded: next()?,
+        };
+        numbers.next().is_none().then_some(totals)
+    }
+
+    /// The lines alone, after the number of files.
+    pub(super) fn brief(&self, page: &mut Page<'_, impl Reservations>) -> Render {
+        page.markup(format_args!(
+            r#" <span class="stat"><b class="add">+{}</b> <b class="del">−{}</b></span>"#,
+            self.added, self.removed
+        ))?;
+        match self.excluded {
+            0 => Ok(()),
+            1 => page.text(", lines not counted for 1 file"),
+            n => page.markup(format_args!(", lines not counted for {n} files")),
         }
     }
 
@@ -217,6 +263,41 @@ mod tests {
         ] {
             assert!(total(stats).ends_with(text), "{}", total(stats));
         }
+    }
+
+    #[test]
+    fn totals_are_kept_and_told_in_brief() {
+        let mut totals = Totals::default();
+        let lines = Stat::Lines {
+            added: 12,
+            removed: 3,
+        };
+        totals.add(lines);
+        assert!(totals.complete());
+        let brief = |totals: &Totals| html(|page| totals.brief(page));
+        let plain = r#" <span class="stat"><b class="add">+12</b> <b class="del">−3</b></span>"#;
+        assert_eq!(brief(&totals), plain);
+        totals.add(Stat::Uncounted);
+        assert!(!totals.complete());
+        let cut = format!("{plain}, lines not counted for 1 file");
+        assert_eq!(brief(&totals), cut);
+        let mut buf = [0; 96];
+        let kept = totals.record(&mut buf).ok().unwrap();
+        assert_eq!(kept, b"2 12 3 1\n");
+        let read = Totals::parse(kept).unwrap();
+        assert_eq!((read.files, brief(&read)), (2, cut));
+        // One that was cut short or holds something else is counted again.
+        for text in ["", "2 12 3 1", "2 12 3\n", "2 12 3 1 0\n", "2 12 x 1\n"] {
+            assert!(Totals::parse(text.as_bytes()).is_none(), "{text:?}");
+        }
+        let mut longest = [0; 96];
+        let most = Totals {
+            files: usize::MAX,
+            added: usize::MAX,
+            removed: usize::MAX,
+            excluded: usize::MAX,
+        };
+        assert!(most.record(&mut longest).is_ok());
     }
 
     #[test]

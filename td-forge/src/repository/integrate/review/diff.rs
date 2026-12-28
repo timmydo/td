@@ -576,6 +576,37 @@ impl<'a> Listing<'a> {
     }
 }
 
+/// The path of each change of a raw diff.
+pub(super) fn each_path<'a>(
+    mut raw: &'a [u8],
+    mut visit: impl FnMut(&'a [u8]) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    while raw.starts_with(b":") {
+        visit(Change::parse(field(&mut raw)?, field(&mut raw)?)?.path)?;
+    }
+    Ok(())
+}
+
+/// The totals that a raw diff's list of files ends with. The reader holds
+/// both sides.
+pub(super) fn count<A: Reservations>(
+    admission: &A,
+    format: Format,
+    reader: &mut Reader<'_, A>,
+    mut raw: &[u8],
+    budget: &mut stat::PageBudget,
+) -> Result<stat::Totals, Failure> {
+    let mut listing = Listing::read(admission, format, &mut raw)?;
+    let mut counter = Counter::new(format, push::Closure(reader), *budget);
+    listing.measure(admission, &mut counter)?;
+    *budget = counter.budget;
+    let mut totals = stat::Totals::default();
+    for entry in listing.entries() {
+        totals.add(entry.stat);
+    }
+    Ok(totals)
+}
+
 /// Pair each added path with an unpaired deleted path of the same
 /// blob and mode, in raw order, as Git's exact rename detection does.
 /// Empty blobs and submodules are never paired.
@@ -1228,7 +1259,7 @@ fn commit_parts(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     ))
 }
 
-fn message(body: &[u8]) -> Result<&str, Error> {
+pub(super) fn message(body: &[u8]) -> Result<&str, Error> {
     let (_, message) = commit_parts(body)?;
     std::str::from_utf8(message)
         .ok()

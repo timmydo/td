@@ -9,6 +9,8 @@ mod below;
 mod by_name;
 #[path = "changes.rs"]
 mod changes;
+#[path = "landed.rs"]
+mod landed;
 #[path = "moves.rs"]
 mod moves;
 #[path = "random.rs"]

@@ -5081,6 +5081,70 @@ They forbid scripts but for the one of [a file's page](#from-file-to-file),
 the passkey prompt and the open page's console, each admitted by its hash.
 Errors contain no database or path diagnostics.
 
+#### What landed
+
+GET with `landed`, which the queue links, lists what landed on main, the
+newest first and under a heading for each day by UTC, 16 to a page. "Earlier
+landings" goes on before the last one of a page, to the first landing there
+was. An entry is for one PR: those that a group landed have one each, which
+names the others. A move of main by [`set-main`](#set-main) is no landing and
+is not listed.
+
+An entry begins with the subject of the PR's first commit as it is on main,
+which links [what the push changed](#what-a-push-changes). Below it are the
+branch, the short commit, the time, how many files and lines changed, and who
+decided:
+
+- the policy or the owner approved it to land when ready;
+- or it was landed by hand, and whether that went without its checks;
+- and that no agent's review covered it or that one asked for a fix, where
+  that is so.
+
+The time is that of the landing where the forge has it, as it has of each that
+an approval to land when ready led to. Of one by hand it has none: such a one
+says "after" and the latest of the times when what landed was prepared or its
+checks were waived, and of the landing before it, by what this page and the one
+entry below it say.
+
+Then comes the part for the owner of the review that covered the candidate, by
+the rule that chooses what leads its PR's page
+([Agents' reviews](#agents-reviews)), and folded its findings; of a review
+without the two headings all of it is folded. The subjects of further commits
+are folded too, 20 of them. The reviews of one page may take 768 KiB for their
+first parts and as much for the rest; one that does not fit says so, and is in
+the decision history.
+
+An entry whose change touches what main's policy keeps for the owner
+([Approval by the policy](#approval-by-the-policy)) says so above everything
+but its title, with each entry of the policy that it touches. That is by the
+policy that main has now, whoever approved the PR, and by what the landing
+changed as a whole. A comment in the policy means nothing to the forge, so the
+page does not say which of the entries are about code from elsewhere.
+
+What main's history no longer holds after `set-main`, or what is past what one
+request may read, is listed by its branch without title and size.
+
+"Mark all as seen" records the newest landing that the page showed, and when.
+Entries after it have the mark "New", the queue's link counts them up to 32,
+and an older page changes nothing. Reading a page never moves the
+mark, so a reload or another device loses none. Before the first use nothing is
+new. The mark is in a note beside the repository, `landed-seen-EPOCH`, as it
+decides nothing: one for the repository, whichever device reads, not backed up,
+and of no effect after a restore. It is a POST of `seen=GENERATION` to the page
+itself under the rules of the other forms.
+
+Counting lines reads each changed file whole, so it is done once: the totals
+are kept in a note, `landed-size-TICKET`; a view that adds some drops those over
+30 days old, once. A page counts within the bounds of one
+PR page. What those leave out shows its number of files alone, until a later
+view counts it; a landing that is past them by itself says for how many files
+no lines were counted.
+
+The store lists landings by generation, so a page looks back in steps of 32
+generations, one query each and at most 32 of them, and what it asks for does
+not grow with the number of landings ([Work checks](#work-checks)). If those
+hold no landing it says so and links what is before them.
+
 #### What a push changes
 
 GET with `push=REVISION` shows the changes of any push of a branch as they
@@ -6611,6 +6675,10 @@ format. The scenarios and what each limit allows:
   transaction and the warm read bounds.
 - The issue pages with 1,024 open issues of the longest text: each under
   a pinned count of queries and rows, a search included.
+- The page of what landed, with 21 landings and with 61, on its first view,
+  which counts the lines, and on the next: the same pinned count of queries and
+  rows, no transaction, no complete verification and at most 1.5 MiB rebuilt, the
+  trees on both sides of its 16 landings.
 - The pages of a PR that changes two lines of a file of over 2 MiB:
   the bytes of both its sides once for each, the PR page to count the lines
   and a file page or a part of it to show them, with 256 KiB beside them.

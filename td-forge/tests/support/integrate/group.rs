@@ -1183,3 +1183,23 @@ fn a_group_is_not_retried_while_one_of_it_is_out_of_the_line() {
         }
     }
 }
+
+/// Each is prepared again on what the one before it made of main.
+#[test]
+#[ignore = "requires host Git"]
+fn what_a_group_landed_names_the_others_of_it() {
+    let line = Line::new("branch", FILES);
+    line.check("pass");
+    assert_eq!(line.land(), NAMES);
+    let page = review::view(&line.f, "landed");
+    let entries: Vec<_> = page.split("<section class=\"landing\">").skip(1).collect();
+    assert_eq!(entries.len(), 3);
+    for (entry, own) in entries.iter().zip(NAMES.iter().rev()) {
+        let (_, with) = entry.split_once("Checked together with ").unwrap();
+        let with = with.split_once(". ").map_or(with, |(with, _)| with);
+        for name in NAMES {
+            let short = name.strip_prefix("refs/heads/").unwrap();
+            assert_eq!(with.contains(short), name != own, "{name}: {entry}");
+        }
+    }
+}

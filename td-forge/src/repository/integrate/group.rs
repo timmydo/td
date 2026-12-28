@@ -734,6 +734,31 @@ pub(super) fn of_landing(
     Ok(Some((members(admission, db, &key)?, check, first)))
 }
 
+/// The names of the other branches that a landed push was checked with. Its
+/// ticket in the group is another one: each is prepared again to land.
+pub(super) fn landed_with(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+    revision: u64,
+) -> Result<Vec<String>, Failure> {
+    let mut key = None;
+    db.query("landed_group", &[Arg::Value(Bytes(ticket))], |r| {
+        key = Some(bytes::<32>(&r, 0)?);
+        Ok(())
+    })?;
+    let mut names = Vec::new();
+    if let Some(key) = key {
+        for member in members(admission, db, &key)? {
+            if member.revision != revision {
+                td_alloc::push_in(admission, &mut names, member.topic)
+                    .map_err(|_| refs::Error::Allocation)?;
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// What an open group lets the landing pass do.
 pub(super) enum Turn {
     /// Every branch lands by its own checks.

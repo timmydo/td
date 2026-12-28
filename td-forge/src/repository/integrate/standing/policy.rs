@@ -80,7 +80,7 @@ impl Rules {
     }
 
     /// The entry that keeps a path for the owner. This file is always one.
-    pub(super) fn keeps(&self, path: &[u8]) -> Option<&str> {
+    pub(in crate::repository::integrate) fn keeps(&self, path: &[u8]) -> Option<&str> {
         let own = std::iter::once(NAME).filter(|name| path == name.as_bytes());
         let kept = self.lines().filter_map(|line| line.strip_prefix(KEEP));
         own.chain(kept.filter(|entry| match entry.strip_suffix('/') {
@@ -174,6 +174,16 @@ fn main_tip(admission: &impl Reservations, path: &Path) -> Result<Tip, Failure> 
 /// What it says of agents' PRs, if it is valid.
 pub(super) fn rules(admission: &impl Reservations, path: &Path) -> Result<Option<Rules>, Failure> {
     Ok(main_tip(admission, path)?.file(admission)?.1)
+}
+
+/// What the policy at the root of the reader's tip, main's commit `main`,
+/// says, if it is valid.
+pub(in crate::repository::integrate) fn rules_at<A: Reservations>(
+    reader: &mut Reader<'_, A>,
+    main: Id,
+) -> Result<Option<Rules>, Failure> {
+    let found = file(reader)?.1;
+    Ok(found.map(|(id, text)| Rules { id, main, text }))
 }
 
 /// What protected main's policy says now.

@@ -329,6 +329,9 @@ pub(super) fn submit(
     if let Some(value) = body.strip_prefix("comment=") {
         return feedback::submit(admission, path, actor, requested, value);
     }
+    if let Some(value) = body.strip_prefix("seen=") {
+        return landed::submit(admission, path, value);
+    }
     if let Some(value) = body.strip_prefix("ask=") {
         return opinions::submit(admission, path, actor, requested, value);
     }

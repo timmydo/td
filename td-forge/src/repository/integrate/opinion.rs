@@ -108,7 +108,7 @@ impl Gate {
     }
 }
 
-fn id(format: Format, r: &Row<'_>, column: usize) -> Result<Id, Failure> {
+pub(super) fn id(format: Format, r: &Row<'_>, column: usize) -> Result<Id, Failure> {
     Ok(Id::from_hex(format, text(r, column)?).ok_or_else(invalid)?)
 }
 

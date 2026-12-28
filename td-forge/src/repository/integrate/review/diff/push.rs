@@ -356,7 +356,7 @@ fn refusal(
 }
 
 /// The one snapshot that holds both sides of a push's changes.
-struct Closure<'r, 't, A>(&'r mut Reader<'t, A>);
+pub(super) struct Closure<'r, 't, A>(pub(super) &'r mut Reader<'t, A>);
 
 impl<A: Reservations> Source for Closure<'_, '_, A> {
     fn blob(&mut self, id: Id, _: bool) -> Result<Vec<u8>, Failure> {

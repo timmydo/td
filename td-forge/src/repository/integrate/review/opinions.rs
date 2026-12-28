@@ -28,9 +28,20 @@ pub(super) fn about(
         return Ok(());
     };
     page.text(r#"<section class="overview" id="about"><strong>What this changes</strong>"#)?;
+    paragraphs(page, part)?;
+    page.text("<small>Written by the reviewing agent ")?;
+    page.escape(review.reviewer.as_bytes(), false)?;
+    page.markup(format_args!(
+        ". Verdict: {}. <a href=\"#reviews\">Its findings</a></small></section>",
+        says(review.verdict)
+    ))
+}
+
+/// Text whose paragraphs are parted by blank lines.
+fn paragraphs(page: &mut Page<'_, impl Reservations>, text: &str) -> Render {
     let mut open = false;
-    // Blank lines part the paragraphs; the last one ends below.
-    for line in part.lines().chain([""]) {
+    // The last one ends below.
+    for line in text.lines().chain([""]) {
         if !line.trim().is_empty() {
             page.text(if open { "\n" } else { "<p>" })?;
             page.review_text(line.as_bytes(), true)?;
@@ -40,12 +51,44 @@ pub(super) fn about(
             open = false;
         }
     }
-    page.text("<small>Written by the reviewing agent ")?;
-    page.escape(review.reviewer.as_bytes(), false)?;
+    Ok(())
+}
+
+/// What the review of a landed PR says: its part for the owner, and its
+/// findings folded. `room` is what the parts and the findings of the page may
+/// still take.
+pub(super) fn told(
+    page: &mut Page<'_, impl Reservations>,
+    objects: &Objects,
+    review: &Review,
+    room: &mut (usize, usize),
+) -> Render {
+    let text = match review.load(page.admission, objects) {
+        Ok(text) => text,
+        Err(_) => return page.text("<p>The text of its review cannot be read.</p>"),
+    };
+    let split = std::str::from_utf8(&text).ok().and_then(opinion::parts);
+    let (part, notes) = match split {
+        Some((part, findings)) => (Some(part), findings.as_bytes()),
+        None => (None, text.as_slice()),
+    };
+    if let Some(part) = part {
+        fitting(page, &mut room.0, |page| paragraphs(page, part))?;
+    }
+    if notes.trim_ascii().is_empty() {
+        return Ok(());
+    }
     page.markup(format_args!(
-        ". Verdict: {}. <a href=\"#reviews\">Its findings</a></small></section>",
+        "<details><summary>{}: {}</summary>",
+        if part.is_some() {
+            "Findings"
+        } else {
+            "The review"
+        },
         says(review.verdict)
-    ))
+    ))?;
+    words(page, notes, &mut room.1)?;
+    page.text("</details>")
 }
 
 fn says(verdict: Verdict) -> &'static str {
@@ -99,11 +142,21 @@ pub(super) fn words(
     if said.is_empty() {
         return Ok(());
     }
+    fitting(page, room, |page| {
+        page.text("<pre class=\"commit\"><span>")?;
+        page.review_text(said, true)?;
+        page.text("</span></pre>")
+    })
+}
+
+/// Draw a text if it fits `room`, or say that it does not.
+fn fitting<A: Reservations>(
+    page: &mut Page<'_, A>,
+    room: &mut usize,
+    draw: impl FnOnce(&mut Page<'_, A>) -> Render,
+) -> Render {
     let mark = page.body.len();
-    let shown = page
-        .text("<pre class=\"commit\"><span>")
-        .and_then(|()| page.review_text(said, true))
-        .and_then(|()| page.text("</span></pre>"));
+    let shown = draw(page);
     let taken = page.body.len().saturating_sub(mark);
     match (shown, room.checked_sub(taken)) {
         (Ok(()), Some(rest)) => {

@@ -12,7 +12,8 @@ pub(super) use compare::{Contents, Delta, Fresh};
 pub(super) use line::{again, awaited, front, hold, line, release, Place};
 use opinion::wanted::Progress;
 pub(super) use policy::{
-    of_main as policy, state as policy_at, State as Policy, Tip as MainTip, NAME as POLICY,
+    of_main as policy, rules_at, state as policy_at, Rules, State as Policy, Tip as MainTip,
+    NAME as POLICY,
 };
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;

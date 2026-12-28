@@ -12,6 +12,7 @@ pub(super) mod feedback;
 mod files;
 mod history;
 mod issues;
+mod landed;
 mod lines;
 pub(super) use lines::readable;
 mod log;
@@ -80,6 +81,8 @@ enum After {
     /// The queue, at one PR.
     Row(Spot),
     Issue(u64),
+    /// What landed on main.
+    Landed,
     /// What was said of an open PR, or of a push without one.
     Said(Id),
     SaidOf(u64),
@@ -104,6 +107,7 @@ impl std::fmt::Display for After {
             Self::Row(spot) => write!(f, "?#{spot}"),
             // Its form went to another path than the page is at.
             Self::Issue(number) => write!(f, "/?issue={number}"),
+            Self::Landed => f.write_str("?landed"),
             Self::Said(key) => write!(f, "/?pr={key}#said"),
             Self::SaidOf(revision) => write!(f, "/?push={revision}#said"),
             Self::Approved(id) => write!(f, "/?approved={id}"),
@@ -310,6 +314,10 @@ fn dispatch(
             issues::list(&mut page, query)?;
         } else if let Some(query) = query.strip_prefix("issue=").filter(|_| paired) {
             issues::show(&mut page, query)?;
+        } else if query == "landed" {
+            landed::show(&mut page, path, None)?;
+        } else if let Some(before) = query.strip_prefix("landed=") {
+            landed::show(&mut page, path, Some(before))?;
         } else if query == "builders" {
             capacity::show(&mut page, path, paired)?;
         } else if let Some(view) = log {
@@ -811,6 +819,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         issues::link(page)?;
         page.text(r#"<a href="?devboxes">Devboxes</a><a href="?keys">Keys</a>"#)?;
     }
+    landed::link(page, path)?;
     page.text(r#"<a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;
     if let Some(waiting) = restart::waiting() {
         page.markup(format_args!(

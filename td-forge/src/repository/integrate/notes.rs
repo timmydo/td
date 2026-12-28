@@ -22,6 +22,11 @@ pub(super) const APPROVED: Note = Note("approved-");
 /// Why main's policy leaves it to the owner (DESIGN.md, "Approval by the
 /// policy"), for the pages and commands that say so.
 pub(super) const ASKS: Note = Note("asks-owner-");
+/// How far the owner has seen what landed (DESIGN.md, "What landed"), by the
+/// epoch of the store.
+pub(super) const SEEN: Note = Note("landed-seen-");
+/// How many lines a landed candidate changed, which takes reading all of them.
+pub(super) const SIZE: Note = Note("landed-size-");
 /// More than the PRs that one form carries take, or the entries of a policy.
 const LIST: usize = 64 << 10;
 
@@ -69,10 +74,24 @@ impl Note {
     }
 
     pub(super) fn keep(&self, path: &Path, id: &[u8; 32], text: &[u8]) -> Result<(), Failure> {
+        self.put(path, id, text)?;
+        self.expire(path)
+    }
+
+    /// `keep` for one that writes several, and calls `expire` after them.
+    pub(super) fn put(&self, path: &Path, id: &[u8; 32], text: &[u8]) -> Result<(), Failure> {
         let mut buf = [0; 96];
         let name = format_into(&mut buf, format_args!("{}{}", self.0, Id::Sha256(*id)))
             .map_err(|_| invalid())?;
-        td_fs::replace_cache(&directory(path)?, name.as_ref(), text)?;
+        Ok(td_fs::replace_cache(
+            &directory(path)?,
+            name.as_ref(),
+            text,
+        )?)
+    }
+
+    /// Remove the old ones of this kind, which reads the whole directory.
+    pub(super) fn expire(&self, path: &Path) -> Result<(), Failure> {
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let kind = self.0.as_bytes();
@@ -148,7 +167,9 @@ mod tests {
             let file = File::options().append(true).open(path).unwrap();
             file.set_modified(old).unwrap();
         }
-        assert!(LARGE.set(dir.path(), &[2; 32]).is_ok());
+        assert!(LARGE.put(dir.path(), &[2; 32], b"").is_ok());
+        assert!(known(1) && known(2));
+        assert!(LARGE.expire(dir.path()).is_ok());
         assert!(!known(1) && known(2) && other.exists());
         assert!(NO_ROOM.has(&root, &[3; 32]).ok().unwrap());
         // Twice is no error.
