@@ -103,14 +103,20 @@ impl Mark {
     }
 
     /// Read whether the last try to land it, or the next of its group, found
-    /// no room.
+    /// no room or a full disk.
     pub(super) fn see_room(&mut self, root: &File) -> Result<(), Failure> {
         let passed = match &self.group {
             Some(group) => (group.check.state == "pass").then_some(group.key),
             None => self.ticket.filter(|_| self.lands()),
         };
-        let noted = passed.map(|id| notes::NO_ROOM.has(root, &id));
-        self.no_room = noted.transpose()?.unwrap_or(false);
+        self.lack = None;
+        if let Some(id) = passed {
+            for lack in standing::Lack::ALL {
+                if lack.note().has(root, &id)? {
+                    self.lack = Some(*lack);
+                }
+            }
+        }
         Ok(())
     }
 }

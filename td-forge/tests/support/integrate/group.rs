@@ -860,7 +860,7 @@ fn the_site_and_the_lists_tell_of_the_group() {
         !queue.contains(key)
             && !view(f, &format!("pr={}", plans.first().unwrap().ticket)).contains(key)
     );
-    for l in list.lines().skip(1) {
+    for l in list.lines().skip(1).filter(|l| !l.starts_with("waits ")) {
         assert!(l.contains(" await-group "), "{l}");
         assert!(l.contains(&format!(" {key} {} ", id(&job))), "{l}");
     }

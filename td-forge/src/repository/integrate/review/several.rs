@@ -294,14 +294,19 @@ fn row(
     came: Came,
     ticket: &[u8; 32],
 ) -> Result<(), Failure> {
+    let epoch = db.ready.store_epoch;
     let mut found = None;
-    db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
-        let topic = td_alloc::string_in(page.admission, text(&r, 0)?);
-        found = Some(topic.map_err(|_| refs::Error::Allocation)?);
+    let args = [Arg::Value(Bytes(ticket)), Arg::Value(Bytes(&epoch))];
+    db.query("approvable", &args, |r| {
+        let topic = td_alloc::string_in(page.admission, text(&r, 0)?)
+            .map_err(|_| refs::Error::Allocation)?;
+        // One pushed anew under the same name is another branch.
+        let lives = stack::flag(&r, 3)? && stack::flag(&r, 4)?;
+        found = Some((topic, number(&r, 2)?, lives));
         Ok::<_, Failure>(())
     })?;
     page.text(r#"<article class="branch"><div>"#)?;
-    let Some(topic) = found else {
+    let Some((topic, revision, lives)) = found else {
         // A restore took it away.
         page.markup(format_args!("<code>{}</code>", Id::Sha256(*ticket)))?;
         page.markup(format_args!(
@@ -316,20 +321,21 @@ fn row(
     ))?;
     branch(page, &topic)?;
     page.markup(format_args!("</a><small>{}", came.says()))?;
-    let gate = opinion::gate(db, ticket)?;
-    let mark = standing::mark(page.admission, db, &topic, ticket, gate)?;
-    let mark = mark.filter(|_| came.approves());
-    match &mark {
-        Some(mark) if mark.consent.revision != stack::lease(db, ticket)?.revision => {
+    let consent = match came.approves() && lives {
+        true => standing::of_branch(page.admission, db, &topic)?,
+        false => None,
+    };
+    match &consent {
+        Some(consent) if consent.revision != revision => {
             page.text(" It was pushed again since the queue showed it, and that is covered too.")?;
         }
         None if came.approves() => page.text(" That approval has ended since.")?,
         _ => {}
     }
     page.text("</small></div>")?;
-    if let Some(mark) = &mark {
+    if let Some(consent) = &consent {
         page.text(r#"<form class="act" method="post" action="?">"#)?;
-        automatic::button(page, &mark.consent, "cancel", "Cancel")?;
+        automatic::button(page, consent, "cancel", "Cancel")?;
         page.text("</form>")?;
     }
     Ok(page.text("</article>")?)

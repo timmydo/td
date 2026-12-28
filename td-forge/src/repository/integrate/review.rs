@@ -389,7 +389,7 @@ fn dispatch(
             report::show(&mut page, &data)?;
         } else if let Some(id) = query.strip_prefix("history=") {
             history::show(&mut page, path, id)?;
-        } else if let Some(id) = query.strip_prefix("approved=") {
+        } else if let Some(id) = query.strip_prefix("approved=").filter(|_| paired) {
             several::show(&mut page, path, id)?;
         } else if let Some(after) = query.strip_prefix("mirrors=") {
             destinations(&mut page, path, after)?;
@@ -466,6 +466,12 @@ fn dispatch(
             out,
             "507 Insufficient Storage",
             "The repository is full, and nothing is lost. The operator can make room with repack-main or more memory.",
+            requested,
+        ),
+        Err(e) if standing::lack(&e).is_some() => history::problem(
+            out,
+            "507 Insufficient Storage",
+            "The forge's disk is full. Look whether this was done; the operator can free space on it.",
             requested,
         ),
         Err(Failure::ChecksPass) => history::problem(
@@ -885,7 +891,11 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             standing::policy(page.admission, path)?
         },
     };
-    let landing = !pause.paused && switch.policy == standing::Policy::Valid;
+    let landing = match switch.policy {
+        standing::Policy::Valid if pause.paused => order::Landing::Paused,
+        standing::Policy::Valid => order::Landing::On,
+        _ => order::Landing::Off,
+    };
     let plan = order::Plan::new(page.admission, path, &queue.items, &marks, landing)?;
     let mark = |item: &queue::Item| marks.iter().find(|m| m.consent.topic == item.name);
     // The line in its order, then the rest by name.
@@ -998,7 +1008,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 matches!(queue.policy.scope, Scope::Candidate),
                 prepared.map(|p| &p.ticket),
                 prepared.map(|p| &p.checks),
-                (mark(item), landing),
+                (mark(item), landing == order::Landing::On),
             )?;
             automatic::act(page, item, mark(item), &switch)?;
             page.text("</article>")?;

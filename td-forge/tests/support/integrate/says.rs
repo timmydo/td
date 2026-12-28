@@ -389,3 +389,61 @@ fn a_full_repository_is_named_where_an_approved_pr_waits_for_room() {
     assert_eq!(line.land(), [OTHER, THIRD]);
     assert_eq!(notes(), 0);
 }
+
+/// The group's check goes on, but nothing of it lands, so no other check of
+/// the line starts.
+#[test]
+#[ignore = "requires host Git"]
+fn a_pause_with_an_open_group_promises_no_builder() {
+    const LATE: &str = "refs/heads/work/late";
+    let line = three("branch");
+    // Its own check comes after theirs, so none has run.
+    line.push(LATE, "c/late", "new\n");
+    for _ in 0..3 {
+        line.check("pass");
+    }
+    line.approve(OTHER);
+    line.approve(THIRD);
+    done(&line.f, &form(&page(&line, TOPIC), "approve-land"));
+    line.f.run(PREPARE);
+    line.start();
+    line.f.run(PREPARE);
+    line.approve(LATE);
+    assert_eq!(told(&line, LATE)[0], "3");
+    let running = "Waiting for approved PRs that are checked or land now";
+    assert!(order::said(&line.f, LATE).starts_with(running));
+    line.f.run(&["pause-landing", "repo"]);
+    let paused =
+        "Waiting for approved PRs that are checked together, and automatic landing is paused";
+    assert!(order::said(&line.f, LATE).starts_with(paused));
+    assert!(row(&view(&line.f, ""), LATE).contains(paused));
+    assert!(line.begin().is_empty());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_full_disk_is_named_where_an_approved_pr_waits_for_it() {
+    let line = three("branch");
+    line.check("pass");
+    line.approve(TOPIC);
+    line.approve(OTHER);
+    let note = format!("repo/no-disk-{}", line.plan(TOPIC).ticket);
+    let note = line.f.scratch.join(note);
+    fs::write(&note, "").unwrap();
+    let own =
+        "Checks passed, but the forge's disk is full: lands once the operator frees space on it";
+    assert_eq!(told(&line, TOPIC), ["1", own]);
+    assert!(visible(&page(&line, TOPIC)).contains(own));
+    let behind = "Waiting for approved PRs that passed, but the forge's disk is full: ";
+    assert!(order::said(&line.f, OTHER).starts_with(behind));
+    // The operator's list has the same words, after the row of each.
+    let list = line.f.run(&["standing-approvals", "repo"]);
+    let rows: Vec<_> = list.lines().skip(1).collect();
+    let [first, waits, second, lands]: [&str; 4] = rows.try_into().unwrap();
+    assert!(first.contains(TOPIC) && second.contains(OTHER), "{list}");
+    assert_eq!(waits, format!("waits {own}"));
+    assert_eq!(lands, "waits Lands when checks pass");
+    // The next try that ends otherwise takes it back.
+    assert_eq!(line.land(), [TOPIC]);
+    assert!(!note.exists());
+}

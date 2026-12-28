@@ -933,12 +933,17 @@ again, and a [group](#a-group) that passed stays open for it.
 
 Only the process that lands knows of such a refusal. For the pages and
 `checks` it leaves the empty file `no-room-ID` in the repository's directory,
-ID being the candidate's ticket or the group's key. The next try that ends
-otherwise removes it, so once there is room it can stand for up to five
-minutes more, the longest wait between two tries. While it is there, the
+ID being the candidate's ticket or the group's key. `repack-main` removes all
+of them, and so does the next try that ends otherwise its own: with more
+memory that is the first after the restart. While it is there, the
 approved PR, or each of the group, says that the repository is full and what
 the operator can do, and so does what waits behind them in the line. Such
 files go after 30 days, when another is written.
+
+A landing that fails because the disk is full leaves `no-disk-ID` in the same
+way, and the pages say that instead. The full disk may refuse this file too;
+then only the log of `prepare-live` tells. Once there is space, the next try,
+within five minutes, removes it.
 
 Reading, `fsck`, `repack-main`, exports and restores are never refused
 for this: a forge moved to a smaller machine still serves what it has.
@@ -3220,7 +3225,10 @@ open [group](#a-group) or for its turn to land on it, and KEY and JOB are
 that check's. Else each is `-`. `unprepared -` has no candidate.
 PLACE is the branch's number in the line, `held` or `-`. After an approval
 that is on hold for [commits of other PRs](#commits-that-change-hands), a
-line `took COMMIT BRANCH` for each run of them names the last one.
+line `took COMMIT BRANCH` for each run of them names the last one. Last comes
+a line `waits WORDS`, which says what the branch waits for in the words of
+its page. If the queue cannot be read, the list goes without these lines and
+standard error says why.
 
 ### The line
 
@@ -5146,7 +5154,7 @@ None undoes or stops another.
 
 The list goes to `/issue`, since `/` takes 1024 bytes, some nine PRs. 32 KiB
 hold 309 of them with SHA-1 commits and 251 with SHA-256; with more, the
-button names how many it takes, and the page then shown offers the next.
+button names how many it takes, and the queue then has one for the next.
 Approvals are begun for 15 seconds, half of what the gateway waits for an
 answer, as the last one may have a large PR to keep. Those left are named as
 not approved yet, with a button for exactly them.

@@ -15,7 +15,7 @@ pub(super) use policy::{
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
 use td_git::pack::{Error, Revision};
-pub(super) use waits::{NO_ROOM, PART};
+pub(super) use waits::{Lack, PART};
 
 /// One active standing approval.
 pub(super) struct Consent {
@@ -166,8 +166,8 @@ pub(super) struct Mark {
     pub(super) place: Place,
     /// The open group it is in, once told.
     pub(super) group: Option<group::Together>,
-    /// It could land but for the room, once looked at.
-    pub(super) no_room: bool,
+    /// It could land but for this, once looked at.
+    pub(super) lack: Option<Lack>,
 }
 
 /// The full check a candidate has not passed on the main it lands on,
@@ -265,7 +265,7 @@ impl Mark {
             part: false,
             place: Place::Out,
             group: None,
-            no_room: false,
+            lack: None,
         }
     }
 }
@@ -1358,7 +1358,7 @@ fn one(
     match attempt(admission, path, consent, &ready, out) {
         Err(e) if waits(&e) => {
             report(&consent.topic, "landing", &e);
-            note_room(path, &consent.topic, &noted, e.is_full());
+            note(path, &consent.topic, &noted, lack(&e));
             let now = Instant::now();
             let failed = retries.landing(admission, &consent.id, &ticket, now, &e);
             if ready.vouched.is_some() && failed {
@@ -1367,21 +1367,32 @@ fn one(
             Ok(false)
         }
         Ok(landed) => {
-            note_room(path, &consent.topic, &noted, false);
+            note(path, &consent.topic, &noted, None);
             Ok(landed)
         }
         displaced => displaced,
     }
 }
 
-/// Leave for the pages whether the last try found no room.
-fn note_room(path: &Path, topic: &str, id: &[u8; 32], none: bool) {
-    let done = match none {
-        true => notes::NO_ROOM.set(path, id),
-        false => notes::NO_ROOM.clear(path, id),
-    };
-    if let Err(e) = done {
-        report(topic, "noting the room for", &e);
+/// What the forge lacked for a landing, if the operator can tell and add it.
+pub(super) fn lack(failure: &Failure) -> Option<Lack> {
+    use io::ErrorKind::{QuotaExceeded, StorageFull};
+    match failure {
+        Failure::Io(e) if matches!(e.kind(), QuotaExceeded | StorageFull) => Some(Lack::Disk),
+        e => e.is_full().then_some(Lack::Room),
+    }
+}
+
+/// Leave for the pages what the last try lacked.
+fn note(path: &Path, topic: &str, id: &[u8; 32], lack: Option<Lack>) {
+    for kind in Lack::ALL {
+        let done = match lack == Some(*kind) {
+            true => kind.note().set(path, id),
+            false => kind.note().clear(path, id),
+        };
+        if let Err(e) = done {
+            report(topic, "noting what the forge lacks for", &e);
+        }
     }
 }
 
@@ -1465,6 +1476,20 @@ fn attempt(
 /// `standing-approvals REPO`: the switch, then each active approval with
 /// what its branch waits for.
 fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Result<(), Failure> {
+    // Read before the list, so a branch that changes meanwhile gets no words.
+    let look = match order::Look::new(admission, path) {
+        Ok(look) => Some(look),
+        // Without a policy for main nothing is approved.
+        Err(Failure::Refs(refs::Error::Stale)) => None,
+        // The approvals are in the database. The words also need every
+        // branch's objects, and one that is damaged must not hide the rest.
+        Err(e) => {
+            let mut err = io::stderr().lock();
+            let _ = write!(err, "td-forge: the list goes without its `waits` lines: ");
+            let _ = crate::report(&e, &mut err);
+            None
+        }
+    };
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
@@ -1520,6 +1545,13 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                 writeln!(out, " {}", mark.place)?;
                 for run in &c.unseen {
                     writeln!(out, "took {} {}", run.upto, run.from.as_str())?;
+                }
+                let same = |m: &&Mark| m.consent.id == c.id && m.ticket == mark.ticket;
+                let told = look
+                    .as_ref()
+                    .and_then(|look| Some((look, look.marks.iter().find(same)?)));
+                if let Some((look, mark)) = told {
+                    own::words(look, mark, &mut out)?;
                 }
             }
             Ok(())

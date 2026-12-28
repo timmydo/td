@@ -29,9 +29,32 @@ const GIVEN_UP: &str =
     "Check ended twice without a result: lands once a new push or a retry passes";
 const SEARCHED: &str = "Failed together with others, which are checked in halves to find why";
 const FIX: &str = "Waiting for a fix: a review asks for one";
-/// What follows that the checks passed, where there is no room.
-pub(in super::super) const NO_ROOM: &str = ", but the repository is full: \
-lands once the operator makes room with repack-main or more memory";
+
+/// What kept the last try to land what had passed from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Lack {
+    Room,
+    Disk,
+}
+
+impl Lack {
+    pub(in super::super) const ALL: &[Self] = &[Self::Room, Self::Disk];
+
+    pub(in super::super) fn note(self) -> &'static notes::Note {
+        match self {
+            Self::Room => &notes::NO_ROOM,
+            Self::Disk => &notes::NO_DISK,
+        }
+    }
+
+    /// What follows that the checks passed.
+    pub(in super::super) fn says(self) -> &'static str {
+        match self {
+            Self::Room => ", but the repository is full: lands once the operator makes room with repack-main or more memory",
+            Self::Disk => ", but the forge's disk is full: lands once the operator frees space on it",
+        }
+    }
+}
 
 impl Mark {
     /// Whether only a review keeps it out of the line.
@@ -105,11 +128,13 @@ impl Mark {
                     then,
                     ..says("Waiting for another review")
                 },
-                (_, None) if self.no_room => Waits {
-                    then: NO_ROOM,
-                    ..says("Checks passed")
+                (_, None) => match self.lack {
+                    Some(lack) => Waits {
+                        then: lack.says(),
+                        ..says("Checks passed")
+                    },
+                    None => says("Checks passed: lands in its turn"),
                 },
-                (_, None) => says("Checks passed: lands in its turn"),
                 _ if self.consent.searched.is_some() => says(SEARCHED),
                 (_, Some(check)) if check.state == "running" => {
                     says("Its full check on the current main runs now")

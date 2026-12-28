@@ -1,6 +1,6 @@
 //! "Land all when ready", and the same by name.
 use super::*;
-use crate::inbox::integrate::review::{sessions, HOST};
+use crate::inbox::integrate::review::{get, request, sessions, HOST};
 use sessions::{issues, visit};
 
 const LATE: &str = "refs/heads/work/late";
@@ -206,6 +206,7 @@ fn several_names_or_all_are_approved_with_one_command() {
     };
     for bad in [
         &["--all", "work/top"][..],
+        &["work/top", "--all"],
         &["work/top", "a:x"],
         &["work/top", ""],
     ] {
@@ -256,4 +257,43 @@ fn several_names_or_all_are_approved_with_one_command() {
         said,
         format!("work/top: {before}, {top}\nwork/lower: {before}, {lower}\n")
     );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn another_branch_of_the_same_name_is_none_of_the_click_s() {
+    let pile = pile();
+    let f = &pile.f;
+    let (_service, site) = issues::site(f);
+    let (_, to) = send(&site, &form(&site.get("", 200), "stand-all"));
+    pile.land(TOP);
+    pile.start(TOP, &pile.main());
+    pile.push(TOP, "a/anew.rs", "anew\n");
+    pile.prepare();
+    stands(&pile, TOP);
+    assert_eq!(approved(&pile), [LOWER, TOP, UPPER]);
+    let page = site.get(&to, 200);
+    let says = of(&page, TOP);
+    assert!(says.contains("That approval has ended since."), "{says}");
+    assert!(!says.contains("pushed again"), "{says}");
+    assert!(!row(&page, TOP).contains("name=\"cancel\""), "{page}");
+    assert!(row(&page, LOWER).contains("name=\"cancel\""), "{page}");
+    // Nobody is signed in to the other page, which could not take its forms.
+    get(&mut request(f, &to), 400);
+}
+
+/// Main moved and nothing is prepared on it yet.
+#[test]
+#[ignore = "requires host Git"]
+fn a_stack_keeps_its_order_while_it_waits_to_be_prepared() {
+    let pile = pile();
+    let (_service, site) = issues::site(&pile.f);
+    pile.land(TOP);
+    let all = form(&site.get("", 200), "stand-all");
+    let shown = [LOWER, UPPER].map(|t| format!("{}.{}", pile.ticket(t), pile.result(t)));
+    assert_eq!(all, format!("stand-all={}", shown.join(".")));
+    let said = pile.f.run(&["land-when-ready", "repo", "--all"]);
+    let names: Vec<_> = said.lines().map(|l| l.split(':').next().unwrap()).collect();
+    let [lower, upper] = ["work/lower", "work/upper"];
+    assert_eq!(names, [lower, upper, lower, upper]);
 }

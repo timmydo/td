@@ -14,6 +14,8 @@ pub(super) const LARGE: Note = Note("too-large-");
 /// Its landing was refused for want of room (DESIGN.md, "How large main may
 /// grow"), which only the process that lands knows.
 pub(super) const NO_ROOM: Note = Note("no-room-");
+/// Its landing failed as the disk was full. On a full disk this may fail too.
+pub(super) const NO_DISK: Note = Note("no-disk-");
 /// What came of one "Land all when ready", under an ID of its own, for the
 /// page that answers it (DESIGN.md, "Several at once").
 pub(super) const APPROVED: Note = Note("approved-");
@@ -86,16 +88,33 @@ impl Note {
         Ok(())
     }
 
+    /// Remove every note of this kind.
+    pub(super) fn clear_all(&self, path: &Path) -> Result<(), Failure> {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(self.0.as_bytes()) {
+                gone(std::fs::remove_file(entry.path()))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn clear(&self, path: &Path, id: &[u8; 32]) -> Result<(), Failure> {
         let mut buf = [0; 128];
         let root = directory(path)?;
         let (fd, kind, id) = (root.as_raw_fd(), self.0, Id::Sha256(*id));
         let path = format_into(&mut buf, format_args!("/proc/self/fd/{fd}/{kind}{id}"))
             .map_err(|_| invalid())?;
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
+        gone(std::fs::remove_file(path))
+    }
+}
+
+/// One that is not there needs no removal.
+fn gone(removed: io::Result<()>) -> Result<(), Failure> {
+    match removed {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 

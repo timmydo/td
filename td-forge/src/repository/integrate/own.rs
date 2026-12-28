@@ -63,8 +63,10 @@ fn waits(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> 
         Some(group) if mark.gate.allowed && !mark.gate.wait => {
             let others = group.more.saturating_add(1);
             let (did, then) = match group.check.state {
-                "pass" if mark.no_room => ("Passed", standing::NO_ROOM),
-                "pass" => ("Passed", "; landing"),
+                "pass" => (
+                    "Passed",
+                    mark.lack.map_or("; landing", standing::Lack::says),
+                ),
                 _ => ("Checked", ""),
             };
             let s = if others == 1 { "" } else { "s" };
@@ -75,6 +77,18 @@ fn waits(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> 
         }
         _ => write!(out, "{}", mark.wanting(state)),
     }
+}
+
+/// The line of `standing-approvals` on what an approved branch waits for, in
+/// the words of its page.
+pub(super) fn words(look: &order::Look, mark: &Mark, out: &mut impl Write) -> io::Result<()> {
+    let mut items = look.queue.items.iter();
+    let Some(item) = items.find(|i| i.name == mark.consent.topic) else {
+        return Ok(());
+    };
+    out.write_all(b"waits ")?;
+    waits(look, mark, review::status_of(item, Some(mark)).1, out)?;
+    writeln!(out)
 }
 
 /// A branch that waits on a group has that check in place of its full one.

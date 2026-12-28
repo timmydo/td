@@ -169,7 +169,7 @@ fn what_an_agent_reads_names_no_key_and_no_identifier_of_an_approval() {
     let f = &line.f;
     let ids = f.run(&["standing-approvals", "repo"]);
     let said = ["status", "approvals", "builders"].map(|r| told(f, &format!("{r} td.git")));
-    for line in ids.lines().skip(1) {
+    for line in ids.lines().skip(1).filter(|l| !l.starts_with("waits ")) {
         let id = line.split(' ').next().unwrap();
         assert_eq!(id.len(), 64);
         assert!(said.iter().all(|s| !s.contains(id)), "{said:?}");

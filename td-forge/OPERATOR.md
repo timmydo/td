@@ -396,7 +396,10 @@ grow](DESIGN.md#how-large-main-may-grow)). Past that every push and
 landing that adds to it is refused with `the repository is full` and the
 sizes. Nothing is lost, and reading goes on. Approved PRs say on their
 pages that they wait for room. Once there is some they land by themselves,
-the first within five minutes. See how far it is:
+the first within five minutes. If the disk itself is full, their pages say
+that instead, as long as the disk still takes the note
+([how large main may grow](DESIGN.md#how-large-main-may-grow)). See how far
+main is:
 
 ```sh
 ssh operator main-size
@@ -1756,7 +1759,8 @@ at the rest first, hold the branch or cancel the approval.
 The approval lasts until the branch has landed, you cancel it or decide
 otherwise on the branch, or the branch is deleted or replaced with
 `update-refs`. Until the branch lands, `standing-approvals` and the PR page
-say what it waits for. A failed check, a `wait` or a conflict with main
+say what it waits for, in the same words: the list has them on the `waits`
+line under each approval. A failed check, a `wait` or a conflict with main
 waits for a push; `await-review` waits for a reviewer. A failed check may
 pass on a retry. For `fail-main` the check's key and job come before the
 branch's place in the line:

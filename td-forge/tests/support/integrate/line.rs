@@ -26,6 +26,7 @@ pub(super) fn listed(f: &Fixture) -> Vec<[String; 3]> {
     let list = f.run(&["standing-approvals", "repo"]);
     list.lines()
         .skip(1)
+        .filter(|l| !l.starts_with("waits "))
         .map(|l| {
             let mut words = l.split(' ');
             let id = words.next().unwrap();

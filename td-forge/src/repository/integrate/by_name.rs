@@ -620,7 +620,7 @@ pub(super) fn stand(
     for word in args {
         td_alloc::push_in(admission, &mut specs, word).map_err(short_of)?;
     }
-    let all = specs.first().is_some_and(|s| s == "--all");
+    let all = specs.iter().any(|s| s == "--all");
     match specs.as_slice() {
         [_] if all => {}
         [one] => return decide(admission, path, "land-when-ready", arg(one)?, "", out),

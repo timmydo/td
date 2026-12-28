@@ -65,6 +65,8 @@ pub(super) struct Item {
     on: stack::Name,
     /// How many unlanded PRs that makes, itself included.
     depth: usize,
+    /// How many open PRs it sits on, whether or not they are prepared.
+    height: usize,
 }
 
 impl Item {
@@ -92,6 +94,7 @@ impl Item {
             base: Base::Waits,
             on: stack::Name::new(),
             depth: 1,
+            height: 0,
         })
     }
 
@@ -251,9 +254,10 @@ impl Item {
         Some(self.on.as_str()).filter(|s| !s.is_empty())
     }
 
-    /// Orders each PR after those it goes on.
+    /// Orders each PR after those it goes on, also while those wait to be
+    /// prepared again.
     pub(super) fn line(&self) -> (usize, u64) {
-        (self.depth, self.revision)
+        (self.height, self.revision)
     }
 
     /// Nothing can be prepared before the PR below is.
@@ -366,8 +370,13 @@ fn settle(
                     }
                 },
             };
+            let height = lower(at)
+                .filter(|j| done.get(*j) == Some(&true))
+                .and_then(|j| items.get(j))
+                .map_or(0, |below| below.height + 1);
             let item = items.get_mut(at).ok_or_else(invalid)?;
             (item.base, item.depth, item.on) = (base, depth, on);
+            item.height = height;
             item.block(db, version)?;
             *done.get_mut(at).ok_or_else(invalid)? = true;
         }

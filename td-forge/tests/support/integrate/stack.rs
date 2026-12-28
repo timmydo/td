@@ -841,7 +841,7 @@ fn approvals(pile: &Pile) -> Vec<[String; 3]> {
     let list = pile.f.run(&["standing-approvals", "repo"]);
     list.lines()
         .skip(1)
-        .filter(|l| !l.starts_with("took "))
+        .filter(|l| !["took ", "waits "].iter().any(|w| l.starts_with(w)))
         .map(|l| {
             let words: Vec<_> = l.split(' ').collect();
             [1, 5, 9].map(|i| words.get(i).copied().unwrap().to_owned())

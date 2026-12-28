@@ -328,7 +328,7 @@ fn import() -> io::Result<()> {
 const KEY_CHANGES: &[&str] = &["add-key", "remove-key"];
 
 /// Operator requests passed to the CLI word for word, without REPO.
-const FORWARDED: &[&str] = &[
+pub(super) const FORWARDED: &[&str] = &[
     "init",
     "agents",
     "agent-pushes",

@@ -193,6 +193,9 @@ fn repack_main_consolidates_and_survives_a_crash() {
     let main = main_tip(&f);
     let log = f.run(&["ref-log", "repo"]);
     let before = sizes(&f);
+    // What an approved PR lacked room for is no longer so.
+    let note = f.scratch.join(format!("repo/no-room-{}", "1".repeat(64)));
+    fs::write(&note, "").unwrap();
     let mut crashed = before.clone();
     if cfg!(debug_assertions) {
         // Killed once its pack is durable, the repack changed nothing:
@@ -208,8 +211,10 @@ fn repack_main_consolidates_and_survives_a_crash() {
         f.run(&["fsck", "repo", MAIN, &main]);
         crashed = sizes(&f);
         assert_eq!(crashed.len(), before.len() + 1);
+        assert!(note.exists());
     }
     let out = f.run(&["repack-main", "repo"]);
+    assert!(!note.exists());
     let [old, new]: [u64; 2] = out
         .split_whitespace()
         .map(|n| n.parse().unwrap())

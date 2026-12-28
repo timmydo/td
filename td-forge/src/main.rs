@@ -20,6 +20,7 @@ mod meter;
 mod repository;
 mod scgi;
 mod snapshot;
+mod usage;
 mod workers;
 
 static TIMINGS: std::sync::LazyLock<bool> =
@@ -801,16 +802,22 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             let mut err = io::stderr().lock();
-            if !matches!(e, Failure::Usage) {
+            if matches!(e, Failure::Usage) {
+                // Only a forced key command has this.
+                let forwarded = env::var_os("SSH_ORIGINAL_COMMAND").is_some();
+                let command = env::args_os().nth(1);
+                let command = command.as_deref().map(|c| c.to_str().unwrap_or(""));
+                let _ = usage::write(command, forwarded, &mut err);
+            } else {
                 let _ = err.write_all(b"td-forge: ");
+                let _ = report(&e, &mut err);
             }
-            let _ = report(&e, &mut err);
             ExitCode::FAILURE
         }
     }
 }
 
-/// What failed, as the rest of one log line. Usage is the usage line.
+/// What failed, as the rest of one log line.
 fn report(e: &Failure, err: &mut impl Write) -> io::Result<()> {
     match e {
         Failure::Io(e) | Failure::Unreached(e) => writeln!(err, "{e}"),
@@ -876,7 +883,7 @@ fn report(e: &Failure, err: &mut impl Write) -> io::Result<()> {
         Failure::CheckDelivered(id, e) => writeln!(err, "result committed for job {id} but receipt delivery failed ({e}), inspect job-log"),
         Failure::Prepared(e) => writeln!(err, "candidate committed but status delivery failed ({e}), inspect candidate-log"),
         Failure::Committed(e) => writeln!(err, "branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-        Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | serve-backup DB RUN REPO | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO BRANCH REV:TIP TARGET AGAINST THROUGH | landing-series REPO BRANCH REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO BRANCH REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO BRANCH EXPECTED TARGET AGAINST | review-overlap REPO BRANCH EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED BRANCH | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | issues REPO [AREA] | issues-closed REPO | issue REPO NUMBER | issue-new REPO AREA | issue-edit REPO NUMBER VERSION AREA | issue-priority REPO NUMBER VERSION now|next|later|unsorted | issue-close REPO NUMBER VERSION | issue-reopen REPO NUMBER VERSION | issue-claim REPO NUMBER BRANCH | issue-release REPO NUMBER [BRANCH] | issue-areas REPO | issue-area REPO add|remove NAME | close-landed REPO | inbox REPO | prepare-queue REPO IDENTITY | prepare-live REPO IDENTITY SUITE SECONDS | claim-check REPO SUITE | check-report REPO JOB | serve-ready REPO NAME IDENTITY SUITE [TICKET JOB running|fail|canceled] | worker setup|setup-new SLOTS SUITE CHECKOUT MAIN_URL DEST [--kvm DIR [--vm-memory-mib MIB]] --connect TRANSPORT [ARG ...] | worker refresh TOKEN SUITE CHECKOUT MAIN_URL DEST | worker enable | worker enable SLOTS SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR [--vm-memory-mib MIB]] --connect TRANSPORT [ARG ...] | worker serve|status|summary|diagnostics|settings|disable | worker acknowledge SLOT JOB [TOKEN] | work-ready SUITE one|live|daemon BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR [--vm-memory-mib MIB]] --connect TRANSPORT [ARG ...] | serve-builder REPO NAME IDENTITY SUITE | builder-status REPO | job-builder REPO JOB | builders REPO | builder-log REPO NAME [AFTER] | set-builder REPO NAME PREVIOUS PRIORITY CAPACITY | serve-check REPO IDENTITY SUITE | ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR [--vm-memory-mib MIB]] | work-checks SUITE live -- RUNNER [ARG ...] --connect TRANSPORT [ARG ...] | work-checks SUITE once|SECONDS [--pause-file PATH] [--when PROBE] -- RUNNER [ARG ...] --connect TRANSPORT [ARG ...] | check-queue REPO IDENTITY SUITE once|SECONDS -- PROGRAM [ARG ...] | run-check REPO SUITE [TICKET JOB running|fail|canceled] -- PROGRAM [ARG ...] | retry-check REPO SUITE TICKET JOB running|fail|canceled | free-checks REPO | complete-check REPO JOB pass|fail EVIDENCE | job-log REPO BRANCH REV:TIP CONTEXT | queue REPO | review-scgi REPO HOST ACTOR RUN [--passkeys DIR [--appliance-keys]] | register-passkey RUN CODE | revoke-passkeys RUN | pair-review RUN CODE | revoke-review RUN | reviews REPO BRANCH | review-request REPO BRANCH | review-auto REPO | set-review-auto REPO PREVIOUS on|off | reviewer check DIR | reviewer serve [DIR [once]] | review-cgi REPO HOST ACTOR | comment REPO TICKET PREVIOUS STEP FILE old|new LINE | feedback REPO TICKET | request-changes REPO TICKET COUNT | review-audit REPO TICKET | submission-log REPO BRANCH | publish-live REPO NAME SECONDS -- PROGRAM [ARG ...] | publish-queue REPO NAME -- PROGRAM [ARG ...] | publish|publish-through REPO NAME TICKET RESULT PREVIOUS -- PROGRAM [ARG ...] | add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...] | mirrors REPO [AFTER] | mirror-status REPO NAME | resume-mirror REPO NAME TOKEN -- PROGRAM [ARG ...] | mirror-log REPO NAME [AFTER] | landed-bundle REPO TICKET RESULT | landing-log REPO [AFTER] | landing-policy REPO | land-when-ready REPO TICKET RESULT | cancel-landing REPO APPROVAL | hold-landing REPO APPROVAL | release-landing REPO APPROVAL [TICKET] | front-landing REPO APPROVAL | standing-approvals REPO | pause-landing REPO | resume-landing REPO | land-ready REPO | land REPO TICKET RESULT | approve|land|land-when-ready REPO NAME[:TIP]... | land-when-ready REPO --all | override-checks REPO NAME[:TIP] REASON... | land-now REPO NAME[:TIP]... -- REASON... | candidate-bundle|candidate-diff|candidate-diff-series|candidate-series REPO TICKET | approve REPO TICKET RESULT ATTEMPT EVIDENCE [RECORD_ATTEMPT RECORD_EVIDENCE] | approve REPO TICKET RESULT 0 - | override-checks REPO TICKET RESULT REASON... | set-main REPO BRANCH EXPECTED REASON... | main-size REPO | repack-main REPO | candidate-status REPO TICKET | prepare REPO BRANCH REV:TIP AGAINST THROUGH COMMITTER PREVIOUS | candidate-log REPO BRANCH REV:TIP | main-policy REPO | protect-main REPO EXPECTED PREVIOUS branch|candidate|split SUITE | start-check REPO BRANCH REV:TIP CONTEXT PREVIOUS | finish-check REPO BRANCH REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO BRANCH REV:TIP CONTEXT | check-log REPO BRANCH REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO BRANCH REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO BRANCH REV:TIP | upload-ref REF REPO | receive-pack REF REPO | set-agent REPO NAME PREVIOUS BRANCH|PREFIX/ off|write|trusted-sha1 | agents REPO | agent-pushes REPO [AFTER] | assign-task REPO NAME GRANT START BUILDER WORKSPACE SESSION | task REPO NAME VERSION | ssh REPO PROJECT NAME | ssh-reviewer REPO PROJECT NAME | add-key REPO ROLE... KEY [LABEL] | remove-key REPO KEY|SHA256:FINGERPRINT | list-keys REPO | sync-keys REPO FILE"),
+        Failure::Usage => writeln!(err, "wrong or missing words in the request"),
     }
 }
 

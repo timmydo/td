@@ -2,7 +2,7 @@
 //! order of checks").
 use super::*;
 use queue::{Item, Queue};
-use standing::{Mark, Place};
+use standing::{Lack, Mark, Place};
 use std::time::{Duration, Instant};
 
 /// A push moves up one turn for each of these it has waited.
@@ -153,8 +153,11 @@ pub(super) struct Plan {
     above: Vec<u64>,
     /// The line waits for those of it that are checked or land now.
     under_way: bool,
-    /// Some of those cannot land, as the repository is full.
-    no_room: bool,
+    /// The line waits for those checked together, and none lands while the
+    /// owner pauses that.
+    paused: bool,
+    /// Some of those cannot land for this.
+    lack: Option<Lack>,
     /// Some of the line land or are prepared now, which takes seconds.
     pub(super) settling: bool,
     /// An update waits for the running full checks, and no other starts.
@@ -183,8 +186,10 @@ impl Patience {
 pub(super) enum Said {
     /// The approved PRs that are checked or land now.
     Line,
-    /// The same, where the repository is full.
-    Room,
+    /// The same, where they cannot land for this.
+    Lack(Lack),
+    /// The same, where automatic landing is paused.
+    Paused,
     /// The restart that an installed update waits for.
     Restart,
     /// A builder, after so many other checks.
@@ -196,9 +201,16 @@ impl std::fmt::Display for Said {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Line => "Waiting for approved PRs that are checked or land now",
-            Self::Room => {
+            Self::Lack(Lack::Room) => {
                 "Waiting for approved PRs that passed, but the repository is full: \
                  they land once the operator makes room with repack-main or more memory"
+            }
+            Self::Lack(Lack::Disk) => {
+                "Waiting for approved PRs that passed, but the forge's disk is full: \
+                 they land once the operator frees space on it"
+            }
+            Self::Paused => {
+                "Waiting for approved PRs that are checked together, and automatic landing is paused"
             }
             Self::Restart => "Waiting for the forge to restart",
             Self::Turn(0) => "Waiting for a builder: it is next",
@@ -334,17 +346,28 @@ impl Push {
     }
 }
 
+/// Whether branches land by themselves now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Landing {
+    On,
+    /// The owner paused it, and main's policy allows it.
+    Paused,
+    Off,
+}
+
 impl Plan {
     /// Order the checks that the queue's items need, whose gates are read.
-    /// `landing` says that branches may land by themselves now.
     pub(super) fn new(
         admission: &impl Reservations,
         path: &Path,
         items: &[Item],
         marks: &[Mark],
-        landing: bool,
+        landing: Landing,
     ) -> Result<Self, Failure> {
         let short = |_| Failure::Refs(refs::Error::Allocation);
+        let paused = landing == Landing::Paused;
+        let landing = landing == Landing::On;
+        let in_line = |m: &&Mark| matches!(m.place, Place::Nth(_));
         let mark = |item: &Item| marks.iter().find(|m| m.consent.topic == item.name);
         let root = directory(path)?;
         let mut pushes = Vec::new();
@@ -378,9 +401,9 @@ impl Plan {
             why: Vec::new(),
             above: Vec::new(),
             under_way: landing && group::under_way(items, marks),
-            no_room: marks
-                .iter()
-                .any(|m| m.no_room && matches!(m.place, Place::Nth(_))),
+            // As `group::next` has it.
+            paused: paused && marks.iter().filter(in_line).any(|m| m.group.is_some()),
+            lack: marks.iter().filter(in_line).find_map(|m| m.lack),
             settling: landing && group::settling(items, marks),
             restart: restart::held(),
         };
@@ -449,7 +472,8 @@ impl Plan {
             why: Vec::new(),
             above: Vec::new(),
             under_way: false,
-            no_room: false,
+            paused: false,
+            lack: None,
             settling: false,
             restart: false,
         })
@@ -487,9 +511,10 @@ impl Plan {
             return Some(Said::Restart);
         }
         if self.waits(own) {
-            return Some(match self.no_room {
-                true => Said::Room,
-                false => Said::Line,
+            return Some(match self.lack {
+                _ if self.paused => Said::Paused,
+                Some(lack) => Said::Lack(lack),
+                None => Said::Line,
             });
         }
         let run = |s: &Step| s.together.filter(|_| s.kind != Kind::Record);
@@ -506,7 +531,7 @@ impl Plan {
 
     /// Whether it is a check of the line that others of the line hold up.
     pub(super) fn waits(&self, step: &Step) -> bool {
-        self.under_way && step.lined && step.kind != Kind::Record
+        (self.under_way || self.paused) && step.lined && step.kind != Kind::Record
     }
 
     /// Whether a full check waits for a builder only.
@@ -563,7 +588,12 @@ impl Look {
             None => (false, Vec::new()),
         };
         let allowed = !marks.is_empty() && standing::allowed(admission, path)?;
-        let plan = Plan::new(admission, path, &queue.items, &marks, allowed && !paused)?;
+        let landing = match (allowed, paused) {
+            (false, _) => Landing::Off,
+            (true, true) => Landing::Paused,
+            (true, false) => Landing::On,
+        };
+        let plan = Plan::new(admission, path, &queue.items, &marks, landing)?;
         Ok(Self {
             queue,
             marks,
@@ -825,7 +855,8 @@ mod tests {
         let mut plan = Plan {
             above: Vec::new(),
             under_way: false,
-            no_room: false,
+            paused: false,
+            lack: None,
             settling: false,
             restart: false,
             steps: vec![
@@ -864,11 +895,18 @@ mod tests {
         }
         assert_eq!(said(0), "Waiting for a builder: 1 check goes first");
         assert_eq!(said(2), "Waiting for a builder: 2 checks go first");
-        // What passed may lack the room to land.
-        plan.no_room = true;
-        let said = |n| plan.say(n).map(|s| s.to_string()).unwrap_or_default();
-        for (at, full) in [(1, true), (4, true), (0, false), (2, false), (3, false)] {
-            assert_eq!(said(at).contains("the repository is full"), full, "{at}");
+        // What passed may lack the room to land, or the owner's leave.
+        for (lack, paused, why) in [
+            (Some(Lack::Room), false, "the repository is full"),
+            (Some(Lack::Disk), false, "the forge's disk is full"),
+            (None, true, "automatic landing is paused"),
+        ] {
+            (plan.lack, plan.paused, plan.under_way) = (lack, paused, !paused);
+            let said = |n| plan.say(n).map(|s| s.to_string()).unwrap_or_default();
+            for (at, waits) in [(1, true), (4, true), (0, false), (2, false), (3, false)] {
+                assert_eq!(said(at).contains(why), waits, "{at}");
+            }
+            assert_eq!(said(0), "Waiting for a builder: 1 check goes first");
         }
     }
 

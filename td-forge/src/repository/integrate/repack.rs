@@ -58,6 +58,13 @@ pub(super) fn run(
         }
         Err(io::Error::from(io::ErrorKind::WouldBlock).into())
     })?;
+    // What was refused for want of room is tried again, and says so until then.
+    if let Err(e) = notes::NO_ROOM.clear_all(path) {
+        let mut err = io::stderr().lock();
+        let _ =
+            err.write_all(b"td-forge: main is repacked, but not the notes of its room removed: ");
+        let _ = crate::report(&e, &mut err);
+    }
     writeln!(out, "{replaced} {}", pack.size)?;
     Ok(out.flush()?)
 }
