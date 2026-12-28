@@ -234,7 +234,7 @@ impl Config {
         if job.prior.is_some() == prior.is_empty() {
             return Err(invalid().into());
         }
-        let result = progress::stream(&mut output, |progress| {
+        let result = progress::stream(admission, &mut output, |progress| {
             execute(
                 admission,
                 self,

@@ -2672,7 +2672,9 @@ its console over the assigned SSH stream. Request incremental Cargo
 and gate output with `TD_CHECK_FORGE_LIVE_LOG=1` in the ready child.
 Send big-endian u32 lengths with the high bit set followed by 1–16384
 opaque bytes. Limit each assignment to 128 MiB and 1,048,576 frames.
-Use a bounded nonblocking pipe to a single sender. Mark dropped output
+Queue up to 4 MiB per stream for one sender. A 2 MiB guest burst fits
+with room for the surrounding log. The sender releases the queue before
+writing to SSH. Mark dropped output
 if the transport falls behind. Only the final ordinary frame supplies
 evidence. Missing or malformed reports still require reconciliation.
 

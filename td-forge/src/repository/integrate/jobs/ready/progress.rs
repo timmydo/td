@@ -1,6 +1,11 @@
 //! Multiplex best-effort output and one authoritative final report.
 use super::*;
-use std::os::unix::net::UnixStream;
+use std::collections::VecDeque;
+use std::sync::{mpsc, Mutex};
+
+// Hold the 2 MiB guest qualification burst and its surrounding output
+// even if the SSH writer hasn't been scheduled yet.
+const BACKLOG: usize = 4 << 20;
 
 const FRAME: u32 = 1 << 31;
 pub(super) const CHUNK: usize = 16384;
@@ -58,16 +63,21 @@ fn frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-fn forward(mut pipe: UnixStream, out: &mut impl Write) -> io::Result<bool> {
+fn forward(
+    queue: &Mutex<VecDeque<u8>>,
+    wake: mpsc::Receiver<()>,
+    out: &mut impl Write,
+) -> io::Result<bool> {
     let mut buf = [0; CHUNK];
     let mut usage = Usage::default();
     loop {
-        let n = match pipe.read(&mut buf) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
+        // Never hold the queue while waiting or writing to SSH.
+        let n = queue.lock().map_err(|_| invalid())?.read(&mut buf)?;
         if n == 0 {
-            return Ok(false);
+            if wake.recv().is_err() {
+                return Ok(false);
+            }
+            continue;
         }
         // Leave room for a final omission notice, even after a flood.
         if usage.bytes + n + OMITTED.len() > MAX_BYTES || usage.frames + 1 >= MAX_FRAMES {
@@ -81,24 +91,36 @@ fn forward(mut pipe: UnixStream, out: &mut impl Write) -> io::Result<bool> {
 // A blocked SSH transport must never hold up console draining or the VMM
 // deadline. Join the only writer before sending the ordinary result.
 pub(super) fn stream<T>(
+    admission: &impl Reservations,
     out: &mut (impl Write + Send),
     run: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let Ok((mut tx, rx)) = UnixStream::pair() else {
-        return run(&mut |_| {});
+    let Ok(storage) = td_alloc::with_capacity_in::<u8>(admission, BACKLOG) else {
+        let result = run(&mut |_| {});
+        frame(out, OMITTED)?;
+        return result;
     };
-    if tx.set_nonblocking(true).is_err() {
-        return run(&mut |_| {});
-    }
+    let queue = Mutex::new(VecDeque::from(storage));
     let mut dropped = false;
     let (result, capped) = std::thread::scope(|scope| {
-        let Ok(writer) = std::thread::Builder::new().spawn_scoped(scope, || forward(rx, out))
+        let (tx, rx) = mpsc::sync_channel(1);
+        let Ok(writer) =
+            std::thread::Builder::new().spawn_scoped(scope, || forward(&queue, rx, out))
         else {
-            return (run(&mut |_| {}), Ok(false));
+            return (run(&mut |_| {}), Ok(true));
         };
         let result = run(&mut |bytes| {
-            if tx.write_all(bytes).is_err() {
+            let Ok(mut pending) = queue.lock() else {
                 dropped = true;
+                return;
+            };
+            if bytes.len() > BACKLOG.saturating_sub(pending.len())
+                || pending.write_all(bytes).is_err()
+            {
+                dropped = true;
+            } else {
+                // A pending wake already covers everything in the queue.
+                let _ = tx.try_send(());
             }
         });
         drop(tx);
@@ -118,11 +140,66 @@ pub(super) fn stream<T>(
 mod tests {
     use super::*;
 
+    /// Hold the SSH writer until the guest has sent the entire burst.
+    #[test]
+    fn qualification_burst_survives_a_stalled_transport() {
+        struct Stalled(mpsc::Receiver<()>, Vec<u8>);
+        impl Write for Stalled {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.1.is_empty() {
+                    self.0.recv().unwrap();
+                }
+                self.1.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (release, wait) = mpsc::channel();
+        let mut wire = Stalled(wait, Vec::new());
+        let burst = vec![b'~'; 2 << 20];
+        let admission = td_alloc::Alloc::UNLIMITED;
+        stream(&admission, &mut wire, |write| {
+            for part in burst.chunks(4096) {
+                write(part);
+            }
+            release.send(()).unwrap();
+            Ok(())
+        })
+        .ok()
+        .unwrap();
+        let mut input = wire.1.as_slice();
+        let mut seen = Vec::new();
+        while !input.is_empty() {
+            let mut prefix = [0; 4];
+            input.read_exact(&mut prefix).unwrap();
+            let n = (u32::from_be_bytes(prefix) ^ FRAME) as usize;
+            assert!(n <= CHUNK);
+            let (data, rest) = input.split_at_checked(n).unwrap();
+            seen.extend_from_slice(data);
+            input = rest;
+        }
+        assert_eq!(seen.len(), burst.len());
+        assert_eq!(seen, burst);
+    }
+
+    #[test]
+    fn a_refused_queue_marks_the_log_and_still_runs_the_job() {
+        let mut wire = Vec::new();
+        let run = stream(&td_alloc::Alloc::new(0), &mut wire, |write| {
+            write(b"test output");
+            Ok(7)
+        });
+        assert!(matches!(run, Ok(7)));
+        assert_eq!(wire.get(4..), Some(OMITTED));
+    }
+
     #[test]
     fn diagnostic_bytes_cannot_frame_a_result() {
         let mut wire = Vec::new();
         let payload = b"\0\0\0\x04pass\xff";
-        stream(&mut wire, |write| {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        stream(&admission, &mut wire, |write| {
             write(payload);
             Ok(())
         })
@@ -153,7 +230,8 @@ mod tests {
     #[test]
     fn flush_even_without_verdict() {
         let mut wire = Vec::new();
-        let result: Result<(), Failure> = stream(&mut wire, |write| {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let result: Result<(), Failure> = stream(&admission, &mut wire, |write| {
             write(b"before timeout");
             Err(invalid().into())
         });
