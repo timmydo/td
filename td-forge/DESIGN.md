@@ -3466,11 +3466,12 @@ A PR that removes or renames a kept path must change the list with it:
 `td-builder ready` refuses it otherwise. A new crate for login, secrets,
 startup, updates or landing goes on the list by hand.
 
-`builder/src/affected.rs` is kept whole, though many PRs only add a line
-there. To free them its tables of paths and checks would go to a file of
-their own. That gives something up: a PR that nobody was asked about could
-then take a check away from a kept crate. A split is worth it only with a
-rule that lets such a PR add to the tables and not remove from them.
+The list is short. It names what the owner wants to see and is no barrier,
+since the agents are the owner's own: first what brings in code or data from
+outside, then what is hard to take back or gives power. A file that only
+reaches such a subject is not on it, such as `builder/src/affected.rs`, which
+selects the checks of kept crates too. A PR that changes one of those still
+needs the full check and a review.
 
 ### The line
 

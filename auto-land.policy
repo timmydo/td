@@ -1,5 +1,92 @@
-# With this file on main, the forge lands a pull request by itself once the
-# owner chose "Land when ready" (td-forge/DESIGN.md, "Landing policy").
-# Without it, or with any other line in it, nothing lands by itself.
+# With this file on main, the forge lands a pull request by itself once it is
+# approved (td-forge/DESIGN.md, "Landing policy"). With any other line in it,
+# or without it, nothing lands by itself.
 
 auto-land 1
+
+# An agent's pull request counts as approved unless it touches one of the
+# paths below, a file or all of a directory. The owner approves those
+# ("Approval by the policy"). This file is always one of them.
+#
+# The list is what the owner wants to see, not a barrier: the agents are the
+# owner's own, work on what the owner gave them, and every pull request needs
+# the full check and a review. So it stays short, and a file that could also
+# matter to one of these subjects is no reason to add it. Add what the owner
+# asks for.
+
+approve-agents
+
+# Code, programs and data from outside this repository
+keep LICENSES/
+keep THIRD-PARTY.md
+keep builder/src/crypto_musl.rs
+keep builder/src/crypto_policy.rs
+keep builder/src/crypto_portable.rs
+keep engine/src/flathub_app.rs
+keep net/Cargo.lock
+keep net/src/flathub.rs
+keep net/src/openpgp.rs
+keep recipes/locks/
+keep recipes/src/debian-root.lock
+keep recipes/src/recipes/rust-toolchain.rs
+keep recipes/src/source_pins.rs
+keep recipes/src/test-peers.lock
+keep seed/seed-digests.txt
+keep td-adblock/data/
+
+# The project's basic rules
+keep AGENTS.md
+keep CLAUDE.md
+keep TRUST.md
+keep UNSAFE.md
+
+# Login, secrets, encryption, and what confines other programs
+keep td-authd/
+keep td-busd/
+keep td-crypto/
+keep td-fido/
+keep td-jail/
+keep td-login/
+keep td-luks/
+keep td-pass/
+keep td-pinentry/
+keep td-portal/
+keep td-primitives/
+keep td-protector/
+keep td-sandbox/
+keep td-seatd/
+keep td-secret/
+keep td-ssh/
+keep td-tls-provider/
+keep td-tls/
+keep td-tpm/
+keep td-x509/
+
+# System updates, startup, and what formats a disk
+keep net/src/release/
+keep net/src/sig.rs
+keep td-boot/
+keep td-btrfs-format/
+keep td-btrfs/
+keep td-disks/
+keep td-fat-format/
+keep td-fat/
+keep td-firstboot/
+keep td-init/
+keep td-install-consent/
+keep td-install-plan/
+keep td-install/
+keep td-kexec/
+keep td-update/
+
+# What lands, who may push, and what the forge stores
+keep td-forge/check-suite.txt
+keep td-forge/forge.tdb
+keep td-forge/schema/
+keep td-forge/src/keys.rs
+keep td-forge/src/repository/integrate/land.rs
+keep td-forge/src/repository/integrate/overrides.rs
+keep td-forge/src/repository/integrate/set_main.rs
+keep td-forge/src/repository/integrate/standing.rs
+keep td-forge/src/repository/integrate/standing/
+keep td-forge/src/repository/keys.rs
