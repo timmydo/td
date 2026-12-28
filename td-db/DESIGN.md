@@ -6277,7 +6277,7 @@ runs or seconds are done, or for ever, printing progress every 10 s
 and a summary line; at the first failure it prints the failure, the
 failing seed and the command that replays it, and exits 1. A usage
 error exits 2. Runs are sequential in one process, so a soak's memory
-is one run's, well under run-capped's 1 GiB data limit.
+is one run's, well under run-capped's data limit.
 
 The gate runs 18 fixed seeds of 400 steps, in three tests of six that
 each must meet crashes and recovery cuts, failed syncs, writes and
@@ -6384,7 +6384,7 @@ under `--dir`, removed on return and on unwinding; the directory must
 be short enough for the server's longest socket path, its admin
 socket's (107 bytes). A full run
 takes about 15 minutes and 600 MiB of disk; the server's data segment
-peaked at 630 MiB with 260 connections, inside run-capped's 1 GiB. The
+peaked at 630 MiB with 260 connections, inside run-capped's limit. The
 gate runs `all --quick` once (`td-db-server/tests/bench.rs`, about 7 s
 in a debug build), checking that every case reports, never a timing;
 the reader crowd stops only once every reader and the writer has

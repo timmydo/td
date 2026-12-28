@@ -386,7 +386,7 @@ const WIDE: Growth = Growth {
 };
 
 /// A store simulated here is held twice, up to 100 MiB each, and a test
-/// binary may hold 1 GiB (`td-builder run-capped`): one at a time.
+/// binary has a limit (`td-builder run-capped`): one at a time.
 fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)

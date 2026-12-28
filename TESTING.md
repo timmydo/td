@@ -41,10 +41,30 @@ reports its original error. This uses Linux `close_range` with
 requires Linux 5.12).
 
 `.cargo/config.toml` points cargo's `runner` at `td-builder run-capped`, so
-every cargo TEST binary runs under a per-process `RLIMIT_DATA` ceiling: 2 GiB
-for `td-builder`/`td-recipe`/`td-engine`, 1 GiB for every other crate. A test
-that allocates without bound reds itself instead of driving the machine
-into swap.
+every cargo TEST binary runs under a per-process `RLIMIT_DATA` ceiling:
+768 MiB, and 160 MiB more for each test the binary may run at once. That
+number is libtest's: `--test-threads`, else `RUST_TEST_THREADS`, else the
+host's CPUs.
+
+| tests at once | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| ceiling, MiB | 928 | 1088 | 1408 | 2048 | 3328 | 5888 |
+
+However many tests are asked for, the rule gives no more than half of the
+machine's memory, but never less than for one test.
+`td-builder`, `td-recipe` and `td-engine` get at least 2 GiB. A test that
+allocates without bound reds itself instead of driving the machine into
+swap. The ceiling follows the tests at once because every running test holds
+its own fixtures, and glibc gives its thread an arena that keeps the most it
+held.
+
+A binary that aborts, or fails after using seven eighths of its ceiling or
+more, ends with a line of `td-builder run-capped` that names the ceiling, the
+tests at once and the most data seen, looked at every 20 ms. The ceiling did
+it if the binary was refused memory (`memory allocation of N bytes failed`)
+or a thread (`Cannot allocate memory`). First find out whether a test holds
+more than it needs. A process that a test starts inherits the ceiling as its
+own and is not named.
 
 This means `cargo test`, `cargo run` and `cargo bench` need
 `target/release/td-builder` to exist. Build it first — the command AGENTS.md
@@ -63,18 +83,29 @@ which is what keeps `td-builder check` and each gate's own larger allowance
 untouched.
 
 `TD_RUN_CAPPED_MIB=<mib>` raises or lowers the ceiling for one run. It cannot
-remove it: `0` is refused. If a crate genuinely needs more, raise its entry
-rather than teaching people to switch the ceiling off. A suite whose data
-grows with how many tests run at once, which libtest takes from the
-host's cores, pins its threads instead (`test-args` and `gate-test-args`,
-as td-db, td-layout and td-install do): a higher ceiling only moves the
-core count at which it fails.
+remove it: `0` is refused. If tests genuinely need more, change the rule in
+`builder/src/run_capped.rs` rather than teaching people to switch the
+ceiling off. A suite needs no pin of its threads to stay under the ceiling,
+which grows with them. Some still have one (`test-args` and
+`gate-test-args`).
 
 The workspace runs several test binaries in one Cargo command. On
 hosts with more than 16 available CPUs, the runner defaults only the
 `td-recipe-eval` test binary to 16 libtest threads. An explicit
 `--test-threads` or `RUST_TEST_THREADS` takes precedence. This reduces
-memory use during parallel catalog tests. The 2 GiB ceiling still applies.
+memory use during parallel catalog tests; the ceiling follows the 16.
+
+The ceiling is each process's own, so what binaries running side by side may
+hold together is a sum. A check guest runs at most four preflight lanes, each
+one binary at a time. With 16 CPUs and 40 GiB that is four times 3328 MiB,
+13 GiB. A lane there has 4 GiB of the pool's 30 for its two build jobs
+(`CHECKS.md`, "Preflight lanes"), so a binary at its ceiling fits what its
+lane holds, and a gate's binary is under the gate's own limit, at most 4 GiB.
+Processes that tests start each have the ceiling again; the sum of those is
+not bounded by it. For them a guest looks at the memory that is really free:
+no lane starts a command beside a running one while less than the reserve, a
+quarter of the RAM, is available, and the host cancels the request when half
+the reserve is left (`CHECKS.md`, "Check host memory pool").
 
 Doctests do not reach the runner and run uncapped — cargo wires a runner into
 rustdoc only when cross-compiling.

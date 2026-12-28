@@ -355,7 +355,7 @@ pub fn child(args: &[String]) -> ExitCode {
         eprintln!("td-builder test-root-child: missing test executable");
         return ExitCode::FAILURE;
     };
-    match crate::run_capped::test_command(program, rest).status() {
+    match crate::run_capped::run_test(program, rest) {
         Ok(status) => exit_code(status),
         Err(error) => {
             eprintln!("td-builder test-root-child: {error}");

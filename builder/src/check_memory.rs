@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use td_engine::allocation;
 
+use crate::run_capped::meminfo_value_bytes;
+
 /// The CPUs this process may run on, 1 when the count cannot be read: what a
 /// job budget is divided over. Engine-side, since a build's hosted job count
 /// is one caller (see `engine_set`); the gate runner is the other.
@@ -859,19 +861,6 @@ fn memory_admission_bytes(global_reserve: u64) -> Option<u64> {
         );
     }
     Some(available)
-}
-
-fn meminfo_value_bytes(prefix: &str) -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let value = text
-        .lines()
-        .find_map(|line| line.strip_prefix(prefix))?
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    value.checked_mul(1024)
 }
 
 fn current_cgroup_ancestors() -> Option<Vec<PathBuf>> {
