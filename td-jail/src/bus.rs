@@ -357,7 +357,7 @@ fn within<T: Send + 'static>(
 /// inherit phase two's unbounded inline fallback. If resource exhaustion
 /// prevents the helper, refusing the application preserves the advertised
 /// deadline and leaves no launch resources behind.
-fn within_required<T: Send + 'static>(
+pub(crate) fn within_required<T: Send + 'static>(
     budget: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<Option<T>> {

@@ -328,6 +328,7 @@ mod tests {
             ("desktop.rs", include_str!("desktop.rs")),
             ("screenshot.rs", include_str!("screenshot.rs")),
             ("server.rs", include_str!("server.rs")),
+            ("session.rs", include_str!("session.rs")),
         ] {
             let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
             assert_eq!(

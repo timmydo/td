@@ -194,6 +194,14 @@ deferring them. The shape:
   say so rather than looking like an unexplained failure or slowdown.
   A browser's stage 1 opens the three files before it leaves the host's root
   (`applications/jail.md`, "Security keys while a browser runs").
+- A product jail carries abnormal entry status back through its waiters.
+  A memory kill in the leaf takes precedence over the entry status.
+  After reaping, the outer waiter has host filesystem access even for
+  browsers. It spends at most a second trying to report a fixed reason
+  to the compositor's application-exit socket (td-compositor/DESIGN.md,
+  "Dedicated compositor socket ownership"). The jail passes no application
+  data or diagnostics. Normal exit, hangup, interrupt and termination are
+  quiet. A kill without evidence of a memory limit is reported as a kill.
 - On the desktop, td-svc's early OOM killer (`td-svc/DESIGN.md` §12) may
   end an instance whole through its leaf's `cgroup.kill` when the machine,
   not the app, runs short. `memory.events` does not record that kill; the

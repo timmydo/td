@@ -287,7 +287,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = write_stderr_line(&format!("td-jail: {error}"));
-            ExitCode::FAILURE
+            ExitCode::from(transition::failure_code(&error))
         }
     }
 }

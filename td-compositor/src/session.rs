@@ -51,7 +51,7 @@ impl SocketPolicy {
         if self == Self::Private {
             return Ok(());
         }
-        self.admit_uid(sys::peer_uid(stream)?, application_policy)
+        self.admit_uid(session_peer(stream)?, application_policy)
     }
 
     /// The decision on a kernel peer UID. The application policy is asked
@@ -65,20 +65,94 @@ impl SocketPolicy {
             return Ok(());
         }
         if self == Self::ApplicationSession && uid != HUMAN_UID {
-            return require_application(uid, policy()?);
+            return require_application(uid, policy()?).map(drop);
         }
         require_human(uid)
     }
 }
 
-fn require_application(uid: u32, policy: &crate::app_policy::Policy) -> Result<(), String> {
-    if policy.owner() == HUMAN_UID && policy.declaration_for_uid(uid).is_some() {
-        Ok(())
-    } else {
-        Err(format!(
-            "compositor application socket refuses peer uid {uid}"
-        ))
+fn session_peer(stream: &UnixStream) -> Result<u32, String> {
+    let uid = sys::peer_uid(stream)?;
+    Ok(uid)
+}
+
+fn require_application(uid: u32, policy: &crate::app_policy::Policy) -> Result<&str, String> {
+    if policy.owner() == HUMAN_UID {
+        if let Some(declaration) = policy.declaration_for_uid(uid) {
+            return Ok(&declaration.application);
+        }
     }
+    Err(format!(
+        "compositor application socket refuses peer uid {uid}"
+    ))
+}
+
+fn exit_reason(mut stream: &UnixStream) -> Option<&'static str> {
+    let started = Instant::now();
+    let mut bytes = [0; 2];
+    let mut used = 0;
+    while used < bytes.len() {
+        let remaining = Duration::from_secs(1).checked_sub(started.elapsed())?;
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        match stream.read(bytes.get_mut(used..)?) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    match bytes.get(..used)? {
+        b"M" => Some("ended at its memory limit"),
+        b"C" => Some("crashed"),
+        b"K" => Some("was killed"),
+        b"F" => Some("exited with an error"),
+        _ => None,
+    }
+}
+
+fn show_exit(runtime: &mut crate::runtime::Runtime, name: &str, reason: &str) {
+    let display = runtime.launcher_row(name).map_or(name, |row| &row.display);
+    let mut storage = [0; 512];
+    if let Ok(text) =
+        crate::allocation::format_into(&mut storage, format_args!("{display} {reason}"))
+    {
+        let _ = runtime.input_notice(text);
+    }
+}
+
+pub(crate) fn watch_exits(
+    path: &Path,
+    runtime: std::sync::Arc<std::sync::Mutex<crate::runtime::Runtime>>,
+) -> Result<(), String> {
+    let policy = application_policy()?;
+    let listener =
+        crate::server::bind_listener(path, "application exit", SocketPolicy::ApplicationSession)?;
+    std::thread::Builder::new()
+        .spawn(move || {
+            crate::socket::serve_connections(listener.incoming(), "application exit", |stream| {
+                let Ok(name) =
+                    session_peer(&stream).and_then(|uid| require_application(uid, policy))
+                else {
+                    return Ok(());
+                };
+                if let Some(reason) = exit_reason(&stream) {
+                    if let Ok(mut runtime) = runtime.lock() {
+                        show_exit(&mut runtime, name, reason);
+                    }
+                }
+                Ok(())
+            });
+        })
+        .map(drop)
+        .map_err(|error| {
+            let _ = std::fs::remove_file(path);
+            let alloc = crate::allocation::Alloc::UNLIMITED;
+            crate::allocation::format_in(
+                &alloc,
+                format_args!("application exit listener unavailable: {error}"),
+            )
+            .unwrap_or_default()
+        })
 }
 
 fn require_human(uid: u32) -> Result<(), String> {
@@ -357,12 +431,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_exit_can_only_give_a_reason_for_its_own_application() {
+        let dir = crate::temp_dir::TempDir::new("application-exit").unwrap();
+        let fb = crate::framebuffer::Framebuffer::test_file(&dir.path().join("fb"), 800, 600, 3200)
+            .unwrap();
+        let mut runtime = crate::runtime::Runtime::new(fb);
+        runtime.set_launcher_table(crate::launcher_table::tests::image());
+        let reason = |bytes: &[u8]| {
+            let (mut tx, rx) = UnixStream::pair().unwrap();
+            tx.write_all(bytes).unwrap();
+            drop(tx);
+            exit_reason(&rx)
+        };
+        assert_eq!(reason(b""), None);
+        assert_eq!(reason(b"Mmail"), None);
+        assert_eq!(reason(b"?"), None);
+        assert_eq!(reason(b"K"), Some("was killed"));
+        assert_eq!(reason(b"F"), Some("exited with an error"));
+        show_exit(&mut runtime, "firefox", reason(b"M").unwrap());
+        assert_eq!(
+            runtime.take_notice().as_deref(),
+            Some("Firefox ended at its memory limit")
+        );
+        show_exit(&mut runtime, "mail", reason(b"C").unwrap());
+        assert_eq!(runtime.take_notice().as_deref(), Some("Mail crashed"));
+        runtime.enable_attention(true);
+        runtime.lock_session(&crate::input::test_origin()).unwrap();
+        show_exit(&mut runtime, "mail", reason(b"C").unwrap());
+        assert!(!runtime.has_notice());
+    }
+
+    #[test]
     fn application_display_admission_does_not_grant_human_control() {
         let policy = crate::app_policy::Policy::from_tables(
             "td-bus-applications-v2\t1000\nfirefox\tservice\torg.mozilla.firefox\nmail\tservice\t\n",
             "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\n",
         )
         .unwrap();
+        assert_eq!(require_application(65536, &policy).unwrap(), "firefox");
         for uid in [65536, 65537] {
             assert!(require_application(uid, &policy).is_ok());
             assert!(require_human(uid).is_err());

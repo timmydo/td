@@ -5164,11 +5164,63 @@ fn require_single_survivor_signal(
     Ok(())
 }
 
+// Only the waiting parent still has the host root when a browser dies.
+// Keep diagnostics out of the notice protocol.
+const MEMORY_EXIT: u8 = 2;
+const CRASH_EXIT: u8 = 3;
+const FAILURE_EXIT: u8 = 4;
+const KILLED_EXIT: u8 = 5;
+
+#[derive(Debug)]
+struct ApplicationEnd {
+    code: u8,
+    diagnostic: String,
+}
+
+impl std::fmt::Display for ApplicationEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.diagnostic)
+    }
+}
+
+impl std::error::Error for ApplicationEnd {}
+
+pub(crate) fn failure_code(error: &io::Error) -> u8 {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ApplicationEnd>())
+        .map_or(1, |e| e.code)
+}
+
+fn entry_code(status: i32) -> u8 {
+    match sys::wait_signal(status) {
+        Some(1 | 2 | sys::SIGTERM) => 1,
+        Some(sys::SIGKILL) => KILLED_EXIT,
+        Some(_) => CRASH_EXIT,
+        None => FAILURE_EXIT,
+    }
+}
+
+fn report_exit(code: i32) {
+    let byte = match u8::try_from(code) {
+        Ok(MEMORY_EXIT) => b'M',
+        Ok(CRASH_EXIT) => b'C',
+        Ok(FAILURE_EXIT) => b'F',
+        Ok(KILLED_EXIT) => b'K',
+        _ => return,
+    };
+    let _ = crate::bus::within_required(Duration::from_secs(1), move || {
+        UnixStream::connect("/run/td-compositor/1000/application-exit")?.write_all(&[byte])
+    });
+}
+
 pub fn spawn_application_session<I>(argv0: OsString, arguments: I) -> io::Result<()>
 where
     I: IntoIterator<Item = OsString>,
 {
     let executable = std::env::current_exe()?;
+    let product = crate::application_launch_kind(authority::application_name(&argv0)?, None)
+        == Some(crate::ApplicationLaunchKind::Product);
     let mut command = Command::new(executable);
     command
         .arg(APPLICATION_SESSION_ARG)
@@ -5181,6 +5233,9 @@ where
     if status.success() {
         Ok(())
     } else if let Some(code) = status.code() {
+        if product {
+            report_exit(code);
+        }
         std::process::exit(code)
     } else if let Some(signal) = status.signal() {
         std::process::exit(128_i32.saturating_add(signal))
@@ -6808,12 +6863,12 @@ fn run_application(
     };
     let child = spawn_entry(working_directory, &mut start)
         .map_err(|e| io::Error::other(format!("launch application entry {entry}: {e}")))?;
-    reap_entry(child)
+    reap_entry(child, true)
 }
 
 /// Waits as PID 1 for the entry, reaping whatever else ends meanwhile,
 /// then terminates and reaps the survivors; the entry's status decides.
-fn reap_entry(child: Child) -> io::Result<()> {
+fn reap_entry(child: Child, application: bool) -> io::Result<()> {
     let application_pid = i32::try_from(child.id())
         .map_err(|e| io::Error::other(format!("application PID is invalid: {e}")))?;
     drop(child);
@@ -6837,12 +6892,20 @@ fn reap_entry(child: Child) -> io::Result<()> {
     };
     match (application_status, cleanup_error) {
         (Some(0), None) => Ok(()),
-        (Some(status), None) => Err(io::Error::other(format!(
-            "application entry returned raw status {status:#x}"
-        ))),
-        (Some(status), Some(error)) => Err(io::Error::other(format!(
-            "application entry returned raw status {status:#x}; survivor cleanup failed: {error}"
-        ))),
+        (Some(status), None) => Err(io::Error::other(ApplicationEnd {
+            code: if application { entry_code(status) } else { 1 },
+            diagnostic: format!("application entry returned raw status {status:#x}"),
+        })),
+        (Some(status), Some(error)) => Err(io::Error::other(ApplicationEnd {
+            code: if application && status != 0 {
+                entry_code(status)
+            } else {
+                1
+            },
+            diagnostic: format!(
+                "application entry returned raw status {status:#x}; survivor cleanup failed: {error}"
+            ),
+        })),
         (None, _) => Err(io::Error::other(
             "application entry disappeared without a wait status",
         )),
@@ -7347,6 +7410,7 @@ pub fn launch_application(
         crate::write_stderr_line(HOST_DEGRADATION_WAYLAND)?;
     }
 
+    let mut exit = 1;
     let launch_result = (|| -> io::Result<()> {
         sys::unshare_namespaces(application.isolate_network).map_err(|error| {
             if application.host_mode {
@@ -7562,6 +7626,12 @@ pub fn launch_application(
         let status = child.wait()?;
         drop(proof_writer);
         if !status.success() {
+            exit = match status.code().and_then(|n| u8::try_from(n).ok()) {
+                Some(code @ (CRASH_EXIT | FAILURE_EXIT | KILLED_EXIT)) => code,
+                _ if status.signal() == Some(sys::SIGKILL) => KILLED_EXIT,
+                _ if status.signal().is_some() => CRASH_EXIT,
+                _ => 1,
+            };
             let detail = response.trim();
             if !detail.is_empty() {
                 return Err(io::Error::other(format!(
@@ -7588,18 +7658,26 @@ pub fn launch_application(
                 .ended_by_memory(application.resources.memory_max_bytes)
                 .map(|reason| format!("{reason}: "))
                 .unwrap_or_default();
-            Err(io::Error::other(format!(
-                "{reason}{error}; application cgroup diagnostics: {}",
-                report.diagnostic()
-            )))
+            Err(io::Error::other(ApplicationEnd {
+                code: if reason.is_empty() { exit } else { MEMORY_EXIT },
+                diagnostic: format!(
+                    "{reason}{error}; application cgroup diagnostics: {}",
+                    report.diagnostic()
+                ),
+            }))
         }
+        (Err(error), Ok(None)) if exit != 1 => Err(io::Error::other(ApplicationEnd {
+            code: exit,
+            diagnostic: crate::text_in(admission, format_args!("{error}"))?,
+        })),
         (Err(error), Ok(None)) => Err(error),
         (Ok(()), Err(error)) => Err(io::Error::other(format!(
             "application exited successfully but cgroup cleanup failed: {error}"
         ))),
-        (Err(launch), Err(cgroup)) => Err(io::Error::other(format!(
-            "{launch}; application cgroup cleanup: {cgroup}"
-        ))),
+        (Err(launch), Err(cgroup)) => Err(io::Error::other(ApplicationEnd {
+            code: exit,
+            diagnostic: format!("{launch}; application cgroup cleanup: {cgroup}"),
+        })),
     }
 }
 
@@ -9432,7 +9510,7 @@ fn run_stage2_workspace(
         io::Error::other(format!("launch workspace entry {}: {e}", entry.display()))
     })?;
     drop(command);
-    reap_entry(child)
+    reap_entry(child, false)
 }
 
 #[cfg(test)]
@@ -12951,6 +13029,20 @@ mod tests {
         let long = format!("{}\n", "9".repeat(KILL_REAPS_REPORT_LIMIT as usize + 1));
         let mut long = long.as_bytes();
         assert!(read_report_line(&mut long, "role").is_err());
+    }
+
+    #[test]
+    fn application_exit_types_do_not_depend_on_diagnostic_text() {
+        assert_eq!(entry_code(11 | 0x80), CRASH_EXIT);
+        assert_eq!(entry_code(7 << 8), FAILURE_EXIT);
+        assert_eq!(entry_code(sys::SIGTERM), 1);
+        assert_eq!(entry_code(sys::SIGKILL), KILLED_EXIT);
+        assert_eq!(failure_code(&io::Error::other("out of memory")), 1);
+        let error = io::Error::other(ApplicationEnd {
+            code: MEMORY_EXIT,
+            diagnostic: "test".into(),
+        });
+        assert_eq!(failure_code(&error), MEMORY_EXIT);
     }
 
     #[test]

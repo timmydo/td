@@ -2094,7 +2094,8 @@ active unconfined uid-1000 peer can keep a slot live; the private path and
 application jail remain the isolation boundary.
 
 Every listener of the compositor, these two, the protected one, control,
-readiness, remote desktop and the agent's picture, accepts through
+readiness, application exit, remote desktop and the agent's picture,
+accepts through
 `socket::serve_connections`. A failed accept or a connection the system has
 no thread for is logged at most once a minute, and the listener waits 100 ms
 and goes on, without a limit: a full descriptor table or a kernel short of
@@ -8133,6 +8134,16 @@ first. The portal keeps its dialog buffers in its own 0700 runtime and
 transfers descriptors directly. The physical attention screen below
 supplies immutable enrollment and unlock presentations before token I/O. Host-development direct mode retains its
 private socket permissions.
+
+In authority mode the advisory application-exit socket in the same
+directory accepts only application peers from the deployment policy.
+The kernel peer UID selects the application name and the launcher table
+supplies its display name when present. Only one byte followed by EOF
+within bounded reads is understood (M for memory limit, C for crash,
+K for killed, F for failure). No text, command or identifier crosses
+this socket. One worker reads reports before taking the runtime lock.
+The unlocked bar shows the notice as for a hotplug event. Delivery is
+best effort and confers no authority.
 
 The session policy is the only additional caller of the existing
 peer-UID wrapper. Public Wayland uses application-session admission;

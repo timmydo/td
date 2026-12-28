@@ -751,6 +751,12 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?
             .initialize_backlight();
+        if let Err(error) = session::watch_exits(
+            &options.socket.with_file_name("application-exit"),
+            Arc::clone(&runtime),
+        ) {
+            eprintln!("td-compositor: {error}");
+        }
     }
     let inputs = input::start(&options.input, Arc::clone(&runtime), launches)?;
     // FATAL, like the Wayland listeners and unlike the status bar below. An
