@@ -933,7 +933,7 @@ impl Https<'_> {
         // Network owns shutdown: an early worker exit would look like failure.
         while !done.load(Ordering::Acquire) {
             let mut retry = false;
-            let (before, mut passed, mut served) = (last, false, false);
+            let (mut passed, mut served) = (false, false);
             for (index, cell) in slots.iter().enumerate() {
                 if !cell.owned(Owner::Tls) {
                     continue;
@@ -958,6 +958,8 @@ impl Https<'_> {
                     continue;
                 }
                 served = true;
+                // Another one has its turn now.
+                last = None;
                 let mut given_up = false;
                 let result = (|| {
                     let began = self.clock.monotonic()?;
@@ -974,7 +976,10 @@ impl Https<'_> {
                         };
                         let now = self.clock.monotonic()?;
                         let turn = now.0.saturating_sub(began.0);
-                        if turn >= HANDSHAKE_TURN_MS && handshake_waits(slots, index) {
+                        if turn >= HANDSHAKE_TURN_MS
+                            && self.handshakes.available() == 0
+                            && handshake_waits(slots, index)
+                        {
                             given_up = true;
                             return Err(Error::Deadline);
                         }
@@ -1010,12 +1015,10 @@ impl Https<'_> {
                     cell.leave_worker(slot, control);
                 }
             }
-            if passed {
-                retry = true;
-                // Nobody else came in all of this pass.
-                if !served && before == last {
-                    last = None;
-                }
+            retry |= passed;
+            // Nobody else came in all of this pass.
+            if !served {
+                last = None;
             }
             if done.load(Ordering::Acquire) {
                 break;

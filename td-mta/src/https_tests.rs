@@ -234,7 +234,7 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
         .plan(&resource, WorkLimits::default(), ViewMode::OnlineBackground)
         .unwrap();
     let timeouts = NetworkLimits::default().plan(&admission).unwrap();
-    let clock = now();
+    let clock = still();
     let handshakes = HandshakePool::new(2).unwrap();
     let ready = AtomicBool::new(false);
     let (producer, log) = crate::application_log::Producer::new(
@@ -310,6 +310,20 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                     _ => false,
                 });
                 drop(stalled);
+                // One that is slow keeps its permit while others get through
+                // with the free one.
+                let mut slow = TcpStream::connect(address).unwrap();
+                slow.write_all(&[22]).unwrap();
+                wait(|| handshakes.available() == 1);
+                clock.1.fetch_add(2_500, Ordering::Relaxed);
+                for _ in 0..20 {
+                    client(address, &lease, &clock).abort();
+                }
+                slow.set_nonblocking(true).unwrap();
+                let open = slow.read(&mut [0]);
+                assert!(open.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
+                drop(slow);
+                wait(|| handshakes.available() == 2);
                 // Two that hang keep both workers and permits only until another waits.
                 let mut hanging = [(); 2].map(|()| {
                     let mut socket = TcpStream::connect(address).unwrap();
