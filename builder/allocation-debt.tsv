@@ -2182,9 +2182,9 @@ td-mail/src/attach.rs	allocation-macro	12
 td-mail/src/attach.rs	unchecked-growth-or-clone	3
 td-mail/src/backend.rs	allocating-constructor	4
 td-mail/src/backend.rs	allocating-conversion	136
-td-mail/src/backend.rs	allocation-macro	40
+td-mail/src/backend.rs	allocation-macro	41
 td-mail/src/backend.rs	heap-owner	4
-td-mail/src/backend.rs	unchecked-growth-or-clone	134
+td-mail/src/backend.rs	unchecked-growth-or-clone	135
 td-mail/src/cache.rs	allocating-constructor	2
 td-mail/src/cache.rs	allocating-conversion	21
 td-mail/src/cache.rs	allocation-macro	9

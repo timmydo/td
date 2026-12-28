@@ -1380,32 +1380,34 @@ fn test_send_draft_submits_through_jmap_and_retires_the_draft() {
     );
 
     // The same, but the first send was still at work and files the copy
-    // under Sent just before it would be removed: it stays, and counts.
-    std::fs::write(
-        &other,
-        "From: test@example.com\nTo: nobody@refuse.invalid\nSubject: [lose] [late]\n--text follows this line--\nhi\n",
-    )
-    .expect("draft");
-    let send = json!({"command": "send_draft", "path": other.to_string_lossy()});
-    let resp = h.send(send.clone());
-    assert!(
-        text(&resp["error"]).contains("the answer was lost"),
-        "{resp}"
-    );
-    let late_id = h
-        .server()
-        .created_emails()
-        .last()
-        .expect("created")
-        .0
-        .clone();
-    let resp = h.send(send);
-    assert!(resp["ok"].is_true(), "{resp}");
-    assert_eq!(text(&resp["email_id"]), late_id);
-    assert_eq!(
-        h.server().email_state(&late_id),
-        Some(("mbox-sent".to_string(), true, false))
-    );
+    // under Sent just before it would be removed: it stays, and counts. So
+    // does one that is sent in the folder it was made in.
+    for (name, subject, folder) in [
+        ("td-mail-draft-9-40.eml", "[late]", "mbox-sent"),
+        ("td-mail-draft-9-41.eml", "[late here]", "mbox-drafts"),
+    ] {
+        let late = drafts.join(name);
+        let draft = format!(
+            "From: test@example.com\nTo: nobody@refuse.invalid\nSubject: [lose] {subject}\n--text follows this line--\nhi\n"
+        );
+        std::fs::write(&late, draft).expect("draft");
+        let send = json!({"command": "send_draft", "path": late.to_string_lossy()});
+        let resp = h.send(send.clone());
+        assert!(!resp["ok"].is_true(), "{resp}");
+        assert!(
+            text(&resp["error"]).contains("the answer was lost"),
+            "{resp}"
+        );
+        let created = h.server().created_emails();
+        let late_id = created.last().expect("created").0.clone();
+        let resp = h.send(send);
+        assert!(resp["ok"].is_true(), "{subject}: {resp}");
+        assert_eq!(text(&resp["email_id"]), late_id);
+        assert_eq!(
+            h.server().email_state(&late_id),
+            Some((folder.to_string(), true, false))
+        );
+    }
 
     // A draft outside a drafts directory is never retired, so the send
     // that went takes its record with it rather than leaving it to
@@ -1502,16 +1504,18 @@ fn test_send_draft_submits_through_jmap_and_retires_the_draft() {
             .and_then(|left| left.strip_suffix(" seconds"))
             .expect(error);
         let left: i64 = left.parse().expect("seconds");
-        let begun = now - ago.max(0);
         // The answer itself may have taken some seconds.
         let waited = 120 - left - ago.max(0);
         assert!((0..=30).contains(&waited), "{ago}: {error}");
         assert_eq!(h.server().submissions().len(), sent_before);
         assert!(early.exists());
+        // The server is asked about the time of the send as before.
         let record = std::fs::read_to_string(&early_record).expect("record");
-        let since = record.lines().find_map(|line| line.strip_prefix("since "));
-        let since: i64 = since.expect("since").parse().expect("since");
-        assert!((begun..=begun + 60).contains(&since), "{ago}: {record}");
+        assert!(record.contains(&format!("\nsince {}\n", now - ago)));
+        let waits = record.lines().find_map(|l| l.strip_prefix("waits-since "));
+        assert_eq!(waits.is_some(), ago < 0, "{record}");
+        let begun = waits.map_or(now, |at| at.parse().expect("seconds"));
+        assert!((now..=now + 30).contains(&begun), "{ago}: {record}");
     }
     attempt(td_civil_std::now_unix() - 130);
     let resp = h.send(json!({"command": "send_draft", "path": early.to_string_lossy()}));

@@ -1633,6 +1633,21 @@ impl JmapClient {
     /// server makes the deletion only in the state the folder was read in,
     /// so a move on another device is never overtaken.
     pub fn destroy_email_in(&self, folder: &str, id: &str) -> Result<Option<Email>, JmapError> {
+        self.destroy_held(folder, id, false)
+    }
+
+    /// The same for a message that also has to be a draft still. One that
+    /// was sent may stay in the folder it was made in.
+    pub fn destroy_draft_in(&self, folder: &str, id: &str) -> Result<Option<Email>, JmapError> {
+        self.destroy_held(folder, id, true)
+    }
+
+    fn destroy_held(
+        &self,
+        folder: &str,
+        id: &str,
+        draft: bool,
+    ) -> Result<Option<Email>, JmapError> {
         self.require_writable()?;
         let ids = [id.to_string()];
         for _ in 0..STATE_TRIES {
@@ -1642,9 +1657,10 @@ impl JmapClient {
             };
             let response = self.call(request(
                 "Email/get",
-                json!({"accountId": self.account_id, "ids": ids, "properties": ["id", "mailboxIds"]}),
+                json!({"accountId": self.account_id, "ids": ids,
+                    "properties": ["id", "mailboxIds", "keywords"]}),
             ))?;
-            let Some((state, held)) = self.held_in(&response, folder, id)? else {
+            let Some((state, held)) = self.held_in(&response, folder, id, draft)? else {
                 // Already gone, which is what was asked.
                 return Ok(None);
             };
@@ -1670,12 +1686,14 @@ impl JmapClient {
     }
 
     /// The state an `Email/get` of one message answered in and whether the
-    /// message is in `folder`; none if there is no such message.
+    /// message is in `folder`, and a `draft` if that is asked; none if there
+    /// is no such message.
     fn held_in<'a>(
         &self,
         response: &'a JmapResponse,
         folder: &str,
         id: &str,
+        draft: bool,
     ) -> Result<Option<(&'a str, bool)>, JmapError> {
         let reply = response
             .method_responses
@@ -1695,7 +1713,12 @@ impl JmapClient {
         if let Some(email) = list.iter().find(|email| email.get("id").is_some_and(named)) {
             let folders = email.get("mailboxIds").ok_or_else(invalid)?;
             folders.as_object().ok_or_else(invalid)?;
-            let held = folders.get(folder).and_then(Json::as_bool) == Some(true);
+            let mut held = folders.get(folder).and_then(Json::as_bool) == Some(true);
+            if draft {
+                let keywords = email.get("keywords").ok_or_else(invalid)?;
+                keywords.as_object().ok_or_else(invalid)?;
+                held &= keywords.get("$draft").and_then(Json::as_bool) == Some(true);
+            }
             return Ok(Some((state, held)));
         }
         let missing = reply.1.get("notFound").and_then(Json::as_array);

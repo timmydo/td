@@ -3537,6 +3537,7 @@ fn send_draft(client: &JmapClient, path: &Path) -> Result<SentDraft, String> {
         identity_id: identity.id.clone(),
         create_in: Some(create_in.clone()),
         sent: sent.as_ref().map(|(id, _)| id.clone()),
+        waits: None,
     };
     write_lost(path, &attempt).map_err(|e| {
         format!(
@@ -3614,6 +3615,9 @@ struct LostSend {
     identity_id: String,
     create_in: Option<String>,
     sent: Option<String>,
+    /// When a wait for the server began that is not from `since`, because
+    /// the clock was set back.
+    waits: Option<i64>,
 }
 
 /// The most a lost send's record is read to.
@@ -3632,6 +3636,9 @@ impl LostSend {
         if let Some(id) = &self.sent {
             record.push_str(&format!("sent {id}\n"));
         }
+        if let Some(at) = self.waits {
+            record.push_str(&format!("waits-since {at}\n"));
+        }
         record
     }
 
@@ -3641,7 +3648,7 @@ impl LostSend {
     /// twice, or sent is present without create-in.
     fn from_record(text: &str) -> Option<Self> {
         let (mut message_id, mut since, mut identity_id) = (None, None, None);
-        let (mut create_in, mut sent) = (None, None);
+        let (mut create_in, mut sent, mut waits) = (None, None, None);
         for line in text.lines() {
             let (key, value) = line.split_once(' ')?;
             if value.is_empty() || value.chars().any(char::is_control) {
@@ -3653,6 +3660,7 @@ impl LostSend {
                 "identity" if identity_id.is_none() => identity_id = Some(value.to_string()),
                 "create-in" if create_in.is_none() => create_in = Some(value.to_string()),
                 "sent" if sent.is_none() => sent = Some(value.to_string()),
+                "waits-since" if waits.is_none() => waits = Some(value.parse().ok()?),
                 _ => return None,
             }
         }
@@ -3665,6 +3673,7 @@ impl LostSend {
             identity_id: identity_id?,
             create_in,
             sent,
+            waits,
         })
     }
 }
@@ -3841,7 +3850,7 @@ fn settle_lost_send(
         let ids: std::collections::BTreeSet<String> =
             copies.iter().map(|copy| copy.id.clone()).collect();
         for id in &ids {
-            let filed = client.destroy_email_in(create_in, id).map_err(|e| {
+            let filed = client.destroy_draft_in(create_in, id).map_err(|e| {
                 format!(
                     "the copy the server made of the unsent draft, {id}, could not be removed: {e}"
                 )
@@ -3875,9 +3884,10 @@ fn settle_lost_send(
     // Perhaps no copy was made yet. A clock that was set back does not tell
     // how long ago the send was, so the wait begins now.
     let now = td_civil_std::now_unix();
-    let age = now.saturating_sub(lost.since);
+    let age = now.saturating_sub(lost.waits.unwrap_or(lost.since));
     if age < 0 {
-        lost.since = now;
+        // The server is still asked about the time of the send.
+        lost.waits = Some(now);
         write_lost(path, lost).map_err(|_| {
             manual("the clock was set back since the earlier send, whose record cannot be renewed")
         })?;
@@ -5751,6 +5761,7 @@ mod tests {
             identity_id: "id-1".to_string(),
             create_in: Some("drafts-1".to_string()),
             sent: Some("sent-1".to_string()),
+            waits: Some(1_600_000_000),
         };
         write_lost(&draft, &lost).unwrap();
         assert_eq!(

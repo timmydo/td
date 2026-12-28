@@ -1351,13 +1351,15 @@ impl MockJmapServer {
                         let mut guard = state.lock().unwrap();
                         guard.read_calls.push(args.clone());
                         // A subject marked [late] is sent the moment its
-                        // folder is asked for.
-                        if args["properties"] == json!(["id", "mailboxIds"]) {
+                        // folder is asked for. [late here] leaves it there,
+                        // as for an account without drafts.
+                        if args["properties"] == json!(["id", "mailboxIds", "keywords"]) {
                             for id in &requested_ids {
                                 let email = guard.emails.get_mut(*id);
-                                if let Some(email) = email.filter(|e| e.subject.contains("[late]"))
-                                {
-                                    email.mailbox_id = "mbox-sent".into();
+                                if let Some(email) = email.filter(|e| e.subject.contains("[late")) {
+                                    if email.subject.contains("[late]") {
+                                        email.mailbox_id = "mbox-sent".into();
+                                    }
                                     email.is_draft = false;
                                 }
                             }
