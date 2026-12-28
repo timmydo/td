@@ -583,7 +583,10 @@ fn a_restored_store_sends_nothing_that_waited() {
 fn a_restored_store_gives_up_on_each_message_that_waited() {
     let mut site = Site::new();
     let ids: Vec<_> = (0..12).map(|_| message(&site)).collect();
-    let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
+    // The time to open it is not what all of that has to fit in.
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut owner = Owner::open(site.service().store, end, true).unwrap();
+    std::thread::sleep(end.saturating_duration_since(Instant::now()));
     assert_eq!(owner.release().unwrap().undecided, 24);
     let epoch = *owner.epoch.as_bytes();
     drop(owner);

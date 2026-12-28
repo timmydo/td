@@ -487,7 +487,8 @@ store open and ends with the machine's next restart. What it changes:
   server may have sent it after the backup was made, and nothing in the backup
   can tell. So none of them stays in the queue: each is closed as undecided,
   and its sender finds a report in the Inbox and sends it again if it is
-  missing. No command releases them.
+  missing. No command releases them. However many there are, the restore goes on
+  while the store takes each change within a minute.
 - Every device password is revoked, since one may have been revoked after the
   backup. Make new ones with `device-create`.
 - The store gets a new identity, so nothing that a service of the old server

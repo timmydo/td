@@ -13,8 +13,6 @@ use td_mta::{
     tddb::{Owner, Store},
 };
 
-/// How long giving up on what waited in a backup may take.
-const RELEASE: Duration = Duration::from_secs(15 * 60);
 /// How long a store server may take to start.
 const START: Duration = Duration::from_secs(60);
 /// Room on the disk that nothing should need. The server works on while a
@@ -299,7 +297,7 @@ impl Context<'_> {
             run: &server.run,
             ..self.store
         };
-        let mut owner = Owner::open(restored, Instant::now() + RELEASE, true)?;
+        let mut owner = Owner::open(restored, Instant::now() + super::TIME, true)?;
         let released = owner.release()?;
         drop(owner);
         server.stop(options)?;

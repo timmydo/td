@@ -156,6 +156,12 @@ impl<'a> Owner<'a> {
         Ok(owner)
     }
 
+    /// Begin anew, for changes that end by `end`.
+    pub(super) fn over(&mut self, end: Instant) {
+        self.db = None;
+        self.end = end;
+    }
+
     pub(super) fn db(&mut self) -> Result<&mut Writer<'a, RoleSocket>, Error> {
         if self.db.is_none() {
             let db = self

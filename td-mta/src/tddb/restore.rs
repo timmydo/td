@@ -8,10 +8,15 @@ use super::{
     service::{capacity, client_error, id, uint},
 };
 use crate::ports::Error;
+use std::time::{Duration, Instant};
 use td_db_client::wire::Arg;
 use td_db_types::Value;
 use td_mta_schema::snapshot;
 
+/// How long the store may take for one change or list. All of them together
+/// may take as long as they need: a store that is not opened to the end is
+/// thrown away.
+const TURN: Duration = Duration::from_secs(60);
 /// How old a snapshot may get before the store ends it.
 const SNAPSHOT_MS: u32 = 60_000;
 /// The recipients one call gives up on.
@@ -27,31 +32,38 @@ pub struct Released {
 }
 
 impl Owner<'_> {
+    /// Give what comes next [`TURN`], on a connection of its own.
+    fn turn(&mut self) -> &mut Self {
+        self.over(Instant::now() + TURN);
+        self
+    }
+
     /// Revoke every device, give up on every message that still waited to be
     /// sent, and give the store a new epoch. After a failure the store stays
     /// closed: restore the backup again.
     pub fn release(&mut self) -> Result<Released, Failure> {
         let mut released = Released::default();
-        let accounts = self.accounts()?;
+        let accounts = self.turn().accounts()?;
         for &account in &accounts {
-            for device in self.devices(account)? {
-                if device.revoked.is_none() && self.revoke_device(account, device.id)? {
+            for device in self.turn().devices(account)? {
+                if device.revoked.is_none() && self.turn().revoke_device(account, device.id)? {
                     released.devices += 1;
                 }
             }
         }
         let old = self.epoch;
         let old = Value::Bytes(old.as_bytes());
-        self.change(&[("maintenance_enter", &[Arg::Value(old)])])?;
+        self.turn()
+            .change(&[("maintenance_enter", &[Arg::Value(old)])])?;
         for account in &accounts {
             let account = Value::Bytes(account.as_bytes());
             loop {
-                let undecided = self.undecided(account)?;
+                let undecided = self.turn().undecided(account)?;
                 if undecided.is_empty() {
                     break;
                 }
                 for Waiting { id, first, count } in &undecided {
-                    let now = self.now()?;
+                    let now = self.turn().now()?;
                     let args = [
                         old,
                         account,
@@ -63,11 +75,12 @@ impl Owner<'_> {
                     released.undecided += count;
                 }
             }
-            self.change(&[("recovery_account", &[old, account].map(Arg::Value))])?;
+            self.turn()
+                .change(&[("recovery_account", &[old, account].map(Arg::Value))])?;
         }
         let new = self.random()?;
         let args = [old, Value::Bytes(&new)].map(Arg::Value);
-        self.change(&[("recovery_release", &args)])?;
+        self.turn().change(&[("recovery_release", &args)])?;
         self.epoch = crate::ids::StoreEpoch::from_bytes(new);
         Ok(released)
     }
@@ -103,7 +116,8 @@ impl Owner<'_> {
         let extent = self.kept(read.map_err(super::service::read_error))?;
         let ended = self.db()?.end().map_err(client_error);
         self.kept(ended)?;
-        // The list may end before the last message does.
+        // The list may end before the last message does. It is longer than
+        // the recipients of one, so what is before the last is whole.
         if extent == snapshot::Extent::Cut && found.len() > 1 {
             found.pop();
         }
