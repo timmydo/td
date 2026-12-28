@@ -30,6 +30,21 @@ pub(super) fn inputs(f: &Fixture) -> (TempDir, [String; 6]) {
     )
 }
 
+/// The guest kit, or a line that the harness does not capture: without one
+/// the test passes and has shown nothing.
+fn guest_kit() -> Option<String> {
+    use std::io::Write as _;
+    let kit = std::env::var("TD_FORGE_KVM").ok();
+    if kit.is_none() {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("guest test");
+        // One write, as other tests report beside it.
+        let line = format!("SKIPPED {name}: TD_FORGE_KVM names no guest kit\n");
+        std::io::stderr().write_all(line.as_bytes()).unwrap();
+    }
+    kit
+}
+
 /// A push that a small slot leaves to the others.
 fn code(f: &Fixture) -> String {
     fs::write(f.scratch.path().join("notes.rs"), "// Notes\n").unwrap();
@@ -519,7 +534,7 @@ fn direct_with(
 #[ignore = "requires td and a prepared guest kit"]
 fn reuse_ready_image() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let Ok(kit) = std::env::var("TD_FORGE_KVM") else {
+    let Some(kit) = guest_kit() else {
         return;
     };
     let (f, base) = start("sha1", "split");
@@ -590,7 +605,7 @@ fn reuse_ready_image() {
 #[ignore = "requires td and a prepared guest kit"]
 fn a_guest_has_the_files_its_commit_pins() {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(kit) = std::env::var("TD_FORGE_KVM") else {
+    let Some(kit) = guest_kit() else {
         return;
     };
     let f = Fixture::new("sha1");
@@ -732,12 +747,46 @@ fn a_guest_has_the_files_its_commit_pins() {
     assert!(report.contains("downloaded 3 pinned files"), "{report}");
 }
 
+/// A copy of `kit` whose monitor ends badly where a file `end` in it says how:
+/// `fails` after a whole run, or `killed` while the guest works. It leaves the
+/// last sector of the job's disk, with the guest's word on its run, in `last`.
+fn kit_that_ends_badly(kit: &str) -> TempDir {
+    let made = TempDir::new("forge-kit").unwrap();
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "set -eu; cp -R -P --reflink=auto -- \"$1/bin\" \"$1/lib\" \"$1/td\" \"$1/bzImage\" \"$2/\"
+             cp \"$1/td-vmm\" \"$2/monitor\"
+             printf '%s' \"$3\" > \"$2/td-vmm\"; chmod 700 \"$2/td-vmm\"",
+            "sh",
+            kit,
+        ])
+        .arg(made.path())
+        .arg(
+            "#!/bin/sh
+kit=${0%/*}; end=
+if [ \"$1\" != --limits ] && [ -e \"$kit/end\" ]; then read -r end < \"$kit/end\"; fi
+case $end in
+fails) \"$kit/monitor\" \"$@\"; /bin/tail -c 512 job.raw > \"$kit/last\"; exit 1 ;;
+killed)
+    /bin/timeout -s KILL 90 \"$kit/monitor\" \"$@\"
+    /bin/tail -c 512 job.raw > \"$kit/last\"; exit 137 ;;
+esac
+exec \"$kit/monitor\" \"$@\"
+",
+        )
+        .status()
+        .unwrap();
+    assert!(status.success());
+    made
+}
+
 /// Each guest counts the outputs it finds and adds one.
 #[test]
 #[ignore = "requires td and a prepared guest kit"]
 fn a_check_starts_from_the_disk_of_the_landed_one() {
     use std::os::unix::fs::{FileExt, PermissionsExt};
-    let Ok(kit) = std::env::var("TD_FORGE_KVM") else {
+    let Some(kit) = guest_kit() else {
         return;
     };
     let f = Fixture::new("sha1");
@@ -773,6 +822,8 @@ fn a_check_starts_from_the_disk_of_the_landed_one() {
                  echo \"found $n outputs and $(ls check-memo | wc -l) verdicts\"\n\
                  mkdir build-cache/$n\n\
                  echo pass > check-memo/$n\n\
+                 echo \"waits: $(grep ' btrfs rw' /proc/mounts | grep -vc nobarrier)\"\n\
+                 test {name} != endless || sleep 600\n\
                  test {name} != broken\n"
             ),
         );
@@ -787,9 +838,9 @@ fn a_check_starts_from_the_disk_of_the_landed_one() {
     args[4] = scratch.to_str().unwrap().to_owned();
     let reports = Path::new(&args[5]).to_owned();
     let mut args = Vec::from(args);
-    args.extend(["--kvm".to_owned(), kit]);
-    // One check of `tip` against `main`: its verdict and output, and the log.
-    let check = |main: &str, tip: &str| {
+    let kit = kit_that_ends_badly(&kit);
+    args.extend(["--kvm".to_owned(), kit.path().to_str().unwrap().to_owned()]);
+    let run = |main: &str, tip: &str| {
         let tree = f.git(&["rev-parse", &format!("{tip}^{{tree}}")]);
         let id = "7".repeat(64);
         let line = format!(
@@ -811,7 +862,11 @@ fn a_check_starts_from_the_disk_of_the_landed_one() {
         )
         .into_bytes();
         bundle.extend(made.iter().skip(at));
-        let result = direct(&f, &args, &line, &bundle);
+        (tree, direct(&f, &args, &line, &bundle))
+    };
+    // One check of `tip` against `main`: its verdict and output, and the log.
+    let check = |main: &str, tip: &str| {
+        let (tree, result) = run(main, tip);
         let log = String::from_utf8_lossy(&result.stderr).into_owned();
         let said = String::from_utf8_lossy(&result.stdout).into_owned();
         let evidence = said.split_whitespace().last().unwrap_or_default();
@@ -837,6 +892,8 @@ fn a_check_starts_from_the_disk_of_the_landed_one() {
         report.contains("found 0 outputs and 0 verdicts"),
         "{report}"
     );
+    // No file system it writes to makes it wait for the host's disk.
+    assert!(report.contains("waits: 0"), "{report}");
     assert!(
         log.contains("disk=empty") && log.contains("guest disk kept"),
         "{log}"
@@ -868,6 +925,24 @@ fn a_check_starts_from_the_disk_of_the_landed_one() {
     let (_, said, report, _) = check(&first, &bad);
     assert!(said.contains(" fail "), "{report}");
     assert_eq!(kept(), before);
+    // Nor does a guest leave one whose monitor failed, though the guest said
+    // that the disk is whole, or was killed.
+    f.git(&["checkout", "-q", "-b", "ends", &first]);
+    let whole = commit("four");
+    let endless = commit("endless");
+    for (end, tip) in [("fails", &whole), ("killed", &endless)] {
+        fs::write(kit.join("end"), format!("{end}\n")).unwrap();
+        let (_, result) = run(&first, tip);
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{log}");
+        let last = fs::read(kit.join("last")).unwrap();
+        assert_eq!(last.len(), 512);
+        let said_whole = last.starts_with(b"td-forge guest 1\nkeep\n");
+        assert_eq!(said_whole, end == "fails", "{log}");
+        assert!(!log.contains("guest disk kept"), "{end}: {log}");
+        assert_eq!(kept(), before);
+    }
+    fs::remove_file(kit.join("end")).unwrap();
     // A disk no guest can mount is dropped, and the check builds without it.
     let disk = scratch.join("landed").join(&landed).join("cache.raw");
     fs::set_permissions(&disk, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1966,11 +2041,11 @@ fn a_managed_worker_offers_a_small_slot_beside_its_own() {
 #[test]
 #[ignore = "requires TD_FORGE_KVM, host Git and a private KVM test root"]
 fn managed_guest_crash_reclaims_only_after_fencing() {
-    let Some(kit) = std::env::var_os("TD_FORGE_KVM") else {
+    let Some(kit) = guest_kit() else {
         return;
     };
     for survivor in [false, true] {
-        let (f, guard) = enroll_guest(Some(&kit));
+        let (f, guard) = enroll_guest(Some(kit.as_ref()));
         let state = f.scratch.join(".td-forge-worker");
         let lock = File::open(f.scratch.join("trusted")).unwrap();
         lock.lock().unwrap();
@@ -2169,10 +2244,10 @@ fn the_queue_shows_a_clean_check_of_main_that_failed() {
 #[ignore = "requires TD_FORGE_KVM, host Git and a private KVM test root"]
 fn a_full_machine_frees_what_it_can_and_then_takes_no_check() {
     use std::os::unix::fs::PermissionsExt;
-    let Some(kit) = std::env::var_os("TD_FORGE_KVM") else {
+    let Some(kit) = guest_kit() else {
         return;
     };
-    let (f, guard) = enroll_guest(Some(&kit));
+    let (f, guard) = enroll_guest(Some(kit.as_ref()));
     let images = guard.join("jobs".repeat(32)).join("guest-image");
     td_fs::private_dir(&images).unwrap();
     for old in ["a", "b"] {

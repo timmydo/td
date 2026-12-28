@@ -448,7 +448,10 @@ FLUSH's `fdatasync`, with the lock released, so the guest keeps running
 while the host disk is slow. It writes the cursor back and raises the
 interrupt under the lock again. A flush on a busy host can take
 seconds; on the vCPU thread it stopped the whole single-CPU guest and
-broke the guest's own deadlines. The worker takes a queue only while
+broke the guest's own deadlines. The guest that asked still waits. One whose
+disks are thrown away can mount its file systems without flushes instead, as
+the forge's checks do (`td-forge/DESIGN.md`, "Disposable td guests"); the
+monitor has no option to skip one. The worker takes a queue only while
 the driver reports DRIVER_OK and the device may master the bus, and
 starts each search after the disk it last took, so one busy disk cannot
 starve the other. The vCPU waits for the worker before a driver write

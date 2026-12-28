@@ -20,6 +20,10 @@ const COMMIT: &[u8] = b"td-forge guest 1\n";
 const KEEP: &[u8; 5] = b"keep\n";
 const LOST: &[u8; 5] = b"lost\n";
 const DATA: &str = "/dev/vdc";
+/// `nobarrier`, as in the kernel command line: the guest waits until its writes
+/// are with the host, never for the host's disk. No disk of a guest outlives a
+/// crash of the host but the one that `landed` syncs before it keeps it.
+const DATA_OPTIONS: &str = "noatime,nobarrier";
 /// Where the job's recipe outputs lie, and with them the data disk.
 const OUTPUTS: &str = "/work/job/home/.td/build-daemon/ladder-shared-v1";
 /// What of them a later check may start from: outputs, their registrations
@@ -853,7 +857,7 @@ fn boot(
     };
     // A zero-padded empty initramfs leaves direct root mounting to Linux.
     File::create_new(child_path(dir, "empty.cpio", &mut [0; 4096])?)?.set_len(512)?;
-    const CMDLINE: &str = "console=ttyS0 panic=-1 hostname=td-ready root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
+    const CMDLINE: &str = "console=ttyS0 panic=-1 hostname=td-ready root=/dev/vda rootfstype=btrfs rootflags=nobarrier rw rootwait init=/tools/td-forge -- ready-vm-init";
     let cpus = size.cpus();
     let boot = Instant::now();
     let (serial, output) = console()?;
@@ -1107,7 +1111,7 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
         // Without the disk the check builds on the system's, from nothing.
         let mounted = Command::new("/bin/mount")
             .env_clear()
-            .args(["-t", "btrfs", "-o", "noatime", DATA, OUTPUTS])
+            .args(["-t", "btrfs", "-o", DATA_OPTIONS, DATA, OUTPUTS])
             .status()?
             .success();
         data = Data::Lost;

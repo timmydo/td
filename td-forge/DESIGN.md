@@ -1989,6 +1989,22 @@ earlier verdicts is the list of [passes](#reused-passes) on the second disk.
 Use only inputs approved for release to the job.
 Protect scratch like the private repository.
 
+The guest mounts the file systems it writes to with `nobarrier`, so a
+sync in it is done once its writes are in the host's page cache, and no
+test waits for the host's disk, which other work shares. Beside one
+program that writes and syncs 1 GiB files on the host, a small sync in a
+guest took 84 ms on average and 1.5 s at the longest with barriers, 1.7 ms
+and 26 ms without: one run each, and no wait of 10 s was reproduced.
+Nothing is lost by it: the page cache outlives the guest and its monitor,
+and after a crash of the host no disk of a guest is used again. A kept
+disk is synced by the worker itself ("The landed disk"). The option
+leaves the order of the writes and all else of the file system as they
+are. The reply is written to the disk itself, without a file system, and
+is synced. A check runs no guest of its own and no test that cuts the
+power of its machine; those are in the integration tier
+(`INTEGRATION.md`), on the host. A guest whose disks must survive a crash
+of the host never gets this option.
+
 Direct boot via td-vmm sizes the guest from the builder, as
 [Guest size](#guest-size) states. Limit monitor runtime to four hours
 for a full cold build and two hours for the record check with a prior
@@ -2113,9 +2129,11 @@ fits the job starts from an empty one. The rules that keep a disk correct:
   of the job, never a word of the guest.
 - A job writes only to its own copy.
 - The worker keeps a disk only if the guest said, in the sector of its
-  completion mark, that it unmounted it whole. The worker writes the image
-  out, then renames it into the store with one rename. What an
-  interruption leaves lies in the job's directory and goes with it.
+  completion mark, that it unmounted it whole, and td-vmm then ended without
+  an error. A guest that panicked, was killed or ran out of time leaves no
+  such mark or no such end. The worker syncs the image, as the guest did not
+  wait for the host's disk, then renames it into the store with one rename.
+  What an interruption leaves lies in the job's directory and goes with it.
 - A kept disk of another size or without its age, and one the guest cannot
   mount or clear of verdicts, is dropped and never repaired. In the second
   case the check builds on the system disk, from nothing, and its verdict
