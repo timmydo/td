@@ -479,6 +479,13 @@ fn a_new_account_gets_one_folder_for_a_role() {
             assert_eq!(end, End::Refused(2, m.code(code)), "{code}");
             assert_eq!(account_rows(m, e, 1), before, "{code}");
         }
+        // Nor is there a fifth beside the Inbox.
+        let more: Vec<_> = (3..=6)
+            .map(|n: u8| folder(n.into(), 0x10 + n, &format!("F{n}"), &format!("f{n}")))
+            .collect();
+        let end = m.txn(e, OWNER, &[vec![new(), trash()], more].concat());
+        assert_eq!(end, End::Refused(5, m.code("integrity")));
+        assert_eq!(account_rows(m, e, 1), before);
         ok(m.txn(e, OWNER, &[new(), trash(), folder(3, 0x13, "Sent", "sent")]));
         let of = |n: u8, name: &str, role: &str| {
             let flat = [V::N, txt(role), V::U(0), V::B(true), V::U(1)];

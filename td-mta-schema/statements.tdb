@@ -2010,12 +2010,14 @@ command account_create(account bytes(16), inbox bytes(16), name text(1024),
 -- role: sent in account_create's Txn, each numbered on from the change
 -- before it. mailbox_create names no role, so a folder that the person
 -- makes has none whatever it is called, and here a role is given once.
+-- An account has four such folders, and each number is taken once, so
+-- this adds none to an account that was made with them.
 command account_folder(account bytes(16), ordinal u32, mailbox bytes(16),
                        name text(1024), role text(64)) for owner {
     require one accounts where id = $account and sequence = 1 else stale;
     require one accounts
         where id = $account
-            and $ordinal > 1 and exists(select operation
+            and $ordinal > 1 and $ordinal <= 5 and exists(select operation
                 from changes as c where c.account = $account
                     and c.sequence = 1 and c.operation = $ordinal - 1
                     and c.kind = 1 and c.action = 1)
