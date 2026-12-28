@@ -14,6 +14,8 @@ use td_primitives::sha::{Digest, Sha256};
 const INVALID: &str = "invalid enroll request, see --help";
 const DEADLINE: Duration = Duration::from_secs(60);
 const MAX_CONFIG: usize = 16384;
+/// What the sandbox calls the forge, in its ssh files.
+const ALIAS: &str = "td-forge";
 const MAX_HOME: usize = 256;
 // A full list-keys reply, and the byte that shows its end: 512 rows of
 // fingerprint, the longest role, label, actor and time.
@@ -121,7 +123,7 @@ impl<'a> Request<'a> {
         let mut paths = [[0; MAX_HOME + 64]; 5];
         let [dir, key, public, known, config] = &mut paths;
         let dir = format_into(dir, format_args!("{home}/.ssh")).map_err(|_| INVALID)?;
-        let key = format_into(key, format_args!("{dir}/td-forge")).map_err(|_| INVALID)?;
+        let key = format_into(key, format_args!("{dir}/{ALIAS}")).map_err(|_| INVALID)?;
         let public = format_into(public, format_args!("{key}.pub")).map_err(|_| INVALID)?;
         let known = format_into(known, format_args!("{key}-known_hosts")).map_err(|_| INVALID)?;
         let config = format_into(config, format_args!("{dir}/config")).map_err(|_| INVALID)?;
@@ -317,7 +319,7 @@ fn with_alias<'b>(current: &str, block: &str, buf: &'b mut [u8]) -> Result<&'b s
                 if let Some(start) = open.take() {
                     span = close(span, start, offset)?;
                 }
-                if host && only_pattern(args, "td-forge") {
+                if host && only_pattern(args, ALIAS) {
                     open = Some(offset);
                 }
             }

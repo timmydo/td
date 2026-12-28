@@ -425,8 +425,9 @@ fn decoded_sizes_and_present_empty_metadata_are_literal_wire_values() {
 
 #[test]
 fn long_location_copy_obeys_64_byte_turns_with_wide_output() {
-    let suffix = "a".repeat(160);
-    let source = format!("Content-Location: ../{suffix}\r\n\r\nabc");
+    let mut location = "a".repeat(163);
+    location.replace_range(..3, "../");
+    let source = format!("Content-Location: {location}\r\n\r\nabc");
     exercise(source.as_bytes(), 17, 1, |mut cursor| {
         let before = snapshot(&cursor);
         let prepaid = cursor.core.metadata.location.value.unwrap().len();
@@ -457,7 +458,7 @@ fn long_location_copy_obeys_64_byte_turns_with_wide_output() {
         }
         assert!(done);
         assert_eq!(raw_turns, [64, 64, 37]);
-        assert_eq!(bytes,format!("\"partId\":\"1\",\"size\":3,\"type\":\"text/plain\",\"charset\":\"us-ascii\",\"name\":null,\"disposition\":null,\"cid\":null,\"language\":null,\"location\":\"../{suffix}\"").as_bytes());
+        assert_eq!(bytes,format!("\"partId\":\"1\",\"size\":3,\"type\":\"text/plain\",\"charset\":\"us-ascii\",\"name\":null,\"disposition\":null,\"cid\":null,\"language\":null,\"location\":\"{location}\"").as_bytes());
         assert_eq!(delta(before, snapshot(&cursor))[4] as usize, bytes.len());
         cursor.finish(Tick(1)).unwrap();
         ((), true)

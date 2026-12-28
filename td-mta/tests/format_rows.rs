@@ -19,10 +19,88 @@ fn hex(input: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect()
 }
-macro_rules! fixture {
-    ($name:literal) => {
-        hex(include_str!(concat!("fixtures/format-v2/", $name, ".hex")))?
-    };
+const FIXTURES: &[(&str, &str)] = &[
+    ("row-blob", include_str!("fixtures/format-v2/row-blob.hex")),
+    (
+        "row-email-import",
+        include_str!("fixtures/format-v2/row-email-import.hex"),
+    ),
+    (
+        "row-email-jmap",
+        include_str!("fixtures/format-v2/row-email-jmap.hex"),
+    ),
+    (
+        "row-email-notice",
+        include_str!("fixtures/format-v2/row-email-notice.hex"),
+    ),
+    (
+        "row-email-smtp4",
+        include_str!("fixtures/format-v2/row-email-smtp4.hex"),
+    ),
+    (
+        "row-email-smtp6",
+        include_str!("fixtures/format-v2/row-email-smtp6.hex"),
+    ),
+    (
+        "row-import-email",
+        include_str!("fixtures/format-v2/row-import-email.hex"),
+    ),
+    (
+        "row-import-mailbox",
+        include_str!("fixtures/format-v2/row-import-mailbox.hex"),
+    ),
+    (
+        "row-keyword",
+        include_str!("fixtures/format-v2/row-keyword.hex"),
+    ),
+    (
+        "row-lease",
+        include_str!("fixtures/format-v2/row-lease.hex"),
+    ),
+    (
+        "row-mailbox",
+        include_str!("fixtures/format-v2/row-mailbox.hex"),
+    ),
+    (
+        "row-mailbox-child",
+        include_str!("fixtures/format-v2/row-mailbox-child.hex"),
+    ),
+    (
+        "row-membership",
+        include_str!("fixtures/format-v2/row-membership.hex"),
+    ),
+    (
+        "row-recipient-queued",
+        include_str!("fixtures/format-v2/row-recipient-queued.hex"),
+    ),
+    (
+        "row-recipient-unknown",
+        include_str!("fixtures/format-v2/row-recipient-unknown.hex"),
+    ),
+    (
+        "row-submission",
+        include_str!("fixtures/format-v2/row-submission.hex"),
+    ),
+    (
+        "row-submission-notified",
+        include_str!("fixtures/format-v2/row-submission-notified.hex"),
+    ),
+    (
+        "row-thread",
+        include_str!("fixtures/format-v2/row-thread.hex"),
+    ),
+    (
+        "row-thread-anchor",
+        include_str!("fixtures/format-v2/row-thread-anchor.hex"),
+    ),
+];
+
+fn fixture(name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let (_, text) = FIXTURES
+        .iter()
+        .find(|(fixture, _)| *fixture == name)
+        .ok_or(name)?;
+    hex(text)
 }
 
 fn check(row: Row<'_>, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
@@ -62,7 +140,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             digest,
             created_at: 0,
         }),
-        &fixture!("row-blob"),
+        &fixture("row-blob")?,
     )?;
     check(
         Row::Mailbox(MailboxRow {
@@ -72,7 +150,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             sort_order: 0,
             subscribed: true,
         }),
-        &fixture!("row-mailbox"),
+        &fixture("row-mailbox")?,
     )?;
     check(
         Row::Mailbox(MailboxRow {
@@ -82,7 +160,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             sort_order: 1,
             subscribed: false,
         }),
-        &fixture!("row-mailbox-child"),
+        &fixture("row-mailbox-child")?,
     )?;
     let mut receipt_buffer = [0; 128];
     let recipients =
@@ -105,7 +183,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
         received_at: -1,
         origin: EmailOrigin::Smtp(receipt),
     };
-    check(Row::Email(row), &fixture!("row-email-smtp4"))?;
+    check(Row::Email(row), &fixture("row-email-smtp4")?)?;
     check(
         Row::Email(EmailRow {
             origin: EmailOrigin::Smtp(SmtpReceipt {
@@ -117,20 +195,20 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             }),
             ..row
         }),
-        &fixture!("row-email-smtp6"),
+        &fixture("row-email-smtp6")?,
     )?;
     for (origin, bytes) in [
-        (EmailOrigin::Jmap, fixture!("row-email-jmap")),
-        (EmailOrigin::Import, fixture!("row-email-import")),
-        (EmailOrigin::FailureNotice, fixture!("row-email-notice")),
+        (EmailOrigin::Jmap, fixture("row-email-jmap")?),
+        (EmailOrigin::Import, fixture("row-email-import")?),
+        (EmailOrigin::FailureNotice, fixture("row-email-notice")?),
     ] {
         check(Row::Email(EmailRow { origin, ..row }), &bytes)?;
     }
     for (row, bytes) in [
-        (Row::Membership, fixture!("row-membership")),
-        (Row::Keyword, fixture!("row-keyword")),
-        (Row::Thread, fixture!("row-thread")),
-        (Row::ThreadAnchor, fixture!("row-thread-anchor")),
+        (Row::Membership, fixture("row-membership")?),
+        (Row::Keyword, fixture("row-keyword")?),
+        (Row::Thread, fixture("row-thread")?),
+        (Row::ThreadAnchor, fixture("row-thread-anchor")?),
     ] {
         check(row, &bytes)?;
     }
@@ -147,7 +225,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
         notification: NotificationState::None,
         notification_email: None,
     };
-    check(Row::Submission(submission), &fixture!("row-submission"))?;
+    check(Row::Submission(submission), &fixture("row-submission")?)?;
     check(
         Row::Submission(SubmissionRow {
             completed_at: Some(900),
@@ -155,7 +233,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             notification_email: Some(EmailId::from_bytes([0x99; 16])),
             ..submission
         }),
-        &fixture!("row-submission-notified"),
+        &fixture("row-submission-notified")?,
     )?;
     let recipient = RecipientRow {
         address: "a@example.test",
@@ -171,7 +249,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
         reason: FailureReason::None,
         diagnostic: "",
     };
-    check(Row::Recipient(recipient), &fixture!("row-recipient-queued"))?;
+    check(Row::Recipient(recipient), &fixture("row-recipient-queued")?)?;
     check(
         Row::Recipient(RecipientRow {
             state: RecipientState::OutcomeUnknown,
@@ -186,7 +264,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             diagnostic: "connection lost",
             ..recipient
         }),
-        &fixture!("row-recipient-unknown"),
+        &fixture("row-recipient-unknown")?,
     )?;
     check(
         Row::Lease(LeaseRow {
@@ -195,7 +273,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             expires_at: 1000,
             uses: LeaseUse::Both,
         }),
-        &fixture!("row-lease"),
+        &fixture("row-lease")?,
     )?;
     check(
         Row::Import(ImportRow {
@@ -203,7 +281,7 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             historical_blob: None,
             source_digest: [0xcc; 32],
         }),
-        &fixture!("row-import-mailbox"),
+        &fixture("row-import-mailbox")?,
     )?;
     check(
         Row::Import(ImportRow {
@@ -211,14 +289,14 @@ fn every_row_has_an_independent_literal_oracle() -> Result<(), Box<dyn std::erro
             historical_blob: Some(blob),
             source_digest: [0xcc; 32],
         }),
-        &fixture!("row-import-email"),
+        &fixture("row-import-email")?,
     )?;
     Ok(())
 }
 
 #[test]
 fn invalid_local_fields_refuse_without_touching_output() -> Result<(), Box<dyn std::error::Error>> {
-    let mut bytes = fixture!("row-recipient-unknown");
+    let mut bytes = fixture("row-recipient-unknown")?;
     // State, uncertainty and presence tags follow text(14).
     for (offset, value) in [(18, 255), (19, 2), (20, 2), (50, 255)] {
         let old = *bytes.get(offset).ok_or("tag offset")?;
@@ -271,10 +349,10 @@ fn invalid_local_fields_refuse_without_touching_output() -> Result<(), Box<dyn s
         assert_eq!(Row::Recipient(row).encode(&mut output), Err(expected));
         assert_eq!(output, [0xa5; 1024]);
     }
-    let mut bytes = fixture!("row-blob");
+    let mut bytes = fixture("row-blob")?;
     bytes.pop();
     assert_eq!(Row::decode(Table::Blobs, &bytes), Err(Error::Truncated));
-    let mut bytes = fixture!("row-mailbox");
+    let mut bytes = fixture("row-mailbox")?;
     *bytes.get_mut(4).ok_or("name")? = 0xff;
     assert_eq!(
         Row::decode(Table::Mailboxes, &bytes),
@@ -373,7 +451,7 @@ fn key_value_checks_do_not_confuse_framing_with_semantics() -> Result<(), Box<dy
 
 #[test]
 fn submission_count_uses_the_collection_limit_error() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = fixture!("row-submission");
+    let bytes = fixture("row-submission")?;
     let Row::Submission(base) = Row::decode(Table::Submissions, &bytes)? else {
         return Err("row kind".into());
     };
@@ -414,11 +492,11 @@ fn string(value: &str) -> Vec<u8> {
 #[test]
 fn structurally_valid_fields_still_require_semantic_validation(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mailbox = fixture!("row-mailbox");
-    let submission = fixture!("row-submission");
-    let recipient = fixture!("row-recipient-unknown");
-    let smtp = fixture!("row-email-smtp4");
-    let gateway = fixture!("row-email-smtp6");
+    let mailbox = fixture("row-mailbox")?;
+    let submission = fixture("row-submission")?;
+    let recipient = fixture("row-recipient-unknown")?;
+    let smtp = fixture("row-email-smtp4")?;
+    let gateway = fixture("row-email-smtp6")?;
     // Independent offsets in literal layouts, not offsets from the decoder.
     let cases = [
         (
@@ -515,7 +593,7 @@ fn structurally_valid_fields_still_require_semantic_validation(
         Err(Error::InvalidValue)
     );
     let mailbox_id = MailboxId::from_bytes([0x55; 16]);
-    let bytes = fixture!("row-mailbox-child");
+    let bytes = fixture("row-mailbox-child")?;
     assert_eq!(
         decode_record(Table::Mailboxes, mailbox_id.as_bytes(), &bytes),
         Err(Error::InvalidValue)

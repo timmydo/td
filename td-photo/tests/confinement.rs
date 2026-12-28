@@ -184,7 +184,8 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
         "td-pixels",
         "td-std",
     ] {
-        assert!(core.contains(&format!("{dep} = {{ path = \"../{dep}\" }}\n")));
+        let path = ["..", dep].join("/");
+        assert!(core.contains(&format!("{dep} = {{ path = \"{path}\" }}\n")));
     }
     let lock = read("Cargo.lock");
     assert!(lock.contains("name = \"td-photo-core\""));

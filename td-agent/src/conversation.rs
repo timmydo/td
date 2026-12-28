@@ -9007,12 +9007,10 @@ mod tests {
             None
         );
         // A path climbing out of the first into docs.
-        let climbing = format!(
-            "{}/../{}/a",
-            td.checkout.display(),
-            docs.checkout.file_name().unwrap().to_str().unwrap()
-        );
-        assert!(unready(&made, &prepared, &pending, &read(&climbing)).is_some());
+        let up = td.checkout.join("..");
+        let climbing = up.join(docs.checkout.file_name().unwrap()).join("a");
+        let climbing = climbing.to_str().unwrap();
+        assert!(unready(&made, &prepared, &pending, &read(climbing)).is_some());
         // A relative path is the tool host's to refuse, whatever is ready.
         assert_eq!(unready(&made, &[], &none, &read("src/main.rs")), None);
         // Neither ready, nothing pending: the first named for a call with

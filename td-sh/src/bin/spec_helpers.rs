@@ -3220,7 +3220,7 @@ mod tests {
         std::fs::create_dir_all(dir.0.join("sub")).unwrap();
         for escape in [
             outside.join("keep").into_os_string(), // absolute
-            dir.0.join(format!("../{name}/keep")).into_os_string(), // `..` above the root
+            dir.0.join("..").join(&name).join("keep").into_os_string(), // `..` above the root
             dir.0
                 .join(format!("sub/../../{name}/keep"))
                 .into_os_string(), // `..` mid-path
@@ -5216,7 +5216,7 @@ mod tests {
         std::fs::create_dir_all(dir.0.join("sub")).unwrap();
         for escape in [
             victim.clone().into_os_string(),
-            dir.0.join(format!("../{name}/cat")).into_os_string(),
+            dir.0.join("..").join(&name).join("cat").into_os_string(),
             dir.0.join(format!("sub/../../{name}/cat")).into_os_string(),
             std::ffi::OsString::from("/"),
             dir.0.join("..").into_os_string(),

@@ -16,32 +16,23 @@ use std::time::Instant;
 // The owner installs the same SQL checked at startup, including all row filters.
 struct View {
     name: &'static str,
-    definition: &'static str,
     create: &'static str,
 }
 
-macro_rules! view {
-    ($name:literal, $definition:literal $(,)?) => {
-        View {
-            name: $name,
-            definition: $definition,
-            create: concat!(
-                "CREATE VIEW td_mta_service.",
-                $name,
-                " WITH (security_barrier=true) AS ",
-                $definition,
-                "\nREVOKE ALL ON td_mta_service.",
-                $name,
-                " FROM PUBLIC"
-            ),
-        }
-    };
+impl View {
+    /// What `create` selects, which the server gives back.
+    fn definition(&self) -> Option<&'static str> {
+        let (_, definition) = self.create.split_once(" AS ")?;
+        definition
+            .split_once("\nREVOKE ")
+            .map(|(definition, _)| definition)
+    }
 }
 
 const VIEWS: &[View] = &[
-    view!(
-        "active_certificates",
-        "SELECT a.profile,
+    View {
+        name: "active_certificates",
+        create: "CREATE VIEW td_mta_service.active_certificates WITH (security_barrier=true) AS SELECT a.profile,
     a.active_generation,
     a.chain,
     a.key,
@@ -49,21 +40,23 @@ const VIEWS: &[View] = &[
    FROM td_mta.acme_profiles a
      JOIN td_mta_service.certificate_bindings b ON b.profile = a.profile
      JOIN td_mta.config_selection s ON s.singleton AND s.version_id = b.version_id
-  WHERE b.login = SESSION_USER AND a.active_generation > 0;",
-    ),
-    view!(
-        "material_chunks",
-        "SELECT m.material_id,
+  WHERE b.login = SESSION_USER AND a.active_generation > 0;
+REVOKE ALL ON td_mta_service.active_certificates FROM PUBLIC",
+    },
+    View {
+        name: "material_chunks",
+        create: "CREATE VIEW td_mta_service.material_chunks WITH (security_barrier=true) AS SELECT m.material_id,
     m.ordinal,
     m.bytes
    FROM td_mta.config_material_chunks m
      JOIN td_mta_service.material_bindings b ON b.material_id = m.material_id
      JOIN td_mta.config_selection s ON s.singleton AND s.version_id = b.version_id
-  WHERE b.login = SESSION_USER;",
-    ),
-    view!(
-        "materials",
-        "SELECT m.id,
+  WHERE b.login = SESSION_USER;
+REVOKE ALL ON td_mta_service.material_chunks FROM PUBLIC",
+    },
+    View {
+        name: "materials",
+        create: "CREATE VIEW td_mta_service.materials WITH (security_barrier=true) AS SELECT m.id,
     m.kind,
     m.length,
     m.checksum,
@@ -71,8 +64,9 @@ const VIEWS: &[View] = &[
    FROM td_mta.config_materials m
      JOIN td_mta_service.material_bindings b ON b.material_id = m.id
      JOIN td_mta.config_selection s ON s.singleton AND s.version_id = b.version_id
-  WHERE b.login = SESSION_USER;",
-    ),
+  WHERE b.login = SESSION_USER;
+REVOKE ALL ON td_mta_service.materials FROM PUBLIC",
+    },
 ];
 
 pub(crate) fn scoped(request: &Request<'_>) -> bool {
@@ -338,7 +332,7 @@ fn qualify_catalog(client: &Client, role: Option<ServiceRole>) -> Result<(), Acc
             if actual.len() >= 1024
                 || !VIEWS
                     .iter()
-                    .any(|view| view.name == name && view.definition == actual.trim())
+                    .any(|view| view.name == name && view.definition() == Some(actual.trim()))
             {
                 return Err(AccessError::Privileges);
             }
@@ -354,6 +348,21 @@ fn qualify_catalog(client: &Client, role: Option<ServiceRole>) -> Result<(), Acc
 mod tests {
     use super::*;
     use crate::config::preimage::tests::{lock, resolved, BASE};
+
+    #[test]
+    fn a_view_is_created_as_it_is_checked() {
+        for View { name, create } in VIEWS {
+            let view = View { name, create };
+            let definition = view.definition().unwrap();
+            assert!(definition.starts_with("SELECT ") && definition.ends_with(';'));
+            assert_eq!(
+                *create,
+                format!(
+                    "CREATE VIEW td_mta_service.{name} WITH (security_barrier=true) AS {definition}\nREVOKE ALL ON td_mta_service.{name} FROM PUBLIC"
+                )
+            );
+        }
+    }
 
     #[test]
     fn a_profile_is_published_only_after_all_its_materials_fit() {

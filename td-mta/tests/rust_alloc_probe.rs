@@ -1682,8 +1682,8 @@ fn part_header_location_json() {
     };
     let prefix = "Content-Type: image/png\r\nContent-ID: <id@a>\r\nContent-Language: fr\r\n";
     let literal = format!(
-        "{prefix}Content-Location: ../{}\r\n\r\nbody",
-        "a%2F/".repeat(8192)
+        "{prefix}Content-Location: ../a%2F/{}\r\n\r\nbody",
+        "a%2F/".repeat(8191)
     );
     let words = format!(
         "{prefix}Content-Location: {}\r\n\r\nbody",
@@ -1881,7 +1881,10 @@ fn uri_location_source_bound() {
         nfc::{self, HeaderBudget},
         ports::{Deadline, Tick},
     };
-    let literal = format!("Content-Location: ../{}\r\n\r\nbody", "a%2F/".repeat(8192));
+    let literal = format!(
+        "Content-Location: ../a%2F/{}\r\n\r\nbody",
+        "a%2F/".repeat(8191)
+    );
     let words = format!(
         "Content-Location: {}\r\n\r\nbody",
         "=?utf-8?Q?e=CC=81?= \r\n ".repeat(1024)
@@ -2015,7 +2018,10 @@ fn uri_location_discovery() {
         nfc::{self, HeaderBudget},
         ports::{Deadline, Tick},
     };
-    let literal_source = format!("Content-Location: ../{}\r\n\r\nbody", "a%2F/".repeat(8192));
+    let literal_source = format!(
+        "Content-Location: ../a%2F/{}\r\n\r\nbody",
+        "a%2F/".repeat(8191)
+    );
     let word_source = format!(
         "Content-Location: {}\r\n\r\nbody",
         "=?utf-8?Q?e=CC=81?= \r\n ".repeat(1024)
@@ -2282,7 +2288,7 @@ fn uri_location_retention() {
         nfc::{self, HeaderBudget},
         ports::{Deadline, Tick},
     };
-    let long_literal = format!("../{}", "a%2F/".repeat(8192));
+    let long_literal = format!("../a%2F/{}", "a%2F/".repeat(8191));
     let long_words = "=?utf-8?Q?e=CC=81?= \r\n ".repeat(1024);
     let mut bad_literal = long_literal.clone();
     bad_literal.push('%');
@@ -2572,7 +2578,7 @@ fn uri_location_json() {
         nfc::{self, HeaderBudget},
         ports::{Deadline, Tick},
     };
-    let long_literal = format!("../{}", "a%2F/".repeat(8192));
+    let long_literal = format!("../a%2F/{}", "a%2F/".repeat(8191));
     let long_words = "=?utf-8?Q?e=CC=81?= \r\n ".repeat(1024);
     let mut bad_literal = long_literal.clone();
     bad_literal.push('%');
@@ -2823,7 +2829,7 @@ fn uri_location_fields() {
         nfc::{self, HeaderBudget},
         ports::{Deadline, Tick},
     };
-    let long_literal = format!("../{}", "a%2F/".repeat(8192));
+    let long_literal = format!("../a%2F/{}", "a%2F/".repeat(8191));
     let long_words = "=?utf-8?Q?e=CC=81?= \r\n ".repeat(1024);
     let mut bad_literal = long_literal.clone();
     bad_literal.push('%');

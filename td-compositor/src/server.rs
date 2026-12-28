@@ -9413,7 +9413,7 @@ mod tests {
 
     fn test_directory(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "td-{label}-{}-{}",
+            "tdc-{label}-{}-{}",
             std::process::id(),
             TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         ));

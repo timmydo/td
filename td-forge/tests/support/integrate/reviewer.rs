@@ -122,7 +122,7 @@ exec 2>&1
   git remote; git log --format=%s refs/heads/main..HEAD
   cat a/x.rs | wc -l
 } > "$HOME/.agy/saw"
-readlink /proc/self/ns/net > "$HOME/.agy/net"
+readlink /proc/self/ns/net > "$HOME/.agy/network"
 cat "$HOME/.agy/login" > "$HOME/.agy/used"
 env > "$HOME/.agy/env"
 ls -A "$HOME" / /etc > "$HOME/.agy/list"
@@ -170,7 +170,7 @@ fn a_review_is_run_on_the_exact_commits_and_posted() {
     );
     // The model is reached over the account's own network.
     let net = fs::read_link("/proc/self/ns/net").unwrap();
-    assert_eq!(account.state("net").trim_end(), net.to_str().unwrap());
+    assert_eq!(account.state("network").trim_end(), net.to_str().unwrap());
     assert!(account
         .state("prompt")
         .contains(&format!("git diff {base} {tip}")));

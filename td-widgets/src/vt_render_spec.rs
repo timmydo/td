@@ -1723,18 +1723,20 @@ fn assert_golden(name: &str, expected: &[u8], pixels: &[u8], width: usize, heigh
     );
 }
 
+// Each path in full, so that what these tests read can be told.
+const RENDITIONS_PPM: &[u8] = include_bytes!("../spec/vt_render/renditions.ppm");
+const COLORS_PPM: &[u8] = include_bytes!("../spec/vt_render/colors.ppm");
+const CURSOR_FOCUSED_PPM: &[u8] = include_bytes!("../spec/vt_render/cursor-focused.ppm");
+const CURSOR_UNFOCUSED_PPM: &[u8] = include_bytes!("../spec/vt_render/cursor-unfocused.ppm");
+const BELL_PPM: &[u8] = include_bytes!("../spec/vt_render/bell.ppm");
+const SCROLLBACK_PPM: &[u8] = include_bytes!("../spec/vt_render/scrollback.ppm");
+
 macro_rules! golden {
-    ($test:ident, $name:literal, $body:expr) => {
+    ($test:ident, $name:literal, $golden:ident, $body:expr) => {
         #[test]
         fn $test() {
             let (pixels, width, height) = $body;
-            assert_golden(
-                $name,
-                include_bytes!(concat!("../spec/vt_render/", $name, ".ppm")),
-                &pixels,
-                width,
-                height,
-            );
+            assert_golden($name, $golden, &pixels, width, height);
         }
     };
 }
@@ -1747,7 +1749,7 @@ fn hidden(terminal: &Terminal, focused: bool, bell: bool) -> Snapshot<'_> {
     })
 }
 
-golden!(golden_renditions, "renditions", {
+golden!(golden_renditions, "renditions", RENDITIONS_PPM, {
     let terminal = terminal(
         1,
         7,
@@ -1756,7 +1758,7 @@ golden!(golden_renditions, "renditions", {
     draw_grid(&hidden(&terminal, false, false))
 });
 
-golden!(golden_colors, "colors", {
+golden!(golden_colors, "colors", COLORS_PPM, {
     let terminal = terminal(
         1,
         4,
@@ -1765,30 +1767,40 @@ golden!(golden_colors, "colors", {
     draw_grid(&hidden(&terminal, false, false))
 });
 
-golden!(golden_cursor_focused, "cursor-focused", {
-    let terminal = terminal(1, 3, b"abc\x1b[1;2H");
-    draw_grid(&Snapshot::new(&terminal, true, false).with_cursor(Cursor {
-        row: 0,
-        column: 1,
-        visible: true,
-    }))
-});
+golden!(
+    golden_cursor_focused,
+    "cursor-focused",
+    CURSOR_FOCUSED_PPM,
+    {
+        let terminal = terminal(1, 3, b"abc\x1b[1;2H");
+        draw_grid(&Snapshot::new(&terminal, true, false).with_cursor(Cursor {
+            row: 0,
+            column: 1,
+            visible: true,
+        }))
+    }
+);
 
-golden!(golden_cursor_unfocused, "cursor-unfocused", {
-    let terminal = terminal(1, 3, b"abc\x1b[1;2H");
-    draw_grid(&Snapshot::new(&terminal, false, false).with_cursor(Cursor {
-        row: 0,
-        column: 1,
-        visible: true,
-    }))
-});
+golden!(
+    golden_cursor_unfocused,
+    "cursor-unfocused",
+    CURSOR_UNFOCUSED_PPM,
+    {
+        let terminal = terminal(1, 3, b"abc\x1b[1;2H");
+        draw_grid(&Snapshot::new(&terminal, false, false).with_cursor(Cursor {
+            row: 0,
+            column: 1,
+            visible: true,
+        }))
+    }
+);
 
-golden!(golden_bell, "bell", {
+golden!(golden_bell, "bell", BELL_PPM, {
     let terminal = terminal(1, 3, b"abc");
     draw_grid(&hidden(&terminal, false, true))
 });
 
-golden!(golden_scrollback, "scrollback", {
+golden!(golden_scrollback, "scrollback", SCROLLBACK_PPM, {
     let terminal = scrolled(2, 3, 3);
     draw_grid(&hidden(&terminal, false, false).scrolled_back(2))
 });

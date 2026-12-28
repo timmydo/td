@@ -4114,7 +4114,7 @@ mod tests {
     fn temporary(what: &str) -> Cleanup {
         // Short, because a Unix socket path is bounded well below a path.
         Cleanup(std::env::temp_dir().join(format!(
-            "td-{what}-{}-{}",
+            "tdc-{what}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )))

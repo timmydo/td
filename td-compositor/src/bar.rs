@@ -1295,8 +1295,9 @@ mod tests {
             std::fs::write(proc_root.join("meminfo"), meminfo).unwrap();
             std::fs::write(proc_root.join("uptime"), uptime).unwrap();
             if !fib_trie.is_empty() {
-                std::fs::create_dir_all(proc_root.join("net")).unwrap();
-                std::fs::write(proc_root.join("net").join("fib_trie"), fib_trie).unwrap();
+                let trie = proc_root.join("net/fib_trie");
+                std::fs::create_dir_all(trie.parent().unwrap()).unwrap();
+                std::fs::write(trie, fib_trie).unwrap();
             }
             for (name, operstate) in interfaces {
                 let dir = sys_root.join("class").join("net").join(name);

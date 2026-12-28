@@ -339,8 +339,8 @@ fn escaped_scalars_and_long_raw_runs_match_bare_framer_at_every_capacity() {
         "Content-ID: <i@a>\r\nContent-Language: en, fr\r\nContent-Location: ../x\r\n\r\nabc"
     );
     let long = format!(
-        "Content-Type: text/plain\r\nContent-Location: ../{}\r\n\r\nabc",
-        "a".repeat(160)
+        "Content-Type: text/plain\r\nContent-Location: ../a{}\r\n\r\nabc",
+        "a".repeat(159)
     );
     for source in [escaped.as_bytes(), long.as_bytes()] {
         let oracle = bare(source, 17, 1);

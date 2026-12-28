@@ -317,8 +317,8 @@ fn check(
             );
             if long {
                 // The early Cargo output exceeds the retained tail.
-                for check in ["td-update", "td-portal-test"] {
-                    let pass = format!("================ recipe-check {check}#1: PASS (");
+                for check in ["td-update#1", "td-portal-test#1"] {
+                    let pass = format!("================ recipe-check {check}: PASS (");
                     assert!(
                         report.lines().any(|line| line
                             .strip_prefix(&pass)

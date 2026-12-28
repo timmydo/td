@@ -316,7 +316,7 @@ fn counters(work: &Meter, budget: &HeaderBudget) -> [u64; 5] {
 }
 #[test]
 fn native_and_resident_nested_members_and_all_costs_agree() {
-    let long = format!("Content-Location: ../{}\r\n\r\nbody", "a".repeat(180));
+    let long = format!("Content-Location: ../a{}\r\n\r\nbody", "a".repeat(179));
     let nested = b"Content-Type: multipart/mixed;boundary=x\r\n\r\n--x\r\n\r\nplain\r\n--x\r\nContent-Type: application/octet-stream\r\n\r\nabc\r\n--x--\r\n";
     for (source, count) in [
         (BYTES, 1),

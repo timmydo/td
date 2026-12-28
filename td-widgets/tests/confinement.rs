@@ -7,9 +7,19 @@ fn renderer_source(name: &str, source: &str) -> String {
     if name == "vt_render_spec.rs" {
         let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(!compact.contains("#[cfg("));
-        let image = r#"include_bytes!(concat!("../spec/vt_render/", $name, ".ppm"))"#;
-        assert!(source.contains(image));
-        return source.replacen(image, "", 1);
+        let mut source = source.to_owned();
+        for image in [
+            r#"include_bytes!("../spec/vt_render/bell.ppm")"#,
+            r#"include_bytes!("../spec/vt_render/colors.ppm")"#,
+            r#"include_bytes!("../spec/vt_render/cursor-focused.ppm")"#,
+            r#"include_bytes!("../spec/vt_render/cursor-unfocused.ppm")"#,
+            r#"include_bytes!("../spec/vt_render/renditions.ppm")"#,
+            r#"include_bytes!("../spec/vt_render/scrollback.ppm")"#,
+        ] {
+            assert!(source.contains(image), "{image}");
+            source = source.replacen(image, "", 1);
+        }
+        return source;
     }
     let (production, _) = source.split_once("\n#[cfg(test)]\n").unwrap();
     assert!(!production

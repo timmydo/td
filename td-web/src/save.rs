@@ -98,26 +98,16 @@ pub enum Refusal {
 
 impl Refusal {
     fn fallback(&self) -> &'static str {
-        macro_rules! grant_help {
-            ($reason:literal, $action:literal) => {
-                concat!(
-                    $reason,
-                    "; td-ctl grant application web rw Downloads ",
-                    $action,
-                    " from td-web's next start"
-                )
-            };
-        }
         match self {
             Self::NoHome => "not saved: HOME is not set to an absolute path",
-            Self::NoGrant => grant_help!(
-                "not saved: td-web has no grant of your Downloads",
-                "gives it one"
-            ),
-            Self::ReadOnly => grant_help!(
-                "not saved: td-web's grant of your Downloads is read-only",
-                "makes it writable"
-            ),
+            Self::NoGrant => {
+                "not saved: td-web has no grant of your Downloads; td-ctl grant application web \
+                 rw Downloads gives it one from td-web's next start"
+            }
+            Self::ReadOnly => {
+                "not saved: td-web's grant of your Downloads is read-only; td-ctl grant \
+                 application web rw Downloads makes it writable from td-web's next start"
+            }
             Self::Memory => "not saved: no memory",
             Self::Name => "not saved: the name is not one file's",
             Self::Taken => "not saved: Downloads holds the name and every numbered copy",
