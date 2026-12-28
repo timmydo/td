@@ -49,7 +49,6 @@ instructions a runtime check found.
 | `sha` | SHA-1, as one function and as `Sha1` for data sent while it is read, neither a `Digest` | OpenPGP v4 fingerprints, SSH's hashed `known_hosts`, td-forge's offline checks of SHA-1 Git packs and object IDs and the trailers of packs it sends, and td-fetchd's WebSocket opening challenge (RFC 6455). No signature can be built on it, and no HMAC but the one below |
 | `hmac` | HMAC (RFC 2104) | TLS key schedules. HKDF and the TLS 1.2 PRF are not here: rustls derives both from it |
 | `hmac` | `hmac_sha1`, one function | td-ssh's reading of hashed `known_hosts` entries, whose format defines it. SHA-1 still is no `Digest` |
-| `hmac` | `pbkdf2_sha256`: PBKDF2-HMAC-SHA-256 (RFC 8018 5.2), up to 1024 bytes of output | none yet: td-fido and td-luks have their own. It has no cap on iterations, so a caller that reads them sets one |
 | `keccak` | SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202) | ML-KEM, which is built from them |
 | `chacha20_poly1305` | ChaCha20-Poly1305 (RFC 8439) | TLS records. Poly1305 is reachable only through this AEAD and the next |
 | `chacha20_poly1305` | `OpenSshAead`: `chacha20-poly1305@openssh.com` (OpenSSH's PROTOCOL.chacha20poly1305) | td-ssh's packets, its one cipher |
@@ -231,8 +230,7 @@ What is **not** claimed:
   `OpenSshAead` clears its two keys on drop and copies K_2 into a `Cipher` that clears
   itself, once per packet. `Sponge`, Blowfish's state, and ML-KEM's seeds and secret
   polynomials are cleared when done with; the `dk` and shared secret ML-KEM returns are
-  the caller's. `pbkdf2_sha256` clears each block's last link and running sum, and
-  each copied `Hmac` resets itself on drop.
+  the caller's.
 
 ## Timing measurement
 
@@ -395,11 +393,6 @@ a change to any of these reds:
   Neither writes anything or returns a tag, and SSH's packets are far below the second.
 - `bcrypt_pbkdf` refuses an empty passphrase, salt or output, zero rounds and more than
   1024 bytes of output, writing nothing.
-- `pbkdf2_sha256` refuses zero iterations and an empty output or one past 1024 bytes,
-  writing nothing. It takes an empty password or salt, as RFC 8018 does; refusing
-  either is the caller's protocol decision. Its password is the HMAC key, so the
-  password's length counts as public, as an HMAC key's does above: only the one
-  keying of HMAC depends on it, not the iterations.
 
 AES-GCM refuses a plaintext past SP 800-38D's 2^36 - 32 bytes and checks no
 AAD length against SP 800-38D's 2^61 - 1 bytes. The bound is the address
@@ -500,7 +493,7 @@ inventory and the vendor's instruction documentation.
 | `tests/wycheproof/mldsa87.txt` | Wycheproof's `mldsa_87_sign_seed_test.json`, every case this interface can state: 75 in 21 key groups, covering contexts, nonce retries and rejection boundaries. Dropped are 21: seeds of the wrong length, a randomized signature, and messages given only as mu | `wycheproof_import.py`, keeping SHA-256 of each public key and signature |
 | `tests/wycheproof/mldsa87_verify.txt` | `mldsa_87_verify_test.json`, 10 of 241 cases, for signatures no signer here makes: z at its bound, malformed hint sections, UseHint on a zero low part, and a missing NTT reduction. The importer names them | `wycheproof_import.py` |
 | `tests/ecdsa_retry.txt` | Python's `hmac` and big integers in `ecdsa_retry.py`: P-256 signatures after the first nonce candidates are replaced by ones out of range, zero, or making s zero, so the signature comes from RFC 6979's later blocks. The script first reproduces RFC 6979 A.2.5's k and r | `python3 -I ecdsa_retry.py > ecdsa_retry.txt`, from `tests/` |
-| Inline | FIPS 180, FIPS 197, SP 800-38A F.2.1 and F.2.6 (CBC), F.3.13 and F.3.14 (CFB128-AES128) and F.5.5 (CTR-AES256), RFC 3686's three AES-256-CTR vectors, RFC 2202's seven for HMAC-SHA-1, draft-ietf-sshm-chacha20-poly1305-04 Appendix A's SSH packet, td-tpm's two CFB session vectors (`td-tpm/tests/session_vectors.txt`, from its standard-library `session_vectors.py`), RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
+| Inline | FIPS 180, FIPS 197, SP 800-38A F.2.1 and F.2.6 (CBC), F.3.13 and F.3.14 (CFB128-AES128) and F.5.5 (CTR-AES256), RFC 3686's three AES-256-CTR vectors, RFC 2202's seven for HMAC-SHA-1, draft-ietf-sshm-chacha20-poly1305-04 Appendix A's SSH packet, td-tpm's two CFB session vectors (`td-tpm/tests/session_vectors.txt`, from its standard-library `session_vectors.py`), RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 8032, RFC 8439 including A.3's reduction edges, and a few values from Python big integers, each marked where it stands | none |
 
 `tests/vectors.rs` and `tests/ssh_vectors.rs` go through the public API, so on a
 given CPU they reach only one backend. Unit tests beside each backend therefore run
