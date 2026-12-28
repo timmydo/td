@@ -3472,8 +3472,8 @@ fn send_draft(client: &JmapClient, path: &Path) -> Result<SentDraft, String> {
 
     let lost = read_lost(path)?;
     let mut mailboxes = client.get_mailboxes().map_err(|e| e.to_string())?;
-    if let Some(lost) = lost {
-        let settled = settle_lost_send(client, &lost, &mailboxes, path)?;
+    if let Some(mut lost) = lost {
+        let settled = settle_lost_send(client, &mut lost, &mailboxes, path)?;
         if let Some(sent) = settled {
             log_info!(
                 "[Backend] The lost send of {} went: email {} submission {}, kept in {}",
@@ -3734,7 +3734,7 @@ fn clear_lost(path: &Path) {
 /// message whose filing failed and therefore left a draft behind.
 fn settle_lost_send(
     client: &JmapClient,
-    lost: &LostSend,
+    lost: &mut LostSend,
     mailboxes: &[Mailbox],
     path: &Path,
 ) -> Result<Option<SentDraft>, String> {
@@ -3744,8 +3744,10 @@ fn settle_lost_send(
     let asking = |e: JmapError| format!("asking the server whether the last send went: {e}");
     const SLACK: i64 = 24 * 3600;
     /// How long a server may work on a request whose client is gone, in
-    /// seconds. td-mta takes 10.
-    const WORKING: i64 = 30;
+    /// seconds: td-mta takes 60 once it has the request, which first has to
+    /// arrive. td-mta's `a_message_comes_in_and_its_answer_goes_out` holds
+    /// the two against each other.
+    const WORKING: i64 = 120;
     let since = td_civil::format_rfc3339_utc(lost.since.saturating_sub(SLACK));
     let until = td_civil::format_rfc3339_utc(lost.since.saturating_add(SLACK));
     let identity_id = lost.identity_id.as_str();
@@ -3838,13 +3840,24 @@ fn settle_lost_send(
     if !copies.is_empty() {
         let ids: std::collections::BTreeSet<String> =
             copies.iter().map(|copy| copy.id.clone()).collect();
-        let ids: Vec<String> = ids.into_iter().collect();
-        client.destroy_emails(&ids).map_err(|e| {
-            format!(
-                "the copy the server made of the unsent draft, {}, could not be removed: {e}",
-                ids.join(", ")
-            )
-        })?;
+        for id in &ids {
+            let filed = client.destroy_email_in(create_in, id).map_err(|e| {
+                format!(
+                    "the copy the server made of the unsent draft, {id}, could not be removed: {e}"
+                )
+            })?;
+            // The earlier request was still at work, and has now sent it.
+            if let Some(went) = filed {
+                if went.keywords.get("$draft").copied().unwrap_or(false) {
+                    return Err(manual("the draft of the earlier send was moved meanwhile"));
+                }
+                return Ok(Some(SentDraft {
+                    submission_id: "none on record".to_string(),
+                    kept_in: filing(&went),
+                    email_id: went.id,
+                }));
+            }
+        }
         // The earlier request may have been at work until now. It cannot
         // send a copy that is gone, so this answer is final.
         let went = submissions()?.into_iter().find(|(_, id)| ids.contains(id));
@@ -3859,12 +3872,20 @@ fn settle_lost_send(
             "a message sent within a day of the earlier send was deleted since, and may be that one",
         ));
     }
-    // Perhaps no copy was made yet. A clock set back does not count.
-    let age = td_civil_std::now_unix().saturating_sub(lost.since);
-    if (0..WORKING).contains(&age) {
+    // Perhaps no copy was made yet. A clock that was set back does not tell
+    // how long ago the send was, so the wait begins now.
+    let now = td_civil_std::now_unix();
+    let age = now.saturating_sub(lost.since);
+    if age < 0 {
+        lost.since = now;
+        write_lost(path, lost).map_err(|_| {
+            manual("the clock was set back since the earlier send, whose record cannot be renewed")
+        })?;
+    }
+    if age < WORKING {
         return Err(format!(
             "the server may still be at work on the earlier send; send again in {} seconds",
-            WORKING - age
+            WORKING - age.max(0)
         ));
     }
     Ok(None)

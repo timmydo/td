@@ -1350,6 +1350,18 @@ impl MockJmapServer {
                     let refused = {
                         let mut guard = state.lock().unwrap();
                         guard.read_calls.push(args.clone());
+                        // A subject marked [late] is sent the moment its
+                        // folder is asked for.
+                        if args["properties"] == json!(["id", "mailboxIds"]) {
+                            for id in &requested_ids {
+                                let email = guard.emails.get_mut(*id);
+                                if let Some(email) = email.filter(|e| e.subject.contains("[late]"))
+                                {
+                                    email.mailbox_id = "mbox-sent".into();
+                                    email.is_draft = false;
+                                }
+                            }
+                        }
                         let limit = guard.read_batch_limit.as_ref();
                         if let Some((_, reason)) =
                             limit.filter(|(limit, _)| requested_ids.len() > *limit)

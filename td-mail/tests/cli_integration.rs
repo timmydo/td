@@ -1379,6 +1379,34 @@ fn test_send_draft_submits_through_jmap_and_retires_the_draft() {
         "neither the lost attempt's record nor the fresh one's stays"
     );
 
+    // The same, but the first send was still at work and files the copy
+    // under Sent just before it would be removed: it stays, and counts.
+    std::fs::write(
+        &other,
+        "From: test@example.com\nTo: nobody@refuse.invalid\nSubject: [lose] [late]\n--text follows this line--\nhi\n",
+    )
+    .expect("draft");
+    let send = json!({"command": "send_draft", "path": other.to_string_lossy()});
+    let resp = h.send(send.clone());
+    assert!(
+        text(&resp["error"]).contains("the answer was lost"),
+        "{resp}"
+    );
+    let late_id = h
+        .server()
+        .created_emails()
+        .last()
+        .expect("created")
+        .0
+        .clone();
+    let resp = h.send(send);
+    assert!(resp["ok"].is_true(), "{resp}");
+    assert_eq!(text(&resp["email_id"]), late_id);
+    assert_eq!(
+        h.server().email_state(&late_id),
+        Some(("mbox-sent".to_string(), true, false))
+    );
+
     // A draft outside a drafts directory is never retired, so the send
     // that went takes its record with it rather than leaving it to
     // answer every later send.
@@ -1461,15 +1489,31 @@ fn test_send_draft_submits_through_jmap_and_retires_the_draft() {
     };
     let sent_before = h.server().submissions().len();
     h.server().forget_submissions();
-    attempt(td_civil_std::now_unix());
-    let resp = h.send(json!({"command": "send_draft", "path": early.to_string_lossy()}));
-    assert!(
-        text(&resp["error"]).starts_with("the server may still be at work"),
-        "{resp}"
-    );
-    assert_eq!(h.server().submissions().len(), sent_before);
-    assert!(early.exists() && early_record.exists());
-    attempt(td_civil_std::now_unix() - 60);
+    // The last one is of a clock that was set back since. It waits as long
+    // as one that was just made, from now on.
+    for ago in [0, 90, -7200] {
+        let now = td_civil_std::now_unix();
+        attempt(now - ago);
+        let resp = h.send(json!({"command": "send_draft", "path": early.to_string_lossy()}));
+        let error = text(&resp["error"]);
+        let left = error
+            .strip_prefix("the server may still be at work on the earlier send; send again in ");
+        let left = left
+            .and_then(|left| left.strip_suffix(" seconds"))
+            .expect(error);
+        let left: i64 = left.parse().expect("seconds");
+        let begun = now - ago.max(0);
+        // The answer itself may have taken some seconds.
+        let waited = 120 - left - ago.max(0);
+        assert!((0..=30).contains(&waited), "{ago}: {error}");
+        assert_eq!(h.server().submissions().len(), sent_before);
+        assert!(early.exists());
+        let record = std::fs::read_to_string(&early_record).expect("record");
+        let since = record.lines().find_map(|line| line.strip_prefix("since "));
+        let since: i64 = since.expect("since").parse().expect("since");
+        assert!((begun..=begun + 60).contains(&since), "{ago}: {record}");
+    }
+    attempt(td_civil_std::now_unix() - 130);
     let resp = h.send(json!({"command": "send_draft", "path": early.to_string_lossy()}));
     assert!(resp["ok"].is_true(), "{resp}");
     assert_eq!(h.server().submissions().len(), sent_before + 1);

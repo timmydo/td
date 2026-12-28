@@ -493,12 +493,45 @@ impl Reader {
     }
 
     fn ask(&mut self, command: Json) -> Json {
+        let answer = self.tell(&command);
+        assert_eq!(answer["ok"], json!(true), "{command}: {answer}");
+        answer
+    }
+
+    fn tell(&mut self, command: &Json) -> Json {
         writeln!(self.input, "{command}").unwrap();
         let mut answer = String::new();
         self.output.read_line(&mut answer).unwrap();
-        let answer = td_json::parse(answer.trim()).unwrap();
-        assert_eq!(answer["ok"], json!(true), "{command}: {answer}");
-        answer
+        td_json::parse(answer.trim()).unwrap()
+    }
+
+    /// How many seconds td-mail waits before it takes a send whose answer was
+    /// lost just now, and of which the server knows nothing, for not made.
+    fn patience(&mut self) -> u64 {
+        let folders = self.ask(json!({"command": "list_mailboxes"}));
+        let folders = folders["mailboxes"].as_array().unwrap();
+        let folder = folders[0]["id"].as_str().unwrap();
+        let drafts = self.home.join("state/td-mail/drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        let path = drafts.join("td-mail-draft-1-3.eml");
+        let from = self.home.file_name().unwrap().to_str().unwrap();
+        let draft = format!(
+            "From: {from}\nTo: carol@elsewhere.test\nSubject: Lost\n\
+             --text follows this line--\nHello.\n"
+        );
+        std::fs::write(&path, draft).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.unwrap().as_secs();
+        let lost = format!(
+            "message-id <lost@example.test>\nsince {now}\nidentity {folder}\ncreate-in {folder}\n"
+        );
+        std::fs::write(drafts.join("td-mail-draft-1-3.eml.lost"), lost).unwrap();
+        let send = json!({"command": "send_draft", "path": path.to_str().unwrap()});
+        let answer = self.tell(&send);
+        let error = answer["error"].as_str().unwrap();
+        let left = error.strip_suffix(" seconds").unwrap_or_default();
+        let left = left.rsplit(' ').next().unwrap_or_default();
+        left.parse().unwrap_or_else(|_| panic!("{answer}"))
     }
 
     /// The messages in the folder with this name, newest first.
@@ -719,6 +752,10 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         }
         for reader in &mut readers {
             assert_eq!(reader.folder("Sent").len(), 1);
+            // Longer than the server works on a request, with half a minute
+            // for the request to arrive.
+            let working = Duration::from_millis(super::super::api::EXECUTION_MS).as_secs();
+            assert!(reader.patience() > working + 30);
         }
         // With other DNS servers each has to begin anew.
         let resolvers = place.file("resolv.conf");
