@@ -377,8 +377,8 @@ struct Slot<'s, 'cfg, 'spf, B: Storage + 's> {
     data_timing: Option<crate::performance::Timer>,
     /// While DATA arrives.
     pace: Option<Pace>,
-    /// Whether every place for DATA was taken when this one asked last.
-    crowded: bool,
+    /// Whether another sender was ended for this one's DATA.
+    ended: bool,
     commit_wait_timing: Option<crate::performance::Timer>,
 }
 impl<'cfg, B: Storage> Slot<'_, 'cfg, '_, B> {
@@ -398,7 +398,7 @@ impl<'cfg, B: Storage> Slot<'_, 'cfg, '_, B> {
     fn retire(&mut self) {
         self.data_timing.take();
         self.pace = None;
-        self.crowded = false;
+        self.ended = false;
         self.commit_wait_timing.take();
         self.delivery.take();
         self.connection.take();
@@ -410,25 +410,47 @@ impl<'cfg, B: Storage> Slot<'_, 'cfg, '_, B> {
     }
 }
 
-/// The slot of the sender of DATA that is furthest behind the minimum rate.
-/// None if a place is about to be free.
-fn slowest<B: Storage>(slots: &[Cell<Slot<'_, '_, '_, B>>], now: Tick) -> Option<usize> {
+/// How far the sender of DATA in `slot` is behind the minimum rate.
+fn behind<B: Storage>(
+    cell: &Cell<Slot<'_, '_, '_, B>>,
+    slot: &Slot<'_, '_, '_, B>,
+    now: Tick,
+) -> Option<u64> {
+    let sends = cell.owned(Owner::Network) && matches!(slot.phase, Phase::Network);
+    slot.pace.as_ref().filter(|_| sends)?.behind(now)
+}
+
+/// Every place for DATA is taken: end the sender that is furthest behind the
+/// minimum rate, and say whose it was. Nobody is ended if a place is about to
+/// be free. Only the storage worker calls this. It alone gives places and
+/// takes them back, so none becomes free meanwhile.
+fn end_slowest<B: Storage>(slots: &[Cell<Slot<'_, '_, '_, B>>], now: Tick) -> Option<IpAddr> {
     let mut slowest = None;
-    for (index, cell) in slots.iter().enumerate() {
-        let Ok(slot) = cell.slot.try_lock() else {
+    for cell in slots {
+        // The caller holds the lock of its own slot, which is not the
+        // network's. The network never waits for a lock.
+        let slot = if cell.owned(Owner::Network) {
+            cell.slot.lock().ok()?
+        } else if let Ok(slot) = cell.slot.try_lock() {
+            slot
+        } else {
             continue;
         };
         if matches!(slot.phase, Phase::Retire) && slot.delivery.is_some() {
             return None;
         }
-        if !cell.owned(Owner::Network) || !matches!(slot.phase, Phase::Network) {
-            continue;
-        }
-        if let Some(behind) = slot.pace.as_ref().and_then(|pace| pace.behind(now)) {
-            slowest = slowest.max(Some((behind, index)));
+        let behind = behind(cell, &slot, now);
+        if behind > slowest.map(|(behind, _)| behind) {
+            slowest = behind.map(|behind| (behind, cell));
         }
     }
-    slowest.map(|(_, index)| index)
+    let (_, cell) = slowest?;
+    let mut slot = cell.slot.lock().ok()?;
+    // It may have caught up, or left, since the look.
+    behind(cell, &slot, now)?;
+    let peer = slot.peer;
+    slot.retire();
+    Some(peer)
 }
 
 fn session_capacity(
@@ -633,7 +655,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                 authentication: None,
                 data_timing: None,
                 pace: None,
-                crowded: false,
+                ended: false,
                 commit_wait_timing: None,
             }));
             occupied.push(None);
@@ -765,7 +787,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                             let mut wake_storage = false;
                             let mut wake_tls = false;
                             let mut wake_dkim = false;
-                            let mut crowded = false;
                             for offset in 0..total {
                                 let index = (cursor + offset) % total;
                                 let Some(cell) = slots.get(index) else {
@@ -833,8 +854,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                                     slot.phase = Phase::Network;
                                 }
                                 if let Phase::Retry { work, deadline, at } = slot.phase {
-                                    // Only this wait is for a place.
-                                    crowded |= slot.crowded && matches!(work, Work::Begin);
                                     if at <= now || deadline.expired(now) {
                                         slot.phase = Phase::Queued { work, deadline };
                                         progress = true;
@@ -945,25 +964,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                                 }
                             }
                             cursor = (cursor + 1) % total;
-                            // Somebody waits for a place that too slow a
-                            // sender holds, which can try again.
-                            let slow = crowded.then(|| slowest(&slots, now)).flatten();
-                            if let Some(cell) = slow.and_then(|index| slots.get(index)) {
-                                if let Ok(mut slot) = cell.slot.try_lock() {
-                                    control.log(
-                                        crate::observability::Kind::SmtpDataInterrupted {
-                                            peer: slot.peer,
-                                            error: Some(Error::Deadline),
-                                        },
-                                        None,
-                                        None,
-                                    );
-                                    slot.queue_retirement();
-                                    cell.assign(Owner::Storage);
-                                    wake_storage = true;
-                                    progress = true;
-                                }
-                            }
                             // Each worker can acquire the queued slot when it wakes.
                             if wake_dkim {
                                 for thread in dkim_threads.iter().flatten() {
@@ -1206,6 +1206,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                 crate::performance::Phase::SmtpCommitWait,
             ));
         }
+        slot.ended = false;
         slot.phase = Phase::Queued { work, deadline };
         Ok(())
     }
@@ -1271,7 +1272,8 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                             } else {
                                 match random.as_mut() {
                                     Some(random) => {
-                                        self.storage(&mut slot, work, deadline, random, control)
+                                        let cap = deadline;
+                                        self.storage(&mut slot, slots, work, cap, random, control)
                                     }
                                     None => Err(Error::Conflict),
                                 }
@@ -1314,6 +1316,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
     fn storage(
         &self,
         slot: &mut Slot<'s, 'cfg, '_, B>,
+        slots: &[Cell<Slot<'s, 'cfg, '_, B>>],
         work: Work,
         cap: Deadline,
         random: &mut td_crypto::SystemEntropy,
@@ -1364,19 +1367,36 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     crate::performance::Timer::start(crate::performance::Phase::SmtpAdmission);
                 let connection = slot.connection.as_ref().ok_or(Error::Conflict)?;
                 let network = connection.network()?;
-                let result = self.storage.begin(
-                    smtp_storage::Begin {
-                        admission: td_alloc::Alloc::UNLIMITED,
-                        config_generation: self.policies.id().get(),
-                        peer: slot.peer,
-                        tls: connection.tls()?,
-                        clock: self.clock.clone(),
-                        session: network.session(),
-                        header_bytes: self.resources.limits().header_bytes,
-                        deadline: network.deadline(),
-                    },
-                    random,
-                );
+                let tls = connection.tls()?;
+                let mut begin = || {
+                    self.storage.begin(
+                        smtp_storage::Begin {
+                            admission: td_alloc::Alloc::UNLIMITED,
+                            config_generation: self.policies.id().get(),
+                            peer: slot.peer,
+                            tls,
+                            clock: self.clock.clone(),
+                            session: network.session(),
+                            header_bytes: self.resources.limits().header_bytes,
+                            deadline: network.deadline(),
+                        },
+                        random,
+                    )
+                };
+                let mut result = begin();
+                if matches!(result, Err(smtp_storage::Failure::Full)) && !slot.ended {
+                    if let Some(peer) = end_slowest(slots, clock.monotonic()?) {
+                        // In its place, before anybody else asks for it.
+                        result = begin();
+                        slot.ended = true;
+                        let error = Some(Error::Deadline);
+                        let kind = crate::observability::Kind::SmtpDataInterrupted { peer, error };
+                        control.log(kind, None, None);
+                        if self.storage.stopped() {
+                            control.fail();
+                        }
+                    }
+                }
                 timing.finish(match &result {
                     Ok(_) => crate::performance::Outcome::Success,
                     Err(smtp_storage::Failure::Retry | smtp_storage::Failure::Full) => {
@@ -1384,7 +1404,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     }
                     Err(_) => crate::performance::Outcome::Failed,
                 });
-                slot.crowded = matches!(result, Err(smtp_storage::Failure::Full));
                 match result {
                     Ok(job) => {
                         slot.delivery = Some(job);

@@ -157,9 +157,11 @@ sixteen checks. On rate exhaustion, the
 receiver replies to MAIL with 421 4.7.0 and closes (DESIGN.md section 9).
 A paused DATA sender consumes one permit, and exhaustion waits before 354
 without allocating another incoming body, for 15 seconds or the configured
-admission time if that is longer. While one waits because all four permits
-are taken, the sender furthest behind `minimum_rate` loses its connection and
-its permit; nothing of its message is kept, and it can try again. A sender is
+admission time if that is longer. One that waits because all four permits are
+taken ends at most one other sender, and none while a permit is free or is
+being given back: the one furthest behind `minimum_rate` loses its connection
+and its permit, which goes to the one that waits. Nothing of its message is
+kept, and it can try again. A sender is
 behind once what it sent since its 354 arrived ten seconds later than at that
 rate, and what it sent faster counts for ten seconds at most. So one that
 pauses is safe for ten seconds, and one that waits outlasts it. With a permit

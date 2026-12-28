@@ -1351,6 +1351,39 @@ mod receiving_startup {
         });
     }
 
+    /// Two are too slow, and one place is enough.
+    #[test]
+    fn one_that_waits_for_a_place_ends_one_sender() {
+        let storage = Two::default();
+        served(&storage, |clock, address| {
+            let [mut slowest, mut slow, mut third] = [(); 3].map(|()| sender(address));
+            assert!(reply(&mut slowest, "DATA\r\n").starts_with("354 "));
+            clock.1.fetch_add(1000, Ordering::SeqCst);
+            assert!(reply(&mut slow, "DATA\r\n").starts_with("354 "));
+            clock.1.fetch_add(12_000, Ordering::SeqCst);
+            let line = reply(&mut third, "DATA\r\n");
+            assert!(line.starts_with("354 "), "{line}");
+            let ended = slowest.read_line(&mut String::new());
+            assert!(matches!(ended, Ok(0) | Err(_)));
+            std::thread::sleep(Duration::from_millis(300));
+            slow.get_mut().write_all(b"more\r\n").unwrap();
+            storage.come(6);
+            // Nor does the next one once a place is free.
+            drop(third);
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while storage.taken.load(Ordering::SeqCst) == 2 {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut fourth = sender(address);
+            let line = reply(&mut fourth, "DATA\r\n");
+            assert!(line.starts_with("354 "), "{line}");
+            std::thread::sleep(Duration::from_millis(300));
+            slow.get_mut().write_all(b"more\r\n").unwrap();
+            storage.come(12);
+        });
+    }
+
     /// One that waited in vain for a place, and then waits for something
     /// else, takes nobody's.
     #[test]
