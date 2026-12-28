@@ -36,8 +36,8 @@ builder/src/check_memory.rs	allocating-constructor	2
 builder/src/check_memory.rs	allocating-conversion	33
 builder/src/check_memory.rs	allocation-macro	28
 builder/src/check_memory.rs	unchecked-growth-or-clone	15
-builder/src/crate_policy.rs	allocating-conversion	25
-builder/src/crate_policy.rs	allocation-macro	62
+builder/src/crate_policy.rs	allocating-conversion	26
+builder/src/crate_policy.rs	allocation-macro	69
 builder/src/crate_policy.rs	unchecked-growth-or-clone	13
 builder/src/crypto_api.rs	allocating-conversion	36
 builder/src/crypto_api.rs	allocation-macro	26

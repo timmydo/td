@@ -19,6 +19,7 @@ approve-agents
 # Code, programs and data from outside this repository
 keep LICENSES/
 keep THIRD-PARTY.md
+keep builder/src/crate_policy.rs
 keep builder/src/crypto_musl.rs
 keep builder/src/crypto_policy.rs
 keep builder/src/crypto_portable.rs

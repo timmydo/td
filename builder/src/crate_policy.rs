@@ -952,6 +952,98 @@ pub(crate) fn workspace_members(root: &Path) -> Result<Vec<String>, String> {
     Err("root Cargo.toml has no `members =` line".to_string())
 }
 
+/// A manifest or lock stands only where something holds it to a policy: at
+/// the root, in a roster crate's or workspace member's own directory, in
+/// `net`, and a recipe's lock in `recipes/locks/NAME`. One anywhere else, a
+/// directory inside a crate's included, could list any crate unseen.
+fn refuse_stray_manifests(root: &Path, roster: &[GateCrate]) -> Result<(), String> {
+    let members = workspace_members(root)?;
+    each_manifest(root, &mut |path| {
+        let held = path.rsplit_once('/').is_none_or(|(dir, file)| {
+            dir == "net"
+                || roster.iter().any(|krate| krate.name == dir)
+                || (file == "Cargo.toml" && members.iter().any(|member| member == dir))
+                || (file == "Cargo.lock"
+                    && dir
+                        .strip_prefix("recipes/locks/")
+                        .is_some_and(|name| !name.contains('/')))
+        });
+        if held {
+            return Ok(());
+        }
+        Err(format!(
+            "{path}: no rule reads a crate here, so it could bring in code from outside \
+             unseen. Give the crate a `td-*` directory of its own at the root; let a \
+             test write the manifest it needs into a temporary directory; put a recipe's \
+             lock at recipes/locks/NAME/Cargo.lock (DEVELOPMENT.md, \"Crate manifests \
+             and locks\")"
+        ))
+    })
+}
+
+/// Hand `judge` each `Cargo.toml` and `Cargo.lock` git tracks, relative to
+/// `root`: build output and scratch are not the source, and a tracked file
+/// is, whatever its directory is called. A tree without `.git` holds only a
+/// copy of the source and what was built in it, so there the tree is walked
+/// past `target` and hidden directories.
+fn each_manifest(
+    root: &Path,
+    judge: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if !root
+        .join(".git")
+        .try_exists()
+        .map_err(|e| format!("{}/.git: {e}", root.display()))?
+    {
+        return walk_manifests(root, root, judge);
+    }
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "-z", "--"])
+        .args([":(glob)**/Cargo.toml", ":(glob)**/Cargo.lock"])
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .map_err(|e| format!("git ls-files: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let listed = std::str::from_utf8(&out.stdout)
+        .map_err(|e| format!("a manifest's path is not UTF-8: {e}"))?;
+    listed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .try_for_each(judge)
+}
+
+fn walk_manifests(
+    root: &Path,
+    dir: &Path,
+    judge: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let named = |e: std::io::Error| format!("{} could not be walked: {e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(named)? {
+        let entry = entry.map_err(named)?;
+        let (name, path) = (entry.file_name(), entry.path());
+        if entry.file_type().map_err(named)?.is_dir() {
+            if name != "target" && !name.to_string_lossy().starts_with('.') {
+                walk_manifests(root, &path, judge)?;
+            }
+        } else if name == "Cargo.toml" || name == "Cargo.lock" {
+            let path = path.strip_prefix(root).unwrap_or(&path);
+            judge(
+                path.to_str()
+                    .ok_or_else(|| format!("{}: not UTF-8", path.display()))?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Every lock this preflight answers for, and what it must carry: one
 /// `[[package]]` per member for the workspace root; for a standalone crate,
 /// exactly its own package plus the closure of roster crates its manifest
@@ -971,6 +1063,7 @@ pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMemb
     )];
     let roster = discover_gate_crates(root)?;
     refuse_cargo_config_overrides(root, &roster)?;
+    refuse_stray_manifests(root, &roster)?;
     for krate in &roster {
         for dep in krate
             .path_dependencies
@@ -1326,6 +1419,95 @@ mod tests {
         let got = discover_gate_crates(&root);
         std::fs::remove_dir_all(&root).ok();
         assert!(got.is_err(), "an empty roster must red: {got:?}");
+    }
+
+    /// A tree with every place a manifest may stand, and no `.git`.
+    fn tree_of_manifests(root: &Path) {
+        for (file, text) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"builder\"]\n"),
+            ("Cargo.lock", ""),
+            ("builder/Cargo.toml", ""),
+            ("net/Cargo.toml", ""),
+            ("net/Cargo.lock", ""),
+            ("recipes/locks/fd/Cargo.lock", ""),
+            ("td-a/Cargo.toml", "[package]\nname = \"td-a\"\n"),
+            ("td-a/Cargo.lock", ""),
+        ] {
+            put(root, file, text);
+        }
+    }
+
+    fn put(root: &Path, file: &str, text: &str) {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_crate_where_no_rule_reads_it_is_refused() {
+        let temp = crate::test_temp::TempDir::new("td-stray-crate").unwrap();
+        let root = temp.path();
+        tree_of_manifests(root);
+        // What a build leaves behind is not the source.
+        put(root, "target/package/x/Cargo.toml", "");
+        put(root, "td-a/target/x/Cargo.lock", "");
+        put(root, ".td-build-cache/crate-vendor/x/Cargo.toml", "");
+        dependency_free_locks(root).unwrap();
+        for stray in [
+            "outside/Cargo.toml",
+            "outside/Cargo.lock",
+            "td-a/vendor/x/Cargo.toml",
+            "td-a/tests/fixture/Cargo.lock",
+            "net/x/Cargo.toml",
+            "builder/Cargo.lock",
+            "recipes/locks/Cargo.lock",
+            "recipes/locks/fd/Cargo.toml",
+            "recipes/locks/fd/x/Cargo.lock",
+            // No crate: a lock alone puts nothing on the roster.
+            "td-b/Cargo.lock",
+        ] {
+            put(root, stray, "");
+            let e = dependency_free_locks(root).expect_err(stray);
+            assert!(e.starts_with(&format!("{stray}: no rule")), "{e}");
+            std::fs::remove_file(root.join(stray)).unwrap();
+        }
+        dependency_free_locks(root).unwrap();
+    }
+
+    /// With git, what it tracks is the source: a build's output is not, and
+    /// a tracked manifest is, also below a name that a walk passes over.
+    #[test]
+    fn a_tracked_manifest_is_judged_wherever_it_is() {
+        let temp = crate::test_temp::TempDir::new("td-stray-tracked").unwrap();
+        let root = temp.path();
+        tree_of_manifests(root);
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status();
+            assert!(done.unwrap().success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        for stray in [
+            "outside/Cargo.toml",
+            "td-a/target/x/Cargo.lock",
+            ".x/Cargo.toml",
+        ] {
+            put(root, stray, "");
+            dependency_free_locks(root).unwrap();
+            git(&["add", "-f", stray]);
+            let e = dependency_free_locks(root).expect_err(stray);
+            assert!(e.starts_with(&format!("{stray}: no rule")), "{e}");
+            git(&["rm", "-q", "--cached", stray]);
+        }
+        // An index git cannot read is an error, not a tree without strays.
+        std::fs::write(root.join(".git/index"), "broken").unwrap();
+        assert!(dependency_free_locks(root).is_err());
     }
 
     /// The workspace lock's expected package count follows the members list

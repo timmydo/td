@@ -608,7 +608,12 @@ discovers every `td-*/Cargo.toml` at the repo root and derives the
 dependency-free lock roster from it, and `builder/src/affected.rs` the cargo
 test/clippy commands. The first holds the whole rule for dependencies inside
 the repository, as `crypto_policy.rs` does for those outside.
-Commit the crate's `Cargo.lock` or the gate reds. A crate wanting
+Commit the crate's `Cargo.lock` or the gate reds. Besides a
+crate's own directory only the root, the workspace members, `net` and, for a
+recipe's lock, `recipes/locks/NAME/` may hold a `Cargo.toml` or `Cargo.lock`,
+since each of those has a policy that reads it. One that git tracks anywhere
+else is refused, also deeper inside a crate's directory. A test that needs a
+manifest writes it into a temporary directory. A crate wanting
 non-default gating declares it in its own `[package.metadata.td-gate]`; a
 crate that cannot wear the `td-` prefix is an amendment to that discovery
 rule. `td-builder gate-crates cargo-cmds` prints the full host command
