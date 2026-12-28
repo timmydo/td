@@ -9,6 +9,7 @@ mod diff;
 pub(super) use diff::{field, Change, Side};
 mod again;
 pub(super) mod feedback;
+mod files;
 mod history;
 mod issues;
 mod lines;
@@ -74,6 +75,8 @@ enum After {
     Queue,
     /// A push and what it changes.
     Push(u64),
+    /// A push, at one file of its list.
+    PushFile(u64, usize),
     /// The queue, at one PR.
     Row(Spot),
     Issue(u64),
@@ -94,6 +97,9 @@ impl std::fmt::Display for After {
             Self::Builders => f.write_str("?builders"),
             Self::Pr(key) => write!(f, "?pr={key}"),
             Self::Push(revision) => write!(f, "?push={revision}"),
+            Self::PushFile(revision, file) => {
+                write!(f, "?push={revision}#f{file}")
+            }
             Self::Queue => f.write_str("?"),
             Self::Row(spot) => write!(f, "?#{spot}"),
             // Its form went to another path than the page is at.
@@ -141,6 +147,7 @@ fn headers(out: impl Write, status: &str) -> io::Result<()> {
 }
 
 enum Script<'a> {
+    Keys,
     Passkey(&'a str),
     Console(&'a str),
 }
@@ -154,6 +161,7 @@ fn page_headers(mut out: impl Write, status: &str, script: Option<Script<'_>>) -
         "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").as_bytes())?;
     if let Some(script) = script {
         let script = match script {
+            Script::Keys => files::KEYS,
             Script::Passkey(text) => text,
             Script::Console(text) => {
                 out.write_all(b"; connect-src 'self'")?;
@@ -196,81 +204,6 @@ fn finish(mut out: impl Write, body: &[u8]) -> Result<(), Failure> {
     write!(out, "Content-Length: {}\r\n\r\n", body.len())?;
     out.write_all(body)?;
     Ok(out.flush()?)
-}
-
-/// A response that may leave before its page is complete. Until it
-/// starts, the page buffers as any other and an error still chooses
-/// the status. Once started, the head says 200 with no length, the
-/// connection's close ends the body, and an error can only end the
-/// page early with a notice. Once a write fails, nothing more is sent.
-pub(super) struct Stream<W> {
-    out: W,
-    state: Sending,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sending {
-    Buffered,
-    Started(usize),
-    Failed,
-}
-
-impl<W: Write> Stream<W> {
-    fn new(out: W) -> Self {
-        Self {
-            out,
-            state: Sending::Buffered,
-        }
-    }
-
-    /// Body bytes already sent.
-    pub(super) fn sent(&self) -> usize {
-        match self.state {
-            Sending::Started(n) => n,
-            _ => 0,
-        }
-    }
-
-    /// Send the head and what the page holds so far.
-    pub(super) fn start(&mut self, page: &mut Page<'_, impl Reservations>) -> Result<(), Failure> {
-        if self.state != Sending::Buffered {
-            return Err(invalid().into());
-        }
-        self.state = Sending::Failed;
-        headers(&mut self.out, "200 OK")?;
-        self.out.write_all(b"\r\n")?;
-        self.state = Sending::Started(0);
-        self.flush(page)
-    }
-
-    /// Send what the page holds and empty it.
-    pub(super) fn flush(&mut self, page: &mut Page<'_, impl Reservations>) -> Result<(), Failure> {
-        if let Sending::Started(sent) = self.state {
-            self.state = Sending::Failed;
-            self.out.write_all(&page.body)?;
-            self.out.flush()?;
-            self.state = Sending::Started(sent.saturating_add(page.body.len()));
-            page.body.clear();
-        }
-        Ok(())
-    }
-
-    /// End a started page: the rest of it, or after a failure the
-    /// whole sections already rendered and a notice saying it stopped.
-    fn end(mut self, body: &[u8], result: Result<&str, Failure>) -> Result<(), Failure> {
-        self.out.write_all(body)?;
-        if let Err(failure) = result {
-            let why = match failure {
-                Failure::Pack(Error::Limit) => "it needs more than one page may read or hold. The pages of its commits and files hold less",
-                _ => "review unavailable. Reload it before deciding",
-            };
-            write!(
-                self.out,
-                "<p class=\"cut\">This page stopped early: {why}.</p></main></body></html>"
-            )?;
-        }
-        Ok(self.out.flush()?)
-    }
 }
 
 pub(super) fn run(
@@ -343,7 +276,8 @@ fn dispatch(
     };
     let mut requested = Target::Queue;
     let mut after = None;
-    let mut stream = Stream::new(out);
+    // Whether the page takes the keys that lead from file to file.
+    let mut keys = false;
     let result = query.ok_or(Failure::Usage).and_then(|query| {
         if post && !query.is_empty() {
             return Err(Failure::Usage);
@@ -387,7 +321,7 @@ fn dispatch(
             };
             let token = checks::digest(id)?;
             requested = Target::Ticket(Id::Sha256(token));
-            automatic::since(&mut page, path, &token, one)?;
+            keys = automatic::since(&mut page, path, &token, one)?;
         } else if let Some(id) = query.strip_prefix("report=") {
             let job = checks::digest(id)?;
             let data = match ready::read_report(admission, path, &job) {
@@ -406,21 +340,32 @@ fn dispatch(
         } else if query.is_empty() {
             inbox(&mut page, path, paired)?;
         } else if let Some(query) = query.strip_prefix("push=") {
-            diff::push::show(&mut page, path, query, paired, &mut stream)?;
+            keys = diff::push::show(&mut page, path, query, paired)?;
         } else {
             let (token, view) = diff::parse(query)?;
             requested = Target::Ticket(Id::Sha256(token));
-            match detail(&mut page, path, &token, view, paired, &mut stream) {
+            keys = matches!(view, diff::View::File(..));
+            match detail(&mut page, path, &token, view, paired) {
                 // The PR is over, or is prepared anew: what it changes is
                 // there to read, and what became of it.
-                Err(Failure::Refs(refs::Error::Stale) | Failure::MissingBranch)
-                    if stream.state == Sending::Buffered =>
-                {
-                    after = Some(After::Push(pushed(path, &token)?));
+                Err(Failure::Refs(refs::Error::Stale) | Failure::MissingBranch) => {
+                    let revision = pushed(path, &token)?;
+                    after = Some(match view {
+                        // Files of a commit may be others there.
+                        diff::View::File(at, _) if at.step == 0 => {
+                            After::PushFile(revision, at.file)
+                        }
+                        _ => After::Push(revision),
+                    });
                     return Ok("303 See Other");
                 }
                 other => other?,
             }
+        }
+        if keys {
+            page.text("<script>")?;
+            page.text(files::KEYS)?;
+            page.text("</script>")?;
         }
         page.text("</main></body></html>")?;
         Ok(status)
@@ -428,19 +373,15 @@ fn dispatch(
     if let Err(failure) = &result {
         log(query, started, failure);
     }
-    match stream.state {
-        Sending::Buffered => {}
-        Sending::Started(_) => return stream.end(&page.body, result),
-        // The response is broken: nothing more can reach the client,
-        // and the failure is logged.
-        Sending::Failed => return Ok(()),
-    }
-    let out = stream.out;
     if let (Ok(_), Some(to)) = (&result, after) {
         return redirect(out, to);
     }
     match result {
-        Ok(status) => respond(out, status, &page.body),
+        Ok(status) => {
+            let mut out = out;
+            page_headers(&mut out, status, keys.then_some(Script::Keys))?;
+            finish(out, &page.body)
+        }
         // A reload must not repeat a form.
         Err(Failure::Indexing) if post => respond(
             out,
@@ -1272,13 +1213,12 @@ fn pushed(path: &Path, token: &[u8; 32]) -> Result<u64, Failure> {
     })
 }
 
-fn detail<W: Write>(
+fn detail(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
     token: &[u8; 32],
     view: diff::View,
     paired: bool,
-    stream: &mut Stream<W>,
 ) -> Result<(), Failure> {
     let mut reviews = Vec::new();
     let mut gate = opinion::Gate::default();
@@ -1446,7 +1386,9 @@ fn detail<W: Write>(
         (mark, landing) =
             connect(|db| db.snapshot(|db| marked(page.admission, db, path, &ticket.topic, token)))?;
     }
-    page.text(r#"<div class="row"><h1>"#)?;
+    // Above one file's lines only the branch and its state.
+    let whole = !matches!(view, diff::View::File(..));
+    page.text(files::head(!whole))?;
     branch(page, &ticket.topic)?;
     page.text("</h1>")?;
     let candidate = matches!(policy.scope, Scope::Candidate);
@@ -1464,28 +1406,30 @@ fn detail<W: Write>(
     } else {
         "Prefix only"
     };
-    page.text(r#"<div class="tools"><span>"#)?;
-    if let Some(tip) = Id::from_hex(ticket.format, &ticket.tip) {
-        short(page, tip)?;
-        page.text(" &middot; ")?;
-    }
-    if let Some(n) = push {
-        page.markup(format_args!("{} push &middot; ", history::Nth(n)))?;
-    }
-    page.markup(format_args!("{selection}</span>"))?;
-    if !matches!(view, diff::View::Pr) {
-        page.markup(format_args!(r#"<a href="?pr={key}">PR</a>"#))?;
-    }
-    page.markup(format_args!(
-        r#"<a href="?history={key}">Decision history</a></div>"#
-    ))?;
-    page.add(&waived.body)?;
-    if drafts.is_some() {
-        page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
-    }
-    if let Some(stack) = &stack {
-        let own = Some(ticket.source) == stack.floor;
-        sits(page, stack, lower.as_ref(), (&taken, &ticket.topic), own)?;
+    if whole {
+        page.text(r#"<div class="tools"><span>"#)?;
+        if let Some(tip) = Id::from_hex(ticket.format, &ticket.tip) {
+            short(page, tip)?;
+            page.text(" &middot; ")?;
+        }
+        if let Some(n) = push {
+            page.markup(format_args!("{} push &middot; ", history::Nth(n)))?;
+        }
+        page.markup(format_args!("{selection}</span>"))?;
+        if !matches!(view, diff::View::Pr) {
+            page.markup(format_args!(r#"<a href="?pr={key}">PR</a>"#))?;
+        }
+        page.markup(format_args!(
+            r#"<a href="?history={key}">Decision history</a></div>"#
+        ))?;
+        page.add(&waived.body)?;
+        if drafts.is_some() {
+            page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
+        }
+        if let Some(stack) = &stack {
+            let own = Some(ticket.source) == stack.floor;
+            sits(page, stack, lower.as_ref(), (&taken, &ticket.topic), own)?;
+        }
     }
     // Whether landing is paused, where the PR offers to land when ready.
     let mut offered = None;
@@ -1536,7 +1480,7 @@ fn detail<W: Write>(
     let (choice, view) = match view {
         diff::View::File(choice, view) => (choice, view),
         diff::View::Commit(step) => {
-            return diff::commit(page, &ticket, selected, key, step, stream);
+            return diff::commit(page, &ticket, selected, key, step);
         }
         diff::View::Pr => {
             let shown = [ticket.through, ticket.source];
@@ -1562,47 +1506,36 @@ fn detail<W: Write>(
                 "stacked" => Some(standing::policy(page.admission, path)?),
                 _ => None,
             };
-            // What follows the changes is rendered first, so a failure
-            // still chooses the status before any of the page is sent.
-            return diff::pr(
-                page,
-                &ticket,
-                selected,
-                key,
-                stream,
-                |tail, onto, merged| {
-                    let held = state == "pass" && gate.holds();
-                    let stacked = state == "stacked";
-                    let needed = merged.is_some()
-                        || held
-                        || stacked
-                        || actions::OVERRIDABLE.contains(&state);
-                    let offer = match offered.filter(|_| needed) {
-                        None => automatic::Offer::No,
-                        Some(paused) => {
-                            match unlanded.map_or_else(|| standing::policy_at(onto), Ok)? {
-                                standing::Policy::Valid => automatic::Offer::Yes { paused },
-                                other => automatic::Offer::Off(other),
-                            }
+            return diff::pr(page, &ticket, selected, key, |tail, onto, merged| {
+                let held = state == "pass" && gate.holds();
+                let stacked = state == "stacked";
+                let needed =
+                    merged.is_some() || held || stacked || actions::OVERRIDABLE.contains(&state);
+                let offer = match offered.filter(|_| needed) {
+                    None => automatic::Offer::No,
+                    Some(paused) => {
+                        match unlanded.map_or_else(|| standing::policy_at(onto), Ok)? {
+                            standing::Policy::Valid => automatic::Offer::Yes { paused },
+                            other => automatic::Offer::Off(other),
                         }
-                    };
-                    decision(
-                        tail,
-                        &ticket,
-                        token,
-                        (&checks, &context, full_origin, record_origin, main),
-                        state,
-                        &policy,
-                        selection,
-                        (gate, &said.body),
-                        &notes.body,
-                        drafts,
-                        &offer,
-                        merged.as_deref().map(|files| (files, older)),
-                        &cost,
-                    )
-                },
-            );
+                    }
+                };
+                decision(
+                    tail,
+                    &ticket,
+                    token,
+                    (&checks, &context, full_origin, record_origin, main),
+                    state,
+                    &policy,
+                    selection,
+                    (gate, &said.body),
+                    &notes.body,
+                    drafts,
+                    &offer,
+                    merged.as_deref().map(|files| (files, older)),
+                    &cost,
+                )
+            });
         }
     };
     diff::file(page, &ticket, selected, key, choice, view, drafts)?;

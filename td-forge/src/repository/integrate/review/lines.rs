@@ -132,6 +132,21 @@ impl Display for File {
     }
 }
 
+impl File {
+    pub(super) fn number(self) -> usize {
+        let (Self::In { file, .. } | Self::Since { file, .. }) = self;
+        file
+    }
+
+    /// Another file of the same changes.
+    pub(super) fn beside(self, file: usize) -> Self {
+        match self {
+            Self::In { of, step, .. } => Self::In { of, step, file },
+            Self::Since { key, .. } => Self::Since { key, file },
+        }
+    }
+}
+
 /// The sizes of two sides that are not both UTF-8 text without NUL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Opaque {
@@ -563,7 +578,7 @@ impl<'t> Script<'t> {
     fn part(
         &self,
         page: &mut Page<'_, impl Reservations>,
-        style: Style,
+        file: File,
         view: View,
         limits: Limits,
     ) -> Result<Option<Spot>, Error> {
@@ -576,140 +591,86 @@ impl<'t> Script<'t> {
             }
             let skipped = hunk.start.saturating_sub(above);
             above = hunk.end;
-            style.gap(page, skipped, hunk.start - skipped.min(ABOVE))?;
+            gap(page, file, skipped, hunk.start - skipped.min(ABOVE))?;
             // A header goes with the first row below it.
             let mut mark = page.body.len();
             if context != ALL {
-                self.header(page, &hunk, from.row, (style.file(), i + 1))?;
+                self.header(page, &hunk, from.row, (file.number(), i + 1))?;
             }
             let mut n = 0;
             while let Some(rows) = self.rows(&hunk, n)? {
                 n += 1;
                 let skip = from.row.saturating_sub(rows.at.row);
                 let lines = rows.text.split_inclusive('\n').take(rows.count);
-                let mut open = false;
                 for (i, line) in lines.enumerate().skip(skip) {
                     let row = rows.at.row + i;
                     let byte = if row == from.row { from.byte } else { 0 };
                     let mut rest = Some(byte);
                     if shown < limits.rows {
-                        if !open {
-                            style.open(page, rows.sign)?;
-                        }
-                        rest = style.row(page, &rows, i, line, byte, limits.bytes)?;
+                        rest = rows.show(page, i, line, byte, limits.bytes)?;
                     }
                     let over = rest.is_some() || page.body.len() - begin > limits.bytes;
                     if over && shown > 0 {
                         page.body.truncate(mark);
-                        if open {
-                            style.close(page, rows.sign)?;
-                        }
                         return Ok(Some(Spot { row, byte }));
                     }
-                    (shown, open, mark) = (shown + 1, true, page.body.len());
+                    (shown, mark) = (shown + 1, page.body.len());
                     if let Some(byte) = rest {
-                        style.close(page, rows.sign)?;
                         return Ok(Some(Spot { row, byte }));
                     }
-                }
-                if open {
-                    style.close(page, rows.sign)?;
-                    mark = page.body.len();
                 }
             }
         }
-        style.gap(page, self.end.row.saturating_sub(above), above)?;
+        gap(page, file, self.end.row.saturating_sub(above), above)?;
         Ok(None)
     }
 }
 
-/// How rows look: in a section of a full diff, or on the file's own page.
-#[derive(Clone, Copy)]
-enum Style {
-    /// Runs of removed and added lines are one element each and unchanged
-    /// lines bare text, so a line costs its sign and its LF.
-    Section(File),
-    /// Every line has its numbers, which line comments name.
-    Page(File),
+/// Say how many unchanged lines are left out, and show them from `row`.
+fn gap(page: &mut Page<'_, impl Reservations>, file: File, count: usize, row: usize) -> Render {
+    if count == 0 {
+        return Ok(());
+    }
+    let context = ALL;
+    let all = View {
+        context,
+        ..View::START
+    }
+    .at(row);
+    let s = plural(count);
+    page.markup(format_args!(
+        "<a class=\"gap\" href=\"{file}{all}\">{count} unchanged line{s}</a>\n"
+    ))
 }
 
-impl Style {
-    fn file(self) -> usize {
-        let (Self::Section(file) | Self::Page(file)) = self;
-        let (File::In { file, .. } | File::Since { file, .. }) = file;
-        file
-    }
-
-    /// Say how many unchanged lines are left out, and show them from `row`.
-    fn gap(self, page: &mut Page<'_, impl Reservations>, count: usize, row: usize) -> Render {
-        let Self::Page(file) = self else {
-            return Ok(());
-        };
-        if count == 0 {
-            return Ok(());
-        }
-        let context = ALL;
-        let all = View {
-            context,
-            ..View::START
-        }
-        .at(row);
-        let s = plural(count);
-        page.markup(format_args!(
-            "<a class=\"gap\" href=\"{file}{all}\">{count} unchanged line{s}</a>\n"
-        ))
-    }
-
-    fn open(self, page: &mut Page<'_, impl Reservations>, sign: char) -> Render {
-        match (self, sign) {
-            (Self::Section(_), '-') => page.text("<del>"),
-            (Self::Section(_), '+') => page.text("<ins>"),
-            _ => Ok(()),
-        }
-    }
-
-    fn close(self, page: &mut Page<'_, impl Reservations>, sign: char) -> Render {
-        match (self, sign) {
-            (Self::Section(_), '-') => page.text("</del>"),
-            (Self::Section(_), '+') => page.text("</ins>"),
-            _ => Ok(()),
-        }
-    }
-
-    /// The `i`th of `rows` from byte `from` on. Answers where it stops if
-    /// that takes more than `limit` bytes of the page.
-    fn row(
-        self,
+impl Rows<'_> {
+    /// The `i`th row from byte `from` on, with its numbers, which line
+    /// comments name. Answers where it stops if that takes more than `limit`
+    /// bytes of the page.
+    fn show(
+        &self,
         page: &mut Page<'_, impl Reservations>,
-        rows: &Rows<'_>,
         i: usize,
         line: &str,
         from: usize,
         limit: usize,
     ) -> Result<Option<usize>, Error> {
-        let sign = rows.sign;
-        if let Self::Page(_) = self {
-            let class = match sign {
-                '+' => "add",
-                '-' => "del",
-                _ => "same",
-            };
-            page.markup(format_args!("<span class=\"{class}\">"))?;
-            for (class, first, other) in [("o", rows.at.old, '+'), ("n", rows.at.new, '-')] {
-                page.markup(format_args!("<i class=\"{class}\">"))?;
-                if sign == other {
-                    page.text("      ")?;
-                } else {
-                    page.markup(format_args!("{:5} ", first + i + 1))?;
-                }
-                page.text("</i>")?;
+        let (class, sign) = match self.sign {
+            '+' => ("add", "+"),
+            '-' => ("del", "-"),
+            _ => ("same", " "),
+        };
+        page.markup(format_args!("<span class=\"{class}\">"))?;
+        for (class, first, other) in [("o", self.at.old, '+'), ("n", self.at.new, '-')] {
+            page.markup(format_args!("<i class=\"{class}\">"))?;
+            if self.sign == other {
+                page.text("      ")?;
+            } else {
+                page.markup(format_args!("{:5} ", first + i + 1))?;
             }
+            page.text("</i>")?;
         }
-        page.text(match sign {
-            '+' => "+",
-            '-' => "-",
-            _ => " ",
-        })?;
+        page.text(sign)?;
         let content = line.strip_suffix('\n').unwrap_or(line);
         // An address may name a byte the line does not have.
         let from = from.min(content.len());
@@ -722,10 +683,7 @@ impl Style {
         } else if !line.ends_with('\n') {
             page.text("<em> · No final LF</em>")?;
         }
-        page.text(match self {
-            Self::Section(_) => "\n",
-            Self::Page(_) => "</span>\n",
-        })?;
+        page.text("</span>\n")?;
         Ok(rest)
     }
 }
@@ -831,83 +789,58 @@ pub(super) fn count(
     }))
 }
 
-/// A file's changes in Git's unified form as a page of many files shows
-/// them: hunks with three lines of context, each opened by a header linking
-/// itself, up to one part. The file's own page goes on from there.
-pub(super) fn section(
-    page: &mut Page<'_, impl Reservations>,
-    old: &[u8],
-    new: &[u8],
-    budget: &mut stat::PageBudget,
-    file: File,
-) -> Render {
+/// Two sides of a file, compared for its page.
+pub(super) enum Compared<'t> {
+    Same,
+    Opaque(Opaque),
+    Lines(Script<'t>),
+}
+
+/// Compare two sides under one file's own bound.
+pub(super) fn compare<'t>(
+    admission: &impl Reservations,
+    old: &'t [u8],
+    new: &'t [u8],
+) -> Result<Compared<'t>, Error> {
     if old == new {
-        return page.text(if old.is_empty() {
-            "<p>An empty file.</p>"
-        } else {
-            "<p>No content change.</p>"
-        });
+        return Ok(Compared::Same);
     }
     let (old, new) = match pair(old, new) {
         Ok(pair) => pair,
-        Err(opaque) => return opaque.show(page),
-    };
-    let admission = page.admission;
-    let Some(script) = budget.compare(|steps| Script::read(admission, old, new, steps))? else {
-        return spent(page, file);
-    };
-    page.text("<pre class=\"diff\">")?;
-    let next = script.part(page, Style::Section(file), View::START, PART)?;
-    page.text("</pre>")?;
-    if let Some(from) = next {
-        let left = script.before(NEAR, ALL) - script.before(NEAR, from.row);
-        let view = View {
-            from,
-            ..View::START
-        };
-        let s = plural(left);
-        page.markup(format_args!(
-            "<p class=\"more\"><a href=\"{file}{view}\">Next lines of this file</a> · {left} more line{s}</p>"
-        ))?;
-    }
-    Ok(())
-}
-
-/// What a section says of a file past its page's budget.
-pub(super) fn spent(page: &mut Page<'_, impl Reservations>, file: File) -> Render {
-    page.markup(format_args!(
-        "<p>Not shown here, since this page has read or compared as much as one page may. <a href=\"{file}\">Open the file by itself</a>.</p>"
-    ))
-}
-
-/// One part of a file's changes on its own page, with line numbers and
-/// links to the lines around it. Says whether it shows lines.
-pub(super) fn show(
-    page: &mut Page<'_, impl Reservations>,
-    old: &[u8],
-    new: &[u8],
-    file: File,
-    view: View,
-) -> Result<bool, Error> {
-    if old == new {
-        page.text(if old.is_empty() {
-            "<p>An empty file.</p>"
-        } else {
-            "<p>No content change.</p>"
-        })?;
-        return Ok(false);
-    }
-    let (old, new) = match pair(old, new) {
-        Ok(pair) => pair,
-        Err(opaque) => {
-            opaque.show(page)?;
-            return Ok(false);
-        }
+        Err(opaque) => return Ok(Compared::Opaque(opaque)),
     };
     let mut steps = stat::FILE_STEPS;
-    let script = Script::read(page.admission, old, new, &mut steps)?;
-    script.page(page, file, view, PART)?;
-    Ok(true)
+    Ok(Compared::Lines(Script::read(
+        admission, old, new, &mut steps,
+    )?))
+}
+
+impl Compared<'_> {
+    pub(super) fn stat(&self) -> stat::Stat {
+        let (added, removed) = match self {
+            Self::Same => (0, 0),
+            Self::Opaque(opaque) => return stat::Stat::Opaque(*opaque),
+            Self::Lines(script) => script.counts(),
+        };
+        stat::Stat::Lines { added, removed }
+    }
+
+    /// One part of the changes, with line numbers and links to the lines
+    /// around it. Says whether it shows lines.
+    pub(super) fn show(
+        &self,
+        page: &mut Page<'_, impl Reservations>,
+        file: File,
+        view: View,
+    ) -> Result<bool, Error> {
+        match self {
+            // Sides under two names hold the same only if both hold nothing.
+            Self::Same => page.text("<p>An empty file.</p>")?,
+            Self::Opaque(opaque) => opaque.show(page)?,
+            Self::Lines(script) => script.page(page, file, view, PART)?,
+        }
+        Ok(matches!(self, Self::Lines(_)))
+    }
 }
 
 impl Script<'_> {
@@ -919,7 +852,7 @@ impl Script<'_> {
         limits: Limits,
     ) -> Render {
         let View { context, from } = view;
-        page.text("<nav class=\"groups\" aria-label=\"Unchanged lines shown\">")?;
+        page.text("<nav class=\"tools\" aria-label=\"Unchanged lines shown\">")?;
         for (other, words) in [
             (NEAR, "Changes"),
             (WIDE, "More around them"),
@@ -953,7 +886,7 @@ impl Script<'_> {
             }
         }
         page.text("<pre class=\"patch\">")?;
-        let next = self.part(page, Style::Page(file), view, limits)?;
+        let next = self.part(page, file, view, limits)?;
         page.text("</pre>")?;
         if from == Spot::default() && next.is_none() {
             return Ok(());
@@ -1007,15 +940,10 @@ mod tests {
     }
 
     /// A file page's part and where the next one starts.
-    fn part(
-        script: &Script<'_>,
-        style: Style,
-        view: View,
-        limits: Limits,
-    ) -> (String, Option<Spot>) {
+    fn part(script: &Script<'_>, view: View, limits: Limits) -> (String, Option<Spot>) {
         let mut next = None;
         let html = page(&ALLOC, |page| {
-            next = script.part(page, style, view, limits)?;
+            next = script.part(page, FILE, view, limits)?;
             Ok(())
         });
         (html.unwrap(), next)
@@ -1030,12 +958,11 @@ mod tests {
 
     /// The file's own page.
     fn shown(old: &[u8], new: &[u8], view: View) -> String {
-        page(&ALLOC, |page| show(page, old, new, FILE, view).map(drop)).unwrap()
-    }
-
-    fn sectioned(old: &[u8], new: &[u8]) -> String {
-        let mut budget = stat::PageBudget::starting_now();
-        page(&ALLOC, |page| section(page, old, new, &mut budget, FILE)).unwrap()
+        page(&ALLOC, |page| {
+            let compared = compare(page.admission, old, new)?;
+            compared.show(page, FILE, view).map(drop)
+        })
+        .unwrap()
     }
 
     fn counted(old: &[u8], new: &[u8]) -> stat::Stat {
@@ -1047,6 +974,27 @@ mod tests {
     fn bare(html: &str) -> String {
         html.split('<')
             .map(|s| s.split_once('>').map_or(s, |(_, text)| text))
+            .collect()
+    }
+
+    /// The hunks a page shows as Git writes them: without the numbers and
+    /// the links to the lines left out.
+    fn patch(html: &str) -> String {
+        let text = html
+            .split_once("<pre class=\"patch\">")
+            .map_or(html, |(_, rest)| rest);
+        let text = text.split_once("</pre>").map_or(text, |(text, _)| text);
+        let text = bare(text);
+        let lines = text.split_inclusive('\n');
+        lines
+            .filter(|line| !line.contains(" unchanged line"))
+            .map(|line| {
+                if line.starts_with("@@") {
+                    line
+                } else {
+                    &line[12..]
+                }
+            })
             .collect()
     }
 
@@ -1143,8 +1091,8 @@ mod tests {
             };
             let mut view = view(context);
             loop {
-                let (html, next) = part(&script, Style::Section(FILE), view, limits);
-                patched.hunks(&bare(&html));
+                let (html, next) = part(&script, view, limits);
+                patched.hunks(&patch(&html));
                 let Some(from) = next else { break };
                 assert!(from.row > view.from.row && from.byte == 0, "{seed}");
                 view.from = from;
@@ -1170,7 +1118,7 @@ mod tests {
             let (mut o, mut n) = (0, 0);
             let mut view = view(ALL);
             loop {
-                let (html, next) = part(&script, Style::Page(FILE), view, limits);
+                let (html, next) = part(&script, view, limits);
                 let html = html.replace("<em> · No final LF</em>", "");
                 for row in bare(&html).split_inclusive('\n') {
                     if script.edits.is_empty() {
@@ -1220,15 +1168,10 @@ mod tests {
             removed: 2,
         };
         assert_eq!(counted(old.as_bytes(), new.as_bytes()), stat);
-        for html in [
-            sectioned(old.as_bytes(), new.as_bytes()),
-            shown(old.as_bytes(), new.as_bytes(), View::START),
-        ] {
-            assert!(html.contains("@@ -8,7 +8,7 @@"), "{html}");
-            assert!(html.contains("@@ -59987,7 +59987,6 @@"), "{html}");
-            assert!(html.len() < 12_000, "{}", html.len());
-        }
         let html = shown(old.as_bytes(), new.as_bytes(), View::START);
+        assert!(html.contains("@@ -8,7 +8,7 @@"), "{html}");
+        assert!(html.contains("@@ -59987,7 +59987,6 @@"), "{html}");
+        assert!(html.len() < 12_000, "{}", html.len());
         let gap = |count, from| {
             format!("file=7&amp;context=all&amp;from={from}\">{count} unchanged lines</a>\n")
         };
@@ -1259,10 +1202,10 @@ mod tests {
     #[test]
     fn a_large_change_is_shown_in_parts() {
         let new = big(20_000, 1 << 20);
-        let html = sectioned(b"", new.as_bytes());
+        let html = shown(b"", new.as_bytes(), View::START);
         assert!(html.contains("@@ -0,0 +1,20000 @@"));
-        assert_eq!(html.matches("\n+").count() + 1, PART.rows);
-        let more = "file=7&amp;from=2000\">Next lines of this file</a> · 18000 more lines</p>";
+        assert_eq!(html.matches("</i>+").count(), PART.rows);
+        let more = "file=7&amp;from=2000\">Next lines <small>18000 more</small></a></nav>";
         assert!(html.ends_with(more), "{html}");
         let (mut at, mut pages, mut lines) = (View::START, 0, 0);
         loop {
@@ -1298,7 +1241,7 @@ mod tests {
         let script = read("short\nend\n", &new);
         let (mut view, mut text, mut splits) = (view(NEAR), String::new(), 0);
         loop {
-            let (html, next) = part(&script, Style::Page(FILE), view, PART);
+            let (html, next) = part(&script, view, PART);
             assert!(html.len() < PART.bytes + (16 << 10), "{}", html.len());
             for row in html.split("</i>+").skip(1) {
                 let row = row.split_once("</span>\n").unwrap().0;
@@ -1314,7 +1257,7 @@ mod tests {
         assert_eq!(text, whole.repeat(60_000));
         // Any byte is a good start, also inside a character.
         view.from = Spot { row: 1, byte: 3 };
-        let (html, _) = part(&script, Style::Page(FILE), view, PART);
+        let (html, _) = part(&script, view, PART);
         assert!(html.contains("+<em>from byte 4:</em> <em>U+202E</em><em>U+000D</em>é&lt;"));
     }
 
@@ -1405,10 +1348,34 @@ mod tests {
     }
 
     #[test]
+    fn hunks_are_those_of_git_with_linked_headers() {
+        // Old: lines 0..20; new: line 2 changed, line 15 removed, one
+        // line appended without a final LF.
+        let old: String = (0..20).map(|i| format!("l{i}\n")).collect();
+        let mut new: String = (0..20)
+            .filter(|i| *i != 15)
+            .map(|i| match i {
+                2 => "two\n".to_owned(),
+                _ => format!("l{i}\n"),
+            })
+            .collect();
+        new.push_str("tail<&>");
+        let html = shown(old.as_bytes(), new.as_bytes(), View::START);
+        let first = "@@ -1,6 +1,6 @@\n l0\n l1\n-l2\n+two\n l3\n l4\n l5\n";
+        let second = "@@ -13,8 +13,8 @@\n l12\n l13\n l14\n-l15\n l16\n l17\n l18\n l19\n+tail&lt;&amp;&gt; · No final LF\n";
+        assert_eq!(patch(&html), format!("{first}{second}"));
+        assert!(
+            html.contains("<a class=\"hunk\" id=\"f7-2\" href=\"#f7-2\">@@ -13,8 +13,8 @@</a>\n")
+        );
+        // A file whose new side is empty names line 0 there, as Git.
+        let html = shown(b"a\n", b"", View::START);
+        assert_eq!(patch(&html), "@@ -1,1 +0,0 @@\n-a\n");
+    }
+    #[test]
     fn a_new_block_starts_at_its_first_line() {
         let old = "1\n2\n3\na {\n}\n\nz {\n}\n";
         let new = "one\n2\n3\na {\n}\n\nb {\n}\n\nz {\n}\n";
-        let html = bare(&sectioned(old.as_bytes(), new.as_bytes()));
+        let html = patch(&shown(old.as_bytes(), new.as_bytes(), View::START));
         assert!(html.ends_with("\n }\n \n+b {\n+}\n+\n z {\n }\n"), "{html}");
     }
 
@@ -1418,7 +1385,8 @@ mod tests {
         let new = "after\nkeep\nend\r\n<&\u{202e}".as_bytes();
         let patch = |n| {
             page(&Alloc::new(n), |page| {
-                show(page, old, new, FILE, View::START).map(drop)
+                let compared = compare(page.admission, old, new)?;
+                compared.show(page, FILE, View::START).map(drop)
             })
         };
         let got = patch(usize::MAX).unwrap();
@@ -1524,7 +1492,6 @@ mod tests {
             ),
         ];
         for (old, new, words) in cases {
-            assert_eq!(sectioned(old, new), format!("<p>{words}</p>"));
             assert_eq!(shown(old, new, View::START), format!("<p>{words}</p>"));
             let name = if words.starts_with("Binary") {
                 "binary"
@@ -1533,8 +1500,7 @@ mod tests {
             };
             assert!(matches!(counted(old, new), stat::Stat::Opaque(o) if o.name() == name));
         }
-        assert_eq!(sectioned(b"", b""), "<p>An empty file.</p>");
-        assert_eq!(sectioned(b"a", b"a"), "<p>No content change.</p>");
+        assert_eq!(shown(b"", b"", View::START), "<p>An empty file.</p>");
     }
 
     /// Every line differs, or the lines repeat: the most a comparison of
@@ -1580,11 +1546,5 @@ mod tests {
             count(&admission, b"a\n", b"b\n", &mut spent),
             Ok(Stat::Uncounted)
         );
-        let html = page(&admission, |page| {
-            section(page, b"a\n", b"b\n", &mut spent, FILE)
-        });
-        assert!(html
-            .unwrap()
-            .contains("&amp;file=7\">Open the file by itself</a>"));
     }
 }

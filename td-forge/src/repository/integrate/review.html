@@ -81,32 +81,36 @@ pre.commit {white-space:pre-wrap}
 .handoff pre {white-space:pre-wrap;user-select:all;background:var(--paper);margin:.55rem 0;padding:.8rem}
 .handoff p {margin:.65rem 0}
 pre.patch {padding:.6rem 0;white-space:pre-wrap}
-.patch span {display:inline-block;width:100%;padding:0 .5rem;vertical-align:top}
+.patch span {display:inline-block;width:100%;padding:0 .5rem 0 14.5ch;text-indent:-14ch;vertical-align:top}
 .patch a {display:inline-block;padding:.6rem .5rem}
 a.gap {color:var(--muted)}
-@media(max-width:39rem){pre.patch{font-size:.8rem}.same .o,.add .o,.del .n{display:none}}
+@media(max-width:39rem){pre.patch{font-size:.75rem;margin:.6rem -1rem}.patch span{padding:0 .3rem 0 8.5ch;text-indent:-8ch}.same .o,.add .o,.del .n{display:none}}
 .groups a[aria-current] {background:var(--tint);font-weight:650}
 .patch i {font-style:normal;color:var(--muted);user-select:none}
 .add {background:var(--tint)}
 .del {background:#ffe9e4;color:#78220d}
 .del i {color:#78220d}
 @media(prefers-color-scheme:dark){.del {background:#49271f;color:#ffdbd2}.del i{color:#ffdbd2}}
-ul.files {list-style:none;padding:0;margin:.4rem 0}
-ul.files li {padding:.15rem 0;border-top:1px solid var(--line)}
+ul.files {list-style:none;padding:0;margin:.4rem 0;max-width:48rem}
+ul.files li {border-top:1px solid var(--line);scroll-margin-top:.8rem}
+ul.files li:not([id]) {padding:.35rem 0}
+ul.files li.folder {padding:.7rem 0 .2rem;color:var(--muted);font-size:.9rem}
+ul.files li.folder bdi {font-weight:400}
+ul.files li[id] a {display:flex;align-items:center;justify-content:space-between;gap:.2rem .9rem;min-height:2.75rem;padding:.35rem 0;text-decoration:none}
+ul.files li[id] a:visited {color:var(--muted)}
+ul.files li[id] a:hover bdi {text-decoration:underline}
+ul.files li:target {background:var(--tint)}
+.row.one {margin-top:.5rem}
+.row.one h1 {font-size:1rem;letter-spacing:0;margin:.5rem 0 .2rem}
+h2.path {font-size:1.05rem;margin:.6rem 0 .1rem}
+h2.path bdi {font-size:1rem}
+.about {margin:.1rem 0;color:var(--muted);font-size:.92rem}
+.tools a[aria-current] {color:var(--ink);font-weight:650;text-decoration:none}
+.bar {position:sticky;bottom:0;display:grid;grid-template-columns:repeat(3,1fr);margin:.8rem 0;background:var(--paper);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.bar a {display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:3.2rem;padding:.3rem;text-align:center;text-decoration:none;line-height:1.25}
+.bar a:hover {background:var(--tint)}
 ul.files bdi {font-weight:600}
-section.file {border-top:1px solid var(--line);margin-top:1.1rem;scroll-margin-top:.8rem}
-section.file h3 {font-size:1rem;margin:.5rem 0 .1rem}
-section.file h3 a {color:var(--ink);text-decoration:none}
-section.file p {margin:.15rem 0 .4rem;color:var(--muted);font-size:.9rem}
-pre.diff {white-space:pre-wrap;padding:.5rem .7rem;line-height:1.45;margin:.3rem 0}
-pre.diff ins,pre.diff del {text-decoration:none}
-pre.diff ins {background:var(--tint)}
-pre.diff del {background:#ffe9e4;color:#78220d}
-@media(prefers-color-scheme:dark){pre.diff del {background:#49271f;color:#ffdbd2}}
 a.hunk {color:var(--muted);text-decoration:none}
-a.hunk:focus,section.file h3 a:focus {outline:.18rem solid var(--accent)}
-section.file h3 a.view {margin-left:.5rem;font-size:.85rem;font-weight:400;color:var(--muted);text-decoration:underline}
-.more a {display:inline-block;padding:.6rem 0}
 .cut {padding:.7rem 1rem;background:var(--soft);border-left:.25rem solid var(--accent)}
 .stat {margin-left:.35rem;font-size:.88rem;color:var(--muted);white-space:nowrap}
 .stat b {font-weight:650;background:none}

@@ -6774,14 +6774,14 @@ answer `400`, `401`, `403`, `404`, `405`, `409`, `422`, `500` and `503`
 with bodies, which td-web shows (§5). A successful decision, comment,
 or builder POST answers `303` with a query-only relative
 `Location`, with a fragment for `share`, which td-web follows as a GET.
-Only the passkey
-challenge page carries script, one inline classic admitted by its
-SHA-256 in `script-src`.
+The passkey challenge page, the open page's console and a file's page, for the
+keys that lead to the next file, each carry one inline classic script admitted
+by its SHA-256 in `script-src`. A file's page does without it too.
 
 | Page or interaction | Needs | td-web |
 | --- | --- | --- |
 | Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | works: pairs over SSH, keeps and sends the cookie, signs out |
-| Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, a full diff of at most 2 MiB sent without a length | shown, including native disclosures (§8) |
+| Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, `position:sticky`, a negative `text-indent` in `ch`, and on a file's page `[` and `]` by `element.click()` | shown, including native disclosures (§8); the bar of links scrolls with the page, a wrapped line goes on at the edge, and the keys do nothing, since no script leads to another page |
 | Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | qualified for each decision, including land after CLI approval |
 | Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |

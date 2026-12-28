@@ -11,9 +11,6 @@ pub(super) const PAGE_BYTES: usize = 32 << 20;
 pub(super) const FILE_STEPS: usize = 128 << 20;
 pub(super) const PAGE_STEPS: usize = 128 << 20;
 pub(super) const PAGE_TIME: Duration = Duration::from_secs(2);
-// A full diff shows changes under its own budget of the same bounds,
-// with this long past the clock floor.
-pub(super) const CHANGES_TIME: Duration = Duration::from_secs(10);
 // The clock is consulted only once a page has admitted this many files
 // or read this many blob bytes.
 pub(super) const CLOCK_FILES: usize = 64;
@@ -47,12 +44,6 @@ impl PageBudget {
             deadline,
             closed: false,
         }
-    }
-
-    /// The budget for comparing what a full diff shows.
-    pub(super) fn for_changes() -> Self {
-        let now = Instant::now();
-        Self::new(now.checked_add(CHANGES_TIME).unwrap_or(now))
     }
 
     pub(super) fn starting_now() -> Self {

@@ -112,21 +112,45 @@ fn parts(pile: &Pile, page: &str, query: &str) {
     assert!(seen > 1, "{page}");
 }
 
+/// The pages of the files that a page lists, from the first to the last by
+/// the links between them.
+fn files(pile: &Pile, page: &str) -> String {
+    let link = |page: &str, mark: &str| {
+        let (_, rest) = page.split_once(mark)?;
+        let (_, rest) = rest.split_once("href=\"?")?;
+        Some(rest.split_once('"').unwrap().0.replace("&amp;", "&"))
+    };
+    let rows = page.matches("<li id=\"f").count();
+    let mut next = link(page, "<li id=\"f1\">");
+    let (mut pages, mut seen) = (String::new(), 0);
+    while let Some(query) = next {
+        let page = view(&pile.f, &query);
+        seen += 1;
+        assert!(page.contains(&format!("{seen} of {rows}")), "{page}");
+        next = link(&page, "<a rel=\"next\"");
+        pages.push_str(&page);
+    }
+    assert!(seen > 0 && seen == rows, "{page}");
+    pages
+}
+
 /// The row of a branch and the page it leads to show what it changes.
 fn reads(pile: &Pile, topic: &str, file: &str, why: Option<&str>) -> String {
     let row = listed(pile, topic);
     let query = title(&row, topic);
     let page = view(&pile.f, &query);
     let text = visible(&page);
-    // The file's own section, with the text it was given.
+    // The file's own page, with the text it was given.
     let short = topic.rsplit('/').next().unwrap();
+    let name = file.rsplit('/').next().unwrap();
     assert!(
-        page.contains(&format!("<bdi>{file}</bdi>")),
+        page.contains(&format!("<bdi>{name}</bdi></span>")),
         "{topic}: {text}"
     );
-    // Once in the subject, then in the change.
-    let count = page.matches(&format!("{short} wrote this")).count();
-    assert!(count > 1, "{topic}: {page}");
+    let files = files(pile, &page);
+    assert!(files.contains(&format!("<h2 class=\"path\"><bdi>{file}</bdi></h2>")));
+    let line = format!("</i>+{short} wrote this</span>");
+    assert!(files.contains(&line), "{topic}: {files}");
     let link = format!("<a href=\"?{query}\">Review the changes</a>");
     assert_eq!(row.contains(&link), why.is_some(), "{topic}: {row}");
     assert_eq!(query.starts_with("push="), why.is_some(), "{topic}");
@@ -320,7 +344,7 @@ fn over(pile: &Pile, pin: &str) -> String {
     let query = format!("push={revision}");
     let page = view(&pile.f, &query);
     parts(pile, &page, &query);
-    visible(&page)
+    visible(&(files(pile, &page) + &page))
 }
 
 #[test]

@@ -513,49 +513,54 @@ pub(super) fn submit(
     Ok(Some(After::Queue))
 }
 
-// One file's changes leave room for this much after them.
-const ENDING: usize = 4 << 10;
-// A listed file's anchor where its section is cut.
-const ANCHOR: usize = 32;
-// Once the page holds this much, its lists of files stop.
-const LIST: usize = 1 << 20;
+// The list of commits stops once it is as long as this.
+const LIST: usize = 1 << 19;
 
 /// What the candidate holds beyond what the owner approved, file by file,
-/// or with `&file=FILE` what of one file its view shows.
+/// or with `&file=FILE` what of one file its view shows. Says whether it
+/// shows a file.
 pub(super) fn since<A: Reservations>(
     page: &mut Page<'_, A>,
     path: &Path,
     token: &[u8; 32],
     one: Option<(usize, lines::View)>,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let key = Id::Sha256(*token);
     let Some((topic, mark)) = standing::mark_of(page.admission, path, token)? else {
         return Err(refs::Error::Stale.into());
     };
-    page.text(r#"<div class="row"><h1>"#)?;
+    page.text(files::head(one.is_some()))?;
     branch(page, &topic)?;
-    page.markup(format_args!(
-        r#"</h1></div><div class="tools"><a href="?pr={key}">PR</a><a href="?history={key}">Decision history</a></div><h2>What changed since you approved</h2><p>Approved to land when ready by "#
-    ))?;
-    approval(page, &mark.consent)?;
-    page.text(". This compares the PR with that change replayed onto the PR's main, so what main itself changed is left out. It holds nothing up.</p>")?;
+    page.text("</h1></div>")?;
+    if one.is_none() {
+        page.markup(format_args!(
+            r#"<div class="tools"><a href="?pr={key}">PR</a><a href="?history={key}">Decision history</a></div><h2>What changed since you approved</h2><p>Approved to land when ready by "#
+        ))?;
+        approval(page, &mark.consent)?;
+        page.text(". This compares the PR with that change replayed onto the PR's main, so what main itself changed is left out. It holds nothing up.</p>")?;
+    } else {
+        page.markup(format_args!(
+            r#"<p class="about"><a href="?pr={key}">PR</a> &middot; What changed since you approved</p>"#
+        ))?;
+    }
     let admission = page.admission;
     standing::beyond(admission, path, &mark.consent, token, |beyond| {
         let (deltas, fresh, contents) = match beyond {
             Beyond::Nothing => {
-                return Ok(page.text("<p>Nothing: these are the commits you approved.</p>")?);
+                page.text("<p>Nothing: these are the commits you approved.</p>")?;
+                return Ok(false);
             }
             Beyond::Unknown => {
                 page.markup(format_args!(
                     r#"<p>The forge kept no copy of what you approved, since main or the branch had already moved on when you did, or it was too large. <a href="?pr={key}">Review the whole PR</a>.</p>"#
                 ))?;
-                return Ok(());
+                return Ok(false);
             }
             Beyond::Below => {
                 page.markup(format_args!(
                     r#"<p>The PR below it has changed since you approved, so there is nothing to compare with. <a href="?pr={key}">Review the whole PR</a>.</p>"#
                 ))?;
-                return Ok(());
+                return Ok(false);
             }
             Beyond::Moved(file) => {
                 match file {
@@ -569,7 +574,7 @@ pub(super) fn since<A: Reservations>(
                 page.markup(format_args!(
                     r#" since you approved, so there is nothing to compare with. <a href="?pr={key}">Review the whole PR</a>.</p>"#
                 ))?;
-                return Ok(());
+                return Ok(false);
             }
             Beyond::Files {
                 deltas,
@@ -580,11 +585,21 @@ pub(super) fn since<A: Reservations>(
         if let Some((file, view)) = one {
             let i = file.checked_sub(1).ok_or(Failure::Usage)?;
             let delta = deltas.get(i).ok_or(Failure::Usage)?;
-            page.markup(format_args!(
-                r#"<p><a href="?since={key}#f{file}">All that changed since you approved</a></p>"#
-            ))?;
-            let mut budget = stat::PageBudget::for_changes();
-            return section(page, delta, contents, &mut budget, key, (file, Some(view)));
+            let place = files::Place {
+                file: lines::File::Since { key, file },
+                at: file,
+                of: deltas.len(),
+                before: (i > 0).then_some(i),
+                after: (file < deltas.len()).then_some(file + 1),
+            };
+            Change::between(delta.path, delta.expected, delta.actual).show(
+                page,
+                &place,
+                view,
+                || sides(delta, contents),
+            )?;
+            place.bar(page)?;
+            return Ok(true);
         }
         if deltas.is_empty() {
             page.text("<p>Every file is as you approved it")?;
@@ -595,38 +610,73 @@ pub(super) fn since<A: Reservations>(
             })?;
             page.text(".</p>")?;
             order(page, key)?;
-            return commits(page, fresh, key);
+            commits(page, fresh, key)?;
+            return Ok(false);
         }
         order(page, key)?;
-        commits(page, fresh, key)?;
-        let listed = list(page, deltas)?;
-        let mut budget = stat::PageBudget::for_changes();
+        page.text("<h3 id=\"files\">Files</h3>")?;
+        let mut budget = stat::PageBudget::starting_now();
+        let mut list = files::List::default();
         for (i, delta) in deltas.iter().enumerate() {
-            let start = page.body.len();
-            let shown = section(page, delta, contents, &mut budget, key, (i + 1, None));
-            let rest = ENDING.saturating_add(listed.saturating_mul(ANCHOR));
-            let full = page.body.len().saturating_add(rest) > crate::html::MAX_PAGE;
-            match shown {
-                Ok(()) if !full => {}
-                Ok(()) | Err(Failure::Pack(Error::Limit)) => {
-                    page.body.truncate(start);
-                    let left = deltas.len().saturating_sub(i);
-                    let s = if left == 1 { "" } else { "s" };
-                    // The list's links to the files left out lead here.
-                    for file in i..listed {
-                        page.markup(format_args!("<i id=\"f{}\"></i>", file + 1))?;
-                    }
-                    page.markup(format_args!(
-                        r##"<p class="cut">The changes of the last {left} file{s} in <a href="#files">the list</a> are not shown: a page holds at most 2 MiB. <a href="?since={key}&amp;file={}">Open the first by itself</a>, or see <a href="?pr={key}">the PR</a>, which compares its files with main.</p>"##,
-                        i + 1
-                    ))?;
-                    break;
-                }
-                Err(other) => return Err(other),
-            }
+            let stat = size(admission, delta, contents, &mut budget)?;
+            let change = Change::between(delta.path, delta.expected, delta.actual);
+            let file = lines::File::Since { key, file: i + 1 };
+            list.row(page, file, &change, None, stat)?;
         }
-        Ok(())
+        list.end(page)?;
+        commits(page, fresh, key)?;
+        Ok(false)
     })
+}
+
+/// Both sides of a file, or nothing where the forge has one no more. What is
+/// no blob holds nothing.
+fn sides(
+    delta: &standing::Delta<'_>,
+    contents: &mut dyn standing::Contents,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, Failure> {
+    let mut read = |side: Side<'_>| match side.mode {
+        "000000" | "160000" => Ok(Some(Vec::new())),
+        _ => contents.read(side.id),
+    };
+    let Some(old) = read(delta.expected)? else {
+        return Ok(None);
+    };
+    Ok(read(delta.actual)?.map(|new| (old, new)))
+}
+
+/// The lines of a file that changed, counted within the page's budget.
+fn size(
+    admission: &impl Reservations,
+    delta: &standing::Delta<'_>,
+    contents: &mut dyn standing::Contents,
+    budget: &mut stat::PageBudget,
+) -> Result<stat::Stat, Failure> {
+    let module = |side: Side<'_>| matches!(side.mode, "000000" | "160000");
+    if module(delta.expected) && module(delta.actual) {
+        return Ok(stat::Stat::Submodule);
+    }
+    if delta.expected.id == delta.actual.id {
+        return Ok(stat::Stat::Lines {
+            added: 0,
+            removed: 0,
+        });
+    }
+    if !budget.open() {
+        return Ok(stat::Stat::Uncounted);
+    }
+    match sides(delta, contents) {
+        Ok(Some((old, new))) => {
+            budget.charge(old.len().saturating_add(new.len()));
+            Ok(lines::count(admission, &old, &new, budget)?)
+        }
+        Ok(None) => Ok(stat::Stat::Uncounted),
+        Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => {
+            budget.close();
+            Ok(stat::Stat::Unread)
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// One file with what happened to it.
@@ -654,9 +704,10 @@ fn commits(
     if fresh.is_empty() {
         return Ok(());
     }
+    let room = page.body.len().saturating_add(LIST);
     page.text("<h3>Commits you have not approved</h3><ul class=\"files\">")?;
     for commit in fresh {
-        if page.body.len() >= LIST / 2 {
+        if page.body.len() >= room {
             page.text("<li>More commits are not listed.</li>")?;
             break;
         }
@@ -681,7 +732,7 @@ fn commits(
         }
         page.text("<ul>")?;
         for change in &changes {
-            if page.body.len() >= LIST / 2 {
+            if page.body.len() >= room {
                 page.text("<li>More files are not listed.</li>")?;
                 break;
             }
@@ -693,86 +744,6 @@ fn commits(
         page.text("</ul></li>")?;
     }
     Ok(page.text("</ul>")?)
-}
-
-/// Every differing file with what happened to it, linking its section.
-/// Returns how many it lists.
-fn list(
-    page: &mut Page<'_, impl Reservations>,
-    deltas: &[standing::Delta<'_>],
-) -> Result<usize, Error> {
-    page.text("<h3 id=\"files\">Files</h3><ul class=\"files\">")?;
-    let mut listed = 0;
-    for delta in deltas {
-        if page.body.len() >= LIST {
-            break;
-        }
-        listed += 1;
-        page.markup(format_args!("<li><a href=\"#f{listed}\"><bdi>"))?;
-        entry(
-            page,
-            &Change::between(delta.path, delta.expected, delta.actual),
-        )?;
-    }
-    page.text("</ul>")?;
-    let left = deltas.len().saturating_sub(listed);
-    if left > 0 {
-        let s = if left == 1 { "" } else { "s" };
-        page.markup(format_args!("<p>{left} more file{s} not listed.</p>"))?;
-    }
-    Ok(listed)
-}
-
-fn section(
-    page: &mut Page<'_, impl Reservations>,
-    delta: &standing::Delta<'_>,
-    contents: &mut dyn standing::Contents,
-    budget: &mut stat::PageBudget,
-    key: Id,
-    (file, view): (usize, Option<lines::View>),
-) -> Result<(), Failure> {
-    let (old, new) = (delta.expected, delta.actual);
-    page.markup(format_args!(
-        "<section class=\"file\" id=\"f{file}\"><h3><a href=\"#f{file}\"><bdi>"
-    ))?;
-    page.review_text(delta.path, false)?;
-    page.text("</bdi></a>")?;
-    let link = lines::File::Since { key, file };
-    if view.is_none() {
-        page.markup(format_args!(
-            " <a class=\"view\" href=\"{link}\">View file</a>"
-        ))?;
-    }
-    page.text("</h3><p>")?;
-    let change = Change::between(delta.path, old, new);
-    change.describe(page, change.status)?;
-    page.text("</p>")?;
-    let blob = |side: Side<'_>| !matches!(side.mode, "000000" | "160000");
-    let mut read = |side: Side<'_>| {
-        if blob(side) {
-            contents.read(side.id)
-        } else {
-            Ok(Some(Vec::new()))
-        }
-    };
-    if change.submodule(page)? && !blob(old) && !blob(new) {
-        // The two IDs are the whole change.
-    } else if old.id == new.id {
-        page.text("<p>Same content.</p>")?;
-    } else if !budget.open() {
-        lines::spent(page, link)?;
-    } else if let (Some(before), Some(after)) = (read(old)?, read(new)?) {
-        budget.charge(before.len().saturating_add(after.len()));
-        match view {
-            Some(view) => {
-                lines::show(page, &before, &after, link, view)?;
-            }
-            None => lines::section(page, &before, &after, budget, link)?,
-        }
-    } else {
-        page.text("<p>Not compared: the forge no longer holds the text you approved, or it was too large to keep. The PR shows the file against main.</p>")?;
-    }
-    Ok(page.text("</section>")?)
 }
 
 // What `consents_on` returns at most.
@@ -867,4 +838,53 @@ pub(super) fn checked(
     }
     page.text(".")?;
     Ok(Some((check.state, first)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Holds no blob but "now", and tells which were asked for.
+    struct Kept(Vec<String>);
+
+    impl standing::Contents for Kept {
+        fn read(&mut self, id: &str) -> Result<Option<Vec<u8>>, Failure> {
+            self.0.push(id.to_owned());
+            match id {
+                "now" => Ok(Some(b"text\n".to_vec())),
+                "large" => Err(Error::Limit.into()),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_whose_approved_side_is_gone_costs_the_others_nothing() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let side = |id| Side { mode: "100644", id };
+        let mut budget = stat::PageBudget::starting_now();
+        let mut kept = Kept(Vec::new());
+        let mut stat = |expected, actual| {
+            let delta = standing::Delta {
+                path: b"a",
+                expected,
+                actual,
+            };
+            size(&admission, &delta, &mut kept, &mut budget)
+                .ok()
+                .unwrap()
+        };
+        assert_eq!(stat(side("gone"), side("large")), stat::Stat::Uncounted);
+        let none = Side {
+            mode: "000000",
+            id: "none",
+        };
+        let one = stat::Stat::Lines {
+            added: 1,
+            removed: 0,
+        };
+        assert_eq!(stat(none, side("now")), one);
+        assert_eq!(kept.0, ["gone", "now"]);
+    }
 }

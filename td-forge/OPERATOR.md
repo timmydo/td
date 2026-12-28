@@ -2246,11 +2246,10 @@ ambiguous framing or duplicate headers. Pass the exact form type
 and byte count in `CONTENT_TYPE` and `CONTENT_LENGTH` and the POST
 body on stdin. Limit it to 1024 bytes. Forward CGI status, headers
 and body. Set time, concurrency and memory limits. Allow each request
-memory for two 64 MiB blobs: counting and comparing lines on a PR,
-commit or file page each hold a pair at once. PR and commit pages
-stream without a length, so forward the body as it arrives and end
-it at the close. Test the gateway's login, expiry and isolation with
-a disposable repository first.
+memory for two 64 MiB blobs: counting lines on a PR or commit page and
+comparing them on a file page each hold a pair at once. Every page has
+an exact `Content-Length`. Test the gateway's login, expiry and
+isolation with a disposable repository first.
 
 #### Make a decision
 
@@ -2277,25 +2276,23 @@ a disposable repository first.
    **Conflicts with BRANCH** means that its author has to rebase it on
    that branch.
 2. Review the PR page from the top. The change summary's counts cover
-   the combined diff against main. Each of the first 200 commit
-   subjects opens that commit's page, and **more in series** opens
-   the next. Below the summary, **Files** is the diff stat: each file
-   with its lines added and removed, linking its changes, then the
-   total. **Changes** follows with every file's diff in hunks with
-   three lines of context; nothing needs expanding. Tab and Shift+Tab
-   step through file and hunk headers, or search the page for `@@`.
+   the combined diff against main. Below it, **Files** lists each changed
+   file with its lines added and removed. Tap one to read it. On its page
+   **Next file** and **Previous file** stay at the bottom of the window,
+   and **All files** leads back to where you were in the list. On a
+   keyboard `]` and `[` do the same, though not in td's own browser, where no
+   script leads to another page. After the last file a link leads to
+   the decision. Any text can be read, however large: **Next lines**
+   leads on through a long file, and **Whole file** adds the lines that
+   did not change.
    `binary`, `not UTF-8` and `submodule` mark a change without lines,
-   and its section says what it is. `not counted` and `not read` mark a
-   file past what one page reads: open it with **View file**, whose page
-   reads it alone. The page shows any text, however large, in parts:
-   **Next lines** leads through a file, and **Whole file** adds the lines
-   that did not change. An exact rename shows both paths. A page over
-   2 MiB stops
-   before the remaining files with a link to the first one's file
-   page, whose **Next file** stays within the same diff. A commit's
-   page shows its message, diff stat and changes the same way, with
-   **Previous commit**, **Next commit** and **Back to PR**. Below the
-   changes, under **Checks**, compare retained reports to the evidence
+   and the file's page says what it is. `not counted` and `not read` mark
+   a file past what the list reads: its own page still shows it.
+   Below the files, each of the first 200 commit subjects opens that
+   commit's page, and **more in series** opens the next. That page shows
+   the commit's message and files the same way, with
+   **Previous commit**, **Next commit** and **Back to PR**. Below the commits,
+   under **Checks**, compare retained reports to the evidence
    digests in **Check details**. Follow **Ready report** to see the
    tested inputs, elapsed time and output. For a reused
    pass, compare the original PR with the new result and inspect
@@ -2366,7 +2363,7 @@ CLI approval or landing can therefore have no browser entry.
 ### Return line comments to a workspace
 
 For a [tracked task](#track-an-interactive-task), open a changed text
-file's **View file** link on the PR. Under **Comment on a line**,
+file from the PR's list. Under **Comment on a line**,
 choose the before or after column, enter that line number and save a
 short comment. Add more drafts from the same or another file. Only
 reviewers can see the drafts. The file and line belong to the replay

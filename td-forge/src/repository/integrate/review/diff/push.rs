@@ -364,13 +364,13 @@ impl<A: Reservations> Source for Closure<'_, '_, A> {
     }
 }
 
-pub(in crate::repository::integrate::review) fn show<A: Reservations + Sync, W: Write>(
+/// A push's page. Says whether it is one file's.
+pub(in crate::repository::integrate::review) fn show<A: Reservations + Sync>(
     page: &mut Page<'_, A>,
     path: &Path,
     query: &str,
     paired: bool,
-    stream: &mut Stream<W>,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let (number, view) = View::parse(query)?;
     let revision = revision_number(number)?;
     let whole = matches!(view, View::Pr);
@@ -390,17 +390,16 @@ pub(in crate::repository::integrate::review) fn show<A: Reservations + Sync, W: 
         })?;
         talk::section(&mut said, &push.objects, &talk, paired)?;
     }
-    top(page, &push, Of::Push(revision), whole)?;
+    top(page, &push, Of::Push(revision), view)?;
     let start = page.body.len();
-    match draw(page, &push, Of::Push(revision), view, &said.body, stream) {
-        Err(Failure::Pack(Error::Limit | Error::Exceeds(_)))
-            if stream.state == Sending::Buffered =>
-        {
+    match draw(page, &push, Of::Push(revision), view, &said.body) {
+        Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => {
             page.body.truncate(start);
             page.text("<p class=\"cut\">These changes need more than one page may read or hold. The pages of the push's commits and files hold less.</p>")?;
-            Ok(page.add(&said.body)?)
+            page.add(&said.body)?;
+            Ok(false)
         }
-        other => other,
+        other => other.map(|()| matches!(view, View::File(..))),
     }
 }
 
@@ -409,9 +408,10 @@ fn top(
     page: &mut Page<'_, impl Reservations>,
     push: &Push,
     of: Of,
-    whole: bool,
+    view: View,
 ) -> Result<(), Failure> {
-    page.text(r#"<div class="row"><h1>"#)?;
+    let one = matches!(view, View::File(..));
+    page.text(files::head(one))?;
     super::branch(page, &push.name)?;
     page.text("</h1>")?;
     match push.state {
@@ -421,13 +421,17 @@ fn top(
             fate.words().0
         ))?,
     }
-    page.text(r#"</div><div class="tools"><span>"#)?;
+    page.text("</div>")?;
+    if one {
+        return Ok(());
+    }
+    page.text(r#"<div class="tools"><span>"#)?;
     short(page, push.tip)?;
     if let Some(n) = push.nth {
         page.markup(format_args!(" &middot; {} push", history::Nth(n)))?;
     }
     page.text("</span>")?;
-    if !whole {
+    if matches!(view, View::Commit(_)) {
         page.markup(format_args!(r#"<a href="?{of}">All changes</a>"#))?;
     }
     if let Some(key) = push.ticket.map(Id::Sha256) {
@@ -436,7 +440,7 @@ fn top(
         ))?;
     }
     page.text("</div>")?;
-    if !whole {
+    if matches!(view, View::Commit(_)) {
         return Ok(());
     }
     let (why, next) = match push.state {
@@ -512,7 +516,10 @@ fn conflict(
     let file = |page: &mut Page<'_, _>, path: &[u8]| {
         let entry = listing.entries().find(|e| e.change.path == path);
         if let Some(entry) = entry {
-            page.markup(format_args!("<a href=\"#f{}\">", entry.file))?;
+            page.markup(format_args!(
+                "<a href=\"?{of}&amp;step=0&amp;file={}\">",
+                entry.file
+            ))?;
         }
         page.text("<bdi>")?;
         page.review_text(path, false)?;
@@ -574,13 +581,12 @@ fn parent(format: Format, revision: &Revision) -> Result<(Option<Id>, bool), Fai
     Ok((first, parents.next().is_some()))
 }
 
-fn draw<A: Reservations, W: Write>(
+fn draw<A: Reservations>(
     page: &mut Page<'_, A>,
     push: &Push,
     of: Of,
     view: View,
     said: &[u8],
-    stream: &mut Stream<W>,
 ) -> Result<(), Failure> {
     let (admission, format) = (page.admission, push.format);
     let (mut a, mut b) = ([0; 64], [0; 64]);
@@ -624,22 +630,10 @@ fn draw<A: Reservations, W: Write>(
         topic.diff_between(from, to, &mut raw)?;
         let mut input = raw.as_slice();
         if let View::File(choice, view) = view {
-            let (change, partner, next) = select(admission, format, &mut input, choice)?;
-            file_links(page, of, choice, next)?;
-            if step == 0 {
-                page.text("<h2>All changes of the push</h2>")?;
-            } else {
-                heading(page, step, None, revision(step)?, true)?;
-            }
-            match partner {
-                Some(other) => renamed(page, change, other)?,
-                None => {
-                    let file = choice.file;
-                    let file = lines::File::In { of, step, file };
-                    change.preview(page, format, &mut Closure(topic), (file, view))?;
-                }
-            }
-            return Ok(file_links(page, of, choice, next)?);
+            let listing = Listing::read(admission, format, &mut input)?;
+            let source = &mut Closure(topic);
+            one_file(page, &listing, format, source, of, choice, view, &series)?;
+            return Ok(());
         }
         let mut listing = Listing::read(admission, format, &mut input)?;
         if !input.is_empty() {
@@ -648,44 +642,28 @@ fn draw<A: Reservations, W: Write>(
         let budget = stat::PageBudget::starting_now();
         let mut counter = Counter::new(format, Closure(topic), budget);
         listing.measure(admission, &mut counter)?;
-        let mut ending = Page {
-            admission,
-            body: Vec::new(),
-        };
-        if step == 0 {
-            if let Some(refused) = &push.refused {
-                conflict(page, refused, of, &series, &listing)?;
-            }
-            if spent {
-                page.text(r#"<p id="compared">None of its commits is left. This is the last of them, compared with the one before it.</p>"#)?;
-            } else {
-                compared(page, base, with)?;
-            }
-            summary(page, &listing, &series, of)?;
-            ending.add(said)?;
-        } else {
+        if step > 0 {
             let commit = revision(step)?;
             commit_links(page, of, step, series.len())?;
-            heading(page, step, None, commit, false)?;
+            heading(page, step, None, commit)?;
             if parent(format, commit)?.1 {
                 page.text("<p>This is a merge. These are its changes since its first parent.</p>")?;
             }
-            commit_links(&mut ending, of, step, series.len())?;
+            listing.list(page, of, step)?;
+            return Ok(commit_links(page, of, step, series.len())?);
         }
-        page.text("<h2 id=\"files\">Files</h2>")?;
-        let listed = diffstat(page, &listing)?;
-        page.text("<h2 id=\"changes\">Changes</h2>")?;
-        full(
-            page,
-            &listing,
-            format,
-            &mut counter.source,
-            of,
-            step,
-            listed,
-            &ending.body,
-            stream,
-        )
+        if let Some(refused) = &push.refused {
+            conflict(page, refused, of, &series, &listing)?;
+        }
+        if spent {
+            page.text(r#"<p id="compared">None of its commits is left. This is the last of them, compared with the one before it.</p>"#)?;
+        } else {
+            compared(page, base, with)?;
+        }
+        summary(page, &listing, &series, of)?;
+        listing.list(page, of, 0)?;
+        commits(page, &series, of)?;
+        Ok(page.add(said)?)
     })
 }
 

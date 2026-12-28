@@ -1127,7 +1127,7 @@ fn an_approval_covers_the_forge_s_own_merge_once_checked() {
         let page = view(&f, &format!("pr={}", p.ticket));
         assert!(page.contains("id=\"merged\""), "{page}");
         assert!(
-            page.contains("a/key 9") && !page.contains("Uncounted"),
+            page.contains("<bdi>key</bdi>") && !page.contains("not counted"),
             "{page}"
         );
         let file = view(&f, &format!("pr={}&step=0&file=1", p.ticket));
@@ -1157,9 +1157,9 @@ fn a_push_on_top_of_a_merge_is_shown_by_itself() {
     land_other(&f, &base, "a/x.rs", &theirs);
     edit(&f, "a/x.rs", lines("a/x.rs", 11));
     let p = ready(&f);
-    let shown = view(&f, &format!("since={}", p.ticket));
+    let shown = view(&f, &format!("since={}&file=1", p.ticket));
     assert!(
-        shown.contains("a/x.rs 10") && !shown.contains(">first"),
+        shown.contains("a/x.rs 10") && !shown.contains("+first"),
         "{shown}"
     );
     allow(&f);
@@ -1542,12 +1542,12 @@ fn the_site_approves_a_pr_to_land_by_itself() {
     let page = pr(&f, &q);
     assert!(page.contains("Lands when checks pass"), "{page}");
     assert!(page.contains("What changed since you approved"), "{page}");
-    let since = view(&f, &format!("since={}", q.ticket));
+    let one = view(&f, &format!("since={}&file=1", q.ticket));
     assert!(
-        since.contains("<ins>+a/x.rs 10\n+a/x.rs 11\n</ins>"),
-        "{since}"
+        one.contains("</i>+a/x.rs 10</span>") && one.contains("</i>+a/x.rs 11</span>"),
+        "{one}"
     );
-    assert!(!since.contains("+a/x.rs 9\n") && since.contains(" a/x.rs 9\n"));
+    assert!(!one.contains("+a/x.rs 9<") && one.contains("</i> a/x.rs 9<"));
     // It lands, and history says how.
     q.pass(&f, &pin(&f), 0);
     assert!(f.run(LAND).contains("landed "));
@@ -1595,7 +1595,8 @@ fn the_site_keeps_an_approval_whatever_is_pushed() {
     f.run(LAND);
     quiet(&q);
     let since = view(&f, &format!("since={}", q.ticket));
-    assert!(since.contains("+a/x.rs 29\n") && since.contains("b/&lt;y&gt;.rs"));
+    let one = view(&f, &format!("since={}&file=1", q.ticket));
+    assert!(one.contains("+a/x.rs 29<") && since.contains("<bdi>&lt;y&gt;.rs</bdi>"));
     assert!(since.contains("It holds nothing up."), "{since}");
     rewrite(&f, &base, &lines("a/x.rs", 30));
     let q = ready(&f);
@@ -1623,6 +1624,12 @@ fn the_since_page_names_every_difference() {
     stand(&f, &p);
     let page = |p: &Plan| view(&f, &format!("since={}", p.ticket));
     assert!(page(&p).contains("Nothing: these are the commits you approved."));
+    // No file is on the page, so nothing for the keys to lead to.
+    let query = format!("since={}&file=1", p.ticket);
+    let raw = review::request(&f, &query).output().unwrap();
+    let raw = String::from_utf8(raw.stdout).unwrap();
+    assert!(raw.contains("Nothing: these are the commits you approved."));
+    assert!(!raw.contains("script"), "{raw}");
     // The same commit made again, then under another message and author.
     let date = "2001-01-01T00:00:00Z";
     f.git(&["commit", "-q", "--amend", "--no-edit", "--date", date]);
@@ -1679,7 +1686,7 @@ fn the_since_page_names_every_difference() {
         let (_, rest) = html.split_once(from).unwrap();
         rest.split_once(to).unwrap().0.to_owned()
     };
-    let commits = part("Commits you have not approved</h3>", "<h3 id=\"files\">");
+    let commits = part("Commits you have not approved</h3>", "</main>");
     let link = |n| format!("<a href=\"?pr={}&amp;commit={n}\">", q.ticket);
     let one = format!("{}Commit 1: <bdi>Another &lt;message&gt;</bdi>", link(1));
     assert!(commits.contains(&one), "{commits}");
@@ -1694,34 +1701,61 @@ fn the_since_page_names_every_difference() {
         let leak = format!("{}<bdi>a/leak</bdi></a> {status}<", link(n));
         assert!(commits.contains(&leak), "{leak} {commits}");
     }
-    let files = part("<h3 id=\"files\">", "<section");
-    for (n, name, status, shown) in [
+    let files = part("<h3 id=\"files\">", "<h3>");
+    assert!(!html.contains("<pre class=\"patch\">"), "{html}");
+    let none = "<b class=\"add\">+0</b> <b class=\"del\">−0</b>";
+    let mode = "<small>Modified · regular file → executable</small>";
+    let binary = "Binary data, so it has no lines to show: 4 bytes before, 4 bytes now.";
+    for (n, folder, name, stat, shown) in [
+        (1, "a/", "<bdi>bin</bdi>", "binary".to_owned(), binary),
         (
-            1,
-            "a/bin",
-            "Modified",
-            "Binary data, so it has no lines to show: 4 bytes before, 4 bytes now.",
+            2,
+            "",
+            "<bdi>empty</bdi>",
+            format!("deleted {none}"),
+            "An empty file.",
         ),
-        (2, "a/empty", "Deleted", "An empty file."),
-        (3, "a/none", "Added", "An empty file."),
+        (
+            3,
+            "",
+            "<bdi>none</bdi>",
+            format!("added {none}"),
+            "An empty file.",
+        ),
         (
             4,
-            "a/x.rs",
-            "Modified · regular file → executable",
-            "Same content.",
+            "",
+            &*format!("<bdi>x.rs</bdi> {mode}"),
+            none.to_owned(),
+            "No content change.",
         ),
-        (5, "b/y.rs", "Added", "+b/y.rs 0\n"),
+        (
+            5,
+            "b/",
+            "<bdi>y.rs</bdi>",
+            "added <b class=\"add\">+9</b> <b class=\"del\">−0</b>".to_owned(),
+            "</i>+b/y.rs 0<",
+        ),
     ] {
-        let row = format!("<a href=\"#f{n}\"><bdi>{name}</bdi></a> {status}<");
+        let link = format!("?since={}&amp;file={n}", q.ticket);
+        let row = format!(
+            "<li id=\"f{n}\"><a href=\"{link}\"><span>{name}</span> <span class=\"stat\">{stat}</span></a></li>"
+        );
         assert!(files.contains(&row), "{row} {files}");
-        let section = part(
-            &format!("<section class=\"file\" id=\"f{n}\">"),
-            "</section>",
-        );
-        assert!(
-            section.contains(status) && section.contains(shown),
-            "{section}"
-        );
+        let folder = format!("<li class=\"folder\"><bdi>{folder}</bdi></li>{row}");
+        assert_eq!(files.contains(&folder), n == 1 || n == 5, "{files}");
+        let one = view(&f, &format!("since={}&file={n}", q.ticket));
+        assert!(one.contains(shown), "{one}");
+        assert!(one.contains(&format!("{n} of 5 · ")), "{one}");
+        let to = |rel, n| {
+            format!(
+                "<a rel=\"{rel}\" href=\"?since={}&amp;file={n}\">",
+                q.ticket
+            )
+        };
+        assert_eq!(one.contains(&to("prev", n - 1)), n > 1, "{one}");
+        assert_eq!(one.contains(&to("next", n + 1)), n < 5, "{one}");
+        assert!(one.contains("<script>") && !html.contains("<script"));
     }
     let one = view(&f, &format!("since={}&file=5", q.ticket));
     assert!(
@@ -1763,9 +1797,11 @@ fn the_since_page_marks_what_does_not_show() {
     let author = "--author=Al\u{2066}ex <alex@example.org>";
     f.git(&["commit", author, "-m", "Add\u{3164} it"]);
     push(&f);
-    let html = view(&f, &format!("since={}", ready(&f).ticket));
+    let since = format!("since={}", ready(&f).ticket);
+    let html = view(&f, &since) + &view(&f, &(since + "&file=1"));
     for part in [
         "<bdi>b/n<em>U+200B</em>.rs</bdi>",
+        "<bdi>n<em>U+200B</em>.rs</bdi>",
         "<bdi>Add<em>U+3164</em> it</bdi>",
         "<bdi>Al<em>U+2066</em>ex",
         "+one<em>U+E0041</em>",
@@ -1774,32 +1810,6 @@ fn the_since_page_marks_what_does_not_show() {
     }
     let hidden = ['\u{200b}', '\u{e0041}', '\u{2066}', '\u{3164}'];
     assert!(!html.contains(hidden), "{html}");
-}
-
-#[test]
-#[ignore = "requires host Git"]
-fn a_cut_since_page_still_lists_every_file() {
-    let (f, ..) = approved("branch");
-    // Each of these files fills a part of 256 KiB.
-    let text = ("&".repeat(99) + "\n").repeat(1000);
-    fs::create_dir_all(f.scratch.join("a/docs")).unwrap();
-    for n in 1..=9 {
-        fs::write(f.scratch.join(format!("a/docs/{n}.md")), &text).unwrap();
-    }
-    f.git(&["add", "a/docs"]);
-    f.submit("docs");
-    let p = ready(&f);
-    let html = view(&f, &format!("since={}", p.ticket));
-    let (_, cut) = html.split_once("<p class=\"cut\">").unwrap();
-    assert!(
-        cut.contains("in <a href=\"#files\">the list</a> are not shown"),
-        "{cut}"
-    );
-    for n in 1..=9 {
-        let row = format!("<a href=\"#f{n}\"><bdi>a/docs/{n}.md</bdi></a> Added<");
-        assert!(html.contains(&row), "{row}");
-        assert_eq!(html.matches(&format!(" id=\"f{n}\"")).count(), 1);
-    }
 }
 
 #[test]

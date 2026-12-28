@@ -1078,7 +1078,7 @@ fn large_change(f: &Fixture, old: &str, new: &str) -> String {
 }
 
 /// Two changed lines of a 2 MiB file: a page reads the file's two sides
-/// and no more, the PR page twice, to count the lines and to show them.
+/// and no more: the PR page to count the lines, the file's own to show them.
 #[test]
 #[ignore = "requires host Git"]
 fn a_small_change_in_a_large_file_reads_that_file_alone() {
@@ -1093,7 +1093,7 @@ fn a_small_change_in_a_large_file_reads_that_file_alone() {
     let mut limits = Limits::new("large-file-pages");
     let size = old.len() as u64;
     for (name, query, reads) in [
-        ("PR", pr.clone(), 4),
+        ("PR", pr.clone(), 2),
         ("file", format!("{pr}&step=0&file=2"), 2),
         (
             "part",
@@ -1105,7 +1105,9 @@ fn a_small_change_in_a_large_file_reads_that_file_alone() {
         let (html, w) = page(&f, &query, 200);
         eprintln!("{name}: {:?}, {} bytes", started.elapsed(), html.len());
         let shown = if name == "part" { 100_001 } else { 159_001 };
-        assert!(html.contains(&line(shown - 1)[..6]), "{html}");
+        let line = line(shown - 1);
+        let text = line.split(' ').next().unwrap();
+        assert_eq!(html.contains(text), name != "PR", "{html}");
         let context = 256 << 10;
         limits.at_most(name, "complete verifications", w.complete, 0);
         limits.at_most(name, "objects verified", w.verified, 200);

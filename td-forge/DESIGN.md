@@ -4939,9 +4939,10 @@ which fixes its 32-byte challenge. Consume a challenge when an assertion
 for it verifies; a refused answer, a repeated one included, changes
 nothing, the key's stored state neither. The challenge page has
 no repository data and permits one embedded script by SHA-256 in its
-content security policy. Only this page and the configured devbox console
-allow script, each by its own hash. Use native form submission and
-keep the 1024-byte limit, even for authenticators with long IDs.
+content security policy. Only this page, the configured devbox console
+and [a file's page](#from-file-to-file) allow script, each by its own
+hash. Use native form submission and keep the 1024-byte limit, even for
+authenticators with long IDs.
 
 The script requests a discoverable credential with user verification
 and no attestation. Give each new credential a random opaque 32-byte
@@ -5044,7 +5045,8 @@ and wire keep "ticket". No `ticket=` query is accepted.
 Actions always require opening a current PR. GET with
 `pr=TICKET` reads the current preparation, policy and checks
 from one database snapshot. A PR that a push, a landing, a decision or
-another preparation has displaced leads with a 303 to what its push changes;
+another preparation has displaced leads with a 303 to what its push changes,
+and a file of its combined diff to that file's row there;
 only a POST to one answers 409.
 Show evidence digests and link retained ready reports by job from
 both current checks and historical approvals. GET with `report=JOB`
@@ -5054,9 +5056,11 @@ Escape at most 96 KiB of raw bytes.
 Label truncation, distinguish the worker's metadata from untrusted
 output and keep actions on the PR page. Use `check-report` for
 all retained bytes. Manual and digest-only evidence stays external.
-Buffer each escaped page, up to 2 MiB, before sending it, except the
-PR and commit pages, which stream (below). Responses forbid caching,
-framing and scripts. Errors contain no database or path diagnostics.
+Buffer each escaped page, up to 2 MiB, before sending it: a failure then
+still answers with an error status. Responses forbid caching and framing.
+They forbid scripts but for the one of [a file's page](#from-file-to-file),
+the passkey prompt and the open page's console, each admitted by its hash.
+Errors contain no database or path diagnostics.
 
 #### What a push changes
 
@@ -5078,8 +5082,8 @@ may have another conflict. For one on main it lists the other files of the
 push that main changed since as well, up to 64 KiB of them, so that the
 changes stay in sight.
 
-Then it says in one line what the changes are compared with, and shows the
-commits, the files and every change from there to the tip:
+Then it says in one line what the changes are compared with, and lists the
+files and the commits from there to the tip:
 
 - the last commit of the PR below, or the last of the push's own commits that
   are on main, where the forge knows where [its own commits](#stacks) begin;
@@ -5320,15 +5324,15 @@ that the PR has just landed; what it could not look up it does not claim.
 A stale hold, release or move answers 409 too.
 
 GET with `since=TICKET` shows what a current PR changed since the owner
-approved. It names each commit that is not an approved one replayed by
-its subject and author, with the files it changes or that it changes
-none, or that only its message or author is another, then every file
-that differs from a clean replay of the approved change onto the PR's
-main, as added, deleted or modified, then each in hunks, from the
-approval's own record where the branch no longer holds the file. The
-lists stay when the page has no room for all hunks. `&file=N` after the
-ticket shows the Nth of those files by itself, with the parts and choices
-of a [file page](#parts-of-a-file). The page is
+approved. It lists every file that differs from a clean replay of the
+approved change onto the PR's main, as added, deleted or modified, with the
+lines that changed, and each file's page shows them, from the approval's own
+record where the branch no longer holds the file. `&file=N` after the ticket
+is the Nth of those files, with the parts and choices of a [file
+page](#parts-of-a-file) and the way [from file to
+file](#from-file-to-file). Then it names each commit that is not an approved
+one replayed by its subject and author, with the files it changes or that it
+changes none, or that only its message or author is another. The page is
 information and holds nothing up. Main's own changes are left out, and it
 says that the order of commits, their dates and committers are not
 compared. When main changed the same file, or was replaced, or the
@@ -5419,27 +5423,26 @@ raw diff order. Resolve IDs solely from the selected diff. Read blobs
 from the two verified closures. Never follow a symlink or fetch a
 submodule.
 
-The PR page holds, in order: the change summary, the diff stat, every
-file's changes, then checks, drafts and the task, the decision and
-the review's details. The summary counts changes by path and status
-against main: added, modified, deleted, renamed and type changed. It
-counts paths involving a symlink or submodule and those becoming
-executable, including additions. These counts use the combined replay
-diff without reading blobs. It lists the first 200 commit subjects,
-each linking its commit page, and links the 201st commit's page for
-the rest. Limit each UTF-8 excerpt to 96 bytes and its escaped form,
-where a [mark](#characters-that-do-not-show) takes up to 16 bytes, to 256
-bytes, ending it in an ellipsis where either bound cuts it. The list's
+The PR page holds, in order: the state and approval, what the agent says
+of the change, the change summary, the list of files, the commits, then
+checks, drafts and the task, the decision and the review's details. No
+change of a line is on it: each file has its own page. The summary counts
+changes by path and status against main: added, modified, deleted, renamed
+and type changed. It counts paths involving a symlink or submodule and
+those becoming executable, including additions. These counts use the
+combined replay diff without reading blobs. The commits are the first 200
+subjects, each linking its commit page, and a link to the 201st commit's
+page for the rest. Limit each UTF-8 excerpt to 96 bytes and its escaped
+form, where a [mark](#characters-that-do-not-show) takes up to 16 bytes, to
+256 bytes, ending it in an ellipsis where either bound cuts it. The
 subjects then take at most 80 KiB of the page. Below each subject, in
 details that are open where the PR has one commit, is the rest of its
 message, or the whole of it where the subject was cut: at most 16 KiB
 of each and 128 KiB escaped of all, in order. Where a bound cuts a
-message, or it is no UTF-8 text, the row points at the commit's page. A commit page holds its
-message, its IDs and headers in details, its diff stat and every
-file's changes, between links to the adjacent commits and the PR. A
-file page links to adjacent files in that same diff and back to the
-file's section on the PR or commit page. Section jumps, file sections
-and file links never submit a decision.
+message, or it is no UTF-8 text, the row points at the commit's page. A
+commit page holds its message, its IDs and headers in details and the list
+of its files, between links to the adjacent commits and the PR. No link to
+a file or a commit submits a decision.
 
 Keep the branch, selection, commit messages, changed paths with their
 stats and check outcomes visible. Put full refs, object and PR IDs,
@@ -5447,58 +5450,53 @@ commit headers, policy and evidence in expandable details. Explain
 which checks are reusable and which apply to the exact result. Keep
 submodule IDs visible since they constitute the change.
 
-The diff stat is Git's `--stat`: a row per changed file holding its
-paths and stat and linking its section, then `N files changed, X
-insertions(+), Y deletions(−)`. The total omits a zero count unless
-both are zero and says of how many files it left out the lines, those
-that show `not counted` or `not read`. They count as changed files, and
-so do files that are no text and submodules, which have no lines. A row
-takes about 160 bytes plus its escaped paths. Once the page holds 1 MiB,
-the remaining rows give way to one line saying how many files it omits,
-and the total still counts them.
+The list of files says how much of what changed, Git's `--stat` for a
+narrow screen: below each folder's path, once, a row per file of it with
+the name and stat, then `N files changed, X insertions(+), Y deletions(−)`.
+A row is one link to the file's page, high enough for a thumb. The status
+with file type and executable transitions follows the name only where it
+says more than the stat. The total omits a zero count unless both are zero
+and says of how many files it left out the lines, those that show `not
+counted` or `not read`. They count as changed files, and so do files that
+are no text and submodules, which have no lines. td-web parses at most 2 MiB
+of a page. So once the page holds 1 MiB, some 4,000 rows, the list ends with
+a link to the first file it leaves out, from which "Next file" leads through
+the rest, and says how many those are. The total still counts them.
 
-Each file's section opens with a heading of its paths and stat, which
-links the section itself, and a **View file** link to its file page,
-where line comments are drafted. The status with file type and
-executable transitions follows only where it says more than the stat;
-no file expands or collapses. Its body is Git's unified diff: hunks
-of changed lines with three lines of context, merging changes at most
-six unchanged lines apart, each under an `@@ -A,B +C,D @@` header
-that links itself. A run of removed or added lines is one element, so
-markup costs little more than the diff's own text. A section holds the
-first [part](#parts-of-a-file) of its file's changes. Where that is not
-all, it ends with a link to the next part on the file's page and says
-how many lines are left. A submodule shows both IDs, even when its file
-side is not compared. A section without lines says why: the content is
-no text; or the page's budget (below) or the repository reader's limits
-are spent, and then it links the file's page, which reads that file
-alone. A file that counting found to be no text or past the reader is
-not read again. Nothing needs a click to expand. Tab and Shift+Tab move
-through file and hunk headers, and each header's anchor can be shared.
+#### From file to file
 
-The PR and commit pages are sent as they render. Everything before
-the changes, and on the PR page everything after them, is rendered
-first, so a failure there still answers with an error status. The
-page then leaves with `200` and no length, the end of the connection
-ending it, in pieces of about 64 KiB. The whole page stays within
-2 MiB, the most td-web parses: once the next file's section would
-pass it, the page keeps the anchors of the files its diff stat
-listed (both halves of a rename), says how many files' changes it
-left out, links the first one's file page and ends normally. A
-failure after the page has started ends it with a notice to reload
-before deciding, after the sections already sent; once a write fails,
-nothing more is sent. A page whose other content alone passes 2 MiB
-still fails with 422.
+A file's page is for reading one after the other, as in td-review. It opens
+with the file's path and its place, `3 of 21`. Below its lines "Previous
+file" and "Next file" lead on, and between them "All files" leads back to
+the file's row in the list. That bar stays at the bottom of the window while
+the lines scroll, and each link keeps its place where the first or last file
+has none, so a thumb goes through a change without looking for it. After the
+last file a link leads on to the next commit, or to the decision. The place
+and the links are those of the list, in raw diff order, also in what a push,
+a commit or the since page lists.
+
+`[` and `]` follow the links to the previous and next file. This is the one
+script of these pages, inline and admitted by its SHA-256; it sends and
+stores nothing, reads no more than the key, and leaves keys alone while a
+field has the focus. Everything works without it, as in td-web, where no
+script leads to another page.
+
+The page shows the file's changes in hunks: changed lines with three lines
+of context, merging changes at most six unchanged lines apart, each under an
+`@@ -A,B +C,D @@` header that links itself. It holds the first
+[part](#parts-of-a-file) of them and links the next. A submodule shows both
+IDs, also beside the lines of a file that it took the place of. A file
+without lines says why. Line comments are drafted below the lines. Object
+IDs and modes are in details after them.
 
 Within one diff, pair an added path with an unpaired deleted path of
 the same nonempty blob and mode, in raw order, as an exact rename.
 Never pair submodules. Pair nothing in a diff of more than 4,096
-records. A rename is one row, one section and one changed file
-showing both paths. Its stat is `+0 −0`. Its section carries both
-anchors and links the added path's file page. Both file pages, which
-keep raw diff numbering, show the move with no line rows and accept
-no line comments. Renames with changed content remain a deletion and
-an addition.
+records. A rename is one row and one changed file, which says the path it
+is from. Its stat is `+0 −0`, and it links the added path's page. The pages
+of both paths, which keep raw diff numbering, are at the row's place, show
+the move with no line rows and accept no line comments. Renames with
+changed content remain a deletion and an addition.
 
 Content is text if it is UTF-8 without NUL, however large. Of any other
 the page says whether it is binary or in another encoding, and the size
@@ -5541,9 +5539,8 @@ any bound is reached, every later file on the page that needs its blobs
 read shows `not counted`. A blob read that reaches the repository
 reader's own work limits shows `not read` and ends counting the same
 way. A file that crosses the byte bound finishes, so counting reads at
-most 32 MiB plus one pair of blobs. Showing the sections then spends a
-second budget of the same bounds, with ten seconds in place of two; a
-file past it links its file page.
+most 32 MiB plus one pair of blobs. A file's own page has none of these
+bounds, as it reads that file alone.
 
 Blob reads and their delta reconstruction are bounded only by each
 reader's own work budget and the clock. A page can hold a pair of
@@ -5582,10 +5579,9 @@ from the store.
 
 #### Parts of a file
 
-A file's page shows its changes with line numbers, in hunks as a section
-does. The rows of the whole file, unchanged, removed and added lines
-together, are numbered from zero, whichever of them a view shows. After
-`&file=M` a query may choose the view:
+A file's page shows its changes with line numbers. The rows of the whole file,
+unchanged, removed and added lines together, are numbered from zero, whichever
+of them a view shows. After `&file=M` a query may choose the view:
 
 - `&context=20` shows 20 unchanged lines around each change instead of
   three, and `&context=all` the whole file. The page links all three.
@@ -5600,16 +5596,16 @@ most 200 lines above the hunk. So every line of any text file can be read
 in the browser, without scripts.
 
 A part ends after 2,000 rows or 256 KiB of HTML, whichever comes first: a
-phone lays that out at once, and a page of many files has room for others
-beside one large one. A row that does not fit the rest of a part starts
+phone lays that out at once. A row that does not fit the rest of a part starts
 the next one. A line that alone is longer than a part is split at a
 character, says that it goes on, and marks what does not show as the whole
 line would. A part costs the same replay, reads and comparison as the
 first; nothing is kept between requests.
 
-On a narrow page lines wrap and show one number: that of the side a line
-comment names, which is the old one for a removed line and else the new.
-
+Long lines wrap, and what goes on is indented past the numbers, so each line
+still begins where it shows. A narrow page gives the lines its whole width and
+shows one number: that of the side a line comment names, which is the old one
+for a removed line and else the new.
 #### Characters that do not show
 
 A reader approves what the page shows them, so every page that shows a
@@ -6597,9 +6593,8 @@ format. The scenarios and what each limit allows:
 - The issue pages with 1,024 open issues of the longest text: each under
   a pinned count of queries and rows, a search included.
 - The pages of a PR that changes two lines of a file of over 2 MiB:
-  the bytes of both its sides once for a file page or a part of it, and
-  twice for the PR page, which counts lines and then shows them, with
-  256 KiB beside them.
+  the bytes of both its sides once for each, the PR page to count the lines
+  and a file page or a part of it to show them, with 256 KiB beside them.
 
 Each limit is a constant beside the comment that says why it holds. A
 change that needs more is a reviewed change: raise the constant in the

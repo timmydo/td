@@ -376,8 +376,7 @@ impl Forge {
         git(&["commit", "-m", "Add notes"], false);
         std::fs::write(root.join("notes"), "line zero\nline two\n").unwrap();
         if large {
-            // Each file fits the 128 KiB preview. Together they force
-            // the PR and commit pages to cut at a file boundary.
+            // Together these are more than one page may hold.
             for n in 0..18 {
                 let line = format!("sample {n:02} {}\n", "abcdefghij".repeat(11));
                 std::fs::write(root.join(format!("sample-{n:02}")), line.repeat(1024)).unwrap();
@@ -847,20 +846,7 @@ fn qualify_decision(decision: &str, tls: Option<&std::path::Path>) {
     }
     if decision == "rejected" {
         assert_eq!(app.current.doc.note, None);
-        assert!(review.len() > 1800 * 1024, "only {} bytes", review.len());
-        for expected in ["sample 00", "sample 14", "a page holds at most 2 MiB"] {
-            assert!(
-                review.contains(expected),
-                "missing {expected} at {} bytes",
-                review.len()
-            );
-        }
-        follow(&mut app, &format!("{ticket}&commit=2"));
-        let commit = page_text(&app);
-        assert_eq!(app.current.doc.note, None);
-        assert!(commit.len() > 1800 * 1024, "only {} bytes", commit.len());
-        assert!(commit.contains("sample 14") && commit.contains("a page holds at most 2 MiB"));
-        follow(&mut app, &ticket);
+        read_files(&mut app, &ticket);
         follow(&mut app, "#decision");
         let (x, y) = on_control(&app, button(&app, "approve-land", ""));
         assert!(app.page_rect().contains(x, y), "{x},{y}");
@@ -950,16 +936,41 @@ fn qualify_decision(decision: &str, tls: Option<&std::path::Path>) {
     assert_eq!(app.title(), "Sign in · td-forge - td-web");
 }
 
+/// Reads a PR of 19 files from its list on, one page for each file.
+fn read_files(app: &mut App, ticket: &str) {
+    let list = page_text(app);
+    for shown in ["sample-00", "sample-17", "19 files changed"] {
+        assert!(list.contains(shown), "missing {shown}: {list}");
+    }
+    assert!(!list.contains("sample 00"), "{list}");
+    let file = |n: usize| format!("{ticket}&step=0&file={n}");
+    let at = |app: &App, n: usize| {
+        let page = page_text(app);
+        assert!(page.contains(&format!("{n} of 19")), "{n}: {page}");
+        page
+    };
+    follow(app, &file(2));
+    let page = at(app, 2);
+    assert_eq!(app.current.doc.note, None);
+    assert_eq!(page.matches("+sample 00").count(), 1024);
+    for n in 3..=19 {
+        follow(app, &file(n));
+        at(app, n);
+    }
+    follow(app, &format!("{ticket}#f19"));
+    assert!(page_text(app).contains("19 files changed"));
+}
+
 fn comment(app: &mut App, forge: &Forge) {
     let ticket = format!("?pr={}", forge.ticket);
     let review = page_text(app);
-    // The PR page shows the whole combined diff; its commit list leads
-    // to the second commit's page, which shows that commit's diff.
-    assert!(review.contains("@@ "), "{review}");
+    // The PR page lists the files; its commit list leads to the second
+    // commit's page, which lists those of that commit.
+    assert!(!review.contains("@@ "), "{review}");
     follow(app, &format!("{ticket}&commit=2"));
     let commit = page_text(app);
     assert!(
-        commit.contains("Reword the first note") && commit.contains("@@ "),
+        commit.contains("Reword the first note") && commit.contains("1 file changed"),
         "{commit}"
     );
     // A line comment on the second commit's file, before its change:
