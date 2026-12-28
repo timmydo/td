@@ -564,11 +564,11 @@ separate mechanisms and both need exact retention.
 
 ## 5. Qualification
 
-No test runs these limits against a database
-([CONFORMANCE.md](CONFORMANCE.md#flows-proved-against-a-store)). The tests
-do not establish maximum server resource usage or behavior on a full
+The tests against a store
+([CONFORMANCE.md](CONFORMANCE.md#flows-proved-against-a-store)) do not
+establish the most that the server uses, nor its behavior on a full
 filesystem or after power loss. Pure Rust/MIME allocation evidence does not
-measure database-server memory.
+measure the memory of the store's server.
 
 ### Prepared Core Session metadata
 

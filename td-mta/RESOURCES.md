@@ -71,7 +71,7 @@ changing that validator requires an explicit atomic implementation update.
 
 The total is approximately 476.06 MiB against a 512 MiB configured budget;
 the remaining 37683968 bytes are unassigned headroom, not another cache.
-The default process ledger excludes database-server memory and WAL mappings.
+The default process ledger excludes the memory of the store's server.
 The two default TLS handshakes remain configurable within the process budget.
 The earlier 128 MiB workload RSS goal is exceeded by the concurrent
 large-message measurement below; the 64 MiB idle goal remains provisional. TLS entries estimate demand, not additional arenas to
@@ -330,8 +330,8 @@ upload leases. A lease counts until `upload_expiry_seconds` passes and the
 account's next upload reclaims it, not for life.
 
 The compiled maxima and checked default values live in `limits.rs`; this table
-records the default byte ledger only. Transaction/WAL limits are fixed to the
-storage contract. SMTP retains room for at least 100 recipients. Disabled event
+records the default byte ledger only. What the store limits is in
+[LIMITS.md](../td-mta-schema/LIMITS.md). SMTP retains room for at least 100 recipients. Disabled event
 streams may use zero slots; mandatory pools and byte budgets cannot be zero.
 The bounds are startup validation, not protocol error mappings or proof that
 all combinations meet standards. ADMISSION.md fixes operation work limits;
@@ -400,10 +400,9 @@ Pending requires a new credit. Queue saturation returns a typed temporary
 error before side effects. Do not use blocking send from main or hold a pool
 free-list lock across I/O/another queue wait. An exclusively owned per-slot
 lock may span its worker's I/O; main uses try_lock and skips busy slots.
-Writers never wait for another worker while holding the commit lock. Body
-sources must be ready for bounded synchronous reads when the writer begins
-the atomic body/metadata transaction; reservations remain charged while their
-slot waits. Checkpointing uses the writer's own buffers.
+A body is complete before the transaction that publishes it begins, and no
+transaction stays open for a peer or another worker; reservations remain
+charged while their slot waits.
 
 Body/read workers advance protocol CPU work by at most 16 KiB input/output or
 256 parser/token/object transitions per step, whichever comes first. Parsing a
@@ -2279,7 +2278,7 @@ resident source visit, not a filesystem read or a renewal of input work.
 The Provider cursor plus HeaderBudget and final 32-byte digest fits
 1 KiB; Bound fits 768 bytes. The constructor checks that same combined envelope for generic digest
 state. All original resident source, retained metadata and
-candidate slots overlap the live pin's existing pooled-view reservation.
+candidate slots overlap the live pin's existing read-view reservation.
 The actual query clock is fenced before/after crypto work and freshly
 on explicit checks and consuming release. Terminal refusal hides views
 and drops digest state. The earlier 65 measured metadata/locator trials
@@ -2292,7 +2291,7 @@ release/refusal. Real complete PinnedBlob and original Mapped belong to
 one test-only compilation of production sources. Cold database setup,
 pin verification, resident-source construction, original mapping and all
 backing are outside counting; binding ownership and PinnedBlob snapshot-pin
-teardown are inside. Enclosing PooledRead/CommittedView and scratch lease release
+teardown are inside. Enclosing read view and scratch lease release
 remain outside. Healthy zero/near-u64 bases, partial/completed/Bound expiry,
 same-length source mismatch, original I/O refusal and constructor expiry
 leave every Rust allocation counter unchanged. Only these eight intervals
@@ -2312,7 +2311,7 @@ Eight sequential Rust allocation intervals measure construction through
 consuming emission/release/refusal and descriptor teardown after cold
 mapping, source matching and fixture setup. Leaf/container success,
 partial/completed/Member expiry, wire refusal, invalid ordinal and
-constructor pin expiry preserve every counter. Enclosing pooled-view/
+constructor pin expiry preserve every counter. Enclosing read-view/
 scratch-lease release stays outside counting. Existing 65 metadata/locator
 and eight binding intervals remain separate. Native/stack/RSS, complete
 request admission, current access policy and publication remain open.
@@ -2330,7 +2329,7 @@ construction, retention and descriptor teardown for near-u64 leaf and
 zero-base container success, partial/completed/Retained actual-pin-clock
 expiry, short window, wire refusal
 and constructor expiry. Backing, mapping, source matching and file setup
-precede counting; enclosing pooled-view/scratch-lease release stays
+precede counting; enclosing read-view/scratch-lease release stays
 outside. Only these eight intervals are qualified; API §1.129 records
 remaining unmeasured boundaries. Existing 65 metadata/locator, eight
 binding and eight member intervals remain separate.
@@ -2347,7 +2346,7 @@ sequential Rust allocation intervals cover healthy leaf/multipart,
 partial/completed child expiry, completed parent/Serialized expiry,
 abandonment and constructor expiry. Mapping, matching, file/backing
 setup and cell-array allocation are cold; descriptor teardown is
-counted, enclosing pooled-view/scratch lease and fixture cleanup remain
+counted, enclosing read-view/scratch lease and fixture cleanup remain
 outside. API §1.130 names remaining unmeasured variants. Earlier 65
 metadata/locator and eight each source-binding, emission and whole
 retention intervals remain separate. Native/stack/RSS and complete
@@ -2364,7 +2363,7 @@ allocation intervals measure digest-tree Structure and digest Lists,
 actual-pin-clock expiry after a copied prefix, completed Cursor/Composed
 expiry, released Serialized explicit-check expiry, wire refusal and
 constructor expiry. Original mapping/matching/collection, backing and
-file setup stay cold; descriptor teardown is counted, enclosing pooled
+file setup stay cold; descriptor teardown is counted, enclosing read
 view/scratch lease, cell array and fixture cleanup stay outside.
 API §1.131 lists unmeasured variants. Existing 65 metadata/locator and
 eight each binding, member emission, whole retention and collection
@@ -2382,7 +2381,7 @@ Structure, zero-base digest Lists, actual-pin expiry after a copied
 prefix, completed Cursor/Retained expiry, released Serialized explicit
 check expiry, empty-window capacity refusal and constructor pin expiry.
 Original matching/collection/backing and whole output preparation stay
-cold; descriptor teardown is counted, pooled view/scratch lease, cell
+cold; descriptor teardown is counted, read view/scratch lease, cell
 array and fixture cleanup stay outside. API §1.132 lists unmeasured
 variants. Earlier 105 intervals remain separate evidence. Native
 allocation, worker stack/RSS, full request admission, selection and
@@ -2401,7 +2400,7 @@ only, zero-base empty selection, actual-pin copied-prefix expiry,
 completed Cursor/Composed expiry, released Serialized explicit-check
 expiry, wire refusal and constructor pin expiry. Original mapping,
 matching, collection/backing, full verification and file setup stay cold;
-descriptor teardown is counted, pooled view/scratch lease, cell array and
+descriptor teardown is counted, read view/scratch lease, cell array and
 fixture cleanup stay outside. API §1.133 lists unmeasured variants.
 Earlier 113 intervals remain separate. Native/stack/RSS, full request
 admission, selected retention/routing and current publication remain open.
@@ -2784,7 +2783,7 @@ buffer and retains one additional File inside LockedRoot. No per-request
 lock-file open or descriptor cloning is permitted. Cooperative
 process locking does not alter the request pool or worker ledger.
 
-A stored body is read in chunks of at most 256 KiB.
+A stored body is read in chunks of at most 64 KiB.
 
 M04a1's `bounded.rs` supplies borrowed byte arenas, explicit-compaction wire
 buffers and atomic text formatting. They neither allocate backing storage nor

@@ -960,8 +960,8 @@ count is zero. Non-search queries report zero.
 
 Only the refusal of one message is skippable. Body integrity,
 storage, deadline and the method's own work and output bounds still fail
-the request. The original authenticated snapshot and method meter remain
-in force; skipping a message renews neither. No unsearchable message
+the request. The original account, deadline and method meter remain in force;
+skipping a message renews none of them. No unsearchable message
 becomes an empty successful search row, a proven nonmatch or an
 index-completeness receipt. The capability is an explicit query-mode
 distinction; successful matching, ordering and immutable interpretation

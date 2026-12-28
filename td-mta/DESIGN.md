@@ -123,7 +123,7 @@ handles. Each adapter keeps its tests in one named child directory. The
 `td-mime` owns byte-level MIME and header parsing, transfer decoding,
 charset handling, normalization adapters over td-unicode and mail-header
 interpretation; its [design](../td-mime/DESIGN.md) owns the shared
-contract. Mail retains admitted body extents, pooled snapshot custody,
+contract. Mail retains admitted body extents, snapshot custody,
 scheduling, request selection and protocol publication. Service adapters
 borrow the same live work meter and aggregate header budget across parsing
 and serialization. The field interpretation in section 3.5 and the
@@ -689,7 +689,7 @@ The resident stages bind locators as follows:
   must bind it before issuance, download or reuse.
 - **Source identity.** Mapped binds to a real complete PinnedBlob by parent
   ID, full length and an incremental digest of all original resident bytes.
-  Bound keeps both exclusive owners, including the actual pooled-view pin,
+  Bound keeps both exclusive owners, including the actual read-view pin,
   whose own query clock fences digest work and final consumption. Root
   authorization remains the caller's obligation before opening the pin;
   source matching alone grants no permission. Hash visits are bounded and
@@ -1599,7 +1599,8 @@ measure or promise physical free space before admission.
 [SERVER.md](SERVER.md) lists the operator commands, which are the only
 administration there is: no public HTTP API for it exists, and a service has
 no control socket, since it takes changes from the store. A command prints
-one JSON line and exits with 0 only if it did what it was asked. Readiness
+one JSON line, `backup` on standard error, and exits with 0 only if it did
+what it was asked. Readiness
 does not contact the smart host or a CA. Configuration errors do not echo
 supplied secrets.
 
@@ -1690,12 +1691,12 @@ integrity of stored pages.
 
 A message's body and metadata are published together. Reading a body verifies
 its full length and digest before any of it is used, and grants custody only
-within that snapshot. Hashing uses td-crypto's opaque `BulkSha256` operation
-on the storage worker, with one native digest context per active
-verification. The allocation-free digest factory remains available to other
-operations. Search fields in the index answer a search without reading the
-body: they are bound to its digest and say nothing about its current
-integrity.
+within that snapshot. An Email/get of nothing but headers, of a message longer
+than 64 KiB, is the one read that is not verified ([STORAGE.md](STORAGE.md),
+"Verified bodies"). The worker that reads a body hashes it as it comes, with
+the SHA-256 of td-crypto's `Provider`. Search fields in the index answer a
+search without reading the body: they are bound to its digest and say nothing
+about its current integrity.
 
 [STORAGE.md](STORAGE.md) owns process-local locks and disposable response
 files.
@@ -2375,10 +2376,11 @@ migration inventory. Positive minimum sizes remain unsupported filters;
 negative sizes are invalid arguments. This does not change query ordering,
 account isolation, snapshot state or work limits.
 
-Search walks date/mailbox-filtered candidates in windows
-within one snapshot. One method work budget and deadline
+Search walks date/mailbox-filtered candidates in windows. One that needs
+longer than one snapshot lasts goes on in another, and answers with the state
+in which it began. One method work budget and deadline
 cover all candidate verification, header decoding, MIME traversal and matching;
-neither a page nor a message renews them. Only the result page and bounded
+neither a page, a message nor another snapshot renews them. Only the result page and bounded
 decoded headers are retained for a message that is not in the index, with streamed text bodies and fixed HTML
 extraction state. Matching uses at most 64 substring automata over a 4096-byte
 operand, with field-local phrase progress and simple Unicode lowercase.
@@ -2388,11 +2390,12 @@ The six-boundary nesting limit, aggregate part/header ceilings, original
 work meter and header budget apply across the traversal. POLICY.md owns
 supported sources and explicit refusal of other embedded-message encodings.
 
-The index keeps the complete normalized search fields of each stored
-message, bound to its digest. `mta-upkeep` fills it with the same
-parser, and completes every supported source before it stores anything:
-partial traversal cannot become an empty result. A trigram index over
-those fields chooses candidates, and the field matcher decides on each.
+The index keeps the normalized search fields of each stored message, bound to
+its digest. `mta-upkeep` fills it with the same parser. A message that cannot
+be read to its end within its allowance keeps the fields collected so far,
+marked incomplete: a match in them is a match, and no match in them is never
+taken for a proven one (POLICY.md, "Partial-search results"). A trigram index
+over the fields chooses candidates, and the field matcher decides on each.
 A message without fields is read whole and verified. Matching preserves field
 boundaries and charges bounded batches against the original method meter.
 
@@ -2580,9 +2583,11 @@ network reactor.
 
 Each API request, upload and download connects to the store for itself, in the
 role of the frontend, and signs its device in again there. A request that
-only reads is answered from one snapshot; one that changes something is a
-snapshot read followed by one guarded transaction, whose outcome is asked for
-when its answer is lost. A download verifies the whole stored message before
+only reads is answered from one state of the account: if it needs more than
+the store shows in one snapshot, it goes on in another as long as nothing has
+changed ([SERVER.md](SERVER.md), "What the server is"). One that changes
+something is a snapshot read followed by one guarded transaction, whose
+outcome is asked for when its answer is lost. A download verifies the whole stored message before
 its first byte leaves, and streams the same verified bytes.
 
 ### 10.8 Private Unix JMAP
@@ -2909,7 +2914,6 @@ host's password, the ACME account or a stored message. The relay can read
 every stored message, because it sends them. The frontend has the mail and
 device authority that JMAP needs. The store, the owner role and the backups
 are trusted.
-installations can serve the same profiles with the shared runtime login.
 
 [SERVER.md](SERVER.md) says how a td image carries the service. A host musl
 build is useful for other distros but is not a td target-graph artifact.

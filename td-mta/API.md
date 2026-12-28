@@ -5385,7 +5385,7 @@ issuance/publication permission.
 The Provider cursor plus original HeaderBudget and final digest fits
 1 KiB; Bound fits 768 bytes. Original candidate/metadata windows and
 resident source stay live throughout, and the pin retains its already
-admitted pooled view. There is no new explicit heap allocation in the
+admitted read view. There is no new explicit heap allocation in the
 wrapper; this increment does not qualify binding-path Rust/native
 allocations, stack or RSS. Earlier 65 locator/metadata allocation trials
 remain separate evidence. Complete service admission, current access
@@ -5396,12 +5396,12 @@ policy, nested p2 contexts and authenticated response publication follow.
 M06dv measures eight source-binding intervals in the dedicated sequential
 Rust allocation process. The probe compiles the production MIME owners
 and snapshot body pin in one test-only source graph, preserving their
-private constructors and real pooled-view custody. Database preparation,
+private constructors and real read-view custody. Database preparation,
 complete pin verification, source construction, original mapping and
 all backing precede the measured interval. Counting starts before
 binding construction and ends after consuming release or refusal drops
-its retained state and PinnedBlob snapshot borrow. The enclosing PooledRead,
-CommittedView and scratch lease release stay outside this interval.
+its retained state and PinnedBlob snapshot borrow. The enclosing read
+view and scratch lease release stay outside this interval.
 
 Cover healthy zero and near-u64 source bases, partial expiry, completed
 cursor expiry, Bound expiry, a same-length changed resident byte, exhausted
@@ -5444,7 +5444,7 @@ actual snapshot pin and chosen ordinal. Member explicit checks and checked
 release remain fresh; release returns the original Bound and ordinal.
 This proves completed emission, not retained output or access permission.
 Original source, fragments, candidate cells, prior whole-member window
-and pooled-view borrow overlap throughout. Cursor, HeaderBudget, five
+and read-view borrow overlap throughout. Cursor, HeaderBudget, five
 borrowed segments and a 64-byte output slice fit 1 KiB; Member fits
 768 bytes. These size caps do not establish ledger reservations.
 
@@ -5452,7 +5452,7 @@ Eight dedicated sequential Rust allocation intervals measure construction,
 emission and binding-owned descriptor teardown after cold source matching
 and fixture setup. Cover leaf/container success, partial/completed/Member
 expiry, wire refusal, invalid ordinal and constructor pin expiry. Enclosing
-pooled-view/scratch-lease cleanup stays outside counting. These intervals
+read-view/scratch-lease cleanup stays outside counting. These intervals
 supplement the earlier 65 metadata/locator and eight binding intervals;
 no native/stack/RSS, full request, authorization or publication claim follows.
 Only the listed eight intervals are measured. Supplied-Tick and step/record
@@ -5490,7 +5490,7 @@ construction through retention/release/refusal and descriptor teardown
 after cold original mapping, source matching, backing and filesystem
 setup. Cover near-u64 leaf and zero-base container success,
 partial/completed/Retained actual-pin-clock expiry, short window, wire
-refusal and constructor pin expiry. Enclosing pooled
+refusal and constructor pin expiry. Enclosing read
 view and scratch lease release remain outside counting. Only these
 intervals are qualified. Supplied-job-Tick expiry, record/step refusal,
 post-work pin expiry, invalid ordinal, premature finish, cached re-poll,
@@ -5537,7 +5537,7 @@ or qualify worker stack. Eight Rust allocation intervals cover near-u64
 leaf, zero-base multipart, partial/completed child expiry, completed
 parent expiry, Serialized expiry, abandonment and constructor pin
 expiry. Original mapping/matching, backing and file setup stay cold;
-descriptor teardown is counted, enclosing pooled-view/scratch lease and
+descriptor teardown is counted, enclosing read-view/scratch lease and
 fixture cleanup are outside. Only those intervals are qualified; cell
 cardinality/reuse, capacity/quota failures, supplied-Tick expiry,
 post-acceptance expiry, clock Invalid/Busy, premature finish and cached
@@ -5581,7 +5581,7 @@ zero-base digest Lists, actual-pin-clock expiry after a copied prefix,
 completed Cursor expiry, Composed expiry, explicitly checked released
 Serialized expiry, wire refusal and constructor pin expiry. Setup,
 original mapping/matching/whole member collection and backing stay cold;
-descriptor teardown is counted, enclosing pooled view/scratch lease,
+descriptor teardown is counted, enclosing read view/scratch lease,
 cell-array and fixture cleanup remain outside. Only those intervals are
 qualified. Supplied-Tick expiry, interpretation/record refusal, post-turn
 pin expiry including simultaneous quota failure, premature finish,
@@ -5622,7 +5622,7 @@ Retained expiry, explicitly checked released Serialized expiry, empty
 window capacity refusal and constructor pin expiry. Original mapping,
 matching, whole collection, member/backing and output window preparation,
 full verification and filesystem setup stay cold. Descriptor teardown is
-counted; pooled view, scratch lease, cell array and fixture cleanup stay
+counted; read view, scratch lease, cell array and fixture cleanup stay
 outside. Only these intervals are measured. Short positive/exact-fit
 windows, supplied-Tick expiry, interpretation/record/wire refusal,
 post-turn pin expiry including simultaneous quota failure, premature
@@ -5675,7 +5675,7 @@ only, zero-base empty selection, actual-pin expiry after a copied prefix,
 completed Cursor expiry, Composed expiry, explicitly checked released
 Serialized expiry, wire refusal and constructor pin expiry. Original
 mapping/matching/collection, backing, full verification and filesystem
-setup stay cold. Descriptor teardown is counted; pooled view/scratch
+setup stay cold. Descriptor teardown is counted; read view/scratch
 lease, cell array and fixture cleanup remain outside. Only those
 intervals are measured. Other subsets, widths/sources, supplied-Tick
 expiry, interpretation/record refusal, post-turn pin expiry, empty/cached
@@ -5718,7 +5718,7 @@ completed Cursor expiry, Retained expiry, explicitly checked released
 Serialized expiry, nonempty zero-window capacity and constructor pin
 expiry. Original mapping/matching/collection, backing, verification,
 filesystem and output preparation stay cold. Descriptor teardown is
-counted; pooled view/scratch lease, cells and fixture cleanup remain
+counted; read view/scratch lease, cells and fixture cleanup remain
 outside. Only these eight intervals are measured; other subsets,
 capacities/sources, supplied-Tick expiry, funding refusal, premature
 finish, cached Complete polls, post-turn pin expiry, clock Invalid/Busy
@@ -5760,7 +5760,7 @@ plus textBody, zero-base NONE, actual pin expiry after a copied prefix,
 completed Cursor expiry, Composed expiry, explicit checked released
 Serialized expiry, wire refusal and constructor pin expiry. Original
 mapping/matching/collection, backing, full verification and filesystem
-setup stay cold. Descriptor teardown is counted; pooled view/scratch,
+setup stay cold. Descriptor teardown is counted; read view/scratch,
 cells and fixture cleanup remain outside. Other subsets, widths/sources,
 empty NeedOutput polls, unfinished explicit deadline checks, supplied-Tick
 expiry, step/record refusal, post-copy expiry and explicit complete-owner
@@ -5798,7 +5798,7 @@ Cursor expiry, Retained expiry, explicitly checked released Serialized
 expiry, nonempty zero capacity and constructor pin expiry. Original
 mapping/matching/collection, backing, full verification, filesystem and
 output preparation stay cold. Descriptor teardown is counted; enclosing
-pooled view/scratch, cells and fixture cleanup stay outside. Only these
+read view/scratch, cells and fixture cleanup stay outside. Only these
 eight intervals are qualified; other subsets, capacities/sources,
 supplied-Tick expiry, funding refusal and explicit completed-owner
 checks remain allocation-unqualified. Earlier 137 intervals are separate.
@@ -5851,7 +5851,7 @@ NONE, actual pin expiry after selected copied output, completed Cursor
 expiry, Member expiry, explicitly checked released Bound expiry, wire
 refusal after indexing and constructor pin expiry. Original generated
 metadata, matching, backing and file setup stay cold. Descriptor
-teardown is counted; pooled view/scratch, cells and fixture cleanup
+teardown is counted; read view/scratch, cells and fixture cleanup
 remain outside. Other subsets/sources/widths, supplied-Tick expiry,
 interpretation/record refusal, post-turn/clock failures, malformed
 generated metadata, invalid ordinals, empty/cached polls, premature
@@ -5902,7 +5902,7 @@ expiry after selected copied output, completed Cursor expiry, Retained
 expiry, explicitly checked released Bound expiry, nonempty short
 capacity and constructor pin expiry. Original matching/generated
 metadata/backing, filesystem and output preparation stay cold.
-Descriptor teardown is counted; pooled view/scratch, cells and fixture
+Descriptor teardown is counted; read view/scratch, cells and fixture
 cleanup stay outside. Other sources/subsets/capacities, supplied-Tick
 expiry, interpretation/record/wire refusal, post-turn/clock failures,
 invalid ordinals, cached polls, premature finish and other explicit
@@ -5957,7 +5957,7 @@ completed parent finish expiry, completed Serialized expiry, explicitly
 checked released Bound expiry, nonempty zero child capacity and
 constructor pin expiry. Original source matching/generated
 fragments/backing, filesystem, windows and cells stay cold. Descriptor
-teardown is counted; pooled view/scratch, cells and enclosing fixture
+teardown is counted; read view/scratch, cells and enclosing fixture
 cleanup remain outside. Other sources/subsets/capacities, supplied-Tick
 expiry, cardinality, abandonment, handoff quotas, post-turn/clock
 failures, cached polls, premature finish and other explicit checks
@@ -6010,7 +6010,7 @@ after copied frame output, complete Cursor expiry, complete Composed
 expiry, explicitly checked released Bound expiry, healthy empty output
 and constructor pin expiry. Original matching/generated members,
 filesystem, windows and cells stay cold. Descriptor teardown is counted;
-pooled view/scratch, cells and enclosing cleanup remain outside. Other
+read view/scratch, cells and enclosing cleanup remain outside. Other
 masks/sources/capacities, supplied Tick expiry, quotas, premature
 finish, cached polls, post-turn/clock faults and other explicit checks
 remain allocation-unqualified. Earlier 169 intervals remain separate.
@@ -6065,7 +6065,7 @@ NONE, actual pin expiry after copied output, complete Cursor expiry,
 complete Composed expiry, explicitly checked released Bound expiry,
 healthy empty output and constructor pin expiry. Original
 matching/generated member windows, filesystem and cells stay cold.
-Descriptor teardown is counted; pooled view/scratch, cells and enclosing
+Descriptor teardown is counted; read view/scratch, cells and enclosing
 cleanup remain outside. Other selections/sources/widths, supplied Tick
 expiry, quota refusal, premature finish, repeated cached polls, post-turn/clock
 faults and other explicit checks remain allocation-unqualified. Earlier
@@ -6118,7 +6118,7 @@ capacity; actual expiry after copied bytes; complete Cursor expiry;
 complete Retained expiry; released Serialized explicit expiry;
 zero-capacity refusal; and constructor actual expiry. Source matching,
 complete selected metadata, collection cells and output window are cold;
-hot descriptor teardown is counted while pooled scratch/cells and
+hot descriptor teardown is counted while view scratch/cells and
 enclosing cleanup remain outside. All sixteen snapshots must be valid
 before comparison. Earlier 185 intervals remain separate. Other metadata masks/sources/capacities, supplied-Tick expiry,
 wire/funding refusal, premature finish, cached complete polls, explicit
@@ -6535,9 +6535,11 @@ publication, native allocation and stack/RSS remain unqualified.
 
 ## 2. Read views and change history
 
-`tddb::view` retains the account, epoch, selected configuration,
-original deadline and one immutable snapshot of the store. Reads and change pages
-remain subject to the original work budget; failures are sticky.
+`tddb::view` retains the account, epoch, selected configuration, original
+deadline and an immutable snapshot of the store. It goes on in another one,
+where the store shows no more in the first, only after the device was admitted
+again and, but for a search, only if the account has not changed. Reads and
+change pages remain subject to the original work budget; failures are sticky.
 `jmap_changes::History` provides bounded transaction-aligned change windows.
 
 `store_fs::PinnedBlob` borrows an immutable body, fully verified but for

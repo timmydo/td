@@ -10,13 +10,13 @@ of a verified message body, and the response scratch directory.
 
 ## Verified bodies
 
-An admitted read keeps its original account, store epoch, configuration,
-deadline and snapshot. `VerifiedSource` is granted only after the complete
-length and SHA-256 digest of a stored body have been checked, and
-`PinnedBlob` lends it to the readers of the message. The pin retains the
-original snapshot, sticky failures and deadline; MIME processing cannot
-extend that lifetime or combine snapshots. Shared MIME code opens no
-connection and grants no storage authority.
+An admitted read keeps its original account, store epoch, configuration and
+deadline. `VerifiedSource` is granted only after the complete length and
+SHA-256 digest of a stored body have been checked, and `PinnedBlob` lends it
+to the readers of the message. The pin belongs to the snapshot its message was
+found in and retains sticky failures and the deadline; MIME processing cannot
+extend that lifetime. Shared MIME code opens no connection and grants no
+storage authority.
 
 One read is not verified: an Email/get that selects only headers, of a message
 longer than 64 KiB. `PinnedBlob::from_beginning` then reads the body only as

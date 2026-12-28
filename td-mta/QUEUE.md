@@ -194,8 +194,8 @@ even as an eight-bit body.
 The encoder never emits a DATA terminator, even on completion. Its output is
 provisional until consuming finish; any framing/work refusal requires discard
 and transport abort. Only a later runtime owner may hand terminator bytes to
-TLS after the exact AcceptancePossible subset and final-outcome reservation
-are durable. This codec does not activate body transmission or queue workers.
+TLS after AcceptancePossible is durable for the exact subset and there is room
+for the answer. This codec does not activate body transmission or queue workers.
 
 The prepared body-transfer owner borrows an already admitted immutable
 BlobReader and its original deadline/work meter, and retains the authenticated
@@ -214,24 +214,17 @@ nonzero reads continue from the exact returned offset; early EOF, oversized
 reads, length drift, malformed framing and work/time refusal abort the
 transport. Completion consumes the codec and flushes all declared body output.
 The retained BodySent has no terminator API: durable AcceptancePossible and
-final-outcome capacity precede the terminator handoff, which only the
+room for the answer precede the terminator handoff, which only the
 FinalResult owner performs.
 
-Transaction and WAL reservations cover the whole selected batch and its CHANGE. The
-maximum encoded recipient row is 9019 bytes; a PUT adds 12 operation-header
-bytes and a 20-byte key. A 100-row update is 905100 bytes before transaction and
-submission/CHANGE overhead, below the 1 MiB transaction ceiling. RESOURCES.md
-accounts separately for retaining distinct replies while the remote peer
-is slow; the shared writer staging cannot be held across a network round trip.
-Before committing AcceptancePossible, hold both its transaction reservation and
-a separate worst-case final-outcome reservation for the selected DATA subset,
-including submission/CHANGE overhead. Only the phase reservation is consumed
-by that commit. Keep the final reservation and refresh expected sequence under
-the writer until result commit; Conflict cannot release this reservation.
-Its deadline covers the remaining bounded SMTP attempt and commit allowance.
-If these reservations cannot be obtained, abort before handing off terminator
-bytes; do not create an uncertain outcome merely because admission is full.
-Sync/I/O failure after handoff remains inherently uncertain despite capacity.
+Each step of an attempt is one transaction over the whole batch, of at most
+100 recipients, and its CHANGE. No transaction is open while the remote peer
+is waited for. Before the terminator the worker makes room in its own memory
+for the answer and then records AcceptancePossible. If either fails, it aborts
+before handing off terminator bytes, so a full process or store creates no
+uncertain outcome. An answer that cannot be recorded at once is tried again,
+and then kept in memory for a later turn. A failure after the handoff without
+an answer remains inherently uncertain.
 
 When the answer to a transaction is lost, ask the store for its outcome before
 any retry;
