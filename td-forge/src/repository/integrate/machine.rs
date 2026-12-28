@@ -90,10 +90,15 @@ impl<'a> Report<'a> {
         Some(self.sessions?.lines().filter_map(entry))
     }
 
+    /// Whether it lists any session.
+    pub(super) fn lists(&self) -> bool {
+        self.sessions.is_some_and(|s| !s.is_empty())
+    }
+
     /// Whether both list the same sessions of one account, of which there
     /// are some.
     pub(super) fn repeats(&self, other: &Self) -> bool {
-        self.sessions.is_some_and(|s| !s.is_empty())
+        self.lists()
             && (self.host, self.account, self.sessions)
                 == (other.host, other.account, other.sessions)
     }
@@ -140,10 +145,12 @@ fn add(
 }
 
 /// Writes the report of this machine and of the account that runs this, with
-/// the disk that `dir` is on. What cannot be told is left out.
+/// the disk that `dir` is on. What cannot be told is left out, and what a
+/// program had not said when all this is `over`.
 fn gather<'a>(
     name: Option<&str>,
     dir: &Path,
+    over: impl Fn() -> bool,
     buf: &'a mut [u8; LIMIT],
 ) -> Result<&'a str, Failure> {
     let mut out = io::Cursor::new(buf.as_mut_slice());
@@ -157,7 +164,7 @@ fn gather<'a>(
         add(&mut out, |out| writeln!(out, "host {host}"));
     }
     let mut text = [0; 256];
-    let account = said(Command::new("id").arg("-un"), &mut text).map(str::trim_end);
+    let account = said(Command::new("id").arg("-un"), &over, &mut text).map(str::trim_end);
     if let Some(account) = account {
         add(&mut out, |out| writeln!(out, "account {account}"));
     }
@@ -178,7 +185,7 @@ fn gather<'a>(
         add(&mut out, |out| writeln!(out, "disk {free} {all}"));
     }
     let mut text = [0; LIMIT];
-    if let Some(list) = said(Command::new("td-mux").arg("list"), &mut text) {
+    if let Some(list) = said(Command::new("td-mux").arg("list"), &over, &mut text) {
         add(&mut out, |out| sessions(list, out));
     }
     let used = out.position() as usize;
@@ -199,16 +206,17 @@ fn sessions(list: &str, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-/// What a program says that succeeds in time. More than a pipe holds would
-/// keep it from its end, and `buf` is smaller than that.
-fn said<'a>(program: &mut Command, buf: &'a mut [u8]) -> Option<&'a str> {
+/// What a program says that succeeds in time and before all this is `over`.
+/// More than a pipe holds would keep it from its end, and `buf` is smaller
+/// than that.
+fn said<'a>(program: &mut Command, over: impl Fn() -> bool, buf: &'a mut [u8]) -> Option<&'a str> {
     let mut child = program
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    if !ended(&mut child, LIST, || false) {
+    if !ended(&mut child, LIST, over) {
         return None;
     }
     crate::memory::read_text(child.stdout.take()?, buf).ok()
@@ -256,7 +264,11 @@ pub(super) fn keep_telling(
     let mut told = true;
     while !over() {
         let mut buf = [0; LIMIT];
-        let text = gather(name, dir, &mut buf);
+        let text = gather(name, dir, &over, &mut buf);
+        // It may lack what there was no time for.
+        if over() {
+            break;
+        }
         // Without one the forge was not asked.
         if text.is_err() && std::mem::take(&mut told) {
             let _ = writeln!(
@@ -307,7 +319,7 @@ pub(crate) fn run(
     }
     let dir = first.unwrap_or_else(|| ".".into());
     let mut buf = [0; LIMIT];
-    out.write_all(gather(name.as_deref(), Path::new(&dir), &mut buf)?.as_bytes())?;
+    out.write_all(gather(name.as_deref(), Path::new(&dir), || false, &mut buf)?.as_bytes())?;
     Ok(out.flush()?)
 }
 
@@ -434,7 +446,7 @@ mod tests {
         let mut buf = [0; 16];
         let mut sh = |line: &str| {
             let mut sh = Command::new("/bin/sh");
-            said(sh.args(["-c", line]), &mut buf).map(str::len)
+            said(sh.args(["-c", line]), || false, &mut buf).map(str::len)
         };
         assert_eq!(sh("echo abc"), Some(4));
         assert_eq!(sh("echo abc; exit 1"), None);
@@ -444,12 +456,31 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some());
         let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         assert!(!ended(&mut child, LIST, || true));
+        let started = Instant::now();
+        let mut sleep = Command::new("/bin/sleep");
+        assert_eq!(said(sleep.arg("60"), || true, &mut buf), None);
+        assert!(started.elapsed() < LIST);
+    }
+
+    /// A stop that comes while a report is made waits for none of it.
+    #[test]
+    fn what_is_over_reports_no_more() {
+        let (asked, told) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let tell = |_: &str| {
+            told.set(true);
+            true
+        };
+        let over = || asked.replace(asked.get() + 1) > 0;
+        keep_telling(Some("box"), Path::new("."), tell, over);
+        assert!(!told.get() && asked.get() > 1);
     }
 
     #[test]
     fn this_machine_can_report() {
         let mut buf = [0; LIMIT];
-        let text = gather(Some("box"), Path::new("."), &mut buf).ok().unwrap();
+        let text = gather(Some("box"), Path::new("."), || false, &mut buf)
+            .ok()
+            .unwrap();
         let report = Report::parse(text).unwrap();
         assert_eq!(report.name, Some("box"));
         assert!(report.load.is_some() && report.memory.is_some() && report.disk.is_some());

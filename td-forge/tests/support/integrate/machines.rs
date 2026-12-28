@@ -159,7 +159,8 @@ fn machines_report_themselves_by_their_keys() {
     // The command comes whole with one click, where no program has the link.
     assert!(row.contains(r#"<article class="key">"#), "{row}");
     assert!(page.contains(".key code {") && page.contains("user-select:all"));
-    assert!(row.contains("td's browser does not open these links yet."));
+    assert!(row.contains("In td's browser a link opens its session, once you allow it."));
+    assert!(!page.contains("Another row has this name"), "{page}");
 
     // Three reports did not come: what is shown is old, and says so.
     age(&f, "builder-box", 170);
@@ -224,6 +225,14 @@ fn one_name_keeps_the_figures_of_each_key() {
     // A key that claims the label as its name does not join them.
     assert!(agent(&f, "alpha", &report("machine lab\n", 13)));
     assert_eq!(told(&f).matches("machine lab ").count(), 2);
+    let page = devboxes(&site);
+    let rows: Vec<_> = page.split("<h2><bdi>lab</bdi></h2>").skip(1).collect();
+    assert_eq!(rows.len(), 2, "{page}");
+    let says = "<p>Another row has this name too. Here ";
+    let who = ["it is the label that you", "a program gave it"];
+    for (row, who) in rows.iter().zip(who) {
+        assert!(row.starts_with(&format!("{says}{who}")), "{row}");
+    }
     // Two keys of one name in two places, or a label that names none.
     f.run(&["add-key", "repo", "builder", "box", &keys::key(3), "den"]);
     f.run(&["add-key", "repo", "agent", "alpha", &keys::key(4), "me@den"]);
@@ -271,6 +280,32 @@ fn one_name_keeps_the_figures_of_each_key() {
     assert!(!mine.contains("trap") && !mine.contains("eve"), "{mine}");
     assert!(eves.contains("An agent's key reports this machine."));
     assert!(eves.contains("1 of 2 GB disk free") && eves.contains("of <bdi>eve</bdi>"));
+}
+
+/// Sessions that two keys list are shown once, also below a key of the row
+/// that lists none.
+#[test]
+#[ignore = "requires host Git"]
+fn sessions_are_listed_once_below_a_key_without_any() {
+    let f = known();
+    let (_service, site) = site(&f);
+    for (n, role, name) in [
+        (1, "builder", "box"),
+        (2, "reviewer", "critic"),
+        (3, "agent", "alpha"),
+    ] {
+        f.run(&["add-key", "repo", role, name, &keys::key(n), "lab"]);
+    }
+    let report = "account alex\nsessions 1\nsession work detached\n";
+    assert!(reviewer(&f, report) && agent(&f, "alpha", report));
+    for silent in [None, Some("account alex\nsessions 0\n")] {
+        assert!(silent.is_none_or(|text| builder(&f, "box", text)));
+        let page = devboxes(&site);
+        let row = part(&page, "<bdi>lab</bdi>");
+        assert_eq!(row.matches("ssh -t lab td-mux attach work").count(), 1);
+        let again = "The same td-mux sessions of <bdi>alex</bdi> as above.";
+        assert_eq!(row.matches(again).count(), 1, "{row}");
+    }
 }
 
 #[test]

@@ -2312,8 +2312,11 @@ and sessions of each apart: a key that takes the name of another's machine
 changes nothing of what that one says.
 
 The page gives each session of a named machine the command `ssh -t NAME td-mux
-attach SESSION` and a link `td-mux://NAME/SESSION`. td's browser does not open
-such a link yet, and the page says so.
+attach SESSION` and a link `td-mux://NAME/SESSION`. td's browser opens such a
+link once the person allows it (`td-compositor/DESIGN.md`, "Opening a session
+from a link"). In another browser the command is the way, and the page says so.
+Where a `--machine` name and a label give two rows one name, each says which of
+them it has.
 
 `machines` prints, for each row, `machine NAME --machine|label`, then for
 each of its keys `key builder|reviewer|agent NAME online|away LAST-SEEN
@@ -2782,7 +2785,9 @@ candidate for long can show as `away`.
 
 Each request needs the access a push needs, checked when it arrives: an
 enabled grant of the current epoch for this project. The branches of the
-grant do not matter, as every agent may fetch every branch. The keys of
+grant do not matter, as every agent may fetch every branch, except for
+`reviews`, `review-request` and [`news`](#news-of-an-agents-branches), whose
+branches it must cover. The keys of
 reviewers, builders and readers reach none of these requests. None takes a
 lock: the state of a builder is read from the times of its marks and not
 from their locks, so that no landing, claim or push waits. None sends

@@ -1161,9 +1161,9 @@ supervisor of your own.
 machine with its load, free memory and disk, the checks and reviews it runs
 and its td-mux sessions. A worker and a reviewer report that by themselves,
 once a minute. The command beside a session opens it from any terminal; one
-click selects the whole of it. td's browser does not open the session's
-`td-mux://` link yet. The command uses the machine's name as `ssh` on your
-side knows it, so give it that name:
+click selects the whole of it. In td's browser the session's name is a link
+that opens it, once you allow that on the card that asks. Both use the
+machine's name as `ssh` on your side knows it, so give it that name:
 
 - as the label of its key when you add it, the last word below, which is
   enough for the units above. With one label for both keys, the worker and

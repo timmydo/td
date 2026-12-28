@@ -112,15 +112,11 @@ impl<'a> Branch<'a> {
         })
     }
 
-    /// Look up whether the review asked for is stuck.
-    fn review(&mut self, look: &order::Look) -> Result<(), Failure> {
+    /// How the review asked for stands, if it may be stuck.
+    fn halted(&self, look: &order::Look) -> Option<Progress> {
         let mut items = look.queue.items.iter();
-        let item = items.find(|i| i.revision == self.revision);
-        if let Some(stands @ (Progress::Failed | Progress::Offline)) = item.map(|i| i.review) {
-            let asked = connect(|db| db.snapshot(|db| wanted::stuck(db, self.revision, stands)))?;
-            self.stuck = asked.map(|at| (stands, at));
-        }
-        Ok(())
+        let stands = items.find(|i| i.revision == self.revision)?.review;
+        matches!(stands, Progress::Failed | Progress::Offline).then_some(stands)
     }
 }
 
@@ -268,7 +264,8 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
             let word = format_args!("review-{} {revision} {asked}", stands.name());
             self.say(name, word, format_args!("{text}"))?;
         }
-        let Some(p) = &item.prepared else {
+        // One on another PR has a stale candidate until that one is prepared.
+        let Some(p) = item.prepared.as_ref().filter(|p| p.state != "stale") else {
             return Ok(());
         };
         let later = mark.and_then(|m| m.waits.as_ref()).map(|m| &m.check);
@@ -377,10 +374,20 @@ fn ask<'a>(
         false => None,
     };
     // All is read before anything is sent.
-    if let Some(look) = &look {
-        for branch in &mut branches {
-            branch.review(look)?;
-        }
+    let halted = |l: &&order::Look| branches.iter().any(|b| b.halted(l).is_some());
+    if let Some(look) = look.as_ref().filter(halted) {
+        connect(|db| {
+            db.snapshot(|db| {
+                let away = wanted::long_away(db)?;
+                for branch in &mut branches {
+                    if let Some(stands) = branch.halted(look) {
+                        let asked = wanted::stuck(db, branch.revision, stands, away)?;
+                        branch.stuck = asked.map(|at| (stands, at));
+                    }
+                }
+                Ok(())
+            })
+        })?;
     }
     let mut teller = Teller {
         admission,

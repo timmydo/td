@@ -2019,3 +2019,26 @@ fn a_group_whose_lower_pr_landed_is_not_retried() {
     ];
     assert!(!db.txn_as(support::SCHEMA, &[("retry_check", &args)]).1);
 }
+
+/// A failure of a candidate that has to be prepared again is no news.
+#[test]
+#[ignore = "requires host Git"]
+fn news_of_a_pr_that_waits_for_the_one_below_has_no_old_failure() {
+    let pile = Pile::two("branch");
+    let f = &pile.f;
+    pile.prepare();
+    let (pin, plan) = (pin_on(f, UPPER), pile.plan(UPPER));
+    f.run(&["start-check", "repo", UPPER, &pin, &plan.context, "0"]);
+    let end = [UPPER, &pin, &plan.context, "1", "fail", EVIDENCE];
+    f.run(&[&["finish-check", "repo"], &end[..]].concat());
+    let news = || {
+        let mut ask = f.command(&["ssh", "repo", "td.git", "alpha"]);
+        let line = "news td.git work/upper";
+        let out = ask.env("SSH_ORIGINAL_COMMAND", line).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let (_, said) = news();
+    assert!(said.contains("work/upper: a check failed"), "{said}");
+    pile.push(LOWER, "a/more.rs", "more\n");
+    assert_eq!(news(), (Some(3), String::new()));
+}

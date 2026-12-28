@@ -98,6 +98,16 @@ impl Key {
             .find(|name| !name.is_empty())
     }
 
+    /// Whether its program gave that name, with `--machine`.
+    pub(in super::super) fn is_started(&self) -> bool {
+        !self.started.as_str().is_empty()
+    }
+
+    /// Whether both have one name without being in one row.
+    pub(in super::super) fn only_named_as(&self, other: &Self) -> bool {
+        self.machine().is_some() && self.machine() == other.machine() && !self.joins(other)
+    }
+
     /// Whether both have one name, and from the same hand: `--machine` for
     /// both, or the owner's label for both.
     fn joins(&self, other: &Self) -> bool {

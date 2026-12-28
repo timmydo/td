@@ -245,22 +245,27 @@ pub(in super::super) fn progress(
 }
 
 /// When the review of a push was asked for, if its author has to know that it
-/// `stands` still: one that failed, or that no reviewer has come for in long.
+/// `stands` still: one that failed, or that no reviewer comes for, who are all
+/// `away` for long.
 pub(in super::super) fn stuck(
     db: &mut Db<'_>,
     revision: u64,
     stands: Progress,
+    away: bool,
 ) -> Result<Option<u64>, Failure> {
-    if stands == Progress::Offline {
-        let asked = runs(db, |_| Ok(()))?;
-        if !long_away(asked, checks::timestamp_ms()) {
-            return Ok(None);
-        }
+    if stands == Progress::Offline && !away {
+        return Ok(None);
     }
     Ok(ask_of(db, revision)?.map(|ask| ask.at_ms))
 }
 
-fn long_away(asked: u64, now: u64) -> bool {
+/// Whether no reviewer has asked for work in long.
+pub(in super::super) fn long_away(db: &mut Db<'_>) -> Result<bool, Failure> {
+    let asked = runs(db, |_| Ok(()))?;
+    Ok(is_long(asked, checks::timestamp_ms()))
+}
+
+fn is_long(asked: u64, now: u64) -> bool {
     now.saturating_sub(asked) >= AWAY_MS
 }
 
@@ -909,12 +914,12 @@ mod tests {
     #[test]
     fn a_reviewer_s_restart_is_not_told_as_its_absence() {
         let now = 100 * AWAY_MS;
-        assert!(!long_away(now, now));
-        assert!(!long_away(now - 5 * ONLINE_MS, now));
-        assert!(long_away(now - AWAY_MS, now));
-        assert!(long_away(0, now));
+        assert!(!is_long(now, now));
+        assert!(!is_long(now - 5 * ONLINE_MS, now));
+        assert!(is_long(now - AWAY_MS, now));
+        assert!(is_long(0, now));
         // A clock that was set back.
-        assert!(!long_away(now + 1, now));
+        assert!(!is_long(now + 1, now));
     }
 
     #[test]

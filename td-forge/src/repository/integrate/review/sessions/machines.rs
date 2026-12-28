@@ -42,20 +42,22 @@ fn show(
     consoles: &console::Hub,
     site: &str,
 ) -> Result<(), Failure> {
-    let keys = own::machines::load(page.admission, path)?;
+    let all = own::machines::load(page.admission, path)?;
     let now = checks::timestamp_ms();
     page.text(
         r#"<div class="row"><h1>Devboxes</h1><nav class="tools"><a href="?builders">Builders</a><a href="?devboxes">Refresh</a></nav></div>"#,
     )?;
-    if keys.is_empty() {
+    if all.is_empty() {
         page.text(
             "<p>No check worker or reviewer is enrolled, and no agent reports a machine.</p>",
         )?;
     } else {
         page.text("<p>Each machine reports itself once a minute. To open a session, copy its command into a terminal: one click selects all of it. It needs the machine's name in your <code>~/.ssh/config</code>.</p>")?;
     }
-    for (first, keys) in own::machines::rows(&keys) {
-        row(page, first, keys, now)?;
+    for (first, keys) in own::machines::rows(&all) {
+        // `--machine` and the owner's label can give two machines one name.
+        let twin = all.iter().any(|key| key.only_named_as(first));
+        row(page, first, keys, twin, now)?;
     }
     let mut buf = [0; 8193];
     let listed = console::listed(consoles, site, &mut buf);
@@ -63,7 +65,7 @@ fn show(
     let mut any = false;
     for name in listed.iter().flatten().flatten().map(|guest| guest.name) {
         any = true;
-        if !keys.iter().any(|key| key.machine() == Some(name)) {
+        if !all.iter().any(|key| key.machine() == Some(name)) {
             page.markup(format_args!(
                 "<h2><bdi>{name}</bdi></h2><p>Nothing there reports to the forge. You listed it for the browser console.</p>"
             ))?;
@@ -81,23 +83,36 @@ fn row<'a>(
     page: &mut Page<'_, impl Reservations>,
     first: &Key,
     keys: impl Iterator<Item = &'a Key>,
+    twin: bool,
     now: u64,
 ) -> Render {
     let machine = first.machine();
     match machine {
-        Some(name) => page.markup(format_args!("<h2><bdi>{name}</bdi></h2>"))?,
+        Some(name) => {
+            page.markup(format_args!("<h2><bdi>{name}</bdi></h2>"))?;
+            if twin {
+                page.text(match first.is_started() {
+                    true => "<p>Another row has this name too. Here a program gave it with <code>--machine</code>.</p>",
+                    false => "<p>Another row has this name too. Here it is the label that you gave the key.</p>",
+                })?;
+            }
+        }
         None => page.markup(format_args!(
             "<h2>Machine of {} <bdi>{}</bdi></h2><p>It has no name to connect by. Start its program with <code>--machine NAME</code>, or give its key a label when you add it.</p>",
             first.kind.word(),
             first.name.as_str()
         ))?,
     }
+    // The last one whose sessions are listed.
     let mut before: Option<&Key> = None;
     for key in keys {
-        let same = |other: &Key| Some(other.report()?.repeats(&key.report()?));
+        let report = key.report();
+        let same = |other: &Key| Some(other.report()?.repeats(report.as_ref()?));
         let again = before.and_then(same) == Some(true);
         reporter(page, key, machine, again, now)?;
-        before = before.or(Some(key));
+        if !again && report.is_some_and(|r| r.lists()) {
+            before = Some(key);
+        }
     }
     Ok(())
 }
@@ -182,7 +197,7 @@ fn reporter(
     };
     page.markup(format_args!("<p>td-mux sessions of <bdi>{of}</bdi>."))?;
     page.text(match machine {
-        Some(_) => " Use the command: td's browser does not open these links yet.</p>",
+        Some(_) => " In td's browser a link opens its session, once you allow it. Elsewhere use the command.</p>",
         None => "</p>",
     })?;
     for (name, state) in std::iter::once(one).chain(sessions) {
