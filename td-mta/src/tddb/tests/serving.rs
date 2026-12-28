@@ -34,12 +34,16 @@ impl Drop for Over<'_> {
 fn accepted_terms_are_no_longer_waited_for() {
     use crate::{acme::Error, tddb::certificate::Step};
     let terms = Some(Said::Terms);
+    let failed = Some(Said::CertificateFailed(Error::Protocol));
     for (said, step, over) in [
         (terms, Ok(Step::Terms), false),
         (terms, Ok(Step::Progress), true),
         (terms, Ok(Step::Wait), true),
         (terms, Ok(Step::Failed(Error::Protocol)), false),
         (Some(Said::Certified), Ok(Step::Wait), false),
+        (failed, Ok(Step::Progress), true),
+        // It is tried again later.
+        (failed, Ok(Step::Wait), false),
         (None, Ok(Step::Progress), false),
         (None, Err(Error::Protocol), true),
     ] {

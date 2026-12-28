@@ -87,12 +87,14 @@ impl Said {
     }
 
     /// Whether what was `said` last may no longer hold after `step`, which
-    /// does not say what does: an error is in no store, and terms that were
-    /// accepted are followed by work or by waiting.
+    /// does not say what does: an error is in no store, terms that were
+    /// accepted are followed by work or by waiting, and after a failure there
+    /// is work again.
     pub(super) fn over(said: Option<Self>, step: &Result<Step, acme::Error>) -> bool {
         match step {
             Err(_) => true,
-            Ok(Step::Progress | Step::Wait) => said == Some(Self::Terms),
+            Ok(Step::Progress) => matches!(said, Some(Self::Terms | Self::CertificateFailed(_))),
+            Ok(Step::Wait) => said == Some(Self::Terms),
             Ok(_) => false,
         }
     }
@@ -483,6 +485,7 @@ impl Process<'_> {
                     continue;
                 }
                 let over = Said::over(said, &step);
+                silent |= over;
                 let (new, pause) = match step {
                     Ok(Step::Terms) => (Some(Said::Terms), WAIT),
                     // Whoever starts it learns how it is, whatever is due,
