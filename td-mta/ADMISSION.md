@@ -163,8 +163,8 @@ its permit; nothing of its message is kept, and it can try again. A sender is
 behind once what it sent since its 354 arrived ten seconds later than at that
 rate, and what it sent faster counts for ten seconds at most. So one that
 pauses is safe for ten seconds, and one that waits outlasts it. With a permit
-free a slow sender keeps the whole DATA time. Waiting for the peer's own
-second permit ends nobody's DATA.
+free a slow sender keeps the whole DATA time. A peer has two permits at most,
+and one that waits for a third ends nobody's DATA.
 
 For an HTTP transfer of admitted maximum B bytes, use
 `max(120 seconds, 30 seconds + ceil(B / minimum_rate))`. The default minimum

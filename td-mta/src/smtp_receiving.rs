@@ -833,7 +833,8 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                                     slot.phase = Phase::Network;
                                 }
                                 if let Phase::Retry { work, deadline, at } = slot.phase {
-                                    crowded |= slot.crowded;
+                                    // Only this wait is for a place.
+                                    crowded |= slot.crowded && matches!(work, Work::Begin);
                                     if at <= now || deadline.expired(now) {
                                         slot.phase = Phase::Queued { work, deadline };
                                         progress = true;

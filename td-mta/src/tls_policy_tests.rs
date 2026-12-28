@@ -1135,6 +1135,17 @@ mod receiving_startup {
     struct Two {
         taken: AtomicUsize,
         bytes: AtomicUsize,
+        /// Whether a recipient waits.
+        busy: AtomicBool,
+    }
+    impl Two {
+        fn come(&self, bytes: usize) {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while self.bytes.load(Ordering::SeqCst) < bytes {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     struct Place<'a>(&'a Two);
     impl Drop for Place<'_> {
@@ -1168,6 +1179,9 @@ mod receiving_startup {
             _: Option<u64>,
             _: Deadline,
         ) -> Result<Recipient, Failure> {
+            if self.busy.load(Ordering::SeqCst) {
+                return Err(Failure::Retry);
+            }
             Ok(Recipient::Accepted)
         }
         fn stopped(&self) -> bool {
@@ -1211,8 +1225,28 @@ mod receiving_startup {
         }
     }
 
-    #[test]
-    fn a_sender_that_is_too_slow_gives_its_place_to_one_that_waits() {
+    type Sender = BufReader<TcpStream>;
+
+    /// A sender that has named itself and its recipient.
+    fn sender(address: SocketAddr) -> Sender {
+        let stream = TcpStream::connect(address).unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        stream.set_read_timeout(timeout).unwrap();
+        let mut sender = BufReader::new(stream);
+        assert!(reply(&mut sender, "").starts_with("220 "));
+        for command in [
+            "EHLO sender.test\r\n",
+            "MAIL FROM:<carol@sender.test>\r\n",
+            "RCPT TO:<main@example.test>\r\n",
+        ] {
+            let line = reply(&mut sender, command);
+            assert!(line.starts_with("250 "), "{line}");
+        }
+        sender
+    }
+
+    /// Run `test` against a server with these two places.
+    fn served(storage: &Two, test: impl FnOnce(&Ahead, SocketAddr)) {
         let _guard = serial();
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap();
@@ -1240,14 +1274,6 @@ mod receiving_startup {
         let pool = HandshakePool::new(validated.resources().limits().tls_handshakes).unwrap();
         let clock = Arc::new(Ahead(std::time::Instant::now(), AtomicU64::new(0)));
         let allocation = td_alloc::Alloc::UNLIMITED;
-        let storage = Two::default();
-        let come = |bytes: usize| {
-            let until = std::time::Instant::now() + Duration::from_secs(10);
-            while storage.bytes.load(Ordering::SeqCst) < bytes {
-                assert!(std::time::Instant::now() < until);
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
         candidate
             .with_graph(|records, graph| {
                 let view = records.view(graph).unwrap();
@@ -1263,7 +1289,7 @@ mod receiving_startup {
                 let bound = [BoundListener::new(socket, row, &policies).unwrap()];
                 let receiving = Receiving {
                     allocation: &allocation,
-                    storage: &storage,
+                    storage,
                     routes: records.routes(),
                     resources: validated.resources(),
                     admission: validated.admission(),
@@ -1283,48 +1309,85 @@ mod receiving_startup {
                     });
                     let stop = Stop(&control);
                     rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    let sender = || {
-                        let stream = TcpStream::connect(address).unwrap();
-                        let timeout = Some(Duration::from_secs(5));
-                        stream.set_read_timeout(timeout).unwrap();
-                        let mut sender = BufReader::new(stream);
-                        assert!(reply(&mut sender, "").starts_with("220 "));
-                        for command in [
-                            "EHLO sender.test\r\n",
-                            "MAIL FROM:<carol@sender.test>\r\n",
-                            "RCPT TO:<main@example.test>\r\n",
-                        ] {
-                            let line = reply(&mut sender, command);
-                            assert!(line.starts_with("250 "), "{line}");
-                        }
-                        sender
-                    };
-                    let [mut quick, mut slow, mut third] = [(); 3].map(|()| sender());
-                    for sender in [&mut quick, &mut slow] {
-                        assert!(reply(sender, "DATA\r\n").starts_with("354 "));
-                    }
-                    slow.get_mut().write_all(b"Subject: Slow\r\n").unwrap();
-                    clock.1.fetch_add(6000, Ordering::SeqCst);
-                    let text = "x".repeat(70) + "\r\n";
-                    let text = text.repeat(600 * 1024 / text.len());
-                    quick.get_mut().write_all(text.as_bytes()).unwrap();
-                    come(text.len() + 15);
-                    third.get_mut().write_all(b"DATA\r\n").unwrap();
-                    // Nobody is too slow yet.
-                    std::thread::sleep(Duration::from_millis(300));
-                    assert_eq!(storage.taken.load(Ordering::SeqCst), 2);
-                    assert!(third.buffer().is_empty());
-                    clock.1.fetch_add(5000, Ordering::SeqCst);
-                    let line = reply(&mut third, "");
-                    assert!(line.starts_with("354 "), "{line}");
-                    assert!(matches!(slow.read_line(&mut String::new()), Ok(0) | Err(_)));
-                    // The other one goes on.
-                    quick.get_mut().write_all(b"more\r\n").unwrap();
-                    come(text.len() + 15 + 6);
+                    test(&clock, address);
                     drop(stop);
                     server.join().unwrap().unwrap();
                 });
             })
             .unwrap();
+    }
+
+    /// What a sender at the minimum rate sends in more than nine seconds.
+    fn text() -> String {
+        let line = "x".repeat(70) + "\r\n";
+        line.repeat(600 * 1024 / line.len())
+    }
+
+    #[test]
+    fn a_sender_that_is_too_slow_gives_its_place_to_one_that_waits() {
+        let storage = Two::default();
+        served(&storage, |clock, address| {
+            let [mut quick, mut slow, mut third] = [(); 3].map(|()| sender(address));
+            for sender in [&mut quick, &mut slow] {
+                assert!(reply(sender, "DATA\r\n").starts_with("354 "));
+            }
+            slow.get_mut().write_all(b"Subject: Slow\r\n").unwrap();
+            clock.1.fetch_add(6000, Ordering::SeqCst);
+            let text = text();
+            quick.get_mut().write_all(text.as_bytes()).unwrap();
+            storage.come(text.len() + 15);
+            third.get_mut().write_all(b"DATA\r\n").unwrap();
+            // Nobody is too slow yet.
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(storage.taken.load(Ordering::SeqCst), 2);
+            assert!(third.buffer().is_empty());
+            clock.1.fetch_add(5000, Ordering::SeqCst);
+            let line = reply(&mut third, "");
+            assert!(line.starts_with("354 "), "{line}");
+            assert!(matches!(slow.read_line(&mut String::new()), Ok(0) | Err(_)));
+            // The other one goes on.
+            quick.get_mut().write_all(b"more\r\n").unwrap();
+            storage.come(text.len() + 15 + 6);
+        });
+    }
+
+    /// One that waited in vain for a place, and then waits for something
+    /// else, takes nobody's.
+    #[test]
+    fn a_slow_sender_keeps_its_place_while_nobody_waits_for_one() {
+        let storage = Two::default();
+        served(&storage, |clock, address| {
+            let [mut gone, mut slow, mut third] = [(); 3].map(|()| sender(address));
+            for sender in [&mut gone, &mut slow] {
+                assert!(reply(sender, "DATA\r\n").starts_with("354 "));
+            }
+            third.get_mut().write_all(b"DATA\r\n").unwrap();
+            // Both keep up until the third has waited for too long.
+            let text = text();
+            for round in 1..=2 {
+                std::thread::sleep(Duration::from_millis(100));
+                clock.1.fetch_add(8000, Ordering::SeqCst);
+                for sender in [&mut gone, &mut slow] {
+                    sender.get_mut().write_all(text.as_bytes()).unwrap();
+                }
+                storage.come(2 * round * text.len());
+            }
+            let line = reply(&mut third, "");
+            assert!(line.starts_with("451 "), "{line}");
+            drop(gone);
+            storage.busy.store(true, Ordering::SeqCst);
+            assert!(reply(&mut third, "MAIL FROM:<carol@sender.test>\r\n").starts_with("250 "));
+            third
+                .get_mut()
+                .write_all(b"RCPT TO:<main@example.test>\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            clock.1.fetch_add(12_000, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            storage.busy.store(false, Ordering::SeqCst);
+            assert!(reply(&mut third, "").starts_with("250 "));
+            slow.get_mut().write_all(b"more\r\n").unwrap();
+            storage.come(4 * text.len() + 6);
+        });
     }
 }
