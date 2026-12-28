@@ -229,6 +229,9 @@ impl ProvisionedAccount {
 
     /// `settings` is one line: host name, ACME contact, ACME directory.
     pub(crate) fn enroll_mail(&mut self, keys: &str, settings: String) -> Result<(), String> {
+        if self.devbox {
+            return Err("a devbox is not the mail server".into());
+        }
         let mut operator = String::new();
         role_keys(&mut operator, keys, "restrict,command=\"operator\" ")?;
         // The forge's line without its last word.
@@ -275,8 +278,8 @@ impl ProvisionedAccount {
     /// its sshd policy keeps a NoCloud seed's keys and its primary account
     /// reports a push key. The forge's policy is its own.
     pub(crate) fn enroll_devbox(&mut self) -> Result<(), &'static str> {
-        if self.forge.is_some() {
-            return Err("a devbox is not the forge");
+        if self.forge.is_some() || self.mail.is_some() {
+            return Err("a devbox is neither the forge nor the mail server");
         }
         self.devbox = true;
         Ok(())
@@ -800,6 +803,7 @@ mod tests {
         }
         assert!(account.enroll_mail("", LINE.into()).is_err());
         account.enroll_mail(&key(2), format!("{LINE}\n")).unwrap();
+        assert!(account.enroll_devbox().is_err());
         let seed = crate::test_temp::TempDir::new("mail-enrollment").unwrap();
         account.stage(seed.path()).unwrap();
         for (name, text) in [

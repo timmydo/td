@@ -14,7 +14,7 @@ mod signal_sys;
 const HELP: &str = "\
 Usage: td-mta --version | --help
        td-mta serve receive|web|relay|upkeep|acme [--run DIR] [--mail FILE]
-           [--resolvers FILE] [--scratch DIR]
+           [--resolvers FILE] [--scratch DIR] [--time FILE]
        td-mta operator COMMAND [ARGUMENT ...]
        td-mta migration export --archive PATH --max-bytes N --session HTTPS_URL
            --account SOURCE_ID --username USER --password-file PATH [--ca-file PATH]

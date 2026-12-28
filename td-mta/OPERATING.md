@@ -114,8 +114,8 @@ ssh mail-backup backup > "$new.part"
 td-db-server verify-backup --in "$new.part"
 mv -- "$new.part" "$new"
 ln -f -- "$new" "mail-week-$(date +%G-%V)"
-ls mail-????-??-?? | head -n -7 | xargs -r rm --
-ls mail-week-????-?? | head -n -8 | xargs -r rm --
+ls -r mail-????-??-?? | tail -n +8 | while read -r old; do rm -- "$old"; done
+ls -r mail-week-????-?? | tail -n +9 | while read -r old; do rm -- "$old"; done
 ssh mail-backup status
 ```
 
