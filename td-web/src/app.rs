@@ -24117,7 +24117,9 @@ mod tests {
         resize(&mut app, 700);
         let laid_again = fitted.elapsed();
         assert_eq!(fits(&app).len(), td_page::inline::MAX_PICTURES);
-        // A relayout asked, then a navigation before it is taken.
+        // A relayout asked and held on the render thread, then a navigation:
+        // unheld, a few ms of layout can end before the address is typed.
+        let held = hold_render(&app);
         app.input(Input::Resize(surface(760)), &mut Board::default());
         let running = app
             .current
@@ -24132,6 +24134,7 @@ mod tests {
         assert!(running.load(Ordering::SeqCst));
         assert!(app.current.relay_after);
         asked(&mut app, &gate, next);
+        drop(held);
         // Cancelled, it is not asked again while the navigation is out.
         until(&mut app, "the relayout was not taken", |app| {
             app.current.relayout.is_none()
@@ -24156,6 +24159,50 @@ mod tests {
             "thin pictures: laid again in {laid_again:.1?}, the navigation shown in {shown:.1?}"
         );
         slots_free(&app);
+    }
+
+    /// A relayout answered before the navigation starts, though not yet
+    /// taken, is taken beside it: the page shown is laid for the window
+    /// meanwhile, and for its size at the end when the navigation is
+    /// stopped.
+    #[test]
+    fn a_relayout_made_before_a_navigation_is_taken_beside_it() {
+        let next = "https://example.org/next";
+        let table = Table::default()
+            .page(
+                "https://example.org/p",
+                "text/html",
+                &format!("<p>words shown{}", numbered(400)),
+            )
+            .page(next, "text/html", "<p>next");
+        let (gate, release) = gate(table, &[next]);
+        let mut app = app_over(gate.clone());
+        typed(&mut app, "example.org/p");
+        relaid(&mut app);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        app.renderer.idle();
+        let running = app.current.relayout.as_ref().unwrap();
+        assert!(matches!(*running.answer.lock().unwrap(), Some(Ok(_))));
+        type_address(&mut app, "example.org/next");
+        asked(&mut app, &gate, next);
+        until(&mut app, "the relayout was not taken", |app| {
+            app.current.relayout.is_none()
+        });
+        assert!(app.loading.is_some());
+        assert!(!app.current.again);
+        assert_eq!(laid(&app).want.width, app.want().width);
+        // Resized while the navigation is out, then the navigation stopped.
+        app.input(Input::Resize(surface(760)), &mut Board::default());
+        key(&mut app, "Escape");
+        relaid(&mut app);
+        assert_eq!(laid(&app).want.width, app.want().width);
+        // Asked again, the navigation's page comes.
+        type_address(&mut app, "example.org/next");
+        // The stopped fetch, then this one.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        settle(&mut app);
+        assert_eq!(page_text(&app), "next");
     }
 
     /// Block-level and floated pictures, and one in a link, are laid and
