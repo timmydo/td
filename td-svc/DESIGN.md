@@ -439,14 +439,15 @@ reds the build rather than the boot.
 
 ### Ordering
 
-A `requires=` that is not satisfied — the dependency failed, or has
-crash-looped into the capped hold — skips the dependent **permanently**,
-not until the dependency recovers. That is deliberate: re-evaluating it
-would mean the dependent never reaches a decision itself, and everything
-ordered after *it* would then wait forever, which is the stall
-`timeout=`'s default exists to rule out. A strict dependency that was not
-met is an answer, not a pause; restarting the dependent once its
-dependency comes back is the control socket's job.
+A strict dependency that fails settles the dependent as failed too.
+An ordinary failure or capped hold skips it permanently until an
+explicit start. The exception is a daemon still probing after its
+deadline (§3, "Readiness"). A unit blocked solely by such failures,
+even through a chain of strict edges, is reconsidered in plan order.
+It can start only once its dependencies settle and all its strict
+requirements succeed. A stop or a permanent failure takes precedence.
+The shipped `bootsuccess` unit never reopens a failed boot decision.
+Its failure can already have released `bootfail` or `healthwatch` (§10).
 
 `after=` is **ordering**. A dependent waits for its dependency to reach a
 *decision*, not to succeed: a failed dependency is logged and skips nothing
@@ -538,17 +539,18 @@ with a complaint recording that its ordering was ignored.
 ### Readiness
 
 `oneshot` is ready when it exits 0. `daemon` is ready when spawn succeeds,
-unless it declares `ready=`, which is polled until it exits 0 within
-`ready-timeout`. Each probe attempt is a supervised child in its own process
+unless it declares `ready=`, which is polled until it exits 0 or the
+instance ends. Each probe attempt is a supervised child in its own process
 group with its own deadline, **group**-killed on timeout — a probe that
 hangs must not hang the supervisor, and killing only the leader would leak a
 set of helpers per attempt.
 
-A `ready=` that never succeeds leaves the unit **not ready** — it is marked
-failed, which settles ordering so dependents proceed, but never reports
-ready. Promoting it on timeout would make `ready=` decorative and a dead
-listener indistinguishable from a healthy one, which is the exact confusion
-the key exists to prevent.
+At `ready-timeout` the service reports `failed` and releases ordering.
+The same probe thread keeps trying with five seconds between attempts
+to limit child creation. A successful late answer is logged, marks the
+same instance ready and releases waiting strict dependents. A stopped
+or exited instance cannot be promoted by a late answer. A clean exit
+without a successful late probe does not establish readiness.
 
 A readiness probe must target the **running instance**. A standalone protocol test is
 not valid: it stands up its own in-process server on an ephemeral loopback

@@ -41,6 +41,8 @@ fn unbounded_suffix(limits: &crate::table::Limits) -> &'static str {
 const TICK: Duration = Duration::from_millis(100);
 /// Gap between readiness attempts.
 const PROBE_GAP: Duration = Duration::from_millis(200);
+/// Limit process creation while a daemon remains unavailable.
+const LATE_PROBE_GAP: Duration = Duration::from_secs(5);
 /// How long ONE readiness attempt may run before it is killed. `Command::status`
 /// blocks forever, so without this a hung probe strands the unit and its
 /// dependents and leaks a process per attempt.
@@ -1579,21 +1581,31 @@ impl Runtime {
         let tx = self.tx.clone();
         let name = unit.name.clone();
         spawn_thread(&name.clone(), move || {
-            // A deadline that cannot be computed fails CLOSED. `is_none_or`
-            // here would run the loop forever, which is the one outcome a
-            // readiness timeout exists to rule out.
             let deadline = Instant::now().checked_add(unit.ready_timeout);
-            while deadline.is_some_and(|end| Instant::now() < end) {
-                if cancel.load(Ordering::Relaxed) {
+            let mut timeout = Some(Event::ProbeFailed { name, generation });
+            while !cancel.load(Ordering::Relaxed) {
+                if timeout.is_some() && deadline.is_none_or(|end| Instant::now() >= end) {
+                    if let Some(event) = timeout.take() {
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    std::thread::sleep(LATE_PROBE_GAP);
+                    continue;
+                }
+                if probe_once(&unit, &cancel) {
+                    let _ = tx.send(Event::Ready {
+                        name: unit.name,
+                        generation,
+                    });
                     return;
                 }
-                if probe_once(&unit) {
-                    let _ = tx.send(Event::Ready { name, generation });
-                    return;
-                }
-                std::thread::sleep(PROBE_GAP);
+                std::thread::sleep(if timeout.is_some() {
+                    PROBE_GAP
+                } else {
+                    LATE_PROBE_GAP
+                });
             }
-            let _ = tx.send(Event::ProbeFailed { name, generation });
         })
     }
 
@@ -1692,11 +1704,24 @@ impl Runtime {
             };
             if let Some(dep) = self.requires_failed(&service.unit) {
                 let name = &service.unit.name;
+                // Boot health is a one-time decision. Its failure may
+                // already have released the rollback path.
+                let recoverable = name != "bootsuccess"
+                    && self.lookup(dep).is_some_and(|s| {
+                        !s.stopping && matches!(s.phase, Phase::Late | Phase::WaitingForProbe)
+                    });
+                if recoverable && service.phase == Phase::WaitingForProbe {
+                    continue;
+                }
                 crate::logs::log_fmt(format_args!(
                     "{name}: skipped, requires '{dep}' which failed"
                 ));
                 if let Some(service) = self.services.get_mut(index) {
-                    service.phase = Phase::Failed;
+                    service.phase = if recoverable {
+                        Phase::WaitingForProbe
+                    } else {
+                        Phase::Failed
+                    };
                     service.retry_at = None;
                 }
                 continue;
@@ -3703,7 +3728,11 @@ impl Runtime {
             success,
             reactivate: service.unit.activate_primary && recheck && self.shutdown.is_none(),
         };
-        let plan = backoff::plan(kind, restart, service.fast_failures, outcome);
+        let mut plan = backoff::plan(kind, restart, service.fast_failures, outcome);
+        // A clean exit cannot stand in for the missing late probe.
+        if service.phase == Phase::Late && plan.phase == Phase::Ready {
+            plan.phase = Phase::Failed;
+        }
         service.apply_restart(plan);
         if kind == Kind::Oneshot && !success {
             let shown = code.map_or_else(|| "a signal".into(), |c| format!("status {c}"));
@@ -3885,22 +3914,21 @@ impl Runtime {
             }
             Event::Ready { .. } => {
                 if let Some(service) = self.lookup_mut(&name) {
-                    if service.phase == Phase::Starting {
+                    if !service.stopping && matches!(service.phase, Phase::Starting | Phase::Late) {
+                        if service.phase == Phase::Late {
+                            crate::logs::log_fmt(format_args!("{name}: ready late"));
+                        }
                         service.phase = Phase::Ready;
                     }
                 }
             }
             Event::ProbeFailed { .. } => {
-                // The process is up but its declared readiness was never
-                // established, so it is NOT ready. Marking it so would make
-                // `ready=` decorative and report a dead listener as healthy.
-                // `Failed` still settles ordering, so dependents proceed.
-                log(&format!(
-                    "{name}: readiness probe did not succeed in time; not ready"
-                ));
                 if let Some(service) = self.lookup_mut(&name) {
-                    if service.phase == Phase::Starting {
-                        service.phase = Phase::Failed;
+                    if !service.stopping && service.phase == Phase::Starting {
+                        service.phase = Phase::Late;
+                        crate::logs::log_fmt(format_args!(
+                            "{name}: readiness probe did not succeed in time, still probing"
+                        ));
                     }
                 }
             }
@@ -3910,7 +3938,7 @@ impl Runtime {
 
 /// One readiness attempt, bounded. Returns true only on a clean exit within
 /// `PROBE_ATTEMPT`; a hung probe is killed and counts as "not yet".
-fn probe_once(unit: &Unit) -> bool {
+fn probe_once(unit: &Unit, cancel: &AtomicBool) -> bool {
     let Some(prog) = unit.ready.first() else {
         return false;
     };
@@ -3935,10 +3963,10 @@ fn probe_once(unit: &Unit) -> bool {
             Ok(None) => {}
             Err(_) => return false,
         }
-        if Instant::now() >= deadline {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
             // The probe got its own process group above, so kill the GROUP: a
             // probe that forked helpers would otherwise leak one set per
-            // attempt, and attempts repeat until `ready-timeout`.
+            // attempt, and attempts repeat even after `ready-timeout`.
             // Best effort: the probe is being abandoned either way, and the
             // `child.kill()` below is the part that must happen.
             //
@@ -5196,6 +5224,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn probe_keeps_trying_after_the_timeout_and_reports_success_once() {
+        let mut rt = runtime("[db]\ntype=daemon\nexec=/x\nready=/probe\n");
+        mark_running(&mut rt, "db", Duration::ZERO);
+        let db = rt.lookup("db").unwrap();
+        let mut unit = db.unit.clone();
+        unit.ready_timeout = Duration::ZERO;
+        unit.ready = vec![
+            std::env::current_exe().unwrap().display().to_string(),
+            "--help".into(),
+        ];
+        assert!(rt.probe(unit, db.generation, Arc::new(AtomicBool::new(false))));
+        for phase in [Phase::Late, Phase::Ready] {
+            let event = rt.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            rt.dispatch(event);
+            assert_eq!(rt.lookup("db").unwrap().phase, phase);
+        }
+    }
+
+    #[test]
+    fn a_late_probe_cannot_promote_an_exited_instance() {
+        let mut rt = runtime("[db]\ntype=daemon\nexec=/x\nready=/probe\n");
+        mark_running(&mut rt, "db", Duration::ZERO);
+        let db = rt.lookup_mut("db").unwrap();
+        let generation = db.generation;
+        db.phase = Phase::Late;
+        rt.on_exit("db", Some(0));
+        rt.dispatch(Event::Ready {
+            name: "db".into(),
+            generation,
+        });
+        assert_eq!(rt.lookup("db").unwrap().phase, Phase::Failed);
+    }
+
+    #[test]
+    fn late_readiness_releases_only_the_skipped_strict_chain() {
+        let mut rt = runtime(
+            "[db]\ntype=daemon\nexec=/x\nready=/probe\n\
+             [front]\ntype=oneshot\nexec=/x\nrequires=db\nunless-exists=/\n\
+             [client]\ntype=oneshot\nexec=/x\nrequires=front\nunless-exists=/\n\
+             [ordered]\ntype=oneshot\nexec=/x\nafter=client\nunless-exists=/\n\
+             [broken]\ntype=oneshot\nexec=/x\n\
+             [both]\ntype=oneshot\nexec=/x\nrequires=db,broken\nunless-exists=/\n\
+             [stopped]\ntype=oneshot\nexec=/x\nrequires=db\nunless-exists=/\n\
+             [bootsuccess]\ntype=oneshot\nexec=/x\nrequires=db\nunless-exists=/\n",
+        );
+        mark_running(&mut rt, "db", Duration::ZERO);
+        let generation = rt.lookup("db").unwrap().generation;
+        rt.lookup_mut("broken").unwrap().phase = Phase::Failed;
+        rt.dispatch(Event::ProbeFailed {
+            name: "db".into(),
+            generation,
+        });
+        rt.start_eligible();
+        assert!(rt.lookup("ordered").unwrap().skipped);
+        for name in ["front", "client", "both", "bootsuccess"] {
+            assert_eq!(rt.lookup(name).unwrap().phase.label(), "failed");
+        }
+        rt.control_stop("stopped", false);
+        rt.lookup_mut("broken").unwrap().phase = Phase::Ready;
+        rt.dispatch(Event::Ready {
+            name: "db".into(),
+            generation,
+        });
+        rt.start_eligible();
+        for name in ["db", "front", "client"] {
+            assert_eq!(rt.lookup(name).unwrap().phase, Phase::Ready, "{name}");
+        }
+        assert_eq!(rt.lookup("both").unwrap().phase, Phase::Failed);
+        assert_eq!(rt.lookup("bootsuccess").unwrap().phase, Phase::Failed);
+        assert_eq!(rt.lookup("stopped").unwrap().phase, Phase::Stopped);
+    }
+
     /// A readiness probe that never succeeded must not report Ready — that
     /// would make `ready=` decorative and a dead listener indistinguishable
     /// from a healthy one.
@@ -5208,7 +5309,7 @@ mod tests {
             name: "a".into(),
             generation,
         });
-        assert_eq!(rt.lookup("a").unwrap().phase, Phase::Failed);
+        assert_eq!(rt.lookup("a").unwrap().phase, Phase::Late);
     }
 
     /// A `wait` error is not an exit. Treating it as one would clear the

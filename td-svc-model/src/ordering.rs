@@ -123,6 +123,10 @@ pub enum Phase {
     /// spawn, timed out, or failed its readiness probe. Terminal for ordering
     /// purposes — dependents proceed — but a restarting daemon still retries.
     Failed,
+    /// Failed for ordering, still probing this instance.
+    Late,
+    /// Skipped solely for late readiness, including through strict edges.
+    WaitingForProbe,
     /// Too many consecutive fast failures; retried only at the capped interval.
     Held,
     /// Stopped because someone ASKED, over the control socket.
@@ -142,7 +146,12 @@ impl Phase {
     pub fn settled(self) -> bool {
         matches!(
             self,
-            Phase::Ready | Phase::Failed | Phase::Held | Phase::Stopped
+            Phase::Ready
+                | Phase::Failed
+                | Phase::Held
+                | Phase::Stopped
+                | Phase::Late
+                | Phase::WaitingForProbe
         )
     }
 
@@ -152,7 +161,7 @@ impl Phase {
             Phase::Down => "down",
             Phase::Starting => "starting",
             Phase::Ready => "ready",
-            Phase::Failed => "failed",
+            Phase::Failed | Phase::Late | Phase::WaitingForProbe => "failed",
             Phase::Held => "held",
             Phase::Stopped => "stopped",
         }
@@ -164,9 +173,9 @@ impl Phase {
     pub fn eligible(self, stopping: bool, retry: bool) -> bool {
         !stopping
             && match self {
-                Self::Down | Self::Held => true,
+                Self::Down | Self::Held | Self::WaitingForProbe => true,
                 Self::Failed => retry,
-                Self::Starting | Self::Ready | Self::Stopped => false,
+                Self::Starting | Self::Ready | Self::Stopped | Self::Late => false,
             }
     }
 }
@@ -189,11 +198,18 @@ pub fn failed_requirement<T: AsRef<str>>(
     if console {
         return None;
     }
-    requirements.iter().find(|name| {
-        lookup(name.as_ref()).is_some_and(|(phase, stopping)| {
-            stopping || matches!(phase, Phase::Failed | Phase::Held | Phase::Stopped)
-        })
-    })
+    // A permanent failure wins even when a late probe comes first.
+    let mut late = None;
+    for name in requirements {
+        match lookup(name.as_ref()) {
+            Some((_, true) | (Phase::Failed | Phase::Held | Phase::Stopped, _)) => {
+                return Some(name)
+            }
+            Some((Phase::Late | Phase::WaitingForProbe, _)) => late = Some(name),
+            _ => {}
+        }
+    }
+    late
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,7 +303,7 @@ mod tests {
             .then_some(Ready)));
         assert!(!settled(["dep"].into_iter(), |_| Some(Starting)));
         let names = ["a", "b"];
-        for phase in [Failed, Held, Stopped] {
+        for phase in [Failed, Held, Stopped, Late, WaitingForProbe] {
             assert!(phase.settled());
             assert_eq!(
                 failed_requirement(false, &names, |n| (n == "b").then_some((phase, false))),
@@ -299,6 +315,9 @@ mod tests {
             failed_requirement(false, &names, |_| Some((Ready, true))),
             Some(&"a")
         );
+        assert!(!Late.eligible(false, true));
+        assert!(WaitingForProbe.eligible(false, false));
+        assert!(!WaitingForProbe.eligible(true, false));
         assert!(!Failed.eligible(false, false));
         assert!(Failed.eligible(false, true));
         assert!(!Down.eligible(true, true));

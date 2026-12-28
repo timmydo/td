@@ -2050,9 +2050,9 @@ fn firefox_input_give_up() -> String {
 
 const FORGE_UNITS: &str = "
 # The probe steps the store through every schema version it is behind,
-# retrying while td-db-server builds each version's indexes online. A
-# probe out of time leaves forge-db failed, and the forge services
-# behind it skipped, until the next boot: td-svc never probes again.
+# retrying while td-db-server builds each version's indexes online.
+# Past the boot deadline td-svc continues probing every five seconds
+# and releases waiting forge services once the database is ready.
 [forge-db]
 type=daemon
 exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance database

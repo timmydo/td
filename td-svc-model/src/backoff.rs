@@ -177,7 +177,9 @@ pub fn activation(phase: Phase, running: bool, retry: bool) -> Activation {
         Phase::Ready | Phase::Starting => Activation::Recheck,
         Phase::Down => Activation::Pending,
         Phase::Held | Phase::Failed if retry => Activation::Pending,
-        Phase::Held | Phase::Failed | Phase::Stopped => Activation::Refuse,
+        Phase::Held | Phase::Failed | Phase::Stopped | Phase::Late | Phase::WaitingForProbe => {
+            Activation::Refuse
+        }
     }
 }
 
