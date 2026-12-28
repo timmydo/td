@@ -482,6 +482,7 @@ fn run() -> Result<(), Failure> {
         | "set-review-auto"
         | "review-cgi"
         | "comment"
+        | "lift-hold"
         | "request-changes"
         | "feedback"
         | "review-audit"

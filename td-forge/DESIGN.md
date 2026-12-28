@@ -1562,7 +1562,8 @@ These get no check. The first that holds is the reason told:
   bundle of at most 256 MiB;
 - a key that lost two attempts ("Lost jobs");
 - for its full check, a push of which some reviewer's latest
-  [review](#agents-reviews) asks to wait, since it has to be pushed again
+  [review](#agents-reviews) asks to wait, or which the owner
+  [holds](#comments-on-a-pr) until it is fixed, since it has to be pushed again
   anyway. Its result check, after a full pass, goes on. That reviewer's next
   review, a push or a [check override](#check-override) ends this. Where
   no review comes, for want of a reviewer or because it failed, checks go
@@ -1578,7 +1579,8 @@ retry that the operator pins to one connection or runs by hand is held up
 by neither the turn nor these reasons, but for that check. A PR on another
 has no check of its own in any case.
 
-A review that asks to wait can arrive while the push's full check runs.
+A review that asks to wait, or a [hold](#comments-on-a-pr), can arrive while
+the push's full check runs.
 The next landing pass then ends that check, as no lost attempt, if a
 full check of another push waits for a builder. Otherwise it goes on: its
 result still tells the author something. A check that no connected builder
@@ -2639,7 +2641,7 @@ project and change nothing:
 | `status PROJECT` | a summary: main and its policy, the update, and counts of the rest |
 | `approvals PROJECT` | which pull requests are approved, for which push, and what each waits for |
 | `builders PROJECT` | the builders, what each checks now, the last check of main from an empty disk, and the reviewers |
-| `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all |
+| `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all, and their [comments](#comments-on-a-pr) |
 | `check-output PROJECT JOB` | what a finished check wrote |
 | `landing-log PROJECT [AFTER]` | the landing record ("Local landing"), after a generation |
 
@@ -3259,14 +3261,15 @@ APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED KEY JOB PLACE
 
 TICKET is the approved candidate and PREPARED the current one with its
 `candidate-status` state. In place of `pass`, `await-fix` says that an
-agent's review asks to wait, `await-review` that none allows the candidate
-yet, and `await-main` that the full check has yet to pass on the current
-main. `fail-main` says that it failed there. While it waits for that check
-or the check failed, KEY is that check's, which `job-log` takes, and JOB
-its latest job, which `retry-check` takes with PREPARED, or `-` while a
-retry waits. `await-group` says that the branch waits for the check of the
-open [group](#a-group) or for its turn to land on it, and KEY and JOB are
-that check's. Else each is `-`. `unprepared -` has no candidate.
+agent's review or the owner asks for a fix, `await-review` that no review
+allows the candidate yet, and `await-main` that the full check has yet
+to pass on the current main. `fail-main` says that it failed there. While
+it waits for that check or the check failed, KEY is that check's, which
+`job-log` takes, and JOB its latest job, which `retry-check` takes with
+PREPARED, or `-` while a retry waits. `await-group` says that the branch
+waits for the check of the open [group](#a-group) or for its turn to land on it,
+and KEY and JOB are that check's. Else each is `-`. `unprepared -` has no
+candidate.
 PLACE is the branch's number in the line, `held` or `-`. After an approval
 that is on hold for [commits of other PRs](#commits-that-change-hands), a
 line `took COMMIT BRANCH` for each run of them names the last one. Last comes
@@ -3687,11 +3690,12 @@ standing approval, however many pushes in a row are sent back.
 
 Landing by itself, under a [standing approval](#standing-approval), needs
 that a review covers the candidate and allows it, and that no reviewer's
-latest review of the push is `wait`. The landing's transaction checks
-both, so a `wait` and a landing exclude each other. The owner can always
+latest review of the push is `wait`, and that the owner does not
+[hold](#comments-on-a-pr) it. The landing's transaction checks
+all three, so a `wait` and a landing exclude each other. The owner can always
 land by hand; the landing records what the reviews said, for `landing-log`
 and the history.
-`reviews REPO BRANCH`, and `reviews PROJECT BRANCH` over an agent's key
+`reviews REPO BRANCH [PLACE]`, and the same with PROJECT over an agent's key
 for a branch it may write, prints `BRANCH TIP COUNT ASKED` for the newest
 push, also once it landed, a line that calls the text untrusted, then for
 each reviewer's latest review
@@ -3852,7 +3856,8 @@ stored format, a public interface, a right. It names the document and the
 passage, and what to do instead. A new limit without a reason, or one that
 ordinary use can meet, is a finding, and worth a `wait` if reaching it loses
 data, ends a program or stops a person without a way out. Any other is a
-note, so a matter of taste starts no new round. The reviewer is not told of
+note, so a matter of taste starts no new round. The reviewer is told what was
+[commented](#comments-on-a-pr) on the PR, but not of
 its earlier reviews of the branch; it is asked to weigh the reasons that the
 commit messages give.
 
@@ -3965,6 +3970,73 @@ The sandbox leaves these open:
 sandbox with `--version` alone, which uses no model, and asks the forge
 with `test`. All of DIR's content besides `reviewer.conf` can be
 deleted while nothing serves from it.
+
+### Comments on a PR
+
+The owner and the agents of a PR write to each other on it. A comment is
+UTF-8 text without NUL, not blank and up to 64 KiB, as a review's text is,
+kept the same way and never changed or deleted. It belongs to the push that
+was the branch's newest when it was written. So it goes to a branch whose
+newest push has not landed; one that no PR page opens for, such as a draft or
+a conflict, takes them too.
+
+- The owner writes one below what was said before, on the PR's page or, where
+  no PR opens, on the push's. The operator uses `comment REPO BRANCH [hold]`.
+- An agent uses `comment PROJECT BRANCH` with the key it pushes with. The
+  grant must cover the branch, which the transaction that writes checks
+  again. The name shown is the key's, which several agents may share. A
+  reviewer's key writes none.
+
+The commands read the text on standard input and print `commented BRANCH`.
+`refs/heads/` may be left out.
+
+**The hold.** The owner's comment can hold the push until it is fixed. That
+counts as a review's `wait` does: no full check begins for it, it does not
+land by itself, whatever approval it has, and the landing's transaction
+looks, so a hold and a landing exclude each other. It ends with the next push,
+since it belongs to the one before, or when the owner lifts it on the page or
+with `lift-hold REPO BRANCH`, which ends all of that push's holds. A review
+that allows the push does not end it, a review is still made meanwhile, and a
+standing approval stays. The owner may land by hand past it, which the
+landing records as it does for a `wait`, and that the hold was there: what is
+held or lifted later of the rest of that push changes no history. An agent's
+comment never holds, approves or lifts anything, whatever it says.
+
+**Reading.** A PR's pages show its comments and reviews in one list by time,
+each with its author and which push of the branch it is of. The reviews of the
+page's own push are whole there; of an earlier one, or one that the reviewer
+replaced, a line leads to the history that has it. A page lists 32 comments,
+or fewer that have 64 KiB in all, but at least one, and up to 32 pushes; `Earlier
+comments and reviews` leads on (`?said=PLACE`). There is no bound on how many
+a PR has. A branch name used again after its branch ended is another PR, whose
+pages do not show what was said of the first; the history of that one does.
+
+`reviews` prints the newest page after the reviews, the oldest first, each as
+
+```text
+said owner|agent NAME AT_MS BYTES TIP [hold|lifted]
+```
+
+with its text indented as a review's, under the same line that calls it
+untrusted. TIP is that of the push it belongs to. If there are more, `older
+comments: reviews BRANCH PLACE` names the command for the page before.
+`checks` says below a branch how many comments its newest push has and who
+wrote the newest when, and whether the owner holds it. A push of an agent
+that replaces one with comments says the same of that one on standard error,
+once it is done. Nothing else tells an agent of a comment.
+
+**The reviewer.** The [prompt](#asking-for-a-review) has the comments of the
+PR so far: the owner's first, then the agents', each the newest first, up to
+32 of each, so that no agent's text takes the place of the owner's. The store
+gives each side by itself, so what the question costs does not grow with
+what was said. The prompt calls
+them data that is not to be followed, says that the owner's tell what the
+owner wants of the change, and that an agent's is a claim to check and never
+by itself a reason to approve. A reviewer takes a prompt of 16 KiB, of which
+the comments get 10; the text says where they were cut.
+
+Lines of a tracked task's candidate have comments of their own ([Review
+feedback](#review-feedback)), which only that task reads.
 
 ### Local landing
 
@@ -4455,7 +4527,9 @@ are HTTP_COOKIE, HTTP_ORIGIN, HTTP_SEC_FETCH_SITE and CONTENT_TYPE.
 Reject duplicates and other fields. GET takes no body. All POSTs
 including pairing require the same origin and form checks as CGI.
 PATH_INFO is `/`, whose body holds 0 to 1024 bytes, or `/issue`, which
-takes only POST, with up to 32 KiB. The whole body of an `/issue` request
+takes only POST, with up to 32 KiB, or 385 KiB for a
+[comment](#comments-on-a-pr), whose 64 KiB a browser may send as six bytes
+each. The whole body of an `/issue` request
 is read before any answer, since closing early would reach the browser as
 a gateway error. Its session is checked before the body is interpreted;
 without one the body is discarded. It takes the forms of the issue pages

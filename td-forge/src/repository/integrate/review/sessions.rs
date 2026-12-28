@@ -417,7 +417,7 @@ fn parse(raw: &str) -> io::Result<Request<'_>> {
         seen |= bit;
     }
     let long = r.path == FORM_PATH && r.method == "POST";
-    let limit = if long { FORM_MAX } else { 1024 };
+    let limit = if long { talk::FORM_MAX } else { 1024 };
     if seen & 127 != 127 || r.length > limit {
         return Err(invalid());
     }
@@ -426,6 +426,7 @@ fn parse(raw: &str) -> io::Result<Request<'_>> {
 
 /// Where a form goes that the 1024 bytes of `/` cannot hold.
 pub(super) const FORM_PATH: &str = "/issue";
+/// The longest one but for a comment's.
 pub(super) const FORM_MAX: usize = 32 << 10;
 
 /// What the fields alone refuse a request with. Both paths share it.
@@ -465,9 +466,10 @@ fn long_form(
     actor: &str,
     sessions: &Mutex<Sessions>,
 ) -> Result<(), Failure> {
-    let mut body = [0; FORM_MAX];
-    let body = body.get_mut(..r.length).ok_or_else(invalid)?;
-    stream.read_exact(body)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut body =
+        td_alloc::filled_vec(&admission, r.length, 0u8).map_err(|_| refs::Error::Allocation)?;
+    stream.read_exact(&mut body)?;
     if let Some((status, body)) = refusal(r, host) {
         return respond(stream, status, body);
     }
@@ -483,9 +485,15 @@ fn long_form(
     if !allowed {
         return reply(stream, "401 Unauthorized", start, None);
     }
-    let Ok(body) = std::str::from_utf8(body) else {
+    let Ok(body) = std::str::from_utf8(&body) else {
         return respond(stream, "400 Bad Request", b"Invalid review request.");
     };
+    if talk::takes(body) {
+        return talk::submit(stream, path, actor, body);
+    }
+    if body.len() > FORM_MAX {
+        return respond(stream, "400 Bad Request", b"Invalid review request.");
+    }
     let several = body
         .strip_prefix(several::NAME)
         .and_then(|rest| rest.strip_prefix('='));
@@ -766,8 +774,10 @@ mod tests {
         let long = base
             .replace("PATH_INFO\0/\0", "PATH_INFO\0/issue\0")
             .replace("\0GET\0", "\0POST\0");
-        assert!(parse(&long.replace("\x000", "\x0032768")).is_ok());
-        assert!(parse(&long.replace("\x000", "\x0032769")).is_err());
+        let longest = format!("\x00{}", talk::FORM_MAX);
+        let over = format!("\x00{}", talk::FORM_MAX + 1);
+        assert!(parse(&long.replace("\x000", &longest)).is_ok());
+        assert!(parse(&long.replace("\x000", &over)).is_err());
         for (from, to) in [("\0POST\0", "\0GET\0"), ("/issue", "/")] {
             let short = long.replace(from, to);
             assert!(parse(&short.replace("\x000", "\x0032768")).is_err());

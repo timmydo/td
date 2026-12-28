@@ -7,7 +7,7 @@ use td_git::pack::Error;
 
 /// What the texts of a page's reviews may take of it, escaped. The rest,
 /// a PR's changes and decisions included, stays whatever a reviewer wrote.
-const PR_ROOM: usize = 256 << 10;
+pub(super) const PR_ROOM: usize = 256 << 10;
 const HISTORY_ROOM: usize = 1 << 20;
 
 /// What the review that leads the page says for the owner, ahead of the
@@ -56,14 +56,8 @@ fn says(verdict: Verdict) -> &'static str {
     }
 }
 
-/// One review. If it `leads` the page, only its findings follow here.
-fn entry(
-    page: &mut Page<'_, impl Reservations>,
-    objects: &Objects,
-    review: &Review,
-    leads: bool,
-    room: &mut usize,
-) -> Render {
+/// The line that names a review, up to where more can be said of it.
+pub(super) fn brief(page: &mut Page<'_, impl Reservations>, review: &Review) -> Render {
     let verdict = says(review.verdict);
     page.markup(format_args!("<article><strong>{verdict}</strong><span>"))?;
     page.escape(review.reviewer.as_bytes(), false)?;
@@ -71,11 +65,19 @@ fn entry(
     page.escape(review.model.as_bytes(), false)?;
     page.text(", ")?;
     page.escape(review.effort.as_bytes(), false)?;
-    page.markup(format_args!(
-        " &middot; {}</span>",
-        overrides::Utc(review.at_ms)
-    ))?;
-    page.text("</article>")?;
+    page.markup(format_args!(" &middot; {}", overrides::Utc(review.at_ms)))
+}
+
+/// One review. If it `leads` the page, only its findings follow here.
+pub(super) fn entry(
+    page: &mut Page<'_, impl Reservations>,
+    objects: &Objects,
+    review: &Review,
+    leads: bool,
+    room: &mut usize,
+) -> Render {
+    brief(page, review)?;
+    page.text("</span></article>")?;
     let Ok(text) = review.load(page.admission, objects) else {
         return page.text("<p>Its text cannot be read.</p>");
     };
@@ -85,6 +87,15 @@ fn entry(
         page.text(r##"<p>What it says of the change stands <a href="#about">above</a>.</p>"##)?;
         said = findings.as_bytes();
     }
+    words(page, said, room)
+}
+
+/// What a review or a comment says, if it fits `room`, the rest of which stays.
+pub(super) fn words(
+    page: &mut Page<'_, impl Reservations>,
+    said: &[u8],
+    room: &mut usize,
+) -> Render {
     if said.is_empty() {
         return Ok(());
     }
@@ -183,9 +194,11 @@ pub(super) fn submit(
     Ok(now.map_or(After::Queue, |ticket| After::Pr(Id::Sha256(ticket))))
 }
 
-/// The PR's reviews: each reviewer's latest of this push, and the one
-/// asked for, unless what is shown takes none. The one that `leads` the page
+/// What was said of the PR: each reviewer's latest review of this push whole,
+/// how the one asked for stands, unless what is shown takes none, and the
+/// comments and other reviews of its pushes. The review that `leads` the page
 /// has its first part above.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     page: &mut Page<'_, impl Reservations>,
     objects: &Objects,
@@ -193,8 +206,10 @@ pub(super) fn show(
     (list, leads): (&[Review], Option<&Review>),
     gate: Gate,
     progress: Option<Progress>,
+    talk: &talk::Talk,
+    paired: bool,
 ) -> Render {
-    page.text("<h2 id=\"reviews\">Agents' reviews</h2>")?;
+    page.text("<h2 id=\"reviews\">Reviews and comments</h2>")?;
     match progress {
         Some(progress) => asked(page, token, progress, !list.is_empty())?,
         None => page.text("<p>Agents review whole branches, not a part of one.</p>")?,
@@ -203,12 +218,7 @@ pub(super) fn show(
     if !gate.allowed && latest().any(|r| r.verdict != Verdict::Wait) {
         page.text("<p>An approval below was for other commits of this push. It does not count for this result, which needs a review of its own.</p>")?;
     }
-    let mut room = PR_ROOM;
-    for review in latest() {
-        let leads = leads.is_some_and(|r| std::ptr::eq(r, review));
-        entry(page, objects, review, leads, &mut room)?;
-    }
-    Ok(())
+    talk::show(page, objects, talk, (list, leads), paired)
 }
 
 /// History's record: every review of the push, by reviewer.
@@ -233,7 +243,9 @@ pub(super) fn history(
 
 /// What the reviews make a candidate wait for, in a few words.
 pub(super) fn wants(gate: Gate) -> Option<&'static str> {
-    if gate.wait {
+    if gate.held {
+        Some("Waiting for a fix: you asked for one")
+    } else if gate.wait {
         Some("Waiting for a fix: a review asks for one")
     } else if gate.missing() {
         Some("Waiting for an agent's review")
@@ -250,7 +262,9 @@ pub(super) fn waits(page: &mut Page<'_, impl Reservations>, state: &str, gate: G
         "stacked" => Some("the PR below"),
         _ => None,
     };
-    let review = if gate.wait {
+    let review = if gate.held {
+        Some("a fix that you asked for")
+    } else if gate.wait {
         Some("a fix that a review asks for")
     } else if gate.missing() {
         Some("an agent's review")
@@ -279,6 +293,11 @@ pub(super) fn waits(page: &mut Page<'_, impl Reservations>, state: &str, gate: G
 
 /// What landing by hand would go without.
 pub(super) fn caution(page: &mut Page<'_, impl Reservations>, gate: Gate) -> Render {
+    if gate.held {
+        page.text(
+            "<p>You asked for a fix first. Landing this now is recorded as against that.</p>",
+        )?;
+    }
     if gate.wait {
         page.text(
             "<p>A review asks for a fix first. Landing this now is recorded as against it.</p>",
@@ -294,8 +313,11 @@ pub(super) fn caution(page: &mut Page<'_, impl Reservations>, gate: Gate) -> Ren
 pub(super) fn landed(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<&'static str, Failure> {
     let mut said = "";
     db.query("landed", &[Arg::Value(Bytes(ticket))], |r| {
+        let held = matches!(r.get(2), Some(Value::Bool(true)));
         said = match text(&r, 1)? {
             "none" => " No agent's review covered it.",
+            // A review may have asked for one as well.
+            "wait" if held => " The owner had asked for a fix.",
             "wait" => " An agent's review had asked for a fix.",
             "passed" => " An agent's review allowed it.",
             _ => "",

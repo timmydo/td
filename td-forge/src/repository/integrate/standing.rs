@@ -1522,7 +1522,7 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                             _ if group.is_some() => "await-group",
                             Some(main) if main.failed() => "fail-main",
                             _ if mark.state != "pass" => mark.state,
-                            _ if mark.gate.wait => "await-fix",
+                            _ if mark.gate.asks_fix() => "await-fix",
                             _ if mark.gate.missing() => "await-review",
                             Some(_) => "await-main",
                             None => mark.state,

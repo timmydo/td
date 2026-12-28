@@ -436,8 +436,12 @@ fn bring(
                 if told.0.take().is_some() {
                     writeln!(out, "{name}: prepared as {}", Brief(p.result))?;
                 }
-                if item.gate.wait && !warned {
-                    writeln!(out, "{name}: a review asks to wait; it lands all the same")?;
+                if item.gate.asks_fix() && !warned {
+                    let who = match item.gate.wait {
+                        true => "a review asks to wait",
+                        false => "you asked for a fix",
+                    };
+                    writeln!(out, "{name}: {who}; it lands all the same")?;
                     warned = true;
                 }
                 out.flush()?;

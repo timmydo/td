@@ -946,11 +946,13 @@ fn warm_clone_and_review_pages_are_bounded() {
     // queries each PR's state, and reads what each sits on.
     for (name, query, status, queries, rows) in [
         ("queue", String::new(), 200, 53, 40),   // (52, 38)
-        ("PR", format!("pr={pr}"), 200, 34, 19), // (34, 17)
+        ("PR", format!("pr={pr}"), 200, 37, 20), // (37, 18)
+        // Three of them find what was said of it, and two more those of each
+        // earlier push.
         // To say what goes before a PR that waits takes the whole queue.
-        ("waiting PR", format!("pr={waiting}"), 200, 78, 51), // (78, 49)
+        ("waiting PR", format!("pr={waiting}"), 200, 81, 52), // (81, 50)
         ("commit", format!("pr={pr}&commit=1"), 200, 21, 16), // (20, 15)
-        ("history", format!("history={pr}"), 200, 27, 14),    // (27, 12)
+        ("history", format!("history={pr}"), 200, 31, 16),    // (31, 14)
         ("builders", "builders".to_owned(), 200, 6, 4),       // (4, 2)
         ("publication", "mirrors=".to_owned(), 200, 5, 4),    // (3, 2)
         // A claimed job with no output yet: the page says so.
@@ -1023,12 +1025,12 @@ fn warm_clone_and_review_pages_are_bounded() {
     assert!(html.contains("id=\"failed-on-main\""));
     // It waits for no check, so it asks for no other PR's state.
     assert!(html.contains("5 other approved PRs then need the full check"));
-    limits.at_most("PR on a moved main", "queries", w.queries, 62); // 60
+    limits.at_most("PR on a moved main", "queries", w.queries, 66); // 64
     let waits = prs.iter().find(|p| **p != failed).unwrap();
     let (html, w) = page(&f, &format!("pr={waits}"), 200);
     assert!(html.contains("5 other approved PRs then need the full check"));
     // One that waits takes the queue once, for its place and the reason.
-    limits.at_most("waiting PR on a moved main", "queries", w.queries, 133); // 131
+    limits.at_most("waiting PR on a moved main", "queries", w.queries, 137); // 135
                                                                              // The same state as an agent reads it. `status` and the lists are of
                                                                              // the whole queue, once: none adds a query for each PR but `approvals`,
                                                                              // which looks up the push that each approval was given on.
@@ -1038,7 +1040,7 @@ fn warm_clone_and_review_pages_are_bounded() {
         ("status td.git", 93, 89),
         ("approvals td.git", 86, 87),
         ("builders td.git", 9, 6),
-        ("checks td.git all", 79, 80),
+        ("checks td.git all", 80, 87),
         ("landing-log td.git", 6, 7),
     ] {
         let mut ask = f.command(&["ssh", "repo", "td.git", "reader"]);
@@ -1177,7 +1179,7 @@ fn stacks_are_found_once() {
     }
     let (html, w) = page(&f, &format!("pr={ticket}"), 200);
     assert!(html.contains("after the PR below"));
-    limits.at_most("approved PR of a stack", "queries", w.queries, 55); // 53
+    limits.at_most("approved PR of a stack", "queries", w.queries, 58); // 56
                                                                         // One lands: those above need no other preparation.
     let line = queue.lines().find(|l| l.contains("work/a ")).unwrap();
     let (ticket, result) = (
@@ -1304,7 +1306,7 @@ fn closing_landed_issues_is_bounded() {
     let handler = Handler::start(&f);
     let mut before = handler.totals();
     for (name, query, queries, rows) in [
-        ("PR", format!("pr={pr}"), 49, 57),
+        ("PR", format!("pr={pr}"), 54, 61),
         ("issue", "issue=5097".to_owned(), 4, 8),
         ("other issue", "issue=5160".to_owned(), 4, 5),
     ] {

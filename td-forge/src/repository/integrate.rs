@@ -210,6 +210,12 @@ pub(crate) fn run(
         return review::run(admission, path, arg(&host)?, arg(&actor)?, out);
     }
     if matches!(command, "comment" | "request-changes" | "feedback") {
+        // A line of a tracked task's candidate begins with its ticket.
+        let mut args = args.peekable();
+        let branch = |s: &OsString| arg(s).is_ok_and(|s| checks::digest(s).is_err());
+        if command == "comment" && args.peek().is_some_and(branch) {
+            return opinion::run(admission, command, path, args, out);
+        }
         return review::feedback::run(admission, command, path, args, out);
     }
     if command == "land-now" {

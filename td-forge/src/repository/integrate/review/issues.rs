@@ -650,6 +650,18 @@ fn split<'a>(fields: &'a str, next: &str) -> Result<(&'a str, &'a str), Failure>
     fields.split_once(next).ok_or(Failure::Usage)
 }
 
+/// Begin a page that answers a form at `/issue`: one at `/` names itself
+/// with a relative link.
+pub(super) fn outside(page: &mut Page<'_, impl Reservations>, actor: &str) -> Result<(), Failure> {
+    let (before, after) = include_str!("../review.html")
+        .split_once(r#"<a href="?">"#)
+        .ok_or_else(invalid)?;
+    for part in [before, r#"<a href="/">"#, after] {
+        page.text(part)?;
+    }
+    Ok(greet(page, actor, true)?)
+}
+
 /// Run the form and name the issue to show, or else write the page that
 /// says why not and return its status.
 fn apply(
@@ -719,14 +731,7 @@ fn apply(
         Err(Failure::Issue(refused)) if refused != Refused::Missing => refused,
         result => return result.map(Ok),
     };
-    // The same page at `/` names itself with a relative link.
-    let (before, after) = include_str!("../review.html")
-        .split_once(r#"<a href="?">"#)
-        .ok_or_else(invalid)?;
-    for part in [before, r#"<a href="/">"#, after] {
-        page.text(part)?;
-    }
-    greet(page, actor, true)?;
+    outside(page, actor)?;
     let again = Again { refused, typed };
     match (id, typed) {
         (Some(id), _) => one(page, id, Some(&again))?,

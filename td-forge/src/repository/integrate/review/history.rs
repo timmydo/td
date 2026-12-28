@@ -144,15 +144,22 @@ pub(super) fn show(
         None => (query, u64::MAX),
     };
     let token = checks::digest(ticket)?;
-    let (objects, list) = connect(|db| {
+    let (objects, list, talk) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             render(db, page, path, &token, through)?;
-            let revision = stack::lease(db, &token)?.revision;
-            Ok((objects, opinion::read(page.admission, db, revision)?))
+            let lease = stack::lease(db, &token)?;
+            let (topic, revision) = (lease.topic.as_str(), lease.revision);
+            let list = opinion::read(page.admission, db, revision)?;
+            let from = opinion::remarks::At::push(revision);
+            let (format, _) = current(db)?;
+            let topic = (format, topic);
+            let talk = talk::Talk::load(page.admission, db, topic, from, talk::Of::History)?;
+            Ok((objects, list, talk))
         })
     })?;
-    Ok(opinions::history(page, &objects, &list)?)
+    opinions::history(page, &objects, &list)?;
+    Ok(talk::section(page, &objects, &talk, false)?)
 }
 
 fn render(

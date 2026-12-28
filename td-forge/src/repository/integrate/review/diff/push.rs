@@ -368,20 +368,37 @@ pub(in crate::repository::integrate::review) fn show<A: Reservations + Sync, W: 
     page: &mut Page<'_, A>,
     path: &Path,
     query: &str,
+    paired: bool,
     stream: &mut Stream<W>,
 ) -> Result<(), Failure> {
     let (number, view) = View::parse(query)?;
     let revision = revision_number(number)?;
     let whole = matches!(view, View::Pr);
     let push = Push::read(page.admission, path, revision, whole)?;
+    // What was said of it follows the changes, without which it still stands.
+    let mut said = Page {
+        admission: page.admission,
+        body: Vec::new(),
+    };
+    if whole {
+        let talk = connect(|db| {
+            db.snapshot(|db| {
+                let from = opinion::remarks::At::push(revision);
+                let topic = (push.format, push.name.as_str());
+                talk::Talk::load(page.admission, db, topic, from, talk::Of::Push(paired))
+            })
+        })?;
+        talk::section(&mut said, &push.objects, &talk, paired)?;
+    }
     top(page, &push, Of::Push(revision), whole)?;
     let start = page.body.len();
-    match draw(page, &push, Of::Push(revision), view, stream) {
+    match draw(page, &push, Of::Push(revision), view, &said.body, stream) {
         Err(Failure::Pack(Error::Limit | Error::Exceeds(_)))
             if stream.state == Sending::Buffered =>
         {
             page.body.truncate(start);
-            Ok(page.text("<p class=\"cut\">These changes need more than one page may read or hold. The pages of the push's commits and files hold less.</p>")?)
+            page.text("<p class=\"cut\">These changes need more than one page may read or hold. The pages of the push's commits and files hold less.</p>")?;
+            Ok(page.add(&said.body)?)
         }
         other => other,
     }
@@ -562,6 +579,7 @@ fn draw<A: Reservations, W: Write>(
     push: &Push,
     of: Of,
     view: View,
+    said: &[u8],
     stream: &mut Stream<W>,
 ) -> Result<(), Failure> {
     let (admission, format) = (page.admission, push.format);
@@ -644,6 +662,7 @@ fn draw<A: Reservations, W: Write>(
                 compared(page, base, with)?;
             }
             summary(page, &listing, &series, of)?;
+            ending.add(said)?;
         } else {
             let commit = revision(step)?;
             commit_links(page, of, step, series.len())?;

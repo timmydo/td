@@ -1,0 +1,431 @@
+//! What the owner and agents say of a PR, by time and beside its reviews, and
+//! the form for the owner's part (DESIGN.md, "Comments on a PR").
+use super::*;
+use opinion::remarks::{self, At, By, Hold, Remark};
+use opinion::Review;
+
+/// A comment's text whole, however much its escapes grow it: the texts of a
+/// page have 64 KiB together, and a byte becomes at most 15.
+const ROOM: usize = 1 << 20;
+/// The longest form. A browser sends a line end as six bytes, any other
+/// character as up to three for each of its bytes.
+pub(super) const FORM_MAX: usize = 6 * opinion::MAX_TEXT + 1024;
+
+/// One page of a PR's comments and the pushes it reaches, with their reviews.
+pub(super) struct Talk {
+    page: remarks::Page,
+    /// Of each push whose newest comments are here, in that order.
+    reviews: Vec<(u64, Vec<Review>)>,
+    /// Which push of its branch the newest one here is.
+    nth: Option<u64>,
+    /// The page's own push takes comments: it is its branch's current one.
+    open: bool,
+    held: bool,
+    revision: u64,
+}
+
+fn short(_: td_alloc::Error) -> Failure {
+    refs::Error::Allocation.into()
+}
+
+/// Which page shows what was said.
+pub(super) enum Of {
+    /// An open PR's, which read these of its push before.
+    Pr { nth: Option<u64>, held: bool },
+    /// The history of a push.
+    History,
+    /// A push's, or one of what was said before; whether it has the form.
+    Push(bool),
+}
+
+impl Talk {
+    /// What was said of a PR up to `from`.
+    pub(super) fn load(
+        admission: &impl Reservations,
+        db: &mut Db<'_>,
+        (format, topic): (Format, &str),
+        from: At,
+        of: Of,
+    ) -> Result<Self, Failure> {
+        let revision = from.revision;
+        let page = remarks::page(admission, db, format, topic, from)?;
+        let mut reviews = Vec::new();
+        for push in page.pushes.iter().filter(|p| p.whole) {
+            // Those of the page's own push are the caller's to show.
+            if matches!(of, Of::Push(_)) || push.revision != revision {
+                let list = opinion::read(admission, db, push.revision)?;
+                td_alloc::push_in(admission, &mut reviews, (push.revision, list)).map_err(short)?;
+            }
+        }
+        let mut talk = Self {
+            nth: None,
+            open: false,
+            held: false,
+            revision,
+            page,
+            reviews,
+        };
+        match of {
+            Of::Pr { nth, held } => (talk.nth, talk.open, talk.held) = (nth, true, held),
+            // No more is read than what is shown needs.
+            Of::History | Of::Push(false) if talk.silent() => {}
+            Of::History | Of::Push(_) => {
+                talk.nth = history::nth_push(db, topic, revision)?;
+                talk.open = remarks::is_open(db, topic, revision)?;
+                talk.held = talk.open && remarks::held(db, revision)?;
+            }
+        }
+        Ok(talk)
+    }
+
+    fn silent(&self) -> bool {
+        self.page.remarks.is_empty() && self.reviews.iter().all(|(_, list)| list.is_empty())
+    }
+
+    /// Which push of its branch `revision` was.
+    fn which(&self, page: &mut Page<'_, impl Reservations>, revision: u64) -> Render {
+        let at = self.page.pushes.iter().position(|p| p.revision == revision);
+        let nth = self
+            .nth
+            .zip(at)
+            .and_then(|(n, at)| n.checked_sub(at as u64));
+        match nth {
+            Some(n) => page.markup(format_args!(" &middot; {} push", history::Nth(n))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Something said, by its push and time.
+enum Entry<'a> {
+    Said(&'a Remark),
+    /// A review of the page's own push, shown whole.
+    Own(&'a Review),
+    /// Another, which its push's history shows.
+    Review(u64, &'a Review),
+}
+
+impl Entry<'_> {
+    /// Comments of one moment stand as they were written.
+    fn when(&self, own: u64) -> (u64, u64, u64) {
+        match self {
+            Self::Said(r) => (r.at.revision, r.at_ms, r.at.ordinal),
+            Self::Own(r) => (own, r.at_ms, 0),
+            Self::Review(revision, r) => (*revision, r.at_ms, 0),
+        }
+    }
+}
+
+fn remark(
+    page: &mut Page<'_, impl Reservations>,
+    objects: &Objects,
+    talk: &Talk,
+    said: &Remark,
+    room: &mut usize,
+) -> Render {
+    page.text("<article><strong>")?;
+    page.escape(said.author.as_str().as_bytes(), false)?;
+    page.markup(format_args!(
+        "</strong><span>{} &middot; {}",
+        said.by(),
+        overrides::Utc(said.at_ms)
+    ))?;
+    talk.which(page, said.at.revision)?;
+    page.text(match said.hold {
+        Hold::None => "",
+        Hold::Held if talk.open && said.at.revision == talk.revision => {
+            " &middot; <strong>Held until fixed</strong>"
+        }
+        Hold::Held => " &middot; Held that push",
+        Hold::Lifted => " &middot; Hold lifted",
+    })?;
+    page.text("</span></article>")?;
+    let Ok(text) = said.load(page.admission, objects) else {
+        return page.text("<p>Its text cannot be read.</p>");
+    };
+    opinions::words(page, &text, room)
+}
+
+/// The entries by time, then what the owner can add. `own` are the reviews
+/// of the page's own push, the one that leads the page among them.
+pub(super) fn show(
+    page: &mut Page<'_, impl Reservations>,
+    objects: &Objects,
+    talk: &Talk,
+    (own, leads): (&[Review], Option<&Review>),
+    paired: bool,
+) -> Render {
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    let latest = own.iter().filter(|r| r.latest).map(Entry::Own);
+    let before = own.iter().filter(|r| !r.latest);
+    let before = before.map(|r| Entry::Review(talk.revision, r));
+    let others = talk.reviews.iter();
+    let others = others.flat_map(|(n, list)| list.iter().map(|r| Entry::Review(*n, r)));
+    let said = talk.page.remarks.iter().map(Entry::Said);
+    for entry in latest.chain(before).chain(others).chain(said) {
+        td_alloc::push_in(page.admission, &mut entries, entry)?;
+    }
+    entries.sort_unstable_by_key(|e| e.when(talk.revision));
+    page.text(r#"<div id="said">"#)?;
+    if let Some(older) = talk.page.older {
+        page.markup(format_args!(
+            r#"<p><a href="?said={older}">Earlier comments and reviews</a></p>"#
+        ))?;
+    }
+    let (mut reviews, mut remarks) = (opinions::PR_ROOM, ROOM);
+    for entry in &entries {
+        match entry {
+            Entry::Said(said) => remark(page, objects, talk, said, &mut remarks)?,
+            Entry::Own(review) => {
+                let leads = leads.is_some_and(|r| std::ptr::eq(r, *review));
+                opinions::entry(page, objects, review, leads, &mut reviews)?;
+            }
+            Entry::Review(revision, review) => {
+                opinions::brief(page, review)?;
+                talk.which(page, *revision)?;
+                page.markup(format_args!(
+                    r#" &middot; <a href="?history={}">Read it</a></span></article>"#,
+                    Id::Sha256(review.ticket)
+                ))?;
+            }
+        }
+    }
+    page.text("</div>")?;
+    if talk.open && paired {
+        if talk.held {
+            page.markup(format_args!(r#"<form method="post" action="/issue"><p>You hold this PR until a push fixes it. No full check of it begins, and it does not land by itself.</p><button name="lift" value="{}">Lift the hold</button></form>"#, talk.revision))?;
+        }
+        form(page, talk.revision, "", false)?;
+    }
+    Ok(())
+}
+
+fn form(page: &mut Page<'_, impl Reservations>, revision: u64, text: &str, hold: bool) -> Render {
+    page.markup(format_args!(r#"<form method="post" action="/issue" class="comment" id="say"><input type="hidden" name="say" value="{revision}"><label>Comment for the PR's agent<textarea name="text" rows="4" required maxlength="{}">
+"#, opinion::MAX_TEXT))?;
+    page.escape(text.as_bytes(), true)?;
+    let checked = if hold { " checked" } else { "" };
+    page.markup(format_args!(r#"</textarea></label><label class="tick"><input type="checkbox" name="hold" value="on"{checked}> Hold until fixed</label><button>Comment</button></form>"#))
+}
+
+/// The heading and what was said, for a page that is not an open PR's.
+pub(super) fn section(
+    page: &mut Page<'_, impl Reservations>,
+    objects: &Objects,
+    talk: &Talk,
+    paired: bool,
+) -> Render {
+    if talk.silent() && !(talk.open && paired) {
+        return Ok(());
+    }
+    page.text("<h2>Comments and reviews</h2>")?;
+    show(page, objects, talk, (&[], None), paired)
+}
+
+/// The branch that a push is of.
+fn topic(admission: &impl Reservations, db: &mut Db<'_>, revision: u64) -> Result<String, Failure> {
+    let before = revision.checked_sub(1).ok_or(Failure::Usage)?;
+    let args = [Arg::Value(Uint(before)), Arg::Value(Uint(revision))];
+    let mut name = None;
+    db.query("history", &args, |r| {
+        if name.is_none() {
+            name = Some(td_alloc::string_in(admission, text(&r, 1)?).map_err(short)?);
+        }
+        Ok(())
+    })?;
+    let name = name.ok_or(Failure::MissingCandidate)?;
+    // Others moved the branch as well: its end, or a publication.
+    let mut pushed = false;
+    let args = [Arg::Value(Uint(revision)), Arg::Value(Text(&name))];
+    db.query("submission", &args, |_| {
+        pushed = true;
+        Ok(())
+    })?;
+    if !pushed || !submittable(&name) {
+        return Err(Failure::MissingCandidate);
+    }
+    Ok(name)
+}
+
+/// `?said=PLACE`: what was said before the page that links here.
+pub(super) fn earlier(
+    page: &mut Page<'_, impl Reservations>,
+    path: &Path,
+    query: &str,
+) -> Result<(), Failure> {
+    let from = At::parse(query)?;
+    let (objects, name, talk) = connect(|db| {
+        let objects = Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let name = topic(page.admission, db, from.revision)?;
+            let (format, _) = current(db)?;
+            let mut talk = Talk::load(page.admission, db, (format, &name), from, Of::Push(false))?;
+            // The newest page is where to answer.
+            talk.open = false;
+            Ok((objects, name, talk))
+        })
+    })?;
+    page.text(r#"<div class="row"><h1>"#)?;
+    branch(page, &name)?;
+    page.markup(format_args!(
+        r#"</h1></div><div class="tools"><a href="?push={}">This push</a></div>"#,
+        from.revision
+    ))?;
+    Ok(section(page, &objects, &talk, false)?)
+}
+
+/// Where to go once something was said of a push: the open PR, or else the
+/// push.
+fn place(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<After, Failure> {
+    let ticket = opinion::prepared(db, topic)?;
+    Ok(match ticket {
+        Some(ticket) => After::Said(Id::Sha256(ticket)),
+        None => After::SaidOf(revision),
+    })
+}
+
+/// A form that was refused, as it was sent.
+struct Sent<'a> {
+    topic: &'a str,
+    /// The branch's push now, if it takes comments.
+    now: Option<u64>,
+    text: &'a str,
+    hold: bool,
+}
+
+fn again(
+    page: &mut Page<'_, impl Reservations>,
+    actor: &str,
+    why: &str,
+    sent: &Sent<'_>,
+) -> Result<(), Failure> {
+    issues::outside(page, actor)?;
+    page.text(r#"<div class="row"><h1>"#)?;
+    branch(page, sent.topic)?;
+    page.markup(format_args!(
+        r#"</h1></div><p class="overview" role="alert"><strong>Not saved: {why}</strong>"#
+    ))?;
+    if let Some(now) = sent.now {
+        page.markup(format_args!(
+            r#" <a href="/?push={now}">Look at the newest push</a>"#
+        ))?;
+    }
+    page.text("</p>")?;
+    match sent.now {
+        Some(now) => form(page, now, sent.text, sent.hold)?,
+        None => opinions::words(page, sent.text.as_bytes(), &mut { ROOM })?,
+    }
+    Ok(page.text("</main></body></html>")?)
+}
+
+/// Whether a form of `/issue` is one of this page's.
+pub(super) fn takes(body: &str) -> bool {
+    body.starts_with("say=") || body.starts_with("lift=")
+}
+
+fn apply(
+    page: &mut Page<'_, impl Reservations>,
+    path: &Path,
+    actor: &str,
+    body: &str,
+) -> Result<Result<After, &'static str>, Failure> {
+    let admission = page.admission;
+    if let Some(value) = body.strip_prefix("lift=") {
+        let revision = revision_number(value)?;
+        let name = connect(|db| topic(admission, db, revision))?;
+        remarks::lift(path, actor, &name, Some(revision))?;
+        return Ok(Ok(connect(|db| place(db, &name, revision))?));
+    }
+    let value = body.strip_prefix("say=").ok_or(Failure::Usage)?;
+    let (push, rest) = value.split_once("&text=").ok_or(Failure::Usage)?;
+    let (raw, hold) = match rest.split_once("&hold=") {
+        Some((raw, "on")) => (raw, true),
+        Some(_) => return Err(Failure::Usage),
+        None => (rest, false),
+    };
+    let revision = revision_number(push)?;
+    let mut buf = td_alloc::filled_vec(admission, raw.len(), 0u8).map_err(short)?;
+    let len = feedback::decode(raw, &mut buf)?.len();
+    let typed = buf.get_mut(..len).ok_or_else(invalid)?;
+    let len = crate::repository::issues::unix_lines(typed);
+    let typed = buf.get(..len).ok_or_else(invalid)?;
+    let text = std::str::from_utf8(typed).map_err(|_| Failure::Usage)?;
+    let name = connect(|db| topic(admission, db, revision))?;
+    let (why, status) = match opinion::said(admission, typed) {
+        Ok(said) if said.is_empty() => ("a comment needs a text.", "422 Unprocessable Content"),
+        Err(Failure::Refs(refs::Error::Limit)) => (
+            "a comment holds at most 64 KiB of text.",
+            "422 Unprocessable Content",
+        ),
+        Err(e) => return Err(e),
+        Ok(said) => {
+            let by = By::Owner(actor);
+            match remarks::post(admission, path, by, (&name, Some(revision)), hold, &said) {
+                Ok(revision) => return Ok(Ok(connect(|db| place(db, &name, revision))?)),
+                Err(Failure::Refs(refs::Error::Stale)) => (
+                    "the branch was pushed again while you wrote. Read the new push, then send this again if it still holds.",
+                    "409 Conflict",
+                ),
+                Err(Failure::Review(_)) => (
+                    "the PR is over: it landed, or its branch was deleted.",
+                    "409 Conflict",
+                ),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let now = connect(|db| db.snapshot(|db| remarks::newest_open(db, &name)))?;
+    let sent = Sent {
+        topic: &name,
+        now,
+        text,
+        hold,
+    };
+    again(page, actor, why, &sent)?;
+    Ok(Err(status))
+}
+
+/// Answer the form of a comment, or of the end of a hold.
+pub(super) fn submit(out: impl Write, path: &Path, actor: &str, body: &str) -> Result<(), Failure> {
+    let started = std::time::Instant::now();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut page = Page {
+        admission: &admission,
+        body: Vec::new(),
+    };
+    match apply(&mut page, path, actor, body) {
+        Ok(Ok(to)) => redirect(out, to),
+        Ok(Err(status)) => respond(out, status, &page.body),
+        Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
+        Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"No such push."),
+        // The end of a hold: nothing holds that push now.
+        Err(Failure::Review(_) | Failure::Refs(refs::Error::Stale)) => respond(
+            out,
+            "409 Conflict",
+            b"That hold has ended already. <a href=\"/?\">Queue</a>",
+        ),
+        Err(failure) => {
+            log(Some("comment form"), started, &failure);
+            respond(
+                out,
+                "500 Internal Server Error",
+                b"The comment could not be confirmed. <a href=\"/?\">Look at the PR</a> before sending it again.",
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_of_one_moment_stand_as_they_were_written() {
+        let said = [(4, 7, 3), (4, 7, 2), (4, 7, 1), (3, 9, 1)];
+        let said = said.map(|(push, at, n)| Remark::of(push, at, n));
+        let mut entries = said.each_ref().map(Entry::Said);
+        entries.sort_unstable_by_key(|e| e.when(4));
+        let order = entries.map(|e| e.when(4));
+        assert_eq!(order, [(3, 9, 1), (4, 7, 1), (4, 7, 2), (4, 7, 3)]);
+    }
+}

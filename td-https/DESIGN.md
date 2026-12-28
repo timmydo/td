@@ -36,7 +36,8 @@ The session profile accepts only two paths, `/` and `/issue`, and the
 exact configured authority with optional `:443`, without chunking,
 content coding or Git protocol fields. `/` takes GET, which has no body,
 and POST with up to 1024 bytes. `/issue` takes only POST, with up to
-32 KiB, for a form that carries a text of some length or a list.
+385 KiB, for a form that carries a list or a text of up to 64 KiB, each byte
+of which a browser may send as six.
 Send `HTTPS=on`, `HTTP_HOST`, `HTTP_COOKIE`, `HTTP_ORIGIN` and, if
 present, `HTTP_SEC_FETCH_SITE`. Require a cookie name of at most 64
 bytes starting with `__Host-` and followed by one or more ASCII

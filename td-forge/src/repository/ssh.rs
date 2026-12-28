@@ -501,6 +501,7 @@ fn serve(
             objects,
             format,
             refs,
+            project,
             grant: &grant,
             actor,
             version,

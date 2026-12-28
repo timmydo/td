@@ -671,6 +671,10 @@ reviews again. After two rounds of `wait` ask the owner; an approval they
 gave stands meanwhile, and the branch lands once a push is reviewed without
 a `wait`. The notes of `approve` and `comment` hold nothing back.
 
+Before you end work on a pull request, read `reviews` once more, comments
+included: the owner writes there, and may hold the push until it is fixed
+(`td-forge/DESIGN.md`, "Comments on a PR").
+
 Nothing lands by itself while a review says `wait` or while the newest
 push has none. Neither stops the owner landing by hand: without a review,
 only the owner has then reviewed the change, and `landing-log` and the

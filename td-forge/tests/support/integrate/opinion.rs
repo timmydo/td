@@ -3,6 +3,8 @@ use super::*;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Stdio;
 
+#[path = "remarks.rs"]
+mod remarks;
 #[path = "reviewer.rs"]
 mod reviewer;
 #[path = "wanted.rs"]

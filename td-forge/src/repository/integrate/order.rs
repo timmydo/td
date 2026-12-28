@@ -34,6 +34,8 @@ struct Push {
     lost: bool,
     /// The owner lets it land by itself.
     approved: bool,
+    /// The owner asked for a fix with a remark.
+    fix: bool,
     /// A review asks for a fix.
     wait: bool,
     /// A review allows it, and none is awaited.
@@ -78,6 +80,8 @@ pub(super) enum Why {
     Large,
     Lost,
     Fix,
+    /// The owner asked for one with a remark.
+    Held,
     /// Nothing lands by itself now.
     Landing,
     Review,
@@ -102,6 +106,8 @@ impl Push {
             Ok(Turn::Result)
         } else if asked {
             Ok(Turn::Ready)
+        } else if self.fix {
+            Err(Why::Held)
         } else if self.wait {
             Err(Why::Fix)
         } else if exact && !self.landing {
@@ -226,6 +232,7 @@ impl std::fmt::Display for Said {
                 "Its check ended twice without a result: push again or retry it"
             }
             Self::Not(Why::Fix) => "No full check: a review asks for a fix. Push one",
+            Self::Not(Why::Held) => "No full check: the owner asked for a fix. Push one",
             Self::Not(Why::Landing) => "Waiting for automatic landing, which is paused or off",
             Self::Not(Why::Review) => "Waiting for a review that allows it",
         })
@@ -339,6 +346,7 @@ impl Push {
             asked: found.is_some_and(|f| f.asked),
             approved: mark.is_some(),
             wait: item.gate.wait,
+            fix: item.gate.held,
             reviewed: !item.gate.missing() && !standing::awaited(item.review),
             landing,
             waited_ms: 0,
@@ -651,7 +659,9 @@ pub(super) fn make_way(admission: &impl Reservations, path: &Path) -> Result<(),
         db.snapshot(|db| {
             let mut any = false;
             db.query("review_gates", &[], |r| {
-                any |= matches!(r.get(2), Some(Value::Bool(true)));
+                any |= [2, 4]
+                    .iter()
+                    .any(|at| matches!(r.get(*at), Some(Value::Bool(true))));
                 Ok::<_, Failure>(())
             })?;
             Ok(any)
@@ -663,7 +673,7 @@ pub(super) fn make_way(admission: &impl Reservations, path: &Path) -> Result<(),
     let queue = queue::select(admission, path, queue::View::Blockers)?;
     let marked = standing::marks(admission, path, &queue.items)?;
     let mut jobs = Vec::new();
-    for item in queue.items.iter().filter(|item| item.gate.wait) {
+    for item in queue.items.iter().filter(|item| item.gate.asks_fix()) {
         let mark = marked.1.iter().find(|m| m.consent.topic == item.name);
         let own = item.prepared.as_ref().map(|p| (&p.checks.full, false));
         let exact = mark.and_then(|m| m.waits.as_ref());
@@ -710,6 +720,7 @@ mod tests {
         lost: false,
         asked: false,
         approved: false,
+        fix: false,
         wait: false,
         reviewed: false,
         landing: true,
@@ -720,7 +731,7 @@ mod tests {
     #[test]
     fn each_state_has_its_turn_or_a_reason() {
         let mut seen = 0;
-        for bits in 0..1u32 << 9 {
+        for bits in 0..1u32 << 10 {
             let bit = |n: u32| bits >> n & 1 == 1;
             for due in [Due::Nothing, Due::Result, Due::Full, Due::Exact] {
                 let push = Push {
@@ -734,6 +745,7 @@ mod tests {
                     approved: bit(5),
                     reviewed: bit(6),
                     landing: bit(8),
+                    fix: bit(9),
                     waited_ms: 0,
                 };
                 let exact = due == Due::Exact;
@@ -747,6 +759,7 @@ mod tests {
                     (push.lost, Err(Why::Lost)),
                     (due == Due::Result, Ok(Turn::Result)),
                     (asked, Ok(Turn::Ready)),
+                    (push.fix, Err(Why::Held)),
                     (push.wait, Err(Why::Fix)),
                     (exact && !push.landing, Err(Why::Landing)),
                     (exact && !push.reviewed, Err(Why::Review)),
@@ -756,18 +769,18 @@ mod tests {
                     (true, Ok(Turn::Rest)),
                 ];
                 let want = rows.iter().find(|(fits, _)| *fits).unwrap().1;
-                assert_eq!(push.turn(), want, "{due:?} {bits:09b}");
+                assert_eq!(push.turn(), want, "{due:?} {bits:010b}");
                 // No wait brings back what has no turn.
                 let old = Push {
                     waited_ms: u64::MAX,
                     ..push
                 };
                 let later = want.map(|t| if t == Turn::Result { t } else { Turn::Ready });
-                assert_eq!(old.turn(), later, "{due:?} {bits:09b}");
+                assert_eq!(old.turn(), later, "{due:?} {bits:010b}");
                 seen += 1;
             }
         }
-        assert_eq!(seen, 4 << 9);
+        assert_eq!(seen, 4 << 10);
     }
 
     #[test]

@@ -422,7 +422,7 @@ pub(super) fn reopen((number, version): (u64, u64), actor: &str) -> Result<(), F
 }
 
 /// The branch as stored: `refs/heads/` may be left out. Main takes none.
-fn branch<'a>(name: &str, buf: &'a mut [u8]) -> Result<&'a str, Failure> {
+pub(super) fn branch<'a>(name: &str, buf: &'a mut [u8]) -> Result<&'a str, Failure> {
     let name =
         format_into(buf, format_args!("refs/heads/{}", short(name))).map_err(|_| Failure::Usage)?;
     if !refs::valid_branch(name) || name == integrate::MAIN {

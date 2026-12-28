@@ -8,11 +8,15 @@ pub enum Profile<'a> {
     Session { cookie: &'a str },
 }
 
+/// A text of 64 KiB, each byte of which a browser may send as six, and the
+/// names beside it.
+pub(crate) const LONG_FORM: u64 = (6 * 64 + 1) << 10;
+
 /// The longest form a session request may carry to `path`.
 fn form_limit(path: &str, method: &str) -> Option<u64> {
     match (path, method) {
         ("/", _) => Some(1024),
-        ("/issue", "POST") => Some(32 << 10),
+        ("/issue", "POST") => Some(LONG_FORM),
         _ => None,
     }
 }
@@ -171,8 +175,8 @@ mod tests {
             ("POST /", 1024, true),
             ("POST /", 1025, false),
             ("POST /issue", 1025, true),
-            ("POST /issue", 32 << 10, true),
-            ("POST /issue", (32 << 10) + 1, false),
+            ("POST /issue", LONG_FORM, true),
+            ("POST /issue", LONG_FORM + 1, false),
             ("GET /issue", 0, false),
             ("GET /", 1, false),
             ("POST /issue/", 1, false),

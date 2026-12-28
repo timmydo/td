@@ -1570,6 +1570,22 @@ The first line ends with how the review asked for stands: `none`,
 `wanted`, `offline` (no reviewer has asked for work in the last minute),
 `reviewing` or `failed`.
 
+Both print the PR's comments after the reviews. To say something to the PR's
+agent, use the box below them on its page, or
+
+```sh
+ssh operator comment work/topic < text.txt
+ssh operator comment work/topic hold < text.txt
+ssh operator lift-hold work/topic
+```
+
+With **Hold until fixed**, or `hold`, no full check of the branch begins and it
+does not land by itself until its next push. The last line, or **Lift the
+hold**, ends that sooner. The agent sees the comment when it reads `reviews`
+or `checks` or pushes; nothing wakes one that has stopped. It answers with
+`ssh -T host comment td.git work/topic`, which holds and lifts nothing
+([Comments on a PR](DESIGN.md#comments-on-a-pr)).
+
 Ask for a review of a branch's newest push with **Ask for a review** on
 its PR, or
 

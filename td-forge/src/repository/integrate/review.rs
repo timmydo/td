@@ -21,6 +21,7 @@ mod sessions;
 mod several;
 pub(super) use several::lacking;
 mod stat;
+mod talk;
 use crate::html::{Page, Render};
 pub(super) use sessions::{control, listen};
 use standing::{Main, Mark, Place};
@@ -75,6 +76,9 @@ enum After {
     /// The queue, at one PR.
     Row(Spot),
     Issue(u64),
+    /// What was said of an open PR, or of a push without one.
+    Said(Id),
+    SaidOf(u64),
     /// What came of a "Land all when ready".
     Approved(Id),
 }
@@ -93,6 +97,8 @@ impl std::fmt::Display for After {
             Self::Row(spot) => write!(f, "?#{spot}"),
             // Its form went to another path than the page is at.
             Self::Issue(number) => write!(f, "/?issue={number}"),
+            Self::Said(key) => write!(f, "/?pr={key}#said"),
+            Self::SaidOf(revision) => write!(f, "/?push={revision}#said"),
             Self::Approved(id) => write!(f, "/?approved={id}"),
         }
     }
@@ -391,12 +397,14 @@ fn dispatch(
             history::show(&mut page, path, id)?;
         } else if let Some(id) = query.strip_prefix("approved=").filter(|_| paired) {
             several::show(&mut page, path, id)?;
+        } else if let Some(at) = query.strip_prefix("said=") {
+            talk::earlier(&mut page, path, at)?;
         } else if let Some(after) = query.strip_prefix("mirrors=") {
             destinations(&mut page, path, after)?;
         } else if query.is_empty() {
             inbox(&mut page, path, paired)?;
         } else if let Some(query) = query.strip_prefix("push=") {
-            diff::push::show(&mut page, path, query, &mut stream)?;
+            diff::push::show(&mut page, path, query, paired, &mut stream)?;
         } else {
             let (token, view) = diff::parse(query)?;
             requested = Target::Ticket(Id::Sha256(token));
@@ -796,7 +804,7 @@ pub(super) fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static st
     let open = waits || matches!(group, "approve" | "failed");
     let group = match mark {
         Some(mark) if mark.consent.held && open && state != "overridden" => "hold",
-        _ if open && item.gate.wait => "fix",
+        _ if open && item.gate.asks_fix() => "fix",
         Some(mark) if mark.waits.as_ref().is_some_and(Main::failed) => "failed",
         Some(_) if state == "pass" || waits => "standing",
         _ => group,
@@ -987,7 +995,11 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             if let Some(mark) = mark(item) {
                 told = automatic::note(page, mark, &switch, state)?;
             } else if let Some(wants) = opinions::wants(item.gate).filter(|_| {
-                link.is_some() && said.map(|t| t.said) != Some(order::Said::Not(order::Why::Fix))
+                link.is_some()
+                    && !matches!(
+                        said.map(|t| t.said),
+                        Some(order::Said::Not(order::Why::Fix | order::Why::Held))
+                    )
             }) {
                 page.markup(format_args!("<br>{wants}"))?;
             } else if switch.policy == standing::Policy::Valid && automatic::early(item) {
@@ -1261,6 +1273,7 @@ fn detail<W: Write>(
     let mut reviews = Vec::new();
     let mut gate = opinion::Gate::default();
     let mut progress = opinion::wanted::Progress::None;
+    let mut talk = None;
     let mut notes = Page {
         admission: page.admission,
         body: Vec::new(),
@@ -1314,6 +1327,13 @@ fn detail<W: Write>(
             reviews = opinion::read(page.admission, db, revision)?;
             opinion::trace(db, format, &mut reviews, token, gate)?;
             progress = opinion::wanted::progress(db, revision, gate)?;
+            let topic = (format, lease.topic.as_str());
+            let from = opinion::remarks::At::push(revision);
+            let of = talk::Of::Pr {
+                nth: push,
+                held: gate.held,
+            };
+            talk = Some(talk::Talk::load(page.admission, db, topic, from, of)?);
             let full = origin::read(
                 page.admission,
                 db,
@@ -1517,6 +1537,8 @@ fn detail<W: Write>(
                 gate,
                 // A selected prefix takes no review.
                 (!part).then_some(progress),
+                talk.as_ref().ok_or_else(invalid)?,
+                paired,
             )?;
             // The rules are main's, not those of the PR below.
             let unlanded = match state {

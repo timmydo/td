@@ -281,6 +281,7 @@ pub(super) struct AgentPush<'a> {
     pub objects: Objects,
     pub format: Format,
     pub refs: Vec<Ref>,
+    pub project: &'a str,
     pub grant: &'a str,
     pub actor: &'a str,
     pub version: u64,
@@ -424,10 +425,38 @@ impl AgentPush<'_> {
             i += 1;
             reason
         });
+        if written.is_ok() {
+            self.tell(&orders, &reasons);
+        }
         match (first, written) {
             (Some(e), _) => Err(e),
             (None, Err(e)) if installed => Err(Failure::Committed(e)),
             (None, written) => Ok(written?),
+        }
+    }
+
+    // Name the comments on what a push replaced, on the pusher's terminal: a
+    // client of the protocol shows standard error as it is. The push stands,
+    // whether or not this can be told.
+    fn tell(&self, orders: &[Order], reasons: &[Option<&str>]) {
+        let done = orders.iter().zip(reasons).filter(|(order, reason)| {
+            reason.is_none() && order.old.is_some() && order.new.is_some()
+        });
+        for (Order { name, .. }, _) in done {
+            let Ok(Some(news)) = integrate::opinion::remarks::replaced(name) else {
+                continue;
+            };
+            let mut buf = [0; 1024];
+            let line = format_into(
+                &mut buf,
+                format_args!(
+                    "td-forge: {name} had {news}, on the push that this one replaces. Read them with: reviews {} {name}\n",
+                    self.project
+                ),
+            );
+            if let Ok(line) = line {
+                let _ = io::stderr().lock().write_all(line.as_bytes());
+            }
         }
     }
 

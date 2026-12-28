@@ -358,6 +358,7 @@ pub(super) const FORWARDED: &[&str] = &[
     "candidate-bundle",
     "submission-log",
     "comment",
+    "lift-hold",
     "request-changes",
     "feedback",
     "review-log",

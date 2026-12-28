@@ -140,7 +140,7 @@ fn words(
     } else if switch.policy != standing::Policy::Valid {
         page.text("Automatic landing is off: ")?;
         off(page, switch.policy)?;
-    } else if let (true, Some(group)) = (mark.gate.allowed && !mark.gate.wait, &mark.group) {
+    } else if let (true, Some(group)) = (!mark.gate.holds(), &mark.group) {
         together(page, group, mark.lack)?;
     } else {
         let waits = mark.wanting(state);

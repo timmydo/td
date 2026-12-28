@@ -15,6 +15,7 @@ pub(in crate::repository) const AGENT: &[&str] = &[
     "landing-log",
     "reviews",
     "review-request",
+    "comment",
 ];
 
 /// Printable ASCII, tabs and line feeds stay. Submitted code chose the rest.
@@ -60,7 +61,7 @@ fn waits(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> 
         _ if mark.wanting(state) == standing::PART => {
             write!(out, "The owner lands its first commits by hand")
         }
-        Some(group) if mark.gate.allowed && !mark.gate.wait => {
+        Some(group) if !mark.gate.holds() => {
             let others = group.more.saturating_add(1);
             let (did, then) = match group.check.state {
                 "pass" => (
@@ -163,8 +164,12 @@ pub(in crate::repository) fn agent<'a>(
         ("check-output", Some(job), None) => Ask::Output(checks::digest(job)?),
         ("landing-log", None, None) => Ask::Landed(0),
         ("landing-log", Some(after), None) => Ask::Landed(previous_number(after)?),
-        ("reviews", Some(topic), None) => {
-            return opinion::show(admission, path, Some(actor), topic, out);
+        ("reviews", Some(topic), before) if args.next().is_none() => {
+            let agent = Some(actor);
+            return opinion::show(admission, path, agent, topic, before, out);
+        }
+        ("comment", Some(topic), None) => {
+            return opinion::remarks::agent(admission, path, actor, topic, out);
         }
         ("review-request", Some(topic), None) => {
             return opinion::wanted::request(admission, path, Some(actor), topic, out);
@@ -211,8 +216,15 @@ pub(in crate::repository) fn agent<'a>(
                 "# branch push:tip state full full-job result result-job place after"
             )?;
             let shown = |item: &&queue::Item| all || receive::covers(&grant, &item.name);
+            let news = connect(|db| db.snapshot(|db| opinion::remarks::all_news(admission, db)))?;
             for item in look.queue.items.iter().filter(shown) {
                 show(item, &look, &mut out)?;
+                if let Some((_, news)) = news.iter().find(|(n, _)| *n == item.revision) {
+                    writeln!(out, "    {news}")?;
+                }
+                if item.gate.held {
+                    writeln!(out, "    The owner holds this push until it is fixed")?;
+                }
             }
             return Ok(out.flush()?);
         }
