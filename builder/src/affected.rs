@@ -27,11 +27,14 @@
 #![allow(clippy::indexing_slicing)] // grandfathered: pre-dates the rust-lint rules (AGENTS.md); remove when cleaned
 
 mod crate_view;
+mod judging;
 mod no_std;
 mod overlap;
+mod reads;
 mod shared_jobs;
 mod source_reads;
 mod step_keys;
+use reads::{class, Class, Reads};
 
 pub(crate) use crate::worktree_gc::{automatic_cache_gc, automatic_landed_gc};
 
@@ -869,7 +872,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // preflight runs the guard before any cargo command. It lives outside
     // every staged crate tree, so no recipe key holds it, and no build step,
     // build script or test opens it: it selects no crate legs
-    // (`changed_roster_crates`) and no recipe check (`check_scope`).
+    // (`narrow_cargo_commands`) and no recipe check (`check_scope`).
     if crate::allocation_guard::is_record(p) {
         sel.add_preflight("cargo-test");
         sel.add_note(
@@ -6007,7 +6010,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "104d459894a06ecd3bcd15587af667ae6ace8c775e3eff432da0500d5ec0563f";
+    "f574d8b9a17a11a8244e946a9ef9be2d5e937488fb404d698d781e55a021f194";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -6084,7 +6087,7 @@ fn builder_coupled(
     // (read, reader) edges the expanded text adds to the reader graph.
     let mut named: Vec<(String, String)> = Vec::new();
     for krate in &roster {
-        let scope = source_reads::Scope::Workspace(&roster, &krate.name);
+        let scope = (roster.as_slice(), krate.name.as_str());
         let (text, manifest, complete) = crate_reader_scope_inputs(root, krate, scope).ok()?;
         let manifest_couples = manifest.lines().map(manifest_line).any(|line| {
             may_couple_builder("", line) || line.contains("builder'") || line.contains("'builder")
@@ -7728,13 +7731,13 @@ fn crate_reader_files(root: &Path, reader: &GateCrate) -> Result<(Vec<PathBuf>, 
 fn crate_reader_scope_inputs(
     root: &Path,
     reader: &GateCrate,
-    scope: source_reads::Scope<'_>,
+    scope: (&[GateCrate], &str),
 ) -> Result<(String, String, bool), String> {
     let (files, manifest) = crate_reader_files(root, reader)?;
     let inactive = reader.native_fixture_feature.is_none()
         && source_reads::host_target_recipe_inactive(&manifest);
     let (text, complete) =
-        source_reads::consumer_inputs(root, &reader.name, files, inactive, scope)?;
+        source_reads::consumer_inputs(root, &reader.name, files, inactive, scope.0, scope.1)?;
     Ok((text, manifest, complete))
 }
 
@@ -7900,76 +7903,47 @@ fn crate_readers(root: &Path, roster: &[GateCrate]) -> Result<Vec<(String, Vec<S
     Ok(crate_reader_graph(root, roster)?.readers)
 }
 
-/// What a closure reads of a crate that names another: its source, its
-/// manifest and whether every local import of it was followed.
-struct ConsumerInputs {
-    source: source_reads::Source,
-    manifest: String,
-    complete: bool,
-}
-
-type Consumers = std::collections::BTreeMap<String, ConsumerInputs>;
-
 /// Kept by operations that hold the source tree still while selecting checks.
 #[derive(Default)]
 struct ReaderGraphMemo {
     root: Option<PathBuf>,
     roster: Vec<GateCrate>,
-    graph: CrateReaderGraph,
-    /// The consumers a closure has read.
-    consumers: Consumers,
-    /// The readers of each outside document asked about.
-    documents: Vec<(String, Vec<String>)>,
+    graph: Option<CrateReaderGraph>,
+    /// What the crates' legs read, once asked.
+    reads: Option<Reads>,
 }
 
 impl ReaderGraphMemo {
-    fn graph(&mut self, root: &Path, roster: &[GateCrate]) -> Result<&CrateReaderGraph, String> {
+    /// Drops what is held of another tree or roster.
+    fn hold(&mut self, root: &Path, roster: &[GateCrate]) {
         if self.root.as_deref() != Some(root) || self.roster != roster {
-            let graph = crate_reader_graph(root, roster)?;
             *self = Self {
                 root: Some(root.to_path_buf()),
                 roster: roster.to_vec(),
-                graph,
-                consumers: Consumers::new(),
-                documents: Vec::new(),
+                ..Self::default()
             };
         }
-        Ok(&self.graph)
     }
 
-    /// `graph`, and the consumers read for it so far.
-    fn closure(
-        &mut self,
-        root: &Path,
-        roster: &[GateCrate],
-    ) -> Result<(&CrateReaderGraph, &mut Consumers), String> {
-        self.graph(root, roster)?;
-        Ok((&self.graph, &mut self.consumers))
+    fn graph(&mut self, root: &Path, roster: &[GateCrate]) -> Result<&CrateReaderGraph, String> {
+        self.hold(root, roster);
+        if self.graph.is_none() {
+            self.graph = Some(crate_reader_graph(root, roster)?);
+        }
+        Ok(self.graph.as_ref().ok_or("the readers were not kept")?)
     }
 
-    fn document_readers(
+    fn reads(
         &mut self,
         admission: &allocation::Alloc,
         root: &Path,
         roster: &[GateCrate],
-        document: &str,
-    ) -> Result<&[String], String> {
-        self.graph(root, roster)?;
-        let at = match self.documents.iter().position(|(held, _)| held == document) {
-            Some(at) => at,
-            None => {
-                let readers = document_readers(admission, root, roster, document)?;
-                let held = allocation::string_in(admission, document).map_err(|_| String::new())?;
-                allocation::push_in(admission, &mut self.documents, (held, readers))
-                    .map_err(|_| String::new())?;
-                self.documents.len().saturating_sub(1)
-            }
-        };
-        Ok(self
-            .documents
-            .get(at)
-            .map(|(_, readers)| readers.as_slice())
-            .ok_or("a document's readers were not kept")?)
+    ) -> Result<&Reads, String> {
+        self.hold(root, roster);
+        if self.reads.is_none() {
+            self.reads = Some(Reads::of(admission, root, roster)?);
+        }
+        Ok(self.reads.as_ref().ok_or("the crates were not read")?)
     }
 }
 
@@ -8051,11 +8025,9 @@ fn regular_source(root: &Path, path: &str) -> bool {
     })
 }
 
-fn forge_only(root: &Path, changed: &[String], selected: &[String]) -> bool {
-    selected.iter().any(|c| c == "td-forge")
-        && selected
-            .iter()
-            .all(|c| matches!(c.as_str(), "td-forge" | "td-git"))
+fn forge_only(root: &Path, changed: &[String], selected: &[&str]) -> bool {
+    selected.contains(&"td-forge")
+        && selected.iter().all(|c| matches!(*c, "td-forge" | "td-git"))
         && changed.iter().all(|path| {
             let source = path.split_once('/').is_some_and(|(owner, file)| {
                 matches!(owner, "td-forge" | "td-git")
@@ -8118,12 +8090,12 @@ fn cargo_test_cmds(
 /// and the builder's tests read pinned source rosters. A path
 /// names the roster crate whose directory holds it; that crate's commands
 /// run, and so do those of every crate that READS it — closed transitively,
-/// since a reader of a reader saw the change too. Flat recipe definitions and
-/// builder files no crate leg observes owe the workspace commands; evaluator
-/// sources owe them and the crates naming the evaluator's tree. Anything
-/// the rule does not recognise — shared recipe machinery, a crate-leg builder
-/// source, shared engine code, an unmapped path, a `..`, an empty diff —
-/// takes the whole list, so every unknown fails safe.
+/// since a reader of a reader saw the change too. Builder files no crate leg
+/// observes owe the workspace commands; a file under one of `reads::NAMED`,
+/// recipes and the engine among them, owes them and its readers. Anything
+/// else — a crate-leg builder source, an engine file that judges steps, a path
+/// at the top of the tree, a `..`, an empty diff — takes the whole list, so
+/// every unknown fails safe.
 fn narrow_cargo_commands(
     admission: &allocation::Alloc,
     memo: Option<&mut ReaderGraphMemo>,
@@ -8132,97 +8104,73 @@ fn narrow_cargo_commands(
     changed: &[String],
 ) -> Result<Vec<CargoLeg>, String> {
     let mut all = cargo_test_cmds_all(admission, root)?;
-    let Some(mut selected) = changed_roster_crates(roster, changed) else {
+    if changed.is_empty() {
         return Ok(all);
-    };
+    }
     let mut own = ReaderGraphMemo::default();
     let memo = memo.unwrap_or(&mut own);
-    for document in changed.iter().filter(|p| outside_document(roster, p)) {
-        for reader in memo.document_readers(admission, root, roster, document)? {
-            push_unique(&mut selected, reader);
-        }
-    }
-    let private_compositor = selected.iter().any(|s| s == "td-compositor")
+    let private_compositor = changed.iter().any(|p| p.starts_with("td-compositor/"))
         && changed.iter().all(|p| {
             PRIVATE_COMPOSITOR_SOURCES.contains(&p.as_str())
                 || (p.starts_with("td-agent/src/") && p.ends_with(".rs"))
         });
-    if private_compositor {
-        if !changed.iter().all(|p| regular_source(root, p))
-            || compositor_source_reader(root, roster, changed)?
+    if private_compositor
+        && (!changed.iter().all(|p| regular_source(root, p))
+            || compositor_source_reader(root, roster, changed)?)
+    {
+        return Ok(all);
+    }
+    let reads = memo.reads(admission, root, roster)?;
+    let mut marked = reads.nodes(admission)?;
+    for path in changed {
+        match class(roster, path) {
+            Class::Shared => return Ok(all),
+            Class::Builder if !builder_workspace_only(path) => return Ok(all),
+            Class::Builder | Class::Nothing => {}
+            // Only the native commands launch this checkout's compositor.
+            Class::Crate(_) if private_compositor && path.starts_with("td-compositor/") => {}
+            Class::Crate(_) | Class::Outside => reads.mark(roster, path, &mut marked),
+        }
+    }
+    reads.spread(&mut marked);
+    let mut selected: Vec<&str> = Vec::new();
+    for (at, krate) in roster.iter().enumerate() {
+        if Reads::selects(&marked, at) || (private_compositor && krate.name == "td-compositor") {
+            allocation::push_in(admission, &mut selected, krate.name.as_str())
+                .map_err(|_| String::new())?;
+        }
+    }
+    let mail = matches!(selected.as_slice(), ["td-mta"]);
+    let forge = forge_only(root, changed, &selected);
+    if mail || forge {
+        let graph = memo.graph(root, roster)?;
+        let readers = &graph.readers;
+        if (mail && !pinned_edges(readers, "td-mta", MAIL_EDGES))
+            || (forge
+                && (graph.recipe_definitions
+                    || graph
+                        .evaluator_readers
+                        .iter()
+                        .any(|c| matches!(c.as_str(), "td-forge" | "td-git"))
+                    || !all.iter().any(|cmd| {
+                        cmd.action == CargoAction::NoStd && cmd.member_name() == Some("td-git")
+                    })
+                    || all.iter().any(|cmd| {
+                        cmd.action == CargoAction::NoStd && cmd.member_name() == Some("td-forge")
+                    })
+                    || !FORGE_EDGES
+                        .iter()
+                        .all(|(name, pins)| pinned_edges(readers, name, pins))))
         {
             return Ok(all);
         }
-        selected.retain(|s| s != "td-compositor");
-        if selected.is_empty() {
-            // Only the native commands launch this checkout's compositor.
-            all.retain(|cmd| {
-                matches!(cmd.member_name(), None | Some("td-compositor"))
-                    || cmd.action == CargoAction::Native
-            });
-            return Ok(all);
+    }
+    all.retain(|cmd| match cmd.member_name() {
+        Some(c) => {
+            selected.contains(&c) || (private_compositor && cmd.action == CargoAction::Native)
         }
-    }
-    let (graph, consumers) = memo.closure(root, roster)?;
-    if changed.iter().any(|p| recipe_definition(p)) && graph.recipe_definitions {
-        return Ok(all);
-    }
-    if changed
-        .iter()
-        .any(|p| CONTROL_ENGINE_SOURCES.contains(&p.as_str()))
-        && (changed
-            .iter()
-            .any(|p| CONTROL_ENGINE_SOURCES.contains(&p.as_str()) && !regular_source(root, p))
-            || control_engine_reader(root, roster)?)
-    {
-        return Ok(all);
-    }
-    if changed.iter().any(|p| evaluator_source(p)) {
-        for reader in &graph.evaluator_readers {
-            push_unique(&mut selected, reader);
-        }
-    }
-    let readers = &graph.readers;
-    close_over_changed_readers(root, roster, &mut selected, readers, consumers, changed)?;
-    if private_compositor {
-        // The agent's own readers still close over the entire graph,
-        // including the compositor if the agent independently reaches it.
-        push_unique(&mut selected, "td-compositor");
-    }
-    let mail = matches!(selected.as_slice(), [only] if only == "td-mta");
-    let forge = forge_only(root, changed, &selected);
-    if (mail && !pinned_edges(readers, "td-mta", MAIL_EDGES))
-        || (forge
-            && (graph.recipe_definitions
-                || graph
-                    .evaluator_readers
-                    .iter()
-                    .any(|c| matches!(c.as_str(), "td-forge" | "td-git"))
-                || !all.iter().any(|cmd| {
-                    cmd.action == CargoAction::NoStd && cmd.member_name() == Some("td-git")
-                })
-                || all.iter().any(|cmd| {
-                    cmd.action == CargoAction::NoStd && cmd.member_name() == Some("td-forge")
-                })
-                || !FORGE_EDGES
-                    .iter()
-                    .all(|(name, pins)| pinned_edges(readers, name, pins))))
-    {
-        return Ok(all);
-    }
-    // If selection names an unknown crate keep all legs.
-    if selected
-        .iter()
-        .all(|s| all.iter().any(|c| c.member_name() == Some(s.as_str())))
-    {
-        all.retain(|cmd| match cmd.member_name() {
-            Some(c) => {
-                selected.iter().any(|s| s == c)
-                    || (private_compositor && cmd.action == CargoAction::Native)
-            }
-            None => !forge || cmd.action == CargoAction::Format,
-        });
-    }
+        None => !forge || cmd.action == CargoAction::Format,
+    });
     Ok(all)
 }
 
@@ -8239,7 +8187,9 @@ fn narrow_cargo_commands(
 const CRATE_LEG_SOURCES: &[&str] = &[
     "builder/src/allocation_guard.rs",
     "builder/src/affected/crate_view.rs",
+    "builder/src/affected/judging.rs",
     "builder/src/affected/no_std.rs",
+    "builder/src/affected/reads.rs",
     "builder/src/affected/source_reads.rs",
     "builder/src/affected/step_keys.rs",
     "builder/src/affected.rs",
@@ -8286,11 +8236,8 @@ fn compositor_source_reader(
         if reader.name == "td-compositor" {
             continue;
         }
-        let (text, manifest, complete) = crate_reader_scope_inputs(
-            root,
-            reader,
-            source_reads::Scope::Workspace(roster, "td-compositor"),
-        )?;
+        let (text, manifest, complete) =
+            crate_reader_scope_inputs(root, reader, (roster, "td-compositor"))?;
         // Metadata for sparse reviews stages the entire directory.
         let dependency = manifest
             .lines()
@@ -8393,100 +8340,6 @@ fn uncertain_compositor_path(reader: &str, before: &str, after: &str) -> bool {
     }
 }
 
-/// Control-plane modules outside the crate-leg drivers and the engine
-/// modules mounted by roster crates. Any new roster read cancels this rule.
-const CONTROL_ENGINE_SOURCES: &[&str] = &[
-    "engine/src/application_spec.rs",
-    "engine/src/build_step.rs",
-    "engine/src/debian_root.rs",
-    "engine/src/dynamic_application.rs",
-    "engine/src/local_source.rs",
-    "engine/src/ostree_deploy.rs",
-];
-
-/// Check compiled imports as well as the ordinary roster walk, but pay
-/// for this scan only when an engine exemption would actually be used.
-fn control_engine_reader(root: &Path, roster: &[GateCrate]) -> Result<bool, String> {
-    for reader in roster {
-        let (text, manifest, complete) = crate_reader_scope_inputs(
-            root,
-            reader,
-            source_reads::Scope::Workspace(roster, "engine"),
-        )?;
-        if !complete
-            || may_read_control_engine(&reader.name, &text)
-            || manifest
-                .lines()
-                .map(manifest_line)
-                .any(|line| may_read_control_engine("", line))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn may_read_control_engine(reader: &str, text: &str) -> bool {
-    let quoted = joined_quoted(text);
-    if [text, quoted.as_str()].iter().any(|t| {
-        CONTROL_ENGINE_SOURCES
-            .iter()
-            .any(|path| path.rsplit('/').next().is_some_and(|name| t.contains(name)))
-    }) || source_reads::concat_matches(text, |joined| {
-        joined.ends_with("/engine") || joined == "engine" || ambiguous_engine_path(joined)
-    }) {
-        return true;
-    }
-    // Pin existing bare literals (an oracle label and two source fixtures).
-    // Another component may be joined to a runtime filename.
-    if text.contains("\"engine\"") {
-        let known = match reader {
-            "td-db" => "Oracle::Engine => \"engine\",",
-            "td-jail" => "\"td-busd\"\n                        } else {\n                            \"engine\"",
-            "td-util" => "_ => (\"engine\", *file),",
-            _ => return true,
-        };
-        if !text.contains(known) || text.matches("\"engine\"").count() != 1 {
-            return true;
-        }
-    }
-    // Review metadata stages the directory, independently of what Cargo reads.
-    (text.contains("/engine\"") && !text.trim_start().starts_with("source-inputs = "))
-        || ambiguous_engine_path(text)
-}
-
-fn ambiguous_engine_path(text: &str) -> bool {
-    if text.contains("engine\\") {
-        return true;
-    }
-    text.split("engine/").skip(1).any(|tail| {
-        let Some((path, _)) = tail.split_once('"') else {
-            return true;
-        };
-        let Some(file) = path
-            .trim_end_matches('\\')
-            .strip_prefix("src/")
-            .and_then(|p| p.strip_suffix(".rs"))
-        else {
-            return true;
-        };
-        file == "lib"
-            || file.is_empty()
-            || !file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
-}
-
-/// The flat recipe registry compiles definitions in the workspace; target
-/// builds remain covered by the separately scoped recipe-checks gate. The
-/// evaluator is a workspace binary too, and owes beyond its workspace legs
-/// only the crates that read its sources.
-fn workspace_only_change(p: &str) -> bool {
-    builder_workspace_only(p)
-        || CONTROL_ENGINE_SOURCES.contains(&p)
-        || recipe_definition(p)
-        || evaluator_source(p)
-}
-
 /// A document no roster crate holds.
 fn outside_document(roster: &[GateCrate], path: &str) -> bool {
     path.ends_with(".md")
@@ -8496,354 +8349,18 @@ fn outside_document(roster: &[GateCrate], path: &str) -> bool {
             .is_some_and(|(owner, _)| roster.iter().any(|c| c.name == owner))
 }
 
-/// What decides whether a crate may read a document: its sources, with what
-/// they mount, and its manifest.
-struct DocumentScan {
-    text: String,
-    manifest: String,
-    complete: bool,
-}
-
-impl DocumentScan {
-    fn of(root: &Path, roster: &[GateCrate], reader: &GateCrate) -> Result<Self, String> {
-        let (text, manifest, complete) =
-            crate_reader_scope_inputs(root, reader, source_reads::Scope::Workspace(roster, ""))?;
-        Ok(Self {
-            text,
-            manifest,
-            complete,
-        })
+/// The roster crates `paths` lie in, in first-seen order, or None where one
+/// lies in none or holds a `..`: `td-review/../td-sh/x.rs` starts with one
+/// crate and names another (git never emits one, so it is reachable only
+/// through `--path`).
+fn crates_of(roster: &[GateCrate], paths: &[String]) -> Option<Vec<String>> {
+    let mut found: Vec<String> = Vec::new();
+    for path in paths {
+        let (owner, _) = path.split_once('/').filter(|_| !path.contains(".."))?;
+        let owner = roster.iter().find(|c| c.name == owner)?;
+        push_unique(&mut found, &owner.name);
     }
-
-    /// `document`'s name or top directory is in them, or they cannot be
-    /// scanned completely.
-    fn may_read(&self, admission: &allocation::Alloc, document: &str) -> Result<bool, String> {
-        Ok(!self.complete
-            || may_read_document(&self.text, document)
-            || concat_may_read(admission, &self.text, document)?
-            || self
-                .manifest
-                .lines()
-                .map(manifest_line)
-                .any(|line| may_read_document(line, document)))
-    }
-}
-
-/// The crates that may read `document`.
-fn document_readers(
-    admission: &allocation::Alloc,
-    root: &Path,
-    roster: &[GateCrate],
-    document: &str,
-) -> Result<Vec<String>, String> {
-    let mut readers = Vec::new();
-    for reader in roster {
-        if DocumentScan::of(root, roster, reader)?.may_read(admission, document)? {
-            push_unique(&mut readers, &reader.name);
-        }
-    }
-    Ok(readers)
-}
-
-/// Whether a `concat!` call of `text` may put the document's name, its top
-/// directory or a document's extension together: its literals joined, with
-/// a quote for every other argument. A call this cannot follow may.
-fn concat_may_read(
-    admission: &allocation::Alloc,
-    text: &str,
-    document: &str,
-) -> Result<bool, String> {
-    let mut joined = String::new();
-    for tail in text.split("concat!").skip(1) {
-        joined.clear();
-        if !join_concat(admission, tail.trim_start(), &mut joined)?
-            || may_read_document(&joined, document)
-            || joined.split('"').any(|part| part == "md")
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The arguments of the `concat!` call whose delimiter starts `tail`, or
-/// false where it does not end as one.
-fn join_concat(
-    admission: &allocation::Alloc,
-    tail: &str,
-    joined: &mut String,
-) -> Result<bool, String> {
-    let mut depth = 0usize;
-    let mut at = 0usize;
-    while let Some(rest) = tail.get(at..) {
-        let Some(c) = rest.chars().next() else {
-            break;
-        };
-        let literal = matches!(c, '"' | 'r' | 'b')
-            .then(|| td_engine::embed_scan::string_literal_span(rest))
-            .flatten();
-        let (part, len) = match (literal, c) {
-            (Some((body, len)), _) => (if depth == 1 { body } else { "" }, len),
-            (None, '(' | '[' | '{') => {
-                depth = depth.saturating_add(1);
-                ("", 1)
-            }
-            (None, ')' | ']' | '}') => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Ok(true);
-                }
-                // A nested call's value takes its place.
-                ("\"", 1)
-            }
-            (None, '\'') => match td_engine::embed_scan::char_literal_len(rest) {
-                len @ 3.. => (rest.get(1..len.saturating_sub(1)).unwrap_or(""), len),
-                _ => ("\"", 1),
-            },
-            (None, _) => ("", c.len_utf8()),
-        };
-        if depth == 0 {
-            break;
-        }
-        allocation::push_str_in(admission, joined, part).map_err(|_| String::new())?;
-        at = at.saturating_add(len.max(1));
-    }
-    Ok(false)
-}
-
-/// Whether `text` names the document or its top directory, or holds a
-/// document's extension apart from a name.
-fn may_read_document(text: &str, document: &str) -> bool {
-    let name = document.rsplit('/').next().unwrap_or(document);
-    text.contains(name)
-        || document
-            .split_once('/')
-            .is_some_and(|(top, _)| names_directory(text, top))
-        || ["\"md\"", "'md'"].iter().any(|part| text.contains(part))
-        || text.match_indices(".md").any(|(at, _)| {
-            !text
-                .get(..at)
-                .and_then(|s| s.bytes().next_back())
-                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
-}
-
-/// `dir` as a whole path component: `net/` and `"net"`, not `td-net/`.
-fn names_directory(text: &str, dir: &str) -> bool {
-    let edge = |b: Option<u8>| matches!(b, None | Some(b'/' | b'"' | b'\''));
-    text.match_indices(dir).any(|(at, _)| {
-        edge(text.get(..at).and_then(|s| s.bytes().next_back()))
-            && edge(
-                text.get(at.saturating_add(dir.len())..)
-                    .and_then(|s| s.bytes().next()),
-            )
-    })
-}
-
-/// `td-recipe-eval`'s own tree: its entry file and the `td_recipe_eval`
-/// modules, checks and fixtures beside it.
-fn evaluator_source(p: &str) -> bool {
-    p.strip_prefix("recipes/src/bin/")
-        .is_some_and(|rest| rest == "td-recipe-eval.rs" || rest.starts_with("td_recipe_eval/"))
-}
-
-fn recipe_definition(p: &str) -> bool {
-    let Some(stem) = p.strip_prefix("recipes/src/recipes/").and_then(|file| {
-        file.strip_suffix(".rs")
-            .or_else(|| file.strip_suffix(".config"))
-    }) else {
-        return false;
-    };
-    stem.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !matches!(stem, "crate" | "self" | "super")
-}
-
-/// The roster crates a change is confined to, in first-seen order, or None
-/// where any path is neither inside one nor workspace-only: shared recipes,
-/// shared engine code, a crate-leg builder source, an unmapped file, an
-/// empty diff, or a `..`. Refuse traversal rather than resolve it, since
-/// `td-review/../td-sh/x.rs` starts with
-/// one crate and names another (git never emits one, so it is reachable only
-/// through `--path`). A workspace-only path, or the allocation debt
-/// inventory, or a document outside the crates, selects no crate, so a diff
-/// of only those is `Some` of none: the workspace legs alone.
-fn changed_roster_crates(roster: &[GateCrate], changed: &[String]) -> Option<Vec<String>> {
-    let mut selected: Vec<String> = Vec::new();
-    let mut workspace_only = false;
-    let mut inventory = false;
-    for p in changed {
-        if p.contains("..") {
-            return None;
-        }
-        if p == "net/src/infra/syntax.rs" {
-            push_unique(&mut selected, "td-infra");
-            continue;
-        }
-        // The workspace's tests read the whole tree. The narrowing adds the
-        // crates that may read the document.
-        if workspace_only_change(p) || outside_document(roster, p) {
-            workspace_only = true;
-            continue;
-        }
-        // The guard runs before every cargo command; it owes nothing more,
-        // and does not cost a narrowed crate its workspace exemption.
-        if crate::allocation_guard::is_record(p) {
-            inventory = true;
-            continue;
-        }
-        // The separator matters: `td-reviewer/x` is not `td-review/x`.
-        let owner = roster
-            .iter()
-            .find(|c| p.starts_with(&c.name) && p.as_bytes().get(c.name.len()) == Some(&b'/'))?;
-        push_unique(&mut selected, &owner.name);
-    }
-    (workspace_only || inventory || !selected.is_empty()).then_some(selected)
-}
-
-/// A changed source file: an existing `.rs` file under `owner`'s `src/` or
-/// `tests/`. Any other path may decide more than its own text.
-fn exact_source(root: &Path, owner: &str, path: &str) -> bool {
-    path.strip_prefix(owner)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|rest| rest.starts_with("src/") || rest.starts_with("tests/"))
-        && path.ends_with(".rs")
-        && root.join(path).is_file()
-}
-
-/// How far a file named past the first hop is followed, when every path of
-/// `changed` is an exact source file of a roster crate, an evaluator source
-/// that still exists, or owes the workspace alone: a crate that reads one of
-/// the last kind takes every command before this. None for any other path.
-fn beyond_first_hop<'a>(
-    root: &Path,
-    roster: &'a [GateCrate],
-    changed: &[String],
-) -> Option<source_reads::Beyond<'a>> {
-    let mut evaluator = false;
-    for path in changed {
-        if outside_document(roster, path) {
-            return None;
-        }
-        let (owner, _) = path.split_once('/')?;
-        if roster.iter().any(|c| c.name == owner) {
-            if !exact_source(root, owner, path) {
-                return None;
-            }
-        } else if evaluator_source(path) {
-            if !path.ends_with(".rs") || !regular_source(root, path) {
-                return None;
-            }
-            evaluator = true;
-        } else if !(workspace_only_change(path) || crate::allocation_guard::is_record(path)) {
-            return None;
-        }
-    }
-    Some(source_reads::Beyond { roster, evaluator })
-}
-
-/// The first hop from changed source files (`exact_source`) reaches only
-/// the consumers those files reach. A consumer that links an affected
-/// crate, runs its tool or finds its files at run time sees its whole
-/// output, at any distance. One that only compiles in or embeds named
-/// files sees those files: past the first hop it is affected when they,
-/// followed through every crate, reach a changed one.
-fn close_over_changed_readers(
-    root: &Path,
-    roster: &[GateCrate],
-    selected: &mut Vec<String>,
-    readers: &[(String, Vec<String>)],
-    inputs: &mut Consumers,
-    changed: &[String],
-) -> Result<(), String> {
-    // A path outside the crates may have selected any of them, for more
-    // than the crate's own changed files.
-    let own = changed.iter().all(|p| {
-        p.split_once('/')
-            .is_some_and(|(owner, _)| roster.iter().any(|c| c.name == owner))
-            || crate::allocation_guard::is_record(p)
-            || (workspace_only_change(p) && !evaluator_source(p) && !outside_document(roster, p))
-    });
-    let mut pending: Vec<(String, bool)> = selected.iter().map(|s| (s.clone(), own)).collect();
-    let mut full = Vec::new();
-    let beyond = beyond_first_hop(root, roster, changed);
-    while let Some((donor, precise)) = pending.pop() {
-        if full.contains(&donor) {
-            continue;
-        }
-        let prefix = format!("{donor}/");
-        let paths: Vec<String> = changed
-            .iter()
-            .filter(|p| p.starts_with(&prefix))
-            .cloned()
-            .collect();
-        let precise =
-            precise && !paths.is_empty() && paths.iter().all(|p| exact_source(root, &donor, p));
-        if !precise {
-            full.push(donor.clone());
-        }
-        let scope = match (precise, &beyond) {
-            (true, _) => Some((paths.as_slice(), None)),
-            (false, Some(beyond)) => Some((changed, Some(beyond))),
-            (false, None) => None,
-        };
-        for (_, consumers) in readers.iter().filter(|(name, _)| name == &donor) {
-            for consumer in consumers {
-                let Some(reader) = roster.iter().find(|c| c.name == *consumer) else {
-                    return Err(format!("reader {consumer} is outside the crate roster"));
-                };
-                // Owed in full already, and so are its own readers.
-                if full.contains(consumer)
-                    || pending
-                        .iter()
-                        .any(|(name, precise)| name == consumer && !precise)
-                {
-                    continue;
-                }
-                if mail_client(consumer, &donor) && paths.is_empty() {
-                    continue;
-                }
-                let whole = reader.path_dependencies.contains(&donor)
-                    || (reader.native_compositor_tests && donor == "td-compositor")
-                    || mail_fixture(consumer, &donor)
-                    || mail_client(consumer, &donor);
-                if let Some((files, beyond)) = scope.filter(|_| !whole) {
-                    if !inputs.contains_key(consumer) {
-                        let (text, manifest, complete) =
-                            crate_reader_scope_inputs(root, reader, source_reads::Scope::Roster)?;
-                        inputs.insert(
-                            consumer.clone(),
-                            ConsumerInputs {
-                                source: source_reads::Source::new(text),
-                                manifest,
-                                complete,
-                            },
-                        );
-                    }
-                    let Some(read) = inputs.get(consumer) else {
-                        return Err(format!("missing reader inputs for {consumer}"));
-                    };
-                    if read.complete
-                        && !manifest_names(&read.manifest, &donor)
-                        && !source_reads::may_read_changed(
-                            root,
-                            &read.source,
-                            &donor,
-                            files,
-                            beyond,
-                        )?
-                    {
-                        continue;
-                    }
-                }
-                push_unique(selected, consumer);
-                pending.push((consumer.clone(), false));
-            }
-        }
-    }
-    Ok(())
+    Some(found)
 }
 
 #[cfg(test)]
@@ -8909,7 +8426,7 @@ fn check_scope(root: &Path, changed: &[String], targets: &[String]) -> Option<Ve
     let mut crates = if rest.is_empty() {
         Vec::new()
     } else {
-        changed_roster_crates(&roster, &rest)?
+        crates_of(&roster, &rest)?
     };
     if !sources.is_empty() {
         crates.push(RECIPE_SOURCES.trim_end_matches('/').to_string());
@@ -10941,7 +10458,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let changed = ["td-aa/Cargo.toml".to_string()];
+        let changed = ["td-aa/src/lib.rs".to_string()];
         let admission = allocation::Alloc::UNLIMITED;
         let mut render = ReaderGraphMemo::default();
         let mut journal = ReaderGraphMemo::default();
@@ -10949,8 +10466,8 @@ mod tests {
         assert!(output.contains("td-bb/Cargo.toml"), "{output}");
         let address = |owner: &ReaderGraphMemo| {
             assert_eq!(owner.root.as_deref(), Some(one.as_path()));
-            assert_eq!(owner.graph.readers.len(), 2);
-            owner.graph.readers.as_ptr()
+            assert!(owner.graph.is_none());
+            owner.reads.as_ref().unwrap().parts()
         };
         let held = address(&render);
         cleared_preflights(
@@ -10986,21 +10503,23 @@ mod tests {
         assert_eq!(journal.graph(&two, &roster[..1]).unwrap().readers.len(), 1);
         assert_eq!(render.graph(&one, &roster).unwrap().readers[0].1, ["td-bb"]);
 
-        // A closure reads a consumer once, and never for another tree.
-        assert!(render.consumers.is_empty());
-        let mut read = |held: &str| {
+        // The crates are read once, and again for another tree.
+        render = ReaderGraphMemo::default();
+        let mut read = |root: &Path| {
             let output =
-                super::path_output(&admission, Some(&mut render), &one, "td-aa/src/lib.rs");
-            assert!(output.contains("td-bb/Cargo.toml"), "{output}");
-            assert_eq!(render.consumers.len(), 1);
-            let bb = render.consumers.get_mut("td-bb").unwrap();
-            assert!(bb.manifest.ends_with(held), "{}", bb.manifest);
-            bb.manifest.push_str("# held\n");
+                super::path_output(&admission, Some(&mut render), root, "td-aa/src/lib.rs");
+            assert!(output.contains("td-aa/Cargo.toml"), "{output}");
+            let reads: *const Reads = render.reads.as_ref().unwrap();
+            let parts = render.reads.as_ref().unwrap().parts();
+            (reads, parts, output.contains("td-bb/Cargo.toml"))
         };
-        read("version = \"0.1.0\"\n");
-        read("# held\n");
-        render.graph(&two, &roster).unwrap();
-        assert!(render.consumers.is_empty());
+        let first = read(&one);
+        assert!(first.2);
+        assert_eq!(read(&one), first);
+        assert!(!read(&two).2);
+        assert!(render.graph.is_none());
+        render.graph(&one, &roster).unwrap();
+        assert!(render.reads.is_none());
     }
 
     /// The one-pass scan finds exactly the crate directories the one-name
@@ -13829,143 +13348,7 @@ mod tests {
         // td-cc embeds one file of td-aa, which reaches no changed one.
         assert_eq!(selected("td-aa/src/shared.rs"), ["td-aa", "td-bb", "td-dd"]);
         assert_eq!(selected("td-aa/src/other.rs"), ["td-aa", "td-dd"]);
-        assert_eq!(
-            selected("td-aa/Cargo.toml"),
-            ["td-aa", "td-bb", "td-cc", "td-dd"]
-        );
-    }
-
-    /// td-aa changes, td-bb embeds its `src/shared.rs` through
-    /// `src/link.rs` and links nothing, td-ee embeds it in `src/other.rs`,
-    /// which its `src/mid.rs` reads at run time, and td-cc has `source` with
-    /// `dependency`. Whether a change to `td-aa/src/shared.rs`, with
-    /// `also`, selects td-cc.
-    fn second_hop_selects(link: &str, source: &str, dependency: &str, also: &[&str]) -> bool {
-        let root = crate::test_temp::TempDir::new("td-reader-second-hop").unwrap();
-        for (name, source, dependency) in [
-            ("td-aa", "pub fn value() {}\n", ""),
-            ("td-bb", "include_str!(\"link.rs\");\n", ""),
-            ("td-ee", "#[path = \"mid.rs\"]\nmod mid;\n", ""),
-            ("td-zz", "pub fn value() {}\n", ""),
-            ("td-cc", source, dependency),
-        ] {
-            std::fs::create_dir_all(root.join(name).join("src")).unwrap();
-            std::fs::write(
-                root.join(name).join("Cargo.toml"),
-                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependency}"),
-            )
-            .unwrap();
-            std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
-        }
-        std::fs::write(root.join("td-aa/src/shared.rs"), "fn value() {}\n").unwrap();
-        std::fs::write(root.join("td-bb/src/link.rs"), link).unwrap();
-        std::fs::write(root.join("td-bb/src/plain.rs"), "fn value() {}\n").unwrap();
-        let other = "include_str!(\"../../td-aa/src/shared.rs\");\n";
-        std::fs::write(root.join("td-ee/src/other.rs"), other).unwrap();
-        let mid = "fn f() { std::fs::read(\"../td-ee/src/other.rs\"); }\n";
-        std::fs::write(root.join("td-ee/src/mid.rs"), mid).unwrap();
-        let mut paths = vec!["td-aa/src/shared.rs".to_string()];
-        paths.extend(also.iter().map(|p| p.to_string()));
-        let cmds = cargo_test_cmds(&root, &paths).unwrap();
-        let has = |name| cmds.iter().any(|c| cmd_manifest_crate(c) == Some(name));
-        assert!(has("td-aa") && has("td-bb"), "{cmds:?}");
-        has("td-cc")
-    }
-
-    #[test]
-    fn a_reader_past_the_first_hop_is_selected_by_the_files_it_names() {
-        const EMBEDS: &str = "include_str!(\"../../td-aa/src/shared.rs\");\n";
-        const PLAIN: &str = "include_str!(\"../../td-bb/src/plain.rs\");\n";
-        const LINK: &str = "include_str!(\"../../td-bb/src/link.rs\");\n";
-        let dependency = "[dependencies]\ntd-bb = { path = \"../td-bb\" }\n";
-        // The named file reaches the changed one, or does not.
-        assert!(second_hop_selects(EMBEDS, LINK, "", &[]));
-        assert!(!second_hop_selects(EMBEDS, PLAIN, "", &[]));
-        // It finds the changed one, or its directory, at run time.
-        for read in [
-            "fn f() { std::fs::read(\"../td-aa/src/shared.rs\"); }\n",
-            "fn f() { std::fs::read_dir(root.join(\"td-aa/src\")); }\n",
-        ] {
-            assert!(second_hop_selects(read, LINK, "", &[]), "{read}");
-            assert!(!second_hop_selects(read, PLAIN, "", &[]), "{read}");
-        }
-        // The way leads through a third crate, read at run time by the
-        // named file or by one that file embeds.
-        for link in [
-            "fn f() { std::fs::read(\"../td-ee/src/other.rs\"); }\n",
-            "include_str!(\"../../td-ee/src/mid.rs\");\n",
-        ] {
-            assert!(second_hop_selects(link, LINK, "", &[]), "{link}");
-        }
-        // It links the affected crate, or reads its files at run time.
-        assert!(second_hop_selects(EMBEDS, "fn f() {}\n", dependency, &[]));
-        let runtime = "fn f() { std::fs::read(\"../td-bb/src/plain.rs\"); }\n";
-        assert!(second_hop_selects(EMBEDS, runtime, "", &[]));
-        // A changed path beyond source text, in any crate or the evaluator,
-        // keeps the later hops whole; one that owes the workspace alone, or
-        // an evaluator source no named file finds, does not.
-        for path in [
-            "td-aa/Cargo.toml",
-            "td-aa/src/gone.rs",
-            "td-zz/Cargo.toml",
-            "td-zz/src/gone.rs",
-            "recipes/src/bin/td_recipe_eval/gone.rs",
-        ] {
-            assert!(second_hop_selects(EMBEDS, PLAIN, "", &[path]), "{path}");
-        }
-        for path in ["builder/src/main.rs", "recipes/src/recipes/td-boot.rs"] {
-            assert!(!second_hop_selects(EMBEDS, PLAIN, "", &[path]), "{path}");
-        }
-    }
-
-    /// td-aa reads the evaluator in a file td-cc embeds. The evaluator's
-    /// change reaches td-cc whether or not td-aa changes elsewhere too.
-    #[test]
-    fn a_crate_selected_from_outside_keeps_its_readers_when_it_changes_too() {
-        let root = crate::test_temp::TempDir::new("td-reader-outside").unwrap();
-        let reads = "fn f() { std::fs::read(\"../recipes/src/bin/td_recipe_eval/a.rs\"); }\n";
-        for (path, text) in [
-            ("td-aa/Cargo.toml", "[package]\nname = \"td-aa\"\n"),
-            ("td-aa/src/lib.rs", "include!(\"reads.rs\");\n"),
-            ("td-aa/src/reads.rs", reads),
-            ("td-aa/src/other.rs", "fn value() {}\n"),
-            ("td-cc/Cargo.toml", "[package]\nname = \"td-cc\"\n"),
-            (
-                "td-cc/src/lib.rs",
-                "include!(\"../../td-aa/src/reads.rs\");\n",
-            ),
-            ("recipes/src/bin/td_recipe_eval/a.rs", "fn value() {}\n"),
-        ] {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-        let roster = discover_gate_crates(&root).unwrap();
-        let readers = vec![("td-aa".to_string(), vec!["td-cc".to_string()])];
-        let closes = |changed: &[&str]| {
-            let changed: Vec<String> = changed.iter().map(|p| p.to_string()).collect();
-            let mut selected = vec!["td-aa".to_string()];
-            close_over_changed_readers(
-                &root,
-                &roster,
-                &mut selected,
-                &readers,
-                &mut Consumers::new(),
-                &changed,
-            )
-            .unwrap();
-            selected.iter().any(|s| s == "td-cc")
-        };
-        let own = "td-aa/src/other.rs";
-        assert!(!closes(&[own]));
-        for outside in [
-            "recipes/src/bin/td_recipe_eval/a.rs",
-            "recipes/src/bin/td_recipe_eval/gone.rs",
-            "net/src/infra/syntax.rs",
-        ] {
-            assert!(closes(&[outside]), "{outside}");
-            assert!(closes(&[own, outside]), "{outside}");
-        }
+        assert_eq!(selected("td-aa/Cargo.toml"), ["td-aa", "td-dd"]);
     }
 
     /// td-secret's security-key code is private to it and td-pass, its one
@@ -13988,7 +13371,7 @@ mod tests {
         let private = commands("td-secret/src/fido_uhid.rs");
         let shared = commands("td-secret/src/memory.rs");
         let has = |cmds: &[String], name| cmds.iter().any(|c| cmd_manifest_crate(c) == Some(name));
-        for name in ["td-compositor", "td-ui", "td-web"] {
+        for name in ["td-compositor", "td-mail", "td-web"] {
             assert!(!has(&private, name), "{name}");
             assert!(has(&shared, name), "{name}");
         }
@@ -14060,15 +13443,9 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_or_non_rust_donor_tests_path_keeps_the_whole_edge() {
-        // data.txt exists and no reader names it: only its extension
-        // keeps the edge whole.
+    fn a_missing_or_non_rust_donor_tests_path_selects_who_names_it() {
         for path in ["td-aa/tests/gone.rs", "td-aa/tests/fixtures/data.txt"] {
-            assert_eq!(
-                donor_tests_selection(&[path]),
-                ["td-aa", "td-bb", "td-cc"],
-                "{path}"
-            );
+            assert_eq!(donor_tests_selection(&[path]), ["td-aa"], "{path}");
         }
     }
 
@@ -14475,7 +13852,8 @@ mod tests {
         assert_eq!(names(&sh), ["td-sh"]);
         assert_eq!(
             names(&one("td-sh-syntax/src/pattern.rs")),
-            ["td-mux", "td-mux-core", "td-sh", "td-sh-syntax"]
+            // td-mux links td-mux-core, whose tests alone use the syntax.
+            ["td-mux-core", "td-sh", "td-sh-syntax"]
         );
         // td-setup is now a target recipe with a realized-output check, but
         // no other host crate reads it: its host selection remains its own
@@ -14500,8 +13878,6 @@ mod tests {
                 "td-agent",
                 "td-compositor",
                 "td-desktop",
-                "td-desktop-peer",
-                "td-dmabuf-copy",
                 "td-dua",
                 "td-editor",
                 "td-editor-model",
@@ -14520,7 +13896,6 @@ mod tests {
                 "td-pinentry",
                 "td-portal",
                 "td-review",
-                "td-seatd",
                 "td-secret",
                 "td-settings",
                 "td-setup",
@@ -14555,7 +13930,6 @@ mod tests {
         // td-pdf-view for its window, with its native window case.
         // td-vt and td-widgets each contribute test and clippy.
         // td-gpu-linux tests the client encoder against td-widgets, adding test and clippy.
-        // td-dmabuf-copy uses td-gpu-linux for snapshots, adding two more.
         let declared = names(&comp)
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
@@ -14564,55 +13938,18 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 90 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 84 + binary_suites.len() + declared, "{comp:?}");
         // The `td-vm/` others spell is a path in a home directory or a ref.
-        assert_eq!(names(&vm), ["td-vm", "td-vm-guest"]);
-        // td-infra mounts td-busd's bus client, codec and portal request.
+        assert_eq!(names(&vm), ["td-vm"]);
+        // Many mount td-busd's sources; its manifest is one's alone.
         assert_eq!(
             names(&one("td-busd/Cargo.toml")),
-            [
-                "td-agent",
-                "td-audio",
-                "td-authd",
-                "td-busd",
-                "td-compositor",
-                "td-desktop",
-                "td-desktop-peer",
-                "td-dua",
-                "td-editor",
-                "td-firstboot",
-                "td-infra",
-                "td-install",
-                "td-jail",
-                "td-login",
-                "td-mail",
-                "td-mixer",
-                "td-news",
-                "td-open",
-                "td-pass",
-                "td-pdf-view",
-                "td-photo",
-                "td-pinentry",
-                "td-portal",
-                "td-review",
-                "td-seatd",
-                "td-secret",
-                "td-settings",
-                "td-setup",
-                "td-software",
-                "td-ssh",
-                "td-ssh-interop",
-                "td-taskmgr",
-                "td-term",
-                "td-ui",
-                "td-update",
-                "td-video",
-                "td-vm",
-                "td-vm-guest",
-                "td-vmm-viewer",
-                "td-web"
-            ]
+            ["td-busd", "td-pdf-view"]
         );
+        let bus = names(&one("td-busd/src/wire.rs"));
+        for reader in ["td-infra", "td-portal", "td-secret", "td-web"] {
+            assert!(bus.iter().any(|c| c == reader), "{reader}: {bus:?}");
+        }
         // td-authd reads the private consent codec independently of the
         // installer. Changes to the boot protocol reach the installer
         // and its wizard without bringing in the supervisor's readers.
@@ -14644,10 +13981,14 @@ mod tests {
             .position(|c| c.starts_with("cargo clippy "))
             .unwrap_or(comp.len());
         assert!(last_test < first_clippy, "{comp:?}");
-        // The engine, an unmapped path, or an empty diff take the whole table.
+        // A crate-leg builder file, an unmapped path or an empty diff take the
+        // whole table; the engine and shared recipe code, their readers alone.
         assert_eq!(one("builder/src/affected.rs").len(), all);
-        assert_eq!(one("recipes/src/catalog.rs").len(), all);
-        assert_eq!(one("engine/src/lib.rs").len(), all);
+        for path in ["recipes/src/catalog.rs", "engine/src/gpt.rs"] {
+            let narrowed = one(path);
+            assert_eq!(workspace(&narrowed), 3, "{path}");
+            assert!(narrowed.len() < all, "{path}: {narrowed:?}");
+        }
         assert_eq!(one("who/knows.rs").len(), all);
         assert_eq!(cargo_test_cmds(&root, &[]).expect("narrowing").len(), all);
         // A prefix is not a directory: `td-reviewer/` is a different crate.
@@ -14671,7 +14012,7 @@ mod tests {
                 &root,
                 &[
                     "td-review/src/land.rs".to_string(),
-                    "recipes/src/catalog.rs".to_string()
+                    "Cargo.toml".to_string()
                 ]
             )
             .expect("narrowing")
@@ -14769,21 +14110,8 @@ mod tests {
     }
 
     #[test]
-    fn google_syntax_checks_both_protocol_endpoints() {
-        let root = repo_root();
-        if discover_gate_crates(&root).is_err() {
-            return;
-        }
-        let path = "net/src/infra/syntax.rs";
-        let cmds = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-        assert_eq!(
-            cmds,
-            cargo_test_cmds(&root, &["td-infra/src/google.rs".to_string()]).unwrap()
-        );
-    }
-
-    #[test]
     fn agent_fixture_paths_do_not_pull_in_unrelated_tests() {
+        // td-jail's tests find the tree and name td-agent.
         let root = repo_root();
         if discover_gate_crates(&root).is_err() {
             return;
@@ -14791,7 +14119,7 @@ mod tests {
         let all = cargo_test_cmds_all(&root).unwrap();
         let expected: Vec<_> = all
             .iter()
-            .filter(|cmd| matches!(cmd_manifest_crate(cmd), None | Some("td-agent")))
+            .filter(|cmd| matches!(cmd_manifest_crate(cmd), None | Some("td-agent" | "td-jail")))
             .cloned()
             .collect();
         let screen = "td-agent/src/screen.rs".to_string();
@@ -14949,36 +14277,62 @@ mod tests {
     }
 
     #[test]
-    fn control_engine_source_keeps_the_evaluators_readers() {
+    fn engine_and_evaluator_sources_select_who_names_them() {
         let root = repo_root();
         if discover_gate_crates(&root).is_err() {
+            eprintln!("SKIP: no roster crates (builder-only sandbox)");
             return;
         }
-        let changed = [
-            "BUILD-CACHE.md",
+        let crates = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            let commands = cargo_test_cmds(&root, &paths).unwrap();
+            assert_eq!(commands.iter().filter(|c| is_workspace_cmd(c)).count(), 3);
+            let mut names: Vec<String> = commands
+                .iter()
+                .filter_map(|c| cmd_manifest_crate(c).map(str::to_string))
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            names
+        };
+        for path in [
             "builder/src/main.rs",
-            "builder/src/run_record.rs",
             "builder/src/scan.rs",
-            "builder/src/seed_gc.rs",
-            "builder/src/worktree_gc.rs",
-            "engine/src/local_source.rs",
+            "recipes/build.rs",
+            "recipes/src/bin/other.rs",
             "recipes/src/bin/td-recipe-eval.rs",
             "recipes/src/bin/td_recipe_eval/check_runner.rs",
-        ]
-        .map(String::from);
-        let selected = cargo_test_cmds(&root, &changed).unwrap();
-        let expected = cargo_test_cmds(&root, &["td-infra/src/preflight.rs".into()]).unwrap();
-        eprintln!(
-            "selected {} of {} commands",
-            selected.len(),
-            cargo_test_cmds_all(&root).unwrap().len()
+            "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
+            "recipes/src/recipes/nested/td-boot.rs",
+            "recipes/src/recipes/.rs",
+        ] {
+            assert!(crates(&[path]).is_empty(), "{path}");
+        }
+        // td-infra mounts these two, and td-util's confinement test lists
+        // what it mounts of the engine by made-up paths.
+        for path in [
+            "recipes/src/bin/td_recipe_eval/checks/native_boot/enrollment.rs",
+            "net/src/infra/syntax.rs",
+        ] {
+            assert_eq!(crates(&[path]), ["td-infra"], "{path}");
+        }
+        assert_eq!(
+            crates(&["BUILD-CACHE.md", "engine/src/local_source.rs"]),
+            ["td-util"]
         );
-        assert_eq!(selected.len(), expected.len());
-        assert_eq!(selected, expected);
     }
 
     #[test]
     fn control_engine_sources_narrow_only_cargo() {
+        // Modules only td-util names, whose confinement test makes up paths.
+        const CONTROL_ENGINE_SOURCES: &[&str] = &[
+            "engine/src/application_spec.rs",
+            "engine/src/build_step.rs",
+            "engine/src/debian_root.rs",
+            "engine/src/dynamic_application.rs",
+            "engine/src/local_source.rs",
+            "engine/src/ostree_deploy.rs",
+        ];
         let root = repo_root();
         if discover_gate_crates(&root).is_err() {
             return;
@@ -15008,7 +14362,11 @@ mod tests {
             .iter()
             .map(|p| p.to_string())
             .collect();
-        assert_eq!(cargo_test_cmds(&root, &sources).unwrap(), workspace);
+        let selected = cargo_test_cmds(&root, &sources).unwrap();
+        assert!(workspace.iter().all(|c| selected.contains(c)));
+        assert!(selected
+            .iter()
+            .all(|c| matches!(cmd_manifest_crate(c), None | Some("td-util"))));
         let mixed = [
             "td-review/src/lib.rs".into(),
             "engine/src/local_source.rs".into(),
@@ -15016,7 +14374,11 @@ mod tests {
         assert!(check_scope(&root, &mixed, &["recipe-checks".into()]).is_none());
         assert_eq!(
             cargo_test_cmds(&root, &mixed).unwrap(),
-            cargo_test_cmds(&root, &["td-review/src/lib.rs".into()]).unwrap()
+            cargo_test_cmds(
+                &root,
+                &["td-review/src/lib.rs".into(), "engine/src/exit.rs.x".into()]
+            )
+            .unwrap()
         );
 
         let cleared = cleared_preflights(
@@ -15028,145 +14390,7 @@ mod tests {
         )
         .unwrap();
         for cmd in cargo_test_cmds_all(&root).unwrap() {
-            assert_eq!(cleared.contains(&cmd), !workspace.contains(&cmd), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn control_engine_sources_stay_out_of_indirect_imports() {
-        let root = repo_root();
-        if discover_gate_crates(&root).is_err() {
-            return;
-        }
-        // A module mounted by a crate must not pull in a control module.
-        let mut files = Vec::new();
-        collect_rs_files(&root.join("engine/src"), &mut files);
-        for file in files {
-            let path = file.strip_prefix(&root).unwrap().to_str().unwrap();
-            if path == "engine/src/lib.rs" || CONTROL_ENGINE_SOURCES.contains(&path) {
-                continue;
-            }
-            let text = strip_line_comments(&std::fs::read_to_string(&file).unwrap());
-            for source in CONTROL_ENGINE_SOURCES {
-                let module = Path::new(source).file_stem().unwrap().to_str().unwrap();
-                assert!(!text.contains(module), "{path} names {module}");
-            }
-        }
-    }
-
-    #[test]
-    fn control_engine_uncertainty_restores_all_crates() {
-        let temp = crate::test_temp::TempDir::new("td-engine-readers").unwrap();
-        let root = temp.join("fixture");
-        std::fs::create_dir_all(root.join("td-aa/src")).unwrap();
-        std::fs::create_dir_all(root.join("engine/src")).unwrap();
-        let manifest = root.join("td-aa/Cargo.toml");
-        let package = "[package]\nname = \"td-aa\"\nversion = \"0.1.0\"\n";
-        std::fs::write(&manifest, package).unwrap();
-        let reader = root.join("td-aa/src/lib.rs");
-        std::fs::write(&reader, "").unwrap();
-        let path = "engine/src/local_source.rs";
-        let source = root.join(path);
-        let all = cargo_test_cmds_all(&root).unwrap();
-        let select = || cargo_test_cmds(&root, &[path.into()]).unwrap();
-        assert_eq!(select(), all);
-        std::os::unix::fs::symlink(&reader, &source).unwrap();
-        assert_eq!(select(), all);
-        std::fs::remove_file(&source).unwrap();
-        std::fs::write(&source, "").unwrap();
-        assert!(select().len() < all.len());
-        for read in [
-            r#"include_str!("../../engine/src/local_source.rs");"#,
-            r#"concat!("../../en", "gine/src/loc", "al_source.rs");"#,
-            r#"Path::new("../../engine/src").join(name);"#,
-            r#"format!("../../engine/src/{name}.rs");"#,
-            r#"root.join("engine").join("src").join(name);"#,
-            r#"std::fs::read_dir(concat!("../en", "gine/src"));"#,
-            r#"const QUOTE: char = '"'; std::fs::read_dir(concat!("../en", "gine/src"));"#,
-            r#"include_str!(concat!("../../en", "gine/src/", "lib.rs"));"#,
-            r#"#[path = "../../engine/src/lib.rs"] mod engine;"#,
-        ] {
-            std::fs::write(&reader, read).unwrap();
-            assert_eq!(select(), all, "{read}");
-        }
-        std::fs::write(&reader, r#"include!("checks.inc");"#).unwrap();
-        std::fs::write(
-            root.join("td-aa/src/checks.inc"),
-            r#"include_str!("../../engine/src/local_source.rs");"#,
-        )
-        .unwrap();
-        assert_eq!(select(), all);
-        std::fs::write(&reader, r#"include!(concat!("checks", ".inc"));"#).unwrap();
-        assert_eq!(select(), all);
-        std::fs::write(&reader, "").unwrap();
-        std::fs::write(manifest, format!("{package}[lib]\npath = \"../{path}\"\n")).unwrap();
-        assert_eq!(select(), all);
-    }
-
-    #[test]
-    fn control_engine_scan_follows_non_rust_files_in_other_crates() {
-        let temp = crate::test_temp::TempDir::new("td-engine-imports").unwrap();
-        let root = temp.join("fixture");
-        for name in ["td-aa", "td-bb"] {
-            std::fs::create_dir_all(root.join(name).join("src")).unwrap();
-            std::fs::write(
-                root.join(name).join("Cargo.toml"),
-                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
-            )
-            .unwrap();
-            std::fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
-        }
-        std::fs::write(
-            root.join("td-aa/src/lib.rs"),
-            r#"include!("../../td-bb/src/checks.inc");"#,
-        )
-        .unwrap();
-        let hidden = root.join("td-bb/src/checks.inc");
-        std::fs::write(&hidden, "").unwrap();
-        let roster = discover_gate_crates(&root).unwrap();
-        assert!(!control_engine_reader(&root, &roster).unwrap());
-        std::fs::write(
-            &hidden,
-            r#"include_str!("../../engine/src/local_source.rs");"#,
-        )
-        .unwrap();
-        assert!(control_engine_reader(&root, &roster).unwrap());
-    }
-
-    #[test]
-    fn evaluator_sources_run_workspace_legs_and_their_readers() {
-        let root = repo_root();
-        if discover_gate_crates(&root).is_err() {
-            eprintln!("SKIP: no roster crates (builder-only sandbox)");
-            return;
-        }
-        let all = cargo_test_cmds_all(&root).unwrap();
-        let expected = cargo_test_cmds(&root, &["td-infra/src/preflight.rs".to_string()]).unwrap();
-        assert!(expected.iter().any(|c| c.contains("--workspace")));
-        assert!(expected
-            .iter()
-            .any(|c| cmd_manifest_crate(c) == Some("td-infra")));
-        for path in [
-            "recipes/src/bin/td-recipe-eval.rs",
-            "recipes/src/bin/td_recipe_eval/check_runner.rs",
-            "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
-            "recipes/src/bin/td_recipe_eval/checks/native_boot/enrollment.rs",
-        ] {
-            let selected = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            // Keep the current evaluator reader set in sync with CHECKS.md.
-            assert_eq!(selected, expected, "{path}");
-            assert!(selected.len() < all.len(), "{path}");
-        }
-        for path in [
-            "recipes/src/bin/other.rs",
-            "recipes/src/bin/td_recipe_eval.rs",
-            "recipes/src/bin/td-recipe-eval.rs.bak",
-        ] {
-            assert_eq!(
-                cargo_test_cmds(&root, &[path.to_string()]).unwrap(),
-                all,
-                "{path}"
-            );
+            assert_eq!(cleared.contains(&cmd), !selected.contains(&cmd), "{cmd}");
         }
     }
 
@@ -15194,11 +14418,11 @@ mod tests {
         };
         assert!(crates(cargo_test_cmds(&root, &changed).unwrap()).is_empty());
         for read in [
-            "const P: &str = include_str!(\"../../recipes/src/bin/td_recipe_eval/x.rs\");\n",
-            "const P: &str = concat!(\"../td_recipe_eval\", \"/x.rs\");\n",
-            "const P: &str = concat!(\"../../recip\", \"es/src/bin/td-recipe-eval.rs\");\n",
-            "const P: &str = concat!(\"../../recipes/src/\", \"bin/td-recipe-eval.rs\");\n",
-            "const P: &str = include_str!(\"../../recipes/src/../src/bin/x.rs\");\n",
+            "const P: &str = include_str!(\"../../recipes/src/bin/td_recipe_eval/check_runner.rs\");\n",
+            "const P: &str = concat!(\"../../recip\", \"es/src/bin/td_recipe_eval\");\n",
+            "const P: &str = concat!(\"../../recipes/src/\", \"bin/td_recipe_eval/check_runner.rs\");\n",
+            "const P: &str = \"../../recipes/src/../src/bin/x.rs\";\n",
+            "fn p() { Path::new(\"../../recipes\").join(\"src\"); }\n",
         ] {
             std::fs::write(root.join("td-aa/src/probe.rs"), read).unwrap();
             assert_eq!(
@@ -15209,14 +14433,15 @@ mod tests {
         }
         std::fs::write(
             root.join("td-aa/src/probe.rs"),
-            "const NAME: &str = \"td-recipe-eval\";\n",
+            "const NAME: &str = \"td-recipe-eval\";\n\
+             const P: &str = include_str!(\"../../recipes/src/bin/td_recipe_eval/x.rs\");\n",
         )
         .unwrap();
         assert!(crates(cargo_test_cmds(&root, &changed).unwrap()).is_empty());
     }
 
     #[test]
-    fn shared_or_unrecognized_recipe_paths_keep_the_full_cargo_list() {
+    fn shared_or_unrecognized_paths_keep_the_full_cargo_list() {
         let root = repo_root();
         if discover_gate_crates(&root).is_err() {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
@@ -15224,42 +14449,21 @@ mod tests {
         }
         let all = cargo_test_cmds_all(&root).unwrap();
         for path in [
-            "recipes/build.rs",
-            "recipes/Cargo.toml",
-            "recipes/Cargo.lock",
-            "recipes/src/catalog.rs",
-            "engine/src/embed_scan.rs",
-            "engine/src/sha256.rs",
-            "engine/src/target_profile.rs",
-            "engine/src/local_source.rs.bak",
-            "recipes/src/fixtures/test.rs",
-            "recipes/locks/uutils/Cargo.lock",
-            "recipes/src/recipes/nested/td-boot.rs",
-            "recipes/src/recipes/td-boot.rs.bak",
-            "recipes/src/recipes/.td-boot.rs",
-            "recipes/src/recipes/0boot.rs",
-            "recipes/src/recipes/Boot.rs",
-            "recipes/src/recipes/boot_name.rs",
-            "recipes/src/recipes/.rs",
-            "recipes/src/recipes/self.rs",
             "recipes/src/recipes/td-boot/../td-install.rs",
-            "recipes/src/recipes-extra/td-boot.rs",
             "builder/src/affected.rs",
-            "engine/src/lib.rs",
+            "builder/build.rs",
+            ".cargo/config.toml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "engine",
+            "td-unlisted/src/lib.rs",
             "unknown.rs",
         ] {
-            assert_eq!(
-                cargo_test_cmds(
-                    &root,
-                    &[
-                        "recipes/src/recipes/td-boot.rs".to_string(),
-                        path.to_string(),
-                    ]
-                )
-                .unwrap(),
-                all,
-                "{path}"
-            );
+            let paths = [
+                "recipes/src/recipes/td-boot.rs".to_string(),
+                path.to_string(),
+            ];
+            assert_eq!(cargo_test_cmds(&root, &paths).unwrap(), all, "{path}");
         }
     }
 
@@ -15274,7 +14478,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_recipe_definition_reads_disable_recipe_cargo_narrowing() {
+    fn a_recipe_definition_selects_who_reads_it() {
         let _root_cleanup = crate::test_temp::TempDir::new("td-recipe-definition-readers").unwrap();
         let root = _root_cleanup.join("fixture");
         let _ = std::fs::remove_dir_all(&root);
@@ -15289,6 +14493,11 @@ mod tests {
         }
         let changed = vec!["recipes/src/recipes/td-boot.rs".to_string()];
         let all = cargo_test_cmds_all(&root).unwrap();
+        let own: Vec<_> = all
+            .iter()
+            .filter(|c| cmd_manifest_crate(c) != Some("td-bb"))
+            .cloned()
+            .collect();
         assert_eq!(cargo_test_cmds(&root, &changed).unwrap().len(), 3);
         for path in [
             "src/probe.rs",
@@ -15327,7 +14536,7 @@ mod tests {
                 std::fs::write(&file, read).unwrap();
                 assert_eq!(
                     cargo_test_cmds(&root, &changed).unwrap(),
-                    all,
+                    own,
                     "{path}: {read}"
                 );
             }
@@ -15358,7 +14567,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 cargo_test_cmds(&root, &changed).unwrap(),
-                all,
+                own,
                 "{declaration}"
             );
             std::fs::remove_file(&file).unwrap();
@@ -15376,7 +14585,7 @@ mod tests {
              [[test]]\nname = \"probe\"\npath = \"../recipes/src/recipes/td-boot.rs\"\n",
         )
         .unwrap();
-        assert_eq!(cargo_test_cmds(&root, &changed).unwrap(), all);
+        assert_eq!(cargo_test_cmds(&root, &changed).unwrap(), own);
     }
 
     #[test]
@@ -15529,12 +14738,11 @@ mod tests {
             .contains(&"check".to_string()));
         // The toolkit brings its consumers and their native fixtures. The
         // compositor and its other readers embed named toolkit files, so an
-        // edit of another one leaves them out; its manifest does not.
+        // edit of another one, or of its manifest, leaves them out.
         let source = "td-vt/src/reportable.rs";
-        for (path, like, narrower) in [
-            ("td-ui/src/window.rs", source, true),
-            ("td-ui/tests/xkb.rs", source, true),
-            ("td-ui/Cargo.toml", "td-widgets/Cargo.toml", false),
+        for (path, like) in [
+            ("td-ui/src/window.rs", source),
+            ("td-ui/Cargo.toml", source),
         ] {
             let comp = cargo_test_cmds(&root, &[like.to_string()]).unwrap();
             let toolkit = [path.to_string()];
@@ -15550,7 +14758,7 @@ mod tests {
             };
             let (toolkit, comp) = (crates(&commands), crates(&comp));
             assert!(toolkit.is_subset(&comp), "{path}: {toolkit:?}");
-            assert_eq!(!toolkit.contains("td-compositor"), narrower, "{path}");
+            assert!(!toolkit.contains("td-compositor"), "{path}");
             assert!(comp.contains("td-compositor"), "{like}");
             for consumer in [
                 "td-ui",
@@ -15582,6 +14790,10 @@ mod tests {
                     == 2
             );
         }
+        // Its tests are no part of what a consumer links.
+        let tests = cargo_test_cmds(&root, &["td-ui/tests/xkb.rs".to_string()]).unwrap();
+        let runs = |name| tests.iter().any(|c| cmd_manifest_crate(c) == Some(name));
+        assert!(runs("td-ui") && !runs("td-editor") && !runs("td-compositor"));
         for path in [
             "td-editor-extra/src/main.rs",
             "td-editor/../td-sh/src/main.rs",
@@ -16278,7 +15490,19 @@ mod tests {
         let _root_cleanup = crate::test_temp::TempDir::new("td-mail-graph").unwrap();
         let root = _root_cleanup.join("fixture");
         std::fs::remove_dir_all(&root).ok();
-        for name in MAIL_EDGES.iter().copied().chain(["td-mta", "td-authd"]) {
+        let engine = crate::crypto_policy::engine(&repo_root()).unwrap();
+        let mut names: Vec<&str> = MAIL_EDGES.iter().copied().collect();
+        names.extend(["td-mta", "td-authd"]);
+        for at in 0.. {
+            let Some(name) = names.get(at).copied() else {
+                break;
+            };
+            let more: Vec<&str> = crate::crypto_policy::sources(engine, name)
+                .filter(|n| !names.contains(n))
+                .collect();
+            names.extend(more);
+        }
+        for name in names {
             let base = root.join(name);
             std::fs::create_dir_all(base.join("src")).unwrap();
             let manifest = if crate::crypto_policy::admitted(name) {
@@ -16316,7 +15540,7 @@ mod tests {
             assert!(ran("td-mail"), "{changed}: {commands:?}");
             assert_eq!(ran("td-mta"), runs, "{changed}: {commands:?}");
         }
-        // A diagnostic string also counts as an edge in the conservative graph.
+        // A new edge is not known to need no more, though this one names no file.
         std::fs::write(
             root.join("td-mta/src/lib.rs"),
             "const DOMAIN: &[u8] = b\"td-authd/credential/v1\\0\";\n",
@@ -16395,13 +15619,23 @@ mod tests {
             .map(lines)
             .unwrap()
         };
-        memo.graph.recipe_definitions = true;
+        memo.graph.as_mut().unwrap().recipe_definitions = true;
         assert_eq!(select(&mut memo), all);
-        memo.graph.recipe_definitions = false;
-        memo.graph.evaluator_readers.push("td-forge".into());
-        assert_eq!(select(&mut memo), all);
-        memo.graph.evaluator_readers.retain(|s| s != "td-forge");
+        memo.graph.as_mut().unwrap().recipe_definitions = false;
         memo.graph
+            .as_mut()
+            .unwrap()
+            .evaluator_readers
+            .push("td-forge".into());
+        assert_eq!(select(&mut memo), all);
+        memo.graph
+            .as_mut()
+            .unwrap()
+            .evaluator_readers
+            .retain(|s| s != "td-forge");
+        memo.graph
+            .as_mut()
+            .unwrap()
             .readers
             .push(("td-new".into(), vec!["td-git".into()]));
         assert_eq!(select(&mut memo), all);
@@ -16905,6 +16139,8 @@ mod tests {
         }
         for file in [
             "builder/src/verdict_journal.rs",
+            "builder/src/affected/judging.rs",
+            "builder/src/affected/reads.rs",
             "builder/src/affected/source_reads.rs",
             "builder/src/affected/step_keys.rs",
             "builder/src/affected/crate_view.rs",
@@ -17487,10 +16723,10 @@ mod tests {
                 &canon,
             )
             .unwrap();
-            // Even a reader of just the hostname parser stays due.
+            // Who names the document stays due, and who links its crate not.
             for command in &reused {
                 let name = cmd_manifest_crate(command).expect("workspace checks must run");
-                assert!(!matches!(name, "td-firstboot" | "td-compositor" | "td-web"));
+                assert_ne!(name, "td-firstboot");
                 if from == &code {
                     assert_ne!(name, "td-login");
                 }
@@ -17580,132 +16816,13 @@ mod tests {
     }
 
     #[test]
-    fn a_document_s_readers_name_it_or_make_up_names() {
-        for text in [
-            r#"include_str!("../../TESTING.md")"#,
-            r#"format!("{name}.md")"#,
-            r#"path.ends_with(".md")"#,
-            r#"glob("*.md")"#,
-            r#"path.extension() == Some("md".as_ref())"#,
-            "include = ['TESTING.md']",
-        ] {
-            assert!(may_read_document(text, "TESTING.md"), "{text}");
-        }
-        let calls = |text: &str, document: &str| {
-            concat_may_read(&allocation::Alloc::UNLIMITED, text, document).unwrap()
-        };
-        for text in [
-            r#"let q = '"'; concat!("TEST", "ING.md");"#,
-            r#"concat!(env!("CARGO_MANIFEST_DIR"), "/../TEST", "ING.md")"#,
-            r#"concat!["x/TESTING.m", "d"]"#,
-            r#"concat!(env!("STEM"), ".m", "d")"#,
-            r#"concat!("m", "d")"#,
-            r#"concat!("\\", "TEST", "ING.md")"#,
-            r##"concat!(r#"a"b"#, "TEST", "ING.md")"##,
-            r#"concat!(r"a\", "TEST", "ING.md")"#,
-            r#"concat!("a;b", ';', "TEST", "ING.md")"#,
-            r#"concat!("TEST", 'I', "NG.md")"#,
-            r#"concat!("open", "#,
-        ] {
-            assert!(calls(text, "TESTING.md"), "{text}");
-        }
-        for text in [
-            r#"Path::new(concat!("appli", "cations")).join("sub");"#,
-            r#"&[concat!("appli", "cations"), "other"]"#,
-            r#"concat!(env!("ROOT"), "appli", "cations/x")"#,
-        ] {
-            assert!(calls(text, "applications/a.md"), "{text}");
-            assert!(!calls(text, "TESTING.md"), "{text}");
-        }
-        for text in [r#"include_str!("../DESIGN.md")"#, "let cmd = 1;"] {
-            assert!(!may_read_document(text, "TESTING.md"), "{text}");
-        }
-        for text in [
-            r#"read_dir("../net")"#,
-            r#"root.join("net/src")"#,
-            "dir = 'net'",
-        ] {
-            assert!(may_read_document(text, "net/RELEASES.md"), "{text}");
-            assert!(!may_read_document(text, "TESTING.md"), "{text}");
-        }
-        assert!(!may_read_document(
-            r#"join("td-net/src")"#,
-            "net/RELEASES.md"
-        ));
+    fn a_crate_s_own_document_is_no_outside_one() {
         let roster = discover_gate_crates(&repo_root()).unwrap();
         assert!(outside_document(&roster, "TESTING.md"));
         assert!(outside_document(&roster, "applications/updates.md"));
         assert!(!outside_document(&roster, "td-forge/DESIGN.md"));
         assert!(!outside_document(&roster, "td-forge/../TESTING.md"));
         assert!(!outside_document(&roster, "td-forge.rs"));
-    }
-
-    /// The readers of an outside document, scanned and through their own
-    /// readers, whatever else the narrowing knows of the path.
-    #[test]
-    fn an_outside_document_owes_its_readers_and_theirs() {
-        let scratch = crate::test_temp::TempDir::new("td-document-readers").unwrap();
-        let root = scratch.join("tree");
-        for (path, text) in [
-            ("td-aa/Cargo.toml", "[package]\nname = \"td-aa\"\n"),
-            (
-                "td-aa/src/lib.rs",
-                "pub fn a() -> bool { std::fs::read(\"../NOTES.md\").is_ok() }\n",
-            ),
-            ("td-aa/src/other.rs", "\n"),
-            ("td-bb/Cargo.toml", "[package]\nname = \"td-bb\"\n"),
-            (
-                "td-bb/src/lib.rs",
-                "#[path = \"../../td-aa/src/lib.rs\"]\nmod a;\n",
-            ),
-            // A comment names it; no code does.
-            (
-                "td-cc/Cargo.toml",
-                "[package]\nname = \"td-cc\" # NOTES.md\n",
-            ),
-            ("td-cc/src/lib.rs", "// NOTES.md\n"),
-            // An embed no scan can follow.
-            ("td-dd/Cargo.toml", "[package]\nname = \"td-dd\"\n"),
-            ("td-dd/src/lib.rs", "include!(env!(\"FILE\"));\n"),
-            (
-                "td-ee/Cargo.toml",
-                "[package]\nname = \"td-ee\"\ninclude = ['NOTES.md']\n",
-            ),
-            ("td-ee/src/lib.rs", "\n"),
-        ] {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-        let roster: Vec<GateCrate> = ["td-aa", "td-bb", "td-cc", "td-dd", "td-ee"]
-            .iter()
-            .map(|name| GateCrate {
-                name: name.to_string(),
-                ..GateCrate::default()
-            })
-            .collect();
-        let readers = vec![("td-aa".to_string(), vec!["td-bb".to_string()])];
-        for document in ["NOTES.md", "builder/src/NOTES.md"] {
-            let found =
-                document_readers(&allocation::Alloc::UNLIMITED, &root, &roster, document).unwrap();
-            assert_eq!(found, ["td-aa", "td-dd", "td-ee"], "{document}");
-            for changed in [
-                vec![document.to_string()],
-                vec![document.to_string(), "td-aa/src/other.rs".to_string()],
-            ] {
-                let mut selected = vec!["td-aa".to_string()];
-                close_over_changed_readers(
-                    &root,
-                    &roster,
-                    &mut selected,
-                    &readers,
-                    &mut Consumers::new(),
-                    &changed,
-                )
-                .unwrap();
-                assert_eq!(selected, ["td-aa", "td-bb"], "{changed:?}");
-            }
-        }
     }
 
     /// The host key's td-builder digest reads what the loader maps: a byte

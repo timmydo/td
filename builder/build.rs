@@ -33,6 +33,8 @@ mod sha256;
 #[path = "src/engine_set.rs"]
 #[allow(dead_code)]
 mod engine_set;
+#[path = "src/affected/judging.rs"]
+mod judging;
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/gate_defs");
@@ -119,7 +121,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let recipes = sources_digest(root, files.into_iter())?;
     println!("cargo:rustc-env=TD_BUILDER_RECIPE_FINGERPRINT={recipes}");
-    let judges = sources_digest(root, engine_set::STEP_JUDGES.iter().map(under(root)))?;
+    let judges = sources_digest(
+        root,
+        engine_set::STEP_JUDGES
+            .iter()
+            .chain(judging::JUDGING_ENGINE)
+            .map(under(root)),
+    )?;
     println!("cargo:rustc-env=TD_BUILDER_JUDGE_FINGERPRINT={judges}");
     Ok(())
 }

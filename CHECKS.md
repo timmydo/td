@@ -331,14 +331,11 @@ changed paths leave it out of the Cargo selection. Forge mode reads no
 verdict from the journal ("Forge mode", "Reused passes").
 
 For journal comparisons a document (`.md`) inside a roster crate counts
-as a whole-crate change, even when branch selection ignores it. Tests in
-td-photo and td-pdf read their designs. The owner, its transitive
-readers, the workspace and formatting still run for that comparison. Any
-other document, such as `AGENTS.md`, owes the workspace, formatting and,
-with their transitive readers, the crates that may read it: those whose
-comment-stripped sources or manifest name the file or the top directory
-that holds it, also split across a `concat!`, or hold the extension apart
-from a name, and those that cannot be scanned completely. Every other
+as any other file of it, even when branch selection ignores it. Tests in
+td-photo and td-pdf read their designs. The owner, whoever reads the
+file, the workspace and formatting still run for that comparison. Any
+other document, such as `AGENTS.md`, owes the workspace, formatting and
+the crates that may read it ("What a crate's legs read"). Every other
 path must map to a check; one that does not, or that the narrowing does
 not recognise, prevents reuse. An unknown command carries only on the
 identical tree.
@@ -868,19 +865,19 @@ recipe check has its memo key. A Cargo step of one crate has the SHA-256 of
   bytes if it is another program than this td-builder. The rest of
   td-builder selects and schedules steps and is in no key, so a change of
   it alone runs none again;
-- each file, by mode and Git object, of the crate and of every crate it
-  reads, by the reader graph the selection uses and by any crate directory
-  its sources name, with what those read in turn;
-- the documents outside the crates that one of these may read, by the
-  journal's rule, the evaluator's sources where one reads them, and
-  recipe definitions and control-engine files if any crate does;
-- every other file of the repository but `builder/`, whoever reads it;
-- for a builder-coupled crate also `builder/` and this td-builder's bytes;
-- the whole tree for a crate whose sources cannot be scanned completely.
+- each file, by mode and Git object, that its legs may read ("What a
+  crate's legs read"), by the graph the selection uses;
+- every file outside the crates that is every step's, such as the root
+  manifest, lock and `.cargo/`, and the engine files that a step is run
+  and judged with;
+- for a builder-coupled crate also `builder/` and this td-builder's bytes.
 
 `a_path_that_selects_a_step_is_in_its_key` holds the key to the selection:
 a path that would run a step changes its key, but for one under `builder/`
-and an uncoupled crate.
+and an uncoupled crate. A path that would not leaves it, but for one under
+`builder/` and a coupled crate, one of the compositor's private sources
+and a crate whose native tests run the compositor, and one of what a
+program that a step has built for it is made of, as td-mail for td-mta.
 
 These have no key and always run when selected: the workspace's tests and
 clippy, the format check, the other preflights (`net-test` and the shell
@@ -970,17 +967,14 @@ still take every crate, as does any other builder path. Beside a crate the narro
 legs, and a builder path leaves the recipe-checks run unscoped either
 way.
 
-Six engine modules used by the control plane also owe the workspace
-Cargo legs. These are `application_spec.rs`, `build_step.rs`, `debian_root.rs`,
-`dynamic_application.rs`, `local_source.rs` and `ostree_deploy.rs`
-under `engine/src/`. The list is `CONTROL_ENGINE_SOURCES`. A missing or
-symlinked changed file, a roster reference to one of these filenames,
-an ambiguous engine source path or an incomplete import scan restores
-all crate legs. The engine scan recognizes two exact lint attributes
-and two test-data imports in their owning files. Other engine
-sources still take all crate legs. Mixed changes retain the other paths'
-crate and reader checks. Engine edits still select net-test, check-engine,
-recipe-rs and unscoped recipe-checks.
+A file under `engine/`, `recipes/`, `net/`, `seed/` or another directory
+of `reads::NAMED` runs the workspace legs, the format check and the crates
+that may read it. A path at the top of the tree, under `.cargo/`, in a
+directory not on that list or spelled through `..` runs every crate, and
+so do the engine files that td-builder builds, runs and judges a crate's
+steps with (`builder/src/affected/judging.rs`).
+Engine edits still select net-test, check-engine, recipe-rs and unscoped
+recipe-checks.
 
 Recipe sources scope the same way, beside crate paths or alone. A recipe
 file reaches its own recipe and the recipes whose code names its module,
@@ -999,41 +993,7 @@ scoped pass is journaled under its scope, so
 one. `TD_CHECK_FULL` runs every check in full, scope or not, and
 `td-builder check recipe-checks` on its own has no scope.
 
-Cargo reader selection distinguishes an initial source-file edit from a
-whole-crate dependency change. A reader naming shared files only through
-literal imports (including escaped source fixtures) runs only when those
-files or their resolved literal embeds change. Runtime path uses retain
-the whole-crate edge. In the workspace admission code and tests, the
-exact grant fields in `AGENT_GRANT_FIELDS` describe workload data. They
-do not read the agent sources. An edit to `td-agent/src/jail.rs` still
-selects the jail's real source import and its downstream readers.
-Consumer-local `include!` inputs are followed with
-their original file directories, including non-`.rs` files; text and
-byte includes remain data. Top-level literal `#[path]` modules are
-followed recursively; other module forms, computed paths, missing files,
-symlinks and bounded-scan exhaustion retain the whole-crate edge. One
-host feature exception permits an inactive
-`cfg_attr(feature = "target-recipe", path = ...)` alternative: the
-manifest must declare only the empty `target-recipe` feature, no
-defaults or other features, and no native fixture feature may be
-selected. Roster path dependencies cannot activate features, and host
-commands enable none in this shape. Any other feature arrangement keeps
-missing paths broad. Cargo dependencies retain the whole-crate edge.
-Native-tool consumers retain it except for the private compositor scope
-below. Only changes to existing `.rs` files under a crate's `src/`
-or `tests/` take this narrower first hop; manifests, deletions and
-other paths retain the whole-crate closure. Once a reader is selected,
-a crate that links it, runs its tool or finds its files at run time runs
-whatever changed. One that only names files of it through literal imports
-runs when those files, followed through every crate, reach a changed one,
-or when one of them may find any crate's files at run time. A diff with a
-path that takes no narrower first hop, in any crate, keeps the whole-crate
-rule past the first hop. An existing `.rs` evaluator source does not, unless a
-followed file may read the evaluator, nor do files that owe the workspace
-alone. A path under `/run` or a home directory, a home checkout's `src/`,
-a control group and a Git ref name no source, whatever crate name they
-contain.
-Workspace checks and recipe-check scope do not take this narrowing.
+Workspace checks and recipe-check scope take no crate's reads into account.
 Paths the mapping ignores, including documentation, do not broaden a
 mixed code diff. Thus a private SSH-policy edit in firstboot does not
 run consumers of its shared hostname parser.
@@ -1062,36 +1022,110 @@ on this path restores the entire Cargo list. Manifests, locks and
 deletions retain the workspace legs, as does `td-forge/forge.tdb`,
 which the target check embeds.
 
-A flat recipe definition at `recipes/src/recipes/<stem>.rs`, or the
+A recipe definition at `recipes/src/recipes/<stem>.rs`, or the
 resolved config lock `<stem>.config` beside it, also runs
 the builder/recipes/engine workspace legs and repository formatting,
-without unchanged standalone crate legs. Its stem starts with a lowercase
-ASCII letter and contains only lowercase ASCII letters, digits and `-`;
-`crate`, `self` and `super` remain unrecognized. Recipe-checks still follows
+without unchanged standalone crate legs. Recipe-checks still follows
 the recipe-source scope above and validates the affected target builds.
 Beside a crate change, the definition retains the workspace legs and that crate's reader
 closure, including for a crate normally exempt from workspace checks.
-Shared recipe machinery, nested paths and unrecognized filenames retain
-the full Cargo preflight. If any standalone crate names the recipe-definition
-directory or recipe directory fragments outside line comments in its scanned
-sources, or outside `#` comments in its manifest, the full Cargo preflight
-remains required; the roster reader graph does not model that cross-boundary
-read. Every manifest-declared target file
-is inspected, including paths spelled through `..`, custom build scripts,
-and single-quoted target paths.
+The crates that may read the definition run too.
 
 The evaluator's own tree, `recipes/src/bin/td-recipe-eval.rs` and
 `recipes/src/bin/td_recipe_eval/`, is a workspace binary as well: a
-change there runs the workspace legs and repository formatting, plus
-the legs of each standalone crate that names `recipes/src/bin` or
-`td_recipe_eval` (or may reach a recipe directory through fragments,
-as above) and that crate's reader closure. The offline td-infra preflight
-reads the server image builder's enrollment grammar. Recipe-checks still
-treats an evaluator path as a miss and lists every check.
+change there runs the workspace legs and repository formatting, plus the
+crates that may read it: the offline td-infra preflight mounts the server
+image builder's enrollment grammar. Recipe-checks still treats an
+evaluator path as a miss and lists every check.
 
 The Google login protocol shares `net/src/infra/syntax.rs` across
 the helper and td-infra. Changes there run net-test and the same
 Cargo checks as an edit to td-infra.
+
+## What a crate's legs read
+
+A change runs the tests and lints of a crate if it can alter their result,
+and `builder/src/affected/reads.rs` decides which those are. The same graph
+gives a step's key and its view, so what a change selects is in what a
+stored pass answers for.
+
+Each crate has two parts. Its product is what a crate that links it is
+built from: `src/` without its `#[cfg(test)]` modules, the manifest, the
+lock, `build.rs`, and each other entry of its directory that this code
+names. Its legs are the product and its tests, and what either reads.
+
+- A crate that links another, by a path dependency, is built from its
+  product, so a change to the product alters both parts of the linking
+  crate, and on through every crate that links that one. A development
+  dependency alters the legs alone.
+- A crate's tests, design document and fixtures alter its own legs. No
+  crate that links it sees them. Tests that the manifest declares by name
+  are the product's, since Cargo refuses the manifest without them.
+- A crate that may read or run something of another at run time, and
+  cannot be shown to read one file, reads the whole of its legs.
+- A native compositor test runs td-compositor's product.
+- td-mta's tests run programs that td-builder builds for them: td-crypto's
+  test program, and the products of td-db-server and td-mail. A change to
+  td-mail counts for them, one to a crate that td-mail is built from does
+  not: td-mail's own tests hold what it draws with. Their key and their
+  view hold those crates too, as td-mail must be built there.
+- Cargo builds a crate by its own manifest only where the crate's
+  development dependencies are too. The key and the view of a step for
+  which another crate is built hold that one's, but a change to them does
+  not select the step, as it alters nothing of what is built.
+
+Cargo and td-builder also open manifests of crates that a crate does not
+link, such as a dependency's development dependency. What makes one of
+them unreadable fails the legs of the crate it is of, which the same
+change selects.
+
+What a part reads is taken from its sources without their comments, and
+from the files these compile in, wherever they lie:
+
+- `include!` and a `#[path]` module name one file, which is followed in
+  turn. `include_str!` and `include_bytes!` name one file, which is not:
+  its bytes are data. A module is looked for beneath the directory of the
+  file that declares it: in the crate's own directories every source there
+  is read, and a mounted file of another crate that declares one counts as
+  the whole crate.
+- A path or a `concat!` that is made up in the compiler is put together from
+  literals, numbers, the crate's own directory, name and version, and the
+  text of an included file. The text of a `#[doc]` is none.
+- All of these, a conditional attribute's `path` too, go through
+  `Scan::read`. It takes a path whose exact text is known, its escapes
+  undone, and which is a plain file or not there yet. Anything else may be
+  any path: `include!(env!(..))`, a macro's `$name`, an escape it does not
+  know, a `path` within an inline module, a directory, or a file behind a
+  link.
+- A path in any other string, `../td-x/src` as much as `td-x/src/a.rs`,
+  names the whole crate where it exists. It names the one file where that
+  is a document, or where a quote follows the path within the string, as in
+  source text that a test holds. One that does not exist names that path,
+  and is read once it appears. One with a link on the way may be any path.
+- `../td-x` is that crate's directory. A crate's name alone, or behind a
+  value filled in (`{root}/td-x`), may be joined to the tree's root. It
+  counts where it is given to a `join` or a `push`, or the same source
+  climbs, and it names the crate where some source of the reader climbs:
+  leaves the reader's own directory by its manifest directory and a step
+  up, by Git's top level, or in a test, which Cargo starts there, by a
+  path of steps up. Otherwise it is a program, a user or a unit of the
+  same name.
+- A name below a directory of a running system, such as `/run` or `bin/`,
+  or below a home, is no source. `reads::RUNTIME` lists them, and
+  `no_source_lies_where_a_program_does` holds the tree to it.
+- A path below `engine/`, `recipes/` and the other directories of
+  `reads::NAMED` names that file or directory. A document is also read by
+  who names it anywhere, or names `.md` alone.
+- `../{name}`, and a path that names a manifest outside the crates, may be
+  any. `td-{name}` and `td-db{rest}` are every crate whose name starts so.
+
+Where a rule cannot tell, it takes the wider reading. What none of them
+sees is a path read from a file, spelled in single letters, or put
+together in two files of which neither leaves the crate and joins the
+name, a walk over the whole tree that names nothing, and what a link leads
+to that lies in a directory of which only the directory is named. The step
+then does not find the file, as its view holds only what these rules name
+("What a step sees").
 
 # Work limits, not time limits
 

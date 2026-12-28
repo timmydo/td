@@ -9,46 +9,9 @@
 //! td-builder's code that builds, runs and judges a step is in every key
 //! (`engine_set::STEP_JUDGES`, `PREFLIGHT_RECORDER_DIGEST`).
 
+use super::reads::{class, Class, Reads};
 use super::*;
 use crate::sha256::{to_base16, Sha256};
-
-/// What one tracked path is to the crate steps.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(super) enum Class {
-    /// A file of the roster crate at this place.
-    Crate(usize),
-    Builder,
-    /// A document outside the crates: its readers'.
-    Document,
-    ControlEngine,
-    RecipeDefinition,
-    Evaluator,
-    /// Every step's.
-    Shared,
-    /// The debt inventory, which a guard reads before every run.
-    Nothing,
-}
-
-pub(super) fn class(roster: &[GateCrate], path: &str) -> Class {
-    let top = path.split('/').next().unwrap_or(path);
-    if path == crate::allocation_guard::INVENTORY {
-        Class::Nothing
-    } else if let Some(at) = roster.iter().position(|c| c.name == top && c.name != path) {
-        Class::Crate(at)
-    } else if top == "builder" {
-        Class::Builder
-    } else if outside_document(roster, path) {
-        Class::Document
-    } else if CONTROL_ENGINE_SOURCES.contains(&path) {
-        Class::ControlEngine
-    } else if recipe_definition(path) {
-        Class::RecipeDefinition
-    } else if evaluator_source(path) {
-        Class::Evaluator
-    } else {
-        Class::Shared
-    }
-}
 
 fn refused<E>(_: E) -> String {
     String::new()
@@ -67,95 +30,6 @@ fn entries<'a>(admission: &allocation::Alloc, listing: &'a str) -> Result<Vec<En
     Ok(out)
 }
 
-/// What the checked-out crates read, by their places in the roster.
-struct Reads<'a> {
-    roster: &'a [GateCrate],
-    graph: &'a CrateReaderGraph,
-    /// Which crate is read by which.
-    edges: Vec<(usize, usize)>,
-    /// Which document is read by which crate.
-    documents: Vec<(&'a str, usize)>,
-    /// The crates whose sources do not say all they read.
-    unknown: Vec<usize>,
-    control_engine: bool,
-}
-
-impl<'a> Reads<'a> {
-    fn of(
-        admission: &allocation::Alloc,
-        root: &Path,
-        roster: &'a [GateCrate],
-        graph: &'a CrateReaderGraph,
-        entries: &[Entry<'a>],
-    ) -> Result<Self, String> {
-        let regular = entries
-            .iter()
-            .filter(|(path, _)| class(roster, path) == Class::ControlEngine)
-            .all(|(path, _)| regular_source(root, path));
-        let mut out = Self {
-            roster,
-            graph,
-            edges: Vec::new(),
-            documents: Vec::new(),
-            unknown: Vec::new(),
-            control_engine: !regular || control_engine_reader(root, roster)?,
-        };
-        let place = |name: &str| roster.iter().position(|c| c.name == name);
-        for (read, readers) in &graph.readers {
-            for reader in readers {
-                let edge = place(read).zip(place(reader)).ok_or("an unknown reader")?;
-                allocation::push_in(admission, &mut out.edges, edge).map_err(refused)?;
-            }
-        }
-        for (at, krate) in roster.iter().enumerate() {
-            let scan = DocumentScan::of(root, roster, krate)?;
-            if !scan.complete {
-                allocation::push_in(admission, &mut out.unknown, at).map_err(refused)?;
-                continue;
-            }
-            for (path, _) in entries {
-                if class(roster, path) == Class::Document && scan.may_read(admission, path)? {
-                    let read = (*path, at);
-                    allocation::push_in(admission, &mut out.documents, read).map_err(refused)?;
-                }
-            }
-            // What a file it mounts from outside the crates reads in turn.
-            let mut stored = Ok(());
-            each_crate_dir_named(&scan.text, roster, |read| {
-                if let Some(edge) = place(&read.name).map(|read| (read, at)) {
-                    if edge.0 != at && !out.edges.contains(&edge) {
-                        stored = stored.and(allocation::push_in(admission, &mut out.edges, edge));
-                    }
-                }
-            });
-            stored.map_err(refused)?;
-        }
-        Ok(out)
-    }
-
-    /// For each place, whether the crate at `at` reads the one there:
-    /// itself, what it reads, and what those read.
-    fn read_by(&self, admission: &allocation::Alloc, at: usize) -> Result<Vec<bool>, String> {
-        let mut out =
-            allocation::filled_vec(admission, self.roster.len(), false).map_err(refused)?;
-        *out.get_mut(at).ok_or("a crate out of place")? = true;
-        loop {
-            let mut grew = false;
-            for (read, reader) in &self.edges {
-                if out.get(*reader) == Some(&true) {
-                    if let Some(read) = out.get_mut(*read).filter(|read| !**read) {
-                        *read = true;
-                        grew = true;
-                    }
-                }
-            }
-            if !grew {
-                return Ok(out);
-            }
-        }
-    }
-}
-
 /// The files of one tree that each crate's steps see, in path order.
 pub(super) struct Files {
     listing: String,
@@ -164,39 +38,47 @@ pub(super) struct Files {
     crates: Vec<(String, bool, Vec<u32>)>,
 }
 
-/// Whether the crate at `at` sees each of `entries`.
+/// The places of the `entries` that each crate of `of` sees. Those of
+/// `builder/` are seen by a crate marked as coupled to it.
 fn seen(
     admission: &allocation::Alloc,
-    reads: &Reads<'_>,
+    roster: &[GateCrate],
+    reads: &Reads,
     entries: &[Entry<'_>],
-    at: usize,
-    coupled: bool,
-) -> Result<Vec<u32>, String> {
-    let read = reads.read_by(admission, at)?;
-    let of = |place: &usize| read.get(*place) == Some(&true);
-    let named = |name: &String| {
-        let place = reads.roster.iter().position(|c| c.name == *name);
-        place.is_some_and(|place| of(&place))
-    };
-    let whole = reads.unknown.iter().any(of);
-    let evaluator = reads.graph.evaluator_readers.iter().any(named);
+    of: &[(usize, bool)],
+) -> Result<Vec<Vec<u32>>, String> {
     let mut out = Vec::new();
+    for (at, coupled) in of {
+        let made_of = reads.made_of(admission, *at)?;
+        allocation::push_in(admission, &mut out, (made_of, *coupled, Vec::new()))
+            .map_err(refused)?;
+    }
+    let mut marked = reads.nodes(admission)?;
     for (place, (path, _)) in (0u32..).zip(entries) {
-        let one = match class(reads.roster, path) {
-            Class::Crate(at) => of(&at),
-            Class::Builder => coupled,
-            Class::Evaluator => evaluator,
-            Class::Document => reads.documents.iter().any(|(p, at)| p == path && of(at)),
-            Class::ControlEngine => reads.control_engine,
-            Class::RecipeDefinition => reads.graph.recipe_definitions,
-            Class::Shared => true,
-            Class::Nothing => false,
-        };
-        if whole || one {
-            allocation::push_in(admission, &mut out, place).map_err(refused)?;
+        let kind = class(roster, path);
+        marked.fill(false);
+        if matches!(kind, Class::Crate(_) | Class::Outside) {
+            reads.mark(roster, path, &mut marked);
+        }
+        for (made_of, coupled, files) in &mut out {
+            let one = match kind {
+                Class::Builder => *coupled,
+                Class::Shared => true,
+                Class::Nothing => false,
+                Class::Crate(_) | Class::Outside => {
+                    marked.iter().zip(made_of.iter()).any(|(m, of)| *m && *of)
+                }
+            };
+            if one {
+                allocation::push_in(admission, files, place).map_err(refused)?;
+            }
         }
     }
-    Ok(out)
+    let mut files = Vec::new();
+    for (_, _, seen) in out {
+        allocation::push_in(admission, &mut files, seen).map_err(refused)?;
+    }
+    Ok(files)
 }
 
 impl Files {
@@ -220,38 +102,35 @@ impl Files {
             .ok_or("git could not list the tree")?;
         let entries = entries(admission, &listing)?;
         let roster = discover_gate_crates(root)?;
-        let reads = Reads::of(
-            admission,
-            root,
-            &roster,
-            memo.graph(root, &roster)?,
-            &entries,
-        )?;
+        let reads = memo.reads(admission, root, &roster)?;
+        let mut known = Vec::new();
         for name in cmds.iter().filter_map(CargoLeg::member_name) {
-            if out.crates.iter().any(|(known, ..)| known == name) {
+            if out.crates.iter().any(|(krate, ..)| krate == name) {
                 continue;
             }
             // Of a crate the roster does not know nothing is known.
-            let known = roster.iter().position(|c| c.name == name);
-            let files = match known {
+            let at = roster.iter().position(|c| c.name == name);
+            let mut files = Vec::new();
+            match at {
                 Some(at) => {
                     let coupled = coupled.iter().any(|c| c == name);
-                    seen(admission, &reads, &entries, at, coupled)?
+                    allocation::push_in(admission, &mut known, (at, coupled)).map_err(refused)?;
                 }
                 None => {
-                    let mut all = Vec::new();
                     for place in (0u32..).take(entries.len()) {
-                        allocation::push_in(admission, &mut all, place).map_err(refused)?;
+                        allocation::push_in(admission, &mut files, place).map_err(refused)?;
                     }
-                    all
                 }
-            };
-            let whole = known.is_none();
+            }
             let name = allocation::string_in(admission, name).map_err(refused)?;
-            allocation::push_in(admission, &mut out.crates, (name, whole, files))
+            allocation::push_in(admission, &mut out.crates, (name, at.is_none(), files))
                 .map_err(refused)?;
         }
-        drop(reads);
+        let seen = seen(admission, &roster, reads, &entries, &known)?;
+        let viewed = out.crates.iter_mut().filter(|(_, whole, _)| !whole);
+        for ((_, _, files), seen) in viewed.zip(seen) {
+            *files = seen;
+        }
         drop(entries);
         out.listing = listing;
         Ok(out)
@@ -370,7 +249,8 @@ mod tests {
 
     /// The narrowing decides what a change can break, so a path it selects
     /// a step for is in that step's key: but for `builder/`, and there
-    /// only where the crate is not coupled to it.
+    /// only where the crate is not coupled to it. What it selects none for is
+    /// in none, but for what td-mta's mail client is built from.
     #[test]
     fn a_path_that_selects_a_step_is_in_its_key() {
         let root = tests_root();
@@ -381,16 +261,15 @@ mod tests {
         let roster = discover_gate_crates(&root).unwrap();
         let mut memo = ReaderGraphMemo::default();
         let coupled = builder_coupled(&ALLOC, &root, &mut memo).unwrap();
-        let graph = crate_reader_graph(&root, &roster).unwrap();
-        let reads = Reads::of(&ALLOC, &root, &roster, &graph, &all).unwrap();
-        let mut held = std::collections::BTreeMap::new();
-        for (at, krate) in roster.iter().enumerate() {
-            let coupled = coupled.contains(&krate.name);
-            held.insert(
-                krate.name.as_str(),
-                seen(&ALLOC, &reads, &all, at, coupled).unwrap(),
-            );
-        }
+        let reads = Reads::of(&ALLOC, &root, &roster).unwrap();
+        let of: Vec<(usize, bool)> = roster
+            .iter()
+            .enumerate()
+            .map(|(at, krate)| (at, coupled.contains(&krate.name)))
+            .collect();
+        let held = seen(&ALLOC, &roster, &reads, &all, &of).unwrap();
+        let held: std::collections::BTreeMap<&str, Vec<u32>> =
+            roster.iter().map(|c| c.name.as_str()).zip(held).collect();
         let named = [
             "UNSAFE.md",
             "CHECKS.md",
@@ -420,9 +299,20 @@ mod tests {
             let selected =
                 narrow_cargo_commands(&ALLOC, Some(&mut memo), &root, &roster, &[path.into()])
                     .unwrap();
-            for name in selected.iter().filter_map(CargoLeg::member_name) {
-                let free = path.starts_with("builder/") && !coupled.iter().any(|c| c == name);
-                assert_eq!(sees(name), !free, "{path} and {name}");
+            for krate in &roster {
+                let is_coupled = coupled.contains(&krate.name);
+                let builder = path.starts_with("builder/");
+                let is_selected = selected
+                    .iter()
+                    .any(|cmd| cmd.member_name() == Some(&krate.name));
+                if is_selected || builder {
+                    let free = builder && !is_coupled;
+                    assert_eq!(sees(&krate.name), !free, "{path} and {}", krate.name);
+                } else if !PRIVATE_COMPOSITOR_SOURCES.contains(&path) {
+                    // It is built from what alters it only through td-mail.
+                    let built = mail_client(&krate.name, "td-mail") && sees("td-mail");
+                    assert!(built || !sees(&krate.name), "{path} and {}", krate.name);
+                }
             }
         }
         assert!(narrowed > 0);
@@ -434,6 +324,8 @@ mod tests {
     fn every_source_of_a_step_is_judged_or_only_selects() {
         const SELECTS: &[&str] = &[
             "builder/src/affected.rs",
+            "builder/src/affected/judging.rs",
+            "builder/src/affected/reads.rs",
             "builder/src/affected/source_reads.rs",
             "builder/src/affected/step_keys.rs",
             "builder/src/allocation_guard.rs",
@@ -479,6 +371,7 @@ mod tests {
                 (".cargo/config.toml", ""),
                 ("NOTES.md", "one\n"),
                 ("OTHER.md", "one\n"),
+                ("pins", "one\n"),
                 ("seed/pins", "one\n"),
                 ("builder/src/x.rs", ""),
                 ("../out/any", ""),
@@ -589,12 +482,13 @@ mod tests {
             ("td-bin/src/new.rs", &["td-bin"]),
             // Included by its path, not as a dependency.
             ("td-dep/src/shared.rs", &["td-bin", "td-dep"]),
-            ("td-doc/lent", &["td-bin", "td-dep", "td-doc"]),
-            // And so a change for the crates that read td-doc.
-            ("NOTES.md", &["td-bin", "td-dep", "td-doc"]),
+            // What a crate reads is nothing to those that read one file of it.
+            ("td-doc/lent", &["td-dep", "td-doc"]),
+            ("NOTES.md", &["td-doc"]),
             ("OTHER.md", &[]),
             ("builder/src/x.rs", &["td-run"]),
-            ("seed/pins", CRATES),
+            ("seed/pins", &[]),
+            ("pins", CRATES),
         ];
         for (path, owed) in changes {
             f.write(path, "// two\n");
@@ -625,7 +519,7 @@ mod tests {
         assert_eq!(f.check(), (vec![], true));
 
         // A failed step is no pass, and the others of its run are.
-        f.write("seed/pins", "three\n");
+        f.write("pins", "three\n");
         f.write("../out/red-td-doc", "");
         assert_eq!(f.check(), (CRATES.to_vec(), false));
         f.lend();

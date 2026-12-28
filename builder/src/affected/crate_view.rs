@@ -321,6 +321,18 @@ mod tests {
         assert!(gone.is_err());
     }
 
+    /// Asks until `done`. A lock that was just given back can stay held for a
+    /// moment: a process that another test starts has it until its exec.
+    fn soon(mut done: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("not within a minute");
+    }
+
     #[test]
     fn a_run_removes_what_stopped_ones_left_and_no_running_ones() {
         let tmp = crate::test_temp::TempDir::new("crate-view-left").unwrap();
@@ -338,7 +350,11 @@ mod tests {
         let again = open("three");
         assert_eq!(again.dir(), mine);
         assert_eq!(fs::read_dir(&mine).unwrap().count(), 0);
-        assert!(!stopped.exists());
+        drop(again);
+        soon(|| {
+            open("three");
+            !stopped.exists()
+        });
         assert!(running.dir().join("td-a/x").exists());
     }
 
@@ -355,17 +371,20 @@ mod tests {
         let (tell, started) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let mut other = None;
-            clear(&dir.with_extension("lock"), |dir| {
-                other = Some(scope.spawn(|| {
-                    let views = Views::open(&ALLOC, &journal, &root).unwrap();
-                    write(views.dir(), "td-a/x", "mine");
-                    tell.send(()).unwrap();
-                    views
-                }));
-                // It has to wait. Where it does not, it is through long before.
-                let through = started.recv_timeout(std::time::Duration::from_secs(1));
-                assert!(through.is_err());
-                fs::remove_dir_all(dir)
+            soon(|| {
+                clear(&dir.with_extension("lock"), |dir| {
+                    other = Some(scope.spawn(|| {
+                        let views = Views::open(&ALLOC, &journal, &root).unwrap();
+                        write(views.dir(), "td-a/x", "mine");
+                        tell.send(()).unwrap();
+                        views
+                    }));
+                    // It has to wait. Where it does not, it is through long before.
+                    let through = started.recv_timeout(std::time::Duration::from_secs(1));
+                    assert!(through.is_err());
+                    fs::remove_dir_all(dir)
+                });
+                other.is_some()
             });
             let views = other.unwrap().join().unwrap();
             assert_eq!(
@@ -448,7 +467,21 @@ mod tests {
     /// one, and one whose test reads a file nothing in its sources names.
     #[test]
     fn a_step_finds_neither_the_checkout_nor_a_file_its_crate_does_not_name() {
+        const NAME: &str = "affected::crate_view::tests::\
+             a_step_finds_neither_the_checkout_nor_a_file_its_crate_does_not_name";
         const CHILD: &str = "TD_TEST_NO_VIEW";
+        // The steps print past a test's capture, and some are to fail: a
+        // report would name them as failed tests.
+        const QUIET: &str = "TD_TEST_VIEW_QUIET";
+        if std::env::var_os(QUIET).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", NAME])
+                .env(QUIET, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
         if let Some(root) = std::env::var_os(CHILD) {
             let journal = Path::new(&root).with_file_name("passes");
             let mode = false.into();
@@ -514,7 +547,7 @@ mod tests {
                         assert!(text.is_err(), \"on the whole checkout\");
                         return;
                     }}
-                    let text = text.expect(\"../td-\\u{{6f}}ther/data\");
+                    let text = text.unwrap_or_else(|_| panic!(\"{{}}\", {other}.display()));
                     assert_eq!(text, \"found\");
                 }}\n"
             ),
@@ -587,10 +620,8 @@ mod tests {
         assert!(git_ok(&root, &["update-index", "--assume-unchanged", gone]));
         fs::remove_file(root.join(gone)).unwrap();
         for live in ["0", "1"] {
-            let name = "a_step_finds_neither_the_checkout_nor_a_file_its_crate_does_not_name";
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture"])
-                .arg(format!("affected::crate_view::tests::{name}"))
+                .args(["--exact", "--nocapture", NAME])
                 .env(CHILD, &root)
                 .env("TD_CHECK_FORGE_LIVE_LOG", live)
                 .output()

@@ -559,16 +559,15 @@ mod confinement {
                 );
                 continue;
             }
+            let owner = if name == "app_policy.rs" {
+                "td-busd"
+            } else {
+                "engine"
+            };
+            let path = ["..", "..", owner, "src", name].join("/");
             assert_eq!(
                 shipped_main
-                    .matches(&format!(
-                        "    path = \"../../{}/src/{name}\"\n)]\nmod ",
-                        if name == "app_policy.rs" {
-                            "td-busd"
-                        } else {
-                            "engine"
-                        }
-                    ))
+                    .matches(&format!("    path = \"{path}\"\n)]\nmod "))
                     .count(),
                 1,
                 "{name}"
