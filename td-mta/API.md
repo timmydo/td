@@ -6540,7 +6540,9 @@ original deadline and one immutable snapshot of the store. Reads and change page
 remain subject to the original work budget; failures are sticky.
 `jmap_changes::History` provides bounded transaction-aligned change windows.
 
-`store_fs::PinnedBlob` borrows a fully verified immutable body.
+`store_fs::PinnedBlob` borrows an immutable body, fully verified but for
+`from_beginning`, which reads the header fields of a message longer than
+64 KiB and nothing behind them (STORAGE.md, "Verified bodies").
 Its length, digest and identity are passive facts; the retained source owns
 the live snapshot and deadline. MIME consumers keep that borrow until their
 owners are dropped. Failure retires the pin even if a callback swallows it.

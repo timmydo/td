@@ -978,7 +978,10 @@ without the opt-in; such a row is never a proven nonmatch. A match found
 before a read ended is a match in the same way.
 
 The td-mail client opts in only for text queries on an advertising
-
+account, rejects unsolicited partial inventory, and shows known matches
+with a persistent incomplete-results warning. Its filtered list responses
+do not replace the unfiltered folder cache. CLI results and warning logs
+expose the skipped count.
 ## Direct-MX sender authentication results
 
 Direct MX records its SPF, DKIM and DMARC observations twice from one

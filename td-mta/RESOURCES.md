@@ -1171,13 +1171,8 @@ reservations; this is not native stack or RSS qualification.
 The composable delimiter Scanner fits 192 bytes and copies at most 70
 selected-boundary bytes under one funded record and one visit per byte.
 Its owner label binds later turns to the original Meter across moves.
-The native blob_delimiters owner fits 512 bytes, including that scanner;
-caller input backing and the retained native snapshot are separate. Each
-native turn reads at most 4096 bytes or scans at most 128 body bytes, never
-both. Reads charge their requested bytes and one record; scanner turns
-charge their existing costs. No heap allocation occurs in the adapters by
-inspection; this is not a native-allocation, stack or RSS measurement.
-The existing resident traversal's layout and reservations are unchanged.
+Caller input backing is separate. It allocates nothing by inspection; this is
+not a native-allocation, stack or RSS measurement.
 
 Clipped entity header collection reuses root_headers' existing 512-byte
 owner ceiling and bounded read/scanner turns. The source base adds no new

@@ -115,7 +115,7 @@ directly to one another; ownership transitions do not define a public module
 ancestry. Sibling-only fields and helpers are restricted to `mime_response`;
 callers cannot fabricate live owners or extract their original admission
 handles. Each adapter keeps its tests in one named child directory. The
-`blob_*` modules adapt the same owners and encoders to one verified native
+`blob_*` modules adapt the same owners and encoders to one native
 `PinnedBlob` (section 3.4).
 
 ### 3.2 Shared parsing libraries
@@ -267,7 +267,7 @@ stage descriptions in sections 3.5 to 3.9 state only what they add.
 ### 3.4 Email/get composition
 
 Email/get (`jmap_request/email_get_body.rs`) composes the native stages
-over one verified `PinnedBlob` per message, under one method Meter, the
+over one `PinnedBlob` per message, under one method Meter, the
 original execution deadline and a per-message HeaderBudget:
 
 1. `root_headers` retains the bounded root header input and
@@ -290,8 +290,10 @@ The native stages share the resident owners' classification, member encoder,
 locator policy and selected-metadata core, with the same field order, escaping
 and charges. Output is staged through 4 KiB into the response owner, which
 enforces response admission and the deadline; a failed method publishes none
-of its list. A selection of only headers also reads and verifies the whole
-stored message. Email/query text search reuses the native
+of its list. A selection of only headers reads no more than those of a
+message longer than 64 KiB, and does not compare its digest then; every other
+selection, and every shorter message, is read whole and verified first.
+Email/query text search reuses the native
 traversal and part interpretation. API.md, "td-mail Email/get worker
 projection", owns the defaults, bounds and error mapping, and the API.md
 "Native ..." sections own each native stage.
@@ -300,7 +302,7 @@ Email/get refuses bodyStructure, headers, hasAttachment and the bodyProperties
 argument. No runtime caller constructs the resident source binding
 (`mime_response::bound::Cursor`) or the replay, composition, source-bound,
 requested, selected and subParts stages built on it (sections 3.7 to 3.9),
-`blob_body_json`, `blob_delimiters`, the header-array projection or the
+`blob_body_json`, the header-array projection or the
 body-property decoders (`body_properties`, `email_properties`,
 `property_selection`); no stage renders body-part `headers` or `header:*`
 properties. They are library stages qualified by their own tests; their

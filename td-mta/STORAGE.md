@@ -18,6 +18,12 @@ original snapshot, sticky failures and deadline; MIME processing cannot
 extend that lifetime or combine snapshots. Shared MIME code opens no
 connection and grants no storage authority.
 
+One read is not verified: an Email/get that selects only headers, of a message
+longer than 64 KiB. `PinnedBlob::from_beginning` then reads the body only as
+far as the header fields go. It knows the length and digest that the message's
+row states, and compares neither with what it reads, since the digest covers
+the whole body.
+
 The search index answers a search without a body pin. Its fields are bound
 to the digest of the body they were taken from and do not prove that body's
 current integrity. A message without fields is read whole and verified,
