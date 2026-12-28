@@ -89,16 +89,18 @@ fn wait(
 /// The filesystems there are, and what could not be read.
 type Scanned = (Vec<Found>, Vec<String>);
 
-/// What reads the disks. A test has none.
+/// What reads the disks and the clock. A test has none.
 struct Reads<'a> {
     /// By where the kernel lists disks and their nodes.
     scan: &'a dyn Fn(&Path, &Path) -> Scanned,
     /// Whether a disk has nothing on it, by its entry, node and name.
     blank: &'a dyn Fn(&Path, &Path, &str) -> io::Result<bool>,
+    now: &'a dyn Fn() -> Instant,
 }
 const READS: Reads<'_> = Reads {
     scan: &probe::scan,
     blank: &is_blank,
+    now: &Instant::now,
 };
 
 /// What the unit names: the filesystem, where it goes and whose it is.
@@ -113,8 +115,7 @@ impl Data<'_> {
     pub fn mount(&self, places: &Places) -> Result<(), String> {
         let mut listed = Listed::default();
         wait(WAIT, |may_format| {
-            let now = Instant::now();
-            self.look(places, may_format.then_some((&mut listed, now)), &READS)
+            self.look(places, may_format.then_some(&mut listed), &READS)
         })
     }
 
@@ -122,7 +123,7 @@ impl Data<'_> {
     fn look(
         &self,
         places: &Places,
-        format: Option<(&mut Listed, Instant)>,
+        format: Option<&mut Listed>,
         reads: &Reads<'_>,
     ) -> Result<Look, String> {
         let not = |why| Ok(Look::Not(why));
@@ -134,10 +135,10 @@ impl Data<'_> {
             }
             let (members, complete) = probe::members(&found, self.uuid, Kind::Btrfs);
             if members.is_empty() {
-                let Some((listed, now)) = format else {
+                let Some(listed) = format else {
                     return not("the new filesystem is not there");
                 };
-                if !listed.still(list(&places.sys)?, now) {
+                if !listed.still(list(&places.sys)?, (reads.now)()) {
                     return Ok(Look::Changing);
                 }
                 let (blank, all) = blank_disks(places, reads)?;
@@ -153,7 +154,7 @@ impl Data<'_> {
                     });
                 };
                 // Reading them took a while.
-                if !listed.still(list(&places.sys)?, now) {
+                if !listed.still(list(&places.sys)?, (reads.now)()) {
                     return Ok(Look::Changing);
                 }
                 self.directory()?;
@@ -325,6 +326,8 @@ mod tests {
         at: PathBuf,
         listed: Listed,
         start: Instant,
+        /// What reading the disks takes.
+        reading: u64,
     }
 
     impl Machine {
@@ -350,6 +353,7 @@ mod tests {
                 at,
                 listed: Listed::default(),
                 start: Instant::now(),
+                reading: 0,
             };
             disks.iter().for_each(|disk| machine.add(disk));
             machine
@@ -370,8 +374,17 @@ mod tests {
                 at: &self.at,
                 owner: 0,
             };
-            let now = self.start + Duration::from_secs(seconds);
-            let look = data.look(&self.places, Some((&mut self.listed, now)), reads)?;
+            let now = std::cell::Cell::new(self.start + Duration::from_secs(seconds));
+            let blank = |entry: &Path, node: &Path, name: &str| {
+                now.set(now.get() + Duration::from_secs(self.reading));
+                (reads.blank)(entry, node, name)
+            };
+            let reads = Reads {
+                blank: &blank,
+                now: &|| now.get(),
+                ..*reads
+            };
+            let look = data.look(&self.places, Some(&mut self.listed), &reads)?;
             Ok(match look {
                 Look::Not(why) => why.to_owned(),
                 other => format!("{other:?}"),
@@ -394,6 +407,7 @@ mod tests {
     const BLANK: Reads<'_> = Reads {
         scan: &nothing,
         blank: &|_, _, _| Ok(true),
+        now: &Instant::now,
     };
 
     fn tried(result: Result<String, String>, program: &str) {
@@ -419,8 +433,9 @@ mod tests {
         let more = "more than one blank disk: attach only the data disk";
         assert_eq!(two.look(25, &BLANK).unwrap(), more);
 
-        // One comes while the first is read.
+        // One comes while the first is read, which takes long.
         let mut late = Machine::new(&["sdb"]);
+        late.reading = 20;
         assert_eq!(late.look(0, &BLANK).unwrap(), "Changing");
         let sys = late.places.sys.clone();
         let reads = Reads {
@@ -428,6 +443,10 @@ mod tests {
             ..BLANK
         };
         assert_eq!(late.look(10, &reads).unwrap(), "Changing");
+        assert_eq!(late.look(31, &BLANK).unwrap(), "Changing");
+        late.add("sdc");
+        assert_eq!(late.look(32, &BLANK).unwrap(), "Changing");
+        assert_eq!(late.look(41, &BLANK).unwrap(), "Changing");
     }
 
     #[test]
