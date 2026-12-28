@@ -77,7 +77,7 @@ impl Said {
             Self::Waiting(Unready::Clock) => "waiting-for-time",
             Self::Waiting(Unready::Setup) => "waiting-for-setup",
             Self::Waiting(Unready::Certificate) => "waiting-for-certificate",
-            Self::Waiting(Unready::Configuration) => "configuration-refused",
+            Self::Waiting(Unready::Configuration | Unready::Trust) => "configuration-refused",
             Self::Waiting(Unready::Store(Error::Schema)) => "schema-changed",
             Self::Waiting(Unready::Store(_)) => "waiting-for-store",
             Self::Terms => "waiting-for-terms",

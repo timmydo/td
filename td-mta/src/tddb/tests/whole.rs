@@ -226,9 +226,25 @@ fn program() -> PathBuf {
     let program = tests.ancestors().nth(2).unwrap().join("td-mta");
     let file = std::fs::metadata(&program).expect(help);
     let built = file.modified().unwrap();
+    // Every crate of this repository that is in the program, by its folder.
+    let mut crates = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR"))];
+    let mut at = 0;
+    while let Some(home) = crates.get(at).cloned() {
+        let manifest = std::fs::read_to_string(home.join("Cargo.toml")).unwrap();
+        let (_, uses) = manifest.split_once("[dependencies]").unwrap_or_default();
+        let uses = uses.split("\n[").next().unwrap();
+        for name in uses.split("path = \"../").skip(1) {
+            let other = home.with_file_name(name.split_once('"').unwrap().0);
+            if !crates.contains(&other) {
+                crates.push(other);
+            }
+        }
+        at += 1;
+    }
+    assert!(crates.len() > 20, "{crates:?}");
     // Cargo keeps a list of sources by the program's other name, and one by
-    // the library in it, which is the last that was built.
-    let (mut main, mut library) = (None, None);
+    // each library, whose newest is the last that was built.
+    let (mut main, mut libraries) = (None, vec![None; crates.len()]);
     for entry in std::fs::read_dir(tests.parent().unwrap()).unwrap() {
         let path = entry.unwrap().path();
         let Ok(other) = std::fs::metadata(&path) else {
@@ -237,17 +253,28 @@ fn program() -> PathBuf {
         let name = path.file_name().unwrap().to_str().unwrap();
         if other.ino() == file.ino() {
             main = Some(path.with_extension("d"));
-        } else if name.starts_with("libtd_mta-") && name.ends_with(".rlib") {
+        } else if let Some((library, _)) = name
+            .strip_suffix(".rlib")
+            .and_then(|name| name.strip_prefix("lib")?.rsplit_once('-'))
+        {
+            let home = library.replace('_', "-");
             let list = path.with_file_name(name.trim_start_matches("lib"));
-            library = library.max(Some((other.modified().unwrap(), list.with_extension("d"))));
+            if let Some(at) = crates.iter().position(|dir| dir.ends_with(&home)) {
+                let list = Some((other.modified().unwrap(), list.with_extension("d")));
+                libraries[at] = libraries[at].take().max(list);
+            }
         }
     }
-    let (_, library) = library.expect(help);
-    for list in [main.expect(help), library] {
+    let mut lists = vec![(main.expect(help), &crates[0])];
+    for (library, home) in libraries.into_iter().zip(&crates) {
+        let (_, list) = library.unwrap_or_else(|| panic!("{home:?}: {help}"));
+        lists.push((list, home));
+    }
+    for (list, home) in lists {
         let list = std::fs::read_to_string(list).unwrap();
         let (_, sources) = list.lines().next().unwrap().split_once(": ").unwrap();
         for source in sources.split_ascii_whitespace() {
-            let changed = std::fs::metadata(source).and_then(|file| file.modified());
+            let changed = std::fs::metadata(home.join(source)).and_then(|file| file.modified());
             assert!(
                 changed.is_ok_and(|changed| changed <= built),
                 "the program was built from another {source}: {help}"

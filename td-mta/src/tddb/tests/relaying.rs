@@ -1461,6 +1461,40 @@ fn a_smart_host_that_is_refused_is_in_the_log_with_the_reason() {
     assert_eq!(written.kinds(), expected);
 }
 
+/// Six hundred events a minute, then the store only counts them.
+#[test]
+fn the_log_tells_when_it_did_not_keep_an_event() {
+    use crate::observability::{Context, Event, Kind};
+    let site = Site::new();
+    let service = site.service();
+    let context = Context {
+        boot: crate::ids::BootId::from_bytes([1; 16]),
+        utc_ms: None,
+        config_generation: 1,
+        connection: None,
+        request: None,
+        transaction: None,
+        submission: None,
+    };
+    let kind = Kind::ConfigActivated;
+    let events = [Event { context, kind }; 60];
+    let end = Instant::now() + Duration::from_secs(50);
+    let log = |events: &[Event]| {
+        let told = service.store.log(Role::Relay, service.epoch, events, end);
+        told.unwrap()
+    };
+    assert!(log(&[]));
+    for _ in 0..9 {
+        assert!(log(&events));
+    }
+    // One of these is one too many.
+    assert!(log(&events[..59]));
+    assert!(!log(&events[..2]));
+    assert!(!log(&events[..1]));
+    let mut owner = Owner::open(service.store, soon(), true).unwrap();
+    assert_eq!(owner.logged(1000).unwrap().len(), 600);
+}
+
 /// Calls this after each turn of a relay.
 struct Between<F>(F);
 impl<F: FnMut()> Smarthost for Between<F> {

@@ -76,6 +76,8 @@ pub enum Unready {
     Certificate,
     /// The configuration cannot be used. Operator commands select none such.
     Configuration,
+    /// Nor can the authorities a smart host is checked against.
+    Trust,
 }
 impl From<Error> for Unready {
     fn from(error: Error) -> Self {
@@ -223,7 +225,7 @@ pub(super) fn prepare(
     .map_err(|_| match failed {
         Some(Error::Tls) | None if !roles.relay() => Unready::Certificate,
         Some(error) => lacking(error),
-        None => Unready::Configuration,
+        None => Unready::Trust,
     })?;
     // Nothing was published before.
     drop(

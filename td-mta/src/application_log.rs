@@ -269,12 +269,13 @@ impl Writer {
     /// Give what `producer` hears to `store`, in the order it came, until
     /// all else has `finished`. What the store does not take is dropped: no
     /// producer waits, and nothing is written twice. An empty batch, once a
-    /// minute, lets the store remove what is too old.
+    /// minute, lets the store remove what is too old. `store` says whether it
+    /// kept all of them.
     pub fn run(
         self,
         producer: &Producer,
         finished: &AtomicBool,
-        mut store: impl FnMut(&[Event]) -> Result<(), crate::ports::Error>,
+        mut store: impl FnMut(&[Event]) -> Result<bool, crate::ports::Error>,
     ) {
         let mut batch = Vec::with_capacity(BATCH);
         let mut last_maintenance = None;
@@ -303,11 +304,14 @@ impl Writer {
                     .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(60))
             {
                 match store(&batch) {
-                    Ok(()) => {
+                    Ok(all) => {
                         producer.degraded.store(false, Ordering::Relaxed);
-                        if batch
-                            .iter()
-                            .any(|event| matches!(event.kind, Kind::LogSuppressed { .. }))
+                        // The summary is the last event. The store counts
+                        // one it has no room for, and it is said again.
+                        if all
+                            && batch
+                                .iter()
+                                .any(|event| matches!(event.kind, Kind::LogSuppressed { .. }))
                         {
                             reported = dropped;
                             last_summary = Some(Instant::now());

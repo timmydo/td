@@ -40,6 +40,10 @@ account = \"00000000000000000000000000000000\"\n\
 [identity \"00000000000000000000000000000000\"]\n\
 account = \"00000000000000000000000000000000\"\nemail = \"none@none.invalid\"\n";
 
+/// How long a device is shown after it was revoked. Its row goes with the
+/// next one made after that.
+const DEVICE_MS: i64 = 30 * 86_400_000;
+
 /// The text of the selected configuration, and its number in this store: 0
 /// if none is.
 pub struct Selected {
@@ -362,6 +366,9 @@ impl<'a> Owner<'a> {
         });
         let (configuration, _) = loaded.map_err(|unready| match (unready, asked) {
             (Unready::Store(error), _) => error.into(),
+            (Unready::Trust, None | Some((Kind::Password, _))) => refused(format_args!(
+                "this machine's list of certificate authorities cannot be used"
+            )),
             (_, Some((kind, known))) => {
                 let what = match kind {
                     Kind::Password => "password",
@@ -523,6 +530,10 @@ impl<'a> Owner<'a> {
     pub fn devices(&mut self, account: AccountId) -> Result<Vec<Device>, Error> {
         let budget = self.store.budget;
         self.read(|db| {
+            let old = db
+                .now()
+                .map_err(snapshot::Error::Client)?
+                .saturating_sub(DEVICE_MS);
             let mut devices = Vec::new();
             let mut first = Some([0; 16]);
             while let Some(from) = first.take() {
@@ -535,15 +546,17 @@ impl<'a> Owner<'a> {
                     else {
                         return Err(snapshot::Error::Integrity);
                     };
+                    let revoked = match row.get(3) {
+                        Some(Value::Time(at)) if at < old => return Ok(()),
+                        Some(Value::Time(at)) => Some(at),
+                        _ => None,
+                    };
                     let device = Device {
                         id: DeviceId::from_bytes(last),
                         label: td_alloc::string_in(budget, label)
                             .map_err(super::service::capacity)?,
                         created,
-                        revoked: match row.get(3) {
-                            Some(Value::Time(at)) => Some(at),
-                            _ => None,
-                        },
+                        revoked,
                     };
                     td_alloc::push_in(budget, &mut devices, device)
                         .map_err(super::service::capacity)
@@ -559,11 +572,13 @@ impl<'a> Owner<'a> {
     /// Never let `device` sign in again. False says that it could not
     /// before, or that there is no such device.
     pub fn revoke_device(&mut self, account: AccountId, device: DeviceId) -> Result<bool, Failure> {
-        let known = self.devices(account)?;
-        if !known
-            .iter()
-            .any(|known| known.id == device && known.revoked.is_none())
-        {
+        let args = [account.as_bytes(), device.as_bytes()].map(|id| Arg::Value(Value::Bytes(id)));
+        let active = self.read(|db| {
+            singleton(db, "device_credential", &args, |row| {
+                Ok(matches!(row.get(2), Some(Value::Null)))
+            })
+        })?;
+        if active != Some(true) {
             return Ok(false);
         }
         let epoch = self.epoch;

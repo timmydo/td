@@ -13,7 +13,7 @@ use crate::{
 use std::time::Instant;
 use td_alloc::push_in;
 use td_crypto::SystemEntropy;
-use td_db_client::wire::{AbortReason, Arg, CallIn};
+use td_db_client::wire::{results, AbortReason, Arg, CallIn};
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
@@ -26,7 +26,8 @@ const SLOTS: u64 = 65_536;
 
 impl Store<'_> {
     /// Add `events` of the service with this role, which the store names, or
-    /// remove what is too old if there are none. A change whose answer was
+    /// remove what is too old if there are none. False says that the minute is
+    /// full and the last of them were only counted. A change whose answer was
     /// lost is not made again: no mail depends on the log.
     pub(super) fn log(
         &self,
@@ -34,7 +35,7 @@ impl Store<'_> {
         epoch: StoreEpoch,
         events: &[Event],
         end: Instant,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let mut texts = Vec::new();
         for event in events {
             let mut cell = [0; MAX_EVENT_BYTES];
@@ -61,6 +62,7 @@ impl Store<'_> {
                     .map_err(|_| Error::Capacity)?;
             }
             let mut calls = Vec::new();
+            let mut statements = Vec::new();
             let first = CallIn {
                 statement: sweep,
                 args: &[],
@@ -70,10 +72,20 @@ impl Store<'_> {
                 args,
             });
             for call in std::iter::once(first).chain(more) {
+                push_in(self.budget, &mut statements, call.statement)
+                    .map_err(|_| Error::Capacity)?;
                 push_in(self.budget, &mut calls, call).map_err(|_| Error::Capacity)?;
             }
-            match db.publish(&calls, until(end), |_, _| ()) {
-                Ok(()) => return Ok(()),
+            let schema = self.schema.schema();
+            let done = db.publish(&calls, until(end), |_, bytes| {
+                let mut stored = true;
+                results(schema, &statements, bytes, &mut |_, row| {
+                    stored &= matches!(row.get(0), Some(Value::Bool(true)));
+                })
+                .map(|()| stored)
+            });
+            match done {
+                Ok(stored) => return stored.map_err(|_| Error::Corrupt),
                 // Another service was faster.
                 Err(Refused::Aborted {
                     reason: AbortReason::Constraint(abort::STALE),

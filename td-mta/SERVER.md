@@ -277,8 +277,8 @@ shell, except that `td-mta` has the operator commands as its shell.
 
 Each of the last five runs `td-mta serve` with `acme`, `receive`, `web`,
 `relay` or `upkeep`. It prints one JSON line when it is ready, or when it
-waits and for what, and ends in order on SIGTERM. What it notes of its work
-goes to the application log in the store.
+waits and for what, and ends in order on SIGTERM. What the first four note of
+their work goes to the application log in the store; `upkeep` notes nothing.
 
 Every unit uses `restart=always` and `stop=leaf`, logs under `/var/log/svc`
 and requires the disk of the store. The last five start after `mta-db`, and
