@@ -218,14 +218,7 @@ pub fn decompress_zlib_with_limit(
     limit: usize,
 ) -> Result<Vec<u8>, String> {
     require_input_size(input.len()).map_err(|n| InputLimit("zlib", n).to_string())?;
-    let cmf = byte(input, 0)?;
-    let flg = byte(input, 1)?;
-    if cmf & 15 != 8 || cmf >> 4 > 7 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
-        return Err("invalid zlib header".into());
-    }
-    if flg & 32 != 0 {
-        return Err("zlib preset dictionary is unsupported".into());
-    }
+    zlib_header(byte(input, 0)?, byte(input, 1)?)?;
     let body = range_from(input, 2)?;
     let (out, consumed) = decompress_raw_prefix(admission, body, limit)?;
     let trailer = range_from(body, consumed)?;
@@ -236,6 +229,16 @@ pub fn decompress_zlib_with_limit(
         return Err("zlib Adler-32 mismatch".into());
     }
     Ok(out)
+}
+
+fn zlib_header(cmf: u8, flg: u8) -> Result<(), &'static str> {
+    if cmf & 15 != 8 || cmf >> 4 > 7 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
+        return Err("invalid zlib header");
+    }
+    if flg & 32 != 0 {
+        return Err("zlib preset dictionary is unsupported");
+    }
+    Ok(())
 }
 
 /// Inflate one raw DEFLATE stream at the beginning of `input`.
@@ -499,6 +502,75 @@ fn gzip_header(mut next: impl FnMut() -> Result<Option<u8>, RawError>) -> Result
     Ok(())
 }
 
+/// Decode one HTTP deflate body, as `decompress_gzip_streaming` does
+/// for gzip. Validate the zlib header, Adler-32 trailer and exact end.
+/// Output is provisional until this succeeds.
+pub fn decompress_zlib_streaming(
+    admission: &impl allocation::Reservations,
+    read: impl FnMut(&mut [u8]) -> Result<usize, RawError>,
+    buffer: &mut [u8],
+    window: &mut [u8],
+    mut sink: impl FnMut(&[u8]) -> Result<(), RawError>,
+) -> Result<(), RawError> {
+    if buffer.is_empty() {
+        return Err("zlib input buffer is empty".into());
+    }
+    let ring = window
+        .get_mut(..WINDOW_BYTES)
+        .ok_or("DEFLATE window too short")?;
+    let mut bits = BitReader::over(Fed {
+        read,
+        buffer,
+        pos: 0,
+        end: 0,
+    });
+    let cmf = bits.next_aligned()?.ok_or("unexpected EOF")?;
+    let flg = bits.next_aligned()?.ok_or("unexpected EOF")?;
+    zlib_header(cmf, flg)?;
+    let mut adler = 1;
+    stream_blocks(admission, &mut bits, ring, |bytes| {
+        adler = crate::crc32::adler32_update(adler, bytes);
+        sink(bytes)
+    })?;
+    let mut trailer = [0; 4];
+    for slot in &mut trailer {
+        *slot = bits.next_aligned()?.ok_or("unexpected EOF")?;
+    }
+    if u32::from_be_bytes(trailer) != adler {
+        return Err("zlib Adler-32 mismatch".into());
+    }
+    if bits.next_aligned()?.is_some() {
+        return Err("trailing data after zlib stream".into());
+    }
+    Ok(())
+}
+
+fn stream_blocks(
+    admission: &impl allocation::Reservations,
+    bits: &mut BitReader<impl Source>,
+    ring: &mut [u8],
+    mut sink: impl FnMut(&[u8]) -> Result<(), RawError>,
+) -> Result<usize, RawError> {
+    let mut out = Window {
+        ring: &mut *ring,
+        produced: 0,
+        sink: |_, produced: usize, ring: &[u8]| {
+            if produced.is_multiple_of(WINDOW_BYTES) {
+                sink(ring)?;
+            }
+            Ok(())
+        },
+    };
+    inflate(admission, bits, &mut out, usize::MAX, usize::MAX)?;
+    let made = out.produced;
+    let rest = ring.get(..made % WINDOW_BYTES).unwrap_or_default();
+    if !rest.is_empty() {
+        sink(rest)?;
+    }
+    bits.align_to_byte();
+    Ok(made)
+}
+
 /// Decode a gzip stream of any length, its members one after another. The
 /// compressed bytes come from `read`, which fills the start of the buffer
 /// it is given and answers how many, 0 at the end; `buffer` holds them.
@@ -537,25 +609,10 @@ pub fn decompress_gzip_streaming(
             byte => Ok(byte),
         })?;
         let mut crc = Crc32::new();
-        let mut out = Window {
-            ring: &mut *ring,
-            produced: 0,
-            sink: |_, produced: usize, ring: &[u8]| {
-                if !produced.is_multiple_of(WINDOW_BYTES) {
-                    return Ok(());
-                }
-                crc.update(ring);
-                sink(ring)
-            },
-        };
-        inflate(admission, &mut bits, &mut out, usize::MAX, usize::MAX)?;
-        let made = out.produced;
-        let rest = ring.get(..made % WINDOW_BYTES).unwrap_or_default();
-        crc.update(rest);
-        if !rest.is_empty() {
-            sink(rest)?;
-        }
-        bits.align_to_byte();
+        let made = stream_blocks(admission, &mut bits, ring, |bytes| {
+            crc.update(bytes);
+            sink(bytes)
+        })?;
         let mut trailer = [0u8; 8];
         for slot in &mut trailer {
             *slot = bits.next_aligned()?.ok_or("unexpected EOF")?;

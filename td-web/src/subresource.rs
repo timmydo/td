@@ -35,9 +35,11 @@ pub const MAX_SUBRESOURCES: usize = 8;
 /// `[web-fetch]` unit's `--workers` and td-launch's `WEB_FETCH_WORKERS` on a
 /// host, which a recipe test holds equal to this.
 pub const SERVICE_WORKERS: usize = 12;
-// Every navigation and subresource out, stopped ones included, has a
-// service worker of its own, so a navigation never waits behind a sheet.
+// Leave headroom for navigation handoff among counted subresources.
+// After handoff each stream uses a separate place in the stream pool.
 const _: () = assert!(crate::app::MAX_WORKERS + MAX_SUBRESOURCES <= SERVICE_WORKERS);
+const _: () =
+    assert!(crate::app::MAX_WORKERS + crate::app::MAX_SAVES + SCRIPT_SLOTS <= SERVICE_WORKERS);
 /// How long after its reply a page waits for its sheets.
 pub const STYLE_WAIT: Duration = Duration::from_secs(3);
 /// How often a waiting page looks at its stop flag and for a free slot.

@@ -4,7 +4,7 @@ td-web/src/app.rs	allocation-macro	8
 td-web/src/app.rs	heap-owner	4
 td-web/src/app.rs	unchecked-growth-or-clone	3
 td-web/src/document.rs	allocating-conversion	1
-td-web/src/document.rs	allocation-macro	2
+td-web/src/document.rs	allocation-macro	1
 td-web/src/fetch.rs	allocation-macro	3
 td-web/src/main.rs	allocating-conversion	1
 td-web/src/profile.rs	unchecked-growth-or-clone	2

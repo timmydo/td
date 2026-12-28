@@ -201,7 +201,7 @@ impl App {
             self.let_go_current(kept.page);
         }
         self.message = None;
-        self.reload();
+        self.reload_after_setting_change();
         if self.message.is_none() {
             self.message = Some(message);
         }

@@ -313,6 +313,7 @@ impl Parked {
 /// What a tab left gives back: its history, the entry of the page it
 /// showed or was going to, and the page itself where it was kept.
 struct Left {
+    behind: behind::Behind,
     back: Vec<Entry>,
     forward: Vec<Entry>,
     here: Option<Entry>,
@@ -586,6 +587,8 @@ struct Saving {
 struct Loading {
     retained: address::Retained,
     allow_window_requests: bool,
+    /// Leaving before this handoff or explicit retry completes must not replay it.
+    adopting_offer: bool,
     activity: Option<BudgetShared<document::script::Activity>>,
     url: Url,
     fragment: Option<String>,
@@ -1355,7 +1358,7 @@ impl Drop for App {
     }
 }
 
-struct Worker(Arc<AtomicUsize>);
+pub(crate) struct Worker(Arc<AtomicUsize>);
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -1416,7 +1419,8 @@ fn arrive(
         if gone() {
             return None;
         }
-        job.receive(&gone)?.map(|(loaded, charge)| {
+        job.receive(&gone)?.map(|(loaded, charge, tail)| {
+            navigation.tail = tail;
             navigation.charge = charge;
             loaded
         })
@@ -1451,7 +1455,8 @@ fn arrive(
                 None
             });
             let attachment = loaded.reply.attachment();
-            let large = loaded.reply.body.len() as u64 > fetch::MAX_DOCUMENT;
+            let large =
+                navigation.tail.is_some() || loaded.reply.body.len() as u64 > fetch::MAX_DOCUMENT;
             let script = sheets
                 .script
                 .take()
@@ -1497,6 +1502,7 @@ fn arrive(
                     attachment: attachment.is_some(),
                     large,
                     charge: navigation.charge,
+                    tail: navigation.tail,
                     name,
                 },
                 stopped,
@@ -2065,6 +2071,7 @@ impl App {
         self.revoke_window_requests();
         self.leave_reader();
         self.current.ui = script::Ui::default();
+        self.current.doc.release_stream();
         // A page whose relayout let its layout go is paper until that
         // comes: its entry keeps the relayout's top.
         let shown = match &self.current.doc.body {
@@ -2080,6 +2087,7 @@ impl App {
         self.let_pending_go();
         // A navigation out: the page it goes to is the tab's, a new
         // page's as it would have arrived, the page shown going back.
+        let adopting_offer = self.loading.as_ref().is_some_and(|l| l.adopting_offer);
         let going = self.loading.take().and_then(|loading| {
             let Loading {
                 retained,
@@ -2118,6 +2126,7 @@ impl App {
             (matches!(motion, Motion::New | Motion::Replace) || restores)
                 .then_some((motion == Motion::New, entry))
         });
+        let lost_offer = adopting_offer || (going.is_none() && self.current.doc.offer_page);
         let shown = match self.current.held.take() {
             Some(held) => Some(held),
             None => leaving.map(|mut entry| {
@@ -2135,6 +2144,11 @@ impl App {
             }
             Some((false, entry)) => Some(entry),
             None => shown,
+        };
+        let behind = if lost_offer && here.as_ref().is_some_and(|entry| entry.posted.is_none()) {
+            behind::Behind::Expired
+        } else {
+            behind::Behind::Idle
         };
         self.stop_task();
         script::cancel_request(&self.current.doc);
@@ -2166,6 +2180,7 @@ impl App {
             self.focus = Focus::Page;
         }
         Left {
+            behind,
             back: std::mem::take(&mut self.back),
             forward: std::mem::take(&mut self.forward),
             here,
@@ -2245,6 +2260,7 @@ impl App {
             + going;
         let held = self.window_budget.charge(bytes).ok()?;
         let Left {
+            behind,
             back,
             forward,
             here,
@@ -2257,7 +2273,7 @@ impl App {
             left: self.left,
         });
         Some(Parked {
-            behind: behind::Behind::Idle,
+            behind,
             tab: self.tab.take(),
             back,
             forward,
@@ -2300,8 +2316,22 @@ impl App {
             self.refresh_hover();
             return;
         }
-        let behind = std::mem::take(&mut parked.behind);
+        let mut behind = std::mem::take(&mut parked.behind);
+        if let behind::Behind::Running(job) = &mut behind {
+            if job.expired(Instant::now()) {
+                behind = behind::Behind::Expired;
+            }
+        }
         match self.restore(parked) {
+            Some(entry) if matches!(behind, behind::Behind::Expired) => {
+                self.current.doc.offer_page = true;
+                self.current.held = Some(entry);
+                self.show_address();
+                self.focus = Focus::Page;
+                self.message = Some(Cow::Borrowed(
+                    "download offer expired; F5 requests the link again",
+                ));
+            }
             // A form's answer whose files were not kept is never fetched:
             // its paper holds the entry, as its reload says.
             Some(entry) if entry.posted.as_ref().is_some_and(|p| p.body.is_none()) => {
@@ -2359,8 +2389,8 @@ impl App {
     /// `parked`, refused its place in the table, given back as it was
     /// left: its entry held on the paper, which `Ctrl+R` fetches.
     fn put_back(&mut self, parked: Parked) {
-        if parked.kept.is_some() {
-            // Its page kept is shown again, fetched by nothing.
+        if parked.kept.is_some() || matches!(parked.behind, behind::Behind::Expired) {
+            // A kept page or lost offer returns without a request.
             return self.unpark(parked);
         }
         self.current.held = self.restore(parked);
@@ -2389,7 +2419,7 @@ impl App {
                 .any(|tab| matches!(tab.behind, behind::Behind::Running(_)))
         {
             for tab in self.tabs.parked_mut() {
-                tab.behind = behind::Behind::Idle;
+                tab.behind.discard();
             }
             self.redraw = true;
             headroom = root.limit().saturating_sub(root.used());
@@ -2574,7 +2604,7 @@ impl App {
         let before = self.tabs.len();
         if self.tabs.close_behind(at) {
             for closed in self.tabs.closed_mut() {
-                closed.behind = behind::Behind::Idle;
+                closed.behind.discard();
                 closed.tab = None;
             }
             self.storage.sweep(&self.renderer);
@@ -2658,6 +2688,9 @@ impl App {
             return Err("no source to show: a form's answer is not fetched again");
         }
         match (&doc.body, &doc.url) {
+            _ if doc.offer_page && !doc.holds() => {
+                Err("no source to show: the download offer expired")
+            }
             (Body::Page(page), Some(url)) => match (&page.markup, page.tree.source()) {
                 (Some(markup), _) => Ok((url, markup.as_str(), doc.status)),
                 (None, Source::Text) => Err("no source to show: a text page shows its text whole"),
@@ -2965,7 +2998,7 @@ impl App {
         restores: bool,
         context: Context,
         held: Option<(Vec<u8>, u16)>,
-        behind: Option<behind::Job>,
+        mut behind: Option<behind::Job>,
     ) {
         if let Err(why) = entry.retain_address(&self.window_budget) {
             return self.address_refused(why);
@@ -3035,7 +3068,18 @@ impl App {
                     });
                 }
             };
-        if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
+        let inherited = behind.as_mut().and_then(behind::Job::transfer);
+        let adopting_offer =
+            inherited.is_some() || (restores && self.current.doc.offer_page && posted.is_none());
+        if adopting_offer {
+            // If setup fails or is cancelled, preserve the lost offer
+            // on the tab's blank document until an explicit reload.
+            self.current.doc.offer_page = true;
+        }
+        if inherited.is_none()
+            && self.current.doc.offer_worker.is_none()
+            && self.workers.load(Ordering::SeqCst) >= MAX_WORKERS
+        {
             self.message = Some("earlier pages are still loading; try again shortly".into());
             refused(self, url, fragment, top, posted, retained);
             return;
@@ -3142,12 +3186,14 @@ impl App {
         let dark = self.dark;
         let layout_for =
             move |url: &Url| Self::page_size(rect, scale, body, zooms.get(Some(url)), dark);
-        self.workers.fetch_add(1, Ordering::SeqCst);
-        let worker = Worker(Arc::clone(&self.workers));
+        self.current.doc.release_stream();
+        let worker = inherited.unwrap_or_else(|| {
+            self.workers.fetch_add(1, Ordering::SeqCst);
+            Worker(Arc::clone(&self.workers))
+        });
         let spawned = subresource::fetch_thread(budget, "td-web fetch").spawn(move || {
-            let _worker = worker;
             let (mut sheets, renderer, told, channels) = (sheets, renderer, told, channels);
-            let arrival = arrive(
+            let mut arrival = arrive(
                 &mut sheets,
                 &renderer,
                 target,
@@ -3159,9 +3205,13 @@ impl App {
             // Release the navigation's jar and profile before publishing
             // completion or returning the worker slot.
             drop(sheets);
+            if let Some((doc, _, _)) = arrival.as_mut().filter(|(doc, _, _)| doc.has_offer()) {
+                doc.offer_worker = Some(worker);
+            }
             // An answer the window no longer takes is let go on the
             // render thread.
-            if let Err(mpsc::SendError(Some((doc, _, _room)))) = channels.send.send(arrival) {
+            if let Err(mpsc::SendError(Some((mut doc, _, _room)))) = channels.send.send(arrival) {
+                doc.release_stream();
                 renderer.let_go(Dropped::Document(doc));
             }
         });
@@ -3180,6 +3230,7 @@ impl App {
         self.loading = Some(Loading {
             retained,
             allow_window_requests: motion == Motion::New && !restores && fragment.is_none(),
+            adopting_offer,
             activity,
             url,
             fragment,
@@ -3397,6 +3448,7 @@ impl App {
             let here = self.leaving();
             self.let_pending_go();
             let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
+            self.current.doc.offer_page = old.doc.offer_page;
             self.let_go_current(old);
             self.current.held = here;
             self.gesture.cancel();
@@ -4136,6 +4188,13 @@ impl App {
         }
     }
 
+    /// Changing a preference must not repeat a one-time request.
+    fn reload_after_setting_change(&mut self) {
+        if !self.current.doc.offer_page {
+            self.reload();
+        }
+    }
+
     /// The page shown fetched again; on the paper a page left for a
     /// picture's room, that page, its entry held until the reload ends.
     /// A POST's answer's form is sent again only once the person says so.
@@ -4201,6 +4260,10 @@ impl App {
             },
         };
         self.focus = Focus::Page;
+        if self.current.doc.offer_page {
+            self.message = Some(Cow::Borrowed("no page to decode again"));
+            return;
+        }
         // The choice stands for the page from now, the page decoded in it
         // as it is fetched: at once, or at the next fetch if a resend is
         // declined or this one stopped (DESIGN.md §5, "Encodings").
@@ -4336,7 +4399,8 @@ impl App {
 
     /// The page shown and a relayout of it let go on the render thread,
     /// an answer the relayout already made among them.
-    fn let_go_current(&self, old: Current) {
+    fn let_go_current(&self, mut old: Current) {
+        old.doc.release_stream();
         // The worker dropping the document may be busy with another page.
         script::cancel_request(&old.doc);
         drop(old.pending_style);
@@ -4397,7 +4461,7 @@ impl App {
         if self.end_loading() {
             // Stopped on the paper a page left for a picture's room: that
             // page is shown again, unless that is what was stopped.
-            if self.current.held.is_some() && !restoring {
+            if self.current.held.is_some() && !restoring && !self.current.doc.offer_page {
                 self.reload();
                 return true;
             }
@@ -4633,6 +4697,9 @@ impl App {
         // The page's, as it would be saved: a form's answer's rules and
         // its status are the page's, not its reader view's.
         self.leave_reader();
+        if self.expire_offer(Instant::now()) {
+            return;
+        }
         let doc = &self.current.doc;
         let Some(url) = &doc.url else {
             self.message = Some(Cow::Borrowed("nothing to save: this page is td-web's own"));
@@ -4747,7 +4814,11 @@ impl App {
             None
         };
         // A kept body has nothing to fetch: it is writing from the start.
-        let begun = if held.is_some() { WRITING } else { FETCHING };
+        let begun = if held.as_ref().is_some_and(|(body, _)| body.tail.is_none()) {
+            WRITING
+        } else {
+            FETCHING
+        };
         let source = menu::downloads::Source::new(&url, self.detail_columns());
         let state = Arc::new(SaveState {
             total: AtomicUsize::new(0),
@@ -4803,6 +4874,29 @@ impl App {
                 ))
             }
         }
+    }
+
+    fn expire_offer(&mut self, now: Instant) -> bool {
+        if !self.current.doc.reap_stream(now) {
+            return false;
+        }
+        if self.prompted()
+            || self
+                .current
+                .doc
+                .url
+                .as_ref()
+                .is_some_and(|url| self.saving.has(url))
+        {
+            return true;
+        }
+        self.message = Some(Cow::Borrowed(if self.current.doc.posted.is_some() {
+            "download offer expired; the form will not be sent again"
+        } else {
+            "download offer expired; Ctrl+S requests the link again"
+        }));
+        self.redraw = true;
+        true
     }
 
     /// Takes the finished saves' answers into the status row and the list.
@@ -7026,7 +7120,7 @@ impl App {
         };
         if toggled.is_ok() {
             self.clear_behind();
-            self.reload();
+            self.reload_after_setting_change();
         }
         // Said over the loading of the page again.
         self.message = Some(message);
@@ -8847,6 +8941,9 @@ impl Handler for App {
     }
 
     fn poll(&mut self, now: u64) -> Flow {
+        let at = Instant::now();
+        self.expire_behind(at);
+        self.expire_offer(at);
         // What the tab shown made or laid since the last turn may want
         // the room a parked tab's page holds.
         self.evict_kept(self.keep_reserve);
@@ -9549,6 +9646,8 @@ fn run_window(
     )
     .map_err(|why| why.to_string());
     app.finish_saving();
+    // A background offer may have arrived since the last window poll.
+    app.expire_behind(Instant::now());
     if ran.is_ok() && !matches!(app.save_tabs(), Ok(true)) {
         eprintln!("td-web could not save all open tabs");
     }
@@ -13540,6 +13639,7 @@ mod tests {
             app.loading = Some(Loading {
                 retained: Default::default(),
                 allow_window_requests: false,
+                adopting_offer: false,
                 activity: None,
                 url: Url::parse("https://example.org/g.gif").unwrap(),
                 fragment: None,

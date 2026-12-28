@@ -535,10 +535,10 @@ td-inflate for content decoding. So:
    session cgroup; the jail's resource cap does not count its fetch daemon.
    They share no credentials or connections with the human service, the
    portal, each other or `web`'s `[web-fetch]` (td-web/DESIGN.md §3),
-   which serves twelve counted requests at once (`--workers 12`, item 3):
-   td-web's four navigations and eight subresource fetches, stopped ones
-   included, so a navigation never waits behind a page's sheets or
-   pictures; a page's pictures take at most six of the eight subresource
+   which serves twelve counted requests at once (`--workers 12`, item 3).
+   Eight subresources, including stopped ones, leave four workers
+   for handoff to the separate stream pool. A page's pictures take
+   at most six of the eight subresource
    fetches, sheets' included in the count, so the next page's sheets
    keep two (td-web/DESIGN.md §10, "Slots").
 2. The grant is `sockets=fetch`, beside `sockets=wayland`.
@@ -652,7 +652,8 @@ td-inflate for content decoding. So:
    relative one joined against the URL it asked for; it sends
    `user-agent: td-fetchd/1` and `accept: */*` unless the client names
    them, only the last value of a header the client names twice, and
-   `Accept-Encoding: gzip, deflate` for counted requests. A `POST` whose
+   `Accept-Encoding: gzip, deflate` for counted requests and browser
+   navigation streams (below). A `POST` whose
    headers ask `Expect: 100-continue` and whose body is not empty has its
    head sent alone; its body follows the origin's `100`, or a second's
    silence (an HTTP/1.0 origin sends no `100`), and a final answer before
@@ -660,12 +661,13 @@ td-inflate for content decoding. So:
    td-inflate
    decodes gzip (including concatenated members) and zlib-framed deflate;
    raw deflate, unknown or stacked encodings, corrupt streams and trailing
-   data are refused. The client's limit, capped at 64 MiB, bounds decoded
-   bytes before each expansion; compressed input has its own 64 MiB cap.
-   Decoded replies omit `content-encoding` and the wire `content-length`,
-   with `body N` naming the decoded length. Bodyless 204/304 responses keep
-   their metadata without decoding. Streaming keeps identity negotiation
-   and refuses unsolicited compressed responses before sending a body.
+   data are refused. Counted requests cap the client's limit at 64 MiB
+   and bound decoded bytes before each expansion. Their compressed input
+   has its own 64 MiB cap. Decoded replies omit `content-encoding` and
+   the wire `content-length`, with `body N` naming the decoded length for
+   counted replies. Bodyless 204/304 responses keep their metadata without
+   decoding. Streams other than navigations request identity and refuse
+   unsolicited compressed responses before sending a body.
    This is the same in-tree inflater used for source archives and PNG,
    with no new external dependency. The reply relays each response
    header name once, in the order first sent, with its values in order;
@@ -812,9 +814,9 @@ td-inflate for content decoding. So:
    limit is crossed. A refusal or a failure before the origin's head is
    the same `error` head a counted request gets. Every rule above holds
    for a streamed request: the scheme and address policy, the line,
-   header and body bounds, the redirect and `POST` rules, identity
-   encoding, and the response limit, which bounds the sum of the frames;
-   the frame that would cross it is not sent, and the stream ends `error
+   header and body bounds, the redirect and `POST` rules and the response
+   limit, which bounds the sum of the frames after decoding.
+   The frame that would cross it is not sent, and the stream ends `error
    refused: response over N bytes`.
 
    The stream transport has only idle bounds, so an
@@ -913,12 +915,10 @@ td-inflate for content decoding. So:
    client slow to read holds the process back rather than growing the
    service. In all, the service holds at most its workers' count of
    counted requests, four unless its unit names more. `[web-fetch]`
-   names twelve, so it holds at most twelve, four navigations and eight
-   subresource fetches, each able to hold what any counted request may
-   below, a compressed body up to the response cap included; only a
-   decoded or identity body is held to td-web's own limit, 16 MiB for a
-   navigation shown (64 MiB for one kept to be saved), 1 MiB for a sheet
-   and 4 MiB for a picture. The service
+   names twelve. Its counted subresources can hold a compressed body
+   up to the response cap. The browser's own limits apply to the
+   decoded or identity body, 1 MiB for a sheet and 4 MiB for a
+   picture. The service
    runs outside td-web's jail with no memory cap of its own, so a
    hostile page's eight subresources can each hold the three 64 MiB
    buffers below while decoding, 1.5 GiB at most, and a compromised
@@ -947,12 +947,35 @@ td-inflate for content decoding. So:
    carries `get_stream` and `post_stream`, whose `Stream` hands over a
    frame at a time and holds each frame to 64 KiB, a bound a recipe test
    holds to the service's, and their sum to the limit; neither
-   application calls them. `StreamRequest::Download` and `upload_within`
-   are the bulk forms, td-web's saves and its forms with files: the first
-   hands over frames, the second reads its body from the caller's reader
-   into the caller's buffer, and both wait seven minutes for each step
+   application calls them. `StreamRequest::Download` and `navigation_within`
+   are the bulk forms for td-web's downloads and navigations. Both
+   hand over frames. A navigation POST reads the upload from the
+   caller's reader into the caller's buffer. Both wait seven minutes per step
    (`BULK_WAIT`) and look every tenth of a second whether the caller gave
    up.
+   A navigation can turn into a save without another request. It
+   therefore uses a stream from the first hop, paying for a separate
+   process and foregoing connection reuse. Only the browser service
+   accepts the valueless `navigation` line, only with `bulk`. Its origin
+   process negotiates compression and decodes into frames using a
+   16 KiB input buffer, a 32 KiB history window and one block's tables.
+   The process may read 64 MiB of compressed data between frames,
+   bounding work even on empty blocks. The decoded total obeys the
+   client's limit. The process sends `end` only after the last checksum
+   and the exact end of the encoded stream. An error after any frame
+   invalidates the whole response.
+   The browser stops an ordinary GET or POST hop after five minutes
+   until the download offer. The service's idle bound still applies,
+   two minutes for GET and five for POST. File uploads and confirmed
+   saves retain the per-step bulk wait. A blocked service write to
+   the browser times out after 60 seconds. The browser expires
+   paused offers after 50 seconds, including in background tabs.
+   An offer holds a navigation place until expiry, release or transfer
+   to a save.
+   The browser has up to four such workers, four download workers
+   and four scripted GET slots. The service refuses a stream past
+   its twelve places, including while a cancelled child is reaped.
+
    td-agent's model client
    (`td-agent/DESIGN.md` §5) is the first that does, streaming each
    turn through `post_stream`.
@@ -1023,8 +1046,9 @@ td-inflate for content decoding. So:
    (`td-agent/DESIGN.md` §12), whose model picks it, and td-web's
    subresources and redirect hops to another host, a form's POST sent
    again by a `307` or `308` among them, which a page picks
-   (`td-web/DESIGN.md` §4); `td-fetch-client`'s `get_public` and
-   `post_public` send it, with no redirect followed. Every address the
+   (`td-web/DESIGN.md` §4). The browser passes `public` through
+   `td-fetch-client`'s `navigation_within` on each
+   such navigation hop, following redirects itself. Every address the
    resolver returns is then also judged by the egress relay's predicate
    (item 6), against this machine's own addresses and networks read
    once for the request, so a model's URL reaches no LAN host, no
@@ -1042,8 +1066,8 @@ td-inflate for content decoding. So:
    service refuses the line as an unknown head key, so a client asking
    for it never gets less. The client module's `get_public` sends it
    with `redirects 0`, its caller judging each `location`;
-   `post_public` likewise; and
-   `get_public_within` with a `deadline` too.
+   `post_public` likewise for counted POSTs. `get_public_within`
+   also passes a `deadline`.
 4. Evidence. The boot VM has no route out, so the evidence is the socket
    and the policy: `[fetch-evidence]` connects as the UI user, asks for
    an unspecified-address URL and expects the exact refusal; inside the

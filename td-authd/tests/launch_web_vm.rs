@@ -56,7 +56,7 @@ fn until(socket: &Path, check: impl Fn(&str) -> bool) {
     }
 }
 
-fn answer(listener: &UnixListener, url: &str, page: bool, stream: bool) {
+fn answer(listener: &UnixListener, url: &str, page: bool) {
     let end = Instant::now() + Duration::from_secs(15);
     let mut peer = loop {
         match listener.accept() {
@@ -77,7 +77,7 @@ fn answer(listener: &UnixListener, url: &str, page: bool, stream: bool) {
         head.starts_with(&format!("td-fetch 1\nmethod GET\nurl {url}\n")),
         "{head}"
     );
-    assert_eq!(head.lines().any(|l| l == "stream"), stream, "{head}");
+    assert!(head.contains("\nstream\nbulk\n"), "{head}");
     let bytes = if page { PAGE } else { FILE };
     peer.write_all(b"td-fetch 1\nstatus 200\nheader content-type: text/html\n")
         .unwrap();
@@ -85,13 +85,36 @@ fn answer(listener: &UnixListener, url: &str, page: bool, stream: bool) {
         peer.write_all(b"header content-disposition: attachment; filename=report.bin\n")
             .unwrap();
     }
-    if stream {
-        write!(peer, "stream\n\nchunk {}\n", bytes.len()).unwrap();
-        peer.write_all(bytes).unwrap();
-        peer.write_all(b"end\n").unwrap();
-    } else {
-        write!(peer, "body {}\n\n", bytes.len()).unwrap();
-        peer.write_all(bytes).unwrap();
+    write!(peer, "stream\n\nchunk {}\n", bytes.len()).unwrap();
+    peer.write_all(bytes).unwrap();
+    peer.write_all(b"end\n").unwrap();
+}
+
+#[test]
+fn initial_page_and_attachment_use_bulk_stream_framing() {
+    let dir = temp_dir::TempDir::new("web-stream").unwrap();
+    let socket = dir.path().join("fetch");
+    let listener = UnixListener::bind(&socket).unwrap();
+    for (page, url, bytes) in [
+        (true, "https://example.org/page.html", PAGE),
+        (false, "https://example.org/file", FILE),
+    ] {
+        let mut peer = UnixStream::connect(&socket).unwrap();
+        write!(peer, "td-fetch 1\nmethod GET\nurl {url}\nstream\nbulk\n\n").unwrap();
+        answer(&listener, url, page);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).unwrap();
+        let (headers, body) = reply.split_once("\n\n").unwrap();
+        assert!(headers.ends_with("\nstream"), "{headers}");
+        assert_eq!(headers.contains("content-disposition: attachment"), !page);
+        assert_eq!(
+            body,
+            format!(
+                "chunk {}\n{}end\n",
+                bytes.len(),
+                std::str::from_utf8(bytes).unwrap()
+            )
+        );
     }
 }
 
@@ -143,7 +166,7 @@ fn save(display: &Path, page: bool, refusal: Option<&str>) {
             .spawn()
             .unwrap(),
     );
-    answer(&listener, url, page, false);
+    answer(&listener, url, page);
     until(&socket, |state| {
         state.contains("\tloading=none\t") && state.contains("\tstatus=200\t")
     });
@@ -156,7 +179,7 @@ fn save(display: &Path, page: bool, refusal: Option<&str>) {
         assert_empty();
     } else {
         if page {
-            answer(&listener, url, true, true);
+            answer(&listener, url, true);
         }
         until(&socket, |state| state.contains("\tline=saved "));
         let name = if page { "page.html" } else { "report.bin" };

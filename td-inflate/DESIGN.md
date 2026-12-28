@@ -34,7 +34,11 @@ sink before its member's checksum is known, so nothing made of them counts
 until the decoder returns without an error. It holds those two buffers
 and a block's tables alone, so it bounds neither input, output, members nor
 blocks: its work follows the bytes read and made, and a caller that must
-bound them does so in `read` and its sink.
+bound them does so in `read` and its sink. `decompress_zlib_streaming`
+uses the same window and callbacks for one zlib stream. It checks the
+Adler-32 trailer incrementally and requires the input to end there.
+The fetch service uses both streaming decoders for navigations and
+publishes a successful end only after decoding succeeds.
 
 `decompress_raw_exact` does the same with one raw stream, for a caller that
 knows its size: the stream makes exactly `expected` bytes and ends where
@@ -82,7 +86,7 @@ stream through a caller's window with zero allocation allowance. Dynamic
 tables still charge the caller. The older String-returning entry points adapt these errors
 for existing callers and are outside the allocation-free error guarantee.
 
-In every decoder but `decompress_gzip_streaming` and
+In every decoder but `decompress_gzip_streaming`, `decompress_zlib_streaming` and
 `decompress_raw_exact`, input is bounded at 257 MiB, gzip members at 4096 and DEFLATE blocks at
 2^20 per decode, shared across gzip members. Huffman lookup is bounded by
 15 code bits. Each tree keeps a fixed 1 KiB table for codes of up

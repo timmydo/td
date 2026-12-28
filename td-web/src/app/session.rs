@@ -87,7 +87,7 @@ impl App {
             .as_ref()
             .filter(|l| matches!(l.motion, Motion::New | Motion::Replace) || l.restores)
         {
-            return (load.posted.is_none() && !load.source).then_some((
+            return (!load.adopting_offer && load.posted.is_none() && !load.source).then_some((
                 &load.url,
                 load.fragment.as_deref(),
                 &load.request,
@@ -97,6 +97,9 @@ impl App {
             .reading
             .as_ref()
             .map_or(&self.current, |(page, _)| page);
+        if shown.doc.offer_page {
+            return None;
+        }
         if let Some(entry) = &shown.held {
             return entry_to_save(entry);
         }
@@ -113,6 +116,7 @@ impl App {
     fn session_parts(&self, at: usize) -> Option<(u8, [&str; 4])> {
         let tab = self.tabs.get(at)?;
         let (url, fragment, request) = match tab {
+            Some(tab) if tab.behind.offer_page() => None,
             Some(tab) => tab.here.as_ref().and_then(entry_to_save),
             None => self.active_to_save(),
         }?;

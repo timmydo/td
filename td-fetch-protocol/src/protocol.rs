@@ -153,6 +153,8 @@ pub struct Scope<'a> {
     /// any length either way, held nowhere whole, and no end while bytes
     /// keep coming. A person's own download or upload.
     pub bulk: bool,
+    /// A browser page or form reply. Decode content codings in the worker.
+    pub navigation: bool,
     pub deadline: Option<Duration>,
 }
 /// Whether a request may carry `bulk`: one hop, streamed, on the service's
@@ -176,6 +178,7 @@ impl Scope<'_> {
             public,
             stream,
             bulk,
+            navigation,
             deadline,
         } = *self;
         let method = Method::parse(method).ok_or("invalid method or request scope")?;
@@ -201,6 +204,9 @@ impl Scope<'_> {
         }
         if bulk && !bulk_scope(method, stream, redirects, deadline.is_some()) {
             return Err("invalid bulk request scope");
+        }
+        if navigation && (!bulk || tls_ca.is_some() || unix_socket.is_some()) {
+            return Err("navigation requires bulk and standard roots");
         }
         if body_len > MAX_REQUEST_BODY && !bulk {
             return Err("request body past the bound");
@@ -329,6 +335,9 @@ impl Scope<'_> {
         if self.bulk {
             out.write_str("bulk\n")?;
         }
+        if self.navigation {
+            out.write_str("navigation\n")?;
+        }
         if self.public {
             out.write_str("public\n")?;
         }
@@ -426,6 +435,7 @@ mod tests {
             public: false,
             stream: false,
             bulk: false,
+            navigation: false,
             deadline: Some(Duration::from_nanos(1)),
         };
         let req = || Request {
@@ -462,6 +472,7 @@ mod tests {
             public: true,
             stream: false,
             bulk: false,
+            navigation: false,
             deadline: Some(Duration::from_secs(1)),
         };
         assert!(s.validate("PATCH", "HTTPS://a/", 1).is_ok());
@@ -484,9 +495,18 @@ mod tests {
             public: true,
             stream,
             bulk,
+            navigation: false,
             deadline,
         };
         let url = "https://a/";
+        let mut nav = scope(true, true, Some(0), None);
+        nav.navigation = true;
+        assert!(nav.validate("GET", url, 0).is_ok());
+        nav.tls_ca = Some(b"ca");
+        assert!(nav.validate("GET", url, 0).is_err());
+        nav.tls_ca = None;
+        nav.bulk = false;
+        assert!(nav.validate("GET", url, 0).is_err());
         let bulk = scope(true, true, Some(0), None);
         assert!(bulk.validate("GET", url, 0).is_ok());
         assert!(bulk.validate("POST", url, u64::MAX).is_ok());

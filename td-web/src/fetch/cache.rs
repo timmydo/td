@@ -86,6 +86,8 @@ fn freshness(reply: &Reply, now: u64) -> Option<Duration> {
                     }
                 }
             }
+            // A paused navigation may have only its first frame.
+            "content-length" if seconds(value.trim())? != reply.body.len() as u64 => return None,
             "age" if age.is_none() => age = Some(seconds(value.trim())?),
             "date" if date.is_none() => {
                 date = Some(u64::try_from(cookies::cookie_date(value)?).ok()?)
@@ -335,6 +337,7 @@ mod tests {
             ("cache-control", "max-age=1"),
             ("vary", "Accept"),
             ("set-cookie", "x=1"),
+            ("content-length", "104857600"),
             ("age", "bad"),
         ] {
             assert!(

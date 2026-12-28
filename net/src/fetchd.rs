@@ -45,8 +45,9 @@
 // address policy is that transport's resolver, asked for every connection,
 // the redirected ones included, with the host and port td-url read, so the
 // destination checked is the destination connected to; no URL is parsed
-// twice by two parsers that could disagree. Counted requests negotiate gzip
-// and deflate; streaming requests use identity. It follows up to five
+// twice by two parsers that could disagree. Counted requests and the browser's bulk
+// navigation streams negotiate gzip and deflate. Other streams request
+// identity. It follows up to five
 // redirects for GET, fewer when the client's `redirects N` asks, none for
 // any other method, dropping `authorization` and `cookie` on the way, so a
 // client that must carry a credential across a redirect asks for none and
@@ -450,6 +451,7 @@ struct Request {
     stream: bool,
     /// Bounded by its pieces and not by a total, in both directions.
     bulk: bool,
+    navigation: bool,
     /// Public destinations only: the egress relay's address predicate
     /// applied as well, for a URL a model chose.
     public: bool,
@@ -756,6 +758,9 @@ fn handle(
         }
     }
     let outcome = match lead.and_then(|line| http_request(line, &mut reader, limits.websockets)) {
+        Ok(request) if request.navigation && !limits.websockets => Err(Fault::Refused(
+            "navigation requires the browser service".into(),
+        )),
         Ok(request) if request.stream => {
             let mut writer = Bounded::new(writer, limits.client);
             match serve_stream(request, reader, policy, limits, origins, slot, &mut writer) {
@@ -879,6 +884,7 @@ fn http_request(
     let mut redirects = None;
     let mut stream = false;
     let mut bulk = false;
+    let mut navigation = false;
     let mut public = false;
     let mut deadline = None;
     let mut tls_ca_len = None;
@@ -985,6 +991,13 @@ fn http_request(
                 }
                 bulk = true;
             }
+
+            "navigation" => {
+                if line != "navigation" {
+                    return Err(Fault::Malformed("navigation takes no value".into()));
+                }
+                navigation = true;
+            }
             "public" => {
                 if line != "public" {
                     return Err(Fault::Malformed("public takes no value".into()));
@@ -1017,6 +1030,9 @@ fn http_request(
     }
     if !browser && url.len() > MAX_LINE - "url \n".len() {
         return Err(Fault::Malformed("URL past the ordinary line bound".into()));
+    }
+    if navigation && !bulk {
+        return Err(Fault::Malformed("navigation requires bulk".into()));
     }
     if bulk && !bulk_scope(method, stream, redirects, deadline.is_some()) {
         return Err(Fault::Malformed(
@@ -1110,6 +1126,7 @@ fn http_request(
         redirects,
         stream,
         bulk,
+        navigation,
         public,
         deadline,
         body,
@@ -1559,6 +1576,7 @@ fn send_origin(
         redirects: asked,
         stream,
         bulk,
+        navigation,
         public: _,
         deadline: _,
         body: request_body,
@@ -1566,7 +1584,7 @@ fn send_origin(
     } = request;
     let target =
         target_url(&url, browser).map_err(|why| origin_fault(&url, transport::Error::Url(why)))?;
-    let fields = fields(&headers, stream);
+    let fields = fields(&headers, stream && !navigation);
     let mut from = from.take(rest);
     let response = owner.client.send_following(
         transport::Request {
@@ -1677,7 +1695,7 @@ fn send_origin(
 
 /// The application's headers, only the last value given for a name sent,
 /// then the service's content-coding negotiation.
-fn fields(headers: &[(String, String)], stream: bool) -> Vec<(&str, &str)> {
+fn fields(headers: &[(String, String)], identity: bool) -> Vec<(&str, &str)> {
     let mut fields = Vec::with_capacity(headers.len().saturating_add(1));
     for (index, (name, value)) in headers.iter().enumerate() {
         let repeated = headers
@@ -1689,7 +1707,11 @@ fn fields(headers: &[(String, String)], stream: bool) -> Vec<(&str, &str)> {
     }
     fields.push((
         "accept-encoding",
-        if stream { "identity" } else { "gzip, deflate" },
+        if identity {
+            "identity"
+        } else {
+            "gzip, deflate"
+        },
     ));
     fields
 }
@@ -1965,6 +1987,7 @@ fn hand_over(
         redirects,
         stream: _,
         bulk,
+        navigation,
         public,
         deadline: _,
         body,
@@ -1996,10 +2019,11 @@ fn hand_over(
         }
         let public = if public { "public\n" } else { "" };
         let bulk = if bulk { "bulk\n" } else { "" };
+        let navigation = if navigation { "navigation\n" } else { "" };
         td_alloc::write_fmt_in(
             &admission,
             &mut head,
-            format_args!("{public}stream\n{bulk}body {length}\n\n"),
+            format_args!("{public}stream\n{bulk}{navigation}body {length}\n\n"),
         )?;
         Ok(head)
     };
@@ -2441,8 +2465,103 @@ fn origin(
     i32::from(written.is_err())
 }
 
-/// The origin's side of a streamed request: the head, then each read of the
-/// body as one frame, under the request's limit summed over them.
+/// A body is provisional through the last checksum. A failure after any
+/// number of frames ends in one error, never a successful end marker.
+fn stream_decoded(
+    coding: Coding,
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    idle: Duration,
+    limit: u64,
+) -> io::Result<()> {
+    use td_inflate::{RawError, WINDOW_BYTES};
+    const INPUT: usize = 16 << 10;
+    const _: () = assert!(WINDOW_BYTES <= MAX_CHUNK);
+    let scratch = Budget::new(INPUT + WINDOW_BYTES + Budget::metadata_bytes()).and_then(|b| {
+        Ok((
+            td_alloc::BudgetVec::filled(&b, INPUT, 0u8)?,
+            td_alloc::BudgetVec::filled(&b, WINDOW_BYTES, 0u8)?,
+        ))
+    });
+    let Ok((mut input, mut window)) = scratch else {
+        writeln!(output, "error refused: content decoding: no memory")?;
+        return output.flush();
+    };
+    // Empty members and empty blocks need not make progress. Bound the
+    // wire reads between frames, never a whole download.
+    let left = std::cell::Cell::new(MAX_RESPONSE_BODY);
+    let mut read_error = None;
+    let read = |buffer: &mut [u8]| loop {
+        match reader.read(buffer) {
+            Ok(count) => {
+                left.set(
+                    left.get()
+                        .checked_sub(count as u64)
+                        .ok_or("compressed response made no progress")?,
+                );
+                break Ok::<_, RawError>(count);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                read_error = Some(e);
+                break Err("read body".into());
+            }
+        }
+    };
+    let mut write_error = None;
+    let mut remaining = Some(limit);
+    let send = |bytes: &[u8]| {
+        remaining = remaining.and_then(|n| n.checked_sub(bytes.len() as u64));
+        if remaining.is_none() {
+            return Err(RawError::Message("response over limit"));
+        }
+        left.set(MAX_RESPONSE_BODY);
+        writeln!(output, "chunk {}", bytes.len())
+            .and_then(|()| output.write_all(bytes))
+            .and_then(|()| output.flush())
+            .map_err(|e| {
+                write_error = Some(e);
+                RawError::Message("write body")
+            })
+    };
+    let admission = &td_inflate::allocation::Alloc::UNLIMITED;
+    let result = match coding {
+        Coding::Gzip => {
+            td_inflate::decompress_gzip_streaming(admission, read, &mut input, &mut window, send)
+        }
+        Coding::Deflate => {
+            td_inflate::decompress_zlib_streaming(admission, read, &mut input, &mut window, send)
+                .map_err(td_inflate::GzipError::from)
+        }
+        Coding::Identity => Err(td_inflate::GzipError::Message("identity body")),
+    };
+    if let Some(e) = write_error {
+        // A partial frame cannot be followed by another protocol line.
+        return Err(e);
+    } else if let Some(e) = read_error {
+        writeln!(output, "{}", bounded_line(&body_fault(e, idle).line()))?;
+    } else if remaining.is_none() {
+        writeln!(output, "error refused: {OVER_LIMIT}{limit} bytes")?;
+    } else if let Err(why) = result {
+        writeln!(output, "error refused: content decoding: {why}")?;
+    } else {
+        writeln!(output, "end")?;
+    }
+    output.flush()
+}
+
+fn body_fault(e: io::Error, idle: Duration) -> Fault {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        Fault::Transport(format!("the origin sent nothing for {idle:?}"))
+    } else {
+        Fault::Transport(format!("read body: {e}"))
+    }
+}
+
+/// The origin sends the head, then frames under the decoded byte limit.
 fn stream_from_origin(
     request: Request,
     policy: Policy,
@@ -2454,12 +2573,17 @@ fn stream_from_origin(
         return transcription::serve(request, policy, idle, output);
     }
     let limit = request.limit;
-    let ((status, headers), response) = match open(request, policy, Timing::Idle(idle), input) {
+    let navigation = request.navigation;
+    let ((status, mut headers), response) = match open(request, policy, Timing::Idle(idle), input) {
         Ok(opened) => opened,
         Err(fault) => return write_fault(output, &fault),
     };
-    match content_coding(status, &headers) {
-        Ok(Coding::Identity) => {}
+    let coding = match content_coding(status, &headers) {
+        Ok(Coding::Identity) => Coding::Identity,
+        Ok(coding) if navigation => {
+            headers.retain(|(name, _)| name != "content-encoding" && name != "content-length");
+            coding
+        }
         Ok(_) => {
             return write_fault(
                 output,
@@ -2467,10 +2591,13 @@ fn stream_from_origin(
             )
         }
         Err(fault) => return write_fault(output, &fault),
-    }
+    };
     write_head(output, status, &headers, format_args!("stream"))?;
     output.flush()?;
     let mut reader = response.into_body();
+    if coding != Coding::Identity {
+        return stream_decoded(coding, &mut reader, output, idle, limit);
+    }
     let mut buffer = vec![0u8; MAX_CHUNK];
     let mut total = 0u64;
     let ending = loop {
@@ -2478,20 +2605,7 @@ fn stream_from_origin(
             Ok(0) => break "end".to_string(),
             Ok(read) => read,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                // The socket's own timeout, armed from the idle bound
-                // before each raw read, is the read's error.
-                let timed_out = matches!(
-                    e.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                );
-                let fault = if timed_out {
-                    Fault::Transport(format!("the origin sent nothing for {idle:?}"))
-                } else {
-                    Fault::Transport(format!("read body: {e}"))
-                };
-                break bounded_line(&fault.line());
-            }
+            Err(e) => break bounded_line(&body_fault(e, idle).line()),
         };
         total = total.saturating_add(read as u64);
         if total > limit {
@@ -3598,6 +3712,7 @@ mod tests {
             public: false,
             stream: false,
             bulk: false,
+            navigation: false,
             deadline: Some(Duration::MAX),
         };
         let url = "https://h/";
@@ -4664,6 +4779,110 @@ mod tests {
             assert!(output.contains(&format!("status {status}\n")), "{output}");
             assert!(output.contains("header content-encoding: gzip\n"));
             assert!(output.ends_with("stream\n\nend\n"));
+        }
+    }
+
+    fn navigated(coding: &str, body: &[u8], form: bool, limit: u64) -> (Vec<u8>, Vec<u8>) {
+        let response = encoded_response(
+            &format!("Content-Encoding: {coding}\r\nSet-Cookie: id=1\r\n"),
+            body,
+            form,
+        );
+        let (port, server) = origin_bytes(1, vec![("/", response)]).unwrap();
+        let method = if form { "POST" } else { "GET" };
+        let bytes = if form { b"x=y".as_slice() } else { b"" };
+        let wire=request_bytes(&format!("method {method}\nurl http://127.0.0.1:{port}/\nredirects 0\nstream\nbulk\nnavigation\nlimit {limit}\nbody {}\n",bytes.len()),bytes);
+        let mut input = wire.as_slice();
+        let request = read_request(&mut input).unwrap();
+        let mut handed = Vec::new();
+        assert!(hand_over(&mut handed, request, |buf| input.read(buf)));
+        let mut input = handed.as_slice();
+        let request = read_request(&mut input).unwrap();
+        let mut output = Vec::new();
+        stream_from_origin(
+            request,
+            LENIENT,
+            Duration::from_secs(5),
+            &mut input,
+            &mut output,
+        )
+        .unwrap();
+        let mut seen = server.join().unwrap();
+        assert_eq!(seen.len(), 1);
+        (output, seen.pop().unwrap())
+    }
+
+    #[test]
+    fn navigation_compression_survives_worker_handoff_and_one_post() {
+        for coding in ["gzip", "deflate"] {
+            for form in [false, true] {
+                let (output, request) = navigated(coding, &compressed(coding), form, 24);
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(
+                    request.contains("accept-encoding: gzip, deflate"),
+                    "{request}"
+                );
+                assert_eq!(request.ends_with("x=y"), form);
+                let mut reader = output.as_slice();
+                let head = read_origin_head(&mut reader, true).unwrap();
+                assert!(head.contains("header set-cookie: id=1\n"));
+                assert!(!head.contains("content-encoding") && !head.contains("content-length"));
+                assert_eq!(
+                    read_origin_frame(&mut reader).unwrap().unwrap(),
+                    b"hello hello hello hello\n"
+                );
+                assert_eq!(read_origin_frame(&mut reader).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_compression_refuses_corruption_and_expansion_without_end() {
+        for coding in ["gzip", "deflate"] {
+            let body = compressed(coding);
+            let mut corrupt = body.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            let mut trailing = body.clone();
+            trailing.push(42);
+            for (bytes, limit) in [
+                (corrupt.as_slice(), 24),
+                (&body[..body.len() - 1], 24),
+                (&trailing, 24),
+                (&body, 23),
+            ] {
+                let (output, _) = navigated(coding, bytes, false, limit);
+                let text = String::from_utf8_lossy(&output);
+                assert!(text.contains("error refused:"), "{text}");
+                assert!(!text.ends_with("end\n"));
+                if limit == 23 {
+                    assert!(!text.contains("chunk "));
+                    assert!(text.contains("response over 23 bytes"));
+                }
+            }
+        }
+        let twice = compressed("gzip").repeat(2);
+        let (output, _) = navigated("gzip", &twice, false, 48);
+        assert!(output.ends_with(b"hello hello hello hello\nend\n"));
+        let (output, _) = navigated("gzip", &twice, false, 47);
+        assert!(output.ends_with(b"error refused: response over 47 bytes\n"));
+    }
+
+    #[test]
+    fn navigation_compression_has_one_scope() {
+        let head = |lines: &str| {
+            parse(&request_bytes(
+                &format!("method GET\nurl https://h/\nredirects 0\n{lines}"),
+                b"",
+            ))
+        };
+        assert!(head("stream\nbulk\nnavigation\n").is_ok());
+        for lines in [
+            "navigation\n",
+            "stream\nnavigation\n",
+            "stream\nbulk\nnavigation 1\n",
+            "stream\nbulk\nnavigation\nnavigation\n",
+        ] {
+            assert!(head(lines).is_err(), "{lines:?}");
         }
     }
 

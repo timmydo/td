@@ -267,6 +267,7 @@ pub fn get_public_within(
             connect: None,
             stream: false,
             bulk: false,
+            navigation: false,
             public: true,
             deadline,
         },
@@ -323,6 +324,7 @@ pub fn post_public_within(
             connect: None,
             stream: false,
             bulk: false,
+            navigation: false,
             public: true,
             deadline,
         },
@@ -351,28 +353,6 @@ pub trait ReplySink {
     fn body(&mut self, len: usize) -> Option<&mut [u8]>;
 }
 
-/// A counted GET or form POST into caller storage, with no redirects.
-/// Even an empty POST carries Some. The caller checks each hop's reach.
-pub fn navigation_into(
-    url: &str,
-    headers: &[(&str, &str)],
-    post: Option<&[u8]>,
-    limit: u64,
-    public: bool,
-    storage: &mut impl ReplySink,
-) -> Result<u16, Error> {
-    browser_into(
-        if post.is_some() { "POST" } else { "GET" },
-        url,
-        headers,
-        post.unwrap_or_default(),
-        limit,
-        public,
-        None,
-        storage,
-    )
-}
-
 /// A single browser exchange. The caller follows each redirect separately.
 #[allow(clippy::too_many_arguments)]
 pub fn browser_into(
@@ -399,6 +379,7 @@ pub fn browser_into(
             connect: None,
             stream: false,
             bulk: false,
+            navigation: false,
             public,
             deadline: within,
         },
@@ -666,6 +647,7 @@ pub fn stream_within(
         connect: Some(&open),
         stream: true,
         bulk,
+        navigation: false,
         public,
         deadline: wire_deadline,
     };
@@ -689,15 +671,15 @@ pub struct Upload<'a> {
     pub scratch: &'a mut [u8],
 }
 
-/// One bulk POST with redirects disabled, its reply streamed as a
-/// download's is. Each step of it, and its reply's head once the body is
-/// gone, may take `BULK_WAIT`; a failure to read `upload` is an `Io` error
-/// whose text is the reader's own.
+/// One navigation GET or form POST with redirects disabled. Its reply
+/// streams decoded bytes until the worker verifies a clean end.
+/// Each step and the wait for a head after the upload may take `BULK_WAIT`.
+/// An upload read failure returns `Io` with the reader's own text.
 #[allow(clippy::too_many_arguments)]
-pub fn upload_within(
+pub fn navigation_within(
     url: &str,
     headers: &[(&str, &str)],
-    upload: Upload<'_>,
+    upload: Option<Upload<'_>>,
     limit: u64,
     public: bool,
     storage: &mut impl ReplySink,
@@ -714,18 +696,15 @@ pub fn upload_within(
         connect: Some(&open),
         stream: true,
         bulk: true,
+        navigation: true,
         public,
         deadline: None,
     };
-    streamed(
-        "POST",
-        url,
-        headers,
-        Payload::Read(upload),
-        limit,
-        shape,
-        storage,
-    )
+    let (method, payload) = match upload {
+        Some(upload) => ("POST", Payload::Read(upload)),
+        None => ("GET", Payload::Held(&[])),
+    };
+    streamed(method, url, headers, payload, limit, shape, storage)
 }
 
 /// Connects the broker socket by the instant given.
@@ -871,6 +850,7 @@ pub fn request_with_ca(
             connect: None,
             stream: false,
             bulk: false,
+            navigation: false,
             public: false,
             deadline: None,
             tls_ca,
@@ -904,6 +884,7 @@ pub fn request_with_unix_socket(
             connect: None,
             stream: false,
             bulk: false,
+            navigation: false,
             public: false,
             deadline: None,
         },
@@ -934,6 +915,7 @@ fn request(
             connect: None,
             stream: false,
             bulk: false,
+            navigation: false,
             public: false,
             deadline: None,
         },
@@ -965,6 +947,7 @@ fn stream(
             connect,
             stream: true,
             bulk: false,
+            navigation: false,
             public: false,
             deadline: None,
         },
@@ -1015,6 +998,7 @@ struct Shape<'a> {
     redirects: Option<u32>,
     stream: bool,
     bulk: bool,
+    navigation: bool,
     public: bool,
     /// The exchange's budget with the origin, when less than the
     /// service's.
@@ -1172,6 +1156,7 @@ fn send_payload(
         redirects,
         stream,
         bulk,
+        navigation,
         public,
         tls_ca,
         unix_socket,
@@ -1184,6 +1169,7 @@ fn send_payload(
         public,
         stream,
         bulk,
+        navigation,
         deadline,
     };
     scope
@@ -1901,11 +1887,29 @@ mod tests {
             "x".repeat(sink.address_limit() - "https://h/".len())
         );
         assert!(matches!(
-            navigation_into(&url, &[], None, 100, true, &mut Staging::default()),
+            browser_into(
+                "GET",
+                &url,
+                &[],
+                &[],
+                100,
+                true,
+                None,
+                &mut Staging::default()
+            ),
             Err(Error::Malformed(_))
         ));
         assert!(matches!(
-            navigation_into(&format!("{url}x"), &[], None, 100, true, &mut sink),
+            browser_into(
+                "GET",
+                &format!("{url}x"),
+                &[],
+                &[],
+                100,
+                true,
+                None,
+                &mut sink
+            ),
             Err(Error::Malformed(_))
         ));
         let cookie = format!("a={}; b={}", "x".repeat(4095), "y".repeat(4095));
@@ -1927,7 +1931,7 @@ mod tests {
             }
         });
         assert_eq!(
-            navigation_into(&url, &headers, None, 100, true, &mut sink).unwrap(),
+            browser_into("GET", &url, &headers, &[], 100, true, None, &mut sink).unwrap(),
             302
         );
         assert_eq!(sink.0, url.len());
@@ -2031,14 +2035,14 @@ mod tests {
         });
         let mut body = std::io::repeat(b'x').take(len);
         let mut head = Staging::default();
-        let (status, mut reply) = upload_within(
+        let (status, mut reply) = navigation_within(
             "https://h/in",
             &[("content-type", "text/plain")],
-            Upload {
+            Some(Upload {
                 body: &mut body,
                 len,
                 scratch: &mut scratch,
-            },
+            }),
             9,
             true,
             &mut head,
@@ -2053,21 +2057,21 @@ mod tests {
         let (asked, read) = service.join().unwrap();
         assert_eq!(
             asked,
-            format!("{PROTOCOL}\nmethod POST\nurl https://h/in\nheader content-type: text/plain\nlimit 9\nredirects 0\nstream\nbulk\npublic\nbody {len}\n\n")
+            format!("{PROTOCOL}\nmethod POST\nurl https://h/in\nheader content-type: text/plain\nlimit 9\nredirects 0\nstream\nbulk\nnavigation\npublic\nbody {len}\n\n")
         );
         assert_eq!(read, len);
 
         // The file ended before the length it was sent under.
         let (client, _server) = UnixStream::pair().unwrap();
         let mut body = &b"ab"[..];
-        let error = upload_within(
+        let error = navigation_within(
             "https://h/in",
             &[],
-            Upload {
+            Some(Upload {
                 body: &mut body,
                 len: 3,
                 scratch: &mut scratch,
-            },
+            }),
             9,
             true,
             &mut Staging::default(),
@@ -2085,14 +2089,14 @@ mod tests {
             .write_all(b"td-fetch 1\nstatus 413\nstream\n\nchunk 2\nnoend\n")
             .unwrap();
         let mut body = std::io::repeat(b'x').take(len);
-        let (status, mut reply) = upload_within(
+        let (status, mut reply) = navigation_within(
             "https://h/in",
             &[],
-            Upload {
+            Some(Upload {
                 body: &mut body,
                 len,
                 scratch: &mut scratch,
-            },
+            }),
             9,
             true,
             &mut Staging::default(),
@@ -2111,14 +2115,14 @@ mod tests {
             .unwrap();
         server.shutdown(std::net::Shutdown::Both).unwrap();
         let mut body = std::io::repeat(b'x').take(len);
-        let error = upload_within(
+        let error = navigation_within(
             "https://h/in",
             &[],
-            Upload {
+            Some(Upload {
                 body: &mut body,
                 len,
                 scratch: &mut scratch,
-            },
+            }),
             9,
             true,
             &mut Staging::default(),

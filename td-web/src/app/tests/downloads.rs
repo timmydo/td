@@ -685,3 +685,334 @@ fn a_download_keeps_its_number_as_others_end() {
     save_done(&mut a);
     idle(&a);
 }
+
+/// A known size permits an early offer. Without one the prefix crosses
+/// the document bound. Both answers exceed the old held-body limit.
+#[test]
+fn a_one_time_download_continues_the_navigation_and_the_form() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    const CHUNK: usize = td_fetch_client::Download::FRAME_CAPACITY;
+    const SIZE: usize = 100 << 20;
+    if std::env::var_os("TD_WEB_ONCE_TEST").is_none() {
+        let runtime = td_fs::TempDir::new("td-once").unwrap();
+        let directory = runtime.join("td-fetch");
+        std::fs::create_dir(&directory).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(directory.join("socket")).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("TD_WEB_ONCE_TEST", "1")
+            .arg("a_one_time_download_continues_the_navigation_and_the_form")
+            .arg("--nocapture")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    struct Once {
+        calls: AtomicUsize,
+        retries: AtomicUsize,
+        pdf: bool,
+        form: bool,
+        cancel: bool,
+        corrupt: bool,
+    }
+    fn serve(
+        mut peer: UnixStream,
+        form: bool,
+        cancel: bool,
+        corrupt: bool,
+        pdf: bool,
+        size: usize,
+    ) {
+        let mut reader = BufReader::new(&peer);
+        let mut request = String::new();
+        while !request.ends_with("\n\n") {
+            assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+        }
+        let method = if form {
+            "method POST\n"
+        } else {
+            "method GET\n"
+        };
+        assert!(request.contains(method));
+        assert!(request.contains("\nstream\nbulk\nnavigation\n"));
+        if form {
+            let mut bytes = [0; 3];
+            reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"x=y");
+        }
+        drop(reader);
+        let kind = if pdf {
+            "application/pdf"
+        } else {
+            "application/octet-stream"
+        };
+        write!(
+            peer,
+            "td-fetch 1\nstatus 200\nheader content-type: {kind}\n"
+        )
+        .unwrap();
+        writeln!(peer, "header link: {}", "a".repeat(16 << 10)).unwrap();
+        // Decoded responses have no wire content length.
+        if pdf || (form && !corrupt) {
+            writeln!(peer, "header content-length: {size}").unwrap();
+        }
+        peer.write_all(b"stream\n\n").unwrap();
+        for i in 0..size / CHUNK {
+            if corrupt && i == 400 {
+                let _ = peer.write_all(b"error refused: content decoding: bad checksum\n");
+                return;
+            }
+            if cancel && i == 400 {
+                let mut one = [0];
+                let _ = peer.read(&mut one);
+                return;
+            }
+            let mut block = [i as u8; CHUNK];
+            if pdf && i == 0 {
+                block[..5].copy_from_slice(b"%PDF-");
+            }
+            if writeln!(peer, "chunk {CHUNK}")
+                .and_then(|()| peer.write_all(&block))
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = peer.write_all(b"end\n");
+    }
+
+    impl Fetcher for Once {
+        fn get(&self, _: &str, _: fetch::Ask, _: &str) -> Result<fetch::Reply, String> {
+            self.retries.fetch_add(1, Ordering::SeqCst);
+            Err("expired link".into())
+        }
+        fn document(
+            &self,
+            url: &str,
+            ask: fetch::Ask,
+            cookie: &str,
+            post: Option<(&str, fetch::Body<'_>)>,
+            stopped: &dyn Fn() -> bool,
+            navigation: &mut fetch::Navigation<'_>,
+        ) -> Result<fetch::Reply, String> {
+            if url.ends_with("/form") {
+                let form = b"<form method=post action=/once.bin>\
+                    <input type=hidden name=x value=y><input type=submit></form>";
+                return Ok(fetch::Reply {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/html".into())],
+                    body: form.to_vec(),
+                    ..fetch::Reply::default()
+                });
+            }
+            if self.calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Err("expired link".into());
+            }
+            let large_pdf = url.ends_with("/large.pdf");
+            let corrupt = self.corrupt;
+            let (form, cancel, pdf) = (self.form, self.cancel, self.pdf || large_pdf);
+            assert_eq!(form, post.is_some());
+            let size = if self.pdf { 18 << 20 } else { SIZE };
+            navigation.request(url, ask, cookie, post, stopped, &|_, _| {
+                let (client, peer) = UnixStream::pair()?;
+                std::thread::spawn(move || serve(peer, form, cancel, corrupt, pdf, size));
+                Ok(client)
+            })
+        }
+    }
+    for (expire_parked, leave_early) in [(false, true), (false, false), (true, false)] {
+        let one = Arc::new(Once {
+            calls: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+            pdf: false,
+            form: false,
+            cancel: false,
+            corrupt: false,
+        });
+        let mut a = app_over(one.clone());
+        a.open_tab(
+            td_url::address("https://example.org/large.pdf").unwrap(),
+            false,
+            crate::app::Chooser::Page,
+        );
+        wait(&mut a, |app| {
+            one.calls.load(Ordering::SeqCst) > 0 && !app.background_busy()
+        });
+        assert_eq!(a.workers.load(Ordering::SeqCst), 1);
+        let mut buffer = [0; td_url::MAX_URL];
+        assert!(a.session_row(1, &mut buffer).is_none());
+        let later = Instant::now() + std::time::Duration::from_secs(61);
+        if expire_parked {
+            a.expire_behind(later);
+            assert_eq!(a.workers.load(Ordering::SeqCst), 0);
+            a.clear_behind();
+        } else if !leave_early {
+            a.workers.fetch_add(MAX_WORKERS - 1, Ordering::SeqCst);
+        }
+        key(&mut a, "C-Tab");
+        if leave_early {
+            assert!(a.loading.is_some());
+            key(&mut a, "C-Tab");
+            key(&mut a, "C-Tab");
+            settle(&mut a);
+            assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+            assert!(a.status_text().contains("offer expired"));
+            continue;
+        }
+        settle(&mut a);
+        if expire_parked {
+            assert!(a.status_text().contains("offer expired"));
+            for _ in 0..2 {
+                key(&mut a, "C-Tab");
+                settle(&mut a);
+                key(&mut a, "C-Tab");
+                settle(&mut a);
+                assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+                assert!(a.status_text().contains("offer expired"));
+                assert!(a.session_row(a.tabs.active(), &mut buffer).is_none());
+            }
+        } else {
+            assert!(a.current.doc.holds());
+            assert!(
+                a.current.doc.held().unwrap().as_slice().len()
+                    <= fetch::MAX_DOCUMENT as usize + CHUNK
+            );
+            assert_eq!(
+                a.workers.fetch_sub(MAX_WORKERS - 1, Ordering::SeqCst),
+                MAX_WORKERS
+            );
+            assert!(a.expire_offer(later));
+            assert!(a
+                .held_source()
+                .unwrap_err()
+                .contains("download offer expired"));
+        }
+        assert!(!a.current.doc.holds());
+        assert_eq!(a.workers.load(Ordering::SeqCst), 0);
+        assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(one.retries.load(Ordering::SeqCst), 0);
+        a.go("example.org/form");
+        if !expire_parked {
+            // A picture can also leave the offer on an empty pane.
+            a.make_room();
+        }
+        assert!(a.loading.is_some());
+        key(&mut a, "Escape");
+        settle(&mut a);
+        idle(&a);
+        assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+        key(&mut a, "C-u");
+        assert!(a.status_text().contains("download offer expired"));
+        if expire_parked {
+            a.script = true;
+            for chord in ["C-S-b", "C-S-j", "C-S-e", "Return"] {
+                key(&mut a, chord);
+                assert!(a.loading.is_none(), "{chord}");
+            }
+            assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+            key(&mut a, "F5");
+            settle(&mut a);
+            assert_eq!(one.calls.load(Ordering::SeqCst), 2);
+        }
+    }
+    for (form, cancel, pdf, park, corrupt) in [
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (false, true, false, false, false),
+        (false, false, true, false, false),
+        (false, false, false, true, false),
+        (true, false, false, true, false),
+        (true, false, false, false, true),
+    ] {
+        let temp = home();
+        let one = Arc::new(Once {
+            calls: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+            pdf,
+            form,
+            cancel,
+            corrupt,
+        });
+        let mut a = app_over(one.clone());
+        a.home = Some(temp.to_path_buf());
+        if form {
+            typed(&mut a, "example.org/form");
+            key(&mut a, "Tab");
+            key(&mut a, "Return");
+            settle(&mut a);
+        } else {
+            typed(&mut a, "example.org/once.bin");
+        }
+        assert!(
+            a.current.doc.holds(),
+            "form={form} cancel={cancel} calls={} frame={}",
+            one.calls.load(Ordering::SeqCst),
+            framed_text(&mut a)
+        );
+        assert!(downloaded(&temp).is_empty());
+        if form && !corrupt {
+            assert!(a.current.doc.held().unwrap().as_slice().len() <= CHUNK);
+        }
+        if pdf {
+            assert!(a.current.doc.pdf);
+            assert_eq!(a.current.doc.held().unwrap().as_slice().len(), 18 << 20);
+            continue;
+        }
+        if park && form {
+            key(&mut a, "F5");
+            assert!(a.prompted());
+            assert!(a.expire_offer(Instant::now() + std::time::Duration::from_secs(61)));
+            assert!(a.prompted());
+            assert!(!a.current.doc.holds());
+            assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+            continue;
+        }
+        if park {
+            let parked = a.park(true).unwrap();
+            assert!(!parked.kept.as_ref().unwrap().page.doc.holds());
+            continue;
+        }
+        key(&mut a, "C-s");
+        // Confirmation can precede the worker taking the socket.
+        a.expire_offer(Instant::now() + std::time::Duration::from_secs(61));
+        assert!(!a.status_text().contains("offer expired"));
+        if cancel {
+            wait(&mut a, |app| {
+                app.saving
+                    .iter()
+                    .any(|s| (1..usize::MAX).contains(&s.state.written.load(Ordering::SeqCst)))
+            });
+            key(&mut a, "Escape");
+            a.poll(0);
+            idle(&a);
+            assert!(downloaded(&temp).is_empty());
+        } else if corrupt {
+            let said = save_done(&mut a);
+            assert!(said.contains("not saved"), "{said}");
+            assert!(downloaded(&temp).is_empty());
+        } else {
+            let said = save_done(&mut a);
+            assert!(said.contains("saved 104857600 bytes"), "{said}");
+            let mut file = std::fs::File::open(temp.join("Downloads/once.bin")).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), SIZE as u64);
+            let mut block = vec![0; CHUNK];
+            for i in 0..SIZE / CHUNK {
+                file.read_exact(&mut block).unwrap();
+                assert!(block.iter().all(|v| *v == i as u8));
+            }
+        }
+        assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(one.retries.load(Ordering::SeqCst), 0);
+        assert!(!a.current.doc.holds());
+        assert_eq!(a.workers.load(Ordering::SeqCst), 0);
+        key(&mut a, "C-s");
+        if form {
+            assert!(a.saving.is_none());
+        }
+        save_done(&mut a);
+        assert_eq!(one.retries.load(Ordering::SeqCst), usize::from(!form));
+        assert_eq!(one.calls.load(Ordering::SeqCst), 1);
+    }
+}

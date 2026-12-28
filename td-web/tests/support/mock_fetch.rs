@@ -1,6 +1,6 @@
 //! A td-fetch socket for the native cases: the protocol td-web's client
 //! speaks to td-fetchd (`td-fetch 1`, a head of `method`, `url`, `header`,
-//! `limit`, `redirects`, `public`, `deadline`, `bulk` and `body N` lines, then the
+//! `limit`, `redirects`, `public`, `deadline`, `bulk`, `navigation` and `body N` lines, then the
 //! body; a reply of `status`, `header` and `body N` lines and the bytes),
 //! served from a thread at `RUNTIME/td-fetch/socket` and answered from a
 //! fixed table of URLs, a `404` for any other, each with any headers
@@ -231,7 +231,9 @@ fn serve(
                     return;
                 }
                 let mut wire = head.into_bytes();
-                let size = if url == "https://example.org/fragments" {
+                let size = if body.len() > 65536 {
+                    65536
+                } else if url == "https://example.org/fragments" {
                     1024
                 } else {
                     2
@@ -301,6 +303,7 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
             Err(error) => Err(format!("read: {error}")),
         }
     };
+    let mut decoded = false;
     let (mut live, mut bulk) = (false, false);
     let mut wire_deadline = false;
     let mut method = String::new();
@@ -330,6 +333,7 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
             "redirects" => direct = value == "0",
             "public" => public = true,
             "stream" => live = true,
+            "navigation" => decoded = true,
             "bulk" => bulk = true,
             "deadline" => {
                 wire_deadline = true;
@@ -351,13 +355,20 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
             | "https://example.org/refused.bin"
     );
     // A save has no bound of its own: it is written as it arrives.
-    if bulk != download {
-        return Err("only a save is bulk".into());
+    let navigation = !download
+        && sent
+            .iter()
+            .any(|h| h.starts_with("accept: text/html, application/xhtml+xml,"));
+    if decoded != navigation {
+        return Err("only navigations request content decoding".into());
     }
-    if download && !(live && get && direct && !wire_deadline && cap == u64::MAX && body == 0) {
+    if bulk != (download || navigation) {
+        return Err("only saves and navigations are bulk".into());
+    }
+    if bulk && !(live && get && direct && !wire_deadline && cap == u64::MAX && body == 0) {
         return Err("unexpected save request".into());
     }
-    if live && !download && !(get && public && direct && deadline && cap == 4194304 && body == 0) {
+    if live && !bulk && !(get && public && direct && deadline && cap == 4194304 && body == 0) {
         return Err("unexpected live request".into());
     }
     if !live
@@ -416,4 +427,18 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
         return Err("only GET is served".into());
     }
     Ok((url, method, sent, live))
+}
+
+#[test]
+fn a_save_and_a_navigation_can_send_the_same_accept_header() {
+    for (path, flag) in [("large.bin", ""), ("report", "navigation\n")] {
+        let wire = format!(
+            "method GET\nurl https://example.org/{path}\n\
+             header accept: text/html, application/xhtml+xml, text/plain;q=0.9\n\
+             limit {}\nredirects 0\nstream\nbulk\n{flag}body 0\n\n",
+            u64::MAX,
+        );
+        let (_, _, _, live) = request_of(&mut wire.as_bytes()).unwrap();
+        assert!(live);
+    }
 }

@@ -371,7 +371,7 @@ connect thread (§7), 21, and while files are chosen the one chooser
 thread, which connects itself ("Form controls"), 22. When scripting is enabled
 there may be four additional socket workers (§10, "Page scripts"),
 26. Allow two threads each for up to four site processes, 34. The
-deadline-bound GET connector can have up to four td-fs helper
+deadline-bound stream connector can have up to four td-fs helper
 threads, including those completing after a caller timeout, for
 38, the writer of site files is one more, 39, and so is the thread that
 hands over a link to a terminal session, which connects itself (§7), for
@@ -423,10 +423,10 @@ socket only from its own runtime directory, owned by its own UID
 td-svc's `[web-fetch]`, run as `tda65540` with its socket at
 `/run/user/65540/td-fetch/socket`, as mail and news each have their own
 under 65537 and 65538; `[web]` requires it. It serves twelve counted
-requests at once (`td-fetchd run --workers 12`), td-web's `MAX_WORKERS`
-navigations and `MAX_SUBRESOURCES` subresource fetches, stopped ones
-included, so neither waits behind the other there (§10, "Slots");
-`subresource.rs` asserts the sum at compile time against
+requests at once (`td-fetchd run --workers 12`). Eight subresource
+fetches leave four workers for handoff. Navigations, saves and
+script GETs each have four slots in a separate pool of twelve
+streams (§10, "Slots"). `subresource.rs` checks these bounds against
 `SERVICE_WORKERS`, and a recipe test holds the unit's line, that
 constant and td-launch's `WEB_FETCH_WORKERS` equal, the twelve td-launch
 gives td-web's own service on a host (`./install-apps`). It runs on
@@ -449,11 +449,9 @@ timeouts and the body ceilings. td-web holds a Unix socket. Secure
 WebSockets for admitted scripts (§10, "Page scripts") require the
 service's `td-websocket 1` protocol. Its 2048-byte wire address
 limit applies independently of the browser's URL parser. For
-`http` and `https` td-web
-uses GET or POST for navigation. Form submissions use the body and content type
-of their form encoding ("Form controls") through `navigation_into` or
-`upload_within`. A request marked `public` refuses a local address on
-each hop. Script requests use
+`http` and `https` td-web uses `navigation_within` for GET and POST,
+with `public` for a hop that requires it. Form submissions supply the
+body and content type of their form encoding ("Form controls"). Script requests use
 `request_public_within` for origin-bearing requests including
 preflights, with the remaining exchange deadline.
 
@@ -565,20 +563,20 @@ by who chose them:
   from so a rebound name carries none of it elsewhere
   (td-js/DESIGN.md, "Fetch", "Navigation and windows").
 
-**Bounds.** A navigation asks the service for up to `MAX_HELD` (64 MiB):
-td-web holds the body whole, since a page's parts are made from it and
-what is not shown can then be saved without a second request. A body
-over `MAX_DOCUMENT` (16 MiB) is charged to the page root before it is
-read, and is not shown, whatever its type and with or without a
-`Content-Disposition`: the page names its size and says that `Ctrl+S`
-saves it (§5). One over `MAX_HELD`, one the open pages leave no room
-for, and one that has not arrived in the service's five minutes is not
-opened: the page in its place says which, and `Ctrl+S` there asks for it
-again and writes it as it arrives, whatever its size. The answer to a
-form's POST cannot be asked for again, so past `MAX_HELD` it is lost,
-and the page says that the form may have reached the site. A save has
-no such bound (§5). A
-picture is shown within td-ui's bounds (8192 pixels an axis, 16 Mi
+**Bounds.** A navigation reads frames as for a download (§5). A
+successful answer crossing `MAX_DOCUMENT` (16 MiB) stops at the end
+of that frame. If a declared length already exceeds this bound,
+check after the first 1024 bytes, at the end of their frame. A
+possible PDF (type and signature, its eventual name checked on
+delivery) continues to `MAX_HELD` (64 MiB) plus at most one frame
+to detect overflow. Pause it like other downloads if the declared
+size already exceeds that bound or the page root cannot reserve
+the next growth while holding the prefix. The page root pays for
+the prefix and the window offers a save. The same rule covers a GET
+and a form POST. No more bytes are read until the person saves. A
+refused reservation or lost connection can still end the request.
+A picture is shown within
+td-ui's bounds (8192 pixels an axis, 16 Mi
 pixels): a larger JPEG, or a larger PNG that is not interlaced, is
 decoded at the largest of td-jpeg's scales that fits (td-picture/
 DESIGN.md, "The path"), a larger interlaced PNG, GIF, WebP or AVIF is
@@ -589,7 +587,19 @@ decode to, are not rendered, and the page says so (§5). Requests carry
 image/png;q=0.8, image/jpeg;q=0.8, image/gif;q=0.8, image/webp;q=0.8, */*;q=0.1` and td-web's
 `user-agent`, a stylesheet's `accept: text/css,*/*;q=0.1` (§10,
 "Subresources"), and a navigation's hops, a save's and a page's own site's subresources the jar's
-`cookie` for them (§6, "Cookies"). Every request names its limit, so the service asks for
+`cookie` for them (§6, "Cookies"). For navigations the service requests
+gzip and deflate and streams decoded bytes. It strips the compressed
+length and coding. A decoding failure ends the stream in error, even
+after a download offer. A partial save is discarded. Each navigation
+uses its own process and connection.
+The service's counted protocol requires a complete bounded reply
+before it sends even the head. A navigation instead uses a stream
+from its first request so a large reply can continue on the same
+connection. The browser stops an ordinary GET or POST hop after
+five minutes through receipt of the page or download offer.
+The service can time out earlier after two minutes without progress
+on a GET, five on a POST. A file upload keeps the bulk waits of
+§10, "Form controls". For counted responses the service asks for
 gzip and deflate itself and hands td-web the decoded body, the limit
 bounding its decoded bytes (`applications/updates.md#td-mail-and-td-news`,
 "The fetch service").
@@ -633,7 +643,8 @@ Ctrl+Shift+B lets the site's through`.
 
 `Ctrl+Shift+B` turns blocking off for the page's site, its host, for
 the session, and loads the page again; pressed again, it turns blocking
-back on for the site and loads the page again. A navigation's hops are
+back on for the site and loads the page again. A download offer (§5)
+keeps its state without a reload. A navigation's hops are
 turned off by its first hop's host, so the key on the notice of a
 blocked redirect lets that navigation through; a page's subresources
 by the page's host. Blocking is off for at most `MAX_OFF` (64) sites at
@@ -713,7 +724,32 @@ navigating to it. Both require the writable grant before any save
 fetch starts. A successful reply that td-web does not show keeps its
 body shared between the document, a save and the PDF viewer until the
 last handle goes. Neither saving it nor opening it in the viewer makes
-a second request, even for a POST. Only reloading fetches it again. A page, text or a picture, whose body decoding
+a second request, even for a POST. Only reloading fetches it again.
+
+For a reply past the buffer bound the held body is a prefix plus
+one live connection. The page asks for prompt confirmation with
+`Ctrl+S`. An offer expires 50 seconds after the fetch worker
+paused the stream, even on a background tab. The service ends
+a blocked write to the browser after 60 seconds, and the server
+can stop sooner. There is no
+unnamed file before confirmation. Once the save worker has room and
+a file, it takes the connection once, writes the held prefix first
+and then drains that connection with the same cancellation, disk and
+length checks as a download GET. A second save cannot use a consumed
+connection. Another explicit save can request a GET again. Never
+repeat a POST to save. Leaving the page or switching tabs releases
+its pending offer while a save already started can finish.
+A waiting stream holds one of the four navigation places. Selecting
+a background offer transfers its place with the stream, even at
+capacity. The window drops the place and its prefix handle on
+expiry or once a save has taken the stream. Selecting an expired
+background offer shows a notice, even after another tab switch.
+Only an explicit reload requests it again. Neither cancelling a
+different navigation nor changing a site preference retries it.
+The prefix alone cannot be published, opened as a PDF or replayed
+from the document cache.
+
+A page, text or a picture, whose body decoding
 consumes (§3), is fetched again by GET, retaining a public-only
 network restriction on the URL. Save link also uses GET, asking for
 public addresses when a page supplied a different host. A redirect
@@ -723,10 +759,10 @@ A download requires a successful (`2xx`) reply and refuses partial
 content (`206`), since saves never request a range. A failed navigation
 and td-web's own pages cannot be saved with `Ctrl+S`.
 
-Download GETs request identity encoding through the fetch service's
-stream protocol, with no service redirects. The service refuses other
-content codings on that path. Neither its size nor its time is bounded
-in all: the service is asked for a `bulk` answer (applications/updates.md),
+A new download GET outside a navigation requests identity encoding
+through the fetch service's stream protocol, with no service redirects.
+The service refuses other content codings on that path.
+For a `bulk` answer (applications/updates.md),
 td-web holds one 64 KiB frame of it, and each hop's head and each frame
 has seven minutes to come (td-fetch-client's `BULK_WAIT`). What ends a
 save is the disk: `RESERVE` (1 GiB, or a twentieth of a file system
@@ -735,8 +771,9 @@ under the person's other programs. The room is looked at before the
 first byte, against the length the server named, and then again before
 what it left is written, 16 MiB (`LOOK`) on at the latest, so that a
 file of no known length stops at the reserve too; a refusal says how
-much the file needs and how much there is. Downloads and script GETs
-share the four connector slots (§3). A save runs
+much the file needs and how much there is. Navigations, downloads and
+script GETs share the four connector slots (§3) while dialing
+the service. A full connector group can refuse another dial. A save runs
 on its own worker, `MAX_SAVES` (4) at once, counted beside `MAX_WORKERS`
 (§8), so that no download, however long, keeps a page waiting; a fifth
 is refused, naming the list to cancel one in, and so is a file from an
@@ -838,7 +875,8 @@ Bookmark exports use the same path.
 
 The optional `terminal-vm --run-web-vm` test (td-authd/DESIGN.md)
 boots the target browser and headless compositor with a local fetch
-fixture. Run the browser as UID 1000 with HOME set to /home/td.
+fixture. Require bulk stream framing for the initial navigation
+and any save GET. Run the browser as UID 1000 with HOME set to /home/td.
 For both a page and a held attachment, check the saved name, owner,
 mode and bytes through the human directory. With a read-only bind
 or no bind, check the grant message and that nothing was written or
@@ -943,8 +981,9 @@ page let go for a picture's room and held again keep it, and a page
 gone to afresh is decoded by its own. It stands even if that fetch does
 not happen, a form's answer not sent again or the reload stopped: the
 row then names it while the page shown is still in the encoding it was
-decoded in, and the next fetch decodes it so. With no page, or a held
-one being fetched again, the row closes and the status row says there
+decoded in, and the next fetch decodes it so. With no page, a
+download offer, or a held page being fetched again, the row closes
+and the status row says there
 is no page to decode. Any
 label the Encoding Standard names is taken, as the standard allows,
 `replacement` (the page one U+FFFD) and UTF-16 among them, an empty row
@@ -1561,7 +1600,8 @@ a jar header buffer and no outgoing cookies at both requests. Apply
 blocking before lookup. Only a 200 with explicit public and max-age
 qualifies. Account for Age, Date and elapsed time, capping reuse at
 five minutes. Reject ambiguous directives, Vary, Set-Cookie, attachments,
-ranges and authentication challenges. Parse and admit scripts again.
+ranges and authentication challenges. If present, Content-Length must
+match the held bytes. Parse and admit scripts again.
 The page root covers eight slots with a shared 4 MiB limit, 1 MiB per
 response including headers. Evict older responses to make room. Drop
 the cache under page pressure, on a form POST, adoption of a background
@@ -1667,8 +1707,9 @@ incomplete checkpoint and the window retries on its next checkpoint.
 The plan and a single reusable buffer as large as the longest selected
 address use the window budget. If either allocation fails, leave the
 old snapshot intact.
-Source views, internal pages, forms' POST answers, blank
-tabs, closed tabs and back and forward steps are skipped. A reader
+Source views, internal pages, forms' POST answers, known
+streaming download offers (even expired or consumed), blank tabs,
+closed tabs and back and forward steps are skipped. A reader
 view saves the original address. No page contents, form state or
 session storage are saved here.
 
@@ -2496,7 +2537,8 @@ memory pressure. Closing the tab, a change of blocking, clearing
 cookies or switching privacy mode also discards outstanding jobs.
 The selected tab takes the result once on its navigation worker.
 Only then parse, admit scripts, load subresources and lay out the
-page. With no job, fetch when shown as for a restored session.
+page. With no job, fetch when shown as for a restored session,
+except for a lost download offer (§5).
 The window's saves, viewers,
 cookies, blocking and find row are the window's, not a tab's: a save
 runs on through a change of tab.
@@ -2851,7 +2893,8 @@ The key cannot override `--no-script` or a document policy.
 
 Changing the switch stops current tasks and any outstanding
 navigation, then reloads through the ordinary path including the
-prompt before sending a POST again. Kept pages on that site give
+prompt before sending a POST again. A download offer (§5) stays
+in place without a reload. Kept pages on that site give
 up their sessions and reload when next shown. The status row
 names a disabled site. The window budget holds up to 64 disabled
 sites per mode. A private window starts with separate choices
@@ -3997,11 +4040,11 @@ is installed rather than let go when a reply arrives, which would give
 the new one all of `PAGES` but leave a blank pane when `Escape` stops
 it. A page's charges are held in it and returned when it drops: charges
 follow ownership. The body a reply td-web does not show keeps for a
-save (§5, "Saving") is shared (`Held`). For a body over 16 MiB,
-reserve the entire body under the root before allocation (the answer to
-a form with files comes in frames of no named sum: its room, grown 4 MiB
-at a time there, is what is reserved) and keep
-that same charge through background waiting and rendering. Other
+save (§5, "Saving") is shared (`Held`). When a navigation crosses
+16 MiB, reserve the entire prefix capacity under the root before
+growing the buffer. Keep that same charge through background
+waiting and rendering. The save worker needs only frame scratch
+for the remainder. Other
 held replies are charged to the page budget. A save or a
 td-pdf-view writer (§5, "Opening a PDF") holds a handle of it, and its
 charge is returned when the last handle drops, which may be after the
@@ -4214,8 +4257,9 @@ shown to let go. Only the root's refusal of that charge asks for room,
 not a failure to keep the decoded picture. The entry the paper holds
 is the page's for history: a navigation that overtakes the picture's
 puts it on Back, a reload loads it, and stopping the picture's shows
-the page again by loading it. That reload gives the entry back to the
-paper if it is stopped or overtaken before its page arrives, so a
+the page again by loading it. An entry from a download offer (§5)
+remains on the paper until an explicit reload. A stopped or overtaken
+reload gives the entry back to the paper before its page arrives, so a
 second stop leaves the paper, saying so, its entry still held. The body
 never leaves its fetch thread's slot, so `MAX_WORKERS` bodies still
 bound it. Its fitted copy is made on the window thread at its
@@ -4261,7 +4305,8 @@ relayout does not fit beside it and lets the old layout go first.
   parsing and service setup, 1,280 KiB in all. Their buffers, queued
   writes and shared mailboxes stay in the 32 MiB script child of
   `PAGES`. No socket worker needs a cookie header or HTTP body slot;
-- the live GET connector group shared by script requests and downloads,
+- the stream connector group shared by navigations, script requests
+  and downloads,
   capped at `SCRIPT_SLOTS` including
   late helpers. Allow four 256 KiB stacks and 64 KiB per helper
   for transport setup, 1,280 KiB in all;
@@ -4706,11 +4751,11 @@ page on a LAN device, whose sheets the service refuses at once, as
 `public`); a page that has gone on without them drops each as it comes
 and those left as it goes, so their slots free at once.
 
-The service's workers are counted the same way: `[web-fetch]` serves
-`SERVICE_WORKERS` (12), `MAX_WORKERS` and `MAX_SUBRESOURCES` together
-(§3), as does the service td-launch starts for td-web on a host, and
-td-web never has more requests out than that, so a navigation is served
-at once whatever a page's sheets do. A sheet's fetch asks
+The service has `SERVICE_WORKERS` (12) workers for counted requests,
+enough for all eight subresources plus four handoffs (§3). A
+stream returns its worker after handoff. A cancelled or redirected
+stream holds its place in the separate stream pool until its child
+is reaped, so a new hop can still encounter a full pool. A sheet's fetch asks
 each hop with what is left of its page's `STYLE_WAIT` as the request's
 `deadline` (`applications/updates.md#td-mail-and-td-news`, "The fetch
 service"), which the service

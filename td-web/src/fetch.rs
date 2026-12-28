@@ -31,17 +31,15 @@ pub const MAX_REDIRECTS: usize = 20;
 const NAMED: usize = 60;
 /// Ordinary navigation bodies fit in the fetch worker's allowance.
 pub const MAX_DOCUMENT: u64 = 16 << 20;
-/// The most of one answer td-web holds, shown or offered for saving.
+/// The most to keep for viewing a PDF, plus one frame to detect overflow.
 pub const MAX_HELD: u64 = 64 << 20;
-/// How far ahead of an answer of no named length its room grows, past
-/// `MAX_DOCUMENT`.
+/// How far ahead a prospective PDF grows.
 const HELD_STEP: usize = 4 << 20;
-/// Why a page is not opened: td-web holds one whole, `MAX_HELD` at most and
-/// only while the pages open leave room. A GET is saved instead, as it
-/// arrives.
+/// A navigation cannot reserve its prefix, or a counted fixture supplies
+/// more than the in-memory transport can hold.
 pub const LARGE: &str = "it is too large to open here";
-/// The service ended a page still coming after its five minutes.
-pub const SLOW: &str = "it did not arrive within five minutes";
+/// The browser's hop deadline or the service's idle limit expired.
+pub const SLOW: &str = "the fetch timed out";
 /// What a navigation asks for: a page, else text, else a picture td-web
 /// shows, else whatever there is.
 pub const ACCEPT: &str = "text/html, application/xhtml+xml, text/plain;q=0.9, \
@@ -315,7 +313,7 @@ fn preflight_headers<'a>(
     ]
 }
 
-/// A counted navigation can exceed the worker's fixed allowance only
+/// A navigation can exceed the worker's fixed allowance only
 /// for an answer charged to the page root before reading its bytes, which
 /// is kept for a save and not shown.
 pub struct Navigation<'a> {
@@ -323,6 +321,15 @@ pub struct Navigation<'a> {
     pub fragment_bytes: usize,
     budget: &'a td_alloc::Budget,
     pub charge: Option<td_alloc::Charge>,
+    pub tail: Option<Tail>,
+}
+
+/// A successful navigation paused once it exceeded the rendering limit.
+/// The body already read stays with the document until a save starts.
+pub struct Tail {
+    pub expires: Instant,
+    pub length: Option<usize>,
+    pub stream: td_fetch_client::Download,
 }
 
 impl<'a> Navigation<'a> {
@@ -331,12 +338,13 @@ impl<'a> Navigation<'a> {
             budget,
             fragment_bytes: 0,
             charge: None,
+            tail: None,
         }
     }
 
     /// `read` onto `body`, whose room, and not its length, is what is
     /// charged: a size no one named is grown to within `MAX_DOCUMENT`
-    /// first, then a `HELD_STEP` at a time.
+    /// first, then a frame, or a `HELD_STEP` at a time for PDFs.
     fn hold(&mut self, body: &mut Vec<u8>, read: &[u8]) -> Result<(), &'static str> {
         let len = body.len().saturating_add(read.len());
         if len > body.capacity() {
@@ -344,10 +352,16 @@ impl<'a> Navigation<'a> {
             let room = if len <= small {
                 body.capacity().saturating_mul(2).clamp(len, small)
             } else {
-                let most = len.max(MAX_HELD as usize);
-                len.saturating_add(HELD_STEP).min(most)
+                if body.len() <= small || len as u64 > MAX_HELD {
+                    len
+                } else {
+                    len.saturating_add(HELD_STEP).min(MAX_HELD as usize)
+                }
             };
-            self.admit(room)?;
+            self.admit(
+                room,
+                MAX_HELD + td_fetch_client::Download::FRAME_CAPACITY as u64,
+            )?;
             td_alloc::reserve_vec_exact(self.budget, body, room - body.len())
                 .map_err(|_| "no room for the response body")?;
         }
@@ -355,9 +369,30 @@ impl<'a> Navigation<'a> {
             .map_err(|_| "no room for the response body")
     }
 
-    fn admit(&mut self, len: usize) -> Result<(), &'static str> {
+    // Leave the prefix and its charge intact if growing a possible PDF
+    // fails. Once the next frame has been pulled we cannot put it back.
+    fn pdf_room(&mut self, body: &mut Vec<u8>) -> bool {
+        let frame = td_fetch_client::Download::FRAME_CAPACITY;
+        if body.capacity().saturating_sub(body.len()) >= frame {
+            return true;
+        }
+        let room = body
+            .len()
+            .saturating_add(frame + HELD_STEP)
+            .min(MAX_HELD as usize + frame);
+        let Ok(next) = self.budget.charge(room) else {
+            return false;
+        };
+        if td_alloc::reserve_vec_exact(self.budget, body, room - body.len()).is_err() {
+            return false;
+        }
+        self.charge = Some(next);
+        true
+    }
+
+    fn admit(&mut self, len: usize, limit: u64) -> Result<(), &'static str> {
         self.charge = None;
-        if len as u64 > MAX_HELD {
+        if len as u64 > limit {
             return Err(LARGE);
         }
         if len as u64 > MAX_DOCUMENT {
@@ -367,27 +402,74 @@ impl<'a> Navigation<'a> {
     }
 }
 
-struct Incoming<'a, 'b> {
-    reply: Reply,
-    navigation: &'a mut Navigation<'b>,
-    refusal: Option<&'static str>,
-}
-
-impl td_fetch_client::ReplySink for Incoming<'_, '_> {
-    fn header(&mut self, name: &str, value: &str) -> Option<()> {
-        td_fetch_client::ReplySink::header(&mut self.reply, name, value)
-    }
-
-    fn body(&mut self, len: usize) -> Option<&mut [u8]> {
-        if let Err(reason) = self.navigation.admit(len) {
-            self.refusal = Some(reason);
-            return None;
+impl Navigation<'_> {
+    fn read(
+        &mut self,
+        mut reply: Reply,
+        mut stream: td_fetch_client::Download,
+        step: &mut [u8],
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Reply, String> {
+        if REDIRECTS.contains(&reply.status) && reply.header("location").is_some() {
+            return Ok(reply);
         }
-        if td_alloc::resize_in(self.navigation.budget, &mut self.reply.body, len, 0).is_err() {
-            self.refusal = Some("no room for the response body");
-            return None;
+        let length: Option<usize> = reply
+            .header("content-length")
+            .and_then(|s| s.trim().parse().ok());
+        // The first frame(s) can rule out every viewable format.
+        let mut check_prefix = crate::save::complete(reply.status)
+            && length.is_some_and(|len| len as u64 > MAX_DOCUMENT);
+        loop {
+            let read = stream.pull(step, stopped).map_err(|why| match why {
+                td_fetch_client::PullError::Service(error) => service_error(self.budget, error),
+                td_fetch_client::PullError::Read(error)
+                    if error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    td_alloc::string_in(self.budget, SLOW).unwrap_or_default()
+                }
+                _ => td_alloc::format_in(self.budget, format_args!("{why}")).unwrap_or_default(),
+            })?;
+            if read == 0 {
+                return Ok(reply);
+            }
+            let part = step.get(..read).ok_or_else(String::new)?;
+            self.hold(&mut reply.body, part)
+                .map_err(|why| td_alloc::string_in(self.budget, why).unwrap_or_default())?;
+            let large = reply.body.len() as u64 > MAX_DOCUMENT;
+            if large || (check_prefix && reply.body.len() >= td_ui::viewer::HEAD) {
+                check_prefix = false;
+                if !crate::save::complete(reply.status) {
+                    return Ok(reply);
+                }
+                // Decide the actual filename at delivery. Keep candidates
+                // with a PDF declaration or generic binary type and signature.
+                if reply.body.len() as u64 <= MAX_HELD
+                    && length.is_none_or(|len| len as u64 <= MAX_HELD)
+                    && td_ui::viewer::is_pdf(
+                        reply.header("content-type").unwrap_or(""),
+                        Some("candidate.pdf"),
+                        &reply.body,
+                    )
+                    && (!large || self.pdf_room(&mut reply.body))
+                {
+                    continue;
+                }
+                // A background tab now releases its worker allowance.
+                if self.charge.is_none() {
+                    self.charge =
+                        Some(self.budget.charge(reply.body.capacity()).map_err(|_| {
+                            td_alloc::string_in(self.budget, LARGE).unwrap_or_default()
+                        })?);
+                }
+                self.tail = Some(Tail {
+                    // Leave headroom before fetchd's 60s client write limit.
+                    expires: Instant::now() + std::time::Duration::from_secs(50),
+                    length,
+                    stream,
+                });
+                return Ok(reply);
+            }
         }
-        Some(&mut self.reply.body)
     }
 }
 
@@ -422,6 +504,7 @@ pub trait Fetcher: Send + Sync {
         ask: Ask,
         cookie: &str,
         post: Option<(&str, Body<'_>)>,
+        _stopped: &dyn Fn() -> bool,
         navigation: &mut Navigation<'_>,
     ) -> Result<Reply, String> {
         let ask = Ask {
@@ -433,7 +516,7 @@ pub trait Fetcher: Send + Sync {
             None => self.get(url, ask, cookie)?,
         };
         navigation
-            .admit(reply.body.len())
+            .admit(reply.body.len(), MAX_HELD)
             .map_err(|why| td_alloc::string_in(navigation.budget, why).unwrap_or_default())?;
         Ok(reply)
     }
@@ -468,7 +551,7 @@ pub trait Fetcher: Send + Sync {
             files: None,
             media: form.content_type(),
         };
-        self.document(url, ask, cookie, Some((origin, body)), navigation)
+        self.document(url, ask, cookie, Some((origin, body)), _stopped, navigation)
     }
 
     /// A user-initiated download. Only fixtures return counted bodies.
@@ -575,12 +658,6 @@ impl AsMut<Reply> for Reply {
     }
 }
 
-impl AsMut<Reply> for Incoming<'_, '_> {
-    fn as_mut(&mut self) -> &mut Reply {
-        &mut self.reply
-    }
-}
-
 impl<S: td_fetch_client::ReplySink + AsMut<Reply>> td_fetch_client::ReplySink
     for BrowserSink<'_, S>
 {
@@ -656,11 +733,23 @@ fn outgrown(why: &td_fetch_client::Error) -> Option<&'static str> {
         // Reading the head, whose line names the address first, or the body.
         td_fetch_client::Error::Transport(reason)
             if reason.starts_with("timed out: reading")
-                || reason.contains(": timed out: reading") =>
+                || reason.contains(": timed out: reading")
+                || reason.starts_with("the origin sent nothing for ") =>
         {
             Some(SLOW)
         }
         _ => None,
+    }
+}
+
+fn service_error(budget: &td_alloc::Budget, why: td_fetch_client::Error) -> String {
+    if matches!(&why, td_fetch_client::Error::Io(reason) if reason.is_empty()) {
+        return td_alloc::string_in(budget, "incomplete response from the fetch service")
+            .unwrap_or_default();
+    }
+    match outgrown(&why) {
+        Some(reason) => td_alloc::string_in(budget, reason).unwrap_or_default(),
+        None => td_alloc::format_in(budget, format_args!("{why}")).unwrap_or_default(),
     }
 }
 
@@ -695,6 +784,91 @@ fn stream(
     Ok(Some(download))
 }
 
+impl Navigation<'_> {
+    pub(crate) fn request(
+        &mut self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        post: Option<(&str, Body<'_>)>,
+        stopped: &dyn Fn() -> bool,
+        dial: td_fetch_client::Dial<'_>,
+    ) -> Result<Reply, String> {
+        let end = Instant::now() + std::time::Duration::from_secs(300);
+        let until = || stopped() || Instant::now() >= end;
+        let result = self.fetch_hop(url, ask, cookie, post, &until, &|path, deadline| {
+            dial(path, deadline.min(end))
+        });
+        if result.is_err() && !stopped() && Instant::now() >= end {
+            return Err(td_alloc::string_in(self.budget, SLOW).unwrap_or_default());
+        }
+        result
+    }
+
+    fn fetch_hop(
+        &mut self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        post: Option<(&str, Body<'_>)>,
+        stopped: &dyn Fn() -> bool,
+        dial: td_fetch_client::Dial<'_>,
+    ) -> Result<Reply, String> {
+        let budget = self.budget;
+        let mut reply = Reply::default();
+        let mut step = td_alloc::filled_vec(budget, td_fetch_client::Download::FRAME_CAPACITY, 0u8)
+            .map_err(|_| td_alloc::string_in(budget, "no memory").unwrap_or_default())?;
+        let (status, stream) = match post {
+            Some((origin, body)) => {
+                let form = form_headers(ask.accept, origin, body.media, cookie);
+                let headers = match form.split_last() {
+                    Some((_, without)) if cookie.is_empty() => without,
+                    _ => form.as_slice(),
+                };
+                let mut bytes = body.bytes;
+                let len = bytes.len() as u64;
+                td_fetch_client::navigation_within(
+                    url,
+                    headers,
+                    Some(td_fetch_client::Upload {
+                        body: &mut bytes,
+                        len,
+                        scratch: &mut step,
+                    }),
+                    u64::MAX,
+                    ask.public,
+                    &mut BrowserSink::new(&mut reply, budget),
+                    stopped,
+                    dial,
+                )
+            }
+            None => {
+                let get = [
+                    ("accept", ask.accept),
+                    ("user-agent", USER_AGENT),
+                    ("cookie", cookie),
+                ];
+                let headers = match get.split_last() {
+                    Some((_, without)) if cookie.is_empty() => without,
+                    _ => get.as_slice(),
+                };
+                td_fetch_client::navigation_within(
+                    url,
+                    headers,
+                    None,
+                    u64::MAX,
+                    ask.public,
+                    &mut BrowserSink::new(&mut reply, budget),
+                    stopped,
+                    dial,
+                )
+            }
+        }
+        .map_err(|why| service_error(budget, why))?;
+        reply.status = status;
+        self.read(reply, stream, &mut step, stopped)
+    }
+}
 impl Fetcher for Service {
     fn address_budget(&self) -> Result<Budget, td_alloc::BudgetError> {
         self.0.try_clone()
@@ -706,55 +880,13 @@ impl Fetcher for Service {
         ask: Ask,
         cookie: &str,
         post: Option<(&str, Body<'_>)>,
+        stopped: &dyn Fn() -> bool,
         navigation: &mut Navigation<'_>,
     ) -> Result<Reply, String> {
-        let mut incoming = Incoming {
-            reply: Reply::default(),
-            navigation,
-            refusal: None,
-        };
-        let get = [
-            ("accept", ask.accept),
-            ("user-agent", USER_AGENT),
-            ("cookie", cookie),
-        ];
-        let form;
-        let (bytes, all) = match post {
-            Some((origin, body)) => {
-                form = form_headers(ask.accept, origin, body.media, cookie);
-                (Some(body.bytes), form.as_slice())
-            }
-            None => (None, get.as_slice()),
-        };
-        let headers = match all.split_last() {
-            Some((_, without)) if cookie.is_empty() => without,
-            _ => all,
-        };
-        incoming.reply.status = td_fetch_client::navigation_into(
-            url,
-            headers,
-            bytes,
-            MAX_HELD,
-            ask.public,
-            &mut BrowserSink::new(&mut incoming, &self.0),
-        )
-        .map_err(|why| {
-            let budget = incoming.navigation.budget;
-            match incoming.refusal {
-                None if matches!(&why, td_fetch_client::Error::Io(detail) if detail.is_empty()) => {
-                    td_alloc::string_in(budget, "incomplete response from the fetch service").ok()
-                }
-                Some(reason) => td_alloc::string_in(budget, reason).ok(),
-                None if outgrown(&why).is_some() => {
-                    td_alloc::string_in(budget, outgrown(&why).unwrap_or(LARGE)).ok()
-                }
-                None => td_alloc::format_in(budget, format_args!("{why}")).ok(),
-            }
-            .unwrap_or_default()
-        })?;
-        Ok(incoming.reply)
+        navigation.request(url, ask, cookie, post, stopped, &|path, end| {
+            GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end)
+        })
     }
-
     fn upload(
         &self,
         url: &str,
@@ -771,40 +903,27 @@ impl Fetcher for Service {
         };
         let budget = navigation.budget;
         let said = |text: &str| td_alloc::string_in(budget, text).unwrap_or_default();
-        let failed = |why: td_fetch_client::Error| match outgrown(&why) {
-            Some(reason) => said(reason),
-            None => td_alloc::format_in(budget, format_args!("{why}")).unwrap_or_default(),
-        };
         const STEP: usize = td_fetch_client::Download::FRAME_CAPACITY;
         let mut step = td_alloc::filled_vec(budget, STEP, 0u8).map_err(|_| said("no memory"))?;
         let mut body = form.reader();
         let mut reply = Reply::default();
-        let (status, mut answer) = td_fetch_client::upload_within(
+        let (status, answer) = td_fetch_client::navigation_within(
             url,
             headers,
-            td_fetch_client::Upload {
+            Some(td_fetch_client::Upload {
                 body: &mut body,
                 len: form.len(),
                 scratch: &mut step,
-            },
-            MAX_HELD,
+            }),
+            u64::MAX,
             ask.public,
             &mut BrowserSink::new(&mut reply, budget),
             stopped,
             &|path, end| GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end),
         )
-        .map_err(failed)?;
+        .map_err(|why| service_error(budget, why))?;
         reply.status = status;
-        loop {
-            let read = answer.pull(&mut step, stopped).map_err(|why| match why {
-                td_fetch_client::PullError::Service(why) => failed(why),
-                other => td_alloc::format_in(budget, format_args!("{other}")).unwrap_or_default(),
-            })?;
-            let Some(read) = step.get(..read).filter(|read| !read.is_empty()) else {
-                return Ok(reply);
-            };
-            navigation.hold(&mut reply.body, read).map_err(said)?;
-        }
+        navigation.read(reply, answer, &mut step, stopped)
     }
 
     fn download(
@@ -1241,6 +1360,7 @@ fn follow(
             }
             Journey::Navigation(_, _, nav) | Journey::Refresh(nav) => {
                 nav.charge = None;
+                nav.tail = None;
                 let reply = match post {
                     Some(body) => {
                         let origin = request_origin(initiator, tainted, &url);
@@ -1248,13 +1368,20 @@ fn follow(
                             Some(form) => {
                                 fetcher.upload(&text, ask, cookie, (origin, form), stopped, nav)
                             }
-                            None => fetcher.document(&text, ask, cookie, Some((origin, body)), nav),
+                            None => fetcher.document(
+                                &text,
+                                ask,
+                                cookie,
+                                Some((origin, body)),
+                                stopped,
+                                nav,
+                            ),
                         };
                         cookies.invalidate_documents();
                         result?
                     }
                     None => {
-                        let mut load = || fetcher.document(&text, ask, cookie, None, nav);
+                        let mut load = || fetcher.document(&text, ask, cookie, None, stopped, nav);
                         if let Some(access) = cache.filter(|_| hops == 0) {
                             access.get(
                                 &text,
@@ -2046,6 +2173,34 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn navigation_recognises_service_deadlines_and_missing_replies() {
+        use td_fetch_client::Error;
+        let budget = td_alloc::Budget::new(4096).unwrap();
+        for why in [
+            "timed out: connecting",
+            "example.org: timed out: the name lookup",
+            "example.org: timed out: the TLS handshake",
+        ] {
+            assert_eq!(service_error(&budget, Error::Transport(why.into())), why);
+        }
+        for why in [
+            "timed out: reading the body",
+            "example.org: timed out: reading",
+            "the origin sent nothing for 120s",
+        ] {
+            assert_eq!(service_error(&budget, Error::Transport(why.into())), SLOW);
+        }
+        assert_eq!(
+            service_error(&budget, Error::Refused("response over 8192 bytes".into())),
+            LARGE
+        );
+        assert_eq!(
+            service_error(&budget, Error::Io(String::new())),
+            "incomplete response from the fetch service"
+        );
+    }
+
     /// Answers from a table, recording each request and what it asked.
     #[derive(Default)]
     pub struct Table {
@@ -2431,31 +2586,14 @@ pub mod tests {
     /// or not; past what is held, or without room, it is refused as large.
     #[test]
     fn a_large_body_is_charged_up_to_what_is_held() {
-        use td_fetch_client::ReplySink;
         let max = MAX_HELD as usize;
         let budget = td_alloc::Budget::new(max + td_alloc::Budget::metadata_bytes()).unwrap();
         let mut nav = Navigation::new(&budget);
-        let mut sink = Incoming {
-            reply: Reply::default(),
-            navigation: &mut nav,
-            refusal: None,
-        };
-        sink.header("content-disposition", "inline").unwrap();
-        assert!(sink.body(max + 1).is_none());
-        assert_eq!(sink.refusal, Some(LARGE));
+        assert_eq!(nav.admit(max + 1, MAX_HELD), Err(LARGE));
         let other = budget.charge(1).unwrap();
-        sink.refusal = None;
-        assert!(sink.body(max).is_none());
-        assert_eq!(sink.refusal, Some(LARGE));
-        assert_eq!(sink.reply.body.capacity(), 0);
+        assert_eq!(nav.admit(max, MAX_HELD), Err(LARGE));
         drop(other);
-        sink.refusal = None;
-        sink.body(3).unwrap().copy_from_slice(b"abc");
-        assert_eq!(sink.reply.body, b"abc");
-        assert_eq!(sink.refusal, None);
-        drop(sink);
-        // Check admission at the limit without allocating a 64 MiB reply.
-        nav.admit(max).unwrap();
+        nav.admit(max, MAX_HELD).unwrap();
         assert_eq!(budget.used(), budget.limit());
         drop(nav);
         assert_eq!(budget.used(), td_alloc::Budget::metadata_bytes());
@@ -2482,6 +2620,11 @@ pub mod tests {
                     body.capacity()
                 );
             }
+            let prefix = body.len();
+            let bytes = nav.charge.as_ref().unwrap().bytes();
+            assert!(!nav.pdf_room(&mut body));
+            assert_eq!(body.len(), prefix);
+            assert_eq!(nav.charge.as_ref().unwrap().bytes(), bytes);
             let refused = loop {
                 if let Err(why) = nav.hold(&mut body, &read) {
                     break why;

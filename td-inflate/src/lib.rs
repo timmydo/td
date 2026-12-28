@@ -94,6 +94,58 @@ mod streaming {
     }
 
     #[test]
+    fn zlib_streams_through_the_callers_window_without_whole_output_storage() {
+        let raw = wrapping();
+        let (expected, _) =
+            decompress_raw_prefix(&allocation::Alloc::UNLIMITED, &raw, 41000).unwrap();
+        let mut framed = vec![0x78, 0x9c];
+        framed.extend_from_slice(&raw);
+        framed.extend_from_slice(&adler32(&expected).to_be_bytes());
+        let decode = |mut input: &[u8], size: usize, window: usize| {
+            let mut made = Vec::new();
+            decompress_zlib_streaming(
+                &allocation::Alloc::new(0),
+                |dst| Ok(std::io::Read::read(&mut input, dst).unwrap()),
+                &mut vec![0; size],
+                &mut vec![0; window],
+                |bytes| {
+                    assert!(!bytes.is_empty() && bytes.len() <= WINDOW_BYTES);
+                    made.extend_from_slice(bytes);
+                    Ok(())
+                },
+            )?;
+            Ok::<_, RawError>(made)
+        };
+        for size in [1, 7, 4096] {
+            assert_eq!(decode(&framed, size, WINDOW_BYTES).unwrap(), expected);
+        }
+        assert!(decode(&framed, 0, WINDOW_BYTES).is_err());
+        assert!(decode(&framed, 4096, WINDOW_BYTES - 1).is_err());
+        let mut input = framed.as_slice();
+        let err = decompress_zlib_streaming(
+            &allocation::Alloc::new(0),
+            |dst| Ok(std::io::Read::read(&mut input, dst).unwrap()),
+            &mut [0; 64],
+            &mut vec![0; WINDOW_BYTES],
+            |_| Err(RawError::Message("stop")),
+        )
+        .unwrap_err();
+        assert_eq!(err, RawError::Message("stop"));
+        assert!(!input.is_empty());
+        for end in [0, 1, 2, 10, WINDOW_BYTES, framed.len() - 1] {
+            assert!(decode(&framed[..end], 7, WINDOW_BYTES).is_err());
+        }
+        framed.push(1);
+        assert!(decode(&framed, 7, WINDOW_BYTES).is_err());
+        framed.pop();
+        for at in [0, 1, framed.len() - 1] {
+            framed[at] ^= 1;
+            assert!(decode(&framed, 7, WINDOW_BYTES).is_err());
+            framed[at] ^= 1;
+        }
+    }
+
+    #[test]
     fn raw_prefix_from_a_reader_discounts_lookahead() {
         let mut data = wrapping();
         let n = data.len();

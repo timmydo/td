@@ -105,9 +105,13 @@ pub struct Document {
     /// A reply td-web does not show, kept as it arrived for a save or for
     /// td-pdf-view
     /// (DESIGN.md §5, "Saving"), shared: each takes a handle, and the body
-    /// goes when the last lets go. At most `fetch::MAX_HELD` beside a page of
+    /// goes when the last lets go. At most `fetch::MAX_HELD` and one frame beside a page of
     /// a few lines.
     held: Option<Held>,
+    /// Keep a lost offer distinct from an address to reload automatically.
+    pub(crate) offer_page: bool,
+    pub(crate) offer_worker: Option<crate::app::Worker>,
+    offer_end: Option<std::time::Instant>,
     /// Whether the kept reply is a PDF (td-ui's `viewer::is_pdf`), which
     /// Ctrl+O opens in td-pdf-view where one is beside td-web
     /// (td-pdf/DESIGN.md §8.5).
@@ -175,6 +179,9 @@ impl Document {
             refetch: None,
             body,
             held: None,
+            offer_page: false,
+            offer_worker: None,
+            offer_end: None,
             pdf: false,
             own_list: false,
             source: false,
@@ -491,13 +498,14 @@ impl Document {
                 // A PDF, by its declared type, the name it would be saved
                 // under and its first bytes (td-ui's `viewer`), is offered
                 // to td-pdf-view where one is beside td-web.
-                let pdf = held.as_ref().is_some_and(|body| {
-                    td_ui::viewer::is_pdf(
-                        content_type.unwrap_or(""),
-                        delivery.name.as_deref(),
-                        body,
-                    )
-                });
+                let pdf = delivery.tail.is_none()
+                    && held.as_ref().is_some_and(|body| {
+                        td_ui::viewer::is_pdf(
+                            content_type.unwrap_or(""),
+                            delivery.name.as_deref(),
+                            body,
+                        )
+                    });
                 let viewer = pdf && td_ui::viewer::find().is_some();
                 let offer = match (viewer, held.is_some()) {
                     (true, _) => {
@@ -513,11 +521,38 @@ impl Document {
                 } else {
                     "This is"
                 };
-                let said = format!(
-                    "{summary} {named}, {size} bytes.\n\n{offer}td-web shows HTML, text, PNG, \
-                     JPEG, GIF, WebP and AVIF. To try this address in a running Firefox, \
-                     press F10 and choose Open in Firefox."
-                );
+                let said = if delivery.tail.is_some() {
+                    td_alloc::format_in(
+                        &memory,
+                        format_args!(
+                            "{summary} {named}.\n\nCtrl+S saves the original response only \
+                             while the offer is open. It ends after one save, at most 50 \
+                             seconds, or on leaving the page or switching tabs. After that, \
+                             Ctrl+S requests a link again and cannot save a form reply."
+                        ),
+                    )
+                } else if delivery.large && !crate::save::complete(status) {
+                    td_alloc::format_in(
+                        &memory,
+                        format_args!(
+                            "{summary} {named}. The server did not return a complete \
+                             successful response."
+                        ),
+                    )
+                } else {
+                    td_alloc::format_in(
+                        &memory,
+                        format_args!(
+                            "{summary} {named}, {size} bytes.\n\n{offer}td-web shows HTML, \
+                             text, PNG, JPEG, GIF, WebP and AVIF. To try this address in a running \
+                             Firefox, press F10 and choose Open in Firefox."
+                        ),
+                    )
+                };
+                let Ok(said) = said else {
+                    return Some(Ok(Self::resources(Some(url), status)));
+                };
+                let offer_end = delivery.tail.as_ref().map(|tail| tail.expires);
                 let held = match held {
                     Some(body) => {
                         let bytes = body.capacity();
@@ -526,7 +561,23 @@ impl Document {
                             .take()
                             .map_or_else(|| memory.charge(bytes), Ok)
                             .and_then(|charge| Resident::new(body, charge, bytes))
-                            .and_then(|body| BudgetShared::new(&memory, body));
+                            .and_then(|body| {
+                                let (length, tail) = match delivery.tail.take() {
+                                    Some(tail) => (
+                                        tail.length,
+                                        Some(std::sync::Mutex::new(Some(tail.stream))),
+                                    ),
+                                    None => (Some(body.len()), None),
+                                };
+                                BudgetShared::new(
+                                    &memory,
+                                    Kept {
+                                        bytes: body,
+                                        length,
+                                        tail,
+                                    },
+                                )
+                            });
                         match owned {
                             Ok(body) => Some(body),
                             Err(_) => return Some(Ok(Self::resources(Some(url), status))),
@@ -535,10 +586,15 @@ impl Document {
                     None => None,
                 };
                 let mut doc = Self::own(Some(url), status, &said, want, fonts, &memory);
+                if matches!(doc.body, Body::Resources) {
+                    return Some(Ok(doc));
+                }
                 if held.is_some() {
                     doc.save_name = delivery.name.take();
                 }
                 doc.held = held;
+                doc.offer_page = offer_end.is_some();
+                doc.offer_end = offer_end;
                 doc.pdf = pdf;
                 Some(Ok(doc))
             }
@@ -574,6 +630,30 @@ impl Document {
     /// is kept, or no handle has room.
     pub fn held(&self) -> Option<Held> {
         self.held.as_ref()?.try_clone().ok()
+    }
+
+    pub fn has_offer(&self) -> bool {
+        self.offer_end.is_some()
+    }
+
+    /// Return true only for an expired offer. A worker that took
+    /// the stream keeps its own handle until the save ends.
+    pub fn reap_stream(&mut self, now: std::time::Instant) -> bool {
+        let Some(end) = self.offer_end else {
+            return false;
+        };
+        let spent = self.held.as_ref().is_some_and(|body| body.spent());
+        if spent || now >= end {
+            self.release_stream();
+        }
+        !spent && now >= end
+    }
+
+    pub fn release_stream(&mut self) {
+        if self.offer_end.take().is_some() {
+            self.held = None;
+            self.offer_worker = None;
+        }
     }
 
     pub fn page(&self) -> Option<&Page> {
@@ -619,6 +699,7 @@ pub struct Delivery {
     /// Past what a page is made of: kept for a save, as an attachment is.
     pub large: bool,
     pub charge: Option<td_alloc::Charge>,
+    pub tail: Option<crate::fetch::Tail>,
     pub name: Option<String>,
 }
 
@@ -644,7 +725,27 @@ struct Reply {
 
 /// A kept reply's body, shared by the document and whatever reads it (a
 /// save, td-pdf-view's writer), its charge let go with the last handle.
-pub type Held = BudgetShared<Resident<Vec<u8>>>;
+pub type Held = BudgetShared<Kept>;
+
+pub struct Kept {
+    bytes: Resident<Vec<u8>>,
+    pub length: Option<usize>,
+    pub tail: Option<std::sync::Mutex<Option<td_fetch_client::Download>>>,
+}
+
+impl Kept {
+    fn spent(&self) -> bool {
+        self.tail.as_ref().is_some_and(|tail| {
+            tail.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
 
 /// A navigated picture the root had no room for, handed back so the
 /// window can let the page shown go first and try it once more.
@@ -1516,6 +1617,7 @@ impl Renderer {
                 attachment: false,
                 large: false,
                 charge: None,
+                tail: None,
                 name,
             },
             stopped,
@@ -1949,6 +2051,7 @@ pub(crate) mod tests {
                 attachment: false,
                 large: false,
                 charge: None,
+                tail: None,
                 name: name.map(str::to_owned),
             },
             None,
@@ -2650,7 +2753,7 @@ pub(crate) mod tests {
         let held = made("application/pdf", &[9; 4096]);
         let body = held.held().unwrap();
         drop(held);
-        assert!(root.used() >= baseline + body.capacity());
+        assert!(root.used() >= baseline + body.bytes.capacity());
         drop(body);
         assert_eq!(root.used(), baseline);
     }

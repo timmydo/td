@@ -1331,7 +1331,7 @@ fn download_streams_past_the_page_limit_and_cancel_discards_the_partial_file() {
 
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
-fn a_navigated_attachment_uses_the_counted_body_once() {
+fn a_navigated_attachment_uses_the_original_stream_once() {
     use td_fs::TempDir;
     const ADDRESS: &str = "https://example.org/report";
     let server = TempDir::new_in(Path::new("/dev/shm"), "td-report-seat").unwrap();

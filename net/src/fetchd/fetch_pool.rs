@@ -183,6 +183,7 @@ mod tests {
             deadline: None,
             body: Vec::new(),
             bulk: false,
+            navigation: false,
             rest: 0,
         }
     }

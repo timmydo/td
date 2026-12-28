@@ -172,12 +172,14 @@ impl SaveState {
         self.total
             .store(length.unwrap_or(usize::MAX), Ordering::Release);
         self.progress(0);
-        let mut written = 0;
+        let mut written = 0usize;
         let mut piece = |part: &[u8]| -> Result<(), save::Refusal> {
             if self.stopped() {
                 return Err(save::Refusal::Write(ErrorKind::Interrupted.into()));
             }
-            written += part.len();
+            written = written
+                .checked_add(part.len())
+                .ok_or_else(|| save::Refusal::Write(ErrorKind::InvalidData.into()))?;
             if length.is_some_and(|n| written > n) {
                 return Err(save::Refusal::Write(ErrorKind::InvalidData.into()));
             }
@@ -186,6 +188,9 @@ impl SaveState {
             self.progress(written);
             Ok(())
         };
+        for part in body.chunks(td_fetch_client::Download::FRAME_CAPACITY) {
+            piece(part)?;
+        }
         if let Some(mut stream) = stream {
             let mut scratch = [0; td_fetch_client::Download::FRAME_CAPACITY];
             loop {
@@ -198,10 +203,6 @@ impl SaveState {
                 let part = scratch
                     .get(..count)
                     .ok_or_else(|| save::Refusal::Write(ErrorKind::InvalidData.into()))?;
-                piece(part)?;
-            }
-        } else {
-            for part in body.chunks(td_fetch_client::Download::FRAME_CAPACITY) {
                 piece(part)?;
             }
         }
@@ -232,7 +233,7 @@ pub(super) fn saved(
 ) -> Option<Cow<'static, str>> {
     let admission = &state.admission;
     let fetched;
-    let (name, body, from, stream, length) = match &mut payload {
+    let (name, body, from, stream, tail, length) = match &mut payload {
         Payload::Held(body, name) => (
             name.take()
                 .map_or_else(|| save::name(admission, None, &url), Ok),
@@ -246,7 +247,8 @@ pub(super) fn saved(
                 None => return Some(Cow::Borrowed("not saved: no memory")),
             },
             None,
-            Some(body.len()),
+            body.tail.as_ref(),
+            body.length,
         ),
         // GET only. A POST answer is eligible only while held: asking for
         // it again would send the form again.
@@ -270,7 +272,7 @@ pub(super) fn saved(
                         Some(reply.body.len())
                     };
                     fetched = reply.body;
-                    (name, fetched.as_slice(), loaded.url, stream, length)
+                    (name, fetched.as_slice(), loaded.url, stream, None, length)
                 }
                 Ok((loaded, _)) => {
                     return Some(status_message(
@@ -305,7 +307,18 @@ pub(super) fn saved(
         admission,
         directory,
         &name,
-        |file| state.write(file, body, stream, length, |step| room.step(step)),
+        |file| {
+            let stream = match tail {
+                Some(tail) => Some(
+                    tail.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .ok_or_else(|| save::Refusal::Write(ErrorKind::NotConnected.into()))?,
+                ),
+                None => stream,
+            };
+            state.write(file, body, stream, length, |step| room.step(step))
+        },
         || state.publish(),
     );
     let written = state.written.load(Ordering::Acquire);
@@ -329,6 +342,9 @@ pub(super) fn saved(
             "saved in Downloads, but Downloads could not be synced",
         ),
         Err(_) if state.stopped() => return None,
+        Err(save::Refusal::Write(why)) if why.kind() == ErrorKind::NotConnected => {
+            Cow::Borrowed("not saved: the original connection was already used")
+        }
         Err(save::Refusal::Write(why)) if why.kind() == ErrorKind::UnexpectedEof => {
             Cow::Borrowed("not saved: incomplete download")
         }

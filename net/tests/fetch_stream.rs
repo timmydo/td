@@ -27,13 +27,6 @@ const MAX_CHUNK: usize = 64 * 1024;
 /// How long a scripted origin waits for its one connection.
 const ORIGIN_PATIENCE: Duration = Duration::from_secs(20);
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("td-fetch-stream-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
@@ -46,7 +39,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 struct Service {
     child: Child,
     socket: PathBuf,
-    dir: PathBuf,
+    _dir: td_fs::TempDir,
 }
 
 impl Service {
@@ -58,7 +51,7 @@ impl Service {
     }
 
     fn with_flags(tag: &str, flags: &[&str]) -> Service {
-        let dir = scratch(tag);
+        let dir = td_fs::TempDir::new(&format!("td-fetch-stream-{tag}")).unwrap();
         let socket = dir.join("td-fetch").join("socket");
         let child = Command::new(TD_NET)
             .args(["fetchd", "run", "--socket"])
@@ -68,7 +61,11 @@ impl Service {
             .spawn()
             .unwrap();
         // Held before the wait, so a service that never listens is killed.
-        let service = Service { child, socket, dir };
+        let service = Service {
+            child,
+            socket,
+            _dir: dir,
+        };
         until("the service's socket", || {
             UnixStream::connect(&service.socket).is_ok()
         });
@@ -80,7 +77,6 @@ impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -938,6 +934,131 @@ fn an_origin_process_ends_with_the_service() {
         .expect("the origin process outlived the service");
     assert!(when.duration_since(killed) < Duration::from_secs(2));
     let _ = origin.join();
+}
+
+/// The caller sees the first frame before the last compressed byte
+/// arrives. The plaintext never fits the worker's 32 MiB allowance.
+#[test]
+fn navigation_compression_streams_past_worker_memory() {
+    let service = Service::start(
+        "compressed-navigation",
+        &["--websockets", "--stream-memory-mib", "32"],
+    );
+    let member = td_inflate::deflate::gzip(&vec![b'x'; 1 << 20], 1);
+    let (resume, paused) = mpsc::channel();
+    let Some((port, origin)) = scripted_origin(move |conn| {
+        write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            member.len() * 100
+        )
+        .unwrap();
+        conn.write_all(&member).unwrap();
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        for _ in 1..100 {
+            conn.write_all(&member).unwrap();
+        }
+    }) else {
+        return;
+    };
+    let head = format!(
+        "method POST\nurl http://127.0.0.1:{port}/once\nlimit {}\n\
+         redirects 0\nstream\nbulk\nnavigation\nbody 3\n",
+        u64::MAX,
+    );
+    let mut reader = open_stream(&service.socket, &head, b"x=y");
+    assert_eq!(last_line(&mut reader).as_deref(), Some("stream"));
+    let first = read_frame(&mut reader).unwrap();
+    assert!(first.iter().all(|&b| b == b'x'));
+    resume.send(()).unwrap();
+    let mut bytes = first.len();
+    loop {
+        match read_frame(&mut reader) {
+            Ok(frame) => {
+                assert!(frame.iter().all(|&b| b == b'x'));
+                bytes += frame.len();
+            }
+            Err(line) => {
+                assert_eq!(line, "end");
+                break;
+            }
+        }
+    }
+    assert_eq!(bytes, 100 << 20);
+    let raw = origin.join().unwrap();
+    assert!(raw.starts_with(b"POST /once ") && raw.ends_with(b"x=y"));
+}
+
+/// Failures after the first frame must cross the worker pipe. Dropping a
+/// provisional body must close the origin even if it withholds the trailer.
+#[test]
+fn navigation_compression_late_errors_and_hangup() {
+    let service = Service::start("compressed-end", &["--websockets"]);
+    let plain = vec![b'y'; td_inflate::WINDOW_BYTES];
+    let member = td_inflate::deflate::gzip(&plain, 1);
+    let mut corrupt = member.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut trailing = vec![0x78, 0x9c];
+    trailing.extend(td_inflate::deflate::compress(&plain, 1));
+    trailing.extend(td_inflate::adler32(&plain).to_be_bytes());
+    trailing.push(0);
+    let mut cut = member;
+    cut.truncate(cut.len() - 1);
+    for (coding, wire, disconnect) in [
+        ("gzip", corrupt, false),
+        ("deflate", trailing, false),
+        ("gzip", cut.clone(), false),
+        ("gzip", cut, true),
+    ] {
+        let Some((port, origin)) = scripted_origin(move |conn| {
+            let head = chunked_head(&format!("Content-Encoding: {coding}\r\n"));
+            conn.write_all(head.as_bytes()).unwrap();
+            conn.write_all(&http_chunk(&wire)).unwrap();
+            if disconnect {
+                assert!(
+                    closed_under(conn).is_some(),
+                    "the origin connection outlived the client"
+                );
+            } else {
+                conn.write_all(b"0\r\n\r\n").unwrap();
+            }
+        }) else {
+            return;
+        };
+        let head = format!(
+            "{}redirects 0\nbulk\nnavigation\n",
+            stream_get(port, "/once")
+        );
+        let mut client = open_stream(&service.socket, &head, b"");
+        assert_eq!(last_line(&mut client).as_deref(), Some("stream"));
+        assert_eq!(read_frame(&mut client).unwrap(), plain);
+        if !disconnect {
+            let (more, last) = read_rest(&mut client);
+            assert!(more.is_empty());
+            assert!(
+                last.starts_with("error refused: content decoding:"),
+                "{last}"
+            );
+        }
+        drop(client);
+        origin.join().unwrap();
+    }
+}
+
+#[test]
+fn navigation_compression_requires_a_browser_service() {
+    let service = Service::start("navigation-scope", &[]);
+    let (lines, _) = ask(
+        &service.socket,
+        "method GET\nurl http://127.0.0.1:1/\nredirects 0\nstream\nbulk\nnavigation\n",
+    );
+    assert_eq!(
+        lines,
+        [
+            PROTOCOL,
+            "error refused: navigation requires the browser service"
+        ]
+    );
 }
 
 /// A bulk download has no total, of time or of bytes: it goes on past the
