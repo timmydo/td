@@ -191,6 +191,26 @@ pub(super) fn message(site: &Site) -> String {
     sent["created"]["s"]["id"].as_str().unwrap().to_owned()
 }
 
+/// How far the message to its first recipient got (`Reached`).
+fn phase(site: &Site, submission: &str) -> u64 {
+    let ids = both(submission);
+    let [account, submission] = [&ids[0], &ids[1]].map(|id| Arg::Value(Value::Bytes(id)));
+    let args = [account, submission, Arg::Value(Value::Uint(0))];
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let found = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+        let mut found = Vec::new();
+        td_mta_schema::snapshot::rows(db, "audit_recipients", &args, |row| {
+            found.push(row.get(8).and_then(|phase| match phase {
+                Value::Uint(phase) => Some(phase),
+                _ => None,
+            }));
+            Ok(())
+        })?;
+        Ok(found)
+    });
+    found.unwrap().first().copied().flatten().unwrap()
+}
+
 /// The relay's lease runs out.
 fn lapse(site: &Site) {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
@@ -788,20 +808,22 @@ fn a_password_refused_before_is_not_held_against_a_new_configuration() {
 
 #[test]
 fn a_relay_told_to_end_begins_no_uncertain_step_and_waits_for_an_answer() {
-    for (at, now, sent) in [("body", [3, 3], 0), ("message", [4, 4], 1)] {
+    for (at, reached, now, sent) in [("body", 2, [3, 3], 0), ("message", 3, [4, 4], 1)] {
         let site = Site::new();
         let process = Process::new(1);
         let id = message(&site);
         let ending = AtomicBool::new(false);
         let answer = |heard: Heard<'_>| {
-            match heard {
-                Heard::Body if at == "body" => ending.store(true, Ordering::SeqCst),
-                Heard::Message(_) => ending.store(true, Ordering::SeqCst),
-                _ => {}
-            }
+            let last = match at {
+                "body" => heard == Heard::Data,
+                _ => matches!(heard, Heard::Message(_)),
+            };
+            ending.fetch_or(last, Ordering::SeqCst);
             polite(heard)
         };
-        let stop = || ending.load(Ordering::SeqCst);
+        // The relay does not wait for the smart host between the go-ahead and
+        // the message's end, so what it recorded says when that is.
+        let stop = || ending.load(Ordering::SeqCst) && phase(&site, &id) >= reached;
         std::thread::scope(|scope| {
             let mut host = SmartHost::new(scope, &answer);
             let mut relay = process.relay(site.service());

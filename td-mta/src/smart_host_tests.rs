@@ -18,8 +18,6 @@ pub(crate) enum Heard<'a> {
     Mail(&'a str),
     Rcpt(&'a str),
     Data,
-    /// It let the message begin, and reads on after this.
-    Body,
     /// All of the message.
     Message(&'a str),
 }
@@ -165,18 +163,17 @@ pub(crate) fn converse(
             Heard::Mail(address) => from = address.to_owned(),
             Heard::Rcpt(address) if reply.starts_with('2') => to.push(address.to_owned()),
             Heard::Data if reply.starts_with("354") => {
-                if answer(Heard::Body).is_none() {
-                    return;
-                }
                 let Some(body) = message(tls) else {
                     return;
                 };
-                let Some(reply) = say(tls, answer(Heard::Message(&body))) else {
-                    return;
-                };
-                if reply.starts_with('2') {
+                let reply = answer(Heard::Message(&body));
+                // Noted before the answer is out, which a test may wait for.
+                if reply.as_ref().is_some_and(|reply| reply.starts_with('2')) {
                     let (from, to) = (from.clone(), std::mem::take(&mut to));
                     taken.lock().unwrap().push(Taken { from, to, body });
+                }
+                if say(tls, reply).is_none() {
+                    return;
                 }
             }
             _ => {}
