@@ -379,14 +379,19 @@ directory.
 td-postgres tests need no database: the client's run against in-memory and
 Unix-socket peers. td-mta's tests of the td-db store need none installed
 either: the wrapper builds `td-db-server` from the same checkout and names it
-in `TD_MTA_TEST_DB_SERVER`, and each test serves a fresh store of its own from
-its temporary directory. One test runs the whole server: every service as its
-own process, a store, `td-mail` from the same checkout
-(`TD_MTA_TEST_MAIL_CLIENT`) as the client, and DNS, the certificate authority,
-td-fetchd and the smart host as stand-ins inside the test. A change of
-`td-mail` itself selects td-mta's tests for it; a change of what `td-mail`
-is made of does not. The mail server's other tests run against its native
-TLS peer, protocol transcripts and the statements' text.
+in `TD_MTA_TEST_DB_SERVER`, and each test serves a fresh store of its own,
+which lies in memory ("Synced fixture state on a loaded host"). Only the run
+directory is in the temporary directory: the server takes none below a
+directory that others may write to, as `/dev/shm` is. The store has 32 MiB,
+since creating one writes all of it, and grows if a test needs more. Tests
+that run at once take about 60 MB each there, so `RUST_TEST_THREADS` bounds
+what a host with many processors needs. One test
+runs the whole server: every service as its own process, a store, `td-mail`
+from the same checkout (`TD_MTA_TEST_MAIL_CLIENT`) as the client, and DNS, the
+certificate authority, td-fetchd and the smart host as stand-ins inside the
+test. A change of `td-mail` itself selects td-mta's tests for it; a change of
+what `td-mail` is made of does not. The mail server's other tests run against
+its native TLS peer, protocol transcripts and the statements' text.
 
 The wrapper fixes glibc's `MALLOC_MMAP_THRESHOLD_` at its starting value of
 128 KiB for td-mta's tests. Otherwise the threshold follows the largest block
@@ -460,10 +465,11 @@ in the test root: on a disk filesystem a loaded host's writeback can
 hold one sync for many seconds. td-forge's client tests keep each
 database store there, whose commits must meet a transaction's
 five-second deadline, and the review handler's passkey store, whose
-replacement an operator command waits five seconds for; td-agent's
-two-conversation exchange keeps its store and outbox there, whose
-syncs one timeout spans. The code under test is unchanged; only its
-syncs stop waiting on the host's disk.
+replacement an operator command waits five seconds for; td-mta's tests
+keep each mail store there, whose server has ten seconds to answer a
+request; td-agent's two-conversation exchange keeps its store and outbox
+there, whose syncs one timeout spans. The code under test is unchanged;
+only its syncs stop waiting on the host's disk.
 
 Another test's syncs count too when the code under test serializes on a
 lock the whole test binary shares. td-agent's file tools hold one

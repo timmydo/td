@@ -1,7 +1,7 @@
 //! A fresh mail store, served by the td-db-server the test wrapper built.
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command},
     time::{Duration, Instant},
@@ -12,7 +12,10 @@ use td_mta_schema::write::Role;
 const PATIENCE: Duration = Duration::from_secs(300);
 
 pub struct Store {
+    /// In memory: TESTING.md, "Synced fixture state on a loaded host".
     dir: TempDir,
+    /// The server takes none below a directory others may write to.
+    run: TempDir,
     server: Option<Child>,
 }
 
@@ -23,13 +26,10 @@ fn program() -> Command {
 impl Store {
     pub fn create(schema: &str) -> Self {
         let store = Self {
-            dir: TempDir::new("mail-store").unwrap(),
+            dir: TempDir::new_in(Path::new("/dev/shm"), "mail-store").unwrap(),
+            run: TempDir::new("mail-store-run").unwrap(),
             server: None,
         };
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(store.run())
-            .unwrap();
         fs::write(store.file("mail.tdb"), schema).unwrap();
         let group = fs::metadata("/proc/self").unwrap().gid();
         let roles = [
@@ -50,7 +50,7 @@ impl Store {
             .collect();
         fs::write(store.file("mail.conf"), config).unwrap();
         let mut create = program();
-        create.args(["create", "--size", "128M", "--store"]);
+        create.args(["create", "--size", "32M", "--store"]);
         create.arg(store.file("mail.store"));
         create.arg("--schema").arg(store.file("mail.tdb"));
         assert!(create.status().unwrap().success());
@@ -87,7 +87,7 @@ impl Store {
     }
 
     pub fn run(&self) -> PathBuf {
-        self.file("run")
+        self.run.path().to_path_buf()
     }
 
     fn file(&self, name: &str) -> PathBuf {
