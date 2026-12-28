@@ -1,7 +1,6 @@
 //! How large main may grow here. A verified index that is missing or in a
-//! format that is not read is rebuilt from the whole snapshot in memory, so
-//! main must stay within what this machine can hold, or no read would work
-//! after that. See DESIGN.md, "How large main may grow".
+//! format that is not read is rebuilt from the pinned packs. Its tables
+//! and active bodies must fit in memory. See DESIGN.md, "How large main may grow".
 use super::*;
 use crate::memory::host_memory_mib;
 use std::sync::OnceLock;
@@ -12,7 +11,7 @@ const SHARE: u64 = 2;
 /// A machine of less memory than twice this gets this much all the same:
 /// what a snapshot of one push's largest size takes.
 const FLOOR: u64 = 1 << 30;
-/// Held beside the packs while a snapshot is verified whole: the most the
+/// Held while a snapshot is verified whole: the most the
 /// verifier's workers keep of bodies, and more than its tables measured.
 const BODIES: u64 = 320 << 20;
 const PER_OBJECT: u64 = 300;
@@ -25,6 +24,7 @@ pub(crate) struct Room {
     pub objects: u64,
     pub links: u64,
     pub allowed: u64,
+    pub resident_pack: bool,
 }
 
 impl Room {
@@ -34,6 +34,7 @@ impl Room {
             objects: objects as u64,
             links: links as u64,
             allowed: allowed(),
+            resident_pack: false,
         }
     }
 
@@ -41,14 +42,23 @@ impl Room {
         self.objects
             .saturating_mul(PER_OBJECT)
             .saturating_add(self.links.saturating_mul(PER_LINK))
-            .saturating_add(self.bytes)
             .saturating_add(BODIES)
+            .saturating_add(if self.resident_pack { self.bytes } else { 0 })
     }
 
     /// How much of the nearer limit is taken, the machine's or the format's.
     pub fn full_percent(&self) -> u64 {
         let of = |part: u64, whole: u64| part.saturating_mul(100).div_ceil(whole.max(1));
         of(self.needed(), self.allowed).max(of(self.bytes, pack::MAX_SNAPSHOT as u64))
+    }
+
+    // A first local push verifies its bounded incoming bytes in memory.
+    pub(super) fn initial(self) -> Result<(), Failure> {
+        Self {
+            resident_pack: true,
+            ..self
+        }
+        .admit()
     }
 
     /// Refuse a snapshot that would be past the machine's limit.
@@ -100,23 +110,27 @@ mod tests {
             objects: 10,
             links: 20,
             allowed: 0,
+            resident_pack: false,
         };
-        let needed = BODIES + 1000 + 10 * PER_OBJECT + 20 * PER_LINK;
+        let needed = BODIES + 10 * PER_OBJECT + 20 * PER_LINK;
         assert_eq!(room.needed(), needed);
         let with = |allowed| Room { allowed, ..room };
         assert!(with(needed).admit().is_ok());
+        assert!(matches!(with(needed).initial(), Err(Failure::Full(_))));
+        assert!(with(needed + room.bytes).initial().is_ok());
         assert_eq!(with(needed).full_percent(), 100);
         let over = with(needed - 1);
         assert!(matches!(over.admit(), Err(Failure::Full(room)) if room == over));
         assert_eq!(over.full_percent(), 101);
         assert_eq!(with(4 * needed).full_percent(), 25);
         assert_eq!(with(1).full_percent(), needed * 100);
-        // The index's offsets end first on a machine of much memory.
+        // The private index's offsets end first on a machine of much memory.
         let long = Room {
             bytes: 3 << 29,
             allowed: u64::MAX,
             ..room
         };
+        assert_eq!(long.needed(), needed);
         assert_eq!(long.full_percent(), 76);
     }
 
@@ -127,6 +141,7 @@ mod tests {
             objects: 0,
             links: 0,
             allowed: 2048 << 20,
+            resident_pack: false,
         };
         let text = room.to_string();
         for part in ["3000 MiB", "2048 MiB", "repack-main", "more memory"] {

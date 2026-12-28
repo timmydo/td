@@ -72,6 +72,50 @@ fn bodies(pack: &[u8], tip: Id) -> u64 {
 }
 
 #[test]
+fn file_walk_rebuilds_and_extends_the_same_graph_in_steps() {
+    let a = Alloc::UNLIMITED;
+    let mut history = History::seed(&a);
+    for n in 1..=24 {
+        let (tip, incoming) = history.push(&a, n, 1, n % 2 == 0);
+        history.advance(&a, tip, &incoming).unwrap();
+    }
+    let hex = history.tip();
+    let tip = Tip::from_ref(Format::Sha1, &hex, MAIN)
+        .unwrap()
+        .time_bounded();
+    let (new, extra) = history.push(&a, 25, 2, false);
+    let name = new.to_string();
+    let next = Tip::from_ref(Format::Sha1, &name, MAIN)
+        .unwrap()
+        .time_bounded();
+    let inc = next.increment(&extra, hash).unwrap();
+    let size = history.pack.len();
+    assert!(size > 4096);
+    let header = (history.pack.first_chunk().unwrap(), size);
+    let read = |at: usize, dst: &mut [u8]| {
+        assert!(at >= 12 && at + dst.len() <= size - 20 && dst.len() <= 4096);
+        dst.copy_from_slice(&history.pack[at..at + dst.len()]);
+        Ok(())
+    };
+    let rebuilt = tip.snapshot_index_from(&a, header, &read, hash).unwrap();
+    let encode = |index: SnapshotIndex| index.encode(&a, &[7; 32], |_| [8; 32]).unwrap();
+    assert_eq!(encode(rebuilt), history.cache(&a).bytes);
+    assert!(matches!(
+        tip.snapshot_index_from(&a, header, &|_, _| Err(Error::Read), hash),
+        Err(Error::Read)
+    ));
+    assert!(matches!(
+        tip.snapshot_index_from(&Alloc::new(0), header, &read, hash),
+        Err(Error::Allocation)
+    ));
+    let extended = inc
+        .rebuild_index_from(&a, history.tip, header, &read, hash)
+        .unwrap();
+    history.advance(&a, new, &extra).unwrap();
+    assert_eq!(encode(extended), history.cache(&a).bytes);
+}
+
+#[test]
 fn a_repack_holds_no_more_than_its_limit() {
     let a = Alloc::UNLIMITED;
     let mut history = History::seed(&a);
@@ -95,8 +139,22 @@ fn a_repack_holds_no_more_than_its_limit() {
             .indexed_reader(&a, prefix, history.pack.len(), &cache, &read, hash)
             .unwrap()
             .unwrap()
-            .repack(end, &mut out, limit);
-        (done.unwrap(), out)
+            .repack_entries(end, limit.saturating_sub(end + 20), |part| {
+                out.extend_from_slice(part);
+                Ok(())
+            });
+        match done {
+            Ok(n) => {
+                let all = n + u32::from_be_bytes(out[8..12].try_into().unwrap());
+                out[8..12].copy_from_slice(&all.to_be_bytes());
+                out.extend_from_slice(hash(Format::Sha1, &out).as_bytes());
+                (true, out)
+            }
+            Err(e) => {
+                assert_eq!(e, Error::Exceeds(Bound::Snapshot));
+                (false, out)
+            }
+        }
     };
     let (done, whole) = repack(2 * history.pack.len());
     assert!(done);

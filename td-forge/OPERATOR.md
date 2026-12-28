@@ -390,8 +390,8 @@ interrupted growth.
 
 ### Watch main's room
 
-The forge keeps main small enough to verify whole in half of its
-machine's memory ([How large main may
+The forge reads packs in steps and keeps main's verification tables
+and active objects within half of its machine's memory ([How large main may
 grow](DESIGN.md#how-large-main-may-grow)). Past that every push and
 landing that adds to it is refused with `the repository is full` and the
 sizes. Nothing is lost, and reading goes on. Approved PRs say on their

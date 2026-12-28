@@ -146,12 +146,19 @@ must finish every job before returning success. Missing results or a
 failed job abort verification. The verifier checks duplicates and
 reachability across all workers together.
 
-For initial pushes, complete bundle verification or installation and
-repository fsck, td-forge uses up to the available parallelism capped
+For initial pushes and complete bundle verification or installation,
+td-forge uses the available parallelism capped
 at eight threads including the caller. Packs smaller than 1 MiB run on
 the caller alone.
 If the OS refuses to start a thread the caller takes the remaining work.
 Incremental verification keeps its serial walk over selected bases.
+Full verification of a stored snapshot walks the pinned files serially.
+Before rebuilding an index or checking or exporting a snapshot, check
+the raw SHA-256 of each pack and, for a standalone pack, its Git trailer.
+Read the logical entry stream by offset over the same descriptors,
+skipping intermediate headers and trailers even on DEFLATE read-ahead.
+The scan and the resolver inflate one entry at a time. A full export also
+checks the files as it sends them, as a clone does.
 
 The snapshot must contain exactly the objects reachable from its tip.
 td-git records typed links while each reconstructed body is available.
@@ -473,7 +480,8 @@ groups. To append a group, combine it with the trailing run of smaller
 segments as in binary addition. For example, after seven groups the
 root has the seed plus segments of four, two and one groups. The eighth
 group folds all three segments into one. Write only the resulting
-segment and a new manifest. Preserve entry order and compressed bytes
+segment and a new manifest. Stream each segment to a staged file and
+hash it in steps before publication. Preserve entry order and compressed bytes
 so delta references and offsets still resolve. A replacement through
 `update-refs` starts over with a standalone pack.
 
@@ -906,21 +914,21 @@ branch is then a miss until it is rebuilt.
 
 ### How large main may grow
 
-An index that is missing, damaged or in a version that is not read is
-rebuilt from the whole snapshot in memory, as is one of the previous
-version, and as `fsck` and `repack-main` read it. If main outgrew the
-memory for that, a lost index would leave its branch unreadable. So the
-forge refuses to grow a snapshot whose complete verification would take
-more than half of the machine's memory, or 1 GiB if that is more. The
+Rebuilding a missing, damaged or old index reads the whole snapshot
+in steps. The object and link tables must fit in memory even on a
+cache miss. The forge refuses to grow a snapshot whose complete
+verification would take more than half of the machine's memory,
+or 1 GiB if that is more. The
 machine's memory is MemTotal, lowered to any finite cgroup `memory.max`
 above the process. The other half is for the database, the other
 services, and requests that hold a snapshot at the same time.
 
-The estimate is the snapshot's pack bytes, 300 bytes for each object and
+The estimate is 300 bytes for each object and
 64 for each link, from its verified index, and 320 MiB, the most the
 verifier's workers keep of bodies. Measured rebuilds take less. A push
 or a landing is judged after its pack is verified and before anything is
-stored. That includes a local push creating a branch without a base.
+stored. A first local push to a branch without a base also counts
+its incoming pack bytes, held in memory for that verification.
 A landing that gives main the packs as pushed is judged too, as
 the machine may have been made smaller since the push. A refusal
 (`Failure::Full`) names the pack size, the memory needed and allowed,
@@ -4071,10 +4079,11 @@ adds over its first parent's, as a delta of the same path where that
 is small and the chain stays short, else whole, copying a whole
 stored entry shorter than its object as stored and compressing any
 other afresh. Objects main no longer reaches outside the seed are
-dropped. The pack is built in memory, smaller than the packs it
-replaces: a repack that comes to their size ends there, and nothing is
-stored. A missing index is rebuilt before the pack is begun, so the two
-are never held at once. Main is read through one reader whose read budget, and the
+dropped. Write the seed and the new entries into a staged file, update
+its entry count and hash it in steps to produce the trailer and storage
+digest. A repack that comes to the size of the packs it replaces ends
+there without publishing anything. Main is read through one reader whose
+read budget, and the
 tree-entry walk, restart for each commit, as one request's would: a
 commit whose reads cross a verification cap refuses the repack with
 that cap's name, and a tree nested more than 64 levels deep refuses

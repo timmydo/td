@@ -461,13 +461,14 @@ pub(super) fn bundle(
     expected: &str,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let (tip, bytes) = materialize(admission, path, ticket, expected)?;
-    tip.time_bounded()
-        .verify_with(admission, &bytes, crate::hash, &crate::workers::Threads)?;
+    let (objects, head, tip) = materialize(admission, path, ticket, expected)?;
     let mut buf = [0; 128];
-    out.write_all(header(tip, &mut buf)?)?;
-    out.write_all(&bytes)?;
-    Ok(out.flush()?)
+    objects.checked_snapshot(admission, &head, tip)?.export(
+        tip.format(),
+        &head,
+        header(tip, &mut buf)?,
+        &mut out,
+    )
 }
 
 pub(super) fn header<'a>(tip: td_git::Tip<'_>, buf: &'a mut [u8]) -> Result<&'a [u8], Failure> {
@@ -483,12 +484,12 @@ pub(super) fn header<'a>(tip: td_git::Tip<'_>, buf: &'a mut [u8]) -> Result<&'a 
     .as_bytes())
 }
 
-pub(super) fn materialize<'a>(
+fn materialize<'a>(
     admission: &(impl Reservations + Sync),
     path: &Path,
     ticket: &[u8; 32],
     expected: &'a str,
-) -> Result<(td_git::Tip<'a>, Vec<u8>), Failure> {
+) -> Result<(Objects, Head, td_git::Tip<'a>), Failure> {
     let (objects, format, head) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
@@ -507,6 +508,5 @@ pub(super) fn materialize<'a>(
         return Err(Failure::CandidateMismatch);
     }
     let tip = td_git::Tip::from_ref(format, expected, MAIN).ok_or_else(invalid)?;
-    let bytes = objects.load_snapshot(admission, &head, pack::MAX_SNAPSHOT)?;
-    Ok((tip, bytes))
+    Ok((objects, head, tip))
 }

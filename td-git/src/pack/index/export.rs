@@ -500,29 +500,24 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Objects for Repack<'_, '_, A, 
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
-    /// Append to `out`, which holds this snapshot's seed as a pack
-    /// without its trailer (its first `end` bytes, as they are in this
-    /// snapshot), every other object of the snapshot, written as a
-    /// landing writes them, then the count and trailer. The result is a
-    /// standalone pack of the same closure, which the caller verifies.
-    /// False once it would pass `limit` bytes; `out` never holds more.
-    /// Each commit gets one read budget, as one request would.
-    pub fn repack(&mut self, end: usize, out: &mut Vec<u8>, limit: usize) -> Result<bool, Error> {
-        match self.repack_within(end, out, limit) {
-            Err(Error::Exceeds(Bound::Snapshot)) => Ok(false),
-            done => done.map(|()| true),
-        }
-    }
-
-    fn repack_within(&mut self, end: usize, out: &mut Vec<u8>, limit: usize) -> Result<(), Error> {
-        if end < 12 || out.len() != end {
+    /// Write every entry following the seed to the caller's sink, returning
+    /// the number written. The caller supplies a header with the adjusted
+    /// count and hashes the pack for its trailer. Discard the entire output
+    /// on a failed write or if the entries would exceed `room` bytes.
+    pub fn repack_entries(
+        &mut self,
+        end: usize,
+        room: usize,
+        mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<u32, Error> {
+        if end < 12 {
             return Err(Error::Framing);
         }
         let commits = self.repack_order(end)?;
         let admission = self.admission;
         let format = self.format;
-        let hash = self.hash;
-        let writer = Writer::snapshot(admission, out, limit)?;
+        let mut buffer = Vec::new();
+        let writer = Writer::stream(admission, &mut buffer, room, &mut sink);
         let mut export = Export::new(admission, writer);
         let mut objects = Repack { reader: self, end };
         for (id, parent) in commits {
@@ -539,7 +534,8 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
             export.commit(&mut objects, id, body)?;
             export.root(&mut objects, tree, parent)?;
         }
-        export.finish(format, &hash)
+        export.writer.flush_entries()?;
+        Ok(export.writer.count())
     }
 
     // The commits after the seed with their first parents, parents

@@ -87,7 +87,6 @@ impl Objects {
 
     pub(super) fn checkpoint(
         &self,
-        admission: &impl Reservations,
         base: &Head,
         snapshot: &mut Snapshot,
         tip: td_git::Tip<'_>,
@@ -114,26 +113,27 @@ impl Objects {
                 .checked_add(checkpoint::entries(file.get_ref())?)
                 .ok_or_else(invalid)?;
         }
-        let mut bytes = td_alloc::filled_vec(admission, size, 0).map_err(pack::Error::from)?;
-        let mut out = bytes.as_mut_slice();
-        out.write_all(b"PACK\0\0\0\x02")?;
-        out.write_all(&count.to_be_bytes())?;
-        for (file, digest) in snapshot.bodies.0.iter_mut().rev().skip(keep).zip(digests) {
-            let n = file.limit() as usize;
-            file.get_mut().rewind()?;
-            Self::verify(file.get_mut(), digest, n, Some(width), &mut out)?;
-        }
-        let end = incoming.len().checked_sub(width).ok_or_else(invalid)?;
-        out.write_all(incoming.get(12..end).ok_or_else(invalid)?)?;
-        if out.len() != width {
-            return Err(invalid().into());
-        }
-        let (body, trailer) = bytes
-            .split_at_mut_checked(size - width)
-            .ok_or_else(invalid)?;
-        trailer.copy_from_slice(hash(tip.format(), body).as_bytes());
-        let (_, segment) = self.store_verified(tip, &bytes)?;
-        let binding = bind_pack(&snapshot.retained, &segment, &bytes, width)?;
+        let (generated, ()) = self.generated(
+            tip.format(),
+            |out| {
+                out.write_all(b"PACK\0\0\0\x02")?;
+                out.write_all(&count.to_be_bytes())?;
+                for (file, digest) in snapshot.bodies.0.iter_mut().rev().skip(keep).zip(digests) {
+                    let n = file.limit() as usize;
+                    file.get_mut().rewind()?;
+                    Self::verify(file.get_mut(), digest, n, Some(width), &mut *out)?;
+                }
+                let end = incoming.len().checked_sub(width).ok_or_else(invalid)?;
+                out.write_all(incoming.get(12..end).ok_or_else(invalid)?)?;
+                if out.stream_position()? + width as u64 != size as u64 {
+                    return Err(invalid().into());
+                }
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )?;
+        let segment = generated.pack;
+        let binding = generated.binding(&snapshot.retained);
         let mut buf = [0; LIMIT];
         let manifest = root.advance(&segment.digest, &mut buf)?;
         let mut stored = self.store_verified(tip, manifest)?;
@@ -331,13 +331,13 @@ mod tests {
                 *bad.get_mut(12).unwrap() ^= 1;
                 fs::write(&path, bad).unwrap();
                 assert!(matches!(
-                    objects.checkpoint(&a, &head, &mut pinned, tip, &incoming),
+                    objects.checkpoint(&head, &mut pinned, tip, &incoming),
                     Err(Failure::Pack(pack::Error::Checksum))
                 ));
                 fs::write(&path, old).unwrap();
             }
             let ((_, manifest), binding) = objects
-                .checkpoint(&a, &head, &mut pinned, tip, &incoming)
+                .checkpoint(&head, &mut pinned, tip, &incoming)
                 .ok()
                 .unwrap();
             head.digest = manifest.digest;

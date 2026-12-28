@@ -19,6 +19,7 @@ use room::Room;
 use sending::Channel;
 
 mod checkpoint;
+mod generated;
 pub(crate) mod room;
 mod segments;
 mod sending;
@@ -188,7 +189,7 @@ pub(super) struct Extension {
 
 struct Bodies(Vec<io::Take<File>>);
 
-struct Snapshot {
+pub(super) struct Snapshot {
     root: segments::Root,
     retained: [u8; 32],
     prefix: [u8; 12],
@@ -296,22 +297,59 @@ fn bind_pack(prev: &[u8; 32], pack: &Pack, bytes: &[u8], width: usize) -> io::Re
 
 impl Snapshot {
     fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<(), pack::Error> {
+        self.read_entries(offset, out, false)
+    }
+
+    // The inflater may read ahead into a later file. Skip the intervening
+    // trailers and headers, as a full transfer does.
+    fn read_entries(
+        &self,
+        offset: usize,
+        mut out: &mut [u8],
+        ahead: bool,
+    ) -> Result<(), pack::Error> {
         let start = self.prefix.len();
         let mut at = offset.checked_sub(start).ok_or(pack::Error::Read)?;
         for file in self.bodies.0.iter().rev() {
             let len = file.limit() as usize;
             if at < len {
-                if out.len() > len - at {
+                if !ahead && out.len() > len - at {
                     return Err(pack::Error::Read);
                 }
-                return file
-                    .get_ref()
-                    .read_exact_at(out, (start + at) as u64)
-                    .map_err(|_| pack::Error::Read);
+                let (part, rest) = out
+                    .split_at_mut_checked(out.len().min(len - at))
+                    .ok_or(pack::Error::Read)?;
+                file.get_ref()
+                    .read_exact_at(part, (start + at) as u64)
+                    .map_err(|_| pack::Error::Read)?;
+                if rest.is_empty() {
+                    return Ok(());
+                }
+                out = rest;
+                at = 0;
+                continue;
             }
             at -= len;
         }
         Err(pack::Error::Read)
+    }
+
+    fn check(
+        &mut self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        size: u64,
+    ) -> Result<pack::SnapshotIndex, Failure> {
+        timed("verify-files", || self.authenticate(head, tip.format()))?;
+        Ok(timed("verify-snapshot", || {
+            tip.time_bounded().snapshot_index_from(
+                admission,
+                (&self.prefix, size as usize),
+                &|at, dst| self.read_entries(at, dst, true),
+                hash,
+            )
+        })?)
     }
 
     /// The entry bytes of the newest `files` files, and `framing` more for
@@ -732,6 +770,18 @@ impl Objects {
         ))
     }
 
+    pub(super) fn checked_snapshot(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+    ) -> Result<Snapshot, Failure> {
+        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_SNAPSHOT)?;
+        snapshot.check(admission, head, tip, size)?;
+        Ok(snapshot)
+    }
+
+    #[cfg(test)]
     pub(super) fn load_snapshot(
         &self,
         admission: &impl Reservations,
@@ -742,6 +792,7 @@ impl Objects {
         Self::assemble(admission, head, &mut snapshot, size)
     }
 
+    #[cfg(test)]
     fn authenticated_body(
         admission: &impl Reservations,
         head: &Head,
@@ -764,6 +815,7 @@ impl Objects {
         Ok(bytes)
     }
 
+    #[cfg(test)]
     fn assemble(
         admission: &impl Reservations,
         head: &Head,
@@ -1139,14 +1191,7 @@ impl Objects {
         })?;
         let slot = slot(head, tip.reference(), &snapshot);
         let before = self.slot_state(slot);
-        let bytes = timed("verify-and-assemble", || {
-            Self::assemble(admission, head, &mut snapshot, size)
-        })?;
-        // The stored snapshot passed bounded admission one push at a time.
-        let index = timed("verify-snapshot", || {
-            tip.time_bounded().snapshot_index(admission, &bytes, hash)
-        })?;
-        drop(bytes);
+        let index = snapshot.check(admission, head, tip, size)?;
         let encoded = timed("encode-index", || {
             index.encode(admission, &snapshot.binding, Sha256::digest)
         })?;
@@ -1201,7 +1246,7 @@ impl Objects {
     ) -> Result<Installed, Failure> {
         let Some(base) = base else {
             return Ok(Installed {
-                branch: self.install_pack(admission, tip, incoming, Room::admit)?,
+                branch: self.install_pack(admission, tip, incoming, Room::initial)?,
                 index: None,
             });
         };
@@ -1327,17 +1372,23 @@ impl Objects {
             if let Some(index) = fast {
                 break index;
             }
-            // This holds all of the base, so it waits its turn as a read's
-            // rebuild does, which may have published the index meanwhile.
+            // Only one rebuild at a time. Another reader may have
+            // published the index meanwhile.
             if lock.is_none() {
                 lock = Some(self.rebuild_lock()?);
                 continue;
             }
-            let body = timed("authenticate-base", || {
-                Self::authenticated_body(admission, base, &mut snapshot, size)
+            timed("authenticate-base", || {
+                snapshot.authenticate(base, tip.format())
             })?;
             break timed("rebuild-index", || {
-                update.rebuild_index(admission, base.id, &body, hash)
+                update.rebuild_index_from(
+                    admission,
+                    base.id,
+                    (&snapshot.prefix, size as usize),
+                    &|at, dst| snapshot.read_entries(at, dst, true),
+                    hash,
+                )
             })?;
         };
         drop(lock);
@@ -1347,7 +1398,7 @@ impl Objects {
         admit(Room::of(size.saturating_add(added), index.graph()))?;
         if checkpoint {
             let (branch, binding) = timed("store-checkpoint", || {
-                self.checkpoint(admission, base, &mut snapshot, tip, incoming)
+                self.checkpoint(base, &mut snapshot, tip, incoming)
             })?;
             return Ok(Installed {
                 branch,
@@ -1506,46 +1557,65 @@ impl Objects {
         let most = usize::try_from(replaced.saturating_sub(1))
             .map_err(|_| invalid())?
             .min(pack::MAX_SNAPSHOT);
-        // A missing index is rebuilt from the whole snapshot in memory, so
-        // the new pack begins only once that is done.
-        let packed = self.inspect(admission, head, tip, |reader| {
-            let mut out = timed("read-seed", || self.read_seed(admission, seed, most))?;
-            // The seed's entries lead the assembled snapshot at the same
-            // offsets, so its bytes without the trailer start the new pack.
-            let end = out
-                .len()
-                .checked_sub(head.id.as_bytes().len())
-                .ok_or_else(invalid)?;
-            out.truncate(end);
-            // Versions 2 and 3 share the entry format; td-git writes 2, as
-            // an assembled snapshot's header is.
-            out.get_mut(4..8)
-                .ok_or_else(invalid)?
-                .copy_from_slice(&2u32.to_be_bytes());
-            let smaller = timed("repack", || reader.repack(end, &mut out, most))?;
-            Ok(smaller.then_some(out))
-        })?;
-        let out = packed.ok_or(Failure::NoGain)?;
-        let (_, pack) = self.install_pack(admission, tip.time_bounded(), &out, |_| Ok(()))?;
-        Ok(Some((pack, replaced)))
-    }
-
-    /// A pack's verified bytes, with room for `most` reserved at once:
-    /// growing step by step would hold twice the pack.
-    fn read_seed(
-        &self,
-        admission: &impl Reservations,
-        seed: &[u8; 32],
-        most: usize,
-    ) -> Result<Vec<u8>, Failure> {
-        let (mut file, size) = self.open_pack(seed)?;
-        let size = size as usize;
-        let mut out = Vec::new();
-        td_alloc::reserve_vec_exact(admission, &mut out, most.max(size))
-            .map_err(pack::Error::from)?;
-        td_alloc::resize_in(admission, &mut out, size, 0).map_err(pack::Error::from)?;
-        Self::verify(&mut file, seed, size, None, &mut out.as_mut_slice())?;
-        Ok(out)
+        let width = tip.format().width();
+        let (generated, index) = self.generated(
+            tip.format(),
+            |out| {
+                self.inspect(admission, head, tip, |reader| {
+                    let (mut file, size) = self.open_pack(seed)?;
+                    let end = (size as usize).checked_sub(width).ok_or_else(invalid)?;
+                    let count = checkpoint::entries(&file)?;
+                    out.write_all(b"PACK\0\0\0\x02")?;
+                    out.write_all(&count.to_be_bytes())?;
+                    timed("read-seed", || {
+                        Self::verify(
+                            &mut file,
+                            seed,
+                            end.checked_sub(12).ok_or_else(invalid)?,
+                            Some(width),
+                            &mut *out,
+                        )
+                    })?;
+                    let room = most.checked_sub(end + width).ok_or(Failure::NoGain)?;
+                    let mut failure = None;
+                    let added = timed("repack", || {
+                        reader.repack_entries(end, room, |part| {
+                            out.write_all(part).map_err(|error| {
+                                failure = Some(error);
+                                pack::Error::Read
+                            })
+                        })
+                    });
+                    if let Some(error) = failure {
+                        return Err(error.into());
+                    }
+                    let added = match added {
+                        Err(pack::Error::Exceeds(pack::Bound::Snapshot)) => {
+                            return Err(Failure::NoGain)
+                        }
+                        result => result?,
+                    };
+                    let total = count.checked_add(added).ok_or_else(invalid)?;
+                    out.write_all_at(&total.to_be_bytes(), 8)?;
+                    Ok(())
+                })
+            },
+            |source, generated| {
+                Ok(tip.time_bounded().snapshot_index_from(
+                    admission,
+                    (&generated.prefix, generated.pack.size as usize),
+                    &|at, dst| {
+                        source
+                            .read_exact_at(dst, at as u64)
+                            .map_err(|_| pack::Error::Read)
+                    },
+                    hash,
+                )?)
+            },
+        )?;
+        let encoded = index.encode(admission, &generated.binding(&[0; 32]), Sha256::digest)?;
+        let _ = self.save_index(Slot::Root(&generated.pack.digest), &encoded);
+        Ok(Some((generated.pack, replaced)))
     }
 
     fn bound_index(
@@ -2204,6 +2274,8 @@ mod tests {
         assert!(single.verify_since(&head, 0, io::sink()).is_err());
         let (mut all, _) = objects.pin(&a, &head, size).ok().unwrap();
         assert_eq!(all.prefix, *expected.first_chunk::<12>().unwrap());
+        all.read_entries(14, &mut buf, true).unwrap();
+        assert_eq!(&buf, b"se+m");
         assert!(all.verify_since(&head, 1, io::sink()).is_err());
         assert!(all.verify_since(&head, 0, io::sink()).is_ok());
         assert_eq!(Sha256::digest(&raw), standalone.digest);

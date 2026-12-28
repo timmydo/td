@@ -148,7 +148,7 @@ impl Job {
         format: Format,
         hash: &impl Fn(Format, &[u8]) -> Id,
         entries: &[Entry],
-        section: &[u8],
+        section: Input<'_>,
     ) -> Result<Vec<Object>, Error> {
         let mut resolver = Resolver {
             admission,

@@ -7,7 +7,9 @@ use td_std::vec::Vec;
 mod delta;
 mod graph;
 mod parallel;
+mod pinned;
 pub use parallel::{Verified, Workers, MAX_WORKERS};
+use pinned::Input;
 mod index;
 mod snapshot;
 pub use index::{
@@ -371,12 +373,7 @@ struct Inflation {
     blocks: usize,
 }
 
-fn inflate(
-    admission: &impl Reservations,
-    input: &mut &[u8],
-    len: usize,
-    remaining: &mut Inflation,
-) -> Result<Vec<u8>, Error> {
+fn zlib_header(input: &mut &[u8], len: usize, remaining: &mut Inflation) -> Result<(), Error> {
     remaining.bytes = remaining
         .bytes
         .checked_sub(len)
@@ -387,23 +384,48 @@ fn inflate(
     if method != 0x78 || flags & 32 != 0 || !u16::from_be_bytes(header).is_multiple_of(31) {
         return Err(Error::Zlib);
     }
+    Ok(())
+}
+
+fn inflate_error(e: td_inflate::RawError) -> Error {
+    match e {
+        td_inflate::RawError::Allocation => Error::Allocation,
+        td_inflate::RawError::BlockLimit(_) => Error::Exceeds(Bound::Blocks),
+        _ => Error::Zlib,
+    }
+}
+
+fn inflate(
+    admission: &impl Reservations,
+    input: &mut &[u8],
+    len: usize,
+    remaining: &mut Inflation,
+) -> Result<Vec<u8>, Error> {
+    zlib_header(input, len, remaining)?;
     // The rest of the snapshot follows the entry. The inflater refuses a
     // longer input than this, which holds any one entry.
     const WINDOW: usize = td_inflate::MAX_GZIP_INPUT_BYTES as usize;
     let entry = input.get(..input.len().min(WINDOW)).unwrap_or_default();
     let (data, used, blocks) =
         td_inflate::decompress_raw_prefix_bounded(admission, entry, len, remaining.blocks)
-            .map_err(|e| match e {
-                td_inflate::RawError::Allocation => Error::Allocation,
-                td_inflate::RawError::BlockLimit(_) => Error::Exceeds(Bound::Blocks),
-                _ => Error::Zlib,
-            })?;
+            .map_err(inflate_error)?;
+    take(input, used)?;
+    checked_body(admission, data, len, blocks, remaining, bytes(input)?)
+}
+
+fn checked_body(
+    admission: &impl Reservations,
+    data: Vec<u8>,
+    len: usize,
+    blocks: usize,
+    remaining: &mut Inflation,
+    trailer: [u8; 4],
+) -> Result<Vec<u8>, Error> {
     remaining.blocks = remaining
         .blocks
         .checked_sub(blocks)
         .ok_or(Error::Exceeds(Bound::Blocks))?;
-    take(input, used)?;
-    if data.len() != len || u32::from_be_bytes(bytes(input)?) != crc32::adler32(&data) {
+    if data.len() != len || u32::from_be_bytes(trailer) != crc32::adler32(&data) {
         return Err(Error::Zlib);
     }
     // Retained bodies and kept entries hold no spare capacity.
@@ -853,7 +875,7 @@ struct Resolver<'a, A, H> {
     // Entries at or past `split` are this section's, stored from
     // `section` on; earlier ones are old bases, kept resident.
     split: usize,
-    section: &'a [u8],
+    section: Input<'a>,
     // One flag per entry, or none where every entry has a unique parent.
     visited: Vec<bool>,
 }
@@ -862,7 +884,22 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
     // Inflate a section entry again. The scan charged and checked it.
     fn load(&self, item: &Entry) -> Result<Vec<u8>, Error> {
         let at = item.offset.checked_sub(self.split).ok_or(Error::Index)?;
-        let mut input = self.section.get(at..).ok_or(Error::Framing)?;
+        let section = match self.section {
+            Input::Bytes(section) => section.data,
+            Input::Files(source, _) => {
+                let mut budget = Inflation {
+                    bytes: item.inflated,
+                    blocks: usize::MAX,
+                };
+                let (base, data, _) =
+                    source.entry(self.admission, self.format, item.offset, &mut budget)?;
+                if base != item.base || data.len() != item.inflated {
+                    return Err(Error::Framing);
+                }
+                return Ok(data);
+            }
+        };
+        let mut input = section.get(at..).ok_or(Error::Framing)?;
         let (_, len) = entry_head(self.format, &mut input, item.offset)?;
         let mut unmetered = Inflation {
             bytes: len,
@@ -1246,16 +1283,20 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
     fn prepare(
         admission: &'a A,
         format: Format,
-        section: Section<'a>,
+        section: impl Into<Input<'a>>,
         hash: H,
         graph: Option<&'a mut graph::Graph>,
         base: Option<(&SnapshotIndex, Prior<'_>)>,
         mut budget: Budget,
     ) -> Result<(Self, Vec<Entry>), Error> {
         let split = base.map_or(12, |(_, old)| old.end);
-        meter::resolution(section.count, base.is_some());
+        let section = section.into();
         let inflation = &mut budget.inflation;
-        let mut entries = entries(admission, format, section, split, inflation, false)?;
+        let mut entries = match section {
+            Input::Bytes(section) => entries(admission, format, section, split, inflation, false)?,
+            Input::Files(source, count) => source.scan(admission, format, count, inflation)?,
+        };
+        meter::resolution(entries.len(), base.is_some());
         if let Some((index, old)) = base {
             index.add_bases(admission, format, old, &mut entries, inflation)?;
         }
@@ -1270,7 +1311,7 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
             objects: with_capacity_in(admission, count)?,
             remaining: budget.reconstructed,
             split,
-            section: section.data,
+            section,
             visited: td_alloc::filled_vec(admission, count, false)?,
         };
         Ok((resolver, entries))

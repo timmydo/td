@@ -98,6 +98,7 @@ const ZLIB: [u8; 2] = [0x78, 0x9c];
 /// compressed with td-inflate's encoder, or entries copied from a
 /// verified pack.
 pub struct Writer<'a, A> {
+    sink: Option<&'a mut EntrySink<'a>>,
     admission: &'a A,
     bytes: &'a mut Vec<u8>,
     start: usize,
@@ -109,7 +110,40 @@ pub struct Writer<'a, A> {
     scratch: Vec<u32>,
 }
 
+type EntrySink<'a> = dyn FnMut(&[u8]) -> Result<(), Error> + 'a;
+
 impl<'a, A: Reservations> Writer<'a, A> {
+    pub(super) fn stream(
+        admission: &'a A,
+        bytes: &'a mut Vec<u8>,
+        limit: usize,
+        sink: &'a mut EntrySink<'a>,
+    ) -> Self {
+        Self {
+            admission,
+            bytes,
+            limit,
+            start: 0,
+            entries: u32::MAX,
+            over: Bound::Snapshot,
+            count: 0,
+            scratch: Vec::new(),
+            sink: Some(sink),
+        }
+    }
+
+    pub(super) fn flush_entries(&mut self) -> Result<(), Error> {
+        if let Some(sink) = self.sink.as_mut() {
+            sink(self.bytes)?;
+            self.limit = self
+                .limit
+                .checked_sub(self.bytes.len())
+                .ok_or(Error::Exceeds(self.over))?;
+            self.bytes.clear();
+        }
+        Ok(())
+    }
+
     fn bundle(
         admission: &'a A,
         format: Format,
@@ -180,6 +214,7 @@ impl<'a, A: Reservations> Writer<'a, A> {
             return Err(Error::Exceeds(over));
         }
         Ok(Self {
+            sink: None,
             admission,
             bytes,
             start,
@@ -204,6 +239,13 @@ impl<'a, A: Reservations> Writer<'a, A> {
             .ok_or(Error::Exceeds(self.over))?;
         if size > limit {
             return Err(Error::Exceeds(self.over));
+        }
+        if size >= 65536 && self.sink.is_some() {
+            self.flush_entries()?;
+            let sink = self.sink.as_mut().ok_or(Error::Index)?;
+            sink(part)?;
+            self.limit -= part.len();
+            return Ok(());
         }
         if size > self.bytes.capacity() {
             let capacity = (self.bytes.capacity() * 2).max(size).min(limit);

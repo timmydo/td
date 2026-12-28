@@ -989,9 +989,7 @@ pub(super) fn fsck(
 ) -> Result<(), Failure> {
     let (objects, format, head) = timed("select", || selected(admission, path, name, None))?;
     let tip = checked_tip(format, name, expected, &head)?;
-    let pack = objects.load_snapshot(admission, &head, td_git::pack::MAX_SNAPSHOT)?;
-    tip.time_bounded()
-        .verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
+    objects.checked_snapshot(admission, &head, tip)?;
     Ok(())
 }
 

@@ -553,8 +553,7 @@ fn a_push_without_an_index_takes_its_turn_to_rebuild() {
     assert!(turn.is_some() && turn < read, "{said}");
 }
 
-/// A lost index is rebuilt from all of main in memory, which the pack being
-/// written must not be held beside.
+/// Rebuild the read index before copying the seed to the new pack.
 #[test]
 #[ignore = "requires host Git"]
 fn a_repack_reads_its_seed_once_the_index_is_there() {

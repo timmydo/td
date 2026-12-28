@@ -3,7 +3,6 @@ use super::*;
 use crate::{read_packet, repository::ssh::pace};
 use std::process::{Command, Stdio};
 use td_git::{
-    pack,
     push::{accepted, Action, Discovery},
     Tip, MAX_PAYLOAD,
 };
@@ -38,14 +37,15 @@ impl Source {
                 other => other,
             });
         }
-        let pack = self
-            .objects
-            .load_snapshot(admission, &self.head, pack::MAX_SNAPSHOT)?;
-        tip.time_bounded()
-            .verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
-        out.write_all(header).map_err(transport_error)?;
-        out.write_all(&pack).map_err(transport_error)?;
-        out.flush().map_err(transport_error)
+        self.objects
+            .checked_snapshot(admission, &self.head, tip)?
+            .export(tip.format(), &self.head, header, out)
+            .map_err(|e| match e {
+                Failure::Io(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    Failure::MirrorTransport
+                }
+                other => other,
+            })
     }
 }
 

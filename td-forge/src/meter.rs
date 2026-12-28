@@ -25,6 +25,7 @@ pub(crate) fn transaction() {
 }
 
 /// `bytes` of a stored snapshot read into memory as one pack.
+#[cfg(test)]
 pub(crate) fn joined(bytes: u64) {
     JOINED.fetch_add(bytes, Relaxed);
 }

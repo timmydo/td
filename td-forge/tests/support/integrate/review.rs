@@ -1593,7 +1593,7 @@ fn a_missed_index_is_verified_once_and_kept() {
     drop_indexes(&f);
     // Both the branch and main verify completely, once each.
     let first = stages();
-    assert_eq!(first.matches("stage verify-and-assemble ").count(), 2);
+    assert_eq!(first.matches("stage verify-snapshot ").count(), 2);
     let second = stages();
     assert!(!second.contains("verify"), "{second}");
     assert_eq!(second.matches("stage indexed-reader ").count(), 2);

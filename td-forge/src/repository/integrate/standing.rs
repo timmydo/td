@@ -1655,6 +1655,7 @@ mod tests {
             objects: 0,
             links: 0,
             allowed: 1,
+            resident_pack: false,
         });
         for failure in [
             full,

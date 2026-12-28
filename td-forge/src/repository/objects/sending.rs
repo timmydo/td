@@ -4,9 +4,32 @@ use super::*;
 use std::time::{Duration, Instant};
 use td_primitives::sha::Sha1;
 
-enum Trailer {
+pub(super) enum Trailer {
     Sha1(Sha1),
     Sha256(Sha256),
+}
+
+impl Trailer {
+    pub(super) fn new(format: Format) -> Self {
+        match format {
+            Format::Sha1 => Self::Sha1(Sha1::new()),
+            Format::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    pub(super) fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha1(hash) => hash.update(bytes),
+            Self::Sha256(hash) => hash.update(bytes),
+        }
+    }
+
+    pub(super) fn finish(self) -> Id {
+        match self {
+            Self::Sha1(hash) => Id::Sha1(hash.finalize()),
+            Self::Sha256(hash) => Id::Sha256(hash.finalize()),
+        }
+    }
 }
 
 /// Hashes what it writes on, for the pack's Git trailer.
@@ -19,10 +42,7 @@ impl<W: Write> Write for Hashed<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.out.write(buf)?;
         let sent = buf.get(..n).ok_or_else(invalid)?;
-        match &mut self.hash {
-            Trailer::Sha1(hash) => hash.update(sent),
-            Trailer::Sha256(hash) => hash.update(sent),
-        }
+        self.hash.update(sent);
         Ok(n)
     }
 
@@ -189,20 +209,14 @@ fn send(
         .checked_add(checkpoint::count(more)?)
         .ok_or_else(invalid)?;
     out.write_all(header)?;
-    let hash = match format {
-        Format::Sha1 => Trailer::Sha1(Sha1::new()),
-        Format::Sha256 => Trailer::Sha256(Sha256::new()),
-    };
+    let hash = Trailer::new(format);
     let mut out = Hashed { out, hash };
     out.write_all(b"PACK\0\0\0\x02")?;
     out.write_all(&count.to_be_bytes())?;
     stored(&mut out)?;
     out.write_all(entries)?;
     let Hashed { mut out, hash } = out;
-    match hash {
-        Trailer::Sha1(hash) => out.write_all(&hash.finalize())?,
-        Trailer::Sha256(hash) => out.write_all(&hash.finalize())?,
-    }
+    out.write_all(hash.finish().as_bytes())?;
     Ok(out.flush()?)
 }
 
@@ -210,6 +224,41 @@ fn send(
 pub(super) const EMPTY: &[u8] = b"PACK\0\0\0\x02\0\0\0\0";
 
 impl Snapshot {
+    pub(super) fn authenticate(&mut self, head: &Head, format: Format) -> Result<(), Failure> {
+        // A standalone pack also carries the trailer of the whole snapshot.
+        if self.bodies.0.len() != 1 {
+            return self.write_entries(head, io::sink());
+        }
+        let hash = Trailer::new(format);
+        let mut out = Hashed {
+            out: io::sink(),
+            hash,
+        };
+        out.write_all(&self.prefix)?;
+        self.write_entries(head, &mut out)?;
+        let id = out.hash.finish();
+        let file = self.bodies.0.first().ok_or_else(invalid)?;
+        let mut buf = [0; 32];
+        let trailer = buf.get_mut(..self.width).ok_or_else(invalid)?;
+        file.get_ref().read_exact_at(trailer, 12 + file.limit())?;
+        if trailer != id.as_bytes() {
+            return Err(pack::Error::Checksum.into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::repository) fn export(
+        mut self,
+        format: Format,
+        head: &Head,
+        header: &[u8],
+        out: impl Write,
+    ) -> Result<(), Failure> {
+        let count = checkpoint::count(&self.prefix)?;
+        let stored = |out: &mut dyn Write| self.write_entries(head, out);
+        send(format, header, (count, stored), EMPTY, out)
+    }
+
     /// Send every entry. Each file is checked against its digest before
     /// anything is sent, as a client keeps remains of a pack that breaks
     /// off, and once more on the way.
