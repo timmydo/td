@@ -1002,3 +1002,37 @@ fn a_leading_feff_is_text_in_a_fragment() {
     let parsed = open("\u{feff}<p id=p>x</p>");
     assert_eq!(children(&parsed, body(&parsed)), "<p id=\"p\">x</p>");
 }
+
+#[test]
+fn inner_text_rolls_back_partial_free_slot_reuse_and_only_reports_the_replacement() {
+    let mut d = open("<body>old");
+    let target = body(&d);
+    let slots: [_; 8] = core::array::from_fn(|_| d.create_text("old", &mut plenty()).unwrap());
+    for id in slots {
+        d.free(id).unwrap();
+    }
+    let before = state(&d);
+    let moves = d.moves();
+    let mut complete = false;
+    for steps in 0..100 {
+        match d.set_inner_text(target, "a\r\nb\n\rc", &mut Fuel::new(steps)) {
+            Ok(()) => {
+                complete = true;
+                break;
+            }
+            Err(e) => {
+                assert_eq!(e, MutationError::Work);
+                assert_eq!(state(&d), before);
+                assert_eq!(d.moves(), moves);
+                invariants(&d);
+            }
+        }
+    }
+    assert!(complete);
+    assert_eq!(d.record_count(), 1);
+    let changed = d.record(0).unwrap();
+    assert_eq!(changed.target, target);
+    assert_eq!(changed.added.len(), 6);
+    assert_eq!(changed.removed.len(), 1);
+    invariants(&d);
+}

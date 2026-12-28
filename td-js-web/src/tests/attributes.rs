@@ -450,6 +450,108 @@ fn inert_storage_keeps_navigation_fetches_and_private_fields_fixed() {
 }
 
 #[test]
+fn live_members_named_attributes_hide_nonces_and_private_values() {
+    let mut p = page(
+        "<input id=x nonce=hidden type=password value=secret title=visible>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const el=document.querySelector("input"),attrs=el.attributes;
+        if(attrs!==el.attributes||!(attrs instanceof NamedNodeMap)||attrs.length!==3||
+            attrs[0].name!=="id"||attrs.item(1).value!=="password"||
+            attrs.getNamedItem("TITLE")!==attrs.title||attrs.title.value!=="visible")throw 1;
+        if(attrs.value||attrs.nonce||attrs.getNamedItem("value")!==null||attrs.item(3)!==null)throw 2;
+        const title=attrs.title;
+        el.title="updated";
+        if(title.value!=="updated"||title.ownerElement!==el||title!==attrs.title)throw 3;
+        title.value="edited";
+        if(el.title!=="edited")throw 4;
+        el.removeAttribute("title");
+        el.setAttribute("extra","ok");
+        if(attrs.title||attrs.length!==3||[...attrs][2].value!=="ok")throw 5;
+        el.setAttribute("length","reserved");
+        if(attrs.length!==4||attrs.getNamedItem("length").value!=="reserved")throw 6;
+    "#,
+    );
+}
+
+#[test]
+fn live_review_attr_detaches_and_checks_alias_receivers() {
+    let mut p = page("<b title=old></b>", false);
+    run(
+        &mut p,
+        r#"
+        const b=document.querySelector("b"),a=b.attributes.title;
+        b.removeAttribute("TITLE");
+        b.title="new";
+        if(a.ownerElement!==null||b.attributes.title===a)throw 1;
+        const next=b.attributes.title;
+        b.toggleAttribute("title",false);
+        b.title="again";
+        if(next.ownerElement!==null||b.attributes.title===next)throw 2;
+    "#,
+    );
+}
+
+#[test]
+fn live_review_attr_aliases_reject_wrong_receiver() {
+    let mut p = page("<b></b>", false);
+    run(
+        &mut p,
+        r#"
+        for(const k of ["nodeValue","textContent"]){
+            const d=Object.getOwnPropertyDescriptor(Attr.prototype,k);
+            for(const f of [d.get,d.set]){
+                try{f.call({},"x");throw 1}catch(e){if(!(e instanceof TypeError))throw e}
+            }
+        }
+    "#,
+    );
+}
+
+#[test]
+fn live_members_token_replacement_and_indexing_follow_class_edits() {
+    let mut p = page("<p class='a b a c'></p>", false);
+    run(
+        &mut p,
+        r#"
+        const e=document.querySelector("p"),t=e.classList;
+        if(t.length!==3||t.item(0)!=="a"||t.item(2)!=="c"||t.item(3)!==null||t.item(-1)!==null)throw 1;
+        if(t.replace("missing","d")||e.className!=="a b a c")throw 2;
+        if(!t.replace("a","c")||e.className!=="c b"||t.length!==2)throw 3;
+        if(!t.replace("b","c")||e.className!=="c"||t.item(0)!=="c")throw 4;
+        if(!t.replace("c","d")||t.item(0)!=="d")throw 5;
+        if(t.item({valueOf(){e.className="m n";return 1}})!=="n")throw 6;
+        for(const action of [()=>t.replace("m",""),()=>t.replace("a b","a"),()=>t.replace("m"),()=>t.item()]){
+            try{action();throw 7}catch(e){if(!(e instanceof Error))throw e}
+        }
+        if(e.className!=="m n")throw 8;
+    "#,
+    );
+}
+
+#[test]
+fn live_members_attribute_value_stops_at_its_byte_bound() {
+    let mut p = page("<p title=ok></p>", false);
+    run(
+        &mut p,
+        r#"
+        const e=document.querySelector("p"),a=e.attributes.title,text="é".repeat(524288);
+        a.value=text;
+        if(e.title!==text)throw 1;
+        try{a.value=text+"x";throw 2}catch(err){
+            if(!(err instanceof RangeError)||!err.message.includes("value"))throw err;
+        }
+        if(a.value!==text)throw 3;
+        a.value="next";
+        if(e.title!=="next")throw 4;
+    "#,
+    );
+}
+
+#[test]
 fn inert_attributes_stop_at_the_name_or_value_byte_limit_and_continue() {
     let mut p = page("<p></p>", false);
     run(

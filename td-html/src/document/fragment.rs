@@ -73,6 +73,55 @@ fn following(
 }
 
 impl MutableDocument {
+    /// HTML's rendered text fragment. Build the literal text and breaks
+    /// without publishing nodes or records until the single replacement.
+    pub fn set_inner_text(
+        &mut self,
+        target: NodeId,
+        text: &str,
+        fuel: &mut Fuel,
+    ) -> Result<(), MutationError> {
+        fuel.spend(text.len().saturating_add(1))?;
+        self.live(target)?.element().ok_or(MutationError::Kind)?;
+        let breaks = text.matches(['\r', '\n']).count();
+        // The fragment, at most one text node per run and one br per break.
+        let mut undo = self.mark(breaks.saturating_add(1).saturating_mul(2))?;
+        let moves = self.moves;
+        let made = (|| {
+            let fragment = self.create_fragment(fuel)?;
+            let mut rest = text;
+            while !rest.is_empty() {
+                let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+                let (part, tail) = rest.split_at_checked(end).ok_or(MutationError::State)?;
+                if !part.is_empty() {
+                    let node = self.create_text(part, fuel)?;
+                    self.link(node, fragment, None)?;
+                }
+                if tail.is_empty() {
+                    break;
+                }
+                let br = self.create_element("br", Namespace::Html, fuel)?;
+                self.link(br, fragment, None)?;
+                rest = tail
+                    .strip_prefix("\r\n")
+                    .or_else(|| tail.get(1..))
+                    .ok_or(MutationError::State)?;
+            }
+            self.replace_all(target, Some(fragment), true, fuel)?;
+            Ok(fragment)
+        })();
+        match made {
+            Ok(fragment) => self.free(fragment),
+            Err(error) => {
+                // The build may have stopped partway through the free list.
+                undo.reused.truncate(undo.free.saturating_sub(self.free));
+                self.undo(undo)?;
+                self.moves = moves;
+                Err(error)
+            }
+        }
+    }
+
     /// HTML's fragment parsing algorithm for the element `context`: the
     /// nodes `markup` makes, children of a new fragment in no tree. The
     /// parse is held to the document's limits, its work to `fuel`, and

@@ -16,11 +16,13 @@ pub(super) enum Action {
     Next,
     Read,
     AttributeAt,
+    ValueAt,
     Write,
     Toggle,
     RemoveAttribute,
     Text,
     SetText,
+    SetInnerText,
     CreateElement,
     CreateSvg,
     CreateText,
@@ -35,6 +37,7 @@ pub(super) enum Action {
 #[derive(Clone, Copy)]
 pub(super) enum Position {
     Before,
+    ReplaceChild,
     Start,
     End,
     Replace,
@@ -56,11 +59,13 @@ impl Action {
             (b"next", Next),
             (b"getAttribute", Read),
             (b"attributeAt", AttributeAt),
+            (b"valueAt", ValueAt),
             (b"setAttribute", Write),
             (b"toggleAttribute", Toggle),
             (b"removeAttribute", RemoveAttribute),
             (b"text", Text),
             (b"setText", SetText),
+            (b"setInnerText", SetInnerText),
             (b"element", CreateElement),
             (b"svgElement", CreateSvg),
             (b"newText", CreateText),
@@ -70,6 +75,7 @@ impl Action {
             (b"insert", Insert),
             (b"remove", Remove),
             (b"textBefore", Contents(Position::Before)),
+            (b"replaceChild", Contents(Position::ReplaceChild)),
             (b"prepend", Contents(Position::Start)),
             (b"append", Contents(Position::End)),
             (b"replace", Contents(Position::Replace)),
@@ -295,6 +301,7 @@ impl Dom {
                 | Toggle
                 | RemoveAttribute
                 | SetText
+                | SetInnerText
                 | CreateElement
                 | CreateSvg
                 | CreateText
@@ -390,11 +397,11 @@ impl Dom {
                 NodeKind::Doctype(d) => d.name.as_str(),
                 NodeKind::DocumentFragment => "#document-fragment",
             })),
-            Read | AttributeAt => {
+            Read | AttributeAt | ValueAt => {
                 let e = node
                     .element()
                     .ok_or(BindingError::Type("Expected an element"))?;
-                if matches!(action, AttributeAt) {
+                if matches!(action, AttributeAt | ValueAt) {
                     let Some(a) = e.attributes.get(call.number(2)? as usize) else {
                         return Ok(Reply::Null);
                     };
@@ -403,7 +410,11 @@ impl Dom {
                         if a.namespace == td_html::document::AttributeNamespace::None
                             && self.controls.visible(id, e, name)
                         {
-                            name
+                            if matches!(action, ValueAt) {
+                                a.value.as_str()
+                            } else {
+                                name
+                            }
                         } else {
                             ""
                         },
@@ -447,7 +458,7 @@ impl Dom {
         use Action::*;
         if matches!(
             action,
-            SetText | CreateElement | CreateSvg | CreateText | CreateComment
+            SetText | SetInnerText | CreateElement | CreateSvg | CreateText | CreateComment
         ) {
             string(host, &mut self.scratch, call.text(2)?)?;
         }
@@ -582,6 +593,11 @@ impl Dom {
                 {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
+                match name {
+                    "class" => self.class_edits = self.class_edits.saturating_add(1),
+                    "name" => self.name_edits = self.name_edits.saturating_add(1),
+                    _ => {}
+                }
                 let identity = name == "id";
                 if matches!(action, RemoveAttribute) {
                     let removed = self.tree.remove_attribute(id, name, fuel).map_err(edit)?;
@@ -644,6 +660,27 @@ impl Dom {
                     }
                     Ok(())
                 }
+            }
+            SetInnerText => {
+                self.tree
+                    .set_inner_text(id, self.scratch.as_str(), fuel)
+                    .map_err(edit)?;
+                // Selectors and live lists use element slots without a
+                // wrapper traversal. Register the fresh br nodes now.
+                let mut next = self.tree.node(id).and_then(Node::first_child);
+                while let Some(child) = next {
+                    check(host)?;
+                    call.charge(1);
+                    let node = self
+                        .tree
+                        .node(child)
+                        .ok_or(Termination::Fault(Fault::Corrupt))?;
+                    next = node.next_sibling();
+                    if node.element().is_some() {
+                        self.expose(child)?;
+                    }
+                }
+                Ok(())
             }
             SetText => match self.tree.node(id).map(Node::kind) {
                 Some(NodeKind::Document | NodeKind::Doctype(_)) => Ok(()),
@@ -743,8 +780,12 @@ impl Dom {
                 Position::Replace => self.tree.replace_children(parent, Some(node), fuel),
                 Position::End => self.tree.append_child(parent, node, fuel),
                 Position::Before => {
-                    let before = self.resolve(call.number(4)?)?;
+                    let before = self.resolve(call.number(count.saturating_add(3))?)?;
                     self.tree.insert_before(parent, node, Some(before), fuel)
+                }
+                Position::ReplaceChild => {
+                    let old = self.resolve(call.number(count.saturating_add(3))?)?;
+                    self.tree.replace_child(parent, node, old, fuel)
                 }
                 Position::Start => {
                     // Building the fragment may already have moved the first child.

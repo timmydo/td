@@ -1654,6 +1654,10 @@ through td-dom's query adapter (td-dom/DESIGN.md, "Projection and
 API"). Matching is bounded by td-css's matching steps, charged to
 the task's fuel.
 
+Live child, class and name collections keep the node slots paid for
+by the last walk. An edit that can affect membership invalidates
+the saved result. See td-js-web/DESIGN.md, "Task lookups".
+
 ### Script execution
 
 A page with script is parsed whole first, with td-html's scripting flag

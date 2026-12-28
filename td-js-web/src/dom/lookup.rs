@@ -458,6 +458,35 @@ pub(super) fn refused(error: td_dom::Error, stopped: Option<Termination>) -> Ter
 }
 
 impl Dom {
+    // Like tag collections the wrapper keeps these slots until a move.
+    // A text node in the list has an observable identity even before
+    // its first indexed read, so setText must not reuse it.
+    pub(super) fn child_list(
+        &mut self,
+        parent: NodeId,
+        elements: bool,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+    ) -> Result<Reply<'_>, BindingError> {
+        self.scratch.clear();
+        let mut next = self.tree.node(parent).and_then(|n| n.first_child());
+        while let Some(id) = next {
+            check(host)?;
+            call.charge(1);
+            let node = self
+                .tree
+                .node(id)
+                .ok_or(Fault::Corrupt)
+                .map_err(Termination::from)?;
+            next = node.next_sibling();
+            if !elements || node.element().is_some() {
+                self.expose(id)?;
+                pack_slot(&mut self.scratch, id)?;
+            }
+        }
+        Ok(Reply::Text(self.scratch.as_str()))
+    }
+
     /// How many controls a form has, or with an index that one's node.
     pub(super) fn form_control(
         &mut self,

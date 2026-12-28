@@ -43,6 +43,8 @@ pub(super) struct Dom {
     sweep: Option<sweep::Sweep>,
     ids: BudgetVec<Option<NodeId>>,
     lookups: lookup::Lookups,
+    class_edits: u64,
+    name_edits: u64,
     scratch: BudgetString,
     attribute_name: BudgetString,
     pub controls: Controls,
@@ -204,6 +206,8 @@ impl Dom {
         let tree = MutableDocument::for_script(doc, limits).map_err(refusal)?;
         Ok(Self {
             epoch: 0,
+            class_edits: 0,
+            name_edits: 0,
             shadows: BudgetVec::new(tree.budget())?,
             shadow_dirty: false,
             geometry: crate::Geometry::default(),
@@ -1157,6 +1161,30 @@ impl Host for Environment<'_> {
         }
         if is(b"moves") {
             return Ok(Reply::Number(dom.tree.moves() as f64));
+        }
+        if is(b"classEdits") {
+            return Ok(Reply::Number(dom.class_edits as f64));
+        }
+        if is(b"nameEdits") {
+            return Ok(Reply::Number(dom.name_edits as f64));
+        }
+        if is(b"treeEpoch") {
+            return Ok(Reply::Number(dom.epoch as f64));
+        }
+        if is(b"edits") {
+            return Ok(Reply::Number(
+                dom.tree.record_count() as f64 + dom.tree.dropped_records() as f64,
+            ));
+        }
+        if is(b"quirks") {
+            return Ok(Reply::Bool(
+                dom.tree.document().quirks_mode() == td_html::document::QuirksMode::Quirks,
+            ));
+        }
+        if is(b"children") || is(b"childNodes") {
+            let elements = is(b"children");
+            let parent = dom.resolve(call.number(1)?)?;
+            return dom.child_list(parent, elements, self.host, call);
         }
         if is(b"tags") {
             let root = dom.resolve(call.number(1)?)?;

@@ -63,6 +63,13 @@ impl PageHost for Layout {
             .attribute("style")
             .unwrap_or("");
         let computed = set.compute(&element, None, 16.0, inline).unwrap();
+        if matches!(
+            computed.get(td_css::Property::Display),
+            Some(td_css::ComputedValue::Keyword("none"))
+        ) {
+            // Like td-web, a suppressed box retains no style.
+            return Ok(None);
+        }
         Ok(Some(ResolvedStyle {
             style: self.style.insert(computed),
             size: Some((12.5, 7.5)),
@@ -583,4 +590,47 @@ fn live_media_queries_are_bounded_and_release_the_last_observation() {
     assert!(h.versions.is_empty());
     let doc = session.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
     assert_eq!(first(&doc, by_id(&doc, "out")), "resize,change,later");
+}
+
+#[test]
+fn live_members_inner_text_uses_display_and_visibility() {
+    let mut h = Layout::default();
+    let mut s = start(
+        &mut h,
+        r#"<main>shown<span style="display:none">removed</span><span
+        style="visibility:hidden">invisible</span><span style="display:block">block</span></main>
+        <p id=x>start</p><script>
+        const m=document.querySelector("main"), result=document.getElementById("x");
+        result.textContent=m.innerText;
+        if(m.firstElementChild.innerText!=="removed")throw 1;
+        m.firstElementChild.style.display="block";
+        result.textContent+="|"+m.innerText;
+        </script>"#,
+    )
+    .unwrap();
+    let doc = s.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    assert_eq!(
+        first(&doc, by_id(&doc, "x")),
+        "shown\nblock|shown\nremoved\nblock"
+    );
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn live_review_inner_text_treats_flex_grid_and_table_as_blocks() {
+    let mut h = Layout::default();
+    let mut s = start(
+        &mut h,
+        r#"<main>before<span style="display:flex">flex</span><span
+    style="display:grid">grid</span><span style="display:table">table</span>after</main>
+    <p id=x>start</p><script>
+        document.getElementById("x").textContent=document.querySelector("main").innerText;
+    </script>"#,
+    )
+    .unwrap();
+    let doc = s.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    assert_eq!(
+        first(&doc, by_id(&doc, "x")),
+        "before\nflex\ngrid\ntable\nafter"
+    );
 }

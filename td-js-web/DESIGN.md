@@ -1139,7 +1139,9 @@ The caller targets a click with the snapshot's full NodeId.
 A text hit goes to its nearest element, a stale or detached hit to
 the document. The binding exposes window, document, body, lookup
 by id, parentElement, textContent, className and a live classList
-with value, contains, add, remove and toggle.
+with value, contains, add, remove, toggle, replace, length and item.
+Indexed token reads use a saved ordered set. Replacing with an existing
+token keeps the earlier position. Values go through the class attribute.
 Document.documentElement follows the first element child of the root.
 Document.head is the first HTML head child of the html element.
 [Document.title](https://html.spec.whatwg.org/multipage/dom.html#document.title)
@@ -1154,6 +1156,13 @@ Element also exposes getAttribute, getAttributeNames, hasAttribute,
 setAttribute, removeAttribute and toggleAttribute. HTML elements
 fold ASCII name case. Reads cover non-namespaced attributes except
 nonces and value on inputs outside the public control set below.
+The same visibility rules apply to the live attributes NamedNodeMap.
+It offers length, item, indexed and named reads, getNamedItem and
+iteration. Attr entries expose name, ownerElement and a live value.
+A value assignment follows setAttribute. These entries are views of
+attached attributes. They do not model detached Attr nodes or offer
+setNamedItem. They never read a control's live value.
+
 An overlong name cannot be stored, so reads report absence and
 removal is a no-op. Setting or toggling it throws RangeError.
 HTML mutations store inert names, including unknown attributes, label
@@ -1299,9 +1308,24 @@ nodeName and nodeValue, edit character data, and read element
 localName, tagName and id, with id writable. Nodes support contains
 and isConnected. A parent also reports childElementCount.
 
-appendChild, insertBefore, removeChild and remove use td-html's checked
-edits. append, prepend and replaceChildren convert all arguments
-before any move. Multiple arguments move through a temporary fragment
+HTMLElement.innerText reads text in light tree order. It observes
+computed display and visibility where available. A missing layout
+box counts as undisplayed. Without a style host it uses hidden and
+common HTML block tags. It skips script, style and template descendants,
+collapses ordinary HTML whitespace, preserves preformatted text
+in pre and makes line breaks for br and block boundaries. It does
+not model generated content, text transforms or other
+CSS whitespace modes. A detached or undisplayed root gives
+textContent. Setting innerText inserts literal text with one br
+for each CR, LF or CRLF. Null clears the contents. A multiline
+write stages the literal nodes privately and publishes only the
+replacement record.
+
+appendChild, insertBefore, replaceChild, removeChild and remove use
+td-html's checked edits. append, prepend, replaceChildren, before,
+after and replaceWith convert all arguments before any move.
+Sibling operations use a reference outside the set of moved nodes.
+Multiple arguments move through a temporary fragment
 in order (DOM §4.2.6). prepend reads the first child after this move.
 An empty temporary fragment is freed. If a later edit refuses, earlier
 moves can leave a fragment observable through parentNode. Each edit
@@ -1315,6 +1339,14 @@ case distinctions and foreign names exactly. A star matches all
 elements. Length, indexed reads, item and iteration share a list of
 packed slots refreshed on tree moves. Named reads and namedItem check
 current ids and HTML name attributes.
+
+Each parent's children is an HTMLCollection of immediate elements.
+Each node's childNodes is a live NodeList of all immediate children.
+Document and elements offer getElementsByClassName, matching every
+requested class token, folding ASCII case only in quirks mode.
+Document.getElementsByName yields a live NodeList of HTML elements
+with the exact name. Their indexed reads, item, length and iterators
+use the current membership ("Task lookups").
 
 Document and elements have querySelector and querySelectorAll.
 Elements also have matches and closest. They use td-css's selector
@@ -1349,6 +1381,17 @@ conversion, after parsing, during indexing and between matches.
 Suspension happens at the engine boundary.
 
 ### Task lookups
+
+Live collections keep their packed slots in the private binding, like
+tag collections. Each list retains its owner. A tree move invalidates
+the slots, and a class or name write also invalidates lists for that
+attribute. The last class and name list for each owner is held weakly
+so repeated requests can reuse it. Building a child list charges for
+the immediate children and exposes identities before text reuse.
+Class and name lists filter one descendant walk using the existing
+tag lookup. A NamedNodeMap tracks the record count, including drops,
+and the task's mutation epoch. It caches the ordered visible names
+and indices. Reading an entry checks its visibility again in the tree.
 
 What a task's queries, getElementById calls and form control lists work
 out of the tree is kept in `dom/lookup.rs` for its next ones, in the

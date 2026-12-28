@@ -837,6 +837,15 @@ impl MutableDocument {
         node: Option<NodeId>,
         fuel: &mut Fuel,
     ) -> Result<(), MutationError> {
+        self.replace_all(parent, node, false, fuel)
+    }
+    fn replace_all(
+        &mut self,
+        parent: NodeId,
+        node: Option<NodeId>,
+        private_fragment: bool,
+        fuel: &mut Fuel,
+    ) -> Result<(), MutationError> {
         fuel.spend(1)?;
         match node {
             Some(node) => self.ensure_valid(node, parent, None, false, fuel)?,
@@ -885,7 +894,8 @@ impl MutableDocument {
             previous: None,
             next: None,
         });
-        let mark = self.queue(&[first, all])?;
+        // A never-published staging fragment has no observers.
+        let mark = self.queue(&[first.filter(|_| !private_fragment), all])?;
         let result = self.replace_all_links(parent, node);
         self.settle(mark, result)
     }

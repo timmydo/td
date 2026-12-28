@@ -583,3 +583,39 @@ fn loader_marks_are_ordered_and_clearable() {
     "#,
     );
 }
+
+#[test]
+fn live_members_reuse_the_paid_walk_for_every_index() {
+    let [short,long]=[4,2_000].map(|count|{
+        let mut p=page(&format!("<main>{}</main>","<b name=row class=each></b>".repeat(count)),false);
+        run(&mut p, r#"
+            const m=document.querySelector("main");
+            const lists=[m.children,m.childNodes,m.getElementsByClassName("each"),document.getElementsByName("row")];
+            for(const list of lists)if(list[2]!==m.firstChild.nextSibling.nextSibling)throw 1;
+        "#);
+        slices(&mut p,r#"
+            for(let i=0;i<60;i++) for(const list of lists)
+                if(list[1]!==list.item(1)||!list.length)throw 2;
+        "#,10_000)
+    });
+    assert!(long <= short + 2, "short {short}, long {long}");
+}
+
+#[test]
+fn live_members_repeated_collection_requests_reuse_the_paid_walk() {
+    let [short,long]=[4,128].map(|count|{
+        let mut p=page(&format!("<!doctype html><main>{}</main>","<b name=row class=each></b>".repeat(count)),false);
+        run(&mut p, r#"
+            const m=document.querySelector("main");
+            m.getElementsByClassName("each").length;
+            document.getElementsByName("row").length;
+        "#);
+        slices(&mut p,r#"
+            for(let i=0;i<20;i++) {
+                m.setAttribute("title",i);
+                if(m.getElementsByClassName("each")[1]!==document.getElementsByName("row").item(1))throw 1;
+            }
+        "#,10_000)
+    });
+    assert!(long <= short + 3, "short {short}, long {long}");
+}

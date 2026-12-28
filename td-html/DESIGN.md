@@ -430,6 +430,11 @@ script's: `free`, the collector's, whose walk of a node's children
 orphans each child once in a sweep, and `snapshot`, the rendering
 update's, bounded by the document's own limits.
 
+The rendered text fragment for `set_inner_text` is private. CRLF,
+CR and LF each produce one HTML br. Other nonempty runs form literal
+text nodes. Only the final replacement queues a record. A refusal
+restores any slots borrowed while making the fragment.
+
 A page uses `MutableDocument::for_script`. It keeps the name, value,
 live byte and fuel bounds, and any tighter counts a caller specified.
 The default attribute counts apply to start tags and parsed trees,
@@ -441,9 +446,9 @@ private copy with the same live limits.
 Its operations are the DOM's ([DOM standard](https://dom.spec.whatwg.org/),
 "Mutation algorithms"): `insert_before` and `append_child` (pre-insert),
 `remove_child`, `replace_child`, `replace_children` (pre-insertion
-validity before null, then "replace all", which `textContent` and
-`innerHTML` use too), `set_attribute` and `remove_attribute` by
-qualified name (case folding and name validity are the caller's, as
+validity before null, then "replace all", which `textContent`,
+`innerHTML` and `innerText` use too), `set_attribute` and
+`remove_attribute` by qualified name (case folding and name validity are the caller's, as
 the bindings know the document's kind), `set_data` on text and
 comments, and `create_element` (an HTML `template` made with its
 contents fragment, whose host it is), `create_text`, `create_comment`
