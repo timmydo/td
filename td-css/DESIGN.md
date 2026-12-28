@@ -17,7 +17,8 @@ The algorithm references are [CSS Syntax Level 3, 24 December 2021](https://www.
 [Selectors Level 3](https://www.w3.org/TR/2018/REC-selectors-3-20181106/),
 the logical selector functions and attribute flags in
 [Selectors Level 4, 22 January 2026](https://www.w3.org/TR/2026/WD-selectors-4-20260122/),
-and [Cascade Level 4](https://www.w3.org/TR/2022/CR-css-cascade-4-20220113/).
+[Cascade Level 4](https://www.w3.org/TR/2022/CR-css-cascade-4-20220113/),
+and [Cascade Level 5 §6.4](https://www.w3.org/TR/css-cascade-5/#layer-order).
 The style-rule body uses declaration-list parsing rather than the
 style-block entry point that also admits nesting. Rules inside style
 rules are not interpreted as nested selectors.
@@ -53,9 +54,9 @@ unknown rules. Declaration-list at-rules are consumed and ignored. Style
 compilation evaluates nested `@media` and `@supports` groups as described
 below, and reads each `@font-face` of an active group into the set's
 list of faces ("Font faces", below), which adds nothing to the cascade.
-Other at-rules, including `@import`, `@page`, `@namespace`,
-`@container` and `@layer`, are skipped whole; their contents never leak
-into the surrounding cascade. No URL is fetched: a caller that fetches,
+`@layer` blocks and statements and the layer of an `@import` follow
+§3. Other at-rules, including `@page`, `@namespace` and `@container`,
+are skipped whole. No URL is fetched. A caller that fetches,
 as td-web does, reads a sheet's imports itself and gives the sheets
 they name to the set (`StyleSet::from_sheets`, below), and fetches a
 face's sources itself if it draws them. Custom properties and `var()` follow the bounded
@@ -173,11 +174,31 @@ pseudo-element (`::marker`, `::first-line`, `::selection`,
 Sheets have an explicit `Origin`: user-agent, user or author. The order
 from weakest to strongest is normal UA, normal user, normal author,
 important author, important user, important UA. Inside a rank, inline
-author declarations outrank selectors; otherwise specificity wins, then
+author declarations outrank selectors, then layers decide, then
+specificity, then
 later sheet/rule/declaration order. The caller supplies sheet order.
 Inline styles have normal or important author origin, and do not outrank
-important user or UA rules. There are no layers, scopes, presentational
-hints, animations or transitions.
+important user or UA rules. There are no scopes, presentational hints,
+animations or transitions.
+
+[Cascade Level 5 §6.4](https://www.w3.org/TR/css-cascade-5/#layer-order)
+orders layers separately for each origin. A statement declares one or
+more comma-separated dotted names. A block declares one name or an
+anonymous layer and contains a rule list. Each dotted component is a
+case-sensitive custom identifier. First appearance in an active group
+establishes order across sheets. A repeated name reopens that layer
+within its parent. Each anonymous layer is distinct. Normal declarations
+in later layers win, with a parent's direct rules after its sublayers
+and unlayered rules last of all. Important declarations reverse that
+order. This applies to custom properties and pseudo-elements too.
+
+Record layer occurrences with their parent while compiling. Rollback
+truncates this list. Once all sheets have been admitted, group names
+by their canonical parent one depth at a time. An iterative postorder
+walk assigns a rank to each layer. With N name components and anonymous
+layers this takes O(N log N) comparisons and O(N) budgeted space.
+Dotted paths consume tokens without adding recursion. Nested blocks
+share MAX_GROUP_DEPTH with media and supports groups.
 
 Compiled rules are indexed by a required id, class or tag in each
 rightmost compound, preferring id then class then tag. In their absence,
@@ -404,18 +425,29 @@ an `Error`, not answered 100vw; the caller chooses what a refused
 attribute means. Tokens, components and condition scratch are charged
 to the caller's budget.
 
-Imports remain unfetched. A future fetch-owning caller may resolve an
-import under its own URL, depth and byte policy, then supply its sheets
-at the import's source position, with the chain's media lists, outermost
-first, as the sheet's conditions. The ordered-sheet API is not an import
-resolver and carries no import layer or supports() condition.
+The caller resolves imports and supplies each imported subtree in
+source order before its parent. Alongside media, `Sheet::with_imports`
+takes the sheet's number and a path of `ImportScope` values, outermost
+first. A step gives the parent and child numbers (unique per sheet
+in the gather), the zero-based import ordinal counting failed loads,
+and the name inside `layer()` or the empty string for `layer`. A plain
+import inherits its parent's layer. An anonymous one encloses the
+whole imported subtree.
+
+The parent's own parse positions its initial layer statements and
+named imports before the next imported subtree, with outer declarations
+first at a shared boundary. This preserves the order of named layers
+even when an import fails to load. A parent left out contributes no
+order statements, and a child never parses the parent's text. An
+import's `supports()` condition remains unsupported.
 
 ### Font faces
 
 [CSS Fonts 4 §4](https://www.w3.org/TR/css-fonts-4/#font-face-rule)
 supplies the `@font-face` rule. Compiling a set reads each one standing
 at the top of a sheet whose conditions match, or in an active `@media`
-or `@supports` group, into the set's list of faces in cascade order:
+or `@supports` group or layer, into the set's list of faces in
+normal origin and layer order, breaking ties by source order:
 `StyleSet::font_faces`, each a `fonts::FontFace`. An inactive group's
 are passed over unread, as its style rules are. A sheet `from_sheets`
 leaves out takes its faces with it. The list holds at most
@@ -1138,11 +1170,11 @@ MAX_TOKENS, MAX_NESTING, MAX_RULES), MAX_GROUP_DEPTH, MAX_DECLARATIONS in
 one list, MAX_FAMILIES, and the selector (MAX_SELECTORS,
 MAX_SELECTOR_PARTS, MAX_SELECTOR_DEPTH, MAX_COMPOUNDS,
 MAX_NTH_COEFFICIENT), condition and calc() bounds, met in the sheet's
-text or its media lists. A refused sheet is rolled back whole: its
-compiled rules, index entries and declaration and visited-rule counts
+text, media lists or import layer names. A refused sheet loses its
+layer declarations, compiled rules and index entries. Counts
 return to what they were before it, so the set equals the one the other
 sheets make alone, but that the arrays keep the capacity it grew.
-Whether a sheet meets these bounds depends on its text, its conditions
+Sheet bounds depend on the text, import path, conditions
 and the environment alone, never on the sheets before it: a sheet past
 its own MAX_INPUT_BYTES is refused, and kept out of MAX_STYLE_BYTES,
 whatever the others hold; and a sheet that overfills a set-wide total
@@ -1153,14 +1185,15 @@ or exceeding a total alone, the set is refused. The environment matters
 because an inactive group, or a sheet whose conditions fail, compiles no
 selector or value, so a width change can newly refuse a sheet.
 
-A call's work is bounded by MAX_STYLE_BYTES of input: each sheet's text
-and lists are parsed and walked once, and once more alone only when it
-overfills a total. Rollback restores the totals, so the rolled-back work
+MAX_STYLE_BYTES bounds the work of a call. Each sheet's text, media
+lists and import names are read once and once more alone only when the
+sheet overfills a total. Rollback restores the totals, so the rolled-back work
 of the refused sheets can reach about MAX_SHEETS times what one set's
 totals admit; review measured 38 refused sheets of 108,699 bytes in all
 in 298 ms. Each media list counts at least one byte toward its sheet's
 MAX_INPUT_BYTES, so a sheet holds at most that many lists, and counting
-stops once past it.
+stops once past it. Each path is at most MAX_SHEETS steps, with a
+longer path refused as MAX_INPUT_BYTES even for anonymous layers.
 
 The Err is a set-wide refusal: MAX_SHEETS and MAX_STYLE_BYTES, checked
 before any sheet is parsed; the totals MAX_GROUP_RULES,
@@ -1188,14 +1221,14 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 
 | Constant | Limit and accounting |
 |---|---|
-| MAX_INPUT_BYTES | 1 MiB per syntax input, and per sheet's text and media lists together |
+| MAX_INPUT_BYTES | 1 MiB per syntax input, and per sheet's text, media lists and import layer names together |
 | MAX_TOKEN_BYTES | 16 KiB per decoded token string or numeric representation |
 | MAX_TOKENS | 131,072 emitted tokens per input, whitespace included |
 | MAX_NESTING | 32 function/block levels, also on skipped syntax |
 | MAX_RULES | 8,192 rules per parsed syntax rule list |
 | MAX_COMPILED_RULES | 16,384 active compiled rules per style set |
-| MAX_GROUP_RULES | 32,768 visited rules across top-level and media/supports lists per style set, inactive lists included |
-| MAX_GROUP_DEPTH | 16 nested media/supports groups |
+| MAX_GROUP_RULES | 32,768 visited rules across top-level and media/supports/layer lists per style set, inactive lists included |
+| MAX_GROUP_DEPTH | 16 nested media/supports/layer groups |
 | MAX_CONDITION_PARTS | 2,048 component values, whitespace and nested contents included, per condition prelude or public query |
 | MAX_CONDITION_DEPTH | 16 nested blocks/functions per condition |
 | MAX_MEDIA_QUERIES | 64 comma-list members per media prelude or query |
@@ -1212,8 +1245,8 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_INDEX_ENTRIES | 262,144 rule-to-bucket entries per style set |
 | MAX_ELEMENT_BYTES | 65,536 bytes per observed tag or attribute string |
 | MAX_NTH_COEFFICIENT | 1,000,000,000 absolute magnitude for each An+B coefficient |
-| MAX_SHEETS | 64 sheets per style set |
-| MAX_STYLE_BYTES | 4 MiB total sheet text and media list bytes per style set, sheets past their own MAX_INPUT_BYTES excluded |
+| MAX_SHEETS | 64 sheets per style set and at most 64 steps per import path |
+| MAX_STYLE_BYTES | 4 MiB total sheet text, media list and import layer name bytes per style set, sheets past their own MAX_INPUT_BYTES excluded |
 | MAX_CALC_PARTS | 1,024 recursive component values per calc(), root and whitespace included |
 | MAX_CALC_DEPTH | 16 nested functions/blocks per calc(), root included |
 | MAX_CUSTOM_PROPERTIES | 8,192 distinct computed custom names per element, invalid entries included |

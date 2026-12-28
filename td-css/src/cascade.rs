@@ -11,7 +11,9 @@ use crate::{Error, MAX_DECLARATIONS};
 use td_alloc::{Budget, BudgetMap, BudgetShared, BudgetVec};
 
 mod index;
+mod layers;
 pub use index::MAX_INDEX_ENTRIES;
+pub use layers::{valid_layer_name, ImportScope};
 
 pub const MAX_COMPILED_RULES: usize = 16_384;
 pub const MAX_GROUP_DEPTH: usize = 16;
@@ -51,6 +53,8 @@ pub struct Sheet<'a> {
     /// media>` attribute, then each `@import` list on the way to the sheet.
     /// Empty applies the sheet everywhere, as absent attributes do.
     pub media: &'a [&'a str],
+    imports: &'a [ImportScope<'a>],
+    number: Option<u32>,
 }
 impl<'a> Sheet<'a> {
     pub const fn new(origin: Origin, source: &'a str) -> Self {
@@ -58,16 +62,33 @@ impl<'a> Sheet<'a> {
             origin,
             source,
             media: &[],
+            imports: &[],
+            number: None,
         }
     }
     pub const fn with_media(self, media: &'a [&'a str]) -> Self {
         Self { media, ..self }
     }
-    /// Text and media together, against the sheet's own input bound. Each
+    /// Import path from the outermost sheet. Keep it separate from
+    /// the body so a stray closing brace cannot escape the layer.
+    pub const fn with_imports(self, number: u32, imports: &'a [ImportScope<'a>]) -> Self {
+        Self {
+            imports,
+            number: Some(number),
+            ..self
+        }
+    }
+    /// Text, media and layer names against the sheet's input bound. Each
     /// list counts at least one byte, so their number is bounded too, and
     /// the sum stops once past the bound.
     fn bytes(&self) -> usize {
         let mut total = self.source.len();
+        if self.imports.len() > MAX_SHEETS {
+            return usize::MAX;
+        }
+        for scope in self.imports {
+            total = total.saturating_add(scope.layer.map_or(0, str::len));
+        }
         for list in self.media {
             if total > crate::MAX_INPUT_BYTES {
                 break;
@@ -127,6 +148,18 @@ struct Rule {
     declarations: BudgetVec<ValueDeclaration>,
     custom: BudgetVec<CustomDeclaration>,
     origin: Origin,
+    layer: u32,
+}
+impl Rule {
+    fn priority(&self, important: bool, specificity: Specificity, order: usize) -> Priority {
+        Priority {
+            rank: self.origin.rank(important),
+            inline: false,
+            layer: if important { !self.layer } else { self.layer },
+            specificity,
+            order,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -309,6 +342,11 @@ impl StyleSet {
                 Err(error) => return Err(error),
             }
         }
+        compiler.layers.finish(
+            &mut compiler.output.rules,
+            &mut compiler.output.faces,
+            memory,
+        )?;
         compiler.output.index.finish();
         Ok((compiler.output, refused))
     }
@@ -529,24 +567,14 @@ impl StyleSet {
                     choose(
                         &mut winners,
                         declaration,
-                        Priority {
-                            rank: rule.origin.rank(declaration.important),
-                            inline: false,
-                            specificity,
-                            order,
-                        },
+                        rule.priority(declaration.important, specificity, order),
                     )?;
                     order += 1;
                 }
                 for declaration in &rule.custom {
                     custom_candidates.try_push((
                         declaration,
-                        Priority {
-                            rank: rule.origin.rank(declaration.important),
-                            inline: false,
-                            specificity,
-                            order,
-                        },
+                        rule.priority(declaration.important, specificity, order),
                     ))?;
                     order += 1;
                 }
@@ -572,6 +600,7 @@ impl StyleSet {
                 let priority = Priority {
                     rank: Origin::Author.rank(custom.important),
                     inline: true,
+                    layer: 0,
                     specificity: Specificity::default(),
                     order,
                 };
@@ -591,6 +620,7 @@ impl StyleSet {
                     Priority {
                         rank: Origin::Author.rank(value.important),
                         inline: true,
+                        layer: 0,
                         specificity: Specificity::default(),
                         order,
                     },
@@ -790,10 +820,12 @@ struct Mark {
     declarations: usize,
     walked: usize,
     faces: usize,
+    layers: (usize, usize),
 }
 
 struct Compiler<'a> {
     output: StyleSet,
+    layers: layers::Layers,
     declarations: usize,
     walked: usize,
     environment: &'a Environment,
@@ -806,6 +838,7 @@ struct Compiler<'a> {
 impl<'a> Compiler<'a> {
     fn new(environment: &'a Environment, memory: &Budget) -> Result<Self, Error> {
         Ok(Self {
+            layers: layers::Layers::new(memory)?,
             output: StyleSet {
                 rules: BudgetVec::new(memory)?,
                 index: index::RuleIndex::new(memory)?,
@@ -836,6 +869,7 @@ impl<'a> Compiler<'a> {
             declarations: self.declarations,
             walked: self.walked,
             faces: self.output.faces.len(),
+            layers: self.layers.mark(),
         }
     }
     /// Forget a refused sheet: everything it added, nothing before it.
@@ -843,6 +877,7 @@ impl<'a> Compiler<'a> {
         self.output.rules.truncate(mark.rules);
         self.output.index.rollback(mark.index);
         self.output.faces.truncate(mark.faces);
+        self.layers.rollback(mark.layers, mark.faces);
         self.declarations = mark.declarations;
         self.walked = mark.walked;
         self.total = false;
@@ -871,9 +906,16 @@ impl<'a> Compiler<'a> {
             let list = syntax::components(list, memory, syntax::Bom::Keep)?;
             active &= conditions::media(list.value(), self.environment, memory)?;
         }
+        let layer = if active {
+            self.layers
+                .imports(sheet.origin, sheet.number, sheet.imports, memory)?
+        } else {
+            layers::ROOT
+        };
         self.add(
             syntax::parse_stylesheet_with_budget(sheet.source, memory)?.into_inner(),
             sheet.origin,
+            layer,
             0,
             active,
         )
@@ -881,7 +923,13 @@ impl<'a> Compiler<'a> {
 
     /// An active `@font-face` rule, listed while there is room; one past
     /// it is not read.
-    fn face(&mut self, rule: &syntax::Rule, memory: &Budget) -> Result<(), Error> {
+    fn face(
+        &mut self,
+        rule: &syntax::Rule,
+        origin: Origin,
+        layer: u32,
+        memory: &Budget,
+    ) -> Result<(), Error> {
         let Some(block) = &rule.block else {
             return Ok(());
         };
@@ -889,6 +937,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         if let Some(face) = fonts::face(&rule.prelude, block, self.sheet, memory)? {
+            self.layers.faces.try_push((origin.rank(false), layer))?;
             self.output.faces.try_push(face)?;
         }
         Ok(())
@@ -898,23 +947,37 @@ impl<'a> Compiler<'a> {
         &mut self,
         rules: BudgetVec<syntax::Rule>,
         origin: Origin,
+        layer: u32,
         depth: usize,
         active: bool,
     ) -> Result<(), Error> {
         let memory = self.output.rules.budget().try_clone()?;
+        let mut header = layers::Header::default();
         for rule in rules {
             if self.walked == MAX_GROUP_RULES {
                 return Err(self.exceeded("MAX_GROUP_RULES"));
             }
             self.walked += 1;
+            if active && depth == 0 && self.layers.at_import(origin, &mut header, &rule) {
+                self.layers
+                    .import_rule(origin, layer, &rule, self.environment, &memory)?;
+                continue;
+            }
             if let Some(name) = &rule.name {
-                let condition = if name.eq_ignore_ascii_case("media") {
+                let mut child = layer;
+                let condition = if name.eq_ignore_ascii_case("layer") {
+                    let Some(nested) = self.layers.declare(origin, layer, &rule, active)? else {
+                        continue;
+                    };
+                    child = nested;
+                    true
+                } else if name.eq_ignore_ascii_case("media") {
                     conditions::media(&rule.prelude, self.environment, &memory)?
                 } else if name.eq_ignore_ascii_case("supports") {
                     conditions::supports(&rule.prelude, &memory)?
                 } else {
                     if active && name.eq_ignore_ascii_case("font-face") {
-                        self.face(&rule, &memory)?;
+                        self.face(&rule, origin, layer, &memory)?;
                     }
                     continue;
                 };
@@ -925,6 +988,7 @@ impl<'a> Compiler<'a> {
                     self.add(
                         syntax::rule_list(block, 0, false)?.into_inner(),
                         origin,
+                        child,
                         depth + 1,
                         active && condition,
                     )?;
@@ -974,6 +1038,7 @@ impl<'a> Compiler<'a> {
                 declarations,
                 custom,
                 origin,
+                layer,
             })?;
         }
         Ok(())
@@ -984,6 +1049,7 @@ impl<'a> Compiler<'a> {
 struct Priority {
     rank: u8,
     inline: bool,
+    layer: u32,
     specificity: Specificity,
     order: usize,
 }

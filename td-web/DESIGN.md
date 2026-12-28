@@ -3873,15 +3873,15 @@ A page's sheets, in cascade order:
    condition (td-css's `Sheet::with_media`, rather than wrapping its text in
    `@media`, which a stray `}` in it would escape), each sheet's imports
    before it; then each element's `style` attribute, inline, as
-   td-layout joins it. td-css skips `@import` whole: td-web reads a
-   sheet's imports itself and gives the sheets they name to the set.
+   td-layout joins it. td-page gathers imports and supplies their
+   sheets in place with their media conditions and layer paths.
 
 td-css takes no presentational attributes (`bgcolor`, `align`, a
 table's `width`, `<font>`), so none applies; an image's `width` and
 `height` are td-layout's. td-css's bounds hold (td-css/DESIGN.md §5):
 at most 64 sheets in a set and 4 MiB of their text in all, the two
-user-agent sheets included, 1 MiB each, a sheet's media lists counted
-with it; a sheet past them is left out,
+user-agent sheets included, 1 MiB each, a sheet's media lists and import
+layer names counted with it. A sheet past them is left out,
 in cascade order, and the status row says so.
 
 **Colours.** The colours a page names are applied: a page looks as its
@@ -3944,16 +3944,18 @@ match: the `<style>`'s or `<link>`'s `media`, then each import's list,
 outermost first (a `<link media=print>` importing `x screen` applies in
 neither). td-web reads a sheet's head itself (td-page's `gather.rs`), as CSS
 Syntax tokenizes it, comments, strings and blocks kept whole: an
-`@import` counts after `@charset` and `@layer` statements and before any
-other rule, an `@namespace` or an unknown statement among them; a
-string a newline breaks is the tokenizer's bad string, its statement
+`@import` counts after leading `@charset` and `@layer` statements
+and before any other rule. A later `@layer` after an import, an
+`@namespace` or an unknown statement ends the import list. A string
+a newline breaks is the tokenizer's bad string, its statement
 going on from the newline to its `;`, and an import holding one is
 malformed and skipped; its URL is a string or `url()`, escapes
-undone. An import naming `layer()` or `supports()` is left out and
-counted not applied, as td-css skips layers; td-css's `@supports`
-evaluator could later decide a `supports()` condition, which would then
-apply it. Every sheet is fetched whatever its
-media, so what is fetched says nothing of the viewport. A `<link>`'s
+undone. An import can place its rules and those it imports inside
+a named `layer(name)` or an anonymous `layer`. td-css orders them
+with the importing sheet's layers (td-css/DESIGN.md §3). An import
+naming `supports()` is left out and counted not applied. Each fetch
+is independent of media, so what is fetched says nothing of the
+viewport. A `<link>`'s
 URL is joined against the page's `<base href>`, else the page's URL;
 an import's against the URL its sheet answered from, after redirects.
 Inline pictures are each `img` whose `src`, ASCII white
@@ -4138,9 +4140,9 @@ importing sheet's for an import, else UTF-8. Bounds: 1 MiB a sheet
 decoded (td-css's per-input bound, asked of the service as the body's
 limit; a sheet in another encoding whose decoded text passes it is left
 out after decoding, the status row saying so); 4 MiB in all of the
-gathered sheets' text and their imports' media lists, a sheet arriving
-past it left out; at most `MAX_SHEET_FETCHES` (62, the set's 64 below less
-td-web's own two) sheets linked and
+gathered sheets' text and their imports' media lists and layer names,
+a sheet arriving past it left out; at most `MAX_SHEET_FETCHES` (62,
+the set's 64 below less td-web's own two) sheets linked and
 imported, `data:` ones among them, counted as they are found, the
 `<link>`s and `<style>` imports in tree order with the page, each
 sheet's imports as it arrives, one past it left out; and imports four

@@ -38,6 +38,257 @@ fn blue() -> V {
     })
 }
 
+#[cfg(test)]
+mod layers {
+    use super::*;
+
+    #[test]
+    fn parent_bounds_do_not_refuse_a_child_alone_or_after_a_sibling() {
+        let a = [ImportScope {
+            parent: 1,
+            child: 2,
+            ordinal: 0,
+            layer: None,
+        }];
+        let b = [ImportScope {
+            parent: 1,
+            child: 3,
+            ordinal: 1,
+            layer: Some("ui"),
+        }];
+        let sibling = Sheet::new(Origin::Author, "").with_imports(2, &a);
+        let child = Sheet::new(Origin::Author, "p{color:red}").with_imports(3, &b);
+        let env = Environment::default();
+        let memory = crate::memory().unwrap();
+        let mut compiler = Compiler::new(&env, &memory).unwrap();
+        compiler.sheet(sibling, &memory).unwrap();
+        compiler.sheet(child, &memory).unwrap();
+        assert_eq!(
+            Compiler::new(&env, &memory)
+                .unwrap()
+                .alone(child, &memory)
+                .unwrap(),
+            None
+        );
+
+        for (head, limit) in [
+            ("@layer x;".repeat(crate::MAX_RULES), "MAX_RULES"),
+            (" ".repeat(crate::MAX_INPUT_BYTES + 1), "MAX_INPUT_BYTES"),
+        ] {
+            let source = format!("{head}@import 'a';@import 'b' layer(ui);");
+            let parent = Sheet::new(Origin::Author, &source).with_imports(1, &[]);
+            for first in [sibling, sibling.with_media(&["print"])] {
+                let (_, refused) =
+                    StyleSet::from_sheets(&[first, child, parent], &env, &memory).unwrap();
+                assert_eq!(refused.len(), 1);
+                let refusal = refused.iter().next().unwrap();
+                assert_eq!((refusal.index, refusal.error), (2, Error::Limit(limit)));
+            }
+        }
+    }
+
+    #[test]
+    fn imported_layer_names_are_charged_and_rolled_back() {
+        let path = [ImportScope {
+            parent: 1,
+            child: 2,
+            ordinal: 0,
+            layer: Some("ui"),
+        }];
+        let source = " ".repeat(crate::MAX_INPUT_BYTES - 1);
+        let oversize = Sheet::new(Origin::Author, &source).with_imports(2, &path);
+        let memory = crate::memory().unwrap();
+        let env = Environment::default();
+        assert_eq!(
+            Compiler::new(&env, &memory)
+                .unwrap()
+                .alone(oversize, &memory)
+                .unwrap(),
+            Some(Error::Limit("MAX_INPUT_BYTES"))
+        );
+
+        let broken = "@layer broken {".repeat(MAX_GROUP_DEPTH + 1);
+        let child = Sheet::new(Origin::Author, &broken).with_imports(2, &path);
+        let other = Sheet::new(
+            Origin::Author,
+            "@layer base{p{color:blue}} @layer ui{p{color:red}}",
+        );
+        let (set, refused) = StyleSet::from_sheets(&[child, other], &env, &memory).unwrap();
+        assert_eq!(refused.len(), 1);
+        let nodes = tree();
+        let element = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        let style = set.compute(&element, None, 16.0, "").unwrap();
+        assert_eq!(style.get(Property::Color), Some(&red()));
+    }
+
+    #[test]
+    fn imported_layer_order_applies_to_pseudo_elements() {
+        use crate::selectors::PseudoElement::{After, Before};
+
+        let path = [ImportScope {
+            parent: 1,
+            child: 2,
+            ordinal: 0,
+            layer: Some("ui"),
+        }];
+        let child = Sheet::new(Origin::Author, "p::before,p::after{content:'x';color:red}")
+            .with_imports(2, &path);
+        let parent = Sheet::new(
+            Origin::Author,
+            "@layer base,ui; @import 'child' layer(ui); \
+             @layer base { #target::before,#target::after{color:blue} }",
+        )
+        .with_imports(1, &[]);
+        let memory = crate::memory().unwrap();
+        let (set, refused) =
+            StyleSet::from_sheets(&[child, parent], &Environment::default(), &memory).unwrap();
+        assert!(refused.is_empty());
+        let nodes = tree();
+        let element = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        let own = set.compute(&element, None, 16.0, "").unwrap();
+        for target in [Before, After] {
+            let style = set
+                .compute_pseudo_with_stats_and_budget(
+                    &element,
+                    target,
+                    &own,
+                    16.0,
+                    &mut ComputeStats::default(),
+                    &memory,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(style.get(Property::Color), Some(&red()));
+        }
+    }
+
+    #[test]
+    fn invalid_css_wide_keywords_cannot_name_layers() {
+        for name in [
+            "default",
+            "initial",
+            "Inherit",
+            "x.unset",
+            "revert",
+            "revert-layer",
+        ] {
+            let css = format!("p{{color:red}} @layer {name}{{p{{color:blue!important}}}}");
+            assert_eq!(
+                compute(&css, "").get(Property::Color),
+                Some(&red()),
+                "{css}"
+            );
+        }
+    }
+
+    #[test]
+    fn entering_layers_does_not_change_origin_order_of_faces() {
+        for suffix in ["", "@layer unused;"] {
+            let author = format!("@font-face{{font-family:App;src:url(author)}} {suffix}");
+            let set = StyleSet::new(&[
+                (Origin::Author, &author),
+                (Origin::UserAgent, "@font-face{font-family:App;src:url(ua)}"),
+            ])
+            .unwrap();
+            assert_eq!(set.font_faces()[0].sources()[0].url(), "ua");
+        }
+    }
+
+    #[test]
+    fn cascade_layers_outrank_specificity_and_reverse_for_important() {
+        for (css, inline) in [
+            ("@layer base, ui; @layer ui {p{color:red}} @layer base{#container p{color:blue}}", ""),
+            ("@layer base, ui; @layer ui{p{color:blue!important}} @layer base{p{color:red!important}} #container p{color:blue!important}", ""),
+            ("@layer base{p{color:blue!important}}", "color:red!important"),
+            ("p{color:red}@layer{#container p{color:blue}}", ""),
+            ("@layer{#container p{color:blue}} @layer{p{color:red}}", ""),
+            ("@layer ui.parts, ui.controls; @layer ui { @layer controls {p{color:red}} } @layer ui.parts{.hot{color:blue}}", ""),
+            ("@layer reset,ui; @layer reset{p{color:blue}} @layer ui{p{color:red} @layer theme{.first{color:blue}}}", ""),
+            ("@layer ui{ @layer one{p{color:red!important}} p{color:blue!important} }", ""),
+            ("@layer x,y; @layer y{p{--c:red}} @layer x{.first{--c:blue}} p{color:var(--c)}", ""),
+            ("@media print{@layer late;} @layer early{p{color:blue}} @layer late{p{color:red}}", ""),
+            ("@layer A{p{color:blue}} @layer a{p{color:red}} @layer A{p{color:blue}}", ""),
+            ("@layer a,; @layer x{p{color:blue}} @layer a {p{color:red}} @layer none, other{p{color:blue}}", ""),
+        ] {
+            assert_eq!(compute(css, inline).get(Property::Color), Some(&red()), "{css}");
+        }
+    }
+
+    #[test]
+    fn failed_import_still_declares_its_layer_when_its_conditions_hold() {
+        for css in [
+            "@import 'bad' layer(low); @layer other{p{color:red}} @layer low{p{color:blue}}",
+            "@import url('bad') layer(low) print; @layer other{p{color:blue}} @layer low{p{color:red}}",
+            "p{} @import 'bad' layer(low); @layer other{p{color:blue}} @layer low{p{color:red}}",
+        ] {
+            assert_eq!(compute(css, "").get(Property::Color), Some(&red()), "{css}");
+        }
+    }
+
+    #[test]
+    fn faces_in_layers_are_ordered_by_layer_then_source() {
+        let css = "@layer first,last; @layer last{@font-face{font-family:App;src:url(z)}} @layer first{@font-face{font-family:App;src:url(a)}}";
+        let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
+        assert_eq!(
+            set.font_faces()
+                .iter()
+                .map(|f| f.sources()[0].url())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+    }
+
+    #[test]
+    fn layer_order_crosses_sheets_but_not_origins_or_failed_sheets() {
+        let nodes = tree();
+        let e = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        let bad = format!(
+            "@layer late; {}{}",
+            "@layer z {".repeat(MAX_GROUP_DEPTH + 1),
+            "}".repeat(MAX_GROUP_DEPTH + 1)
+        );
+        let (set, refused) = StyleSet::from_sheets(
+            &[
+                Sheet::new(Origin::User, "@layer late, early;"),
+                Sheet::new(Origin::Author, &bad),
+                Sheet::new(Origin::Author, "@layer early,late;"),
+                Sheet::new(Origin::Author, "@layer late{p,.first{color:red}}"),
+                Sheet::new(Origin::Author, "@layer early{#container p{color:blue}}"),
+            ],
+            &Environment::default(),
+            &crate::memory().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refused.len(), 1);
+        let indexed = set.compute(&e, None, 16.0, "").unwrap();
+        assert_eq!(indexed.get(Property::Color), Some(&red()));
+        let mut reference = Work {
+            unindexed: true,
+            ..Work::new(&crate::memory().unwrap()).unwrap()
+        };
+        assert_eq!(
+            indexed,
+            set.compute_inner(&e, None, 16.0, "", &mut reference)
+                .unwrap()
+        );
+        let exact = format!(
+            "{}p{{color:red}}{}",
+            "@layer z {".repeat(MAX_GROUP_DEPTH),
+            "}".repeat(MAX_GROUP_DEPTH)
+        );
+        assert_eq!(compute(&exact, "").get(Property::Color), Some(&red()));
+    }
+}
+
 #[test]
 fn every_origin_and_importance_pair_has_the_specified_precedence() {
     let ranks = [

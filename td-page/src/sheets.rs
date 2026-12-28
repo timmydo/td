@@ -178,6 +178,10 @@ pub fn compile(
     }
     for given in cut.kept.iter() {
         let sheet = Sheet::new(Origin::Author, given.text);
+        let sheet = match given.number {
+            Some(number) => sheet.with_imports(number, given.imports()),
+            None => sheet,
+        };
         let sheet = match given.lists() {
             [] => sheet,
             lists => sheet.with_media(lists),

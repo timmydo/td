@@ -1107,6 +1107,10 @@ impl Tree {
         self.tables.title.as_str()
     }
 
+    pub(crate) fn sheet_memory(&self) -> &Budget {
+        self.tables.sheets.budget()
+    }
+
     /// The `style` elements whose type is CSS's and the style sheet
     /// `link`s, in tree order.
     pub fn sheets(&self) -> &[NodeId] {

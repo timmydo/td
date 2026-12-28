@@ -10,6 +10,7 @@ use crate::tree::{Sheet, Tree};
 use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
 use td_charset::sniff;
 use td_charset::{Decoder, Encoding};
+use td_css::cascade::ImportScope;
 use td_html::document::NodeId;
 use td_url::{Reference, Url};
 
@@ -44,8 +45,12 @@ enum Media {
     None,
     /// The `media` attribute of a `style` or `link` element.
     Attribute(NodeId),
-    /// An `@import`'s list, as written.
-    Own(BudgetString),
+    /// An import's media, layer and position in its parent.
+    Import {
+        list: Option<BudgetString>,
+        layer: Option<BudgetString>,
+        ordinal: u32,
+    },
 }
 
 enum State {
@@ -89,7 +94,7 @@ pub struct Tally {
     pub failed: usize,
     /// Left out: past `MAX_SHEET_FETCHES`, `MAX_IMPORT_DEPTH` or the
     /// bytes, an import of a sheet importing it, or an import naming
-    /// `layer` or `supports()`, which td-css does not apply.
+    /// `supports()`, which td-css does not apply.
     pub skipped: usize,
     /// Asked for or still to be, and not come by `STYLE_WAIT`.
     pub late: usize,
@@ -168,7 +173,9 @@ impl Sheets {
     pub fn needed(tree: &Tree) -> bool {
         tree.sheets().iter().any(|&id| match tree.sheet(id) {
             Some(Sheet::Linked { .. }) => true,
-            Some(Sheet::Inline { text, .. }) => imports_in(text) > 0 || unapplied_in(text) > 0,
+            Some(Sheet::Inline { text, .. }) => {
+                imports_in(text, tree.sheet_memory()) > 0 || unapplied_in(text) > 0
+            }
             None => false,
         })
     }
@@ -238,9 +245,9 @@ impl Sheets {
             };
             match tree.sheet(id) {
                 // One that imports nothing is read from the tree.
-                Some(Sheet::Inline { text, .. }) if imports_in(text) > 0 => {
+                Some(Sheet::Inline { text, .. }) if imports_in(text, page) > 0 => {
                     if scripted.is_some_and(|s| !s.inline_imports) {
-                        sheets.tally.skipped += imports_in(text) + unapplied_in(text);
+                        sheets.tally.skipped += imports_in(text, page) + unapplied_in(text);
                         continue;
                     }
                     // Past the count, read from the tree, its imports
@@ -253,7 +260,7 @@ impl Sheets {
                         })
                         .flatten();
                     let Some(at) = made else {
-                        sheets.tally.skipped += imports_in(text) + unapplied_in(text);
+                        sheets.tally.skipped += imports_in(text, page) + unapplied_in(text);
                         continue;
                     };
                     sheets.imports_of(at, 0, text, Some(base), encoding)?;
@@ -430,7 +437,10 @@ impl Sheets {
         encoding: Encoding,
     ) -> Result<(), BudgetError> {
         let mut rest = text;
-        while let Some((import, after)) = next_import(rest) {
+        let mut next = 0;
+        while let Some((import, after)) = next_import(rest, rest.len() == text.len()) {
+            let ordinal = next;
+            next += 1;
             rest = after;
             let import = match import {
                 Prelude::Import(import) => import,
@@ -440,21 +450,36 @@ impl Sheets {
                 }
                 Prelude::Malformed => continue,
             };
-            // Counted before anything of it is copied.
-            if depth >= MAX_IMPORT_DEPTH || self.taken >= MAX_SHEET_FETCHES {
-                self.refuse(Refused::Skipped);
-                continue;
-            }
-            let media = if import.media.is_empty() {
-                Media::None
-            } else {
-                match BudgetString::copy(&self.texts, import.media) {
-                    Ok(list) => Media::Own(list),
+            if let Some(name) = import.layer.filter(|name| !name.is_empty()) {
+                match td_css::cascade::valid_layer_name(name, &self.page) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
                     Err(_) => {
                         self.refuse(Refused::Skipped);
                         continue;
                     }
                 }
+            }
+            // Counted before anything of it is copied.
+            if depth >= MAX_IMPORT_DEPTH || self.taken >= MAX_SHEET_FETCHES {
+                self.refuse(Refused::Skipped);
+                continue;
+            }
+            let keep = |s: &str| BudgetString::copy(&self.texts, s);
+            let (Ok(list), Ok(layer)) = (
+                (!import.media.is_empty())
+                    .then_some(import.media)
+                    .map(keep)
+                    .transpose(),
+                import.layer.map(keep).transpose(),
+            ) else {
+                self.refuse(Refused::Skipped);
+                continue;
+            };
+            let media = Media::Import {
+                list,
+                layer,
+                ordinal,
             };
             let Ok(href) = unescape(import.url, &self.texts) else {
                 self.refuse(Refused::Skipped);
@@ -679,16 +704,43 @@ impl Sheets {
         let mut given = Given {
             text,
             lists: [""; MAX_CHAIN],
+            scopes: [ImportScope {
+                parent: 0,
+                child: 0,
+                ordinal: 0,
+                layer: None,
+            }; MAX_IMPORT_DEPTH as usize],
+            scope_count: 0,
             count: 0,
+            number: Some(at as u32),
             entry: own,
         };
         // Innermost first, then turned about.
+        let mut child = at as u32;
         let mut on = Some(entry);
         while let Some(entry) = on {
             let list = match &entry.media {
                 Media::None => None,
                 Media::Attribute(id) => tree.attribute(*id, "media"),
-                Media::Own(list) => Some(list.as_str()),
+                Media::Import {
+                    list,
+                    layer,
+                    ordinal,
+                } => {
+                    if let (Some(parent), Some(slot)) =
+                        (entry.parent, given.scopes.get_mut(given.scope_count))
+                    {
+                        *slot = ImportScope {
+                            parent,
+                            child,
+                            ordinal: *ordinal,
+                            layer: layer.as_ref().map(BudgetString::as_str),
+                        };
+                        given.scope_count += 1;
+                        child = parent;
+                    }
+                    list.as_ref().map(BudgetString::as_str)
+                }
             };
             if let Some(list) = list {
                 if let Some(slot) = given.lists.get_mut(given.count) {
@@ -702,6 +754,9 @@ impl Sheets {
         }
         if let Some(chain) = given.lists.get_mut(..given.count) {
             chain.reverse();
+        }
+        if let Some(scopes) = given.scopes.get_mut(..given.scope_count) {
+            scopes.reverse();
         }
         visit(given)
     }
@@ -739,6 +794,9 @@ impl Sheets {
 pub struct Given<'a> {
     pub text: &'a str,
     lists: [&'a str; MAX_CHAIN],
+    scopes: [ImportScope<'a>; MAX_IMPORT_DEPTH as usize],
+    scope_count: usize,
+    pub(crate) number: Option<u32>,
     count: usize,
     /// The gathered sheet it is, by index, whose URL its own URLs are
     /// joined against; none for a `style` element's, joined against
@@ -752,7 +810,15 @@ impl<'a> Given<'a> {
         let mut given = Self {
             text,
             lists: [""; MAX_CHAIN],
+            scopes: [ImportScope {
+                parent: 0,
+                child: 0,
+                ordinal: 0,
+                layer: None,
+            }; MAX_IMPORT_DEPTH as usize],
+            scope_count: 0,
             count: 0,
+            number: None,
             entry: None,
         };
         if let (Some(media), Some(slot)) = (media, given.lists.first_mut()) {
@@ -762,6 +828,10 @@ impl<'a> Given<'a> {
         given
     }
 
+    pub(crate) fn imports(&self) -> &[ImportScope<'a>] {
+        self.scopes.get(..self.scope_count).unwrap_or_default()
+    }
+
     pub fn lists(&self) -> &[&'a str] {
         self.lists.get(..self.count).unwrap_or_default()
     }
@@ -769,9 +839,12 @@ impl<'a> Given<'a> {
     /// The bytes td-css counts it as: its text and each media list, a
     /// list at least one.
     pub fn bytes(&self) -> usize {
-        self.lists().iter().fold(self.text.len(), |sum, list| {
-            sum.saturating_add(list.len().max(1))
-        })
+        let own = self.imports().iter().fold(self.text.len(), |sum, scope| {
+            sum.saturating_add(scope.layer.map_or(0, str::len))
+        });
+        self.lists()
+            .iter()
+            .fold(own, |sum, list| sum.saturating_add(list.len().max(1)))
     }
 }
 
@@ -782,6 +855,7 @@ struct Import<'a> {
     url: &'a str,
     /// Its media list as written, outer white space trimmed.
     media: &'a str,
+    layer: Option<&'a str>,
 }
 
 /// CSS's white space.
@@ -883,7 +957,7 @@ fn name_byte(byte: u8) -> bool {
 /// The next `@import` at the head of `text` (CSS Cascade §2: after any
 /// `@charset` and `@layer` statements, before any other rule), read, and
 /// the text after it; `None` once the head ends.
-fn next_import(text: &str) -> Option<(Prelude<'_>, &str)> {
+fn next_import(text: &str, first: bool) -> Option<(Prelude<'_>, &str)> {
     let bytes = text.as_bytes();
     let mut from = 0;
     loop {
@@ -901,7 +975,7 @@ fn next_import(text: &str) -> Option<(Prelude<'_>, &str)> {
             // one, which is invalid, or any other rule.
             End::Block => return None,
         };
-        if name.eq_ignore_ascii_case(b"charset") || name.eq_ignore_ascii_case(b"layer") {
+        if first && (name.eq_ignore_ascii_case(b"charset") || name.eq_ignore_ascii_case(b"layer")) {
             from = after;
             continue;
         }
@@ -914,11 +988,16 @@ fn next_import(text: &str) -> Option<(Prelude<'_>, &str)> {
 }
 
 /// How many sheets `text` imports at its head.
-fn imports_in(text: &str) -> usize {
-    preludes_in(text, |prelude| matches!(prelude, Prelude::Import(_)))
+fn imports_in(text: &str, memory: &Budget) -> usize {
+    preludes_in(text, |prelude| match prelude {
+        Prelude::Import(import) => import.layer.is_none_or(|name| {
+            name.is_empty() || !matches!(td_css::cascade::valid_layer_name(name, memory), Ok(false))
+        }),
+        _ => false,
+    })
 }
 
-/// How many imports at `text`'s head name `layer` or `supports()`.
+/// How many imports at `text`'s head name `supports()`.
 fn unapplied_in(text: &str) -> usize {
     preludes_in(text, |prelude| matches!(prelude, Prelude::Unapplied))
 }
@@ -926,7 +1005,7 @@ fn unapplied_in(text: &str) -> usize {
 fn preludes_in(text: &str, counted: impl Fn(&Prelude<'_>) -> bool) -> usize {
     let mut count = 0;
     let mut rest = text;
-    while let Some((prelude, after)) = next_import(rest) {
+    while let Some((prelude, after)) = next_import(rest, rest.len() == text.len()) {
         count += usize::from(counted(&prelude));
         rest = after;
     }
@@ -936,15 +1015,14 @@ fn preludes_in(text: &str, counted: impl Fn(&Prelude<'_>) -> bool) -> usize {
 /// An `@import`'s prelude, read.
 enum Prelude<'a> {
     Import(Import<'a>),
-    /// Naming `layer` or `supports()`, which td-css does not apply: a
+    /// Naming `supports()`, which td-css does not apply: a
     /// sheet left out.
     Unapplied,
     /// Not an import at all: an invalid rule, passed over.
     Malformed,
 }
 
-/// An `@import`'s prelude read: its URL, then its media list, unless it
-/// names `layer` or `supports()`.
+/// An import's URL, optional layer and media list.
 fn import(prelude: &str) -> Prelude<'_> {
     import_of(prelude).unwrap_or(Prelude::Malformed)
 }
@@ -1001,7 +1079,7 @@ fn import_of(prelude: &str) -> Option<Prelude<'_>> {
         }
     };
     let rest = prelude.get(skip(bytes, after, false)..)?;
-    let named = |word: &[u8]| {
+    let named = |rest: &str, word: &[u8]| {
         rest.as_bytes()
             .get(..word.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(word))
@@ -1011,11 +1089,36 @@ fn import_of(prelude: &str) -> Option<Prelude<'_>> {
                 .copied()
                 .is_some_and(name_byte)
     };
-    if named(b"layer") || named(b"supports") {
+    let (layer, rest) = if named(rest, b"layer") {
+        let bytes = rest.as_bytes();
+        let (layer, at) = if bytes.get(5) == Some(&b'(') {
+            let mut at = 6;
+            while let Some(byte) = bytes.get(at) {
+                match byte {
+                    b')' => break,
+                    b'\\' => at += 2,
+                    b'/' if bytes.get(at + 1) == Some(&b'*') => at = comment_end(bytes, at),
+                    _ => at += 1,
+                }
+            }
+            let name = rest.get(6..at.min(rest.len()))?;
+            if name.is_empty() {
+                return None;
+            }
+            (name, (at + 1).min(rest.len()))
+        } else {
+            ("", 5)
+        };
+        (Some(layer), rest.get(skip(bytes, at, false)..)?)
+    } else {
+        (None, rest)
+    };
+    if named(rest, b"supports") {
         return Some(Prelude::Unapplied);
     }
     Some(Prelude::Import(Import {
         url,
+        layer,
         media: rest.trim_matches(|c: char| c.is_ascii() && space(c as u8)),
     }))
 }
@@ -1322,7 +1425,7 @@ mod tests {
     fn imports(text: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let mut rest = text;
-        while let Some((import, after)) = next_import(rest) {
+        while let Some((import, after)) = next_import(rest, rest.len() == text.len()) {
             rest = after;
             if let Prelude::Import(import) = import {
                 out.push((import.url.to_string(), import.media.to_string()));
@@ -1353,6 +1456,8 @@ mod tests {
                 ("a.css", ""),
                 ("b.css", "screen and (min-width: 1px)"),
                 ("c;d.css", "print"),
+                ("e.css", "screen"),
+                ("g.css", ""),
                 ("h\\).css", ""),
             ])
         );
@@ -1557,6 +1662,119 @@ mod tests {
     }
 
     #[test]
+    fn import_layer_names_match_the_css_grammar() {
+        for name in [" ", "inherit", "revert-layer", "Default", "x..y"] {
+            let markup = format!("<style>@import 'a' layer({name});</style>");
+            let (tree, sheets, _) = page(&markup, "https://example.org/");
+            assert!(!Sheets::needed(&tree));
+            assert_eq!(sheets.tally(), Tally::default());
+        }
+        assert_eq!(imports("@import 'a' layer(open"), pairs(&[("a", "")]));
+    }
+
+    #[test]
+    fn parent_headers_are_charged_to_the_parent_alone() {
+        let head = "@layer x;".repeat(td_css::MAX_RULES + 1);
+        let (tree, mut sheets, budget) = page(
+            &format!("<style>{head}@import 'a' layer(y); @import 'b';</style>"),
+            "https://example.org/",
+        );
+        reply(&mut sheets, "https://example.org/a", "p{color:red}");
+        reply(&mut sheets, "https://example.org/b", "p{color:blue}");
+        let (_, omitted, _) = crate::sheets::compile(
+            &tree,
+            Some(&sheets),
+            true,
+            &crate::sheets::environment(800., 600., 1),
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(omitted.refused, 1);
+    }
+
+    #[test]
+    fn layered_imports_keep_the_order_statement_and_enclose_the_whole_chain() {
+        #[derive(Copy, Clone)]
+        struct P;
+        impl td_css::selectors::Element for P {
+            fn tag_name(&self) -> &str {
+                "p"
+            }
+            fn attribute(&self, _: &str) -> Option<&str> {
+                None
+            }
+            fn parent(&self) -> Option<Self> {
+                None
+            }
+            fn previous_sibling(&self) -> Option<Self> {
+                None
+            }
+            fn next_sibling(&self) -> Option<Self> {
+                None
+            }
+            fn first_child(&self) -> Option<Self> {
+                None
+            }
+            fn has_text(&self) -> bool {
+                true
+            }
+            fn is_link(&self) -> bool {
+                false
+            }
+        }
+        for (markup, outer, inner) in [
+            ("@import 'http://example.org/blocked' layer(low); @import 'a' layer(high); @layer low{p{color:blue}}", "@import 'b';", "p{color:red}"),
+            (
+                "@layer base, ui; @import 'a' layer(ui) screen; @layer base{p{color:blue}}",
+                "@import 'b' layer(x);",
+                "p{color:red}",
+            ),
+            (
+                "@layer ui,base; @import 'a' layer(ui); @layer base{p{color:blue!important}}",
+                "@import 'b';",
+                "p{color:red!important}",
+            ),
+            (
+                "@import 'a' layer; @layer x{p{color:blue!important}}",
+                "@import 'b'; p{color:red!important}",
+                "p{color:blue!important}",
+            ),
+            (
+                "@import 'a' layer(x.y); @layer x{p{color:blue!important}}",
+                "@import 'b';",
+                "p{color:red!important}",
+            ),
+        ] {
+            let (tree, mut sheets, budget) = page(
+                &format!("<style>{markup}</style><p>hi"),
+                "https://example.org/",
+            );
+            reply(&mut sheets, "https://example.org/a", outer);
+            reply(&mut sheets, "https://example.org/b", inner);
+            let (set, omitted, _) = crate::sheets::compile(
+                &tree,
+                Some(&sheets),
+                true,
+                &crate::sheets::environment(800., 600., 1),
+                &budget,
+            )
+            .unwrap();
+            assert_eq!(omitted.count(), 0);
+            let computed = set.compute(&P, None, 16.0, "").unwrap();
+            assert_eq!(
+                computed.get(td_css::Property::Color),
+                Some(&td_css::ComputedValue::Color(td_css::values::Color {
+                    red: 255,
+                    green: 0,
+                    blue: 0,
+                    alpha: 255
+                })),
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
     fn imports_stand_at_their_rules_place_under_their_chains_media() {
         let (tree, mut sheets, _budget) = page(
             "<base href=/css/><style media=screen>@import 'a.css' print; s{}</style>\
@@ -1596,7 +1814,7 @@ mod tests {
 
     #[test]
     fn imports_td_css_does_not_apply_are_counted_left_out() {
-        let unapplied = "@import 'l.css' layer; @import url(s.css) supports(display:grid);";
+        let unapplied = "@import 'l.css' layer(x) supports(display:flex); @import url(s.css) supports(display:grid);";
         let skipped = |skipped| Tally {
             skipped,
             ..Tally::default()
