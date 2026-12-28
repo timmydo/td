@@ -500,15 +500,23 @@ that window in the mailbox the send creates in and in Sent
 (`Email/query` by mailbox and time) say: one carrying the Message-ID and
 no longer a draft where it was made (filed to Sent by a server that
 keeps no submissions) went, and is the answer, "none on record" as its
-submission; one still a draft where it was made never went, so it is
-removed and the draft is sent afresh, as it is when no copy is there.
+submission; one still a draft where it was made is removed, but only
+while it is still a draft there, and the submissions are read once more:
+if none sent it, the draft is sent afresh. When no copy is there, the
+server may still be at work on the attempt, so the draft is sent afresh
+only two minutes after it, and until then refused with the seconds that
+are left. When a message sent in that window was deleted since, it may
+have been that one: the send is refused, naming the record, for the
+person to decide.
 Only those two mailboxes are read, so a copy delivered to this account
 is never touched. (A query by the Message-ID header would name the copy
 directly, but servers answer that filter as they please: Stalwart
 matches nothing by it, so nothing here rests on it.) The attempt is
 recorded beside the draft before the request goes
-(`td-mail-draft-ID.eml.lost`, private: the Message-ID, when, and the
-identity) and removed when the server refuses it or when the draft,
+(`td-mail-draft-ID.eml.lost`, private: the Message-ID, when, the
+identity, the folders the send creates in and files to, and, when the
+clock was set back since, `waits-since`, from when the two minutes count
+instead) and removed when the server refuses it or when the draft,
 sent, is retired to `sent` (a draft outside a `drafts` directory, which
 is never retired, has its record removed once the server answers that
 it went), so an answer lost to td-mail ending
