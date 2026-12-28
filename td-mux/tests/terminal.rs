@@ -21,6 +21,8 @@ use std::{
 use td_fs::TempDir;
 use td_pty::{ChildCommand, Output, Pty};
 
+#[path = "terminal/connect.rs"]
+mod connect;
 #[path = "terminal/reconnect.rs"]
 mod reconnect;
 

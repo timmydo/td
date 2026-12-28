@@ -43,21 +43,42 @@ pub fn attach(name: &str, stream: UnixStream) -> Result<()> {
     relay(terminal()?, name, |size| ask(stream, b'A', size))
 }
 
-/// Enters the session, from whichever terminal has it, or starts it.
-pub fn open(name: &str, target: &str) -> Result<()> {
+/// Its display would draw itself, with no terminal left to stop it from.
+fn outside(name: &str) -> Result<()> {
     if env::var_os(crate::INSIDE).is_some_and(|inside| inside == name) {
-        // Its display would draw itself, with no terminal left to stop it from.
         return Err("this terminal is inside that session".into());
     }
+    Ok(())
+}
+
+/// Whether there is no session, as against one that could not be entered.
+fn none(outcome: &Result<()>) -> bool {
+    matches!(outcome, Err(Error::System(e)) if matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ))
+}
+
+/// Enters the session, from whichever terminal has it. It starts none.
+pub fn enter(name: &str) -> Result<()> {
+    outside(name)?;
+    let outcome = relay(terminal()?, name, |size| take(name, size));
+    if none(&outcome) {
+        return Err(
+            "there is no session of that name here: `td-mux list` shows those there are".into(),
+        );
+    }
+    outcome
+}
+
+/// Enters the session, from whichever terminal has it, or starts it.
+pub fn open(name: &str, target: &str) -> Result<()> {
+    outside(name)?;
     // It can end, or another terminal start it, between the two.
     for _ in 0..3 {
-        match relay(terminal()?, name, |size| take(name, size)) {
-            Err(Error::System(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) => {}
-            other => return other,
+        let entered = relay(terminal()?, name, |size| take(name, size));
+        if !none(&entered) {
+            return entered;
         }
         match start(name, target) {
             Err(Error::Refusal(why)) if why.trim_ascii_end() == wire::EXISTS.as_bytes() => {}

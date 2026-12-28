@@ -9,6 +9,7 @@ pub fn recipe() -> Recipe {
             "td-mux-core",
             "td-pty",
             "td-fs",
+            "td-remote",
             "td-vt",
             "td-alloc",
             "td-std",

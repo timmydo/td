@@ -2,20 +2,10 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod link;
 mod redraw;
+pub use link::task;
 pub use redraw::{draw, BLANK, ENTER, LEAVE};
-
-/// A task is a single ordinary filename and safe to print in a listing.
-pub fn task(name: &str) -> bool {
-    name.len() <= 32
-        && name
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-}
 
 /// The largest grid, which costs nothing until a window has it: storage is
 /// by the grid a session is at. An 8K screen in a five by ten pixel font has

@@ -12,6 +12,7 @@ td-alloc = { path = "../td-alloc" }
 td-fs = { path = "../td-fs" }
 td-mux-core = { path = "../td-mux-core" }
 td-pty = { path = "../td-pty" }
+td-remote = { path = "../td-remote" }
 td-vt = { path = "../td-vt" }
 
 [package.metadata.td-gate]

@@ -30,6 +30,10 @@ impl Drop for Daemon {
 
 impl Daemon {
     pub(super) fn start(home: &Home, name: &str) -> Self {
+        Self::with_shell(home, name, Path::new("/bin/sh"))
+    }
+
+    pub(super) fn with_shell(home: &Home, name: &str, shell: &Path) -> Self {
         let bin = programs();
         let dir = home.0.path();
         for key in ["client", name] {
@@ -63,7 +67,7 @@ impl Daemon {
                 .args(["--single-user", "tester"])
                 .env_clear()
                 .env("HOME", dir)
-                .env("SHELL", "/bin/sh")
+                .env("SHELL", shell)
                 .current_dir(dir)
                 .stderr(fs::File::create(&log).unwrap())
                 .spawn()

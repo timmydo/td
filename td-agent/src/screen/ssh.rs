@@ -1,9 +1,8 @@
 //! Only literal Host names from the answering user's own client config.
 //! Never expand includes, resolve destinations or run the SSH client.
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use td_alloc::Alloc;
+use td_remote::aliases::{aliases, owned, Config};
 
 pub(super) struct Query<'a> {
     spoken: &'a str,
@@ -43,33 +42,20 @@ impl<'a> Query<'a> {
         }
         let mut path = [0; 4096];
         let dir = td_alloc::format_into(&mut path, format_args!("{}/.ssh", home.to_str()?)).ok()?;
-        let uid = std::fs::metadata("/proc/self").ok()?.uid();
-        let safe =
-            |m: &std::fs::Metadata| (m.uid() == uid || m.uid() == 0) && m.mode() & 0o022 == 0;
         let meta = std::fs::symlink_metadata(dir).ok()?;
-        if !meta.is_dir() || !safe(&meta) {
+        if !meta.is_dir() || !owned(&meta) {
             return None;
         }
         let mut name = [0; 4096];
         let file = td_alloc::format_into(&mut name, format_args!("{dir}/config")).ok()?;
-        let (mut input, meta) = td_fs::open_real_file(Path::new(file), "SSH configuration").ok()?;
-        // Match td-ssh's file budget and refuse growth while reading.
-        if !safe(&meta) || meta.len() > 1024 * 1024 {
-            return None;
-        }
-        let mut bytes = td_alloc::filled_vec(a, meta.len() as usize, 0u8).ok()?;
-        input.read_exact(&mut bytes).ok()?;
-        if input.read(&mut [0]).ok()? != 0 {
-            return None;
-        }
-        self.page(a, std::str::from_utf8(&bytes).ok()?)
+        let config = Config::open(Path::new(file)).ok()?;
+        let mut bytes = td_alloc::filled_vec(a, config.size(), 0u8).ok()?;
+        self.page(a, config.read(&mut bytes).ok()?)
     }
 
     fn page(&self, a: &Alloc, config: &str) -> Option<String> {
         let mut out = td_alloc::string_in(a, "\nUntrusted SSH aliases (names only)\n").ok()?;
-        let names = config
-            .lines()
-            .flat_map(aliases)
+        let names = aliases(config)
             .filter(|name| self.spoken.is_empty() || spelling(name).eq(spelling(self.spoken)));
         let mut count = self.offset;
         for name in names.skip(self.offset) {
@@ -97,43 +83,6 @@ fn spelling(text: &str) -> impl Iterator<Item = u8> + '_ {
     text.bytes()
         .filter(u8::is_ascii_alphanumeric)
         .map(|b| b.to_ascii_lowercase())
-}
-
-fn aliases(line: &str) -> impl Iterator<Item = &str> {
-    let line = line.trim();
-    let value = line
-        .split_at_checked(4)
-        .filter(|(key, rest)| {
-            key.eq_ignore_ascii_case("Host") && rest.starts_with([' ', '\t', '='])
-        })
-        .map(|(_, rest)| rest.trim_start())
-        .unwrap_or_default();
-    let value = value.strip_prefix('=').unwrap_or(value);
-    // Keep a quoted token together even if it contains spaces.
-    let mut quoted = false;
-    value
-        .split(move |c: char| {
-            if c == '"' {
-                quoted = !quoted;
-            }
-            !quoted && c.is_ascii_whitespace()
-        })
-        .take_while(|word| !word.starts_with('#'))
-        .filter_map(|word| {
-            let name = word
-                .strip_prefix('"')
-                .and_then(|w| w.strip_suffix('"'))
-                .unwrap_or(word);
-            (name.len() <= 255
-                && name
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
-            .then_some(name)
-        })
 }
 
 #[cfg(test)]

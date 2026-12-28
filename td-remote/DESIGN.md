@@ -49,6 +49,19 @@ denied`, not a broken pipe. Another machine's words reach a window through
 `printable`, one line with its controls and its invisible format characters,
 bidirectional overrides among them, replaced.
 
+## Names in the ssh configuration
+
+`aliases` reads the machines a person has named: the words written out on the
+`Host` lines of one configuration file, of letters, digits and `. - _` with a
+letter or digit first. td-agent lists them for its answering model, and td-mux
+holds a [link to a session](../td-mux/DESIGN.md#a-link-to-a-session) to them.
+Patterns, negations and other keywords give nothing, no `Include` is followed
+and no ssh runs. The file is a regular one of the caller's or root's that
+nobody else can write, as ssh asks, of at most the 1 MiB td-ssh reads. It is
+read into the caller's storage, and one that changes meanwhile is refused. A
+symbolic link is not followed: a caller for whom one is good, as td-mux, since
+the person put it there and ssh follows it, resolves the path first.
+
 ## Handshake
 
 The hello starts with the magic `td-remote 1\n`, then one frame holding a

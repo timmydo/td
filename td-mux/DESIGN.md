@@ -112,6 +112,69 @@ wakes in a bag takes nothing from the desk. `IgnoreUnknown` lets stock
 `open` refuses inside the session it names, which would draw itself. A
 session's programs see its name as `TD_MUX`.
 
+`td-mux open TASK` alone does the same for a session that is there and starts
+none, for a caller that knows a name and no more. It ends with status 2 if it
+cannot enter.
+
+### A link to a session
+
+`td-mux connect HOST TASK` brings this terminal into a session on another
+machine without a `Host` block for each one, and `td-mux connect HOST` logs in
+there. A whole link serves as the one argument too:
+
+```text
+td-mux connect box work
+td-mux connect td-mux://box/work
+```
+
+A link may come from any web page, so it names a machine and a session and
+nothing else. It is exactly `td-mux://HOST/TASK` or `td-mux://HOST`. `TASK` is
+a task name as below and `HOST` is held to the same characters: ASCII letters,
+digits, dots, dashes and underscores, the first a letter or digit, and at most
+64 of them, since a person who is asked about it must see it whole on one line.
+A machine with a longer name takes a second, shorter one on its `Host` line.
+Anything else is refused as it stands: no escape is decoded, no space taken
+off and no other case of the scheme read. So there is no user, port, option or
+command in a link, and neither name can be an option of a program's.
+`td_mux_core::link` is the one parser, and `link_table.rs` beside it the forms
+that each program using it admits and refuses in its tests.
+
+`HOST` must be written out on a `Host` line of the person's own
+`~/.ssh/config`, in any case, as ssh compares it. A pattern does not name a
+machine, and an `Include` is not followed
+([td-remote](../td-remote/DESIGN.md#names-in-the-ssh-configuration)). For one
+that is not there no ssh starts, and `connect` prints the lines to add. It gets
+no address from the link, so a page cannot lead anyone to a machine of its own.
+
+ssh, from the `PATH`, is then given exactly this, or `-- HOST` for a login:
+
+```text
+ssh -t -o "RemoteCommand=td-mux open TASK" -- HOST
+```
+
+- The option stands before the `RemoteCommand` a `Host` block may have, beside
+  which ssh would refuse a command after the host. The person's `Reconnect yes`
+  serves it. A login without a session is the one `ssh HOST` gives, with
+  whatever their configuration says.
+- Nothing about keys or host keys is set: ssh asks and refuses as it does by
+  hand.
+- `HOST` is one argument of a program started without a shell. `TASK` is a
+  word of the line that sshd gives the far login shell, there being no other
+  form for a command in ssh. **It is safe there because of its characters**:
+  none is special to a shell in any position, the first keeps it from being an
+  option, a pattern or a home, and it stands after two fixed words, where no
+  shell looks for a keyword or an alias. A character is added to the task
+  grammar only if all of that stays true.
+
+The session is taken from another terminal that has it, as `open` always does.
+`connect` ends with ssh's status, or 1 if it started none. From the status it
+also says what a far shell cannot: 127 is a machine without td-mux on the
+`PATH` that sshd gives a command, and 1 a td-mux from before `open TASK`, which
+wants td updated there. `--hold`, for a window that would close with it, waits
+for Enter after a failure so that its last words can be read. A login that ends
+with the status of its last command counts as one; an end by Ctrl-C, 130, does
+not.
+
 ### Already isolated Linux hosts
 
 `td-mux new issue-42 --here` explicitly starts `/bin/sh -i` in the current
@@ -214,9 +277,9 @@ To exercise direct SSH as well, set `TD_MUX_SSH_BIN` to the absolute
 directory containing td-ssh, td-sshd and td-ssh-keygen and append
 `-- --include-ignored`. That fixture uses loopback, a private disposable
 home and temporary keys. It kills the SSH client and reconnects to the
-original shell, and has td-ssh reconnect by itself over a relay that
-stops passing bytes on: twice in a row, with two terminals, with another
-host key at the address, twenty times, and after five minutes. The last
-two take minutes: leave them out with
+original shell, enters a session by a link, and has td-ssh reconnect by
+itself over a relay that stops passing bytes on: twice in a row, with two
+terminals, with another host key at the address, twenty times, and after
+five minutes. The last two take minutes: leave them out with
 `--skip twenty_lost --skip after_five`. No provider CLI or deployed
 worker is needed.

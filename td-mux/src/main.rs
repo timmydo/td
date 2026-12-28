@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod connect;
 mod runtime;
 mod server;
 mod wire;
@@ -14,8 +15,9 @@ use std::{
 };
 use td_alloc::{Alloc, Reservations};
 
-const USAGE:&str = "usage: td-mux open TASK SANDBOX | open TASK --here | new TASK SANDBOX | new TASK --here | attach TASK | list | detach TASK | stop TASK | console
-  open enters TASK, taking it from any other terminal, and starts it if there is none.
+const USAGE:&str = "usage: td-mux connect HOST [TASK] | connect td-mux://HOST[/TASK] | open TASK | open TASK SANDBOX | open TASK --here | new TASK SANDBOX | new TASK --here | attach TASK | list | detach TASK | stop TASK | console
+  connect enters TASK on HOST, a name in ~/.ssh/config, or logs in there without one.
+  open enters TASK, taking it from any other terminal. With SANDBOX or --here it starts one if there is none.
   console serves one binary list or attachment request as an SSH forced command.
   --here starts /bin/sh -i here with your current authority. Supply isolation first.
   Ctrl-] then d detaches, u/n page back/forward, r redraws, Ctrl-] sends Ctrl-].";
@@ -113,6 +115,7 @@ fn run(admission: &impl Reservations) -> Result<()> {
     let dial = || runtime::Directory::open(name)?.dial(name);
     match command {
         "attach" => client::attach(name, dial()?),
+        "open" => client::enter(name),
         "stop" => wire::control(dial()?, b'S'),
         "detach" => wire::control(dial()?, b'D'),
         _ => Err(USAGE.into()),
@@ -142,13 +145,26 @@ fn selftest(admission: &impl Reservations) -> Result<()> {
     Ok(())
 }
 
+/// How `open TASK` alone fails, apart from the 1 of a td-mux that has no such
+/// form, so that `connect` can tell a person which it was.
+const NOT_ENTERED: u8 = 2;
+
 fn main() -> ExitCode {
     let admission = Alloc::UNLIMITED;
+    let mut words = env::args_os().skip(1);
+    let command = words.next();
+    if command.as_ref().is_some_and(|word| word == "connect") {
+        return connect::main(&admission, words);
+    }
     match run(&admission) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(io::stderr(), "td-mux: {error}");
-            ExitCode::FAILURE
+            if command.is_some_and(|word| word == "open") && words.count() == 1 {
+                ExitCode::from(NOT_ENTERED)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

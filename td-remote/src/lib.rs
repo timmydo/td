@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aliases;
 mod client;
 pub mod codec;
 mod error;

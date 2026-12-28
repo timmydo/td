@@ -25,7 +25,7 @@ td-https-source td-https td-acme,td-alloc,td-calendar,td-civil,td-crypto,td-fs,t
 td-install-vm-test-source td-install-vm-test
 td-mail-source td-mail td-charset,td-calendar,td-civil,td-civil-std,td-css,td-dom,td-encoding,td-fetch-client,td-fetch-protocol,td-fs,td-html,td-json,td-kv,td-kv-format,td-layout,td-math,td-page,td-picture,td-svg,td-svg-paint,td-av1,td-avif,td-gif,td-jpeg,td-png,td-webp,engine,td-inflate,td-regex,td-toml,td-std,td-alloc,td-draw,td-vt,td-widgets,td-keyboard,td-ui,td-font,td-coverage,td-pixels,td-unicode,td-url,td-test-compositor
 td-mixer-source td-mixer td-alloc,td-fs,td-mixer-model,td-pulse,td-pulse-protocol,td-draw,td-vt,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std
-td-mux-source td-mux td-mux-core,td-pty,td-fs,td-vt,td-alloc,td-std
+td-mux-source td-mux td-mux-core,td-pty,td-fs,td-remote,td-vt,td-alloc,td-std
 td-net-source net engine,td-alloc,td-inflate,td-std,td-fs,td-calendar,td-primitives,td-tls-provider,td-fetch-protocol,td-h1,td-h2,td-url
 td-news-source td-news td-calendar,td-civil,td-civil-std,td-fetch-client,td-fetch-protocol,td-fs,td-html,td-json,td-kv,td-kv-format,td-toml,td-std,td-alloc,td-draw,td-vt,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math
 td-open-source td-open td-busd,td-secret
