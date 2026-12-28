@@ -1041,7 +1041,8 @@ fn warm_clone_and_review_pages_are_bounded() {
         ("approvals td.git", 86, 87),
         ("builders td.git", 9, 6),
         ("checks td.git all", 80, 87),
-        ("landing-log td.git", 6, 7),
+        // One of them for the one landing: who approved it.
+        ("landing-log td.git", 7, 7),
     ] {
         let mut ask = f.command(&["ssh", "repo", "td.git", "reader"]);
         ask.env("SSH_ORIGINAL_COMMAND", request);

@@ -29,7 +29,7 @@ fn say(f: &Fixture, text: &str) {
 }
 
 /// The operator's comment, and whether it was taken.
-fn tell(f: &Fixture, words: &[&str], text: &str) -> bool {
+pub(in crate::inbox::integrate) fn tell(f: &Fixture, words: &[&str], text: &str) -> bool {
     use std::io::Write;
     let mut child = f
         .command(&[&["comment", "repo"], words].concat())

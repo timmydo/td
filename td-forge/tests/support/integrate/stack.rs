@@ -1,6 +1,8 @@
 //! PRs on top of other open PRs.
 use super::*;
 
+#[path = "agents.rs"]
+mod agents;
 #[path = "below.rs"]
 mod below;
 #[path = "by_name.rs"]

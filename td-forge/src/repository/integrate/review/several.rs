@@ -159,7 +159,7 @@ fn approve(
     result: &str,
 ) -> Came {
     use standing::Refused;
-    match standing::create(admission, path, ticket, result, actor) {
+    match standing::create(admission, path, ticket, result, actor, |_| Ok(())) {
         Ok(Ok(given)) if given.stands => Came::Stood,
         Ok(Ok(_)) => Came::Approved,
         Ok(Err(Refused::Landed)) => Came::Landed,

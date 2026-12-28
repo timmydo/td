@@ -314,7 +314,7 @@ fn a_pass_needs_no_override_and_a_review_that_waits_is_named() {
         assert!(said.ends_with(&want), "{said}");
         let log = f.run(&["landing-log", "repo"]);
         assert!(
-            !log.contains("override") && log.ends_with(" held\n"),
+            !log.contains("override") && log.ends_with(" held -\n"),
             "{log}"
         );
     }

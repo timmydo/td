@@ -2,10 +2,12 @@
 //! branch once its checks pass and an agent's review allows it, whatever
 //! is pushed to it meanwhile.
 use super::*;
+mod agents;
 mod compare;
 mod line;
 mod policy;
 mod waits;
+pub(super) use agents::{Judged, Waiting, ACTOR as BY_POLICY};
 pub(super) use compare::{Contents, Delta, Fresh};
 pub(super) use line::{again, awaited, front, hold, line, release, Place};
 use opinion::wanted::Progress;
@@ -29,6 +31,8 @@ pub(super) struct Consent {
     size: u64,
     /// Kept out of the line, by the owner or by what is `beyond`.
     pub(super) held: bool,
+    /// By the owner.
+    kept_out: bool,
     /// The current candidate has commits of another PR that the owner has not
     /// seen in it.
     pub(super) beyond: bool,
@@ -56,7 +60,7 @@ impl Consent {
         if bytes::<16>(r, 3)? != *epoch {
             return Ok(None);
         }
-        let held = stack::flag(r, 8)?;
+        let kept_out = stack::flag(r, 8)?;
         let beyond = stack::flag(r, 13)?;
         Ok(Some(Self {
             id: bytes(r, 0)?,
@@ -67,7 +71,8 @@ impl Consent {
             at_ms: number(r, 5)?,
             change: bytes(r, 6)?,
             size: number(r, 7)?,
-            held: held || beyond,
+            held: kept_out || beyond,
+            kept_out,
             beyond,
             foreign: stack::flag(r, 14)?,
             unseen: Vec::new(),
@@ -81,6 +86,26 @@ impl Consent {
 
     pub(super) fn fronted(&self) -> bool {
         self.front_ms != 0
+    }
+
+    /// Whether main's policy gave it, not the owner.
+    pub(super) fn by_policy(&self) -> bool {
+        self.actor.as_str() == BY_POLICY
+    }
+}
+
+/// What ended an approval by the policy where the owner gave their own, and
+/// where they held it. No person has a name with a space.
+const BY_OWNERS: &str = "owner's approval";
+const ON_HOLD: &str = "policy on hold";
+
+/// Who an approval is by, or who ended it, as a sentence has it.
+pub(super) fn person(actor: &str) -> &str {
+    match actor {
+        BY_POLICY => "the policy",
+        BY_OWNERS => "the owner, who gave their own approval",
+        ON_HOLD => "the policy, while it was on hold",
+        actor => actor,
     }
 }
 
@@ -638,6 +663,8 @@ pub(super) struct Approved {
     prepared: u64,
     /// It has an approval that stands.
     pub(super) stands: bool,
+    /// The policy's, which one by the owner takes the place of.
+    policy: Option<[u8; 32]>,
 }
 
 /// Which commits a candidate selects: after the first, up to the second.
@@ -663,6 +690,7 @@ fn target(
     db: &mut Db<'_>,
     seen: &[u8; 32],
     result: &str,
+    actor: &str,
 ) -> Result<Result<Approved, Refused>, Failure> {
     let epoch = db.ready.store_epoch;
     let args = [Arg::Value(Bytes(seen)), Arg::Value(Bytes(&epoch))];
@@ -722,9 +750,12 @@ fn target(
             _ => (),
         }
     }
-    let mut stands = false;
+    let (mut stands, mut policy) = (false, None);
     db.query("standing_for", &[Arg::Value(Text(&topic))], |r| {
-        stands = Consent::read(admission, &r, &epoch)?.is_some();
+        if let Some(consent) = Consent::read(admission, &r, &epoch)? {
+            stands = actor == BY_POLICY || !consent.by_policy();
+            policy = Some(consent.id).filter(|_| !stands);
+        }
         Ok(())
     })?;
     Ok(Ok(Approved {
@@ -733,6 +764,7 @@ fn target(
         page,
         prepared: sequence,
         stands,
+        policy,
     }))
 }
 
@@ -790,24 +822,32 @@ fn settle<D>(
 }
 
 /// Approve the branch of a candidate the owner saw, once and for all. An
-/// approval that stands is left as it is, with its place in the line.
+/// approval that stands is left as it is, with its place in the line, but
+/// for one by the policy, which ends sooner than the owner's. `still` fails
+/// where what the approval rests on is no longer so; no ref moves and no
+/// candidate is made between that look and the approval.
 pub(super) fn create(
     admission: &impl Reservations,
     path: &Path,
     seen: &[u8; 32],
     result: &str,
     actor: &str,
+    still: impl Fn(&mut Db<'_>) -> Result<(), Failure>,
 ) -> Result<Result<Approved, Refused>, Failure> {
     let first = connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| target(admission, db, seen, result))
+        db.snapshot(|db| target(admission, db, seen, result, actor))
     })?;
     let ticket = match first {
         Err(refused) => return Ok(Err(refused)),
         Ok(target) if target.stands => return Ok(Ok(target)),
         Ok(target) => target.ticket,
     };
-    let record = kept(admission, path, &ticket)?;
+    // Nobody saw what the policy approves, so there is nothing to compare.
+    let record = match actor {
+        BY_POLICY => td_alloc::copy_vec(admission, compare::NOTHING).map_err(Error::from)?,
+        _ => kept(admission, path, &ticket)?,
+    };
     let mut id = [0u8; 32];
     td_primitives::random::fill(&mut id).map_err(|_| io::Error::other("approval ID"))?;
     let at_ms = checks::timestamp_ms();
@@ -816,35 +856,51 @@ pub(super) fn create(
         let digest = reports::retain(admission, objects.external(), &record)?;
         let epoch = db.ready.store_epoch;
         let guard = db.statement("guard_generation")?;
+        let cancel = db.statement("cancel_consent")?;
         let stand = db.statement("stand")?;
         let read = |db: &mut Db<'_>| {
             db.snapshot(|db| {
-                let target = target(admission, db, seen, result)?;
+                still(db)?;
+                let target = target(admission, db, seen, result, actor)?;
                 Ok((target, current(db)?.1))
             })
         };
         settle(db, read, |db, target, previous| {
-            db.txn(&[
-                CallIn {
-                    statement: guard,
-                    args: &[Arg::Value(Uint(previous))],
-                },
-                CallIn {
-                    statement: stand,
-                    args: &[
-                        Arg::Value(Bytes(&id)),
-                        Arg::Value(Bytes(&ticket)),
-                        Arg::Value(Text(&target.topic)),
-                        Arg::Value(Bytes(&epoch)),
-                        Arg::Value(Text(actor)),
-                        Arg::Value(Uint(at_ms)),
-                        Arg::Value(Bytes(&digest)),
-                        Arg::Value(Uint(record.len() as u64)),
-                        Arg::Value(Uint(target.prepared)),
-                        Arg::Value(Bytes(&target.page.unwrap_or_default())),
-                    ],
-                },
-            ])
+            let guard = CallIn {
+                statement: guard,
+                args: &[Arg::Value(Uint(previous))],
+            };
+            let page = target.page.unwrap_or_default();
+            let args = [
+                Arg::Value(Bytes(&id)),
+                Arg::Value(Bytes(&ticket)),
+                Arg::Value(Text(&target.topic)),
+                Arg::Value(Bytes(&epoch)),
+                Arg::Value(Text(actor)),
+                Arg::Value(Uint(at_ms)),
+                Arg::Value(Bytes(&digest)),
+                Arg::Value(Uint(record.len() as u64)),
+                Arg::Value(Uint(target.prepared)),
+                Arg::Value(Bytes(&page)),
+            ];
+            let stand = CallIn {
+                statement: stand,
+                args: &args,
+            };
+            let Some(policy) = &target.policy else {
+                return db.txn(&[guard, stand]);
+            };
+            // The owner did not cancel it: that would keep the policy away.
+            let ended = [
+                Arg::Value(Bytes(policy)),
+                Arg::Value(Text(BY_OWNERS)),
+                Arg::Value(Uint(at_ms)),
+            ];
+            let cancel = CallIn {
+                statement: cancel,
+                args: &ended,
+            };
+            db.txn(&[guard, cancel, stand])
         })
     })
 }
@@ -1234,17 +1290,19 @@ fn waits(failure: &Failure) -> bool {
     )
 }
 
-/// One automatic landing pass over the active standing approvals: ask for
-/// the reviews they lack and, in the order of the line, land at most one
-/// whose checks and review allow it; while a group is open, none but its
-/// next branch. Main then moved, so the caller prepares again before the
-/// next. Whether it landed one.
+/// One automatic landing pass: let main's policy give and end its approvals,
+/// ask for the reviews that approved branches lack and, in the order of the
+/// line, land at most one whose checks and review allow it; while a group is
+/// open, none but its next branch. Main then moved, so the caller prepares
+/// again before the next. Whether it landed one.
 pub(super) fn pass(
     admission: &(impl Reservations + Sync),
     path: &Path,
     retries: &mut Retries,
+    judged: &mut Judged,
     mut out: impl Write,
 ) -> Result<bool, Failure> {
+    agents::approve(admission, path, judged, &mut out)?;
     order::make_way(admission, path)?;
     let line = connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
@@ -1259,7 +1317,7 @@ pub(super) fn pass(
         return Ok(false);
     }
     for Mark { consent, .. } in &line {
-        match one(admission, path, consent, &turn, retries, &mut out) {
+        match one(admission, path, consent, &turn, (retries, judged), &mut out) {
             Ok(false) => {}
             Ok(true) => {
                 out.flush()?;
@@ -1284,7 +1342,7 @@ fn one(
     path: &Path,
     consent: &Consent,
     turn: &group::Turn,
-    retries: &mut Retries,
+    (retries, judged): (&mut Retries, &Judged),
     out: &mut impl Write,
 ) -> Result<bool, Failure> {
     let ready = connect(|db| {
@@ -1335,6 +1393,13 @@ fn one(
                 }
                 _ => None,
             };
+            // A push, or the owner's word, came after the policy approved it.
+            if proof.is_some()
+                && consent.by_policy()
+                && !judged.stands(admission, db, &consent.topic, &ticket)?
+            {
+                return Ok(None);
+            }
             Ok(proof.map(|proof| Ready {
                 ticket,
                 checks,
@@ -1568,9 +1633,16 @@ pub(super) fn consent(
     ticket: &[u8; 32],
     result: &str,
 ) -> Result<bool, Failure> {
-    create(admission, path, ticket, result, overrides::CLI_ACTOR)?
-        .map(|given| given.stands)
-        .map_err(|refused| Failure::Review(refused.why()))
+    create(
+        admission,
+        path,
+        ticket,
+        result,
+        overrides::CLI_ACTOR,
+        |_| Ok(()),
+    )?
+    .map(|given| given.stands)
+    .map_err(|refused| Failure::Review(refused.why()))
 }
 
 pub(super) const COMMANDS: &[&str] = &[
@@ -1616,7 +1688,8 @@ pub(super) fn run(
         ("resume-landing", (None, None, None)) => resume_landing(path, None, overrides::CLI_ACTOR),
         ("standing-approvals", (None, None, None)) => list(admission, path, out),
         ("land-ready", (None, None, None)) => {
-            pass(admission, path, &mut Retries::default(), out).map(|_| ())
+            let (mut retries, mut judged) = (Retries::default(), Judged::default());
+            pass(admission, path, &mut retries, &mut judged, out).map(|_| ())
         }
         ("landing-policy", (None, None, None)) => policy::show(admission, path, out),
         _ => Err(Failure::Usage),
@@ -1687,6 +1760,7 @@ mod tests {
                 page: None,
                 prepared: 0,
                 stands,
+                policy: None,
             })
         };
         // How each write ends, what each read finds and what is said.

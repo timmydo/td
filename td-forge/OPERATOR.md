@@ -1839,6 +1839,56 @@ one nothing lands automatically, and each branch is checked by itself for
 you to land by hand.
 `review-audit` says whose standing approval landed a candidate.
 
+### Let the policy approve agents' pull requests
+
+With the line `approve-agents` in main's `auto-land.policy`, a pull request
+that an agent pushed counts as approved unless it touches a path that a line
+`keep PATH` lists ([approval by the
+policy](DESIGN.md#approval-by-the-policy)). The checks and the review stay
+as they are. A pull request that needs you says "Waits for your approval"
+with the reason, and `approvals` lists it as `asks`.
+
+An older forge takes these lines as an error and stops all automatic
+landing. So keep this order:
+
+1. Land the forge that knows them, and update the machine.
+2. Check that `ssh operator landing-policy` answers `valid owner-approves`.
+   An older forge says only `valid`: then the update is not through.
+3. Land the change of `auto-land.policy`. You approve that one yourself, as
+   every later change of the file.
+4. `landing-policy` now answers `valid approve-agents`.
+
+An older forge does not know who the policy is. It would take an approval
+that the policy gave for yours, which lasts whatever is pushed. So before
+you go back to one:
+
+1. Land the file without the lines `approve-agents` and `keep`.
+   `ssh operator landing-policy` then answers `valid owner-approves`.
+2. Wait for the next landing pass, which ends every approval by the policy,
+   also one on hold and one whose branch conflicts with main. It does so
+   while landing is paused, too.
+3. Check that none is left. No approval in this list may have the actor
+   `policy`, which stands after the branch and the candidate:
+
+   ```sh
+   ssh operator standing-approvals
+   ```
+
+   If one stays, take it back with `cancel-landing` and the ID that the
+   line begins with.
+
+Do not go back while the file is missing or `landing-policy` calls it
+malformed. Then nothing lands by itself, but the approvals are all still
+there, and the older forge would use them once the file is right.
+
+To take one pull request out, hold it, which lasts until you release it. Or
+cancel its approval or reject it: then the policy does not approve that
+branch again until you approved it yourself and it landed. A comment that
+holds the push does the same, unless you lift that before the next push. To
+stop them all, land the file without `approve-agents`, which ends the
+approvals the policy gave and keeps yours, or use `pause-landing`, which
+works at once.
+
 ### Land without checks
 
 A full check can take hours. When a candidate's commits already passed

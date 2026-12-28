@@ -114,6 +114,47 @@ fn agents_budget_fails(root: &Path, base: &str, commits: &[&str]) -> bool {
     fails
 }
 
+/// The file with the paths that need the owner's own approval
+/// (td-forge/DESIGN.md, "Approval by the policy").
+const LANDING_POLICY: &str = "auto-land.policy";
+
+/// Whether the branch removes or renames what `auto-land.policy` keeps for
+/// the owner and leaves its old name in the list: the forge would then no
+/// longer ask the owner about the new one. As it reads the list, a name that
+/// is gone does no harm, so this is said of the branch that does it only.
+fn kept_paths_fail(root: &Path, base: &str) -> bool {
+    let list = |rev: &str| git_try(root, &["ls-tree", "-r", "-z", "--format=%(path)", rev]);
+    let fork = git_try(root, &["merge-base", base, "HEAD"]);
+    let (Some(old), Some(new)) = (fork.and_then(|fork| list(fork.trim())), list("HEAD")) else {
+        println!("  {LANDING_POLICY}: git could not list what the branch changes");
+        return true;
+    };
+    if !new.split('\0').any(|path| path == LANDING_POLICY) {
+        return false;
+    }
+    let Some(policy) = git_try(root, &["cat-file", "blob", "HEAD:auto-land.policy"]) else {
+        println!("  {LANDING_POLICY}: git could not read it");
+        return true;
+    };
+    let mut fails = false;
+    for entry in policy.lines().filter_map(|line| line.strip_prefix("keep ")) {
+        let has = |paths: &str| {
+            paths.split('\0').any(|path| match entry.strip_suffix('/') {
+                Some(_) => path.starts_with(entry),
+                None => path == entry,
+            })
+        };
+        if has(&old) && !has(&new) {
+            println!(
+                "  {LANDING_POLICY} keeps {entry} for the owner, and this branch removes or \
+                 renames it — put its new name there, or take it out"
+            );
+            fails = true;
+        }
+    }
+    fails
+}
+
 use reviewer::problem;
 
 /// git's stdout, or `None` if it failed. A gate may not read a failed query as
@@ -337,6 +378,7 @@ fn gate(
     // Measured against the fork point, not the base tip: a branch answers
     // only for what its own commits did to the file.
     let over_budget = !landed && agents_budget_fails(&root, &base, &commits);
+    let unkept = !landed && kept_paths_fail(&root, &base);
     if dirty > 0 {
         println!("  {dirty} uncommitted change(s) to tracked files — in no commit's record");
     }
@@ -364,7 +406,7 @@ fn gate(
     let clean = dirty == 0 && blocking.is_empty();
     // No check can make a refused branch ready, so a forge guest, which may
     // hold up several PRs, stops here instead of running for hours.
-    let refused = forge && !record_only && (unready > 0 || over_budget || !clean);
+    let refused = forge && !record_only && (unready > 0 || over_budget || unkept || !clean);
     let checks = if record_only || refused {
         0
     } else {
@@ -392,7 +434,7 @@ fn gate(
     };
 
     println!();
-    if unready == 0 && clean && checks == 0 && !over_budget {
+    if unready == 0 && clean && checks == 0 && !over_budget && !unkept {
         if record_only {
             // A different WORD, not a different exit status — `--record-only`
             // did what it was asked, so it exits 0 and a `&&` chain cannot tell
@@ -413,6 +455,9 @@ fn gate(
     }
     if over_budget {
         println!("NOT READY: AGENTS.md word budget — see above");
+    }
+    if unkept {
+        println!("NOT READY: {LANDING_POLICY} names what is gone — see above");
     }
     if dirty > 0 {
         println!("NOT READY: {dirty} uncommitted change(s)");
@@ -710,6 +755,59 @@ mod tests {
 
         // A base git cannot resolve fails closed.
         assert!(agents_budget_fails(&root, "no-such-ref", &["HEAD"]));
+    }
+
+    /// A path that the policy keeps for the owner does not lose that with its
+    /// name, and a name in the list that is long gone blocks nobody.
+    #[test]
+    fn a_branch_that_renames_a_kept_path_edits_the_list() {
+        let (_root_cleanup, root) = fixture_root("td-ready-kept");
+        let git = |args: &[&str]| fixture_git(&root, args);
+        let record_only = ["--record-only".to_string()];
+        let policy = |keeps: &str| {
+            let text = format!("auto-land 1\napprove-agents\n{keeps}");
+            std::fs::write(root.join(LANDING_POLICY), text).unwrap();
+        };
+        let commit = |name: &str| {
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", &format!("{name}\n\nChecks: prose\n")]);
+            let fails = kept_paths_fail(&root, "main");
+            let ready = local_ready(root.clone(), &record_only);
+            assert_eq!(fails, ready == ExitCode::FAILURE, "{name}");
+            git(&["switch", "-qC", "work", "main"]);
+            fails
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for dir in ["kept", "kept-not"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("a.md"), dir).unwrap();
+        }
+        std::fs::write(root.join("one.md"), "one\n").unwrap();
+        std::fs::write(root.join("free.md"), "free\n").unwrap();
+        policy("keep kept/\nkeep one.md\nkeep long/gone\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "seed\n\nChecks: prose\n"]);
+        git(&["switch", "-qc", "work"]);
+
+        git(&["mv", "free.md", "kept/free.md"]);
+        assert!(!commit("into it"));
+        git(&["mv", "one.md", "two.md"]);
+        assert!(commit("a file"));
+        git(&["mv", "one.md", "two.md"]);
+        policy("keep kept/\nkeep two.md\n");
+        assert!(!commit("a file and the list"));
+        git(&["mv", "kept", "other"]);
+        assert!(commit("a directory"));
+        git(&["rm", "-q", "kept/a.md"]);
+        assert!(commit("all of a directory"));
+        git(&["rm", "-q", "kept/a.md"]);
+        std::fs::create_dir_all(root.join("kept")).unwrap();
+        std::fs::write(root.join("kept/b.md"), "b\n").unwrap();
+        assert!(!commit("another file in it"));
+        git(&["rm", "-q", "one.md", LANDING_POLICY]);
+        assert!(!commit("the list too"));
+
+        assert!(kept_paths_fail(&root, "no-such-ref"));
     }
 
     /// Which fault it is tells an unattended agent what to fix.

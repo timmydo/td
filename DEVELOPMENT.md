@@ -381,6 +381,12 @@ main and an agent's review on the forge allows its newest push
 approved pull requests together and lands them one after the other ("A
 group"); if that check fails, it checks each by itself.
 
+Main's `auto-land.policy` can approve an agent's pull request in the owner's
+place unless it touches a path that the file keeps for the owner
+(`td-forge/DESIGN.md`, "Approval by the policy"). `ssh HOST approvals
+PROJECT` shows as `asks` a pull request that waits for them, and why. A new
+crate for login, secrets, startup, updates or landing goes on the list.
+
 The owner approves once. The approval lasts, whatever is pushed, until the
 pull request lands, the owner cancels it or the branch is deleted, so what
 you push to an approved branch can land without the owner seeing it. Push

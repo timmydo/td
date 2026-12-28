@@ -1247,7 +1247,7 @@ fn land_without_checks_from_the_browser() {
         );
         assert!(f
             .run(&["landing-log", "repo"])
-            .ends_with(" 0 - override unreviewed\n"));
+            .ends_with(" 0 - override unreviewed -\n"));
         let history = follow(&f, &landed);
         assert!(history.contains(&format!(
             "<strong>Landed on main without checks</strong> as <code>{}</code>",

@@ -1,5 +1,6 @@
 //! Promote or rebuild the approved snapshot under fresh leases.
 use super::*;
+use td_alloc::SmallText;
 use td_git::pack;
 
 #[derive(Clone, Copy)]
@@ -347,8 +348,25 @@ pub(super) fn history(
             db.snapshot(|db| {
                 current(db)?;
                 let mut lines = Vec::new();
-                landings(db, after, |g, text| line(&mut lines, g, text))?;
+                let mut tickets = Vec::new();
+                landings(db, after, |g, ticket, text| {
+                    td_alloc::push_in(admission, &mut tickets, ticket)
+                        .map_err(|_| refs::Error::Allocation)?;
+                    line(&mut lines, g, text)
+                })?;
                 let landed = lines.len();
+                for (ticket, (_, line)) in tickets.iter().zip(&mut lines) {
+                    let mut by: Option<SmallText<64>> = None;
+                    standing::landed(db, ticket, |landed| {
+                        by = SmallText::copy(landed.actor);
+                        Ok(())
+                    })?;
+                    let by = by.as_ref().map_or("-", |by| by.as_str());
+                    for part in [" ", by] {
+                        td_alloc::push_str_in(admission, line, part)
+                            .map_err(|_| refs::Error::Allocation)?;
+                    }
+                }
                 let last_landing = lines.last().map(|(g, _)| *g);
                 db.query("main_sets_after", &[Arg::Value(Uint(after))], |r| {
                     let id = Id::Sha256(bytes(&r, 8)?);
@@ -396,10 +414,10 @@ pub(super) fn history(
 fn landings(
     db: &mut Db<'_>,
     after: u64,
-    mut line: impl FnMut(u64, std::fmt::Arguments<'_>) -> Result<(), Failure>,
+    mut line: impl FnMut(u64, [u8; 32], std::fmt::Arguments<'_>) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
-        let g = number(&r, 0)?;
+        let (g, ticket) = (number(&r, 0)?, bytes(&r, 1)?);
         let pass = |n| match number(&r, n)? {
             0 => Ok(None),
             attempt => Ok::<_, Failure>(Some((attempt, bytes::<32>(&r, n + 1)?))),
@@ -416,9 +434,10 @@ fn landings(
         };
         line(
             g,
+            ticket,
             format_args!(
                 "{g} {} {} {}:{} {} {} {} {} {} {} {approved} {reviewed}",
-                Id::Sha256(bytes(&r, 1)?),
+                Id::Sha256(ticket),
                 text(&r, 2)?,
                 number(&r, 3)?,
                 text(&r, 4)?,

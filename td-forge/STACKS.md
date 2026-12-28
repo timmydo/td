@@ -49,7 +49,7 @@ repeat. Amends "A group" and "Landing policy".
 A check runs the td-builder of its AGAINST ("The check tool"), so main's
 tip judges a whole group, and a PR after one that changes a rule would
 escape the new rule. So a PR that changes the tool is the last of its
-group. `auto-land.policy`, whose one line is the switch today, gets lines
+group. `auto-land.policy` gets lines
 `tool P` that name the paths; a test in the builder holds them to what
 td-builder is compiled from. A line the forge does not know turns automatic
 landing off, so main's file has them only once the forge that reads them is

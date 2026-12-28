@@ -399,7 +399,7 @@ fn without_a_policy_each_branch_gets_its_own_check() {
     f.run(LAND);
     assert_eq!(line.check("pass").get(BRANCH).unwrap(), repair);
     land_passed(f, &line.plan(repair));
-    assert_eq!(policy(f), "valid\n");
+    assert_eq!(policy(f), "valid owner-approves\n");
     f.run(LAND);
     assert_eq!(line.check("pass").get(BRANCH).unwrap(), OTHER);
     assert_eq!(line.land(), [OTHER]);
@@ -433,9 +433,17 @@ fn a_group_ends_once_main_has_no_policy() {
     }
 }
 
-/// Stand between a landing pass and the store: do something once the pass
-/// has read the approvals, before it asks again.
+/// Do something once a landing pass has read main's policy, before it reads
+/// the approvals.
 fn pass_during(f: &Fixture, meanwhile: impl FnOnce()) -> String {
+    let (said, done) = pass_at(f, 1, meanwhile);
+    assert!(done);
+    said
+}
+
+/// Stand between a landing pass and the store: do something before the pass
+/// turns to it once more after `nth` times. Whether it did so that often.
+pub(super) fn pass_at(f: &Fixture, nth: usize, meanwhile: impl FnOnce()) -> (String, bool) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -473,7 +481,7 @@ fn pass_during(f: &Fixture, meanwhile: impl FnOnce()) -> String {
             if over.load(Ordering::SeqCst) {
                 break;
             }
-            if at == 1 {
+            if at == nth {
                 meanwhile.take().unwrap()();
             }
             let server = UnixStream::connect(f.db.run().join("forge/socket")).unwrap();
@@ -481,10 +489,12 @@ fn pass_during(f: &Fixture, meanwhile: impl FnOnce()) -> String {
             s.spawn(move || relay(client, server));
             s.spawn(move || relay(down, up));
         }
-        assert!(meanwhile.is_none());
         let output = done.join().unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
+        assert!(output.status.success(), "{nth}");
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            meanwhile.is_none(),
+        )
     })
 }
 

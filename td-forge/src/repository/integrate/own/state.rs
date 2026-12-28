@@ -485,6 +485,11 @@ pub(super) fn approvals(
         }
         writeln!(out)?;
     }
+    for item in items {
+        if let Some(asks) = asks(admission, path, item, &look)? {
+            writeln!(out, "{} asks {} - - - - {asks}", item.name, item.revision)?;
+        }
+    }
     for e in &ended {
         let push = e.item.revision;
         write!(
@@ -496,7 +501,8 @@ pub(super) fn approvals(
             e.why
         )?;
         if let Some((actor, at_ms)) = &e.by {
-            write!(out, " by {} at {}", actor.as_str(), At(*at_ms))?;
+            let by = standing::person(actor.as_str());
+            write!(out, " by {by} at {}", At(*at_ms))?;
         }
         writeln!(out)?;
     }

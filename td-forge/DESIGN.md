@@ -2622,8 +2622,11 @@ a review alone would put it there, or `out`. BELOW is the branch it
 [sits on](#stacks) or `-`.
 Lines of four spaces say more. Where a check of the branch is due and does
 not run, one has [the reason](#the-order-of-checks), such as `Waiting for a
-builder: 2 checks go first`. For an approved branch one starts `approved: `
-and says what its landing waits for, as the PR page does.
+builder: 2 checks go first`. For an approved branch one starts `approved: `,
+or `approved by the policy: `, and says what its landing waits for, as the
+PR page does. One that starts `not approved: ` says why
+[the policy](#approval-by-the-policy) leaves the branch to the owner, and
+which kept paths it touches.
 While an installed update waits for the running checks, a line before the
 header says so ([A restart for an update](#a-restart-for-an-update)).
 `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
@@ -2675,11 +2678,14 @@ belongs to the line before it. Times are UTC, as in `2026-12-26T21:10Z`.
 - `branches open N approved N in-line N`, `checks running N waiting N`,
   `builders idle N busy N away N` and `reviewers online N away N reading N`.
 
-`approvals` prints `BRANCH in-force|ended CURRENT-PUSH APPROVED-PUSH BY AT
+`approvals` prints `BRANCH in-force|ended|asks CURRENT-PUSH APPROVED-PUSH BY AT
 PLACE WAITS-FOR`. A [standing approval](#standing-approval) lasts through
 pushes, so one is `in-force` though the two numbers differ. PLACE is as in
-`checks`. `ended` is a push that was approved itself, and why that is over;
-of an approval given on an earlier push only that it is not listed. A last
+`checks`. BY is `policy` for [an approval by the
+policy](#approval-by-the-policy). `ended` is a push that was approved
+itself, and why that is over; of an approval given on an earlier push only
+that it is not listed. `asks` is a branch that the policy leaves to the
+owner, with the reason and the kept paths it touches in WAITS-FOR. A last
 line says that a branch not listed as `in-force` has no approval in force.
 
 `builders` prints `builder NAME idle|busy|away LAST-SEEN CAPACITY RUNNING`,
@@ -3108,8 +3114,10 @@ not of the forge: the file `auto-land.policy` in the root of protected
 main turns it on. A candidate's own copy is never read.
 
 The file is UTF-8, at most 64 KiB, and ends with a line feed. A line
-starting with `#` and an empty line say nothing. There is exactly one
-other line, `auto-land 1`. A missing file, a symlink or executable in its
+starting with `#` and an empty line say nothing. The line `auto-land 1`
+stands in it exactly once, `approve-agents` at most once, and `keep PATH`
+any number of times ("[Approval by the policy](#approval-by-the-policy)").
+A missing file, a symlink or executable in its
 place, or any other line leaves the repository without a policy. Then
 nothing lands by itself, the pages say why, and every standing approval
 stays as it is until main's file is valid again. Nor is anything checked
@@ -3118,15 +3126,21 @@ full check runs on an exact candidate. Every branch still gets the checks
 of its own that a landing by hand needs, as does one that repairs the
 file.
 
-`landing-policy REPO` prints `valid`, `malformed LINE`, with line 0 when
-the file as a whole is wrong, or `missing`.
+A forge that does not know a line takes the file as malformed and stops all
+automatic landing. So a new kind of line goes into main's file only once the
+forge that reads it runs.
+
+`landing-policy REPO` prints `valid approve-agents` with that line, `valid
+owner-approves` without it, `malformed LINE`, with line 0 when the file as a whole is wrong, or
+`missing`.
 
 ### Standing approval
 
 A standing approval says: land this branch once its checks pass and an
 agent's review allows it. It belongs to the branch, not to what was
 pushed when it was given. The owner gives it once, and nothing that is
-pushed later asks them again.
+pushed later asks them again. One that the owner's policy gives in their
+place ends sooner ("[Approval by the policy](#approval-by-the-policy)").
 
 So what is pushed after the approval can land without the owner having
 seen it, whoever wrote it and whatever it changes: the checks, the landing
@@ -3150,7 +3164,8 @@ none.
 
 The record holds the approved ticket, the actor, the time and the store
 epoch. It changes no ref and no check state. A branch has at most one that
-stands, and approving again leaves it, its hold and its place as they are.
+stands, and approving again leaves it, its hold and its place as they are,
+except that the owner's takes the place of one by the policy.
 All this holds in the transaction that records it, so of clicks that race
 the first gives the approval, and an approval or override of the candidate
 that comes first refuses it.
@@ -3256,7 +3271,9 @@ owner can still land by hand on the reusable pass.
 stopped already, and `resume-landing REPO` allows it again, each
 recorded with actor and time. Standing approvals stay while it is paused.
 `land-ready REPO` runs one pass by hand, for a repository without
-`prepare-live`. It prints `landed BRANCH TICKET` and `moved BRANCH`.
+`prepare-live`. It prints `landed BRANCH TICKET` and `moved BRANCH`, and
+`approved BRANCH` or `asks BRANCH` where the policy gave or ended an
+approval.
 
 `standing-approvals REPO` prints `running` or `paused`, the last actor
 and time (`-` and 0 before any), then one line per standing approval, in
@@ -3283,6 +3300,92 @@ line `took COMMIT BRANCH` for each run of them names the last one. Last comes
 a line `waits WORDS`, which says what the branch waits for in the words of
 its page. If the queue cannot be read, the list goes without these lines and
 standard error says why.
+
+### Approval by the policy
+
+With the line `approve-agents` in main's [landing policy](#landing-policy)
+the owner need not approve every PR of an agent, only those that touch what
+they keep for themselves. The lines `keep PATH` list that: PATH is a file,
+or with a `/` at its end a directory with all below it, spelled as in main's
+tree. `auto-land.policy` itself is always kept. A PATH that is not in the
+tree does no harm. Only main's file counts, so no PR approves itself.
+
+Each landing pass first judges every open PR whose current candidate holds
+the whole push and which the owner has not approved, overridden or decided
+on; no draft is one. It gives a PR a [standing approval](#standing-approval)
+by the actor `policy`, a name no person can have, unless one of these is
+true, which leave it to the owner:
+
+- it touches a kept path. That is read from the candidate against what it
+  goes on, from each of its commits, and from the push against where its own
+  commits begin. So a change that a later commit takes back counts, and one
+  that main has by now. A rename is a removal and a new file, and a mode or
+  a type is a change like any other;
+- it adds or changes a symbolic link or a submodule, or makes a file one;
+- the newest push is not by an agent that may still write the branch;
+- it has [commits of another PR](#commits-that-change-hands), or too many
+  commits for the forge to tell;
+- the owner deferred, rejected or sent back a push of the branch, or an
+  approval of it ended otherwise than by a landing, by the policy or by a
+  newer one in its place. This lasts until all of a branch of that name has
+  landed: a push does not end it, nor does removing the branch and pushing
+  it anew;
+- the owner asked for a fix with a [comment that holds the
+  push](#comments-on-a-pr). `lift-hold` ends that while the push is the
+  newest. A later push ends the hold but not this reason, which lasts as the
+  one before does, so that the owner sees the fix;
+- the forge cannot list all that it changes, as where that is too large.
+
+An upper PR of a [stack](#stacks) is judged by its own commits and still
+lands only after the one below.
+
+Nothing else is different for such a branch: it needs the full check, an
+agent's review that allows it and none that says `wait`, it stands in the
+line, and the owner can hold it, cancel its approval or move it. The policy
+gives no agent a right of the owner's; what an agent pushes to a free path
+lands without the owner having seen it.
+
+Every pass judges anew who pushed and whose commits there are, and every
+candidate once for what it changes. Where one of the reasons now holds, the
+pass ends the policy's approval, before anything lands. It lands a branch
+with such an approval only after the same process has judged this very
+candidate. So a push into a kept path waits for the owner though the branch
+was approved, also where a group with it is being checked. An approval on
+hold by the owner stays, also where they put it there while the pass was at
+it, and is judged again once it is released. The owner's own approval lasts
+as it always does, whatever is pushed.
+
+Pushes, candidates, landings and the owner's words can come while a pass
+judges. So one snapshot of the store decides on a PR, with main and the
+candidate the ones judged. The approval is given in a transaction that fails
+if a ref moved or another candidate was made since such a snapshot, and just
+before a landing one more decides whether it still holds. What differs waits
+for the next pass.
+
+Without the line `approve-agents` a pass ends every approval the policy gave
+and no others, whatever became of the branch's candidate and also one on
+hold: a forge that does not know the policy would take one that is left for
+the owner's. The owner's hold still counts as their word if the line comes
+back. While the file is missing or malformed the approvals stay as they are.
+That is safe, since nothing lands by itself then, and the first pass under a
+valid file judges or ends each of them before it lands its branch.
+
+The forge keeps what it judged in memory only. For the pages it leaves the
+reason and the kept paths in a note beside the repository, which decides
+nothing: without one, or with a damaged one, they say less, and the PR still
+waits. The note goes once the policy approves the PR. The pages say
+"Approved by the policy", or "Waits for your approval" with the reason;
+`checks`, `approvals` and `landing-log` do the same.
+
+A PR that removes or renames a kept path must change the list with it:
+`td-builder ready` refuses it otherwise. A new crate for login, secrets,
+startup, updates or landing goes on the list by hand.
+
+`builder/src/affected.rs` is kept whole, though many PRs only add a line
+there. To free them its tables of paths and checks would go to a file of
+their own. That gives something up: a PR that nobody was asked about could
+then take a check away from a kept crate. A split is worth it only with a
+rule that lets such a PR add to the tables and not remove from them.
 
 ### The line
 
@@ -4090,10 +4193,12 @@ GENERATION TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE CONTEXT
 
 For split policy the approved `RECORD_ATTEMPT RECORD_EVIDENCE` follow.
 A landing under a [check override](#check-override) has `0 - override`
-instead of the approved attempts. The last word says how the landing
+instead of the approved attempts. The word after them says how the landing
 stood to [agents' reviews](#agents-reviews): `reviewed` if one allowed
 it, `unreviewed` if none covered it, `held` if one asked to wait, or `-`
-for a landing from before store version 13.
+for a landing from before store version 13. The last word says who gave the
+standing approval it landed under: the owner's name, `policy` ("[Approval
+by the policy](#approval-by-the-policy)"), or `-` for a landing by hand.
 
 The record survives deletion of the branch and subsequent checks. Look
 up the candidate log for the pinned suite, scope and policy version.

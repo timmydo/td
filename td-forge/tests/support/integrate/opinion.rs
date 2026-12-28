@@ -4,7 +4,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::process::Stdio;
 
 #[path = "remarks.rs"]
-mod remarks;
+pub(super) mod remarks;
 #[path = "reviewer.rs"]
 mod reviewer;
 #[path = "wanted.rs"]
@@ -65,7 +65,7 @@ fn reviews(f: &Fixture) -> String {
 /// How the last landing stood to reviews.
 fn recorded(f: &Fixture) -> String {
     let log = f.run(&["landing-log", "repo"]);
-    log.trim_end().rsplit(' ').next().unwrap().to_owned()
+    log.trim_end().rsplit(' ').nth(1).unwrap().to_owned()
 }
 
 /// Whether a landing pass moves main.

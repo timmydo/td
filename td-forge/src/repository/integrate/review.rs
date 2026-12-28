@@ -19,6 +19,7 @@ mod origin;
 mod report;
 mod sessions;
 mod several;
+pub(super) use automatic::offered;
 pub(super) use several::lacking;
 mod stat;
 mod talk;
@@ -119,7 +120,8 @@ fn valid_host(host: &str) -> bool {
 }
 
 fn valid_actor(actor: &str) -> bool {
-    (1..=64).contains(&actor.len())
+    actor != standing::BY_POLICY
+        && (1..=64).contains(&actor.len())
         && actor
             .as_bytes()
             .first()
@@ -992,6 +994,14 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             let news = |told: &order::Told| told.said.news(mark(item).is_some());
             let said = plan.tell(item.revision).filter(news);
             let mut told = false;
+            let asks = match prepared.filter(|_| mark(item).is_none() && automatic::offered(item)) {
+                Some(p) => standing::Waiting::read(page.admission, path, &p.ticket)?,
+                None => None,
+            };
+            if let Some(asks) = &asks {
+                page.text("<br>")?;
+                automatic::waiting(page, asks)?;
+            }
             if let Some(mark) = mark(item) {
                 told = automatic::note(page, mark, &switch, state)?;
             } else if let Some(wants) = opinions::wants(item.gate).filter(|_| {
@@ -1514,6 +1524,13 @@ fn detail<W: Write>(
             || (state == "pass" && (older || gate.holds()));
         if shown && mark.is_none() && !part {
             offered = Some(pause.paused);
+        }
+        if (shown || state == "pass") && mark.is_none() && !part {
+            if let Some(asks) = standing::Waiting::read(page.admission, path, token)? {
+                page.text(r#"<p id="asks">"#)?;
+                automatic::waiting(page, &asks)?;
+                page.text("</p>")?;
+            }
         }
     }
     let (choice, view) = match view {

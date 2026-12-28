@@ -1,7 +1,7 @@
 //! Landing when ready: the owner's standing approval, what a candidate
 //! changes beyond it, and the pause (DESIGN.md, "Standing approval").
 use super::*;
-use standing::{Beyond, Consent, Mark, Pause, Place};
+use standing::{Beyond, Consent, Mark, Pause, Place, Waiting};
 
 /// What keeps every approved branch from landing by itself.
 pub(super) struct Switch<'a> {
@@ -196,14 +196,18 @@ pub(super) fn note(
     switch: &Switch<'_>,
     state: &str,
 ) -> Result<bool, Error> {
-    page.text("<br>")?;
+    page.text(if mark.consent.by_policy() {
+        "<br>Approved by the policy. "
+    } else {
+        "<br>"
+    })?;
     words(page, mark, switch, state)
 }
 
 /// Whether the owner can approve an open PR from the queue: all of it is
 /// prepared and not landed, and it is neither approved nor overridden for
 /// them to land.
-pub(super) fn offered(item: &queue::Item) -> bool {
+pub(in super::super) fn offered(item: &queue::Item) -> bool {
     open(item)
         && item
             .prepared
@@ -260,8 +264,20 @@ fn stand(page: &mut Page<'_, impl Reservations>, token: &[u8; 32], result: Id) -
     ))
 }
 
+/// Why main's policy leaves an open PR to the owner.
+pub(super) fn waiting(page: &mut Page<'_, impl Reservations>, asks: &Waiting) -> Render {
+    page.text("Waits for your approval: ")?;
+    page.text(asks.why())?;
+    for (n, entry) in asks.kept().enumerate() {
+        page.text(if n == 0 { "<code>" } else { ", <code>" })?;
+        page.escape(entry.as_bytes(), false)?;
+        page.text("</code>")?;
+    }
+    page.text(".")
+}
+
 fn approval(page: &mut Page<'_, impl Reservations>, consent: &Consent) -> Render {
-    page.escape(consent.actor.as_bytes(), false)?;
+    page.escape(standing::person(consent.actor.as_str()).as_bytes(), false)?;
     page.markup(format_args!(", {}", overrides::Utc(consent.at_ms)))
 }
 
@@ -283,8 +299,13 @@ pub(super) fn panel(
     }
     page.text("<p>Approved to land when ready by ")?;
     approval(page, &mark.consent)?;
-    page.text(". That lasts, whatever is pushed, until the PR lands, its branch is deleted or you end it.")?;
-    if !mark.same {
+    let policy = mark.consent.by_policy();
+    page.text(if policy {
+        ". That lasts until the PR lands, you end it, or a push touches what the policy keeps for you."
+    } else {
+        ". That lasts, whatever is pushed, until the PR lands, its branch is deleted or you end it."
+    })?;
+    if !mark.same && !policy {
         page.markup(format_args!(
             r#" <a href="?since={key}">What changed since you approved</a>"#
         ))?;
@@ -415,7 +436,7 @@ pub(super) fn submit(
             let token = standing::seen(ticket, result)?;
             let key = Id::Sha256(token);
             *requested = Target::Ticket(key);
-            match standing::create(admission, path, &token, result, actor)? {
+            match standing::create(admission, path, &token, result, actor, |_| Ok(()))? {
                 Ok(given) => {
                     return Ok(Some(match given.page {
                         Some(ticket) if !queue => After::Pr(Id::Sha256(ticket)),
@@ -772,7 +793,7 @@ pub(super) fn history(
         }
         count += 1;
         page.text("<li>By ")?;
-        page.escape(text(&r, 0)?.as_bytes(), false)?;
+        page.escape(standing::person(text(&r, 0)?).as_bytes(), false)?;
         page.markup(format_args!(", {}. ", overrides::Utc(number(&r, 1)?)))?;
         let word = text(&r, 2)?;
         match standing::ended(word, bytes::<16>(&r, 5)? == epoch)? {
@@ -781,7 +802,7 @@ pub(super) fn history(
                 page.text(why)?;
                 if word == "canceled" {
                     page.text(" by ")?;
-                    page.escape(text(&r, 3)?.as_bytes(), false)?;
+                    page.escape(standing::person(text(&r, 3)?).as_bytes(), false)?;
                     page.markup(format_args!(", {}", overrides::Utc(number(&r, 4)?)))?;
                 }
                 page.text(".")?;
@@ -811,7 +832,7 @@ pub(super) fn landed(
     standing::landed(db, token, |by| {
         found = true;
         page.text(r#"<p class="overview"><strong>Landed automatically</strong> under "#)?;
-        page.escape(by.actor.as_bytes(), false)?;
+        page.escape(standing::person(by.actor).as_bytes(), false)?;
         let when = overrides::Utc(by.approved_ms);
         if by.ticket == *token {
             page.markup(format_args!("'s approval of {when}"))?;

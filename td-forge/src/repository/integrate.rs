@@ -276,6 +276,7 @@ pub(crate) fn run(
         let suite = checks::digest(arg(&suite)?)?;
         let mut sweep = None;
         let mut retries = standing::Retries::default();
+        let mut judged = standing::Judged::default();
         let mut seen = None;
         return schedule::repeat(command, arg(&seconds)?, || {
             if sweep.is_none() {
@@ -291,7 +292,7 @@ pub(crate) fn run(
                     &mut out,
                 )?;
                 // A landing moves main under every other candidate.
-                if !standing::pass(admission, path, &mut retries, &mut out)? {
+                if !standing::pass(admission, path, &mut retries, &mut judged, &mut out)? {
                     break;
                 }
             }

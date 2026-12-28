@@ -51,7 +51,7 @@ fn main_s_landing_policy_is_a_regular_file_in_the_exact_grammar() {
         })
     };
     write("# Why.\nauto-land 1\n");
-    assert_eq!(f.run(&show), "valid\n");
+    assert_eq!(f.run(&show), "valid owner-approves\n");
     write("auto-land 1\nlines 20\n");
     assert_eq!(f.run(&show), "malformed 2\n");
     update_main(&f, |root| {

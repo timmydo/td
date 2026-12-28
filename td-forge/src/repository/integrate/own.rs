@@ -1,7 +1,7 @@
 //! What an agent's key may read about the forge: DESIGN.md, "What an agent
 //! may read".
 use super::*;
-use standing::{Mark, Place};
+use standing::{Mark, Place, Waiting};
 use td_alloc::SmallText;
 mod state;
 
@@ -95,7 +95,12 @@ pub(super) fn words(look: &order::Look, mark: &Mark, out: &mut impl Write) -> io
 /// A branch that waits on a group has that check in place of its full one.
 /// Why no check of it runs is a line of its own, as is what its landing
 /// waits for once it is approved.
-fn show(item: &queue::Item, look: &order::Look, out: &mut impl Write) -> io::Result<()> {
+fn show(
+    item: &queue::Item,
+    look: &order::Look,
+    asks: Option<&Waiting>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let mark = look.marks.iter().find(|m| m.consent.topic == item.name);
     write!(
         out,
@@ -128,11 +133,32 @@ fn show(item: &queue::Item, look: &order::Look, out: &mut impl Write) -> io::Res
         writeln!(out, "    {told}")?;
     }
     if let Some(mark) = mark {
-        out.write_all(b"    approved: ")?;
+        out.write_all(if mark.consent.by_policy() {
+            b"    approved by the policy: "
+        } else {
+            b"    approved: "
+        })?;
         waits(look, mark, review::status_of(item, Some(mark)).1, out)?;
         writeln!(out)?;
     }
+    if let Some(asks) = asks {
+        writeln!(out, "    not approved: {asks}")?;
+    }
     Ok(())
+}
+
+/// Why main's policy leaves an open PR without an approval to the owner.
+fn asks(
+    admission: &impl Reservations,
+    path: &Path,
+    item: &queue::Item,
+    look: &order::Look,
+) -> Result<Option<Waiting>, Failure> {
+    let marked = look.marks.iter().any(|m| m.consent.topic == item.name);
+    match item.prepared.as_ref() {
+        Some(p) if !marked && review::offered(item) => Waiting::read(admission, path, &p.ticket),
+        _ => Ok(None),
+    }
 }
 
 /// Run an agent's request. It needs the access a push needs. What it reads
@@ -198,7 +224,7 @@ pub(in crate::repository) fn agent<'a>(
             writeln!(
                 out,
                 "# generation ticket branch push:tip source-base through against result \
-                 tree context attempt evidence [result-attempt result-evidence] review"
+                 tree context attempt evidence [result-attempt result-evidence] review approved-by"
             )?;
             writeln!(
                 out,
@@ -218,7 +244,8 @@ pub(in crate::repository) fn agent<'a>(
             let shown = |item: &&queue::Item| all || receive::covers(&grant, &item.name);
             let news = connect(|db| db.snapshot(|db| opinion::remarks::all_news(admission, db)))?;
             for item in look.queue.items.iter().filter(shown) {
-                show(item, &look, &mut out)?;
+                let asks = asks(admission, path, item, &look)?;
+                show(item, &look, asks.as_ref(), &mut out)?;
                 if let Some((_, news)) = news.iter().find(|(n, _)| *n == item.revision) {
                     writeln!(out, "    {news}")?;
                 }

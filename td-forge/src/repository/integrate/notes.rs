@@ -19,7 +19,10 @@ pub(super) const NO_DISK: Note = Note("no-disk-");
 /// What came of one "Land all when ready", under an ID of its own, for the
 /// page that answers it (DESIGN.md, "Several at once").
 pub(super) const APPROVED: Note = Note("approved-");
-/// More than the PRs that one form carries take.
+/// Why main's policy leaves it to the owner (DESIGN.md, "Approval by the
+/// policy"), for the pages and commands that say so.
+pub(super) const ASKS: Note = Note("asks-owner-");
+/// More than the PRs that one form carries take, or the entries of a policy.
 const LIST: usize = 64 << 10;
 
 /// Notes this old go once another of their kind is written. One that still
@@ -152,6 +155,12 @@ mod tests {
         for _ in 0..2 {
             assert!(NO_ROOM.clear(dir.path(), &[3; 32]).is_ok());
             assert!(!NO_ROOM.has(&root, &[3; 32]).ok().unwrap());
+        }
+        assert!(NO_ROOM.set(dir.path(), &[4; 32]).is_ok());
+        for _ in 0..2 {
+            assert!(LARGE.clear_all(dir.path()).is_ok());
+            assert!(!known(2) && other.exists());
+            assert!(NO_ROOM.has(&root, &[4; 32]).ok().unwrap());
         }
     }
 }
