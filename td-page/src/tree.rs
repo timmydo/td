@@ -40,6 +40,8 @@ pub enum Source {
 pub struct Interaction {
     pub target: Option<NodeId>,
     pub hover: Option<NodeId>,
+    pub active: Option<NodeId>,
+    pub within: bool,
     pub focus: Option<NodeId>,
     pub visible: bool,
 }
@@ -57,7 +59,8 @@ pub struct Past {
 
 pub struct Tree {
     interaction: Interaction,
-    hovered: Option<BudgetShared<BudgetVec<u8>>>,
+    paths: Option<BudgetShared<BudgetVec<u8>>>,
+    flipped: Option<BudgetShared<BudgetVec<NodeId>>>,
     document: BudgetShared<Document>,
     pub(crate) scripting: bool,
     tables: BudgetShared<Tables>,
@@ -105,19 +108,25 @@ enum Display {
     Checkbox(bool),
 }
 
+fn public_kind(element: &td_html::document::Element) -> Option<&str> {
+    if element
+        .attribute("autocomplete")
+        .is_some_and(|a| !a.eq_ignore_ascii_case("on") && !a.eq_ignore_ascii_case("off"))
+    {
+        return None;
+    }
+    Some(element.attribute("type").unwrap_or("text"))
+}
+
 impl Display {
     fn copy<'a>(
         element: &td_html::document::Element,
         page: &Budget,
         value: impl FnOnce() -> Option<(Public<'a>, bool)>,
     ) -> Result<Option<Self>, BudgetError> {
-        if element
-            .attribute("autocomplete")
-            .is_some_and(|a| !a.eq_ignore_ascii_case("on") && !a.eq_ignore_ascii_case("off"))
-        {
+        let Some(kind) = public_kind(element) else {
             return Ok(None);
-        }
-        let kind = element.attribute("type").unwrap_or("text");
+        };
         if kind.eq_ignore_ascii_case("checkbox") {
             if let Some((Public::Checkbox(b), _)) = value() {
                 return Ok(Some(Self::Checkbox(b)));
@@ -498,11 +507,33 @@ fn next(document: &Document, id: NodeId, skip: bool) -> Option<NodeId> {
     None
 }
 
+const HOVER: u8 = 1;
+const ACTIVE: u8 = 2;
+const WITHIN: u8 = 4;
+
 impl td_layout::StateProvider for Tree {
     fn state(&self, node: NodeId, state: td_css::selectors::State) -> bool {
         use td_css::selectors::State;
+        let on_path = |bit| {
+            self.paths
+                .as_ref()
+                .and_then(|v| v.get(node.index()))
+                .is_some_and(|v| *v & bit != 0)
+        };
         match state {
-            State::Hover => self.hovered.as_ref().and_then(|v| v.get(node.index())) == Some(&1),
+            State::Hover => on_path(HOVER),
+            State::Active => on_path(ACTIVE),
+            State::FocusWithin => on_path(WITHIN),
+            State::PlaceholderShown if self.scripting => {
+                matches!(self.public(node), Some(Public::Text("")))
+            }
+            State::PlaceholderShown => self.native_empty(node).is_some_and(|empty| {
+                empty
+                    ^ self
+                        .flipped
+                        .as_ref()
+                        .is_some_and(|ids| ids.binary_search(&node).is_ok())
+            }),
             State::Focus => self.interaction.focus == Some(node),
             State::Target => self.interaction.target == Some(node),
             State::FocusVisible => self.interaction.visible && self.interaction.focus == Some(node),
@@ -533,12 +564,74 @@ impl Tree {
         self.interaction
     }
 
-    /// Project the pointer path once, never during selector matching.
+    fn native_empty(&self, node: NodeId) -> Option<bool> {
+        if self.scripting {
+            return None;
+        }
+        let element = html_element(self.document(), node)?;
+        if element.name != "input" || element.attribute("placeholder").is_none() {
+            return None;
+        }
+        let kind = public_kind(element)?;
+        if !kind.eq_ignore_ascii_case("text") && !kind.eq_ignore_ascii_case("search") {
+            return None;
+        }
+        Some(element.attribute("value").unwrap_or("").is_empty())
+    }
+
+    /// Native edits can change which public placeholders are visible.
+    /// Keep only the IDs whose empty bit differs from the markup. The
+    /// caller supplies edited fields in ascending node order.
+    pub fn reconcile<I: Iterator<Item = NodeId>>(
+        &self,
+        state: Interaction,
+        edits: impl Fn() -> I,
+        forms: &dyn controls::State,
+        page: &Budget,
+    ) -> Result<Option<BudgetShared<Self>>, BudgetError> {
+        let flipped = || {
+            edits().filter(|&id| {
+                self.native_empty(id).is_some_and(|empty| {
+                    forms.typed(id).is_some_and(|text| text.is_empty() != empty)
+                })
+            })
+        };
+        let changed = !self
+            .flipped
+            .iter()
+            .flat_map(|v| v.iter().copied())
+            .eq(flipped());
+        if !changed && self.interaction == state {
+            return Ok(None);
+        }
+        let mut next = self.with_state(state, page)?;
+        if changed {
+            let mut ids = BudgetVec::new(page)?;
+            for id in flipped() {
+                if ids.last().is_some_and(|&n| n >= id) {
+                    return Err(BudgetError::Limit);
+                }
+                ids.try_push(id)?;
+            }
+            next.flipped = if ids.is_empty() {
+                None
+            } else {
+                Some(BudgetShared::new(page, ids)?)
+            };
+        }
+        Ok(Some(BudgetShared::new(page, next)?))
+    }
+
+    /// Project the paths once, never during selector matching.
     pub fn interacting(
         &self,
         state: Interaction,
         page: &Budget,
     ) -> Result<BudgetShared<Self>, BudgetError> {
+        BudgetShared::new(page, self.with_state(state, page)?)
+    }
+
+    fn with_state(&self, state: Interaction, page: &Budget) -> Result<Self, BudgetError> {
         let mut next = self.without_canvases()?;
         next.canvases = self
             .canvases
@@ -546,7 +639,7 @@ impl Tree {
             .map(BudgetShared::try_clone)
             .transpose()?;
         next.set_interaction(state, page)?;
-        BudgetShared::new(page, next)
+        Ok(next)
     }
 
     /// Restore a previous snapshot's state on the same live document.
@@ -559,8 +652,10 @@ impl Tree {
     ) -> Result<(), BudgetError> {
         let mut state = previous.interaction();
         state.hover = state.hover.filter(|&id| self.rank(id) != NONE);
+        state.active = state.active.filter(|&id| self.rank(id) != NONE);
         state.focus = state.focus.filter(|&id| self.rank(id) != NONE);
         state.visible &= state.focus.is_some();
+        state.within &= state.focus.is_some();
         self.set_interaction(state, page)
     }
 
@@ -568,18 +663,20 @@ impl Tree {
         if self.source() != Source::Markup || self.scripting && state.target.is_some() {
             return Err(BudgetError::Limit);
         }
-        if state.hover != self.interaction.hover {
-            self.hovered = match state.hover {
-                None => None,
-                Some(node) => {
-                    let mut path = BudgetVec::filled(page, self.document.len(), 0u8)?;
-                    let mut at = Some(node);
+        let paths = |s: Interaction| [s.hover, s.active, s.within.then_some(s.focus).flatten()];
+        if paths(state) != paths(self.interaction) {
+            let leaves = paths(state);
+            self.paths = if leaves.iter().all(Option::is_none) {
+                None
+            } else {
+                let mut path = BudgetVec::filled(page, self.document.len(), 0u8)?;
+                for (mut at, bit) in leaves.into_iter().zip([HOVER, ACTIVE, WITHIN]) {
                     while let Some(id) = at {
-                        *path.get_mut(id.index()).ok_or(BudgetError::Limit)? = 1;
+                        *path.get_mut(id.index()).ok_or(BudgetError::Limit)? |= bit;
                         at = self.document.node(id).and_then(|n| n.parent());
                     }
-                    Some(BudgetShared::new(page, path)?)
                 }
+                Some(BudgetShared::new(page, path)?)
             };
         }
         self.interaction = state;
@@ -886,7 +983,8 @@ impl Tree {
             tables: BudgetShared::new(page, tables)?,
             toggles: None,
             interaction: Interaction::default(),
-            hovered: None,
+            paths: None,
+            flipped: None,
             public: if public.is_empty() {
                 None
             } else {
@@ -902,8 +1000,13 @@ impl Tree {
             scripting: self.scripting,
             tables: self.tables.try_clone()?,
             interaction: self.interaction,
-            hovered: self
-                .hovered
+            flipped: self
+                .flipped
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
+            paths: self
+                .paths
                 .as_ref()
                 .map(BudgetShared::try_clone)
                 .transpose()?,
@@ -944,8 +1047,13 @@ impl Tree {
             scripting: self.scripting,
             tables: self.tables.try_clone()?,
             interaction: self.interaction,
-            hovered: self
-                .hovered
+            flipped: self
+                .flipped
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
+            paths: self
+                .paths
                 .as_ref()
                 .map(BudgetShared::try_clone)
                 .transpose()?,
@@ -1861,7 +1969,24 @@ pub(crate) mod tests {
         assert_eq!(new.index(), old.index());
         assert_ne!(new, old);
         live.append_child(a, new, &mut fuel).unwrap();
-        let after = Tree::from_snapshot(live.snapshot(&page).unwrap(), &page).unwrap();
+        let mut after = Tree::from_snapshot(live.snapshot(&page).unwrap(), &page).unwrap();
+        let prior = before
+            .interacting(
+                Interaction {
+                    active: Some(a),
+                    focus: Some(child),
+                    within: true,
+                    visible: true,
+                    ..Default::default()
+                },
+                &page,
+            )
+            .unwrap();
+        after.restore_interaction(&prior, &page).unwrap();
+        assert_eq!(after.interaction().active, Some(a));
+        assert_eq!(after.interaction().focus, None);
+        assert!(!after.interaction().visible);
+        assert!(!after.interaction().within);
         assert_eq!(after.target("a"), Some(a));
         assert_eq!(after.target("child"), None);
         assert_eq!(after.rank(child), NONE);

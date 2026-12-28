@@ -154,13 +154,20 @@ a fresh cascade. Script snapshots read the live attribute and never
 apply a toggle map. Passive `markup_page` callers keep their fully
 expanded content.
 
-The style set records use of hover, focus and target selectors.
-Markup and scripted snapshots can project focus and the pointer's
-ancestor path. Native markup can also project the fragment target.
-The hover map takes a byte per node while present and answers selector
-queries in constant time. A fresh script snapshot keeps connected
-identities, walking the new ancestor path. A change of interaction
-precludes reuse of the previous text cascade.
+The style set records use of hover, active, focus, focus-within,
+placeholder and target selectors. Markup and scripted snapshots
+project requested pointer and focus paths in one byte per node while
+present. A fresh script snapshot rebuilds paths for connected nodes.
+Native markup can also project the fragment target. A change of
+interaction or a selector using :placeholder-shown precludes reuse
+of the previous text cascade.
+
+Only public text and search inputs can match :placeholder-shown.
+Script snapshots use the public projection. On native pages,
+`Tree::reconcile` records just the IDs of edited public fields whose
+emptiness differs from the markup. It tests eligibility before
+asking the caller about edits. No private field supplies a value or
+emptiness bit to a selector.
 
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a
@@ -398,7 +405,8 @@ independently of the value, even for an identical script assignment.
 `pipeline::control_page` refreshes a scripted author layout after
 public value writes alone. The caller must keep the same document,
 control membership, session and rendering inputs. A canvas, ordinary
-picture candidate or host picture set rules out this path. Only
+picture candidate, host picture set or rule using :placeholder-shown
+rules out this path. Only
 text, search and checkbox values qualify. Their intrinsic sizes
 depend on the control kind, size and font metrics. The cascade
 reads markup, including checked and value attributes. None of

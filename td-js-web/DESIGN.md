@@ -1297,7 +1297,10 @@ Document and elements have querySelector and querySelectorAll.
 Elements also have matches and closest. They use td-css's selector
 subset and td-dom's live query projection, with foreign descendants
 and template contents excluded. Live checkboxes supply :checked.
-Other interaction states remain false. The element
+Public text and search inputs supply :placeholder-shown when empty
+and carrying the placeholder attribute. Private fields never match.
+Disabled, enabled and required use current element attributes and
+ancestry. Other interaction states remain false. The element
 receiver stays the scope even for closest. Matches include the
 receiver itself for closest, and only strict descendants for the
 two lookup methods. Each query sees the current tree, including

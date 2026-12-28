@@ -190,7 +190,11 @@ impl StateProvider for Controls {
         self.read(node).is_some()
     }
     fn state(&self, id: NodeId, state: State) -> bool {
-        state == State::Checked && self.read(id) == Some(Control::Checkbox(true))
+        match state {
+            State::Checked => self.read(id) == Some(Control::Checkbox(true)),
+            State::PlaceholderShown => matches!(self.read(id), Some(Control::Text(""))),
+            _ => false,
+        }
     }
 }
 

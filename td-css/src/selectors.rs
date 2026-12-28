@@ -16,6 +16,9 @@ pub const MAX_NTH_COEFFICIENT: i64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Hover,
+    Active,
+    FocusWithin,
+    PlaceholderShown,
     Focus,
     FocusVisible,
     Target,
@@ -143,6 +146,8 @@ enum Simple {
     Empty,
     Link,
     Visited,
+    Disabled(bool),
+    Required,
     State(State),
     Nth {
         a: i64,
@@ -451,7 +456,8 @@ fn parse_list(
     for member in values.split(|v| v.delim(',')) {
         budget.member()?;
         match parse_complex(syntax::trim(member), depth, budget) {
-            Ok(selector) => selectors.try_push(selector)?,
+            Ok(Some(selector)) => selectors.try_push(selector)?,
+            Ok(None) => {}
             Err(Error::InvalidSelector) if forgiving => {}
             Err(error) => return Err(error),
         }
@@ -500,7 +506,7 @@ fn parse_complex(
     values: &[Component],
     depth: usize,
     budget: &mut CompileBudget,
-) -> Result<Complex, Error> {
+) -> Result<Option<Complex>, Error> {
     let mut cursor = Cursor::new(values);
     let mut parts = BudgetVec::new(&budget.memory)?;
     let mut specificity = Specificity::default();
@@ -553,6 +559,12 @@ fn parse_complex(
                         if depth > 0 {
                             return Err(Error::InvalidSelector);
                         }
+                        let ParsedPseudo::Generated(element) = element else {
+                            if cursor.end() {
+                                return Ok(None);
+                            }
+                            return Err(Error::InvalidSelector);
+                        };
                         pseudo = Some(element);
                         break;
                     }
@@ -601,18 +613,19 @@ fn parse_complex(
         }
         cursor.space();
     }
-    Ok(Complex {
+    Ok(Some(Complex {
         parts,
         specificity,
         pseudo,
-    })
+    }))
 }
 
-/// After a `:`, the pseudo-element named there, consumed: `::before` and
-/// `::after`, or `:before` and `:after`, ASCII case-insensitively. Any
-/// other `::` name is unsupported; any other one-colon name is left for
-/// the pseudo-classes.
-fn pseudo_element(cursor: &mut Cursor<'_>) -> Result<Option<PseudoElement>, Error> {
+enum ParsedPseudo {
+    Generated(PseudoElement),
+    Inert,
+}
+
+fn pseudo_element(cursor: &mut Cursor<'_>) -> Result<Option<ParsedPseudo>, Error> {
     let double = cursor.peek().is_some_and(|v| v.delim(':'));
     let at = if double { 1 } else { 0 };
     let name = cursor.values.get(cursor.pos + at).and_then(|v| match v {
@@ -622,11 +635,22 @@ fn pseudo_element(cursor: &mut Cursor<'_>) -> Result<Option<PseudoElement>, Erro
     let element = match name.and_then(|n| syntax::keyword(n, &["before", "after"])) {
         Some("before") => PseudoElement::Before,
         Some("after") => PseudoElement::After,
+        _ if double
+            && name.is_some_and(|n| {
+                syntax::keyword(n, &["placeholder", "selection"]).is_some()
+                    || n.len() > 8
+                        && n.get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("-webkit-"))
+            }) =>
+        {
+            cursor.pos += 2;
+            return Ok(Some(ParsedPseudo::Inert));
+        }
         _ if double => return Err(Error::InvalidSelector),
         _ => return Ok(None),
     };
     cursor.pos += at + 1;
-    Ok(Some(element))
+    Ok(Some(ParsedPseudo::Generated(element)))
 }
 
 fn parse_attribute(values: &[Component], memory: &Budget) -> Result<Attribute, Error> {
@@ -710,6 +734,12 @@ fn pseudo_class(
                     "link",
                     "visited",
                     "hover",
+                    "active",
+                    "focus-within",
+                    "placeholder-shown",
+                    "disabled",
+                    "enabled",
+                    "required",
                     "focus",
                     "focus-visible",
                     "target",
@@ -730,6 +760,12 @@ fn pseudo_class(
                 "link" => Simple::Link,
                 "visited" => Simple::Visited,
                 "hover" => Simple::State(State::Hover),
+                "active" => Simple::State(State::Active),
+                "focus-within" => Simple::State(State::FocusWithin),
+                "placeholder-shown" => Simple::State(State::PlaceholderShown),
+                "disabled" => Simple::Disabled(true),
+                "enabled" => Simple::Disabled(false),
+                "required" => Simple::Required,
                 "focus" => Simple::State(State::Focus),
                 "focus-visible" => Simple::State(State::FocusVisible),
                 "target" => Simple::State(State::Target),
@@ -1094,6 +1130,78 @@ fn position<E: Element>(
     }
     Ok(count)
 }
+// HTML's enabled elements. Charge every link, including the search for
+// an earlier legend, against the same candidate as the selector.
+fn disabled<E: Element>(element: &E, budget: &mut MatchBudget) -> Result<Option<bool>, Error> {
+    let Some(kind) = syntax::keyword(
+        checked(element.tag_name(), budget)?,
+        &[
+            "button", "input", "select", "textarea", "fieldset", "option", "optgroup",
+        ],
+    ) else {
+        return Ok(None);
+    };
+    if attribute(element, "disabled", budget)?.is_some() {
+        return Ok(Some(true));
+    }
+    if matches!(kind, "option" | "optgroup") {
+        if kind == "option" {
+            budget.step()?;
+            if let Some(parent) = element.parent() {
+                if checked(parent.tag_name(), budget)?.eq_ignore_ascii_case("optgroup") {
+                    return Ok(Some(attribute(&parent, "disabled", budget)?.is_some()));
+                }
+            }
+        }
+        return Ok(Some(false));
+    }
+    let mut child = *element;
+    loop {
+        budget.step()?;
+        let Some(parent) = child.parent() else {
+            return Ok(Some(false));
+        };
+        if checked(parent.tag_name(), budget)?.eq_ignore_ascii_case("fieldset")
+            && attribute(&parent, "disabled", budget)?.is_some()
+        {
+            if !checked(child.tag_name(), budget)?.eq_ignore_ascii_case("legend") {
+                return Ok(Some(true));
+            }
+            let mut at = child;
+            loop {
+                budget.step()?;
+                let Some(prev) = at.previous_sibling() else {
+                    break;
+                };
+                if checked(prev.tag_name(), budget)?.eq_ignore_ascii_case("legend") {
+                    return Ok(Some(true));
+                }
+                at = prev;
+            }
+        }
+        child = parent;
+    }
+}
+
+fn required<E: Element>(element: &E, budget: &mut MatchBudget) -> Result<bool, Error> {
+    let tag = checked(element.tag_name(), budget)?;
+    if syntax::keyword(tag, &["select", "textarea", "input"]).is_none()
+        || attribute(element, "required", budget)?.is_none()
+    {
+        return Ok(false);
+    }
+    Ok(!tag.eq_ignore_ascii_case("input")
+        || attribute(element, "type", budget)?.is_none_or(|kind| {
+            syntax::keyword(
+                kind,
+                &[
+                    "hidden", "range", "color", "submit", "image", "reset", "button",
+                ],
+            )
+            .is_none()
+        }))
+}
+
 fn matches_simple<E: Element>(
     simple: &Simple,
     element: &E,
@@ -1135,6 +1243,17 @@ fn matches_simple<E: Element>(
             element.is_link()
         }
         Simple::Visited => false,
+        Simple::Disabled(expected) => disabled(element, budget)? == Some(*expected),
+        Simple::Required => required(element, budget)?,
+        Simple::State(State::PlaceholderShown) => {
+            checked(element.tag_name(), budget)?.eq_ignore_ascii_case("input")
+                && attribute(element, "type", budget)?
+                    .is_none_or(|t| syntax::keyword(t, &["text", "search"]).is_some())
+                && attribute(element, "autocomplete", budget)?
+                    .is_none_or(|a| syntax::keyword(a, &["on", "off"]).is_some())
+                && attribute(element, "placeholder", budget)?.is_some()
+                && element.state(State::PlaceholderShown)
+        }
         Simple::State(state) => element.state(*state),
         Simple::Logical { kind, list } => {
             let matches = list.matches_with(element, None, budget)?.is_some();

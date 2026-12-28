@@ -1884,8 +1884,9 @@ update can fit new pixels to the displayed layout when the published
 version and host inputs match and there are no other pictures or
 picture candidates. With unchanged markup and renderer inputs and
 no canvases or other pictures, public input edits can reuse the
-published cascade and geometry. The renderer refreshes just the
-projected controls. Text changes that preserve selector inputs,
+published cascade and geometry when no rule uses :placeholder-shown.
+The renderer refreshes just the projected controls. Text changes
+that preserve selector inputs,
 node identities and tree structure can share the cascade. A short
 counter update with identical scalar advances and source ranges can
 also keep the layout (td-page/DESIGN.md, `pipeline::text_layout`).

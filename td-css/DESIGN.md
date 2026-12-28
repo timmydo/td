@@ -75,12 +75,24 @@ and attribute names compare ASCII-insensitively; IDs, classes and
 attribute values are case-sensitive unless an explicit `i` flag requests
 ASCII-insensitive matching (`s` explicitly requests sensitive matching).
 Host-language enumerated attribute-value folding is not implemented.
-There are no namespace selectors, language selectors or shadow trees,
-and of the pseudo-elements only `::before` and `::after` (below,
-"Pseudo-elements"). :hover, :focus, :focus-visible, :target and :checked use
-independent caller-reported state. `StyleSet::uses_state` examines
-compiled selectors including logical arguments so a caller can skip
-updates to states the sheets never query.
+There are no namespace selectors, language selectors or shadow trees.
+Only `::before` and `::after` generate pseudo-elements (below).
+`:hover`, `:active`, `:focus`, `:focus-within`, `:focus-visible`,
+`:placeholder-shown`, `:target` and `:checked` use caller-reported state.
+`StyleSet::uses_state` examines compiled selectors including logical
+arguments so a caller can skip updates to states the sheets never query.
+
+The [HTML form pseudo-classes](https://html.spec.whatwg.org/multipage/semantics-other.html#pseudo-classes)
+read the current tree. `:disabled` and `:enabled` apply to buttons,
+inputs, selects, text areas, fieldsets, option groups and options.
+An option can inherit disabling from its optgroup. A disabled fieldset
+spares its first legend's subtree. Each ancestor and sibling visited
+costs match steps. `:required` checks the attribute on select, textarea
+and the input types that admit it. `:placeholder-shown` requires the
+attribute and an empty public input as reported by the caller.
+The selector also checks the input type (text or search, with
+a missing type taken as text) and rejects autocomplete purposes
+other than on or off.
 
 Supported forms are the universal and type selectors, ID and class,
 attribute presence and `=`, `~=`, `|=`, `^=`, `$=`, `*=`, descendant,
@@ -140,10 +152,11 @@ td-html's lookup scans them in turn, and for `is_link` only on `a` and
 `area`, the elements it looks for `href` on. The caller
 ignores comments in `has_text`, supplies element-only sibling/child
 links, and keeps these observations stable for one operation. It owns
-HTML link semantics and `state(State::{Hover, Focus, FocusVisible, Target, Checked})`, whose
-default is false. The caller supplies hover propagation, focus and
-checked/selected host-language semantics; td-css does not infer these
-from attributes. There is no visited State variant. No references or handles escape a matching call.
+HTML link semantics and dynamic `state(State)`, false by default.
+The caller supplies the hover, active and focus-within ancestor paths,
+focus, target, checked/selected and placeholder state. Private fields
+must always report false for `PlaceholderShown`. There is no visited
+State variant. No references or handles escape a matching call.
 Callbacks must return promptly; td-css cannot bound time spent inside a
 caller callback beyond what `attribute_count` and `link_attribute_count`
 report. Traversal is budgeted even if a faulty tree cycles.
@@ -165,9 +178,10 @@ combinator, and one inside `:is()`, `:where()` or `:not()`, makes the
 member invalid, so a strict list is dropped and a forgiving one loses
 that member. Selectors 4 lets user-action pseudo-classes follow a
 pseudo-element (`::before:hover`); td does not, as it reports no
-pseudo-element's hover, so such a member is invalid. Every other
-pseudo-element (`::marker`, `::first-line`, `::selection`,
-`::placeholder` and the rest) is unsupported and invalidates its rule.
+pseudo-element's hover, so such a member is invalid. Terminal
+`::placeholder`, `::selection` and names starting with `::-webkit-`
+parse and match nothing, preserving other members in a list. Other
+unsupported pseudo-elements invalidate the rule.
 
 ## 3. Cascade
 

@@ -3056,7 +3056,8 @@ publication, excluding navigation and compositor paint.
 A task that only changes live text, search or checkbox values
 can publish through `pipeline::control_page`. It requires the
 same clean baseline, matching author layout and fixed inputs as
-for canvas updates. It also requires the absence of canvases.
+for canvas updates. It also requires the absence of canvases and
+of selectors using :placeholder-shown.
 Only the control write count may change. The worker reads each
 public input again by full node identity. The display values live
 apart from the markup used for selectors, intrinsic sizes and
@@ -5405,12 +5406,18 @@ being its first. td-web draws the focused link itself (below,
 "Painting"). On markup pages, input also updates `:hover` on the
 pointed element and its ancestors and `:focus` on the focused ring
 entry. `:focus-visible` follows keyboard focus and editable fields.
+`:active` follows the primary press target until release or cancellation.
+It and `:focus-within` also match ancestors. The public text and search
+fields defined in "Page scripts" can match `:placeholder-shown` while
+empty with a placeholder. Private fields never match. `:disabled`,
+`:enabled` and `:required` follow the current attributes and tree.
 Only a state the compiled sheets use asks for a fresh cascade. As with
 a disclosure, the window keeps showing the old layout until the new
 one comes. A layout change alone never starts a pointer feedback loop.
-Script measurements and publications keep the last displayed hover
-and focus for connected nodes. After dispatch, discard pending styles
-of the previous snapshot and reconcile input against the new layout.
+Script measurements and publications keep the last displayed hover,
+active press and focus for connected nodes. After dispatch, discard
+pending styles of the previous snapshot and reconcile input against
+the new layout.
 A URL's
 `#fragment` scrolls to the element whose `id` it names, else to an `a`
 whose `name` it names, td-html's tree keeping both. If neither matches,

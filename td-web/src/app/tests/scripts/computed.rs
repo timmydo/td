@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn css_controls_follow_script_changes_and_withhold_private_values() {
+    let (app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html>
+        <style>
+            #b:enabled ~ #out {font-size:14px}
+            #b:disabled ~ #out {font-size:18px}
+            #q:placeholder-shown ~ #out {padding-left:6px}
+            #q:not(:placeholder-shown) ~ #out {padding-left:9px}
+            #p:placeholder-shown ~ #out, #s:placeholder-shown ~ #out,
+            a:visited ~ #out {display:none}
+        </style>
+        <button id=b type=button>Go</button><input id=q placeholder=q>
+        <input type=password id=p placeholder=p>
+        <input type=password value=private id=s placeholder=s>
+        <a href=/>link</a><div id=out>before</div>
+        <script>
+        const get=id=>document.getElementById(id);
+        const b=get('b'), q=get('q'), out=get('out');
+        const first=getComputedStyle(out).fontSize;
+        b.disabled=true;
+        const second=getComputedStyle(out).fontSize;
+        const start=getComputedStyle(out).paddingLeft;
+        q.value='typed';
+        out.textContent=[first,second,start,getComputedStyle(out).paddingLeft].join('/');
+        </script>"#,
+    );
+    let text = page_text(&app);
+    assert!(text.contains("14px/18px/6px/9px"), "{text}");
+}
+
+#[test]
 fn used_dimensions_follow_the_css_box_and_layout() {
     let (app, table) = visit(
         true,

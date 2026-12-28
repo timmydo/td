@@ -96,6 +96,9 @@ pub struct Styled {
 
 struct Cascade {
     hover: bool,
+    active: bool,
+    within: bool,
+    placeholder: bool,
     target: bool,
     focus: bool,
     /// Each node's first box, by node index; `NONE` for none.
@@ -230,9 +233,13 @@ impl Styled {
         use td_css::selectors::State;
         let markup = tree.source() == crate::tree::Source::Markup;
         let hover = markup && set.uses_state(State::Hover);
-        let focus = markup && (set.uses_state(State::Focus) || set.uses_state(State::FocusVisible));
+        let active = markup && set.uses_state(State::Active);
+        let within = markup && set.uses_state(State::FocusWithin);
+        let placeholder = markup && set.uses_state(State::PlaceholderShown);
+        let focus = within
+            || markup && (set.uses_state(State::Focus) || set.uses_state(State::FocusVisible));
         let target = markup && !tree.scripting && set.uses_state(State::Target);
-        let state = (tree.disclosures() || hover || focus || target)
+        let state = (tree.disclosures() || hover || active || focus || target || placeholder)
             .then_some(&*tree as &dyn td_layout::StateProvider);
         let styled = StyledDocument::shared_with_state(
             tree.shared()?,
@@ -274,6 +281,9 @@ impl Styled {
                 page,
                 Cascade {
                     hover,
+                    active,
+                    within,
+                    placeholder,
                     target,
                     focus,
                     node_box,
@@ -324,6 +334,15 @@ impl Styled {
 
     pub fn uses_hover(&self) -> bool {
         self.cascade.hover
+    }
+    pub fn uses_active(&self) -> bool {
+        self.cascade.active
+    }
+    pub fn uses_focus_within(&self) -> bool {
+        self.cascade.within
+    }
+    pub fn uses_placeholder(&self) -> bool {
+        self.cascade.placeholder
     }
     pub fn uses_focus(&self) -> bool {
         self.cascade.focus
@@ -1355,12 +1374,16 @@ impl Laid {
 
     pub fn can_refresh_text(&self) -> bool {
         self.can_refresh()
+            && !self.styled.uses_placeholder()
             && self.tree().canvases.is_none()
             && self.styled.cascade_for == Some(self.want)
     }
 
     pub fn can_refresh_controls(&self) -> bool {
-        self.can_refresh() && self.tree().canvases.is_none() && self.tree().has_public_inputs()
+        self.can_refresh()
+            && !self.styled.uses_placeholder()
+            && self.tree().canvases.is_none()
+            && self.tree().has_public_inputs()
     }
 
     pub(crate) fn refresh_controls<'a>(

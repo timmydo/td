@@ -1241,6 +1241,7 @@ pub struct App {
     zooms: zoom::Sites,
     zooms_aside: zoom::Sites,
     gesture: Pointer<Target>,
+    press_node: Option<NodeId>,
     clock: Clock,
     scratch: Scratch,
     /// The seam served on a control socket (`control`), when started
@@ -1707,6 +1708,7 @@ impl App {
             zooms: zoom::Sites::default(),
             zooms_aside: zoom::Sites::default(),
             gesture: Pointer::new(MULTI_CLICK_MS),
+            press_node: None,
             clock: Clock::new(),
             scratch,
             control: None,
@@ -5158,7 +5160,13 @@ impl App {
         };
         let hover = laid.styled().uses_hover();
         let focus = laid.styled().uses_focus();
+        let within = laid.styled().uses_focus_within();
+        let active = laid.styled().uses_active();
+        let placeholder = laid.styled().uses_placeholder() && self.current.doc.script.is_none();
         if !hover
+            && !active
+            && !placeholder
+            && laid.tree().interaction().active.is_none()
             && !focus
             && self.current.pending_style.is_none()
             && laid.tree().interaction().focus.is_none()
@@ -5203,19 +5211,38 @@ impl App {
             } else {
                 tree.interaction().hover
             },
+            active: self.press_node.filter(|&id| {
+                active && self.gesture.held() && tree.rank(id) != td_page::tree::NONE
+            }),
+            within: within && focus.is_some(),
             focus,
             visible: focus.is_some()
                 && (self.current.keyboard_focus || self.current.field.is_some()),
             ..tree.interaction()
         };
-        if tree.interaction() != state {
-            if let Ok(next) = tree.interacting(state, &page.budget) {
+        let edits = || {
+            placeholder
+                .then(|| self.current.forms.edited_nodes())
+                .into_iter()
+                .flatten()
+        };
+        let change = tree.reconcile(state, edits, &self.current.forms, &page.budget);
+        match change {
+            Ok(Some(next)) => {
                 if let Some(running) = &self.current.relayout {
                     running.cancel.store(true, Ordering::SeqCst);
                 }
                 self.current.pending_style = Some(next);
                 self.relayout();
             }
+            Ok(None) => {}
+            Err(_) if self.message.is_none() => {
+                self.redraw = true;
+                self.message = Some(Cow::Borrowed(
+                    "no room to update control and pointer styles",
+                ))
+            }
+            Err(_) => {}
         }
     }
 
@@ -7264,6 +7291,7 @@ impl App {
     /// triple click begins, Shift extending the selection from its
     /// anchor, Control (`behind`) opening a link clicked in a tab behind.
     fn press(&mut self, x: i64, y: i64, extend: bool, behind: bool) {
+        self.press_node = None;
         let mut gesture = std::mem::replace(&mut self.gesture, Pointer::new(MULTI_CLICK_MS));
         if self.navigation_press(x, y) {
             return;
@@ -7293,6 +7321,20 @@ impl App {
         else {
             return;
         };
+        if laid.styled().uses_active() {
+            self.press_node = self
+                .current
+                .view
+                .node_at(&laid, measure, &pane, x, y)
+                .and_then(|id| {
+                    let n = laid.tree().document().node(id)?;
+                    if n.element().is_some() {
+                        Some(id)
+                    } else {
+                        n.parent()
+                    }
+                });
+        }
         let summary = link
             .and_then(|at| self.current.view.ring(&laid).get(at))
             .is_some_and(|&(id, _)| laid.tree().is_summary(id));
@@ -8087,6 +8129,7 @@ impl Handler for App {
                 if focused {
                     return self.flow();
                 }
+                self.press_node = None;
                 self.discard_page_keys();
                 self.let_suggestions_go();
             }
@@ -13933,6 +13976,91 @@ mod tests {
         ));
         typed(&mut app, "example.org/f");
         assert_eq!(app.current.refresh, None);
+    }
+
+    #[test]
+    fn css_controls_memory_refusal_preserves_existing_prompts_and_notices() {
+        let markup = "<style>a:hover{color:red}</style><a href=/x>link</a>
+            <form action=/in><input type=password name=p value=x></form>";
+        let mut app = app(site().page("http://example.org/f", "text/html", markup));
+        typed(&mut app, "http://example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        assert!(app.prompted(), "{}", app.status_text());
+        app.pointer = Some(point(&app, 0, 1));
+        with_page_admission(&mut app, 0, App::interaction_changed);
+        assert!(app.prompted(), "{}", app.status_text());
+        app.pointer = None;
+        key(&mut app, "x");
+        app.pointer = Some(point(&app, 0, 1));
+        app.message = Some(Cow::Borrowed("validation"));
+        with_page_admission(&mut app, 0, App::interaction_changed);
+        assert_eq!(app.message.as_deref(), Some("validation"));
+        app.message = None;
+        app.redraw = false;
+        with_page_admission(&mut app, 0, App::interaction_changed);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("no room to update control and pointer styles")
+        );
+        assert!(app.redraw);
+    }
+
+    #[test]
+    fn css_controls_press_and_focus_include_ancestors() {
+        let markup = "<style>
+            article:active #press, article:focus-within #ring { display:none }
+            </style><article><a href=#x>First</a> <span id=press>released</span>
+            <span id=ring>outside</span></article><button id=x>next</button>";
+        let mut app = app(site().page("https://example.org/f", "text/html", markup));
+        typed(&mut app, "example.org/f");
+        let at = point(&app, 0, 1);
+        assert!(page_text(&app).contains("released"));
+        app.mouse(PointerPhase::Press, at, false);
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("released"));
+        app.input(Input::CancelPointer, &mut Board::default());
+        relaid(&mut app);
+        assert!(page_text(&app).contains("released"));
+        app.mouse(PointerPhase::Press, at, false);
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("released"));
+        app.mouse(PointerPhase::Release, at, false);
+        relaid(&mut app);
+        let text = page_text(&app);
+        assert!(
+            text.contains("released") && !text.contains("outside"),
+            "{text}"
+        );
+        key(&mut app, "Tab");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("outside"));
+    }
+
+    #[test]
+    fn css_controls_placeholder_only_tracks_public_edits() {
+        let markup = "<style>input:placeholder-shown + span {display:none}</style>
+            <input placeholder=q><span>query</span>
+            <input type=password placeholder=p><span>secret</span>
+            <input autocomplete=one-time-code placeholder=t><span>token</span>";
+        let mut app = app(site().page("https://example.org/f", "text/html", markup));
+        typed(&mut app, "example.org/f");
+        assert!(!page_text(&app).contains("query"));
+        key(&mut app, "Tab");
+        key(&mut app, "x");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("query"));
+        key(&mut app, "Backspace");
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("query"));
+        for marker in ["secret", "token"] {
+            key(&mut app, "Tab");
+            assert!(page_text(&app).contains(marker));
+            key(&mut app, "x");
+            relaid(&mut app);
+            assert!(page_text(&app).contains(marker));
+        }
     }
 
     #[test]

@@ -165,6 +165,12 @@ impl core::fmt::Debug for Forms {
 }
 
 impl Forms {
+    pub(crate) fn edited_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.typed
+            .iter()
+            .flat_map(|list| list.iter().map(|(id, _)| *id))
+    }
+
     pub(crate) fn count(&self) -> usize {
         self.changed.as_ref().map_or(0, |list| list.len())
             + self.picked.as_ref().map_or(0, |list| list.len())

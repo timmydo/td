@@ -1170,6 +1170,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn css_controls_reuse_requires_a_cascade_independent_of_public_text() {
+        let page = Budget::new(64 << 20).unwrap();
+        for (selector, reuse) in [
+            ("input:placeholder-shown", false),
+            ("form:not(:is(:placeholder-shown))", false),
+            ("input:required", true),
+            ("input::placeholder", true),
+        ] {
+            let text = format!(
+                "<style>{selector}{{padding:3px}}</style><form><input placeholder=hint></form>"
+            );
+            let doc = td_html::document::parse(&text).unwrap();
+            let tree = Tree::from_snapshot_with_controls(doc, &page, |_| {
+                Some(crate::controls::Public::Text(""))
+            })
+            .unwrap();
+            let tree = BudgetShared::new(&page, tree).unwrap();
+            let old = measure_layout(
+                &tree,
+                text.len(),
+                None,
+                WANT,
+                &mut measure(WANT),
+                &AtomicBool::new(false),
+                &page,
+                || false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(old.can_refresh_controls(), reuse, "{selector}");
+            assert_eq!(old.can_refresh_text(), reuse, "{selector}");
+        }
+    }
+
+    #[test]
     fn control_only_publication_preserves_layers_defaults_and_identity() {
         use crate::controls::Public;
         let page = Budget::new(64 << 20).unwrap();

@@ -1247,6 +1247,9 @@ fn indexed_and_reference_cascade_agree_on_lists_logic_and_order() {
     nodes[6].states = vec![crate::selectors::State::Checked];
     let selectors = [
         "p:hover",
+        "p:active, :focus-within",
+        "p:placeholder-shown, a:disabled, div:required, :enabled",
+        "p::selection, .hot, a::-webkit-search-cancel-button",
         ":is(.hot:focus,a:checked)",
         ":not(:hover)",
         "*",

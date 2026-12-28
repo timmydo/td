@@ -96,11 +96,12 @@ HTML `button` is laid as an inline-block where its display computes to
 `inline` (`Element::inline_as_block`; HTML's rendering of a button),
 so a page's `all: unset` leaves it a box of its own.
 
-The default state provider returns false for hover, focus, focus-visible, target and checked.
-A caller can supply those states through `StateProvider::state(NodeId,
-State)` and must keep them stable throughout a matching/cascade operation.
-It owns hover propagation to ancestors, focus, and checked/selected
-host-language semantics; attributes alone do not select a dynamic state.
+The default state provider returns false for all dynamic states.
+A caller can supply them through `StateProvider::state(NodeId, State)`
+and must keep them stable throughout a matching operation. It owns
+hover, active and focus-within propagation, focus, target and checked
+state. Only public empty text fields may report `PlaceholderShown`.
+td-css reads the current tree for disabled, enabled and required.
 For native disclosures a provider can supply the effective presence
 of an HTML details element's `open` attribute (an added attribute has
 the empty value) and identify its summary for the layout walk.

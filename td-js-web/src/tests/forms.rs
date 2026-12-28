@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn css_controls_query_live_values_without_matching_private_fields() {
+    let mut p = page(
+        "<fieldset disabled><legend><input id=a required></legend><input id=b required></fieldset>
+        <select><optgroup disabled><option id=o>name</option></optgroup></select>
+        <input id=q placeholder=q><input type=password id=p placeholder=p>
+        <input type=password id=s placeholder=s value=secret>
+        <input autocomplete=one-time-code id=t placeholder=t>
+        <button id=c required>Go</button><div disabled id=d></div><a href=/></a>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const get=id=>document.getElementById(id);
+        if(!get('a').matches(':enabled:required') || !get('b').matches(':disabled:required'))throw 1;
+        if(!get('o').matches(':disabled') || get('d').matches(':enabled,:disabled'))throw 2;
+        const c=get('c');
+        if(!c.matches(':enabled') || c.matches(':required'))throw 3;
+        c.disabled=true;
+        if(!c.matches(':disabled') || c.matches(':enabled'))throw 4;
+        const q=get('q');
+        if(!q.matches(':placeholder-shown'))throw 5;
+        q.value='typed';
+        if(q.matches(':placeholder-shown'))throw 6;
+        if(document.querySelector(':placeholder-shown,:visited'))throw 7;
+        if(!c.matches('::placeholder, ::selection, ::-webkit-slider-thumb, button'))throw 8;
+    "#,
+    );
+}
+
+#[test]
 fn passkey_registration_requires_a_host_click_and_retires_cancelled_intents() {
     let html = r#"<p id=x>.</p><form id=f><button id=b type=button>Make</button></form><script>
         const f=document.getElementById("f"), x=document.getElementById("x");

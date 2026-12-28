@@ -18,6 +18,78 @@ fn matching_in(nodes: &[Node], input: &str) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(test)]
+mod css_controls {
+    use super::*;
+
+    #[test]
+    fn cannot_match_a_private_placeholder_even_with_a_stale_provider() {
+        let mut nodes = tree();
+        nodes[3].tag = "input";
+        nodes[3].attrs.push(("placeholder", "hint".into()));
+        nodes[3].states = vec![State::PlaceholderShown, State::Active, State::FocusWithin];
+        assert_eq!(
+            matching_in(&nodes, ":active:focus-within:placeholder-shown"),
+            [3]
+        );
+        nodes[3].attrs.push(("type", "PassWord".into()));
+        assert!(matching_in(&nodes, ":placeholder-shown").is_empty());
+        nodes[3].attrs.pop();
+        nodes[3]
+            .attrs
+            .push(("autocomplete", "current-password".into()));
+        assert!(matching_in(&nodes, ":placeholder-shown").is_empty());
+    }
+
+    #[test]
+    fn bound_a_cycle_in_the_fieldset_search() {
+        let mut nodes = tree();
+        nodes[3].tag = "input";
+        nodes[3].parent = Some(3);
+        let input = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        assert_eq!(
+            SelectorList::parse(":disabled")
+                .unwrap()
+                .matching_specificity(&input),
+            Err(Error::Limit("MAX_MATCH_STEPS"))
+        );
+    }
+
+    #[test]
+    fn follow_fieldsets_and_eligible_required_types() {
+        let mut nodes = tree();
+        nodes[2].tag = "fieldset";
+        nodes[2].attrs.push(("disabled", String::new()));
+        nodes[3].tag = "input";
+        nodes[3].attrs.push(("required", String::new()));
+        nodes[4].tag = "legend";
+        nodes[5].tag = "legend";
+        nodes[6].tag = "button";
+        nodes[8].tag = "input";
+        nodes[8].attrs.push(("required", String::new()));
+        nodes[8].attrs.push(("type", "hidden".into()));
+        assert_eq!(matching_in(&nodes, ":disabled"), [2, 3, 6]);
+        assert_eq!(matching_in(&nodes, ":enabled"), [8]);
+        assert_eq!(matching_in(&nodes, ":required"), [3]);
+        nodes[4].tag = "span";
+        assert_eq!(matching_in(&nodes, ":enabled"), [6, 8]);
+    }
+
+    #[test]
+    fn inert_pseudo_elements_keep_list_neighbors() {
+        for name in ["::placeholder", "::SELECTION", "::-webkit-slider-thumb"] {
+            assert!(matching(name).is_empty());
+            assert_eq!(matching(&format!("p{name}, #target")), [6]);
+            assert!(SelectorList::parse(&format!("{name}:hover")).is_err());
+        }
+        assert!(SelectorList::parse("p:unknown, #target").is_err());
+        assert!(SelectorList::parse("p::unknown, #target").is_err());
+    }
+}
+
 #[test]
 fn type_id_class_attribute_and_combinator_examples() {
     assert_eq!(matching("DIV > p.hot"), [3, 5]);
@@ -200,7 +272,6 @@ fn invalid_selectors_do_not_get_repaired_into_other_selectors() {
         "p::first-line",
         ":lang(en)",
         ":has(p)",
-        ":active",
         ":nth-child()",
         "p()",
         "*p",
