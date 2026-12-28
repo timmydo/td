@@ -161,7 +161,10 @@ admission time if that is longer. An RCPT check waits as long for a delivery
 that has the store. One that waits because all four permits are
 taken ends at most one other sender, and none while a permit is free or is
 being given back: the one furthest behind `minimum_rate` loses its connection
-and its permit, which goes to the one that waits. The storage worker chooses
+and its permit. One whose message is complete keeps both. The permit is kept
+for the next try of the one that waits, and for that one alone: if it cannot
+take it, because its peer has two by then, the others can. While one waits for
+the end of a sender, the others end nobody. The storage worker chooses
 it by what the slots publish without a lock, and the network thread, which
 owns it, ends it. So the worker never waits for a sender's slot. Nothing of
 its message is kept, and it can try again. A sender is

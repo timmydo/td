@@ -377,10 +377,8 @@ struct Slot<'s, 'cfg, 'spf, B: Storage + 's> {
     spf_result: Option<crate::spf::Outcome>,
     authentication: Option<dkim_worker::MessageAuthentication>,
     data_timing: Option<crate::performance::Timer>,
-    /// While DATA arrives.
+    /// While DATA arrives, and not once it is complete.
     pace: Option<Pace>,
-    /// Whether another sender was ended for this one's DATA.
-    ended: bool,
     commit_wait_timing: Option<crate::performance::Timer>,
 }
 impl<'cfg, B: Storage> Slot<'_, 'cfg, '_, B> {
@@ -408,7 +406,6 @@ impl<'cfg, B: Storage> Slot<'_, 'cfg, '_, B> {
     fn retire(&mut self) {
         self.data_timing.take();
         self.pace = None;
-        self.ended = false;
         self.commit_wait_timing.take();
         self.delivery.take();
         self.connection.take();
@@ -622,7 +619,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                 authentication: None,
                 data_timing: None,
                 pace: None,
-                ended: false,
                 commit_wait_timing: None,
             }));
             occupied.push(None);
@@ -1146,6 +1142,9 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
             _ => return Err(Error::Conflict),
         };
         let transport_deadline = network.deadline();
+        if matches!(work, Work::Commit { .. }) {
+            slot.pace = None;
+        }
         if matches!(work, Work::Commit { .. }) && slot.spf_result.is_none() {
             let result = match spf {
                 Some(service) => service.poll(index, slot.spf_ticket.as_ref()),
@@ -1177,7 +1176,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
             return self.write_data(slot, deadline, control);
         }
         if matches!(work, Work::Commit { .. }) {
-            slot.pace = None;
             if let Some(timing) = slot.data_timing.take() {
                 timing.finish(crate::performance::Outcome::Success);
             }
@@ -1188,7 +1186,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                 crate::performance::Phase::SmtpCommitWait,
             ));
         }
-        slot.ended = false;
         slot.phase = Phase::Queued { work, deadline };
         Ok(())
     }
@@ -1381,9 +1378,8 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                         random,
                     )
                 };
-                if matches!(result, Err(smtp_storage::Failure::Full)) {
-                    room.ask(clock.monotonic()?, &mut slot.ended);
-                }
+                let taken = matches!(result, Err(smtp_storage::Failure::Full));
+                room.tried(taken, clock.monotonic()?);
                 timing.finish(match &result {
                     Ok(_) => crate::performance::Outcome::Success,
                     Err(smtp_storage::Failure::Retry | smtp_storage::Failure::Full) => {

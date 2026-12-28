@@ -1137,6 +1137,8 @@ mod receiving_startup {
         bytes: AtomicUsize,
         /// Whether a recipient waits.
         busy: AtomicBool,
+        /// Whether a verifier waits, as it does for DNS.
+        verifying: AtomicBool,
     }
     impl Two {
         fn come(&self, bytes: usize) {
@@ -1157,6 +1159,13 @@ mod receiving_startup {
         fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
             self.0.bytes.fetch_add(bytes.len(), Ordering::SeqCst);
             Ok(())
+        }
+        fn dkim_input(&self) -> Option<&[u8]> {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while self.0.verifying.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
         }
         fn prepare(&mut self, _: Deadline) -> Result<(), Failure> {
             Ok(())
@@ -1245,8 +1254,21 @@ mod receiving_startup {
         sender
     }
 
+    /// Whether the server closes the connection, and not only stays silent.
+    fn closed(sender: &mut Sender) -> bool {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        match sender.read_line(&mut String::new()) {
+            Ok(read) => read == 0,
+            Err(error) => !matches!(error.kind(), TimedOut | WouldBlock),
+        }
+    }
+
     /// Run `test` against a server with these two places.
     fn served(storage: &Two, test: impl FnOnce(&Ahead, SocketAddr)) {
+        verified(storage, &[], test);
+    }
+
+    fn verified(storage: &Two, dns: &[SocketAddr], test: impl FnOnce(&Ahead, SocketAddr)) {
         let _guard = serial();
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap();
@@ -1305,7 +1327,7 @@ mod receiving_startup {
                     let (ready, rx) = mpsc::channel();
                     let server = scope.spawn(|| {
                         let ready = move || ready.send(()).map_err(|_| Error::Conflict);
-                        receiving.run_with_resolvers(&control, ready, &[])
+                        receiving.run_with_resolvers(&control, ready, dns)
                     });
                     let stop = Stop(&control);
                     rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1344,7 +1366,7 @@ mod receiving_startup {
             clock.1.fetch_add(5000, Ordering::SeqCst);
             let line = reply(&mut third, "");
             assert!(line.starts_with("354 "), "{line}");
-            assert!(matches!(slow.read_line(&mut String::new()), Ok(0) | Err(_)));
+            assert!(closed(&mut slow));
             // The other one goes on.
             quick.get_mut().write_all(b"more\r\n").unwrap();
             storage.come(text.len() + 15 + 6);
@@ -1363,8 +1385,7 @@ mod receiving_startup {
             clock.1.fetch_add(12_000, Ordering::SeqCst);
             let line = reply(&mut third, "DATA\r\n");
             assert!(line.starts_with("354 "), "{line}");
-            let ended = slowest.read_line(&mut String::new());
-            assert!(matches!(ended, Ok(0) | Err(_)));
+            assert!(closed(&mut slowest));
             std::thread::sleep(Duration::from_millis(300));
             slow.get_mut().write_all(b"more\r\n").unwrap();
             storage.come(6);
@@ -1381,6 +1402,39 @@ mod receiving_startup {
             std::thread::sleep(Duration::from_millis(300));
             slow.get_mut().write_all(b"more\r\n").unwrap();
             storage.come(12);
+        });
+    }
+
+    /// One whose message is complete keeps its place while DNS is slow, and
+    /// does not stand before the one that is ended.
+    #[test]
+    fn a_complete_message_is_not_the_slowest() {
+        let storage = Two::default();
+        storage.verifying.store(true, Ordering::SeqCst);
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dns = [silent.local_addr().unwrap()];
+        verified(&storage, &dns, |clock, address| {
+            let [mut complete, mut slow, mut third] = [(); 3].map(|()| sender(address));
+            assert!(reply(&mut complete, "DATA\r\n").starts_with("354 "));
+            clock.1.fetch_add(1000, Ordering::SeqCst);
+            assert!(reply(&mut slow, "DATA\r\n").starts_with("354 "));
+            clock.1.fetch_add(12_000, Ordering::SeqCst);
+            // The verifier's time counts from what the network's round began with.
+            std::thread::sleep(Duration::from_millis(300));
+            let text = "From: <carol@sender.test>\r\n\r\nHi\r\n";
+            let writer = complete.get_mut();
+            writer
+                .write_all((text.to_owned() + ".\r\n").as_bytes())
+                .unwrap();
+            storage.come(text.len());
+            std::thread::sleep(Duration::from_millis(100));
+            let line = reply(&mut third, "DATA\r\n");
+            assert!(line.starts_with("354 "), "{line}");
+            assert!(closed(&mut slow));
+            storage.verifying.store(false, Ordering::SeqCst);
+            // The store refuses it, which only the worker tells.
+            let line = reply(&mut complete, "");
+            assert!(line.starts_with('4') || line.starts_with('5'), "{line}");
         });
     }
 
