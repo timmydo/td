@@ -879,6 +879,20 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(attention(&place, Some(store)), ["backup"]);
+        // A clock that goes wrong while they work sends them back to wait,
+        // and who comes then is asked to come again.
+        place.hear(3600);
+        for service in [&receive, &web, &relay, &upkeep] {
+            service.says("waiting-for-time");
+        }
+        let mut heard = String::new();
+        let mut socket = TcpStream::connect(place.address("receive")).unwrap();
+        socket.read_to_string(&mut heard).unwrap();
+        assert!(heard.starts_with("421 "), "{heard}");
+        place.hear(0);
+        for service in [&receive, &web, &relay, &upkeep] {
+            service.says("ready");
+        }
 
         let over = &world.over;
         let (socket, fetch) = place.fetch(&authority.root);

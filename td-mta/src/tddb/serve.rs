@@ -53,6 +53,8 @@ const WAIT: Duration = Duration::from_secs(5);
 pub const LOOK: Duration = Duration::from_secs(30);
 /// How often to say what a service does, if that is what it did before.
 const SIGN: Duration = Duration::from_secs(60);
+/// How often to see whether the clock can still be used.
+const CLOCK: Duration = Duration::from_secs(1);
 /// How long an entry of the log may take.
 const LOG: Duration = Duration::from_secs(2);
 
@@ -404,7 +406,8 @@ impl Process<'_> {
         let prepare = |until| selected(self.store, Role::Owner, self.machine, until);
         self.waiting(prepare, None, |service| {
             (self.say)(Said::Ready);
-            service.upkeep(self.look, self.stop)
+            let usable = || network_time::usable(self.time);
+            service.upkeep(self.look, &usable, self.stop)
         })
     }
 
@@ -594,6 +597,9 @@ impl Process<'_> {
                         return;
                     };
                     writer.run(producer, &ended, |events| {
+                        if !network_time::usable(self.time) {
+                            return Err(Error::Busy);
+                        }
                         let end = Instant::now() + LOG;
                         self.store.log(role, service.epoch, name, events, end)
                     });
@@ -610,12 +616,18 @@ impl Process<'_> {
         })
     }
 
-    /// End the work when the process is told to stop, or when the store has
-    /// something newer.
+    /// End the work when the process is told to stop, when the clock can no
+    /// longer be used, or when the store has something newer.
     fn watch(&self, role: Role, under: &Under<'_>) {
         let _ending = Ending(&under.control);
-        let mut looked = Instant::now();
+        let (mut looked, mut timed) = (Instant::now(), Instant::now());
         while !under.control.stop_requested() && !self.stop.stop_requested() {
+            if timed.elapsed() >= CLOCK {
+                if !network_time::usable(self.time) {
+                    return;
+                }
+                timed = Instant::now();
+            }
             if looked.elapsed() >= self.look {
                 let until = Instant::now() + VISIT;
                 let configuration = under.configuration;

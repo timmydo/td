@@ -12,13 +12,19 @@ const LOOK: Duration = Duration::from_secs(10);
 
 impl Service<'_> {
     /// Add every message to the search index soon after it is stored, until
-    /// `control` is told to stop, or until another configuration is selected
-    /// or the store is another one, which is [`Error::Forbidden`]. `rest` is
-    /// how long to wait for new messages after a pass, and after a failure.
-    pub(super) fn upkeep(&self, rest: Duration, control: &Control) -> Result<(), Error> {
+    /// `control` is told to stop or the clock is no longer `usable`, or until
+    /// another configuration is selected or the store is another one, which
+    /// is [`Error::Forbidden`]. `rest` is how long to wait for new messages
+    /// after a pass, and after a failure.
+    pub(super) fn upkeep(
+        &self,
+        rest: Duration,
+        usable: &dyn Fn() -> bool,
+        control: &Control,
+    ) -> Result<(), Error> {
         let mut entropy = SystemEntropy::try_new()?;
         let mut pass = Pass::default();
-        while !control.stop_requested() {
+        while !control.stop_requested() && usable() {
             match self.index_next(&mut pass, Instant::now() + TEXT, &mut entropy) {
                 Ok(true) => continue,
                 Ok(false) => pass = Pass::default(),
