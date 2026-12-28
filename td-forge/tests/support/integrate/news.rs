@@ -129,8 +129,27 @@ fn each_comment_and_review_is_news_once() {
     )]);
     assert!(remarks::tell(&f, &[TOPIC, "hold"], "Stop."));
     w.once(&[&format!(
-        "work/topic: a comment by owner {owner}; the push is on hold until it is fixed"
+        "work/topic: a comment by owner {owner}; owner {owner} holds the push until it is fixed"
     )]);
+    // An agent's hold as well, and who holds is told behind a later comment.
+    remarks::beta(&f);
+    remarks::stop(&f, "beta", TOPIC, "It loses data.");
+    w.once(&["work/topic: a comment by agent beta; agent beta holds the push until it is fixed"]);
+    remarks::stop(&f, "beta", TOPIC, "And more.");
+    let said = ask_as(
+        &f,
+        "beta",
+        &format!("comment td.git {TOPIC}"),
+        "Look at it.",
+    );
+    assert!(said.status.success());
+    w.once(&[
+        "work/topic: 2 comments, the newest by agent beta; agent beta holds the push until it is fixed",
+    ]);
+    // What was lifted before it was told is a comment.
+    remarks::stop(&f, "beta", TOPIC, "Or so I thought.");
+    remarks::lift(&f, "beta", TOPIC).unwrap();
+    w.once(&["work/topic: a comment by agent beta"]);
     // The next push ends a hold, also one that was not told yet.
     assert!(remarks::tell(&f, &[TOPIC, "hold"], "Stop."));
     edit(&f, "a/more", "more\n");
@@ -141,9 +160,9 @@ fn each_comment_and_review_is_news_once() {
     let mut w = Watcher::new(&f, &[TOPIC]);
     w.mark = mark;
     assert_eq!(w.next(), Vec::<String>::new());
-    // Without the mark all of it is told again.
+    // Without the mark all of it is told again, a line for each side.
     w.mark = String::new();
-    assert_eq!(w.next().len(), 1);
+    assert_eq!(w.next().len(), 2);
 }
 
 /// The one that comes just before a push is not lost with the push it was

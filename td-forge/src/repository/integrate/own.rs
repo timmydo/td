@@ -19,6 +19,7 @@ pub(in crate::repository) const AGENT: &[&str] = &[
     "reviews",
     "review-request",
     "comment",
+    "lift-hold",
     "news",
 ];
 
@@ -203,8 +204,12 @@ pub(in crate::repository) fn agent<'a>(
             let agent = Some(actor);
             return opinion::show(admission, path, agent, topic, before, out);
         }
-        ("comment", Some(topic), None) => {
-            return opinion::remarks::agent(admission, path, actor, topic, out);
+        ("comment", Some(topic), hold @ (None | Some("hold"))) if args.next().is_none() => {
+            let hold = hold.is_some();
+            return opinion::remarks::agent(admission, path, actor, (topic, hold), out);
+        }
+        ("lift-hold", Some(topic), None) => {
+            return opinion::remarks::lift_own(admission, path, actor, topic);
         }
         ("review-request", Some(topic), None) => {
             return opinion::wanted::request(admission, path, Some(actor), topic, out);
@@ -259,8 +264,12 @@ pub(in crate::repository) fn agent<'a>(
                 if let Some((_, news)) = news.iter().find(|(n, _)| *n == item.revision) {
                     writeln!(out, "    {news}")?;
                 }
-                if item.gate.held {
-                    writeln!(out, "    The owner holds this push until it is fixed")?;
+                if let Some(who) = item.gate.held {
+                    let who = match who {
+                        opinion::Holder::Owner => "The owner",
+                        opinion::Holder::Agent => "An agent",
+                    };
+                    writeln!(out, "    {who} holds this push until it is fixed")?;
                 }
             }
             return Ok(out.flush()?);

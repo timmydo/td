@@ -449,9 +449,10 @@ fn bring(
                     writeln!(out, "{name}: prepared as {}", Brief(p.result))?;
                 }
                 if item.gate.asks_fix() && !warned {
-                    let who = match item.gate.wait {
-                        true => "a review asks to wait",
-                        false => "you asked for a fix",
+                    let who = match (item.gate.wait, item.gate.held) {
+                        (true, _) => "a review asks to wait",
+                        (_, Some(opinion::Holder::Agent)) => "an agent holds it",
+                        _ => "you asked for a fix",
                     };
                     writeln!(out, "{name}: {who}; it lands all the same")?;
                     warned = true;

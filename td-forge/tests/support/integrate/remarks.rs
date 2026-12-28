@@ -1,4 +1,4 @@
-//! What the owner and agents say of a PR, and the owner's hold.
+//! What the owner and agents say of a PR, and their holds.
 use super::*;
 use crate::inbox::integrate::review::sessions::issues::{site, Site};
 
@@ -49,6 +49,31 @@ fn hold(f: &Fixture, text: &str) {
     assert!(tell(f, &[TOPIC, "hold"], text));
 }
 
+/// A second agent, whose key may write every branch.
+pub(in crate::inbox::integrate) fn beta(f: &Fixture) {
+    let args = ["beta", "0", "refs/heads/", "trusted-sha1"];
+    f.run(&[&["set-agent", "repo"], &args[..]].concat());
+}
+
+/// An agent holds a branch's push.
+pub(in crate::inbox::integrate) fn stop(f: &Fixture, name: &str, topic: &str, text: &str) {
+    let line = format!("comment td.git {topic} hold");
+    let said = agent(f, name, &line, text.as_bytes()).unwrap();
+    let begins = format!("commented {topic}\nmark ");
+    assert!(said.starts_with(&begins), "{said}");
+}
+
+/// An agent lifts its holds on a branch's push.
+pub(in crate::inbox::integrate) fn lift(
+    f: &Fixture,
+    name: &str,
+    topic: &str,
+) -> Result<(), String> {
+    let said = agent(f, name, &format!("lift-hold td.git {topic}"), b"")?;
+    assert_eq!(said, "");
+    Ok(())
+}
+
 /// Where `text` stands in `all`.
 fn place(all: &str, text: &str) -> usize {
     let at = all.find(text);
@@ -94,10 +119,14 @@ fn an_agent_comments_only_on_branches_it_may_write() {
     // `refs/heads/` may be left out.
     let short = line.replace("refs/heads/", "");
     agent(&f, "alpha", &short, b"More.").unwrap();
-    // It has no word for a hold and none to lift one.
     for bad in [
-        &format!("{line} hold"),
+        &format!("{line} holds"),
+        &format!("{line} hold x"),
+        &format!("{line} hold").replace(TOPIC, MAIN),
+        // Nothing holds it.
         &format!("lift-hold td.git {TOPIC}"),
+        &format!("lift-hold td.git {TOPIC} x"),
+        "lift-hold td.git",
         &line.replace(TOPIC, MAIN),
         &line.replace(TOPIC, "refs/heads/work/none"),
         &line.replace("td.git", "other.git"),
@@ -109,15 +138,23 @@ fn an_agent_comments_only_on_branches_it_may_write() {
     }
     for text in [&b" \n"[..], b"", b"\xff", b"a\0b", &[b'x'; (64 << 10) + 1]] {
         assert!(agent(&f, "alpha", &line, text).is_err());
+        // A hold has a reason.
+        assert!(agent(&f, "alpha", &format!("{line} hold"), text).is_err());
     }
     // A key that writes another branch only reads this one, as one that is
     // off and a reviewer's do.
     f.run(&["set-agent", "repo", "beta", "0", OTHER, "trusted-sha1"]);
     assert!(agent(&f, "beta", &line, b"text").is_err());
+    assert!(agent(&f, "beta", &format!("{line} hold"), b"text").is_err());
+    stop(&f, "alpha", TOPIC, "Wait.");
+    assert!(lift(&f, "beta", TOPIC).is_err());
+    lift(&f, "alpha", TOPIC).unwrap();
     assert!(!ask(&f, "critic", &line, b"text").status.success());
     f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "off"]);
     assert!(agent(&f, "alpha", &line, b"text").is_err());
-    assert_eq!(heads(&reviews(&f)), ["agent alpha", "agent alpha"]);
+    assert!(lift(&f, "alpha", TOPIC).unwrap_err().contains("denied"));
+    let said = ["agent alpha", "agent alpha", "agent alpha lifted"];
+    assert_eq!(heads(&reviews(&f)), said);
     // The longest text is kept whole.
     let long = "x".repeat(64 << 10);
     assert!(tell(&f, &[TOPIC], &long));
@@ -161,6 +198,292 @@ fn a_hold_ends_with_the_next_push_or_when_the_owner_lifts_it() {
     f.reject(&["lift-hold", "repo", TOPIC]);
     review(&f, "approve", "");
     assert!(lands(&f));
+}
+
+/// The agent whose key held it lifts it, or the owner, or a push ends it.
+#[test]
+#[ignore = "requires host Git"]
+fn an_agent_s_hold_is_its_key_s_and_the_owner_s_to_lift() {
+    let (f, ..) = passing();
+    review(&f, "approve", "");
+    beta(&f);
+    stop(&f, "beta", TOPIC, "It loses the last line.");
+    assert_eq!(awaits(&f), "await-fix");
+    assert!(!lands(&f));
+    // Not by another key, though that one pushes the branch.
+    let refused = lift(&f, "alpha", TOPIC).unwrap_err();
+    assert!(
+        refused.contains("no comment of this key holds"),
+        "{refused}"
+    );
+    assert_eq!(awaits(&f), "await-fix");
+    // Of two holds both must be gone, and the owner's is the owner's.
+    hold(&f, "And rename it.");
+    stop(&f, "beta", TOPIC, "Twice.");
+    lift(&f, "beta", TOPIC).unwrap();
+    assert!(lift(&f, "beta", TOPIC).is_err());
+    assert_eq!(awaits(&f), "await-fix");
+    assert!(!lands(&f));
+    let (mine, owner) = ("agent beta lifted", "owner operator");
+    let held = format!("{owner} hold");
+    assert_eq!(heads(&reviews(&f)), [mine, &held, mine]);
+    stop(&f, "beta", TOPIC, "Still.");
+    stop(&f, "alpha", TOPIC, "I see it too.");
+    f.run(&["lift-hold", "repo", TOPIC]);
+    let lifted = format!("{owner} lifted");
+    let all = [mine, &lifted, mine, mine, "agent alpha lifted"];
+    assert_eq!(heads(&reviews(&f)), all);
+    assert!(lift(&f, "beta", TOPIC).is_err());
+    assert_eq!(awaits(&f), "pass");
+    assert!(lands(&f));
+    assert_eq!(recorded(&f), "reviewed");
+    drop(f);
+    let (f, ..) = passing();
+    review(&f, "approve", "");
+    let id = standing(&f).first().unwrap().clone();
+    stop(&f, "alpha", TOPIC, "Mine is not done.");
+    assert!(!lands(&f));
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    assert!(!outcome(&f));
+    // The owner's approval outlasted it.
+    assert_eq!(awaits(&f), "await-review");
+    assert_eq!(standing(&f).first(), Some(&id));
+    assert!(lift(&f, "alpha", TOPIC).is_err());
+    review(&f, "approve", "");
+    assert!(lands(&f));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_agent_s_hold_keeps_checks_away_and_is_told_as_one() {
+    let (f, base, _) = unreviewed("candidate");
+    review(&f, "approve", "");
+    beta(&f);
+    stop(&f, "beta", TOPIC, "It drops <the> table.");
+    land_other(&f, &base, "b/y.rs", "other\n");
+    let p = ready(&f);
+    let list = agent(&f, "alpha", "checks td.git", b"").unwrap();
+    for says in [
+        "No full check: an agent holds it. Push a fix",
+        "    1 comment, by agent beta at 20",
+        "    An agent holds this push until it is fixed\n",
+    ] {
+        assert!(list.contains(says), "{says}: {list}");
+    }
+    assert!(!outcome(&f));
+    assert_eq!(awaits(&f), "await-fix");
+    let (_service, site) = site(&f);
+    let (pr, revision) = (format!("pr={}", p.ticket), revision(&f));
+    let shown = site.get(&pr, 200);
+    let page = visible(&shown);
+    let holds = |page: &str, who: &str| {
+        let says = format!("{who} this PR until a push fixes it.");
+        assert!(page.contains(&says), "{says}: {page}");
+    };
+    holds(&page, "The agent beta holds");
+    assert!(shown.contains("It drops &lt;the&gt; table."), "{shown}");
+    assert!(!page.contains("You hold"), "{page}");
+    let list = visible(&site.get("", 200));
+    assert!(
+        list.contains("Waiting for a fix: an agent holds it"),
+        "{list}"
+    );
+    hold(&f, "No.");
+    holds(&visible(&site.get(&pr, 200)), "You and the agent beta hold");
+    lift(&f, "beta", TOPIC).unwrap();
+    holds(&visible(&site.get(&pr, 200)), "You hold");
+    stop(&f, "beta", TOPIC, "Again.");
+    // The owner's button lifts both.
+    sent(&site, &format!("lift={revision}"), &format!("/?{pr}#said"));
+    assert_eq!(awaits(&f), "pass");
+    let page = site.get(&pr, 200);
+    assert!(!page.contains(r#"name="lift""#), "{page}");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_owner_can_land_by_hand_past_an_agent_s_hold() {
+    let (f, _) = world("branch", RULES);
+    change(&f);
+    let p = ready(&f);
+    review(&f, "approve", "");
+    stop(&f, "alpha", TOPIC, "Later.");
+    p.pass(&f, &pin(&f), 0);
+    let page = pr(&f, &p);
+    assert!(page.contains("An agent holds this for a fix."), "{page}");
+    assert!(!page.contains("You asked for a fix"), "{page}");
+    done(&f, &form(&page, "approve-land"));
+    assert_eq!(main_id(&f), p.tip);
+    assert_eq!(recorded(&f), "held");
+    let history = view(&f, &format!("history={}", p.ticket));
+    assert!(
+        history.contains("An agent's review or hold had asked for a fix"),
+        "{history}"
+    );
+    assert!(!history.contains("The owner had asked"), "{history}");
+}
+
+/// What was said and held before agents could hold stays as it was.
+#[test]
+#[ignore = "requires host Git"]
+fn holds_from_before_agents_had_them_mean_the_same() {
+    use td_db_types::Value::{Bool, Bytes, Null, Text, Uint};
+    const BEFORE: &[u8] = include_bytes!("../../../schema/forge-v26.tdb");
+    use td_primitives::sha::{Digest, Sha256};
+    const LIFTED: &str = "refs/heads/work/lifted";
+    const PUSHED: &str = "refs/heads/work/pushed";
+    let none = [0; 32];
+    for interrupt in [&[][..], &["prepare", "begin", "activate"]] {
+        let mut f = Fixture {
+            db: Database::start_at(26),
+            scratch: TempDir::new("forge-holds").unwrap(),
+        };
+        let write = |calls: &[(&str, &[td_db_types::Value<'_>])]| {
+            let (ready, why) = f.db.abort_as(BEFORE, calls);
+            assert!(why.is_none(), "{:?}: {why:?}", calls.first().map(|c| c.0));
+            ready
+        };
+        let publish = |g: u64, name, old, tip: &str, pushed| {
+            let args = [
+                Uint(g),
+                Uint(0),
+                Text(name),
+                Text(old),
+                Text(tip),
+                Bytes(&[g as u8; 32]),
+                Uint(1),
+                Bool(pushed),
+                Bytes(&none),
+                Uint(0),
+            ];
+            write(&[("advance", &[Uint(g - 1)]), ("publish", &args)]);
+            if pushed {
+                write(&[("skip_push", &[Uint(g)])]);
+            }
+        };
+        let tips = ["a", "b", "c", "d", "e"].map(|c| c.repeat(40));
+        let [main, one, two, three, four] = &tips;
+        let suite = [9; 32];
+        let ready = write(&[("initialize", &[Text("sha1")])]);
+        publish(1, MAIN, "-", main, false);
+        let protect = [Text(main), Uint(0), Text("topic"), Bytes(&suite)];
+        write(&[("protect", &protect)]);
+        let epoch = ready.store_epoch;
+        let prepare = |g: u64, name, tip: &str| {
+            let ticket = [20 + g as u8; 32];
+            let args = [
+                Text(name),
+                Uint(g),
+                Text(tip),
+                Uint(0),
+                Bytes(&ticket),
+                Bytes(&epoch),
+                Text(tip),
+                Text(main),
+                Text(tip),
+                Text(tip),
+                Bytes(b"who"),
+                Uint(0),
+                Uint(1),
+                Bytes(&suite),
+                Text(main),
+                Uint(1),
+                Null,
+                Null,
+            ];
+            write(&[("prepare", &args)]);
+        };
+        let stand = |g: u64, name| {
+            let (id, ticket) = ([40 + g as u8; 32], [20 + g as u8; 32]);
+            let args = [
+                Bytes(&id),
+                Bytes(&ticket),
+                Text(name),
+                Bytes(&epoch),
+                Text("alex"),
+                Uint(5),
+                Bytes(&[12; 32]),
+                Uint(1),
+                Uint(1),
+                Bytes(&ticket),
+            ];
+            write(&[("stand", &args)]);
+        };
+        let hex: String = ready.store_id.iter().map(|b| format!("{b:02x}")).collect();
+        let root = f.scratch.join("repo");
+        let kept = root.join(format!("objects-{hex}"));
+        for dir in [&root, &kept] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let remark = |g: u64, name, previous, (who, owner), hold, text: &str| {
+            let digest = Sha256::digest(text.as_bytes());
+            let leaf: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            fs::write(kept.join(leaf), text).unwrap();
+            let args = [
+                Text(name),
+                Uint(g),
+                Uint(previous),
+                Text(who),
+                Bool(owner),
+                Bool(hold),
+                Bytes(&digest),
+                Uint(text.len() as u64),
+                Uint(7),
+            ];
+            write(&[("post_remark", &args)]);
+        };
+        let (owner, alpha) = (("alex", true), ("alpha", false));
+        for (g, name, tip) in [(2, TOPIC, one), (3, LIFTED, two), (4, PUSHED, three)] {
+            publish(g, name, "-", tip, true);
+            prepare(g, name, tip);
+            stand(g, name);
+            remark(g, name, 0, alpha, false, "Done.");
+            remark(g, name, 1, owner, true, "Fix it.");
+        }
+        write(&[(
+            "lift_holds",
+            &[Text(LIFTED), Uint(3), Text("alex"), Uint(8)],
+        )]);
+        publish(5, PUSHED, three, four, true);
+        prepare(5, PUSHED, four);
+        let steps = support::migration_steps(26, interrupt);
+        assert_eq!(f.db.migrate(interrupt), steps);
+
+        beta(&f);
+        // Once its check passed, a hold is what a branch waits for.
+        let context = "09".repeat(32);
+        for name in [TOPIC, LIFTED, PUSHED] {
+            let pin = pin_on(&f, name);
+            let args = [name, &pin, &context, "0"];
+            f.run(&[&["start-check", "repo"], &args[..]].concat());
+            let args = [name, &pin, &context, "1", "pass", EVIDENCE];
+            f.run(&[&["finish-check", "repo"], &args[..]].concat());
+        }
+        let state = |name: &str| {
+            let list = f.run(&["standing-approvals", "repo"]);
+            let line = list.lines().find(|l| l.contains(name)).unwrap();
+            line.split(' ').nth(5).unwrap().to_owned()
+        };
+        let said = |name: &str| heads(&f.run(&["reviews", "repo", name]));
+        assert_eq!(state(TOPIC), "await-fix");
+        assert_eq!(state(LIFTED), "await-review");
+        assert_eq!(state(PUSHED), "await-review");
+        assert_eq!(said(TOPIC), ["agent alpha", "owner alex hold"]);
+        assert_eq!(said(LIFTED), ["agent alpha", "owner alex lifted"]);
+        assert_eq!(said(PUSHED), ["agent alpha", "owner alex hold"]);
+        // An agent's own word never was a hold, and the owner's is not its.
+        assert!(lift(&f, "beta", TOPIC).is_err());
+        stop(&f, "beta", TOPIC, "Fix this as well.");
+        lift(&f, "beta", TOPIC).unwrap();
+        assert_eq!(state(TOPIC), "await-fix");
+        f.run(&["lift-hold", "repo", TOPIC]);
+        assert_eq!(state(TOPIC), "await-review");
+        for name in [LIFTED, PUSHED] {
+            f.reject(&["lift-hold", "repo", name]);
+            stop(&f, "beta", name, "Hold.");
+            assert_eq!(state(name), "await-fix");
+        }
+    }
 }
 
 /// The hold is about the commits, whichever main they are put on, and no

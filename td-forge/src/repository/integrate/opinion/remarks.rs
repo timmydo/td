@@ -1,5 +1,5 @@
-//! What the owner and agents say of a PR, and the owner's hold on a push
-//! until it is fixed (DESIGN.md, "Comments on a PR").
+//! What the owner and agents say of a PR, and their holds on a push until it
+//! is fixed (DESIGN.md, "Comments on a PR").
 use super::*;
 
 /// What one page lists: so many comments, of so much text in all, but always
@@ -461,10 +461,34 @@ fn open(db: &mut Db<'_>, topic: &str, shown: Option<u64>) -> Result<u64, Failure
     Ok(revision)
 }
 
+/// Who holds a push: one of the owner's names, or one of the agents'.
+pub(in super::super) fn holder(
+    db: &mut Db<'_>,
+    revision: u64,
+    owner: bool,
+) -> Result<Option<SmallText<64>>, Failure> {
+    let mut held = None;
+    let args = [Arg::Value(Uint(revision)), Arg::Value(Value::Bool(owner))];
+    db.query("held", &args, |r| {
+        held = Some(SmallText::copy(text(&r, 0)?).ok_or_else(invalid)?);
+        Ok(())
+    })?;
+    Ok(held)
+}
+
 /// Whether the owner holds a push.
-pub(in super::super) fn held(db: &mut Db<'_>, revision: u64) -> Result<bool, Failure> {
+pub(in super::super) fn held_by_owner(db: &mut Db<'_>, revision: u64) -> Result<bool, Failure> {
+    Ok(holder(db, revision, true)?.is_some())
+}
+
+/// Whether `by` has a hold on a push that it can lift.
+fn lifts(db: &mut Db<'_>, revision: u64, by: By<'_>) -> Result<bool, Failure> {
+    let By::Agent(actor) = by else {
+        return Ok(held_by_owner(db, revision)? || holder(db, revision, false)?.is_some());
+    };
     let mut held = false;
-    db.query("held", &[Arg::Value(Uint(revision))], |_| {
+    let args = [Arg::Value(Uint(revision)), Arg::Value(Text(actor))];
+    db.query("held_by", &args, |_| {
         held = true;
         Ok(())
     })?;
@@ -472,7 +496,7 @@ pub(in super::super) fn held(db: &mut Db<'_>, revision: u64) -> Result<bool, Fai
 }
 
 /// Say `said` of the branch's current push, which must be `shown` if that is
-/// given, and hold that push if the owner asks for it. Where it stands, and by
+/// given, and hold that push if that is asked for. Where it stands, and by
 /// what word `news` knows it.
 pub(in super::super) fn post(
     admission: &impl Reservations,
@@ -483,8 +507,7 @@ pub(in super::super) fn post(
     said: &[u8],
 ) -> Result<(At, own::news::Word), Failure> {
     let (author, owner) = match by {
-        By::Agent(actor) if !hold => (actor, false),
-        By::Agent(_) => return Err(Failure::AccessDenied),
+        By::Agent(actor) => (actor, false),
         By::Owner(actor) => (actor, true),
     };
     connect(|db| {
@@ -497,11 +520,7 @@ pub(in super::super) fn post(
                 let (format, _) = current(db)?;
                 let mut version = None;
                 if !owner {
-                    let (grant, of) = ssh::authorized(db, admission, author, format)?;
-                    if !receive::covers(&grant, topic) {
-                        return Err(Failure::AccessDenied);
-                    }
-                    version = Some(of);
+                    version = Some(may(admission, db, author, format, topic)?);
                 }
                 let revision = open(db, topic, shown)?;
                 let previous = news(db, revision)?.map_or(0, |n| n.count);
@@ -557,37 +576,81 @@ pub(in super::super) fn post(
     })
 }
 
-/// End the owner's holds on the branch's current push.
-pub(in super::super) fn lift(
-    path: &Path,
+/// The version of the grant by which an agent's key may write a branch.
+fn may(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
     actor: &str,
+    format: Format,
+    topic: &str,
+) -> Result<u64, Failure> {
+    let (grant, version) = ssh::authorized(db, admission, actor, format)?;
+    match receive::covers(&grant, topic) {
+        true => Ok(version),
+        false => Err(Failure::AccessDenied),
+    }
+}
+
+/// End the holds on the branch's current push that are for `by` to end: all
+/// of them for the owner, and for an agent those of its own key.
+pub(in super::super) fn lift(
+    admission: &impl Reservations,
+    path: &Path,
+    by: By<'_>,
     topic: &str,
     shown: Option<u64>,
 ) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
+        let epoch = db.ready.store_epoch;
         let mut lifted = false;
         loop {
-            let (revision, held) = db.snapshot(|db| {
+            let (revision, held, grant) = db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                let grant = match by {
+                    By::Agent(actor) => Some(may(admission, db, actor, format, topic)?),
+                    By::Owner(_) => None,
+                };
                 let revision = open(db, topic, shown)?;
-                Ok((revision, held(db, revision)?))
+                Ok((revision, lifts(db, revision, by)?, grant))
             })?;
             if !held {
-                return match lifted {
-                    true => Ok(()),
-                    false => Err(Failure::Review("no comment holds the branch's newest push")),
+                return match (lifted, by) {
+                    (true, _) => Ok(()),
+                    (_, By::Owner(_)) => {
+                        Err(Failure::Review("no comment holds the branch's newest push"))
+                    }
+                    (_, By::Agent(_)) => Err(Failure::Review(
+                        "no comment of this key holds the branch's newest push; the owner lifts any",
+                    )),
                 };
             }
-            apply(
-                db,
-                "lift_holds",
-                &[
-                    Arg::Value(Text(topic)),
-                    Arg::Value(Uint(revision)),
-                    Arg::Value(Text(actor)),
-                    Arg::Value(Uint(checks::timestamp_ms())),
-                ],
-            )?;
+            let (By::Agent(actor) | By::Owner(actor)) = by;
+            let args = [
+                Arg::Value(Text(topic)),
+                Arg::Value(Uint(revision)),
+                Arg::Value(Text(actor)),
+                Arg::Value(Uint(checks::timestamp_ms())),
+            ];
+            let auth = [
+                Arg::Value(Text(actor)),
+                Arg::Value(Uint(grant.unwrap_or(0))),
+                Arg::Value(Bytes(&epoch)),
+            ];
+            match grant {
+                Some(_) => {
+                    let auth = CallIn {
+                        statement: db.statement("authorize_agent")?,
+                        args: &auth,
+                    };
+                    let lift = CallIn {
+                        statement: db.statement("lift_own_holds")?,
+                        args: &args,
+                    };
+                    db.txn(&[auth, lift])?;
+                }
+                None => apply(db, "lift_holds", &args)?,
+            }
             lifted = true;
         }
     })
@@ -619,16 +682,28 @@ fn write(
         .map_err(Failure::Committed)
 }
 
-/// An agent's `comment PROJECT BRANCH`.
+/// An agent's `comment PROJECT BRANCH [hold]`.
 pub(in super::super) fn agent(
     admission: &impl Reservations,
     path: &Path,
     actor: &str,
-    topic: &str,
+    (topic, hold): (&str, bool),
     out: impl Write,
 ) -> Result<(), Failure> {
     let input = ssh::pace::input();
-    write(admission, path, By::Agent(actor), topic, false, input, out)
+    write(admission, path, By::Agent(actor), topic, hold, input, out)
+}
+
+/// An agent's `lift-hold PROJECT BRANCH`.
+pub(in super::super) fn lift_own(
+    admission: &impl Reservations,
+    path: &Path,
+    actor: &str,
+    topic: &str,
+) -> Result<(), Failure> {
+    let mut buf = [0; NAME];
+    let topic = issues::branch(topic, &mut buf)?;
+    lift(admission, path, By::Agent(actor), topic, None)
 }
 
 /// The operator's `comment REPO BRANCH [hold]` and `lift-hold REPO BRANCH`.
@@ -647,7 +722,7 @@ pub(in super::super) fn run(
         ("lift-hold", Some(topic), None) => {
             let mut buf = [0; NAME];
             let topic = issues::branch(topic, &mut buf)?;
-            lift(path, actor, topic, None)
+            lift(admission, path, By::Owner(actor), topic, None)
         }
         _ => Err(Failure::Usage),
     }
@@ -672,7 +747,7 @@ pub(super) fn print(
         write!(out, "said {by} {author} {} {} {tip}", r.at_ms, r.size)?;
         out.write_all(match r.hold {
             Hold::None => b"\n",
-            // A hold ends with its push, unless the owner ends it before.
+            // A hold ends with its push, unless it is lifted before.
             Hold::Held => b" hold\n",
             Hold::Lifted => b" lifted\n",
         })?;

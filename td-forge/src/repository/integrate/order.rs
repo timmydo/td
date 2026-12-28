@@ -1,6 +1,7 @@
 //! Which push is checked next, and why another is not (DESIGN.md, "The
 //! order of checks").
 use super::*;
+use opinion::Holder;
 use queue::{Item, Queue};
 use standing::{Lack, Mark, Place};
 use std::time::{Duration, Instant};
@@ -34,8 +35,8 @@ struct Push {
     lost: bool,
     /// The owner lets it land by itself.
     approved: bool,
-    /// The owner asked for a fix with a remark.
-    fix: bool,
+    /// Who asked for a fix with a remark that holds it.
+    fix: Option<Holder>,
     /// A review asks for a fix.
     wait: bool,
     /// A review allows it, and none is awaited.
@@ -80,8 +81,8 @@ pub(super) enum Why {
     Large,
     Lost,
     Fix,
-    /// The owner asked for one with a remark.
-    Held,
+    /// A remark holds it.
+    Held(Holder),
     /// Nothing lands by itself now.
     Landing,
     Review,
@@ -106,8 +107,8 @@ impl Push {
             Ok(Turn::Result)
         } else if asked {
             Ok(Turn::Ready)
-        } else if self.fix {
-            Err(Why::Held)
+        } else if let Some(who) = self.fix {
+            Err(Why::Held(who))
         } else if self.wait {
             Err(Why::Fix)
         } else if exact && !self.landing {
@@ -235,7 +236,10 @@ impl std::fmt::Display for Said {
                 "Its check ended twice without a result: push again or retry it"
             }
             Self::Not(Why::Fix) => "No full check: a review asks for a fix. Push one",
-            Self::Not(Why::Held) => "No full check: the owner asked for a fix. Push one",
+            Self::Not(Why::Held(Holder::Owner)) => {
+                "No full check: the owner asked for a fix. Push one"
+            }
+            Self::Not(Why::Held(Holder::Agent)) => "No full check: an agent holds it. Push a fix",
             Self::Not(Why::Landing) => "Waiting for automatic landing, which is paused or off",
             Self::Not(Why::Review) => "Waiting for a review that allows it",
         })
@@ -754,7 +758,7 @@ mod tests {
         lost: false,
         asked: false,
         approved: false,
-        fix: false,
+        fix: None,
         wait: false,
         reviewed: false,
         landing: true,
@@ -779,7 +783,7 @@ mod tests {
                     approved: bit(5),
                     reviewed: bit(6),
                     landing: bit(8),
-                    fix: bit(9),
+                    fix: bit(9).then_some(Holder::Agent),
                     waited_ms: 0,
                 };
                 let exact = due == Due::Exact;
@@ -793,7 +797,7 @@ mod tests {
                     (push.lost, Err(Why::Lost)),
                     (due == Due::Result, Ok(Turn::Result)),
                     (asked, Ok(Turn::Ready)),
-                    (push.fix, Err(Why::Held)),
+                    (push.fix.is_some(), Err(Why::Held(Holder::Agent))),
                     (push.wait, Err(Why::Fix)),
                     (exact && !push.landing, Err(Why::Landing)),
                     (exact && !push.reviewed, Err(Why::Review)),

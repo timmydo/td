@@ -1,6 +1,7 @@
 //! The line of branches that are checked and land by themselves
 //! (DESIGN.md, "The line").
 use super::*;
+use opinion::Holder;
 
 /// Where a branch with a standing approval stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +45,11 @@ impl Mark {
             None
         } else if self.consent.held {
             Some("is on hold: release-landing lifts that")
-        } else if self.gate.held {
-            Some("is held by the owner until a fix is pushed: lift-hold lifts that")
+        } else if let Some(who) = self.gate.held {
+            Some(match who {
+                Holder::Owner => "is held by the owner until a fix is pushed: lift-hold lifts that",
+                Holder::Agent => "is held by an agent until a fix is pushed: lift-hold lifts that",
+            })
         } else if self.gate.wait {
             Some(
                 "has a review that asks for a fix: a push lifts that, or that reviewer's next word",

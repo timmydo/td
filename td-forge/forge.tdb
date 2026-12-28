@@ -1,4 +1,4 @@
-store forge version 26;
+store forge version 27;
 
 role forge;
 abort moved = 1;
@@ -760,8 +760,8 @@ table review_runs {
 }
 
 -- What the owner and agents say of a PR, each on the push that was its
--- branch's current one, by number from 1 without a gap. A hold is the
--- owner's: while it is `held`, that push does not land by itself.
+-- branch's current one, by number from 1 without a gap. While a hold of the
+-- owner's or an agent's is `held`, that push does not land by itself.
 table remarks {
     revision u64,
     ordinal u64,
@@ -778,11 +778,11 @@ table remarks {
     primary key (revision, ordinal),
     index by_digest (digest),
     index by_topic (topic, owner),
-    index held (revision) where hold = 'held',
+    index held (revision, owner, author) where hold = 'held',
     foreign key (digest) references external_objects,
     check (revision > 0 and ordinal > 0 and topic != '' and author != ''),
     check (size > 0 and size <= 65536),
-    check (hold in ('none', 'held', 'lifted') and (owner = true or hold = 'none')),
+    check (hold in ('none', 'held', 'lifted')),
     check ((hold = 'lifted' and lifted_by != '') or (hold != 'lifted' and lifted_by = '')),
 }
 
@@ -928,8 +928,7 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
 -- Say something of a branch's current push, after its remark `previous`.
 command post_remark(topic text(211), revision u64, previous u64, author text(64), owner bool,
                     hold bool, digest bytes(32), size u64, at_ms u64) for forge {
-    require one branches where name = $topic and submission = $revision and $revision > 0
-        and ($hold = false or $owner = true) else stale;
+    require one branches where name = $topic and submission = $revision and $revision > 0 else stale;
     require none remarks where revision = $revision and ordinal = $previous + 1 else stale;
     require one repository where singleton = 1 and ($previous = 0 or
         exists(select ordinal from remarks where revision = $revision and ordinal = $previous)) else stale;
@@ -941,7 +940,8 @@ command post_remark(topic text(211), revision u64, previous u64, author text(64)
             case when $hold = true then 'held' else 'none' end, '', 0);
 }
 
--- End up to 64 of the owner's holds on a branch's current push.
+-- End up to 64 holds on a branch's current push, whose ever they are: the
+-- owner's word.
 command lift_holds(topic text(211), revision u64, actor text(64), at_ms u64) for forge {
     require one branches where name = $topic and submission = $revision
         and exists(select r.ordinal from remarks as r using held
@@ -981,8 +981,30 @@ query remarked() for forge {
     from branches as b where b.submission > 0 order by key limit 1025 scan 256
 }
 
-query held(revision u64) for forge {
-    select ordinal from remarks using held where revision = $revision and hold = 'held' limit 1
+-- End up to 64 holds that an agent's key put on a branch's current push.
+command lift_own_holds(topic text(211), revision u64, actor text(64), at_ms u64) for forge {
+    require one branches where name = $topic and submission = $revision
+        and exists(select r.ordinal from remarks as r using held
+            where r.revision = $revision and r.owner = false and r.author = $actor
+                and r.hold = 'held') else stale;
+    let holds = select ordinal from remarks using held
+        where revision = $revision and owner = false and author = $actor and hold = 'held'
+        limit 64;
+    for h in holds {
+        update remarks set hold = 'lifted', lifted_by = $actor, lifted_ms = $at_ms
+            where revision = $revision and ordinal = h.ordinal;
+    }
+}
+
+-- Who of the owner's side, or of the agents', holds a push: one of them.
+query held(revision u64, owner bool) for forge {
+    select author from remarks using held
+    where revision = $revision and owner = $owner and hold = 'held' limit 1
+}
+
+query held_by(revision u64, author text(64)) for forge {
+    select ordinal from remarks using held
+    where revision = $revision and owner = false and author = $author and hold = 'held' limit 1
 }
 
 -- A branch's pushes after `after` and before `before`, the newest first.
@@ -1006,7 +1028,7 @@ query newest_push(topic text(211)) for forge {
 -- What agents' reviews say of a candidate: whether one of its push asks to
 -- wait, and whether one allows it: of this candidate, or of another with the
 -- same commits, wherever and however they were replayed. Last, whether the
--- owner holds the push with a remark.
+-- owner holds the push with a remark, and whether an agent does.
 query review_gate(ticket bytes(32)) for forge {
     select c.ticket, c.revision,
         exists(select r.reviewer from agent_reviews as r using current
@@ -1016,7 +1038,9 @@ query review_gate(ticket bytes(32)) for forge {
                 and r.epoch = c.epoch and r.through = c.through
                 and r.source_base = c.source_base scan 130),
         exists(select h.ordinal from remarks as h using held
-            where h.revision = c.revision and h.hold = 'held')
+            where h.revision = c.revision and h.owner = true and h.hold = 'held'),
+        exists(select h.ordinal from remarks as h using held
+            where h.revision = c.revision and h.owner = false and h.hold = 'held')
     from candidates as c using by_ticket where c.ticket = $ticket
 }
 
@@ -1030,7 +1054,9 @@ query review_gates() for forge {
                 and r.epoch = c.epoch and r.through = c.through
                 and r.source_base = c.source_base scan 130),
         exists(select h.ordinal from remarks as h using held
-            where h.revision = c.revision and h.hold = 'held')
+            where h.revision = c.revision and h.owner = true and h.hold = 'held'),
+        exists(select h.ordinal from remarks as h using held
+            where h.revision = c.revision and h.owner = false and h.hold = 'held')
     from branches as b join candidates as c on c.revision = b.submission and c.sequence = b.prepared
     where b.submission > 0 order by key limit 1025 scan 128
 }
@@ -2455,7 +2481,12 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     let holds = select ordinal from remarks using held
         where revision = c.revision and hold = 'held' limit 1;
     for h in holds {
-        update landings set review = 'wait', held = true where ticket = $ticket;
+        update landings set review = 'wait' where ticket = $ticket;
+    }
+    let owners = select ordinal from remarks using held
+        where revision = c.revision and owner = true and hold = 'held' limit 1;
+    for own_hold in owners {
+        update landings set held = true where ticket = $ticket;
     }
     -- The approval ends with its branch, not when only its first commits land.
     let stood = select id from consents using standing
@@ -2802,7 +2833,7 @@ command set_landing_pause(previous u64, paused bool, actor text(64), at_ms u64) 
 -- which ran for ticket `origin`, or for the open group `context`, whose next
 -- branch this is and whose pass `vouch` reads. An agent's review must allow
 -- this candidate as `review_gate` reads it, none of the push may ask to
--- wait, and no remark of the owner may hold it.
+-- wait, and no remark may hold it.
 command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_ms u64,
                       context bytes(32), tested u64, origin bytes(32)) for forge {
     require none landing_pause where singleton = 1 and paused = true else stale;

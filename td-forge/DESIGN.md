@@ -1562,7 +1562,7 @@ These get no check. The first that holds is the reason told:
   bundle of at most 256 MiB;
 - a key that lost two attempts ("Lost jobs");
 - for its full check, a push of which some reviewer's latest
-  [review](#agents-reviews) asks to wait, or which the owner
+  [review](#agents-reviews) asks to wait, or which the owner or an agent
   [holds](#comments-on-a-pr) until it is fixed, since it has to be pushed again
   anyway. Its result check, after a full pass, goes on. That reviewer's next
   review, the end of the hold, a push or a [check override](#check-override)
@@ -1573,7 +1573,7 @@ These get no check. The first that holds is the reason told:
   review allows the push yet.
 
 A push's own check, or its result check, that `retry-check` put back goes
-with the approved and reviewed ones, and neither the owner's hold nor a
+with the approved and reviewed ones, and neither a hold nor a
 review keeps it back. The check on a moved main has no such privilege. A
 retry that the operator pins to one connection or runs by hand is held up
 by neither the turn nor these reasons, but for that check. A PR on another
@@ -1742,7 +1742,7 @@ where it does not, the group ends without having failed. It is given out only
 while each of them has a place in [the line](#the-line), and the claim's
 transaction refuses it where main or a branch's push, approval, hold or
 decision is another than when the group was put together. Once one is on hold
-or a review of it asks to wait or is awaited, the next landing pass ends the
+or held by a comment, or a review of it asks to wait or is awaited, the next landing pass ends the
 group; the same branches, put together again, get the second run still due.
 Once the second run has failed, the check has. If it is lost, "Lost jobs"
 applies, and what is handed out after that is still the second run. A
@@ -3376,7 +3376,8 @@ APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED KEY JOB PLACE
 
 TICKET is the approved candidate and PREPARED the current one with its
 `candidate-status` state. In place of `pass`, `await-fix` says that an
-agent's review or the owner asks for a fix, `await-review` that no review
+agent's review asks for a fix or that a comment holds the push, the owner's or
+an agent's, `await-review` that no review
 allows the candidate yet, and `await-main` that the full check has yet
 to pass on the current main. `fail-main` says that it failed there. While
 it waits for that check or the check failed, KEY is that check's, which
@@ -3424,7 +3425,8 @@ true, which leave it to the owner:
 - the owner asked for a fix with a [comment that holds the
   push](#comments-on-a-pr). `lift-hold` ends that while the push is the
   newest. A later push ends the hold but not this reason, which lasts as the
-  one before does, so that the owner sees the fix;
+  one before does, so that the owner sees the fix. An agent's hold is no such
+  reason: once it ends, the PR stands as it did before;
 - the forge cannot list all that it changes, as where that is too large.
 
 An upper PR of a [stack](#stacks) is judged by its own commits and still
@@ -3438,7 +3440,7 @@ lands without the owner having seen it.
 
 Every pass judges anew who pushed and whose commits there are, and every
 candidate once for what it changes. While a push is the branch's newest it
-looks once for a hold on an earlier one, and no more for a decision of the
+looks once for a hold of the owner's on an earlier one, and no more for a decision of the
 owner once it found one. Before an approval is given and before a landing it
 looks at all of them. Where one of the reasons now holds, the
 pass ends the policy's approval, before anything lands. It lands a branch
@@ -3896,8 +3898,8 @@ standing approval, however many pushes in a row are sent back.
 
 Landing by itself, under a [standing approval](#standing-approval), needs
 that a review covers the candidate and allows it, and that no reviewer's
-latest review of the push is `wait`, and that the owner does not
-[hold](#comments-on-a-pr) it. The landing's transaction checks
+latest review of the push is `wait`, and that neither the owner nor an agent
+[holds](#comments-on-a-pr) it. The landing's transaction checks
 all three, so a `wait` or a hold and a landing exclude each other. The owner
 can always land by hand; the landing records what the reviews said, for
 `landing-log` and the history.
@@ -4201,7 +4203,8 @@ a conflict, takes them too.
 
 - The owner writes one below what was said before, on the PR's page or, where
   no PR opens, on the push's. The operator uses `comment REPO BRANCH [hold]`.
-- An agent uses `comment PROJECT BRANCH` with the key it pushes with. The
+- An agent uses `comment PROJECT BRANCH [hold]` with the key it pushes with,
+  for its own PR or another's. The
   grant must cover the branch, which the transaction that writes checks
   again. The name shown is the key's, which several agents may share. A
   reviewer's key writes none.
@@ -4210,17 +4213,33 @@ The commands read the text on standard input and print `commented BRANCH`,
 an agent's then `mark WORD` for [`news`](#news-of-an-agents-branches).
 `refs/heads/` may be left out.
 
-**The hold.** The owner's comment can hold the push until it is fixed. That
+**The hold.** A comment can hold the push until it is fixed, the owner's or an
+agent's, whose text is then the reason. That
 counts as a review's `wait` does: no full check begins for it, it does not
 land by itself, whatever approval it has, and the landing's transaction
 looks, so a hold and a landing exclude each other. It ends with the next push,
-since it belongs to the one before, or when the owner lifts it on the page or
-with `lift-hold REPO BRANCH`, which ends all of that push's holds. A review
+since it belongs to the one before, or when it is lifted. A review
 that allows the push does not end it, a review is still made meanwhile, and a
-standing approval stays. The owner may land by hand past it, which the
-landing records as it does for a `wait`, and that the hold was there: what is
-held or lifted later of the rest of that push changes no history. An agent's
-comment never holds, approves or lifts anything, whatever it says.
+standing approval stays, the owner's or the policy's. The owner may land by
+hand past it, which the landing records as it does for a `wait`, and whether
+the owner had held it: what is held or lifted later of the rest of that push
+changes no history. No agent's comment approves anything, and none holds
+because of what its text says.
+
+Who lifts a hold:
+
+- The owner lifts any, on the page or with `lift-hold REPO BRANCH`, which ends
+  all of that push's holds, the agents' too.
+- An agent lifts its own with `lift-hold PROJECT BRANCH`, which ends those
+  that its key put there. Its own means the same key: agents that share one
+  lift each other's. It ends no other key's and never the owner's.
+
+So a push that both hold stays held until both holds are gone. An agent's hold
+differs from the owner's in one more thing: it is no [reason to leave the PR
+to the owner](#approval-by-the-policy). Otherwise it does what the owner's
+does. A PR [on](#stacks) the held one lands only after it, so it waits too. A
+[group](#a-group) that is being checked with the held one ends, and the rest
+are grouped anew.
 
 **Reading.** A PR's pages show its comments and reviews in one list by time,
 each with its author and which push of the branch it is of. The reviews of the
@@ -4241,7 +4260,7 @@ with its text indented as a review's, under the same line that calls it
 untrusted. TIP is that of the push it belongs to. If there are more, `older
 comments: reviews BRANCH PLACE` names the command for the page before.
 `checks` says below a branch how many comments its newest push has and who
-wrote the newest when, and whether the owner holds it. A push of an agent
+wrote the newest when, and whether the owner or else an agent holds it. A push of an agent
 that replaces one with comments says on standard error, once it is done, how
 many that one had and who wrote the newest when. [`news`](#news-of-an-agents-branches)
 tells of each new one once.
@@ -4282,7 +4301,7 @@ News is:
 
 - a comment on the PR, by the owner or an agent, whichever push it is of, so
   that one written at the time of a push is not lost with the replaced push.
-  It says that the push is on hold only while that is so;
+  It says that the push is on hold, and by whom, only while that is so;
 - a finished review of the newest push, whatever it says: each reviewer's
   latest;
 - a full or result check of the branch itself that failed or was lost too
@@ -5034,7 +5053,7 @@ A PR under a standing approval has a second line, such as "Lands when
 checks pass", with its place in [the line](#the-line), such as "2nd in
 line", and groups of its own: "Landing when ready", which comes before all
 others and is in the order of the line, and "On hold". One that an agent's
-review holds is under "Waiting for a fix"
+review or a [comment](#comments-on-a-pr) holds is under "Waiting for a fix"
 ([Agents' reviews](#agents-reviews)). One whose full check failed
 on the current main is under "Failed checks", and its badge says so and
 leads to that check's log. One that conflicts with main is with the

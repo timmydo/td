@@ -142,7 +142,7 @@ struct Past {
 }
 
 impl Past {
-    /// Whether a push is held, by a walk of the earlier ones and a look at
+    /// Whether the owner holds a push, by a walk of the earlier ones and a look at
     /// the newest.
     fn held<D>(
         &mut self,
@@ -520,13 +520,14 @@ fn look(
     if !pushed(admission, db, case)? {
         return Ok(Some(Asks::Pusher));
     }
+    // An agent's hold is no word of the owner's.
     let earlier = |db: &mut Db<'_>| {
         any_push(db, case, |db, push| {
-            Ok(push < case.revision && opinion::remarks::held(db, push)?)
+            Ok(push < case.revision && opinion::remarks::held_by_owner(db, push)?)
         })
     };
     // Without a push after it, the owner can still lift it.
-    let newest = |db: &mut Db<'_>| opinion::remarks::held(db, case.revision);
+    let newest = |db: &mut Db<'_>| opinion::remarks::held_by_owner(db, case.revision);
     if past.held(db, earlier, newest)? {
         return Ok(Some(Asks::Fix));
     }

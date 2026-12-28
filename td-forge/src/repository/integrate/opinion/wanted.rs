@@ -927,7 +927,7 @@ mod tests {
         let gate = |wait, allowed| Gate {
             wait,
             allowed,
-            held: false,
+            held: None,
         };
         let ask = |open, tries| Ask {
             revision: 7,

@@ -161,7 +161,7 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
                 && r.at.revision == branch.revision
                 && r.hold == remarks::Hold::Held
         };
-        let (mut count, mut newest, mut held) = (0, None, false);
+        let (mut count, mut newest, mut held) = (0, None, None);
         if let Some(last) = said.first() {
             let word = Word::through(&self.epoch, last.at)?;
             td_alloc::push_in(self.admission, &mut self.mark, word)
@@ -177,7 +177,7 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
             }
             count += 1;
             newest = newest.or(Some(remark));
-            held |= holds(remark);
+            held = held.or(Some(remark).filter(|r| holds(r)));
         }
         let Some(newest) = newest else {
             return Ok(());
@@ -192,9 +192,9 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
                 "{name}: {n} comments, the newest by {by} {author} at {at}"
             )?,
         }
-        if held {
-            self.out
-                .write_all(b"; the push is on hold until it is fixed")?;
+        if let Some(held) = held {
+            let (by, author) = (held.by(), held.author.as_str());
+            write!(self.out, "; {by} {author} holds the push until it is fixed")?;
         }
         Ok(writeln!(self.out)?)
     }

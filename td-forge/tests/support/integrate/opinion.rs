@@ -367,7 +367,7 @@ fn the_owner_lands_by_hand_without_a_review() {
         (
             Some("wait"),
             "held",
-            "An agent's review had asked for a fix",
+            "An agent's review or hold had asked for a fix",
         ),
         (Some("approve"), "reviewed", "An agent's review allowed it"),
     ] {

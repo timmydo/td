@@ -267,6 +267,13 @@ fn a_group_ends_once_its_pass_could_land_nothing() {
             let args = ["mark-review", "repo", OTHER, &pin, "0", "changes"];
             l.f.run(&args);
         }),
+        ("held by a comment", |l| {
+            assert!(opinion::remarks::tell(&l.f, &[OTHER, "hold"], "No."));
+        }),
+        ("held by an agent", |l| {
+            opinion::remarks::beta(&l.f);
+            opinion::remarks::stop(&l.f, "beta", OTHER, "No.");
+        }),
         ("told to wait", |l| {
             opinion::review(&l.f, "wait", "No.");
         }),

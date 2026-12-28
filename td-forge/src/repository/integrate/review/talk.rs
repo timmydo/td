@@ -3,6 +3,7 @@
 use super::*;
 use opinion::remarks::{self, At, By, Hold, Remark};
 use opinion::Review;
+use td_alloc::SmallText;
 
 /// A comment's text whole, however much its escapes grow it: the texts of a
 /// page have 64 KiB together, and a byte becomes at most 15.
@@ -20,8 +21,43 @@ pub(super) struct Talk {
     nth: Option<u64>,
     /// The page's own push takes comments: it is its branch's current one.
     open: bool,
-    held: bool,
+    held: Option<Held>,
     revision: u64,
+}
+
+/// Who holds the page's own push.
+struct Held {
+    owner: bool,
+    agent: Option<SmallText<64>>,
+}
+
+impl Held {
+    fn load(db: &mut Db<'_>, revision: u64) -> Result<Option<Self>, Failure> {
+        let held = Self {
+            owner: remarks::held_by_owner(db, revision)?,
+            agent: remarks::holder(db, revision, false)?,
+        };
+        Ok((held.owner || held.agent.is_some()).then_some(held))
+    }
+
+    fn show(&self, page: &mut Page<'_, impl Reservations>, revision: u64) -> Render {
+        page.text(r#"<form method="post" action="/issue"><p>"#)?;
+        page.text(match (self.owner, &self.agent) {
+            (true, None) => "You hold",
+            (true, Some(_)) => "You and the agent ",
+            (false, _) => "The agent ",
+        })?;
+        if let Some(agent) = &self.agent {
+            page.text("<strong>")?;
+            page.escape(agent.as_str().as_bytes(), false)?;
+            page.text(if self.owner {
+                "</strong> hold"
+            } else {
+                "</strong> holds"
+            })?;
+        }
+        page.markup(format_args!(r#" this PR until a push fixes it. No full check of it begins, and it does not land by itself.</p><button name="lift" value="{revision}">Lift the hold</button></form>"#))
+    }
 }
 
 fn short(_: td_alloc::Error) -> Failure {
@@ -60,19 +96,26 @@ impl Talk {
         let mut talk = Self {
             nth: None,
             open: false,
-            held: false,
+            held: None,
             revision,
             page,
             reviews,
         };
         match of {
-            Of::Pr { nth, held } => (talk.nth, talk.open, talk.held) = (nth, true, held),
+            Of::Pr { nth, held } => {
+                (talk.nth, talk.open) = (nth, true);
+                if held {
+                    talk.held = Held::load(db, revision)?;
+                }
+            }
             // No more is read than what is shown needs.
             Of::History | Of::Push(false) if talk.silent() => {}
             Of::History | Of::Push(_) => {
                 talk.nth = history::nth_push(db, topic, revision)?;
                 talk.open = remarks::is_open(db, topic, revision)?;
-                talk.held = talk.open && remarks::held(db, revision)?;
+                if talk.open {
+                    talk.held = Held::load(db, revision)?;
+                }
             }
         }
         Ok(talk)
@@ -192,8 +235,8 @@ pub(super) fn show(
     }
     page.text("</div>")?;
     if talk.open && paired {
-        if talk.held {
-            page.markup(format_args!(r#"<form method="post" action="/issue"><p>You hold this PR until a push fixes it. No full check of it begins, and it does not land by itself.</p><button name="lift" value="{}">Lift the hold</button></form>"#, talk.revision))?;
+        if let Some(held) = &talk.held {
+            held.show(page, talk.revision)?;
         }
         form(page, talk.revision, "", false)?;
     }
@@ -343,7 +386,7 @@ fn apply(
     if let Some(value) = body.strip_prefix("lift=") {
         let revision = revision_number(value)?;
         let name = connect(|db| topic(admission, db, revision))?;
-        remarks::lift(path, actor, &name, Some(revision))?;
+        remarks::lift(admission, path, By::Owner(actor), &name, Some(revision))?;
         return Ok(Ok(connect(|db| place(db, &name, revision))?));
     }
     let value = body.strip_prefix("say=").ok_or(Failure::Usage)?;

@@ -72,13 +72,20 @@ impl Switch {
     }
 }
 
-/// What agents' reviews and the owner's holds say of one candidate.
+/// Whose remark holds a push until it is fixed. The owner's goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Holder {
+    Agent,
+    Owner,
+}
+
+/// What agents' reviews and the holds say of one candidate.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Gate {
     /// A reviewer's latest review of this push asks to wait.
     pub(super) wait: bool,
-    /// The owner holds this push until it is fixed, with a remark.
-    pub(super) held: bool,
+    /// This push is held until it is fixed, with a remark.
+    pub(super) held: Option<Holder>,
     /// A review allows this very candidate.
     pub(super) allowed: bool,
 }
@@ -92,7 +99,7 @@ impl Gate {
 
     /// Whether nothing is due but a push that has the fix.
     pub(super) fn asks_fix(self) -> bool {
-        self.wait || self.held
+        self.wait || self.held.is_some()
     }
 
     /// Whether it still needs an agent's review.
@@ -190,7 +197,11 @@ impl Gate {
         Ok(Self {
             wait: flag(r, 2)?,
             allowed: flag(r, 3)?,
-            held: flag(r, 4)?,
+            held: match (flag(r, 4)?, flag(r, 5)?) {
+                (true, _) => Some(Holder::Owner),
+                (_, true) => Some(Holder::Agent),
+                _ => None,
+            },
         })
     }
 }
@@ -663,8 +674,9 @@ mod tests {
                 allowed,
                 held,
             };
-            assert!(gate(true).holds());
-            gate(false).holds()
+            assert!(gate(Some(Holder::Owner)).holds());
+            assert!(gate(Some(Holder::Agent)).holds());
+            gate(None).holds()
         };
         assert!(!holds(false, true));
         assert!(holds(false, false) && holds(true, false) && holds(true, true));

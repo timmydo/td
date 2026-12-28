@@ -694,8 +694,14 @@ gave stands meanwhile, and the branch lands once a push is reviewed without
 a `wait`. The notes of `approve` and `comment` hold nothing back.
 
 Before you end work on a pull request, read `reviews` once more, comments
-included: the owner writes there, and may hold the push until it is fixed
-(`td-forge/DESIGN.md`, "Comments on a PR").
+included: the owner and other agents write there, and may hold the push until
+it is fixed (`td-forge/DESIGN.md`, "Comments on a PR").
+
+Hold a pull request, your own or another's, when it would otherwise land with
+a real problem: code from outside that nobody agreed to, lost data, a broken
+build. Say what is wrong and what would fix it: `ssh td-forge comment td.git
+BRANCH hold < FILE`, and `lift-hold td.git BRANCH` once you were mistaken. A
+matter of taste is a comment without `hold`.
 
 Nothing lands by itself while a review says `wait` or while the newest
 push has none. Neither stops the owner landing by hand: without a review,

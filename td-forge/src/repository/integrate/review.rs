@@ -949,7 +949,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 link.is_some()
                     && !matches!(
                         said.map(|t| t.said),
-                        Some(order::Said::Not(order::Why::Fix | order::Why::Held))
+                        Some(order::Said::Not(order::Why::Fix | order::Why::Held(_)))
                     )
             }) {
                 page.markup(format_args!("<br>{wants}"))?;
@@ -1281,7 +1281,7 @@ fn detail(
             let from = opinion::remarks::At::push(revision);
             let of = talk::Of::Pr {
                 nth: push,
-                held: gate.held,
+                held: gate.held.is_some(),
             };
             talk = Some(talk::Talk::load(page.admission, db, topic, from, of)?);
             let full = origin::read(

@@ -556,6 +556,50 @@ fn a_pr_that_the_owner_held_is_the_policy_s_no_more() {
     }
 }
 
+/// An agent's hold is no word of the owner's: once it ended, the policy
+/// approves the PR as before.
+#[test]
+#[ignore = "requires host Git"]
+fn an_agent_s_hold_leaves_a_pr_to_the_policy() {
+    use opinion::remarks;
+    for (approved, lifted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let pile = pile(KEEPS);
+        let f = &pile.f;
+        pile.start(LOWER, &pile.base);
+        pile.push(LOWER, FREE, "free\n");
+        pile.start(UPPER, &local(LOWER));
+        pile.push(UPPER, "a/upper.rs", "upper\n");
+        pile.prepare();
+        if approved {
+            f.run(LAND);
+            assert!(policy(&pile, LOWER));
+        }
+        remarks::beta(f);
+        pass(&pile, LOWER);
+        remarks::stop(f, "beta", LOWER, "It breaks the build.");
+        // What is on it waits with it.
+        for topic in [LOWER, UPPER] {
+            assert!(!lands(&pile, topic));
+            assert!(policy(&pile, topic), "{topic}");
+        }
+        let line = told(&pile, "approvals td.git");
+        assert!(!line.contains(" asks "), "{line}");
+        let page = visible(&pile.page(LOWER));
+        assert!(page.contains("an agent holds it"), "{page}");
+        if lifted {
+            remarks::lift(f, "beta", LOWER).unwrap();
+        } else {
+            pile.push(LOWER, FREE, "fixed\n");
+        }
+        assert!(lands(&pile, LOWER), "{approved} {lifted}");
+        let log = f.run(&["landing-log", "repo"]);
+        assert!(log.ends_with(" reviewed policy\n"), "{log}");
+        if lifted {
+            assert!(lands(&pile, UPPER), "{approved}");
+        }
+    }
+}
+
 /// A hold on a PR that the owner approved is over with the next push.
 #[test]
 #[ignore = "requires host Git"]
@@ -609,6 +653,56 @@ fn the_running_loop_sees_that_an_agent_lost_its_access() {
         let approved = access != "off";
         assert!(becomes(|| policy(&pile, LOWER) == approved), "{access}");
     }
+}
+
+/// The loop remembers what was held before: that, too, is the owner's alone.
+#[test]
+#[ignore = "requires host Git"]
+fn the_running_loop_tells_an_agent_s_hold_from_the_owner_s() {
+    use opinion::remarks;
+    let pile = pile(KEEPS);
+    let f = &pile.f;
+    remarks::beta(f);
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, FREE, "free\n");
+    let _live = landing_loop(f);
+    assert!(becomes(|| policy(&pile, LOWER)));
+    let given = || {
+        let list = f.run(&["standing-approvals", "repo"]);
+        let line = list.lines().find(|l| l.contains(LOWER)).unwrap_or_default();
+        line.split(' ').next().unwrap().to_owned()
+    };
+    // Once another is approved, a whole pass has been.
+    let passed = |topic: &str, file: &str| {
+        pile.start(topic, &pile.base);
+        pile.push(topic, file, "free\n");
+        assert!(becomes(|| policy(&pile, topic)), "{topic}");
+    };
+    let first = given();
+    remarks::stop(f, "beta", LOWER, "It breaks the build.");
+    passed(UPPER, "a/upper.rs");
+    pile.push(LOWER, FREE, "fixed\n");
+    passed(TOPIC, "a/topic.rs");
+    // That approval never ended, though an earlier push was held.
+    assert_eq!(given(), first);
+    let hold = || assert!(remarks::tell(f, &[LOWER, "hold"], "No."));
+    // The owner's counts at once and until it is lifted, with an agent's or
+    // without.
+    hold();
+    assert!(becomes(|| !policy(&pile, LOWER)));
+    remarks::stop(f, "beta", LOWER, "Nor do I like it.");
+    f.run(&["lift-hold", "repo", LOWER]);
+    assert!(becomes(|| policy(&pile, LOWER)));
+    hold();
+    remarks::stop(f, "beta", LOWER, "No.");
+    remarks::lift(f, "beta", LOWER).unwrap();
+    assert!(becomes(|| !policy(&pile, LOWER)));
+    passed(TOP, "a/top.rs");
+    assert!(!policy(&pile, LOWER));
+    pile.push(LOWER, FREE, "last\n");
+    pile.push(TOP, "a/top.rs", "more\n");
+    passed("refs/heads/work/other-one", "a/other.rs");
+    assert!(!policy(&pile, LOWER));
 }
 
 /// A directory has the place of a note, which can neither be written nor

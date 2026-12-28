@@ -1,5 +1,6 @@
 //! What an approved branch waits for, in words (DESIGN.md, "Private review CGI").
 use super::*;
+use opinion::Holder;
 
 /// A sentence, and what is due after that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ const GIVEN_UP: &str =
 const SEARCHED: &str = "Failed together with others, which are checked in halves to find why";
 const FIX: &str = "Waiting for a fix: a review asks for one";
 const HELD: &str = "Waiting for a fix: the owner asked for one";
+const STOPPED: &str = "Waiting for a fix: an agent holds it";
 
 /// What kept the last try to land what had passed from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +118,8 @@ impl Mark {
                 says("Approved to land when ready: being prepared")
             }
             _ if self.part => PART,
-            _ if self.gate.held => says(HELD),
+            _ if self.gate.held == Some(Holder::Owner) => says(HELD),
+            _ if self.gate.held == Some(Holder::Agent) => says(STOPPED),
             _ if self.gate.wait => says(FIX),
             _ if self.given_up || main.is_some_and(Check::given_up) => says(GIVEN_UP),
             "fail" => says("Check failed: lands once a new push or a retry passes"),

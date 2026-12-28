@@ -2,7 +2,7 @@
 //! (DESIGN.md, "Agents' reviews").
 use super::*;
 use opinion::wanted::{self, Progress};
-use opinion::{Gate, Review, Verdict};
+use opinion::{Gate, Holder, Review, Verdict};
 use td_git::pack::Error;
 
 /// What the texts of a page's reviews may take of it, escaped. The rest,
@@ -243,8 +243,10 @@ pub(super) fn history(
 
 /// What the reviews make a candidate wait for, in a few words.
 pub(super) fn wants(gate: Gate) -> Option<&'static str> {
-    if gate.held {
+    if gate.held == Some(Holder::Owner) {
         Some("Waiting for a fix: you asked for one")
+    } else if gate.held.is_some() {
+        Some("Waiting for a fix: an agent holds it")
     } else if gate.wait {
         Some("Waiting for a fix: a review asks for one")
     } else if gate.missing() {
@@ -262,8 +264,10 @@ pub(super) fn waits(page: &mut Page<'_, impl Reservations>, state: &str, gate: G
         "stacked" => Some("the PR below"),
         _ => None,
     };
-    let review = if gate.held {
+    let review = if gate.held == Some(Holder::Owner) {
         Some("a fix that you asked for")
+    } else if gate.held.is_some() {
+        Some("a fix that an agent holds it for")
     } else if gate.wait {
         Some("a fix that a review asks for")
     } else if gate.missing() {
@@ -293,10 +297,14 @@ pub(super) fn waits(page: &mut Page<'_, impl Reservations>, state: &str, gate: G
 
 /// What landing by hand would go without.
 pub(super) fn caution(page: &mut Page<'_, impl Reservations>, gate: Gate) -> Render {
-    if gate.held {
-        page.text(
+    match gate.held {
+        Some(Holder::Owner) => page.text(
             "<p>You asked for a fix first. Landing this now is recorded as against that.</p>",
-        )?;
+        )?,
+        Some(Holder::Agent) => page.text(
+            "<p>An agent holds this for a fix. Landing this now is recorded as against that.</p>",
+        )?,
+        None => {}
     }
     if gate.wait {
         page.text(
@@ -316,9 +324,9 @@ pub(super) fn landed(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<&'static str,
         let held = matches!(r.get(2), Some(Value::Bool(true)));
         said = match text(&r, 1)? {
             "none" => " No agent's review covered it.",
-            // A review may have asked for one as well.
+            // An agent may have asked for one as well.
             "wait" if held => " The owner had asked for a fix.",
-            "wait" => " An agent's review had asked for a fix.",
+            "wait" => " An agent's review or hold had asked for a fix.",
             "passed" => " An agent's review allowed it.",
             _ => "",
         };

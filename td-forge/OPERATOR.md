@@ -1621,8 +1621,13 @@ hold**, ends that sooner. The agent sees the comment when it reads `reviews`
 or `checks` or pushes, and within about a minute if it left `td-builder pr-news`
 running, which wakes a tool that goes on when a background command ends; any
 other sees it when it next asks. It answers with
-`ssh -T host comment td.git work/topic`, which holds and lifts nothing
-([Comments on a PR](DESIGN.md#comments-on-a-pr)).
+`ssh -T host comment td.git work/topic`.
+
+An agent can hold a PR too, with `hold` after the branch. The page then names
+the agent and its reason. **Lift the hold** and `lift-hold` end an agent's hold
+as well as yours, and `ssh -T host lift-hold td.git work/topic` ends only what
+that agent's key put there ([Comments on a PR](DESIGN.md#comments-on-a-pr)).
+Unlike yours, it does not make the PR one that you have to approve.
 
 Ask for a review of a branch's newest push with **Ask for a review** on
 its PR, or
@@ -1863,7 +1868,7 @@ PREPARED, to approve them too. Without a ticket only your own hold ends
 ([commits that change hands](DESIGN.md#commits-that-change-hands)).
 
 The queue, a PR's page and `checks` say why a push is not checked yet: it
-waits for a builder behind so many others, you hold it, a review asks for a
+waits for a builder behind so many others, you or an agent hold it, a review asks for a
 fix, or its commits are over what a check takes. A push that a review sends
 back gets no full check until it is pushed again or that reviewer thinks
 otherwise; to check it anyway, retry its last check, or land it without
@@ -1921,8 +1926,8 @@ there, and the older forge would use them once the file is right.
 
 To take one pull request out, hold it, which lasts until you release it. Or
 cancel its approval or reject it: then the policy does not approve that
-branch again until you approved it yourself and it landed. A comment that
-holds the push does the same, unless you lift that before the next push. To
+branch again until you approved it yourself and it landed. A comment of yours
+that holds the push does the same, unless you lift that before the next push. To
 stop them all, land the file without `approve-agents`, which ends the
 approvals the policy gave and keeps yours, or use `pause-landing`, which
 works at once.
