@@ -535,6 +535,23 @@ fn guest_loans(count: usize, base: usize, gate: usize) -> usize {
         .saturating_sub(gate)
 }
 
+/// The most loans of `tokens` a guest's lanes ever hold: once its targets,
+/// if any run `beside` on the request's base, have ended.
+pub fn most_loans(tokens: usize, beside: bool) -> usize {
+    let (Ok(count), Ok(base)) = (hosted_token_count(), parse_env_usize(BASE_TOKENS_ENV)) else {
+        return 0;
+    };
+    most_loans_of(count, base, tokens, beside)
+}
+
+fn most_loans_of(count: usize, base: usize, tokens: usize, beside: bool) -> usize {
+    count
+        .saturating_sub(base.max(tokens))
+        .saturating_sub(if beside { base } else { 0 })
+        .checked_div(tokens)
+        .unwrap_or(0)
+}
+
 /// Whether the host has more memory free than its reserve. Not so when
 /// the kernel does not say.
 pub fn reserve_is_free() -> bool {
@@ -1180,6 +1197,7 @@ mod tests {
                 }
                 drop(early.unwrap_or_else(ask));
                 // The targets have ended.
+                assert_eq!(most_loans_of(count, base, LANE, true).min(3), after);
                 while loans.len() < after {
                     loans.push(
                         pool.acquire(LANE, alone_reserve(LANE, base), &late)
@@ -1260,6 +1278,8 @@ mod tests {
                 .map(|_| pool.acquire(lane, alone, &late).unwrap())
                 .collect();
             assert!(lanes * lane <= count);
+            // As many as the run plans, unless its CPUs bound it.
+            assert_eq!(most_loans_of(count, base, lane, false).min(3), lanes - 1);
             // Then single jobs, as far as the pool goes.
             let alone = alone_reserve(JOB, base);
             let _jobs: Vec<_> = (0..spare)

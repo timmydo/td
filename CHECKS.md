@@ -512,7 +512,8 @@ peer:
   the pool lends it, and shares those jobs between the lanes.
 - A lane refused its loan asks again until the pool lends it, the targets
   having ended or memory being free again, or until no group is left. The
-  run starts with the lanes it has.
+  run starts with the lanes it has, and plans none its pool can never pay
+  for.
 - A loan is kept to the end of the run, not returned between groups.
 - While less than the host's reserve is available, no lane starts a
   command unless no other runs one: then no command's end would make

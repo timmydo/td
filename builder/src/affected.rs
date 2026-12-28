@@ -4182,6 +4182,7 @@ fn run_cargo_groups(
 ) -> i32 {
     use crate::check_memory::{borrow_alone, borrow_beside_targets, borrow_spare};
     let guest = crate::stage0::forge_mode();
+    let loans = |tokens| crate::check_memory::most_loans(tokens, beside.jobs > 0);
     let borrow = |tokens, loans| match (guest, beside.running()) {
         (true, true) => borrow_beside_targets(tokens, loans),
         (true, false) => borrow_alone(tokens),
@@ -4199,7 +4200,10 @@ fn run_cargo_groups(
             cpus: crate::check_memory::nproc(),
             beside: beside.jobs,
             shared: beside.shared,
-            guest: guest.then_some(&crate::check_memory::reserve_is_free),
+            guest: guest.then_some(Guest {
+                roomy: &crate::check_memory::reserve_is_free,
+                loans: &loans,
+            }),
             borrow: &borrow,
         }),
     )
@@ -4572,6 +4576,10 @@ fn join_cargo_lane<T>(
 ) -> bool {
     while !done() {
         std::thread::sleep(LOAN_POLL);
+        // The last group can start meanwhile.
+        if done() {
+            return false;
+        }
         let mut grants = grants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4690,14 +4698,22 @@ impl Beside<'_> {
     }
 }
 
+/// A check guest, which serves one request: a loan kept there keeps nobody
+/// waiting.
+#[derive(Clone, Copy)]
+struct Guest<'a> {
+    /// Whether its memory reserve is free.
+    roomy: &'a (dyn Fn() -> bool + Sync),
+    /// The most loans of so many tokens its pool ever pays for.
+    loans: &'a (dyn Fn(usize) -> usize + Sync),
+}
+
 struct CargoHost<'a> {
     base: u64,
     cpus: usize,
     beside: usize,
     shared: Option<&'a shared_jobs::SharedJobs>,
-    /// In a check guest, which serves this request alone, whether its
-    /// memory reserve is free: a loan kept there keeps nobody waiting.
-    guest: Option<&'a (dyn Fn() -> bool + Sync)>,
+    guest: Option<Guest<'a>>,
     /// Lends that many tokens, or none, to lanes holding so many in loans.
     borrow: &'a (dyn Fn(usize, usize) -> Option<crate::check_memory::MemoryPermit> + Sync),
 }
@@ -4992,6 +5008,10 @@ fn run_cargo_groups_on(
             shared_jobs = shared;
             let (most, jobs, tokens) =
                 hosted_lanes(to_run.max(1), cpus, beside, base, guest.is_some());
+            let most = match guest {
+                Some(guest) => most.min((guest.loans)(tokens).saturating_add(1)),
+                None => most,
+            };
             for grant in lane_grants.iter_mut().take(most).skip(1) {
                 *grant = borrow(tokens, tokens.saturating_mul(borrowed));
                 if grant.is_none() {
@@ -5183,8 +5203,8 @@ fn run_cargo_groups_on(
                             .map(|t| vec![preflight_line(t, PREFLIGHT_FAIL, &line)])
                             .unwrap_or_default();
                         mark(leg, &failed);
-                        let step = guest.map(|roomy| {
-                            let (step, waited) = start_step(busy, roomy);
+                        let step = guest.map(|guest| {
+                            let (step, waited) = start_step(busy, guest.roomy);
                             add(held_back, waited);
                             step
                         });
@@ -5864,7 +5884,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "851c57881e43b97efaf243a99107d0309a6514549028853f62c3daa5fc79f152";
+    "60fdbd537b0f78bc5876c916a76cb7dfb6953fdc13a0f5d09a0fdbb9733724e5";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -18136,7 +18156,7 @@ mod tests {
                             cpus: if alone { 4 } else { 8 },
                             beside: if alone { 0 } else { 2 },
                             shared: Some(&shared),
-                            guest: alone.then_some(&|| true),
+                            guest: alone.then_some(GUEST),
                             borrow: &borrow,
                         }),
                     )
@@ -18155,6 +18175,52 @@ mod tests {
             let back = pool.acquire(tokens, 0, &late);
             assert!(back.is_ok(), "a loan outlived the run: {back:?}");
         }
+    }
+
+    /// A guest with memory for every lane.
+    const GUEST: Guest<'_> = Guest {
+        roomy: &|| true,
+        loans: &|_| MAX_CARGO_GROUPS,
+    };
+
+    /// A lane that finds the last group started while it slept borrows
+    /// nothing, and one whose loan the pool can never pay for asks for none.
+    #[test]
+    fn a_guests_lane_asks_for_no_loan_in_vain() {
+        let grants = std::sync::Mutex::new([const { None::<()> }; MAX_CARGO_GROUPS]);
+        let since = std::time::Instant::now();
+        let done = || since.elapsed() >= LOAN_POLL;
+        assert!(!join_cargo_lane(&grants, done, |_| Some(())));
+        assert!(grants.lock().unwrap().iter().all(Option::is_none));
+
+        let dir = crate::test_temp::TempDir::new("td-cargo-small").unwrap();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let cmds: Vec<_> = (0..4)
+            .map(|i| format!("sleep 0.3; : --manifest-path c{i}/Cargo.toml"))
+            .collect();
+        let code = run_cargo_groups_on(
+            &allocation::Alloc::UNLIMITED,
+            &dir,
+            &fixture_legs(&cmds),
+            false,
+            None,
+            None,
+            Some(CargoHost {
+                base: 4 * crate::check_memory::GIB,
+                cpus: 16,
+                beside: 2,
+                shared: None,
+                guest: Some(Guest {
+                    loans: &|_| 0,
+                    ..GUEST
+                }),
+                borrow: &|_, _| {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    None
+                },
+            }),
+        );
+        assert_eq!((code, asked.into_inner()), (0, 0));
     }
 
     /// A guest's lane refused its loan at the start asks again, joins once
@@ -18216,7 +18282,7 @@ mod tests {
                             cpus: 7,
                             beside: 2,
                             shared: Some(&shared),
-                            guest: Some(&|| true),
+                            guest: Some(GUEST),
                             borrow: &borrow,
                         }),
                     )
@@ -18267,7 +18333,7 @@ mod tests {
                         cpus: 7,
                         beside: 2,
                         shared: None,
-                        guest: Some(&|| true),
+                        guest: Some(GUEST),
                         borrow: &|_, _| None,
                     }),
                 );
