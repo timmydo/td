@@ -144,6 +144,7 @@ impl Door<'_> {
             match self.listener.accept() {
                 Ok((mut socket, _)) => {
                     // An empty send buffer takes it at once.
+                    let _ = socket.set_nonblocking(true);
                     let _ = socket.write_all(self.answer);
                 }
                 Err(_) => stop.pause(Duration::from_millis(100)),

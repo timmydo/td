@@ -142,6 +142,9 @@ fn run() -> io::Result<ExitCode> {
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
-        Err(_) => ExitCode::FAILURE,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "td-mta: {error}");
+            ExitCode::FAILURE
+        }
     }
 }

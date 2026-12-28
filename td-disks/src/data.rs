@@ -170,7 +170,11 @@ impl Data<'_> {
                 return Ok(Look::Formatted);
             }
             if !complete {
-                return Err("more than one disk says that it is the data disk".into());
+                return Err(
+                    "more than one disk says that it is the data disk, or a part \
+                            of it is not there"
+                        .into(),
+                );
             }
             if runtime::in_use(&found, &mounts).any(|member| member.uuid == self.uuid) {
                 return Err("the data disk is already mounted elsewhere".into());

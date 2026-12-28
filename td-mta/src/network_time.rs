@@ -27,7 +27,18 @@ pub struct Heard {
 }
 
 pub fn look(status: &Path) -> Heard {
-    let status = text(status).unwrap_or_default();
+    let status = match std::fs::symlink_metadata(status) {
+        // The time service has said nothing yet.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        _ => text(status),
+    };
+    let Some(status) = status else {
+        // Nobody knows what it refused.
+        return Heard {
+            time: None,
+            usable: false,
+        };
+    };
     let boot = text(Path::new(BOOT)).unwrap_or_default();
     heard(&status, boot.trim_end(), uptime(), machine())
 }
@@ -100,7 +111,7 @@ fn uptime() -> Option<Duration> {
 fn up(uptime: &str) -> Option<Duration> {
     let seconds = uptime.split(' ').next()?;
     let (whole, hundredths) = seconds.split_once('.')?;
-    let hundredths: u64 = hundredths.parse().ok().filter(|n| *n < 100)?;
+    let hundredths: u64 = hundredths.parse().ok().filter(|_| hundredths.len() == 2)?;
     let whole = Duration::from_secs(whole.parse().ok()?);
     whole.checked_add(Duration::from_millis(hundredths * 10))
 }
@@ -126,6 +137,7 @@ fn now(status: &str, boot: &str, uptime: Duration) -> Option<i64> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -154,6 +166,22 @@ mod tests {
         ] {
             assert_eq!(now(heard, BOOTED, Duration::from_secs(65)), None, "{heard}");
         }
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_read_lets_no_clock_be_used() {
+        let dir = td_fs::TempDir::new("network-time").unwrap();
+        let heard = |bytes: &[u8]| {
+            std::fs::write(dir.path().join("status"), bytes).unwrap();
+            look(&dir.path().join("status"))
+        };
+        assert!(!heard(b"refused \xff").usable);
+        assert!(!look(dir.path()).usable);
+        // Nothing said yet is no refusal.
+        let waited = uptime().is_some_and(|uptime| uptime >= PATIENCE);
+        assert_eq!(look(&dir.path().join("none")).usable, waited);
+        assert_eq!(heard(b"").usable, waited);
+        assert_eq!(up("65.9 1.00\n"), None);
     }
 
     #[test]

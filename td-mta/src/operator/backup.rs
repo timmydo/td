@@ -35,6 +35,12 @@ impl Stage {
         lock.try_lock()
             .map_err(|_| Refusal::new("files", "busy", "another backup or restore is running"))?;
         let stage = Self { dir, _lock: lock };
+        let run = stage.file("run");
+        if run.exists() {
+            // A restore that was killed left its store's server at work.
+            let mut stop = database(options, "stop");
+            let _ = stop.arg("--run").arg(run).stderr(Stdio::null()).status();
+        }
         stage.clear()?;
         Ok(stage)
     }

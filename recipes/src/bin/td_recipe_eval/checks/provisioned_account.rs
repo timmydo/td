@@ -238,8 +238,10 @@ impl ProvisionedAccount {
         let mut line = String::new();
         append(&mut line, settings.trim_end())?;
         append(&mut line, " --defer-acme")?;
-        web_host(&line)
-            .map_err(|error| format!("mail: expected HOST EMAIL DIRECTORY_URL: {error}"))?;
+        web_host(&line).map_err(|error| {
+            let own = error.trim_end_matches(" --accept-terms|--defer-acme");
+            format!("mail: {own}")
+        })?;
         self.mail = Some((operator, settings));
         Ok(())
     }
