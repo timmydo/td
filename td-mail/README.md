@@ -502,7 +502,10 @@ no longer a draft where it was made (filed to Sent by a server that
 keeps no submissions) went, and is the answer, "none on record" as its
 submission; one still a draft where it was made is removed, but only
 while it is still a draft there, and the submissions are read once more:
-if none sent it, the draft is sent afresh. When no copy is there, the
+if none sent it, the draft is sent afresh. A copy that was gone before
+td-mail could remove it may have been sent first: with no submission on
+record the send is refused, then and later, naming the record. When no
+copy is there, the
 server may still be at work on the attempt, so the draft is sent afresh
 only two minutes after it, and until then refused with the seconds that
 are left. When a message sent in that window was deleted since, it may

@@ -429,6 +429,16 @@ impl JmapClient {
     }
 }
 
+/// What became of a message that was to be deleted from its folder.
+pub enum Deletion {
+    /// This deleted it.
+    Done,
+    /// It was gone before.
+    Gone,
+    /// It is not in the folder, or no draft, and stays.
+    Kept(Email),
+}
+
 #[derive(Debug)]
 pub enum JmapError {
     Memory,
@@ -1633,21 +1643,20 @@ impl JmapClient {
     /// server makes the deletion only in the state the folder was read in,
     /// so a move on another device is never overtaken.
     pub fn destroy_email_in(&self, folder: &str, id: &str) -> Result<Option<Email>, JmapError> {
-        self.destroy_held(folder, id, false)
+        Ok(match self.destroy_held(folder, id, false)? {
+            Deletion::Kept(email) => Some(email),
+            Deletion::Done | Deletion::Gone => None,
+        })
     }
 
     /// The same for a message that also has to be a draft still. One that
-    /// was sent may stay in the folder it was made in.
-    pub fn destroy_draft_in(&self, folder: &str, id: &str) -> Result<Option<Email>, JmapError> {
+    /// was sent may stay in the folder it was made in, and one that is gone
+    /// may have been sent before.
+    pub fn destroy_draft_in(&self, folder: &str, id: &str) -> Result<Deletion, JmapError> {
         self.destroy_held(folder, id, true)
     }
 
-    fn destroy_held(
-        &self,
-        folder: &str,
-        id: &str,
-        draft: bool,
-    ) -> Result<Option<Email>, JmapError> {
+    fn destroy_held(&self, folder: &str, id: &str, draft: bool) -> Result<Deletion, JmapError> {
         self.require_writable()?;
         let ids = [id.to_string()];
         for _ in 0..STATE_TRIES {
@@ -1661,11 +1670,11 @@ impl JmapClient {
                     "properties": ["id", "mailboxIds", "keywords"]}),
             ))?;
             let Some((state, held)) = self.held_in(&response, folder, id, draft)? else {
-                // Already gone, which is what was asked.
-                return Ok(None);
+                return Ok(Deletion::Gone);
             };
             if !held {
-                return Ok(self.get_email_summaries(&ids)?.into_iter().next());
+                let kept = self.get_email_summaries(&ids)?.into_iter().next();
+                return Ok(kept.map_or(Deletion::Gone, Deletion::Kept));
             }
             let response = self.call(request(
                 "Email/set",
@@ -1677,7 +1686,8 @@ impl JmapClient {
                     && reply.1.get("type").and_then(Json::as_str) == Some("stateMismatch")
             });
             if !mismatch {
-                return self.confirm_destructions(&response, &ids).map(|()| None);
+                self.confirm_destructions(&response, &ids)?;
+                return Ok(Deletion::Done);
             }
         }
         Err(JmapError::Api(

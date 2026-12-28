@@ -1,6 +1,6 @@
 use crate::cache::Cache;
 use crate::config::{RetentionPolicyConfig, SpamConfig};
-use crate::jmap::client::{JmapClient, JmapError};
+use crate::jmap::client::{Deletion, JmapClient, JmapError};
 use crate::jmap::types::{Email, Identity, Mailbox};
 use crate::regex::UserRegex;
 use crate::rules::{self, CompiledRule};
@@ -3851,27 +3851,44 @@ fn settle_lost_send(
     if !copies.is_empty() {
         let ids: std::collections::BTreeSet<String> =
             copies.iter().map(|copy| copy.id.clone()).collect();
+        let mut gone = false;
         for id in &ids {
             let filed = client.destroy_draft_in(create_in, id).map_err(|e| {
                 format!(
                     "the copy the server made of the unsent draft, {id}, could not be removed: {e}"
                 )
             })?;
-            // The earlier request was still at work, and has now sent it.
-            if let Some(went) = filed {
-                if went.keywords.get("$draft").copied().unwrap_or(false) {
+            match filed {
+                Deletion::Done => {}
+                Deletion::Gone => gone = true,
+                Deletion::Kept(went) if went.keywords.get("$draft") == Some(&true) => {
                     return Err(manual("the draft of the earlier send was moved meanwhile"));
                 }
-                return Ok(Some(SentDraft {
-                    submission_id: "none on record".to_string(),
-                    kept_in: filing(&went),
-                    email_id: went.id,
-                }));
+                // The earlier request was still at work, and has now sent it.
+                Deletion::Kept(went) => {
+                    return Ok(Some(SentDraft {
+                        submission_id: "none on record".to_string(),
+                        kept_in: filing(&went),
+                        email_id: went.id,
+                    }));
+                }
             }
         }
         // The earlier request may have been at work until now. It cannot
         // send a copy that is gone, so this answer is final.
         let went = submissions()?.into_iter().find(|(_, id)| ids.contains(id));
+        if went.is_none() && gone {
+            // It may have been sent and then deleted, on a server that tells
+            // of no submission. Without the folders the record says for good
+            // that only a submission settles it.
+            (lost.create_in, lost.sent) = (None, None);
+            write_lost(path, lost).map_err(|_| {
+                manual("the draft of the earlier send is gone, and its record cannot be renewed")
+            })?;
+            return Err(manual(
+                "the draft of the earlier send was gone before it could be removed, so it may have been sent",
+            ));
+        }
         return Ok(went.map(|(submission_id, email_id)| SentDraft {
             email_id,
             submission_id,

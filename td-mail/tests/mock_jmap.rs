@@ -1352,8 +1352,20 @@ impl MockJmapServer {
                         guard.read_calls.push(args.clone());
                         // A subject marked [late] is sent the moment its
                         // folder is asked for. [late here] leaves it there,
-                        // as for an account without drafts.
-                        if args["properties"] == json!(["id", "mailboxIds", "keywords"]) {
+                        // as for an account without drafts, and [late gone]
+                        // is deleted before it is read again. One marked
+                        // [gone] is deleted when its folder is asked for.
+                        let folder = args["properties"] == json!(["id", "mailboxIds", "keywords"]);
+                        for id in &requested_ids {
+                            let marked = guard.emails.get(*id).is_some_and(|email| {
+                                email.subject.contains("[gone]") && folder
+                                    || email.subject.contains("[late gone]") && !email.is_draft
+                            });
+                            if marked {
+                                guard.emails.remove(*id);
+                            }
+                        }
+                        if folder {
                             for id in &requested_ids {
                                 let email = guard.emails.get_mut(*id);
                                 if let Some(email) = email.filter(|e| e.subject.contains("[late")) {

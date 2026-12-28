@@ -1409,6 +1409,32 @@ fn test_send_draft_submits_through_jmap_and_retires_the_draft() {
         );
     }
 
+    // A copy that somebody else deletes just before td-mail would may have
+    // been sent, so nothing is sent again, then or later.
+    for (name, subject) in [
+        ("td-mail-draft-9-42.eml", "[gone]"),
+        ("td-mail-draft-9-43.eml", "[late gone]"),
+    ] {
+        let gone = drafts.join(name);
+        let draft = format!(
+            "From: test@example.com\nTo: nobody@refuse.invalid\nSubject: [lose] {subject}\n--text follows this line--\nhi\n"
+        );
+        std::fs::write(&gone, draft).expect("draft");
+        let send = json!({"command": "send_draft", "path": gone.to_string_lossy()});
+        let resp = h.send(send.clone());
+        assert!(
+            text(&resp["error"]).contains("the answer was lost"),
+            "{resp}"
+        );
+        let made = h.server().created_emails().len();
+        for why in ["was gone before", "no recorded filing folders"] {
+            let resp = h.send(send.clone());
+            assert!(text(&resp["error"]).contains(why), "{subject}: {resp}");
+            assert_eq!(h.server().created_emails().len(), made, "{subject}");
+            assert!(gone.exists());
+        }
+    }
+
     // A draft outside a drafts directory is never retired, so the send
     // that went takes its record with it rather than leaving it to
     // answer every later send.
