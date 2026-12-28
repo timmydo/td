@@ -311,15 +311,15 @@ environment override. No td helper is installed or mounted there;
 host-sandbox's builder init remains PID 1 and is visible through `/proc`.
 The outer test supervisor invokes host-sandbox and enforces a 120-second
 deadline and a 64 KiB collected-output limit, requires the complete
-three-test unfiltered passing summary, and fails on timeout. Namespace
+four-test unfiltered passing summary, and fails on timeout. Namespace
 teardown removes remaining processes. The ordinary host Cargo wrapper
 clears the portable compile-time switch. This runtime fixture does not
 apply the host test runner's data-memory cap.
 
-The three process tests check the serving help, refusal of
-removed local-store commands, and required serving/control arguments
-against the exact retained executable. They do not start a database or
-qualify serving. The runtime/debug companion pair
+The four process tests check the serving help, refusal of
+removed local-store commands, the arguments each service needs, and that a
+service names what it did not find, against the exact retained executable.
+They start no database and do not qualify serving. The runtime/debug companion pair
 is qualified separately as described above.
 
 The component-probe namespace has no compiler, root-data file, loader or

@@ -2114,10 +2114,10 @@ fn cli_evidence(output: &str) -> Result<()> {
         .ok_or("portable CLI test summary missing")?;
     if summaries.next().is_some()
         || !summary.starts_with(
-            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
         )
     {
-        return Err("portable CLI suite did not pass all 3 tests".into());
+        return Err("portable CLI suite did not pass all 4 tests".into());
     }
     Ok(())
 }
@@ -2421,7 +2421,7 @@ pub(crate) fn runtime_inner() -> Result<()> {
     })?;
     cli_evidence(&output)?;
     println!(
-        "portable CLI: all 3 argument tests passed with no helper installed ({:.2}s, {} output bytes)",
+        "portable CLI: all 4 argument tests passed with no helper installed ({:.2}s, {} output bytes)",
         started.elapsed().as_secs_f64(),
         output.len()
     );
@@ -3619,11 +3619,11 @@ Disassembly of section .text:\n\n\
 
     #[test]
     fn cli_summary_requires_complete_unfiltered_suite() {
-        let good = "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s\n";
+        let good = "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s\n";
         assert!(cli_evidence(good).is_ok());
         for bad in [
             String::new(),
-            good.replace("3 passed", "0 passed"),
+            good.replace("4 passed", "3 passed"),
             good.replace("0 ignored", "1 ignored"),
             good.replace("0 filtered out", "1 filtered out"),
             good.replace("ok.", "FAILED."),
