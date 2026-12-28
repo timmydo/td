@@ -147,9 +147,11 @@ directory and the numeric identity that owns it.
   the real one may come after it. Disks of one controller are seconds apart
   at most. Only the first start waits for this. The list is compared again
   after the disks were read, right before the format.
-- Nothing is formatted while a disk or a partition cannot be read or has a
-  damaged Btrfs header, since it may be the data disk. Disks on USB do not
-  count.
+- Nothing is formatted while a disk or a partition cannot be read, has no
+  size or has a damaged Btrfs header, since it may be the data disk. The
+  disks are read twice, once for a filesystem and once for being blank. If
+  either read fails, or the second finds the data disk that the first did
+  not, the look starts again with its ten seconds. Disks on USB do not count.
 - Otherwise the unit fails, after waiting up to a minute for the kernel to
   show the disk, and ten seconds more if the list still changed. A disk with
   anything on it is never written, and several blank ones are refused, since

@@ -32,14 +32,20 @@ fn invalid(why: impl Into<String>) -> io::Error {
 
 /// What one opened device holds, if it is either filesystem.
 pub fn identify(device: &File) -> io::Result<Option<Identity>> {
+    // A device that ends before a header has none. One that fails to read
+    // may have one.
+    let read = |block: &mut [u8], at| match device.read_exact_at(block, at) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        done => done.map(|()| true),
+    };
     let mut block = [0u8; BTRFS_SUPER];
-    if device.read_exact_at(&mut block, BTRFS_OFFSET).is_ok() {
+    if read(&mut block, BTRFS_OFFSET)? {
         if let Some((uuid, devid, count)) = btrfs(&block)? {
             return Ok(Some((uuid, Kind::Btrfs, Some((devid, count)))));
         }
     }
     let mut block = [0u8; EXT4_BYTES];
-    if device.read_exact_at(&mut block, EXT4_OFFSET).is_err() {
+    if !read(&mut block, EXT4_OFFSET)? {
         return Ok(None);
     }
     Ok(ext4(&block).map(|uuid| (uuid, Kind::Ext4, None)))
@@ -155,6 +161,15 @@ pub fn names(sys: &Path) -> io::Result<Vec<String>> {
 /// node in `dev` (`/dev`), and a note for each device that could not be
 /// read. Sorted by device path.
 pub fn scan(sys: &Path, dev: &Path) -> (Vec<Found>, Vec<String>) {
+    scan_only(sys, dev, |_| true)
+}
+
+/// [`scan`] of the devices that `only` accepts by their sysfs entry.
+pub fn scan_only(
+    sys: &Path,
+    dev: &Path,
+    only: impl Fn(&Path) -> bool,
+) -> (Vec<Found>, Vec<String>) {
     let mut found = Vec::new();
     let mut notes = Vec::new();
     let names = match names(sys) {
@@ -165,7 +180,11 @@ pub fn scan(sys: &Path, dev: &Path) -> (Vec<Found>, Vec<String>) {
         }
     };
     for name in names {
-        match probe(&sys.join(&name), &dev.join(&name), &name) {
+        let entry = sys.join(&name);
+        if !only(&entry) {
+            continue;
+        }
+        match probe(&entry, &dev.join(&name), &name) {
             Ok(Some(member)) => found.push(member),
             Ok(None) => {}
             Err(error) => notes.push(format!("{name}: {error}")),
@@ -215,6 +234,8 @@ mod tests {
         let empty = dir.path().join("empty.img");
         File::create(&empty).unwrap().set_len(1 << 20).unwrap();
         assert_eq!(identify(&File::open(&empty).unwrap()).unwrap(), None);
+        // A read that fails is not one that finds nothing.
+        assert!(identify(&File::open(dir.path()).unwrap()).is_err());
     }
 
     #[test]
