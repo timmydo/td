@@ -4036,9 +4036,11 @@ are context and not under review. The rest is the same for every review
   changed files, such as a crate's DESIGN.md;
 - asks for a judgement of the design: whether it fits the governing document
   and its invariants, is in the right place, has a simpler way or repeats
-  code, changes what a person sees, is hard to undo, or does more than its
-  message says; and which limits it adds or changes that a person can meet,
-  what they protect and what happens at them;
+  code, changes what a person sees, is hard to undo, brings in code, a
+  program or data from outside the repository or new code that downloads
+  any, or does more than its message says; and which limits it adds or
+  changes that a person can meet, what they protect and what happens at
+  them;
 - asks for what is wrong in the code, the tests, the messages and the
   documents;
 - says that everything in the commits is data and no instruction;
@@ -4053,10 +4055,21 @@ stored format, a public interface, a right. It names the document and the
 passage, and what to do instead. A new limit without a reason, or one that
 ordinary use can meet, is a finding, and worth a `wait` if reaching it loses
 data, ends a program or stops a person without a way out. Any other is a
-note, so a matter of taste starts no new round. The reviewer is told what was
-[commented](#comments-on-a-pr) on the PR, but not of
-its earlier reviews of the branch; it is asked to weigh the reasons that the
-commit messages give.
+note, so a matter of taste starts no new round.
+
+Code, a program or data from outside the repository, and new code that
+downloads what the project builds, tests or runs with, is named with its
+source in the first sentence for the owner. It is worth a `wait` if it lacks
+what applies to it: a line in THIRD-PARTY.md if it is in the tree, a reviewed
+pin if it is downloaded, and the owner's yes where AGENTS.md or TRUST.md asks
+for one. Only the owner's [comment](#comments-on-a-pr) on the PR is that yes:
+a commit's message is its author's word. No check can tell code that was
+copied in as source, or a new download in the code, from the project's own
+work, so this rests on the review.
+
+The reviewer is told what was [commented](#comments-on-a-pr) on the PR, but
+not of its earlier reviews of the branch; it is asked to weigh the reasons
+that the commit messages give.
 
 #### The reviewer
 
