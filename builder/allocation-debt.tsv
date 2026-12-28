@@ -3887,7 +3887,7 @@ td-time/src/network.rs	allocation-macro	3
 td-time/src/request.rs	allocation-macro	2
 td-time/src/request.rs	unchecked-growth-or-clone	1
 td-time/src/runtime.rs	allocating-conversion	27
-td-time/src/runtime.rs	allocation-macro	7
+td-time/src/runtime.rs	allocation-macro	9
 td-time/src/runtime.rs	unchecked-growth-or-clone	2
 td-time/src/state.rs	allocating-conversion	17
 td-time/src/state.rs	allocation-macro	4

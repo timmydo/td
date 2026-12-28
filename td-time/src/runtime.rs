@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_time::request::{format_utc, parse_utc, Change};
-use td_time::{automatic_time, resumed};
+use td_time::{automatic_time, resumed, TOO_FAR};
 
 #[path = "../../td-civil/src/tzif.rs"]
 #[allow(dead_code, reason = "shared TZif validator")]
@@ -160,17 +160,44 @@ fn write_rtc(seconds: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn status_record(state: &state::State, result: &str, success: Option<u64>) -> Result<(), String> {
+/// What came of a try to correct the clock.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Outcome {
+    /// It has the network's time, in milliseconds.
+    Synced(u64),
+    /// A person set it.
+    Set,
+    Failed,
+}
+
+fn status_record(state: &state::State, result: &str, outcome: Outcome) -> Result<(), String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?;
     let previous = state::read(&state.root.join("status"), 2048).unwrap_or_default();
-    let last = match success {
-        Some(value) => format!(
-            "last-sync {} {} {}",
-            format_utc(value / 1000)?,
-            boot.trim(),
-            uptime()?
-        ),
-        None => previous
+    let record = record(&previous, boot.trim(), uptime()?, result, outcome)?;
+    state.publish("status", record.as_bytes())
+}
+
+/// Whether the service refused in this boot to correct the clock, and nobody
+/// has since. The mail server reads the line too (td-mta/src/network_time.rs).
+fn refused(record: &str, boot: &str) -> bool {
+    let mut lines = record.lines();
+    lines.any(|line| line.strip_prefix("refused ") == Some(boot))
+}
+
+/// The status after `previous`. A refusal stays in it until the clock is
+/// right: a later try that hears nothing says nothing about the clock.
+pub(crate) fn record(
+    previous: &str,
+    boot: &str,
+    uptime: u64,
+    result: &str,
+    outcome: Outcome,
+) -> Result<String, String> {
+    let last = match outcome {
+        Outcome::Synced(value) => {
+            format!("last-sync {} {boot} {uptime}", format_utc(value / 1000)?)
+        }
+        Outcome::Set | Outcome::Failed => previous
             .lines()
             .find(|line| line.starts_with("last-sync "))
             .unwrap_or("last-sync never")
@@ -181,10 +208,13 @@ fn status_record(state: &state::State, result: &str, success: Option<u64>) -> Re
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .take(512)
         .collect();
-    state.publish(
-        "status",
-        format!("{last}\nlast-result {message}\n").as_bytes(),
-    )
+    let failed = outcome == Outcome::Failed;
+    let refusal = if failed && (result == TOO_FAR || refused(previous, boot)) {
+        format!("refused {boot}\n")
+    } else {
+        String::new()
+    };
+    Ok(format!("{last}\nlast-result {message}\n{refusal}"))
 }
 
 fn set_clock(state: &state::State, milliseconds: u64, automatic: bool) -> Result<(), String> {
@@ -197,7 +227,12 @@ fn set_clock(state: &state::State, milliseconds: u64, automatic: bool) -> Result
         Ok(()) => "system clock corrected; RTC saved in UTC".to_owned(),
         Err(error) => format!("system clock corrected; RTC NOT saved: {error}"),
     };
-    status_record(state, &description, automatic.then_some(milliseconds))?;
+    let outcome = if automatic {
+        Outcome::Synced(milliseconds)
+    } else {
+        Outcome::Set
+    };
+    status_record(state, &description, outcome)?;
     writeln!(std::io::stdout(), "{description}").map_err(|e| e.to_string())
 }
 
@@ -279,7 +314,7 @@ pub(crate) fn serve() -> Result<(), String> {
                     set_clock(&state, time, true)
                 });
                 let delay = if let Err(error) = result {
-                    status_record(&state, &error, None)?;
+                    status_record(&state, &error, Outcome::Failed)?;
                     60
                 } else {
                     1800
@@ -323,6 +358,11 @@ pub(crate) fn status() -> Result<(), String> {
         .lines()
         .find_map(|line| line.strip_prefix("last-result "))
         .unwrap_or("unavailable");
-    writeln!(std::io::stdout(), "UTC: {now}\nTimezone: {}\nRTC (UTC): {rtc}\nAutomatic sync: {}\nAutomatic source: two-source NTP (unauthenticated)\nLast sync: {last_sync}\nLast sync age: {age}\nLast result: {last_result}", timezone.trim(), if automatic { "on" } else { "off" })
+    let refusal = if refused(&record, boot.trim()) && last_result != TOO_FAR {
+        format!("; {TOO_FAR}")
+    } else {
+        String::new()
+    };
+    writeln!(std::io::stdout(), "UTC: {now}\nTimezone: {}\nRTC (UTC): {rtc}\nAutomatic sync: {}\nAutomatic source: two-source NTP (unauthenticated)\nLast sync: {last_sync}\nLast sync age: {age}\nLast result: {last_result}{refusal}", timezone.trim(), if automatic { "on" } else { "off" })
         .map_err(|e| e.to_string())
 }

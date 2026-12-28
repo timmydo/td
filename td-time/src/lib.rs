@@ -12,13 +12,16 @@ pub mod request {
     include!("request.rs");
 }
 
+/// Why the service leaves a clock as it is until a person sets it.
+pub const TOO_FAR: &str = "clock differs by more than one day; manual correction required";
+
 pub fn automatic_time(current: u64, observed: u64, enabled: bool) -> Result<u64, &'static str> {
     if !enabled {
         return Err("automatic synchronization was disabled");
     }
     request::check_epoch(observed / 1000)?;
     if current.abs_diff(observed) > 86_400_000 {
-        return Err("clock differs by more than one day; manual correction required");
+        return Err(TOO_FAR);
     }
     Ok(observed)
 }

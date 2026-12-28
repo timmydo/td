@@ -98,10 +98,12 @@ impl Context<'_> {
         report.attend(queue.held > 0, "route-repair");
 
         // Without it mail is still sent, but nothing is given up or removed.
-        let heard = network_time::read(&self.options.time);
+        let network_time::Heard {
+            time: heard,
+            usable,
+        } = network_time::look(&self.options.time);
         report.field("network_time", format_args!("{}", heard.is_some()));
         report.attend(heard.is_none(), "no-network-time");
-        let usable = network_time::usable(&self.options.time);
         report.attend(!usable, "machine-clock");
         // The store's clock never goes back. After it ran ahead it stands
         // still, and so does every wait for a next attempt.

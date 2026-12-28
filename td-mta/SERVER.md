@@ -170,9 +170,9 @@ The store's clock never goes back: what a clock that ran ahead once left in it
 stays, and until that time has come nothing that failed is tried again. So no
 service and no command writes under a clock that is more than five minutes
 ahead of the network's time, or that the time service finds more than a day
-off, which only a person can correct. After a start they wait for the time
-service, for ten minutes at most: if it hears nothing at all, the machine's
-clock has to do.
+off, which only a person can correct. That stays so when the network is silent
+afterwards. After a start they wait for the time service, for ten minutes at
+most: if it hears nothing at all, the machine's clock has to do.
 
 ## Not supported
 

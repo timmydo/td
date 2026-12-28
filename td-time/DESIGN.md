@@ -73,11 +73,14 @@ the canonical timezone name publishes first and localtime second; service
 startup repairs localtime from that committed name after interruption.
 The compositor reloads the selected zone when its setting bytes change. Persisted status is public
 read-only data with boot identity and monotonic age and never a source of
-authorization. The mail server reads its `last-sync` line, whose fields are
-the UTC time, the boot identity and the uptime in milliseconds, and whether
-its `last-result` line says that the clock differs by more than one day: it
-works only under a clock that does not run ahead, and gives up on old mail
-only while its own clock agrees with the network's (td-mta/SERVER.md).
+authorization. A refusal to correct a clock that is more than a day off is
+a line of its own, `refused` and the boot identity. Later tries that fail for
+another reason keep it; a successful one, a manual correction and the first
+record of another boot do not. The mail server reads that line and
+`last-sync`, whose fields are the UTC time, the boot identity and the uptime
+in milliseconds: it works only under a clock that does not run ahead, and
+gives up on old mail only while its own clock agrees with the network's
+(td-mta/SERVER.md).
 
 The CLI status reports current UTC, configured timezone, RTC UTC when
 readable, automatic mode, last successful synchronization and its age,

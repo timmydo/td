@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+use super::runtime::{record, Outcome};
 use super::{clock_sys, state};
 use std::fs;
 use std::os::unix::fs::symlink;
-use td_time::request::parse_utc;
+use td_time::{request::parse_utc, TOO_FAR};
 
 #[test]
 fn rtc_calendar_layout_is_utc_with_linux_year_and_month_offsets() {
@@ -27,13 +28,42 @@ fn automatic_policy_repairs_seven_hours_but_honors_disable_and_large_error() {
         assert!(td_time::automatic_time(local, now, false).is_err());
     }
     for offset in [-86_400_001i64, 86_400_001] {
-        // td-mta/src/network_time.rs looks for these words.
         let local = now.checked_add_signed(offset).unwrap();
         let error = td_time::automatic_time(local, now, true).unwrap_err();
-        assert!(error.starts_with("clock differs by more than one day"));
+        assert_eq!(error, TOO_FAR);
     }
     assert!(td_time::automatic_time(0, 0, true).is_err());
     assert!(td_time::automatic_time(u64::MAX, u64::MAX, true).is_err());
+}
+
+/// td-mta/src/network_time.rs reads these lines.
+#[test]
+fn a_refused_clock_stays_refused_until_it_is_right() {
+    let next = |previous: &str, boot, result, outcome| {
+        record(previous, boot, 5000, result, outcome).unwrap()
+    };
+    let refused = next("", "a", TOO_FAR, Outcome::Failed);
+    assert!(refused.contains(TOO_FAR));
+    assert!(refused.ends_with("\nrefused a\n"));
+    // Tries that hear nothing say nothing about the clock.
+    let silent = next(&refused, "a", "offline", Outcome::Failed);
+    let silent = next(&silent, "a", "offline", Outcome::Failed);
+    assert_eq!(silent, "last-sync never\nlast-result offline\nrefused a\n");
+    for right in [
+        next(
+            &silent,
+            "a",
+            "corrected",
+            Outcome::Synced(1_767_225_600_000),
+        ),
+        next(&silent, "a", "corrected", Outcome::Set),
+        next(&silent, "b", "offline", Outcome::Failed),
+    ] {
+        assert!(!right.contains("refused"), "{right}");
+    }
+    let heard = next("", "a", "corrected", Outcome::Synced(1_767_225_600_000));
+    let expected = "last-sync 2026-01-01T00:00:00Z a 5000\nlast-result corrected\n";
+    assert_eq!(heard, expected);
 }
 
 #[test]
