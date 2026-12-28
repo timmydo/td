@@ -40,6 +40,7 @@ use td_crypto::{
     TlsSession, TrustStore,
 };
 use td_fs::TempDir;
+use td_mta_schema::snapshot;
 
 const HOST: &str = "mx.example.test";
 const SMART_HOST: &str = "smart-host.test";
@@ -644,6 +645,19 @@ impl Reader {
         self.ask(page)["emails"].as_array().unwrap().to_vec()
     }
 
+    /// Each folder's name and role, by name.
+    fn roles(&mut self) -> Vec<(String, Option<String>)> {
+        let folders = self.ask(json!({"command": "list_mailboxes"}));
+        let own = |folder: &Json, name: &str| folder[name].as_str().map(str::to_owned);
+        let folders = folders["mailboxes"].as_array().unwrap();
+        let folders = folders.iter();
+        let mut roles: Vec<_> = folders
+            .map(|folder| (own(folder, "name").unwrap(), own(folder, "role")))
+            .collect();
+        roles.sort();
+        roles
+    }
+
     /// Answer a message with one line.
     fn answer(&mut self, message: &Json, line: &str) {
         let id = message["id"].clone();
@@ -695,6 +709,35 @@ pub(super) fn hand_in(at: SocketAddr, to: &str, subject: &str) {
     expect("250");
     say("QUIT\r\n".into());
     expect("221");
+}
+
+/// The folders of a new account, and one that its owner made.
+const FOLDERS: [(&str, Option<&str>); 6] = [
+    ("Archive", Some("archive")),
+    ("Drafts", Some("drafts")),
+    ("Inbox", Some("inbox")),
+    ("Sent", Some("sent")),
+    ("Trash", Some("trash")),
+    ("trash", None),
+];
+
+/// When anything was last put into Drafts or taken from there, as the number
+/// of the account's change.
+fn drafts_changed(store: Store<'_>, account: AccountId) -> u64 {
+    let mut db = connect(store.schema, store.run, Role::Owner, store.budget);
+    let epoch = super::super::service::epoch(&mut db).unwrap().unwrap();
+    let account = [Arg::Value(Value::Bytes(account.as_bytes()))];
+    let mut changed = 0;
+    let read = snapshot::service(&mut db, 5000, epoch.as_bytes(), |db| {
+        snapshot::rows(db, "mailbox_list", &account, |row| {
+            if let (Some(Value::Text("Drafts")), Some(Value::Uint(at))) = (row.get(1), row.get(6)) {
+                changed = at;
+            }
+            Ok(())
+        })
+    });
+    read.unwrap();
+    changed
 }
 
 /// What `status` finds wrong.
@@ -789,7 +832,9 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         let again = format!("account-create {}", PEOPLE[0]);
         assert_eq!(place.told(&again, b"").1["error"], json!("exists"));
         let known = place.done("account-list", b"");
-        assert_eq!(known["accounts"].as_array().unwrap().len(), 2);
+        let known = known["accounts"].as_array().unwrap();
+        let named = known.iter().map(|one| one["address"].as_str().unwrap());
+        assert!(named.eq(PEOPLE), "{known:?}");
         place.done("dns", b"");
         let [receive, web, relay, upkeep] = services;
         relay.says("ready");
@@ -844,6 +889,28 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             assert_eq!(inbox.len(), 1, "{inbox:?}");
             assert_eq!(inbox[0]["subject"], json!(format!("For {address}")));
             reader.answer(&inbox[0], &format!("Grüße von {address}."));
+        }
+        // With no folder in its settings td-mail finds all it needs in an
+        // account that nobody has touched.
+        for ((reader, address), known) in readers.iter_mut().zip(PEOPLE).zip(known) {
+            let account = AccountId::parse(known["account"].as_str().unwrap()).unwrap();
+            assert!(drafts_changed(store, account) > 1, "never a draft");
+            assert_eq!(reader.folder("Drafts").len(), 0);
+            assert_eq!(reader.folder("Sent").len(), 1);
+            for (command, folder) in [("archive", "Archive"), ("delete_email", "Trash")] {
+                hand_in(place.address("receive"), address, command);
+                let inbox = reader.folder("Inbox");
+                let new = inbox.iter().find(|one| one["subject"] == json!(command));
+                let id = new.unwrap()["id"].clone();
+                reader.ask(json!({"command": command, "id": id}));
+                let filed = reader.folder(folder);
+                assert_eq!((filed.len(), &filed[0]["id"]), (1, &id));
+            }
+            assert_eq!(reader.folder("Inbox").len(), 1);
+            // A folder has no role for its name.
+            reader.ask(json!({"command": "create_mailbox", "name": "trash"}));
+            let own = FOLDERS.map(|(name, role)| (name.into(), role.map(str::to_owned)));
+            assert_eq!(reader.roles(), own);
         }
         let waiting = place.told("status", b"").1;
         assert_eq!(waiting["oldest_unsent_minutes"], json!(0), "{waiting}");
@@ -944,6 +1011,8 @@ fn a_message_comes_in_and_its_answer_goes_out() {
                 assert!(Instant::now() < until, "no report for {address}");
                 thread::sleep(Duration::from_millis(200));
             }
+            let own = FOLDERS.map(|(name, role)| (name.into(), role.map(str::to_owned)));
+            assert_eq!(reader.roles(), own);
             let devices = place.done(&format!("device-list {address}"), b"");
             let devices = devices["devices"].as_array().unwrap();
             let revoked = devices.iter().filter(|one| one.get("revoked").is_some());

@@ -279,8 +279,8 @@ impl<'a> Owner<'a> {
     }
 
     /// Select `text`, which names the account `new`, and make that account
-    /// with its Inbox and the folders that td-mail files messages in: both,
-    /// or nothing.
+    /// with its Inbox and the folders that td-mail files messages in, which
+    /// it finds by their roles: both, or nothing.
     pub fn create_account(
         &mut self,
         old: &Selected,
@@ -290,13 +290,13 @@ impl<'a> Owner<'a> {
     ) -> Result<(), Failure> {
         let (account, epoch, first) = (new.account, self.epoch, INITIAL_INBOX);
         // The Inbox is the first change, and each folder the one after.
-        let folder = |ordinal, id, name| {
+        let folder = |ordinal, id, name, role| {
             [
                 Value::Bytes(account.as_bytes()),
-                Value::Uint(1),
                 Value::Uint(ordinal),
                 Value::Bytes(id),
                 Value::Text(name),
+                Value::Text(role),
             ]
             .map(Arg::Value)
         };
@@ -314,10 +314,10 @@ impl<'a> Owner<'a> {
         let [archive, trash, drafts, sent] = &new.folders;
         let calls: [(_, &[_]); 5] = [
             ("account_create", &account),
-            ("mailbox_create", &folder(2, archive, "Archive")),
-            ("mailbox_create", &folder(3, trash, "Trash")),
-            ("mailbox_create", &folder(4, drafts, "Drafts")),
-            ("mailbox_create", &folder(5, sent, "Sent")),
+            ("account_folder", &folder(2, archive, "Archive", "archive")),
+            ("account_folder", &folder(3, trash, "Trash", "trash")),
+            ("account_folder", &folder(4, drafts, "Drafts", "drafts")),
+            ("account_folder", &folder(5, sent, "Sent", "sent")),
         ];
         self.publish(old, text, machine, Some(new.account), &calls)
     }

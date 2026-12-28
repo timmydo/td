@@ -370,7 +370,7 @@ use them.
 | --- | --- |
 | `accept-terms` | allow certificate issuance |
 | `smart-host-set HOST PORT USER` | sign in to the smart host as the relay will, and use it if that works |
-| `account-create ADDRESS [NAME]` | an account with its address, its domain and a password for td-mail |
+| `account-create ADDRESS [NAME]` | an account with its address, its domain, the folders that td-mail files mail in and a password for td-mail |
 | `account-list` | every address and its account |
 | `device-create ADDRESS LABEL`, `device-list ADDRESS`, `device-revoke ADDRESS ID` | td-mail passwords |
 | `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |

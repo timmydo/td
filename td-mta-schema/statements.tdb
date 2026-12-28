@@ -2006,6 +2006,31 @@ command account_create(account bytes(16), inbox bytes(16), name text(1024),
     insert account_bootstraps (account, inbox) values ($account, $inbox);
 }
 
+-- A folder that a new account begins with beside its Inbox, with its JMAP
+-- role: sent in account_create's Txn, each numbered on from the change
+-- before it. mailbox_create names no role, so a folder that the person
+-- makes has none whatever it is called, and here a role is given once.
+command account_folder(account bytes(16), ordinal u32, mailbox bytes(16),
+                       name text(1024), role text(64)) for owner {
+    require one accounts where id = $account and sequence = 1 else stale;
+    require one accounts
+        where id = $account
+            and $ordinal > 1 and exists(select operation
+                from changes as c where c.account = $account
+                    and c.sequence = 1 and c.operation = $ordinal - 1
+                    and c.kind = 1 and c.action = 1)
+        else integrity;
+    require none mailboxes where account = $account and id = $mailbox
+        else capacity;
+    require none mailboxes where account = $account and role = $role
+        scan 257 else conflict;
+    insert mailboxes (account, id, name, parent_id, role, sort_order,
+            subscribed, changed)
+        values ($account, $mailbox, $name, null, $role, 0, true, 1);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, 1, $ordinal, 1, 1, $mailbox);
+}
+
 -- postgres_devices::create's `SELECT creation_digest FROM
 -- td_mta.devices WHERE account=$1 AND id=$2 LIMIT 2`: a device's row
 -- is its creation's receipt, Recorded when the digest matches and

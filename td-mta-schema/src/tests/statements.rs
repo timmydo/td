@@ -3015,6 +3015,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("store_install", "owner"),
     ("account_bootstrap", "owner"),
     ("account_create", "owner"),
+    ("account_folder", "owner"),
     ("device_creation", "owner"),
     ("device_create", "owner"),
     ("device_revocation", "owner"),

@@ -457,6 +457,53 @@ fn an_account_is_created_as_postgres_creates_it() {
     });
 }
 
+#[test]
+fn a_new_account_gets_one_folder_for_a_role() {
+    with_install(32, |m, _, e, _| {
+        let folder = |ordinal: u64, mailbox: u8, name: &str, role: &str| {
+            let own = [a(id(1)), u(ordinal), a(id(mailbox)), s(name), s(role)];
+            ("account_folder", own.to_vec())
+        };
+        let new = || create_account(1, 0x11);
+        let trash = || folder(2, 0x12, "Trash", "trash");
+        let before = account_rows(m, e, 1);
+        // What is refused leaves no account either.
+        for (last, code) in [
+            (folder(1, 0x13, "Sent", "sent"), "integrity"),
+            (folder(4, 0x13, "Sent", "sent"), "integrity"),
+            (folder(3, 0x12, "Sent", "sent"), "capacity"),
+            (folder(3, 0x13, "Bin", "trash"), "conflict"),
+            (folder(3, 0x13, "Post", "inbox"), "conflict"),
+        ] {
+            let end = m.txn(e, OWNER, &[new(), trash(), last]);
+            assert_eq!(end, End::Refused(2, m.code(code)), "{code}");
+            assert_eq!(account_rows(m, e, 1), before, "{code}");
+        }
+        ok(m.txn(e, OWNER, &[new(), trash(), folder(3, 0x13, "Sent", "sent")]));
+        let of = |n: u8, name: &str, role: &str| {
+            let flat = [V::N, txt(role), V::U(0), V::B(true), V::U(1)];
+            [vec![id(n), txt(name)], flat.to_vec()].concat()
+        };
+        let rows = account_rows(m, e, 1);
+        assert_eq!(
+            rows[2],
+            [
+                of(0x11, "Inbox", "inbox"),
+                of(0x12, "Trash", "trash"),
+                of(0x13, "Sent", "sent"),
+            ]
+        );
+        let made = |ordinal, n| vec![V::U(1), V::U(ordinal), V::U(1), V::U(1), id(n)];
+        assert_eq!(rows[3], [made(1, 0x11), made(2, 0x12), made(3, 0x13)]);
+        // An account that anything changed since is no new one.
+        ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(3)), u(9)])]));
+        let mut late = folder(2, 0x32, "Trash", "trash");
+        late.1[0] = a(id(3));
+        assert_eq!(m.txn(e, OWNER, &[late]), refused(m, "stale"));
+        assert_eq!(holders(m, "account_folder"), ["owner"]);
+    });
+}
+
 // ---- devices ---------------------------------------------------------------------
 
 /// postgres_devices::REVOKED_RETENTION_MS.
