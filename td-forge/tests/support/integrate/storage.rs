@@ -177,6 +177,117 @@ fn whole_promotions(f: &Fixture, rounds: usize) {
     }
 }
 
+/// Opt-in because the stock Git fixture builds several GiB of real pack
+/// files. The small run exercises the identical procedure at gate scale.
+#[test]
+#[ignore = "requires host Git"]
+fn a_sparse_index_and_a_main_past_short_offsets() {
+    use std::io::BufRead;
+    let (count, size) = match std::env::var("TD_FORGE_LARGE_PACK").as_deref() {
+        Ok("950") => (15, 63 << 20),
+        Ok("1") => (34, 63 << 20),
+        _ => (3, 1 << 17),
+    };
+    let f = Fixture::new("sha1");
+    let base = main_tip(&f);
+    let root = f.scratch.path();
+    for n in 0..count {
+        let file = format!("zero-{n}");
+        File::create(root.join(&file))
+            .unwrap()
+            .set_len(size - n)
+            .unwrap();
+        f.git(&["add", &file]);
+    }
+    f.git(&["commit", "-q", "-m", "seed"]);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    f.git(&[
+        "-c",
+        "pack.compression=0",
+        "-c",
+        "pack.window=0",
+        "bundle",
+        "create",
+        "seed.bundle",
+        MAIN,
+    ]);
+    let bundle = root.join("seed.bundle");
+    let mut source = std::io::BufReader::new(File::open(&bundle).unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(source.read_line(&mut line).unwrap() > 0);
+        if line == "\n" {
+            break;
+        }
+    }
+    let path = root.join("seed.pack");
+    let pack = File::create(&path).unwrap();
+    let length = td_fs::sparse::copy(source, &pack, &mut [0; 4096], None).unwrap();
+    assert!(length >= count * (size - count));
+    assert_eq!(length > (1 << 31), count == 34);
+    f.git(&["index-pack", "-o", "seed.idx", "seed.pack"]);
+    let bytes = fs::read(&path).unwrap();
+    let a = Alloc::UNLIMITED;
+    let index = td_git::Tip::from_ref(td_git::Format::Sha1, &tip, MAIN)
+        .unwrap()
+        .time_bounded()
+        .index_pack(&a, &bytes, |_, data| {
+            td_git::pack::Id::Sha1(td_primitives::sha::sha1(data))
+        })
+        .unwrap();
+    drop(bytes);
+    assert_eq!(index, fs::read(root.join("seed.idx")).unwrap());
+    f.run(&["update-refs", "repo", MAIN, &base, "seed.bundle"]);
+    fs::remove_file(bundle).unwrap();
+    f.run(&["protect-main", "repo", &tip, "0", "branch", SUITE]);
+    whole_promotions(&f, 1);
+    let tip = main_tip(&f);
+    review::drop_indexes(&f);
+    let measure = |args: &[&str]| {
+        if count == 3 {
+            f.run(args);
+            return;
+        }
+        let mut child = f.command(args).spawn().unwrap();
+        let status = format!("/proc/{}/status", child.id());
+        let mut peak = 0;
+        loop {
+            if let Ok(text) = fs::read_to_string(&status) {
+                if let Some(kib) = text.lines().find_map(|s| {
+                    s.strip_prefix("VmHWM:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                }) {
+                    peak = peak.max(kib);
+                }
+            }
+            if let Some(exit) = child.try_wait().unwrap() {
+                assert!(exit.success(), "{args:?}: {exit}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        eprintln!("{args:?}: pack {length} bytes, peak RSS {peak} KiB");
+        assert!(peak > 0 && peak * 1024 < length / 2);
+    };
+    measure(&["main-size", "repo"]);
+    measure(&["fsck", "repo", MAIN, &tip]);
+    let url = format!("file://{}/repo", root.display());
+    let upload = format!(r#"--upload-pack="$TD_FORGE_TEST" upload-ref {MAIN}"#);
+    git_run(
+        root,
+        &["clone", "-q", "--bare", &upload, &url, "clone"],
+        f.db.run(),
+    );
+    assert_eq!(git(&root.join("clone"), &["rev-parse", "HEAD"]).trim(), tip);
+    git(&root.join("clone"), &["fsck", "--strict"]);
+    f.run(&["repack-main", "repo"]);
+    f.run(&["fsck", "repo", MAIN, &tip]);
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn repack_main_consolidates_and_survives_a_crash() {

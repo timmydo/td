@@ -2477,6 +2477,28 @@ fn reopen_indexed_snapshot() {
             fs::read(dir.join("snapshot.idx")).unwrap(),
             fs::read(root.join("git.idx")).unwrap()
         );
+        // Force Git to use the same 8-byte offset table as a >2 GiB
+        // pack. The following lookups include delta chains in that table.
+        git(
+            root,
+            &[
+                "index-pack",
+                "--index-version=2,0",
+                "-o",
+                "large.idx",
+                "snapshot/snapshot.pack",
+            ],
+        );
+        assert!(
+            root.join("large.idx").metadata().unwrap().len()
+                > root.join("git.idx").metadata().unwrap().len()
+        );
+        // Preserve the writable fixture for the damage checks below.
+        fs::write(
+            dir.join("snapshot.idx"),
+            fs::read(root.join("large.idx")).unwrap(),
+        )
+        .unwrap();
         let url = format!("file://{}", dir.display());
         git(root, &["clone", "--no-local", UPLOAD, &url, "client"]);
         git(&root.join("client"), &["fsck", "--strict"]);

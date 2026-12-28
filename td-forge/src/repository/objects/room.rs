@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(with(1).full_percent(), needed * 100);
         // The private index's offsets end first on a machine of much memory.
         let long = Room {
-            bytes: 3 << 29,
+            bytes: 3 << 30,
             allowed: u64::MAX,
             ..room
         };

@@ -88,10 +88,9 @@ Limits hold for one operation, not for what a repository has become.
 A pack a sender supplies, an exported candidate and a thin completion
 hold at most 256 MiB in at most 500,000 entries, which bounds what one
 push may add and what it holds in memory. A stored snapshot, or a
-bundle the operator chose, may hold up to 2 GiB less one byte, and its
-bytes bound its entries. A larger pack has offsets that Git's index
-keeps in a table of 8-byte offsets, which td-git neither writes nor
-reads.
+bundle the operator chose, may hold up to 4 GiB less one byte, and its
+bytes bound its entries. The private verified index and checkpoint cuts
+store byte offsets as unsigned 32-bit words.
 Below that the forge keeps main within what its machine can verify
 ([How large main may grow](#how-large-main-may-grow)).
 Work limits apply to one
@@ -228,8 +227,11 @@ object. On open td-git checks the index checksum and pack binding,
 fanout, ID order and offset bounds, then builds an in-memory offset
 order for this pack. Search the original ID table directly. Use one
 64-bit sort key per object for its pack offset and index row. The
-snapshot limit keeps every offset within the 31 bits of the index's
-4-byte table.
+high bit of an offset word selects a row of the following 8-byte
+big-endian table. Emit those rows for offsets at or above 2 GiB, in
+ID order. Git can also force smaller offsets through that table.
+Require exactly one pointer per slot, distinct offsets and a first
+entry at byte 12.
 Lookup reads only the named entry and its bases, checking each entry's
 CRC before inflation, then checking zlib streams, delta bounds and each
 canonical ID before returning any bytes. It does not check unrelated
@@ -935,7 +937,7 @@ the machine may have been made smaller since the push. A refusal
 and what the operator can do. The pusher reads it on stderr beside
 `repository full` as the branch's status, and it has a line in
 `push-refusals.log`. The review page answers a landing with 507 and what
-to do. What would pass the 2 GiB a snapshot may hold is refused with the
+to do. What would pass the 4 GiB boundary is refused with the
 same statuses, and no candidate is noted as too large for it: that too says
 nothing of the branch. An automatic landing stays approved and is tried
 again, and a [group](#a-group) that passed stays open for it.
@@ -961,8 +963,8 @@ grows only when it lands.
 
 `main-size REPO` prints main's `pack_bytes`, `objects` and `links`,
 `memory_needed_bytes`, `memory_allowed_bytes` and `full_percent`. The
-last is the share taken of the nearer limit: the memory, or the 2 GiB
-a snapshot may hold. The [monitor](../td-infra/MONITOR.md) alerts
+last is the share taken of the nearer limit: the memory, or the 4 GiB
+boundary on a snapshot. The [monitor](../td-infra/MONITOR.md) alerts
 at 75.
 
 ### Local branch pushes
@@ -4046,8 +4048,8 @@ verify](#how-large-main-may-grow). The operator consolidates it with
 `repack-main REPO`, or `ssh operator repack-main` on the appliance.
 Only the operator reaches it. Run it once after deploying a forge
 that writes landings smaller than the snapshot's, as delta landings
-and then compressed entries were, and again when `main-size` reports
-75%. Only what follows main's seed is rewritten
+and then compressed entries were, and again when `pack_bytes` reaches
+75% of its limit. Only what follows main's seed is rewritten
 (below). It is a command, not a step of every landing:
 a landing's cost stays bounded by what it adds, and the rewrite,
 which reads all of main, runs only when the operator chooses.
@@ -4055,9 +4057,9 @@ which reads all of main, runs only when the operator chooses.
 Compressed landings cost main about 30% more than Git's own packing
 of the same commits, whose deltas may reach any earlier object, and
 about half what stored blocks cost; on td's own history a commit
-costs 23 KB on average (median 6.5 KB). Main therefore grows toward
-its limit at about the rate Git's history does, and the machine's
-memory, not compression, is what a growing main eventually meets.
+costs 23 KB on average (median 6.5 KB). Repacking can save space
+under the snapshot limit. It leaves the memory estimate for the same
+graph unchanged.
 
 The command rewrites main's snapshot as one standalone pack of the
 same closure and points main at it without moving its tip. It prints
@@ -6210,6 +6212,22 @@ test that already hold are judged apart, unpended, so a pending step
 never hides a regression in them.
 
 ## Comparing with stock Git
+
+To compare the large-offset index with Git's `index-pack` on a sparse
+pack, push to a main past 2 GiB, rebuild its index, clone, check and
+repack it, allow 8 GiB of disposable disk and run
+
+```sh
+TD_TEST_TRUSTED_ROOT=private TD_RUN_CAPPED_MIB=4096 TD_FORGE_LARGE_PACK=1 \
+    cargo test --release --frozen --manifest-path td-forge/Cargo.toml \
+    --test client -- --ignored a_sparse_index_and_a_main --nocapture
+```
+
+The cap accommodates the test's own in-memory comparison and initial
+operator import. The test samples peak RSS from procfs for the
+subsequent index rebuild and `fsck`. Set `TD_FORGE_LARGE_PACK=950` for
+a 945 MiB history. Ordinary tests use a small pack and also make Git
+emit large-offset pointers for small offsets.
 
 Run the on-demand release comparison from the checkout root after
 building td-builder. Set `TD_FORGE_BENCH_REPO` to the absolute path of

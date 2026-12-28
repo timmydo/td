@@ -20,6 +20,15 @@ const MAX_CACHED_TREE: usize = 256 << 10;
 
 const MAGIC: &[u8; 8] = b"\xfftOc\0\0\0\x02";
 const HEADER: usize = MAGIC.len() + 256 * 4;
+const LARGE: u32 = 1 << 31;
+
+fn offset(word: u32, large: &[[u8; 8]]) -> Result<usize, Error> {
+    if word < LARGE {
+        return Ok(word as usize);
+    }
+    let bytes = large.get((word - LARGE) as usize).ok_or(Error::Index)?;
+    usize::try_from(u64::from_be_bytes(*bytes)).map_err(|_| Error::Index)
+}
 
 /// Literal repository-relative bytes, never interpreted by the host.
 pub struct RepoPath<'a>(&'a [u8]);
@@ -405,9 +414,16 @@ fn length(format: Format, count: usize) -> usize {
 }
 
 impl Tip<'_> {
-    pub fn index_length(self, prefix: &[u8; 12], pack_len: usize) -> Result<usize, Error> {
+    /// Git may put even small offsets in the large table. Each entry
+    /// contributes at most one eight-byte slot.
+    pub fn index_lengths(
+        self,
+        prefix: &[u8; 12],
+        pack_len: usize,
+    ) -> Result<core::ops::RangeInclusive<usize>, Error> {
         let count = self.entry_count(prefix, pack_len, Most::stored())?;
-        Ok(length(self.format, count))
+        let min = length(self.format, count);
+        Ok(min..=min + 8 * count)
     }
 
     /// Verify the complete branch snapshot before emitting its v2 index.
@@ -428,7 +444,11 @@ impl Tip<'_> {
         hash: impl Fn(Format, &[u8]) -> Id,
         objects: &[Object],
     ) -> Result<Vec<u8>, Error> {
-        let mut out = with_capacity_in(admission, length(self.format, objects.len()))?;
+        let large = objects
+            .iter()
+            .filter(|o| o.offset >= LARGE as usize)
+            .count();
+        let mut out = with_capacity_in(admission, length(self.format, objects.len()) + 8 * large)?;
         extend_from_slice_in(admission, &mut out, MAGIC)?;
         for n in fanout(objects.iter().map(|o| o.id))? {
             extend_from_slice_in(admission, &mut out, &n.to_be_bytes())?;
@@ -442,8 +462,19 @@ impl Tip<'_> {
         for object in objects {
             extend_from_slice_in(admission, &mut out, &object.crc.to_be_bytes())?;
         }
+        let mut next = LARGE;
         for object in objects {
-            extend_from_slice_in(admission, &mut out, &(object.offset as u32).to_be_bytes())?;
+            let word = if object.offset < LARGE as usize {
+                object.offset as u32
+            } else {
+                let word = next;
+                next = next.checked_add(1).ok_or(Error::Index)?;
+                word
+            };
+            extend_from_slice_in(admission, &mut out, &word.to_be_bytes())?;
+        }
+        for object in objects.iter().filter(|o| o.offset >= LARGE as usize) {
+            extend_from_slice_in(admission, &mut out, &(object.offset as u64).to_be_bytes())?;
         }
         let trailer = pack
             .get(pack.len() - self.format.width()..)
@@ -506,9 +537,8 @@ enum Rows {
     V2(Vec<u8>),
 }
 
-// Both fields fit in 32 bits under MAX_SNAPSHOT, and the first in the 31
-// of the small table of Git's index. Sorting
-// the high word first orders extents without touching the ID table.
+// Both fields fit in 32 bits under MAX_SNAPSHOT. Sort the high word
+// first to order extents without touching the ID table.
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 struct Position(u64);
 
@@ -526,7 +556,7 @@ fn positions(
     entries: impl ExactSizeIterator<Item = usize>,
 ) -> Result<Vec<Position>, Error> {
     const {
-        assert!(MAX_SNAPSHOT <= i32::MAX as usize);
+        assert!(MAX_SNAPSHOT <= u32::MAX as usize);
     }
     if entries.len() > MAX_SNAPSHOT {
         return Err(Error::Index);
@@ -593,7 +623,11 @@ impl Index {
         if trailer.len() != width {
             return Err(Error::Framing);
         }
-        if index.len() != length(format, count) {
+        let extra = index
+            .len()
+            .checked_sub(length(format, count))
+            .ok_or(Error::Index)?;
+        if !extra.is_multiple_of(8) || extra / 8 > count {
             return Err(Error::Index);
         }
         let (signed, digest) = index
@@ -617,9 +651,16 @@ impl Index {
         take(&mut index, count * 4)?;
         let entries = take(&mut index, count * 4)?.as_chunks::<4>().0;
         let end = pack_len - width;
+        let large = take(&mut index, extra)?.as_chunks::<8>().0;
+        let words = || entries.iter().map(|v| u32::from_be_bytes(*v));
+        if words().filter(|&word| word >= LARGE).count() != large.len() {
+            return Err(Error::Index);
+        }
+        // Duplicate pointers also give duplicate offsets. The sort rejects
+        // them, so every large slot is referenced exactly once.
         let offsets = positions(
             admission,
-            entries.iter().map(|v| u32::from_be_bytes(*v) as usize),
+            words().map(|word| offset(word, large).unwrap_or(usize::MAX)),
         )?;
         if offsets.last().is_some_and(|r| r.offset() >= end) {
             return Err(Error::Index);
@@ -658,7 +699,14 @@ impl Index {
                 Ok(Record {
                     id,
                     crc: Some(word(crc).ok_or(Error::Index)?),
-                    offset: word(crc + count * 4).ok_or(Error::Index)? as usize,
+                    offset: offset(
+                        word(crc + count * 4).ok_or(Error::Index)?,
+                        bytes
+                            .get(length(self.format, count) - 2 * width..bytes.len() - 2 * width)
+                            .ok_or(Error::Index)?
+                            .as_chunks::<8>()
+                            .0,
+                    )?,
                 })
             }
         }
@@ -893,6 +941,54 @@ mod tests {
     use super::super::tests::{hash, mixed, pack, whole, TIP};
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn wide_offsets_have_one_slot_per_pointer_and_fit_the_pack() {
+        let a = Alloc::UNLIMITED;
+        let pack = mixed();
+        let mut objects = TIP.verify_pack(&a, &pack, hash).unwrap();
+        for (object, offset) in objects
+            .iter_mut()
+            .zip([12, LARGE as usize, LARGE as usize + 11])
+        {
+            object.offset = offset;
+        }
+        let encoded = TIP.encode_index(&a, &pack, hash, &objects).unwrap();
+        let min = length(Format::Sha1, objects.len());
+        assert_eq!(encoded.len(), min + 16);
+        let open = |bytes, size| {
+            Index::open(
+                &a,
+                TIP,
+                bytes,
+                pack.first_chunk().unwrap(),
+                size,
+                pack.last_chunk::<20>().unwrap(),
+                hash,
+            )
+        };
+        let size = LARGE as usize + 100;
+        let index = open(encoded.clone(), size).unwrap();
+        for object in &objects {
+            assert_eq!(index.named(object.id).unwrap(), object.offset);
+        }
+        let start = min - 40;
+        for (at, word) in [(start - 4, LARGE), (start - 4, LARGE + 2), (start - 8, 13)] {
+            let mut bad = encoded.clone();
+            bad.get_mut(at..at + 4)
+                .unwrap()
+                .copy_from_slice(&word.to_be_bytes());
+            assert!(matches!(open(bad, size), Err(Error::Index)));
+        }
+        for value in [12, size as u64, u64::MAX] {
+            let mut bad = encoded.clone();
+            bad.get_mut(start..start + 8)
+                .unwrap()
+                .copy_from_slice(&value.to_be_bytes());
+            assert!(matches!(open(bad, size), Err(Error::Index)));
+        }
+        assert!(matches!(open(encoded, 1024), Err(Error::Index)));
+    }
 
     #[test]
     fn validate_names_within_and_across_fanout_buckets() {

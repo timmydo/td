@@ -78,12 +78,12 @@ two aliases, thresholds and observations.
   ([main's room](../td-forge/OPERATOR.md#watch-mains-room)).
   `full_percent` is the larger of two shares: of the memory the forge
   allows a complete verification of main, `memory_allowed_bytes`, what
-  one takes now, `memory_needed_bytes`; and of the 2 GiB of packs that
+  one takes now, `memory_needed_bytes`; and of the 4 GiB of packs that
   main may hold on any machine, `pack_bytes`. It alerts at
   `max_full_percent`, 75. At 100
-  every push and landing is refused, so act on the alert: `repack-main`,
-  then a machine with more memory if the memory is what runs out. For
-  the 2 GiB only a new version of the forge helps. A forge without the
+  every push and landing is refused. Run `repack-main` to shrink the
+  packs, or use a machine with more memory if the verification tables
+  outgrow the allowance. A forge without the
   command reads null; update the forge before the monitor.
 
 On a failed or malformed probe, the corresponding field is null or

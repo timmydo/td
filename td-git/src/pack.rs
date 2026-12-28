@@ -21,10 +21,9 @@ pub use snapshot::{CachedIndex, SnapshotIndex};
 /// The most one operation carries and holds: a pushed pack, an export, a
 /// completion, or the packed bytes one request reads.
 pub const MAX_PACK: usize = 256 << 20;
-/// The most a whole snapshot holds: past it a pack has offsets that need
-/// the large table of Git's index, which this neither writes nor reads. The
-/// caller keeps a growing one within what its machine can verify.
-pub const MAX_SNAPSHOT: usize = i32::MAX as usize;
+/// The private verified index and checkpoint cuts store u32 offsets.
+/// Git's v2 index uses its large table for the upper half of that range.
+pub const MAX_SNAPSHOT: usize = u32::MAX as usize;
 const MAX_ENTRIES: usize = 500_000;
 const MAX_OBJECT: usize = 64 << 20;
 const MAX_INFLATED: usize = 512 << 20;
@@ -1471,7 +1470,7 @@ mod tests {
         assert_eq!(Bound::Pack.to_string(), "pack size (256 MiB)");
         assert_eq!(
             Bound::Snapshot.to_string(),
-            "snapshot size (2147483647 bytes)"
+            "snapshot size (4294967295 bytes)"
         );
         assert_eq!(Bound::Depth.to_string(), "delta chain depth (64)");
         assert_eq!(Bound::Chain.to_string(), "delta chain size (256 MiB)");
@@ -2355,9 +2354,10 @@ mod tests {
         let pack = mixed();
         let admission = Alloc::UNLIMITED;
         let expected = TIP
-            .index_length(pack.first_chunk().unwrap(), pack.len())
+            .index_lengths(pack.first_chunk().unwrap(), pack.len())
             .unwrap();
-        assert_eq!(expected, 8 + 4 * 256 + 3 * 28 + 40);
+        let min = 8 + 4 * 256 + 3 * 28 + 40;
+        assert_eq!(expected, min..=min + 3 * 8);
         let objects = TIP.verify_pack(&admission, &pack, hash).unwrap();
         assert_eq!(
             TIP.encode_index(&admission, &pack, |_, _| Id::Sha256([9; 32]), &objects),

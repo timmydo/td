@@ -211,10 +211,15 @@ fn read_index(
     let format = snapshot.tip.format();
     let mut prefix = [0; 12];
     snapshot.pack.read_exact_at(&mut prefix, 0)?;
-    if len != snapshot.tip.index_length(&prefix, snapshot.size)? as u64 {
+    let len = usize::try_from(len).map_err(|_| pack::Error::Index)?;
+    if !snapshot
+        .tip
+        .index_lengths(&prefix, snapshot.size)?
+        .contains(&len)
+    {
         return Err(pack::Error::Index.into());
     }
-    let mut bytes = filled_vec(admission, len as usize, 0).map_err(|_| pack::Error::Allocation)?;
+    let mut bytes = filled_vec(admission, len, 0).map_err(|_| pack::Error::Allocation)?;
     file.read_exact(&mut bytes)?;
     require_eof(file)?;
     let trailer = snapshot.trailer.get(..format.width()).ok_or_else(invalid)?;

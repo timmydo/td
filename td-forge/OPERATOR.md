@@ -408,12 +408,12 @@ ssh operator main-size
 `full_percent` is what counts; the [monitor](../td-infra/MONITOR.md)
 alerts at 75. Then:
 
-1. Run [`repack-main`](#repack-main), which can shrink main's packs.
-2. If that leaves it near 75, give the machine more memory: stop the VM,
-   change its machine type and start it. The limit follows the memory.
-3. No amount of memory takes main past 2 GiB of packs, where Git's
-   index needs a table that the forge does not have. If `pack_bytes`
-   nears that, the forge needs that table first.
+1. If memory is short, give the machine more memory. Stop the VM,
+   change its machine type and start it. Repacking the same history
+   leaves the number of objects and links unchanged.
+2. If `pack_bytes` nears 4 GiB, run [`repack-main`](#repack-main).
+   Above that boundary the private index and checkpoint cuts would
+   need wider offsets.
 
 ## Deploy and replace a cloud VM
 
