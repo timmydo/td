@@ -6589,6 +6589,23 @@ kinds above alone. A page's scripts add `fetch` and
 
 ### Measuring and checking
 
+The opt-in `popular_sites` tests in `tests/control_process.rs` open
+GitHub, Google, Hacker News, Wikipedia and an X post in fresh profiles.
+Each checks for a successful page and visible text, allowing up to a
+minute after navigation for scripts. A JavaScript warning or an empty
+app shell fails the check. The X post needs a module added at runtime
+from another site and is expected to fail until that works.
+These checks make live requests, run separately from the offline gate
+and can also fail on changed content, language or access restrictions.
+
+With a running td-fetch service at `$XDG_RUNTIME_DIR/td-fetch/socket`
+visible in the trusted test root, run from the repository root
+
+```text
+cargo build --frozen --manifest-path td-compositor/Cargo.toml --bin td-compositor
+TD_TEST_COMPOSITOR=$PWD/td-compositor/target/debug/td-compositor TD_TEST_TRUSTED_ROOT=1 cargo test --frozen --manifest-path td-web/Cargo.toml --test control_process popular_sites:: -- --ignored --test-threads=1
+```
+
 The figures in this section come from these programs, release builds over
 the pinned faces (`./install-fonts` into a scratch `XDG_DATA_HOME`), a
 process a page, output or picture, at 1920x1200 and 3840x2160:

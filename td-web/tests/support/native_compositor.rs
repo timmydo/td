@@ -1346,3 +1346,41 @@ fn a_navigated_attachment_uses_the_counted_body_once() {
     assert!(web.finish());
     compositor.stop();
 }
+
+/// A fresh profile and the caller's real fetch service.
+pub(super) fn check_public_page(url: &str, expected: &str) {
+    let socket = td_fetch_client::socket_path().expect("need a running td-fetch service");
+    let server = td_fs::TempDir::new_in(Path::new("/dev/shm"), "td-live-seat").unwrap();
+    let mut compositor = Compositor::start_sized(server.path(), Controls::default(), 1920, 1200);
+    let runtime = td_fs::TempDir::new_in(Path::new("/dev/shm"), "td-live").unwrap();
+    let dir = runtime.path().join("td-fetch");
+    std::fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(socket, dir.join("socket")).unwrap();
+    let web = Web::launch(runtime.path(), &compositor.display(), url, true);
+    web.placement(&compositor);
+    let state = web.until(&[("loading", "none")]);
+    assert_eq!(state["status"], "200", "{url} {}", state["line"]);
+    assert_eq!(state["body"], "page", "{url} {}", state["line"]);
+    // Hydration can finish well after navigation. A blank shell with a
+    // successful response still fails this check.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let text = web.text();
+        assert!(
+            !text.contains("JavaScript is not available"),
+            "{url} shows the JavaScript fallback"
+        );
+        if text.contains(expected) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{url} missing {expected:?} ({})",
+            web.state()["line"]
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    web.request(&["action", "close"]);
+    assert!(web.finish());
+    compositor.stop();
+}

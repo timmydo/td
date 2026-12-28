@@ -2,7 +2,7 @@
 //! and, under the real headless td-compositor, the window at the outputs
 //! its pages were measured at (DESIGN.md, "Measuring and checking"), fetching from
 //! a mock td-fetch service and driven over its control socket and the
-//! seat.
+//! seat. The separate popular_sites tests use a live fetch service.
 //!
 //! The file is named `control_process` and mounts `native_compositor` so
 //! the gate's native runner, which runs `--test control_process` filtered
@@ -56,6 +56,44 @@ fn the_action_table_is_printed() {
         assert!(
             table.lines().any(|l| l.starts_with(name)),
             "{name}: {table}"
+        );
+    }
+}
+
+// Outside native_compositor:: so the offline gate never makes live requests.
+mod popular_sites {
+    use super::native_compositor::check_public_page;
+
+    #[test]
+    #[ignore = "live web, see DESIGN.md"]
+    fn hacker_news() {
+        check_public_page("https://news.ycombinator.com/", "Hacker News");
+    }
+
+    #[test]
+    #[ignore = "live web, see DESIGN.md"]
+    fn wikipedia() {
+        check_public_page("https://en.wikipedia.org/wiki/Linux", "operating system");
+    }
+
+    #[test]
+    #[ignore = "live web, see DESIGN.md"]
+    fn github() {
+        check_public_page("https://github.com/rust-lang/rust", "Pull requests");
+    }
+
+    #[test]
+    #[ignore = "live web, see DESIGN.md"]
+    fn google() {
+        check_public_page("https://www.google.com/", "Google Search");
+    }
+
+    #[test]
+    #[ignore = "live web, see DESIGN.md"]
+    fn x_status() {
+        check_public_page(
+            "https://x.com/saprmarks/status/2135505059924656192",
+            "Anthropic",
         );
     }
 }
