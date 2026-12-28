@@ -4839,13 +4839,15 @@ are HTTP_COOKIE, HTTP_ORIGIN, HTTP_SEC_FETCH_SITE and CONTENT_TYPE.
 Reject duplicates and other fields. GET takes no body. All POSTs
 including pairing require the same origin and form checks as CGI.
 PATH_INFO is `/`, whose body holds 0 to 1024 bytes, or `/issue`, which
-takes only POST, with up to 32 KiB, or 385 KiB for a
+takes only POST, with up to 32 KiB, or 385 KiB for ["Fix forward"](#fix-forward),
+whose characters a browser may send as nine bytes each, and for a
 [comment](#comments-on-a-pr), whose 64 KiB a browser may send as six bytes
 each. The whole body of an `/issue` request
 is read before any answer, since closing early would reach the browser as
 a gateway error. Its session is checked before the body is interpreted;
 without one the body is discarded. It takes the forms of the issue pages
-("Issues") and of ["Land all when ready"](#several-at-once).
+("Issues"), of ["Land all when ready"](#several-at-once) and of
+["Fix forward"](#fix-forward).
 Run at most four handler threads with 30 second socket inactivity
 limits. Never put request fields in the process environment. A page
 must start within the gateway's 30 seconds, so a read that misses the
@@ -5097,8 +5099,8 @@ decided:
 
 - the policy or the owner approved it to land when ready;
 - or it was landed by hand, and whether that went without its checks;
-- and that no agent's review covered it or that one asked for a fix, where
-  that is so.
+- and that no agent's review covered it, or that one or the owner asked for a
+  fix, where that is so.
 
 The time is that of the landing where the forge has it, as it has of each that
 an approval to land when ready led to. Of one by hand it has none: such a one
@@ -5144,6 +5146,51 @@ The store lists landings by generation, so a page looks back in steps of 32
 generations, one query each and at most 32 of them, and what it asks for does
 not grow with the number of landings ([Work checks](#work-checks)). If those
 hold no landing it says so and links what is before them.
+
+##### Fix forward
+
+On the paired site each entry has a folded form with one field: what should be
+different. Sending it files an [issue](#issues), not sorted and in the area
+`other`, that an agent can claim like any other. The entry then links the issue
+with its title and whether it is open, closed or worked on in a branch. An
+entry links up to 8 of its issues, the open ones first, and counts the rest.
+
+The issue's title is the first line of what was typed, or as many of its first
+words as fit. Its text is
+
+- a first line of the form `Landed PR: BRANCH, commit COMMIT`, with the branch
+  without `refs/heads/` and the first 12 digits of the landing's last commit on
+  main;
+- what was typed, whole;
+- the short commits on main with their subjects, and the paths that changed, as
+  far as they fit the 4 KiB of an issue. A list that is cut says how many it
+  leaves out, and one that main no longer has or that is past what one request
+  may read is absent.
+
+Where the commits and paths cannot be read, as while main is being indexed, the
+issue goes without them, since its first line names the landing.
+
+What was typed is never cut or lost. Whatever keeps the issue from being filed
+is answered with the form, what was typed in it, and why: `422` if it is empty,
+holds a character that is not allowed, or is over 4 KiB with the first line;
+`409` if the log does not have the landing or the list of issues is full; `503`
+if the forge could not do it just then; and `500`, with a link to the issues to
+look at first, if it is not certain whether the issue was filed. Only a form
+that no page of the forge wrote gets `400`, and as with every form a session that
+has ended gets the sign-in page, its text unread.
+
+The issue is the only record. The page finds it by its first line, so an edit
+that takes the line away takes it off the entry, an issue that anyone files with
+such a line appears there, and of the closed ones the 1,024 closed last are
+looked at. The page reads the texts of those and of every open issue once, at
+most 2,048, as a search does.
+
+The form is a POST to `/issue` of `fix=GENERATION.BEFORE.COMMIT&text=TEXT` under
+the rules of the other forms there, with BEFORE the page it was on, or 0. COMMIT
+is checked against the log, as a restore can give a generation to another
+landing: a difference answers `409`. Success answers `303` to the same entry on
+the same page, or, if it has left the first page since, on one that begins with
+it. Sending a form twice files two issues.
 
 #### What a push changes
 
@@ -5945,6 +5992,8 @@ are to do now or not sorted.
   close it with a reason, reopen it, or end the claim it shows.
 - `?issues=new` files one, with `&area=NAME` chosen already.
 
+Another way to file one is ["Fix forward"](#fix-forward) on what landed.
+
 Every form posts to `/issue` and answers `303` to the issue's page. A form
 there may hold 32 KiB, because a browser sends each line end as six bytes
 and other characters as up to three for each byte, so a description of
@@ -6674,7 +6723,7 @@ format. The scenarios and what each limit allows:
   moved main: each request under a pinned count of queries and rows, no
   transaction and the warm read bounds.
 - The issue pages with 1,024 open issues of the longest text: each under
-  a pinned count of queries and rows, a search included.
+  a pinned count of queries and rows, a search and what landed included.
 - The page of what landed, with 21 landings and with 61, on its first view,
   which counts the lines, and on the next: the same pinned count of queries and
   rows, no transaction, no complete verification and at most 1.5 MiB rebuilt, the

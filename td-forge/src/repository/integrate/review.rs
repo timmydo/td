@@ -83,6 +83,8 @@ enum After {
     Issue(u64),
     /// What landed on main.
     Landed,
+    /// One landing, on the page that goes on before a generation.
+    Entry(Option<u64>, Id),
     /// What was said of an open PR, or of a push without one.
     Said(Id),
     SaidOf(u64),
@@ -108,6 +110,13 @@ impl std::fmt::Display for After {
             // Its form went to another path than the page is at.
             Self::Issue(number) => write!(f, "/?issue={number}"),
             Self::Landed => f.write_str("?landed"),
+            Self::Entry(before, commit) => {
+                f.write_str("/?landed")?;
+                if let Some(before) = before {
+                    write!(f, "={before}")?;
+                }
+                write!(f, "#c{}", landed::forward::Short(*commit))
+            }
             Self::Said(key) => write!(f, "/?pr={key}#said"),
             Self::SaidOf(revision) => write!(f, "/?push={revision}#said"),
             Self::Approved(id) => write!(f, "/?approved={id}"),
@@ -315,9 +324,9 @@ fn dispatch(
         } else if let Some(query) = query.strip_prefix("issue=").filter(|_| paired) {
             issues::show(&mut page, query)?;
         } else if query == "landed" {
-            landed::show(&mut page, path, None)?;
+            landed::show(&mut page, path, None, paired)?;
         } else if let Some(before) = query.strip_prefix("landed=") {
-            landed::show(&mut page, path, Some(before))?;
+            landed::show(&mut page, path, Some(before), paired)?;
         } else if query == "builders" {
             capacity::show(&mut page, path, paired)?;
         } else if let Some(view) = log {

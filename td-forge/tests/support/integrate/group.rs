@@ -1192,7 +1192,7 @@ fn what_a_group_landed_names_the_others_of_it() {
     line.check("pass");
     assert_eq!(line.land(), NAMES);
     let page = review::view(&line.f, "landed");
-    let entries: Vec<_> = page.split("<section class=\"landing\">").skip(1).collect();
+    let entries: Vec<_> = page.split("<section class=\"landing\"").skip(1).collect();
     assert_eq!(entries.len(), 3);
     for (entry, own) in entries.iter().zip(NAMES.iter().rev()) {
         let (_, with) = entry.split_once("Checked together with ").unwrap();

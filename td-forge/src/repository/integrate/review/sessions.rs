@@ -427,7 +427,7 @@ fn parse(raw: &str) -> io::Result<Request<'_>> {
 
 /// Where a form goes that the 1024 bytes of `/` cannot hold.
 pub(super) const FORM_PATH: &str = "/issue";
-/// The longest one but for a comment's.
+/// The longest one but for a comment's and a fix's.
 pub(super) const FORM_MAX: usize = 32 << 10;
 
 /// What the fields alone refuse a request with. Both paths share it.
@@ -491,6 +491,9 @@ fn long_form(
     };
     if talk::takes(body) {
         return talk::submit(stream, path, actor, body);
+    }
+    if let Some(body) = body.strip_prefix(landed::forward::NAME) {
+        return landed::forward::submit(stream, path, actor, body);
     }
     if body.len() > FORM_MAX {
         return respond(stream, "400 Bad Request", b"Invalid review request.");

@@ -630,7 +630,7 @@ pub(super) fn link(page: &mut Page<'_, impl Reservations>) -> Result<(), Failure
 }
 
 /// Decode one field into the front of `free` and leave the rest there.
-fn field<'a>(free: &mut &'a mut [u8], raw: &str) -> Result<&'a str, Failure> {
+pub(super) fn field<'a>(free: &mut &'a mut [u8], raw: &str) -> Result<&'a str, Failure> {
     let (own, rest) = std::mem::take(free)
         .split_at_mut_checked(raw.len())
         .ok_or(Failure::Usage)?;

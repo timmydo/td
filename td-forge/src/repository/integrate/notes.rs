@@ -73,6 +73,19 @@ impl Note {
         Ok(Some(text))
     }
 
+    /// `read` for what decides nothing: one that cannot be read says nothing.
+    pub(super) fn known(
+        &self,
+        admission: &impl Reservations,
+        path: &Path,
+        id: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        match self.read(admission, path, id) {
+            Err(e) if !standing::short(&e) => Ok(None),
+            read => read,
+        }
+    }
+
     pub(super) fn keep(&self, path: &Path, id: &[u8; 32], text: &[u8]) -> Result<(), Failure> {
         self.put(path, id, text)?;
         self.expire(path)

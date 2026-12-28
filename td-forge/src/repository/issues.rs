@@ -90,7 +90,7 @@ pub(super) fn unix_lines(buf: &mut [u8]) -> usize {
 
 /// The characters a task note refuses, but for a description's line feeds
 /// and tabs.
-fn plain(text: &str, lines: bool) -> Result<(), Refused> {
+pub(super) fn plain(text: &str, lines: bool) -> Result<(), Refused> {
     let refused = |c: char| {
         !(lines && matches!(c, '\n' | '\t'))
             && (c.is_control()

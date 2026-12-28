@@ -1239,7 +1239,7 @@ fn the_landed_page_does_not_grow_with_the_landings() {
         for view in ["first", "next"] {
             let name = &format!("{view} view of {total} landings");
             let (html, w) = page(&f, "landed", 200);
-            assert_eq!(html.matches("<section class=\"landing\">").count(), 16);
+            assert_eq!(html.matches("<section class=\"landing\"").count(), 16);
             assert_eq!(html.matches("1 file <span").count(), 16);
             // A step back through the generations is one query, and a landing
             // four or five.
@@ -1257,7 +1257,7 @@ fn the_landed_page_does_not_grow_with_the_landings() {
         // The next pages go on where one ends, to the first landing.
         let (mut html, mut count) = (page(&f, "landed", 200).0, 0);
         loop {
-            count += html.matches("<section class=\"landing\">").count();
+            count += html.matches("<section class=\"landing\"").count();
             let Some((_, next)) = html.split_once("<a href=\"?landed=") else {
                 break;
             };
@@ -1312,6 +1312,8 @@ fn issue_pages_are_bounded() {
         ("closed search", "issues=closed&find=nothing", 4, 1030),
         ("issue", "issue=1001", 3, 3),
         ("new", "issues=new", 2, 2),
+        // It looks for those about its one landing in the texts of both.
+        ("landed", "landed", 14, 2060),
     ] {
         handler.get(query);
         let after = handler.totals();

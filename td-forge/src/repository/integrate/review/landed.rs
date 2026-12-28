@@ -1,6 +1,7 @@
 //! What landed on main, the newest first (DESIGN.md, "What landed").
 use super::*;
 use opinion::{Gate, Review};
+pub(super) mod forward;
 
 /// The landings of one page.
 const PAGE: usize = 16;
@@ -48,6 +49,16 @@ struct Landing {
     reviews: Vec<Review>,
 }
 
+/// The generation that the first page goes on before.
+fn end(db: &mut Db<'_>) -> Result<u64, Failure> {
+    let mut last = 0;
+    db.query("last_landing", &[], |r| {
+        last = number(&r, 0)?;
+        Ok(())
+    })?;
+    Ok(last.saturating_add(1))
+}
+
 /// The newest landings before a generation, and the generation that a next
 /// page goes on before. Below those of the page is one more, if there is one, for
 /// its time. What a page asks for does not grow with their number.
@@ -57,7 +68,6 @@ fn rows(
     format: Format,
     mut before: u64,
 ) -> Result<(Vec<Landing>, Option<u64>), Failure> {
-    let short = |_| refs::Error::Allocation;
     let mut list = Vec::new();
     for _ in 0..STEPS {
         // The first generation is 1.
@@ -67,33 +77,11 @@ fn rows(
         let after = before.saturating_sub(STEP + 1);
         let at = list.len();
         db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
-            let generation = number(&r, 0)?;
-            if generation >= before {
-                return Ok(());
+            if number(&r, 0)? < before {
+                let landing = Landing::of(admission, format, &r)?;
+                td_alloc::push_in(admission, &mut list, landing)
+                    .map_err(|_| refs::Error::Allocation)?;
             }
-            let id = |i| opinion::id(format, &r, i);
-            let landing = Landing {
-                generation,
-                ticket: bytes(&r, 1)?,
-                topic: td_alloc::string_in(admission, text(&r, 2)?).map_err(short)?,
-                revision: number(&r, 3)?,
-                whole: id(4)? == id(6)?,
-                from: id(7)?,
-                to: id(8)?,
-                read: [id(6)?, id(5)?],
-                stood: match text(&r, 15)? {
-                    "passed" => "",
-                    "none" => ", without a review",
-                    "wait" => ", though a review, an agent or you asked for a fix",
-                    _ => ", before the forge knew reviews",
-                },
-                by: By::Hand { unchecked: false },
-                at_ms: 0,
-                exact: false,
-                with: Vec::new(),
-                reviews: Vec::new(),
-            };
-            td_alloc::push_in(admission, &mut list, landing).map_err(short)?;
             Ok(())
         })?;
         list.get_mut(at..).ok_or_else(invalid)?.reverse();
@@ -109,6 +97,33 @@ fn rows(
 }
 
 impl Landing {
+    /// A row of `landed_after`.
+    fn of(admission: &impl Reservations, format: Format, r: &Row<'_>) -> Result<Self, Failure> {
+        let id = |i| opinion::id(format, r, i);
+        Ok(Self {
+            generation: number(r, 0)?,
+            ticket: bytes(r, 1)?,
+            topic: td_alloc::string_in(admission, text(r, 2)?)
+                .map_err(|_| refs::Error::Allocation)?,
+            revision: number(r, 3)?,
+            whole: id(4)? == id(6)?,
+            from: id(7)?,
+            to: id(8)?,
+            read: [id(6)?, id(5)?],
+            stood: match text(r, 15)? {
+                "passed" => "",
+                "none" => ", without a review",
+                "wait" => ", though a review, an agent or you asked for a fix",
+                _ => ", before the forge knew reviews",
+            },
+            by: By::Hand { unchecked: false },
+            at_ms: 0,
+            exact: false,
+            with: Vec::new(),
+            reviews: Vec::new(),
+        })
+    }
+
     /// Who decided on it and when.
     fn when(&mut self, db: &mut Db<'_>) -> Result<(), Failure> {
         let mut by = None;
@@ -243,7 +258,7 @@ impl Seen {
         path: &Path,
         key: &[u8; 32],
     ) -> Result<Option<Self>, Failure> {
-        let text = notes::SEEN.read(admission, path, key)?;
+        let text = notes::SEEN.known(admission, path, key)?;
         Ok(text.as_deref().and_then(Self::parse))
     }
 }
@@ -323,7 +338,7 @@ impl Changed {
         main: &mut Reader<'_, A>,
         landing: &Landing,
         rules: Option<&standing::Rules>,
-        budget: &mut stat::PageBudget,
+        budget: &mut Option<stat::PageBudget>,
     ) -> Result<Option<Self>, Failure> {
         match Self::look(admission, path, format, main, landing, rules, budget) {
             Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => Ok(None),
@@ -338,7 +353,7 @@ impl Changed {
         main: &mut Reader<'_, A>,
         landing: &Landing,
         rules: Option<&standing::Rules>,
-        budget: &mut stat::PageBudget,
+        budget: &mut Option<stat::PageBudget>,
     ) -> Result<Option<Self>, Failure> {
         if !main.contains(landing.to)? || !main.contains(landing.from)? {
             return Ok(None);
@@ -360,7 +375,7 @@ impl Changed {
             }
             Ok(())
         })?;
-        let known = notes::SIZE.read(admission, path, &landing.ticket)?;
+        let known = notes::SIZE.known(admission, path, &landing.ticket)?;
         let known = known.as_deref().and_then(stat::Totals::parse);
         if let Some(lines) = known {
             return Ok(Some(Self {
@@ -373,6 +388,8 @@ impl Changed {
         }
         // Counting reads each file whole, so it is done once. One that takes
         // a page's budget for itself alone gets no better by another try.
+        // Its clock starts with the first that is counted.
+        let budget = budget.get_or_insert_with(stat::PageBudget::starting_now);
         let alone = budget.untouched();
         let lines = diff::count(admission, format, main, &raw, budget)?;
         let done = alone || lines.complete();
@@ -395,22 +412,18 @@ pub(super) fn show(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
     before: Option<&str>,
+    paired: bool,
 ) -> Result<(), Failure> {
     let before = before.map(revision_number).transpose()?;
     let admission = page.admission;
-    let (objects, format, head, (list, next), key) = connect(|db| {
+    let (objects, format, head, (list, next), key, issues) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         let key = Seen::key(db);
         db.snapshot(|db| {
             let (format, _) = current(db)?;
             let head =
                 read_head(admission, db, format, MAIN, None)?.ok_or(Failure::MissingBranch)?;
-            let mut last = 0;
-            db.query("last_landing", &[], |r| {
-                last = number(&r, 0)?;
-                Ok(())
-            })?;
-            let end = last.saturating_add(1);
+            let end = end(db)?;
             let from = before.map_or(end, |before| before.min(end));
             let mut found = rows(admission, db, format, from)?;
             for landing in &mut found.0 {
@@ -420,7 +433,11 @@ pub(super) fn show(
             for landing in &mut found.0 {
                 landing.fill(admission, db, format)?;
             }
-            Ok((objects, format, head, found, key))
+            let issues = match paired {
+                true => forward::about(admission, db, &found.0)?,
+                false => Vec::new(),
+            };
+            Ok((objects, format, head, found, key, issues))
         })
     })?;
     let seen = Seen::read(admission, path, &key)?;
@@ -443,7 +460,7 @@ pub(super) fn show(
     let tip = checked_tip(format, MAIN, schedule::hex(&mut buf, head.id)?, &head)?;
     objects.inspect(admission, &head, tip, |main| {
         let rules = standing::rules_at(main, head.id)?;
-        let mut budget = stat::PageBudget::starting_now();
+        let mut budget = None;
         let mut room = (PARTS, FINDINGS);
         let mut day = None;
         let mut counted = false;
@@ -464,6 +481,11 @@ pub(super) fn show(
             }
             let new = seen.is_some_and(|seen| landing.generation > seen.upto);
             entry(page, &objects, landing, changed.as_ref(), new, &mut room)?;
+            // Issues are on the paired site only.
+            if paired {
+                forward::entry(page, landing, &issues, before)?;
+            }
+            page.text("</section>")?;
         }
         if counted {
             // Without it the old ones go another time.
@@ -572,7 +594,10 @@ fn entry(
     room: &mut (usize, usize),
 ) -> Render {
     let push = diff::Of::Push(landing.revision);
-    page.text(r#"<section class="landing"><h3>"#)?;
+    page.markup(format_args!(
+        r#"<section class="landing" id="c{}"><h3>"#,
+        forward::Short(landing.to)
+    ))?;
     if new {
         page.text(r#"<span class="badge good">New</span> "#)?;
     }
@@ -642,7 +667,7 @@ fn entry(
         page.text("</ul></details>")?;
     }
     page.markup(format_args!(
-        r#"<div class="tools"><a href="?{push}">See the changes</a><a href="?history={}">Decision history</a></div></section>"#,
+        r#"<div class="tools"><a href="?{push}">See the changes</a><a href="?history={}">Decision history</a></div>"#,
         Id::Sha256(landing.ticket)
     ))
 }
@@ -681,7 +706,7 @@ mod tests {
         }
     }
 
-    fn landing(generation: u64, at_ms: u64, exact: bool) -> Landing {
+    pub(super) fn landing(generation: u64, at_ms: u64, exact: bool) -> Landing {
         let id = |n| Id::Sha1([n; 20]);
         Landing {
             generation,

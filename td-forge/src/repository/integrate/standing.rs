@@ -1265,7 +1265,7 @@ fn report(topic: &str, step: &str, failure: &Failure) {
 
 /// Whether a failure is the forge's lack of room, memory or disk. The same
 /// candidate lands once there is some, so its group stays.
-fn short(failure: &Failure) -> bool {
+pub(super) fn short(failure: &Failure) -> bool {
     use io::ErrorKind::{OutOfMemory, QuotaExceeded, StorageFull};
     match failure {
         Failure::Pack(Error::Allocation | Error::Worker)
