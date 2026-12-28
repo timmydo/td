@@ -331,10 +331,14 @@ impl Place {
             .arg(std::env::var_os("TD_MTA_TEST_DB_SERVER").unwrap());
         operator.args(command.split(' '));
         operator.stdin(Stdio::piped()).stdout(Stdio::piped());
+        if command == "backup" {
+            operator.stderr(Stdio::piped());
+        }
         operator.spawn().unwrap()
     }
 
-    /// What an operator command says, and whether all was well.
+    /// What an operator command says, and whether all was well. A refused
+    /// backup says it on standard error.
     fn operator(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
         let mut child = self.begin(command);
         let mut stdin = child.stdin.take().unwrap();
@@ -342,7 +346,13 @@ impl Place {
         let _ = stdin.write_all(input);
         drop(stdin);
         let output = child.wait_with_output().unwrap();
-        (output.status.success(), output.stdout)
+        let well = output.status.success();
+        let said = if command == "backup" && !well {
+            output.stderr
+        } else {
+            output.stdout
+        };
+        (well, said)
     }
 
     /// The line of a command, and whether all was well.
@@ -1064,12 +1074,12 @@ fn status_tells_of_a_wrong_clock_while_there_is_no_store() {
     std::fs::write(place.file("time"), refused).unwrap();
     let why = ["no-network-time", "machine-clock"];
     assert_eq!(attention(&place, None), why);
-    for command in ["account-list", "account-create a@example.test"] {
+    for command in ["account-list", "account-create a@example.test", "backup"] {
         assert_eq!(place.told(command, b"").1["error"], json!("clock"));
     }
     // With the right clock it is the store that is missing.
     place.hear(0);
-    for command in ["account-list", "status"] {
+    for command in ["account-list", "backup", "status"] {
         let (well, line) = place.told(command, b"");
         assert_eq!((well, &line["stage"]), (false, &json!("store")), "{line}");
     }

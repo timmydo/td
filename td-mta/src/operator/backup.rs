@@ -93,7 +93,7 @@ pub(super) fn space(options: &Options) -> Result<Space, Refusal> {
     let value = |name: &str| {
         text.lines()
             .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
-            .ok_or_else(|| Refusal::new("database", "stats", "the store does not answer"))
+            .ok_or_else(|| Refusal::new("store", "stats", "the store does not answer"))
     };
     Ok(Space {
         used: value("used_bytes ")?,

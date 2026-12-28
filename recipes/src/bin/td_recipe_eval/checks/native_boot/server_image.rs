@@ -116,7 +116,7 @@ pub(crate) fn usage() -> String {
          --forge DIR             build the persistent forge with operator.pub, primary,\n       \
          \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
          --mail DIR              build the persistent mail server with operator.pub and\n       \
-         \x20                       mail (see td-mta/OPERATING.md)\n       \
+         \x20                       mail (see td-mta/SERVER.md, \"The image\")\n       \
          --devbox                mark a persistent disk a devbox's, whose sshd keeps\n       \
          \x20                       a NoCloud seed's keys (td-forge/DEVBOXES.md)\n       \
          --admin-key FILE        enroll Ed25519 admin keys, one per line\n       \

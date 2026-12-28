@@ -182,6 +182,11 @@ fn the_nocow_boundary_is_one_instruction_and_three_pinned_calls() {
             usize::from(name == "logical/objects.rs"),
             "{name}"
         );
+        assert_eq!(
+            text.matches("td_fs::space").count(),
+            usize::from(name == "file.rs"),
+            "{name}"
+        );
         let caller = matches!(name, "file.rs" | "lib.rs");
         assert!(
             name == "nocow_sys.rs" || text.contains("nocow_sys") == caller,
