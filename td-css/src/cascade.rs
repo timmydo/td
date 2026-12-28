@@ -200,7 +200,7 @@ pub struct ComputeStats {
     /// named cell a `var()` value reparsed as `grid-template-areas` rows
     /// tokenizes and two for each area it builds, and each item of a
     /// font-relative track list computed for the element (DESIGN.md §4,
-    /// "Grid").
+    /// "Grid"). Also counts numeric steps in mixes reading currentcolor.
     pub grid_items: usize,
 }
 
@@ -691,6 +691,7 @@ impl StyleSet {
                 &mut work.stats.grid_items,
             )?;
             let specified = resolved.as_ref().unwrap_or(specified);
+            work.stats.grid_items = work.stats.grid_items.saturating_add(specified.color_work());
             if let Specified::Comparison(terms) = specified {
                 work.stats.grid_items = work.stats.grid_items.saturating_add(terms.work());
             }
@@ -742,6 +743,7 @@ impl StyleSet {
                 &mut work.stats.grid_items,
             )?;
             let specified = resolved.as_ref().unwrap_or(&winner.value);
+            work.stats.grid_items = work.stats.grid_items.saturating_add(specified.color_work());
             if let Specified::Comparison(terms) = specified {
                 work.stats.grid_items = work.stats.grid_items.saturating_add(terms.work());
             }

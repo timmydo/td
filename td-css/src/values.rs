@@ -12,6 +12,7 @@ mod image;
 mod layout;
 pub use background::{BoxArea, LayerGeometry, LayerSize, Placement, Placements, RepeatStyle};
 use color::parse_color;
+pub use color::{MAX_COLOR_DEPTH, MAX_COLOR_PARTS};
 pub use content::{Content, ContentItem, MAX_CONTENT_BYTES, MAX_CONTENT_ITEMS};
 pub use decoration::MAX_SHADOWS;
 pub use grid::{
@@ -597,13 +598,17 @@ pub enum ColorValue {
 }
 
 /// `values`, one component with no white space about it, as a color;
-/// none for any other value, a refusal only for memory.
+/// none for other values or mixes that require a caller's currentColor.
 pub fn color_value(values: &[Component]) -> Result<Option<ColorValue>, Error> {
-    Ok(match parse_color(values)? {
-        Some(Specified::CurrentColor) => Some(ColorValue::CurrentColor),
-        Some(Specified::Ready(ComputedValue::Color(color))) => Some(ColorValue::Color(color)),
-        _ => None,
-    })
+    let [value] = values else { return Ok(None) };
+    if value
+        .ident()
+        .is_some_and(|s| s.eq_ignore_ascii_case("currentcolor"))
+    {
+        return Ok(Some(ColorValue::CurrentColor));
+    }
+    Ok(color::resolve(value, Color::BLACK)?
+        .and_then(|(c, relative)| (!relative).then_some(ColorValue::Color(c))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1040,6 +1045,13 @@ impl ComputedValue {
     }
 }
 impl Specified {
+    pub(crate) fn color_work(&self) -> usize {
+        match self {
+            Self::Mix(m) => m.weight(),
+            Self::Shadows(list) => list.iter().map(decoration::WrittenShadow::color_work).sum(),
+            _ => 0,
+        }
+    }
     pub(crate) fn try_clone(&self) -> Result<Self, Error> {
         Ok(match self {
             Self::Pending(v) => Self::Pending(v.try_clone()?),
@@ -1048,6 +1060,7 @@ impl Specified {
             Self::Unset => Self::Unset,
             Self::Ready(v) => Self::Ready(v.try_clone()?),
             Self::CurrentColor => Self::CurrentColor,
+            Self::Mix(m) => Self::Mix(m.try_clone()?),
             Self::Length(n, u) => Self::Length(*n, *u),
             Self::Comparison(v) => Self::Comparison(v.try_clone()?),
             Self::Calculated(v) => Self::Calculated(v.try_clone()?),
@@ -1109,6 +1122,7 @@ pub(crate) enum Specified {
     Unset,
     Ready(ComputedValue),
     CurrentColor,
+    Mix(BudgetShared<color::Mix>),
     Length(f64, Unit),
     /// A calc(), held apart: its coefficients are most of a value's size.
     Calculated(BudgetShared<calc::Linear>),
@@ -1943,11 +1957,18 @@ pub(crate) fn compute_value(
             }
         }
         Specified::Ready(value) => value.try_clone()?,
-        Specified::CurrentColor => ComputedValue::Color(if property == Property::Color {
-            parent.map(ComputedStyle::color).unwrap_or(Color::BLACK)
-        } else {
-            color
-        }),
+        Specified::CurrentColor | Specified::Mix(_) => {
+            let current = if property == Property::Color {
+                parent.map(ComputedStyle::color).unwrap_or(Color::BLACK)
+            } else {
+                color
+            };
+            ComputedValue::Color(if let Specified::Mix(m) = value {
+                m.compute(current)?
+            } else {
+                current
+            })
+        }
         Specified::RelativeWeight(bolder) => {
             let parent = parent.map(ComputedStyle::weight).unwrap_or(400);
             let weight = if *bolder {

@@ -305,14 +305,14 @@ impl Reader {
         })
     }
     fn color(&mut self, c: &Component) -> Result<Option<Color>, Error> {
-        Ok(match parse_color(core::slice::from_ref(c))? {
-            Some(Specified::Ready(ComputedValue::Color(color))) => Some(color),
-            Some(Specified::CurrentColor) => {
-                self.relative = true;
-                Some(self.bases.map_or(Color::BLACK, |b| b.color))
-            }
-            _ => None,
-        })
+        Ok(
+            color::resolve(c, self.bases.map_or(Color::BLACK, |b| b.color))?.map(
+                |(value, relative)| {
+                    self.relative |= relative;
+                    value
+                },
+            ),
+        )
     }
 }
 

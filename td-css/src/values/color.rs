@@ -5,6 +5,10 @@ use super::{number, Color, ComputedValue, Property, Specified, MAX_ABSOLUTE_VALU
 use crate::calc::{self, Scalar};
 use crate::syntax::{self, Component, Token};
 use crate::Error;
+mod modern;
+pub(super) use modern::resolve;
+pub(crate) use modern::Mix;
+pub use modern::{MAX_COLOR_DEPTH, MAX_COLOR_PARTS};
 
 /// CSS Color 4 §6.1, sorted by name for binary search.
 const NAMED: &[(&str, u32)] = &[
@@ -184,19 +188,17 @@ pub(super) fn parse_color(values: &[Component]) -> Result<Option<Specified>, Err
     let [value] = values else {
         return Ok(None);
     };
-    let color = match value {
-        Component::Token(Token::Ident(name)) if name.eq_ignore_ascii_case("currentcolor") => {
-            return Ok(Some(Specified::CurrentColor));
-        }
-        Component::Token(Token::Ident(name)) if name.eq_ignore_ascii_case("transparent") => {
-            Some(Color::TRANSPARENT)
-        }
-        Component::Token(Token::Ident(name)) => named(name),
-        Component::Token(Token::Hash { value, .. }) => hex(value),
-        Component::Function { name, values } => function(name, values)?,
-        _ => None,
-    };
-    Ok(color.map(|color| Specified::Ready(ComputedValue::Color(color))))
+    if value
+        .ident()
+        .is_some_and(|s| s.eq_ignore_ascii_case("currentcolor"))
+    {
+        return Ok(Some(Specified::CurrentColor));
+    }
+    Ok(match resolve(value, Color::BLACK)? {
+        Some((_, true)) => Some(modern::compile(value)?),
+        Some((color, false)) => Some(Specified::Ready(ComputedValue::Color(color))),
+        None => None,
+    })
 }
 
 fn hex(value: &str) -> Option<Color> {
@@ -268,13 +270,11 @@ fn part(value: &Component) -> Result<Option<Part>, Error> {
 /// components is invalid without the rest being inspected.
 const MAX_COLOR_ARGUMENTS: usize = 7;
 
-/// CSS Color 4 §5.1 rgb()/rgba() and §7 hsl()/hsla(), in the legacy comma
-/// syntax (§4.1.2) or the modern space syntax; None is an invalid value.
-fn function(name: &str, values: &[Component]) -> Result<Option<Color>, Error> {
-    let hsl = match syntax::keyword(name, &["rgb", "rgba", "hsl", "hsla"]) {
-        Some("rgb" | "rgba") => false,
-        Some(_) => true,
-        None => return Ok(None),
+/// CSS Color 4 §5, §7 and §9. Only RGB and HSL take legacy commas.
+fn function(name: &str, values: &[Component]) -> Result<Option<modern::Sample>, Error> {
+    let Some(kind) = syntax::keyword(name, &["rgb", "rgba", "hsl", "hsla", "oklab", "oklch"])
+    else {
+        return Ok(None);
     };
     let mut slots: [Option<&Component>; MAX_COLOR_ARGUMENTS] = [None; MAX_COLOR_ARGUMENTS];
     let mut count = 0;
@@ -286,6 +286,9 @@ fn function(name: &str, values: &[Component]) -> Result<Option<Color>, Error> {
         count += 1;
     }
     let legacy = slots.iter().flatten().any(|v| v.delim(','));
+    if legacy && matches!(kind, "oklab" | "oklch") {
+        return Ok(None);
+    }
     let (channels_at, separators_at, alpha_at, separator) = if legacy {
         ([0, 2, 4], [1, 3, 5], 6, ',')
     } else {
@@ -324,8 +327,11 @@ fn function(name: &str, values: &[Component]) -> Result<Option<Color>, Error> {
     } else {
         1.0
     };
+    if matches!(kind, "oklab" | "oklch") {
+        return Ok(modern::ok(parts, kind == "oklch", alpha));
+    }
     let [first, second, third] = parts;
-    let rgb = if hsl {
+    let rgb = if matches!(kind, "hsl" | "hsla") {
         let hue = match first {
             Part::Number(n) | Part::Angle(n) => n,
             Part::None if !legacy => 0.0,
@@ -361,13 +367,7 @@ fn function(name: &str, values: &[Component]) -> Result<Option<Color>, Error> {
         }
         rgb
     };
-    let [red, green, blue] = rgb.map(byte);
-    Ok(Some(Color {
-        red,
-        green,
-        blue,
-        alpha: byte(alpha * 255.0),
-    }))
+    Ok(Some(modern::Sample::rgb(rgb, alpha)))
 }
 
 /// Clamps a channel to [0, 255] and rounds it to the nearest integer,
@@ -989,15 +989,226 @@ mod tests {
         for unknown in [
             "notacolor",
             "lightgoldenrodyellowx",
-            "Canvas",
-            "CanvasText",
-            "ButtonFace",
             "greyish",
             "\"red\"",
             "a",
         ] {
             assert_eq!(color(unknown), KEPT, "{unknown}");
         }
+    }
+
+    #[test]
+    fn modern_oklab_and_oklch() {
+        for (input, expected) in [
+            ("oklab(62.7955% 0.22486 0.12585)", rgba(255, 0, 0, 255)),
+            (
+                "OKLCH(62.7955% 0.25768 29.234deg / 25%)",
+                rgba(255, 0, 0, 64),
+            ),
+            ("oklab(50% none 0 / 0.5)", rgba(99, 99, 99, 128)),
+            ("oklch(0.5 -0.2 0.4turn)", rgba(99, 99, 99, 255)),
+            ("oklch(105% 0.3 120)", rgba(255, 255, 255, 255)),
+            ("oklab(-1 0.2 0)", rgba(0, 0, 0, 255)),
+            ("oklab(calc(25% + 25%) 0 0 / none)", rgba(99, 99, 99, 0)),
+        ] {
+            assert_eq!(color(input), expected, "{input}");
+        }
+        assert_eq!(color("oklab(.5 25% -25%)"), color("oklab(50% .1 -.1)"));
+        assert_eq!(color("oklch(.5 25% -.25turn)"), color("oklch(50% .1 270)"));
+        assert_eq!(background("oklch(50% none none)"), rgba(99, 99, 99, 255));
+    }
+
+    #[test]
+    fn modern_system_colors_use_one_palette_independent_of_history() {
+        for name in [
+            "AccentColor",
+            "AccentColorText",
+            "ActiveText",
+            "ButtonBorder",
+            "ButtonFace",
+            "ButtonText",
+            "Canvas",
+            "CanvasText",
+            "Field",
+            "FieldText",
+            "GrayText",
+            "Highlight",
+            "HighlightText",
+            "LinkText",
+            "Mark",
+            "MarkText",
+            "SelectedItem",
+            "SelectedItemText",
+            "VisitedText",
+        ] {
+            assert_ne!(color(name), KEPT, "{name}");
+            assert_eq!(color(name).alpha, 255);
+        }
+        assert_eq!(color("CANVAS"), color("white"));
+        assert_eq!(color("CanvasText"), color("black"));
+        assert_eq!(color("VisitedText"), color("LinkText"));
+        assert_ne!(color("ButtonFace"), color("ButtonText"));
+        assert!(supports_matches("(border:1px solid ButtonBorder)").unwrap());
+    }
+
+    #[test]
+    fn modern_mixing_spaces_and_weights() {
+        for (input, expected) in [
+            ("color-mix(in srgb,red,blue)", rgba(128, 0, 128, 255)),
+            ("color-mix(IN SRGB, 25% red, blue)", rgba(64, 0, 191, 255)),
+            (
+                "color-mix(in srgb,red 20%,blue 20%)",
+                rgba(128, 0, 128, 102),
+            ),
+            (
+                "color-mix(in srgb,red 80%,blue 80%)",
+                rgba(128, 0, 128, 255),
+            ),
+            ("color-mix(in srgb,red,transparent)", rgba(255, 0, 0, 128)),
+            ("color-mix(in srgb, red, lime, blue)", rgba(85, 85, 85, 255)),
+            ("color-mix(in srgb-linear,red,blue)", rgba(188, 0, 188, 255)),
+            ("color-mix(in oklab,red,blue)", rgba(140, 83, 162, 255)),
+            ("color-mix(black,white)", rgba(99, 99, 99, 255)),
+            ("color-mix(in oklch, red, blue)", rgba(186, 0, 194, 255)),
+            (
+                "color-mix(in srgb,color-mix(in srgb,red,blue),white)",
+                rgba(191, 128, 191, 255),
+            ),
+        ] {
+            assert_eq!(color(input), expected, "{input}");
+        }
+        assert_eq!(
+            color("color-mix(in oklch,oklch(50% 0.1 350),oklch(50% 0.1 10))"),
+            color("oklch(50% 0.1 0)")
+        );
+        assert_eq!(
+            color("color-mix(in oklch longer hue,oklch(50% 0.1 350),oklch(50% 0.1 10))"),
+            color("oklch(50% 0.1 180)")
+        );
+    }
+
+    #[test]
+    fn modern_currentcolor_uses_the_element_at_compute_time() {
+        let parent = style("", "color:red", None);
+        let child = style(
+            "",
+            "color:color-mix(in srgb,currentColor,blue);\
+           --bg:color-mix(in srgb, currentColor 10%, transparent);\
+           background:var(--bg);border:solid color-mix(in srgb,currentColor,white);\
+           box-shadow:1px 2px color-mix(in srgb,currentColor,transparent)",
+            Some(&parent),
+        );
+        assert_eq!(child.color(), rgba(128, 0, 128, 255));
+        assert_eq!(
+            get(&child, Property::BackgroundColor),
+            rgba(128, 0, 128, 26)
+        );
+        assert_eq!(
+            get(&child, Property::BorderLeftColor),
+            rgba(192, 128, 192, 255)
+        );
+        let Some(ComputedValue::Shadows(list)) = child.get(Property::BoxShadow) else {
+            panic!("missing shadow");
+        };
+        assert_eq!(list[0].color, rgba(128, 0, 128, 128));
+    }
+
+    #[test]
+    fn modern_mixes_charge_deferred_work_and_reach_gradients() {
+        let nodes = tree();
+        let e = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        let work = |declaration: &str| {
+            let mut stats = crate::ComputeStats::default();
+            let sheet = format!("* {{{declaration}}}");
+            let set = StyleSet::new(&[(Origin::Author, &sheet)]).unwrap();
+            set.compute_with_stats(&e, None, 16.0, "", &mut stats)
+                .unwrap();
+            stats.grid_items
+        };
+        assert_eq!(work("color:color-mix(in srgb,red,blue)"), 0);
+        assert!(work("color:color-mix(in srgb,currentcolor,blue)") > 0);
+        assert!(work("box-shadow:1px 1px color-mix(in srgb,currentcolor,blue)") > 0);
+        let styled = style(
+            "* {color:red; background-image:linear-gradient(\
+            color-mix(in srgb,currentcolor,blue),white)}",
+            "",
+            None,
+        );
+        let Some(ComputedValue::Images(images)) = styled.get(Property::BackgroundImage) else {
+            panic!("missing gradient");
+        };
+        assert_eq!(
+            images.stops(&images.layers()[0])[0].color,
+            Some(rgba(128, 0, 128, 255))
+        );
+    }
+
+    #[test]
+    fn modern_invalid_values_keep_the_previous_declaration() {
+        for input in [
+            "oklab(50%, 0, 0)",
+            "oklch(50% 0.2 10%)",
+            "oklab(.5 0 10deg)",
+            "oklch(50% 0 0 / 1rad)",
+            "color-mix(in srgb,red 0%,blue 0%)",
+            "color-mix(in srgb,red -20%,blue)",
+            "color-mix(in srgb,red 120%,blue)",
+            "color-mix(in srgb,red 50% blue)",
+            "color-mix(in srgb,red,)",
+            "color-mix(in srgb longer hue,red,blue)",
+            "color-mix(in unknown,red,blue)",
+        ] {
+            assert_eq!(color(input), KEPT, "{input}");
+        }
+    }
+
+    #[test]
+    fn modern_mix_depth_and_count_reset_for_each_color() {
+        let mut mixed = String::from("red");
+        for _ in 0..8 {
+            mixed = format!("color-mix(in srgb,{mixed},red)");
+        }
+        assert_eq!(color(&mixed), color("red"));
+        let too_deep = format!("p {{color:color-mix(in srgb,{mixed},red)}}");
+        assert!(matches!(
+            StyleSet::new(&[(Origin::Author, &too_deep)]),
+            Err(Error::Limit("MAX_COLOR_DEPTH"))
+        ));
+        let terms = "red,".repeat(62);
+        let wide = format!("color-mix(in srgb,{terms}red)");
+        assert_eq!(color(&wide), color("red"));
+        let several = format!("p {{color:{wide}; background:{wide}; border-color:{wide}}}");
+        assert!(StyleSet::new(&[(Origin::Author, &several)]).is_ok());
+        let too_wide = format!("p {{color:color-mix(in srgb,{terms}red,red)}}");
+        assert!(matches!(
+            StyleSet::new(&[(Origin::Author, &too_wide)]),
+            Err(Error::Limit("MAX_COLOR_PARTS"))
+        ));
+        let valid = crate::Sheet::new(Origin::Author, &several);
+        let invalid = crate::Sheet::new(Origin::Author, &too_wide);
+        let (_, refused) = StyleSet::from_sheets(
+            &[valid, invalid, valid],
+            &crate::conditions::Environment::default(),
+            &crate::memory().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refused.len(), 1);
+        let refusal = refused.iter().next().unwrap();
+        assert_eq!(
+            (refusal.index, refusal.error),
+            (1, Error::Limit("MAX_COLOR_PARTS"))
+        );
+
+        // A right-deep mix holds every preceding left side on the stack.
+        let mut live = String::from("currentcolor");
+        for _ in 0..8 {
+            live = format!("color-mix(in srgb,red,{live})");
+        }
+        let styled = style("", &format!("color:red;background:{live}"), None);
+        assert_eq!(get(&styled, Property::BackgroundColor), color("red"));
     }
 
     #[test]
@@ -1150,9 +1361,7 @@ mod tests {
             // Unimplemented colour functions and syntaxes.
             "hwb(0 0% 0%)",
             "lab(50% 0 0)",
-            "oklch(0.5 0.1 120)",
             "color(srgb 1 0 0)",
-            "color-mix(in srgb, red, blue)",
             "rgb(from red r g b)",
             "rgb(1 2 3) red",
             "-webkit-rgb(1 2 3)",

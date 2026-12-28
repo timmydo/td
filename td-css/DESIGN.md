@@ -2,8 +2,8 @@
 
 td-css is td's CSS engine: owned syntax, selector matching and computed
 styles, without layout, painting, fetching or a document tree. It is a
-standalone `no_std` library (`td-std/DESIGN.md`) over `core` and
-td-alloc, with no external dependencies, no unsafe code and no
+standalone `no_std` library (`td-std/DESIGN.md`) over `core`,
+td-alloc and td-math, with no external dependencies, no unsafe code and no
 production panics or unchecked indexing. The standalone [td-dom
 adapter](../td-dom/DESIGN.md) connects its Element boundary to td-html
 documents. td-web consumes it (td-web/DESIGN.md §10): it compiles a
@@ -574,7 +574,7 @@ property range.
 | Property | Accepted values | Initial; inherited |
 |---|---|---|
 | display | none, inline, block, inline-block, list-item, table, inline-table, table-row-group, table-header-group, table-footer-group, table-row, table-cell, table-column-group, table-column, table-caption, flex, inline-flex, grid, inline-grid | inline; no |
-| color, background-color | CSS Color 4's 148 named colours, transparent, currentcolor, #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba(), hsl()/hsla() (below) | black / transparent; color only |
+| color, background-color | CSS Color 4's 148 named colours, transparent, currentcolor, #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba(), hsl()/hsla(), oklab(), oklch(), color-mix() and system colours (below) | black / transparent; color only |
 | font-family | comma-separated quoted strings or identifier sequences, including generic families | serif; yes |
 | font-size | lengths, percentages, xx-small through xx-large, smaller, larger | 16px; yes |
 | font-weight | normal, bold, bolder, lighter, numbers 1 through 1000 rounded to the nearest integer as for font faces | 400; yes |
@@ -663,7 +663,7 @@ Font keyword sizes are 9, 10, 13, 16,
 18, 24 and 32px; smaller/larger multiply the parent's size by 1/1.2 or
 1.2. Thin/medium/thick are 1/3/5px. These are td's UA choices.
 
-Colours follow the sRGB part of
+Colours use a subset of
 [CSS Color 4, 12 November 2026](https://www.w3.org/TR/2026/CRD-css-color-4-20261112/):
 §6.1's 148 named colours, ASCII case-insensitive and held in a sorted
 table searched by bisection, `transparent` (§6.3), `currentcolor`
@@ -687,9 +687,40 @@ are both 128. The computed colour is that RGBA; a consumer that paints
 on opaque fills blends it itself. A calc() component counts as a number
 or a percentage when it types as that alone; one with a length, an
 angle or a mix of the two makes the colour invalid, so a hue angle
-cannot come from calc(). hwb(), lab(), lch(), oklab(), oklch(),
-color(), color-mix(), relative colours and the system colours (§6.2)
-are unsupported, so invalid. `currentcolor` computes to the element's
+cannot come from calc(). hwb(), lab(), lch(), color() and relative
+colours remain outside this grammar.
+
+oklab() and oklch() (§9) use modern syntax. Lightness clamps to
+[0, 1]. The two axes or chroma take numbers or percentages with 100%
+equal to 0.4. Magnitudes clamp to MAX_ABSOLUTE_VALUE and negative
+chroma becomes zero. The polar angle uses the hue grammar above.
+Convert via D65 linear sRGB, mapping the ends of the lightness scale
+to black and white. The eight-bit renderer clips out-of-gamut channels.
+It does not yet reduce chroma for perceptual gamut mapping.
+The non-deprecated system colours (§6.2) use one light palette.
+VisitedText always equals LinkText. None reads history, user settings
+or private fields.
+
+[color-mix()](https://www.w3.org/TR/css-color-5/#color-mix) accepts
+one or more colours, each with an optional percentage before or after
+it. Mix in Oklab by default or explicitly in oklab, oklch, srgb or
+srgb-linear. Unspecified weights share any unassigned percentage.
+Normalize the weights, rejecting an all-zero sum. A total below 100%
+scales the resulting alpha. Mix pairs in order, premultiplying by
+alpha except for hue. Oklch takes shorter (default), longer, increasing
+or decreasing hue. A powerless hue borrows the other colour's hue.
+Explicit `none` components currently resolve to zero before mixing.
+Other interpolation spaces and missing-component carry-forward are
+outside this subset. Nested mixes keep floating-point channels until
+display conversion. Each colour expression has its own depth and
+part limits. The sheet refusal names the limit.
+
+A mix using `currentcolor` in a colour longhand or shadow keeps a
+bounded list of numeric steps to evaluate on the element. Each step
+counts toward ComputeStats' `grid_items`. Relative gradient stops use
+the gradient's existing component accounting. The standalone
+`color_value` API for SVG paints has no element and leaves mixes that
+need `currentcolor` out. `currentcolor` computes to the element's
 computed `color` (for `color` itself, the parent's) rather than staying
 the keyword §6.4 specifies: the two differ only where a non-inherited
 colour property is explicitly inherited from a parent whose value was
@@ -1224,7 +1255,7 @@ bounds are the per-input syntax bounds (MAX_INPUT_BYTES, MAX_TOKEN_BYTES,
 MAX_TOKENS, MAX_NESTING, MAX_RULES), MAX_GROUP_DEPTH, MAX_DECLARATIONS in
 one list, MAX_FAMILIES, and the selector (MAX_SELECTORS,
 MAX_SELECTOR_PARTS, MAX_SELECTOR_DEPTH, MAX_COMPOUNDS,
-MAX_NTH_COEFFICIENT), condition and calc() bounds, met in the sheet's
+MAX_NTH_COEFFICIENT), condition, colour and calc() bounds, met in the sheet's
 text, media lists or import layer names. A refused sheet loses its
 layer declarations, compiled rules and index entries. Counts
 return to what they were before it, so the set equals the one the other
@@ -1302,6 +1333,8 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_NTH_COEFFICIENT | 1,000,000,000 absolute magnitude for each An+B coefficient |
 | MAX_SHEETS | 64 sheets per style set and at most 64 steps per import path |
 | MAX_STYLE_BYTES | 4 MiB total sheet text, media list and import layer name bytes per style set, sheets past their own MAX_INPUT_BYTES excluded |
+| MAX_COLOR_DEPTH | 8 nested color-mix() functions per colour |
+| MAX_COLOR_PARTS | 64 colours per expression including mix nodes |
 | MAX_CALC_PARTS | 1,024 recursive component values per calc(), root and whitespace included |
 | MAX_CALC_DEPTH | 16 nested functions/blocks per calc(), root included |
 | MAX_CUSTOM_PROPERTIES | 8,192 distinct computed custom names per element, invalid entries included |
@@ -1491,7 +1524,7 @@ computed values, invalid-value fallback and UA defaults. Hostile cases
 exercise each bound at its edge and beyond, deep and wide syntax, logical
 functions, cyclic tree handles and non-finite numbers. Deterministic
 generated strings test termination and panic freedom. The manifest and
-lock must stay dependency-free; Clippy denies production panics and
+lock must stay free of external dependencies; Clippy denies production panics and
 indexing. No recipe or application integration is part of these tests.
 
 ## 7. Rules for extending it

@@ -102,17 +102,27 @@ pub const MAX_SHADOWS: usize = 32;
 
 /// One shadow as written: its offsets, blur and spread, its colour if
 /// given (`currentcolor` otherwise), and whether it is inset.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct WrittenShadow {
     lengths: [Axis; 4],
     color: Option<ShadowColor>,
     inset: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum ShadowColor {
     Color(super::Color),
     Current,
+    Mix(BudgetShared<color::Mix>),
+}
+
+impl WrittenShadow {
+    pub(super) fn color_work(&self) -> usize {
+        match &self.color {
+            Some(ShadowColor::Mix(m)) => m.weight(),
+            _ => 0,
+        }
+    }
 }
 
 /// `box-shadow` (Backgrounds 3 §7.1): `none`, or one to `MAX_SHADOWS`
@@ -185,6 +195,7 @@ fn shadow(v: &[Component]) -> Result<Option<WrittenShadow>, Error> {
         let written = match parse_color(core::slice::from_ref(c))? {
             Some(Specified::Ready(ComputedValue::Color(c))) => ShadowColor::Color(c),
             Some(Specified::CurrentColor) => ShadowColor::Current,
+            Some(Specified::Mix(m)) => ShadowColor::Mix(m),
             _ => return Ok(None),
         };
         if Option::replace(&mut color, written).is_some() {
@@ -244,8 +255,9 @@ pub(super) fn compute_shadows(
             y,
             blur: blur.max(0.0),
             spread,
-            color: match written.color {
-                Some(ShadowColor::Color(c)) => c,
+            color: match &written.color {
+                Some(ShadowColor::Color(c)) => *c,
+                Some(ShadowColor::Mix(m)) => m.compute(color)?,
                 Some(ShadowColor::Current) | None => color,
             },
             inset: written.inset,

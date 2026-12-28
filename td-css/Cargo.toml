@@ -21,3 +21,4 @@ indexing_slicing = "deny"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-math = { path = "../td-math" }

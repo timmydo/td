@@ -94,18 +94,19 @@ pub(crate) fn memory() -> Result<td_alloc::Budget, Error> {
 #[cfg(test)]
 mod confinement {
     #[test]
-    fn standalone_uses_only_owned_allocation_dependency() {
+    fn standalone_uses_only_owned_allocation_and_math_dependencies() {
         let manifest = include_str!("../Cargo.toml");
         // Spelled with escapes: the recipes' source-closure scanner
         // (recipes/src/source_closure.rs) takes a path key followed by an
         // unescaped quote in a source file for a file it names.
         assert!(manifest.contains("td-alloc = { path = \"../td-alloc\" }"));
+        assert!(manifest.contains("td-math = { path = \"../td-math\" }"));
         assert!(!manifest.contains("[dev-dependencies]"));
         let path_dependencies = manifest.lines().filter(|line| line.contains(" = {"));
-        assert_eq!(path_dependencies.count(), 1);
+        assert_eq!(path_dependencies.count(), 2);
         let packages = include_str!("../Cargo.lock")
             .lines()
             .filter_map(|line| line.strip_prefix("name = "));
-        assert!(packages.eq(["\"td-alloc\"", "\"td-css\"", "\"td-std\""]));
+        assert!(packages.eq(["\"td-alloc\"", "\"td-css\"", "\"td-math\"", "\"td-std\""]));
     }
 }

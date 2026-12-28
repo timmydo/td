@@ -49,6 +49,7 @@ name = "td-css"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-math",
 ]
 
 [[package]]
