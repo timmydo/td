@@ -5957,7 +5957,11 @@ only held commits remain queued, plus a few more so a short clock skew
 cannot hide a held line, finds the unheld commits. Skew can only send
 more. Each such commit travels whole with its tree's objects that its
 first parent's tree lacks, as deltas against the same path where small
-and, in a thin pack, against objects the client holds. More than 512
+and, in a thin pack, against objects the client holds. An object
+compared as such a base is not sent, even when a later commit restores
+it. So the base of every delta comes earlier in the pack or is not in it,
+and deltas form no circle, which Git would follow until its memory runs
+out. That takes one ID of memory per such base. More than 512
 missing commits, or a selection crossing the reader's per-operation
 work or the pack limit, sends the whole snapshot instead, but a held
 boundary's suffix, even inexact, before that. Selection keeps about the

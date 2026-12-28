@@ -1317,7 +1317,9 @@ mod tests {
             let at = data.len();
             match form {
                 0 | 1 => whole(&mut data, 3, b"hello"),
-                _ => whole(&mut data, 3, b"hello world"),
+                2 => whole(&mut data, 3, b"hello world"),
+                // Each a delta of the other: only the base ends the circle.
+                _ => ref_delta(&mut data, id("blob", b"hello"), &grow),
             }
             match form {
                 0 => ref_delta(&mut data, id("blob", b"hello"), &grow),
@@ -1331,7 +1333,7 @@ mod tests {
             data
         };
         let body = y.get(..y.len() - 20).unwrap();
-        for form in 0..3 {
+        for form in 0..4 {
             let push = pack(4, &sent(form));
             // A stored pack may not repeat an object, so the push alone
             // does not extend the base.
@@ -1371,6 +1373,37 @@ mod tests {
         thin.finish(&mut |id| base.contains(id), &digest, &mut out)
             .unwrap();
         assert_eq!(out.get(8..12), Some(&3u32.to_be_bytes()[..]));
+    }
+
+    #[test]
+    fn a_circle_of_new_deltas_is_refused() {
+        let a = Alloc::UNLIMITED;
+        let f = fixture();
+        let (x, y) = (b"other".as_slice(), b"other world".as_slice());
+        let new_tree = tree(&[("x", id("blob", x)), ("y", id("blob", y))]);
+        let new = commit(id("tree", &new_tree), Some(f.base_tip));
+        let mut data = Vec::new();
+        whole(&mut data, 1, &new);
+        whole(&mut data, 2, &new_tree);
+        let grow = [5, 11, 0x90, 5, 6, b' ', b'w', b'o', b'r', b'l', b'd'];
+        ref_delta(&mut data, id("blob", x), &grow);
+        ref_delta(&mut data, id("blob", y), &[11, 5, 0x90, 5]);
+        let push = pack(4, &data);
+        let names = [f.base_tip.to_string(), id("commit", &new).to_string()];
+        let mut base = tip(&names[0]).reader(&a, &f.base, None, digest).unwrap();
+        let pushed = tip(&names[1]);
+        let update = pushed.increment(&push, digest).unwrap();
+        let body = f.base.get(..f.base.len() - 20).unwrap();
+        assert_eq!(
+            update.rebuild_index(&a, f.base_tip, body, digest).err(),
+            Some(Error::Delta)
+        );
+        let mut thin = pushed.thin(&a, &push, &digest).unwrap();
+        thin.resolve(&mut base, &digest).unwrap();
+        assert_eq!(
+            thin.finish(&mut |id| base.contains(id), &digest, &mut Vec::new()),
+            Err(Error::Delta)
+        );
     }
 
     #[test]

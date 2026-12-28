@@ -32,7 +32,9 @@ const MAX_LINKS: usize = 1 << 23;
 /// The objects a pack is written from.
 pub(super) trait Objects {
     fn format(&self) -> Format;
-    /// Whether the snapshot the pack extends holds `id`.
+    /// Whether the snapshot the pack extends holds `id`. Whatever `base`
+    /// has given it holds: a delta in the pack may name that, so the pack
+    /// must not write it, perhaps as a delta of the very same object.
     fn in_base(&mut self, id: Id) -> Result<bool, Error>;
     /// An object of the snapshot the pack extends, with its shape there.
     fn base(&mut self, id: Id) -> Result<(Kind, Vec<u8>, Shape), Error>;
@@ -205,6 +207,11 @@ impl<'a, A: Reservations> Export<'a, A> {
             self.emit(entry.id, Kind::Blob, blob, base.as_ref())?;
         }
         drop(prior);
+        // An object below may have taken this very tree as its base, if it
+        // moved up a level: then the base snapshot does hold it.
+        if objects.in_base(id)? {
+            return Ok(());
+        }
         self.emit(id, Kind::Tree, new, old.as_ref())
     }
 

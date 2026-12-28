@@ -370,10 +370,14 @@ fn committer_time(committer: &[u8]) -> u64 {
 
 /// The objects a fetch writes: new ones from the snapshot; a delta base
 /// outside the pack is a commit's first parent's object, which the
-/// client holds, usable only in a thin pack.
+/// client holds, usable only in a thin pack. Such an object is never
+/// written too: a revert would write it as a delta of the object that
+/// names it as its base, and Git follows that circle without end.
 struct Missing<'r, 's, A, H> {
     reader: &'r mut Reader<'s, A, H>,
     thin: bool,
+    // The objects given as bases from outside the pack.
+    held: IdSet,
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Objects for Missing<'_, '_, A, H> {
@@ -381,11 +385,13 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Objects for Missing<'_, '_, A,
         self.reader.format
     }
 
-    fn in_base(&mut self, _: Id) -> Result<bool, Error> {
-        Ok(false)
+    // As far as is known without reading what the client holds.
+    fn in_base(&mut self, id: Id) -> Result<bool, Error> {
+        Ok(self.held.find(id).is_some())
     }
 
     fn base(&mut self, id: Id) -> Result<(Kind, Vec<u8>, Shape), Error> {
+        self.held.add(self.reader.admission, id)?;
         // The client resolves a thin base from its own objects, whole.
         if self.thin {
             let (kind, body, _) = self.reader.shaped(id)?;
@@ -456,7 +462,11 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         let format = self.format;
         let hash = self.hash;
         let mut export = Export::new(admission, Writer::new(admission, out, MAX_PACK)?);
-        let mut objects = Missing { reader: self, thin };
+        let mut objects = Missing {
+            reader: self,
+            thin,
+            held: IdSet::default(),
+        };
         for &(id, parent) in &commits {
             let body = objects.reader.lookup(id, Kind::Commit)?;
             let tree = crate::object::Commit::parse(format, &body)
@@ -480,6 +490,8 @@ mod tests {
     use super::*;
     use crate::pack::tests::{pack, whole};
     use td_alloc::Alloc;
+
+    mod histories;
 
     // Distinct content, distinct ID; every pack trailer is [9; 20].
     fn digest(_: Format, data: &[u8]) -> Id {
@@ -539,11 +551,12 @@ mod tests {
             body.push_str(&format!(
                 "author T <a> {date} +0000\ncommitter T <a> {date} +0000\n\n{n}\n"
             ));
+            // A version that was there before brings no new object.
             if !self.blobs.contains(&blob_id) {
                 self.add(3, &blob);
                 self.blobs.push(blob_id);
+                self.add(2, &tree);
             }
-            self.add(2, &tree);
             self.add(1, body.as_bytes());
             let commit = id("commit", body.as_bytes());
             self.commits.push(commit);
@@ -722,6 +735,39 @@ mod tests {
             Err(Error::Missing)
         );
         assert_eq!(out, [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_revert_to_what_the_client_holds_writes_no_circle() {
+        let a = Alloc::UNLIMITED;
+        // Versions 1 and 2 are held. The rest changes the file, puts the
+        // held version back, changes it otherwise and puts it back again.
+        let mut h = History::default();
+        let mut older = History::default();
+        for (n, version) in [1, 2, 3, 2, 4, 2].into_iter().enumerate() {
+            let parents: Vec<Id> = h.commits.last().copied().into_iter().collect();
+            h.commit(version, &parents, 100 + n as u64);
+            if n < 2 {
+                older.commit(version, &parents, 100 + n as u64);
+            }
+        }
+        let held = h.commits[1];
+        let name = h.commits.last().unwrap().to_string();
+        let full = h.pack();
+        for thin in [true, false] {
+            let mut reader = tip(&name).reader(&a, &full, None, digest).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(reader.export_missing(&[held], thin, &mut out), Ok(Some(4)));
+            // Four commits, and a tree and a blob for each new version.
+            assert_eq!(entries(&out).len(), 8, "thin: {thin}");
+            let base = older.pack();
+            let pushed = tip(&name);
+            let update = pushed.increment(&out, digest).unwrap();
+            let index = update
+                .rebuild_index(&a, held, &base[..base.len() - 20], digest)
+                .unwrap();
+            assert_eq!(index.tip.to_string(), name);
+        }
     }
 
     #[test]

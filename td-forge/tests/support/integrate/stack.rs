@@ -1201,6 +1201,80 @@ fn a_review_of_an_upper_pr_reads_and_covers_its_own_commits() {
     assert!(offered(&pile, "two").is_none());
 }
 
+/// A PR on another changes a file and puts main's version back. The reviewer
+/// holds that version, so the bundle must not carry it again as a delta of
+/// the version between: Git would go round between the two without end.
+#[test]
+#[ignore = "requires host Git"]
+fn a_stacked_pr_that_restores_a_file_gives_a_pack_git_can_read() {
+    const FILE: &str = "a/long.rs";
+    // Of numbers that do not compress, so that a delta is the shorter form.
+    let text = |n: u32| {
+        let mut word = 1u64;
+        let mut text = format!("version {n}\n");
+        for _ in 0..200 {
+            word = word.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            text.push_str(&format!("{word:016x}\n"));
+        }
+        text
+    };
+    let pile = Pile::new("candidate");
+    let f = &pile.f;
+    pile.start(LOWER, &pile.base);
+    pile.push(LOWER, FILE, &text(1));
+    pile.prepare();
+    pile.land(LOWER);
+    let main = pile.main();
+    f.git(&["branch", "reader", &main]);
+    pile.start(UPPER, &main);
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.start(TOP, &local(UPPER));
+    pile.commit(TOP, FILE, &text(2));
+    pile.commit(TOP, "a/top.rs", "top\n");
+    pile.push(TOP, FILE, &text(1));
+    pile.prepare();
+    let result = pile.result(TOP);
+    let line = format!("review-bundle td.git {TOP} {} {main}", pile.tip(TOP));
+    let mut ask = f.command(&["ssh-reviewer", "repo", "td.git", "two"]);
+    let out = ask.env("SSH_ORIGINAL_COMMAND", line).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    fs::write(f.scratch.join("offer.bundle"), &out.stdout).unwrap();
+    let bare = f.scratch.join("reader");
+    fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare", "."]);
+    git(&bare, &["fetch", "-q", "..", &format!("reader:{MAIN}")]);
+    git(&bare, &["repack", "-q", "-a", "-d"]);
+    let head = "refs/heads/candidate:refs/heads/review";
+    let fetch = ["-c", "fetch.unpackLimit=1", "fetch", "-q"];
+    git(&bare, &[&fetch[..], &["../offer.bundle", head]].concat());
+    // A circle needs an object twice in the pack. Looking at the index
+    // alone, a failure here does not run into one.
+    let held = git(&bare, &["rev-parse", &format!("{main}:{FILE}")]);
+    let mut packs = 0;
+    for file in fs::read_dir(bare.join("objects/pack")).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_none_or(|e| e != "idx") {
+            continue;
+        }
+        packs += 1;
+        let list = Command::new("git")
+            .current_dir(&bare)
+            .arg("show-index")
+            .stdin(File::open(&file).unwrap())
+            .output()
+            .unwrap();
+        assert!(list.status.success(), "{list:?}");
+        let list = String::from_utf8(list.stdout).unwrap();
+        let copies = list.lines().filter(|l| l.contains(held.trim())).count();
+        assert!(copies < 2, "{list}");
+    }
+    assert_eq!(packs, 2);
+    git(&bare, &["fsck", "--strict"]);
+    assert_eq!(git(&bare, &["rev-parse", "review"]).trim(), result);
+    let shown = git(&bare, &["show", &format!("review:{FILE}")]);
+    assert_eq!(shown.trim(), text(1).trim());
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn commits_a_closed_pr_leaves_are_reviewed() {

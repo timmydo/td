@@ -1458,11 +1458,14 @@ mod tests {
     }
 
     pub(super) fn whole(data: &mut Vec<u8>, kind: u8, body: &[u8]) {
-        let n = u8::try_from(body.len()).unwrap();
-        data.push(kind << 4 | n & 15 | if n >= 16 { 128 } else { 0 });
-        if n >= 16 {
-            data.push(n >> 4);
+        let mut byte = kind << 4 | (body.len() & 15) as u8;
+        let mut n = body.len() >> 4;
+        while n > 0 {
+            data.push(byte | 128);
+            byte = (n & 127) as u8;
+            n >>= 7;
         }
+        data.push(byte);
         data.extend(stream(body));
     }
     #[test]
