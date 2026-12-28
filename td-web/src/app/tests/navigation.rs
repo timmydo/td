@@ -2,24 +2,75 @@ use super::*;
 use crate::app::navigation::Hit;
 
 #[test]
+fn toolbar_paints_icons_at_each_scale_and_width() {
+    for scale in [1, 2, 3, 4] {
+        let mut a = app_at(Arc::new(cookie_sites()), scale);
+        let s = i64::from(scale);
+        for (width, centers, end) in [(320, [14, 42, 72], 88), (640, [16, 48, 80], 96)] {
+            a.surface = Surface::new(
+                width * s as usize,
+                144 * s as usize,
+                Scale::new(scale).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(a.address_rect().x, end * s);
+            for (x, hit) in centers
+                .into_iter()
+                .zip([Hit::Back, Hit::Forward, Hit::Reload])
+            {
+                assert_eq!(a.navigation_hit(x * s, 12 * s), Some(hit));
+                assert_ne!(a.navigation_hit(x * s, 24 * s), Some(hit));
+            }
+            let pixels = window_pixels(&mut a);
+            let ink = td_ui::chrome::DISABLED.to_le_bytes();
+            for x in centers {
+                let at = if x == centers[2] {
+                    (x * s, 6 * s)
+                } else {
+                    (x * s, 12 * s)
+                };
+                assert_eq!(pixel(&a, &pixels, at), ink);
+            }
+            assert!(!framed(&mut a)
+                .iter()
+                .any(|d| matches!(d.primitive, Primitive::Glyph { x, y, .. } if x < end * s && y < 24 * s)));
+        }
+    }
+}
+
+#[test]
 fn toolbar_uses_history_and_requires_release_over_the_same_control() {
     let table = Arc::new(cookie_sites());
     let mut a = app_over(table.clone());
     typed(&mut a, "example.org/");
     typed(&mut a, "example.org/next");
-    a.drag_from((20, 10), (80, 10));
+    for (x, label) in [(16, "Back"), (48, "Forward"), (80, "Reload")] {
+        a.motion(Some((x, 10)));
+        assert!(a.status_text().starts_with(label));
+    }
+    a.motion(Some((16, 10)));
+    let pixels = window_pixels(&mut a);
+    assert_eq!(
+        pixel(&a, &pixels, (16, 12)),
+        (PAPER | 0xff000000).to_le_bytes()
+    );
+    assert_eq!(
+        pixel(&a, &pixels, (16, 7)),
+        (td_ui::raster::SELECTED | 0xff000000).to_le_bytes()
+    );
+    a.drag_from((20, 10), (48, 10));
     assert!(a.loading.is_none());
     a.click_at((20, 10), 100);
     settle(&mut a);
     assert_eq!(a.address.text(), "https://example.org/");
-    a.click_at((80, 10), 200);
+    a.click_at((48, 10), 200);
     settle(&mut a);
     assert_eq!(a.address.text(), "https://example.org/next");
-    a.click_at((160, 10), 300);
-    assert_eq!(a.navigation_hit(160, 10), Some(Hit::Stop));
+    a.click_at((80, 10), 300);
+    assert_eq!(a.navigation_hit(80, 10), Some(Hit::Stop));
     settle(&mut a);
     assert_eq!(table.urls().len(), 5);
-    assert_eq!(a.navigation_hit(160, 10), Some(Hit::Reload));
+    assert_eq!(a.navigation_hit(80, 10), Some(Hit::Reload));
     assert_eq!(a.back.len(), 1);
 }
 
@@ -108,8 +159,8 @@ fn starting_completion_cancels_a_held_page_link_and_hides_a_clipped_host() {
 fn narrow_and_scaled_windows_keep_room_for_editing() {
     let mut a = app(cookie_sites());
     a.surface = Surface::new(500, 47, Scale::new(1).unwrap()).unwrap();
-    assert_eq!(a.navigation_hit(160, 10), None);
-    for (width, scale, left) in [(150, 1, 0), (350, 1, 88), (700, 2, 176), (900, 2, 416)] {
+    assert_eq!(a.navigation_hit(80, 10), None);
+    for (width, scale, left) in [(150, 1, 0), (350, 1, 88), (700, 2, 176), (900, 2, 192)] {
         a.surface = Surface::new(width, 400, Scale::new(scale).unwrap()).unwrap();
         let address = a.address_rect();
         assert_eq!(address.x, left);

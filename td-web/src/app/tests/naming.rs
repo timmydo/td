@@ -100,7 +100,7 @@ fn a_long_host_is_cut_from_the_subdomain_side() {
             1000,
             "https://www.bank.example.login.session.identity.evil.example/",
         ),
-        (640, "https://…session.identity.evil.example…"),
+        (528, "https://…session.identity.evil.example…"),
         (480, "https://…identity.evil.example…"),
         (300, "https://…evil.example…"),
         // Nine cells: the site's own name is cut, inside, and marked.
@@ -115,20 +115,20 @@ fn a_long_host_is_cut_from_the_subdomain_side() {
     }
     let mut app = shown(
         "https://www.xn--bnk-ela.example.sign-in.accounts.evil.example/",
-        640,
+        528,
     );
     assert_eq!(row(&mut app), "https://…sign-in.accounts.evil.example…");
 }
 
 #[test]
-fn the_toolbar_gives_its_labels_up_before_the_sites_name() {
-    let site = "https://www.a-longer-name.example/";
+fn the_toolbar_shrinks_before_cutting_the_sites_name() {
+    let site = "https://a-very-long-owner1.example/";
     let mut app = shown(site, 480);
     assert_eq!(row(&mut app), site);
     assert_eq!(app.address_rect().x, 88);
     let mut app = shown("https://example.org/a", 480);
-    assert_eq!(row(&mut app), "https://example.org…");
-    assert_eq!(app.address_rect().x, 208);
+    assert_eq!(row(&mut app), "https://example.org/a");
+    assert_eq!(app.address_rect().x, 96);
 }
 
 #[test]
@@ -450,7 +450,7 @@ fn selecting_the_address_keeps_its_site_in_view_and_editing_still_works() {
 fn a_click_in_a_cut_host_lands_on_the_character_painted_there() {
     let label = "https://www.bank.example.very-long-label-here.evil.example/";
     for (url, width, painted) in [
-        (LONG, 640, "https://…session.identity.evil.example…"),
+        (LONG, 528, "https://…session.identity.evil.example…"),
         (label, 480, "https://…evil.example…"),
         (label, 176, "evil…mple"),
     ] {

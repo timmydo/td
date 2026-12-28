@@ -1763,7 +1763,8 @@ more than one tab is open ("Tabs" below), the page below, a status row
 at the bottom. The status row says, first that applies: what the last
 input made happen (a link not followed, a refusal, a copy), until the
 next key, click, wheel turn or paste, and what a save did, once it
-ends, until the same; what is loading, `loading styles of` a URL while
+ends, until the same; a navigation icon's name and shortcut under
+the pointer; what is loading, `loading styles of` a URL while
 its page waits for its sheets and `loading pictures, K of M shown`
 while its pictures come (§10, "Subresources"); that a save runs;
 where the link
@@ -1887,10 +1888,12 @@ expanded. Named groups are unsupported.
 **Navigation controls.** Back and Forward to the left of the address
 field include the live document's History API entries. The third button
 reloads the page or stops a pending navigation or automatic refresh.
-A release activates only
-the same enabled action pressed. Below 400 logical pixels, or where the
-address field would otherwise not hold the scheme and site of the page
-it names, the controls use shorter labels. Below 176 the address field
+Each has a centred icon painted at the window scale, an arrow left
+or right, a clockwise arrow for Reload or a cross for Stop. A release
+activates only the same enabled action pressed. Each button takes
+32 logical pixels across. Below 400 logical pixels, or where the
+address field would otherwise lose the scheme or site of the page it
+names, Back and Forward each take 28. Below 176 the address field
 takes the whole row.
 At 480 logical pixels and above, a `+` opens a tab and `Menu` opens
 the browser menu on the right. Both leave at least 176 logical
@@ -4450,10 +4453,16 @@ Use the image blocker, public picture slots and deadline, and for a
 scripted page its image policy, attempt count and revision limit.
 An edit to the eligible icon href list also revises the picture
 collection. A new collection can request the icon again.
-Require a complete 200 response with one PNG, JPEG, GIF or
-WebP type. At most 64 KiB of body and a square source up to 256
-pixels across. On the render thread admit decoding within 4 MiB of
-the pictures term and keep only the fit, charged to the same term.
+Require a complete 200 response with one PNG, JPEG, GIF, WebP or
+ICO type (`image/x-icon` or `image/vnd.microsoft.icon`). At most
+64 KiB of body and a square source up to 256 pixels across. In an
+ICO directory prefer the smallest square at least 16 pixels across,
+else the largest, breaking ties by higher bit depth. Decode one
+entry at the declared size. Accept PNG or an uncompressed bottom-up
+Windows bitmap with a 40-byte header, indexed (1, 4 or 8 bits) or
+true colour (24 or 32 bits). Use the mask except when the 32-bit
+bitmap supplies alpha. On the render thread admit decoding within
+4 MiB of the pictures term and keep only the fit, charged to that term.
 Its arrival redraws the strip even when the tab is parked. Other
 pictures on parked pages wait for activation. The icon does not
 affect page layout or its reuse, the status row's picture counts

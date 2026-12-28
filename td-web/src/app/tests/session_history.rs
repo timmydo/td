@@ -51,7 +51,7 @@ fn same_document_steps_do_not_fetch_or_rewrite_network_identity() {
     idle(&mut app);
     assert_eq!(app.address.text(), "https://example.org/article?first");
     assert_eq!(page_text(&app).trim(), "old");
-    app.click_at((80, 10), 200);
+    app.click_at((48, 10), 200);
     idle(&mut app);
     assert_eq!(app.address.text(), "https://example.org/folder/a?q#last");
     assert_eq!(page_text(&app).trim(), "new");

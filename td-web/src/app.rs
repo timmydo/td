@@ -7400,6 +7400,9 @@ impl App {
         if let Some(message) = self.message.as_ref().or(self.suggestion_hint.as_ref()) {
             return Ok(Cow::Borrowed(message));
         }
+        if let Some(hint) = self.navigation_hint() {
+            return Ok(Cow::Borrowed(hint));
+        }
         if let Some(loading) = &self.loading {
             let styles = if loading.styling { "styles of " } else { "" };
             let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
@@ -13812,11 +13815,11 @@ mod tests {
         key(&mut app, "Escape");
         app.poll(0);
         assert!(app.loading.is_some());
-        app.mouse(PointerPhase::Press, (160, 10), false);
+        app.mouse(PointerPhase::Press, (80, 10), false);
         app.poll(0);
-        assert_eq!(app.navigation_hit(160, 10), Some(Hit::Stop));
-        app.mouse(PointerPhase::Release, (160, 10), false);
-        assert_eq!(app.navigation_hit(160, 10), Some(Hit::Reload));
+        assert_eq!(app.navigation_hit(80, 10), Some(Hit::Stop));
+        app.mouse(PointerPhase::Release, (80, 10), false);
+        assert_eq!(app.navigation_hit(80, 10), Some(Hit::Reload));
         assert_eq!(app.status_text(), "automatic refresh stopped");
         assert!(app.loading.is_none());
     }

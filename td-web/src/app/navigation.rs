@@ -18,34 +18,91 @@ pub(super) enum Hit {
     Disabled,
 }
 
+// Coordinates are in half device pixels, relative to the icon centre.
+fn inside(action: Hit, x: i64, y: i64, s: i64) -> bool {
+    match action {
+        Hit::Back | Hit::Forward => {
+            let x = if action == Hit::Back { x } else { -x };
+            let shaft = y.abs() < 2 * s && x >= -11 * s && x < 14 * s;
+            let head =
+                (x + 12 * s - y.abs()).abs() < 3 * s && y.abs() < 12 * s && x + y.abs() < 12 * s;
+            shaft || head
+        }
+        Hit::Stop => (x.abs() - y.abs()).abs() < 3 * s && x.abs() + y.abs() < 22 * s,
+        Hit::Reload => {
+            let r = x * x + y * y;
+            let arc =
+                (10 * s).pow(2) <= r && r < (14 * s).pow(2) && (x <= 0 || y >= 2 * s || y < -6 * s);
+            let tip = x < 14 * s && y < -2 * s && x + y >= 0;
+            arc || tip
+        }
+        _ => false,
+    }
+}
+
+fn symbol(rect: Rect, action: Hit, scale: Scale, ink: u32, canvas: &mut dyn Canvas) {
+    let s = scale.value() as i64;
+    let x0 = rect.x + i64::from(rect.width) / 2;
+    let y0 = rect.y + i64::from(rect.height) / 2;
+    for y in -8 * s..8 * s {
+        let mut start = None;
+        for x in -8 * s..=8 * s {
+            if inside(action, 2 * x + 1, 2 * y + 1, s) {
+                start.get_or_insert(x);
+            } else if let Some(left) = start.take() {
+                fill(
+                    Rect {
+                        x: x0 + left,
+                        y: y0 + y,
+                        width: (x - left) as u32,
+                        height: 1,
+                    },
+                    ink,
+                    rect,
+                    &mut |d| canvas.draw(d),
+                );
+            }
+        }
+    }
+}
+
 impl App {
+    pub(super) fn navigation_hint(&self) -> Option<&'static str> {
+        if self.menu.is_some() || self.switcher.is_some() {
+            return None;
+        }
+        match self.pointed()? {
+            Hit::Back => Some("Back (Alt+Left)"),
+            Hit::Forward => Some("Forward (Alt+Right)"),
+            Hit::Reload => Some("Reload (Ctrl+R or F5)"),
+            Hit::Stop => Some("Stop (Escape)"),
+            _ => None,
+        }
+    }
+
     fn controls(&self) -> impl Iterator<Item = (Button, Hit, &'static str)> {
         let surface = self.surface;
         let scale = surface.scale.value();
-        // Give the labels up before the site's name.
+        // Keep the site's name in view before giving the controls more room.
         let extra = self.extra_width();
         let wide = surface.width >= 400 * scale && {
-            let left = surface.width.saturating_sub(208 * scale + extra as usize);
+            let left = surface.width.saturating_sub(96 * scale + extra as usize);
             let columns = (left / (CELL_WIDTH * scale)).saturating_sub(2);
             let url = self.named_address().0;
             url.is_none_or(|url| shown::least(url) <= columns)
         };
         let stop = self.loading.is_some() || self.current.refresh.is_some();
-        let widths = if wide { [56, 80, 72] } else { [28, 28, 32] };
+        let widths = if wide { [32, 32, 32] } else { [28, 28, 32] };
         let show = surface.width >= 176 * scale && surface.height >= 2 * ROW * scale;
         let mut x = 0;
         [
-            (Hit::Back, if wide { "Back" } else { "<" }),
-            (Hit::Forward, if wide { "Forward" } else { ">" }),
-            if stop {
-                (Hit::Stop, if wide { "Stop" } else { "X" })
-            } else {
-                (Hit::Reload, if wide { "Reload" } else { "R" })
-            },
+            Hit::Back,
+            Hit::Forward,
+            if stop { Hit::Stop } else { Hit::Reload },
         ]
         .into_iter()
         .zip(widths)
-        .filter_map(move |((action, label), cells)| {
+        .filter_map(move |(action, cells)| {
             if !show {
                 return None;
             }
@@ -56,7 +113,7 @@ impl App {
                 height: (ROW * scale) as u32,
             };
             x += i64::from(rect.width);
-            Some((Button::new(surface, rect)?, action, label))
+            Some((Button::new(surface, rect)?, action, ""))
         })
         .chain(
             [(Hit::NewTab, "+", 96, 32), (Hit::Menu, "Menu", 64, 64)]
@@ -186,18 +243,25 @@ impl App {
         let hovered = self.pointed();
         for (button, action, label) in self.controls().chain(self.start_buttons()) {
             let enabled = self.enabled(action);
-            button.emit(
-                label,
-                enabled
-                    && (if self.menu.is_some() {
-                        self.browser_menu_open() && action == Hit::Menu
-                    } else {
-                        self.pressed.or(hovered) == Some(action)
-                    }),
-                enabled,
-                damage,
-                &mut |draw| canvas.draw(draw),
-            );
+            let selected = enabled
+                && if self.menu.is_some() {
+                    self.browser_menu_open() && action == Hit::Menu
+                } else {
+                    self.pressed.or(hovered) == Some(action)
+                };
+            button.emit(label, selected, enabled, damage, &mut |draw| {
+                canvas.draw(draw)
+            });
+            if matches!(action, Hit::Back | Hit::Forward | Hit::Reload | Hit::Stop) {
+                let ink = if !enabled {
+                    td_ui::chrome::DISABLED
+                } else if selected {
+                    PAPER
+                } else {
+                    td_ui::raster::INK
+                };
+                symbol(button.rect(), action, self.surface.scale, ink, canvas);
+            }
         }
         let (Some((panel, first)), Some(found)) =
             (self.suggestion_panel(), self.suggestions.as_ref())

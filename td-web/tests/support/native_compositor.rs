@@ -1147,10 +1147,10 @@ fn toolbar_and_address_completion_revisit_a_streamed_page() {
     web.until(&next);
     compositor.click(p.x + 25, p.y + 10);
     web.until(&ready);
-    compositor.click(p.x + 97, p.y + 10);
+    compositor.click(p.x + 48, p.y + 10);
     web.until(&next);
     let count = service.asked().len();
-    compositor.click(p.x + 168, p.y + 10);
+    compositor.click(p.x + 80, p.y + 10);
     let end = Instant::now() + TIMEOUT;
     while service.asked().len() == count && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));

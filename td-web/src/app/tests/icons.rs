@@ -4,7 +4,125 @@ use super::*;
 const PAGE: &str = "https://example.org/";
 const ICON: &str = "https://example.org/i.png";
 const HTML: (&str, &str) = ("content-type", "text/html; charset=utf-8");
+
 const LINK: &str = "<link rel=icon href=/i.png><title>News</title>";
+
+fn ico(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
+    let mut out = vec![0, 0, 1, 0];
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * entries.len();
+    for &(side, depth, bytes) in entries {
+        out.extend_from_slice(&[side, side, 0, 0, 1, 0]);
+        out.extend_from_slice(&depth.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += bytes.len();
+    }
+    for (_, _, bytes) in entries {
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+#[test]
+fn linked_favicons_take_the_tab_size_from_the_ico_directory() {
+    let (small, large) = (png(16, 16, [4, 16, 32]), png(32, 32, [99, 22, 11]));
+    let bytes = ico(&[(32, 32, &large), (16, 32, &small)]);
+    for mime in ["image/x-icon", "image/vnd.microsoft.icon"] {
+        let url = "https://example.org/favicon.ico";
+        let body = format!("<link rel='shortcut icon' href='/favicon.ico' type='{mime}'>");
+        let table = Arc::new(Table::default().page(PAGE, "text/html", &body).reply(
+            url,
+            200,
+            &[("content-type", mime)],
+            &bytes,
+        ));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org");
+        pictured(&mut app);
+        assert_eq!(table.urls(), [PAGE, url]);
+        let icon = app.tab_icon(0).unwrap();
+        assert_eq!(icon.pixel(0, 0), Some([32, 16, 4, 255]));
+        assert_eq!(table.cookies.lock().unwrap()[1].1, "");
+        slots_free(&app);
+    }
+}
+
+fn bitmap(bits: u8) -> Vec<u8> {
+    // Two by two, stored bottom-up with an equally tall mask.
+    let mut dib = vec![0; 40];
+    dib[0] = 40;
+    dib[4] = 2;
+    dib[8] = 4;
+    dib[12] = 1;
+    dib[14] = bits;
+    if bits <= 8 {
+        dib[32] = 2;
+        dib.extend_from_slice(&[8, 10, 16, 0, 4, 6, 8, 0]);
+        dib.extend_from_slice(&[0; 4]);
+        dib.extend_from_slice(&[1 << (8 - bits), 0, 0, 0]);
+    } else {
+        dib.extend_from_slice(&[8, 10, 16, 0, 0, 0, 0, 0]);
+        dib.extend_from_slice(&[4, 6, 8, 0, 0, 0, 0, 0]);
+    }
+    dib.extend_from_slice(&[0, 0, 0, 0, 0x40, 0, 0, 0]);
+    dib
+}
+
+fn from_icon(bytes: &[u8]) -> Option<[u8; 4]> {
+    let table = Arc::new(Table::default().page(PAGE, "text/html", LINK).reply(
+        ICON,
+        200,
+        &[("content-type", "image/x-icon")],
+        bytes,
+    ));
+    let mut app = app_over(table.clone());
+    typed(&mut app, "example.org");
+    pictured(&mut app);
+    slots_free(&app);
+    let icon = app.tab_icon(0)?;
+    assert_eq!(icon.pixel(15, 0), Some([0; 4]));
+    assert_eq!(icon.pixel(0, 15), Some([8, 10, 16, 255]));
+    icon.pixel(0, 0)
+}
+
+#[test]
+fn bitmap_icons_use_bottom_up_rows_mask_padding_and_alpha() {
+    for bits in [1, 4, 8, 24, 32] {
+        let dib = bitmap(bits);
+        assert_eq!(
+            from_icon(&ico(&[(2, u16::from(bits), &dib)])),
+            Some([4, 6, 8, 255])
+        );
+    }
+    // An all-zero alpha plane uses the mask. Nonzero alpha stands alone.
+    let mut alpha = bitmap(32);
+    alpha[43] = 255;
+    alpha[51] = 128;
+    alpha.truncate(56);
+    assert_eq!(from_icon(&ico(&[(2, 32, &alpha)])), Some([2, 3, 4, 128]));
+}
+
+#[test]
+fn malformed_icon_headers_dimensions_palette_and_masks_are_refused() {
+    let mut bad_start = ico(&[(2, 32, &bitmap(32))]);
+    bad_start[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut invalid_color = bitmap(8);
+    invalid_color[52] = 2;
+    let mut compressed = bitmap(24);
+    compressed[16] = 1;
+    for icon in [
+        vec![0, 0, 1, 0, 255, 255],
+        bad_start,
+        ico(&[(16, 32, &png(32, 32, [1, 2, 3]))]),
+        ico(&[(16, 32, &bitmap(32))]),
+        ico(&[(2, 32, &bitmap(32)[..63])]),
+        ico(&[(2, 24, &compressed)]),
+        ico(&[(2, 8, &invalid_color)]),
+    ] {
+        assert!(from_icon(&icon).is_none());
+    }
+}
 
 #[test]
 fn icons_follow_pinned_and_active_pages_at_both_scales() {
