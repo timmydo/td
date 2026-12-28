@@ -55,6 +55,10 @@ fn wait(
     }
 }
 
+/// What finds the disks with nothing on them, by where the kernel lists them
+/// and their nodes. A test has no disks.
+type Blank<'a> = &'a dyn Fn(&Path, &Path) -> Result<Vec<PathBuf>, String>;
+
 /// What the unit names: the filesystem, where it goes and whose it is.
 pub struct Data<'a> {
     pub uuid: Uuid,
@@ -65,10 +69,10 @@ pub struct Data<'a> {
 impl Data<'_> {
     /// Mount the disk, and format it before if it is blank.
     pub fn mount(&self, places: &Places) -> Result<(), String> {
-        wait(WAIT, |blank| self.look(places, blank))
+        wait(WAIT, |blank| self.look(places, blank, &blank_disks))
     }
 
-    fn look(&self, places: &Places, may_format: bool) -> Result<Look, String> {
+    fn look(&self, places: &Places, may_format: bool, blank: Blank<'_>) -> Result<Look, String> {
         let mounts = crate::mounts(&places.mounts, Vec::new())?;
         if !mounts.iter().any(|(_, at)| Path::new(at) == self.at) {
             let (found, notes) = probe::scan(&places.sys, &places.dev);
@@ -80,7 +84,7 @@ impl Data<'_> {
                 return Ok(Look::Not("the new filesystem is not there"));
             }
             if members.is_empty() {
-                let blank = blank_disks(&places.sys, &places.dev)?;
+                let blank = blank(&places.sys, &places.dev)?;
                 let [disk] = blank.as_slice() else {
                     return Ok(Look::Not(if blank.is_empty() {
                         "no data disk: it must be this server's or blank"
@@ -203,14 +207,15 @@ mod tests {
         assert_eq!(run(Duration::from_secs(60), looks), done);
     }
 
-    /// A real look, at a machine without any disk.
+    /// Real looks, at a machine without any disk and at one with a blank one.
     #[test]
     fn a_disk_that_does_not_come_after_formatting_is_not_formatted_again() {
         let dir = td_fs::TempDir::new("td-disks-look").unwrap();
         let places = Places {
-            sys: dir.path().join("sys"),
+            sys: dir.path().join("sys/class/block"),
             dev: dir.path().join("dev"),
             mounts: dir.path().join("mounts"),
+            mkfs: dir.path().join("mkfs"),
             ..Places::system()
         };
         fs::write(&places.mounts, "").unwrap();
@@ -226,9 +231,21 @@ mod tests {
             (true, "no data disk: it must be this server's or blank"),
             (false, "the new filesystem is not there"),
         ] {
-            let look = data.look(&places, may).unwrap();
-            assert!(matches!(look, Look::Not(why) if why == expected));
+            let look = data.look(&places, may, &blank_disks).unwrap();
+            assert!(
+                matches!(look, Look::Not(why) if why == expected),
+                "{look:?}"
+            );
         }
+        // A second blank disk that comes after the first was formatted.
+        let blank = |_: &Path, _: &Path| Ok(vec![dir.path().join("dev/sdb")]);
+        let tried = data.look(&places, true, &blank).unwrap_err();
+        assert!(tried.contains("/mkfs"), "{tried}");
+        let look = data.look(&places, false, &blank).unwrap();
+        assert!(
+            matches!(look, Look::Not("the new filesystem is not there")),
+            "{look:?}"
+        );
     }
 
     #[test]
