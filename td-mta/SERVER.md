@@ -462,6 +462,14 @@ Its role in the store gives it its name there, so none can speak for another.
 connects to ports 25 and 443 itself, and calls the service there `unreachable`
 if it does not greet or answer TLS although it says that it is ready.
 
+A start takes seconds, and is cut off within two minutes when the store or the
+certificate authority is slow. So `starting` needs a person once it has lasted
+for more than five minutes. A service on a server that is not set up yet does
+not start for longer: it says what it waits for. `status` calls a service
+`restarting` that has started five times, each time within ten minutes of the
+time before, until it has run for ten minutes. It then ends again and again,
+which updates, reboots and changed settings do not explain.
+
 | `attention` | What to do |
 | --- | --- |
 | `no-smart-host`, `no-account`, `terms-not-accepted` | the setup is not finished |
@@ -472,7 +480,7 @@ if it does not greet or answer TLS although it says that it is ready.
 | `no-network-time` | mail comes and goes, but nothing is given up or removed; see the time service |
 | `machine-clock` | nothing works before the clock is known, ten minutes after a start at most. If it stays, the clock runs ahead or is more than a day off: put the clock of the machine's host right, then restart the machine. While the store is not open, `status` says only this, and `no-network-time` if the time service heard none |
 | `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
-| `services` | a service is silent, unreachable, or cannot reach the store: `services` says which one, and its file in `/var/log/svc` why |
+| `services` | a service is silent, unreachable, does not get past its start, starts again and again, or cannot reach the store: `services` says which one, and its file in `/var/log/svc` why |
 | `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |
 | `store-nearly-full` | four fifths of the store are used, or the disk has less room than a backup needs |
 | `backup` | the last backup is older than a day and a half, or there is none |

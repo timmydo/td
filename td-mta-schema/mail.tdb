@@ -579,11 +579,14 @@ table application_logs {
 }
 
 -- What each service last said of itself, and when. One that is silent for
--- long is not at work.
+-- long is not at work. `starts` counts those that came soon after one
+-- another, up to the last and no further than says that it is not well.
 table services {
     name text(16),
     state text(32),
     seen_at time,
+    started_at time,
+    starts u8,
     primary key (name),
     check (name in ('acme', 'receive', 'relay', 'upkeep', 'web')),
     check (len(state) >= 1),

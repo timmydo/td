@@ -18,15 +18,23 @@ pub struct Sign {
     pub service: String,
     pub state: String,
     pub at: i64,
+    /// When its process started, and how many starts came soon after one
+    /// another by then, up to five.
+    pub started_at: i64,
+    pub starts: u64,
 }
 
 impl Store<'_> {
-    /// Say of the service with this role that it is in `state` now.
-    pub fn sign(&self, role: Role, state: &str, end: Instant) -> Result<(), Error> {
+    /// Say of the service with this role that it is in `state` now, and
+    /// whether its process has `started` since it last said anything.
+    pub fn sign(&self, role: Role, state: &str, started: bool, end: Instant) -> Result<(), Error> {
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = self.connect(role, end, &mut entropy)?;
         let statement = db.statement("service_seen").ok_or(Error::Corrupt)?;
-        let args = &[Arg::Value(Value::Text(state))];
+        let args = &[
+            Arg::Value(Value::Text(state)),
+            Arg::Value(Value::Bool(started)),
+        ];
         db.publish(&[CallIn { statement, args }], until(end), |_, _| ())
             .map_err(refusal)
     }
@@ -39,8 +47,13 @@ impl Owner<'_> {
         self.read(|db| {
             let mut signs = Vec::new();
             snapshot::known(db, "services", &[], (5, 1), |row| {
-                let (Some(Value::Text(service)), Some(Value::Text(state)), Some(Value::Time(at))) =
-                    (row.get(0), row.get(1), row.get(2))
+                let (
+                    Some(Value::Text(service)),
+                    Some(Value::Text(state)),
+                    Some(Value::Time(at)),
+                    Some(Value::Time(started_at)),
+                    Some(Value::Uint(starts)),
+                ) = (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))
                 else {
                     return Err(snapshot::Error::Integrity);
                 };
@@ -48,6 +61,8 @@ impl Owner<'_> {
                     service: string_in(budget, service).map_err(capacity)?,
                     state: string_in(budget, state).map_err(capacity)?,
                     at,
+                    started_at,
+                    starts,
                 };
                 push_in(budget, &mut signs, sign).map_err(capacity)
             })?;

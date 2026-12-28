@@ -10,7 +10,7 @@ use std::{
 use td_crypto::{ClientConfig, ClockHandle, TlsProtocol, TlsSession, TrustStore};
 use td_mta::{
     clock::{RuntimeClock, TlsClockSource},
-    tddb::{records, Mx, Owner},
+    tddb::{records, Mx, Owner, Sign},
 };
 
 const HOUR_MS: i64 = 3_600_000;
@@ -19,6 +19,14 @@ const DAY_MS: i64 = 24 * HOUR_MS;
 /// minute.
 const SERVICES: &[&str] = &["receive", "web", "relay", "upkeep", "acme"];
 const SILENT_MS: i64 = 5 * 60_000;
+/// A start takes seconds. At most it takes two visits to the store and one
+/// to the certificate authority, which are cut off within two minutes. A
+/// service that waits for something says so, and starts no longer.
+const START_MS: i64 = 5 * 60_000;
+/// So many starts, each within ten minutes of the one before, are not an
+/// update, a reboot or a changed setting.
+const STARTS: u64 = 5;
+const RESTLESS_MS: i64 = 10 * 60_000;
 /// Room on the disk that nothing should need.
 const SPARE: u64 = 1 << 30;
 
@@ -61,6 +69,22 @@ fn negotiates(at: SocketAddr, name: &str) -> bool {
     }();
     // The first byte of a handshake or an alert, which is an answer too.
     heard.is_some() && matches!(first, [0x15 | 0x16])
+}
+
+/// What the service that gave `sign` does `now`, and whether that is ill.
+fn doing(sign: Option<&Sign>, now: i64) -> (&str, bool) {
+    let Some(sign) = sign.filter(|sign| now.saturating_sub(sign.at) <= SILENT_MS) else {
+        return ("silent", true);
+    };
+    let since = now.saturating_sub(sign.started_at);
+    if sign.starts >= STARTS && since <= RESTLESS_MS {
+        return ("restarting", true);
+    }
+    let ill = match sign.state.as_str() {
+        "starting" => since > START_MS,
+        state => matches!(state, "panicked" | "waiting-for-store" | "schema-changed"),
+    };
+    (&sign.state, ill)
 }
 
 /// The fields of a status line, and what of them needs a person.
@@ -181,10 +205,7 @@ impl Context<'_> {
         let mut fields = String::new();
         for name in SERVICES {
             let sign = signs.iter().find(|sign| sign.service == *name);
-            let state = match sign {
-                Some(sign) if now.saturating_sub(sign.at) <= SILENT_MS => sign.state.as_str(),
-                _ => "silent",
-            };
+            let (state, unwell) = doing(sign, now);
             let deaf = state == "ready"
                 && match *name {
                     "receive" => !greets(self.options.smtp),
@@ -192,10 +213,7 @@ impl Context<'_> {
                     _ => false,
                 };
             let state = if deaf { "unreachable" } else { state };
-            ill |= matches!(
-                state,
-                "silent" | "unreachable" | "panicked" | "waiting-for-store" | "schema-changed"
-            );
+            ill |= unwell || deaf;
             refused |= state == "configuration-refused";
             let comma = if fields.is_empty() { "" } else { "," };
             let _ = write!(fields, "{comma}\"{name}\":\"{}\"", json_text(state));
@@ -238,5 +256,68 @@ impl Context<'_> {
         }
         fields.push(']');
         Ok(Answer { fields, well })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: i64 = 60_000;
+
+    fn sign(state: &str, started_at: i64, starts: u64) -> Sign {
+        Sign {
+            service: "relay".into(),
+            state: state.into(),
+            at: 0,
+            started_at,
+            starts,
+        }
+    }
+
+    #[test]
+    fn a_service_that_does_not_get_past_its_start_is_ill() {
+        // It says every minute that it still starts.
+        for (minutes, ill) in [(0, false), (2, false), (5, false), (6, true), (600, true)] {
+            let sign = sign("starting", -minutes * MINUTE, 1);
+            assert_eq!(doing(Some(&sign), 0), ("starting", ill), "{minutes}");
+        }
+        // An empty store is waited for as long as it takes, and so is work.
+        for state in ["waiting-for-setup", "waiting-for-certificate", "ready"] {
+            let sign = sign(state, -600 * MINUTE, 1);
+            assert_eq!(doing(Some(&sign), 0), (state, false));
+        }
+        for state in ["waiting-for-store", "schema-changed"] {
+            assert_eq!(doing(Some(&sign(state, 0, 1)), 0), (state, true));
+        }
+    }
+
+    #[test]
+    fn a_service_that_starts_again_and_again_is_ill() {
+        // Whatever it says in between.
+        for state in ["starting", "ready"] {
+            for (starts, minutes, expected) in [
+                (4, 0, (state, false)),
+                (5, 0, ("restarting", true)),
+                (5, 5, ("restarting", true)),
+                (5, 10, ("restarting", true)),
+            ] {
+                let sign = sign(state, -minutes * MINUTE, starts);
+                assert_eq!(doing(Some(&sign), 0), expected, "{starts} {minutes}");
+            }
+        }
+        // It has gone on for long enough since.
+        assert_eq!(
+            doing(Some(&sign("ready", -11 * MINUTE, 5)), 0),
+            ("ready", false)
+        );
+    }
+
+    #[test]
+    fn a_service_that_says_nothing_is_ill() {
+        let sign = sign("ready", 0, 1);
+        assert_eq!(doing(Some(&sign), 5 * MINUTE), ("ready", false));
+        assert_eq!(doing(Some(&sign), 5 * MINUTE + 1), ("silent", true));
+        assert_eq!(doing(None, 0), ("silent", true));
     }
 }

@@ -4888,20 +4888,29 @@ command log_record(id u64, slot u16, profile text(64), event text(1024))
 -- ---- the services' signs of life ---------------------------------------------
 
 -- What a service says of itself, at least once a minute while it can reach
--- the store. Its role gives it its name, so none speaks for another.
-command service_seen(state text(32))
+-- the store. Its role gives it its name, so none speaks for another. The
+-- first time that a process says something it has `started`. A start within
+-- ten minutes of the one before is counted with it, up to five: the pauses
+-- between the starts of a service that fails grow to five minutes.
+command service_seen(state text(32), started bool)
         for frontend, receive, relay, acme, owner {
-    insert services (name, state, seen_at)
+    insert services (name, state, seen_at, started_at, starts)
         values (case when caller() = 'frontend' then 'web'
                 when caller() = 'receive' then 'receive'
                 when caller() = 'relay' then 'relay'
                 when caller() = 'acme' then 'acme'
-                else 'upkeep' end, $state, now())
-        on conflict update set state = $state, seen_at = now();
+                else 'upkeep' end, $state, now(), now(), 1)
+        on conflict update set state = $state, seen_at = now(),
+            starts = case when not $started then starts
+                when started_at < now() - 600000 then 1
+                when starts < 5 then starts + 1
+                else 5 end,
+            started_at = case when $started then now() else started_at end;
 }
 
 query services() for owner {
-    select name, state, seen_at from services order by key limit 5
+    select name, state, seen_at, started_at, starts
+        from services order by key limit 5
 }
 
 -- ---- maintenance (postgres_maintenance, runtime_barrier) ---------------------

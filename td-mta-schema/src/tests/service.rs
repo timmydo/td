@@ -2341,15 +2341,16 @@ fn receive_s_notice_keeps_the_headroom() {
 #[test]
 fn a_service_says_what_it_does() {
     with_world(32, |m, _, e, clock| {
-        let say = |m: &mut Mta<'_>, e: &mut Eng<'_>, role, state| {
-            ok(m.txn(e, role, &[("service_seen", vec![s(state)])]))
+        let say = |m: &mut Mta<'_>, e: &mut Eng<'_>, role, state, started| {
+            let args = vec![s(state), A::V(V::B(started))];
+            ok(m.txn(e, role, &[("service_seen", args)]))
         };
         for role in [FRONTEND, "receive", RELAY, ACME, OWNER] {
-            say(m, e, role, "starting");
+            say(m, e, role, "starting", true);
         }
         set_clock(m, clock, NOW + 60_000);
-        say(m, e, RELAY, "ready");
-        let row = |name, state, at| vec![txt(name), txt(state), V::T(at)];
+        say(m, e, RELAY, "ready", false);
+        let row = |name, state, at| vec![txt(name), txt(state), V::T(at), V::T(NOW), V::U(1)];
         let seen = [
             row("acme", "starting", NOW),
             row("receive", "starting", NOW),
@@ -2359,5 +2360,32 @@ fn a_service_says_what_it_does() {
         ];
         // Each has its own row, and there is no way to name another.
         assert_eq!(m.query(e, OWNER, "services", &[]), seen);
+    });
+}
+
+#[test]
+fn starts_soon_after_one_another_are_counted() {
+    with_world(32, |m, _, e, clock| {
+        let mut at = NOW;
+        let mut say = |after: i64, started| {
+            at += after;
+            set_clock(m, clock, at);
+            let args = vec![s("starting"), A::V(V::B(started))];
+            ok(m.txn(e, RELAY, &[("service_seen", args)]));
+            let rows = m.query(e, OWNER, "services", &[]);
+            assert_eq!(rows[0][2], V::T(at));
+            (rows[0][3].clone(), rows[0][4].clone())
+        };
+        assert_eq!(say(0, true), (V::T(NOW), V::U(1)));
+        // One that goes on saying the same did not start again.
+        assert_eq!(say(60_000, false), (V::T(NOW), V::U(1)));
+        // Ten minutes apart is soon, and more than five are not told apart.
+        assert_eq!(say(540_000, true), (V::T(NOW + 600_000), V::U(2)));
+        for (index, starts) in (2..).zip([3, 4, 5, 5]) {
+            let last = V::T(NOW + index * 600_000);
+            assert_eq!(say(600_000, true), (last, V::U(starts)));
+        }
+        let last = V::T(NOW + 5 * 600_000 + 600_001);
+        assert_eq!(say(600_001, true), (last, V::U(1)));
     });
 }

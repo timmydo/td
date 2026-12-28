@@ -755,7 +755,7 @@ fn attention(place: &Place, acme: Option<Store<'_>>) -> Vec<String> {
     // The authority of this test is no service, so its sign is given here.
     if let Some(store) = acme {
         let end = Instant::now() + Duration::from_secs(10);
-        store.sign(Role::Acme, "ready", end).unwrap();
+        store.sign(Role::Acme, "ready", false, end).unwrap();
     }
     let (well, line) = place.told("status", b"");
     let found = line["attention"].as_array().unwrap();
@@ -1113,6 +1113,15 @@ fn a_restore_leaves_a_server_alone_that_got_an_account_meanwhile() {
     assert!(found("services") && !found("backup"));
     let line = place.told("status", b"").1;
     assert_eq!(line["services"]["relay"], json!("silent"));
+    // One that ends again and again is not well, whatever it says.
+    for start in 1..=5 {
+        let relay = place.serve("relay");
+        relay.says("waiting-for-setup");
+        relay.end();
+        let line = place.told("status", b"").1;
+        let restarts = line["services"]["relay"] == json!("restarting");
+        assert_eq!(restarts, start == 5, "{line}");
+    }
     // A backup from tomorrow is none.
     // It needs no DNS, which a network that is down does not name.
     std::fs::remove_file(place.file("resolv.conf")).unwrap();
