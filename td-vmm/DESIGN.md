@@ -685,6 +685,12 @@ its private DHCP/DNS peer. The client gets `192.0.2.3` and MAC
 the link. Guest Linux supplies TCP. Both guests can run inside one sandbox
 with network access off.
 
+`--net pair-server-time` is `pair-server` with two time servers. The private
+peer answers A queries for `time.cloudflare.com` and `time.nist.gov`, the two
+names that td-time asks, with 192.0.2.4 and 192.0.2.5, and AAAA queries for
+them with no address. It answers ARP and SNTP (UDP port 123) for both and says
+the host's time. No packet leaves the monitor.
+
 The `feed-guest` and `feed-server` pair uses the same private socket
 transport and MACs. It leases 10.0.2.15 to the application guest and
 10.0.2.2 to the peer running td-feed, the address admitted by the stock

@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io,
     os::unix::{fs::FileExt, net::UnixDatagram},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub(super) const MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 2];
@@ -13,6 +13,12 @@ const PEER_MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 1];
 const PEER: [u8; 4] = [192, 0, 2, 1];
 const LEASE: [u8; 4] = [192, 0, 2, 2];
 const BROADCAST: [u8; 6] = [255; 6];
+const FIXTURE: &[u8] = b"\x07fixture\x04test\x00";
+/// The time servers that td-time asks, and the hosts that answer for them.
+const CLOCKS: &[(&[u8], u8)] = &[
+    (b"\x04time\x0acloudflare\x03com\x00", 4),
+    (b"\x04time\x04nist\x03gov\x00", 5),
+];
 pub(super) const HEADER: usize = 10; // Legacy virtio_net_hdr without mergeable RX buffers.
 pub(super) const MAX_PACKET: usize = HEADER + 14 + 1500;
 
@@ -48,6 +54,8 @@ pub(super) struct Nic {
     /// A user network's: the router's end of the wire until the router
     /// takes it, and what the guest may reach.
     user: Option<(Option<UnixDatagram>, crate::user_net::Egress)>,
+    /// Whether the segment has time servers, which say this machine's time.
+    time: bool,
 }
 
 impl Nic {
@@ -57,6 +65,7 @@ impl Nic {
             other: CLIENT,
             wire: None,
             user: None,
+            time: false,
         }
     }
     /// The user network's NIC: every guest frame crosses the wire to the
@@ -79,6 +88,7 @@ impl Nic {
             },
             wire: Some(wire),
             user: Some((Some(router), egress)),
+            time: false,
         })
     }
     /// Hands the router its end of the wire, once.
@@ -106,7 +116,12 @@ impl Nic {
             other,
             wire: Some(socket),
             user: None,
+            time: false,
         })
+    }
+    pub(super) fn with_time(mut self) -> Self {
+        self.time = true;
+        self
     }
     pub(super) fn feed_pair(socket: UnixDatagram, serving: bool) -> io::Result<Self> {
         let mut nic = Self::paired(socket, serving)?;
@@ -208,7 +223,9 @@ pub(super) fn transmit<'a>(
     }
     let (rx_header, payload) = reply.split_at_mut(HEADER);
     rx_header.fill(0);
-    Ok(answer(nic.local, ethernet, payload).and_then(|n| reply.get(..HEADER + n)))
+    let time = nic.time.then(SystemTime::now);
+    let time = time.and_then(|now| now.duration_since(SystemTime::UNIX_EPOCH).ok());
+    Ok(answer(nic.local, time, ethernet, payload).and_then(|n| reply.get(..HEADER + n)))
 }
 
 pub(super) fn receive(mem: &File, chain: &[Descriptor], mut packet: &[u8]) -> io::Result<u32> {
@@ -264,7 +281,14 @@ fn udp_sum(ip: &[u8; 20], udp: &[u8]) -> Option<u16> {
     ))
 }
 
-fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
+/// The hosts of the segment that this process plays: the first, and with a
+/// `time` its time servers.
+fn played(local: Address, time: Option<Duration>, at: &[u8]) -> bool {
+    let mut clocks = CLOCKS.iter().filter(|_| time.is_some());
+    at == local.host(1) || clocks.any(|(_, host)| at == local.host(*host))
+}
+
+fn answer(local: Address, time: Option<Duration>, frame: &[u8], out: &mut [u8]) -> Option<usize> {
     let (eth, payload) = frame.split_first_chunk::<14>()?;
     if eth.get(6..12)? != local.mac || !(eth.get(..6)? == PEER_MAC || eth.get(..6)? == BROADCAST) {
         return None;
@@ -277,13 +301,13 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
         0x0806 => {
             if payload.get(..8)? != [0, 1, 8, 0, 6, 4, 0, 1]
                 || payload.get(8..14)? != local.mac
-                || payload.get(24..28)? != local.host(1)
+                || !played(local, time, payload.get(24..28)?)
             {
                 return None;
             }
             put(reply, 0, &[0, 1, 8, 0, 6, 4, 0, 2])?;
             put(reply, 8, &PEER_MAC)?;
-            put(reply, 14, &local.host(1))?;
+            put(reply, 14, payload.get(24..28)?)?;
             put(reply, 18, &local.mac)?;
             put(reply, 24, payload.get(14..18)?)?;
             Some(42)
@@ -306,14 +330,24 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
             let (ports, data) = udp.split_first_chunk::<8>()?;
             let (ipout, rest) = reply.split_first_chunk_mut::<20>()?;
             let (udpout, response) = rest.split_first_chunk_mut::<8>()?;
-            let (size, dest) = match (word(ports, 0)?, word(ports, 2)?) {
-                (68, 67) if ip.get(16..20)? == [255; 4] || ip.get(16..20)? == local.host(1) => {
+            let asked: [u8; 4] = ip.get(16..20)?.try_into().ok()?;
+            let first = local.host(1);
+            let (size, from, dest) = match (word(ports, 0)?, word(ports, 2)?) {
+                (68, 67) if asked == [255; 4] || asked == first => {
                     let size = dhcp(local.lease(), data, response)?;
                     put(header, 0, &BROADCAST)?;
-                    (size, [255; 4])
+                    (size, first, [255; 4])
                 }
-                (_, 53) if ip.get(12..16)? == local.ip && ip.get(16..20)? == local.host(1) => {
-                    (dns(local, data, response)?, local.ip)
+                (_, 53) if ip.get(12..16)? == local.ip && asked == first => {
+                    let size = dns(local, time.is_some(), data, response)?;
+                    (size, first, local.ip)
+                }
+                (_, 123)
+                    if ip.get(12..16)? == local.ip
+                        && asked != first
+                        && played(local, time, &asked) =>
+                {
+                    (ntp(time?, data, response)?, asked, local.ip)
                 }
                 _ => return None,
             };
@@ -322,7 +356,7 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
             put(ipout, 0, &[0x45, 0])?;
             put(ipout, 2, &total.to_be_bytes())?;
             put(ipout, 8, &[64, 17])?;
-            put(ipout, 12, &local.host(1))?;
+            put(ipout, 12, &from)?;
             put(ipout, 16, &dest)?;
             let check = checksum(ipout, 0);
             put(ipout, 10, &check.to_be_bytes())?;
@@ -435,18 +469,53 @@ pub(super) fn dhcp(local: Lease, request: &[u8], reply: &mut [u8]) -> Option<usi
     Some(300)
 }
 
-fn dns(local: Address, query: &[u8], reply: &mut [u8]) -> Option<usize> {
-    const QUESTION: &[u8] = b"\x07fixture\x04test\x00\x00\x01\x00\x01";
-    let (head, q) = query.split_first_chunk::<12>()?;
-    if q != QUESTION || word(head, 2)? & !0x0100 != 0 || head.get(4..)? != [0, 1, 0, 0, 0, 0, 0, 0]
-    {
+/// One SNTP reply that says `now`. The segment is this process, so the time
+/// is the same when the request came and when the reply goes.
+fn ntp(now: Duration, request: &[u8], reply: &mut [u8]) -> Option<usize> {
+    let sent = request.get(40..48).filter(|_| request.len() == 48)?;
+    if request.first()? & 7 != 3 {
         return None;
     }
+    // Seconds since 1900, which begin anew in 2036, and their fraction.
+    let seconds = now.as_secs().checked_add(2_208_988_800)? & u64::from(u32::MAX);
+    let fraction = (u64::from(now.subsec_nanos()) << 32) / 1_000_000_000;
+    let now = ((seconds << 32) | fraction).to_be_bytes();
+    reply.get_mut(..48)?.fill(0);
+    // Version 4, a server, with a reference clock of its own.
+    put(reply, 0, &[0x24, 1])?;
+    put(reply, 16, &now)?;
+    put(reply, 24, sent)?;
+    put(reply, 32, &now)?;
+    put(reply, 40, &now)?;
+    Some(48)
+}
+
+fn dns(local: Address, time: bool, query: &[u8], reply: &mut [u8]) -> Option<usize> {
+    let (head, q) = query.split_first_chunk::<12>()?;
+    let (name, kind) = q.split_last_chunk::<4>()?;
+    if word(head, 2)? & !0x0100 != 0 || head.get(4..)? != [0, 1, 0, 0, 0, 0, 0, 0] {
+        return None;
+    }
+    let mut clocks = CLOCKS.iter().filter(|_| time);
+    let host = match clocks.find(|(clock, _)| *clock == name) {
+        Some((_, host)) => *host,
+        None if name == FIXTURE => 42,
+        None => return None,
+    };
+    let known = match kind {
+        [0, 1, 0, 1] => true,
+        // There is no IPv6 address, for which a resolver would wait.
+        [0, 28, 0, 1] if host != 42 => false,
+        _ => return None,
+    };
     put(reply, 0, head)?;
     put(reply, 2, &(0x8400 | word(head, 2)?).to_be_bytes())?;
+    put(reply, 12, q)?;
+    if !known {
+        return Some(12 + q.len());
+    }
     put(reply, 6, &[0, 1])?;
-    put(reply, 12, QUESTION)?;
-    let [a, b, c, host] = local.host(42);
+    let [a, b, c, host] = local.host(host);
     let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, a, b, c, host];
     put(reply, 12 + q.len(), &rr)?;
     Some(12 + q.len() + rr.len())
@@ -525,7 +594,7 @@ mod tests {
         udp[4..6].copy_from_slice(&len);
         udp[8..].copy_from_slice(question);
         let mut reply = [0u8; 1514];
-        let end = answer(SERVER, &packet, &mut reply).unwrap();
+        let end = answer(SERVER, None, &packet, &mut reply).unwrap();
         assert_eq!(&reply[end - 4..end], &[192, 0, 2, 42]);
         assert_eq!(&reply[34..38], &[0, 53, 0x05, 0x39]);
         assert_eq!(&reply[42..44], &[0x12, 0x34]);
@@ -535,12 +604,85 @@ mod tests {
         );
         // A nonzero but incorrect UDP checksum and a different DNS name are both dropped.
         packet[40..42].copy_from_slice(&1u16.to_be_bytes());
-        assert!(answer(SERVER, &packet, &mut reply).is_none());
+        assert!(answer(SERVER, None, &packet, &mut reply).is_none());
         packet[40..42].fill(0);
         packet[55] = b'x';
-        assert!(answer(SERVER, &packet, &mut reply).is_none());
+        assert!(answer(SERVER, None, &packet, &mut reply).is_none());
         for len in 0..packet.len() {
-            assert!(answer(SERVER, &packet[..len], &mut reply).is_none());
+            assert!(answer(SERVER, None, &packet[..len], &mut reply).is_none());
+        }
+    }
+
+    #[test]
+    fn the_time_servers_answer_only_where_the_segment_has_them() {
+        let datagram = |to: [u8; 4], port: u16, data: &[u8]| {
+            let mut packet = vec![0; 42 + data.len()];
+            packet[..6].copy_from_slice(&PEER_MAC);
+            packet[6..12].copy_from_slice(&MAC);
+            packet[12..14].copy_from_slice(&[8, 0]);
+            let (header, udp) = packet[14..].split_at_mut(20);
+            header[0] = 0x45;
+            header[2..4].copy_from_slice(&((28 + data.len()) as u16).to_be_bytes());
+            header[8..10].copy_from_slice(&[64, 17]);
+            header[12..16].copy_from_slice(&LEASE);
+            header[16..20].copy_from_slice(&to);
+            let sum = checksum(header, 0);
+            header[10..12].copy_from_slice(&sum.to_be_bytes());
+            udp[..2].copy_from_slice(&[0x05, 0x39]);
+            udp[2..4].copy_from_slice(&port.to_be_bytes());
+            udp[4..6].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+            udp[8..].copy_from_slice(data);
+            packet
+        };
+        let now = Some(Duration::from_millis(1_600_000_000_500));
+        let mut reply = [0u8; 1514];
+        for (name, host) in CLOCKS {
+            let at = [192, 0, 2, *host];
+            let mut question = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec();
+            question.extend_from_slice(name);
+            question.extend_from_slice(&[0, 1, 0, 1]);
+            let packet = datagram(PEER, 53, &question);
+            let end = answer(SERVER, now, &packet, &mut reply).unwrap();
+            assert_eq!(&reply[48..50], &[0, 1]);
+            assert_eq!(&reply[end - 4..end], &at);
+            assert!(answer(SERVER, None, &packet, &mut reply).is_none());
+            // An IPv6 address there is none, and that is an answer.
+            let kind = question.len() - 3;
+            question[kind] = 28;
+            let packet = datagram(PEER, 53, &question);
+            let end = answer(SERVER, now, &packet, &mut reply).unwrap();
+            assert_eq!((end, &reply[48..50]), (42 + question.len(), &[0, 0][..]));
+
+            let mut arp = vec![0; 42];
+            arp[..6].copy_from_slice(&BROADCAST);
+            arp[6..12].copy_from_slice(&MAC);
+            arp[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+            arp[22..28].copy_from_slice(&MAC);
+            arp[28..32].copy_from_slice(&LEASE);
+            arp[38..42].copy_from_slice(&at);
+            assert_eq!(answer(SERVER, now, &arp, &mut reply), Some(42));
+            assert_eq!(&reply[28..32], &at);
+            assert!(answer(SERVER, None, &arp, &mut reply).is_none());
+
+            let mut request = [0; 48];
+            request[0] = (4 << 3) | 3;
+            request[40..].copy_from_slice(b"a nonce.");
+            let packet = datagram(at, 123, &request);
+            assert_eq!(answer(SERVER, now, &packet, &mut reply), Some(90));
+            assert_eq!(&reply[26..30], &at);
+            assert_eq!(&reply[42..44], &[0x24, 1]);
+            assert_eq!(&reply[66..74], b"a nonce.");
+            let said = (1_600_000_000u64 + 2_208_988_800) << 32 | 1 << 31;
+            for stamp in [58, 74, 82] {
+                assert_eq!(reply[stamp..stamp + 8], said.to_be_bytes());
+            }
+            assert!(answer(SERVER, None, &packet, &mut reply).is_none());
+            // Neither another host nor another kind of packet.
+            let packet = datagram(PEER, 123, &request);
+            assert!(answer(SERVER, now, &packet, &mut reply).is_none());
+            request[0] = (4 << 3) | 4;
+            let packet = datagram(at, 123, &request);
+            assert!(answer(SERVER, now, &packet, &mut reply).is_none());
         }
     }
 
