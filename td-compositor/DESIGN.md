@@ -2037,9 +2037,10 @@ does nothing. The link is held to the grammar of `td-mux-core/src/link.rs`,
 which the compositor compiles by path; any other text is a protocol error on
 the manager, so what the card shows is letters, digits, dots, dashes and
 underscores. Both names are shown whole: the card is as wide as the longest
-host, and on an output too narrow for it, under 624 pixels, the request is
-`refused`. The card does not say whether the person's ssh configuration has
-the machine, which the compositor does not read.
+host, and on an output too small for all of it, under 624 by 220 pixels, the
+request is `refused`; so is one whose card is up when a desktop viewer makes
+the output smaller than that. The card does not say whether the person's ssh
+configuration has the machine, which the compositor does not read.
 
 A yes sends `36` and the link (td-authd/DESIGN.md) and answers `chosen` with
 the word `session` once that is queued for root, `refused` if it cannot be.

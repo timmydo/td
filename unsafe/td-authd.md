@@ -63,6 +63,9 @@ exec of /bin/td-mixer, the sound panel, with no arguments and the fixed
 human Wayland socket. Request `34` starts /bin/td-settings with no
 arguments in the verified account home. Request `35` starts
 `/bin/td-mixer --recorder` there with the fixed display.
+Request `36` is the fixed exec of /bin/td-term running `/bin/td-mux
+connect --hold LINK`, its one operand a session's link that root and
+terminal-exec each hold to `td-mux-core/src/link.rs`.
 They add no raw syscall,
 descriptor or credential operation. Request 0d starts no human program:
 root itself runs the fixed /bin/td-svc client with `start NAME`, for

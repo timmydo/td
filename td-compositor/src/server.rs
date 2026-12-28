@@ -13116,7 +13116,7 @@ mod tests {
         let mut public =
             Client::new(88, public_server, Arc::clone(&runtime), test_keymap()).unwrap();
         assert!(public
-            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20,)
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 3, 20)
             .is_err());
 
         let (portal_server, mut portal_peer) = UnixStream::pair().unwrap();

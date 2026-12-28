@@ -6731,8 +6731,8 @@ impl Runtime {
     ) -> Result<(), String> {
         let session = asks.session();
         let card = crate::open_with::Card::new(asks, caller, now);
-        let width = self.desktop_dimensions().width;
-        if !self.scene.open_open_with(card, width) {
+        let size = self.desktop_dimensions();
+        if !self.scene.open_open_with(card, size) {
             self.queue_choice_answer(identity, ChoiceAnswer::Refused);
             return Ok(());
         }
@@ -6755,6 +6755,23 @@ impl Runtime {
         self.queue_choice_answer(identity, answer);
         self.repaint();
         self.refresh_focus()
+    }
+
+    /// Refuses the card's request when an output of `size` would cut what the
+    /// person must read.
+    fn drop_cut_card(&mut self, size: crate::output::OutputDimensions) -> Result<(), String> {
+        if self.scene.open_with_fits(size) {
+            return Ok(());
+        }
+        match self.choice.take() {
+            Some(ChoiceStage::Shown { identity, session }) => {
+                self.end_card(identity, session, ChoiceAnswer::Refused, Instant::now())
+            }
+            other => {
+                self.choice = other;
+                Ok(())
+            }
+        }
     }
 
     /// The card's answer to a key or a press: a pick starts that handler as
@@ -8373,6 +8390,7 @@ impl Runtime {
         self.desktop.geometry_epoch = epoch;
         self.scene.viewport = viewport;
         self.scene.move_pointer(0, 0, size.width, size.height);
+        self.drop_cut_card(size)?;
         self.display.damage_all();
         self.settle(true)
     }
@@ -29313,6 +29331,42 @@ mod open_with_tests {
             answer(&f.deliveries),
             (identity(90), ChoiceAnswer::Chosen("session"))
         );
+    }
+
+    /// A desktop viewer can make the output smaller while the card is up. One
+    /// that would no longer show its names whole goes, and its key opens
+    /// nothing.
+    #[test]
+    fn a_session_card_goes_when_the_output_shrinks_under_it() {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        for (width, height, stays) in [(624, 220, true), (623, 220, false), (624, 219, false)] {
+            let mut f = fixture();
+            f.runtime
+                .ask_for_portal(link(95, "td-mux://tdbox2/codex"))
+                .unwrap();
+            for (epoch, width, height) in [(1, 640, 400), (2, width, height)] {
+                assert!(f.runtime.scene.open_with_visible());
+                let viewport = crate::desktop_viewport::Viewport::new(
+                    &admission,
+                    crate::output::OutputDimensions { width, height },
+                    f.runtime.backend.dimensions(),
+                )
+                .unwrap();
+                f.runtime
+                    .install_desktop_viewport(Some(viewport), epoch)
+                    .unwrap();
+            }
+            assert_eq!(f.runtime.scene.open_with_visible(), stays);
+            settle();
+            press(&mut f.runtime, KEY_1);
+            assert_eq!(f.queued.session_at().is_some(), stays);
+            let said = if stays {
+                ChoiceAnswer::Chosen("session")
+            } else {
+                ChoiceAnswer::Refused
+            };
+            assert_eq!(answer(&f.deliveries), (identity(95), said));
+        }
     }
 
     /// Cancelled, expired, withdrawn or in the way of another card, a link

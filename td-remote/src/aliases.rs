@@ -58,11 +58,14 @@ impl Config {
 
     /// The whole text, in `bytes`, which must be `size` long.
     pub fn read(mut self, bytes: &mut [u8]) -> Result<&str, Unread> {
+        if bytes.len() != self.size {
+            return Err(Unread::Unreadable);
+        }
         let grew = self
             .file
             .read_exact(bytes)
             .and_then(|()| self.file.read(&mut [0]));
-        if bytes.len() != self.size || !matches!(grew, Ok(0)) {
+        if !matches!(grew, Ok(0)) {
             return Err(Unread::Unreadable);
         }
         std::str::from_utf8(bytes).map_err(|_| Unread::Unreadable)

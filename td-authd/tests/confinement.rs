@@ -1608,6 +1608,16 @@ fn the_production_source_and_raw_boundary_are_closed() {
     ] {
         assert!(!stat.contains(forbidden), "stat_fields.rs: {forbidden}");
     }
+    // What the root service reads of a session's link does nothing but that.
+    let link = include_str!("../../td-mux-core/src/link.rs");
+    for forbidden in [
+        "unsafe", "std::", "include", "extern ", "print!", "println!",
+    ] {
+        assert!(!link.contains(forbidden), "link.rs: {forbidden}");
+    }
+    // Its one mounted file is its test's.
+    assert_eq!(link.matches("#[path").count(), 1);
+    assert!(link.contains("#[cfg(test)]\n#[path = \"link_table.rs\"]\nmod table;\n"));
     assert_eq!(main.matches("mod channel;").count(), 1);
     assert_eq!(main.matches("mod sys;").count(), 1);
     let raw = include_str!("../src/sys.rs");

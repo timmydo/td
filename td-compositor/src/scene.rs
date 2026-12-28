@@ -2703,15 +2703,26 @@ impl Scene {
         true
     }
 
-    /// Put the open-with card up. Refused on an output too narrow for what it
+    /// Put the open-with card up. Refused on an output too small for what it
     /// must show whole, and behind any other overlay or a
     /// private screen: the card rises over none of them.
-    pub(crate) fn open_open_with(&mut self, card: crate::open_with::Card, width: usize) -> bool {
-        if self.modal() || !card.fits(width) {
+    pub(crate) fn open_open_with(
+        &mut self,
+        card: crate::open_with::Card,
+        size: crate::output::OutputDimensions,
+    ) -> bool {
+        if self.modal() || !card.fits(size.width, size.height) {
             return false;
         }
         self.open_with = Some(card);
         true
+    }
+
+    /// Whether the card that is up, if one is, still fits an output of `size`.
+    pub(crate) fn open_with_fits(&self, size: crate::output::OutputDimensions) -> bool {
+        self.open_with
+            .as_ref()
+            .is_none_or(|card| card.fits(size.width, size.height))
     }
 
     /// Take the card down for what it asked.

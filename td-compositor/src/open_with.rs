@@ -215,10 +215,12 @@ impl Card {
         self.handlers().map_or(1, Handlers::len)
     }
 
-    /// Whether everything it must show whole is, on an output so wide: a
+    /// Whether everything it must show whole is, on an output of this size: a
     /// person who cannot read a host's name to its end cannot agree to it.
-    pub fn fits(&self, width: usize) -> bool {
-        !self.asks.session() || self.card(width, usize::MAX).2 >= SESSION_WIDTH
+    pub fn fits(&self, width: usize, height: usize) -> bool {
+        let (_, _, wide, high) = self.card(usize::MAX, usize::MAX);
+        let (_, _, width, height) = self.card(width, height);
+        !self.asks.session() || (width, height) == (wide, high)
     }
 
     /// Whether a key or press at `now` would be taken: `SETTLE` has passed
@@ -646,7 +648,7 @@ mod tests {
         let (width, height) = (640, 480);
         let paint = |link: &str| {
             let card = session(link);
-            assert!(card.fits(width), "{link}");
+            assert!(card.fits(width, height), "{link}");
             let mut frame = vec![0u8; width * height * 4];
             card.paint(
                 &mut frame,
@@ -662,9 +664,14 @@ mod tests {
         assert!(first != paint(&format!("td-mux://{host}c/{session_name}b")));
         assert!(first != paint(&format!("td-mux://{host}a/{session_name}c")));
         assert!(first != paint(&format!("td-mux://{host}a")));
-        assert!(!session("td-mux://a").fits(620));
+        let one = session("td-mux://a");
+        let least = one.card(width, height).3 + CARD_PADDING * 2;
+        assert_eq!((SESSION_WIDTH + CARD_PADDING * 2, least), (624, 220));
+        assert!(one.fits(624, least));
+        assert!(!one.fits(623, height));
+        assert!(!one.fits(width, least - 1));
         // A document's card may be cut: its name is elided.
-        assert!(card("pdf firefox", Instant::now()).fits(200));
+        assert!(card("pdf firefox", Instant::now()).fits(200, 100));
         assert!(LABEL_LEFT + TAKES.len() * CELL_WIDTH <= SESSION_WIDTH - ROW_INSET);
     }
 }
