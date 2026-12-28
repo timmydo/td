@@ -29,6 +29,8 @@ pub(crate) struct Wire {
     session: Option<Instant>,
     /// A frame or the operation ran out of time; nothing else sets it.
     expired: bool,
+    /// The system's; a test gives the times itself.
+    clock: fn() -> Instant,
 }
 
 impl Wire {
@@ -68,19 +70,22 @@ impl Wire {
             deadline,
             session: None,
             expired: false,
+            clock: Instant::now,
         })
     }
 
     fn frame_remaining(&mut self, deadline: Instant) -> Result<Duration, String> {
-        let result = remaining(self.bound()).and_then(|_| {
-            remaining(deadline).map_err(|_| "private operation frame timed out".into())
-        });
+        // One look for both, since the two are often the same moment.
+        let now = (self.clock)();
+        let result = left(self.bound(), now)
+            .ok_or(EXPIRED)
+            .and_then(|_| left(deadline, now).ok_or("private operation frame timed out"));
         self.expired |= result.is_err();
-        result
+        result.map_err(Into::into)
     }
 
     pub(crate) fn frame_deadline(&self) -> Result<Instant, String> {
-        Instant::now()
+        (self.clock)()
             .checked_add(FRAME_TIME)
             .map(|deadline| deadline.min(self.bound()))
             .ok_or_else(|| "operation deadline overflow".into())
@@ -93,17 +98,7 @@ impl Wire {
                 .set_read_timeout(Some(timeout))
                 .map_err(|_| "set operation read timeout")?;
             let count = match self.stream.read(bytes) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    self.frame_remaining(deadline)?;
-                    self.expired = true;
-                    return Err("private operation frame timed out".into());
-                }
+                Err(error) if waits_on(&error) => continue,
                 result => result.map_err(|_| "read private operation frame")?,
             };
             if count == 0 {
@@ -194,17 +189,7 @@ impl Wire {
                 .set_write_timeout(Some(timeout))
                 .map_err(|_| "set operation write timeout")?;
             let count = match self.stream.write(pending) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    self.frame_remaining(deadline)?;
-                    self.expired = true;
-                    return Err("private operation frame timed out".into());
-                }
+                Err(error) if waits_on(&error) => continue,
                 result => result.map_err(|_| "write private operation frame")?,
             };
             if count == 0 {
@@ -256,11 +241,23 @@ impl Drop for Cleared {
     }
 }
 
+const EXPIRED: &str = "private token operation expired";
+
 pub(crate) fn remaining(deadline: Instant) -> Result<Duration, String> {
+    left(deadline, Instant::now()).ok_or_else(|| EXPIRED.into())
+}
+
+fn left(deadline: Instant, now: Instant) -> Option<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now)
         .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| "private token operation expired".into())
+}
+
+/// Whether a wait goes on, if time is left: a signal ended it, or the
+/// socket's timeout, which may come a little before the deadline.
+fn waits_on(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    matches!(error.kind(), Interrupted | WouldBlock | TimedOut)
 }
 
 /// What a worker's startup read about itself, through its own crate's
@@ -400,6 +397,77 @@ mod tests {
             child.frame_remaining(Instant::now()).unwrap_err(),
             "private token operation expired"
         );
+    }
+
+    thread_local! {
+        /// What each look at the clock says, the last one first.
+        static LOOKS: std::cell::RefCell<Vec<Instant>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Give the wire these times, one for each look, in milliseconds
+    /// before `end`.
+    fn looks(wire: &mut Wire, end: Instant, times: &[u64]) {
+        let at = |ms: &u64| end - Duration::from_millis(*ms);
+        LOOKS.with_borrow_mut(|looks| *looks = times.iter().rev().map(at).collect());
+        wire.clock = || LOOKS.with_borrow_mut(|looks| looks.pop().unwrap());
+    }
+
+    fn all_looked() -> bool {
+        LOOKS.with_borrow(|looks| looks.is_empty())
+    }
+
+    const OPERATION: &str = "private token operation expired";
+    const FRAME: &str = "private operation frame timed out";
+
+    /// Where the frame's limit is the session's, no moment is after the one
+    /// and before the other.
+    #[test]
+    fn one_look_at_the_clock_decides_which_limit_ended_a_wait() {
+        let (mut child, _parent) = pair();
+        let end = child.deadline;
+        child.session(Some(end));
+        looks(&mut child, end, &[1, 0]);
+        assert_eq!(
+            child.frame_remaining(end).unwrap(),
+            Duration::from_millis(1)
+        );
+        assert!(!child.expired());
+        assert_eq!(child.frame_remaining(end).unwrap_err(), OPERATION);
+        assert!(child.expired() && all_looked());
+        // A frame that ends sooner has its own words, unless both are over.
+        for (now, words) in [(1, FRAME), (0, OPERATION)] {
+            looks(&mut child, end, &[now]);
+            let frame = end - Duration::from_millis(1);
+            assert_eq!(child.frame_remaining(frame).unwrap_err(), words);
+            assert!(all_looked());
+        }
+    }
+
+    /// The socket's own timeout may return a little before the limit.
+    #[test]
+    fn a_wait_that_returns_early_goes_on_until_its_limit() {
+        for (later, words) in [(0, OPERATION), (1000, FRAME)] {
+            let (mut child, _parent) = pair();
+            let end = child.deadline;
+            child.deadline = end + Duration::from_millis(later);
+            looks(&mut child, end, &[2, 1, 0]);
+            assert_eq!(child.read(&mut [0], end).unwrap_err(), words);
+            assert!(child.expired() && all_looked());
+        }
+
+        // Nothing fits the socket any more. The frame's limit is taken
+        // first, 5 seconds or the operation's end.
+        for (later, words) in [(0, OPERATION), (1000, FRAME)] {
+            let (mut child, _parent) = pair();
+            child.stream.set_nonblocking(true).unwrap();
+            while child.stream.write(&[0; 4096]).is_ok() {}
+            child.stream.set_nonblocking(false).unwrap();
+            let end = child.deadline;
+            child.deadline = end + Duration::from_millis(later);
+            looks(&mut child, end, &[5000, 2, 1, 0]);
+            assert_eq!(child.send(&[1]).unwrap_err(), words);
+            assert!(child.expired() && all_looked());
+        }
     }
 
     #[test]

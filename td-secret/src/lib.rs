@@ -396,7 +396,7 @@ mod confinement {
             0x5e81f437a3424fcb
         );
         // The endpoint td-install's storage worker shares.
-        assert_eq!(fingerprint(include_str!("frames.rs")), 0xfc5f01f8e2193d8d);
+        assert_eq!(fingerprint(include_str!("frames.rs")), 0xf419bdecfdff6cf3);
         assert_eq!(
             fingerprint(include_str!("login_operation.rs")),
             0x9575f08e8a2dea5c
