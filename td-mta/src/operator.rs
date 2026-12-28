@@ -71,7 +71,9 @@ impl Options {
 
     /// The directory of the store, which whoever changes the store locks.
     fn place(&self) -> io::Result<File> {
-        File::open(self.store.parent().unwrap_or(Path::new("/")))
+        let place = self.store.parent().unwrap_or(Path::new("/"));
+        let here = place.as_os_str().is_empty();
+        File::open(if here { Path::new(".") } else { place })
     }
 
     /// The command in `request`, if a key with this role may run it. Its
@@ -285,6 +287,9 @@ fn input(most: u64) -> Result<Vec<u8>, Refusal> {
 }
 
 fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
+    if options.words.iter().any(String::is_empty) {
+        return Err(Refusal::new("arguments", "invalid-arguments", USAGE));
+    }
     let mut words = [""; 4];
     let mut rest = String::new();
     for (index, word) in options.words.iter().enumerate() {
@@ -310,7 +315,11 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
     let schema = MailSchema::load(&budget)?;
     let context = Context {
         options,
-        machine: machine(options, &budget)?,
+        machine: machine(
+            options,
+            &budget,
+            matches!(command, "dns" | "smart-host-set"),
+        )?,
         store: Store {
             schema: &schema,
             run: &options.run,
@@ -350,12 +359,19 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
     Ok(Some(answer))
 }
 
-fn machine(options: &Options, budget: &td_alloc::Budget) -> Result<Machine, Refusal> {
+/// This machine, which only a command that `asks` DNS needs its servers for.
+/// The others also work while the network names none.
+fn machine(options: &Options, budget: &td_alloc::Budget, asks: bool) -> Result<Machine, Refusal> {
     let text = |path, stage| super::serve::text(path, stage);
     let mail = text(&options.mail, "mail")?;
-    let resolvers = text(&options.resolvers, "resolvers")?;
-    Machine::new(budget, &mail, &resolvers, Listening::default())
-        .map_err(|error| adapter("machine", error).into())
+    let machine = |resolvers: &str| {
+        Machine::new(budget, &mail, resolvers, Listening::default())
+            .map_err(|error| adapter("machine", error).into())
+    };
+    if asks {
+        return machine(&text(&options.resolvers, "resolvers")?);
+    }
+    machine("nameserver 127.0.0.1\n")
 }
 
 struct Context<'a> {
@@ -422,6 +438,10 @@ impl<'a> Context<'a> {
                 Refusal::new("smart-host", why.code(), "the smart host was not changed")
             })?;
         let (_lock, mut owner) = self.changing()?;
+        // `select` looks again. Found here, nothing is left behind.
+        if !owner.selected()?.is(&old) {
+            return Err(tddb::Failure::Superseded.into());
+        }
         let password = owner.password(password)?;
         let authority = match certificates {
             Some(certificates) => Some(owner.authority(certificates)?),

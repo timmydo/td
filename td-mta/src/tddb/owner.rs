@@ -45,6 +45,12 @@ pub struct Selected {
     pub text: Buffer<u8>,
     generation: u64,
 }
+impl Selected {
+    /// Whether nothing was selected between the two.
+    pub fn is(&self, other: &Self) -> bool {
+        self.generation == other.generation
+    }
+}
 
 #[derive(Debug)]
 pub enum Failure {

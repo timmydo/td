@@ -1019,6 +1019,10 @@ fn a_restore_leaves_a_server_alone_that_got_an_account_meanwhile() {
     let line = place.told("status", b"").1;
     assert_eq!(line["services"]["relay"], json!("silent"));
     // A backup from tomorrow is none.
+    // It needs no DNS, which a network that is down does not name.
+    std::fs::remove_file(place.file("resolv.conf")).unwrap();
+    assert!(!found("backup"));
+    assert_eq!(place.told("dns", b"").1["stage"], json!("resolvers"));
     let mark = std::fs::File::open(place.server.file("mail.backed-up")).unwrap();
     let day = Duration::from_secs(24 * 60 * 60);
     mark.set_modified(std::time::SystemTime::now() + day)

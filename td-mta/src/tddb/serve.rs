@@ -451,6 +451,7 @@ impl Process<'_> {
                         (self.say)(clock);
                     }
                     said = Some(clock);
+                    silent = true;
                     self.stop.pause(WAIT);
                     continue;
                 }
