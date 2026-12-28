@@ -100,8 +100,7 @@ pub struct Device {
 pub struct NewAccount {
     pub account: AccountId,
     inbox: [u8; 16],
-    archive: [u8; 16],
-    trash: [u8; 16],
+    folders: [[u8; 16]; 4],
 }
 
 pub struct Owner<'a> {
@@ -264,13 +263,17 @@ impl<'a> Owner<'a> {
         Ok(NewAccount {
             account: AccountId::from_bytes(self.random()?),
             inbox: self.random()?,
-            archive: self.random()?,
-            trash: self.random()?,
+            folders: [
+                self.random()?,
+                self.random()?,
+                self.random()?,
+                self.random()?,
+            ],
         })
     }
 
     /// Select `text`, which names the account `new`, and make that account
-    /// with its Inbox and the folders that td-mail moves messages to: both,
+    /// with its Inbox and the folders that td-mail files messages in: both,
     /// or nothing.
     pub fn create_account(
         &mut self,
@@ -302,14 +305,13 @@ impl<'a> Owner<'a> {
             Value::Bytes(epoch.as_bytes()),
         ]
         .map(Arg::Value);
-        let (archive, trash) = (
-            folder(2, &new.archive, "Archive"),
-            folder(3, &new.trash, "Trash"),
-        );
-        let calls: [(_, &[_]); 3] = [
+        let [archive, trash, drafts, sent] = &new.folders;
+        let calls: [(_, &[_]); 5] = [
             ("account_create", &account),
-            ("mailbox_create", &archive),
-            ("mailbox_create", &trash),
+            ("mailbox_create", &folder(2, archive, "Archive")),
+            ("mailbox_create", &folder(3, trash, "Trash")),
+            ("mailbox_create", &folder(4, drafts, "Drafts")),
+            ("mailbox_create", &folder(5, sent, "Sent")),
         ];
         self.publish(old, text, machine, Some(new.account), &calls)
     }
