@@ -72,6 +72,7 @@ impl<'a> Builder<'a> {
             doc: Document {
                 blocks: None,
                 projection: None,
+                edited_base: false,
                 nodes: BudgetVec::new(memory)?,
                 generations: BudgetVec::new(memory)?,
                 root,
@@ -565,6 +566,7 @@ impl<'a> Builder<'a> {
             attributes.try_push(self.convert_attribute(a, namespace)?)?;
         }
         self.allocate(NodeKind::Element(Element {
+            edited_link: self.fragment_case() && namespace == Namespace::Html && name == "a",
             name,
             namespace,
             attributes,

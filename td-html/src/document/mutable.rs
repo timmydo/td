@@ -280,6 +280,7 @@ pub(super) fn copy_kind(kind: &NodeKind, memory: &Budget) -> Result<NodeKind, Bu
                 template_contents: e.template_contents,
                 html_integration: e.html_integration,
                 duplicate_attributes: e.duplicate_attributes,
+                edited_link: e.edited_link,
             })
         }
         NodeKind::Text(s) => NodeKind::Text(BudgetString::copy(memory, s)?),
@@ -402,6 +403,11 @@ impl MutableDocument {
     /// The live tree as a document, borrowed until the next edit.
     pub fn document(&self) -> &Document {
         &self.doc
+    }
+
+    /// The host detected a change to which base governs navigation.
+    pub fn mark_base_edited(&mut self) {
+        self.doc.edited_base = true;
     }
     pub fn budget(&self) -> &Budget {
         self.doc.budget()
@@ -543,6 +549,7 @@ impl MutableDocument {
             attributes: BudgetVec::new(budget)?,
             template_contents: None,
             duplicate_attributes: false,
+            edited_link: namespace == Namespace::Html && name == "a",
             html_integration: namespace == Namespace::Svg
                 && matches!(name, "foreignObject" | "desc" | "title"),
         };
@@ -935,6 +942,7 @@ impl MutableDocument {
             let e = self.element_mut(element)?;
             let a = e.attributes.get_mut(index).ok_or(MutationError::State)?;
             let old = core::mem::replace(&mut a.value, fresh);
+            e.record_attribute_edit(name);
             if integration && encoding {
                 e.html_integration = encoding_integration(value);
             }
@@ -968,6 +976,7 @@ impl MutableDocument {
             e.attributes
                 .push_within_capacity(fresh)
                 .map_err(|_| MutationError::State)?;
+            e.record_attribute_edit(name);
             if integration && name == "encoding" {
                 e.html_integration = encoding_integration(value);
             }
@@ -999,6 +1008,7 @@ impl MutableDocument {
         let keep = self.reserve_record(old)?;
         let e = self.element_mut(element)?;
         let a = e.attributes.remove(index).ok_or(MutationError::State)?;
+        e.record_attribute_edit(name);
         if e.namespace == Namespace::MathMl
             && e.name == "annotation-xml"
             && a.namespace == AttributeNamespace::None

@@ -71,13 +71,19 @@ fn placement(
     }))
 }
 
-// Do not introduce navigation, subresource or form-routing attributes.
+// Only HTML anchors can introduce navigation attributes.
 // The host checks style imports at startup. Handlers and script are inert.
 fn allowed(e: &Element) -> bool {
     if e.namespace == Namespace::Html && e.name == "form" {
         return false;
     }
-    e.attributes.iter().all(|a| !routes(a.name.as_str()))
+    e.attributes
+        .iter()
+        .all(|a| anchor(e, &a.name) || !routes(a.name.as_str()))
+}
+
+pub(super) fn anchor(e: &Element, name: &str) -> bool {
+    e.namespace == Namespace::Html && e.name == "a" && matches!(name, "href" | "target" | "rel")
 }
 
 pub(super) fn routes(name: &str) -> bool {

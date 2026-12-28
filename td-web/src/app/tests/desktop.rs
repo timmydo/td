@@ -598,3 +598,33 @@ fn reported_tab_titles_only_include_cells_visible_beside_icons() {
         assert!(!frame.contains("SECRET"));
     }
 }
+
+#[test]
+fn anchor_links_keep_their_authority_in_desktop_actions() {
+    for action in ["follow 1", "background 1"] {
+        let (mut a, table) = scripts::script_link(
+            "<a href=/b>go</a><script>document.querySelector('a').rel='noopener'</script>",
+        );
+        let _ = act(&mut a, action);
+        if action.starts_with("background") {
+            key(&mut a, "C-Tab");
+        }
+        settle(&mut a);
+        scripts::assert_script_link(&table);
+    }
+}
+
+#[test]
+fn anchor_links_changing_target_invalidate_the_desktop_action() {
+    let (mut a, _) = scripts::script_link(
+        "<a href=/b>go</a><script>
+         const link=document.querySelector('a');
+         link.onclick=e=>{e.preventDefault();link.target='_blank'};
+         </script>",
+    );
+    let before = a.current.laid().unwrap().try_clone().unwrap();
+    assert!(describe(&mut a).contains("[1] go"));
+    a.click_at(point(&a, 0, 1), 5000);
+    wait(&mut a, |app| app.current.task.is_none());
+    assert!(a.desktop.links_changed(before.tree(), laid(&a).tree()));
+}

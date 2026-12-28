@@ -192,7 +192,7 @@ fn rejected_markup_leaves_no_nodes_controls_or_records() {
         const m=document.getElementById("m"), old=m.firstChild;
         const mo=new MutationObserver(()=>{throw 100});
         mo.observe(m,{childList:true,subtree:true});
-        for(const markup of ['<a HREF=/x>', '<input formaction=x>', '<form id=f>', '<button form=x>',
+        for(const markup of ['<area HREF=/x>', '<a href=x ping=y>', '<a href=x download>', '<svg><a href=x></a></svg>', '<input formaction=x>', '<form id=f>', '<button form=x>',
             '<base href=x>','<meta http-equiv=refresh>','<script src=x></script>',
             '<img srcset=x>', '<iframe srcdoc=x>', '<template><template><svg><a xlink:href="x"/></svg></template></template>']){
             for(const set of [s=>m.innerHTML=s,s=>old.outerHTML=s,s=>old.insertAdjacentHTML("afterend",s)]) {
@@ -292,6 +292,24 @@ fn fragment_limits_refuse_before_publication() {
         m.innerHTML="&".repeat(64);
         try{m.innerHTML;throw 1}catch(e){if(!(e instanceof RangeError))throw e}
         if(m.textContent.length!==64)throw 2;
+    "#,
+    );
+}
+
+#[test]
+fn anchor_links_in_written_html_keep_navigation_attributes() {
+    let mut p = page("<main></main>", false);
+    run(
+        &mut p,
+        r#"
+        const m=document.querySelector("main"), text='<a HREF="/x" target="_blank" rel="noopener">story</a>';
+        m.innerHTML=text;
+        m.firstChild.outerHTML=text;
+        m.insertAdjacentHTML("beforeend",text);
+        if(m.querySelectorAll("a").length!==2)throw 1;
+        for(const a of [m.firstChild,m.lastChild]) {
+            if(a.href!=="/x" || a.target!=="_blank" || a.rel!=="noopener" || a.textContent!=="story")throw 2;
+        }
     "#,
     );
 }

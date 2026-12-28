@@ -412,3 +412,34 @@ fn request_submit_is_not_a_private_or_background_navigation() {
     dispatch(&mut app);
     assert_eq!(table.urls(), [HERE]);
 }
+
+#[test]
+fn anchor_links_allowing_a_new_target_cannot_also_redirect_a_form() {
+    for (before, change) in [
+        (
+            "",
+            "e.preventDefault();document.querySelector('base').remove()",
+        ),
+        ("", "document.querySelector('base').remove()"),
+        (
+            "a.rel='noopener'",
+            "document.querySelector('base').remove()",
+        ),
+        ("", "a.href='/b'"),
+    ] {
+        let markup = format!(
+            r#"<base href="/sub/"><a href=/a>click</a>
+        <form action=b><input name=q value=ok></form>
+        <script>
+            const a=document.querySelector('a'); {before};
+            a.onclick=e=>{{
+                {change};
+                document.querySelector('form').requestSubmit();
+            }};
+        </script>"#
+        );
+        let (mut app, table) = script_link(&markup);
+        dispatch(&mut app);
+        assert_eq!(table.urls(), [HERE], "{before} {change}");
+    }
+}

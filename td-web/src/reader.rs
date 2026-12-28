@@ -360,10 +360,13 @@ impl Out {
 
     /// A link's opening tag, its `href` joined against `base`: an
     /// address td-web fetches written whole, another as written.
-    fn link(&mut self, element: &Element, base: &Url) {
+    fn link(&mut self, element: &Element, base: &Url, edited: bool) {
         let href = element.attribute("href").unwrap_or_default();
         self.whole(|out| {
             out.put("<a");
+            if edited {
+                out.put(" data-td-edited-link");
+            }
             out.id(element);
             out.put(" href=\"");
             match td_url::resolve(base, href) {
@@ -432,7 +435,7 @@ pub fn markup(
             out.put("</h1>");
         }
     });
-    walk(document, root, |_, node, step, _| {
+    walk(document, root, |id, node, step, _| {
         if let Some(text) = node.text() {
             if step == Step::Enter {
                 out.escaped(text, false);
@@ -455,7 +458,7 @@ pub fn markup(
                 true
             }
             (Shape::Link, Step::Enter) => {
-                out.link(element, base);
+                out.link(element, base, document.edited_link(id));
                 true
             }
             (Shape::Link, Step::Leave) => {

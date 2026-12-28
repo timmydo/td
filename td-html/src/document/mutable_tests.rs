@@ -2138,3 +2138,46 @@ fn script_attributes_pay_for_each_edit_after_the_parser_limit() {
         Err(MutationError::AttributesPerTag)
     ));
 }
+
+// Link edits belong to the element across publication, never its slot.
+#[test]
+fn anchor_links_keep_edits_in_blocks_and_projections_until_freed() {
+    let memory = td_alloc::Budget::new(1 << 20).unwrap();
+    let mut d = open("<div id=h></div><a id=a href=x></a><a id=b href=x></a>");
+    let a = by_id(&d, "a");
+    let b = by_id(&d, "b");
+    let host = by_id(&d, "h");
+    let fuel = &mut plenty();
+    let first = d.snapshot_over(&memory, None).unwrap();
+    d.set_attribute(a, "href", "y", fuel).unwrap();
+    d.set_attribute(a, "href", "x", fuel).unwrap();
+    let after = d.snapshot_over(&memory, Some(&first)).unwrap();
+    assert!(!first.edited_link(a));
+    assert!(after.edited_link(a));
+    assert!(!after.edited_link(b));
+
+    let fragment = d.create_hosted_fragment(host, fuel).unwrap();
+    d.append_child(fragment, a, fuel).unwrap();
+    let project = |d: &MutableDocument| {
+        d.snapshot_with_fragments(&memory, &[(host, fragment)], None, &mut plenty())
+            .unwrap()
+    };
+    let snapshot = project(&d);
+    assert!(snapshot.in_shadow_tree(a) && snapshot.edited_link(a));
+    assert!(!snapshot.edited_link(b));
+    d.remove_child(fragment, a, fuel).unwrap();
+    d.free(a).unwrap();
+    let new = d.create_element("div", Namespace::Html, fuel).unwrap();
+    assert_eq!(new.index(), a.index());
+    assert_ne!(new, a);
+    assert!(!d.document().edited_link(new));
+    assert!(snapshot.edited_link(a));
+
+    d.mark_base_edited();
+    assert!(project(&d).edited_link(b));
+    assert!(d
+        .snapshot_over(&memory, Some(&after))
+        .unwrap()
+        .edited_link(b));
+    assert!(!after.edited_link(b));
+}

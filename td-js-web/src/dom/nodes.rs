@@ -108,6 +108,9 @@ fn valid_attribute(name: &str) -> bool {
 
 fn writable(e: &td_html::document::Element, name: &str, public_input: bool) -> bool {
     if e.namespace == Namespace::Html {
+        if super::markup::anchor(e, name) {
+            return true;
+        }
         if super::markup::routes(name) {
             return false;
         }

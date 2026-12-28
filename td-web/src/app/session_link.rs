@@ -39,6 +39,9 @@ impl App {
     pub(super) fn linked_session(&self, link: usize) -> Option<Named> {
         let laid = self.current.laid()?;
         let &(node, _) = self.current.view.ring(laid).get(link)?;
+        if self.page_link_chooser(node) == Chooser::Script {
+            return None;
+        }
         self.named_session(laid.tree().href(node)?)
     }
 

@@ -142,6 +142,7 @@ impl MutableDocument {
             template_contents: None,
             html_integration: e.html_integration,
             duplicate_attributes: e.duplicate_attributes,
+            edited_link: e.edited_link,
         };
         let form = self.form_ancestor(context, fuel)?;
         // The parse spends at most the fuel left, and charges it all.

@@ -175,7 +175,7 @@ impl App {
                     let by = if self.current.doc.own_list {
                         Chooser::Person
                     } else {
-                        Chooser::Page
+                        self.page_link_chooser(link.node)
                     };
                     if command == PageAction::SaveLink {
                         if let Reference::Fetch { url, .. } = target {

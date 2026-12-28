@@ -522,6 +522,13 @@ vacant one `node` and `nodes` skip and `len` counts, and its
 borrows the live tree as a `Document` until the next edit. An id is
 local to a mutable document and the snapshots copied from it.
 
+An HTML anchor created by an edit or fragment, or whose href,
+target or rel was set or removed, keeps an edit bit. The binding
+calls `mark_base_edited` when a different base can govern links.
+`Document::edited_link` reports either bit. They survive repeated
+edits, movement, projection and publication. Ordinary markup cannot
+set or clear them, and freed slots pass no bits to their next user.
+
 `snapshot_over(memory, previous)` starts or updates a sequence of
 immutable snapshots. It copies the generation words on every update.
 Each 64-slot block with identical nodes and links can share storage

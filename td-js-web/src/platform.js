@@ -49,6 +49,7 @@
                     proto=name==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
                     if(name==="details")proto=HTMLDetailsElement.prototype;
                     if(name==="script")proto=HTMLScriptElement.prototype;
+                    if(name==="a")proto=HTMLAnchorElement.prototype;
                     if(name==="label")proto=HTMLLabelElement.prototype;
                     if(name==="img")proto=HTMLImageElement.prototype;
                     if(forms && name==="form")proto=forms.form;
@@ -1728,6 +1729,21 @@
         if(native("localName",id)!==name)throw new BadReceiver("Illegal invocation");
         return id;
     }
+    function anchorHref(node) {
+        const raw=native("getAttribute",htmlTagId(node,"a"),"href");
+        if(raw===null)return "";
+        const base=native("baseURI");
+        return base===null?raw:native("url","join",raw,base)??raw;
+    }
+    class HTMLAnchorElement extends HTMLElement {
+        get href(){return anchorHref(this);}
+        set href(value){edit("setAttribute",htmlTagId(this,"a"),"href",string(value));}
+        get target(){return native("getAttribute",htmlTagId(this,"a"),"target")??"";}
+        set target(value){edit("setAttribute",htmlTagId(this,"a"),"target",string(value));}
+        get rel(){return native("getAttribute",htmlTagId(this,"a"),"rel")??"";}
+        set rel(value){edit("setAttribute",htmlTagId(this,"a"),"rel",string(value));}
+        toString(){return anchorHref(this);}
+    }
     class HTMLLabelElement extends HTMLElement {
         get htmlFor(){return native("getAttribute",htmlTagId(this,"label"),"for")??"";}
         set htmlFor(value){edit("setAttribute",htmlTagId(this,"label"),"for",string(value));}
@@ -2240,7 +2256,7 @@
     window.self=window;
     window.window=window;
     for(const type of [Node,Element,HTMLElement,HTMLDetailsElement,HTMLIFrameElement,HTMLInputElement,HTMLScriptElement,
-                       HTMLLabelElement,HTMLImageElement,Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList,HTMLCollection])
+                       HTMLAnchorElement,HTMLLabelElement,HTMLImageElement,Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList,HTMLCollection])
         define(window,type.name,{value:type,configurable:true,writable:true});
     for(const target of [Node,Node.prototype]) {
         constant(target,"ELEMENT_NODE",1);

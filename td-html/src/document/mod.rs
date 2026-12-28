@@ -92,8 +92,18 @@ pub struct Element {
     pub template_contents: Option<NodeId>,
     html_integration: bool,
     duplicate_attributes: bool,
+    edited_link: bool,
 }
 impl Element {
+    fn record_attribute_edit(&mut self, name: &str) {
+        if self.namespace == Namespace::Html
+            && self.name == "a"
+            && matches!(name, "href" | "target" | "rel")
+        {
+            self.edited_link = true;
+        }
+    }
+
     /// CSP3 "Is element nonceable?" for an HTML script. Read before
     /// hiding nonces. The caller still checks the policy and script type.
     pub fn script_nonce(&self) -> Option<&str> {
@@ -190,6 +200,7 @@ pub enum QuirksMode {
 }
 #[derive(Debug)]
 pub struct Document {
+    edited_base: bool,
     projection: Option<Projection>,
     // A parsed or editable document has dense slots. A published
     // document can instead hold immutable blocks and a generation per slot.
@@ -211,6 +222,16 @@ struct Projection {
 }
 
 impl Document {
+    /// A navigation attribute from an edit or a fragment, or an edited
+    /// base that can change the destination of any link.
+    pub fn edited_link(&self, id: NodeId) -> bool {
+        self.edited_base
+            || self
+                .node(id)
+                .and_then(Node::element)
+                .is_some_and(|e| e.edited_link)
+    }
+
     /// A projected node from a hosted fragment must not acquire a
     /// document-level association by virtue of its rendered parent.
     pub fn in_shadow_tree(&self, id: NodeId) -> bool {

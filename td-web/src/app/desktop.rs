@@ -158,10 +158,16 @@ impl Snapshot {
         before: &td_page::tree::Tree,
         after: &td_page::tree::Tree,
     ) -> bool {
-        self.links
-            .iter()
-            .flatten()
-            .any(|link| !before.same_base(after) || before.href(link.node) != after.href(link.node))
+        fn target(tree: &td_page::tree::Tree, node: NodeId) -> Option<&str> {
+            tree.document().node(node)?.element()?.attribute("target")
+        }
+        self.links.iter().flatten().any(|link| {
+            let node = link.node;
+            !before.same_base(after)
+                || before.href(node) != after.href(node)
+                || before.document().edited_link(node) != after.document().edited_link(node)
+                || target(before, node) != target(after, node)
+        })
     }
 }
 
@@ -316,7 +322,7 @@ impl App {
         })
     }
 
-    fn desktop_link(&mut self, index: usize) -> Option<(Reference, bool)> {
+    fn desktop_link(&mut self, index: usize) -> Option<(Reference, bool, Chooser)> {
         let Anchor {
             node, at: (x, y), ..
         } = (*self.desktop.links.get(index)?)?;
@@ -329,7 +335,11 @@ impl App {
             return None;
         }
         let target = self.link_target(link)?.ok()?;
-        matches!(target, Reference::Fetch { .. }).then_some((target, self.targets_blank(link)))
+        matches!(target, Reference::Fetch { .. }).then_some((
+            target,
+            self.targets_blank(link),
+            self.page_link_chooser(node),
+        ))
     }
 
     fn desktop_background(&mut self, value: &str) -> Option<usize> {
@@ -349,12 +359,12 @@ impl App {
         // Resolve against the original pane before the tab strip appears.
         let mut targets = [const { None }; 4];
         for (target, index) in targets.iter_mut().zip(choices.into_iter().flatten()) {
-            *target = Some(self.desktop_link(index)?.0);
+            *target = Some(self.desktop_link(index)?);
         }
         let before = self.tabs.len();
-        for target in targets.into_iter().flatten() {
+        for (target, _, by) in targets.into_iter().flatten() {
             let len = self.tabs.len();
-            self.open_tab(target, false, Chooser::Page);
+            self.open_tab(target, false, by);
             if self.tabs.len() == len {
                 break;
             }
@@ -418,15 +428,15 @@ impl App {
                 } else {
                     number(value)?
                 };
-                let (target, blank) = self.desktop_link(index)?;
+                let (target, blank, by) = self.desktop_link(index)?;
                 if blank {
                     let before = self.tabs.len();
-                    self.open_tab(target, true, Chooser::Page);
+                    self.open_tab(target, true, by);
                     if self.tabs.len() == before {
                         return None;
                     }
                 } else {
-                    self.follow(target, Chooser::Page);
+                    self.follow(target, by);
                 }
                 let _ = write!(out, "Navigation requested. Read the window to verify.");
             }

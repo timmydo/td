@@ -433,7 +433,7 @@ fn inert_storage_keeps_navigation_fetches_and_private_fields_fixed() {
             ["input","type"],["input","autocomplete"],["input","value"],["input","name"],
             ["input","inputmode"],["textarea","inputmode"],
             ["input","form"],["input","formaction"],["button","formtarget"],
-            ["a","href"],["a","target"],["a","rel"],["base","href"],["img","src"],
+            ["area","href"],["base","target"],["a","ping"],["base","href"],["img","src"],
             ["img","srcset"],["link","rel"],["meta","http-equiv"],["form","action"],
             ["iframe","srcdoc"],["script","nonce"],["div","xlink:href"]
         ]){
@@ -481,6 +481,58 @@ fn inert_attributes_can_grow_past_a_parsed_start_tag() {
         if(x.getAttributeNames().length!==257 || x.getAttribute("data-a256")!=="256")throw 1;
         x.removeAttribute("data-a1");
         if(x.getAttributeNames().length!==256)throw 2;
+    "#,
+    );
+}
+
+#[test]
+fn anchor_links_reflect_attributes_and_properties() {
+    let mut p = page("<a></a>", false);
+    run(
+        &mut p,
+        r#"
+        for(const a of [document.querySelector("a"),document.createElement("a")]){
+            if(!(a instanceof HTMLAnchorElement) || a.href!=="" || a.target!=="" || a.rel!=="")throw 1;
+            a.setAttribute("HREF","/story");
+            a.setAttribute("target","first");
+            a.setAttribute("rel","initial");
+            if(a.href!=="/story" || a.target!=="first" || a.rel!=="initial")throw 2;
+            a.href="bad:example";
+            a.target="_blank";
+            a.rel="noopener";
+            if(a.getAttribute("href")!=="bad:example" || a.getAttribute("target")!=="_blank" ||
+               a.getAttribute("rel")!=="noopener" || String(a)!=="bad:example")throw 3;
+            a.removeAttribute("href");
+            if(a.tabIndex!==-1 || !a.toggleAttribute("href") || a.tabIndex!==0)throw 4;
+            for (const name of ["href","target","rel"]) {
+                const prop=Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype,name);
+                for(const action of [()=>prop.get.call(document.body),()=>prop.set.call(document.body,"x")]){
+                    try{action();throw 5}catch(err){if(!(err instanceof TypeError))throw err}
+                }
+            }
+        }
+    "#,
+    );
+}
+
+#[test]
+fn anchor_links_refuse_one_byte_past_the_attribute_bound() {
+    let mut p = page("<a></a>", false);
+    run(
+        &mut p,
+        r#"
+        const a=document.querySelector("a"), text="é".repeat(524288);
+        for(const name of ["href","target","rel"]){
+            a[name]=text;
+            if(a.getAttribute(name)!==text)throw 1;
+            try{a[name]=text+"x";throw 2}catch(e){
+                if(!(e instanceof RangeError)||!e.message.includes("value"))throw e;
+            }
+            if(a.getAttribute(name)!==text)throw 3;
+            a.removeAttribute(name);
+        }
+        a.href="continued";
+        if(a.href!=="continued")throw 4;
     "#,
     );
 }

@@ -711,6 +711,13 @@ impl App {
                     }
                     Action::Plain => false,
                 };
+            // Only the link's default action uses document authority.
+            // A form requested during the same click keeps its own checks.
+            let follow_link = !background
+                && submission.is_none()
+                && direct.is_none()
+                && passkey.is_none()
+                && !prevented;
             let safe = self.publish(
                 page,
                 if form_click || passkey.is_some() {
@@ -719,6 +726,7 @@ impl App {
                     action
                 },
                 background || keep_editor,
+                follow_link,
             );
             if images_changed {
                 self.start_pictures();
@@ -805,7 +813,13 @@ impl App {
         }
     }
 
-    fn publish(&mut self, page: Page, action: &Action, background: bool) -> bool {
+    fn publish(
+        &mut self,
+        page: Page,
+        action: &Action,
+        background: bool,
+        follow_link: bool,
+    ) -> bool {
         self.discard_draft();
         let focused = self.focused().filter(|_| background);
         let Some(old) = self.current.doc.page_mut() else {
@@ -816,14 +830,19 @@ impl App {
         self.redraw |= self.current.excerpt.take().is_some();
         // A changed form or base URL must not redirect a person's action.
         // A control press on a changed tree requires a new gesture.
-        let safe = old.tree.same_base(&page.tree)
-            && match action {
-                Action::Link(node, _) => {
-                    old.tree.href(*node).is_some() && old.tree.href(*node) == page.tree.href(*node)
-                }
-                Action::Label(_) | Action::Forwarded(_) => false,
-                Action::Plain => true,
-            };
+        let safe = match action {
+            // Recheck the hit path after publication. A changed destination
+            // can proceed only with the document's authority.
+            Action::Link(node, _) => {
+                old.tree.href(*node).is_some()
+                    && page.tree.href(*node).is_some()
+                    && (follow_link && page.tree.document().edited_link(*node)
+                        || old.tree.same_base(&page.tree)
+                            && old.tree.href(*node) == page.tree.href(*node))
+            }
+            Action::Label(_) | Action::Forwarded(_) => false,
+            Action::Plain => old.tree.same_base(&page.tree),
+        };
         // Compare markup to markup. The editor can filter or truncate it.
         let refresh_area = self.current.field.as_ref().is_some_and(|field| {
             use td_page::controls::{control, Control, State};

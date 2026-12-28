@@ -625,6 +625,8 @@ enum Chooser {
     Person,
     /// The page shown, by a link or a picture.
     Page,
+    /// A link made or retargeted by page script, even on its own site.
+    Script,
     /// Another program, by a link the portal handed td-web.
     Elsewhere,
 }
@@ -1911,12 +1913,12 @@ impl App {
                     self.show_address();
                     self.focus = Focus::Page;
                 } else {
-                    let context = self.context_for(&url, by);
+                    let request = self.navigation_request(&url, by);
                     let motion = match (motion, by) {
                         (Motion::New, Chooser::Person) => Motion::Chosen,
                         _ => motion,
                     };
-                    self.load(url, fragment, motion, None, context);
+                    self.load(url, fragment, motion, request);
                 }
             }
             Reference::Other { scheme } => {
@@ -1942,6 +1944,13 @@ impl App {
             Context::SameSite
         } else {
             Context::CrossSiteNavigation
+        }
+    }
+
+    fn navigation_request(&self, url: &Url, by: Chooser) -> fetch::Resent {
+        fetch::Resent {
+            public: by == Chooser::Script,
+            ..self.context_for(url, by).into()
         }
     }
 
@@ -2362,10 +2371,10 @@ impl App {
             // Another scheme: named, as following it names it.
             return self.follow(reference, by);
         };
-        let context = self.context_for(&url, by);
+        let request = self.navigation_request(&url, by);
         if shown {
             if self.new_tab(true) {
-                self.load(url, fragment, Motion::New, None, context);
+                self.load(url, fragment, Motion::New, request);
             }
             return;
         }
@@ -2379,8 +2388,8 @@ impl App {
             top: None,
             posted: None,
             encoding: None,
-            context,
-            resume: Some(context.into()),
+            context: request.context,
+            resume: Some(request),
             source: false,
         };
         let Some(mut parked) = Parked::from_entry(&self.window_budget, entry) else {
@@ -2779,24 +2788,17 @@ impl App {
         found
     }
 
-    /// Navigates to `url`, its first hop as `context` stands it to the
-    /// site that led to it.
-    fn load(
-        &mut self,
-        url: Url,
-        fragment: Option<String>,
-        motion: Motion,
-        top: Option<Anchor>,
-        context: Context,
-    ) {
+    /// Navigates with the initiating link's cookie and network restrictions.
+    fn load(&mut self, url: Url, fragment: Option<String>, motion: Motion, request: fetch::Resent) {
+        let context = request.context;
         let entry = Entry {
             url,
             fragment,
-            top,
+            top: None,
             posted: None,
             encoding: None,
             context,
-            resume: Some(context.into()),
+            resume: Some(request),
             source: false,
         };
         self.load_restoring(entry, motion, false, context);
@@ -2861,7 +2863,7 @@ impl App {
         let request = fetch::Resent {
             forms,
             context,
-            public: (restores || motion == Motion::Refresh)
+            public: (restores || matches!(motion, Motion::New | Motion::Refresh))
                 && resume.as_ref().is_some_and(|r| r.public),
             tainted: false,
         };
@@ -4377,13 +4379,14 @@ impl App {
         let first = fetch::Resent {
             forms: None,
             context: self.context_for(&url, by),
-            public: by == Chooser::Page
-                && self
-                    .current
-                    .doc
-                    .url
-                    .as_ref()
-                    .is_none_or(|source| !source.same_host(&url)),
+            public: by == Chooser::Script
+                || by == Chooser::Page
+                    && self
+                        .current
+                        .doc
+                        .url
+                        .as_ref()
+                        .is_none_or(|source| !source.same_host(&url)),
             tainted: false,
         };
         self.start_save(td_alloc::Alloc::UNLIMITED, url, None, first, true);
@@ -4992,6 +4995,29 @@ impl App {
         self.refresh_hover();
     }
 
+    fn page_link_chooser(&self, node: NodeId) -> Chooser {
+        let Some(laid) = self.current.laid() else {
+            return Chooser::Script;
+        };
+        let doc = laid.tree().document();
+        let source = self
+            .reading
+            .as_ref()
+            .map_or(&self.current, |(page, _)| page);
+        // A history edit can change the fallback base without a new layout.
+        let history = source.visible_url() != source.doc.url.as_ref();
+        let reader = self.reading.is_some()
+            && doc
+                .node(node)
+                .and_then(|n| n.element())
+                .is_some_and(|e| e.attribute("data-td-edited-link").is_some());
+        if history || reader || doc.edited_link(node) {
+            Chooser::Script
+        } else {
+            Chooser::Page
+        }
+    }
+
     /// Follows laid link `link`: in a tab behind the one shown when
     /// `behind`, in a new tab shown when its `target` is `_blank`, else in
     /// the tab shown.
@@ -5005,7 +5031,13 @@ impl App {
         let by = if self.current.doc.own_list {
             Chooser::Person
         } else {
-            Chooser::Page
+            let Some(laid) = self.current.laid() else {
+                return;
+            };
+            let Some(&(node, _)) = self.current.view.ring(laid).get(link) else {
+                return;
+            };
+            self.page_link_chooser(node)
         };
         match self.link_target(link) {
             Some(Ok(reference)) if behind => self.open_tab(reference, false, by),

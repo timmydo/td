@@ -359,9 +359,13 @@ impl Dom {
             }
             Ok(())
         })?;
+        let initial = self.settled.is_none();
         self.settled = moves;
         if first == self.base.as_ref().map(|base| base.id) {
             return Ok(());
+        }
+        if !initial {
+            self.tree.mark_base_edited();
         }
         self.base = first
             .map(|id| self.judge_base(id, &mut charge))
@@ -410,6 +414,7 @@ impl Dom {
         };
         let parent = |id: &NodeId| self.tree.node(*id)?.parent();
         if core::iter::successors(Some(base.id), parent).any(|at| at == id) {
+            self.tree.mark_base_edited();
             self.base = None;
             self.settled = None;
         }

@@ -1496,3 +1496,137 @@ fn pending_classics_download_together_but_execute_in_order() {
     assert_eq!(page_text(&app).trim(), "ab");
     assert_eq!(app.slots.out(), 0);
 }
+
+pub(super) fn script_link(markup: &str) -> (App, Arc<Table>) {
+    let pair = visit(true, 200, HTML, markup);
+    pair.0.cookies.keep(
+        &Url::parse(HERE).unwrap(),
+        &[
+            (
+                "set-cookie".into(),
+                "strict=1; SameSite=Strict; Secure".into(),
+            ),
+            ("set-cookie".into(), "lax=1; SameSite=Lax; Secure".into()),
+        ],
+    );
+    pair
+}
+
+pub(super) fn assert_script_link(table: &Table) {
+    assert_eq!(table.urls(), [HERE, "https://example.org/b"]);
+    assert_eq!(table.sent()[1].1, "lax=1");
+    assert!(table.reach()[1].1);
+}
+
+#[test]
+fn anchor_links_changed_in_click_handlers_use_document_authority() {
+    let (mut app, table) = script_link(
+        "<a href=/a>go</a><script>
+        document.querySelector('a').addEventListener('click',e=>e.currentTarget.href='/b');
+    </script>",
+    );
+    dispatch(&mut app);
+    assert_script_link(&table);
+}
+
+#[test]
+fn anchor_links_written_before_input_use_document_authority() {
+    for change in [
+        "a.setAttribute('HREF','/b')",
+        "a.href='/a';a.href='/b'",
+        "a.outerHTML='<a href=/b>go</a>'",
+        "a.toggleAttribute('rel')",
+        "a.removeAttribute('target')",
+        "document.querySelector('base').remove()",
+        "a.target='_blank'",
+    ] {
+        let markup = format!(
+            "<base href=/><a href=/b target=_self>go</a><script>
+            const a=document.querySelector('a');{change};
+        </script>"
+        );
+        let (mut app, table) = script_link(&markup);
+        app.follow_link(0, false);
+        settle(&mut app);
+        assert_script_link(&table);
+        assert_eq!(
+            app.tabs.len(),
+            if change.contains("_blank") { 2 } else { 1 }
+        );
+    }
+    let (mut app, table) = script_link("<a href=/b>go</a><script>1</script>");
+    app.follow_link(0, false);
+    settle(&mut app);
+    assert!(table.sent()[1].1.contains("strict=1"));
+    assert!(!table.reach()[1].1);
+}
+
+#[test]
+fn anchor_links_from_fragment_keep_restrictions_in_background_and_context_menu() {
+    for menu in [false, true] {
+        let (mut app, table) = script_link(
+            r#"<main><a href=/a>go</a></main><script>
+            document.querySelector("main").innerHTML="<a href=/b>go</a>";
+        </script>"#,
+        );
+        if menu {
+            let (x, y) = point(&app, 0, 1);
+            app.input(Input::Context { x, y }, &mut Board::default());
+            key(&mut app, "Return");
+        } else {
+            app.follow_link(0, true);
+            app.poll(0);
+            idle(&app);
+            key(&mut app, "C-Tab");
+        }
+        settle(&mut app);
+        assert_script_link(&table);
+    }
+}
+
+#[test]
+fn anchor_links_changed_by_script_cannot_ask_the_desktop_for_a_session() {
+    let (app, _) = script_link(
+        "<a href='td-mux://tdbox2/codex'>go</a><script>
+        document.querySelector('a').setAttribute('rel','noopener');
+    </script>",
+    );
+    assert!(app.linked_session(0).is_none());
+}
+
+#[test]
+fn anchor_links_keep_their_restrictions_in_reader_view() {
+    let (mut app, table) = script_link(
+        "<article><h1>Header</h1><p><a href=/b>go</a></p></article>
+       <script>document.querySelector('a').rel='noopener'</script>",
+    );
+    app.toggle_reader();
+    settle(&mut app);
+    assert!(app.reading.is_some());
+    app.follow_link(0, false);
+    settle(&mut app);
+    assert_script_link(&table);
+}
+
+#[test]
+fn anchor_links_follow_the_history_address_with_document_authority() {
+    for (method, reader) in [("pushState", false), ("replaceState", true)] {
+        let markup = format!(
+            r#"<article><h1>Heading</h1><p><a href="b">go</a></p></article>
+            <script>history.{method}(null,'','/chapter')</script>"#
+        );
+        let (mut app, table) = script_link(&markup);
+        assert_eq!(
+            app.current.visible_url().unwrap().path_and_query(),
+            "/chapter"
+        );
+        if reader {
+            app.toggle_reader();
+            settle(&mut app);
+            assert!(app.reading.is_some());
+        }
+        app.follow_link(0, false);
+        settle(&mut app);
+        assert_script_link(&table);
+    }
+}

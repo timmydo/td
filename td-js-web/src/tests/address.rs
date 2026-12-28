@@ -208,3 +208,18 @@ fn looking_for_the_first_of_two_bases_is_bounded() {
     p.dom.settle_base(&mut host, |n| looked += n).unwrap();
     assert_eq!(looked, 2);
 }
+
+#[test]
+fn anchor_links_use_the_live_judged_base() {
+    check(
+        r#"<base href="/assets/"><a href="docs#where"></a><p id=x></p><script>
+      const a=document.querySelector("a");
+      if(a.href!==location.origin+"/assets/docs#where" || String(a)!==a.href)throw 1;
+      document.querySelector("base").remove();
+      if(a.href!==location.origin+"/path/docs#where" || a.getAttribute("href")!=="docs#where")throw 2;
+      a.href="javascript:never";
+      if(a.href!=="javascript:never")throw 3;
+      document.getElementById("x").textContent="ok";
+    </script>"#,
+    );
+}

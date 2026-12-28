@@ -1784,6 +1784,11 @@ the form or submitter a control belongs to, is followed as a
 navigation the document chose ("Navigation and windows"), not one the
 person did.
 
+An HTML anchor written by a script or with an edited href, target or
+rel remains the document's choice even after a fresh layout. This
+also applies to links under a changed base. td-web sends these with
+public reach and without Strict cookies, even to the page's own site.
+
 ### Form state
 
 The current td-js-web binding accepts host-admitted public page keys
@@ -2014,8 +2019,10 @@ A navigation a script starts (setting `location`, a form's `submit()`,
 a synthetic click on a link, `history` traversal) is chosen by the
 document, not the person (td-web/DESIGN.md §4, "Reach"): its cookies go
 in the cross-site context, never `Strict`, unless its target is the
-page's own site; it is sent `public` unless it stays on the page's host
-and the page itself was answered from a local-network address
+page's own site and the link has no script edits. An edited link
+always uses `public` reach. Other requests use `public` unless they
+stay on the page's host and the page itself was answered from a
+local-network address
 ("Fetch", "Reach"). `window.open`, and anything else that opens a tab,
 needs the page's transient user activation; without it nothing opens.
 A tab so opened is opened without an opener: `window.open` returns

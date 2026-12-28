@@ -35,6 +35,7 @@ impl Builder<'_> {
             template_contents: None,
             html_integration: e.html_integration,
             duplicate_attributes: e.duplicate_attributes,
+            edited_link: e.edited_link,
         };
         self.allocate(NodeKind::Element(e))
     }

@@ -1184,6 +1184,14 @@ trusted non-bubbling error in a later task on the deadline heap. The
 creation and start flags are private to the wrapper. Fragment markup
 and moved parser scripts never take this path.
 
+HTMLAnchorElement reflects href, target and rel. The href getter
+and string conversion resolve against the live judged base, falling
+back to the attribute text for an unsupported reference or absent
+base. A missing href reads as the empty string. No edit fetches or
+follows a reference. The HTML tree keeps the edit for the browser's
+navigation decision, even when the address goes back to its old value.
+Moving or replacing the governing base marks all links as edited.
+
 The exclusions in `dom/nodes.rs` and `dom/markup.rs` throw TypeError.
 They cover resource and routing attributes, nonces and policy inputs.
 Input type, autocomplete, private input names and input value attributes
@@ -1406,8 +1414,11 @@ The binding inspects the detached result, including all template
 contents, before a single checked tree edit. It rejects the whole
 fragment with TypeError for an HTML form or a resource, navigation
 or form-routing attribute listed in `dom/markup.rs`. This includes
-href, src, srcset, XLink href, http-equiv, action, form and
-formaction. It does not examine CSS for URLs. The browser restricts
+src, srcset, XLink href, http-equiv, action, form and formaction.
+Only HTML anchors may carry href and target. They may carry rel
+too. A fragment gives those anchors the same navigation restrictions
+as a script edit. The binding does not examine CSS for URLs.
+The browser restricts
 stylesheet requests to its startup pass over the first snapshot.
 Style elements in that snapshot can import CSS only under the same
 policy as other inline elements. Style attributes issue no requests.
@@ -1417,7 +1428,7 @@ attributes are inert, even if moved. Only the original queue runs.
 As for other structural edits, removing a node or changing which
 node comes first with an id can affect a form owner or the document
 base. The browser rebuilds these from the snapshot, rechecks the
-hit path and link address, and cancels a pending control activation
+hit path and link authority, and cancels a pending control activation
 on a changed tree. The binding grants no activation.
 
 Rejected inserts discard every private node without publishing

@@ -213,3 +213,17 @@ fn copying_reports_a_lost_selection() {
     assert!(choose(&mut a, 0).copies.is_empty());
     assert!(a.status_text().starts_with("selection changed"));
 }
+
+#[test]
+fn anchor_links_saved_from_the_menu_use_document_authority() {
+    let temp = home();
+    let (mut a, table) = scripts::script_link(
+        "<a href=/b>go</a><script>document.querySelector('a').rel='noopener'</script>",
+    );
+    a.home = Some(temp.to_path_buf());
+    let at = point(&a, 0, 1);
+    context(&mut a, at);
+    choose(&mut a, 3);
+    let _ = save_done(&mut a);
+    scripts::assert_script_link(&table);
+}

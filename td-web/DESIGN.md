@@ -487,9 +487,11 @@ multicast and unspecified destinations. td-web further splits requests
 by who chose them:
 
 - A **navigation** is a request the person chose: an address typed or
-  pasted, a link activated, a reload, a history step. It is sent as an
-  ordinary request, so it may reach a host on the local network (a
+  pasted, an unedited link activated, a reload, a history step. It is
+  sent as an ordinary request, so it may reach a host on the local network (a
   router's page, a printer's).
+- A **script-edited link** is the document's choice (§10, "Links").
+  It uses `public` reach even on its own host.
 - A **redirect hop** keeps its navigation's reach only when it stays on
   the same host as the URL that redirected, whatever its scheme or port
   (`td_url::Url::same_host`): a device's `http` page sending the browser
@@ -1192,9 +1194,10 @@ cookies. A request sends `Strict` cookies when the person chose it or
 the target's own site led to it, a site being a scheme and a host, as
 HTML's same site is: an address typed, or given on the command line
 or the control seam (§8), a reload, a history step and `Ctrl+S` are the
-person's choice, and a link or picture followed from a page of the target's site, and the page's own
-site's subresources, are that site's. A
-link from another site's page or from td-web's own, a link another
+person's choice. An unedited link or picture followed from a page of
+the target's site and the page's own site's subresources are that
+site's. A script-edited link even to the same site, a link from
+another site's page or from td-web's own, a link another
 program hands td-web through the portal (§7), which may be a mail's or
 an untrusted application's, a redirect hop to another site than the
 hop before it, and any hop after that one, send `Lax` and `None` ones
@@ -1764,8 +1767,8 @@ OpenURI (`session_link.rs`), and the compositor asks the person on a card
 of its own before a terminal opens (`td-compositor/DESIGN.md`, "Opening a
 session from a link"). Only what the person does hands one over: a link in
 the page followed by pointer or key, with any button or modifier and
-whatever its `target`, or an address typed. A script, a form, a refresh, a
-redirect and a subresource never do, nor does a link the portal gave td-web
+whatever its `target`, or an address typed. A script-edited link,
+a script, a form, a refresh, a redirect and a subresource never do, nor does a link the portal gave td-web
 or an address on its command line, since another program can be behind both;
 for those the scheme is one td-web does not open. What the control seam does
 (§8, "Driving") is another program's too: its `open`, its keys and its
@@ -3308,8 +3311,10 @@ for its answer. A changed document gets a fresh snapshot and layout.
 The window drops stale focus, selection and find positions and keeps
 form edits by node identity. A link or control must lie on the hit
 path at both dispatch and activation, except for label forwarding
-("Form controls"). A changed link target or base,
-a changed tree for a control, or `preventDefault` cancels the action.
+("Form controls"). An edited anchor on the same hit path can follow
+its new destination as the document's choice. A changed fallback
+address during a click, a changed tree for a control, or
+`preventDefault` cancels the action.
 Writes only to public values preserve submit and public checkbox clicks
 when the hit still matches. An explicit request made by clicking the
 current editor in this case retains the editor until the request is
@@ -5385,13 +5390,24 @@ generated text is in the `Tab` ring (scrolled to by its line), a point
 on generated text in a link is that link's, and its focus marks the
 generated text with the rest of the link.
 
+**Script-edited links.** HTML anchors built by script, including
+fragment markup, and those with an edited href, target or rel keep
+that fact in the published tree. A change of governing base marks
+all links, as does a current history address different from the
+fetched address. Reader view transfers the mark to its own anchor
+as `data-td-edited-link`. Only a reader view uses this attribute.
+Pointer, keyboard, menu, desktop, Save link and background tab
+requests all use the document's authority. They exclude Strict
+cookies (§6), use public reach (§4) and cannot hand a terminal
+session to the desktop (§7). An unsupported scheme opens nothing.
+
 **Links** are `a` and `area` elements with an `href` (td-dom's rule),
 joined against the page's base: the first `<base href>` in tree order,
 joined against the page's address, else that address. On a page with
 script the element is joined, and judged, once: when it comes to be the
 first, against the address the page has then (HTML, "frozen base URL"); a
-script can write no `href`. A move in the page's history leaves it, and
-all the page names, where it was, and loads nothing again. Another base,
+script cannot write the base element's `href`. A move in the page's
+history leaves it, and all the page names, where it was, and loads nothing again. Another base,
 if its text is the same too, drops the sheets, as a changed sheet link
 does, and loads pictures, fonts and icons again. Without a `base`
 element links and forms are joined against the address now, and what the

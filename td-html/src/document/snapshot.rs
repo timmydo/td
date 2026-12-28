@@ -100,6 +100,7 @@ impl MutableDocument {
             nodes: BudgetVec::new(memory)?,
             blocks: None,
             projection: None,
+            edited_base: doc.edited_base,
             generations,
             root: doc.root,
             quirks: doc.quirks,
