@@ -1631,6 +1631,14 @@ pub const TD_PDF_CARD_READY_MARKER: &str = "TD-PDF-CARD-READY";
 // `org.td.pdf.*` intake, td-pdf-view's window shows it, td-open was answered
 // 0 and the portal's log records it opened for pdf.
 pub const TD_PDF_OPENED_MARKER: &str = "TD-PDF-OPENED";
+// Printed by the `session-link-evidence` unit once the question a
+// `td-mux://` link given to td-open raised, through the portal, would take a
+// key: the host then presses `1`, as for the card above.
+pub const TD_SESSION_CARD_READY_MARKER: &str = "TD-SESSION-CARD-READY";
+// Printed by the `session-link-evidence` unit once that link, agreed to, has
+// the human's `td-mux connect` running in a terminal window of its own and
+// the portal's log records it opened.
+pub const TD_SESSION_OPENED_MARKER: &str = "TD-SESSION-OPENED";
 // Printed by the `web-link-evidence` unit under the autotest token once a
 // link the human's own process asked the portal to give td-web
 // (`td-open --with web`) was routed to td-web's bus name beside Firefox's,
@@ -1746,7 +1754,8 @@ pub const TD_FIREFOX_FILE_CHOOSER_FOCUSED_MARKER: &str = "TD-FIREFOX-FILE-CHOOSE
 pub const TD_FIREFOX_FILE_CHOOSER_MARKER: &str = "TD-FIREFOX-FILE-CHOOSER-OK bytes=23";
 /// Selects the physical-input oracle without changing an ordinary Firefox boot.
 pub const FIREFOX_INPUT_CMDLINE_TOKEN: &str = "td.firefox-input=1";
-// Asks for the PDF open-with oracle (`pdf-open-evidence`): only a boot whose
+// Asks for the two oracles of the open-with card (`pdf-open-evidence`, then
+// `session-link-evidence`): only a boot whose
 // host presses the card's key when it is ready appends it, so no other boot
 // leaves a card waiting for a person.
 pub const PDF_OPEN_CMDLINE_TOKEN: &str = "td.pdf-open=1";

@@ -361,6 +361,8 @@ const TD_WEB_LINK_MARKER: &str = td_recipe::shared::TD_WEB_LINK_MARKER;
 const TD_PDF_BOOT_MARKER: &str = td_recipe::shared::TD_PDF_BOOT_MARKER;
 const TD_PDF_CARD_READY_MARKER: &str = td_recipe::shared::TD_PDF_CARD_READY_MARKER;
 const TD_PDF_OPENED_MARKER: &str = td_recipe::shared::TD_PDF_OPENED_MARKER;
+const TD_SESSION_CARD_READY_MARKER: &str = td_recipe::shared::TD_SESSION_CARD_READY_MARKER;
+const TD_SESSION_OPENED_MARKER: &str = td_recipe::shared::TD_SESSION_OPENED_MARKER;
 const PDF_OPEN_CMDLINE_TOKEN: &str = td_recipe::shared::PDF_OPEN_CMDLINE_TOKEN;
 const VGEM_DMABUF_CMDLINE_TOKEN: &str = td_recipe::shared::VGEM_DMABUF_CMDLINE_TOKEN;
 const TD_APPLICATIONS_PLACED_MARKER: &str = td_recipe::shared::TD_APPLICATIONS_PLACED_MARKER;
@@ -718,6 +720,8 @@ struct ConsoleEvidence {
     /// The open evidence asked the host for the card's key.
     td_pdf_card_ready: bool,
     td_pdf_opened: bool,
+    td_session_card_ready: bool,
+    td_session_opened: bool,
     td_applications_placed: bool,
     persist_write: bool,
     persist_read: bool,
@@ -1219,7 +1223,8 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
 
     let healthy_tokens =
         format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token} {PERSIST_READ_CMDLINE_TOKEN}");
-    // This boot alone asks for the PDF open evidence: it has no Firefox input
+    // This boot alone asks for the open-with card's evidence, a PDF's and then
+    // a session link's: it has no Firefox input
     // for the open-with card to take keys from, and its host presses the
     // card's key when the guest says the card is ready.
     let pdf_open_tokens = td_engine::allocation::format_in(
@@ -1256,6 +1261,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     )?;
     // After the boot's general proof, so a failure there is named as itself.
     require_pdf_opened(runner.admission, &healthy_candidate)?;
+    require_session_opened(runner.admission, &healthy_candidate)?;
     require_selected_deployment(
         &healthy_candidate,
         td_boot_protocol::SELECTED_CURRENT_MARKER,
@@ -2200,6 +2206,34 @@ fn require_pdf_opened(admission: &Alloc, result: &BootResult) -> Result<(), Stri
              pdf-open-evidence's own line says which. Last serial output:\n{}",
             said(result.evidence.td_pdf_card_ready),
             said(result.evidence.td_pdf_opened),
+            ConsoleLines(last_lines(&result.console, 80))
+        ),
+    )
+    .unwrap_or_default())
+}
+
+/// A link to a terminal session given to td-open, in the same boot:
+/// the question took the host's key, and td-mux then ran with the link in a
+/// terminal of its own.
+fn require_session_opened(admission: &Alloc, result: &BootResult) -> Result<(), String> {
+    if result.evidence.td_session_card_ready && result.evidence.td_session_opened {
+        return Ok(());
+    }
+    let said = |seen| if seen { "seen" } else { "absent" };
+    // Refused, the complaint is empty, which still fails the boot.
+    Err(td_engine::allocation::format_in(
+        admission,
+        format_args!(
+            "the session link evidence was incomplete: question marker \
+             {TD_SESSION_CARD_READY_MARKER:?} {}, opened marker \
+             {TD_SESSION_OPENED_MARKER:?} {}. Without the first, td-open did not \
+             hand the portal the td-mux:// link, or the compositor never put a \
+             settled question up. Without the second, the key the host pressed did \
+             not answer it, td-authd did not start td-mux with the link in a \
+             terminal, or the portal's log did not record it opened; \
+             session-link-evidence's own line says which. Last serial output:\n{}",
+            said(result.evidence.td_session_card_ready),
+            said(result.evidence.td_session_opened),
             ConsoleLines(last_lines(&result.console, 80))
         ),
     )
@@ -6831,6 +6865,8 @@ fn evidence_marker_max_len(target: &[u8]) -> usize {
         exact_line_window(TD_PDF_BOOT_MARKER),
         exact_line_window(TD_PDF_CARD_READY_MARKER),
         exact_line_window(TD_PDF_OPENED_MARKER),
+        exact_line_window(TD_SESSION_CARD_READY_MARKER),
+        exact_line_window(TD_SESSION_OPENED_MARKER),
         exact_line_window(TD_APPLICATIONS_PLACED_MARKER),
         SYSTEM_PERSIST_WRITE_MARKER.len(),
         SYSTEM_PERSIST_READ_MARKER.len(),
@@ -7461,6 +7497,11 @@ fn latch_console_evidence_from(
         (&mut evidence.td_pdf_running, TD_PDF_BOOT_MARKER),
         (&mut evidence.td_pdf_card_ready, TD_PDF_CARD_READY_MARKER),
         (&mut evidence.td_pdf_opened, TD_PDF_OPENED_MARKER),
+        (
+            &mut evidence.td_session_card_ready,
+            TD_SESSION_CARD_READY_MARKER,
+        ),
+        (&mut evidence.td_session_opened, TD_SESSION_OPENED_MARKER),
     ] {
         latch_line_marker(seen, buf, marker.as_bytes(), starts_at_stream_boundary);
     }
@@ -11877,6 +11918,8 @@ mod tests {
             TD_PDF_BOOT_MARKER,
             TD_PDF_CARD_READY_MARKER,
             TD_PDF_OPENED_MARKER,
+            TD_SESSION_CARD_READY_MARKER,
+            TD_SESSION_OPENED_MARKER,
             TD_APPLICATIONS_PLACED_MARKER,
         ]
     }
@@ -13697,6 +13740,11 @@ mod tests {
         assert!(require_pdf_opened(&TEST_ADMISSION, &result).is_err());
         result.evidence.td_pdf_opened = true;
         assert!(require_pdf_opened(&TEST_ADMISSION, &result).is_ok());
+        assert!(require_session_opened(&TEST_ADMISSION, &result).is_err());
+        result.evidence.td_session_card_ready = true;
+        assert!(require_session_opened(&TEST_ADMISSION, &result).is_err());
+        result.evidence.td_session_opened = true;
+        assert!(require_session_opened(&TEST_ADMISSION, &result).is_ok());
         result.evidence.td_pdf_card_ready = false;
         assert!(require_pdf_opened(&TEST_ADMISSION, &result).is_err());
     }

@@ -354,11 +354,12 @@ pub(super) fn boot(
     let mut bytes = Vec::new();
     let mut file = None;
     let mut restart = None;
-    // Owed once, and only to a plan that asked for the PDF open evidence.
+    // Owed once each, and only to a plan that asked for the card's evidence.
     let mut pdf_card_owed = plan
         .extra_append
         .split_ascii_whitespace()
         .any(|token| token == PDF_OPEN_CMDLINE_TOKEN);
+    let mut session_card_owed = pdf_card_owed;
     let mut shell = plan.shell.map(serial_shell::SerialShell::new);
     let mut screens = match plan.screens {
         Some(steps) => Some(guest_screens::ScreenSteps::new(
@@ -444,6 +445,11 @@ pub(super) fn boot(
         if evidence.td_pdf_card_ready && pdf_card_owed {
             native_input::key(admission, &tx, &keyboard, &["1"], end)?;
             pdf_card_owed = false;
+        }
+        // And the question a session's link raises after it, agreed to.
+        if evidence.td_session_card_ready && session_card_owed {
+            native_input::key(admission, &tx, &keyboard, &["1"], end)?;
+            session_card_owed = false;
         }
         if let Some(asked) = restart {
             setup_input::restart_progress(&evidence, asked, Instant::now())?;

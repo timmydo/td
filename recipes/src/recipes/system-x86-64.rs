@@ -35,9 +35,10 @@ use crate::shared::{
     TD_NEWS_NAME, TD_PDF_BOOT_MARKER, TD_PDF_CARD_READY_MARKER, TD_PDF_ENTRY, TD_PDF_NAME,
     TD_PDF_OPENED_MARKER, TD_PORTAL_REQUEST_RUNTIME_MARKER, TD_PORTAL_RUNTIME_MARKER,
     TD_PORTAL_UNAVAILABLE_RUNTIME_MARKER, TD_SANDBOX_ACCOUNT_MARKER, TD_SANDBOX_KERNEL_MARKER,
-    TD_SETUP_LIVE_MARKER, TD_SOFTWARE_INSTALL_MARKER, TD_TXT_RUNTIME_MARKER,
-    TD_UTIL_RUNTIME_MARKER, TD_WEB_BOOT_MARKER, TD_WEB_ENTRY, TD_WEB_LINK_MARKER,
-    TD_WEB_LINK_TARGET, TD_WEB_NAME, UUTILS_RUNTIME_MARKER, VGEM_DMABUF_CMDLINE_TOKEN,
+    TD_SESSION_CARD_READY_MARKER, TD_SESSION_OPENED_MARKER, TD_SETUP_LIVE_MARKER,
+    TD_SOFTWARE_INSTALL_MARKER, TD_TXT_RUNTIME_MARKER, TD_UTIL_RUNTIME_MARKER, TD_WEB_BOOT_MARKER,
+    TD_WEB_ENTRY, TD_WEB_LINK_MARKER, TD_WEB_LINK_TARGET, TD_WEB_NAME, UUTILS_RUNTIME_MARKER,
+    VGEM_DMABUF_CMDLINE_TOKEN,
 };
 use crate::types::{Recipe, Step};
 use td_engine::allocation;
@@ -473,6 +474,15 @@ const WEB_LINK_ATTEMPTS: u32 = 10;
 /// and the portal log, as web-link-evidence reads it.
 const PDF_CARD_ATTEMPTS: u32 = 30;
 const PDF_OPEN_ATTEMPTS: u32 = 30;
+/// How often session-link-evidence reads the layout, a second apart: for the
+/// question to be up and settled, then for the terminal, td-mux and the
+/// portal's log.
+const SESSION_CARD_ATTEMPTS: u32 = 30;
+const SESSION_OPEN_ATTEMPTS: u32 = 30;
+/// Written once session-link-evidence has passed or failed, which the
+/// greeter of the boot that asked for it waits for.
+const SESSION_LINK_DONE_PATH: &str = "/run/td-session-link-done";
+const SESSION_OPEN_LOG: &str = "/run/td-session-link-evidence.log";
 /// The one-page PDF pdf-open-evidence asks the portal to open, line by line
 /// with its exact cross-reference offsets: a blue square on a 200-point
 /// page, which td-pdf-view opens and titles by its name.
@@ -1842,6 +1852,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "firefox-evidence",
     "terminal-authority-evidence",
     "firefox-input",
+    "session-link-evidence",
     "firefox-soak",
     "bootsuccess",
     "bootfail",
@@ -3315,6 +3326,27 @@ fn build_desktop_td_svc_conf() -> String {
          requires=terminal-authority-evidence\n\
          restart=never\n\
          \n\
+         # A link to a terminal session the human's own process asks the\n\
+         # portal to open, on the boot whose host answers the card\n\
+         # (td-mux/DESIGN.md): news's td-open hands the portal the link, the\n\
+         # portal has the compositor ask, and once the question would take a\n\
+         # key the card-ready line asks the host for `1`. Then `td-mux\n\
+         # connect` runs with that link, as the human, in one terminal window\n\
+         # more, td-open is answered 0, and the portal's log records it\n\
+         # opened. The human's ssh configuration names this machine, whose key\n\
+         # they do not know yet: ssh must stand at its question about it, on\n\
+         # /dev/tty, which it has only in a terminal of its own. Nobody\n\
+         # answers, so it logs in nowhere. The unit waits for Firefox's own\n\
+         # evidence, which counts on where its window and the one terminal\n\
+         # are. The greeter waits for the last line, passed or failed.\n\
+         [session-link-evidence]\n\
+         type=daemon\n\
+         unless-exists={applications_on_demand}\n\
+         exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {pdf_open_token} \"*) :;; *) exit 0;; esac; layout() {{ /bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1; }}; terminals() {{ layout | /bin/grep -c \"{window_record}td-term \"; }}; fail() {{ /bin/td-util printf \"session-link-evidence: %s: %s\\n\" \"$1\" \"$2\"; /bin/echo failed > {session_link_done}; exit 1; }}; n=0; while [ \"$(/bin/td-util cat {firefox_completion_path} 2>/dev/null)\" != {firefox_completion} ]; do n=$((n+1)); [ \"$n\" -lt {firefox_input_evidence_wait} ] || fail \"Firefox was not ready\" \"$(layout)\"; /bin/td-util sleep 1; done; before=$(terminals); home=$(/bin/td-login exec-primary -- /bin/printenv HOME) && /bin/td-login exec-primary -- /bin/sh -c \"umask 077; /bin/mkdir -p $home/.ssh; echo Host localhost > $home/.ssh/config\" || fail \"no ssh configuration\" \"$home\"; package=$(/bin/rg -o -r \"\\$1\" \"^{news_name}\\t(.+)$\" /etc/td-applications.tsv) || fail \"no package\" {news_name}; /bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" td-mux://localhost/boot > {session_open_log} 2>&1 & opener=$!; n=0; until layout | /bin/grep -qx \"open-with shown=yes rows=session settled=yes\"; do n=$((n+1)); [ \"$n\" -lt {session_card_attempts} ] || fail \"no settled question\" \"$(layout; /bin/cat {session_open_log}; /bin/rg -F TD-PORTAL-OPEN-URI {portal_service_log})\"; /bin/td-util sleep 1; done; /bin/echo {session_card_marker}; n=0; until connect=$(/bin/rg -la \"^/bin/td-mux\\x00connect\\x00--hold\\x00td-mux://localhost/boot\\x00\" /proc/[0-9]*/cmdline 2>/dev/null); asks=$(/bin/rg -la \"^ssh\\x00-t\\x00-o\\x00RemoteCommand=td-mux open boot\\x00--\\x00localhost\\x00\" /proc/[0-9]*/cmdline 2>/dev/null); /bin/rg -q \"^Uid:\\t{session_uid}\\t{session_uid}\\t{session_uid}\\t{session_uid}$\" \"${{connect%/cmdline}}/status\" 2>/dev/null && /bin/ls -l \"${{asks%/cmdline}}/fd\" 2>/dev/null | /bin/grep -q \" /dev/tty$\" && [ \"$(terminals)\" -gt \"$before\" ] && /bin/rg -qF \"TD-PORTAL-OPEN-URI app=- scheme=td-mux handler=- response=0 outcome=opened\" {portal_service_log}; do n=$((n+1)); [ \"$n\" -lt {session_open_attempts} ] || fail \"no terminal of the session\" \"$(layout; /bin/rg -F TD-PORTAL-OPEN-URI {portal_service_log})\"; /bin/td-util sleep 1; done; wait \"$opener\" || fail \"td-open was refused\" \"$(/bin/cat {session_open_log})\"; /bin/echo {session_opened_marker}; /bin/echo opened > {session_link_done}'\n\
+         after=pdf-open-evidence,firefox-evidence,terminal-authority-evidence,sshd\n\
+         requires=pdf-open-evidence\n\
+         restart=never\n\
+         \n\
          # The staged input marker is private coordination, not success. Only\n\
          # this unit publishes the completion the greeter accepts, after the\n\
          # same Firefox process, D-Bus connections and Wayland connection survive\n\
@@ -3489,6 +3521,13 @@ fn build_desktop_td_svc_conf() -> String {
         fetch_evidence = svc_timeouts::FETCH_EVIDENCE,
         pdf_card_marker = TD_PDF_CARD_READY_MARKER,
         pdf_opened_marker = TD_PDF_OPENED_MARKER,
+        session_card_marker = TD_SESSION_CARD_READY_MARKER,
+        session_opened_marker = TD_SESSION_OPENED_MARKER,
+        session_link_done = SESSION_LINK_DONE_PATH,
+        session_uid = UI_UID,
+        session_open_log = SESSION_OPEN_LOG,
+        session_card_attempts = SESSION_CARD_ATTEMPTS,
+        session_open_attempts = SESSION_OPEN_ATTEMPTS,
         pdf_open_token = PDF_OPEN_CMDLINE_TOKEN,
         pdf_open_file = PDF_OPEN_FILE,
         pdf_open_document = QuotedLines(PDF_OPEN_DOCUMENT),
@@ -5193,6 +5232,8 @@ fn build_profile(sys: &SystemDef) -> String {
          case \"$wait\" in ''|*[!0-9]*|0) wait=1;; esac; \
          input_required=0; case \" $(/bin/td-util cat /proc/cmdline) \" in \
          *\" {firefox_input_cmdline_token} \"*) input_required=1;; esac; \
+         session_done=/proc/cmdline; case \" $(/bin/td-util cat /proc/cmdline) \" in \
+         *\" {PDF_OPEN_CMDLINE_TOKEN} \"*) session_done={SESSION_LINK_DONE_PATH};; esac; \
          n=0; firefox_wait=0; while [ \"$n\" -lt \"$wait\" ]; do \
          status=$(/bin/td-util cat {HEALTH_RECORD} 2>/dev/null); \
          firefox=$(/bin/td-util cat {firefox_evidence_path} 2>/dev/null); \
@@ -5201,7 +5242,8 @@ fn build_profile(sys: &SystemDef) -> String {
          input=$(/bin/td-util cat {firefox_input_completion_path} 2>/dev/null); \
          [ \"$input\" = {firefox_input_completion} ] && input_ok=1; fi; \
          [ \"$status\" = {HEALTH_RECORD_SUCCESS} ] && [ \"$firefox\" = {firefox_evidence} ] && \
-         [ \"$firefox_complete\" = {firefox_completion} ] && [ \"$input_ok\" = 1 ] && [ -f {SANDBOX_COMPLETION_PATH} ] && break; \
+         [ \"$firefox_complete\" = {firefox_completion} ] && [ \"$input_ok\" = 1 ] && [ -f {SANDBOX_COMPLETION_PATH} ] && \
+         [ -f \"$session_done\" ] && break; \
          if [ \"$status\" = {HEALTH_RECORD_SUCCESS} ]; then \
          firefox_wait=$((firefox_wait+1)); \
          [ \"$firefox_wait\" -ge {firefox_greeter_wait} ] && break; fi; \
@@ -9408,10 +9450,19 @@ td_login() {
             assert!(!tls_ready.contains(forbidden));
         }
         let jail_authority = include_str!("../../../td-jail/src/authority.rs");
-        assert!(jail_authority.contains("FIREFOX_AUTOTEST_POLICY"));
-        assert!(jail_authority.contains(r#""{\"policies\":{\"Certificates\":{\"Install\":["#));
-        assert!(jail_authority.contains("\\\"/etc/firefox/policies/td-firefox-autotest-ca.pem\\\""));
-        assert!(jail_authority.contains(r#""]}}}\n","#));
+        // td-jail starts Firefox with this policy and no other, and its
+        // refusal reaches no log.
+        let jail_policy: String = jail_authority
+            .split_once("const FIREFOX_AUTOTEST_POLICY: &str = concat!(\n")
+            .and_then(|(_, rest)| rest.split_once("\n);"))
+            .map_or("", |(policy, _)| policy)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+            .collect();
+        assert_eq!(
+            jail_policy.replace("\\\"", "\"").replace("\\n", "\n"),
+            FIREFOX_TLS_POLICY
+        );
         let firefox_probe = include_str!("../../../td-jail/src/firefox.rs");
         assert!(firefox_probe.contains(&format!(
             "const DOWNLOAD_NAME: &str = \"{FIREFOX_DOWNLOAD_NAME}\";"
@@ -11198,6 +11249,7 @@ td_login() {
                                     | "web-link-evidence"
                                     | "pdf"
                                     | "pdf-open-evidence"
+                                    | "session-link-evidence"
                                     | "shell-workspace"
                             ) =>
                     {
@@ -11238,6 +11290,7 @@ td_login() {
             "pdf",
             "pdf-evidence",
             "pdf-open-evidence",
+            "session-link-evidence",
         ];
         expected.sort();
         assert_eq!(skipped, expected);
@@ -11822,6 +11875,15 @@ td_login() {
                 vec!["firefox-evidence", "placement-evidence"],
             ),
             ("firefox-input", vec!["terminal-authority-evidence"]),
+            (
+                "session-link-evidence",
+                vec![
+                    "pdf-open-evidence",
+                    "firefox-evidence",
+                    "terminal-authority-evidence",
+                    "sshd",
+                ],
+            ),
             ("firefox-soak", vec!["firefox-input"]),
             (
                 "bootsuccess",
@@ -12033,6 +12095,58 @@ td_login() {
         // The card's reads, the window's and the log's, a second apart, with
         // the per-read work's headroom.
         assert!((PDF_CARD_ATTEMPTS + PDF_OPEN_ATTEMPTS * 2) * 2 <= svc_timeouts::PDF_OPEN_EVIDENCE);
+    }
+
+    /// A session's link is followed from td-open to td-mux in a
+    /// terminal, only under both tokens and once Firefox's own evidence has
+    /// ended; the greeter of that boot, and of no other, waits for it to be
+    /// decided.
+    #[test]
+    fn a_session_link_goes_from_td_open_to_td_mux() {
+        let exec = unit_key("session-link-evidence", "exec").unwrap_or_default();
+        let mut at = 0;
+        for part in [
+            format!("*\" {AUTOTEST_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac;"),
+            format!("*\" {PDF_OPEN_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac;"),
+            format!("cat {FIREFOX_COMPLETION_PATH} 2>/dev/null)\" != {FIREFOX_COMPLETION} ]"),
+            "before=$(terminals);".to_string(),
+            "echo Host localhost > $home/.ssh/config".to_string(),
+            format!(
+                "/files/bin/td-open\" td-mux://localhost/boot > {SESSION_OPEN_LOG} 2>&1 & opener=$!;"
+            ),
+            "/bin/grep -qx \"open-with shown=yes rows=session settled=yes\"".to_string(),
+            format!("/bin/echo {TD_SESSION_CARD_READY_MARKER};"),
+            r"^/bin/td-mux\x00connect\x00--hold\x00td-mux://localhost/boot\x00".to_string(),
+            r"^ssh\x00-t\x00-o\x00RemoteCommand=td-mux open boot\x00--\x00localhost\x00".to_string(),
+            format!(r"^Uid:\t{UI_UID}\t{UI_UID}\t{UI_UID}\t{UI_UID}$"),
+            "\"${connect%/cmdline}/status\"".to_string(),
+            "\"${asks%/cmdline}/fd\" 2>/dev/null | /bin/grep -q \" /dev/tty$\"".to_string(),
+            "[ \"$(terminals)\" -gt \"$before\" ]".to_string(),
+            "app=- scheme=td-mux handler=- response=0 outcome=opened".to_string(),
+            "wait \"$opener\" || fail ".to_string(),
+            format!("/bin/echo {TD_SESSION_OPENED_MARKER};"),
+            format!("/bin/echo opened > {SESSION_LINK_DONE_PATH}'"),
+        ] {
+            let rest = exec.get(at..).unwrap_or_default();
+            let found = rest.find(&part);
+            assert!(found.is_some(), "{part}: {rest}");
+            at += found.unwrap_or_default() + part.len();
+        }
+        assert!(exec.contains(&format!(
+            "/bin/echo failed > {SESSION_LINK_DONE_PATH}; exit 1;"
+        )));
+        // The host's key must find the PDF's card gone.
+        assert_eq!(
+            unit_key("session-link-evidence", "requires").as_deref(),
+            Some("pdf-open-evidence")
+        );
+        let profile = build_profile(&SYSTEM);
+        assert!(profile.contains(&format!(
+            "*\" {PDF_OPEN_CMDLINE_TOKEN} \"*) session_done={SESSION_LINK_DONE_PATH};; esac;"
+        )));
+        let waits = u32::from(FIREFOX_INPUT_EVIDENCE_WAIT_ITERATIONS)
+            + (SESSION_CARD_ATTEMPTS + SESSION_OPEN_ATTEMPTS) * 2;
+        assert!(waits < u32::from(APPLICATION_GREETER_WAIT_ITERATIONS));
     }
 
     /// The dmabuf probe runs only under both tokens, as root, from the test
@@ -17256,7 +17370,7 @@ td_login() {
                     "[ \"$input\" = {FIREFOX_INPUT_COMPLETION} ] && input_ok=1"
                 ))
                 && profile.contains(&format!(
-                    "[ \"$status\" = td-boot-success-v1 ] && [ \"$firefox\" = {FIREFOX_EVIDENCE} ] && [ \"$firefox_complete\" = {FIREFOX_COMPLETION} ] && [ \"$input_ok\" = 1 ] && [ -f {SANDBOX_COMPLETION_PATH} ] && break"
+                    "[ \"$status\" = td-boot-success-v1 ] && [ \"$firefox\" = {FIREFOX_EVIDENCE} ] && [ \"$firefox_complete\" = {FIREFOX_COMPLETION} ] && [ \"$input_ok\" = 1 ] && [ -f {SANDBOX_COMPLETION_PATH} ] && [ -f \"$session_done\" ] && break"
                 )),
             "Firefox evidence must be exact without controlling deployment health"
         );
