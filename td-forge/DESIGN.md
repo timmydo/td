@@ -1587,15 +1587,22 @@ result still tells the author something. A check that no connected builder
 took goes on too, and so does a push's own that the operator retried.
 
 An endpoint hands out no full check in the moments when that would keep the
-line back for the length of one: while a branch of the line or of a group
-has passed and is about to land, and while an approved branch that a review
-allows is not yet prepared on the current main, or on the PR below, though
-nothing blocks that. The first would leave a builder busy when the next
-group can start; the second would check one branch alone that goes with the
-others. A line whose check merely runs keeps no other builder idle, and
-result checks and a retry pinned to one connection go on. So that a landing or a
-preparation that hangs stops no checks, each endpoint waits at most two
-minutes on one main. The commands do not ask again and do not wait.
+line back for the length of one:
+
+- while a branch of the line or of a group has passed and is about to land,
+  which would leave a builder busy when the next group can start;
+- while all that the next group waits for are checks that end in seconds, be
+  it a result check or the full check of a branch that changes documents only
+  ([the small slot](#the-small-slot)), for the same reason;
+- while an approved branch that a review allows is not yet prepared on the
+  current main, or on the PR below, though nothing blocks that. Else one
+  branch would be checked alone that goes with the others.
+
+A line with a longer check that runs keeps no other builder idle, and result
+checks, a retry pinned to one connection and, in the second case, a small slot
+go on. So that a landing, a preparation or a short check that hangs stops no
+others, each endpoint waits at most two minutes on one main. The commands do
+not ask again and do not wait.
 
 A candidate whose check cannot be handed out for a reason of its own, as
 where a pack is missing, keeps nobody back: the endpoint says so on stderr,

@@ -166,6 +166,9 @@ pub(super) struct Plan {
     lack: Option<Lack>,
     /// Some of the line land or are prepared now, which takes seconds.
     pub(super) settling: bool,
+    /// Where all that the line waits for are checks that may end as soon: the
+    /// candidates whose full check runs. Of documents only, it does.
+    brief: Option<Vec<[u8; 32]>>,
     /// An update waits for the running full checks, and no other starts.
     restart: bool,
 }
@@ -404,11 +407,24 @@ impl Plan {
                 })
             })?;
         }
+        let mut under_way = false;
+        let mut brief = Some(Vec::new());
+        for (mark, doing) in group::under_way(items, marks).filter(|_| landing) {
+            under_way = true;
+            match (doing, mark.ticket, &mut brief) {
+                (group::Doing::Full, Some(ticket), Some(brief)) => {
+                    td_alloc::push_in(admission, brief, ticket).map_err(short)?;
+                }
+                (group::Doing::Result | group::Doing::Lands, ..) => {}
+                _ => brief = None,
+            }
+        }
         let mut plan = Self {
             steps: Vec::new(),
             why: Vec::new(),
             above: Vec::new(),
-            under_way: landing && group::under_way(items, marks),
+            under_way,
+            brief: brief.filter(|_| under_way),
             // As `group::next` has it.
             paused: paused && marks.iter().filter(in_line).any(|m| m.group.is_some()),
             lack: marks.iter().filter(in_line).find_map(|m| m.lack),
@@ -483,6 +499,7 @@ impl Plan {
             paused: false,
             lack: None,
             settling: false,
+            brief: None,
             restart: false,
         })
     }
@@ -540,6 +557,23 @@ impl Plan {
     /// Whether it is a check of the line that others of the line hold up.
     pub(super) fn waits(&self, step: &Step) -> bool {
         (self.under_way || self.paused) && step.lined && step.kind != Kind::Record
+    }
+
+    /// Whether the line's next check waits, but for no longer than a small
+    /// slot would run, so that a full one begun now would keep it back.
+    pub(super) fn moments(
+        &self,
+        mut document: impl FnMut(&[u8; 32]) -> Result<bool, Failure>,
+    ) -> Result<bool, Failure> {
+        let Some(brief) = &self.brief else {
+            return Ok(self.settling);
+        };
+        for ticket in brief {
+            if !document(ticket)? {
+                return Ok(self.settling);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether a full check waits for a builder only.
@@ -871,6 +905,7 @@ mod tests {
             paused: false,
             lack: None,
             settling: false,
+            brief: None,
             restart: false,
             steps: vec![
                 step(3, Turn::Result, Kind::Record, Some(0)),
@@ -920,6 +955,25 @@ mod tests {
                 assert_eq!(said(at).contains(why), waits, "{at}");
             }
             assert_eq!(said(0), "Waiting for a builder: 1 check goes first");
+        }
+    }
+
+    #[test]
+    fn a_full_check_waits_for_no_long_one_of_the_line() {
+        let document = [1; 32];
+        for (settling, brief, waits) in [
+            (false, None, false),
+            (true, None, true),
+            // A result check alone.
+            (false, Some(vec![]), true),
+            (false, Some(vec![document]), true),
+            (false, Some(vec![document, [2; 32]]), false),
+            (true, Some(vec![[2; 32]]), true),
+        ] {
+            let mut plan = Plan::every(&td_alloc::Alloc::UNLIMITED).ok().unwrap();
+            (plan.settling, plan.brief) = (settling, brief);
+            let moments = plan.moments(|ticket| Ok(*ticket == document));
+            assert_eq!(moments.ok(), Some(waits), "{settling} {:?}", plan.brief);
         }
     }
 

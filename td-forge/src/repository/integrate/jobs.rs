@@ -280,8 +280,13 @@ fn claim(
         dispatch,
         Dispatch::Pool(..) | Dispatch::Offer | Dispatch::One(_)
     );
-    // Only an endpoint asks again, and so can tell when it is enough.
-    let settling = plan.settling && matches!(dispatch, Dispatch::Pool(..));
+    // Only an endpoint asks again, and so can tell when it is enough. A small
+    // slot keeps the line back no longer than what that waits for.
+    let settling = match dispatch {
+        Dispatch::Pool(..) if light => plan.settling,
+        Dispatch::Pool(..) => plan.moments(|t| documents.only(admission, path, t))?,
+        _ => false,
+    };
     let settling = patience.waits(settling, queue.main, Instant::now());
     // It would cut a full check off. Those of a small slot take seconds.
     let settling = settling || !light && restart::held();

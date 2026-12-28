@@ -622,6 +622,60 @@ fn no_full_check_starts_before_the_line_is_prepared_on_main() {
     }
 }
 
+/// The line's next check waits for one of `A` that a small slot runs. A full
+/// one begun meanwhile would keep it back; while `A` takes a full slot for
+/// hours, it would not.
+#[test]
+#[ignore = "requires host Git"]
+fn no_full_check_starts_while_the_line_waits_for_a_short_one() {
+    for (scope, file, short) in [
+        ("candidate", "unsafe/a.md", true),
+        ("split", "c/a.rs", true),
+        ("candidate", "c/a.rs", false),
+    ] {
+        let (f, base) = pushed_all(scope, &[]);
+        f.run(&["set-builder", "repo", "z", "0", "2", "2"]);
+        push_on(&f, &base, A, file, "new\n");
+        for topic in [B, C] {
+            let file = topic.replace(GRANT, "c/") + ".rs";
+            push_on(&f, &base, topic, &file, "new\n");
+        }
+        f.run(PREPARE);
+        stand(&f, &plan(&f, A));
+        opinion::review_on(&f, A, "approve", "");
+        let pass = |job: &str| {
+            let id = job.split(' ').next().unwrap();
+            f.run(&["complete-check", "repo", id, "pass", EVIDENCE]);
+        };
+        let mut first = None;
+        let job = if scope == "split" {
+            // Only its result check is left.
+            pass(&f.run(CLAIM));
+            f.run(CLAIM)
+        } else {
+            let peer = Peer::new(&f, "z", if short { 8 } else { 4 });
+            first.insert(peer).job(30).unwrap()
+        };
+        assert!(job.contains(A), "{file}: {job}");
+        assert_eq!(job.contains(" record "), scope == "split", "{job}");
+        // It goes with another that is approved now, or is checked before it.
+        stand(&f, &plan(&f, B));
+        opinion::review_on(&f, B, "approve", "");
+        let mut full = Peer::new(&f, "z", 4);
+        if !short {
+            assert!(full.job(30).unwrap().contains(C));
+            continue;
+        }
+        assert_eq!(full.job(4), None, "{file}");
+        pass(&job);
+        assert_eq!(full.job(4), None, "{file}");
+        assert!(f.run(LAND).contains(A), "{file}");
+        f.run(PREPARE);
+        let job = full.job(30).unwrap();
+        assert!(job.contains(B), "{file}: {job}");
+    }
+}
+
 /// While a group is checked, a push outside the line is too. Once it has
 /// passed, the next one waits until all of it is on main.
 #[test]

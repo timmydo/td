@@ -121,21 +121,39 @@ impl Mark {
     }
 }
 
-/// Whether some of the line are checked or about to land, whose landing
+/// What a branch does that the line's next group waits for, as its landing
 /// would end the check of others.
-pub(super) fn under_way(items: &[queue::Item], line: &[Mark]) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Doing {
+    /// It is in the open group.
+    Grouped,
+    /// Its full check runs.
+    Full,
+    /// Its result check runs.
+    Result,
+    Lands,
+}
+
+/// The branches of the line that are checked or about to land.
+pub(super) fn under_way<'a>(
+    items: &'a [queue::Item],
+    line: &'a [Mark],
+) -> impl Iterator<Item = (&'a Mark, Doing)> {
     let result = |mark: &Mark| {
         let mut prepared = items.iter().filter_map(|i| i.prepared.as_ref());
         let own = prepared.find(|p| Some(p.ticket) == mark.ticket);
         let record = own.and_then(|p| p.checks.record.as_ref());
         record.is_some_and(|r| r.state == "running")
     };
-    line.iter()
-        .filter(|m| matches!(m.place, Place::Nth(_)))
-        .any(|m| match &m.group {
-            Some(group) => !group.runs_again(),
-            None => m.check() == "running" || m.lands() || result(m),
-        })
+    lined(line).filter_map(move |m| {
+        let doing = match &m.group {
+            Some(group) => (!group.runs_again()).then_some(Doing::Grouped),
+            None if result(m) => Some(Doing::Result),
+            None if m.check() == "running" => Some(Doing::Full),
+            None => m.lands().then_some(Doing::Lands),
+        };
+        Some((m, doing?))
+    })
 }
 
 /// Whether main is about to move under the line, or some that could stand in
@@ -235,7 +253,7 @@ pub(super) fn next(
     if pause.paused || !grouping {
         return Ok(Next::ALONE);
     }
-    if under_way(&queue.items, line) {
+    if under_way(&queue.items, line).next().is_some() {
         return Ok(Next::WAIT);
     }
     let Some((first, run)) = runs(|| lined(line)).next() else {
