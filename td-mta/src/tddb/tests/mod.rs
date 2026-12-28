@@ -917,10 +917,12 @@ fn a_message_that_comes_while_the_store_restarts_is_stored_once() {
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| {
             for _ in 0..MAIL {
-                // The sender comes again with what was refused for now.
+                // The sender comes again with what was refused for now. Its
+                // time is longer than a start may take: a message that was
+                // stored while its time ran out would come twice.
                 loop {
                     let to = ["alice@example.test"];
-                    let reply = send(site.service(), &to, MESSAGE, None, 30_000);
+                    let reply = send(site.service(), &to, MESSAGE, None, 600_000);
                     if reply.starts_with("250 ") {
                         break;
                     }

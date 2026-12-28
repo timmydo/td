@@ -31,6 +31,23 @@ impl Drop for Over<'_> {
 }
 
 #[test]
+fn accepted_terms_are_no_longer_waited_for() {
+    use crate::{acme::Error, tddb::certificate::Step};
+    let terms = Some(Said::Terms);
+    for (said, step, over) in [
+        (terms, Ok(Step::Terms), false),
+        (terms, Ok(Step::Progress), true),
+        (terms, Ok(Step::Wait), true),
+        (terms, Ok(Step::Failed(Error::Protocol)), false),
+        (Some(Said::Certified), Ok(Step::Wait), false),
+        (None, Ok(Step::Progress), false),
+        (None, Err(Error::Protocol), true),
+    ] {
+        assert_eq!(Said::over(said, &step), over, "{said:?} {over}");
+    }
+}
+
+#[test]
 fn every_process_goes_on_with_a_store_that_was_restored() {
     let _alone = alone();
     let budget = budget();

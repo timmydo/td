@@ -884,6 +884,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         // The answers wait while the relay is away, and survive that
         // everything ends.
         relay.end();
+        let begun = Instant::now();
         for (reader, address) in readers.iter_mut().zip(PEOPLE) {
             let inbox = reader.folder("Inbox");
             assert_eq!(inbox.len(), 1, "{inbox:?}");
@@ -913,7 +914,8 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             assert_eq!(reader.roles(), own);
         }
         let waiting = place.told("status", b"").1;
-        assert_eq!(waiting["oldest_unsent_minutes"], json!(0), "{waiting}");
+        let oldest = waiting["oldest_unsent_minutes"].as_u64().unwrap();
+        assert!(oldest <= begun.elapsed().as_secs() / 60, "{waiting}");
         // They go to whichever smart host is set when they are sent.
         place.done(&format!("{set}-two"), &secrets);
         let (well, backup) = place.operator("backup", b"");

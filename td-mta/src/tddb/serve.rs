@@ -83,6 +83,17 @@ impl Said {
             Self::CertificateFailed(_) => "certificate-failed",
         }
     }
+
+    /// Whether what was `said` last may no longer hold after `step`, which
+    /// does not say what does: an error is in no store, and terms that were
+    /// accepted are followed by work or by waiting.
+    pub(super) fn over(said: Option<Self>, step: &Result<Step, acme::Error>) -> bool {
+        match step {
+            Err(_) => true,
+            Ok(Step::Progress | Step::Wait) => said == Some(Self::Terms),
+            Ok(_) => false,
+        }
+    }
 }
 
 pub struct Process<'a> {
@@ -462,7 +473,7 @@ impl Process<'_> {
                     deadline: Instant::now() + ATTEMPT_DURATION,
                 };
                 let step = work.step(&mut authority);
-                let failed = step.is_err();
+                let over = Said::over(said, &step);
                 let (new, pause) = match step {
                     Ok(Step::Terms) => (Some(Said::Terms), WAIT),
                     // Whoever starts it learns how it is, whatever is due,
@@ -497,8 +508,7 @@ impl Process<'_> {
                     (self.say)(new);
                     silent = false;
                 }
-                // Nothing in the store says so, and it may be over by now.
-                silent |= failed;
+                silent |= over;
                 said = new;
                 self.stop.pause(pause);
             }
