@@ -18181,10 +18181,15 @@ mod tests {
         };
         let wait = |ready: &dyn Fn() -> bool| {
             let late = within();
-            while !ready() && !late() {
+            // Asked once more, a pool that was free can refuse: a process
+            // started beside this test keeps its locks until its exec.
+            while !ready() {
+                if late() {
+                    return false;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            ready()
+            true
         };
         // The last refusal, for the failure message.
         let refusal = std::sync::Mutex::new(String::new());
