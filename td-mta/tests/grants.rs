@@ -5,14 +5,15 @@
 //! A role may run only the statements that its service's code names, so that
 //! whoever takes a service over gets no more than the service itself had.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+use td_db_client::schema::Schema;
 
-/// What every service with a configuration names.
-const SHARED: &[&str] = &["service", "settings", "log", "signs"];
-/// (role, the files under `src/tddb/` that run as it, whether it is
-/// `SHARED`'s too).
-const SERVICES: &[(&str, &[&str], bool)] = &[
-    ("receive", &["receive"], true),
+/// (role, the files under `src/tddb/` that run as it alone).
+const SERVICES: &[(&str, &[&str])] = &[
+    ("receive", &["receive"]),
     (
         "relay",
         &[
@@ -24,9 +25,7 @@ const SERVICES: &[(&str, &[&str], bool)] = &[
             "relay/settle",
             "relay/turn",
         ],
-        true,
     ),
-    ("acme", &["certificate", "service", "log", "signs"], false),
     (
         "frontend",
         &[
@@ -45,66 +44,125 @@ const SERVICES: &[(&str, &[&str], bool)] = &[
             "view/search",
             "view/submissions",
         ],
-        true,
     ),
 ];
-/// What td-mta-schema itself asks in every snapshot.
+/// The files that several roles run, and which of them run each statement
+/// that a file names. What only the owner runs has no other role.
+type Shared = &'static [(&'static str, &'static [(&'static str, &'static str)])];
+const SHARED: Shared = &[
+    (
+        "certificate",
+        &[
+            ("acme_claim", "acme"),
+            ("acme_profile", "acme"),
+            ("acme_publish", "acme"),
+            ("acme_save", "acme"),
+            // Accepting the terms.
+            ("acme_slots", ""),
+        ],
+    ),
+    (
+        "service",
+        &[
+            ("account_state", "frontend receive relay"),
+            // Delivery and the relay's reports.
+            ("role_mailboxes", "receive relay"),
+            ("selection_state", "frontend receive relay"),
+            ("store_epoch", "frontend receive relay acme"),
+            // Delivery and what a client sends.
+            ("thread_anchor", "frontend receive"),
+        ],
+    ),
+    (
+        "settings",
+        &[
+            ("config_version", "frontend receive relay"),
+            // The certificate's key belongs to who speaks TLS with it.
+            ("service_certificate", "frontend receive"),
+            ("service_certificate_generations", "frontend receive"),
+            // The smart host's password.
+            ("service_material", "relay"),
+        ],
+    ),
+    (
+        "log",
+        &[
+            ("log_record", "frontend receive relay acme"),
+            ("log_state", "frontend receive relay acme"),
+            ("log_sweep", "frontend receive relay acme"),
+        ],
+    ),
+    (
+        "signs",
+        &[
+            ("service_seen", "frontend receive relay acme"),
+            // The `status` command.
+            ("services", ""),
+        ],
+    ),
+];
+/// What td-mta-schema itself asks in every snapshot, in any role.
 const ADMISSION: &str = "runtime_admission";
 
-/// The statements of `schema`, each with the roles that may run it.
-fn grants(schema: &str) -> Vec<(&str, Vec<&str>)> {
-    let mut found = Vec::new();
-    let mut open = None;
-    for line in schema.lines().filter(|line| !line.starts_with("--")) {
-        let words = line.split_once(' ');
-        if let Some(("query" | "command", rest)) = words {
-            open = rest.split_once('(').map(|(name, _)| name);
-        }
-        let Some((_, roles)) = line.split_once(" for ") else {
-            continue;
-        };
-        if let Some(name) = open.take() {
-            let roles = roles.trim_end_matches('{');
-            let roles = roles.split(" notify").next().unwrap();
-            found.push((name, roles.split(',').map(str::trim).collect()));
-        }
-    }
-    found
+/// Each statement of the schema with the roles but the owner that may run it.
+fn grants() -> BTreeMap<String, BTreeSet<String>> {
+    let budget = td_alloc::Budget::new(64 << 20).unwrap();
+    let schema = Schema::parse(td_mta_schema::SCHEMA.as_bytes(), &budget).unwrap();
+    let roles: Vec<&str> = schema
+        .roles()
+        .iter()
+        .map(|role| schema.text(*role))
+        .collect();
+    let held = |bits: u64| {
+        let held = roles.iter().enumerate();
+        held.filter(move |(index, role)| bits & (1 << index) != 0 && **role != "owner")
+            .map(|(_, role)| (*role).to_owned())
+            .collect()
+    };
+    let statements = schema.statements().iter();
+    statements
+        .map(|one| (schema.text(one.name).to_owned(), held(u64::from(one.roles))))
+        .collect()
+}
+
+/// Which statements of the schema a file names.
+fn named(file: &str, grants: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+    let place = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tddb");
+    let source = std::fs::read_to_string(place.join(format!("{file}.rs"))).unwrap();
+    let names = grants.keys();
+    names
+        .filter(|name| source.contains(&format!("\"{name}\"")))
+        .cloned()
+        .collect()
 }
 
 #[test]
 fn a_service_may_run_only_what_its_code_names() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let schema = root.join("../td-mta-schema/statements.tdb");
-    let schema = std::fs::read_to_string(schema).unwrap();
-    let grants = grants(&schema);
+    let grants = grants();
     assert!(grants.len() > 200, "{}", grants.len());
-    let mut unused = BTreeSet::new();
-    for (role, files, shared) in SERVICES {
-        let mut source = String::new();
-        let shared = if *shared { SHARED } else { &[] };
-        for file in files.iter().chain(shared) {
-            let path = root.join("src/tddb").join(format!("{file}.rs"));
-            source.push_str(&std::fs::read_to_string(path).unwrap());
-        }
-        let held = grants.iter().filter(|(_, roles)| roles.contains(role));
+    // What the code of each role names, statement by statement.
+    let mut runs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (role, files) in SERVICES {
         let mut count = 0;
-        for (name, _) in held {
+        for name in files.iter().flat_map(|file| named(file, &grants)) {
+            runs.entry(name).or_default().insert((*role).to_owned());
             count += 1;
-            if *name != ADMISSION && !source.contains(&format!("\"{name}\"")) {
-                unused.insert((*role, *name));
-            }
         }
         assert!(count > 5, "{role}");
     }
-    assert!(unused.is_empty(), "{unused:?}");
-}
-
-#[test]
-fn grants_are_read_whatever_their_layout() {
-    let schema = "-- query no(a u8) for owner {\n\
-        query a(b u8) for relay {\n    select 1 for x\n}\n\
-        command c(d u8,\n          e u8)\n        for owner, relay notify f {\n";
-    let expected = [("a", vec!["relay"]), ("c", vec!["owner", "relay"])];
-    assert_eq!(grants(schema), expected);
+    for (file, statements) in SHARED {
+        let listed: BTreeSet<String> = statements.iter().map(|(name, _)| (*name).into()).collect();
+        assert_eq!(listed, named(file, &grants), "{file}");
+        for (name, roles) in *statements {
+            let roles = roles.split_ascii_whitespace().map(str::to_owned);
+            runs.entry((*name).into()).or_default().extend(roles);
+        }
+    }
+    let none = BTreeSet::new();
+    let wide: Vec<_> = grants
+        .iter()
+        .filter(|(name, _)| *name != ADMISSION)
+        .filter(|(name, held)| !held.is_subset(runs.get(*name).unwrap_or(&none)))
+        .collect();
+    assert!(wide.is_empty(), "{wide:?}");
 }

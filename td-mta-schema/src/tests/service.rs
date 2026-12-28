@@ -297,7 +297,7 @@ fn claim_port(
         Some(r) => (None, Some(r[2].u())),
         None => {
             let taken: Vec<u64> = m
-                .query(e, ACME, "acme_slots", &[])
+                .query(e, OWNER, "acme_slots", &[])
                 .iter()
                 .map(|r| r[0].u())
                 .collect();
@@ -437,7 +437,7 @@ fn acme_claims_are_postgres_s() {
             v.sort();
             v.into_iter().map(|(s, p)| vec![V::U(s), txt(&p)]).collect()
         };
-        assert_eq!(m.query(e, ACME, "acme_slots", &[]), slots);
+        assert_eq!(m.query(e, OWNER, "acme_slots", &[]), slots);
         let beta = rows.iter().find(|r| r.profile == "beta").unwrap();
         assert_eq!(
             m.query(e, ACME, "acme_profile", &[s("beta")]),

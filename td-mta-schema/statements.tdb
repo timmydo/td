@@ -1017,7 +1017,7 @@ query search_unprepared_in(account bytes(16), mailbox bytes(16),
 -- with 1. An account holds at most 256 mailboxes; a page cut by its
 -- scan continues by token.
 query role_mailboxes(account bytes(16), role text(64))
-        for frontend, receive, relay, owner {
+        for receive, relay, owner {
     select id, changed from mailboxes
     where account = $account and role = $role
     order by key limit 2 scan 257
@@ -4472,9 +4472,9 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
 -- claim()'s free-slot search, `SELECT s FROM generate_series(0,15) s
 -- WHERE NOT EXISTS(.. slot=s) ORDER BY s LIMIT 1`, as the occupied
 -- slots and their profiles, read in the snapshot: td-mta takes the
--- first free slot for a profile not among them. acme, owner (the acme
--- login selects only acme_profiles and the schema tables).
-query acme_slots() for acme, owner {
+-- first free slot for a profile not among them. The owner makes a
+-- profile when the terms are accepted; the acme login never does.
+query acme_slots() for owner {
     select slot, profile from acme_profiles order by key limit 16
 }
 
