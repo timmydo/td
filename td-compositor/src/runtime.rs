@@ -6542,7 +6542,7 @@ impl Runtime {
     /// lives, before the gap after the last such card has passed, behind any
     /// other overlay or private screen, without the authority that starts
     /// what is picked, when none of the names is one of the compositor's own
-    /// handlers, or on an output too narrow for a session's names.
+    /// handlers, or on an output too small for a session's names.
     pub(crate) fn ask_for_portal(&mut self, request: ChoiceRequest) -> Result<(), String> {
         let now = Instant::now();
         let ChoiceRequest {
@@ -6750,27 +6750,35 @@ impl Runtime {
         answer: ChoiceAnswer,
         now: Instant,
     ) -> Result<(), String> {
-        self.scene.close_open_with();
-        self.record_choice_closed(session, false, now);
-        self.queue_choice_answer(identity, answer);
+        self.take_card(identity, session, answer, now);
         self.repaint();
         self.refresh_focus()
     }
 
+    /// That much without the paint and the focus.
+    fn take_card(
+        &mut self,
+        identity: PortalChoiceIdentity,
+        session: bool,
+        answer: ChoiceAnswer,
+        now: Instant,
+    ) {
+        self.scene.close_open_with();
+        self.record_choice_closed(session, false, now);
+        self.queue_choice_answer(identity, answer);
+    }
+
     /// Refuses the card's request when an output of `size` would cut what the
-    /// person must read.
-    fn drop_cut_card(&mut self, size: crate::output::OutputDimensions) -> Result<(), String> {
+    /// person must read. The caller settles, which paints and moves the focus.
+    fn drop_cut_card(&mut self, size: crate::output::OutputDimensions) {
         if self.scene.open_with_fits(size) {
-            return Ok(());
+            return;
         }
         match self.choice.take() {
             Some(ChoiceStage::Shown { identity, session }) => {
-                self.end_card(identity, session, ChoiceAnswer::Refused, Instant::now())
+                self.take_card(identity, session, ChoiceAnswer::Refused, Instant::now());
             }
-            other => {
-                self.choice = other;
-                Ok(())
-            }
+            other => self.choice = other,
         }
     }
 
@@ -8390,7 +8398,7 @@ impl Runtime {
         self.desktop.geometry_epoch = epoch;
         self.scene.viewport = viewport;
         self.scene.move_pointer(0, 0, size.width, size.height);
-        self.drop_cut_card(size)?;
+        self.drop_cut_card(size);
         self.display.damage_all();
         self.settle(true)
     }

@@ -145,6 +145,13 @@ mod tests {
         fs::write(&path, "Host example\n").unwrap();
         mode(0o600);
         assert_eq!(read(&path).unwrap(), "Host example\n");
+        // A buffer of another length is refused before anything is read.
+        for other in [12, 14] {
+            let mut bytes = vec![0; other];
+            let config = Config::open(&path).unwrap();
+            assert_eq!(config.read(&mut bytes), Err(Unread::Unreadable));
+            assert!(bytes.iter().all(|byte| *byte == 0));
+        }
         for shared in [0o620, 0o602] {
             mode(shared);
             assert_eq!(read(&path), Err(Unread::Unsafe));
