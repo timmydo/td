@@ -44,8 +44,10 @@ impl<B: smtp_storage::Storage> Drop for StorageClose<'_, B> {
 }
 
 mod dkim_worker;
+mod room;
 mod wait;
 pub(crate) use dkim_worker::{STACK_BYTES as DKIM_STACK_BYTES, WORKERS as DKIM_WORKERS};
+use room::{Place, Room};
 use wait::{Blocked, Cell, Owner};
 
 const SCAN: Duration = Duration::from_millis(5);
@@ -395,6 +397,14 @@ impl<'cfg, B: Storage> Slot<'_, 'cfg, '_, B> {
         self.phase = Phase::Retire;
     }
 
+    fn place(&self) -> Place {
+        if matches!(self.phase, Phase::Retire) && self.delivery.is_some() {
+            return Place::Left;
+        }
+        let pace = self.pace.as_ref();
+        pace.map_or(Place::Kept, |pace| Place::Sends(pace.until()))
+    }
+
     fn retire(&mut self) {
         self.data_timing.take();
         self.pace = None;
@@ -408,49 +418,6 @@ impl<'cfg, B: Storage> Slot<'_, 'cfg, '_, B> {
         self.spf_result = None;
         self.authentication = None;
     }
-}
-
-/// How far the sender of DATA in `slot` is behind the minimum rate.
-fn behind<B: Storage>(
-    cell: &Cell<Slot<'_, '_, '_, B>>,
-    slot: &Slot<'_, '_, '_, B>,
-    now: Tick,
-) -> Option<u64> {
-    let sends = cell.owned(Owner::Network) && matches!(slot.phase, Phase::Network);
-    slot.pace.as_ref().filter(|_| sends)?.behind(now)
-}
-
-/// Every place for DATA is taken: end the sender that is furthest behind the
-/// minimum rate, and say whose it was. Nobody is ended if a place is about to
-/// be free. Only the storage worker calls this. It alone gives places and
-/// takes them back, so none becomes free meanwhile.
-fn end_slowest<B: Storage>(slots: &[Cell<Slot<'_, '_, '_, B>>], now: Tick) -> Option<IpAddr> {
-    let mut slowest = None;
-    for cell in slots {
-        // The caller holds the lock of its own slot, which is not the
-        // network's. The network never waits for a lock.
-        let slot = if cell.owned(Owner::Network) {
-            cell.slot.lock().ok()?
-        } else if let Ok(slot) = cell.slot.try_lock() {
-            slot
-        } else {
-            continue;
-        };
-        if matches!(slot.phase, Phase::Retire) && slot.delivery.is_some() {
-            return None;
-        }
-        let behind = behind(cell, &slot, now);
-        if behind > slowest.map(|(behind, _)| behind) {
-            slowest = behind.map(|behind| (behind, cell));
-        }
-    }
-    let (_, cell) = slowest?;
-    let mut slot = cell.slot.lock().ok()?;
-    // It may have caught up, or left, since the look.
-    behind(cell, &slot, now)?;
-    let peer = slot.peer;
-    slot.retire();
-    Some(peer)
 }
 
 fn session_capacity(
@@ -951,11 +918,26 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                                         }
                                     }
                                 }
+                                // After its turn, in which what it sent counted.
+                                let late = matches!(slot.phase, Phase::Network)
+                                    && slot.pace.as_ref().is_some_and(|p| p.behind(now).is_some());
+                                if cell.sender.ends(late) {
+                                    control.log(
+                                        crate::observability::Kind::SmtpDataInterrupted {
+                                            peer: slot.peer,
+                                            error: Some(Error::Deadline),
+                                        },
+                                        None,
+                                        None,
+                                    );
+                                    slot.queue_retirement();
+                                    progress = true;
+                                }
                                 let owner = wait::owner(
                                     slot.phase,
                                     dkim_available && slot.authentication.is_none(),
                                 );
-                                cell.assign(owner);
+                                cell.hand(owner, slot.place());
                                 match owner {
                                     Owner::Tls => wake_tls = true,
                                     Owner::Storage => wake_storage = true,
@@ -1236,6 +1218,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
         };
         started.fetch_add(1, Ordering::Release);
         main.unpark();
+        let mut room = Room::new(slots);
         while !finished.load(Ordering::Acquire) {
             if !tls {
                 match self.storage.maintain() {
@@ -1247,7 +1230,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                 }
             }
             let mut progress = false;
-            for cell in slots {
+            for (index, cell) in slots.iter().enumerate() {
                 if !cell.owned(owner) {
                     continue;
                 }
@@ -1255,6 +1238,8 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     control.fail();
                     return;
                 };
+                let retired = matches!(slot.phase, Phase::Retire);
+                room.serve(index);
                 match slot.phase {
                     Phase::Retire if !tls => {
                         slot.retire();
@@ -1273,7 +1258,9 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                                 match random.as_mut() {
                                     Some(random) => {
                                         let cap = deadline;
-                                        self.storage(&mut slot, slots, work, cap, random, control)
+                                        self.storage(
+                                            &mut slot, &mut room, work, cap, random, control,
+                                        )
                                     }
                                     None => Err(Error::Conflict),
                                 }
@@ -1289,7 +1276,17 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     }
                     _ => (),
                 }
-                cell.assign(Owner::Network);
+                if !tls {
+                    let waits = matches!(
+                        slot.phase,
+                        Phase::Retry {
+                            work: Work::Begin,
+                            ..
+                        }
+                    );
+                    room.served(retired, waits);
+                }
+                cell.hand(Owner::Network, slot.place());
                 drop(slot);
                 control.smtp_wake.notify();
             }
@@ -1316,7 +1313,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
     fn storage(
         &self,
         slot: &mut Slot<'s, 'cfg, '_, B>,
-        slots: &[Cell<Slot<'s, 'cfg, '_, B>>],
+        room: &mut Room<'_, Slot<'s, 'cfg, '_, B>>,
         work: Work,
         cap: Deadline,
         random: &mut td_crypto::SystemEntropy,
@@ -1367,14 +1364,15 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     crate::performance::Timer::start(crate::performance::Phase::SmtpAdmission);
                 let connection = slot.connection.as_ref().ok_or(Error::Conflict)?;
                 let network = connection.network()?;
-                let tls = connection.tls()?;
-                let mut begin = || {
+                let result = if room.reserved() {
+                    Err(smtp_storage::Failure::Full)
+                } else {
                     self.storage.begin(
                         smtp_storage::Begin {
                             admission: td_alloc::Alloc::UNLIMITED,
                             config_generation: self.policies.id().get(),
                             peer: slot.peer,
-                            tls,
+                            tls: connection.tls()?,
                             clock: self.clock.clone(),
                             session: network.session(),
                             header_bytes: self.resources.limits().header_bytes,
@@ -1383,19 +1381,8 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                         random,
                     )
                 };
-                let mut result = begin();
-                if matches!(result, Err(smtp_storage::Failure::Full)) && !slot.ended {
-                    if let Some(peer) = end_slowest(slots, clock.monotonic()?) {
-                        // In its place, before anybody else asks for it.
-                        result = begin();
-                        slot.ended = true;
-                        let error = Some(Error::Deadline);
-                        let kind = crate::observability::Kind::SmtpDataInterrupted { peer, error };
-                        control.log(kind, None, None);
-                        if self.storage.stopped() {
-                            control.fail();
-                        }
-                    }
+                if matches!(result, Err(smtp_storage::Failure::Full)) {
+                    room.ask(clock.monotonic()?, &mut slot.ended);
                 }
                 timing.finish(match &result {
                     Ok(_) => crate::performance::Outcome::Success,

@@ -1,5 +1,8 @@
 //! Socket waits retain network-owned transports; queued work stays on its worker.
-use super::{BoundListener, Connection, Phase, Slot, Storage, Work};
+use super::{
+    room::{Place, Sender},
+    BoundListener, Connection, Phase, Slot, Storage, Work,
+};
 use crate::{
     network_wake::Receiver,
     ports::{Clock, Deadline, Error, Tick},
@@ -27,13 +30,20 @@ pub(super) enum Owner {
 pub(super) struct Cell<T> {
     pub(super) slot: Mutex<T>,
     owner: AtomicU8,
+    pub(super) sender: Sender,
 }
 impl<T> Cell<T> {
     pub(super) fn new(slot: T) -> Self {
         Self {
             slot: Mutex::new(slot),
             owner: AtomicU8::new(Owner::Network as u8),
+            sender: Sender::new(),
         }
+    }
+    /// Give the slot to `owner`, which finds its place as it is now.
+    pub(super) fn hand(&self, owner: Owner, place: Place) {
+        self.sender.publish(place);
+        self.assign(owner);
     }
     pub(super) fn assign(&self, owner: Owner) {
         self.owner.store(owner as u8, Ordering::Release);

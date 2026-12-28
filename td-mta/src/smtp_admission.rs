@@ -30,7 +30,6 @@ pub(crate) const PLACE_SECONDS: u64 = 15;
 /// Whether a sender of DATA keeps to a minimum rate. What it sent faster
 /// does not count for longer than [`PACE_MS`].
 pub(crate) struct Pace {
-    /// Until when it does if it sends nothing more, in microseconds.
     until: u64,
     /// Bytes a second.
     rate: u64,
@@ -48,6 +47,10 @@ impl Pace {
     pub(crate) fn received(&mut self, bytes: usize, now: Tick) {
         let time = (bytes as u64).saturating_mul(1_000_000) / self.rate;
         self.until = self.until.saturating_add(time).min(Self::latest(now));
+    }
+    /// Until when it keeps up if it sends nothing more, in microseconds.
+    pub(crate) fn until(&self) -> u64 {
+        self.until
     }
     /// For how many microseconds it has been too slow, if it is.
     pub(crate) fn behind(&self, now: Tick) -> Option<u64> {
