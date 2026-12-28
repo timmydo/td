@@ -686,6 +686,56 @@ impl Window {
         Ok(())
     }
 
+    fn large_request(
+        &mut self,
+        tab: td_ui::editor_model::TabId,
+        revision: u64,
+        request: crate::large::Request,
+    ) {
+        if let Some(files) = self.files.as_mut() {
+            if !files.busy() {
+                self.client.cancel_repeat();
+                if let Err(detail) = files.page(&self.ui, tab, revision, request) {
+                    self.notify(detail);
+                } else {
+                    self.notify("Reading large file...");
+                }
+            } else {
+                self.notify("File operation pending. Escape cancels a large file scan.");
+            }
+        }
+    }
+
+    fn large_edge(
+        &mut self,
+        tab: td_ui::editor_model::TabId,
+        revision: u64,
+        backward: bool,
+    ) -> bool {
+        let Some(span) = self.files.as_ref().and_then(|f| f.span(tab)) else {
+            return false;
+        };
+        let Ok(view) = self.ui.tab_view(tab) else {
+            return false;
+        };
+        if view.revision != revision {
+            return false;
+        }
+        let first = view.viewport.origin().row;
+        let request = if backward && first == 0 && span.start > 0 {
+            crate::large::Request::Before(span.start)
+        } else if !backward
+            && first.saturating_add(view.viewport.dimensions().1) >= view.metrics.rows
+            && span.end < span.total
+        {
+            crate::large::Request::At(span.end)
+        } else {
+            return false;
+        };
+        self.large_request(tab, revision, request);
+        true
+    }
+
     fn decoded_scroll(
         &mut self,
         tab: td_ui::editor_model::TabId,
@@ -693,6 +743,9 @@ impl Window {
         rows: isize,
         columns: isize,
     ) {
+        if rows != 0 && self.large_edge(tab, revision, rows < 0) {
+            return;
+        }
         let before = self.ui.generation();
         match self.ui.dispatch(Event::Scroll {
             tab,
@@ -997,7 +1050,13 @@ impl Window {
     }
 
     fn chord(&mut self, chord: &str, repeated: bool) -> Result<bool> {
+        let cancelled = matches!(chord, "Escape" | "C-g")
+            && !repeated
+            && self.files.as_mut().is_some_and(|f| f.cancel_scan());
         let result = self.chord_inner(chord, repeated);
+        if cancelled {
+            self.notify("Cancelling large file scan...");
+        }
         self.sync_prompt_layout()?;
         result
     }
@@ -1147,6 +1206,46 @@ impl Window {
             }
             return Ok(false);
         }
+        let mut document_chord = chord;
+        if !self.ui.keys().pending() {
+            if let Some(span) = self.files.as_ref().and_then(|f| f.span(tab)) {
+                use crate::large::Request;
+                let motion = match (self.ui.keys().profile(), chord) {
+                    (Profile::Emacs, "C-f") => "Right",
+                    (Profile::Emacs, "C-b") => "Left",
+                    (Profile::Emacs, "C-p") => "Up",
+                    (Profile::Emacs, "C-n") => "Down",
+                    (Profile::Emacs, "M-<") => "C-Home",
+                    (Profile::Emacs, "M->") => "C-End",
+                    _ => chord,
+                };
+                if matches!(motion, "C-Home" | "C-End") {
+                    document_chord = motion;
+                }
+                let request = match motion {
+                    "C-Home" if span.start != 0 => Some(Request::At(0)),
+                    "C-End" if span.end != span.total => Some(Request::Before(span.total)),
+                    "Down" | "Right"
+                        if doc.selection().caret == doc.text().len() && span.end < span.total =>
+                    {
+                        Some(Request::At(span.end))
+                    }
+                    "Up" | "Left" if doc.selection().caret == 0 && span.start != 0 => {
+                        Some(Request::Before(span.start))
+                    }
+                    _ => None,
+                };
+                if let Some(request) = request {
+                    self.large_request(tab, revision, request);
+                    return Ok(false);
+                }
+                if matches!(chord, "PageUp" | "PageDown")
+                    && self.large_edge(tab, revision, chord == "PageUp")
+                {
+                    return Ok(false);
+                }
+            }
+        }
         if chord == "F7" {
             if !repeated {
                 // The shared action already renders startup feedback.
@@ -1164,7 +1263,7 @@ impl Window {
         let result = self.ui.dispatch(Event::Key {
             tab,
             revision,
-            chord,
+            chord: document_chord,
         });
         self.frames.invalidate(self.ui.generation() != before);
         match result {
@@ -3459,6 +3558,10 @@ impl Window {
         if self.closing.is_some() {
             return Ok(());
         }
+        if self.files.as_mut().is_some_and(|f| f.cancel_scan()) {
+            self.notify("Cancelling large file scan. Close again when it stops.");
+            return Err(crate::Error::Unavailable);
+        }
         if self.reloading.is_some() || self.files.as_ref().is_some_and(|files| files.busy()) {
             self.notify(match scope {
                 Scope::Tab { .. } => "File operation pending; wait before closing tabs.",
@@ -4182,6 +4285,12 @@ impl Window {
 
     fn file_request(&mut self, name: &str, tab: td_ui::editor_model::TabId, revision: u64) -> bool {
         if matches!(name, "save" | "save-as")
+            && self.files.as_ref().and_then(|f| f.span(tab)).is_some()
+        {
+            self.notify("Large files are read-only.");
+            return false;
+        }
+        if matches!(name, "save" | "save-as")
             && self
                 .ui
                 .editor()
@@ -4847,6 +4956,14 @@ impl Window {
         }
         if chord == "Return" {
             use crate::number::Submission;
+            if let (Ok((tab, revision)), Ok(td_ui::editor_model::Command::GoToLine(line))) =
+                (prompt.target(self.ui.editor()), prompt.command())
+            {
+                if self.files.as_ref().and_then(|f| f.span(tab)).is_some() {
+                    self.large_request(tab, revision, crate::large::Request::Line(line));
+                    return Ok(());
+                }
+            }
             match prompt.submit(&mut self.ui) {
                 Submission::Applied => {
                     self.notify(prompt.kind().success());
@@ -4929,9 +5046,45 @@ impl Window {
         backward: bool,
     ) {
         use td_ui::editor_search::Found;
+        let span = self.files.as_ref().and_then(|f| f.span(tab));
+        if span.is_some() {
+            self.searches.cancel_wrap();
+        }
         let result = self
             .searches
             .find(&mut self.ui, tab, revision, query, backward);
+        if let (Some(span), Ok(Found::End)) = (span, &result) {
+            self.searches.cancel_wrap();
+            if let Ok(doc) = self.ui.editor().document(tab) {
+                let range = doc.selection().range();
+                let pos = if backward { range.start } else { range.end };
+                let lines = doc
+                    .text()
+                    .get(..pos)
+                    .unwrap_or_default()
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                let Ok(offset) = td_ui::editor_text::encoded_len(pos, lines, doc.format()) else {
+                    return;
+                };
+                let admission = td_alloc::Alloc::UNLIMITED;
+                let Ok(query) = td_alloc::string_in(&admission, query) else {
+                    self.notify_limit("Find refused: limit");
+                    return;
+                };
+                self.large_request(
+                    tab,
+                    revision,
+                    crate::large::Request::Find {
+                        from: span.start + offset as u64,
+                        query,
+                        backward,
+                    },
+                );
+                return;
+            }
+        }
         self.notify(match result {
             Ok(Found::Match) => "Match found.".into(),
             Ok(Found::Wrapped) => "Search wrapped; match found.".into(),
@@ -8518,6 +8671,39 @@ mod tests {
                 columns,
             },
         }
+    }
+
+    #[test]
+    fn large_file_window_scrolls_and_finds_past_the_loaded_page() {
+        use std::io::Write;
+        let (mut w, _peer) = file_dialog_fixture();
+        let dir = td_fs::TempDir::new("editor-page-window").unwrap();
+        let path = dir.path().join("log");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&b"alpha\r\n".repeat(750)).unwrap();
+        file.write_all(b"record: needle\r\n").unwrap();
+        file.write_all(&b"beta\r\n".repeat(1000)).unwrap();
+        file.set_len(17 * 1024 * 1024).unwrap();
+        drop(file);
+        w.files
+            .as_mut()
+            .unwrap()
+            .initial_open(&mut w.ui, path)
+            .unwrap();
+        let tab = w.ui.editor().active().unwrap();
+        let revision = w.ui.editor().document(tab).unwrap().revision();
+        w.decoded_scroll(tab, revision, 1000, 0);
+        w.decoded_scroll(tab, revision, 1, 0);
+        finish_file(&mut w);
+        assert!(w.files.as_ref().unwrap().span(tab).unwrap().start > 0);
+        let revision = w.ui.editor().document(tab).unwrap().revision();
+        w.find(tab, revision, "needle", false);
+        finish_file(&mut w);
+        let doc = w.ui.editor().document(tab).unwrap();
+        assert_eq!(doc.text().get(doc.selection().range()), Some("needle"));
+        assert!(doc.text().starts_with("record: needle"));
+        assert!(doc.read_only());
+        assert!(!w.file_request("save-as", tab, doc.revision()));
     }
 
     #[test]

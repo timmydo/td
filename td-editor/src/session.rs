@@ -54,6 +54,7 @@ pub(crate) enum Operation {
     Delete(crate::files::DeletePlan),
     Dictionary(PathBuf),
     Open(PathBuf),
+    Page(FileId, crate::large::Request, Receiver<()>),
     Rename {
         source: crate::files::RenameSource,
         name: std::ffi::OsString,
@@ -91,6 +92,7 @@ pub(crate) enum Completion {
     },
     Dictionary(crate::spelling::Dictionary),
     Open(Loaded),
+    Page(FileId, PathBuf, crate::large::Page),
     Directory(crate::directory::Snapshot),
     Renamed {
         result: crate::files::Renamed,
@@ -113,6 +115,11 @@ enum Pending {
     Open,
     Rename,
     Browse(td_ui::editor_model::RevisionPoint),
+    Page(
+        td_ui::editor_dialog::Reload,
+        td_ui::editor_model::Selection,
+        Option<SyncSender<()>>,
+    ),
     Reload {
         permit: Option<td_ui::editor_dialog::Reload>,
     },
@@ -127,6 +134,7 @@ enum Pending {
 }
 struct Association {
     file: FileId,
+    span: Option<crate::large::Span>,
     title: String,
     path: PathBuf,
 }
@@ -147,7 +155,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn start() -> Result<Self> {
-        Self::start_with(None, worker)
+        Self::start_with(None, |jobs, results| worker(jobs, results, true))
     }
 
     /// The same coordinator over another machine's files: the worker is a
@@ -511,6 +519,79 @@ impl Session {
         self.finish(ui, pending, result).map(|_| ())
     }
 
+    pub(crate) fn span(&self, tab: TabId) -> Option<crate::large::Span> {
+        self.associations.get(&tab)?.span
+    }
+
+    pub(crate) fn page(
+        &mut self,
+        ui: &Controller,
+        tab: TabId,
+        revision: u64,
+        request: crate::large::Request,
+    ) -> Result<()> {
+        let editor = ui.editor();
+        let stale = |_| "Large file view changed";
+        let doc = editor.document(tab).map_err(stale)?;
+        let file = self
+            .associations
+            .get(&tab)
+            .filter(|a| a.span.is_some())
+            .ok_or("Large file closed")?
+            .file;
+        let mut conflict = td_ui::editor_dialog::Conflict::new(
+            editor,
+            td_ui::editor_dialog::Target { tab, revision },
+        )
+        .map_err(stale)?;
+        let permit = conflict
+            .answer(editor, false)
+            .map_err(stale)?
+            .ok_or("Large file edited")?;
+        self.available()?;
+        let (cancel, rx) = mpsc::sync_channel(1);
+        self.submit(
+            Operation::Page(file, request, rx),
+            Pending::Page(permit, doc.selection(), Some(cancel)),
+        )
+    }
+
+    pub(crate) fn cancel_scan(&mut self) -> bool {
+        if let Some(Pending::Page(_, _, tx)) = &mut self.pending {
+            tx.take();
+            return true;
+        }
+        false
+    }
+
+    fn mark_page(&mut self, tab: TabId, span: crate::large::Span) -> Result<String> {
+        let a = self.associations.get_mut(&tab).ok_or("Large file closed")?;
+        a.span = Some(span);
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        a.title = td_alloc::format_in(
+            &alloc,
+            format_args!(
+                "[read-only] {}% {:?}",
+                span.start.saturating_mul(100) / span.total.max(1),
+                a.path.file_name().unwrap_or(a.path.as_os_str())
+            ),
+        )
+        .map_err(|_| "Large file label refused")?;
+        if let Some((end, _)) = a.title.char_indices().nth(512) {
+            a.title.truncate(end);
+        }
+        td_alloc::format_in(
+            &alloc,
+            format_args!(
+                "Read-only, bytes {}–{} of {}. Page Up/Down to move, F6 for a line.",
+                span.start + 1,
+                span.end,
+                span.total
+            ),
+        )
+        .map_err(|_| String::new())
+    }
+
     pub(crate) fn associated(&self, tab: TabId) -> bool {
         self.associations.contains_key(&tab)
     }
@@ -531,6 +612,9 @@ impl Session {
     ) -> Result<()> {
         self.available()?;
         permit.check(ui.editor()).map_err(|e| e.to_string())?;
+        if self.span(permit.tab()).is_some() {
+            return Err("Close and reopen to refresh a large file".into());
+        }
         let file = self
             .associations
             .get(&permit.tab())
@@ -613,6 +697,9 @@ impl Session {
         path: &Option<PathBuf>,
     ) -> Result<Option<FileId>> {
         self.available()?;
+        if self.span(tab).is_some() {
+            return Err("Large files are read-only".into());
+        }
         let file = self.associations.get(&tab).map(|a| a.file);
         control_jobs::admit_save(
             ui.editor(),
@@ -682,7 +769,55 @@ impl Session {
         pending: Option<Pending>,
         result: Result<Completion>,
     ) -> Result<String> {
-        match (pending, result?) {
+        let mut span = None;
+        let result = match result? {
+            Completion::Page(file, path, page) if !matches!(pending, Some(Pending::Page(..))) => {
+                span = Some(page.span);
+                Completion::Open(Loaded {
+                    file,
+                    path,
+                    bytes: page.bytes,
+                    missing: false,
+                })
+            }
+            other => other,
+        };
+        match (pending, result) {
+            (Some(Pending::Page(_, _, None)), _) => Err("Large file scan cancelled".into()),
+            (Some(Pending::Page(permit, selection, Some(_))), Completion::Page(file, _, page)) => {
+                let tab = permit.tab();
+                let stale = |_| "Large file view changed";
+                let doc = ui.editor().document(tab).map_err(stale)?;
+                if ui.editor().active() != Some(tab)
+                    || !doc.read_only()
+                    || doc.selection() != selection
+                    || self
+                        .associations
+                        .get(&tab)
+                        .is_none_or(|a| a.file != file || a.span.is_none())
+                {
+                    return Err("Large file view changed".into());
+                }
+                ui.generation()
+                    .checked_add(2)
+                    .ok_or("View generation exhausted")?;
+                ui.dispatch(Event::Reload {
+                    permit,
+                    bytes: &page.bytes,
+                    missing: false,
+                })
+                .map_err(stale)?;
+                let revision = ui.editor().document(tab).map_err(stale)?.revision();
+                self.mark_page(tab, page.span).and_then(|notice| {
+                    ui.dispatch(Event::Edit {
+                        tab,
+                        revision,
+                        command: td_ui::editor_model::Command::Select(page.selection),
+                    })
+                    .map_err(stale)?;
+                    Ok(notice)
+                })
+            }
             (
                 Some(Pending::Mkdir(origin) | Pending::Copy(origin)),
                 Completion::CreatedPath {
@@ -791,6 +926,9 @@ impl Session {
                 for association in self.associations.values_mut() {
                     if let Some(path) = result.relocated(&association.path) {
                         association.path = path;
+                        if association.span.is_some() {
+                            continue;
+                        }
                         association.title = format!(
                             "{:?}",
                             association
@@ -941,6 +1079,11 @@ impl Session {
                     ),
                     _ => return Err("Invalid Open completion".into()),
                 };
+                if span.is_some() {
+                    ui.generation()
+                        .checked_add(2)
+                        .ok_or("View generation exhausted")?;
+                }
                 let Outcome::Created(tab) = ui
                     .dispatch(Event::Open(td_ui::editor_model::Open {
                         source,
@@ -975,6 +1118,11 @@ impl Session {
                     return Ok("Selected already-open file; edits and baseline retained".into());
                 }
                 self.associate(tab, loaded.file, &loaded.path);
+                if let Some(span) = span {
+                    ui.dispatch(Event::ReadOnly { tab, enabled: true })
+                        .map_err(|_| "Cannot mark large file read-only")?;
+                    return self.mark_page(tab, span);
+                }
                 Ok(format!(
                     "Opened{}: {:?}",
                     if loaded.missing {
@@ -1016,6 +1164,7 @@ impl Session {
             tab,
             Association {
                 file,
+                span: None,
                 title,
                 path: path.to_path_buf(),
             },
@@ -1023,7 +1172,7 @@ impl Session {
     }
 }
 
-pub(crate) fn worker(jobs: Receiver<Job>, results: SyncSender<Result<Completion>>) {
+pub(crate) fn worker(jobs: Receiver<Job>, results: SyncSender<Result<Completion>>, paging: bool) {
     #[cfg(feature = "test-file-barrier")]
     let mut barrier = match crate::test_file_barrier::Barrier::connect() {
         Ok(barrier) => barrier,
@@ -1040,7 +1189,7 @@ pub(crate) fn worker(jobs: Receiver<Job>, results: SyncSender<Result<Completion>
         if let Some(barrier) = barrier.as_mut() {
             let kind = match &job.operation {
                 Operation::Dictionary(_) => "dictionary",
-                Operation::Open(_) => "open",
+                Operation::Open(_) | Operation::Page(..) => "open",
                 Operation::Reload(_) => "reload",
                 Operation::Save { .. } => "save",
                 Operation::Rename { .. } => "rename",
@@ -1081,7 +1230,7 @@ pub(crate) fn worker(jobs: Receiver<Job>, results: SyncSender<Result<Completion>
                 Err(detail) => Err(file_error(detail)),
             }
         } else {
-            execute(&mut files, &mut known, job)
+            execute_with(&mut files, &mut known, job, paging)
         };
         if results.send(result).is_err() {
             break;
@@ -1101,7 +1250,18 @@ fn retain_files(files: &mut Files, known: &mut BTreeSet<FileId>, keep: &BTreeSet
     });
 }
 
+#[cfg(test)]
 fn execute(files: &mut Files, known: &mut BTreeSet<FileId>, job: Job) -> Result<Completion> {
+    execute_with(files, known, job, true)
+}
+
+fn execute_with(
+    files: &mut Files,
+    known: &mut BTreeSet<FileId>,
+    job: Job,
+    paging: bool,
+) -> Result<Completion> {
+    let alloc = td_alloc::Alloc::UNLIMITED;
     // Release closed tabs and rejected Open admissions before the next job.
     retain_files(files, known, &job.keep);
     match job.operation {
@@ -1174,15 +1334,38 @@ fn execute(files: &mut Files, known: &mut BTreeSet<FileId>, job: Job) -> Result<
             }),
         // The outer worker owns Reload's borrow across jobs; never adopt here.
         Operation::Reload(_) => Err("Reload requires the worker's prepared handoff".into()),
+        Operation::Page(file, request, rx) => {
+            let scan = crate::large::Scan {
+                alloc: &alloc,
+                cancel: Some(&rx),
+            };
+            let page = files.page(file, request, &scan).map_err(file_error)?;
+            Ok(Completion::Page(file, PathBuf::new(), page))
+        }
         Operation::Open(path) => {
             if let Some(snapshot) = crate::directory::read(&path)? {
                 return Ok(Completion::Directory(snapshot));
             }
-            let file = files.open(&path).map_err(file_error)?;
+            let file = files.open_with(&path, paging).map_err(file_error)?;
             known.insert(file);
+            let path = files.path(file).map_err(|e| e.to_string())?.to_owned();
+            if files.paged(file) && !job.keep.contains(&file) {
+                let scan = crate::large::Scan {
+                    alloc: &alloc,
+                    cancel: None,
+                };
+                let page = files
+                    .page(file, crate::large::Request::At(0), &scan)
+                    .map_err(|e| {
+                        files.forget(file);
+                        known.remove(&file);
+                        file_error(e)
+                    })?;
+                return Ok(Completion::Page(file, path, page));
+            }
             Ok(Completion::Open(Loaded {
                 file,
-                path: files.path(file).map_err(|e| e.to_string())?.to_owned(),
+                path,
                 bytes: if job.keep.contains(&file) {
                     Vec::new()
                 } else {
@@ -1416,6 +1599,102 @@ mod tests {
             done.is_some()
         });
         done.unwrap().map_err(|error| error.detail)
+    }
+
+    #[test]
+    fn remote_limit_precedes_decoding_and_bad_local_pages_leave_no_association() {
+        let dir = td_fs::TempDir::new("editor-oversize").unwrap();
+        let path = dir.path().join("bad");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(17 * 1024 * 1024)
+            .unwrap();
+        let mut files = Files::default();
+        let mut known = BTreeSet::new();
+        for paging in [false, true] {
+            let job = Job {
+                keep: BTreeSet::new(),
+                operation: Operation::Open(path.clone()),
+            };
+            let reason = execute_with(&mut files, &mut known, job, paging)
+                .err()
+                .unwrap();
+            assert_eq!(
+                reason.contains("Invalid text in this part"),
+                paging,
+                "{reason}"
+            );
+            assert!(known.is_empty());
+        }
+        fs::write(&path, b"valid").unwrap();
+        let id = files.open(&path).unwrap();
+        assert_eq!(files.bytes(id).unwrap(), b"valid");
+    }
+
+    #[test]
+    fn large_local_file_is_read_only_and_views_are_revision_bound() {
+        let dir = td_fs::TempDir::new("editor-large").unwrap();
+        let path = dir.path().join("log");
+        use std::io::Write;
+        let mut out = fs::File::create(&path).unwrap();
+        let lines = b"0123456789abcdef0123456789abcd\r\n".repeat(2048);
+        assert_eq!(lines.len(), 65536);
+        for _ in 0..257 {
+            out.write_all(&lines).unwrap();
+        }
+        out.write_all(b"last match\r\n").unwrap();
+        drop(out);
+        let mut files = Session::start().unwrap();
+        let mut ui = Controller::default();
+        files.initial_open(&mut ui, path.clone()).unwrap();
+        let tab = ui.editor().active().unwrap();
+        let doc = ui.editor().document(tab).unwrap();
+        let revision = doc.revision();
+        assert!(doc.read_only() && !doc.dirty());
+        assert_eq!(doc.text().lines().count(), 256);
+        assert!(files.save(&ui, tab, revision, None).is_err());
+        assert!(files
+            .save(&ui, tab, revision, Some(dir.path().join("copy")))
+            .is_err());
+        assert!(ui
+            .dispatch(Event::Edit {
+                tab,
+                revision,
+                command: Command::Insert("!".into())
+            })
+            .is_err());
+        use crate::large::Request;
+        let end = files.span(tab).unwrap().end;
+        assert_eq!(end, 8192);
+        files
+            .page(&ui, tab, revision, Request::Line(500000))
+            .unwrap();
+        assert!(files.cancel_scan());
+        assert!(finish_worker(&mut files, &mut ui).is_err());
+        assert_eq!(files.span(tab).unwrap().start, 0);
+        files.page(&ui, tab, revision, Request::At(end)).unwrap();
+        finish_worker(&mut files, &mut ui).unwrap();
+        assert_eq!(files.span(tab).unwrap().start, end);
+        let revision = ui.editor().document(tab).unwrap().revision();
+        files
+            .page(&ui, tab, revision, Request::Line(257 * 2048 + 1))
+            .unwrap();
+        finish_worker(&mut files, &mut ui).unwrap();
+        assert_eq!(ui.editor().document(tab).unwrap().text(), "last match\n");
+        let revision = ui.editor().document(tab).unwrap().revision();
+        files.page(&ui, tab, revision, Request::At(0)).unwrap();
+        ui.dispatch(Event::Edit {
+            tab,
+            revision,
+            command: Command::GoToLine(2),
+        })
+        .unwrap();
+        assert!(finish_worker(&mut files, &mut ui).is_err());
+        assert_eq!(ui.editor().document(tab).unwrap().text(), "last match\n");
+        fs::write(&path, b"changed").unwrap();
+        files.page(&ui, tab, revision, Request::At(0)).unwrap();
+        assert!(finish_worker(&mut files, &mut ui).is_err());
+        assert_eq!(ui.editor().document(tab).unwrap().text(), "last match\n");
     }
 
     #[test]

@@ -193,6 +193,7 @@ struct Entry {
     stamp: Option<Stamp>,
     // Pin the inode so removal cannot recycle its identity into another file.
     _baseline_file: Option<File>,
+    index: Option<crate::large::Index>,
     bytes: Vec<u8>,
     rename_uncertain: bool,
 }
@@ -987,6 +988,12 @@ impl Session {
                 ));
             }
             let moved = if path == &source.path {
+                if entry.index.is_some() {
+                    return Err(Failure::new(
+                        Kind::Conflict,
+                        "Close this read-only large file before renaming it",
+                    ));
+                }
                 if entry.rename_uncertain || entry.stamp.as_ref() != Some(&source.stamp) {
                     return Err(Failure::new(
                         Kind::Conflict,
@@ -1142,6 +1149,34 @@ impl Session {
     /// original association without refreshing its baseline behind the model.
     /// A missing association must become an empty DIRTY tab in the UI adapter.
     pub fn open(&mut self, path: &Path) -> Result<FileId> {
+        self.open_with(path, false)
+    }
+
+    pub(crate) fn paged(&self, id: FileId) -> bool {
+        self.entries.get(&id).is_some_and(|e| e.index.is_some())
+    }
+
+    pub(crate) fn page(
+        &mut self,
+        id: FileId,
+        request: crate::large::Request,
+        scan: &crate::large::Scan,
+    ) -> Result<crate::large::Page> {
+        let stale = || Failure::new(Kind::MissingAssociation, "Large file is no longer open");
+        let entry = self.entries.get_mut(&id).ok_or_else(stale)?;
+        let stamp = entry.stamp.as_ref().ok_or_else(stale)?;
+        let file = entry._baseline_file.as_ref().ok_or_else(stale)?;
+        check_name(&entry.location, stamp)?;
+        let page = entry
+            .index
+            .as_mut()
+            .ok_or_else(stale)?
+            .page(scan, file, stamp.len, request)?;
+        check_name(&entry.location, stamp)?;
+        Ok(page)
+    }
+
+    pub(crate) fn open_with(&mut self, path: &Path, paging: bool) -> Result<FileId> {
         let location = Location::resolve(path)?;
         let opened = open_regular(&location.path)?;
         let stamp = opened.as_ref().map(|(_, stamp)| stamp);
@@ -1162,7 +1197,20 @@ impl Session {
             .next
             .checked_add(1)
             .ok_or_else(|| Failure::new(Kind::Limit, "file IDs exhausted"))?;
-        let entry = self.read_entry(location, opened, 0)?;
+        let entry = match opened {
+            Some((file, stamp)) if paging && stamp.len > text::MAX_FILE_BYTES as u64 => {
+                check_name(&location, &stamp)?;
+                Entry {
+                    location,
+                    stamp: Some(stamp),
+                    _baseline_file: Some(file),
+                    bytes: Vec::new(),
+                    index: Some(crate::large::Index::default()),
+                    rename_uncertain: false,
+                }
+            }
+            other => self.read_entry(location, other, 0)?,
+        };
         let id = self.next;
         self.entries.insert(id, entry);
         self.next = next;
@@ -1233,6 +1281,7 @@ impl Session {
             location,
             stamp,
             _baseline_file: baseline_file,
+            index: None,
             bytes,
             rename_uncertain: false,
         })
@@ -1259,6 +1308,9 @@ impl Session {
         step: impl FnMut(Stage, &File) -> io::Result<()>,
     ) -> Result<()> {
         let entry = self.entry(id)?;
+        if entry.index.is_some() {
+            return Err(Failure::new(Kind::Limit, "Large files are read-only"));
+        }
         self.admit(entry.bytes.len(), bytes.len())?;
         validate(&bytes)?;
         if target.is_none() && entry.rename_uncertain {

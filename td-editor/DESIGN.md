@@ -472,7 +472,7 @@ Version 1 resource ceilings are part of the API:
 
 | Resource | Limit and overflow behavior |
 | --- | --- |
-| Documents | 64 tabs, 16 MiB encoded bytes per file, 64 MiB total live UTF-8 text; refuse the whole open/edit exceeding a limit. |
+| Documents | 64 tabs, 16 MiB encoded bytes per editable file, 64 MiB total live UTF-8 text; refuse the whole open/edit exceeding a limit. |
 | Undo/redo | 64 MiB of edit payloads and 4,096 transactions per window; evict oldest complete transactions and any redo states depending on them, never a partial transaction. |
 | File I/O | One worker, one in-flight job and eight queued job descriptors; reject additional jobs. Capture one immutable 16 MiB snapshot when a job starts, plus one 16 MiB encoded output at a time. |
 | Saved baselines | At most 64 MiB encoded file bytes across tabs, charged separately from live text; refuse an open/save needing more. |
@@ -522,7 +522,25 @@ endpoint. Its public operations are Open, prepared Reload, Save, Save As,
 baseline/path/missing queries, and Forget. File IDs are local to that session,
 separate from tab IDs. At most 64 associations and 64 MiB of encoded baselines
 are retained.
-The 16 MiB file ceiling is checked before reading, snapshot validation and
+A local window opens larger regular files read-only. The worker pins the
+file and checks its name and stamp around each page read. A page covers
+up to 256 newlines or 64 KiB, preserving UTF-8 and CRLF boundaries even
+on longer lines. The usual text codec checks each displayed part. The
+view retains the page alone, labelled read-only with its position.
+Scrolling and Page Up/Down turn pages at the edges. Home and End with
+Control reach the ends of the file. Line numbers in the view are local
+to the page. F6 seeks a file line using a sparse index of line starts
+built during reading, initially every 256 lines and thinned at 4096
+checkpoints. Find continues beyond the view with overlapping reads of
+at most 64 KiB plus a single-line query, in either direction, stopping
+at the file boundary. The existing selection and revision bind each
+page request. A stale reply leaves the view unchanged. Edits, Save,
+Save As and Reload are refused. Reopen to read a changed file.
+Escape, C-g and a close request cancel a scan between blocks. A
+cancelled result cannot replace the view. Remote file hosts enforce
+the complete-file limit before decoding or admitting an association.
+
+The 16 MiB editable file ceiling is checked before reading, snapshot validation and
 publication; complete-file comparison streams through an 8 KiB buffer.
 The baseline budget counts retained encoded bytes, not all process memory.
 Save also owns the caller's at-most-16-MiB snapshot; validation temporarily

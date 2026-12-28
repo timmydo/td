@@ -42,6 +42,7 @@ fn source_inventory_and_allowances_are_closed() {
         "control.rs",
         "directory.rs",
         "files.rs",
+        "large.rs",
         "lib.rs",
         "main.rs",
         "path_completion.rs",

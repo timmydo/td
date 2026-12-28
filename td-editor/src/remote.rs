@@ -192,6 +192,7 @@ fn encode_job(keep: &BTreeSet<FileId>, operation: &Operation) -> Result<Vec<u8>>
         w.u64(*file);
     }
     match operation {
+        Operation::Page(..) => return Err("Large file pages require a local file".into()),
         Operation::Copy {
             source,
             name,
@@ -372,6 +373,10 @@ fn encode_completion(result: &Result<Completion>) -> Vec<u8> {
             w.u8(DONE_FAILED);
             w.bytes(detail.as_bytes());
         }
+        Ok(Completion::Page(..)) => {
+            w.u8(DONE_FAILED);
+            w.bytes(b"Large file pages require a local file");
+        }
         Ok(Completion::CreatedPath {
             path,
             notice,
@@ -536,7 +541,7 @@ fn serve(
     let (results, outgoing) = std::sync::mpsc::sync_channel(1);
     let thread = |name: &str| std::thread::Builder::new().name(name.into());
     let worker = thread("td-editor-files")
-        .spawn(move || crate::session::worker(incoming, results))
+        .spawn(move || crate::session::worker(incoming, results, false))
         .map_err(LinkError::from)?;
     let sender = link.sender();
     let replier = thread("td-editor-replies")

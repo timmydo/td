@@ -12,6 +12,7 @@ use td_editor_model::control_frame;
 use td_editor_model::control_jobs;
 mod directory;
 pub mod files;
+mod large;
 // The compositor's font and wire sources reach this crate through td-ui,
 // which mounts them by repository path; nothing here mounts a source.
 use td_editor_model::{command, menu, number, replace, search};
