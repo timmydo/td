@@ -86,8 +86,8 @@ untouched.
 remove it: `0` is refused. If tests genuinely need more, change the rule in
 `builder/src/run_capped.rs` rather than teaching people to switch the
 ceiling off. A suite needs no pin of its threads to stay under the ceiling,
-which grows with them. Some still have one (`test-args` and
-`gate-test-args`).
+which grows with them. td-mta-schema still has one for it (`test-args` and
+`gate-test-args`): td-builder pins the digest of its manifest.
 
 The workspace runs several test binaries in one Cargo command. On
 hosts with more than 16 available CPUs, the runner defaults only the

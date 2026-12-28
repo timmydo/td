@@ -8,14 +8,6 @@ license = "MIT"
 # How builder/src/affected.rs gates this crate; absent keys take the defaults.
 [package.metadata.td-gate]
 clippy-all-targets = true
-# Its tests serve every bus peer with two threads, whose stacks are most of
-# the binary's data, and libtest runs as many tests at once as the host has
-# cores. At 16 the suite peaked at 1018 MiB of run-capped's 1 GiB, past
-# which a thread is refused and the tests running then fail. Four peak at
-# 732 MiB, of which one test with some 260 threads is most.
-# Both legs: the host preflight and the in-sandbox gate.
-test-args = "--test-threads=4"
-gate-test-args = "-- --test-threads=4"
 
 # The source-pinning tests strip comments through td-source-scan.
 # Dev-only: the recipe compiles src/main.rs with a direct rustc and no

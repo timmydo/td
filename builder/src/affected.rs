@@ -17945,7 +17945,7 @@ mod tests {
     }
 
     #[test]
-    fn distinct_binary_suites_survive_host_filters_and_thread_caps_run_once() {
+    fn distinct_binary_suites_and_their_thread_caps_survive_host_filters() {
         let root = repo_root();
         let host = cargo_test_cmds_all(&root).unwrap();
         for name in ["td-forge", "td-review", "td-update", "td-vm", "td-vm-guest"] {
@@ -17966,24 +17966,6 @@ mod tests {
                     _ => "--include-ignored",
                 }
             );
-        }
-        for name in [
-            "td-busd",
-            "td-db",
-            "td-db-server",
-            "td-install",
-            "td-layout",
-        ] {
-            assert_eq!(
-                host.iter()
-                    .filter(|cmd| cmd.starts_with("cargo test ")
-                        && cmd_manifest_crate(cmd) == Some(name))
-                    .count(),
-                1
-            );
-            assert!(declared_test_args(&host, name)
-                .unwrap()
-                .starts_with("--test-threads="));
         }
     }
 
