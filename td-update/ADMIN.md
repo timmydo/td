@@ -264,14 +264,23 @@ No private signing key is bundled. Existing policy, including a partial,
 invalid or custom one, is never replaced. An initialization error is reported
 without withholding the source-update or rollback service.
 
-Initial explicit publisher provisioning remains a root-only recovery/setup operation:
+For a new standard or forge server disk, pass both
+`--publisher-url URL --publisher-root FILE` to `./build-server-image`.
+The composing host uses td-net's offline `release init` with the disk's
+profile and the operator's public root. The disk gets the resulting
+private policy directory and HTTPS endpoint. Its replay history starts
+fresh. Neither a host cache nor a release used for composition supplies
+that history. Startup leaves this policy in place.
+
+On a machine with a trusted root console, initial setup can also use
 
 ```text
 td-admin configure-release URL ROOT_DOCUMENT PROFILE
 ```
 
-Both paths serialize with the root-owned enrollment lease, prepare a mode-0700
-`.releases-initial` directory beside the destination, and publish it only
+Both on-machine paths serialize with the root-owned enrollment lease,
+prepare a mode-0700 `.releases-initial` directory beside the destination,
+and publish it only
 after successful initialization and endpoint persistence. Interrupted staging
 may be reclaimed under that lease; an existing destination is never reclaimed.
 The completed `/var/lib/td-admin/releases` is root:root mode 0700. The
@@ -351,11 +360,11 @@ requires its build receipt to name that same profile. The server ships
 the same administration service and dedicated build identity as the desktop.
 The opt-in forge and builder servers build `forge-server-x86-64` and
 `builder-server-x86-64` respectively. Each accepts only its own profile's
-source build receipt. Use `update-from-source` on these variants: they
-skip publisher bootstrap. The release protocol has no builder profile. It
-has a forge profile, which `./build-server-image --from-release` composes
-disks from; an installed forge follows that stream only once its trusted
-console runs `configure-release`.
+source build receipt. Both skip automatic publisher bootstrap.
+The builder has no release profile and needs `update-from-source`.
+A forge can use signed updates when its disk was composed with a
+publisher. Without one it needs `update-from-source` too. An installed
+server has no console login, and SSH cannot run `configure-release`.
 
 The explicit `update-from-source` path owns `/var/lib/td-admin/repository.git`. It fetches exactly
 `refs/heads/main` from the compiled HTTPS URL, records its full commit ID,

@@ -40,6 +40,38 @@ fn explicit_reanchor_creates_new_trust_history_without_mutating_the_old_one() {
     assert!(!output.exists());
 }
 
+#[test]
+fn publisher_preflight_checks_the_download_url_and_root_offline() {
+    let f = Fixture::new();
+    let check = |url: &str| {
+        command(&[
+            "release".into(),
+            "check-publisher".into(),
+            url.into(),
+            "server-x86-64".into(),
+            f.root.to_str().unwrap().into(),
+        ])
+    };
+    check("https://updates.example:8443/td").unwrap();
+    for bad in [
+        "https://updates.example:abc",
+        "http://updates.example",
+        "https://10.1",
+        "https://u@example",
+        "https://x?q",
+    ] {
+        assert!(check(bad).is_err(), "{bad}");
+    }
+    let mut over = [b'x'; td_url::MAX_URL - "/releases/".len() - 64 + 1];
+    let prefix = b"https://example/";
+    over[..prefix.len()].copy_from_slice(prefix);
+    let url = std::str::from_utf8(&over).unwrap();
+    check(&url[..url.len() - 1]).unwrap();
+    assert!(check(url).is_err());
+    fs::write(&f.root, "bad").unwrap();
+    assert!(check("https://updates.example").is_err());
+}
+
 struct Fixture {
     dir: crate::test_temp::TempDir,
     root: PathBuf,

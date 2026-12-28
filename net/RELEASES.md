@@ -17,7 +17,9 @@ The operator provisions a root document and profile out of band with
 `system-x86-64`, `server-x86-64` and `forge-server-x86-64`. All ship
 td-admin. An installed forge does not follow its stream by default
 (`td-update/ADMIN.md`); `./build-server-image --from-release` composes a
-disk from it (`td-svc/DESIGN.md`, "An image from a signed release").
+disk from it. Only the separate `--publisher-url` and `--publisher-root`
+options enroll the forge for updates (td-svc/DESIGN.md, "Publisher for
+installed server updates").
 A td-net refuses a repository that holds an index for a profile it does
 not know: `gc` and `gc-s3` delete nothing and `pull-s3` fails with
 "unsupported release profile". So the first release of a new profile ends
@@ -89,6 +91,11 @@ index under that epoch and select/upload its head. Never rewrite an immutable
 old root. Retain the old roots for verification of the rotation chain.
 A legacy installer or client does not acquire new policy semantics merely
 because the mirror stopped renewing its old head.
+
+Before composing a server disk with an explicit publisher, the host runs
+`td-net release check-publisher URL PROFILE ROOT` offline. It validates
+the root as for initialization and checks that the HTTPS base can fit
+the longest release path within the downloader's URL limit.
 
 ## Bytes, objects and cache
 

@@ -2081,9 +2081,26 @@ release if one of them has gone further. A malformed state stops the
 command. Runs for one profile wait for each other.
 
 `--release-root` and `--release-url` say what this host composes from.
-Neither reaches the machine, whose td-admin trusts the root and endpoint
-it bundles. To follow another publisher, run `configure-release` on the
-machine's trusted console (td-update/ADMIN.md).
+They grant no update authority on the installed machine.
+
+### Publisher for installed server updates
+
+For a standard server or forge on a raw disk or VHD, with or without
+`--from-release`, choose its publisher at composition time. For example,
+
+```text
+./build-server-image --publisher-url https://releases.example.org --publisher-root publisher.root
+```
+
+Give both options together. The HTTPS repository and public root are
+the operator's choices. The host initializes a fresh policy offline
+for the target profile in the disk's root-owned `/var/lib/td-admin`
+(td-update/ADMIN.md, "Release policy and download boundary"). Failure
+to initialize it stops composition. Without these options the standard
+server initializes its bundled publisher on first boot and the forge
+has no publisher. A running server has no console login for initial
+setup. The builder has no signed stream. The ISO cannot carry this
+policy.
 
 `./publish --server` publishes the server and forge releases
 (net/OPERATIONS.md, "Server deployments"). The command fails where the

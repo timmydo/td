@@ -60,12 +60,11 @@ opted in and no others. It also ends a hazard: `./publish` and an
 unattended publisher would otherwise write one bucket, and only one
 publisher at a time may do that.
 
-Opting in is the part that is missing. `td-admin configure-release` sets
-an address and root only where there is none yet, and td-admin gives
-desktops and plain servers the official ones when it first starts. A
-forge image starts without any, but the command needs root and refuses
-SSH, and a running server has no console login to run it from.
-`trust-publisher` replaces a desktop's root but keeps the address.
+To opt in a new server disk, give `./build-server-image` the unattended
+repository and public root with `--publisher-url` and `--publisher-root`
+(td-svc/DESIGN.md, "Publisher for installed server updates"). A running
+server has no console login for `configure-release`. On desktops,
+`trust-publisher` replaces the root but keeps the address.
 
 The unattended bucket carries no source mirror; the official one stays
 the mirror.

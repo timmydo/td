@@ -40,6 +40,55 @@ fn failed(what: &str, path: &Path, error: impl std::fmt::Display) -> String {
     .unwrap_or_default()
 }
 
+/// Private initial policy for the guest. Never copy host replay state.
+pub(crate) struct Publisher {
+    pub(super) net: PathBuf,
+    pub(super) profile: &'static str,
+    pub(super) endpoint: String,
+    pub(super) trust: String,
+}
+
+impl Publisher {
+    pub(crate) fn stage(&self, seed: &Path) -> Result<(), String> {
+        let dir = fixture_path(&Alloc::UNLIMITED, seed, "@var/lib/td-admin/releases")?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .and_then(|()| fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)))
+            .map_err(|e| failed("create", &dir, e))?;
+        let write = |name, bytes: &[u8]| {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fixture_path(&Alloc::UNLIMITED, &dir, name)?;
+            File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file)
+                .and_then(|mut f| f.write_all(bytes))
+                .map_err(|e| failed("write", &file, e))?;
+            Ok::<_, String>(file)
+        };
+        let root = write("root", self.trust.as_bytes())?;
+        let state = fixture_path(&Alloc::UNLIMITED, &dir, "state")?;
+        let status = Command::new(&self.net)
+            .args(["release", "init"])
+            .arg(&state)
+            .arg(&root)
+            .arg(self.profile)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| failed("initialize publisher with", &self.net, e))?;
+        if !status.success() {
+            return Err(failed("initialize guest publisher under", &root, status));
+        }
+        let endpoint = format_in(&Alloc::UNLIMITED, format_args!("{}\n", self.endpoint))
+            .map_err(|_| String::new())?;
+        write("endpoint", endpoint.as_bytes())?;
+        Ok(())
+    }
+}
+
 /// The host programs a release is composed with; none comes from it.
 pub(super) struct Tools {
     pub(super) builder: PathBuf,
@@ -84,8 +133,11 @@ fn private_dir(path: &Path) -> Result<(), String> {
 
 /// The root to trust: the one `source` names, or else `official`.
 fn root_document(source: &Source, official: &Path) -> Result<String, String> {
+    read_root(source.root.as_deref().unwrap_or(official))
+}
+
+pub(super) fn read_root(path: &Path) -> Result<String, String> {
     use std::io::Read;
-    let path = source.root.as_deref().unwrap_or(official);
     let mut text = String::new();
     File::open(path)
         .and_then(|file| file.take(MAX_ROOT_BYTES + 1).read_to_string(&mut text))
@@ -653,6 +705,47 @@ pub(super) fn fetch_with(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    #[ignore = "set TD_TEST_NET to a host td-net binary"]
+    fn server_disks_enroll_a_fresh_policy_for_their_own_profile_offline() {
+        use std::os::unix::fs::MetadataExt;
+        for profile in [
+            super::super::server_image::STEM,
+            super::super::server_image::FORGE,
+        ] {
+            let mut account = ProvisionedAccount::rehearsal(profile).unwrap();
+            let trust = include_str!("../../../../../../td-update/src/official.root");
+            account.publisher = Some(Publisher {
+                net: std::env::var_os("TD_TEST_NET").unwrap().into(),
+                profile,
+                endpoint: "https://publisher.example/td".into(),
+                trust: trust.into(),
+            });
+            let seed = crate::test_temp::TempDir::new("td-server-publisher").unwrap();
+            account.stage(seed.path()).unwrap();
+            let dir = seed.path().join("@var/lib/td-admin/releases");
+            assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::read_to_string(dir.join("root")).unwrap(), trust);
+            assert_eq!(
+                fs::read_to_string(dir.join("endpoint")).unwrap(),
+                "https://publisher.example/td\n"
+            );
+            let state = fs::read_to_string(dir.join("state")).unwrap();
+            assert_eq!(state.lines().last(), Some(profile));
+            let floors = Floors::parse(&state).unwrap();
+            assert_eq!((floors.head, floors.sequence), (0, 0));
+            assert!(trusted(&dir, &floors, trust).unwrap());
+            let publisher = account.publisher.as_mut().unwrap();
+            assert!(publisher.stage(seed.path()).is_err());
+            publisher.trust = "invalid\n".into();
+            let seed = crate::test_temp::TempDir::new("td-server-bad-publisher").unwrap();
+            assert!(account
+                .stage(seed.path())
+                .unwrap_err()
+                .contains("initialize guest publisher"));
+        }
+    }
 
     #[test]
     fn defaults_are_the_repository_and_root_td_admin_trusts() {

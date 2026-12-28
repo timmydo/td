@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicU64;
 use td_engine::allocation::Alloc;
 
 use super::build_iso::{live_medium, publish, refuse_stale, staged_path, Admitted, LiveMedium};
+pub(crate) use super::server_release::Publisher;
 use super::server_release::{Source, ENDPOINT};
 use super::{
     build_btrfs_tools, build_system_stem, create_persistent_volume_layout, create_scratch_dir,
@@ -75,6 +76,8 @@ pub(crate) struct ServerImageOptions {
     pub(crate) format: Format,
     /// Compose from this signed release instead of building.
     pub(crate) release: Option<Source>,
+    /// Update policy for the installed machine, independent of release.
+    publisher: Option<(String, String)>,
 }
 
 impl ServerImageOptions {
@@ -98,7 +101,7 @@ pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
          [--admin-key FILE] [--builder | --forge DIR | --devbox] [--size GIB] [--vhd | --iso] \
-         [--from-release [--release-url URL] [--release-root FILE]]\n       \
+         [--from-release [--release-url URL] [--release-root FILE]] [--publisher-url URL --publisher-root FILE]\n       \
          --builder               grant the primary account KVM access on a persistent disk\n       \
          --forge DIR             build the persistent forge with operator.pub, primary,\n       \
          \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
@@ -117,6 +120,9 @@ pub(crate) fn usage() -> String {
          \x20                       takes and AWS imports (at most {MAX_VHD_GIB} GiB)\n       \
          --iso                   boot the server installer from optical or USB media\n       \
          \x20                       and install its deployment on a separate disk\n       \
+         --publisher-url URL     HTTPS repository the installed server follows\n       \
+         --publisher-root FILE   its public root document (both options together,\n       \
+         \x20                       raw or VHD, standard or forge server)\n       \
          --from-release          compose from the signed prebuilt release instead of\n       \
          \x20                       building the system; not with --builder\n       \
          --release-url URL       its repository: https://, loopback http:// or\n       \
@@ -135,6 +141,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     let mut keys = Vec::new();
     let mut disk_gib = None;
     let mut format = None;
+    let mut publisher_url = None;
+    let mut publisher_root = None;
     let mut released = false;
     let mut source = Source::default();
     let mut rest = args.iter();
@@ -207,6 +215,18 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
                     return Err(twice());
                 }
             }
+            "--publisher-url" => {
+                if publisher_url.is_some() {
+                    return Err(twice());
+                }
+                publisher_url = Some(value("a URL")?);
+            }
+            "--publisher-root" => {
+                if publisher_root.is_some() {
+                    return Err(twice());
+                }
+                publisher_root = Some(value("a file")?);
+            }
             "--from-release" => {
                 if std::mem::replace(&mut released, true) {
                     return Err(twice());
@@ -238,6 +258,32 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         )
         .unwrap_or_default());
     }
+    let refuse =
+        |message| td_engine::allocation::string_in(&Alloc::UNLIMITED, message).unwrap_or_default();
+    let publisher = match (publisher_url, publisher_root) {
+        (None, None) => None,
+        (Some(url), Some(root)) => {
+            if profile == ServerProfile::Builder || format == Format::Iso {
+                return Err(refuse(
+                    "a publisher requires a standard or forge server disk",
+                ));
+            }
+            let authority = url
+                .strip_prefix("https://")
+                .and_then(|s| s.split('/').next());
+            if authority.is_none_or(str::is_empty)
+                || url.len() > 2048
+                || !url.bytes().all(|b| b.is_ascii_graphic())
+                || url.contains(['@', '?', '#', '\\'])
+            {
+                return Err(refuse(
+                    "expected an HTTPS publisher URL without credentials, query or fragment",
+                ));
+            }
+            Some((url, root))
+        }
+        _ => return Err(refuse("give --publisher-url and --publisher-root together")),
+    };
     if !released && source != Source::default() {
         return Err("--release-url and --release-root go with --from-release".into());
     }
@@ -268,6 +314,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         disk_gib,
         format,
         release: released.then_some(source),
+        publisher,
     })
 }
 
@@ -354,6 +401,28 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         };
         account.forge_web(optional("review")?, optional("listen")?.as_deref())?;
     }
+    if let Some((endpoint, root)) = &options.publisher {
+        let repo = std::env::current_dir().map_err(|_| "cannot locate the checkout")?;
+        let builder = crate::check_runner::find_td_builder_self(&repo)?;
+        check_key_path(Path::new(root))?;
+        let trust = super::server_release::read_root(Path::new(root))?;
+        let net = crate::warm::resolve_td_net(&builder)?;
+        let status = std::process::Command::new(&net)
+            .args(["release", "check-publisher", endpoint, options.stem(), root])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .map_err(|_| "could not check the publisher with td-net")?;
+        if !status.success() {
+            return Err("publisher URL or public root refused".into());
+        }
+        account.publisher = Some(Publisher {
+            net,
+            profile: options.stem(),
+            endpoint: td_engine::allocation::string_in(&Alloc::UNLIMITED, endpoint)
+                .map_err(|_| String::new())?,
+            trust,
+        });
+    }
     if options.devbox {
         account.enroll_devbox()?;
     }
@@ -418,7 +487,7 @@ fn default_keys(ssh: &Path) -> Result<DefaultKeys, String> {
 /// A key file's text, holding at least one key line. Only a regular file
 /// is opened, so a FIFO named `*.pub` cannot hang the run. The granted build
 /// reads it again without this process's descriptors, so no `/dev/stdin`.
-fn read_key_file(path: &Path) -> Result<String, String> {
+fn check_key_path(path: &Path) -> Result<(), String> {
     let metadata =
         fs::metadata(path).map_err(|error| format!("inspect {}: {error}", path.display()))?;
     // The hosted build reads the file again, and this process's descriptors
@@ -432,6 +501,11 @@ fn read_key_file(path: &Path) -> Result<String, String> {
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
+    Ok(())
+}
+
+fn read_key_file(path: &Path) -> Result<String, String> {
+    check_key_path(path)?;
     let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     let mut text = String::new();
     file.take(MAX_KEY_FILE_BYTES + 1)
@@ -564,6 +638,7 @@ pub(crate) fn rehearse(
         disk_gib: DEFAULT_DISK_GIB,
         format: Format::Raw,
         release: None,
+        publisher: None,
     };
     let (_, id) = stage(
         admission,
@@ -1181,6 +1256,46 @@ mod tests {
     }
 
     #[test]
+    fn disk_publisher_is_explicit_and_independent_of_the_composition_source() {
+        let pair = [
+            "--publisher-url",
+            "https://mirror.example/td",
+            "--publisher-root",
+            "trust",
+        ];
+        for choices in [
+            vec![],
+            vec![
+                "--vhd",
+                "--forge",
+                "cfg",
+                "--from-release",
+                "--release-url",
+                "file:/source",
+            ],
+        ] {
+            let image = parse_args(&args(&[choices.as_slice(), &pair].concat())).unwrap();
+            assert_eq!(image.publisher, Some((pair[1].into(), pair[3].into())));
+            assert_eq!(image.stem(), if choices.is_empty() { STEM } else { FORGE });
+        }
+        for bad in [vec!["--builder"], vec!["--iso"], pair.to_vec()] {
+            assert!(parse_args(&args(&[bad.as_slice(), &pair].concat())).is_err());
+        }
+        assert!(parse_args(&args(&pair[..2])).is_err());
+        assert!(parse_args(&args(&pair[2..])).is_err());
+        for bad in [
+            "https://",
+            "https:///x",
+            "file:/a",
+            "https://a\nb",
+            "https://user@host",
+            "https://host?a",
+        ] {
+            assert!(parse_args(&args(&[pair[0], bad, pair[2], pair[3]])).is_err());
+        }
+    }
+
+    #[test]
     fn arguments_default_and_refuse_ambiguity() {
         assert_eq!(
             parse_args(&[]).unwrap(),
@@ -1194,6 +1309,7 @@ mod tests {
                 disk_gib: DEFAULT_DISK_GIB,
                 format: Format::Raw,
                 release: None,
+                publisher: None,
             }
         );
         assert_eq!(
@@ -1221,6 +1337,7 @@ mod tests {
                 disk_gib: 16,
                 format: Format::Vhd,
                 release: None,
+                publisher: None,
             }
         );
         assert_eq!(

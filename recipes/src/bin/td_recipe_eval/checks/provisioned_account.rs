@@ -55,6 +55,7 @@ pub(crate) struct ProvisionedAccount {
     name: String,
     keys: Vec<String>,
     admin_key: Option<String>,
+    pub(crate) publisher: Option<super::native_boot::server_image::Publisher>,
     forge: Option<Forge>,
     /// Whether the volume carries the devbox marker (td-forge/DEVBOXES.md).
     devbox: bool,
@@ -137,6 +138,7 @@ impl ProvisionedAccount {
             name: name.to_owned(),
             keys,
             admin_key: None,
+            publisher: None,
             forge: None,
             devbox: false,
         };
@@ -311,7 +313,8 @@ impl ProvisionedAccount {
     /// 0755: `mkfs.btrfs --rootdir` copies modes verbatim, and the guest
     /// requires exactly these.
     pub(crate) fn stage(&self, seed: &Path) -> Result<(), String> {
-        let admin_dir = self.admin_key.as_ref().map(|_| "@var/lib/td-admin");
+        let admin_dir =
+            (self.admin_key.is_some() || self.publisher.is_some()).then_some("@var/lib/td-admin");
         for directory in ["@var/lib", "@var/lib/td"].into_iter().chain(admin_dir) {
             let path = seed.join(directory);
             fs::create_dir_all(&path)
@@ -350,6 +353,9 @@ impl ProvisionedAccount {
         write_line(AUTHORIZED_KEYS, &self.keys.join("\n"))?;
         if let Some(key) = &self.admin_key {
             write_line(ADMIN_KEYS, key)?;
+        }
+        if let Some(publisher) = &self.publisher {
+            publisher.stage(seed)?;
         }
         Ok(())
     }
